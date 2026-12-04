@@ -290,6 +290,12 @@ final class Session: @unchecked Sendable {
         switch vote.outcome {
         case .pending: return
         case .paired:
+            // The organization may have turned pairing off while both sides were confirming.
+            guard pc.pairingAllowed() else {
+                securityLog("session \(id): pairing with “\(clientName)” turned off by the organization; not paired")
+                reject(.pairingClosed)
+                return
+            }
             TrustStore.shared.add(name: clientName, key: acc.viewerKey)
             pc.window.release(id, paired: true)
             pc.finished(sessionId: id, result: "paired \(clientName)")

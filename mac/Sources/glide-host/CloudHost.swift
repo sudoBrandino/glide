@@ -96,7 +96,8 @@ final class ManagedHost: @unchecked Sendable {
         guard p != lastPolicy else { return }
         lastPolicy = p
         server?.setLANAllowed(p.lanAllowed)
-        if !p.localPairingAllowed, PairingController.shared.window.isOpen() {
+        // Also a pairing still waiting for its confirmation after the window closed.
+        if !p.localPairingAllowed, PairingController.shared.window.isOpen() || PairingController.shared.pendingCode != nil {
             PairingController.shared.cancelWindow(source: "pairing turned off by the organization")
         }
         if p.updateRequired { log("cloud: this app (\(GlideVersion.version)) is older than the org's minimum \(p.minAppVersion ?? "?"): managed sessions are refused until it is updated") }
