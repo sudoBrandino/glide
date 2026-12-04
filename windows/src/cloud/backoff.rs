@@ -64,8 +64,9 @@ impl Backoff {
 
 /// Uniform in [0, 1) from the OS RNG.
 pub fn random_unit() -> f64 {
-    use rand_core::RngCore;
-    (rand_core::OsRng.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("OS RNG unavailable");
+    (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
 }
 
 #[cfg(test)]

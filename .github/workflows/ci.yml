@@ -76,13 +76,8 @@ jobs:
             packaging/windows/admx/en-US/Glide.adml packaging/macos/distribution.xml.in \
             packaging/macos/*.plist packaging/macos/*.entitlements packaging/mdm/*.mobileconfig \
             packaging/mdm/*.plist
-      - name: No personal paths in the tree
-        # Examples and tests use placeholders such as %USERPROFILE% or C:\Users\me; see CONTRIBUTING.md.
-        run: |
-          if git grep -nIE 'C:[\\/]+Users[\\/]+[a-z0-9]+[\\/]|/Users/[a-z0-9]+/|/home/[a-z0-9]+/' -- . \
-               ':!.github/workflows/ci.yml' | grep -vE 'Users[\\/]+(me|you|runner|<)'; then
-            echo "::error::a personal path was committed; use a placeholder"; exit 1
-          fi
+      # The personal-path check lives in secrets.yml, which has no path filter, so docs-only
+      # changes are still checked.
 
   # Swift host: release build + protocol self-test against docs/test-vectors.json.
   mac:

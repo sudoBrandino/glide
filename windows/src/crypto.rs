@@ -4,7 +4,7 @@
 //! Platform independent; verified against docs/test-vectors*.json.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use std::fmt;
 use std::io::Read;
 
@@ -57,7 +57,7 @@ pub struct Sealer {
 
 impl Sealer {
     pub fn new(key: &[u8; 32]) -> Self {
-        Sealer { cipher: ChaCha20Poly1305::new(&Key::from(*key)), counter: 0 }
+        Sealer { cipher: ChaCha20Poly1305::new_from_slice(key).expect("32-byte key"), counter: 0 }
     }
     pub fn counter(&self) -> u64 {
         self.counter
@@ -85,7 +85,7 @@ pub struct Opener {
 
 impl Opener {
     pub fn new(key: &[u8; 32]) -> Self {
-        Opener { cipher: ChaCha20Poly1305::new(&Key::from(*key)), counter: 0 }
+        Opener { cipher: ChaCha20Poly1305::new_from_slice(key).expect("32-byte key"), counter: 0 }
     }
     pub fn counter(&self) -> u64 {
         self.counter
