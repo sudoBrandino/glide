@@ -1,5 +1,5 @@
 # gitleaks configuration (https://github.com/gitleaks/gitleaks). CI runs it on every pull request
-# and push (.github/workflows/ci.yml). It extends the default rule set; the allowlists below are
+# and push (.github/workflows/secrets.yml). It extends the default rule set; the allowlists below are
 # deliberately narrow: one rule, exact files. Anything else that looks like a secret still fails.
 
 title = "Glide"
@@ -23,3 +23,13 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 commits = ["7753e786ed1a00607ed62420cb85ba38b7f28aca"]
 paths = ['''^windows/--help$''']
+
+# The Windows cloud store's unit tests use an obviously fake device token (a "gd_" prefix and the
+# digits 0-9 repeated). Only that exact value, in that file, is allowed.
+[[allowlists]]
+description = "Fake device token in the cloud store unit tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+regexes = ['''^gd_0123456789012345678901234567890123456789012$''']
+paths = ['''^windows/src/cloud/store\.rs$''']
