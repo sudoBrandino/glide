@@ -2,10 +2,21 @@ name: CI
 
 # Third-party actions are pinned to commit SHAs; Dependabot keeps them current
 # (.github/dependabot.yml).
+# Markdown-only changes skip CI, except CHANGELOG.md, which the version check
+# reads. If a required status check is ever added for this workflow, drop the
+# path filter or those PRs will wait forever.
 on:
   push:
     branches: [main]
+    paths:
+      - '**'
+      - '!**/*.md'
+      - 'CHANGELOG.md'
   pull_request:
+    paths:
+      - '**'
+      - '!**/*.md'
+      - 'CHANGELOG.md'
   workflow_dispatch:
 
 concurrency:
