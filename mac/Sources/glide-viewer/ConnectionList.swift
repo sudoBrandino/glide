@@ -392,7 +392,9 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let clicked = table.clickedRow
-        if clicked >= 0, row(at: clicked) != nil, clicked != table.selectedRow {
+        // Select the clicked row (saved computer or organization host): the actions act on the
+        // selection.
+        if clicked >= 0, row(at: clicked) != nil || cloudHost(at: clicked) != nil, clicked != table.selectedRow {
             table.selectRowIndexes(IndexSet(integer: clicked), byExtendingSelection: false)
         }
         if let h = cloudHost(at: clicked >= 0 ? clicked : table.selectedRow) {

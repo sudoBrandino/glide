@@ -119,6 +119,11 @@ pub fn platform_seal() -> Arc<dyn Seal> {
     }
 }
 
+/// Serializes enrollment saves and deletes within the process (see `Store::save`).
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Makes each save's temporary file name unique.
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Clone)]
 pub struct Store {
     pub path: PathBuf,
@@ -142,16 +147,26 @@ impl Store {
         Ok(Some(e))
     }
 
-    /// Atomic write (temp file + rename).
+    /// Atomic write (temp file + rename). Saves and deletes are serialized in this process (the
+    /// hub's settings handler and the device refresh may save at once), and each save writes its
+    /// own temporary file, so concurrent saves can't damage the sealed file.
     pub fn save(&self, e: &Enrollment) -> Result<(), String> {
         let plain = serde_json::to_vec(e).map_err(|e| e.to_string())?;
         let blob = self.seal.seal(&plain)?;
+        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(d) = self.path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
         }
-        let tmp = self.path.with_extension("tmp");
-        write_private(&tmp, &blob).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| format!("cannot replace {}: {e}", self.path.display()))
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self.path.with_extension(format!("{}.{n}.tmp", std::process::id()));
+        if let Err(e) = write_private(&tmp, &blob) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot write {}: {e}", tmp.display()));
+        }
+        std::fs::rename(&tmp, &self.path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("cannot replace {}: {e}", self.path.display())
+        })
     }
 
     /// Revoked (§6.7): replace the enrollment with `Enrollment::revoked_record`. The credentials
@@ -178,6 +193,7 @@ impl Store {
 
     /// Delete the enrollment (re-enrolling elsewhere).
     pub fn wipe(&self) -> Result<(), String> {
+        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -253,6 +269,29 @@ mod tests {
         std::fs::write(&s.path, b"\x00garbage").unwrap();
         assert!(s.load().is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_saves_leave_a_readable_file() {
+        let dir = temp_dir("concurrent");
+        let s = Store::new(&dir, HOST_FILE, Arc::new(Xor));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    for j in 0..25 {
+                        let e = Enrollment { cloud_url: "https://c.example.com".into(), device_id: format!("dev_{i}_{j}"), ..Default::default() };
+                        s.save(&e).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(s.load().unwrap().unwrap().device_id.starts_with("dev_"));
+        let leftovers = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "tmp")).count();
+        assert_eq!(leftovers, 0, "no temporary files left behind");
     }
 
     #[test]

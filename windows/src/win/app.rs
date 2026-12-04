@@ -2104,6 +2104,9 @@ struct PairRequest {
     reply: mpsc::Sender<bool>,
 }
 
+/// The session thread's pairing UI, so an org policy change can dismiss an open pairing dialog.
+static GUI_PAIRING: Mutex<Option<Arc<GuiPairing>>> = Mutex::new(None);
+
 /// `PairingUi` for the GUI: the dialog runs modally on the UI thread (WM_APP_PAIR); the
 /// session thread blocks in `confirm` until it is answered or dismissed.
 struct GuiPairing {
@@ -2804,6 +2807,7 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
     // Listen mode: per-IP backoff after failed handshakes.
     let mut backoff = peers::Backoff::default();
     let pairing: Arc<GuiPairing> = Arc::new(GuiPairing { hwnd: hwnd_raw, cancel: Mutex::new(None) });
+    *GUI_PAIRING.lock().unwrap() = Some(pairing.clone());
     // The last connection admission control dropped, and when: stays in the status line for a
     // while (both mode rewrites the status every round).
     let last_refused: std::cell::RefCell<Option<(String, Instant)>> = std::cell::RefCell::new(None);
@@ -3043,6 +3047,16 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
                     }
                 }
             }
+        }
+        if conn.paired && !super::managed::local_pairing_allowed() {
+            // The organization turned pairing off while the codes were being compared.
+            eprintln!("pairing was turned off by your organization while pairing; not pinning");
+            drop(conn);
+            note = Some("Your organization turned off pairing with new computers.".into());
+            if sleep_or_quit(&shared, Duration::from_secs(1)) {
+                return;
+            }
+            continue;
         }
         if conn.paired {
             ui().store.lock().unwrap().pin_host(&shared.pin_target, &conn.host_key, &conn.host_name);
@@ -3480,6 +3494,13 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
         }
     }
     *shared.sender.lock().unwrap() = Some(conn.sender.clone());
+    // LAN mode may have been turned off while this connection was dialing or authenticating; the
+    // policy callback found no sender to close then. Checked after publishing the sender, so a
+    // change from now on finds it instead (managed sessions are exempt: `active` is set first).
+    if super::managed::active().is_none() && !super::managed::lan_allowed() {
+        eprintln!("LAN mode was turned off by your organization while connecting; closing");
+        close_connection(conn.sender.clone(), None);
+    }
     files::connected(conn.sender.clone());
     set_status(shared, tx, hwnd_raw, None);
     post(hwnd_raw, WM_APP_CONNECTED);
@@ -3730,6 +3751,12 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         // Sign-in, settings or the host list changed: refresh the title (and the status line). LAN
         // mode turned off: stop listening / dialing now, and end a LAN session.
         a.set_on_change(Box::new(move || {
+            if !super::managed::local_pairing_allowed() {
+                // Pairing turned off (or LAN mode): a code comparison in progress ends now.
+                if let Some(p) = GUI_PAIRING.lock().unwrap().as_ref() {
+                    p.dismiss();
+                }
+            }
             if !super::managed::lan_allowed() {
                 let sh = &ui().shared;
                 sh.abort_accept.store(true, Ordering::Relaxed);

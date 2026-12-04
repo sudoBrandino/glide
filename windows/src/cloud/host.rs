@@ -459,6 +459,12 @@ impl HostAgent {
                 return;
             }
         }
+        // A LAN session may have started while the prompt was open: never displace it.
+        if (self.hooks.busy)() || self.active().is_some() {
+            log(&format!("cloud: declining {}: another session started while waiting for approval", o.session_id));
+            self.answer(&o.session_id, false, Some(decline::BUSY));
+            return;
+        }
         // The grant's lifetime starts now, at acceptance (§6.7).
         let (now, wall) = (Instant::now(), SystemTime::now());
         if expired(&o.expires_at, wall) {
@@ -631,6 +637,8 @@ pub(crate) mod tests {
         /// The grant's expiry as the session started.
         grant_expiry: Arc<Mutex<Option<Instant>>>,
         dir: std::path::PathBuf,
+        /// What the `busy` hook answers (a LAN session in progress).
+        busy: Arc<AtomicBool>,
     }
 
     fn fixture(answer: Option<Approval>, busy: bool) -> Fixture {
@@ -646,6 +654,8 @@ pub(crate) mod tests {
         let grants = Arc::new(GrantStore::default());
         let grant_expiry = Arc::new(Mutex::new(None));
         let (g2, e2) = (grants.clone(), grant_expiry.clone());
+        let busy = Arc::new(AtomicBool::new(busy));
+        let b2 = busy.clone();
         let agent = Arc::new(HostAgent {
             client: CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x"),
             store: Store::new(&dir, "cloud-host.dpapi", Arc::new(Plain)),
@@ -653,7 +663,7 @@ pub(crate) mod tests {
             link: Arc::new(HubLink::default()),
             ui: Arc::new(ScriptUi { answer, asked: Mutex::new(vec![]), delay }),
             hooks: HostHooks {
-                busy: Box::new(move || busy),
+                busy: Box::new(move || b2.load(Ordering::SeqCst)),
                 run_session: Box::new(move |mut stream: TcpStream, a: Arc<ActiveSession>| {
                     *e2.lock().unwrap() = g2.expires_of(&a.session_id);
                     s2.lock().unwrap().push(a.session_id.clone());
@@ -682,7 +692,7 @@ pub(crate) mod tests {
         });
         let (hub_client, hub_server) = pair();
         agent.link.set_for_test(hub_client);
-        Fixture { agent, hub_server, http, sessions, grant_expiry, dir }
+        Fixture { agent, hub_server, http, sessions, grant_expiry, dir, busy }
     }
 
     fn answers(ws: &FakeWs) -> Vec<serde_json::Value> {
@@ -790,6 +800,21 @@ pub(crate) mod tests {
         let f = fixture(Some(Approval::Accept), true);
         f.agent.handle_offer(offer("ses_busy", "required"));
         assert_eq!(answers(&f.hub_server)[0]["reason"], "busy");
+    }
+
+    #[test]
+    fn a_lan_session_started_during_the_prompt_is_not_displaced() {
+        let f = fixture_with(Some(Approval::Accept), false, Duration::from_millis(300));
+        let b = f.busy.clone();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            b.store(true, Ordering::SeqCst);
+        });
+        f.agent.handle_offer(offer("ses_lan", "required"));
+        t.join().unwrap();
+        assert_eq!(answers(&f.hub_server)[0], serde_json::json!({"type":"session_answer","session_id":"ses_lan","accept":false,"reason":"busy"}));
+        assert!(f.agent.grants.is_empty() && f.sessions.lock().unwrap().is_empty());
+        assert!(f.http.ws_urls.lock().unwrap().is_empty(), "the relay is never opened");
     }
 
     #[test]
