@@ -14,6 +14,9 @@ public final class AuditReporter: @unchecked Sendable {
     private var events: [AuditEvent] = []
     private var flushScheduled = false
     private var sending = false
+    /// While a batch is being sent: how many of the events at the front of `events` belong to it
+    /// (the cap can evict some of them meanwhile, and only these may be removed afterwards).
+    private var inFlight = 0
     private let delay: TimeInterval
     /// Sends one batch; throws to keep the events for a retry. Settable for tests.
     public var send: (AuditBatch) async throws -> Void
@@ -33,7 +36,11 @@ public final class AuditReporter: @unchecked Sendable {
         guard ((try? JSONEncoder.cloud.encode(e))?.count ?? Int.max) + 32 <= Self.maxBatchBytes else { return }
         queue.async { [self] in
             events.append(e)
-            if events.count > Self.maxQueued { events.removeFirst(events.count - Self.maxQueued) }
+            if events.count > Self.maxQueued {
+                let k = events.count - Self.maxQueued
+                events.removeFirst(k)
+                if sending { inFlight = max(0, inFlight - k) }
+            }
             scheduleFlush()
         }
     }
@@ -112,6 +119,7 @@ public final class AuditReporter: @unchecked Sendable {
         guard let first = Self.batches(events).first else { events = []; done?(); return }
         sending = true
         let n = first.events.count
+        inFlight = n
         let send = self.send
         Task {
             var ok = true
@@ -122,12 +130,13 @@ public final class AuditReporter: @unchecked Sendable {
             }
             queue.async { [self] in
                 sending = false
+                defer { inFlight = 0 }
                 if let e = drop {
                     log("audit: Glide Cloud rejected \(n) event(s) (\(e)); dropped: \(first.events.map(\.type).joined(separator: ", "))")
-                    events.removeFirst(min(n, events.count))
+                    events.removeFirst(min(inFlight, events.count))
                     if !events.isEmpty { scheduleFlush() }
                 } else if ok {
-                    events.removeFirst(min(n, events.count))
+                    events.removeFirst(min(inFlight, events.count))
                     if !events.isEmpty { scheduleFlush() }
                 } else {
                     // Retry later (the cloud may be unreachable); keep the order.

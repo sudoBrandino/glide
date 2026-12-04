@@ -401,6 +401,11 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         };
         // The slot guard releases the claim if this (or anything below) fails.
         opener = pairing(s, ctx, id, req, &mut sealer, opener, n_h)?;
+        // The organization may have turned pairing off while both sides were confirming.
+        if !ctx.local_pairing_allowed() {
+            super::log(&format!("conn {id}: pairing with “{name}” turned off by your organization; not paired"));
+            return Err(reject(&mut sealer, AUTH_PAIRING_CLOSED));
+        }
         if let Err(e) = ctx.trust.add(&name, &vkey) {
             super::log(&format!("conn {id}: cannot save host.json, so “{name}” is not paired: {e}"));
             return Err(reject(&mut sealer, AUTH_DECLINED));
@@ -451,6 +456,9 @@ enum Event {
 
 /// The pairing state (§2.4): PairReveal, then both confirmations within `confirm_timeout`.
 /// Ok(opener) = both users said yes (the caller pins the viewer and sends AuthResult 0).
+/// How often a pending pairing rechecks the organization's `allow_local_pairing`.
+const POLICY_POLL: Duration = Duration::from_millis(250);
+
 fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut Sealer, opener: Opener, n_h: [u8; 32]) -> Result<Opener, Failure> {
     let until = Instant::now() + ctx.confirm_timeout;
     send(s, sealer, &HostMsg::PairReveal { nonce: n_h })?;
@@ -484,8 +492,14 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
             VoteOutcome::DeclinedByViewer => break Err(Failure::ViewerDeclined),
             VoteOutcome::Pending => {}
         }
+        // Org policy can turn pairing off at any time (set_policy): stop a pending pairing then.
+        if !ctx.local_pairing_allowed() {
+            super::log(&format!("conn {id}: pairing turned off by your organization; cancelled"));
+            let _ = send(s, sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
+            break Err(Failure::Rejected(AUTH_PAIRING_CLOSED));
+        }
         let left = until.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
+        match rx.recv_timeout(left.min(POLICY_POLL)) {
             Ok(Event::Local(ok)) => vote.local = Some(ok),
             Ok(Event::Viewer(r, o)) => {
                 opener = Some(o);
@@ -496,6 +510,7 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
                     Err(e) => break Err(err(format!("viewer left during pairing: {e}"))),
                 }
             }
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => {}
             Err(_) => {
                 super::log(&format!("conn {id}: pairing timed out"));
                 let _ = send(s, sealer, &HostMsg::AuthResult { code: AUTH_TIMEOUT });
@@ -777,6 +792,23 @@ mod tests {
         let (r, out) = run(&ctx, &viewer_auth(&Identity::generate(), None, TestUi::new(true)));
         assert!(r.is_err());
         assert_eq!(out.err(), Some(Failure::Rejected(AUTH_TIMEOUT)));
+    }
+
+    #[test]
+    fn org_turning_pairing_off_cancels_a_pending_pairing() {
+        let (ctx, _) = ctx(None); // the PC user never answers
+        ctx.open_pairing(Duration::from_secs(120));
+        let c2 = ctx.clone();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            c2.set_policy(true, false);
+        });
+        let viewer = Identity::generate();
+        let (r, out) = run(&ctx, &viewer_auth(&viewer, None, TestUi::new(true)));
+        t.join().unwrap();
+        assert!(r.is_err());
+        assert_eq!(out.err(), Some(Failure::Rejected(AUTH_PAIRING_CLOSED)));
+        assert!(!ctx.trust.is_paired(&viewer.public()), "no trust after the org turned pairing off");
     }
 
     #[test]

@@ -105,7 +105,10 @@ final class ManagedViewer: @unchecked Sendable {
     }
 
     func signOut() {
-        if let c = device?.client, c.userToken != nil { Task { try? await c.signOut() } }
+        // Build the request before signedOutLocally() clears the token the request needs.
+        if let c = device?.client, c.userToken != nil, let req = try? c.signOutRequest() {
+            Task { try? await c.send(req) }
+        }
         signedOutLocally()
         print("cloud: signed out")
     }
@@ -206,7 +209,15 @@ final class CloudConnector {
         Task {
             let r = await ManagedViewer.shared.createSession(host, viewOnly: viewOnly)
             await MainActor.run {
-                guard mine == self.attempt else { return }
+                guard mine == self.attempt else {
+                    // Closed or superseded while waiting: the host may have accepted and opened
+                    // its relay already, so end the session instead of leaving it waiting.
+                    if case let .success(s) = r, let c = ManagedViewer.shared.client {
+                        let sid = s.sessionId
+                        Task { do { try await c.endSession(sid, as: .user) } catch { print("cloud: ending session \(sid): \(error)") } }
+                    }
+                    return
+                }
                 switch r {
                 case let .failure(e): completion(.failure(CloudFailure(e.sessionText)))
                 case let .success(s): self.started(s, queue: queue, status: status, completion: completion)

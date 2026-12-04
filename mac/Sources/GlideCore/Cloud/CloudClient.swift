@@ -130,7 +130,12 @@ public final class CloudClient: @unchecked Sendable {
     /// Sends and checks the status; returns the body of a 2xx answer.
     @discardableResult
     public func call(_ method: String, _ path: String, auth: Auth, body: Data? = nil, timeout: TimeInterval? = nil) async throws -> Data {
-        let req = try request(method, path, auth: auth, body: body, timeout: timeout)
+        try await send(try request(method, path, auth: auth, body: body, timeout: timeout))
+    }
+
+    /// Sends a request built earlier with `request(...)` and checks the status.
+    @discardableResult
+    public func send(_ req: URLRequest) async throws -> Data {
         let data: Data, resp: HTTPURLResponse
         do { (data, resp) = try await transport.send(req) } catch let e as CloudError { throw e } catch {
             throw CloudError.transport((error as NSError).localizedDescription)
@@ -181,7 +186,13 @@ public final class CloudClient: @unchecked Sendable {
     }
 
     public func signOut() async throws {
-        try await call("POST", "/v1/auth/signout", auth: .user, body: Data("{}".utf8))
+        try await send(try signOutRequest())
+    }
+
+    /// The sign-out request, built now with the current user token, so a caller can clear the
+    /// token locally right away and still send it (`send(_:)`).
+    public func signOutRequest() throws -> URLRequest {
+        try request("POST", "/v1/auth/signout", auth: .user, body: Data("{}".utf8))
     }
 
     public func me() async throws -> MeResponse {

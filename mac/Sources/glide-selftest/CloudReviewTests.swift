@@ -378,6 +378,26 @@ func relayFailureTests() {
     r.error(code: "handshake_failed", message: "bad key", sessionId: "ses_1")
     check(waitUntil { lock.withLock { sent.first?.type == "client.error" && sent.first?.detail["code"] == .string("handshake_failed") && sent.first?.sessionId == "ses_1" } },
           "audit: client.error {code, message} with the session id")
+
+    // The cap evicting the batch in flight must not make its success remove other events.
+    var released = false  // the first send may finish (under `lock`)
+    var calls = 0
+    var firstBatch = 0
+    var got: [String] = []
+    let q = AuditReporter(delay: 0.01) { b in
+        let first = lock.withLock { calls += 1; if calls == 1 { firstBatch = b.events.count }; return calls == 1 }
+        if first { while !lock.withLock({ released }) { try? await Task.sleep(nanoseconds: 5_000_000) } }
+        lock.withLock { got += b.events.compactMap { if case let .string(m)? = $0.detail["message"] { return m } else { return nil } } }
+    }
+    for i in 0..<100 { q.error(code: "c", message: "a\(i)") }
+    _ = waitUntil { lock.withLock { calls == 1 } }
+    for i in 0..<AuditReporter.maxQueued { q.error(code: "c", message: "b\(i)") }
+    _ = waitUntil { q.queuedCount == AuditReporter.maxQueued }
+    lock.withLock { released = true }
+    // Everything sent: the in-flight batch, then all of the b events (the cap evicted only what
+    // was in flight or older), and nothing lost to a double removal.
+    check(waitUntil { lock.withLock { got.count == firstBatch + AuditReporter.maxQueued } } && lock.withLock { got.suffix(AuditReporter.maxQueued) == (0..<AuditReporter.maxQueued).map { "b\($0)" } },
+          "audit: a batch evicted by the cap while in flight removes nothing else when it succeeds")
 }
 
 // MARK: 14. Approval prompt text
