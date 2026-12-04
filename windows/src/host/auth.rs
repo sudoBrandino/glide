@@ -368,7 +368,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         }
         match ctx.grants.take(sid, &vkey, Instant::now()) {
             Ok(g) => {
-                super::log(&format!("conn {id}: managed session {sid}: “{name}” ({fp}) admitted by grant for {}", g.user.label()));
+                super::log(&format!("conn {id}: managed session {sid}: “{name}” ({fp}) admitted by grant for {}", g.user.log_label()));
                 grant = Some(g);
             }
             Err(e) => {

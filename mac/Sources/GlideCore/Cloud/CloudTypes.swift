@@ -176,6 +176,19 @@ public struct CloudUser: Codable, Equatable, Sendable {
         guard !n.isEmpty else { return Self.unknownLabel }
         return e.isEmpty || n == e ? n : "\(n) (\(e))"
     }
+
+    /// For local log files: the name and the user id, never the email address (the cloud's audit
+    /// log has the full record; logs end up in bug reports).
+    public var logLabel: String {
+        let n = CloudText.clean(name)
+        let i = CloudID.isValid(id) ? id : ""
+        switch (n.isEmpty, i.isEmpty) {
+        case (false, false): return "\(n) [\(i)]"
+        case (false, true): return n
+        case (true, false): return "user [\(i)]"
+        case (true, true): return Self.unknownLabel
+        }
+    }
 }
 
 public enum DeviceKind: String, Codable, Sendable { case host, viewer }

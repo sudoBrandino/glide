@@ -138,7 +138,7 @@ final class ManagedHost: @unchecked Sendable {
     private func handleOffer(_ o: SessionOffer) {
         guard let d = device, let url = d.status.cloudURL, let server else { return }
         let decision = OfferDecision.decide(o, cloudURL: url, busy: isBusy, paused: server.isPaused, updateRequired: policy.updateRequired)
-        log("cloud: session offer \(o.sessionId) from \(o.user.label) on “\(CloudText.name(o.viewer.name, fallback: "unnamed viewer"))” (\(o.permissions.summary), approval \(o.approval.rawValue)) -> \(decision)")
+        log("cloud: session offer \(o.sessionId) from \(o.user.logLabel) on “\(CloudText.name(o.viewer.name, fallback: "unnamed viewer"))” (\(o.permissions.summary), approval \(o.approval.rawValue)) -> \(decision)")
         switch decision {
         case .accept: accept(o)
         case let .decline(reason): answer(o, accept: false, reason: reason)
@@ -208,7 +208,7 @@ final class ManagedHost: @unchecked Sendable {
         r.session = s
         r.connected = true
         device?.send(.sessionState(sessionId: sid, state: "connected", detail: nil))
-        log("cloud: session \(sid): \(r.offer.user.label) is connected")
+        log("cloud: session \(sid): \(r.offer.user.logLabel) is connected")
     }
 
     private func sessionEnded(_ sid: String, _ s: Session) {

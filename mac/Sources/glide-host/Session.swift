@@ -246,7 +246,7 @@ final class Session: @unchecked Sendable {
             // Managed: the cloud named this key for this session. Nothing is pinned (§6.3).
             grant = g
             clientName = g.user.label
-            log("session \(id): managed session \(g.sessionId): \(g.user.label) on “\(g.viewerName)” (\(fp)); \(g.permissions.summary)")
+            log("session \(id): managed session \(g.sessionId): \(g.user.logLabel) on “\(g.viewerName)” (\(fp)); \(g.permissions.summary)")
             phase = .awaitHello
         case .paired:
             phase = .awaitHello

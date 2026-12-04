@@ -256,6 +256,9 @@ func cloudWireTests() throws {
     check(String(decoding: try JSONEncoder.cloud.encode(DeviceTokenRequest(deviceCode: "dc")), as: UTF8.self) == #"{"device_code":"dc"}"#, "wire: device token request")
     let tok = try dec.decode(DeviceTokenResponse.self, from: Data(#"{"user_token":"gu_x","expires_in":43200,"user":{"id":"usr_1","email":"ada@example.com","name":"Ada"}}"#.utf8))
     check(tok.userToken == "gu_x" && tok.user.label == "Ada (ada@example.com)" && roundTrip(tok), "wire: device token 200")
+    check(CloudUser(id: "usr_1", email: "ada@example.com", name: "Ada").logLabel == "Ada [usr_1]"
+          && CloudUser(id: "bad id!", email: "ada@example.com", name: "").logLabel == CloudUser.unknownLabel,
+          "logs: user = name and id, never the email")
     let me = try dec.decode(MeResponse.self, from: Data(#"{"user":{"id":"usr_1","email":"a@x.com","name":"A","groups":["g"]},"org":{"id":"org_1","slug":"x","name":"X"}}"#.utf8))
     check(me.user.groups == ["g"] && me.org.slug == "x", "wire: GET /v1/me")
     let hosts = try dec.decode(HostsResponse.self, from: Data(#"{"hosts":[{"id":"dev_h1","name":"Front Desk","platform":"macos","tags":["lobby"],"online":true,"last_seen":"2026-11-25T09:59:00Z","permissions":\#(permJSON),"approval":"none"},{"id":"dev_h2","name":"Lab","platform":"windows","tags":[],"online":false,"last_seen":null,"permissions":{"control":false,"clipboard":"off","files":"off","audio":false},"approval":"required"}]}"#.utf8))

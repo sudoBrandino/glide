@@ -99,7 +99,7 @@ final class ManagedViewer: @unchecked Sendable {
             e.userTokenExpires = exp
             e.user = t.user
         }
-        print("cloud: signed in as \(t.user.label)")
+        print("cloud: signed in as \(t.user.logLabel)")
         post()
         refreshHosts()
     }

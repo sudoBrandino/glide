@@ -262,6 +262,20 @@ impl User {
             (true, true) => "an organization user".into(),
         }
     }
+
+    /// For local log files: the name and the user id, never the email address (the cloud's audit
+    /// log has the full record; logs end up in bug reports).
+    pub fn log_label(&self) -> String {
+        let n = truncate_display(&clean_display(&self.name), LABEL_PART_MAX);
+        let ok = !self.id.is_empty() && self.id.len() <= 64 && self.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let id = if ok { self.id.as_str() } else { "" };
+        match (n.is_empty(), id.is_empty()) {
+            (false, false) => format!("{n} [{id}]"),
+            (false, true) => n,
+            (true, false) => format!("user [{id}]"),
+            (true, true) => "an organization user".into(),
+        }
+    }
 }
 
 // ------------------------------------------------------------------ device API (§6.2)
@@ -716,6 +730,10 @@ mod tests {
         assert_eq!(ds.user_code, "ABCD-EFGH");
         let tok: DeviceTokenResponse = rt(r#"{"user_token":"gu_x","expires_in":43200,"user":{"id":"usr_1","email":"ada@example.com","name":"Ada"}}"#);
         assert_eq!(tok.user.label(), "Ada (ada@example.com)");
+        let u = User { id: "usr_1".into(), email: "ada@example.com".into(), name: "Ada".into(), groups: None };
+        assert_eq!(u.log_label(), "Ada [usr_1]", "logs: name and id, never the email");
+        let u = User { id: "bad id!".into(), email: "ada@example.com".into(), name: String::new(), groups: None };
+        assert_eq!(u.log_label(), "an organization user");
         let me: MeResponse = rt(r#"{"user":{"id":"usr_1","email":"a@b","name":"A","groups":["g"]},"org":{"id":"o","slug":"s","name":"Acme"}}"#);
         assert_eq!(me.user.groups.as_deref(), Some(&["g".to_string()][..]));
         let hosts: HostsResponse = rt(r#"{"hosts":[{"id":"dev_h","name":"Studio","platform":"macos","tags":["staff-macs"],"online":true,"last_seen":"2026-11-25T10:00:00Z","permissions":{"control":true,"clipboard":"both","files":"to_host","audio":false},"approval":"required"}]}"#);

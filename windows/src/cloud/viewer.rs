@@ -301,7 +301,7 @@ impl ViewerAgent {
         if let Err(e) = self.store.save(&saved) {
             log(&format!("cloud: {e} (signed in for this run only)"));
         }
-        log(&format!("cloud: signed in as {}", user.label()));
+        log(&format!("cloud: signed in as {}", user.log_label()));
         self.changed();
         let _ = self.refresh_hosts();
         Ok(user)
