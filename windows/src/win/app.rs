@@ -3192,10 +3192,7 @@ impl Target {
 }
 
 /// Lazily refresh Tailscale status at most once every 30 s while disconnected.
-fn cached_tailscale<'a>(
-    cache: &'a mut Option<(Instant, Option<crate::tailscale::Status>)>,
-    prefer_tailscale: bool,
-) -> Option<&'a crate::tailscale::Status> {
+fn cached_tailscale(cache: &mut Option<(Instant, Option<crate::tailscale::Status>)>, prefer_tailscale: bool) -> Option<&crate::tailscale::Status> {
     if !prefer_tailscale {
         return None;
     }

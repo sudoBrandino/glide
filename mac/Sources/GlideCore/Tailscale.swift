@@ -413,6 +413,15 @@ public enum Tailscale {
         return s.lowercased()
     }
 
+    /// Lowercased IP with surrounding brackets and any `%zone` suffix removed
+    /// (`"[fd7a::1%utun4]"` -> `"fd7a::1"`).
+    static func bareIP(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasPrefix("["), s.hasSuffix("]") { s = String(s.dropFirst().dropLast()) }
+        if let pct = s.firstIndex(of: "%") { s = String(s[..<pct]) }
+        return s
+    }
+
     /// True if `addr` is an IPv4 address in Tailscale's CGNAT range (`100.64.0.0/10`).
     public static func isTailscaleIPv4(_ addr: String) -> Bool {
         let s = addr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -425,9 +434,7 @@ public enum Tailscale {
 
     /// True if `addr` is an IPv6 address in Tailscale's ULA prefix (`fd7a:115c:a1e0::/48`).
     public static func isTailscaleIPv6(_ addr: String) -> Bool {
-        var s = addr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let pct = s.firstIndex(of: "%") { s = String(s[..<pct]) }
-        if s.hasPrefix("["), s.hasSuffix("]") { s = String(s.dropFirst().dropLast()) }
+        let s = bareIP(addr)
         var in6 = in6_addr()
         guard inet_pton(AF_INET6, s, &in6) == 1 else { return false }
         return withUnsafeBytes(of: in6) { raw in
@@ -446,9 +453,7 @@ public enum Tailscale {
     /// Tailscale IPv4 (`100.64.0.0/10`), Tailscale IPv6 (`fd7a:115c:a1e0::/48`), or an
     /// IPv4-mapped IPv6 form (`::ffff:100.x.y.z`).
     public static func isTailscalePeerIP(_ rawIP: String) -> Bool {
-        var s = rawIP.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let pct = s.firstIndex(of: "%") { s = String(s[..<pct]) }
-        if s.hasPrefix("["), s.hasSuffix("]") { s = String(s.dropFirst().dropLast()) }
+        let s = bareIP(rawIP)
         if s.hasPrefix("::ffff:") {
             return isTailscaleIPv4(String(s.dropFirst("::ffff:".count)))
         }

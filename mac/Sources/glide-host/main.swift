@@ -366,12 +366,19 @@ final class Server: @unchecked Sendable {
     private var lastDialError: String?
     /// Bumped by `setDialTarget`, so a redial scheduled for an old target does nothing.
     private var dialGeneration = 0
-    /// Cached Tailscale status snapshot (updated at startup and periodically in background).
+    /// Cached Tailscale status snapshot (probed at startup, then every 60 s in the background).
     private var tailscaleStatus: TailscaleStatus?
 
     func setTailscaleStatus(_ st: TailscaleStatus?) {
-        lock.lock(); tailscaleStatus = st; let bindOnly = settingsValue.tailscaleBindOnly; lock.unlock()
+        lock.lock()
+        tailscaleStatus = st
+        let bindOnly = settingsValue.tailscaleBindOnly
+        // Tailscale-only mode with Tailscale not up yet (e.g. it starts after Glide Host at
+        // login): start the listener the first time Tailscale is running.
+        let startDeferred = bindOnly && wantsListen && lanAllowed && listener == nil && st?.isRunning == true
+        lock.unlock()
         HostStatus.shared.update { $0.tailscale = st; $0.tailscaleOnly = bindOnly }
+        if startDeferred { startListening() }
     }
 
     func updateTailscale(_ c: HostConfig) {
@@ -884,32 +891,38 @@ let appDelegate = AppDelegate()
 app.delegate = appDelegate
 if showSetupAtLaunch { DispatchQueue.main.async { showSetup() } }
 
-// Detect local Tailscale status (non-fatal; graceful fallback when not installed or logged out).
-// Run synchronously only when tailscale-only binding needs the Tailscale IP before listening;
-// otherwise probe asynchronously so startup stays instant.
+// Detect local Tailscale status (non-fatal; graceful fallback when not installed or logged out),
+// then re-probe every 60 s so a Tailscale started or signed in later is picked up. The first probe
+// is synchronous only in tailscale-only mode, which needs the Tailscale IP before listening.
+/// The Tailscale re-probe timer (a global, so it lives as long as the process).
+var tailscaleTimer: DispatchSourceTimer?
 if !hostTestMode {
+    var lastTailscaleLine: String?
     let applyProbe: (TailscaleProbe) -> Void = { probe in
+        server.setTailscaleStatus(probe.status)
+        let line: String?
         switch probe {
         case let .running(st):
-            server.setTailscaleStatus(st)
             let addr = st.selfPreferredAddress ?? "?"
-            let ipNote = (st.selfNode?.ipv4 != nil && st.selfNode?.ipv4 != addr) ? " (\(st.selfNode!.ipv4!))" : ""
+            let ipNote = (st.selfNode?.ipv4).flatMap { $0 != addr ? " (\($0))" : nil } ?? ""
             let lan = Instance.localAddresses().filter { !Tailscale.isTailscaleIPv4($0.address) }.map(\.address)
             let lanNote = lan.isEmpty ? "" : "; LAN fallback: \(lan.joined(separator: ", "))"
-            let onlineWin = st.rankedPeers(os: .windows, includeOffline: false).count
-            log("tailscale: connected as \(addr)\(ipNote)\(lanNote) (\(onlineWin) Windows peer(s) online)")
+            line = "tailscale: connected as \(addr)\(ipNote)\(lanNote)"
         case let .notRunning(state, _):
-            server.setTailscaleStatus(nil)
-            log("tailscale: \(state.label); using LAN addresses")
+            line = "tailscale: \(state.label); using LAN addresses"
         case .notInstalled:
-            server.setTailscaleStatus(nil)
+            line = nil
         }
+        if let line, line != lastTailscaleLine { log(line) }
+        lastTailscaleLine = line
     }
-    if settings.tailscaleBindOnly {
-        applyProbe(Tailscale.probe())
-    } else {
-        DispatchQueue.global(qos: .utility).async { applyProbe(Tailscale.probe()) }
-    }
+    let tailscaleQueue = DispatchQueue(label: "glide.tailscale", qos: .utility)
+    if settings.tailscaleBindOnly { applyProbe(Tailscale.probe()) }
+    let t = DispatchSource.makeTimerSource(queue: tailscaleQueue)
+    t.schedule(deadline: settings.tailscaleBindOnly ? .now() + 60 : .now(), repeating: 60)
+    t.setEventHandler { applyProbe(Tailscale.probe()) }
+    t.resume()
+    tailscaleTimer = t
 }
 
 // Always listen; also dial the PC when its address is known. Whichever direction the network

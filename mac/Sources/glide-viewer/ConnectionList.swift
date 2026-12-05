@@ -259,9 +259,10 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         return p
     }
 
-    /// Discovered Windows peers on the local Tailscale tailnet.
+    /// Discovered Windows peers on the local Tailscale tailnet. Hidden when the organization's
+    /// policy turns LAN mode off: a tailnet connection is a direct connection too (TAILSCALE.md).
     private func appendTailscaleItems() -> Int {
-        guard let ts = tailscaleStatus, ts.isRunning else { return 0 }
+        guard ManagedViewer.shared.lanBlockedReason == nil, let ts = tailscaleStatus, ts.isRunning else { return 0 }
         let peers = ts.rankedPeers(os: .windows, includeOffline: true, filter: search.stringValue)
         guard !peers.isEmpty else { return 0 }
         let header = ts.tailnetName.map { "Tailscale — \($0)" } ?? "Tailscale"

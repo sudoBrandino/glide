@@ -114,8 +114,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
          remap: Bool, forcePair: Bool, fullscreen: Bool, cloud: CloudConnector? = nil) {
         self.cloud = cloud
         self.target = target
-        let cands = (dialCandidates ?? []).isEmpty ? [target] : dialCandidates!
-        self.dialCandidates = cands
+        self.dialCandidates = dialCandidates.flatMap { $0.isEmpty ? nil : $0 } ?? [target]
         self.connectionID = connectionID
         self.label = label
         self.identity = identity
@@ -246,22 +245,31 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         connectCandidate(index: 0, gen: gen)
     }
 
+    /// Dials `dialCandidates[index]` (Tailscale first when resolved, then the configured address).
+    /// A candidate that fails or doesn't connect within 4 s hands over to the next one; the last
+    /// one fails the attempt as before. Only the current candidate's events count: an abandoned
+    /// one is closed without reporting, so its late `.ready`/close can't touch the next attempt.
     private func connectCandidate(index: Int, gen: Int) {
-        guard gen == generation, phase == .connecting else { return }
-        let cand = dialCandidates[min(index, dialCandidates.count - 1)]
+        guard gen == generation, phase == .connecting, index < dialCandidates.count else { return }
+        let cand = dialCandidates[index]
         let viaTS = Tailscale.isTailscaleAddress(cand.host) && cand.host.lowercased() != target.host.lowercased()
         setStatus(viaTS ? "Connecting to \(label) via Tailscale (\(cand.host))…" : "Connecting to \(label)…")
         guard let port = NWEndpoint.Port(rawValue: cand.port) else { stop(message: "Bad port \(cand.port)"); return }
         let conn = NWConnection(host: NWEndpoint.Host(cand.host), port: port, using: SecureChannel.tcpParameters())
         attach(conn, gen: gen)
+        let ch = channel
         let label = self.label
         let hasFallback = index + 1 < dialCandidates.count
+        let isCurrent: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.generation == gen && self.phase == .connecting && self.channel === ch
+        }
         let fallbackOrFail: (String) -> Void = { [weak self] msg in
-            guard let self, self.generation == gen, self.phase == .connecting else { return }
+            guard let self, isCurrent() else { return }
             if hasFallback {
-                let next = self.dialCandidates[index + 1]
-                print("\(msg); falling back to \(next.display)")
-                self.channel?.close()
+                print("\(msg); falling back to \(self.dialCandidates[index + 1].display)")
+                ch?.onClose = nil
+                ch?.close()
                 self.channel = nil
                 self.connectCandidate(index: index + 1, gen: gen)
             } else {
@@ -271,7 +279,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         conn.stateUpdateHandler = { [weak self] st in
             switch st {
             case .ready:
-                DispatchQueue.main.async { self?.connected(gen) }
+                DispatchQueue.main.async { if isCurrent() { self?.connected(gen) } }
             case .failed(let e):
                 DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e))") }
             case .waiting(let e):
@@ -280,7 +288,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 break
             }
         }
-        arm(gen, seconds: hasFallback ? 4 : 10, what: "connecting")
+        if hasFallback {
+            deadlineWork?.cancel()
+            let w = DispatchWorkItem { fallbackOrFail("Timed out connecting to \(cand.display)") }
+            deadlineWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
+        } else {
+            arm(gen, seconds: 10, what: "connecting")
+        }
         conn.start(queue: net)
     }
 

@@ -150,7 +150,8 @@ fn on_off(b: bool) -> &'static str {
 /// The LAN listeners. Managed mode can turn LAN mode off (and on again) at runtime: then the host
 /// stops listening altogether (docs/ENTERPRISE.md §7), not just refusing connections.
 struct Lan {
-    addrs: Vec<String>,
+    /// Where to listen, or why there is nowhere (`--tailscale-only` with Tailscale not running).
+    addrs: Result<Vec<String>, String>,
     explicit_bind: bool,
     /// Local addresses of the running listeners (empty = not listening).
     bound: Mutex<Vec<std::net::SocketAddr>>,
@@ -165,9 +166,10 @@ impl Lan {
         if !bound.is_empty() {
             return Ok(Vec::new());
         }
+        let addrs = self.addrs.as_ref().map_err(Clone::clone)?;
         let mut listeners = Vec::new();
         let mut names = Vec::new();
-        for a in &self.addrs {
+        for a in addrs {
             match TcpListener::bind(a) {
                 Ok(l) => {
                     listeners.push(l);
@@ -334,10 +336,6 @@ fn main() -> ExitCode {
     let bind = args.bind.clone().or(cfg.bind.clone());
     let prefer_tailscale = !args.no_tailscale && cfg.prefer_tailscale.unwrap_or(true);
     let tailscale_only = args.tailscale_only || cfg.tailscale_only.unwrap_or(false);
-    if args.bind.is_some() && args.tailscale_only {
-        eprintln!("glide-host: --bind and --tailscale-only cannot be combined");
-        return ExitCode::from(2);
-    }
     let ts_probe = if prefer_tailscale || tailscale_only {
         glide::tailscale::probe()
     } else {
@@ -352,21 +350,17 @@ fn main() -> ExitCode {
     let fp = identity.fingerprint();
     let ctx = Arc::new(HostCtx::new(identity, TrustStore::new(Some(cfg_path.clone()), cfg), confirm));
 
-    let (addrs, explicit_bind): (Vec<String>, bool) = if tailscale_only && args.bind.is_none() {
-        match glide::tailscale::host_bind_addrs(&ts_probe, port) {
-            Ok(a) => (a, false),
-            Err(e) => {
-                eprintln!("glide-host: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
+    // Tailscale-only with Tailscale down fails closed: nothing listens, and starting the LAN
+    // listener reports why (a managed host with LAN mode off still serves through Glide Cloud).
+    let (addrs, explicit_bind): (Result<Vec<String>, String>, bool) = if tailscale_only && args.bind.is_none() {
+        (glide::tailscale::host_bind_addrs(&ts_probe, port), false)
     } else {
         let a = match &bind {
             Some(b) if b.contains(':') && !b.starts_with('[') => vec![format!("[{b}]:{port}")],
             Some(b) => vec![format!("{b}:{port}")],
             None => vec![format!("0.0.0.0:{port}"), format!("[::]:{port}")],
         };
-        (a, bind.is_some())
+        (Ok(a), bind.is_some())
     };
     // Managed mode (Glide Cloud, docs/ENTERPRISE.md): the organization's policy, if any.
     let (managed, policy_read) = match glide::cloud::managed::load() {
@@ -425,7 +419,7 @@ fn main() -> ExitCode {
             run_session(a, Box::new(move || ctx2.trust.is_paired(&key) && ctx2.lan_allowed()));
         })
     };
-    let lan = Arc::new(Lan { addrs: addrs.clone(), explicit_bind, bound: Mutex::new(Vec::new()), ctx: ctx.clone(), on_authed: on_authed.clone() });
+    let lan = Arc::new(Lan { addrs, explicit_bind, bound: Mutex::new(Vec::new()), ctx: ctx.clone(), on_authed: on_authed.clone() });
 
     // Managed mode: enroll, hub, approval prompts, relayed sessions.
     let local_disable = managed.as_ref().is_some_and(|m| m.disable_lan_mode);

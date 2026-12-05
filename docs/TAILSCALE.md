@@ -15,7 +15,7 @@ Glide queries the local Tailscale CLI (`tailscale status --json`) with a short t
 | **macOS** | `GLIDE_TAILSCALE_CLI`, `/Applications/Tailscale.app/Contents/MacOS/Tailscale`, `/opt/homebrew/bin/tailscale`, `/usr/local/bin/tailscale`, `/usr/bin/tailscale`, `PATH` |
 | **Windows** | `GLIDE_TAILSCALE_CLI`, `%ProgramFiles%\Tailscale\tailscale.exe`, `%ProgramW6432%\Tailscale\tailscale.exe`, `%ProgramFiles(x86)%\Tailscale\tailscale.exe`, `%LOCALAPPDATA%\Tailscale\tailscale.exe`, `PATH` |
 
-No extra background daemon, login, or third-party SDK is required. On Windows, CLI probes run with `CREATE_NO_WINDOW` so no console flashes.
+No extra background daemon, login, or third-party SDK is required. On Windows, CLI probes run with `CREATE_NO_WINDOW` so no console flashes. Glide Host on the Mac re-checks every 60 seconds, so a Tailscale that starts or signs in after Glide Host (common at login) is picked up without a restart; the Connections windows re-check while open.
 
 ## Mac Host ↔ Windows Viewer (TCP 7420)
 
@@ -26,7 +26,7 @@ No extra background daemon, login, or third-party SDK is required. On Windows, C
 - **Tailscale-first dialing:** When the Mac dials the Windows viewer (reverse connect), it resolves matching Tailscale peers first and falls back to the configured LAN address if Tailscale fails.
 - **Settings (Connection tab):**
   - **Prefer Tailscale addresses** (`host.json`: `"tailscale": { "preferTailscale": true }`, default `true`)
-  - **Listen on Tailscale only** (`host.json`: `"tailscale": { "bindOnly": true }`, default `false`) — binds the host listener exclusively to this Mac's Tailscale IP and refuses non-Tailscale inbound peers (fails closed if Tailscale is not running).
+  - **Listen on Tailscale only** (`host.json`: `"tailscale": { "bindOnly": true }`, default `false`) — binds the host listener exclusively to this Mac's Tailscale IP and refuses non-Tailscale inbound peers. Fails closed: while Tailscale is not running nothing listens, and the listener starts once Tailscale comes up. Takes effect on restart.
 - **CLI flags:**
   ```sh
   glide-host --tailscale-status    # print Tailscale status and discovered Windows peers, then exit
@@ -91,6 +91,6 @@ Tailscale establishes a direct encrypted WireGuard peer-to-peer path whenever NA
 ## Troubleshooting
 
 - **Tailscale not detected:** Verify `tailscale status --json` works in a terminal, or set `GLIDE_TAILSCALE_CLI=/path/to/tailscale` if installed in a non-standard location.
-- **`--tailscale-only` exits at startup:** Tailscale must be running and signed in before starting a `--tailscale-only` host (fail-closed by design).
+- **`--tailscale-only` host not listening:** Tailscale must be running and signed in (fail-closed by design). `glide-host.exe` exits at startup with the reason (unless it is managed with LAN mode off, where it keeps serving Glide Cloud sessions); Glide Host on the Mac shows the reason in its menu and starts listening once Tailscale is up.
 - **Connecting shows `relay (…)` instead of `direct`:** Check `tailscale ping <peer>` and ensure UDP port 41641 (or UPnP/NAT-PMP) is permitted between networks for direct WireGuard paths.
 - **Windows Firewall:** If the Mac host reverse-dials the Windows viewer over Tailscale, make sure Windows Firewall allows `glide-client.exe` on port 7420 (or `glide-host.exe` on port 7421) on the Tailscale network profile.

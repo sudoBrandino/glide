@@ -544,42 +544,14 @@ unsafe fn do_connect(h: HWND, ctx: &Ctx, view_only: bool) {
             })
         };
         let Some((display_name, address)) = target else { return };
-        let norm_addr = crate::setup::normalize_address(&address).unwrap_or_else(|_| address.clone());
-        let mut chosen_id: Option<String> = None;
-        let mut add_err: Option<String> = None;
-        super::app::update_store(|c| {
-            if let Some(existing) = c.connections.iter().find(|s| {
-                s.host.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&norm_addr))
-            }) {
-                chosen_id = Some(existing.id.clone());
-                return;
+        let mut saved: Result<String, String> = Err(String::new());
+        super::app::update_store(|c| saved = crate::tailscale::find_or_save_peer(c, &display_name, &address));
+        match saved {
+            Ok(id) => {
+                *ctx.connect.borrow_mut() = Some(id);
+                let _ = EndDialog(h, IDOK.0 as isize);
             }
-            let base = if display_name.is_empty() { norm_addr.clone() } else { display_name.clone() };
-            let mut name = base.clone();
-            let mut n = 2usize;
-            while c.connections.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
-                name = if n == 2 { format!("{base} (Tailscale)") } else { format!("{base} (Tailscale {n})") };
-                n += 1;
-            }
-            let draft = Draft {
-                name,
-                address: norm_addr.clone(),
-                accept_incoming: true,
-                group: "Tailscale".into(),
-                favorite: false,
-            };
-            match logic::add(c, &draft) {
-                Ok(id) => chosen_id = Some(id),
-                Err((_, e)) => add_err = Some(e),
-            }
-        });
-        if let Some(e) = add_err {
-            error_box(Some(h), &e);
-            return;
-        }
-        if let Some(id) = chosen_id {
-            *ctx.connect.borrow_mut() = Some(id);
-            let _ = EndDialog(h, IDOK.0 as isize);
+            Err(e) => error_box(Some(h), &e),
         }
         return;
     }

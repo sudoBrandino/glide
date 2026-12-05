@@ -933,6 +933,36 @@ pub fn peer_rows(status: &Status, cfg: &Config, filter: &str, lan_allowed: bool,
         .collect()
 }
 
+/// The saved connection for a Tailscale peer at `address` (its MagicDNS name or IP): an existing
+/// one with the same pin key, else a new one in the "Tailscale" group (named after the peer, made
+/// unique). Returns its id. Connecting to a discovered peer goes through a saved connection so it
+/// gets the usual pin, history and quick-connect entry; nothing is trusted until paired.
+pub fn find_or_save_peer(c: &mut Config, name: &str, address: &str) -> Result<String, String> {
+    let key = crate::net::parse_addr(address.trim()).to_ascii_lowercase();
+    if let Some(s) = c
+        .connections
+        .iter()
+        .find(|s| !s.address.trim().is_empty() && crate::net::parse_addr(s.address.trim()).eq_ignore_ascii_case(&key))
+    {
+        return Ok(s.id.clone());
+    }
+    let base = if name.trim().is_empty() { address.trim() } else { name.trim() };
+    let mut unique = base.to_string();
+    let mut n = 2usize;
+    while c.connections.iter().any(|s| s.name.eq_ignore_ascii_case(&unique)) {
+        unique = if n == 2 { format!("{base} (Tailscale)") } else { format!("{base} (Tailscale {n})") };
+        n += 1;
+    }
+    let draft = crate::connections::Draft {
+        name: unique,
+        address: address.trim().to_string(),
+        accept_incoming: true,
+        group: "Tailscale".into(),
+        favorite: false,
+    };
+    crate::connections::add(c, &draft).map_err(|(_, e)| e)
+}
+
 /// Normalize `"2026-12-05T14:00:00.123456Z"` to `"2026-12-05T14:00:00Z"`.
 fn normalize_rfc3339(ts: &str) -> String {
     let t = ts.trim();
@@ -1302,5 +1332,23 @@ mod tests {
         assert!(report.contains("direct, paired"));
         assert!(report.contains("relay (sfo)"));
         assert!(format_status_report(&Probe::NotInstalled, None, 7420, |_| false).contains("not installed"));
+    }
+
+    #[test]
+    fn find_or_save_peer_reuses_matching_connection_and_names_new_ones_uniquely() {
+        let mut c = Config::default();
+        let id = find_or_save_peer(&mut c, "studio-mac", "studio-mac.tail9876.ts.net").unwrap();
+        assert_eq!(c.connections.len(), 1);
+        let s = &c.connections[0];
+        assert_eq!((s.name.as_str(), s.address.as_str(), s.group.as_deref()), ("studio-mac", "studio-mac.tail9876.ts.net", Some("Tailscale")));
+        // Same pin key (default port implied or explicit, any case): the existing one is reused.
+        assert_eq!(find_or_save_peer(&mut c, "x", "Studio-Mac.tail9876.ts.net:7420").unwrap(), id);
+        assert_eq!(c.connections.len(), 1);
+        // A different peer with a clashing name gets a unique one.
+        let id2 = find_or_save_peer(&mut c, "studio-mac", "100.64.0.11").unwrap();
+        assert_ne!(id2, id);
+        assert_eq!(c.connections[1].name, "studio-mac (Tailscale)");
+        let id3 = find_or_save_peer(&mut c, "studio-mac", "100.64.0.12").unwrap();
+        assert_eq!(c.connections.iter().find(|s| s.id == id3).unwrap().name, "studio-mac (Tailscale 3)");
     }
 }
