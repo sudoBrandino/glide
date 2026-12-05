@@ -748,8 +748,8 @@ pub struct ServiceConfig {
 pub enum Notice {
     /// A transfer from the peer completed: `items` = top-level files/folders created in `dir`.
     Received { files: u32, bytes: u64, dir: PathBuf, items: Vec<PathBuf> },
-    /// Our transfer was verified and saved by the peer.
-    Sent { files: u32, bytes: u64 },
+    /// Our transfer was verified and saved by the peer. `names`: its top-level files/folders.
+    Sent { files: u32, bytes: u64, names: Vec<String> },
     /// A transfer started (incoming = from the peer).
     Started { incoming: bool, files: u32, bytes: u64 },
     Failed(String),
@@ -1098,6 +1098,7 @@ fn out_worker(sh: &Shared) {
             }
         };
         let limits = sh.cfg.lock().unwrap().limits.min(peer_limits);
+        let names: Vec<String> = paths.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
         let c = match collect(&paths, &limits) {
             Ok(c) => c,
             Err((_, why)) => {
@@ -1135,7 +1136,7 @@ fn out_worker(sh: &Shared) {
         st.out = None;
         drop(st);
         match result {
-            Ok(()) => (sh.notify)(Notice::Sent { files, bytes: total }),
+            Ok(()) => (sh.notify)(Notice::Sent { files, bytes: total, names }),
             Err(Some(why)) => (sh.notify)(Notice::Failed(why)),
             Err(None) => {} // connection gone: disconnected() already told the user
         }
@@ -1664,7 +1665,9 @@ mod tests {
         assert_eq!(fs::read(b_dir.join("Album/big.bin")).unwrap(), big);
         assert_eq!(fs::read(b_dir.join("Album/nested/small.txt")).unwrap(), b"small");
         assert_eq!(fs::read(b_dir.join("Album/empty.dat")).unwrap(), b"");
-        assert!(matches!(wait_for(&arx, |n| matches!(n, Notice::Sent { .. })), Notice::Sent { files: 4, .. }));
+        let Notice::Sent { files, names, .. } = wait_for(&arx, |n| matches!(n, Notice::Sent { .. })) else { unreachable!() };
+        assert_eq!(files, 4);
+        assert_eq!(names, vec!["Album".to_string(), "single.txt".to_string()], "the transfer's own top-level names");
         // mtime preserved
         let src_m = fs::metadata(src.join("Album/big.bin")).unwrap().modified().unwrap();
         let dst_m = fs::metadata(b_dir.join("Album/big.bin")).unwrap().modified().unwrap();

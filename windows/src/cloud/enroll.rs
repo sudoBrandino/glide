@@ -141,14 +141,17 @@ pub fn refresh_device(store: &Store, client: &CloudClient, enrollment: &mut Enro
         changed = true;
     }
     if changed {
-        // Only these fields; whatever else changed in the file meanwhile (settings, user) stays.
-        if let Ok(Some(mut e)) = store.load() {
-            if e.device_id == enrollment.device_id && !e.revoked {
-                (e.device_name, e.org_name, e.tags) = (enrollment.device_name.clone(), enrollment.org_name.clone(), enrollment.tags.clone());
-                if let Err(err) = store.save(&e) {
-                    crate::host::log(&format!("cloud: {err}"));
-                }
+        // Only these fields, in one transaction: whatever else changes in the file meanwhile
+        // (settings from the hub, the user) stays.
+        let r = store.update(|e| {
+            if e.device_id != enrollment.device_id || e.revoked {
+                return false;
             }
+            (e.device_name, e.org_name, e.tags) = (enrollment.device_name.clone(), enrollment.org_name.clone(), enrollment.tags.clone());
+            true
+        });
+        if let Err(err) = r {
+            crate::host::log(&format!("cloud: {err}"));
         }
     }
     Ok(d)
@@ -156,13 +159,15 @@ pub fn refresh_device(store: &Store, client: &CloudClient, enrollment: &mut Enro
 
 /// Keep the newest settings in the enrollment file (startup LAN decision); errors are logged.
 pub fn remember_settings(store: &Store, settings: &Settings) {
-    if let Ok(Some(mut e)) = store.load() {
-        if e.settings.as_ref() != Some(settings) {
-            e.settings = Some(settings.clone());
-            if let Err(err) = store.save(&e) {
-                crate::host::log(&format!("cloud: {err}"));
-            }
+    let r = store.update(|e| {
+        if e.settings.as_ref() == Some(settings) {
+            return false;
         }
+        e.settings = Some(settings.clone());
+        true
+    });
+    if let Err(err) = r {
+        crate::host::log(&format!("cloud: {err}"));
     }
 }
 

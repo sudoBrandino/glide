@@ -151,9 +151,27 @@ impl Store {
     /// hub's settings handler and the device refresh may save at once), and each save writes its
     /// own temporary file, so concurrent saves can't damage the sealed file.
     pub fn save(&self, e: &Enrollment) -> Result<(), String> {
+        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.save_locked(e)
+    }
+
+    /// Changes some fields of the stored enrollment as one transaction (load, `change`, save
+    /// under the write lock), so concurrent updates of different fields (settings from the hub,
+    /// the device refresh, sign-in) never undo each other. `change` returns false to leave the
+    /// file as it is. Ok(false) when nothing was stored or nothing changed.
+    pub fn update(&self, change: impl FnOnce(&mut Enrollment) -> bool) -> Result<bool, String> {
+        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(mut e) = self.load()? else { return Ok(false) };
+        if !change(&mut e) {
+            return Ok(false);
+        }
+        self.save_locked(&e)?;
+        Ok(true)
+    }
+
+    fn save_locked(&self, e: &Enrollment) -> Result<(), String> {
         let plain = serde_json::to_vec(e).map_err(|e| e.to_string())?;
         let blob = self.seal.seal(&plain)?;
-        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(d) = self.path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
         }
@@ -292,6 +310,37 @@ mod tests {
         assert!(s.load().unwrap().unwrap().device_id.starts_with("dev_"));
         let leftovers = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "tmp")).count();
         assert_eq!(leftovers, 0, "no temporary files left behind");
+    }
+
+    #[test]
+    fn concurrent_updates_of_different_fields_all_stick() {
+        let dir = temp_dir("update");
+        let s = Store::new(&dir, HOST_FILE, Arc::new(Xor));
+        s.save(&Enrollment { cloud_url: "https://c.example.com".into(), device_id: "dev_1".into(), ..Default::default() }).unwrap();
+        let (a, b) = (s.clone(), s.clone());
+        let t1 = std::thread::spawn(move || {
+            for i in 0..50 {
+                a.update(|e| {
+                    e.device_name = format!("pc-{i}");
+                    true
+                })
+                .unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0..50 {
+                b.update(|e| {
+                    e.org_name = format!("org-{i}");
+                    true
+                })
+                .unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let e = s.load().unwrap().unwrap();
+        assert_eq!((e.device_name.as_str(), e.org_name.as_str()), ("pc-49", "org-49"), "neither writer undid the other");
+        assert!(!s.update(|_| false).unwrap(), "no change, no write");
     }
 
     #[test]

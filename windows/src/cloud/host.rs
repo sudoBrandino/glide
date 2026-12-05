@@ -216,6 +216,11 @@ pub fn start(managed: ManagedConfig, store: Store, http: Arc<dyn Http>, facts: D
             };
             let org = if enrollment.org_name.is_empty() { "your organization".to_string() } else { enrollment.org_name.clone() };
             c.set_status(&format!("Managed by {org} (Glide Cloud)"));
+            // The cached org settings apply from the start, before the hub is back.
+            let audit = Arc::new(AuditQueue::default());
+            if let Some(s) = &enrollment.settings {
+                audit.set_file_names(s.audit_file_names);
+            }
             let agent = Arc::new(HostAgent {
                 client: client0.with_device(&enrollment.device_token),
                 store,
@@ -223,7 +228,7 @@ pub fn start(managed: ManagedConfig, store: Store, http: Arc<dyn Http>, facts: D
                 link: Arc::new(HubLink::default()),
                 ui,
                 hooks,
-                audit: Arc::new(AuditQueue::default()),
+                audit,
                 pending: Mutex::new(HashMap::new()),
                 active: Mutex::new(None),
                 accepting: AtomicBool::new(false),
