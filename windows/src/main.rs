@@ -278,6 +278,33 @@ fn start_managed_mode(cfg_dir: Option<&std::path::Path>, identity: &glide::ident
     glide::win::managed::init(Some(agent));
 }
 
+/// `--bench`: the same organization limits as the window, from the managed configuration and the
+/// cached org settings (no cloud connection here). (LAN allowed, pairing a new host allowed).
+fn bench_policy(cfg_dir: Option<&std::path::Path>) -> (bool, bool) {
+    use glide::cloud::{enroll, managed, settings, store};
+    let m = match managed::load() {
+        Ok(Some(m)) => m,
+        Ok(None) => return (true, true),
+        Err(e) => {
+            eprintln!("warning: managed configuration ignored: {e}");
+            return (true, true);
+        }
+    };
+    let cached = if m.has_cloud() {
+        cfg_dir.and_then(|dir| {
+            store::Store::new(dir, enroll::Kind::Viewer.file(), store::platform_seal())
+                .load()
+                .ok()
+                .flatten()
+                .filter(|e| e.cloud_url == m.cloud_url)
+                .and_then(|e| e.settings)
+        })
+    } else {
+        None
+    };
+    (settings::lan_allowed(cached.as_ref(), m.disable_lan_mode), settings::local_pairing_allowed(cached.as_ref(), m.disable_lan_mode))
+}
+
 fn client_name() -> String {
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "glide-client".into())
 }
@@ -547,8 +574,20 @@ fn main() -> ExitCode {
         }
     }
 
-    // Bench: one-shot connection (pairing on the console if needed).
+    // Bench: one-shot connection (pairing on the console if needed), within the organization's
+    // limits like the window.
     let _ = ctrl_as_cmd;
+    let (lan_ok, pairing_ok) = bench_policy(cfg_dir.as_deref());
+    let bench_refuse = |why: &str| -> ExitCode {
+        eprintln!("error: {why}");
+        if let Some(secs) = args.bench {
+            println!("{{\"host\":{},\"seconds\":{secs},\"frames\":0,\"errors\":[{}]}}", glide::util::json_str(&host), glide::util::json_str(why));
+        }
+        ExitCode::from(1)
+    };
+    if !lan_ok {
+        return bench_refuse("LAN connections are turned off by your organization");
+    }
     let auth = Auth {
         identity,
         name: client_name(),
@@ -557,8 +596,11 @@ fn main() -> ExitCode {
         request_pairing: false,
         pairing: Arc::new(ConsolePairing),
         // One-shot --bench --listen: started by hand for this connection, and the console asks.
-        inbound_pairing: Arc::new(|| true),
+        inbound_pairing: Arc::new(move || pairing_ok),
     };
+    if auth.pinned.is_none() && !pairing_ok {
+        return bench_refuse(&format!("not paired with {host}, and your organization turned off pairing with new computers"));
+    }
     // One-shot: dial (both mode doesn't wait for the host to dial in here).
     let res = match &target {
         TargetSpec::Listen(port) => Connection::listen(*port, &auth, &hello),
@@ -578,7 +620,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if conn.paired {
+    if conn.paired && pairing_ok {
         store.pin_host(&pin_target, &conn.host_key, &conn.host_name);
     }
     eprintln!(

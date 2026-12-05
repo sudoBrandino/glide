@@ -275,7 +275,12 @@ public final class CloudDevice: @unchecked Sendable {
         onRevoked(reason)
     }
 
+    /// Counts settings updates (hub frames, device refreshes), so a refresh answered after a
+    /// newer hub update doesn't put older settings back. On `queue`.
+    private var settingsSeq = 0
+
     private func setSettings(_ s: OrgSettings) {
+        settingsSeq &+= 1
         guard s != status.settings else { return }
         status.settings = s
         status.policy = ManagedPolicy(settings: s, disableLANMode: config.disableLANMode, appVersion: appVersion)
@@ -289,6 +294,7 @@ public final class CloudDevice: @unchecked Sendable {
     /// the console), and the settings. A `401` means the device was revoked.
     private func refreshDevice() {
         guard let c = client else { return }
+        let seq = settingsSeq  // on `queue`
         Task {
             let d: DeviceInfo
             do { d = try await c.device() } catch let e as CloudError where e.isUnauthorized {
@@ -306,7 +312,8 @@ public final class CloudDevice: @unchecked Sendable {
                 status.tags = d.tags
                 let st = status
                 _ = try? store.update { $0.orgName = st.orgName; $0.orgSlug = st.orgSlug; $0.deviceName = st.deviceName; $0.tags = st.tags }
-                setSettings(d.settings)
+                // Settings that arrived from the hub while this request ran are newer: keep them.
+                if settingsSeq == seq { setSettings(d.settings) }
                 onStatus(status)
             }
         }

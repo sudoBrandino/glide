@@ -78,12 +78,17 @@ impl ViewerAgent {
         let revoked = stored.as_ref().is_some_and(|e| e.revoked);
         let revoked_settings = stored.as_ref().filter(|e| e.revoked).and_then(|e| e.settings.clone());
         let enrollment = stored.filter(|e| e.plausible());
+        // The cached org settings apply from the start: a session may run before the hub is back.
+        let audit = Arc::new(AuditQueue::default());
+        if let Some(s) = enrollment.as_ref().and_then(|e| e.settings.as_ref()).or(revoked_settings.as_ref()) {
+            audit.set_file_names(s.audit_file_names);
+        }
         Arc::new(ViewerAgent {
             managed,
             store,
             http,
             state: Mutex::new(State { enrollment, revoked, revoked_settings, ..Default::default() }),
-            audit: Arc::new(AuditQueue::default()),
+            audit,
             link: Arc::new(HubLink::default()),
             stop: Arc::new(AtomicBool::new(false)),
             on_change: Mutex::new(None),
@@ -288,17 +293,33 @@ impl ViewerAgent {
             }
             true
         })?;
+        if cancel.load(Ordering::SeqCst) {
+            // Cancelled while the last poll was in flight: don't sign in after all, and revoke the
+            // token the cloud just issued (best effort).
+            if let Err(e) = c.clone().with_user(Some(&t.user_token)).signout() {
+                log(&format!("cloud: revoking the cancelled sign-in: {e}"));
+            }
+            return Err(SignInError::Cancelled);
+        }
         let exp = crate::config::rfc3339_utc(SystemTime::now() + Duration::from_secs(t.expires_in));
         let user = t.user.clone();
-        let saved = {
+        let device_id = {
             let mut st = self.state.lock().unwrap();
             let Some(e) = st.enrollment.as_mut() else { return Err(SignInError::Failed("not enrolled".into())) };
-            e.user_token = Some(t.user_token);
-            e.user_token_expires = Some(exp);
+            e.user_token = Some(t.user_token.clone());
+            e.user_token_expires = Some(exp.clone());
             e.user = Some(user.clone());
-            e.clone()
+            e.device_id.clone()
         };
-        if let Err(e) = self.store.save(&saved) {
+        // Only the user fields (the hub may be saving newer settings at the same time).
+        let saved = self.store.update(|e| {
+            if e.device_id != device_id || e.revoked {
+                return false;
+            }
+            (e.user_token, e.user_token_expires, e.user) = (Some(t.user_token.clone()), Some(exp.clone()), Some(user.clone()));
+            true
+        });
+        if let Err(e) = saved {
             log(&format!("cloud: {e} (signed in for this run only)"));
         }
         log(&format!("cloud: signed in as {}", user.log_label()));
@@ -318,18 +339,18 @@ impl ViewerAgent {
     }
 
     fn forget_user(&self) {
-        let saved = {
+        {
             let mut st = self.state.lock().unwrap();
             st.hosts.clear();
-            st.enrollment.as_mut().map(|e| {
+            if let Some(e) = st.enrollment.as_mut() {
                 e.clear_user();
-                e.clone()
-            })
-        };
-        if let Some(e) = saved {
-            if let Err(err) = self.store.save(&e) {
-                log(&format!("cloud: {err}"));
             }
+        }
+        if let Err(err) = self.store.update(|e| {
+            e.clear_user();
+            true
+        }) {
+            log(&format!("cloud: {err}"));
         }
         self.changed();
     }

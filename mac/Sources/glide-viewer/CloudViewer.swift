@@ -80,6 +80,14 @@ final class ManagedViewer: @unchecked Sendable {
             await MainActor.run {
                 switch r {
                 case let .success(t):
+                    // Cancelled while the last poll was in flight: don't sign in after all, and
+                    // revoke the token the cloud just issued (best effort).
+                    guard !isCancelled() else {
+                        let discard = CloudClient(baseURL: c.baseURL, deviceToken: c.deviceToken, userToken: t.userToken, transport: c.transport)
+                        Task { try? await discard.signOut() }
+                        done(nil)
+                        return
+                    }
                     self.signedIn(t, client: c)
                     done(nil)
                 case let .failure(e):

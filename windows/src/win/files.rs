@@ -156,16 +156,12 @@ fn ctx() -> Option<&'static Ctx> {
     CTX.get().filter(|c| c.enabled)
 }
 
-/// Top-level names of the transfer being sent (managed-mode audit, `session.file_sent`).
-static SENDING_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
 /// Queue `paths`, unless a managed session doesn't allow files toward the host (the transport
 /// filter would refuse them anyway; this says why). Returns the refusal to show.
 fn send_checked(c: &Ctx, paths: Vec<PathBuf>) -> Option<String> {
     if super::managed::active().is_some_and(|a| !a.permissions.effective().files.to_host()) {
         return Some("Your organization doesn't allow sending files in this session".into());
     }
-    *SENDING_NAMES.lock().unwrap() = paths.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
     c.service.send_paths(paths);
     None
 }
@@ -376,8 +372,8 @@ pub fn take_notices() -> Vec<Shown> {
                     balloon: Some((format!("Received {} from the Mac", count_files(files)), format!("Saved to {where_}. Click to show in Explorer."))),
                 })
             }
-            Notice::Sent { files, bytes } => {
-                let names = std::mem::take(&mut *SENDING_NAMES.lock().unwrap());
+            Notice::Sent { files, bytes, names } => {
+                // The names travel with their own transfer (several can be queued).
                 super::managed::audit(|q, sid| q.files(sid, true, files, bytes, &names));
                 Some(Shown { toast: format!("Sent {} ({}) to the Mac", count_files(files), human_bytes(bytes)), balloon: None })
             }
