@@ -11,6 +11,8 @@ final class InputInjector {
     private let source = CGEventSource(stateID: .hidSystemState)
     /// The display being captured (Session sets it on every VideoConfig); nil or offline -> ActiveDisplay.
     private var displayID: CGDirectDisplayID?
+    /// Cached bounds of the active display; refreshed on `setDisplay` and display configuration changes.
+    private var cachedBounds: CGRect?
     private var heldButtons = Set<UInt8>()
     private var heldKeys = Set<UInt16>()      // mac key codes
     private var heldSystemKeys = Set<Int32>()  // NX key types (media keys)
@@ -48,11 +50,21 @@ final class InputInjector {
         // from there (off the new display, or clamped to its edge).
         if displayID != id { lastPos = nil }
         displayID = id
+        refreshDisplayBounds()
+    }
+
+    /// Refreshes the cached display bounds on `queue` (called on `setDisplay` and display changes).
+    func refreshDisplayBounds() {
+        let id = displayID.flatMap { ActiveDisplay.isOnline($0) ? $0 : nil } ?? ActiveDisplay.current()
+        let b = CGDisplayBounds(id)
+        if cachedBounds != b { lastPos = nil }
+        cachedBounds = b
     }
 
     private var bounds: CGRect {
-        let id = displayID.flatMap { ActiveDisplay.isOnline($0) ? $0 : nil } ?? ActiveDisplay.current()
-        return CGDisplayBounds(id)
+        if let b = cachedBounds { return b }
+        refreshDisplayBounds()
+        return cachedBounds!
     }
 
     private var currentPos: CGPoint {

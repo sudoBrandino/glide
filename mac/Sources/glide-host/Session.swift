@@ -429,6 +429,9 @@ final class Session: @unchecked Sendable {
             if let g = grant { HostStatus.shared.managedSession(id: id, grant: g) }
             Power.wakeDisplay()
             displayAssertion = Power.preventDisplaySleep()
+            // From authentication on, not only after the first capture: input injection caches the
+            // display bounds and refreshes them from this observer.
+            if displayObserver == nil { watchDisplayChanges() }
             log("session \(id): '\(name)' (\(GlideHandshake.fingerprint(viewerKey ?? Data()))) authenticated from \(peer) (proto v\(version), view \(vw)x\(vh)\(viewW != Int(vw) || viewH != Int(vh) ? " -> \(viewW)x\(viewH)" : ""), caps \(caps.rawValue), mode \(mode), fps \(maxFps))")
             displaysEnabled = caps.contains(.displays)
             // Managed sessions: the grant's permissions narrow what is offered and accepted (§6.3).
@@ -565,8 +568,10 @@ final class Session: @unchecked Sendable {
         p.canSend = { [weak self] in (self?.channel.bytesInFlight ?? 0) < maxInFlight }
         if caps.contains(.audioPCM) { setUpAudio(p, maxInFlight: maxInFlight) }
         var sentHello = false
-        p.onConfig = { [weak self] cfg, sharpCfg in
-            guard let self else { return }
+        // Weak `p`: the pipeline owns these callbacks (a strong capture would keep every pipeline
+        // of the session alive forever).
+        p.onConfig = { [weak self, weak p] cfg, sharpCfg in
+            guard let self, let p else { return }
             if !sentHello {
                 sentHello = true
                 self.send(.serverHello(version: GlideHandshake.version, hostName: Host.current().localizedName ?? "Mac", config: cfg))
@@ -599,6 +604,17 @@ final class Session: @unchecked Sendable {
             let mode = ActiveDisplay.mode(of: shown)  // also right for Glide's own virtual display
             let native = CGFloat(mode?.pixelWidth ?? Int(cfg.width))
             self.cursor.scale = CGFloat(cfg.scale) * CGFloat(cfg.width) / max(native, 1)
+        }
+        p.onStreamStopped = { [weak self, weak p] error in
+            let text = error.localizedDescription
+            DispatchQueue.main.async {
+                guard let self, let p, !self.ended else { return }
+                let delay = self.nextStreamRestartDelay()
+                HostStatus.shared.captureError(id: self.id, "capture stopped (\(text)), retrying")
+                // A re-capture already due sooner (e.g. the display change that stopped the stream)
+                // covers this one.
+                self.scheduleRecapture(p, after: delay, why: "capture stream stopped (\(text)), retrying in \(delay) s", keepEarlier: true)
+            }
         }
         p.onFrame = { [weak self] f in
             guard let self else { return }
@@ -671,6 +687,7 @@ final class Session: @unchecked Sendable {
                 // end() may have run while capture was starting (a viewer that dropped right away, or
                 // a new session replacing this one): never leave that capture running.
                 if ended { await p.shutdown(); return }
+                DispatchQueue.main.async { [weak self] in self?.lastCaptureStart = Date() }
                 let attempts = attempt
                 channel.queue.async { [self] in  // like end(), so end's teardown can't be undone here
                     guard !ended else { return }
@@ -709,23 +726,48 @@ final class Session: @unchecked Sendable {
             self?.sendDisplayInfo()
             ActiveDisplay.refreshNames()
             self?.sendDisplayList()  // a display came or went, or a mode/arrangement changed (deduplicated)
-            guard let self, let p = self.pipeline, !self.ended else { return }
+            guard let self, !self.ended else { return }
+            self.inputQueue.async { self.injector.refreshDisplayBounds() }
+            guard let p = self.pipeline else { return }
             // Debounce mode-switch churn. The restart re-resolves the display: a selected display that
             // went away falls back to the default, and one that came back is captured again (§3.5).
             self.scheduleRecapture(p, after: 1.0, why: "display configuration changed")
         }
     }
 
-    /// Main queue. Restarts capture after `delay` (replacing a pending restart).
-    private func scheduleRecapture(_ p: VideoPipeline, after delay: TimeInterval, why: String) {
+    /// Main queue. Backoff for re-capturing after ScreenCaptureKit stopped the stream on its own:
+    /// 0.5 s doubling to 30 s while stops keep coming right after each re-capture. A capture that
+    /// ran for `streamStopRecovered` before stopping counts as recovered: back to 0.5 s.
+    private var streamStops = 0
+    /// Main queue. When the last capture (re)start succeeded.
+    private var lastCaptureStart: Date?
+    private static let streamStopRecovered: TimeInterval = 10
+    private func nextStreamRestartDelay() -> TimeInterval {
+        if let started = lastCaptureStart, Date().timeIntervalSince(started) >= Self.streamStopRecovered { streamStops = 0 }
+        streamStops += 1
+        return min(30, 0.5 * pow(2, Double(min(streamStops - 1, 6))))
+    }
+
+    /// Main queue. Restarts capture after `delay`, replacing a pending restart (debounce), or with
+    /// `keepEarlier` leaving a pending restart that is due no later alone.
+    private var displayRestartDue: DispatchTime?
+    private var displayRestartSeq = 0
+    private func scheduleRecapture(_ p: VideoPipeline, after delay: TimeInterval, why: String, keepEarlier: Bool = false) {
+        let due = DispatchTime.now() + delay
+        if keepEarlier, let pending = displayRestartDue, displayRestart?.isCancelled == false, pending <= due { return }
         displayRestart?.cancel()
+        displayRestartSeq += 1
+        let seq = displayRestartSeq
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.ended else { return }
+            guard let self else { return }
+            if self.displayRestartSeq == seq { self.displayRestart = nil; self.displayRestartDue = nil }
+            guard !self.ended else { return }
             log("session \(self.id): \(why) -> re-capturing")
             Task { await p.stop(); await self.captureLoop(p) }
         }
         displayRestart = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        displayRestartDue = due
+        DispatchQueue.main.asyncAfter(deadline: due, execute: work)
     }
 
     // MARK: Multiple displays (PROTOCOL.md §3.5)

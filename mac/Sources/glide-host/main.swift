@@ -327,15 +327,21 @@ final class Server: @unchecked Sendable {
     let lock = NSLock()
     private var paused = false
     private var dialTarget: (host: String, port: UInt16)?
-    private var dialLoopActive = false
+    /// The generation of the dial whose connection is in flight or whose session is running (nil:
+    /// none). A second dial() for the same generation (kickDialer racing the re-check timer) backs off.
+    private var dialInFlightGen: Int?
     /// Dial mode: consecutive sessions that ended without authenticating (backoff 2 s → 60 s).
     private var dialFailures = 0
-    /// The scheduled redial / idle check. `token` lets the work item tell whether it is still the
-    /// scheduled one (kickDialer may have taken it over and dialed already).
+    /// Dial mode: consecutive unreachable TCP connect failures (gentle backoff 2 s → 10 s).
+    private var dialConnectFailures = 0
+    /// The scheduled redial. `token` lets the work item tell whether it is still the scheduled one
+    /// (kickDialer may have taken it over and dialed already).
     private var pendingRedial: (token: Int, work: DispatchWorkItem)?
     private var redialSeq = 0
     /// Dialing is held back until pairing opens (DialPolicy.waitForPairing); logged once per stretch.
     private var waitingForPairing = false
+    /// Dialing is paused while another session is active (DialPolicy.waitForSession); resumed from `onEnd`.
+    private var waitingForSession = false
 
     init(settings: HostSettings) throws {
         settingsValue = settings
@@ -359,9 +365,10 @@ final class Server: @unchecked Sendable {
         dialGeneration += 1
         pendingRedial?.work.cancel(); pendingRedial = nil
         dialFailures = 0
+        dialConnectFailures = 0
         lastDialError = nil
-        dialLoopActive = false
         waitingForPairing = false
+        waitingForSession = false
         dialTarget = target.flatMap(Self.parseTarget)
         let t = dialTarget
         lock.unlock()
@@ -389,26 +396,54 @@ final class Server: @unchecked Sendable {
                                      pairingOpen: PairingController.shared.window.isOpen())
         switch action {
         case .stop:
-            lock.lock(); dialLoopActive = false; lock.unlock()
+            lock.lock(); waitingForSession = false; waitingForPairing = false; lock.unlock()
             return
         case .waitForSession:
-            lock.lock(); waitingForPairing = false; lock.unlock()  // the viewer row replaces dialDetail
+            lock.lock()
+            waitingForPairing = false  // the viewer row replaces dialDetail
+            // The active session's `onEnd` wakes us (resumeDialerIfWaitingForSession), so no 2 s
+            // polling; a slow re-check stays as a safety net. Re-check after setting
+            // `waitingForSession` so a concurrent end cannot be missed.
+            if sessions.current != nil {
+                waitingForSession = true
+                lock.unlock()
+                scheduleRedial(host: host, port: port, generation: generation, idle: true, delay: Self.idleRecheck)
+                return
+            }
+            waitingForSession = false
+            lock.unlock()
             scheduleRedial(host: host, port: port, generation: generation, idle: true)
             return
         case .waitForPairing:
-            lock.lock(); let already = waitingForPairing; waitingForPairing = true; dialLoopActive = true; lock.unlock()
+            lock.lock()
+            let already = waitingForPairing
+            waitingForPairing = true
+            waitingForSession = false
+            // Re-check after setting `waitingForPairing` so a concurrent `kickDialer()` isn't missed.
+            let readyNow = PairingController.shared.window.isOpen() || !TrustStore.shared.list.isEmpty
+            if readyNow { waitingForPairing = false }
+            lock.unlock()
+            if readyNow {
+                scheduleRedial(host: host, port: port, generation: generation, idle: true)
+                return
+            }
             if !already {
                 log("dialer: no paired viewer and pairing is closed; not dialing \(host):\(port) until pairing opens (Pair New Viewer…)")
                 HostStatus.shared.update { $0.dialTarget = "\(host):\(port)"; $0.dialDetail = Self.waitingForPairingText }
             }
-            scheduleRedial(host: host, port: port, generation: generation, idle: true)
+            // Opening the pairing window dials right away (kickDialer); the slow re-check catches a
+            // viewer paired some other way (e.g. `glide-host trust` from a shell).
+            scheduleRedial(host: host, port: port, generation: generation, idle: true, delay: Self.idleRecheck)
             return
         case .dial:
             break
         }
         lock.lock()
-        dialLoopActive = true
+        // One dial at a time per target: kickDialer and the re-check timer can both get here.
+        if dialInFlightGen == generation { lock.unlock(); return }
+        dialInFlightGen = generation
         waitingForPairing = false
+        waitingForSession = false
         let queue = DispatchQueue(label: "glide.session.\(nextId)", qos: .userInteractive)
         lock.unlock()
         HostStatus.shared.update {
@@ -420,11 +455,18 @@ final class Server: @unchecked Sendable {
         if !quiet { log("dialer: connecting to \(host):\(port)") }
         let redial = { [weak self] in self?.scheduleRedial(host: host, port: port, generation: generation) }
         var sessionStarted = false
+        var dialFailed = false
         let failed = { [weak self] (e: NWError) in
-            guard let self else { return }
+            guard let self, !dialFailed else { return }
+            dialFailed = true
             let text = "\(e)"
-            self.lock.lock(); let repeated = self.lastDialError == text; self.lastDialError = text; self.lock.unlock()
-            if !repeated { log("dialer: \(host):\(port) not reachable (\(text)); retrying every 2 s") }
+            self.lock.lock()
+            if self.dialInFlightGen == generation { self.dialInFlightGen = nil }
+            let repeated = self.lastDialError == text
+            self.lastDialError = text
+            self.dialConnectFailures += 1
+            self.lock.unlock()
+            if !repeated { log("dialer: \(host):\(port) not reachable (\(text)); retrying with backoff (2–10 s)") }
             HostStatus.shared.update { $0.dialDetail = Self.dialErrorText(e) }
             redial()
         }
@@ -435,10 +477,12 @@ final class Server: @unchecked Sendable {
                 sessionStarted = true
                 self.lock.lock()
                 self.lastDialError = nil
+                self.dialConnectFailures = 0
                 let current = self.dialGeneration, lan = self.lanAllowed
                 self.lock.unlock()
                 // A dial that was in flight when the target changed or LAN mode turned off is dropped.
                 guard LANGate.adoptsDialed(generation: generation, current: current, lanAllowed: lan) else {
+                    self.lock.lock(); if self.dialInFlightGen == generation { self.dialInFlightGen = nil }; self.lock.unlock()
                     log("dialer: dropping a connection to \(host):\(port) that is no longer wanted\(lan ? "" : " (LAN mode is off)")")
                     conn.cancel()
                     return
@@ -448,6 +492,10 @@ final class Server: @unchecked Sendable {
                     guard let self else { return }
                     self.lock.lock()
                     self.dialFailures = s.failedAuth ? self.dialFailures + 1 : 0
+                    if self.dialInFlightGen == generation { self.dialInFlightGen = nil }
+                    // This redial (with its backoff) is the wake-up; resumeDialerIfWaitingForSession
+                    // must not replace it with an idle 2 s one.
+                    self.waitingForSession = false
                     self.lock.unlock()
                     redial()
                 }
@@ -460,6 +508,17 @@ final class Server: @unchecked Sendable {
             }
         }
         conn.start(queue: queue)
+    }
+
+    /// Safety re-check while dialing waits for the active session to end or for pairing to open;
+    /// both normally wake the dialer directly (`onEnd`, `kickDialer`).
+    static let idleRecheck: TimeInterval = 30
+
+    /// Gentle backoff for unreachable TCP dial errors: the first 3 retries stay at 2 s for fast
+    /// reconnects, then 4 s, 6 s, 8 s, capped at 10 s (a PC that comes back is found within 10 s).
+    static func connectBackoffDelay(failures: Int) -> TimeInterval {
+        guard failures > 3 else { return DialPolicy.interval }
+        return min(10, DialPolicy.interval * Double(failures - 2))
     }
 
     /// Short, plain text for the menu and the setup window.
@@ -475,15 +534,25 @@ final class Server: @unchecked Sendable {
         return "\(e)"
     }
 
-    /// Redial after 2 s, or longer after repeated failed handshakes (2 s doubling to 60 s), so an
-    /// unpaired/impostor viewer isn't hammered. `kickDialer()` (pairing window opened) cuts it short.
-    /// `idle`: nothing was attempted (another session is active, or dialing waits for pairing);
-    /// just check again in 2 s.
-    private func scheduleRedial(host: String, port: UInt16, generation: Int, idle: Bool = false) {
+    /// Redial after 2 s, longer after repeated failed handshakes (2 s doubling to 60 s) so an
+    /// unpaired/impostor viewer isn't hammered, or with gentle backoff (2 s → 10 s) while the PC
+    /// is unreachable. `kickDialer()` (pairing window opened) cuts it short. `delay` overrides it
+    /// (idle re-checks).
+    private func scheduleRedial(host: String, port: UInt16, generation: Int, idle: Bool = false, delay override: TimeInterval? = nil) {
         lock.lock()
         guard generation == dialGeneration else { lock.unlock(); return }
-        let n = idle ? 0 : dialFailures
-        let delay = DialPolicy.redialDelay(failures: n)
+        let authFails = idle ? 0 : dialFailures
+        let connectFails = idle ? 0 : dialConnectFailures
+        let delay: TimeInterval
+        if let override {
+            delay = override
+        } else if authFails > 0 {
+            delay = DialPolicy.redialDelay(failures: authFails)
+        } else if connectFails > 0 {
+            delay = Self.connectBackoffDelay(failures: connectFails)
+        } else {
+            delay = DialPolicy.interval
+        }
         redialSeq += 1
         let token = redialSeq
         let work = DispatchWorkItem { [weak self] in
@@ -498,8 +567,24 @@ final class Server: @unchecked Sendable {
         pendingRedial?.work.cancel()
         pendingRedial = (token, work)
         lock.unlock()
-        if n > 1 { HostStatus.shared.update { $0.dialDetail = "viewer not accepted — retrying in \(Int(delay)) s" } }
+        if authFails > 1 { HostStatus.shared.update { $0.dialDetail = "viewer not accepted — retrying in \(Int(delay)) s" } }
         DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Resumes a dialer that went to sleep because another session was active. The only redial
+    /// pending then is the slow safety re-check (dial() clears `waitingForSession` whenever it
+    /// dials), which this replaces with the usual 2 s.
+    private func resumeDialerIfWaitingForSession() {
+        lock.lock()
+        guard sessions.current == nil, waitingForSession, let t = dialTarget, !paused, lanAllowed else {
+            lock.unlock()
+            return
+        }
+        waitingForSession = false
+        pendingRedial?.work.cancel(); pendingRedial = nil
+        let gen = dialGeneration
+        lock.unlock()
+        scheduleRedial(host: t.host, port: t.port, generation: gen, idle: true)
     }
 
     /// The pairing window opened: forget the dial backoff and dial now if we're waiting (backing
@@ -508,13 +593,21 @@ final class Server: @unchecked Sendable {
     func kickDialer() {
         lock.lock()
         dialFailures = 0
+        dialConnectFailures = 0
         let w = pendingRedial?.work
         pendingRedial = nil  // the scheduled work item sees it is no longer the pending one
         let target = dialTarget
         let wasWaiting = waitingForPairing
+        waitingForPairing = false
+        // A dial already connecting (or streaming) is left alone; dial() would back off anyway.
+        let active = !paused && lanAllowed && dialInFlightGen != dialGeneration
         lock.unlock()
-        guard let w, !w.isCancelled, let target else { return }
-        w.cancel()
+        guard active, let target else { return }
+        if let w, !w.isCancelled {
+            w.cancel()
+        } else if !wasWaiting {
+            return
+        }
         log("dialer: pairing window opened; \(wasWaiting ? "dialing" : "redialing") \(target.host):\(target.port) now")
         DispatchQueue.global().async { self.dial(host: target.host, port: target.port) }
     }
@@ -582,8 +675,10 @@ final class Server: @unchecked Sendable {
             onAuth?(s)
         }
         s.onEnd = { [weak self] ended in
-            self?.sessions.ended(ended)
+            guard let self else { return }
+            self.sessions.ended(ended)
             extra?(ended)
+            self.resumeDialerIfWaitingForSession()
         }
         s.start()
     }
@@ -605,9 +700,14 @@ final class Server: @unchecked Sendable {
         lock.lock()
         paused = p
         let target = dialTarget
-        // Resuming cancels any redial scheduled before the pause and dials afresh.
+        // Resuming cancels any redial scheduled before the pause and dials afresh; pausing cancels
+        // any pending redial immediately so we don't wake up unnecessarily.
         let needDial = !p && target != nil
-        if !p { dialGeneration += 1; pendingRedial?.work.cancel(); pendingRedial = nil; dialLoopActive = false; waitingForPairing = false }
+        dialGeneration += 1
+        pendingRedial?.work.cancel(); pendingRedial = nil
+        waitingForPairing = false
+        waitingForSession = false
+        if !p { dialConnectFailures = 0 }
         lock.unlock()
         HostStatus.shared.update { $0.paused = p; if p { $0.dialDetail = nil } }
         log("server: \(p ? "paused" : "resumed")")
@@ -639,7 +739,9 @@ final class Server: @unchecked Sendable {
             dialTargetBeforeLANOff = .some(current.map { "\($0.host):\($0.port)" })
             dialGeneration += 1
             pendingRedial?.work.cancel(); pendingRedial = nil
-            dialLoopActive = false
+            waitingForPairing = false
+            waitingForSession = false
+            dialConnectFailures = 0
             dialTarget = nil
             lock.unlock()
             HostStatus.shared.update { $0.dialTarget = nil; $0.dialDetail = nil; $0.listenPort = nil }

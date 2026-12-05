@@ -29,6 +29,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let actions: Actions
     private var refreshTimer: Timer?
     private var menuOpen = false
+    private var lastIconPhase: HostStatus.Phase?
+    private var lastToolTip: String?
     /// launchd label when run as the LaunchAgent (KeepAlive relaunches us on exit).
     let launchdLabel: String?
 
@@ -228,17 +230,31 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     // MARK: Refresh
 
-    func refresh() {
+    func refresh(force: Bool = false) {
         let s = HostStatus.shared.snapshot
         let phase = s.phase
-        statusItem?.button?.image = Self.icon(for: phase)
-        statusItem?.button?.toolTip = "Glide Host — \(Self.phaseTitle(phase))"
+        if phase != lastIconPhase {
+            lastIconPhase = phase
+            statusItem?.button?.image = Self.icon(for: phase)
+        }
+        let tip: String
+        if let u = s.viewer?.cloudUser {
+            // Managed session: a persistent indicator of who is connected (ENTERPRISE.md §3.2).
+            tip = "Glide Host — \(u.label) is connected"
+        } else {
+            tip = "Glide Host — \(Self.phaseTitle(phase))"
+        }
+        if tip != lastToolTip {
+            lastToolTip = tip
+            statusItem?.button?.toolTip = tip
+        }
+        // Defer full menu rebuild, TCC checks, ActiveDisplay.displays(), and host.json reads
+        // until the menu is actually open (menuWillOpen).
+        guard menuOpen || force else { return }
 
         headerItem.title = "Glide Host — \(Self.phaseTitle(phase))"
         if let u = s.viewer?.cloudUser {
-            // Managed session: a persistent indicator of who is connected (ENTERPRISE.md §3.2).
             headerItem.title = "\(u.label) is connected"
-            statusItem?.button?.toolTip = "Glide Host — \(u.label) is connected"
         } else if let who = s.pendingApproval {
             headerItem.title = "\(who) is asking to connect…"
         }
