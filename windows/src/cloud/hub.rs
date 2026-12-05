@@ -8,7 +8,7 @@ use super::backoff::Backoff;
 use super::client::CloudClient;
 use super::transport::{WebSocket, WsConnectError, WsMsg};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// A connection that stayed up this long resets the backoff even without `hello`.
@@ -128,18 +128,58 @@ pub fn run(client: &CloudClient, handler: &dyn HubHandler, link: &HubLink, stop:
     }
 }
 
-/// Stoppable sleep helper for `run`: waits in small steps, false once `stop` is set.
-pub fn sleeper(stop: Arc<AtomicBool>) -> impl Fn(Duration) -> bool {
-    move |d| {
-        let end = Instant::now() + d;
-        while Instant::now() < end {
-            if stop.load(Ordering::SeqCst) {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(100).min(end.saturating_duration_since(Instant::now())));
-        }
-        !stop.load(Ordering::SeqCst)
+/// Stop flag backed by a condition variable so sleepers wait without periodic polling
+/// and wake immediately when `stop()` is called.
+#[derive(Default)]
+pub struct StopFlag {
+    stopped: AtomicBool,
+    mu: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl StopFlag {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
     }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let mut g = self.mu.lock().unwrap();
+        *g = true;
+        self.cv.notify_all();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn as_atomic(&self) -> &AtomicBool {
+        &self.stopped
+    }
+
+    /// Wait up to `d`, waking immediately if `stop()` is called.
+    /// Returns `true` if `d` elapsed without stopping, `false` if stopped.
+    pub fn sleep(&self, d: Duration) -> bool {
+        let deadline = Instant::now() + d;
+        let mut g = self.mu.lock().unwrap();
+        while !*g {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            let (guard, res) = self.cv.wait_timeout(g, left).unwrap();
+            g = guard;
+            if res.timed_out() && Instant::now() >= deadline {
+                return !*g;
+            }
+        }
+        false
+    }
+}
+
+/// Stoppable sleep helper for `run`: sleeps with `Condvar::wait_timeout`, false once stopped.
+pub fn sleeper(stop: Arc<StopFlag>) -> impl Fn(Duration) -> bool {
+    move |d| stop.sleep(d)
 }
 
 #[cfg(test)]
@@ -253,5 +293,20 @@ mod tests {
         assert_eq!(run(&client, &Rec::default(), &HubLink::default(), &AtomicBool::new(false), &|_| false), HubExit::Stopped);
         assert!(!HubLink::default().is_connected());
         assert!(HubLink::default().send(&DeviceFrame::Pong { t: json!(1) }).is_err());
+    }
+
+    #[test]
+    fn stop_flag_wakes_immediately() {
+        let flag = StopFlag::new();
+        let f = flag.clone();
+        let t0 = Instant::now();
+        let h = std::thread::spawn(move || f.sleep(Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(20));
+        flag.stop();
+        assert!(!h.join().unwrap(), "sleep should return false when stopped");
+        assert!(t0.elapsed() < Duration::from_secs(2), "condvar wake should be immediate");
+        assert!(!flag.sleep(Duration::from_secs(10)), "already-stopped flag returns immediately");
+        let fresh = StopFlag::new();
+        assert!(fresh.sleep(Duration::from_millis(10)), "unstopped sleep completes normally");
     }
 }

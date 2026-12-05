@@ -904,11 +904,12 @@ impl ClientMsg {
 }
 
 impl HostMsg {
-    /// Decode a host->client plaintext (type byte + payload). Takes ownership so
-    /// the (large) video payload can be split off without re-parsing.
-    pub fn decode(mut buf: Vec<u8>) -> Result<HostMsg, DecodeError> {
-        let t = *buf.first().ok_or(DecodeError::Empty)?;
-        let mut r = Reader::new(t, &buf[1..]);
+    /// Decode a host->client plaintext (type byte + payload) from a borrowed slice: the receive
+    /// thread decrypts in place into one reused buffer, so only payload-carrying messages
+    /// (video, audio, file data) copy their payload out, once.
+    pub fn decode_slice(buf: &[u8]) -> Result<HostMsg, DecodeError> {
+        let (&t, body) = buf.split_first().ok_or(DecodeError::Empty)?;
+        let mut r = Reader::new(t, body);
         let msg = match t {
             MSG_AUTH_RESULT => HostMsg::AuthResult { code: r.u8()? },
             MSG_PAIR_REVEAL => {
@@ -941,10 +942,7 @@ impl HostMsg {
                 } else {
                     None
                 };
-                let start = 1 + r.pos();
-                // Reuse the allocation: drop the header (and rect table) in place.
-                buf.drain(..start);
-                return Ok(HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data: buf });
+                HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data: r.rest().to_vec() }
             }
             MSG_CURSOR_POS => HostMsg::CursorPos { x: r.f32()?, y: r.f32()?, visible: r.u8()? != 0 },
             MSG_CURSOR_SHAPE => {
@@ -970,18 +968,7 @@ impl HostMsg {
                 channels: r.u8()?,
                 frame_samples: r.u16()?,
             }),
-            MSG_AUDIO_FRAME => {
-                let seq = r.u32()?;
-                let capture_time_us = r.u64()?;
-                buf.drain(..1 + r.pos());
-                return Ok(HostMsg::AudioFrame { seq, capture_time_us, data: buf });
-            }
-            MSG_FILE_CHUNK => {
-                // Like VideoFrame: keep the allocation, drop the 17-byte header in place.
-                let (id, index, offset) = (r.u32()?, r.u32()?, r.u64()?);
-                buf.drain(..1 + r.pos());
-                return Ok(HostMsg::File(FileMsg::Chunk { id, index, offset, data: buf }));
-            }
+            MSG_AUDIO_FRAME => HostMsg::AudioFrame { seq: r.u32()?, capture_time_us: r.u64()?, data: r.rest().to_vec() },
             t if FileMsg::is_file_type(t) => HostMsg::File(FileMsg::read(t, &mut r)?),
             MSG_FRAME_TIMING => HostMsg::FrameTiming(FrameTiming {
                 frame_id: r.u32()?,
@@ -1008,7 +995,12 @@ impl HostMsg {
         Ok(msg)
     }
 
-    /// Encode (used by tests and the Rust-side loopback tooling).
+    /// `decode_slice` for an owned plaintext (tests and tooling).
+    pub fn decode(buf: Vec<u8>) -> Result<HostMsg, DecodeError> {
+        Self::decode_slice(&buf)
+    }
+
+    /// Encode (the Windows host, tests and loopback tooling).
     pub fn encode(&self) -> Vec<u8> {
         match self {
             HostMsg::AuthResult { code } => vec![MSG_AUTH_RESULT, *code],
@@ -1036,6 +1028,8 @@ impl HostMsg {
             }
             HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data } => {
                 let mut w = Writer::new(MSG_VIDEO_FRAME);
+                // Sized up front: the frame is copied once, with no growth reallocations.
+                w.buf.reserve(13 + rects.as_ref().map_or(0, |rs| 2 + 8 * rs.len()) + data.len());
                 w.u32(*frame_id).u64(*capture_time_us);
                 match rects {
                     Some(rs) => {
@@ -1052,11 +1046,14 @@ impl HostMsg {
             }
             HostMsg::CursorPos { x, y, visible } => Writer::new(MSG_CURSOR_POS).f32(*x).f32(*y).u8(*visible as u8).finish(),
             HostMsg::CursorShape { shape_id, w, h, hot_x, hot_y, bgra } => {
-                Writer::new(MSG_CURSOR_SHAPE).u32(*shape_id).u16(*w).u16(*h).u16(*hot_x).u16(*hot_y).bytes(bgra).finish()
+                let mut wr = Writer::new(MSG_CURSOR_SHAPE);
+                wr.buf.reserve(12 + bgra.len());
+                wr.u32(*shape_id).u16(*w).u16(*h).u16(*hot_x).u16(*hot_y).bytes(bgra).finish()
             }
             HostMsg::CursorShapeRef { shape_id } => Writer::new(MSG_CURSOR_SHAPE_REF).u32(*shape_id).finish(),
             HostMsg::Clipboard(c) => {
                 let mut w = Writer::new(MSG_CLIPBOARD);
+                w.buf.reserve(c.payload_len() + 16);
                 c.write(&mut w);
                 w.finish()
             }
@@ -1065,7 +1062,9 @@ impl HostMsg {
                 Writer::new(MSG_AUDIO_CONFIG).u8(c.codec).u32(c.sample_rate).u8(c.channels).u16(c.frame_samples).finish()
             }
             HostMsg::AudioFrame { seq, capture_time_us, data } => {
-                Writer::new(MSG_AUDIO_FRAME).u32(*seq).u64(*capture_time_us).bytes(data).finish()
+                let mut w = Writer::new(MSG_AUDIO_FRAME);
+                w.buf.reserve(12 + data.len());
+                w.u32(*seq).u64(*capture_time_us).bytes(data).finish()
             }
             HostMsg::File(m) => m.encode(),
             HostMsg::FrameTiming(t) => Writer::new(MSG_FRAME_TIMING)

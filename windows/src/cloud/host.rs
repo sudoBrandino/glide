@@ -10,7 +10,7 @@ use super::bridge::{self, Bridge};
 use super::client::CloudClient;
 use super::enroll::{self, DeviceFacts, EnrollError};
 use super::grants::{expired, parse_key, Grant, GrantStore};
-use super::hub::{self, HubExit, HubHandler, HubLink};
+use super::hub::{self, HubExit, HubHandler, HubLink, StopFlag};
 use super::managed::ManagedConfig;
 use super::settings::{app_version, version_ok};
 use super::store::Store;
@@ -147,7 +147,7 @@ pub struct HostCloud {
     pub agent: OnceLock<Arc<HostAgent>>,
     status: Arc<Mutex<String>>,
     pub grants: Arc<GrantStore>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopFlag>,
 }
 
 impl HostCloud {
@@ -168,7 +168,7 @@ impl HostCloud {
         }
     }
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.stop();
         if let Some(a) = self.agent.get() {
             a.link.close();
         }
@@ -177,7 +177,7 @@ impl HostCloud {
 
 /// Starts managed mode in the background: enroll (retrying), then the hub, heartbeat and audit.
 pub fn start(managed: ManagedConfig, store: Store, http: Arc<dyn Http>, facts: DeviceFacts, grants: Arc<GrantStore>, ui: Arc<dyn HostUi>, hooks: HostHooks) -> Arc<HostCloud> {
-    let cloud = Arc::new(HostCloud { agent: OnceLock::new(), status: Arc::new(Mutex::new("Glide Cloud: enrolling…".into())), grants: grants.clone(), stop: Arc::new(AtomicBool::new(false)) });
+    let cloud = Arc::new(HostCloud { agent: OnceLock::new(), status: Arc::new(Mutex::new("Glide Cloud: enrolling…".into())), grants: grants.clone(), stop: StopFlag::new() });
     // The last known settings apply until the hub sends fresh ones.
     if let Ok(Some(e)) = store.load() {
         if e.cloud_url == managed.cloud_url {
@@ -241,7 +241,7 @@ pub fn start(managed: ManagedConfig, store: Store, http: Arc<dyn Http>, facts: D
             });
             let _ = c.agent.set(agent.clone());
             agent.spawn_background();
-            match hub::run(&agent.client, &AgentHub(agent.clone()), &agent.link, &c.stop, &sleep) {
+            match hub::run(&agent.client, &AgentHub(agent.clone()), &agent.link, c.stop.as_atomic(), &sleep) {
                 HubExit::Stopped => {}
                 HubExit::Revoked(reason) => {
                     agent.revoked(&reason);
@@ -261,13 +261,13 @@ pub struct HostAgent {
     ui: Arc<dyn HostUi>,
     hooks: HostHooks,
     pub audit: Arc<AuditQueue>,
-    /// Cancel flags of offers waiting for an answer, by session id.
-    pending: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Cancel flags + condvar wakeups of offers waiting for an answer, by session id.
+    pending: Mutex<HashMap<String, (Arc<AtomicBool>, Arc<StopFlag>)>>,
     active: Mutex<Option<Arc<ActiveSession>>>,
     /// An offer is being accepted (between the answer and the session starting).
     accepting: AtomicBool,
     settings: Mutex<Settings>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopFlag>,
     os_version: String,
     beat: Heartbeat,
     /// `HostCloud`'s status line ("Managed by Acme (Glide Cloud)").
@@ -432,22 +432,20 @@ impl HostAgent {
         let _accepting = ResetOnDrop(&self.accepting);
         if o.approval_required() {
             let cancel = Arc::new(AtomicBool::new(false));
+            let wakeup = StopFlag::new();
             let timed_out = Arc::new(AtomicBool::new(false));
-            self.pending.lock().unwrap().insert(o.session_id.clone(), cancel.clone());
+            self.pending.lock().unwrap().insert(o.session_id.clone(), (cancel.clone(), wakeup.clone()));
             {
-                let (cancel, timed_out) = (cancel.clone(), timed_out.clone());
+                let (cancel, wakeup, timed_out) = (cancel.clone(), wakeup.clone(), timed_out.clone());
                 thread::spawn(move || {
-                    let end = Instant::now() + APPROVAL_TIMEOUT;
-                    while Instant::now() < end && !cancel.load(Ordering::SeqCst) {
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    if !cancel.swap(true, Ordering::SeqCst) {
+                    if wakeup.sleep(APPROVAL_TIMEOUT) && !cancel.swap(true, Ordering::SeqCst) {
                         timed_out.store(true, Ordering::SeqCst);
                     }
                 });
             }
             let answer = self.ui.approve(&o, cancel.clone());
             let was_cancelled = cancel.swap(true, Ordering::SeqCst);
+            wakeup.stop();
             self.pending.lock().unwrap().remove(&o.session_id);
             if timed_out.load(Ordering::SeqCst) {
                 log(&format!("cloud: {} not answered in {} s; declined", o.session_id, APPROVAL_TIMEOUT.as_secs()));
@@ -542,8 +540,9 @@ impl HostAgent {
 
     fn cancel(&self, session_id: &str, reason: &str) {
         log(&format!("cloud: session {session_id} cancelled ({reason})"));
-        if let Some(c) = self.pending.lock().unwrap().remove(session_id) {
+        if let Some((c, w)) = self.pending.lock().unwrap().remove(session_id) {
             c.store(true, Ordering::SeqCst);
+            w.stop();
         }
         self.grants.cancel(session_id);
         if let Some(a) = self.active().filter(|a| a.session_id == session_id) {
@@ -572,13 +571,14 @@ impl HostAgent {
             log(&format!("cloud: {e}"));
         }
         self.grants.clear();
-        for (_, c) in self.pending.lock().unwrap().drain() {
+        for (_, (c, w)) in self.pending.lock().unwrap().drain() {
             c.store(true, Ordering::SeqCst);
+            w.stop();
         }
         if let Some(a) = self.active() {
             a.end();
         }
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.stop();
         self.ui.notice("This PC was removed from your organization's Glide Cloud.");
     }
 }
@@ -689,7 +689,7 @@ pub(crate) mod tests {
             active: Mutex::new(None),
             accepting: AtomicBool::new(false),
             settings: Mutex::new(Settings::default()),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: StopFlag::new(),
             os_version: "10".into(),
             beat: Heartbeat::default(),
             status: Arc::new(Mutex::new("Managed by Acme (Glide Cloud)".into())),
