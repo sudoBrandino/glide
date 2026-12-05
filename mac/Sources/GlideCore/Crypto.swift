@@ -285,7 +285,7 @@ public final class RecordCipher {
 
     /// Encrypts one plaintext into its 4-byte LE length prefix and zero-copy ciphertext+tag slice
     /// so `SecureChannel.send` can transmit both in one `NWConnection.batch` without copying the body.
-    func sealParts(_ plaintext: Data) -> (header: Data, body: Data) {
+    public func sealParts(_ plaintext: Data) -> (header: Data, body: Data) {
         let box = try! ChaChaPoly.seal(plaintext, using: key, nonce: Noise.nonce(counter))
         counter += 1
         let body = box.combined.dropFirst(12)

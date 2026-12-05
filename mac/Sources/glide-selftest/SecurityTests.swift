@@ -145,6 +145,15 @@ func transcriptTests(_ path: String) throws {
 
 func wireUnitTests() throws {
     print("handshake framing:")
+    // sealParts (header + body sent as two writes) is byte for byte the same record as seal().
+    let partsKey = SymmetricKey(data: Data((0 ..< 32).map { UInt8($0) }))
+    let whole = RecordCipher(key: partsKey), split = RecordCipher(key: partsKey)
+    let sameRecords = [0, 1, 17, 4096, 300_000].allSatisfy { n in
+        let pt = Data((0 ..< n).map { UInt8(truncatingIfNeeded: $0 &* 7) })
+        let (h, b) = split.sealParts(pt)
+        return whole.seal(pt) == h + b
+    }
+    check(sameRecords && whole.counter == split.counter, "sealParts header + body == seal() (5 sizes, same counters)")
     let cp = GlideHandshake.clientPreamble()
     check(cp.hex == "474c443202000200" + String(repeating: "00", count: 16), "ClientPreamble bytes")
     check(cp.count + 2 + 32 >= GlideHandshake.v1ClientSize, "first flight ≥ 54 bytes (a v1 host fails fast on the magic)")
