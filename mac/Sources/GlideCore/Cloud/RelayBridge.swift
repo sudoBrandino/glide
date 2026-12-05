@@ -125,13 +125,12 @@ public enum LoopbackPair {
             guard !done, accepted == nil else { c.cancel(); return }
             accepted = c
             c.stateUpdateHandler = { [weak self] st in
+                // `c` is started on `q`, so this handler already runs on `q`.
                 guard let self else { return }
-                self.q.async {
-                    switch st {
-                    case .ready: self.acceptedReady = true; self.check()
-                    case let .failed(e): self.finish(.failure(Failure.listener("accept: \(e)")))
-                    default: break
-                    }
+                switch st {
+                case .ready: self.acceptedReady = true; self.check()
+                case let .failed(e): self.finish(.failure(Failure.listener("accept: \(e)")))
+                default: break
                 }
             }
             c.start(queue: q)
@@ -174,6 +173,9 @@ public final class RelayBridge: @unchecked Sendable {
     public static let frameMax = 1 << 20
     /// Relay bytes that may wait for the loopback pair right after `peer_joined`.
     public static let bufferMax = 8 << 20
+    /// Bounded per-direction in-flight pipelining window between the relay WebSocket and loopback TCP.
+    public static let inFlightBytesMax = 1 << 20
+    public static let inFlightCountMax = 8
 
     public enum Status: Equatable { case connecting, waiting, joined }
 
@@ -181,9 +183,18 @@ public final class RelayBridge: @unchecked Sendable {
     private let socket: CloudWebSocket
     private var accepted: NWConnection?
     private weak var dialed: NWConnection?
+    private var sessionQueue: DispatchQueue?
+    private var readyCallback: ((NWConnection) -> Void)?
     private var joined = false
     private var pending: [Data] = []
     private var pendingBytes = 0
+    private var wsReceiving = false
+    private var toLoopbackBytes = 0
+    private var toLoopbackCount = 0
+    private var loopbackReceiving = false
+    private var toRelayBytes = 0
+    private var toRelayCount = 0
+    private var loopbackEOF = false
     private var closed = false
     /// Who closed first, for the log and audit.
     public private(set) var closeReason: String?
@@ -209,9 +220,11 @@ public final class RelayBridge: @unchecked Sendable {
     /// connected and started on `sessionQueue`.
     public func start(sessionQueue: DispatchQueue, ready: @escaping (NWConnection) -> Void) {
         queue.async { [self] in
+            self.sessionQueue = sessionQueue
+            self.readyCallback = ready
             onStatus(.connecting)
             socket.start()
-            receive(sessionQueue: sessionQueue, ready: ready)
+            maybeReceiveFromRelay()
         }
     }
 
@@ -222,103 +235,158 @@ public final class RelayBridge: @unchecked Sendable {
 
     public var isClosed: Bool { queue.sync { closed } }
 
-    private func receive(sessionQueue: DispatchQueue, ready: @escaping (NWConnection) -> Void) {
+    private func maybeReceiveFromRelay() {
+        guard !closed, !wsReceiving else { return }
+        if accepted != nil,
+           toLoopbackBytes >= RelayBridge.inFlightBytesMax || toLoopbackCount >= RelayBridge.inFlightCountMax {
+            return
+        }
+        wsReceiving = true
         socket.receive { [weak self] r in
             guard let self else { return }
-            self.queue.async {
-                guard !self.closed else { return }
-                switch r {
-                case let .failure(e):
-                    let why: String
-                    var failure = true
-                    if let st = self.socket.upgradeStatus { why = "the relay refused the connection (HTTP \(st))" }
-                    else if let c = self.socket.closeCode { why = RelayCloseCode.text(c); failure = !RelayBridge.isOrderlyClose(c) }
-                    else { why = "relay connection lost (\((e as NSError).localizedDescription))" }
-                    self.shutdown(why, code: nil, failure: failure)
-                case let .success(.text(t)):
-                    switch RelayControl.decode(t) {
-                    case .waiting?: self.onStatus(.waiting)
-                    case .peerJoined? where !self.joined:
-                        self.joined = true
-                        self.onStatus(.joined)
-                        self.makePair(sessionQueue: sessionQueue, ready: ready)
-                    case .peerLeft?:
-                        self.shutdown("the other side left", code: RelayCloseCode.normal, failure: false)
-                        return
-                    default: break  // unknown control frames are ignored
-                    }
-                    self.receive(sessionQueue: sessionQueue, ready: ready)
-                case let .success(.binary(d)):
-                    guard self.joined, d.count <= RelayBridge.frameMax else {
-                        self.shutdown(self.joined ? "relay frame too large" : "relay protocol violation (data before peer_joined)", code: RelayCloseCode.normal)
-                        return
-                    }
-                    self.bytesFromRelay += UInt64(d.count)
-                    if let a = self.accepted {
-                        // Backpressure: the next frame is read once this one is in the socket.
-                        a.send(content: d, completion: .contentProcessed { [weak self] err in
-                            guard let self else { return }
-                            self.queue.async {
-                                if err != nil { self.shutdown("loopback write failed", code: RelayCloseCode.normal); return }
-                                self.receive(sessionQueue: sessionQueue, ready: ready)
-                            }
-                        })
-                    } else {
-                        self.pending.append(d)
-                        self.pendingBytes += d.count
-                        if self.pendingBytes > RelayBridge.bufferMax { self.shutdown("relay buffer overflow", code: RelayCloseCode.normal); return }
-                        self.receive(sessionQueue: sessionQueue, ready: ready)
-                    }
-                }
+            self.queue.async { [self] in
+                self.wsReceiving = false
+                self.handleRelayMessage(r)
             }
         }
     }
 
-    private func makePair(sessionQueue: DispatchQueue, ready: @escaping (NWConnection) -> Void) {
-        LoopbackPair.make(sessionQueue: sessionQueue, bridgeQueue: queue, peerCheck: peerCheck) { [weak self] r in
-            guard let self else { return }
-            self.queue.async {
-                switch r {
-                case let .failure(e): self.shutdown("\(e)", code: RelayCloseCode.normal)
-                case let .success((d, a)):
-                    guard !self.closed else { d.cancel(); a.cancel(); return }
-                    self.accepted = a
-                    self.dialed = d
-                    a.stateUpdateHandler = { [weak self] st in
-                        switch st {
-                        case .failed, .cancelled: self?.queue.async { self?.shutdown("the session closed", code: RelayCloseCode.normal, failure: false) }
-                        default: break
-                        }
-                    }
-                    for p in self.pending { a.send(content: p, completion: .contentProcessed { _ in }) }
-                    self.pending = []
-                    self.pendingBytes = 0
-                    self.pumpToRelay(a)
-                    ready(d)
-                }
+    private func handleRelayMessage(_ r: Result<WSMessage, Error>) {
+        guard !closed else { return }
+        switch r {
+        case let .failure(e):
+            let why: String
+            var failure = true
+            if let st = socket.upgradeStatus { why = "the relay refused the connection (HTTP \(st))" }
+            else if let c = socket.closeCode { why = RelayCloseCode.text(c); failure = !RelayBridge.isOrderlyClose(c) }
+            else { why = "relay connection lost (\((e as NSError).localizedDescription))" }
+            shutdown(why, code: nil, failure: failure)
+        case let .success(.text(t)):
+            switch RelayControl.decode(t) {
+            case .waiting?: onStatus(.waiting)
+            case .peerJoined? where !joined:
+                joined = true
+                onStatus(.joined)
+                makePair()
+            case .peerLeft?:
+                shutdown("the other side left", code: RelayCloseCode.normal, failure: false)
+                return
+            default: break  // unknown control frames are ignored
+            }
+            maybeReceiveFromRelay()
+        case let .success(.binary(d)):
+            guard joined, d.count <= RelayBridge.frameMax else {
+                shutdown(joined ? "relay frame too large" : "relay protocol violation (data before peer_joined)", code: RelayCloseCode.normal)
+                return
+            }
+            bytesFromRelay += UInt64(d.count)
+            if let a = accepted {
+                sendToLoopback(d, on: a)
+                maybeReceiveFromRelay()
+            } else {
+                pending.append(d)
+                pendingBytes += d.count
+                if pendingBytes > RelayBridge.bufferMax { shutdown("relay buffer overflow", code: RelayCloseCode.normal); return }
+                maybeReceiveFromRelay()
             }
         }
     }
 
-    private func pumpToRelay(_ a: NWConnection) {
+    private func sendToLoopback(_ d: Data, on a: NWConnection) {
+        let n = d.count
+        toLoopbackBytes += n
+        toLoopbackCount += 1
+        // `a` was started on `queue`, so `.contentProcessed` already executes on `queue`.
+        a.send(content: d, completion: .contentProcessed { [weak self] err in
+            guard let self, !self.closed else { return }
+            self.toLoopbackBytes -= n
+            self.toLoopbackCount -= 1
+            if err != nil { self.shutdown("loopback write failed", code: RelayCloseCode.normal); return }
+            self.maybeReceiveFromRelay()
+        })
+    }
+
+    private func makePair() {
+        guard let sq = sessionQueue else { return }
+        // `LoopbackPair.make` invokes its completion on `bridgeQueue` (`queue`).
+        LoopbackPair.make(sessionQueue: sq, bridgeQueue: queue, peerCheck: peerCheck) { [weak self] r in
+            self?.handlePairResult(r)
+        }
+    }
+
+    private func handlePairResult(_ r: Result<(dialed: NWConnection, accepted: NWConnection), Error>) {
+        let ready = readyCallback
+        readyCallback = nil
+        sessionQueue = nil
+        switch r {
+        case let .failure(e): shutdown("\(e)", code: RelayCloseCode.normal)
+        case let .success((d, a)):
+            guard !closed else { d.cancel(); a.cancel(); return }
+            accepted = a
+            dialed = d
+            // `a` was started on `queue`, so `stateUpdateHandler` already executes on `queue`.
+            a.stateUpdateHandler = { [weak self] st in
+                switch st {
+                case .failed, .cancelled: self?.shutdown("the session closed", code: RelayCloseCode.normal, failure: false)
+                default: break
+                }
+            }
+            let buffered = pending
+            pending = []
+            pendingBytes = 0
+            for p in buffered { sendToLoopback(p, on: a) }
+            maybePumpToRelay()
+            ready?(d)
+            maybeReceiveFromRelay()
+        }
+    }
+
+    private func maybePumpToRelay() {
+        guard !closed, !loopbackReceiving, !loopbackEOF, let a = accepted else { return }
+        guard toRelayBytes < RelayBridge.inFlightBytesMax, toRelayCount < RelayBridge.inFlightCountMax else { return }
+        loopbackReceiving = true
+        // `a` was started on `queue`, so this receive handler already executes on `queue`.
         a.receive(minimumIncompleteLength: 1, maximumLength: RelayBridge.readMax) { [weak self] data, _, complete, err in
+            self?.handleLoopbackReceive(data: data, complete: complete, error: err)
+        }
+    }
+
+    private func handleLoopbackReceive(data: Data?, complete: Bool, error err: NWError?) {
+        loopbackReceiving = false
+        guard !closed else { return }
+        if let data, !data.isEmpty {
+            if complete || err != nil { loopbackEOF = true }
+            sendToRelay(data)
+            if !loopbackEOF { maybePumpToRelay() }
+            return
+        }
+        if complete || err != nil {
+            loopbackEOF = true
+            if toRelayCount == 0 {
+                shutdown("the session closed", code: RelayCloseCode.normal, failure: false)
+            }
+            return
+        }
+        maybePumpToRelay()
+    }
+
+    private func sendToRelay(_ data: Data) {
+        let n = data.count
+        bytesToRelay += UInt64(n)
+        toRelayBytes += n
+        toRelayCount += 1
+        socket.send(.binary(data)) { [weak self] e in
             guard let self else { return }
-            self.queue.async {
+            self.queue.async { [self] in
                 guard !self.closed else { return }
-                if let data, !data.isEmpty {
-                    self.bytesToRelay += UInt64(data.count)
-                    self.socket.send(.binary(data)) { [weak self] e in
-                        guard let self else { return }
-                        self.queue.async {
-                            if e != nil { self.shutdown("relay send failed", code: nil); return }
-                            if complete || err != nil { self.shutdown("the session closed", code: RelayCloseCode.normal, failure: false); return }
-                            self.pumpToRelay(a)
-                        }
-                    }
+                self.toRelayBytes -= n
+                self.toRelayCount -= 1
+                if e != nil { self.shutdown("relay send failed", code: nil); return }
+                if self.loopbackEOF && self.toRelayCount == 0 {
+                    self.shutdown("the session closed", code: RelayCloseCode.normal, failure: false)
                     return
                 }
-                if complete || err != nil { self.shutdown("the session closed", code: RelayCloseCode.normal, failure: false); return }
-                self.pumpToRelay(a)
+                self.maybePumpToRelay()
             }
         }
     }
@@ -340,6 +408,9 @@ public final class RelayBridge: @unchecked Sendable {
         accepted?.cancel()
         dialed?.cancel()
         pending = []
+        pendingBytes = 0
+        readyCallback = nil
+        sessionQueue = nil
         onClosed(reason)
     }
 }

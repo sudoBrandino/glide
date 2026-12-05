@@ -275,18 +275,31 @@ public final class RecordCipher {
     public func seal(_ plaintext: Data) -> Data {
         let box = try! ChaChaPoly.seal(plaintext, using: key, nonce: Noise.nonce(counter))
         counter += 1
-        var w = ByteWriter(capacity: plaintext.count + 20)
-        w.u32(UInt32(box.ciphertext.count + 16))
-        w.bytes(box.ciphertext)
-        w.bytes(box.tag)
-        return w.data
+        let body = box.combined.dropFirst(12)
+        var out = Data(capacity: 4 + body.count)
+        var leLen = UInt32(body.count).littleEndian
+        withUnsafeBytes(of: &leLen) { out.append($0.baseAddress!.assumingMemoryBound(to: UInt8.self), count: 4) }
+        out.append(body)
+        return out
+    }
+
+    /// Encrypts one plaintext into its 4-byte LE length prefix and zero-copy ciphertext+tag slice
+    /// so `SecureChannel.send` can transmit both in one `NWConnection.batch` without copying the body.
+    public func sealParts(_ plaintext: Data) -> (header: Data, body: Data) {
+        let box = try! ChaChaPoly.seal(plaintext, using: key, nonce: Noise.nonce(counter))
+        counter += 1
+        let body = box.combined.dropFirst(12)
+        var leLen = UInt32(body.count).littleEndian
+        let header = withUnsafeBytes(of: &leLen) { Data($0) }
+        return (header, body)
     }
 
     /// `body` is the record body after the length prefix (ciphertext + tag).
     public func open(_ body: Data) throws -> Data {
         guard body.count >= 17 else { throw WireError.truncated }
-        let ct = body.prefix(body.count - 16)
-        let tag = body.suffix(16)
+        let split = body.endIndex - 16
+        let ct = body[body.startIndex ..< split]
+        let tag = body[split ..< body.endIndex]
         do {
             let box = try ChaChaPoly.SealedBox(nonce: Noise.nonce(counter), ciphertext: ct, tag: tag)
             let pt = try ChaChaPoly.open(box, using: key)

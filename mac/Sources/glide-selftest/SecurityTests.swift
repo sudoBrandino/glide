@@ -145,6 +145,15 @@ func transcriptTests(_ path: String) throws {
 
 func wireUnitTests() throws {
     print("handshake framing:")
+    // sealParts (header + body sent as two writes) is byte for byte the same record as seal().
+    let partsKey = SymmetricKey(data: Data((0 ..< 32).map { UInt8($0) }))
+    let whole = RecordCipher(key: partsKey), split = RecordCipher(key: partsKey)
+    let sameRecords = [0, 1, 17, 4096, 300_000].allSatisfy { n in
+        let pt = Data((0 ..< n).map { UInt8(truncatingIfNeeded: $0 &* 7) })
+        let (h, b) = split.sealParts(pt)
+        return whole.seal(pt) == h + b
+    }
+    check(sameRecords && whole.counter == split.counter, "sealParts header + body == seal() (5 sizes, same counters)")
     let cp = GlideHandshake.clientPreamble()
     check(cp.hex == "474c443202000200" + String(repeating: "00", count: 16), "ClientPreamble bytes")
     check(cp.count + 2 + 32 >= GlideHandshake.v1ClientSize, "first flight ≥ 54 bytes (a v1 host fails fast on the magic)")
@@ -271,6 +280,45 @@ func channelTests() throws {
         hostChannel?.send(HostMessage.authResult(.ok).encoded)
         _ = got.wait(timeout: .now() + 3); _ = got.wait(timeout: .now() + 3)
         check(hostGot == ClientMessage.pairConfirm(true).encoded && viewerGot == HostMessage.authResult(.ok).encoded, "records flow both ways after the handshake")
+        // Concurrent senders (video, audio, cursor, pong share one channel): every record must
+        // open in order on the other side, i.e. nonce order == wire order, and arrive intact.
+        let threads = 4, perThread = 40
+        let burstDone = DispatchSemaphore(value: 0)
+        let burstLock = NSLock()
+        var burst: [[Int]] = Array(repeating: [], count: threads)
+        var burstIntact = true, burstCount = 0
+        hostChannel?.maxRecordBytes = RecordCipher.maxRecord
+        var burstClosed: Error?
+        hostChannel?.onClose = { e in burstClosed = e; burstDone.signal() }
+        hostChannel?.onMessage = { d in
+            let b = [UInt8](d)
+            burstLock.lock()
+            if b.count >= 3 {
+                let t = Int(b[0]), i = Int(b[1]) | Int(b[2]) << 8
+                if t < threads { burst[t].append(i) }
+                if b.dropFirst(3).enumerated().contains(where: { $0.element != UInt8(truncatingIfNeeded: $0.offset &+ t &+ i) }) { burstIntact = false }
+            } else { burstIntact = false }
+            burstCount += 1
+            let finished = burstCount == threads * perThread
+            burstLock.unlock()
+            if finished { burstDone.signal() }
+        }
+        DispatchQueue.concurrentPerform(iterations: threads) { t in
+            for i in 0 ..< perThread {
+                let size = (i % 5 == 0) ? 200_000 + i * 997 : 16 + (i * 131) % 4000
+                var p = [UInt8(t), UInt8(i & 0xFF), UInt8(i >> 8)]
+                p.reserveCapacity(size + 3)
+                for k in 0 ..< size { p.append(UInt8(truncatingIfNeeded: k &+ t &+ i)) }
+                vch.send(Data(p))
+            }
+        }
+        _ = burstDone.wait(timeout: .now() + 10)
+        burstLock.lock()
+        let inOrder = burst.allSatisfy { $0 == Array(0 ..< perThread) }
+        check(burstClosed == nil && burstIntact && inOrder && burstCount == threads * perThread,
+              "concurrent senders: \(burstCount) records (some 200 KB) open in order, intact")
+        burstLock.unlock()
+        hostChannel?.onClose = nil
         // Pre-auth record cap: the host drops a peer that sends a record over its limit.
         var hostClosedWith: Error?
         hostChannel?.maxRecordBytes = 64

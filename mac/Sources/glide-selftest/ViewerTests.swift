@@ -19,6 +19,23 @@ func viewerTests() throws {
     try viewerMessageTests()
     viewerPointerTests()
     viewerScrollTests()
+    viewerAnnexBTests()
+    // Modifiers already down when the window becomes key (⌘ after ⌘Tab, right Shift): taken
+    // per key (not from NSEvent.modifierFlags, which has no left/right bits), fed to the filter
+    // as presses; the later real releases (flags without device bits) leave nothing held.
+    let physicallyDown: Set<UInt16> = [0x3C, 0x37]
+    let heldCodes = MacKeymap.modifiersDown { physicallyDown.contains($0) }
+    var heldFilter = ShortcutKeyFilter()
+    var heldOut: [ShortcutKeyFilter.Output] = []
+    for c in heldCodes { heldOut += heldFilter.modifier(c, down: true) }
+    heldOut += heldFilter.modifier(0x37, down: true)  // a late press event for a key already sent: ignored
+    for (code, flags) in [(UInt16(0x37), UInt64(0x20000)), (UInt16(0x3C), UInt64(0))] {
+        if let down = MacKeymap.modifierIsDown(keyCode: code, flags: flags) { heldOut += heldFilter.modifier(code, down: down) }
+    }
+    var stillDown = Set<UInt16>()
+    for case let .send(code, down) in heldOut { if down { stillDown.insert(code) } else { stillDown.remove(code) } }
+    check(Set(heldCodes) == physicallyDown && heldOut.count == 4 && stillDown.isEmpty,
+          "viewer: modifiers held on focus reach the PC once, only the side held, and release cleanly \(heldOut)")
     var b = ReconnectBackoff()
     let delays = (0..<7).map { _ in Int(b.next()) }
     b.reset()
@@ -424,4 +441,47 @@ private func viewerSettingsTests() throws {
     let back = try JSONDecoder().decode(ViewerConfig.self, from: try JSONEncoder().encode(c))
     check(back.startFullScreen && !back.remapModifiers, "settings: startFullScreen / remapModifiers round trip")
     check((try? JSONDecoder().decode(ViewerConfig.self, from: Data("{\"startFullScreen\":1}".utf8))) == nil, "settings: wrong type refused")
+}
+
+/// AnnexB.forEachNAL (the viewer's zero-copy NAL scanner) against the straightforward splitter it
+/// replaced, on hand-made streams and on random ones biased toward 0x00 / 0x01 bytes.
+private func viewerAnnexBTests() {
+    func reference(_ b: [UInt8]) -> [Range<Int>] {
+        var out: [Range<Int>] = []
+        var i = 0, start = -1
+        while i + 3 <= b.count {
+            if b[i] == 0, b[i + 1] == 0, b[i + 2] == 1 || (i + 3 < b.count && b[i + 2] == 0 && b[i + 3] == 1) {
+                let sc = b[i + 2] == 1 ? 3 : 4
+                if start >= 0, start < i { out.append(start ..< i) }
+                i += sc
+                start = i
+            } else {
+                i += 1
+            }
+        }
+        if start >= 0, start < b.count { out.append(start ..< b.count) }
+        return out
+    }
+    let au: [UInt8] = [0, 0, 0, 1, 0x40, 1, 2, 0, 0, 1, 0x42, 9, 0, 0, 0, 1, 0x26, 0xAA, 0, 0, 3, 0xBB]
+    check(AnnexB.nalRanges(Data(au)) == [4 ..< 7, 10 ..< 12, 16 ..< 22], "annex-b: 4- and 3-byte start codes, emulation bytes kept")
+    check(AnnexB.nalRanges(Data([0, 0, 0, 1, 0, 0, 1, 5])) == [7 ..< 8] && AnnexB.nalRanges(Data([1, 2])).isEmpty
+          && AnnexB.nalRanges(Data()).isEmpty, "annex-b: empty NALs skipped, short input")
+    // A slice with a nonzero startIndex: ranges are relative to the slice.
+    let padded = Data([9, 9, 9] + au)
+    check(AnnexB.nalRanges(padded.dropFirst(3)) == AnnexB.nalRanges(Data(au)), "annex-b: Data slice scanned from its start")
+    var rng = SystemRandomNumberGenerator()
+    var same = true
+    for _ in 0 ..< 3000 {
+        let n = Int.random(in: 0 ... 64, using: &rng)
+        let b = (0 ..< n).map { _ -> UInt8 in
+            switch Int.random(in: 0 ..< 10, using: &rng) {
+            case 0 ..< 5: return 0
+            case 5 ..< 7: return 1
+            case 7: return 2
+            default: return UInt8.random(in: 0 ... 255, using: &rng)
+            }
+        }
+        if AnnexB.nalRanges(Data(b)) != reference(b) { same = false; print("    mismatch: \(b)"); break }
+    }
+    check(same, "annex-b: 3000 random streams split exactly like the reference splitter")
 }

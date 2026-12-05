@@ -127,6 +127,70 @@ func fileTests(vectorsDir: URL) throws {
     do { try inc2.end(index: 0, sha256: Data(SHA256.hash(data: Data("good".utf8)))) } catch let f as FileFailure { verr = f.status }
     check(verr == FileStatus.verify && listAll(root2).isEmpty, "incoming: SHA-256 mismatch rejected, nothing left")
 
+    // Temp names: random part, retried on EEXIST; a temp file that isn't ours is never removed.
+    let root4 = tempDir("tmpname")
+    defer { try? FileManager.default.removeItem(at: root4) }
+    let theirs = root4.appendingPathComponent(String(format: ".glide-%08x-0-%016llx.part", 4, UInt64(0)))
+    try Data("theirs".utf8).write(to: theirs)
+    let inc4 = try FileIncoming(id: 4, root: root4, entries: [e("f.txt", 2)], rel: [["f.txt"]])
+    inc4.tempToken = { 0 }
+    check((try? inc4.chunk(index: 0, offset: 0, data: Data("hi".utf8))) == nil, "temp name: every try taken -> the file fails")
+    inc4.abort()
+    check((try? Data(contentsOf: theirs)) == Data("theirs".utf8), "temp name: abort after a failed create leaves the other .part alone")
+    var tokens: [UInt64] = [0, 1]
+    inc4.tempToken = { tokens.isEmpty ? 2 : tokens.removeFirst() }
+    try inc4.chunk(index: 0, offset: 0, data: Data("hi".utf8))
+    try inc4.end(index: 0, sha256: Data(SHA256.hash(data: Data("hi".utf8))))
+    check((try? Data(contentsOf: root4.appendingPathComponent("f.txt"))) == Data("hi".utf8) && (try? Data(contentsOf: theirs)) == Data("theirs".utf8)
+          && tokens.isEmpty, "temp name: EEXIST retried with new random bits, saved")
+    check(Quarantine.read(root4.appendingPathComponent("f.txt").path)?.hasPrefix("0081;") == true, "incoming: file quarantined through its descriptor before the rename")
+    // Stale temp files from a dead transfer are swept when receiving starts.
+    let root5 = tempDir("sweep")
+    defer { try? FileManager.default.removeItem(at: root5) }
+    let old = Date().addingTimeInterval(-7200)
+    let stale = root5.appendingPathComponent(".glide-00000009-0-00000000000000ab.part"), fresh = root5.appendingPathComponent(".glide-0000000a-0-00000000000000ab.part")
+    let legacy = root5.appendingPathComponent(".glide-0000000c-12.part"), notOurs = root5.appendingPathComponent(".glide-my-notes.part")
+    let other = root5.appendingPathComponent("keep.part"), link = root5.appendingPathComponent(".glide-0000000b-0-00000000000000ab.part")
+    let target = root5.appendingPathComponent("target.txt")
+    for u in [stale, fresh, legacy, notOurs, other, target] { try Data("x".utf8).write(to: u) }
+    try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
+    for u in [stale, legacy, notOurs, other, target] { try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: u.path) }
+    var ltv = [timeval(tv_sec: Int(old.timeIntervalSince1970), tv_usec: 0), timeval(tv_sec: Int(old.timeIntervalSince1970), tv_usec: 0)]
+    _ = lutimes(link.path, &ltv)
+    _ = try FileIncoming(id: 5, root: root5, entries: [e("g", 0)], rel: [["g"]])
+    let left = Set((try? FileManager.default.contentsOfDirectory(atPath: root5.path)) ?? [])
+    check(left == [fresh.lastPathComponent, notOurs.lastPathComponent, other.lastPathComponent, link.lastPathComponent, target.lastPathComponent],
+          "sweep: only our stale regular temp files go, legacy names too (fresh, other names, symlinks stay) \(left.sorted())")
+
+    // A symlinked download folder (the user's choice) works, top-level files and folders.
+    let realDl = tempDir("realdl"), linkDl = tempDir("linkdl").appendingPathComponent("Downloads")
+    defer { try? FileManager.default.removeItem(at: realDl); try? FileManager.default.removeItem(at: linkDl.deletingLastPathComponent()) }
+    try FileManager.default.createSymbolicLink(atPath: linkDl.path, withDestinationPath: realDl.path)
+    let inc6 = try FileIncoming(id: 6, root: linkDl, entries: [e("top.txt", 1), e("Dir/in.txt", 1)], rel: [["top.txt"], ["Dir", "in.txt"]])
+    for i in 0 ..< 2 {
+        try inc6.chunk(index: UInt32(i), offset: 0, data: Data("y".utf8))
+        try inc6.end(index: UInt32(i), sha256: Data(SHA256.hash(data: Data("y".utf8))))
+    }
+    try inc6.syncToDisk()
+    check(FileManager.default.fileExists(atPath: realDl.appendingPathComponent("top.txt").path)
+          && FileManager.default.fileExists(atPath: realDl.appendingPathComponent("Dir/in.txt").path), "incoming: symlinked download folder works")
+
+    // Durability before Done: one volume flush; where unsupported, each file is flushed instead.
+    var volumeSyncs = 0
+    inc6.syncVolume = { _ in volumeSyncs += 1; errno = ENOTSUP; return -1 }
+    try inc6.syncToDisk()
+    check(volumeSyncs == 1, "incoming: no volume flush -> every completed file flushed (no error)")
+
+    // An injected quarantine hook sees folders and files (files at their temp name, before the rename).
+    let root7 = tempDir("markhook")
+    defer { try? FileManager.default.removeItem(at: root7) }
+    var marked: [String] = []
+    let inc7 = try FileIncoming(id: 7, root: root7, entries: [e("A/b.txt", 1)], rel: [["A", "b.txt"]], mark: { marked.append(($0 as NSString).lastPathComponent) })
+    try inc7.chunk(index: 0, offset: 0, data: Data("z".utf8))
+    try inc7.end(index: 0, sha256: Data(SHA256.hash(data: Data("z".utf8))))
+    check(marked.count == 2 && marked[0] == "A" && marked[1].hasPrefix(".glide-") && Quarantine.read(root7.appendingPathComponent("A/b.txt").path) == nil,
+          "incoming: injected mark hook used for folders and files \(marked)")
+
     // Hostile modification times are ignored, never fatal.
     check([Int64.max, Int64.min, -1, 0, FileTimes.maxMs + 1].allSatisfy { FileTimes.split($0) == nil }
           && FileTimes.split(1_700_000_000_123)! == (1_700_000_000, 123_000) && FileTimes.split(FileTimes.maxMs) != nil, "mtime range check")
@@ -222,4 +286,57 @@ func engineLoopback() throws {
           "engine: cancelled transfer leaves no partial file")
     check(!host.busy && !viewer.busy, "engine: idle after cancel")
     host.stop(); viewer.stop()
+
+    // A receiver that stops acknowledging: the send times out instead of hanging.
+    let h2 = FileTransferEngine(config: .init(downloadDir: base.appendingPathComponent("h2"), hostRole: true))
+    let v2 = FileTransferEngine(config: .init(downloadDir: base.appendingPathComponent("v2"), hostRole: false))
+    h2.stallTimeout = 0.3
+    h2.send = { m, _ in v2.handle(try! FileMessage.decode(HostMessage.file(m).encoded)) }
+    v2.send = { m, _ in if case .ack = m { return }; h2.handle(try! FileMessage.decode(ClientMessage.file(m).encoded)) }
+    var h2Events: [FileTransferEngine.Event] = []
+    h2.onEvent = { e in events.sync { h2Events.append(e) } }
+    h2.handle(.caps(flags: 3, maxTotalBytes: 8 << 30, maxFiles: 10000))
+    h2.sendItems([src.appendingPathComponent("huge.bin")])
+    check(waitFor("stall timeout") { h2Events.contains { if case let .failed(t) = $0 { return t.contains("stopped acknowledging") }; return false } },
+          "engine: a receiver that stops acknowledging times the send out")
+    h2.stop(); v2.stop()
+
+    // A receiver that over-acknowledges once (more than was sent), then goes silent: the bogus
+    // ack can't make outstanding data look acknowledged, so the send still times out.
+    let h4 = FileTransferEngine(config: .init(downloadDir: base.appendingPathComponent("h4"), hostRole: true))
+    let v4 = FileTransferEngine(config: .init(downloadDir: base.appendingPathComponent("v4"), hostRole: false))
+    h4.stallTimeout = 0.3
+    var overAcked = false
+    h4.send = { m, _ in v4.handle(try! FileMessage.decode(HostMessage.file(m).encoded)) }
+    v4.send = { m, _ in
+        switch m {
+        case let .ack(id, _): if !overAcked { overAcked = true; h4.handle(.ack(id: id, bytes: .max)) }
+        case .done: break
+        default: h4.handle(try! FileMessage.decode(ClientMessage.file(m).encoded))
+        }
+    }
+    var h4Events: [FileTransferEngine.Event] = []
+    h4.onEvent = { e in events.sync { h4Events.append(e) } }
+    h4.handle(.caps(flags: 3, maxTotalBytes: 8 << 30, maxFiles: 10000))
+    h4.sendItems([src.appendingPathComponent("huge.bin")])
+    check(waitFor("over-ack stall") { h4Events.contains { if case let .failed(t) = $0 { return t.contains("stopped acknowledging") }; return false } },
+          "engine: an over-acknowledgement doesn't hide a stalled receiver")
+    h4.stop(); v4.stop()
+
+    // A pause on our side (video backlog) longer than the stall timeout, nothing unacknowledged:
+    // not a stall.
+    let h3 = FileTransferEngine(config: .init(downloadDir: base.appendingPathComponent("h3"), hostRole: true))
+    let v3 = FileTransferEngine(config: .init(downloadDir: base.appendingPathComponent("v3"), hostRole: false))
+    h3.stallTimeout = 0.2
+    h3.send = { m, _ in v3.handle(try! FileMessage.decode(HostMessage.file(m).encoded)) }
+    v3.send = { m, _ in h3.handle(try! FileMessage.decode(ClientMessage.file(m).encoded)) }
+    let pauseUntil = Date().addingTimeInterval(0.7)
+    h3.canSendBulk = { Date() >= pauseUntil }
+    var h3Events: [FileTransferEngine.Event] = []
+    h3.onEvent = { e in events.sync { h3Events.append(e) } }
+    h3.handle(.caps(flags: 3, maxTotalBytes: 8 << 30, maxFiles: 10000))
+    h3.sendItems([src.appendingPathComponent("Album/nested/small.txt")])
+    check(waitFor("paused send") { h3Events.contains(where: isSent) || h3Events.contains(where: isFailed) } && h3Events.contains(where: isSent),
+          "engine: a local backlog pause longer than the stall timeout doesn't fail the send")
+    h3.stop(); v3.stop()
 }

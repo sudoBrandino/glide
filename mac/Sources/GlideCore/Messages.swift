@@ -113,8 +113,20 @@ public enum FileMessage: Equatable, Sendable {
     }
 
     public var encoded: Data {
-        var w: ByteWriter
-        if case let .chunk(_, _, _, data) = self { w = ByteWriter(capacity: data.count + 17) } else { w = ByteWriter() }
+        let cap: Int
+        switch self {
+        case .caps: cap = 17
+        case let .offer(_, _, files): cap = 17 + files.reduce(0) { $0 + 18 + min($1.path.utf8.count, Int(UInt16.max)) }
+        case let .answer(_, _, d): cap = 8 + min(d.utf8.count, Int(UInt16.max))
+        case let .chunk(_, _, _, data): cap = 17 + data.count
+        case let .end(_, _, sha): cap = 9 + sha.count
+        case .ack: cap = 13
+        case let .cancel(_, _, d): cap = 8 + min(d.utf8.count, Int(UInt16.max))
+        case .done: cap = 9
+        case .pull: cap = 1
+        case let .pullResult(_, d): cap = 4 + min(d.utf8.count, Int(UInt16.max))
+        }
+        var w = ByteWriter(capacity: cap)
         write(&w)
         return w.data
     }
@@ -134,7 +146,7 @@ public enum FileMessage: Equatable, Sendable {
             }
             return .offer(id: id, totalBytes: total, files: files)
         case 0x72: return .answer(id: try r.u32(), status: try r.u8(), detail: try r.str())
-        case 0x73: return .chunk(id: try r.u32(), index: try r.u32(), offset: try r.u64(), data: r.rest())
+        case 0x73: return .chunk(id: try r.u32(), index: try r.u32(), offset: try r.u64(), data: r.restSlice())
         case 0x74: return .end(id: try r.u32(), index: try r.u32(), sha256: try r.bytes(32))
         case 0x75: return .ack(id: try r.u32(), bytes: try r.u64())
         case 0x76: return .cancel(id: try r.u32(), reason: try r.u8(), detail: try r.str())
@@ -176,10 +188,15 @@ public struct ClipboardData: Equatable, Sendable {
     /// Sum of item payload lengths (what the 16 MiB limit applies to).
     public var payloadBytes: Int { (text?.utf8.count ?? 0) + (png?.count ?? 0) }
 
+    /// Exact wire byte length of this ClipboardData payload (without the 1-byte message type).
+    var encodedSize: Int {
+        5 + (text.map { 5 + $0.utf8.count } ?? 0) + (png.map { 5 + $0.count } ?? 0)
+    }
+
     func write(_ w: inout ByteWriter) {
         w.u32(seq)
         w.u8(UInt8((text != nil ? 1 : 0) + (png != nil ? 1 : 0)))
-        if let text { let b = Data(text.utf8); w.u8(Self.formatText); w.u32(UInt32(b.count)); w.bytes(b) }
+        if let text { w.u8(Self.formatText); w.u32(UInt32(text.utf8.count)); w.utf8(text) }
         if let png { w.u8(Self.formatPNG); w.u32(UInt32(png.count)); w.bytes(png) }
     }
 
@@ -310,40 +327,64 @@ public enum ClientMessage {
     case keyExtra(KeyExtra)
 
     public var encoded: Data {
-        var w = ByteWriter()
         switch self {
-        case let .hello(version, caps, vw, vh, mode, fps, name):
-            w.u8(0x01); w.u16(version); w.u32(caps.rawValue); w.u16(vw); w.u16(vh); w.u8(mode.rawValue); w.u8(fps); w.str(name)
-        case let .mouseMove(x, y): w.u8(0x10); w.f32(x); w.f32(y)
-        case let .mouseButton(b, d): w.u8(0x11); w.u8(b); w.u8(d ? 1 : 0)
-        case let .mouseWheel(dx, dy): w.u8(0x12); w.f32(dx); w.f32(dy)
-        case let .key(u, d): w.u8(0x13); w.u16(u); w.u8(d ? 1 : 0)
-        case .releaseAll: w.u8(0x14)
-        case let .viewSize(vw, vh): w.u8(0x15); w.u16(vw); w.u16(vh)
-        case .requestKeyframe: w.u8(0x20)
-        case let .setMode(m, br, fps): w.u8(0x21); w.u8(m.rawValue); w.u32(br); w.u8(fps)
-        case let .ping(t): w.u8(0x30); w.u64(t)
-        case let .clipboard(c): w = ByteWriter(capacity: c.payloadBytes + 32); w.u8(0x50); c.write(&w)
-        case let .audioEnable(on): w.u8(0x62); w.u8(on ? 1 : 0)
-        case let .pairConfirm(ok): w.u8(0x0A); w.u8(ok ? 1 : 0)
         case let .file(m): return m.encoded
-        case let .latencyEnable(f): w.u8(0x80); w.u8(f)
+        case let .clipboard(c):
+            var w = ByteWriter(capacity: 1 + c.encodedSize)
+            w.u8(0x50); c.write(&w)
+            return w.data
+        case let .hello(version, caps, vw, vh, mode, fps, name):
+            var w = ByteWriter(capacity: 15 + min(name.utf8.count, Int(UInt16.max)))
+            w.u8(0x01); w.u16(version); w.u32(caps.rawValue); w.u16(vw); w.u16(vh); w.u8(mode.rawValue); w.u8(fps); w.str(name)
+            return w.data
+        case let .mouseMove(x, y):
+            var w = ByteWriter(capacity: 9); w.u8(0x10); w.f32(x); w.f32(y); return w.data
+        case let .mouseButton(b, d):
+            var w = ByteWriter(capacity: 3); w.u8(0x11); w.u8(b); w.u8(d ? 1 : 0); return w.data
+        case let .mouseWheel(dx, dy):
+            var w = ByteWriter(capacity: 9); w.u8(0x12); w.f32(dx); w.f32(dy); return w.data
+        case let .key(u, d):
+            var w = ByteWriter(capacity: 4); w.u8(0x13); w.u16(u); w.u8(d ? 1 : 0); return w.data
+        case .releaseAll:
+            var w = ByteWriter(capacity: 1); w.u8(0x14); return w.data
+        case let .viewSize(vw, vh):
+            var w = ByteWriter(capacity: 5); w.u8(0x15); w.u16(vw); w.u16(vh); return w.data
+        case .requestKeyframe:
+            var w = ByteWriter(capacity: 1); w.u8(0x20); return w.data
+        case let .setMode(m, br, fps):
+            var w = ByteWriter(capacity: 7); w.u8(0x21); w.u8(m.rawValue); w.u32(br); w.u8(fps); return w.data
+        case let .ping(t):
+            var w = ByteWriter(capacity: 9); w.u8(0x30); w.u64(t); return w.data
+        case let .audioEnable(on):
+            var w = ByteWriter(capacity: 2); w.u8(0x62); w.u8(on ? 1 : 0); return w.data
+        case let .pairConfirm(ok):
+            var w = ByteWriter(capacity: 2); w.u8(0x0A); w.u8(ok ? 1 : 0); return w.data
+        case let .latencyEnable(f):
+            var w = ByteWriter(capacity: 2); w.u8(0x80); w.u8(f); return w.data
         case let .latencyReport(r):
+            var w = ByteWriter(capacity: 36)
             w.u8(0x82); w.u16(r.samples); w.u8(r.flags)
-            for v in [r.hostUs, r.networkUs, r.queueUs, r.decodeUs, r.renderUs, r.scanoutUs, r.totalUs, r.groundTruthUs] { w.u32(v) }
-        case let .setDisplayPreference(m): w.u8(0x16); w.u8(m)
-        case let .selectDisplay(id): w.u8(0x1A); w.u32(id)
-        case let .scroll(precise, dx, dy): w.u8(0x17); w.u8(precise ? 1 : 0); w.f32(dx); w.f32(dy)
-        case let .mouseDelta(dx, dy): w.u8(0x18); w.u16(UInt16(bitPattern: dx)); w.u16(UInt16(bitPattern: dy))
+            w.u32(r.hostUs); w.u32(r.networkUs); w.u32(r.queueUs); w.u32(r.decodeUs)
+            w.u32(r.renderUs); w.u32(r.scanoutUs); w.u32(r.totalUs); w.u32(r.groundTruthUs)
+            return w.data
+        case let .setDisplayPreference(m):
+            var w = ByteWriter(capacity: 2); w.u8(0x16); w.u8(m); return w.data
+        case let .selectDisplay(id):
+            var w = ByteWriter(capacity: 5); w.u8(0x1A); w.u32(id); return w.data
+        case let .scroll(precise, dx, dy):
+            var w = ByteWriter(capacity: 10); w.u8(0x17); w.u8(precise ? 1 : 0); w.f32(dx); w.f32(dy); return w.data
+        case let .mouseDelta(dx, dy):
+            var w = ByteWriter(capacity: 5); w.u8(0x18); w.u16(UInt16(bitPattern: dx)); w.u16(UInt16(bitPattern: dy)); return w.data
         case let .keyExtra(k):
+            var w = ByteWriter(capacity: 5)
             w.u8(0x19)
             switch k {
             case let .lockState(l): w.u8(0); w.u8(l)
             case let .consumerKey(u, d): w.u8(1); w.u16(u); w.u8(d ? 1 : 0)
             case let .unknown(kind): w.u8(kind)
             }
+            return w.data
         }
-        return w.data
     }
 
     /// Largest |MouseWheel| delta accepted, in notches (PROTOCOL.md §3). Real viewers send a few.
@@ -434,16 +475,10 @@ public enum HostMessage {
     case inputCaps(InputCaps)
 
     public var encoded: Data {
-        var w = ByteWriter()
         switch self {
-        case let .authResult(c): w.u8(0x08); w.u8(c.rawValue)
-        case let .pairReveal(n): w.u8(0x09); w.bytes(n)
-        case let .serverHello(v, name, cfg): w.u8(0x02); w.u16(v); w.str(name); cfg.write(&w)
-        case let .videoConfig(cfg): w.u8(0x03); cfg.write(&w)
-        case let .sharpLayerConfig(cfg): w.u8(0x04); cfg.write(&w)
-        case let .pong(c, h): w.u8(0x31); w.u64(c); w.u64(h)
         case let .videoFrame(id, t, key, refresh, sharp, rects, data):
-            w = ByteWriter(capacity: data.count + 16 + (rects?.count ?? 0) * 8)
+            let cap = 14 + (rects.map { 2 + $0.count * 8 } ?? 0) + data.count
+            var w = ByteWriter(capacity: cap)
             let flags: UInt8 = (key ? 1 : 0) | (refresh ? 2 : 0) | (sharp ? 4 : 0) | (rects != nil ? 8 : 0)
             w.u8(0x40); w.u32(id); w.u64(t); w.u8(flags)
             if let rects {
@@ -451,29 +486,57 @@ public enum HostMessage {
                 for r in rects { w.u16(r.x); w.u16(r.y); w.u16(r.w); w.u16(r.h) }
             }
             w.bytes(data)
-        case let .cursorPos(x, y, vis): w.u8(0x41); w.f32(x); w.f32(y); w.u8(vis ? 1 : 0)
-        case let .cursorShape(id, cw, ch, hx, hy, bgra):
-            w = ByteWriter(capacity: bgra.count + 16)
-            w.u8(0x42); w.u32(id); w.u16(cw); w.u16(ch); w.u16(hx); w.u16(hy); w.bytes(bgra)
-        case let .cursorShapeRef(id): w.u8(0x43); w.u32(id)
-        case let .clipboard(c): w = ByteWriter(capacity: c.payloadBytes + 32); w.u8(0x50); c.write(&w)
-        case let .clipboardCaps(f, m): w.u8(0x51); w.u32(f); w.u32(m)
-        case let .audioConfig(c): w.u8(0x60); c.write(&w)
+            return w.data
         case let .audioFrame(seq, t, pcm):
-            w = ByteWriter(capacity: pcm.count + 13)
+            var w = ByteWriter(capacity: 13 + pcm.count)
             w.u8(0x61); w.u32(seq); w.u64(t); w.bytes(pcm)
-        case let .file(m): return m.encoded
-        case let .frameTiming(ft): w.u8(0x81); ft.write(&w)
-        case let .displayInfo(p, mw, mh, hi): w.u8(0x05); w.u8(p); w.u16(mw); w.u16(mh); w.u8(hi ? 1 : 0)
+            return w.data
+        case let .file(m):
+            return m.encoded
+        case let .cursorPos(x, y, vis):
+            var w = ByteWriter(capacity: 10); w.u8(0x41); w.f32(x); w.f32(y); w.u8(vis ? 1 : 0); return w.data
+        case let .cursorShape(id, cw, ch, hx, hy, bgra):
+            var w = ByteWriter(capacity: 13 + bgra.count)
+            w.u8(0x42); w.u32(id); w.u16(cw); w.u16(ch); w.u16(hx); w.u16(hy); w.bytes(bgra)
+            return w.data
+        case let .cursorShapeRef(id):
+            var w = ByteWriter(capacity: 5); w.u8(0x43); w.u32(id); return w.data
+        case let .pong(c, h):
+            var w = ByteWriter(capacity: 17); w.u8(0x31); w.u64(c); w.u64(h); return w.data
+        case let .frameTiming(ft):
+            var w = ByteWriter(capacity: 34); w.u8(0x81); ft.write(&w); return w.data
+        case let .clipboard(c):
+            var w = ByteWriter(capacity: 1 + c.encodedSize); w.u8(0x50); c.write(&w); return w.data
+        case let .authResult(c):
+            var w = ByteWriter(capacity: 2); w.u8(0x08); w.u8(c.rawValue); return w.data
+        case let .pairReveal(n):
+            var w = ByteWriter(capacity: 1 + n.count); w.u8(0x09); w.bytes(n); return w.data
+        case let .serverHello(v, name, cfg):
+            var w = ByteWriter(capacity: 16 + min(name.utf8.count, Int(UInt16.max)))
+            w.u8(0x02); w.u16(v); w.str(name); cfg.write(&w)
+            return w.data
+        case let .videoConfig(cfg):
+            var w = ByteWriter(capacity: 12); w.u8(0x03); cfg.write(&w); return w.data
+        case let .sharpLayerConfig(cfg):
+            var w = ByteWriter(capacity: 12); w.u8(0x04); cfg.write(&w); return w.data
+        case let .clipboardCaps(f, m):
+            var w = ByteWriter(capacity: 9); w.u8(0x51); w.u32(f); w.u32(m); return w.data
+        case let .audioConfig(c):
+            var w = ByteWriter(capacity: 9); w.u8(0x60); c.write(&w); return w.data
+        case let .displayInfo(p, mw, mh, hi):
+            var w = ByteWriter(capacity: 7); w.u8(0x05); w.u8(p); w.u16(mw); w.u16(mh); w.u8(hi ? 1 : 0); return w.data
         case let .displayList(streamed, selected, ds):
-            w.u8(0x06); w.u32(streamed); w.u32(selected)
             let list = ds.prefix(255)
+            var w = ByteWriter(capacity: 10 + list.count * 32)
+            w.u8(0x06); w.u32(streamed); w.u32(selected)
             w.u8(UInt8(list.count))
             for d in list { d.write(&w) }
-        case let .displayChanged(id, reason, requested): w.u8(0x07); w.u32(id); w.u8(reason); w.u32(requested)
-        case let .inputCaps(c): w.u8(0x44); w.u32(c.rawValue)
+            return w.data
+        case let .displayChanged(id, reason, requested):
+            var w = ByteWriter(capacity: 10); w.u8(0x07); w.u32(id); w.u8(reason); w.u32(requested); return w.data
+        case let .inputCaps(c):
+            var w = ByteWriter(capacity: 5); w.u8(0x44); w.u32(c.rawValue); return w.data
         }
-        return w.data
     }
 
     public static func decode(_ d: Data) throws -> HostMessage {
@@ -493,9 +556,13 @@ public enum HostMessage {
             var rects: [FrameRect]?
             if flags & 8 != 0 {
                 let n = Int(try r.u16())
-                rects = try (0..<n).map { _ in FrameRect(x: try r.u16(), y: try r.u16(), w: try r.u16(), h: try r.u16()) }
+                guard n <= r.remaining / 8 else { throw WireError.truncated }
+                var arr: [FrameRect] = []
+                arr.reserveCapacity(n)
+                for _ in 0..<n { arr.append(FrameRect(x: try r.u16(), y: try r.u16(), w: try r.u16(), h: try r.u16())) }
+                rects = arr
             }
-            return .videoFrame(frameId: id, captureTimeUs: ts, keyframe: flags & 1 != 0, refresh: flags & 2 != 0, sharp: flags & 4 != 0, rects: rects, data: r.rest())
+            return .videoFrame(frameId: id, captureTimeUs: ts, keyframe: flags & 1 != 0, refresh: flags & 2 != 0, sharp: flags & 4 != 0, rects: rects, data: r.restSlice())
         case 0x41: return .cursorPos(x: try r.f32(), y: try r.f32(), visible: try r.u8() != 0)
         case 0x42:
             let id = try r.u32(), cw = try r.u16(), ch = try r.u16(), hx = try r.u16(), hy = try r.u16()
@@ -504,7 +571,7 @@ public enum HostMessage {
         case 0x50: return .clipboard(try ClipboardData.read(&r))
         case 0x51: return .clipboardCaps(formats: try r.u32(), maxBytes: try r.u32())
         case 0x60: return .audioConfig(try AudioConfig.read(&r))
-        case 0x61: return .audioFrame(seq: try r.u32(), captureTimeUs: try r.u64(), pcm: r.rest())
+        case 0x61: return .audioFrame(seq: try r.u32(), captureTimeUs: try r.u64(), pcm: r.restSlice())
         case 0x70...0x79: return .file(try FileMessage.read(type: t, &r))
         case 0x81: return .frameTiming(try FrameTiming.read(&r))
         case 0x05: return .displayInfo(preference: try r.u8(), modeW: try r.u16(), modeH: try r.u16(), hidpi: try r.u8() != 0)
