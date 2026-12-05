@@ -584,9 +584,9 @@ fn modifier_held() -> bool {
     [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0)
 }
 
-/// Keys go to the Mac (connected, keyboard not released).
+/// Keys go to the Mac (connected, keyboard not released, and not a view-only managed session).
 fn forwarding() -> bool {
-    connected() && !STATE.with(|s| s.borrow().kb_released)
+    connected() && !STATE.with(|s| s.borrow().kb_released) && super::managed::keyboard_control()
 }
 
 fn connected() -> bool {
@@ -1256,8 +1256,13 @@ fn release_all(hwnd: HWND) {
 
 /// Translate one key event (from the LL hook or WM_KEY*). Returns true if consumed.
 fn handle_key(hwnd: HWND, vk: u32, scan: u32, extended: bool, down: bool) -> bool {
-    // AltGr produces a fake LCtrl with scancode 0x21D: drop it (RAlt is sent on its own).
+    // AltGr produces a fake LCtrl with scancode 0x21D: drop it (RAlt is sent on its own). The
+    // fallback path (WM_KEYDOWN) can't see that bit and sends the fake down as a real LCtrl; if
+    // the up then arrives through the hook, release that LCtrl instead of leaving it stuck.
     if scan & 0x200 != 0 {
+        if !down && STATE.with(|s| s.borrow().keys.down.contains(&hid::HID_LCTRL)) {
+            return handle_key(hwnd, VK_LCONTROL.0 as u32, 0x1D, false, false);
+        }
         return true;
     }
     // Paused (Disconnected, e.g. started at sign-in): a plain Enter connects. Nothing is forwarded
@@ -1290,8 +1295,7 @@ fn handle_key(hwnd: HWND, vk: u32, scan: u32, extended: bool, down: bool) -> boo
     }
     let sc = (scan & 0xFF) as u16 | if extended { hid::EXT } else { 0 };
     let usage = match (input::keypad_nav(sc, vk), VIRTUAL_KEY(vk as u16)) {
-        // Num Lock off: keypad keys are navigation keys (keypad 5 does nothing).
-        (Some(0), _) => return forwarding(),
+        // Num Lock off: keypad keys are navigation keys (keypad 5 does nothing: usage 0).
         (Some(u), _) => Some(u),
         (None, VK_PAUSE) => Some(hid::HID_PAUSE),
         (None, VK_NUMLOCK) => Some(hid::HID_NUMLOCK),
@@ -1314,7 +1318,7 @@ fn handle_key(hwnd: HWND, vk: u32, scan: u32, extended: bool, down: bool) -> boo
         locks_local: host_has(protocol::INPUT_CAPS_LOCKS),
     };
     // Matched on physical keys; a hotkey's action runs later on the UI thread (we may be in the LL hook).
-    match STATE.with(|s| s.borrow_mut().keys.on_key(usage, down, ctx)) {
+    match STATE.with(|s| s.borrow_mut().keys.on_key(sc, usage, down, ctx)) {
         KeyOutcome::Hotkey(a) => {
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY, WPARAM(a as usize), LPARAM(0));
@@ -1462,7 +1466,8 @@ unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
             let ours = ctx.shared.hwnd.load(Ordering::Relaxed);
             let fg = GetForegroundWindow();
             // While a Glide menu is open, keys navigate the menu (not the Mac).
-            if fg.0 as isize == ours && ours != 0 && !MENU_OPEN.load(Ordering::Relaxed) {
+            // View-only managed session: keys stay with Windows (hotkeys still reach the window).
+            if fg.0 as isize == ours && ours != 0 && !MENU_OPEN.load(Ordering::Relaxed) && super::managed::keyboard_control() {
                 let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
                 let msg = wparam.0 as u32;
                 let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -1508,6 +1513,8 @@ fn set_focus_state(hwnd: HWND, active: bool) {
 }
 
 fn install_hook() {
+    // Installed during a view-only managed session too: `ll_keyboard` lets every key through
+    // then, and capture resumes by itself when the session ends.
     if STATE.with(|s| s.borrow().hook.is_some()) {
         return;
     }
@@ -2831,8 +2838,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let sc = hid::scancode_from_lparam(lparam.0);
             if handle_key(hwnd, wparam.0 as u32, (sc & 0xFF) as u32, sc & hid::EXT != 0, down) {
-                // The hook would have consumed this key: it is gone (Windows removed it).
-                if down && !MENU_OPEN.load(Ordering::Relaxed) {
+                // The hook would have consumed this key: it is gone (Windows removed it). (In a
+                // view-only session the hook lets keys through on purpose.)
+                if down && !MENU_OPEN.load(Ordering::Relaxed) && super::managed::keyboard_control() {
                     reinstall_hook("a key it should have taken reached the window");
                 }
                 LRESULT(0)

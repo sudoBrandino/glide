@@ -126,6 +126,12 @@ pub fn active() -> Option<Active> {
     STATE.lock().unwrap().active.clone()
 }
 
+/// The keyboard may be captured for the host: false during a view-only managed session (cheap
+/// enough for every key event and the low-level hook).
+pub fn keyboard_control() -> bool {
+    STATE.lock().unwrap().active.as_ref().is_none_or(|a| a.permissions.effective().control)
+}
+
 /// The managed session ended; `by_user` = this viewer's user ended it.
 pub fn ended(session_id: &str, by_user: bool) {
     if let Some(a) = AGENT.get() {
