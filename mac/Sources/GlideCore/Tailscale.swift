@@ -365,9 +365,9 @@ public struct TailscaleResolution: Equatable, Sendable {
 /// Tailscale-first address resolution.
 public enum Tailscale {
     /// System install paths of the CLI (the Standalone and App Store app, the app's CLI link).
-    /// Release builds run only these, and only when the current user can't write the binary or
-    /// its folder (Glide Host runs it every 60 s with its Screen Recording and Accessibility
-    /// grants; a user-writable binary would inherit them).
+    /// Release builds run only these, and only when root owns the binary and its folders
+    /// (`trustedRealPath`): Glide Host runs it every 60 s with its Screen Recording and
+    /// Accessibility grants, which a user-replaceable binary would inherit.
     public static let macStandardPaths = [
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
         "/usr/local/bin/tailscale",
@@ -577,20 +577,39 @@ public enum Tailscale {
         return paths
     }
 
-    /// True if the current user can't modify `path` or the folder it is in.
-    public static func isNotUserWritable(_ path: String) -> Bool {
-        access(path, W_OK) != 0 && access((path as NSString).deletingLastPathComponent, W_OK) != 0
+    /// The real path of `path` (symlinks resolved) when it and every folder above it are owned
+    /// by root and writable by no one else, except group write for wheel/admin (macOS ships
+    /// /Applications as root:admin 775; whoever can replace an app there can replace Glide Host
+    /// itself, so that's no new exposure). nil otherwise. The caller runs the returned path, so a
+    /// symlink swapped after the check isn't followed.
+    public static func trustedRealPath(_ path: String) -> String? {
+        guard let rp = realpath(path, nil) else { return nil }
+        let real = String(cString: rp)
+        free(rp)
+        var p = real
+        while true {
+            var st = stat()
+            guard lstat(p, &st) == 0, st.st_uid == 0, st.st_mode & S_IWOTH == 0,
+                  st.st_mode & S_IWGRP == 0 || st.st_gid == 0 || st.st_gid == 80 else { return nil }
+            if p == "/" { return real }
+            p = (p as NSString).deletingLastPathComponent
+            if p.isEmpty { p = "/" }
+        }
     }
 
-    /// The first usable `tailscale` binary, or nil if Tailscale is not installed. Without
-    /// `allowUserPaths`, a binary the current user could replace is skipped.
+    /// The `tailscale` binary to run, or nil if Tailscale is not installed. Without
+    /// `allowUserPaths`, only a binary that passes `trustedRealPath` (its real path is returned).
     public static func findCLI(
         env: [String: String] = ProcessInfo.processInfo.environment,
         allowUserPaths: Bool = userCLIPathsByDefault,
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) },
-        isTrusted: (String) -> Bool = isNotUserWritable
+        trusted: (String) -> String? = trustedRealPath
     ) -> String? {
-        candidateCLIPaths(env: env, allowUserPaths: allowUserPaths).first { isExecutable($0) && (allowUserPaths || isTrusted($0)) }
+        for path in candidateCLIPaths(env: env, allowUserPaths: allowUserPaths) where isExecutable(path) {
+            if allowUserPaths { return path }
+            if let real = trusted(path) { return real }
+        }
+        return nil
     }
 
     /// Longest `detail` text kept from the CLI's error output.
