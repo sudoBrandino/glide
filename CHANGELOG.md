@@ -21,8 +21,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - **Tailscale-first connections (optional).** When Tailscale is installed and signed in, the Mac
   and Windows hosts show their Tailscale name and IP first, the viewers list the other side's
   computers from your tailnet in the Connections window (online/offline, direct or relayed), and
-  `--tailscale` prints them. Connecting by a Tailscale name works, and a known address is tried
-  over Tailscale first with the LAN address as fallback. Hosts can listen on Tailscale only
+  `--tailscale` prints them. Connecting to a peer by its tailnet name tries its Tailscale IP
+  first, with the address you gave as fallback. Hosts can listen on Tailscale only
   (`--tailscale-only`). Pairing and key pinning are unchanged, LAN mode off also turns this off,
   and without Tailscale nothing changes. See `docs/TAILSCALE.md`.
 - **Managed mode for organizations (preview).** The Mac and Windows host and viewer can enroll with

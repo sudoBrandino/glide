@@ -581,8 +581,8 @@ public enum Tailscale {
     /// by root and writable by no one else. The one exception is group write on /Applications
     /// itself for admin (macOS ships it root:admin 775; whoever can replace an app there can
     /// replace Glide Host itself, so that's no new exposure); the bundle's own folders and the
-    /// binary must have no group or other write. nil otherwise. The caller runs the returned path, so a
-    /// symlink swapped after the check isn't followed.
+    /// binary must have no group or other write. nil otherwise. The caller runs the returned
+    /// path, so a symlink swapped after the check isn't followed.
     public static func trustedRealPath(_ path: String) -> String? {
         guard let rp = realpath(path, nil) else { return nil }
         let real = String(cString: rp)
