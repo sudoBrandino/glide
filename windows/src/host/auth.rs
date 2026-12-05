@@ -45,6 +45,93 @@ pub trait LocalConfirm: Send + Sync {
     fn confirm(&self, req: &PairRequest, cancel: Arc<AtomicBool>) -> bool;
 }
 
+/// Bounds the log lines peers can cause before they authenticate (anyone who reaches the port can
+/// open connections). Within each `window`, an address may log `per_key` lines and all addresses
+/// together `total`; later lines are counted, and the next line after the window ends is preceded
+/// by one summary ("N more … suppressed: A from x, B from y"). Suppressed counts are kept for the
+/// first `max_tracked` addresses, the rest are lumped together. Mirrors the Mac's LogCoalescer.
+pub struct LogBudget {
+    window: Duration,
+    per_key: u32,
+    total: u32,
+    max_tracked: usize,
+    max_listed: usize,
+    start: Option<Instant>,
+    logged: std::collections::HashMap<IpAddr, u32>,
+    logged_total: u32,
+    suppressed: std::collections::HashMap<IpAddr, u32>,
+    suppressed_other: u32,
+}
+
+impl Default for LogBudget {
+    fn default() -> LogBudget {
+        LogBudget::new(Duration::from_secs(60), 6, 30)
+    }
+}
+
+impl LogBudget {
+    pub fn new(window: Duration, per_key: u32, total: u32) -> LogBudget {
+        LogBudget {
+            window,
+            per_key,
+            total,
+            max_tracked: 64,
+            max_listed: 4,
+            start: None,
+            logged: Default::default(),
+            logged_total: 0,
+            suppressed: Default::default(),
+            suppressed_other: 0,
+        }
+    }
+
+    /// Whether a line about `peer` may be logged at `now`, and a summary of the previous window to
+    /// log first.
+    pub fn admit(&mut self, peer: IpAddr, now: Instant) -> (bool, Option<String>) {
+        let summary = self.flush(now);
+        self.start.get_or_insert(now);
+        let n = self.logged.entry(peer).or_insert(0);
+        if *n < self.per_key && self.logged_total < self.total {
+            *n += 1;
+            self.logged_total += 1;
+            return (true, summary);
+        }
+        if self.suppressed.contains_key(&peer) || self.suppressed.len() < self.max_tracked {
+            *self.suppressed.entry(peer).or_insert(0) += 1;
+        } else {
+            self.suppressed_other += 1;
+        }
+        (false, summary)
+    }
+
+    /// The summary of a window that is over (and starts afresh), if it suppressed anything.
+    pub fn flush(&mut self, now: Instant) -> Option<String> {
+        if !self.start.is_some_and(|s| now.saturating_duration_since(s) >= self.window) {
+            return None;
+        }
+        let mut ranked: Vec<(IpAddr, u32)> = self.suppressed.drain().collect();
+        let other = std::mem::take(&mut self.suppressed_other);
+        self.start = None;
+        self.logged.clear();
+        self.logged_total = 0;
+        let count = ranked.iter().map(|r| r.1).sum::<u32>() + other;
+        if count == 0 {
+            return None;
+        }
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut parts: Vec<String> = ranked.iter().take(self.max_listed).map(|(ip, n)| format!("{n} from {ip}")).collect();
+        let rest = ranked.iter().skip(self.max_listed).map(|r| r.1).sum::<u32>() + other;
+        if rest > 0 {
+            parts.push(format!("{rest} from other addresses"));
+        }
+        Some(format!(
+            "{count} more log lines about unauthenticated connections suppressed ({} s window): {}",
+            self.window.as_secs(),
+            parts.join(", ")
+        ))
+    }
+}
+
 /// Shared host state for all connections.
 pub struct HostCtx {
     pub identity: Identity,
@@ -62,6 +149,8 @@ pub struct HostCtx {
     local_pairing: AtomicBool,
     /// Org setting `lan_mode` / `DisableLANMode`: false = LAN connections are refused.
     lan: AtomicBool,
+    /// Failed pre-auth connections are logged within this budget.
+    pub log_budget: Mutex<LogBudget>,
 }
 
 impl HostCtx {
@@ -78,6 +167,7 @@ impl HostCtx {
             grants: Arc::new(GrantStore::default()),
             local_pairing: AtomicBool::new(true),
             lan: AtomicBool::new(true),
+            log_budget: Mutex::new(LogBudget::default()),
         }
     }
 
@@ -268,15 +358,27 @@ pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, 
     match r {
         Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant)) => {
             ctx.backoff.lock().unwrap().succeeded(peer);
+            if let Some(s) = ctx.log_budget.lock().unwrap().flush(Instant::now()) {
+                super::log(&s);
+            }
             let _ = stream.set_read_timeout(None);
             Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant })
         }
         Err(f) => {
-            if f.charged() {
-                let d = ctx.backoff.lock().unwrap().failed(peer, Instant::now());
-                super::log(&format!("conn {id}: {peer}: {f} (next attempt from it refused for {} s)", d.as_secs()));
+            let now = Instant::now();
+            let line = if f.charged() {
+                let d = ctx.backoff.lock().unwrap().failed(peer, now);
+                format!("conn {id}: {peer}: {f} (next attempt from it refused for {} s)", d.as_secs())
             } else {
-                super::log(&format!("conn {id}: {peer}: {f}"));
+                format!("conn {id}: {peer}: {f}")
+            };
+            // Any peer can cause these: bounded per address (and in total) per minute.
+            let (log_it, summary) = ctx.log_budget.lock().unwrap().admit(peer, now);
+            if let Some(s) = summary {
+                super::log(&s);
+            }
+            if log_it {
+                super::log(&line);
             }
             close_gracefully(&stream);
             Err(f)
@@ -329,8 +431,8 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     read_exact(s, until, &mut pre[4..])?;
     let msg1 = read_frame(s, until)?;
     // Admission, before any DH.
-    if let Some(left) = blocked() {
-        super::log(&format!("conn {id}: {peer} is rate-limited ({} s left); refusing", left.as_secs_f32().ceil()));
+    if blocked().is_some() {
+        // Logged by `accept`, within the log budget.
         write_all(s, &host_preamble(VERSION, ST_RATE_LIMITED))?;
         return Err(Failure::Refused(ST_RATE_LIMITED));
     }
@@ -393,7 +495,8 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         // Frees the pairing slot on every exit from here on (errors, `?`, panics).
         let mut slot = PairingSlotGuard { window: &ctx.window, id, paired: false };
         let code = sas_text(sas_code(&est.handshake_hash, &info.nonce, &n_h));
-        super::log(&format!("conn {id}: pairing with “{name}” ({fp}) at {peer}; code {code}"));
+        // Not the code: the console asks the user to type it, so it must not be shown just above.
+        super::log(&format!("conn {id}: pairing with “{name}” ({fp}) at {peer}; compare the code on both screens"));
         let req = PairRequest {
             code,
             viewer_name: name.clone(),
@@ -811,6 +914,29 @@ mod tests {
         let (r, out) = run(&ctx, &viewer_auth(&Identity::generate(), None, TestUi::new(true)));
         assert!(r.is_err());
         assert_eq!(out.err(), Some(Failure::Rejected(AUTH_TIMEOUT)));
+    }
+
+    #[test]
+    fn preauth_log_budget() {
+        let t0 = Instant::now();
+        let (a, b) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
+        let mut lb = LogBudget::new(Duration::from_secs(60), 3, 5);
+        let logged = (0..10).filter(|_| lb.admit(a, t0).0).count();
+        assert_eq!(logged, 3, "per address");
+        assert_eq!((0..10).filter(|_| lb.admit(b, t0).0).count(), 2, "total");
+        assert_eq!(lb.flush(t0 + Duration::from_secs(59)), None, "window not over");
+        // The next line after the window carries the summary, and a fresh budget.
+        let (ok, summary) = lb.admit(b, t0 + Duration::from_secs(60));
+        assert!(ok);
+        assert_eq!(summary.as_deref(), Some("15 more log lines about unauthenticated connections suppressed (60 s window): 8 from 10.0.0.2, 7 from 10.0.0.1"));
+        assert_eq!(lb.flush(t0 + Duration::from_secs(200)), None, "nothing suppressed: no summary");
+        // Tracking is bounded; the rest is lumped together.
+        let mut lb = LogBudget::new(Duration::from_secs(60), 0, 0);
+        for i in 0..100u8 {
+            lb.admit(IpAddr::from([10, 1, 0, i]), t0);
+        }
+        let s = lb.flush(t0 + Duration::from_secs(60)).unwrap();
+        assert!(s.starts_with("100 more") && s.ends_with("96 from other addresses"), "{s}");
     }
 
     /// Sends ClientPreamble + msg1 with ephemeral `e` and reads until the host closes.
