@@ -6,7 +6,7 @@ use super::d3d::Gpu;
 use crate::protocol::{Codec, VideoConfig};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use windows::core::{Interface, Result, GUID, PWSTR};
+use windows::core::{IUnknown, Interface, Result, GUID, PWSTR};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -177,6 +177,14 @@ pub fn input_type(codec: Codec, w: u32, h: u32, h265_profile: Option<u32>) -> Re
     }
 }
 
+/// Current COM reference count (non-destructive because `obj` holds at least one valid reference).
+unsafe fn com_refcount<T: Interface>(obj: &T) -> u32 {
+    let raw = obj.as_raw();
+    let vt = obj.assume_vtable::<IUnknown>();
+    (vt.AddRef)(raw);
+    (vt.Release)(raw)
+}
+
 pub struct Decoder {
     gpu_device: ID3D11Device,
     gpu_context: ID3D11DeviceContext,
@@ -190,6 +198,11 @@ pub struct Decoder {
     pub out_size: (u32, u32),
     display: (u32, u32),
     prefer_444: bool,
+    /// Cached from `GetOutputStreamInfo(0)` in `negotiate_output()`.
+    out_provides_samples: bool,
+    out_buf_size: u32,
+    /// Reusable growable input `(sample, buffer, capacity, clean_point)` when MF has released it.
+    in_sample: Option<(IMFSample, IMFMediaBuffer, u32, bool)>,
     sample_time: i64,
     pub frame: Option<FrameTex>,
     staging: Option<ID3D11Texture2D>,
@@ -258,6 +271,9 @@ impl Decoder {
                 out_size: (w, h),
                 display: (w & !1, h & !1),
                 prefer_444,
+                out_provides_samples: false,
+                out_buf_size: 1,
+                in_sample: None,
                 sample_time: 0,
                 frame: None,
                 staging: None,
@@ -316,28 +332,40 @@ impl Decoder {
             if let Ok(sz) = t.GetUINT64(&MF_MT_FRAME_SIZE) {
                 self.out_size = ((sz >> 32) as u32, sz as u32);
             }
+            let info = self.mft.GetOutputStreamInfo(0)?;
+            self.out_provides_samples = info.dwFlags
+                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32
+                != 0;
+            self.out_buf_size = info.cbSize.max(1);
             Ok(())
         }
     }
 
     /// Feed one Annex-B access unit; returns how many frames were produced (copied to `self.frame`).
     pub fn decode(&mut self, data: &[u8], keyframe: bool) -> Result<u32> {
-        let sample = unsafe { self.make_sample(data, keyframe)? };
+        self.decode_opt(data, keyframe, true)
+    }
+
+    /// Feed one Annex-B access unit. When `copy_output` is false, decoded outputs are drained so
+    /// the decoder's DPB stays in sync without running `CopySubresourceRegion` / CPU upload.
+    pub fn decode_opt(&mut self, data: &[u8], keyframe: bool, copy_output: bool) -> Result<u32> {
         let mut produced = 0;
         unsafe {
+            let sample = self.make_sample(data, keyframe)?;
             let mut tries = 0;
             loop {
                 match self.mft.ProcessInput(0, &sample, 0) {
                     Ok(()) => break,
                     Err(e) if e.code() == MF_E_NOTACCEPTING && tries < 4 => {
                         tries += 1;
-                        produced += self.drain_outputs()?;
+                        produced += self.drain_outputs(copy_output)?;
                     }
                     Err(e) => return Err(e),
                 }
             }
+            drop(sample);
+            produced += self.drain_outputs(copy_output)?;
         }
-        produced += unsafe { self.drain_outputs()? };
         Ok(produced)
     }
 
@@ -345,7 +373,7 @@ impl Decoder {
     pub fn drain(&mut self) -> Result<u32> {
         unsafe {
             self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
-            self.drain_outputs()
+            self.drain_outputs(true)
         }
     }
 
@@ -358,35 +386,60 @@ impl Decoder {
     }
 
     unsafe fn make_sample(&mut self, data: &[u8], keyframe: bool) -> Result<IMFSample> {
-        let buf = MFCreateMemoryBuffer(data.len() as u32)?;
+        let len = data.len() as u32;
+        let reuse = self
+            .in_sample
+            .as_ref()
+            .is_some_and(|(s, b, _, _)| com_refcount(s) == 1 && com_refcount(b) == 2);
+        let (s, buf) = if reuse {
+            let (s, buf, cap, prev_key) = self.in_sample.as_mut().unwrap();
+            if *cap < len {
+                let new_cap = len.saturating_add(len / 2).max(64 * 1024);
+                let new_buf = MFCreateMemoryBuffer(new_cap)?;
+                s.RemoveAllBuffers()?;
+                s.AddBuffer(&new_buf)?;
+                *buf = new_buf;
+                *cap = new_cap;
+            }
+            if keyframe != *prev_key {
+                if keyframe {
+                    s.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+                } else {
+                    let _ = s.DeleteItem(&MFSampleExtension_CleanPoint);
+                }
+                *prev_key = keyframe;
+            }
+            (s.clone(), buf.clone())
+        } else {
+            let cap = len.saturating_add(len / 2).max(64 * 1024);
+            let buf = MFCreateMemoryBuffer(cap)?;
+            let s = MFCreateSample()?;
+            s.AddBuffer(&buf)?;
+            if keyframe {
+                s.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+            }
+            self.in_sample = Some((s.clone(), buf.clone(), cap, keyframe));
+            (s, buf)
+        };
         let mut p: *mut u8 = std::ptr::null_mut();
         buf.Lock(&mut p, None, None)?;
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         buf.Unlock()?;
-        buf.SetCurrentLength(data.len() as u32)?;
-        let s = MFCreateSample()?;
-        s.AddBuffer(&buf)?;
+        buf.SetCurrentLength(len)?;
         s.SetSampleTime(self.sample_time)?;
         s.SetSampleDuration(166_667)?;
-        if keyframe {
-            s.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
-        }
         self.sample_time += 166_667;
         Ok(s)
     }
 
-    unsafe fn drain_outputs(&mut self) -> Result<u32> {
+    unsafe fn drain_outputs(&mut self, copy_output: bool) -> Result<u32> {
         let mut n = 0;
         for _ in 0..32 {
-            let info = self.mft.GetOutputStreamInfo(0)?;
-            let provides = info.dwFlags
-                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32
-                != 0;
-            let own = if provides {
+            let own = if self.out_provides_samples {
                 None
             } else {
                 let s = MFCreateSample()?;
-                let b = MFCreateMemoryBuffer(info.cbSize.max(1))?;
+                let b = MFCreateMemoryBuffer(self.out_buf_size)?;
                 s.AddBuffer(&b)?;
                 Some(s)
             };
@@ -403,7 +456,9 @@ impl Decoder {
             match r {
                 Ok(()) => {
                     if let Some(s) = sample {
-                        self.take_output(&s)?;
+                        if copy_output {
+                            self.take_output(&s)?;
+                        }
                         n += 1;
                     }
                 }

@@ -160,6 +160,7 @@ pub fn start(host: HostEntry, view_only: bool) {
         let r = agent.connect(&host.id, &host.name, view_only, &|line| {
             eprintln!("managed: {line}");
             STATE.lock().unwrap().connecting = Some(line);
+            super::app::wake_session();
         });
         let mut st = STATE.lock().unwrap();
         st.connecting = None;
@@ -170,6 +171,8 @@ pub fn start(host: HostEntry, view_only: bool) {
                 st.note = Some((e, Instant::now()));
             }
         }
+        drop(st);
+        super::app::wake_session();
     });
 }
 
