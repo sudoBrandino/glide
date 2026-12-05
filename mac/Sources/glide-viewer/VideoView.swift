@@ -76,25 +76,17 @@ final class VideoView: NSView {
 
     // MARK: Video
 
+    /// The cached format description for `pb` (call with `formatLock` held).
     private func formatDescription(for pb: CVPixelBuffer) -> CMVideoFormatDescription? {
         let key = FormatKey(width: CVPixelBufferGetWidth(pb),
                             height: CVPixelBufferGetHeight(pb),
                             pixelFormat: CVPixelBufferGetPixelFormatType(pb))
-        formatLock.lock()
-        if cachedFormatKey == key, let fd = cachedFormat {
-            streamHasFrame = true
-            formatLock.unlock()
-            return fd
-        }
-        formatLock.unlock()
+        if cachedFormatKey == key, let fd = cachedFormat { return fd }
         var fd: CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fd) == noErr,
               let fd else { return nil }
-        formatLock.lock()
         cachedFormatKey = key
         cachedFormat = fd
-        streamHasFrame = true
-        formatLock.unlock()
         return fd
     }
 
@@ -111,6 +103,10 @@ final class VideoView: NSView {
     /// Called on the VideoToolbox output thread: `AVSampleBufferDisplayLayer` enqueue/flush are
     /// thread-safe, so frames skip the main-queue hop.
     func show(_ pb: CVPixelBuffer) {
+        // One lock across "this stream has a frame" and the enqueue, so `clearIfUnframed` can't
+        // flush a frame that was just shown.
+        formatLock.lock()
+        defer { formatLock.unlock() }
         guard let fd = formatDescription(for: pb) else { return }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
         var sb: CMSampleBuffer?
@@ -125,16 +121,14 @@ final class VideoView: NSView {
         let l = sampleLayer
         if l.status == .failed { l.flush() }
         l.enqueue(sb)
+        streamHasFrame = true
     }
 
     /// Drops a stale picture on `ServerHello` only if the new stream hasn't already displayed frame 1.
     func clearIfUnframed() {
         formatLock.lock()
-        let hadFrame = streamHasFrame
-        formatLock.unlock()
-        if !hadFrame {
-            sampleLayer.flushAndRemoveImage()
-        }
+        defer { formatLock.unlock() }
+        if !streamHasFrame { sampleLayer.flushAndRemoveImage() }
     }
 
     /// The rectangle the video occupies (view points).
