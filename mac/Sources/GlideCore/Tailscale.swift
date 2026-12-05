@@ -578,9 +578,10 @@ public enum Tailscale {
     }
 
     /// The real path of `path` (symlinks resolved) when it and every folder above it are owned
-    /// by root and writable by no one else, except group write for wheel/admin (macOS ships
-    /// /Applications as root:admin 775; whoever can replace an app there can replace Glide Host
-    /// itself, so that's no new exposure). nil otherwise. The caller runs the returned path, so a
+    /// by root and writable by no one else. The one exception is group write on /Applications
+    /// itself for admin (macOS ships it root:admin 775; whoever can replace an app there can
+    /// replace Glide Host itself, so that's no new exposure); the bundle's own folders and the
+    /// binary must have no group or other write. nil otherwise. The caller runs the returned path, so a
     /// symlink swapped after the check isn't followed.
     public static func trustedRealPath(_ path: String) -> String? {
         guard let rp = realpath(path, nil) else { return nil }
@@ -589,8 +590,11 @@ public enum Tailscale {
         var p = real
         while true {
             var st = stat()
+            // Group write is allowed only on /Applications itself (root:admin 775 by default; an
+            // admin can replace anything there with sudo anyway), never on the binary or the
+            // folders of its bundle.
             guard lstat(p, &st) == 0, st.st_uid == 0, st.st_mode & S_IWOTH == 0,
-                  st.st_mode & S_IWGRP == 0 || st.st_gid == 0 || st.st_gid == 80 else { return nil }
+                  st.st_mode & S_IWGRP == 0 || (p == "/Applications" && st.st_gid == 80) else { return nil }
             if p == "/" { return real }
             p = (p as NSString).deletingLastPathComponent
             if p.isEmpty { p = "/" }
