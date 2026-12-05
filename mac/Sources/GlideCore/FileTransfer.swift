@@ -151,7 +151,6 @@ public final class FileIncoming {
             var tv = [timeval(tv_sec: t.sec, tv_usec: t.usec), timeval(tv_sec: t.sec, tv_usec: t.usec)]
             _ = futimes(fd, &tv)
         }
-        if fsync(fd) != 0 { throw errnoText("flush failed") }
         Darwin.close(fd); fd = -1
         mark(tmp)
         let name = rel[Int(index)].last!
@@ -167,6 +166,15 @@ public final class FileIncoming {
             }
             if errno != EEXIST || n >= 9999 { throw errnoText("cannot save file") }
             n += 1
+        }
+    }
+
+    /// Best-effort single directory fsync once the entire transfer finishes (never per file).
+    func syncDestinationDirectory() {
+        let dirFD = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if dirFD >= 0 {
+            _ = fsync(dirFD)
+            Darwin.close(dirFD)
         }
     }
 
@@ -506,6 +514,7 @@ public final class FileTransferEngine: @unchecked Sendable {
             _ = try f()
             send(.ack(id: i.id, bytes: i.received), false)
             if i.allDone {
+                i.syncDestinationDirectory()
                 send(.done(id: i.id, files: UInt32(i.fileCount)), false)
                 inc = nil
                 publishProgress()
