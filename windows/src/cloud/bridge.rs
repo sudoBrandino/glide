@@ -12,7 +12,7 @@
 //! even creates the socket pair. Noise authenticates the peer whatever happens on the loopback hop.
 
 use super::api::{close, RelayControl};
-use super::hub::StopFlag;
+use crate::util::StopFlag;
 use super::transport::{WebSocket, WsMsg, MAX_MESSAGE};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};

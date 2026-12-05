@@ -120,17 +120,11 @@ impl Opener {
     /// Decrypt one record body (ciphertext+tag, without the length prefix).
     pub fn open(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         if ciphertext.len() < MIN_RECORD || ciphertext.len() > MAX_RECORD {
-            return Err(CryptoError::BadRecordLength(ciphertext.len()));
+            return Err(CryptoError::BadRecordLength(ciphertext.len())); // before copying
         }
-        let ct_len = ciphertext.len() - TAG_LEN;
-        let mut pt = ciphertext[..ct_len].to_vec();
-        let tag: [u8; TAG_LEN] = ciphertext[ct_len..].try_into().unwrap();
-        let nonce = nonce_for(self.counter);
-        self.cipher
-            .decrypt_inout_detached(&Nonce::from(nonce), b"", pt.as_mut_slice().into(), &Tag::from(tag))
-            .map_err(|_| CryptoError::DecryptFailed)?;
-        self.counter += 1;
-        Ok(pt)
+        let mut buf = ciphertext.to_vec();
+        self.open_in_place(&mut buf)?;
+        Ok(buf)
     }
 
     /// Read one length-prefixed record from `r` and decrypt it in place into `buf`.
