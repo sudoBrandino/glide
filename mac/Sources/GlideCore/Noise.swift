@@ -23,9 +23,12 @@ public enum Noise {
     }
 
     static func nonce(_ n: UInt64) -> ChaChaPoly.Nonce {
-        var d = Data(count: 4)
-        withUnsafeBytes(of: n.littleEndian) { d.append(contentsOf: $0) }
-        return try! ChaChaPoly.Nonce(data: d)
+        var raw: (UInt32, UInt32, UInt32) = (
+            0,
+            UInt32(truncatingIfNeeded: n).littleEndian,
+            UInt32(truncatingIfNeeded: n >> 32).littleEndian
+        )
+        return withUnsafeBytes(of: &raw) { try! ChaChaPoly.Nonce(data: $0) }
     }
 
     static func hmac(_ key: Data, _ data: Data) -> Data {
