@@ -221,23 +221,13 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         return connections.firstIndex { $0.target?.pinKey == t.pinKey }
     }
 
-    /// A command-line argument: a saved connection's name, else a discovered Tailscale peer
-    /// (when `tailscale` is running and `preferTailscale` is enabled), else an address.
-    public func resolve(_ arg: String, tailscale: TailscaleStatus? = nil, preferTailscale: Bool? = nil) -> (target: ViewerTarget, connectionID: String?)? {
+    /// A command-line argument: a saved connection's name, else an address. Never rewritten to
+    /// a Tailscale address: the pin stays keyed by what the user typed (Tailscale only changes
+    /// which address is dialed first, `Tailscale.resolveDial`).
+    public func resolve(_ arg: String) -> (target: ViewerTarget, connectionID: String?)? {
         if let c = connection(named: arg), let t = c.target { return (t, c.id) }
-        guard let parsed = ViewerTarget.parse(arg, defaultPort: 0) else { return nil }
-        let useTS = preferTailscale ?? self.preferTailscale
-        if useTS, let ts = tailscale, ts.isRunning, let peer = ts.findPeer(matching: parsed.host) {
-            let port = parsed.port != 0 ? parsed.port : (peer.os.defaultHostPort ?? ViewerTarget.defaultPort)
-            if let preferredHost = peer.preferredAddress(magicDNSEnabled: ts.magicDNSEnabled) {
-                let target = ViewerTarget(host: preferredHost, port: port)
-                let id = connectionIndex(id: nil, target: target)
-                    ?? connectionIndex(id: nil, target: ViewerTarget(host: parsed.host, port: port))
-                return (target, id.map { connections[$0].id })
-            }
-        }
-        let target = ViewerTarget(host: parsed.host, port: parsed.port != 0 ? parsed.port : ViewerTarget.defaultPort)
-        return (target, connectionIndex(id: nil, target: target).map { connections[$0].id })
+        guard let t = ViewerTarget.parse(arg) else { return nil }
+        return (t, connectionIndex(id: nil, target: t).map { connections[$0].id })
     }
 
     /// Records a successful session on the matching saved connection (if any).

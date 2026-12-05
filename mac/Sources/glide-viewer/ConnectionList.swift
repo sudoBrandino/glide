@@ -35,11 +35,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private var items: [Item] = []
     private var config = ViewerConfig()
     private var editor: ConnectionEditor?
+    /// The snapshot the list was drawn from (TailscaleCache; nil when not installed/running).
     private var tailscaleStatus: TailscaleStatus?
-    private var refreshingTailscale = false
-
-    /// Latest local Tailscale status snapshot (nil when Tailscale is not installed/running).
-    var currentTailscaleStatus: TailscaleStatus? { tailscaleStatus }
 
     /// The user picked a connection (only supported ones are passed).
     var onConnect: ((SavedConnection) -> Void)?
@@ -174,19 +171,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func refreshTailscalePeers() {
-        guard !refreshingTailscale else { return }
-        refreshingTailscale = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let st = Tailscale.probe().status
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.refreshingTailscale = false
-                if st != self.tailscaleStatus {
-                    self.tailscaleStatus = st
-                    if self.editor == nil { self.reload() }
-                }
-            }
+    private func refreshTailscalePeers(force: Bool = false) {
+        TailscaleCache.shared.refresh(maxAge: force ? 0 : 25) { [weak self] st in
+            guard let self, st != self.tailscaleStatus else { return }
+            self.tailscaleStatus = st
+            if self.editor == nil { self.reload() }
         }
     }
 
@@ -586,7 +575,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
 
     @objc private func refreshCloud(_ sender: Any?) { ManagedViewer.shared.refreshHosts() }
 
-    @objc private func refreshTailscaleClicked(_ sender: Any?) { refreshTailscalePeers() }
+    @objc private func refreshTailscaleClicked(_ sender: Any?) { refreshTailscalePeers(force: true) }
 
     @objc private func saveTailscalePeer(_ sender: Any?) {
         guard let p = selectedTailscale, let ts = tailscaleStatus,

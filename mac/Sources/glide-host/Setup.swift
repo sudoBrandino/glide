@@ -47,9 +47,6 @@ final class SetupModel: ObservableObject {
 
     private var timer: Timer?
     private var checking = false
-    private var lastTailscaleProbe = Date.distantPast
-    private var probingTailscale = false
-    private var cachedTailscale: TailscaleStatus?
     /// Granted at launch (CGPreflightScreenCaptureAccess is only right for a fresh process).
     private let screenAtLaunch = CGPreflightScreenCaptureAccess()
 
@@ -79,32 +76,13 @@ final class SetupModel: ObservableObject {
         paired = TrustStore.shared.list
         let problem = HostConfig.problem
         if problem != configProblem { configProblem = problem }
-        let ts = cachedTailscale ?? status.tailscale
-        let preferTS = HostConfig.load().prefersTailscale
-        let a = Tailscale.orderedLocalAddresses(tailscale: ts, lan: Instance.localAddresses(), preferTailscale: preferTS)
+        // The server's snapshot (probed every 60 s; nil while LAN mode is off, which hides
+        // Tailscale here as everywhere).
+        let ts = status.managed?.lanAllowed == false ? nil : status.tailscale
+        let a = Tailscale.orderedLocalAddresses(tailscale: ts, lan: Instance.localAddresses(), preferTailscale: HostConfig.load().prefersTailscale)
         if a.map(\.address) != addresses.map(\.address) || a.map(\.interface) != addresses.map(\.interface) { addresses = a }
-        if let ts, ts.isRunning {
-            let winPeers = ts.rankedPeers(os: .windows, includeOffline: false)
-            if winPeers != tailscalePeers { tailscalePeers = winPeers }
-        } else if !tailscalePeers.isEmpty {
-            tailscalePeers = []
-        }
-        if !probingTailscale, Date().timeIntervalSince(lastTailscaleProbe) >= 10 {
-            probingTailscale = true
-            lastTailscaleProbe = Date()
-            DispatchQueue.global(qos: .utility).async {
-                let st = Tailscale.probe().status
-                DispatchQueue.main.async {
-                    self.probingTailscale = false
-                    self.cachedTailscale = st
-                    let merged = Tailscale.orderedLocalAddresses(tailscale: st, lan: Instance.localAddresses(), preferTailscale: HostConfig.load().prefersTailscale)
-                    if merged.map(\.address) != self.addresses.map(\.address) || merged.map(\.interface) != self.addresses.map(\.interface) {
-                        self.addresses = merged
-                    }
-                    self.tailscalePeers = st?.rankedPeers(os: .windows, includeOffline: false) ?? []
-                }
-            }
-        }
+        let winPeers = ts?.rankedPeers(os: .windows, includeOffline: false) ?? []
+        if winPeers != tailscalePeers { tailscalePeers = winPeers }
         guard !checking else { return }
         if screenAtLaunch { screen = .ok; screenNeedsRestart = false; return }
         // A fresh process sees a new Screen Recording grant; this one only after a relaunch. The

@@ -518,6 +518,13 @@ struct SettingsView: View {
             } footer: {
                 note("Turning this off needs a PC address above: then nothing on this Mac accepts connections, and only this Mac connects. Takes effect when Glide Host restarts. The port is set with glide-host --port; the viewer must use the same one.")
             }
+            if m.status.managed?.lanAllowed != false { tailscaleSection }
+        }
+        .formStyle(.grouped)
+    }
+
+    /// Hidden while the organization turns LAN mode off: Tailscale connections are LAN ones.
+    @ViewBuilder private var tailscaleSection: some View {
             Section {
                 if let ts = m.status.tailscale, ts.isRunning, let addr = ts.selfPreferredAddress {
                     LabeledContent("This Mac on Tailscale") {
@@ -536,14 +543,11 @@ struct SettingsView: View {
                 }
                 toggle("Prefer Tailscale addresses", m.config.prefersTailscale) { m.setPreferTailscale($0) }
                 toggle("Listen on Tailscale only", m.config.tailscaleBindOnly) { m.setTailscaleBindOnly($0) }
-                    .disabled(m.status.managed?.lanAllowed == false)
             } header: {
                 Text("Tailscale")
             } footer: {
                 note("When Tailscale is running, Glide displays this Mac's MagicDNS name and Tailscale IP first and prefers Tailscale when dialing out. Turn on “Listen on Tailscale only” (takes effect on restart) to accept direct connections only over your tailnet. Noise XX key pinning still applies.")
             }
-        }
-        .formStyle(.grouped)
     }
 
     // MARK: Display

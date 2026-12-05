@@ -190,10 +190,11 @@ public struct TailscaleNode: Equatable, Sendable {
         return d.split(separator: ".", maxSplits: 1).first.map(String.init)
     }
 
-    /// Safe human-readable name for UI/CLI display.
+    /// Name for lists and the CLI: the MagicDNS label (assigned by the tailnet), else the
+    /// self-reported HostName, else an IP.
     public var displayName: String {
-        if !hostName.isEmpty { return hostName }
         if let s = shortDNSName, !s.isEmpty { return s }
+        if !hostName.isEmpty { return hostName }
         if let ip = ipv4 { return ip }
         return id
     }
@@ -219,28 +220,20 @@ public struct TailscaleNode: Equatable, Sendable {
         return ViewerTarget(host: host, port: p)
     }
 
-    /// IP extracted from `curAddr` (e.g. `"192.168.1.20:41641"` -> `"192.168.1.20"`), if any.
-    public var currentEndpointIP: String? {
-        guard let cur = curAddr, !cur.isEmpty else { return nil }
-        return ViewerTarget.parse(cur, defaultPort: 0)?.host
-    }
-
-    /// Whether `query` matches this node's hostname, MagicDNS name, short DNS name, or any
-    /// Tailscale IP (exact match, case-insensitive, trailing dots ignored).
-    public func matchesExactHost(_ rawHost: String) -> Bool {
+    /// Whether `rawHost` names this node by tailnet data the user can rely on: one of its
+    /// Tailscale IPs, its full MagicDNS name, or the bare first label of that name when the node
+    /// is in this tailnet (`ownSuffix`, the tailnet's MagicDNS suffix). The self-reported
+    /// HostName, mDNS (`.local`) names and `CurAddr` never match: any node can claim a HostName,
+    /// a node shared in from another tailnet has the same labels, and peers behind one NAT share
+    /// a `CurAddr`.
+    public func isNamed(by rawHost: String, ownSuffix: String?) -> Bool {
         let q = Tailscale.normalizeHost(rawHost)
         guard !q.isEmpty else { return false }
-        if tailscaleIPs.contains(where: { $0.lowercased() == q }) { return true }
-        if let d = dnsName, d.lowercased() == q { return true }
-        if let s = shortDNSName, s.lowercased() == q { return true }
-        if !hostName.isEmpty && hostName.lowercased() == q { return true }
-        // Match `<name>.local` against `<name>` (mDNS hostnames often share the Tailscale name).
-        if q.hasSuffix(".local") {
-            let bare = String(q.dropLast(".local".count))
-            if !bare.isEmpty {
-                if let s = shortDNSName, s.lowercased() == bare { return true }
-                if !hostName.isEmpty && hostName.lowercased() == bare { return true }
-            }
+        if tailscaleIPs.contains(where: { Tailscale.bareIP($0) == Tailscale.bareIP(q) }) { return true }
+        guard let dns = dnsName?.lowercased(), !dns.isEmpty else { return false }
+        if dns == q { return true }
+        if let sfx = ownSuffix?.lowercased(), !sfx.isEmpty, !q.contains("."), !q.contains(":"), dns == "\(q).\(sfx)" {
+            return true
         }
         return false
     }
@@ -328,19 +321,9 @@ public struct TailscaleStatus: Equatable, Sendable {
         }
     }
 
-    /// Finds the best matching peer for a host string (name, MagicDNS FQDN, Tailscale IP, or
-    /// LAN IP matching the peer's active `CurAddr`). Prefers online peers.
-    public func findPeer(matching rawHost: String, matchCurAddr: Bool = false) -> TailscaleNode? {
-        let host = Tailscale.normalizeHost(rawHost)
-        guard !host.isEmpty else { return nil }
-        let ordered = rankedPeers(os: nil, includeOffline: true)
-        if let exact = ordered.first(where: { $0.matchesExactHost(host) }) {
-            return exact
-        }
-        if matchCurAddr {
-            return ordered.first(where: { $0.online && $0.currentEndpointIP?.lowercased() == host })
-        }
-        return nil
+    /// The peer `rawHost` names (`TailscaleNode.isNamed`), preferring an online one.
+    public func findPeer(matching rawHost: String) -> TailscaleNode? {
+        rankedPeers(os: nil, includeOffline: true).first { $0.isNamed(by: rawHost, ownSuffix: magicDNSSuffix) }
     }
 }
 
@@ -362,12 +345,12 @@ public enum TailscaleProbe: Equatable, Sendable {
 public struct TailscaleResolution: Equatable, Sendable {
     /// Canonical target for display and key pinning (never changes silently to an unrelated IP).
     public var canonicalTarget: ViewerTarget
-    /// Ordered dial candidates: Tailscale IP/DNS first when available and online, falling back
-    /// to the original target seamlessly.
+    /// Ordered dial candidates: at most the peer's Tailscale IPv4, then `canonicalTarget`, which
+    /// is always last.
     public var candidates: [ViewerTarget]
     /// Matched Tailscale peer, if any.
     public var peer: TailscaleNode?
-    /// True when the first dial candidate uses Tailscale.
+    /// True when a Tailscale IP was put ahead of `canonicalTarget`.
     public var usesTailscaleFirst: Bool
 
     public init(canonicalTarget: ViewerTarget, candidates: [ViewerTarget], peer: TailscaleNode? = nil, usesTailscaleFirst: Bool = false) {
@@ -381,13 +364,22 @@ public struct TailscaleResolution: Equatable, Sendable {
 /// Tailscale utilities: JSON parsing, IP/hostname classification, CLI discovery, and
 /// Tailscale-first address resolution.
 public enum Tailscale {
-    /// Standard macOS CLI install paths (Standalone app, App Store app, Homebrew, `/usr/local/bin`).
+    /// System install paths of the CLI (the Standalone and App Store app, the app's CLI link).
+    /// Release builds run only these, and only when the current user can't write the binary or
+    /// its folder (Glide Host runs it every 60 s with its Screen Recording and Accessibility
+    /// grants; a user-writable binary would inherit them).
     public static let macStandardPaths = [
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        "/opt/homebrew/bin/tailscale",
         "/usr/local/bin/tailscale",
-        "/usr/bin/tailscale",
     ]
+
+    /// User-controlled locations (`GLIDE_TAILSCALE_CLI`, Homebrew, `PATH`): only in debug builds
+    /// or for a CLI listing the user typed (`--tailscale`).
+    #if DEBUG
+    public static let userCLIPathsByDefault = true
+    #else
+    public static let userCLIPathsByDefault = false
+    #endif
 
     /// Strips control/bidi characters and trims whitespace (untrusted peer names from the tailnet).
     public static func cleanDisplay(_ raw: String) -> String {
@@ -423,14 +415,26 @@ public enum Tailscale {
     }
 
     /// True if `addr` is an IPv4 address in Tailscale's CGNAT range (`100.64.0.0/10`).
-    public static func isTailscaleIPv4(_ addr: String) -> Bool {
-        let s = addr.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4 else { return false }
-        let octets = parts.compactMap { UInt8($0) }
-        guard octets.count == 4 else { return false }
-        return octets[0] == 100 && (octets[1] & 0xC0) == 64
+    /// Strict dotted quad, like Rust's `Ipv4Addr` parser: four decimal octets, no signs, short
+    /// forms or leading zeros (macOS `inet_pton` accepts `100.064.0.1`).
+    static func parseIPv4(_ addr: String) -> [UInt8]? {
+        let parts = addr.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var out: [UInt8] = []
+        for p in parts {
+            guard (1...3).contains(p.count), p.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  p.count == 1 || p.first != "0", let v = UInt8(p) else { return nil }
+            out.append(v)
+        }
+        return out
     }
+
+    public static func isTailscaleIPv4(_ addr: String) -> Bool {
+        guard let o = parseIPv4(addr) else { return false }
+        return isCGNAT(o[0], o[1])
+    }
+
+    private static func isCGNAT(_ a: UInt8, _ b: UInt8) -> Bool { a == 100 && (b & 0xC0) == 64 }
 
     /// True if `addr` is an IPv6 address in Tailscale's ULA prefix (`fd7a:115c:a1e0::/48`).
     public static func isTailscaleIPv6(_ addr: String) -> Bool {
@@ -454,10 +458,14 @@ public enum Tailscale {
     /// IPv4-mapped IPv6 form (`::ffff:100.x.y.z`).
     public static func isTailscalePeerIP(_ rawIP: String) -> Bool {
         let s = bareIP(rawIP)
-        if s.hasPrefix("::ffff:") {
-            return isTailscaleIPv4(String(s.dropFirst("::ffff:".count)))
+        if isTailscaleIPv4(s) { return true }
+        var in6 = in6_addr()
+        guard inet_pton(AF_INET6, s, &in6) == 1 else { return false }
+        return withUnsafeBytes(of: in6) { b in
+            // IPv4-mapped (::ffff:a.b.c.d, also written ::ffff:6440:1), as Rust's `canonical`.
+            if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF { return isCGNAT(b[12], b[13]) }
+            return b[0] == 0xFD && b[1] == 0x7A && b[2] == 0x11 && b[3] == 0x5C && b[4] == 0xA1 && b[5] == 0xE0
         }
-        return isTailscaleIPv4(s) || isTailscaleIPv6(s)
     }
 
     // MARK: JSON parsing (`tailscale status --json`)
@@ -550,46 +558,65 @@ public enum Tailscale {
 
     // MARK: CLI discovery & probing
 
-    /// Candidate paths to search for the `tailscale` executable (pure helper, unit-tested).
-    public static func candidateCLIPaths(env: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
+    /// Candidate paths of the `tailscale` executable (pure helper, unit-tested). With
+    /// `allowUserPaths` false only `macStandardPaths`.
+    public static func candidateCLIPaths(env: [String: String] = ProcessInfo.processInfo.environment,
+                                         allowUserPaths: Bool = userCLIPathsByDefault) -> [String] {
         var paths: [String] = []
-        if let override = env["GLIDE_TAILSCALE_CLI"]?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+        if allowUserPaths, let override = env["GLIDE_TAILSCALE_CLI"]?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
             paths.append(override)
         }
         paths.append(contentsOf: macStandardPaths)
-        if let pathEnv = env["PATH"] {
-            for dir in pathEnv.split(separator: ":") {
-                let candidate = String(dir).trimmingCharacters(in: .whitespaces)
-                if candidate.isEmpty { continue }
-                let full = (candidate as NSString).appendingPathComponent("tailscale")
-                if !paths.contains(full) { paths.append(full) }
-            }
+        guard allowUserPaths else { return paths }
+        var extra = ["/opt/homebrew/bin/tailscale"]
+        for dir in (env["PATH"] ?? "").split(separator: ":") {
+            let d = String(dir).trimmingCharacters(in: .whitespaces)
+            if !d.isEmpty { extra.append((d as NSString).appendingPathComponent("tailscale")) }
         }
+        for p in extra where !paths.contains(p) { paths.append(p) }
         return paths
     }
 
-    /// Finds the first executable `tailscale` binary on disk, or nil if Tailscale is not installed.
+    /// True if the current user can't modify `path` or the folder it is in.
+    public static func isNotUserWritable(_ path: String) -> Bool {
+        access(path, W_OK) != 0 && access((path as NSString).deletingLastPathComponent, W_OK) != 0
+    }
+
+    /// The first usable `tailscale` binary, or nil if Tailscale is not installed. Without
+    /// `allowUserPaths`, a binary the current user could replace is skipped.
     public static func findCLI(
         env: [String: String] = ProcessInfo.processInfo.environment,
-        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+        allowUserPaths: Bool = userCLIPathsByDefault,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) },
+        isTrusted: (String) -> Bool = isNotUserWritable
     ) -> String? {
-        candidateCLIPaths(env: env).first(where: isExecutable)
+        candidateCLIPaths(env: env, allowUserPaths: allowUserPaths).first { isExecutable($0) && (allowUserPaths || isTrusted($0)) }
     }
+
+    /// Longest `detail` text kept from the CLI's error output.
+    static let maxDetail = 200
 
     /// Queries the local Tailscale daemon (`tailscale status --json`) with a short timeout.
     /// Never throws; returns `.notInstalled` or `.notRunning` on any failure.
     public static func probe(
         timeout: TimeInterval = 2.5,
-        env: [String: String] = ProcessInfo.processInfo.environment
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        allowUserPaths: Bool = userCLIPathsByDefault
     ) -> TailscaleProbe {
-        guard let cli = findCLI(env: env) else { return .notInstalled }
+        guard let cli = findCLI(env: env, allowUserPaths: allowUserPaths) else { return .notInstalled }
         guard let (code, stdout, stderr) = runCLI(cli, args: ["status", "--json"], timeout: timeout) else {
             return .notRunning(state: .noState, detail: "tailscale status timed out")
         }
+        return interpret(code: code, stdout: stdout, stderr: stderr)
+    }
+
+    /// What a `tailscale status --json` run means (pure, mirrored in the Rust viewer).
+    public static func interpret(code: Int32, stdout: Data, stderr: Data) -> TailscaleProbe {
         if let st = parseStatusJSON(stdout) {
             return st.isRunning ? .running(st) : .notRunning(state: st.backendState, detail: st.backendState.label)
         }
-        let errText = cleanDisplay(String(decoding: stderr.isEmpty ? stdout : stderr, as: UTF8.self))
+        let raw = cleanDisplay(String(decoding: stderr.isEmpty ? stdout : stderr, as: UTF8.self))
+        let errText = String(raw.prefix(maxDetail))
         if code != 0 {
             let state: TailscaleBackendState = errText.lowercased().contains("logged out") ? .needsLogin : .stopped
             return .notRunning(state: state, detail: errText.isEmpty ? "exit \(code)" : errText)
@@ -597,7 +624,20 @@ public enum Tailscale {
         return .notRunning(state: .noState, detail: errText.isEmpty ? "invalid tailscale status output" : errText)
     }
 
-    /// Runs a CLI binary with a hard timeout, returning `(exitCode, stdout, stderr)` or nil on timeout/launch error.
+    /// Output kept per stream; the rest is read and dropped (so the CLI never blocks on a full pipe).
+    static let maxOutputBytes = 4 << 20
+
+    private static func readCapped(_ h: FileHandle) -> Data {
+        var d = Data()
+        while true {
+            let chunk = h.availableData
+            if chunk.isEmpty { return d }
+            if d.count < maxOutputBytes { d.append(chunk.prefix(maxOutputBytes - d.count)) }
+        }
+    }
+
+    /// Runs a CLI binary with a hard timeout (SIGTERM, then SIGKILL after 0.5 s), returning
+    /// `(exitCode, stdout, stderr)` or nil on timeout/launch error.
     private static func runCLI(_ executable: String, args: [String], timeout: TimeInterval) -> (Int32, Data, Data)? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
@@ -609,25 +649,28 @@ public enum Tailscale {
         do { try p.run() } catch { return nil }
 
         let done = DispatchSemaphore(value: 0)
+        let exited = DispatchSemaphore(value: 0)
         var outData = Data(), errData = Data()
         let group = DispatchGroup()
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outData = readCapped(outPipe.fileHandleForReading)
             group.leave()
         }
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errData = readCapped(errPipe.fileHandleForReading)
             group.leave()
         }
         DispatchQueue.global(qos: .utility).async {
             p.waitUntilExit()
+            exited.signal()
             group.wait()
             done.signal()
         }
         if done.wait(timeout: .now() + timeout) == .timedOut {
             p.terminate()
+            if exited.wait(timeout: .now() + 0.5) == .timedOut { kill(p.processIdentifier, SIGKILL) }
             return nil
         }
         return (p.terminationStatus, outData, errData)
@@ -664,60 +707,26 @@ public enum Tailscale {
         return out
     }
 
-    /// Resolves a dial target (`ViewerTarget`) using Tailscale-first ordering when enabled and
-    /// Tailscale is running.
-    ///
-    /// - When `preferTailscale` is true and `target.host` matches a discovered Tailscale peer
-    ///   (by MagicDNS name, short hostname, `.local` hostname, Tailscale IP, or active `CurAddr`
-    ///   LAN IP):
-    ///   - Online peer: tries Tailscale IPv4 first (no DNS delay), then MagicDNS name / IPv6,
-    ///     falling back to the original target seamlessly.
-    ///   - Offline peer whose original target is a non-Tailscale address (e.g. LAN): tries the
-    ///     configured address first, then Tailscale as fallback.
-    ///   - Offline peer whose original target IS a Tailscale short name / MagicDNS name: tries
-    ///     Tailscale IPv4 / MagicDNS / original target.
-    /// - When `preferTailscale` is false or Tailscale is unavailable: returns `[target]` unchanged.
+    /// Dial candidates for `target`, Tailscale first. Only when `target.host` names an online
+    /// peer by its MagicDNS name or bare label (`TailscaleNode.isNamed`) does the peer's Tailscale
+    /// IPv4 go first (no DNS lookup, and it works when the OS resolver doesn't know MagicDNS).
+    /// `target` itself is always the last candidate: it is what the user gave and what the key
+    /// is pinned under, and the dialers fall back to it when the substitute fails in any way
+    /// before authentication (only `target` reports a changed host key). Otherwise (no
+    /// Tailscale, preference off, unknown/offline peer, or already a Tailscale IP) `[target]`.
     public static func resolveDial(
         target: ViewerTarget,
         status: TailscaleStatus?,
         preferTailscale: Bool = true
     ) -> TailscaleResolution {
-        guard preferTailscale, let status, status.isRunning else {
-            return TailscaleResolution(canonicalTarget: target, candidates: [target], peer: nil, usesTailscaleFirst: false)
+        let unchanged = TailscaleResolution(canonicalTarget: target, candidates: [target])
+        guard preferTailscale, let status, status.isRunning,
+              let peer = status.findPeer(matching: target.host), peer.online,
+              let v4 = peer.ipv4, bareIP(v4) != bareIP(target.host) else {
+            return unchanged
         }
-        let peer = status.findPeer(matching: target.host, matchCurAddr: true)
-        guard let peer else {
-            return TailscaleResolution(
-                canonicalTarget: target,
-                candidates: [target],
-                peer: nil,
-                usesTailscaleFirst: isTailscaleAddress(target.host)
-            )
-        }
-
-        var tsCandidates: [ViewerTarget] = []
-        if let v4 = peer.ipv4 { tsCandidates.append(ViewerTarget(host: v4, port: target.port)) }
-        if status.magicDNSEnabled, let dns = peer.dnsName { tsCandidates.append(ViewerTarget(host: dns, port: target.port)) }
-        if let v6 = peer.ipv6 { tsCandidates.append(ViewerTarget(host: v6, port: target.port)) }
-
-        var ordered: [ViewerTarget] = []
-        var seen = Set<String>()
-        func add(_ t: ViewerTarget) {
-            if seen.insert(t.pinKey).inserted { ordered.append(t) }
-        }
-
-        let targetIsTailscale = isTailscaleAddress(target.host) || peer.matchesExactHost(target.host) && !target.host.lowercased().hasSuffix(".local")
-        if peer.online || targetIsTailscale {
-            for t in tsCandidates { add(t) }
-            add(target)
-            let firstIsTS = ordered.first.map { isTailscaleAddress($0.host) } ?? false
-            return TailscaleResolution(canonicalTarget: target, candidates: ordered, peer: peer, usesTailscaleFirst: firstIsTS)
-        } else {
-            // Peer is offline on Tailscale and user configured a LAN/mDNS address: try LAN first.
-            add(target)
-            for t in tsCandidates { add(t) }
-            return TailscaleResolution(canonicalTarget: target, candidates: ordered, peer: peer, usesTailscaleFirst: false)
-        }
+        return TailscaleResolution(canonicalTarget: target, candidates: [ViewerTarget(host: v4, port: target.port), target],
+                                   peer: peer, usesTailscaleFirst: true)
     }
 
     /// Formats a concise multi-line status report for `--tailscale-status` / `--tailscale`.

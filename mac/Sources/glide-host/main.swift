@@ -149,7 +149,14 @@ func takeValue(_ flag: String) -> String? {
 if args.contains("-h") || args.contains("--help") { usage() }
 if args.contains("--version") || args.contains("-V") { print(GlideVersion.banner("glide-host")); exit(0) }
 if args.contains("--tailscale-status") {
-    print(Tailscale.formatStatusReport(probe: Tailscale.probe(), preferOS: .windows), terminator: "")
+    // LAN mode off (DisableLANMode, or the org's cached settings) turns Tailscale off too.
+    let mc = ManagedConfig.read()
+    let cached = mc.cloudURL == nil ? nil : (try? EnrollmentStore.file(for: .host, in: HostConfig.dir).load())??.settings
+    if ManagedPolicy(settings: cached, disableLANMode: mc.disableLANMode, appVersion: GlideVersion.version).lanAllowed {
+        print(Tailscale.formatStatusReport(probe: Tailscale.probe(allowUserPaths: true), preferOS: .windows), terminator: "")
+    } else {
+        print("LAN connections are turned off by policy, and Tailscale connections with them.")
+    }
     exit(0)
 }
 if args.contains("--selftest-ui") { runSelfTestUI(outDir: takeValue("--out")) }  // offscreen; never captures
@@ -366,19 +373,62 @@ final class Server: @unchecked Sendable {
     private var lastDialError: String?
     /// Bumped by `setDialTarget`, so a redial scheduled for an old target does nothing.
     private var dialGeneration = 0
-    /// Cached Tailscale status snapshot (probed at startup, then every 60 s in the background).
+    /// Cached Tailscale status snapshot (`refreshTailscale`, every 60 s; nil while LAN mode is off).
     private var tailscaleStatus: TailscaleStatus?
+    /// The first probe has answered (tailscale-only listening waits for it).
+    private var tailscaleProbed = false
+    /// The address the listener is bound to in tailscale-only mode (nil: all addresses).
+    private var listenerBindIP: String?
+    /// The PC's substituted Tailscale address failed before authenticating: dial only the
+    /// configured address until the target changes.
+    private var skipTailscaleSubstitute = false
+    /// Probes run here, one at a time; `lastTailscaleLine` is only touched on it.
+    private let tailscaleQueue = DispatchQueue(label: "glide.tailscale", qos: .utility)
+    private var lastTailscaleLine: String?
+
+    /// This Mac's Tailscale address in tailscale-only mode: IPv4, else IPv6 (as glide-host.exe).
+    private static func bindIP(_ st: TailscaleStatus?) -> String? {
+        guard let st, st.isRunning else { return nil }
+        return st.selfNode?.ipv4 ?? st.selfNode?.ipv6
+    }
+
+    /// Probes Tailscale in the background (never while LAN mode is off: then it is hidden) and
+    /// applies the answer: status for the menu/setup/dialer, and in tailscale-only mode a listener
+    /// started, moved to a new Tailscale IP, or stopped when Tailscale is gone.
+    func refreshTailscale() {
+        tailscaleQueue.async { [self] in
+            let probe: TailscaleProbe? = isLANAllowed ? Tailscale.probe() : nil
+            setTailscaleStatus(probe?.status)
+            let line: String?
+            switch probe {
+            case let .running(st)?:
+                let addr = st.selfPreferredAddress ?? "?"
+                let ipNote = (st.selfNode?.ipv4).flatMap { $0 != addr ? " (\($0))" : nil } ?? ""
+                let lan = Instance.localAddresses().filter { !Tailscale.isTailscaleIPv4($0.address) }.map(\.address)
+                line = "tailscale: connected as \(addr)\(ipNote)" + (lan.isEmpty ? "" : "; LAN fallback: \(lan.joined(separator: ", "))")
+            case let .notRunning(state, _)?: line = "tailscale: \(state.label); using LAN addresses"
+            case .notInstalled?, nil: line = nil
+            }
+            if let line, line != lastTailscaleLine { log(line) }
+            lastTailscaleLine = line
+        }
+    }
 
     func setTailscaleStatus(_ st: TailscaleStatus?) {
         lock.lock()
         tailscaleStatus = st
+        tailscaleProbed = true
         let bindOnly = settingsValue.tailscaleBindOnly
-        // Tailscale-only mode with Tailscale not up yet (e.g. it starts after Glide Host at
-        // login): start the listener the first time Tailscale is running.
-        let startDeferred = bindOnly && wantsListen && lanAllowed && listener == nil && st?.isRunning == true
+        let manage = bindOnly && wantsListen && lanAllowed
+        let want = Self.bindIP(st), have = listenerBindIP, listening = listener != nil
         lock.unlock()
         HostStatus.shared.update { $0.tailscale = st; $0.tailscaleOnly = bindOnly }
-        if startDeferred { startListening() }
+        guard manage, !listening || want != have else { return }
+        if listening {
+            log(want == nil ? "server: Tailscale is gone; not listening (tailscale-only)" : "server: Tailscale address changed to \(want!)")
+            stopListening()
+        }
+        if want != nil { startListening() } else { HostStatus.shared.update { $0.serverError = "Tailscale-only mode: Tailscale is not running" } }
     }
 
     func updateTailscale(_ c: HostConfig) {
@@ -404,6 +454,7 @@ final class Server: @unchecked Sendable {
         lastDialError = nil
         dialLoopActive = false
         waitingForPairing = false
+        skipTailscaleSubstitute = false
         dialTarget = target.flatMap(Self.parseTarget)
         let t = dialTarget
         lock.unlock()
@@ -451,7 +502,7 @@ final class Server: @unchecked Sendable {
         lock.lock()
         dialLoopActive = true
         waitingForPairing = false
-        let tsStatus = tailscaleStatus
+        let tsStatus = skipTailscaleSubstitute ? nil : tailscaleStatus
         let preferTS = settingsValue.preferTailscale
         lock.unlock()
         HostStatus.shared.update {
@@ -462,14 +513,26 @@ final class Server: @unchecked Sendable {
         dialCandidate(resolution.candidates, index: 0, canonical: (host, port), generation: generation)
     }
 
-    /// Tries each candidate address in order (Tailscale first when available, falling back to
-    /// the configured LAN/DNS address) before scheduling the next redial.
+    /// Dials `candidates[index]` (Tailscale.resolveDial: maybe the PC's Tailscale IPv4, then the
+    /// configured address, always last). A substitute that doesn't connect within 4 s, fails, or
+    /// whose session ends before authenticating hands over to the configured address without
+    /// counting as a failed handshake (only the configured address's key matters); a failure
+    /// before authenticating also stops substituting until the target changes.
     private func dialCandidate(_ candidates: [ViewerTarget], index: Int, canonical: (host: String, port: UInt16), generation: Int) {
+        lock.lock()
+        let wanted = generation == dialGeneration && lanAllowed
+        lock.unlock()
+        guard wanted else { return }  // the target changed or LAN mode turned off meanwhile
         guard index < candidates.count else {
             scheduleRedial(host: canonical.host, port: canonical.port, generation: generation)
             return
         }
         let cand = candidates[index]
+        let isSubstitute = index + 1 < candidates.count
+        let next = { [weak self] (why: String) in
+            log("dialer: \(cand.display) (Tailscale for \(canonical.host):\(canonical.port)) \(why); trying \(candidates[index + 1].display)")
+            self?.dialCandidate(candidates, index: index + 1, canonical: canonical, generation: generation)
+        }
         guard let nwPort = NWEndpoint.Port(rawValue: cand.port) else {
             dialCandidate(candidates, index: index + 1, canonical: canonical, generation: generation)
             return
@@ -479,34 +542,32 @@ final class Server: @unchecked Sendable {
         let quiet = dialFailures > 2 || lastDialError != nil
         lock.unlock()
         let conn = NWConnection(host: NWEndpoint.Host(cand.host), port: nwPort, using: SecureChannel.tcpParameters())
-        if !quiet {
-            if cand.host.lowercased() != canonical.host.lowercased() {
-                log("dialer: connecting to \(cand.display) (Tailscale for \(canonical.host):\(canonical.port))")
-            } else {
-                log("dialer: connecting to \(cand.display)")
-            }
-        }
+        if !quiet { log("dialer: connecting to \(cand.display)\(isSubstitute ? " (Tailscale for \(canonical.host):\(canonical.port))" : "")") }
         let redial = { [weak self] in self?.scheduleRedial(host: canonical.host, port: canonical.port, generation: generation) }
-        var sessionStarted = false
+        // Touched only on `queue` (state handler and deadline), so the first of them wins.
+        var settled = false
         let failed = { [weak self] (e: NWError) in
             guard let self else { return }
-            if index + 1 < candidates.count {
-                let next = candidates[index + 1]
-                log("dialer: \(cand.display) unreachable (\(e)); falling back to \(next.display)")
-                self.dialCandidate(candidates, index: index + 1, canonical: canonical, generation: generation)
-                return
-            }
+            if isSubstitute { next("unreachable (\(e))"); return }
             let text = "\(e)"
             self.lock.lock(); let repeated = self.lastDialError == text; self.lastDialError = text; self.lock.unlock()
             if !repeated { log("dialer: \(canonical.host):\(canonical.port) not reachable (\(text)); retrying every 2 s") }
             HostStatus.shared.update { $0.dialDetail = Self.dialErrorText(e) }
             redial()
         }
+        if isSubstitute {
+            queue.asyncAfter(deadline: .now() + 4) {
+                guard !settled else { return }
+                settled = true
+                conn.cancel()
+                next("didn't answer within 4 s")
+            }
+        }
         conn.stateUpdateHandler = { [weak self] st in
             guard let self else { return }
             switch st {
-            case .ready where !sessionStarted:
-                sessionStarted = true
+            case .ready where !settled:
+                settled = true
                 self.lock.lock()
                 self.lastDialError = nil
                 let current = self.dialGeneration, lan = self.lanAllowed
@@ -520,15 +581,22 @@ final class Server: @unchecked Sendable {
                 // Hand the live connection to a Session (it re-installs its own state handler).
                 self.adopt(conn, queue: queue, outbound: true, onEnd: { [weak self] s in
                     guard let self else { return }
+                    if isSubstitute && s.failedAuth {
+                        self.lock.lock(); self.skipTailscaleSubstitute = true; self.lock.unlock()
+                        next("ended before authenticating")
+                        return
+                    }
                     self.lock.lock()
                     self.dialFailures = s.failedAuth ? self.dialFailures + 1 : 0
                     self.lock.unlock()
                     redial()
                 })
-            case .waiting(let e):
+            case .waiting(let e) where !settled:
+                settled = true
                 conn.cancel()
                 failed(e)
-            case .failed(let e) where !sessionStarted:
+            case .failed(let e) where !settled:
+                settled = true
                 failed(e)
             default: break
             }
@@ -711,6 +779,7 @@ final class Server: @unchecked Sendable {
         if on {
             log("server: LAN mode on")
             if listen { startListening() }
+            refreshTailscale()
             if let r = restore { setDialTarget(r) } else if let t = current { dial(host: t.host, port: t.port) }
         } else {
             log("server: LAN mode turned off by the organization: not listening or dialing; managed sessions only")
@@ -723,6 +792,7 @@ final class Server: @unchecked Sendable {
             dialTarget = nil
             lock.unlock()
             HostStatus.shared.update { $0.dialTarget = nil; $0.dialDetail = nil; $0.listenPort = nil }
+            setTailscaleStatus(nil)
             if PairingController.shared.window.isOpen() { PairingController.shared.cancelWindow(source: "LAN mode turned off") }
             for s in sessions.all where s.relaySessionId == nil {
                 log("server: ending LAN session \(s.id) (LAN mode turned off)")
@@ -740,7 +810,7 @@ final class Server: @unchecked Sendable {
     }
 
     private func stopListening() {
-        lock.lock(); let l = listener; listener = nil; lock.unlock()
+        lock.lock(); let l = listener; listener = nil; listenerBindIP = nil; lock.unlock()
         l?.cancel()
     }
 
@@ -748,16 +818,21 @@ final class Server: @unchecked Sendable {
         let params = SecureChannel.tcpParameters()
         let bindOnly = settings.tailscaleBindOnly
         var bindDesc = "port \(settings.port)"
+        var bindIP: String?
         if bindOnly {
-            lock.lock(); let ts = tailscaleStatus; lock.unlock()
-            guard let ts, ts.isRunning, let bindIP = ts.selfNode?.ipv4 ?? ts.selfNode?.ipv6,
-                  let port = NWEndpoint.Port(rawValue: settings.port) else {
-                log("server: tailscale-only mode is on, but Tailscale is not running; not listening on LAN interfaces")
+            lock.lock(); let ts = tailscaleStatus, probed = tailscaleProbed; lock.unlock()
+            guard probed else {
+                log("server: tailscale-only mode: waiting for Tailscale before listening")
+                return
+            }
+            guard let ip = Self.bindIP(ts), let port = NWEndpoint.Port(rawValue: settings.port) else {
+                log("server: tailscale-only mode is on, but Tailscale is not running; not listening (starts once Tailscale is up)")
                 HostStatus.shared.update { $0.serverError = "Tailscale-only mode: Tailscale is not running" }
                 return
             }
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(bindIP), port: port)
-            bindDesc = "Tailscale \(bindIP):\(settings.port) (tailscale-only)"
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(ip), port: port)
+            bindIP = ip
+            bindDesc = "Tailscale \(ip):\(settings.port) (tailscale-only)"
         }
         let l: NWListener
         do {
@@ -767,7 +842,18 @@ final class Server: @unchecked Sendable {
             HostStatus.shared.update { $0.serverError = "Can't listen on \(bindDesc): \(error)" }
             return
         }
-        lock.lock(); listener = l; lock.unlock()
+        // Two callers may race here (Tailscale came up, LAN mode turned on): one listener wins.
+        lock.lock()
+        guard listener == nil else { lock.unlock(); l.cancel(); return }
+        listener = l
+        listenerBindIP = bindIP
+        lock.unlock()
+        let forget = { [weak self, weak l] in
+            guard let self else { return }
+            self.lock.lock()
+            if let l, self.listener === l { self.listener = nil; self.listenerBindIP = nil }
+            self.lock.unlock()
+        }
         l.newConnectionHandler = { [weak self] conn in
             self?.adopt(conn)
         }
@@ -777,14 +863,17 @@ final class Server: @unchecked Sendable {
                 log("server: listening on \(bindDesc)")
                 HostStatus.shared.update { $0.listenPort = self.settings.port; $0.serverError = nil }
             case .failed(let e):
-                // Port in use: another host (or app) has it. With a PC address the dialer still
-                // works; otherwise nothing could connect, so exit (launchd retries later).
+                forget()
                 log("server: listener failed: \(e)")
-                HostStatus.shared.update { $0.serverError = "Can't listen on \(bindDesc): \(e)" }
+                HostStatus.shared.update { $0.serverError = "Can't listen on \(bindDesc): \(e)"; $0.listenPort = nil }
+                // Port in use: another host (or app) has it. With a PC address the dialer still
+                // works; otherwise nothing could connect, so exit (launchd retries later). A
+                // managed host still takes sessions through Glide Cloud, and a tailscale-only
+                // listener is rebuilt by the next Tailscale probe.
                 self.lock.lock(); let dialing = self.dialTarget != nil; self.lock.unlock()
-                // A managed host still takes sessions through Glide Cloud.
-                if !dialing && !ManagedHost.shared.isManaged { exit(1) }
+                if !dialing && !ManagedHost.shared.isManaged && !bindOnly { exit(1) }
             case .cancelled:
+                forget()
                 HostStatus.shared.update { $0.listenPort = nil }
             default: break
             }
@@ -891,36 +980,14 @@ let appDelegate = AppDelegate()
 app.delegate = appDelegate
 if showSetupAtLaunch { DispatchQueue.main.async { showSetup() } }
 
-// Detect local Tailscale status (non-fatal; graceful fallback when not installed or logged out),
-// then re-probe every 60 s so a Tailscale started or signed in later is picked up. The first probe
-// is synchronous only in tailscale-only mode, which needs the Tailscale IP before listening.
+// Tailscale (docs/TAILSCALE.md): probed in the background now and every 60 s, so one that starts
+// or signs in after Glide Host (common at login) is picked up. Never on the main thread.
 /// The Tailscale re-probe timer (a global, so it lives as long as the process).
 var tailscaleTimer: DispatchSourceTimer?
 if !hostTestMode {
-    var lastTailscaleLine: String?
-    let applyProbe: (TailscaleProbe) -> Void = { probe in
-        server.setTailscaleStatus(probe.status)
-        let line: String?
-        switch probe {
-        case let .running(st):
-            let addr = st.selfPreferredAddress ?? "?"
-            let ipNote = (st.selfNode?.ipv4).flatMap { $0 != addr ? " (\($0))" : nil } ?? ""
-            let lan = Instance.localAddresses().filter { !Tailscale.isTailscaleIPv4($0.address) }.map(\.address)
-            let lanNote = lan.isEmpty ? "" : "; LAN fallback: \(lan.joined(separator: ", "))"
-            line = "tailscale: connected as \(addr)\(ipNote)\(lanNote)"
-        case let .notRunning(state, _):
-            line = "tailscale: \(state.label); using LAN addresses"
-        case .notInstalled:
-            line = nil
-        }
-        if let line, line != lastTailscaleLine { log(line) }
-        lastTailscaleLine = line
-    }
-    let tailscaleQueue = DispatchQueue(label: "glide.tailscale", qos: .utility)
-    if settings.tailscaleBindOnly { applyProbe(Tailscale.probe()) }
-    let t = DispatchSource.makeTimerSource(queue: tailscaleQueue)
-    t.schedule(deadline: settings.tailscaleBindOnly ? .now() + 60 : .now(), repeating: 60)
-    t.setEventHandler { applyProbe(Tailscale.probe()) }
+    let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+    t.schedule(deadline: .now(), repeating: 60)
+    t.setEventHandler { server.refreshTailscale() }
     t.resume()
     tailscaleTimer = t
 }
