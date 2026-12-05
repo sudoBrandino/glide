@@ -148,18 +148,48 @@ func fileTests(vectorsDir: URL) throws {
     let root5 = tempDir("sweep")
     defer { try? FileManager.default.removeItem(at: root5) }
     let old = Date().addingTimeInterval(-7200)
-    let stale = root5.appendingPathComponent(".glide-00000009-0-abc.part"), fresh = root5.appendingPathComponent(".glide-0000000a-0-abc.part")
-    let other = root5.appendingPathComponent("keep.part"), link = root5.appendingPathComponent(".glide-0000000b-0-abc.part")
+    let stale = root5.appendingPathComponent(".glide-00000009-0-00000000000000ab.part"), fresh = root5.appendingPathComponent(".glide-0000000a-0-00000000000000ab.part")
+    let legacy = root5.appendingPathComponent(".glide-0000000c-12.part"), notOurs = root5.appendingPathComponent(".glide-my-notes.part")
+    let other = root5.appendingPathComponent("keep.part"), link = root5.appendingPathComponent(".glide-0000000b-0-00000000000000ab.part")
     let target = root5.appendingPathComponent("target.txt")
-    for u in [stale, fresh, other, target] { try Data("x".utf8).write(to: u) }
+    for u in [stale, fresh, legacy, notOurs, other, target] { try Data("x".utf8).write(to: u) }
     try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
-    for u in [stale, other, target] { try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: u.path) }
+    for u in [stale, legacy, notOurs, other, target] { try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: u.path) }
     var ltv = [timeval(tv_sec: Int(old.timeIntervalSince1970), tv_usec: 0), timeval(tv_sec: Int(old.timeIntervalSince1970), tv_usec: 0)]
     _ = lutimes(link.path, &ltv)
     _ = try FileIncoming(id: 5, root: root5, entries: [e("g", 0)], rel: [["g"]])
     let left = Set((try? FileManager.default.contentsOfDirectory(atPath: root5.path)) ?? [])
-    check(left == [fresh.lastPathComponent, other.lastPathComponent, link.lastPathComponent, target.lastPathComponent],
-          "sweep: only our stale regular temp files go (fresh, other names, symlinks stay) \(left.sorted())")
+    check(left == [fresh.lastPathComponent, notOurs.lastPathComponent, other.lastPathComponent, link.lastPathComponent, target.lastPathComponent],
+          "sweep: only our stale regular temp files go, legacy names too (fresh, other names, symlinks stay) \(left.sorted())")
+
+    // A symlinked download folder (the user's choice) works, top-level files and folders.
+    let realDl = tempDir("realdl"), linkDl = tempDir("linkdl").appendingPathComponent("Downloads")
+    defer { try? FileManager.default.removeItem(at: realDl); try? FileManager.default.removeItem(at: linkDl.deletingLastPathComponent()) }
+    try FileManager.default.createSymbolicLink(atPath: linkDl.path, withDestinationPath: realDl.path)
+    let inc6 = try FileIncoming(id: 6, root: linkDl, entries: [e("top.txt", 1), e("Dir/in.txt", 1)], rel: [["top.txt"], ["Dir", "in.txt"]])
+    for i in 0 ..< 2 {
+        try inc6.chunk(index: UInt32(i), offset: 0, data: Data("y".utf8))
+        try inc6.end(index: UInt32(i), sha256: Data(SHA256.hash(data: Data("y".utf8))))
+    }
+    try inc6.syncToDisk()
+    check(FileManager.default.fileExists(atPath: realDl.appendingPathComponent("top.txt").path)
+          && FileManager.default.fileExists(atPath: realDl.appendingPathComponent("Dir/in.txt").path), "incoming: symlinked download folder works")
+
+    // Durability before Done: one volume flush; where unsupported, each file is flushed instead.
+    var volumeSyncs = 0
+    inc6.syncVolume = { _ in volumeSyncs += 1; errno = ENOTSUP; return -1 }
+    try inc6.syncToDisk()
+    check(volumeSyncs == 1, "incoming: no volume flush -> every completed file flushed (no error)")
+
+    // An injected quarantine hook sees folders and files (files at their temp name, before the rename).
+    let root7 = tempDir("markhook")
+    defer { try? FileManager.default.removeItem(at: root7) }
+    var marked: [String] = []
+    let inc7 = try FileIncoming(id: 7, root: root7, entries: [e("A/b.txt", 1)], rel: [["A", "b.txt"]], mark: { marked.append(($0 as NSString).lastPathComponent) })
+    try inc7.chunk(index: 0, offset: 0, data: Data("z".utf8))
+    try inc7.end(index: 0, sha256: Data(SHA256.hash(data: Data("z".utf8))))
+    check(marked.count == 2 && marked[0] == "A" && marked[1].hasPrefix(".glide-") && Quarantine.read(root7.appendingPathComponent("A/b.txt").path) == nil,
+          "incoming: injected mark hook used for folders and files \(marked)")
 
     // Hostile modification times are ignored, never fatal.
     check([Int64.max, Int64.min, -1, 0, FileTimes.maxMs + 1].allSatisfy { FileTimes.split($0) == nil }
@@ -270,6 +300,28 @@ func engineLoopback() throws {
     check(waitFor("stall timeout") { h2Events.contains { if case let .failed(t) = $0 { return t.contains("stopped acknowledging") }; return false } },
           "engine: a receiver that stops acknowledging times the send out")
     h2.stop(); v2.stop()
+
+    // A receiver that over-acknowledges once (more than was sent), then goes silent: the bogus
+    // ack can't make outstanding data look acknowledged, so the send still times out.
+    let h4 = FileTransferEngine(config: .init(downloadDir: base.appendingPathComponent("h4"), hostRole: true))
+    let v4 = FileTransferEngine(config: .init(downloadDir: base.appendingPathComponent("v4"), hostRole: false))
+    h4.stallTimeout = 0.3
+    var overAcked = false
+    h4.send = { m, _ in v4.handle(try! FileMessage.decode(HostMessage.file(m).encoded)) }
+    v4.send = { m, _ in
+        switch m {
+        case let .ack(id, _): if !overAcked { overAcked = true; h4.handle(.ack(id: id, bytes: .max)) }
+        case .done: break
+        default: h4.handle(try! FileMessage.decode(ClientMessage.file(m).encoded))
+        }
+    }
+    var h4Events: [FileTransferEngine.Event] = []
+    h4.onEvent = { e in events.sync { h4Events.append(e) } }
+    h4.handle(.caps(flags: 3, maxTotalBytes: 8 << 30, maxFiles: 10000))
+    h4.sendItems([src.appendingPathComponent("huge.bin")])
+    check(waitFor("over-ack stall") { h4Events.contains { if case let .failed(t) = $0 { return t.contains("stopped acknowledging") }; return false } },
+          "engine: an over-acknowledgement doesn't hide a stalled receiver")
+    h4.stop(); v4.stop()
 
     // A pause on our side (video backlog) longer than the stall timeout, nothing unacknowledged:
     // not a stall.
