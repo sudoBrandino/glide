@@ -134,12 +134,15 @@ final class CursorMonitor {
         let hotKeyY = Int(hot.y * 100)
 
         // Move un-premultiplication and hashing off the main thread.
-        workQueue.async { [weak self, buf] in
-            var pixels = buf  // normally the sole owner by now (tick returned): converted in place
-            let hash = Self.unpremultiplyAndHash(&pixels, w: w, h: h, hotKeyX: hotKeyX, hotKeyY: hotKeyY)
+        // The box takes the only reference to the bitmap (`buf` is emptied), so the conversion
+        // really happens in place instead of copy-on-write.
+        let box = PixelBox(buf)
+        buf = Data()
+        workQueue.async { [weak self] in
+            let hash = Self.unpremultiplyAndHash(&box.data, w: w, h: h, hotKeyX: hotKeyX, hotKeyY: hotKeyY)
             guard let self else { return }
             DispatchQueue.main.async {
-                self.finishProcessed(gen: gen, hash: hash, w: w, h: h, hotX: hotX, hotY: hotY, buf: pixels)
+                self.finishProcessed(gen: gen, hash: hash, w: w, h: h, hotX: hotX, hotY: hotY, buf: box.data)
             }
         }
     }
@@ -188,4 +191,10 @@ final class CursorMonitor {
         }
         return hash
     }
+}
+
+/// Moves a bitmap to the work queue without a second reference (see `CursorMonitor.tick`).
+private final class PixelBox: @unchecked Sendable {
+    var data: Data
+    init(_ d: Data) { data = d }
 }

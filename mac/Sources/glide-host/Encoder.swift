@@ -36,6 +36,8 @@ final class VideoEncoder {
 
     let settings: Settings
     private var session: VTCompressionSession?
+    /// Per-frame failures can repeat at the frame rate: log the first few, then every 100th.
+    private let failLog = RateLimitedLog(first: 5, every: 100)
     private var forceKey = true
 
     init(_ s: Settings) throws {
@@ -105,24 +107,25 @@ final class VideoEncoder {
         forceKey = false
         let t0 = CACurrentMediaTimeCompat()
         let codec = settings.codec
+        let failLog = self.failLog
         let st = VTCompressionSessionEncodeFrame(session, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid,
                                                  frameProperties: props, infoFlagsOut: nil) { status, flags, sb in
             let ms = (CACurrentMediaTimeCompat() - t0) * 1000
             if status == noErr && (sb == nil || flags.contains(.frameDropped)) { complete(.dropped, pts, ms); return }
             guard status == noErr, let sb, CMSampleBufferDataIsReady(sb) else {
-                log("encoder: frame error \(status)\(status == noErr ? " (data not ready)" : "")")
+                failLog.log("encoder: frame error \(status)\(status == noErr ? " (data not ready)" : "")")
                 complete(.lost, pts, ms)
                 return
             }
             if let (data, key) = VideoEncoder.annexB(sb, codec: codec) {
                 complete(.frame(data, keyframe: key), pts, ms)
             } else {
-                log("encoder: malformed encoder output, dropping the frame")
+                failLog.log("encoder: malformed encoder output, dropping the frame")
                 complete(.lost, pts, ms)
             }
         }
         if st != noErr {
-            log("encoder: EncodeFrame failed \(st)")
+            failLog.log("encoder: EncodeFrame failed \(st)")
             forceKey = true
             complete(.dropped, pts, (CACurrentMediaTimeCompat() - t0) * 1000)
         }
@@ -263,5 +266,17 @@ final class OnceFlag: @unchecked Sendable {
         if done { return false }
         done = true
         return true
+    }
+}
+
+/// Logs the first `first` lines, then every `every`-th (with a count), from any thread.
+final class RateLimitedLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    private let first: Int, every: Int
+    init(first: Int, every: Int) { self.first = first; self.every = every }
+    func log(_ line: @autoclosure () -> String) {
+        let n: Int = lock.withLock { count += 1; return count }
+        if n <= first { glide_host.log(line()) } else if n % every == 0 { glide_host.log(line() + " (×\(n) so far)") }
     }
 }

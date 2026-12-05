@@ -88,6 +88,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var nextIsRefresh = false
     private var lastNewFrameAt: UInt64 = 0
     private var lastBaseCaptureUs: UInt64 = 0
+    /// Consecutive base encodes that delivered nothing (reset by a delivered frame and on start).
+    private var encodeFailures = 0
+    private static let maxEncodeFailures = 20
     /// Capture time of the newest buffer handed to the base encoder.
     private var lastSubmittedUs: UInt64 = 0
     /// Changes not yet delivered on the base layer: (capture time, rects or nil = full frame).
@@ -309,6 +312,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.latest = nil
             self.dirty = false
             self.encoding = 0
+            self.encodeFailures = 0
             self.sharpEncoding = false
             self.pendingChanges = []
             self.inFlightDiffs = []
@@ -514,7 +518,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         if rects != nil { smallAreaSinceSharp += area }
         recentChanges.append((captureUs, rects))
         if recentChanges.count > 64 { recentChanges.removeFirst(recentChanges.count - 64) }
-        if sharpEncoding, captureUs > sharpCaptureUs {
+        if sharpEncoding, captureUs >= sharpCaptureUs {  // same window as handleSharpScreenshot
             if let rects { rectsDuringSharp.append(contentsOf: rects) } else { fullDuringSharp = true }
         }
     }
@@ -594,6 +598,17 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 guard self.running, self.sessionGen == gen else { return }
                 self.encoding -= 1
                 guard case let .frame(data, key) = result else {
+                    self.encodeFailures += 1
+                    if self.encodeFailures >= Self.maxEncodeFailures {
+                        // The encoder is broken, not hiccuping: stop and let the owner re-capture,
+                        // which rebuilds both encoders (onStreamStopped -> Session, with backoff).
+                        log("capture: \(self.encodeFailures) encodes in a row produced nothing; restarting capture")
+                        self.encodeFailures = 0
+                        self.running = false
+                        self.cancelIdleTimer()
+                        self.onStreamStopped?(NSError(domain: "Glide", code: 2, userInfo: [NSLocalizedDescriptionKey: "video encoder keeps failing"]))
+                        return
+                    }
                     // Nothing delivered: re-encode the latest buffer (this frame's changes are still
                     // pending). Via the idle timer, not pump(), so an encoder that keeps failing
                     // can't spin. A frame that may have entered the reference chain (`lost`), or a
@@ -603,6 +618,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                     self.scheduleIdleTimerIfNeeded()
                     return
                 }
+                self.encodeFailures = 0
                 self.stats.encoded += 1
                 self.stats.bytes += data.count
                 if key { self.stats.keyframes += 1 }
@@ -691,7 +707,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // Base frames captured after the sharp buffer must be re-applied on top of it.
         rectsDuringSharp = []
         fullDuringSharp = false
-        for c in recentChanges where c.us > sUs + 1_000 {
+        // `>=`: anything captured at or after the request may postdate the screenshot's pixels;
+        // patching a change the screenshot already shows is harmless.
+        for c in recentChanges where c.us >= sUs {
             if let r = c.rects { rectsDuringSharp.append(contentsOf: r) } else { fullDuringSharp = true }
         }
         // Tag as BT.709 so VideoToolbox converts with the matrix only. SCK tags BGRA as sRGB, which
