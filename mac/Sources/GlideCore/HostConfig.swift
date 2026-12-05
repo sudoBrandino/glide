@@ -71,18 +71,26 @@ public struct HostConfig: Codable, Equatable {
     public var files: FileSettings?
     /// Optional virtual display sized to the viewer (VirtualDisplay.swift, docs/VIRTUAL_DISPLAY.md).
     public var virtualDisplay: VirtualDisplayConfig?
+    /// Tailscale-first / Tailscale-only preferences (Tailscale.swift, docs/TAILSCALE.md).
+    public var tailscale: TailscaleSettings?
     /// The version whose setup window was last finished (Setup.swift); nil = never.
     public var setupVersion: String?
 
     public init(salt: String? = nil, password: String? = nil, connect: String? = nil, connectAtLaunch: Bool? = nil,
                 listen: Bool? = nil, display: DisplaySettings? = nil, clipboard: ClipboardSettings? = nil,
                 audio: AudioSettings? = nil, pairedViewers: [PairedViewer]? = nil, files: FileSettings? = nil,
-                virtualDisplay: VirtualDisplayConfig? = nil, setupVersion: String? = nil) {
+                virtualDisplay: VirtualDisplayConfig? = nil, tailscale: TailscaleSettings? = nil, setupVersion: String? = nil) {
         self.salt = salt; self.password = password; self.connect = connect; self.connectAtLaunch = connectAtLaunch
         self.listen = listen; self.display = display; self.clipboard = clipboard; self.audio = audio
         self.pairedViewers = pairedViewers; self.files = files; self.virtualDisplay = virtualDisplay
-        self.setupVersion = setupVersion
+        self.tailscale = tailscale; self.setupVersion = setupVersion
     }
+
+    /// Prefer Tailscale addresses when showing this Mac's addresses and dialing out (default true).
+    public var prefersTailscale: Bool { tailscale?.isPreferred ?? true }
+
+    /// Accept inbound connections only on this Mac's Tailscale interface/IPs (default false).
+    public var tailscaleBindOnly: Bool { tailscale?.isBindOnly ?? false }
 
     /// Dial the saved PC when Glide Host starts (default true, today's behavior).
     public var dialsAtLaunch: Bool { connectAtLaunch ?? true }

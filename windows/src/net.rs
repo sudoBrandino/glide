@@ -686,10 +686,38 @@ pub fn tcp_connect(addr: &str, timeout: Duration) -> Result<TcpStream, ConnectEr
     TcpStream::connect_timeout(&sa, timeout).map_err(ConnectError::Io)
 }
 
+/// Try TCP connect to each candidate address in order (e.g. Tailscale IP first, LAN fallback).
+/// Returns the first connected stream and the address that answered, or the last error.
+pub fn tcp_connect_candidates(candidates: &[String], timeout: Duration) -> Result<(TcpStream, String), ConnectError> {
+    if candidates.is_empty() {
+        return Err(ConnectError::Resolve("empty target".into()));
+    }
+    let mut last_err = None;
+    let per_try = if candidates.len() > 1 {
+        timeout.min(Duration::from_millis(1500)).max(Duration::from_millis(400))
+    } else {
+        timeout
+    };
+    for (i, cand) in candidates.iter().enumerate() {
+        let t = if i + 1 == candidates.len() { timeout } else { per_try };
+        match tcp_connect(cand, t) {
+            Ok(stream) => return Ok((stream, cand.clone())),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| ConnectError::Resolve("no candidates".into())))
+}
+
 impl Connection {
     /// Connect, handshake (pairing if needed), send `hello`, and wait for `ServerHello`.
     pub fn connect(addr: &str, auth: &Auth, hello: &ClientMsg) -> Result<Connection, ConnectError> {
         Self::from_stream(tcp_connect(addr, Duration::from_secs(5))?, auth, hello)
+    }
+
+    /// Connect using ordered candidate addresses (Tailscale-first with LAN fallback).
+    pub fn connect_candidates(candidates: &[String], auth: &Auth, hello: &ClientMsg) -> Result<Connection, ConnectError> {
+        let (stream, _) = tcp_connect_candidates(candidates, Duration::from_secs(5))?;
+        Self::from_stream(stream, auth, hello)
     }
 
     /// Reverse-connect mode: listen on `0.0.0.0:port`, accept ONE TCP connection from the
@@ -1598,5 +1626,22 @@ pub(crate) mod tests {
         c.on_pong(5000, 1, 4000); // reply "before" the ping: ignored
         assert_eq!(c.offset_us, None);
         assert_eq!(c.host_to_client_us(1), None);
+    }
+
+    #[test]
+    fn tcp_connect_candidates_falls_back_to_reachable_candidate() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let good_addr = listener.local_addr().unwrap();
+        // Reserve and immediately release a port so candidate #1 is refused immediately.
+        let closed_port = {
+            let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let accept = std::thread::spawn(move || listener.accept().unwrap().0);
+        let candidates = vec![format!("127.0.0.1:{closed_port}"), good_addr.to_string()];
+        let (stream, used) = tcp_connect_candidates(&candidates, Duration::from_secs(2)).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), good_addr);
+        assert_eq!(used, good_addr.to_string());
+        let _ = accept.join().unwrap();
     }
 }

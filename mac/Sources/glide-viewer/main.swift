@@ -28,12 +28,15 @@ struct Options {
     var pair = false
     var noRemap = false
     var fullscreen = false
+    var tailscale = false
+    var noTailscale = false
     var forget: String?
 }
 
 func usage() -> Never {
     print("""
-    usage: glide-viewer [NAME|HOST[:PORT]] [--pair] [--no-remap] [--fullscreen]
+    usage: glide-viewer [NAME|HOST[:PORT]] [--pair] [--no-remap] [--fullscreen] [--tailscale] [--no-tailscale]
+           glide-viewer --tailscale             (list discovered Tailscale peers and exit)
            glide-viewer --forget HOST[:PORT]
     """)
     exit(2)
@@ -48,6 +51,8 @@ func parseOptions(_ argv: [String]) -> Options {
         case "--pair": o.pair = true
         case "--no-remap": o.noRemap = true
         case "--fullscreen": o.fullscreen = true
+        case "--tailscale": o.tailscale = true
+        case "--no-tailscale": o.noTailscale = true
         case "--forget":
             guard i + 1 < argv.count else { usage() }
             i += 1
@@ -73,10 +78,17 @@ do { loadedConfig = try ViewerStore.load() } catch {
 }
 
 if let f = options.forget {
-    guard let r = loadedConfig.resolve(f) else { print("not a saved connection or HOST[:PORT]: \(f)"); exit(2) }
+    let ts = options.noTailscale ? nil : Tailscale.probe().status
+    guard let r = loadedConfig.resolve(f, tailscale: ts, preferTailscale: !options.noTailscale) else { print("not a saved connection or HOST[:PORT]: \(f)"); exit(2) }
     var had = false
     if let e = ViewerStore.update({ had = $0.forget(r.target) }) { print("error: \(e)"); exit(1) }
     print(had ? "forgot the host key pinned for \(r.target.pinKey)" : "no host key was pinned for \(r.target.pinKey)")
+    exit(0)
+}
+
+if options.tailscale && options.target == nil {
+    let probe = Tailscale.probe()
+    print(Tailscale.formatStatusReport(probe: probe, preferOS: .windows, defaultPort: ViewerTarget.defaultPort) { loadedConfig.pinnedKey(for: $0) != nil }, terminator: "")
     exit(0)
 }
 
@@ -108,7 +120,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // Connections window opens and nothing is dialed until the user picks a connection.
         if let t = options.target {
             let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
-            guard let r = cfg.resolve(t) else {
+            let preferTS = (options.tailscale || cfg.preferTailscale) && !options.noTailscale
+            let ts = preferTS ? Tailscale.probe().status : nil
+            guard let r = cfg.resolve(t, tailscale: ts, preferTailscale: preferTS) else {
                 print("not a saved connection or HOST[:PORT]: \(t)")
                 exit(2)
             }
@@ -117,8 +131,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 showList()
                 return
             }
-            let name = cfg.connections.first { $0.id == r.connectionID }?.name
-            open(target: r.target, connectionID: r.connectionID, label: (name?.isEmpty == false ? name : nil) ?? r.target.display, config: cfg)
+            let resolution = Tailscale.resolveDial(target: r.target, status: ts, preferTailscale: preferTS)
+            let name = cfg.connections.first { $0.id == r.connectionID }?.name ?? resolution.peer?.displayName
+            open(target: r.target, candidates: resolution.candidates, connectionID: r.connectionID, label: (name?.isEmpty == false ? name : nil) ?? r.target.display, config: cfg)
         } else {
             showList()
         }
@@ -131,7 +146,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             guard let self, let t = c.target else { return }
             self.list?.window.orderOut(nil)
             let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
-            self.open(target: t, connectionID: c.id, label: c.name.isEmpty ? t.display : c.name, config: cfg)
+            let preferTS = (self.options.tailscale || cfg.preferTailscale) && !self.options.noTailscale
+            let resolution = Tailscale.resolveDial(target: t, status: self.list?.currentTailscaleStatus, preferTailscale: preferTS)
+            self.open(target: t, candidates: resolution.candidates, connectionID: c.id, label: c.name.isEmpty ? t.display : c.name, config: cfg)
+        }
+        l.onConnectTailscale = { [weak self] peer, status in
+            guard let self, let t = peer.hostTarget(magicDNSEnabled: status.magicDNSEnabled) else { return }
+            self.list?.window.orderOut(nil)
+            let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
+            let resolution = Tailscale.resolveDial(target: t, status: status, preferTailscale: true)
+            let savedID = cfg.connectionIndex(id: nil, target: t).map { cfg.connections[$0].id }
+            self.open(target: t, candidates: resolution.candidates, connectionID: savedID, label: peer.displayName, config: cfg)
         }
         l.onConnectCloud = { [weak self] host, viewOnly in
             guard let self else { return }
@@ -173,9 +198,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     private func showList() { connectionList().show() }
 
-    private func open(target: ViewerTarget, connectionID: String?, label: String, config: ViewerConfig) {
+    private func open(target: ViewerTarget, candidates: [ViewerTarget]? = nil, connectionID: String?, label: String, config: ViewerConfig) {
         session?.close()
-        let s = ViewerSession(target: target, connectionID: connectionID, label: label, identity: identity,
+        let s = ViewerSession(target: target, dialCandidates: candidates, connectionID: connectionID, label: label, identity: identity,
                               remap: config.remapModifiers && !options.noRemap, forcePair: options.pair,
                               fullscreen: options.fullscreen || config.startFullScreen)
         s.onEnd = { [weak self, weak s] in

@@ -45,6 +45,8 @@ const IDC_CN_ORG: i32 = 1308;
 const IDC_CN_VIEWONLY: i32 = 1309;
 /// The organization's host list arrived (background refresh).
 const WM_CN_ORG: u32 = WM_APP + 2;
+/// Discovered Tailscale peers arrived (background refresh).
+const WM_CN_TS: u32 = WM_APP + 3;
 
 const IDD_CONN_EDIT: u16 = 105;
 const IDC_CE_NAME: i32 = 1400;
@@ -113,6 +115,7 @@ pub fn manage(hwnd: HWND) {
         restart: Cell::new(false),
         connect: RefCell::new(None),
         connect_org: RefCell::new(None),
+        ts_status: RefCell::new(None),
         icons: RefCell::new(Vec::new()),
     };
     let r = unsafe {
@@ -171,12 +174,31 @@ struct Ctx {
     connect: RefCell<Option<String>>,
     /// Connect to an organization host (managed mode) after the window closes; true = view only.
     connect_org: RefCell<Option<(crate::cloud::api::HostEntry, bool)>>,
+    /// Latest Tailscale status (discovered in the background).
+    ts_status: RefCell<Option<crate::tailscale::Status>>,
     icons: RefCell<Vec<HICON>>,
 }
 
 /// An organization host's row (managed mode).
 fn is_org(r: &Row) -> bool {
     r.id.starts_with(crate::cloud::viewer::ROW_PREFIX)
+}
+
+/// A discovered Tailscale peer's row.
+fn is_ts(r: &Row) -> bool {
+    r.id.starts_with(crate::tailscale::TS_ROW_PREFIX)
+}
+
+/// Probe local Tailscale status in the background, then refresh the list (WM_CN_TS).
+fn refresh_tailscale(h: HWND) {
+    if !super::managed::lan_allowed() {
+        return;
+    }
+    let hh = h.0 as isize;
+    std::thread::spawn(move || {
+        let st = crate::tailscale::probe().status().cloned();
+        post_box(hh, WM_CN_TS, st);
+    });
 }
 
 /// Fetch the organization's hosts in the background, then refresh the list (WM_CN_ORG).
@@ -364,6 +386,11 @@ unsafe fn refresh(h: HWND, ctx: &Ctx, prefer: Option<String>) {
     if let Some(a) = super::managed::agent().filter(|a| a.signed_in().is_some()) {
         rows.extend(crate::cloud::viewer::host_rows(&a.hosts(), &a.org_name(), &filter, SystemTime::now()));
     }
+    if super::managed::lan_allowed() {
+        if let Some(ts) = ctx.ts_status.borrow().as_ref() {
+            rows.extend(crate::tailscale::peer_rows(ts, &c, &filter, true, SystemTime::now()));
+        }
+    }
     *ctx.rows.borrow_mut() = rows.clone();
     let lv = list(h);
     ctx.refreshing.set(true);
@@ -438,8 +465,9 @@ unsafe fn refresh(h: HWND, ctx: &Ctx, prefer: Option<String>) {
 unsafe fn update_selection(h: HWND, ctx: &Ctx) {
     let sel = selected(h, ctx);
     let org_sel = sel.as_ref().is_some_and(is_org);
-    let any = sel.is_some() && !org_sel;
-    enable(h, IDOK.0, sel.as_ref().is_some_and(|r| if is_org(r) { r.supported } else { can_connect(r) }));
+    let ts_sel = sel.as_ref().is_some_and(is_ts);
+    let any = sel.is_some() && !org_sel && !ts_sel;
+    enable(h, IDOK.0, sel.as_ref().is_some_and(|r| if is_org(r) || is_ts(r) { r.supported } else { can_connect(r) }));
     enable(h, IDC_CN_VIEWONLY, sel.as_ref().is_some_and(|r| is_org(r) && r.supported));
     enable(h, IDC_CN_EDIT, any);
     enable(h, IDC_CN_DUPLICATE, any);
@@ -458,8 +486,15 @@ unsafe fn update_selection(h: HWND, ctx: &Ctx) {
             }
             parts.join(" · ")
         }
-        _ if total == 0 && org_line.is_some() => format!("{}. Sign in to see your organization's computers.", org_line.clone().unwrap_or_default()),
-        _ if total == 0 => "No saved connections yet. Click Add… to add your Mac.".to_string(),
+        Some(r) if is_ts(r) => {
+            let mut parts = vec![r.name.clone(), r.address.clone(), r.status.clone()];
+            if r.supported {
+                parts.push("Click Connect to connect over Tailscale".into());
+            }
+            parts.join(" · ")
+        }
+        _ if total == 0 && shown == 0 && org_line.is_some() => format!("{}. Sign in to see your organization's computers.", org_line.clone().unwrap_or_default()),
+        _ if total == 0 && shown == 0 => "No saved connections yet. Click Add… to add your Mac.".to_string(),
         _ if shown == 0 => format!("No connection matches “{}”.", get_text(h, IDC_CN_SEARCH).trim()),
         None => format!("{total} saved connection{}. Select one to connect to it, edit or remove it.", if total == 1 { "" } else { "s" }),
         Some(r) => {
@@ -491,6 +526,59 @@ unsafe fn do_connect(h: HWND, ctx: &Ctx, view_only: bool) {
         let host = super::managed::agent().and_then(|a| a.hosts().into_iter().find(|x| x.id == id));
         if let Some(host) = host.filter(|x| x.online) {
             *ctx.connect_org.borrow_mut() = Some((host, view_only));
+            let _ = EndDialog(h, IDOK.0 as isize);
+        }
+        return;
+    }
+    if is_ts(&r) {
+        if view_only || !r.supported || !super::managed::lan_allowed() {
+            return;
+        }
+        let peer_id = &r.id[crate::tailscale::TS_ROW_PREFIX.len()..];
+        let target = {
+            let st_ref = ctx.ts_status.borrow();
+            st_ref.as_ref().and_then(|st| {
+                let peer = st.peers.iter().find(|p| p.id == peer_id)?;
+                let pref = peer.preferred_address(st.magic_dns_enabled)?.to_string();
+                Some((peer.display_name().to_string(), pref))
+            })
+        };
+        let Some((display_name, address)) = target else { return };
+        let norm_addr = crate::setup::normalize_address(&address).unwrap_or_else(|_| address.clone());
+        let mut chosen_id: Option<String> = None;
+        let mut add_err: Option<String> = None;
+        super::app::update_store(|c| {
+            if let Some(existing) = c.connections.iter().find(|s| {
+                s.host.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&norm_addr))
+            }) {
+                chosen_id = Some(existing.id.clone());
+                return;
+            }
+            let base = if display_name.is_empty() { norm_addr.clone() } else { display_name.clone() };
+            let mut name = base.clone();
+            let mut n = 2usize;
+            while c.connections.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+                name = if n == 2 { format!("{base} (Tailscale)") } else { format!("{base} (Tailscale {n})") };
+                n += 1;
+            }
+            let draft = Draft {
+                name,
+                address: norm_addr.clone(),
+                accept_incoming: true,
+                group: "Tailscale".into(),
+                favorite: false,
+            };
+            match logic::add(c, &draft) {
+                Ok(id) => chosen_id = Some(id),
+                Err((_, e)) => add_err = Some(e),
+            }
+        });
+        if let Some(e) = add_err {
+            error_box(Some(h), &e);
+            return;
+        }
+        if let Some(id) = chosen_id {
+            *ctx.connect.borrow_mut() = Some(id);
             let _ = EndDialog(h, IDOK.0 as isize);
         }
         return;
@@ -578,6 +666,29 @@ unsafe fn do_unpair(h: HWND, ctx: &Ctx) {
     if !r.paired {
         return;
     }
+    if is_ts(&r) {
+        let peer_id = &r.id[crate::tailscale::TS_ROW_PREFIX.len()..];
+        let pin_key = {
+            let st_ref = ctx.ts_status.borrow();
+            st_ref.as_ref().and_then(|st| {
+                let peer = st.peers.iter().find(|p| p.id == peer_id)?;
+                let pref = peer.preferred_address(st.magic_dns_enabled)?;
+                Some(crate::net::parse_addr(pref).to_ascii_lowercase())
+            })
+        };
+        let Some(key) = pin_key else { return };
+        let text = format!("Forget the pairing with “{}”?\n\nThe next time Glide connects to it, both screens show a code to confirm.", r.name);
+        if !confirm(h, &text) {
+            return;
+        }
+        let mut removed = false;
+        super::app::update_store(|c| removed = c.pinned_hosts.remove(&key).is_some());
+        if removed && key == super::app::running_pin_target() {
+            ctx.restart.set(true);
+        }
+        refresh(h, ctx, Some(r.id));
+        return;
+    }
     let mut text = format!("Forget the pairing with “{}”?\n\nThe next time Glide connects to it, both screens show a code to confirm.", r.name);
     if r.active {
         text.push_str("\n\nIt is the current connection: Glide reconnects when you close this window.");
@@ -618,6 +729,7 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             setup_list(h);
             refresh(h, ctx, None);
             refresh_org_hosts(h);
+            refresh_tailscale(h);
             let _ = SetForegroundWindow(h);
             if crate::util::test_hook("GLIDE_CONNS_DUMP").is_some() {
                 SetTimer(Some(h), HOOK_TIMER, 500, None);
@@ -630,6 +742,15 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CN_ORG => {
             if let Some(ctx) = ctx_of::<Ctx>(h) {
                 let keep = selected(h, ctx).map(|r| r.id);
+                refresh(h, ctx, keep);
+            }
+            1
+        }
+        WM_CN_TS => {
+            let st = *Box::from_raw(lp.0 as *mut Option<crate::tailscale::Status>);
+            if let Some(ctx) = ctx_of::<Ctx>(h) {
+                let keep = selected(h, ctx).map(|r| r.id);
+                *ctx.ts_status.borrow_mut() = st;
                 refresh(h, ctx, keep);
             }
             1
@@ -839,7 +960,7 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             send(item(h, IDC_CE_NAME), EM_LIMITTEXT, logic::MAX_NAME, 0);
             send(item(h, IDC_CE_GROUP), CB_LIMITTEXT, logic::MAX_NAME, 0);
             cue(h, IDC_CE_NAME, "Studio Mac", false);
-            cue(h, IDC_CE_ADDR, "192.168.1.20 or mac.local — leave empty to wait for the Mac", false);
+            cue(h, IDC_CE_ADDR, "mac.tailnet.ts.net, 100.x.y.z, 192.168.1.20 or mac.local — leave empty to wait", false);
             let combo = item(h, IDC_CE_GROUP);
             for g in &ctx.groups {
                 let t = wide(g);

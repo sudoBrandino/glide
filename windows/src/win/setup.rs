@@ -53,6 +53,8 @@ const IDC_SU_INSTALL_NOTE: i32 = 1211;
 const WM_SU_TESTED: u32 = WM_APP + 1;
 /// Background → dialog: Box<Option<FirewallStatus>>.
 const WM_SU_FIREWALL: u32 = WM_APP + 2;
+/// Background → dialog: Box<crate::tailscale::Probe>.
+const WM_SU_TAILSCALE: u32 = WM_APP + 3;
 const HOOK_TIMER: usize = 1;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -108,6 +110,7 @@ struct Ctx {
     /// Test generation: a late answer for an address that has since changed is ignored.
     test_gen: u64,
     icons: Vec<HICON>,
+    ts_probe: crate::tailscale::Probe,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -483,7 +486,7 @@ pub fn from_menu(hwnd: HWND) {
 }
 
 fn run_dialog(owner: Option<HWND>, init: Init) -> Option<Choice> {
-    let mut ctx = Ctx { init, choice: None, test_gen: 0, icons: Vec::new() };
+    let mut ctx = Ctx { init, choice: None, test_gen: 0, icons: Vec::new(), ts_probe: crate::tailscale::Probe::NotInstalled };
     let r = unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
         DialogBoxParamW(Some(HINSTANCE(hinst.0)), PCWSTR(IDD_SETUP as usize as *const u16), owner, Some(dlg_proc), LPARAM(&mut ctx as *mut Ctx as isize))
@@ -644,13 +647,21 @@ unsafe fn start_test(h: HWND, ctx: &mut Ctx) {
     });
 }
 
-unsafe fn update_this_pc(h: HWND) {
+unsafe fn start_tailscale_probe(h: HWND) {
+    let hh = h.0 as isize;
+    std::thread::spawn(move || post_box(hh, WM_SU_TAILSCALE, crate::tailscale::probe()));
+}
+
+unsafe fn update_this_pc(h: HWND, ctx: &Ctx) {
     let addr = get_text(h, IDC_SU_ADDR);
     let toward = logic::normalize_address(&addr).ok();
     let name = std::env::var("COMPUTERNAME").unwrap_or_default();
-    let text = match logic::local_ipv4_toward(toward.as_deref()) {
-        Some(ip) => format!("This PC's address: {ip}{}. If the Mac can't be reached from here, enter it in Glide Host's setup window on the Mac.", if name.is_empty() { String::new() } else { format!(" ({name})") }),
-        None => "This PC's address: not connected to a network.".into(),
+    let lan_ip = logic::local_ipv4_toward(toward.as_deref());
+    let summary = crate::tailscale::format_this_pc_summary(&ctx.ts_probe, lan_ip, &name, None);
+    let text = if ctx.ts_probe.status().is_some() || lan_ip.is_some() {
+        format!("This PC's address: {summary}. If the Mac can't be reached from here, enter it in Glide Host's setup window on the Mac.")
+    } else {
+        "This PC's address: not connected to a network.".into()
     };
     set_text(h, IDC_SU_THIS_PC, &text);
 }
@@ -701,7 +712,8 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 ctx.icons.extend([ib, is]);
             }
-            update_this_pc(h);
+            update_this_pc(h, ctx);
+            start_tailscale_probe(h);
             sync_enabled(h);
             start_firewall_check(h, ctx);
             if !ctx.init.addr.trim().is_empty() {
@@ -739,7 +751,15 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 if gen == ctx.test_gen && current.as_deref() == Some(addr.as_str()) {
                     set_text(h, IDC_SU_TEST_RESULT, &r.unwrap_or_else(|e| e));
                 }
-                update_this_pc(h);
+                update_this_pc(h, ctx);
+            }
+            1
+        }
+        WM_SU_TAILSCALE => {
+            let probe = *Box::from_raw(lp.0 as *mut crate::tailscale::Probe);
+            if let Some(ctx) = ctx_of(h) {
+                ctx.ts_probe = probe;
+                update_this_pc(h, ctx);
             }
             1
         }

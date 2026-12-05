@@ -36,6 +36,10 @@ Developer ID are signed ad hoc or with the project's own certificate, as describ
   may start the connection: the Mac and the viewer both listen *and* dial the other once they
   know its address, so one allowed direction is enough (for example a Mac on a separate network
   segment that may reach the PC, but not the other way round).
+- **Using Tailscale?** If Tailscale is installed and signed in on both machines, Glide detects it
+  automatically, shows your Tailscale MagicDNS name and IP first, lists your peers in the
+  Connections window, and falls back to LAN when Tailscale isn't running. See
+  [`TAILSCALE.md`](TAILSCALE.md).
 - The PC needs a GPU that decodes HEVC in hardware, plus the "HEVC Video Extensions" from the
   Microsoft Store.
   Hybrid and sharp mode need HEVC 4:4:4 decoding, which recent NVIDIA and Intel GPUs have. On

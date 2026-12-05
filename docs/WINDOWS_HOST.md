@@ -42,6 +42,14 @@ other can't handle.
 See [`windows/README.md`](../windows/README.md) for `glide-host.exe` flags, the tray menu and the
 console commands.
 
+## Tailscale
+
+Both `glide-host.exe` and `glide-viewer` have built-in Tailscale support (zero hard dependency):
+`glide-host.exe` displays this PC's Tailscale MagicDNS name and IP first and supports
+`--tailscale-status`, `--tailscale-only`, and `--no-tailscale`, while `glide-viewer` lists
+discovered Windows peers in the Connections window and supports `--tailscale` / `--no-tailscale`
+and connecting by short Tailscale hostname or MagicDNS name. See [`TAILSCALE.md`](TAILSCALE.md).
+
 ## Managed mode
 
 In an organization using Glide Cloud ([`ENTERPRISE.md`](ENTERPRISE.md)), Group Policy or Intune sets

@@ -102,6 +102,12 @@ pub struct HostConfig {
     /// Name sent in ServerHello (default: the computer name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Prefer showing Tailscale addresses first (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_tailscale: Option<bool>,
+    /// Bind only to Tailscale interface IPs (default false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_only: Option<bool>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -422,9 +428,11 @@ mod tests {
 
     #[test]
     fn config_roundtrip_keeps_unknown_fields() {
-        let text = r#"{"pairedViewers":[{"name":"Mac","key":"0101010101010101010101010101010101010101010101010101010101010101","paired":"2026-11-15T22:00:00Z"}],"port":7500,"future":{"a":1}}"#;
+        let text = r#"{"pairedViewers":[{"name":"Mac","key":"0101010101010101010101010101010101010101010101010101010101010101","paired":"2026-11-15T22:00:00Z"}],"port":7500,"preferTailscale":false,"tailscaleOnly":true,"future":{"a":1}}"#;
         let mut c = HostConfig::parse(text).unwrap();
         assert_eq!(c.port, Some(7500));
+        assert_eq!(c.prefer_tailscale, Some(false));
+        assert_eq!(c.tailscale_only, Some(true));
         assert!(c.is_paired(&[1; 32]));
         assert!(!c.is_paired(&[2; 32]));
         c.add("Other\u{0}", &[2; 32], UNIX_EPOCH);

@@ -40,6 +40,7 @@ at rest and motion stays fast.
 - End-to-end encrypted with a Noise XX handshake and pinned keys. There are no passwords and no
   accounts; a viewer is paired once with a code confirmed on both screens.
 - Either side can open the connection, which helps with one-way firewalls.
+- **Tailscale-first support** (optional, zero hard dependency): automatic Tailscale MagicDNS/IP detection, peer discovery in the Connections window and `--tailscale` CLI, optional `--tailscale-only` host binding, and seamless LAN fallback. See [`docs/TAILSCALE.md`](docs/TAILSCALE.md).
 - A menu-bar host app with a LaunchAgent, and a viewer with a tray icon, HUD and hotkeys.
 - Per-stage latency instrumentation and a glass-to-glass latency test.
 
@@ -74,6 +75,7 @@ See the feature table below and [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | What's done and what's next |
 | [`docs/LATENCY.md`](docs/LATENCY.md) | Latency breakdown, glass-to-glass test, tuning results |
 | [`docs/WINDOWS_HOST.md`](docs/WINDOWS_HOST.md) | The reverse direction: controlling a Windows PC from a Mac (preview) |
+| [`docs/TAILSCALE.md`](docs/TAILSCALE.md) | Tailscale-native setup: MagicDNS, peer discovery, `--tailscale`, `--tailscale-only`, LAN fallback |
 | [`docs/VIRTUAL_DISPLAY.md`](docs/VIRTUAL_DISPLAY.md) | The virtual display Glide streams by default: behavior, measured macOS findings, opt-out, self-test |
 | [`windows/README.md`](windows/README.md) | Viewer reference: all flags, env vars, headless modes |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to build, test and send changes |

@@ -12,6 +12,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private enum Item {
         case header(String)
         case row(ConnectionRow)
+        /// Tailscale peer discovered on the local tailnet (Windows hosts).
+        case tailscale(TailscaleNode)
         /// Glide Cloud (ENTERPRISE.md): a host the signed-in user may reach.
         case cloud(CloudHost)
         /// Glide Cloud: a line of explanation (not signed in, no hosts, an error).
@@ -33,9 +35,16 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private var items: [Item] = []
     private var config = ViewerConfig()
     private var editor: ConnectionEditor?
+    private var tailscaleStatus: TailscaleStatus?
+    private var refreshingTailscale = false
+
+    /// Latest local Tailscale status snapshot (nil when Tailscale is not installed/running).
+    var currentTailscaleStatus: TailscaleStatus? { tailscaleStatus }
 
     /// The user picked a connection (only supported ones are passed).
     var onConnect: ((SavedConnection) -> Void)?
+    /// The user picked a discovered Tailscale peer (one-click connect).
+    var onConnectTailscale: ((TailscaleNode, TailscaleStatus) -> Void)?
     /// The user picked one of the organization's hosts (`viewOnly`: Connect View Only).
     var onConnectCloud: ((CloudHost, Bool) -> Void)?
     /// "Sign In…" (the app shows the sign-in window).
@@ -151,10 +160,12 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
 
     func show() {
         ManagedViewer.shared.refreshHosts()
+        refreshTailscalePeers()
         hostRefresh?.invalidate()
         hostRefresh = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             guard let self, self.window.isVisible else { return }
             ManagedViewer.shared.refreshHosts()
+            self.refreshTailscalePeers()
         }
         reload()
         if !window.isVisible && !window.setFrameUsingName("GlideViewerConnections") { window.center() }
@@ -163,9 +174,25 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private func refreshTailscalePeers() {
+        guard !refreshingTailscale else { return }
+        refreshingTailscale = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let st = Tailscale.probe().status
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.refreshingTailscale = false
+                if st != self.tailscaleStatus {
+                    self.tailscaleStatus = st
+                    if self.editor == nil { self.reload() }
+                }
+            }
+        }
+    }
+
     /// Re-reads viewer.json and redraws, keeping the selection (or selecting `select`).
     func reload(select: String? = nil) {
-        let keep = select ?? selectedRow?.id ?? selectedCloud.map { "cloud:" + $0.id }
+        let keep = select ?? selectedRow?.id ?? selectedTailscale.map { "ts:" + $0.id } ?? selectedCloud.map { "cloud:" + $0.id }
         // A file that can't be read is reported in the list itself, not with an alert: this runs
         // whenever the window becomes key, which closing an alert would trigger again.
         var loadError: Error?
@@ -186,15 +213,22 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             lastGroup = r.group
             items.append(.row(r))
         }
+        let tsCount = appendTailscaleItems()
         appendCloudItems()
         table.reloadData()
         let target = items.firstIndex {
             switch $0 {
             case let .row(r): return r.id == keep
+            case let .tailscale(p): return "ts:" + p.id == keep
             case let .cloud(h): return "cloud:" + h.id == keep
             default: return false
             }
-        } ?? items.firstIndex { if case .row = $0 { return true } else { return false } }
+        } ?? items.firstIndex {
+            switch $0 {
+            case .row, .tailscale: return true
+            default: return false
+            }
+        }
         if let target {
             table.selectRowIndexes(IndexSet(integer: target), byExtendingSelection: false)
             table.scrollRowToVisible(target)
@@ -203,11 +237,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         }
         if let loadError {
             empty.stringValue = "Can't read viewer.json: \(loadError)\nFix or move the file (it may hold pinned host keys), then reopen this window."
-        } else if config.connections.isEmpty && ManagedViewer.shared.isManaged {
+        } else if config.connections.isEmpty && (ManagedViewer.shared.isManaged || tsCount > 0) {
             empty.stringValue = ""
         } else if config.connections.isEmpty {
             empty.stringValue = "No saved connections yet.\nClick Add… and enter the address of the PC running glide-host.exe."
-        } else if rows.isEmpty {
+        } else if rows.isEmpty && tsCount == 0 {
             empty.stringValue = "No connection matches “\(search.stringValue)”."
         } else {
             empty.stringValue = ""
@@ -217,6 +251,24 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     private var selectedRow: ConnectionRow? { row(at: table.selectedRow) }
+
+    private var selectedTailscale: TailscaleNode? { tailscalePeer(at: table.selectedRow) }
+
+    private func tailscalePeer(at i: Int) -> TailscaleNode? {
+        guard i >= 0, i < items.count, case let .tailscale(p) = items[i] else { return nil }
+        return p
+    }
+
+    /// Discovered Windows peers on the local Tailscale tailnet.
+    private func appendTailscaleItems() -> Int {
+        guard let ts = tailscaleStatus, ts.isRunning else { return 0 }
+        let peers = ts.rankedPeers(os: .windows, includeOffline: true, filter: search.stringValue)
+        guard !peers.isEmpty else { return 0 }
+        let header = ts.tailnetName.map { "Tailscale — \($0)" } ?? "Tailscale"
+        items.append(.header(header))
+        for p in peers { items.append(.tailscale(p)) }
+        return peers.count
+    }
 
     private var selectedCloud: CloudHost? { cloudHost(at: table.selectedRow) }
 
@@ -258,12 +310,17 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
 
     private func updateButtons() {
         let r = selectedRow
+        let ts = selectedTailscale
         let lanBlocked = ManagedViewer.shared.lanBlockedReason != nil
-        connectButton.isEnabled = (r?.supported == true && !lanBlocked) || (selectedCloud.map { $0.online && !ManagedViewer.shared.policy.updateRequired } ?? false)
+        let tsTarget = ts.flatMap { p in tailscaleStatus.flatMap { p.hostTarget(magicDNSEnabled: $0.magicDNSEnabled) } }
+        let tsPaired = tsTarget.map { config.pinnedKey(for: $0) != nil } ?? false
+        connectButton.isEnabled = (r?.supported == true && !lanBlocked)
+            || (tsTarget != nil && !lanBlocked)
+            || (selectedCloud.map { $0.online && !ManagedViewer.shared.policy.updateRequired } ?? false)
         editButton.isEnabled = r != nil
         duplicateButton.isEnabled = r != nil
         removeButton.isEnabled = r != nil
-        unpairButton.isEnabled = r?.paired == true
+        unpairButton.isEnabled = (r?.paired == true) || tsPaired
     }
 
     // MARK: Table
@@ -299,7 +356,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-        if self.row(at: row) != nil || cloudHost(at: row) != nil { return true }
+        if self.row(at: row) != nil || tailscalePeer(at: row) != nil || cloudHost(at: row) != nil { return true }
         if row >= 0, row < items.count, case .cloudInfo = items[row] { return true }
         return false
     }
@@ -314,6 +371,51 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             cell.textField?.textColor = .secondaryLabelColor
             cell.textField?.font = NSFont.systemFont(ofSize: 13)
             cell.toolTip = text
+            return cell
+        case let .tailscale(p):
+            guard let id = tableColumn?.identifier.rawValue, let col = Column(rawValue: id) else { return nil }
+            let cell = textCell(tableView, id)
+            let magicDNS = tailscaleStatus?.magicDNSEnabled ?? true
+            let prefAddr = p.preferredAddress(magicDNSEnabled: magicDNS) ?? ""
+            let target = p.hostTarget(magicDNSEnabled: magicDNS)
+            let pin = target.flatMap { config.pinnedHosts[$0.pinKey] }
+            let lanBlocked = ManagedViewer.shared.lanBlockedReason
+            var color = NSColor.labelColor
+            let text: String
+            switch col {
+            case .name:
+                text = p.displayName
+            case .address:
+                if let ip = p.ipv4, !prefAddr.isEmpty, ip != prefAddr {
+                    text = "\(prefAddr) (\(ip))"
+                } else {
+                    text = prefAddr.isEmpty ? "—" : prefAddr
+                }
+            case .status:
+                if let why = lanBlocked {
+                    text = "LAN \(why)"
+                    color = .systemRed
+                } else if let pin, pin.keyData != nil {
+                    let n = pin.name.trimmingCharacters(in: .whitespaces)
+                    text = n.isEmpty ? "Paired" : "Paired with \(n)"
+                } else {
+                    text = "Not paired yet"
+                    color = .secondaryLabelColor
+                }
+            case .lastUsed:
+                if p.online {
+                    let path = p.connectionKind.shortLabel
+                    text = path.isEmpty ? "Online" : "Online · \(path)"
+                    color = .systemGreen
+                } else {
+                    text = "Offline"
+                    color = .secondaryLabelColor
+                }
+            }
+            cell.textField?.stringValue = text
+            cell.textField?.textColor = color
+            cell.textField?.font = col == .name ? NSFont.systemFont(ofSize: 13, weight: .medium) : NSFont.systemFont(ofSize: 13)
+            cell.toolTip = col == .name ? "\(p.displayName)\nTailscale · \(p.os.displayName)\(prefAddr.isEmpty ? "" : "\n\(prefAddr)")\(p.ipv4.map { "\nIP: \($0)" } ?? "")" : nil
             return cell
         case let .cloud(h):
             guard let id = tableColumn?.identifier.rawValue, let col = Column(rawValue: id) else { return nil }
@@ -394,8 +496,20 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         let clicked = table.clickedRow
         // Select the clicked row (saved computer or organization host): the actions act on the
         // selection.
-        if clicked >= 0, row(at: clicked) != nil || cloudHost(at: clicked) != nil, clicked != table.selectedRow {
+        if clicked >= 0, row(at: clicked) != nil || tailscalePeer(at: clicked) != nil || cloudHost(at: clicked) != nil, clicked != table.selectedRow {
             table.selectRowIndexes(IndexSet(integer: clicked), byExtendingSelection: false)
+        }
+        if let p = tailscalePeer(at: clicked >= 0 ? clicked : table.selectedRow), let ts = tailscaleStatus {
+            let lanBlocked = ManagedViewer.shared.lanBlockedReason != nil
+            let target = p.hostTarget(magicDNSEnabled: ts.magicDNSEnabled)
+            let paired = target.map { config.pinnedKey(for: $0) != nil } ?? false
+            menu.addItem(withTitle: "Connect", action: (!lanBlocked && target != nil) ? #selector(connectClicked(_:)) : nil, keyEquivalent: "").target = self
+            menu.addItem(withTitle: "Save to Connections", action: target != nil ? #selector(saveTailscalePeer(_:)) : nil, keyEquivalent: "").target = self
+            menu.addItem(withTitle: "Copy Address", action: #selector(copyAddress(_:)), keyEquivalent: "").target = self
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Unpair…", action: paired ? #selector(unpairClicked(_:)) : nil, keyEquivalent: "").target = self
+            menu.addItem(withTitle: "Refresh Tailscale", action: #selector(refreshTailscaleClicked(_:)), keyEquivalent: "").target = self
+            return
         }
         if let h = cloudHost(at: clicked >= 0 ? clicked : table.selectedRow) {
             let ok = h.online && !ManagedViewer.shared.policy.updateRequired
@@ -430,6 +544,18 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     // MARK: Actions
 
     @objc func connectClicked(_ sender: Any?) {
+        if let p = selectedTailscale, let ts = tailscaleStatus {
+            if let why = ManagedViewer.shared.lanBlockedReason {
+                showError("Can't connect to “\(p.displayName)”", "LAN connections are \(why). Use your organization's list below.")
+                return
+            }
+            guard p.hostTarget(magicDNSEnabled: ts.magicDNSEnabled) != nil else {
+                showError("Can't connect to “\(p.displayName)”", "Tailscale didn't report an address for this computer.")
+                return
+            }
+            onConnectTailscale?(p, ts)
+            return
+        }
         if let h = selectedCloud {
             guard h.online else { showError("“\(h.name)” is offline", "It isn't connected to Glide Cloud right now."); return }
             onConnectCloud?(h, false)
@@ -458,6 +584,15 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     @objc private func refreshCloud(_ sender: Any?) { ManagedViewer.shared.refreshHosts() }
+
+    @objc private func refreshTailscaleClicked(_ sender: Any?) { refreshTailscalePeers() }
+
+    @objc private func saveTailscalePeer(_ sender: Any?) {
+        guard let p = selectedTailscale, let ts = tailscaleStatus,
+              let addr = p.preferredAddress(magicDNSEnabled: ts.magicDNSEnabled) else { return }
+        let draft = ConnectionDraft(name: p.displayName, address: addr, port: "", group: "Tailscale", favorite: false)
+        openEditor(title: "Save “\(p.displayName)”", saveTitle: "Add", draft: draft, editing: nil)
+    }
 
     @objc private func orgClicked(_ sender: Any?) {
         let mv = ManagedViewer.shared
@@ -531,9 +666,14 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     @objc private func copyAddress(_ sender: Any?) {
-        guard let r = selectedRow else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(r.address, forType: .string)
+        if let r = selectedRow {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(r.address, forType: .string)
+        } else if let p = selectedTailscale, let ts = tailscaleStatus,
+                  let addr = p.preferredAddress(magicDNSEnabled: ts.magicDNSEnabled) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(addr, forType: .string)
+        }
     }
 
     @objc func removeClicked(_ sender: Any?) {
@@ -557,6 +697,23 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     @objc private func unpairClicked(_ sender: Any?) {
+        if let p = selectedTailscale, let ts = tailscaleStatus, let target = p.hostTarget(magicDNSEnabled: ts.magicDNSEnabled),
+           config.pinnedKey(for: target) != nil, window.attachedSheet == nil {
+            let alert = NSAlert()
+            alert.messageText = "Unpair “\(p.displayName)”?"
+            alert.informativeText = "This Mac forgets the PC's key for \(target.display). The next connection pairs again: choose Pair New Mac… on the PC and compare the 6-digit code."
+            alert.addButton(withTitle: "Unpair")
+            alert.addButton(withTitle: "Cancel")
+            alert.buttons[0].hasDestructiveAction = true
+            alert.beginSheetModal(for: window) { [weak self] resp in
+                guard let self, resp == .alertFirstButtonReturn else { return }
+                if let err = ViewerStore.update({ $0.forget(target) }) {
+                    self.showError("Can't save viewer.json", "\(err)")
+                }
+                self.reload()
+            }
+            return
+        }
         guard let r = selectedRow, r.paired, window.attachedSheet == nil else { return }
         let alert = NSAlert()
         alert.messageText = "Unpair “\(r.name)”?"

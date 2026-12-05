@@ -59,6 +59,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     enum Phase: Equatable { case idle, connecting, handshaking, pairing, authenticating, streaming, stopped }
 
     let target: ViewerTarget
+    /// Ordered dial candidates (Tailscale first when available, falling back to `target`).
+    let dialCandidates: [ViewerTarget]
     let connectionID: String?
     /// What the user called it (saved connection name, else the address).
     let label: String
@@ -108,10 +110,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// It never reconnects on its own: every attempt is a new session request (and approval).
     let cloud: CloudConnector?
 
-    init(target: ViewerTarget, connectionID: String?, label: String, identity: Curve25519.KeyAgreement.PrivateKey,
+    init(target: ViewerTarget, dialCandidates: [ViewerTarget]? = nil, connectionID: String?, label: String, identity: Curve25519.KeyAgreement.PrivateKey,
          remap: Bool, forcePair: Bool, fullscreen: Bool, cloud: CloudConnector? = nil) {
         self.cloud = cloud
         self.target = target
+        let cands = (dialCandidates ?? []).isEmpty ? [target] : dialCandidates!
+        self.dialCandidates = cands
         self.connectionID = connectionID
         self.label = label
         self.identity = identity
@@ -239,24 +243,44 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             stop(message: "LAN connections are \(why). Connect through your organization's list instead.")
             return
         }
-        setStatus("Connecting to \(label)…")
-        guard let port = NWEndpoint.Port(rawValue: target.port) else { stop(message: "Bad port \(target.port)"); return }
-        let conn = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: SecureChannel.tcpParameters())
+        connectCandidate(index: 0, gen: gen)
+    }
+
+    private func connectCandidate(index: Int, gen: Int) {
+        guard gen == generation, phase == .connecting else { return }
+        let cand = dialCandidates[min(index, dialCandidates.count - 1)]
+        let viaTS = Tailscale.isTailscaleAddress(cand.host) && cand.host.lowercased() != target.host.lowercased()
+        setStatus(viaTS ? "Connecting to \(label) via Tailscale (\(cand.host))…" : "Connecting to \(label)…")
+        guard let port = NWEndpoint.Port(rawValue: cand.port) else { stop(message: "Bad port \(cand.port)"); return }
+        let conn = NWConnection(host: NWEndpoint.Host(cand.host), port: port, using: SecureChannel.tcpParameters())
         attach(conn, gen: gen)
         let label = self.label
+        let hasFallback = index + 1 < dialCandidates.count
+        let fallbackOrFail: (String) -> Void = { [weak self] msg in
+            guard let self, self.generation == gen, self.phase == .connecting else { return }
+            if hasFallback {
+                let next = self.dialCandidates[index + 1]
+                print("\(msg); falling back to \(next.display)")
+                self.channel?.close()
+                self.channel = nil
+                self.connectCandidate(index: index + 1, gen: gen)
+            } else {
+                self.failed(gen, msg, retryAfter: nil)
+            }
+        }
         conn.stateUpdateHandler = { [weak self] st in
             switch st {
             case .ready:
                 DispatchQueue.main.async { self?.connected(gen) }
             case .failed(let e):
-                DispatchQueue.main.async { self?.failed(gen, "Can't connect to \(label) (\(e))", retryAfter: nil) }
+                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e))") }
             case .waiting(let e):
-                DispatchQueue.main.async { self?.failed(gen, "Can't reach \(label) (\(e))", retryAfter: nil) }
+                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e))") }
             default:
                 break
             }
         }
-        arm(gen, seconds: 10, what: "connecting")
+        arm(gen, seconds: hasFallback ? 4 : 10, what: "connecting")
         conn.start(queue: net)
     }
 

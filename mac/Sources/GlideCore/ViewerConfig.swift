@@ -158,14 +158,16 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var remapModifiers: Bool
     /// Open session windows in full screen (Settings; `--fullscreen` forces it for one run).
     public var startFullScreen: Bool
+    /// Prefer Tailscale peer addresses when connecting (docs/TAILSCALE.md; default true).
+    public var preferTailscale: Bool
 
     public init(connections: [SavedConnection] = [], pinnedHosts: [String: PinnedHostEntry] = [:], remapModifiers: Bool = true,
-                startFullScreen: Bool = false) {
+                startFullScreen: Bool = false, preferTailscale: Bool = true) {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
-        self.startFullScreen = startFullScreen
+        self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
     }
 
-    enum CodingKeys: String, CodingKey { case connections, pinnedHosts, remapModifiers, startFullScreen }
+    enum CodingKeys: String, CodingKey { case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
     /// write over a file it can't fully understand (it may hold pins).
@@ -175,6 +177,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         pinnedHosts = try c.decodeIfPresent([String: PinnedHostEntry].self, forKey: .pinnedHosts) ?? [:]
         remapModifiers = try c.decodeIfPresent(Bool.self, forKey: .remapModifiers) ?? true
         startFullScreen = try c.decodeIfPresent(Bool.self, forKey: .startFullScreen) ?? false
+        preferTailscale = try c.decodeIfPresent(Bool.self, forKey: .preferTailscale) ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -183,6 +186,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         try c.encode(pinnedHosts, forKey: .pinnedHosts)
         try c.encode(remapModifiers, forKey: .remapModifiers)
         try c.encode(startFullScreen, forKey: .startFullScreen)
+        try c.encode(preferTailscale, forKey: .preferTailscale)
     }
 
     public static func timestamp(_ d: Date) -> String { ISO8601DateFormatter().string(from: d) }
@@ -217,11 +221,23 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         return connections.firstIndex { $0.target?.pinKey == t.pinKey }
     }
 
-    /// A command-line argument: a saved connection's name, else an address.
-    public func resolve(_ arg: String) -> (target: ViewerTarget, connectionID: String?)? {
+    /// A command-line argument: a saved connection's name, else a discovered Tailscale peer
+    /// (when `tailscale` is running and `preferTailscale` is enabled), else an address.
+    public func resolve(_ arg: String, tailscale: TailscaleStatus? = nil, preferTailscale: Bool? = nil) -> (target: ViewerTarget, connectionID: String?)? {
         if let c = connection(named: arg), let t = c.target { return (t, c.id) }
-        guard let t = ViewerTarget.parse(arg) else { return nil }
-        return (t, connectionIndex(id: nil, target: t).map { connections[$0].id })
+        guard let parsed = ViewerTarget.parse(arg, defaultPort: 0) else { return nil }
+        let useTS = preferTailscale ?? self.preferTailscale
+        if useTS, let ts = tailscale, ts.isRunning, let peer = ts.findPeer(matching: parsed.host) {
+            let port = parsed.port != 0 ? parsed.port : (peer.os.defaultHostPort ?? ViewerTarget.defaultPort)
+            if let preferredHost = peer.preferredAddress(magicDNSEnabled: ts.magicDNSEnabled) {
+                let target = ViewerTarget(host: preferredHost, port: port)
+                let id = connectionIndex(id: nil, target: target)
+                    ?? connectionIndex(id: nil, target: ViewerTarget(host: parsed.host, port: port))
+                return (target, id.map { connections[$0].id })
+            }
+        }
+        let target = ViewerTarget(host: parsed.host, port: parsed.port != 0 ? parsed.port : ViewerTarget.defaultPort)
+        return (target, connectionIndex(id: nil, target: target).map { connections[$0].id })
     }
 
     /// Records a successful session on the matching saved connection (if any).
