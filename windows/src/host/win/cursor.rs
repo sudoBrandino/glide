@@ -1,7 +1,13 @@
-//! Cursor: GetCursorInfo polling at ~120 Hz → CursorPos (normalized over the captured output,
-//! visible only while showing and on that output); shape changes → CursorShape (BGRA straight
-//! alpha, scaled to encoded pixels, ≤ 256 px), cached per (HCURSOR, scale) → CursorShapeRef for
-//! repeats. Desktop Duplication frames don't contain the pointer, so the viewer draws it.
+//! Cursor → CursorPos (normalized over the captured output, visible only while showing and on
+//! that output) and CursorShape (BGRA straight alpha, scaled to encoded pixels, ≤ 256 px), cached
+//! per shape and scale → CursorShapeRef for repeats. Desktop Duplication frames don't contain the
+//! pointer, so the viewer draws it.
+//!
+//! Source: while Desktop Duplication runs on an unrotated output, the video thread hands over the
+//! pointer updates DXGI reports with its frames (`dxgi_update`) and this thread just waits for
+//! them: no polling. Otherwise (no capture, e.g. the secure desktop, or a rotated output), and
+//! until the first DXGI update after capture starts, it polls GetCursorInfo (~120 Hz, 4 Hz while
+//! waiting for that first update).
 
 use crate::host::input::{normalize, PxRect};
 use crate::host::log;
@@ -10,8 +16,9 @@ use crate::net::Sender;
 use crate::protocol::HostMsg;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -22,72 +29,195 @@ pub struct CursorShared {
     pub output: Mutex<PxRect>,
     /// Encoded width / native width, as f32 bits.
     pub scale_bits: AtomicU32,
+    dxgi: Mutex<DxgiPointer>,
+    wake: Condvar,
+}
+
+/// Pointer updates from Desktop Duplication, not yet sent.
+#[derive(Default)]
+struct DxgiPointer {
+    /// The duplicator reports the pointer (else this thread polls GetCursorInfo).
+    active: bool,
+    /// A DXGI pointer update arrived since `active` was set.
+    seen: bool,
+    /// Hotspot in virtual-desktop pixels, visible.
+    pos: Option<(i32, i32, bool)>,
+    shape: Option<CursorImage>,
+    /// The session is ending: wake up and return.
+    stop: bool,
 }
 
 impl CursorShared {
     pub fn new(output: PxRect) -> CursorShared {
-        CursorShared { output: Mutex::new(output), scale_bits: AtomicU32::new(1.0f32.to_bits()) }
+        CursorShared { output: Mutex::new(output), scale_bits: AtomicU32::new(1.0f32.to_bits()), dxgi: Mutex::default(), wake: Condvar::new() }
+    }
+
+    /// Desktop Duplication reports the pointer from now on (true) or no longer does (false).
+    pub fn set_dxgi(&self, on: bool) {
+        let mut d = self.dxgi.lock().unwrap();
+        if d.active != on {
+            *d = DxgiPointer { active: on, stop: d.stop, ..Default::default() };
+            self.wake.notify_all();
+        }
+    }
+
+    /// A pointer update from a duplication frame (`pos`: hotspot in virtual-desktop pixels).
+    pub fn dxgi_update(&self, pos: Option<(i32, i32, bool)>, shape: Option<CursorImage>) {
+        if pos.is_none() && shape.is_none() {
+            return;
+        }
+        let mut d = self.dxgi.lock().unwrap();
+        if !d.active {
+            return;
+        }
+        d.seen = true;
+        if pos.is_some() {
+            d.pos = pos;
+        }
+        if shape.is_some() {
+            d.shape = shape;
+        }
+        self.wake.notify_all();
+    }
+
+    /// Ends `run` promptly (also while it waits for DXGI updates).
+    pub fn stop(&self) {
+        self.dxgi.lock().unwrap().stop = true;
+        self.wake.notify_all();
     }
 }
 
 const MAX_CACHE: usize = 512;
+/// GetCursorInfo polling interval when it is the source.
+const POLL: Duration = Duration::from_millis(8);
+/// With DXGI as the source: longest wait between checks (scale changes, the fallback below).
+const DXGI_IDLE: Duration = Duration::from_millis(250);
 
-pub fn run(tx: Sender, shared: Arc<CursorShared>, stop: Arc<AtomicBool>) {
-    let mut cache: HashMap<(isize, u32), u32> = HashMap::new();
-    let mut next_id = 1u32;
-    let mut last_handle: Option<(isize, u32)> = None;
-    let mut last_pos: Option<(f32, f32, bool)> = None;
-    while !stop.load(Ordering::SeqCst) && !tx.is_closed() {
-        std::thread::sleep(Duration::from_millis(8));
+/// Identity of a shape: the GDI cursor handle (polling) or a hash of the image (DXGI).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ShapeKey {
+    Handle(isize),
+    Image(u64),
+}
+
+fn image_key(img: &CursorImage) -> ShapeKey {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (img.w, img.h, img.hot_x, img.hot_y, &img.bgra).hash(&mut h);
+    ShapeKey::Image(h.finish())
+}
+
+/// What the viewer was last told, and the shape cache.
+struct Viewer {
+    tx: Sender,
+    cache: HashMap<(ShapeKey, u32), u32>,
+    next_id: u32,
+    last_shape: Option<(ShapeKey, u32)>,
+    last_pos: Option<(f32, f32, bool)>,
+}
+
+impl Viewer {
+    /// Sends the shape `key` (CursorShapeRef if the viewer has it at this scale); `image` makes
+    /// it when it isn't cached. Err = the connection is gone. A shape that can't be read now is
+    /// retried with the next update (the last shape isn't recorded).
+    fn shape(&mut self, key: ShapeKey, scale_bits: u32, image: impl FnOnce() -> Option<CursorImage>) -> Result<(), ()> {
+        let k = (key, scale_bits);
+        if self.last_shape == Some(k) {
+            return Ok(());
+        }
+        let msg = match self.cache.get(&k) {
+            Some(&id) => HostMsg::CursorShapeRef { shape_id: id },
+            None => {
+                let Some(img) = image() else { return Ok(()) };
+                let img = fit_cursor(img, f32::from_bits(scale_bits));
+                if self.cache.len() >= MAX_CACHE {
+                    self.cache.clear();
+                }
+                let id = self.next_id;
+                self.next_id = self.next_id.wrapping_add(1).max(1);
+                self.cache.insert(k, id);
+                HostMsg::CursorShape { shape_id: id, w: img.w as u16, h: img.h as u16, hot_x: img.hot_x as u16, hot_y: img.hot_y as u16, bgra: img.bgra }
+            }
+        };
+        self.last_shape = Some(k);
+        self.tx.send_plaintext(&msg.encode()).map_err(|_| ())
+    }
+
+    /// Sends the position (virtual-desktop pixels) if it changed. Err = the connection is gone.
+    fn pos(&mut self, x: i32, y: i32, showing: bool, out: PxRect) -> Result<(), ()> {
+        let (nx, ny, inside) = normalize(x, y, out);
+        let visible = showing && inside;
+        let pos = (nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0), visible);
+        if self.last_pos == Some(pos) {
+            return Ok(());
+        }
+        self.last_pos = Some(pos);
+        self.tx.send_plaintext(&HostMsg::CursorPos { x: pos.0, y: pos.1, visible }.encode()).map_err(|_| ())
+    }
+
+    /// One GetCursorInfo poll. Err = the connection is gone.
+    fn poll(&mut self, shared: &CursorShared) -> Result<(), ()> {
         let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
         if unsafe { GetCursorInfo(&mut ci) }.is_err() {
-            continue; // secure desktop: no cursor information
+            return Ok(()); // secure desktop: no cursor information
         }
         let out = *shared.output.lock().unwrap();
         let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
-        let (x, y, inside) = normalize(ci.ptScreenPos.x, ci.ptScreenPos.y, out);
-        let visible = showing && inside;
         if showing {
             let scale_bits = shared.scale_bits.load(Ordering::SeqCst);
-            let key = (ci.hCursor.0 as isize, scale_bits);
-            if last_handle != Some(key) {
-                last_handle = Some(key);
-                let msg = match cache.get(&key) {
-                    Some(&id) => Some(HostMsg::CursorShapeRef { shape_id: id }),
-                    None => match unsafe { extract(ci.hCursor) } {
-                        Some(img) => {
-                            let img = fit_cursor(img, f32::from_bits(scale_bits));
-                            if cache.len() >= MAX_CACHE {
-                                cache.clear();
-                            }
-                            let id = next_id;
-                            next_id = next_id.wrapping_add(1).max(1);
-                            cache.insert(key, id);
-                            Some(HostMsg::CursorShape {
-                                shape_id: id,
-                                w: img.w as u16,
-                                h: img.h as u16,
-                                hot_x: img.hot_x as u16,
-                                hot_y: img.hot_y as u16,
-                                bgra: img.bgra,
-                            })
-                        }
-                        None => None,
-                    },
-                };
-                if let Some(m) = msg {
-                    if tx.send_plaintext(&m.encode()).is_err() {
-                        break;
-                    }
-                }
-            }
+            let h = ci.hCursor;
+            self.shape(ShapeKey::Handle(h.0 as isize), scale_bits, || unsafe { extract(h) })?;
         }
-        let pos = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0), visible);
-        if last_pos != Some(pos) {
-            last_pos = Some(pos);
-            if tx.send_plaintext(&HostMsg::CursorPos { x: pos.0, y: pos.1, visible }.encode()).is_err() {
+        self.pos(ci.ptScreenPos.x, ci.ptScreenPos.y, showing, out)
+    }
+}
+
+pub fn run(tx: Sender, shared: Arc<CursorShared>, stop: Arc<AtomicBool>) {
+    let mut v = Viewer { tx, cache: HashMap::new(), next_id: 1, last_shape: None, last_pos: None };
+    // The last DXGI shape, kept to re-send it when the encoded scale changes.
+    let mut dxgi_shape: Option<(ShapeKey, CursorImage)> = None;
+    let mut last_xy = (0, 0);
+    while !stop.load(Ordering::SeqCst) && !v.tx.is_closed() {
+        let (active, seen, pos, shape) = {
+            let mut d = shared.dxgi.lock().unwrap();
+            // DXGI active but no update yet: GetCursorInfo meanwhile, every DXGI_IDLE (below).
+            let timeout = if d.active { DXGI_IDLE } else { POLL };
+            if !d.stop && d.pos.is_none() && d.shape.is_none() {
+                d = shared.wake.wait_timeout(d, timeout).unwrap().0;
+            }
+            if d.stop {
                 break;
             }
+            (d.active, d.seen, d.pos.take(), d.shape.take())
+        };
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let r = if !active || !seen {
+            dxgi_shape = None;
+            v.poll(&shared)
+        } else {
+            (|| {
+                let scale_bits = shared.scale_bits.load(Ordering::SeqCst);
+                if let Some(img) = shape {
+                    dxgi_shape = Some((image_key(&img), img));
+                }
+                if let Some((key, img)) = &dxgi_shape {
+                    // Also re-sends (re-scaled) after a scale change.
+                    v.shape(*key, scale_bits, || Some(img.clone()))?;
+                }
+                if let Some((x, y, showing)) = pos {
+                    if showing {
+                        last_xy = (x, y);
+                    }
+                    let out = *shared.output.lock().unwrap();
+                    // Hidden: DXGI's position may be stale; keep the last one.
+                    v.pos(last_xy.0, last_xy.1, showing, out)?;
+                }
+                Ok(())
+            })()
+        };
+        if r.is_err() {
+            break;
         }
     }
 }
@@ -130,6 +260,9 @@ unsafe fn extract(h: HCURSOR) -> Option<CursorImage> {
         }
         let color = !ii.hbmColor.is_invalid();
         let ch = if color { mh } else { mh / 2 };
+        if ch < 1 {
+            return None; // a monochrome mask one row tall: no image rows
+        }
         let mask = dib(ii.hbmMask, w, mh)?;
         let bgra = if color {
             let c = dib(ii.hbmColor, w, ch)?;

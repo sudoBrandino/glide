@@ -3,6 +3,7 @@
 //! (GDI color/monochrome cursors → BGRA straight alpha, top-down, ≤ 256 px).
 
 use crate::protocol::{Codec, VideoConfig, CAP_HEVC_420};
+use std::borrow::Cow;
 
 /// Widest encoded frame the host produces (hardware encoders handle 4K at 60 fps).
 pub const MAX_ENCODE_WIDTH: u32 = 3840;
@@ -66,31 +67,52 @@ pub fn default_bitrate_kbps(w: u32, h: u32, fps: u32, codec: Codec) -> u32 {
     (kbps as u32).clamp(6_000, 80_000)
 }
 
+/// When the frame after one started at `start` (scheduled for `due`) may start, at `period` per
+/// frame: on the schedule (`due + period`, so encode and send time don't add to the interval),
+/// except after a frame that started a whole period late (idle screen, slow encode): then
+/// `start + period`, so no burst follows to "catch up".
+pub fn next_frame_due(due: std::time::Instant, start: std::time::Instant, period: std::time::Duration) -> std::time::Instant {
+    let base = if start.saturating_duration_since(due) >= period { start } else { due };
+    base + period
+}
+
 /// The VideoConfig for an encoded stream. `scale` = the monitor's DPI scale (1.0 = 96 dpi).
 pub fn video_config(w: u32, h: u32, codec: Codec, scale: f32) -> VideoConfig {
     VideoConfig { width: w as u16, height: h as u16, codec, chroma: 0, color: 0, scale: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 } }
 }
 
-/// NAL units of an Annex-B stream (start code removed), with 3- or 4-byte start codes.
-pub fn nal_units(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new(); // (start code pos, payload pos)
+/// Calls `f` for each non-empty NAL unit (start code removed) until `f` returns `false`.
+fn for_each_nal<'a>(data: &'a [u8], mut f: impl FnMut(&'a [u8]) -> bool) {
     let mut i = 0;
+    let mut cur_payload: Option<usize> = None;
     while i + 3 <= data.len() {
         if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
             let sc = if i > 0 && data[i - 1] == 0 { i - 1 } else { i };
-            starts.push((sc, i + 3));
+            if let Some(p) = cur_payload {
+                if sc > p && !f(&data[p..sc]) {
+                    return;
+                }
+            }
+            cur_payload = Some(i + 3);
             i += 3;
         } else {
             i += 1;
         }
     }
-    let mut out = Vec::with_capacity(starts.len());
-    for (k, &(_, p)) in starts.iter().enumerate() {
-        let end = starts.get(k + 1).map_or(data.len(), |n| n.0);
-        if end > p {
-            out.push(&data[p..end]);
+    if let Some(p) = cur_payload {
+        if data.len() > p {
+            let _ = f(&data[p..]);
         }
     }
+}
+
+/// NAL units of an Annex-B stream (start code removed), with 3- or 4-byte start codes.
+pub fn nal_units(data: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    for_each_nal(data, |n| {
+        out.push(n);
+        true
+    });
     out
 }
 
@@ -103,50 +125,187 @@ fn nal_type(codec: Codec, nal: &[u8]) -> u8 {
 
 /// The stream carries its parameter sets (H.264 SPS+PPS; HEVC VPS+SPS+PPS).
 pub fn has_parameter_sets(data: &[u8], codec: Codec) -> bool {
-    let types: Vec<u8> = nal_units(data).iter().map(|n| nal_type(codec, n)).collect();
+    let (mut a, mut b, mut c) = (false, false, false);
+    for_each_nal(data, |n| {
+        let t = nal_type(codec, n);
+        match codec {
+            Codec::Hevc => {
+                if t == 32 {
+                    a = true;
+                } else if t == 33 {
+                    b = true;
+                } else if t == 34 {
+                    c = true;
+                }
+                !(a && b && c)
+            }
+            _ => {
+                if t == 7 {
+                    a = true;
+                } else if t == 8 {
+                    b = true;
+                }
+                !(a && b)
+            }
+        }
+    });
     match codec {
-        Codec::Hevc => [32, 33, 34].iter().all(|t| types.contains(t)),
-        _ => [7, 8].iter().all(|t| types.contains(t)),
+        Codec::Hevc => a && b && c,
+        _ => a && b,
     }
+}
+
+/// The parameter-set NAL units of `data` (H.264 SPS + PPS; HEVC VPS + SPS + PPS) as Annex-B with
+/// 4-byte start codes, when it has all of them. The encoder caches these from in-band keyframes:
+/// some encoders put them only in the first IDR, and `MF_MT_MPEG_SEQUENCE_HEADER` can be missing.
+pub fn extract_parameter_sets(data: &[u8], codec: Codec) -> Option<Vec<u8>> {
+    if !has_parameter_sets(data, codec) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for_each_nal(data, |n| {
+        let t = nal_type(codec, n);
+        let ps = match codec {
+            Codec::Hevc => (32..=34).contains(&t),
+            _ => t == 7 || t == 8,
+        };
+        if ps {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(n);
+        }
+        true
+    });
+    Some(out)
 }
 
 /// The access unit contains an IDR/IRAP picture.
 pub fn is_keyframe(data: &[u8], codec: Codec) -> bool {
-    nal_units(data).iter().any(|n| {
+    let mut found = false;
+    for_each_nal(data, |n| {
         let t = nal_type(codec, n);
-        match codec {
+        found = match codec {
             Codec::Hevc => (16..=21).contains(&t),
             _ => t == 5,
-        }
-    })
+        };
+        !found
+    });
+    found
 }
 
-/// Re-frames an Annex-B stream with 4-byte start codes (§3). Data that doesn't start with a
-/// start code is returned unchanged.
-pub fn normalize_annexb(data: &[u8]) -> Vec<u8> {
+/// True when `data` is already normalized to 4-byte Annex-B start codes (`00 00 00 01`) with no
+/// 3-byte start codes, no leading bytes before the first start code, and no empty NAL units
+/// (or contains no start codes at all, in which case `normalize_annexb` returns it unchanged).
+pub fn is_normalized_annexb(data: &[u8]) -> bool {
+    let mut i = 0;
+    let mut prev_payload: Option<usize> = None;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            if i == 0 || data[i - 1] != 0 {
+                return false;
+            }
+            let sc = i - 1;
+            match prev_payload {
+                None => {
+                    if sc != 0 {
+                        return false;
+                    }
+                }
+                Some(p) => {
+                    if sc <= p {
+                        return false;
+                    }
+                }
+            }
+            prev_payload = Some(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    match prev_payload {
+        None => true,
+        Some(p) => p < data.len(),
+    }
+}
+
+/// Re-frames an Annex-B stream with 4-byte start codes (§3), borrowing `data` without copying
+/// when it already uses 4-byte start codes (or contains no start codes).
+pub fn normalize_annexb_cow(data: &[u8]) -> Cow<'_, [u8]> {
+    if is_normalized_annexb(data) {
+        return Cow::Borrowed(data);
+    }
     let nals = nal_units(data);
     if nals.is_empty() {
-        return data.to_vec();
+        return Cow::Borrowed(data);
     }
     let mut out = Vec::with_capacity(data.len() + nals.len());
     for n in nals {
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(n);
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Re-frames an Annex-B stream with 4-byte start codes (§3). Data that doesn't start with a
+/// start code is returned unchanged.
+pub fn normalize_annexb(data: &[u8]) -> Vec<u8> {
+    normalize_annexb_cow(data).into_owned()
+}
+
+/// A keyframe as sent: parameter sets in-band. If the encoder didn't include them, prepend
+/// `sequence_header` (MF_MT_MPEG_SEQUENCE_HEADER, Annex-B). Always 4-byte start codes; borrows
+/// `data` without copying when already normalized and no prepend is needed.
+pub fn prepare_access_unit_cow<'a>(data: &'a [u8], codec: Codec, keyframe: bool, sequence_header: Option<&[u8]>) -> Cow<'a, [u8]> {
+    if keyframe && !has_parameter_sets(data, codec) {
+        if let Some(sh) = sequence_header.filter(|s| !s.is_empty()) {
+            let sh_norm = normalize_annexb_cow(sh);
+            let data_norm = normalize_annexb_cow(data);
+            let mut v = Vec::with_capacity(sh_norm.len() + data_norm.len());
+            v.extend_from_slice(&sh_norm);
+            v.extend_from_slice(&data_norm);
+            return Cow::Owned(v);
+        }
+    }
+    normalize_annexb_cow(data)
 }
 
 /// A keyframe as sent: parameter sets in-band. If the encoder didn't include them, prepend
 /// `sequence_header` (MF_MT_MPEG_SEQUENCE_HEADER, Annex-B). Always 4-byte start codes.
 pub fn prepare_access_unit(data: &[u8], codec: Codec, keyframe: bool, sequence_header: Option<&[u8]>) -> Vec<u8> {
-    if keyframe && !has_parameter_sets(data, codec) {
-        if let Some(sh) = sequence_header.filter(|s| !s.is_empty()) {
-            let mut v = normalize_annexb(sh);
-            v.extend(normalize_annexb(data));
-            return v;
+    prepare_access_unit_cow(data, codec, keyframe, sequence_header).into_owned()
+}
+
+// ---------------------------------------------------------------- partial desktop copies
+
+/// A region in texture pixels: (left, top, right, bottom), right/bottom exclusive.
+pub type PxBox = (u32, u32, u32, u32);
+
+/// More changed regions than this: one full copy is cheaper than many small ones.
+pub const MAX_PARTIAL_REGIONS: usize = 64;
+
+/// Which regions of the desktop copy to update for a frame whose changed regions (DXGI dirty rects
+/// and move destinations, `(left, top, right, bottom)`) are `changed`, on a `w` x `h` texture.
+/// None = copy the whole texture: no regions (DXGI reported an update without saying where), too
+/// many, or together at least 2/3 of the area. Regions are clipped to the texture; empty ones are
+/// dropped (if nothing is left, that's None too: never skip a frame DXGI said was updated).
+pub fn plan_partial_copy(changed: &[(i32, i32, i32, i32)], w: u32, h: u32) -> Option<Vec<PxBox>> {
+    if changed.is_empty() || changed.len() > MAX_PARTIAL_REGIONS || w == 0 || h == 0 {
+        return None;
+    }
+    let (wi, hi) = (w.min(i32::MAX as u32) as i32, h.min(i32::MAX as u32) as i32);
+    let mut out = Vec::with_capacity(changed.len());
+    let mut area = 0u64;
+    for &(l, t, r, b) in changed {
+        let (l, t, r, b) = (l.clamp(0, wi), t.clamp(0, hi), r.clamp(0, wi), b.clamp(0, hi));
+        if l < r && t < b {
+            area += (r - l) as u64 * (b - t) as u64;
+            out.push((l as u32, t as u32, r as u32, b as u32));
         }
     }
-    normalize_annexb(data)
+    if out.is_empty() || area * 3 >= w as u64 * h as u64 * 2 {
+        return None;
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------- cursor bitmaps
@@ -232,6 +391,111 @@ pub fn color_cursor(color: &[u8], mask32: Option<&[u8]>, w: u32, h: u32) -> Vec<
     }
     outline_inverted(&mut out, &invert, w, h);
     out
+}
+
+/// DXGI `DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME`: 1-bpp AND mask (top `h` rows) followed by
+/// 1-bpp XOR mask (bottom `h` rows), each row `pitch` bytes, MSB first.
+pub fn dxgi_mono_cursor(data: &[u8], w: u32, h: u32, pitch: u32) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (w, h, pitch) = (w as usize, h as usize, pitch as usize);
+    let row_bytes = w.div_ceil(8);
+    if pitch < row_bytes {
+        return None;
+    }
+    let last_xor_row = h.checked_mul(2)?.checked_sub(1)?.checked_mul(pitch)?;
+    if data.len() < last_xor_row.checked_add(row_bytes)? {
+        return None;
+    }
+    let n = w.checked_mul(h)?;
+    let mut out = vec![0u8; n.checked_mul(4)?];
+    let mut invert = vec![false; n];
+    for y in 0..h {
+        let and_row = y * pitch;
+        let xor_row = (y + h) * pitch;
+        for x in 0..w {
+            let bit = 0x80u8 >> (x & 7);
+            let byte = x >> 3;
+            let and = data[and_row + byte] & bit != 0;
+            let xor = data[xor_row + byte] & bit != 0;
+            let i = y * w + x;
+            let v: [u8; 4] = match (and, xor) {
+                (false, false) => [0, 0, 0, 255],
+                (false, true) => [255, 255, 255, 255],
+                (true, false) => [0, 0, 0, 0],
+                (true, true) => {
+                    invert[i] = true;
+                    [0, 0, 0, 255]
+                }
+            };
+            out[i * 4..i * 4 + 4].copy_from_slice(&v);
+        }
+    }
+    outline_inverted(&mut out, &invert, w, h);
+    Some(out)
+}
+
+/// DXGI `DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR`: 32-bpp top-down BGRA straight alpha, `pitch` bytes/row.
+pub fn dxgi_color_cursor(data: &[u8], w: u32, h: u32, pitch: u32) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (w, h, pitch) = (w as usize, h as usize, pitch as usize);
+    let row_bytes = w.checked_mul(4)?;
+    if pitch < row_bytes {
+        return None;
+    }
+    let last_row = h.checked_sub(1)?.checked_mul(pitch)?;
+    if data.len() < last_row.checked_add(row_bytes)? {
+        return None;
+    }
+    let mut out = vec![0u8; row_bytes.checked_mul(h)?];
+    for y in 0..h {
+        let src = y * pitch;
+        let dst = y * row_bytes;
+        out[dst..dst + row_bytes].copy_from_slice(&data[src..src + row_bytes]);
+    }
+    Some(out)
+}
+
+/// DXGI `DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR`: 32-bpp top-down `[B, G, R, mask]`, where
+/// `mask == 0` is an opaque RGB pixel and `mask != 0` XORs RGB with the screen (0 = transparent,
+/// nonzero = invert → black with white outline).
+pub fn dxgi_masked_color_cursor(data: &[u8], w: u32, h: u32, pitch: u32) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (w, h, pitch) = (w as usize, h as usize, pitch as usize);
+    let row_bytes = w.checked_mul(4)?;
+    if pitch < row_bytes {
+        return None;
+    }
+    let last_row = h.checked_sub(1)?.checked_mul(pitch)?;
+    if data.len() < last_row.checked_add(row_bytes)? {
+        return None;
+    }
+    let n = w.checked_mul(h)?;
+    let mut out = vec![0u8; n.checked_mul(4)?];
+    let mut invert = vec![false; n];
+    for y in 0..h {
+        let row = y * pitch;
+        for x in 0..w {
+            let s = row + x * 4;
+            let (b, g, r, mask) = (data[s], data[s + 1], data[s + 2], data[s + 3]);
+            let i = y * w + x;
+            if mask == 0 {
+                out[i * 4..i * 4 + 4].copy_from_slice(&[b, g, r, 255]);
+            } else if (b | g | r) != 0 {
+                invert[i] = true;
+                out[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 255]);
+            } else {
+                out[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    outline_inverted(&mut out, &invert, w, h);
+    Some(out)
 }
 
 /// Fits a shape for sending: scales by `scale` (encoded / native pixels, ≤ 1 shrinks with an
@@ -366,6 +630,141 @@ mod tests {
         assert!(is_keyframe(&hevc, Codec::Hevc));
         assert_eq!(nal_units(&hevc).len(), 4);
         assert_eq!(normalize_annexb(b"\x01\x02"), vec![1, 2], "no start code: unchanged");
+    }
+
+    #[test]
+    fn annexb_fast_path_and_edge_cases() {
+        // Pure 4-byte single NAL and multi-NAL (including emulation-prevention 00 00 03 01): borrowed.
+        let four_single = [0, 0, 0, 1, 0x41, 0x9A, 0, 0, 3, 1, 0x55];
+        assert!(is_normalized_annexb(&four_single));
+        assert!(matches!(normalize_annexb_cow(&four_single), Cow::Borrowed(b) if b == four_single));
+
+        let four_multi = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9];
+        assert!(is_normalized_annexb(&four_multi));
+        assert!(matches!(normalize_annexb_cow(&four_multi), Cow::Borrowed(b) if b == four_multi));
+        assert!(matches!(prepare_access_unit_cow(&four_multi, Codec::H264, true, Some(&[0, 0, 1, 0x67])), Cow::Borrowed(b) if b == four_multi));
+
+        // Pure 3-byte start codes: owned & expanded to 4-byte.
+        let three = [0, 0, 1, 0x65, 0xAA, 0, 0, 1, 0x41, 0xBB];
+        assert!(!is_normalized_annexb(&three));
+        assert!(matches!(normalize_annexb_cow(&three), Cow::Owned(ref v) if v == &[0, 0, 0, 1, 0x65, 0xAA, 0, 0, 0, 1, 0x41, 0xBB]));
+
+        // Mixed 4-byte then 3-byte (and vice versa): owned & normalized.
+        let mixed_4_3 = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2];
+        assert!(!is_normalized_annexb(&mixed_4_3));
+        assert_eq!(normalize_annexb(&mixed_4_3), vec![0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2]);
+        let mixed_3_4 = [0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2];
+        assert!(!is_normalized_annexb(&mixed_3_4));
+        assert_eq!(normalize_annexb(&mixed_3_4), vec![0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2]);
+
+        // Edge cases: empty, no start codes, extra leading zero, leading garbage, empty NAL, trailing start code.
+        assert!(matches!(normalize_annexb_cow(b""), Cow::Borrowed(b"")));
+        assert!(matches!(normalize_annexb_cow(b"\x01\x02\x03"), Cow::Borrowed(b"\x01\x02\x03")));
+
+        let extra_zero = [0, 0, 0, 0, 1, 0x65, 7];
+        assert!(!is_normalized_annexb(&extra_zero));
+        assert_eq!(normalize_annexb(&extra_zero), vec![0, 0, 0, 1, 0x65, 7]);
+
+        let leading_garbage = [0xFF, 0, 0, 0, 1, 0x65, 7];
+        assert!(!is_normalized_annexb(&leading_garbage));
+        assert_eq!(normalize_annexb(&leading_garbage), vec![0, 0, 0, 1, 0x65, 7]);
+
+        let empty_nal = [0, 0, 0, 1, 0, 0, 0, 1, 0x65, 7];
+        assert!(!is_normalized_annexb(&empty_nal));
+        assert_eq!(normalize_annexb(&empty_nal), vec![0, 0, 0, 1, 0x65, 7]);
+
+        let trailing_sc = [0, 0, 0, 1, 0x65, 7, 0, 0, 0, 1];
+        assert!(!is_normalized_annexb(&trailing_sc));
+        assert_eq!(normalize_annexb(&trailing_sc), vec![0, 0, 0, 1, 0x65, 7]);
+
+        let only_sc = [0, 0, 0, 1];
+        assert!(!is_normalized_annexb(&only_sc));
+        assert_eq!(normalize_annexb(&only_sc), vec![0, 0, 0, 1]);
+
+        // Keyframe without parameter sets prepends normalized sequence header even when body is 4-byte.
+        let idr4 = [0, 0, 0, 1, 0x65, 9];
+        let sh3 = [0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2];
+        let out = prepare_access_unit_cow(&idr4, Codec::H264, true, Some(&sh3));
+        assert!(matches!(out, Cow::Owned(_)));
+        assert_eq!(out.as_ref(), &[0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 9]);
+    }
+
+    #[test]
+    fn frame_pacing() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let p = Duration::from_millis(16);
+        // On time or slightly late: the cadence holds (encode time doesn't stretch it).
+        assert_eq!(next_frame_due(t0, t0, p), t0 + p);
+        assert_eq!(next_frame_due(t0, t0 + Duration::from_millis(5), p), t0 + p);
+        // A period or more late (idle screen): restart from now, no catch-up burst.
+        assert_eq!(next_frame_due(t0, t0 + Duration::from_millis(16), p), t0 + Duration::from_millis(32));
+        assert_eq!(next_frame_due(t0, t0 + Duration::from_secs(3), p), t0 + Duration::from_secs(3) + p);
+    }
+
+    #[test]
+    fn parameter_set_extraction() {
+        let au = [0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 9];
+        assert_eq!(extract_parameter_sets(&au, Codec::H264).unwrap(), vec![0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3]);
+        // PPS missing: not usable.
+        assert_eq!(extract_parameter_sets(&[0, 0, 1, 0x67, 1, 0, 0, 1, 0x65, 9], Codec::H264), None);
+        let hevc = [0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1, 5];
+        assert_eq!(extract_parameter_sets(&hevc, Codec::Hevc).unwrap(), vec![0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x42, 1, 0, 0, 0, 1, 0x44, 1]);
+        // A cached set makes a later bare IDR usable.
+        let ps = extract_parameter_sets(&au, Codec::H264).unwrap();
+        let out = prepare_access_unit(&[0, 0, 0, 1, 0x65, 7], Codec::H264, true, Some(&ps));
+        assert!(has_parameter_sets(&out, Codec::H264));
+    }
+
+    #[test]
+    fn partial_copy_plan() {
+        // Small changes: copied region by region, clipped to the texture.
+        assert_eq!(plan_partial_copy(&[(10, 10, 20, 30), (-5, -5, 5, 5)], 100, 100), Some(vec![(10, 10, 20, 30), (0, 0, 5, 5)]));
+        // No regions, all empty after clipping, too many, or most of the screen: full copy.
+        assert_eq!(plan_partial_copy(&[], 100, 100), None);
+        assert_eq!(plan_partial_copy(&[(200, 200, 300, 300), (5, 5, 5, 9)], 100, 100), None);
+        assert_eq!(plan_partial_copy(&vec![(0, 0, 1, 1); MAX_PARTIAL_REGIONS + 1], 100, 100), None);
+        assert_eq!(plan_partial_copy(&[(0, 0, 100, 67)], 100, 100), None);
+        assert!(plan_partial_copy(&[(0, 0, 100, 66)], 100, 100).is_some());
+        assert_eq!(plan_partial_copy(&[(0, 0, 1, 1)], 0, 100), None);
+    }
+
+    #[test]
+    fn dxgi_cursor_conversions() {
+        // Monochrome 3x1 (pitch = 2 bytes to verify pitch handling):
+        // AND bits: 0, 1, 1 => 0b0110_0000 = 0x60
+        // XOR bits: 1, 0, 1 => 0b1010_0000 = 0xA0
+        // Result: px0 = white, px1 = transparent -> white outline (next to inverted px2), px2 = black (invert).
+        let mono = [0x60u8, 0x00, 0xA0, 0x00];
+        let out = dxgi_mono_cursor(&mono, 3, 1, 2).unwrap();
+        assert_eq!(&out[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&out[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&out[8..12], &[0, 0, 0, 255]);
+        assert!(dxgi_mono_cursor(&mono[..2], 3, 1, 2).is_none(), "truncated");
+
+        // Color 2x2 with pitch = 12 (4 bytes padding per row).
+        let color = [
+            1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, // row 0 + padding
+            9, 10, 11, 12, 13, 14, 15, 16, 88, 88, 88, 88, // row 1 + padding
+        ];
+        assert_eq!(
+            dxgi_color_cursor(&color, 2, 2, 12).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        assert!(dxgi_color_cursor(&color, 2, 2, 4).is_none(), "pitch too small");
+
+        // Masked color 4x1: opaque, transparent (mask=FF, rgb=0), invert (mask=FF, rgb!=0), transparent (outlined).
+        let masked = [
+            0x33, 0x22, 0x11, 0x00, // opaque
+            0x00, 0x00, 0x00, 0xFF, // transparent -> white outline next to invert
+            0xFF, 0xFF, 0xFF, 0xFF, // invert -> black
+            0x00, 0x00, 0x00, 0xFF, // transparent -> white outline next to invert
+        ];
+        let out = dxgi_masked_color_cursor(&masked, 4, 1, 16).unwrap();
+        assert_eq!(&out[0..4], &[0x33, 0x22, 0x11, 255]);
+        assert_eq!(&out[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&out[8..12], &[0, 0, 0, 255]);
+        assert_eq!(&out[12..16], &[255, 255, 255, 255]);
     }
 
     fn rgba32(px: &[u32]) -> Vec<u8> {
