@@ -36,10 +36,9 @@ if [[ -z "${GLIDE_HOST_ARCHS:-}" ]]; then
   VIEWER_BINS+=("$ROOT/mac/.build/release/glide-viewer")
 else
   for arch in $GLIDE_HOST_ARCHS; do
-    for product in glide-host glide-viewer; do
-      (cd "$ROOT/mac" && swift build -c release --build-system native --product "$product" \
-        --triple "$arch-apple-macosx14.0" >/dev/null)
-    done
+    # One build per architecture builds every product (glide-host, glide-viewer, glide-selftest).
+    (cd "$ROOT/mac" && swift build -c release --build-system native \
+      --triple "$arch-apple-macosx14.0" >/dev/null)
     BINS+=("$ROOT/mac/.build/$arch-apple-macosx/release/glide-host")
     VIEWER_BINS+=("$ROOT/mac/.build/$arch-apple-macosx/release/glide-viewer")
   done

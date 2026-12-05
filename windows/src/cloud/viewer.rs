@@ -13,6 +13,7 @@ use super::devauth::{self, SignInError};
 use super::enroll::{self, DeviceFacts, EnrollError};
 use super::grants::parse_key;
 use super::hub::{self, HubExit, HubHandler, HubLink};
+use crate::util::StopFlag;
 use super::managed::ManagedConfig;
 use super::settings::{app_version, version_ok};
 use super::store::{Enrollment, Store};
@@ -60,7 +61,7 @@ pub struct ViewerAgent {
     state: Mutex<State>,
     pub audit: Arc<AuditQueue>,
     link: Arc<HubLink>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopFlag>,
     /// Called (from any thread) when status, sign-in, hosts or settings change.
     on_change: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     heartbeat: super::host::Heartbeat,
@@ -90,7 +91,7 @@ impl ViewerAgent {
             state: Mutex::new(State { enrollment, revoked, revoked_settings, ..Default::default() }),
             audit,
             link: Arc::new(HubLink::default()),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: StopFlag::new(),
             on_change: Mutex::new(None),
             heartbeat: Default::default(),
             os_version: Mutex::new(String::new()),
@@ -179,7 +180,7 @@ impl ViewerAgent {
                 if me.signed_in().is_some() {
                     let _ = me.refresh_hosts();
                 }
-                match hub::run(&device_client, &ViewerHub(me.clone()), &me.link, &me.stop, &sleep) {
+                match hub::run(&device_client, &ViewerHub(me.clone()), &me.link, me.stop.as_atomic(), &sleep) {
                     HubExit::Stopped => {}
                     HubExit::Revoked(reason) => me.revoked(&reason),
                 }
@@ -519,7 +520,7 @@ impl ViewerAgent {
         if let Err(e) = self.store.mark_revoked(&self.managed.cloud_url, settings, &org) {
             log(&format!("cloud: {e}"));
         }
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.stop();
         self.link.close();
         self.changed();
     }
@@ -529,7 +530,7 @@ impl ViewerAgent {
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.stop();
         self.link.close();
     }
 }

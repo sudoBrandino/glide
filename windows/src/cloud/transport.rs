@@ -38,6 +38,10 @@ pub const MAX_MESSAGE: usize = 1 << 20;
 /// implementation); `close` may be called from any thread and makes a blocked `recv` return.
 pub trait WebSocket: Send + Sync {
     fn send(&self, m: WsMsg) -> io::Result<()>;
+    /// Send a binary frame from a borrowed slice (avoids copying into a `Vec`).
+    fn send_binary(&self, data: &[u8]) -> io::Result<()> {
+        self.send(WsMsg::Binary(data.to_vec()))
+    }
     /// Blocks for the next message. A message larger than `MAX_MESSAGE` is an error.
     fn recv(&self) -> io::Result<WsMsg>;
     fn close(&self, code: u16, reason: &str);

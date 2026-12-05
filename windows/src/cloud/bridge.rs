@@ -12,13 +12,14 @@
 //! even creates the socket pair. Noise authenticates the peer whatever happens on the loopback hop.
 
 use super::api::{close, RelayControl};
+use crate::util::StopFlag;
 use super::transport::{WebSocket, WsMsg, MAX_MESSAGE};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Largest socket read, sent as one binary frame.
 pub const READ_MAX: usize = 256 << 10;
@@ -85,19 +86,12 @@ pub fn loopback_pair_with(bind: &dyn Fn() -> io::Result<TcpListener>, connect: &
 /// Waits for `peer_joined`. `on_waiting` runs when the relay says the other side is absent.
 pub fn wait_peer_joined(ws: &Arc<dyn WebSocket>, on_waiting: &dyn Fn()) -> Result<(), BridgeError> {
     // recv() blocks; a watchdog closes the socket when the wait is over.
-    let done = Arc::new(AtomicBool::new(false));
+    let done = StopFlag::new();
     let timed_out = Arc::new(AtomicBool::new(false));
     {
         let (ws, done, timed_out) = (ws.clone(), done.clone(), timed_out.clone());
         thread::spawn(move || {
-            let end = Instant::now() + JOIN_WAIT;
-            while Instant::now() < end {
-                if done.load(Ordering::SeqCst) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            if !done.load(Ordering::SeqCst) {
+            if done.sleep(JOIN_WAIT) && !done.is_stopped() {
                 timed_out.store(true, Ordering::SeqCst);
                 ws.close(close::NORMAL, "peer did not join");
             }
@@ -119,7 +113,7 @@ pub fn wait_peer_joined(ws: &Arc<dyn WebSocket>, on_waiting: &dyn Fn()) -> Resul
             Err(e) => break Err(BridgeError::Io(e.to_string())),
         }
     };
-    done.store(true, Ordering::SeqCst);
+    done.stop();
     match r {
         Err(_) if timed_out.load(Ordering::SeqCst) => Err(BridgeError::PeerDidNotJoin),
         r => r,
@@ -156,7 +150,7 @@ impl Bridge {
                     match sock.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if ws.send(WsMsg::Binary(buf[..n].to_vec())).is_err() {
+                            if ws.send_binary(&buf[..n]).is_err() {
                                 break;
                             }
                         }
@@ -252,6 +246,7 @@ mod tests {
     use super::*;
     use crate::cloud::transport::fake::{pair, FakeWs};
     use std::cell::Cell;
+    use std::time::Instant;
 
     fn relay_text(ws: &FakeWs, ty: &str) {
         ws.send(WsMsg::Text(format!(r#"{{"type":"{ty}"}}"#))).unwrap();

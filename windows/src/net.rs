@@ -2,6 +2,7 @@
 //! §1–2), a shared encrypted writer (single send counter), a dedicated receive thread, and a
 //! 1 Hz ping thread with RTT / clock-offset tracking. Platform independent (std::net only).
 
+use crate::util::StopFlag;
 use crate::crypto::{CryptoError, Opener, Sealer};
 use crate::handshake::{
     commitment, fingerprint, parse_host_preamble, sas_code, sas_text, HsError, ViewerHandshake, HOST_PREAMBLE_LEN, VIEWER_FLAG_PAIR_REQUEST,
@@ -20,8 +21,13 @@ use std::time::{Duration, Instant};
 /// Records are written in `WRITE_PIECE` pieces, so this measures a stalled link (less than
 /// `WRITE_PIECE` accepted by the kernel in the whole interval), not a slow one.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Largest single socket write (see `WRITE_TIMEOUT`).
+/// Largest single socket write (see `WRITE_TIMEOUT`): a link counts as stalled below ~3 KB/s
+/// (16 KiB in 5 s). Keep it small: a bigger piece raises that floor, and a slow-but-moving link
+/// (a file upload on a weak uplink) would end the whole session.
 const WRITE_PIECE: usize = 16 << 10;
+/// The reusable record buffer is dropped after a record larger than this (a 16 MiB clipboard
+/// image) instead of being kept for the rest of the session.
+const MAX_RETAINED_SCRATCH: usize = 4 << 20;
 
 /// Thread-safe encrypted message writer. Cloning shares the same socket and counter.
 ///
@@ -46,6 +52,7 @@ pub struct Sender {
 struct SenderInner {
     out: Box<dyn Write + Send>,
     sealer: Sealer,
+    scratch: Vec<u8>,
 }
 
 /// Lock-free side of a `Sender`.
@@ -72,7 +79,7 @@ impl Sender {
     /// A sender over any writer (tests and tooling).
     pub fn with_writer(out: Box<dyn Write + Send>, closer: Option<TcpStream>, sealer: Sealer) -> Sender {
         Sender {
-            inner: Arc::new(Mutex::new(SenderInner { out, sealer })),
+            inner: Arc::new(Mutex::new(SenderInner { out, sealer, scratch: Vec::new() })),
             urgent: Arc::new(AtomicUsize::new(0)),
             state: Arc::new(SenderState {
                 closer,
@@ -100,11 +107,14 @@ impl Sender {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not allowed in this session"));
         }
         // Seal under the lock so record order on the wire == counter order.
-        let rec = g.sealer.seal(pt);
+        g.sealer.seal_into(pt, &mut g.scratch);
         let st = &self.state;
         st.writing_since.store((st.epoch.elapsed().as_micros() as u64).max(1), Ordering::SeqCst);
-        let r = rec.chunks(WRITE_PIECE).try_for_each(|piece| g.out.write_all(piece));
+        let r = g.scratch.chunks(WRITE_PIECE).try_for_each(|piece| g.out.write_all(piece));
         st.writing_since.store(0, Ordering::SeqCst);
+        if g.scratch.capacity() > MAX_RETAINED_SCRATCH {
+            g.scratch = Vec::new();
+        }
         if let Err(e) = &r {
             // A partial record can't be continued: end the connection (the receive thread sees it).
             let msg = if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
@@ -464,7 +474,7 @@ pub struct Connection {
     /// This connection completed a pairing: the caller pins `host_key` for the target.
     pub paired: bool,
     reader: Option<(BufReader<TcpStream>, Opener)>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopFlag>,
     /// Managed session: which host records are accepted (`cloud::perms`); None = all.
     inbound_filter: Option<crate::cloud::perms::PlainFilter>,
 }
@@ -664,12 +674,12 @@ fn timed<R: HasSocket>(r: &mut R, until: Instant) -> Timed<'_, R> {
 
 /// Read + decrypt + decode one host record during the auth phase (bounded size and time).
 fn read_host_msg(opener: &mut Opener, r: &mut BufReader<TcpStream>, buf: &mut Vec<u8>, max: usize, until: Instant) -> Result<HostMsg, ConnectError> {
-    let pt = match opener.read_record_max(&mut timed(r, until), buf, max) {
-        Ok(pt) => pt,
+    match opener.read_record_max_into(&mut timed(r, until), buf, max) {
+        Ok(()) => {}
         Err(CryptoError::Io(e)) => return Err(ConnectError::Io(e)),
         Err(e) => return Err(ConnectError::Crypto(e)),
-    };
-    HostMsg::decode(pt).map_err(|e| ConnectError::Protocol(format!("bad host message: {e}")))
+    }
+    HostMsg::decode_slice(buf).map_err(|e| ConnectError::Protocol(format!("bad host message: {e}")))
 }
 
 /// Resolve `addr` (default port 7420) and open a TCP connection within `timeout`, before any
@@ -879,7 +889,7 @@ impl Connection {
             host_key,
             paired: pairing,
             reader: Some((reader, opener)),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: StopFlag::new(),
             inbound_filter: None,
         })
     }
@@ -908,25 +918,22 @@ impl Connection {
             .spawn(move || {
                 let mut buf = Vec::with_capacity(1 << 20);
                 loop {
-                    let r = opener.read_record(&mut reader, &mut buf);
-                    if stop.load(Ordering::Relaxed) {
+                    let r = opener.read_record_into(&mut reader, &mut buf);
+                    if stop.is_stopped() {
                         // The session ended (it may already run a new connection): stay silent.
                         sender.shutdown();
                         return;
                     }
-                    let pt = match r {
-                        Ok(pt) => pt,
-                        Err(e) => {
-                            handler(NetEvent::Closed(e.to_string()));
-                            sender.shutdown();
-                            return;
-                        }
-                    };
-                    if inbound.as_ref().is_some_and(|f| !f(&pt)) {
-                        refused_inbound(&pt, &sender);
+                    if let Err(e) = r {
+                        handler(NetEvent::Closed(e.to_string()));
+                        sender.shutdown();
+                        return;
+                    }
+                    if inbound.as_ref().is_some_and(|f| !f(&buf)) {
+                        refused_inbound(&buf, &sender);
                         continue;
                     }
-                    match HostMsg::decode(pt) {
+                    match HostMsg::decode_slice(&buf) {
                         Ok(msg) => {
                             if let HostMsg::Pong { client_time_us, host_time_us } = msg {
                                 clock.lock().unwrap().on_pong(client_time_us, host_time_us, now_us());
@@ -953,18 +960,14 @@ impl Connection {
             .name("glide-ping".into())
             .spawn(move || {
                 let mut n = 0u32;
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.is_stopped() {
                     if sender.send(&ClientMsg::Ping { client_time_us: now_us() }).is_err() {
                         return;
                     }
                     n += 1;
                     let wait = if n < PING_BURST { Duration::from_millis(50) } else { interval };
-                    // Sleep in small steps so stop() is responsive.
-                    let mut slept = Duration::ZERO;
-                    while slept < wait && !stop.load(Ordering::Relaxed) {
-                        let step = Duration::from_millis(50).min(wait - slept);
-                        thread::sleep(step);
-                        slept += step;
+                    if !stop.sleep(wait) {
+                        return;
                     }
                 }
             })
@@ -972,7 +975,7 @@ impl Connection {
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.stop();
         self.sender.shutdown();
     }
 }

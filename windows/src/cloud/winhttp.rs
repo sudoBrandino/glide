@@ -187,7 +187,13 @@ impl Http for WinHttp {
         unsafe {
             let _ = WinHttpSetTimeouts(ws, 15_000, 15_000, 30_000, ms);
         }
-        Ok(Arc::new(WinWs { ws: AtomicUsize::new(ws as usize), _conn: conn, send: Mutex::new(()), recv: Mutex::new(()), closed: AtomicBool::new(false) }))
+        Ok(Arc::new(WinWs {
+            ws: AtomicUsize::new(ws as usize),
+            _conn: conn,
+            send: Mutex::new(()),
+            recv: Mutex::new(vec![0u8; 64 << 10]),
+            closed: AtomicBool::new(false),
+        }))
     }
 }
 
@@ -196,7 +202,8 @@ pub struct WinWs {
     ws: AtomicUsize,
     _conn: Handle,
     send: Mutex<()>,
-    recv: Mutex<()>,
+    /// Reusable 64 KiB receive scratch buffer (also serializes `recv`).
+    recv: Mutex<Vec<u8>>,
     closed: AtomicBool,
 }
 
@@ -207,6 +214,16 @@ impl WinWs {
             h => Ok(h as *const _),
         }
     }
+
+    fn send_raw(&self, ty: WINHTTP_WEB_SOCKET_BUFFER_TYPE, data: &[u8]) -> io::Result<()> {
+        let _g = self.send.lock().unwrap();
+        let h = self.handle()?;
+        let rc = unsafe { WinHttpWebSocketSend(h, ty, if data.is_empty() { None } else { Some(data) }) };
+        if rc != 0 {
+            return Err(ws_err(rc, "WebSocket send"));
+        }
+        Ok(())
+    }
 }
 
 fn ws_err(code: u32, what: &str) -> io::Error {
@@ -215,28 +232,23 @@ fn ws_err(code: u32, what: &str) -> io::Error {
 
 impl WebSocket for WinWs {
     fn send(&self, m: WsMsg) -> io::Result<()> {
-        let _g = self.send.lock().unwrap();
-        let h = self.handle()?;
-        let (ty, data) = match &m {
-            WsMsg::Text(t) => (WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, t.as_bytes()),
-            WsMsg::Binary(b) => (WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, b.as_slice()),
+        match &m {
+            WsMsg::Text(t) => self.send_raw(WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, t.as_bytes()),
+            WsMsg::Binary(b) => self.send_raw(WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, b.as_slice()),
             WsMsg::Close(c, r) => {
-                drop(_g);
                 self.close(*c, r);
-                return Ok(());
+                Ok(())
             }
-        };
-        let rc = unsafe { WinHttpWebSocketSend(h, ty, if data.is_empty() { None } else { Some(data) }) };
-        if rc != 0 {
-            return Err(ws_err(rc, "WebSocket send"));
         }
-        Ok(())
+    }
+
+    fn send_binary(&self, data: &[u8]) -> io::Result<()> {
+        self.send_raw(WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, data)
     }
 
     fn recv(&self) -> io::Result<WsMsg> {
-        let _g = self.recv.lock().unwrap();
+        let mut chunk = self.recv.lock().unwrap();
         let mut msg: Vec<u8> = Vec::new();
-        let mut chunk = vec![0u8; 64 << 10];
         loop {
             let h = match self.handle() {
                 Ok(h) => h,

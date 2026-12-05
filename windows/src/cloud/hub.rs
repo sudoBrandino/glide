@@ -7,6 +7,7 @@ use super::api::{DeviceFrame, ServerFrame};
 use super::backoff::Backoff;
 use super::client::CloudClient;
 use super::transport::{WebSocket, WsConnectError, WsMsg};
+use crate::util::StopFlag;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -128,18 +129,9 @@ pub fn run(client: &CloudClient, handler: &dyn HubHandler, link: &HubLink, stop:
     }
 }
 
-/// Stoppable sleep helper for `run`: waits in small steps, false once `stop` is set.
-pub fn sleeper(stop: Arc<AtomicBool>) -> impl Fn(Duration) -> bool {
-    move |d| {
-        let end = Instant::now() + d;
-        while Instant::now() < end {
-            if stop.load(Ordering::SeqCst) {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(100).min(end.saturating_duration_since(Instant::now())));
-        }
-        !stop.load(Ordering::SeqCst)
-    }
+/// Stoppable sleep helper for `run`: sleeps with `Condvar::wait_timeout`, false once stopped.
+pub fn sleeper(stop: Arc<StopFlag>) -> impl Fn(Duration) -> bool {
+    move |d| stop.sleep(d)
 }
 
 #[cfg(test)]
