@@ -16,6 +16,8 @@ final class SettingsModel: ObservableObject {
         var removeViewer: (PairedViewer) -> Void = { _ in }
         /// Clipboard/audio/files changed: the next session uses them.
         var sharingChanged: (HostConfig) -> Void = { _ in }
+        /// Tailscale preference changed.
+        var tailscaleChanged: (HostConfig) -> Void = { _ in }
         var showSetup: () -> Void = {}
     }
 
@@ -193,6 +195,27 @@ final class SettingsModel: ObservableObject {
 
     func setListen(_ on: Bool) {
         guard save("the listen setting", { $0.listen = on ? nil : false }) != nil else { return }
+        needsRestart = true
+        notice = "Takes effect when Glide Host restarts."
+    }
+
+    func setPreferTailscale(_ on: Bool) {
+        guard let c = save("the Tailscale preference", {
+            var t = $0.tailscale ?? TailscaleSettings()
+            t.preferTailscale = on ? nil : false
+            $0.tailscale = (t.preferTailscale == nil && t.bindOnly == nil) ? nil : t
+        }) else { return }
+        actions.tailscaleChanged(c)
+        notice = on ? "Glide Host prefers Tailscale addresses when showing addresses and dialing out."
+            : "Glide Host uses configured LAN/DNS addresses directly."
+    }
+
+    func setTailscaleBindOnly(_ on: Bool) {
+        guard save("the Tailscale-only setting", {
+            var t = $0.tailscale ?? TailscaleSettings()
+            t.bindOnly = on ? true : nil
+            $0.tailscale = (t.preferTailscale == nil && t.bindOnly == nil) ? nil : t
+        }) != nil else { return }
         needsRestart = true
         notice = "Takes effect when Glide Host restarts."
     }
@@ -495,8 +518,36 @@ struct SettingsView: View {
             } footer: {
                 note("Turning this off needs a PC address above: then nothing on this Mac accepts connections, and only this Mac connects. Takes effect when Glide Host restarts. The port is set with glide-host --port; the viewer must use the same one.")
             }
+            if m.status.managed?.lanAllowed != false { tailscaleSection }
         }
         .formStyle(.grouped)
+    }
+
+    /// Hidden while the organization turns LAN mode off: Tailscale connections are LAN ones.
+    @ViewBuilder private var tailscaleSection: some View {
+            Section {
+                if let ts = m.status.tailscale, ts.isRunning, let addr = ts.selfPreferredAddress {
+                    LabeledContent("This Mac on Tailscale") {
+                        HStack(spacing: 6) {
+                            Text(addr).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                            Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(addr, forType: .string) } label: {
+                                Image(systemName: "doc.on.doc")
+                            }.buttonStyle(.borderless).help("Copy")
+                        }
+                    }
+                    if let v4 = ts.selfNode?.ipv4, v4 != addr {
+                        LabeledContent("Tailscale IP", value: v4)
+                    }
+                } else {
+                    LabeledContent("Status", value: "Not running (using LAN)")
+                }
+                toggle("Prefer Tailscale addresses", m.config.prefersTailscale) { m.setPreferTailscale($0) }
+                toggle("Listen on Tailscale only", m.config.tailscaleBindOnly) { m.setTailscaleBindOnly($0) }
+            } header: {
+                Text("Tailscale")
+            } footer: {
+                note("When Tailscale is running, Glide displays this Mac's MagicDNS name and Tailscale IP first and prefers Tailscale when dialing out. Turn on “Listen on Tailscale only” (takes effect on restart) to accept direct connections only over your tailnet. Noise XX key pinning still applies.")
+            }
     }
 
     // MARK: Display

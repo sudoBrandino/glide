@@ -2,7 +2,7 @@
 //! unit-tested on macOS: where the viewer installs, whether to offer installing, the Mac address
 //! check, this PC's address as the Mac sees it, and the PowerShell the firewall step runs.
 
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -72,11 +72,14 @@ pub fn normalize_address(input: &str) -> Result<String, String> {
     Ok(a.to_string())
 }
 
-/// TCP connect test (no handshake): can this PC reach the Mac's Glide port?
+/// TCP connect test (no handshake): can this PC reach the Mac's Glide port at the address the
+/// user typed? (Name lookup bounded by `timeout` too.)
 pub fn test_reachable(addr: &str, timeout: Duration) -> Result<SocketAddr, String> {
-    let a = crate::net::parse_addr(addr);
-    let sa = a.to_socket_addrs().map_err(|_| format!("can't find {addr}"))?.next().ok_or_else(|| format!("can't find {addr}"))?;
-    TcpStream::connect_timeout(&sa, timeout).map(|_| sa).map_err(|e| e.to_string())
+    let stream = crate::net::tcp_connect(addr, timeout).map_err(|e| match e {
+        crate::net::ConnectError::Resolve(_) => format!("can't find {addr}"),
+        e => e.to_string(),
+    })?;
+    stream.peer_addr().map_err(|e| e.to_string())
 }
 
 /// This PC's IPv4 address on the interface that leads toward `toward` (the Mac, or any routable

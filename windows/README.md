@@ -20,6 +20,7 @@ The wire protocol is defined in `../docs/PROTOCOL.md`.
 | `src/settings.rs` | The Settings window's model, platform independent: settings read from the config, validation of the typed fields, which changes apply at once and which need a restart, writing only the changed fields back. Unit-tested. |
 | `src/cloud/` | Managed mode (Glide Cloud, `../docs/ENTERPRISE.md`): policy, API types, WinHTTP transport, enrollment, hub, relay bridge, session grants, permissions, audit, sign-in. See *Managed mode* below. |
 | `src/setup.rs` | Setup logic, platform independent: install folder, "offer to install?", Mac address check and port test, this PC's address, the firewall PowerShell (check + elevated allow). |
+| `src/tailscale.rs` | Tailscale detection, peer discovery, Tailscale-first dial resolution, `--tailscale-only` binding, and Connections-window peer rows (zero hard dependency). Unit-tested. |
 | `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (pairing dialog), `settings` (Settings window), `setup` (setup dialog, self-install, firewall, start at sign-in), `placement` (monitors), `tray`. |
 | `src/host/`, `src/bin/glide-host.rs` | **glide-host.exe**, the Windows host (a Mac controls this PC, see below). Platform independent and unit-tested: `trust` (host.json, pairing window, host key), `auth` (host side of the handshake, pairing, rate limiting; tested end to end against the viewer's `net::Connection`), `stream` (validated viewer messages), `input` (HID → scancode, wheel, absolute mouse), `video` (sizes, codec, bitrate, Annex-B, cursor bitmaps). Windows only, `src/host/win/`: `capture` (DXGI Desktop Duplication), `convert` (D3D11 video processor, BGRA → NV12), `encoder` (Media Foundation H.264/HEVC MFT), `inject` (SendInput), `cursor`, `confirm` (pairing dialog), `tray`, `session`. |
 | `res/`, `build.rs` | Icon, manifest (themed controls, PerMonitorV2), pairing dialog and version info, linked into the exe: MinGW `windres` for the GNU target, `rc.exe` (via `embed-resource`) for MSVC. Regenerate the icon with `../tools/make_icon.py`. |
@@ -46,6 +47,8 @@ glide-client.exe --listen [PORT] [same options]
 glide-client.exe --setup                       (open the setup dialog)
 glide-client.exe --connection NAME [same options]                   (use a saved connection; it becomes the default)
 glide-client.exe --list-connections                                 (print the saved connections)
+glide-client.exe --tailscale [host[:port]]                          (list discovered Tailscale Mac peers, or force Tailscale-first for host)
+glide-client.exe --no-tailscale <host[:port]>                       (disable Tailscale-first resolution for this run)
 glide-client.exe --forget-host [host[:port] | --listen [PORT]]   (unpair, then exit)
 glide-client.exe --identity                                         (print this viewer's key fingerprint)
 ```

@@ -47,6 +47,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let noteItem = NSMenuItem()
     /// "Managed by Example Corp" (Glide Cloud, ENTERPRISE.md).
     private let managedItem = NSMenuItem()
+    /// This Mac's Tailscale MagicDNS / IP (clickable to copy; hidden when Tailscale isn't running).
+    private let tailscaleItem = NSMenuItem(title: "", action: #selector(copyTailscaleAddress), keyEquivalent: "")
+    private var tailscaleCopyValue: String?
     // Actions
     private let disconnectItem = NSMenuItem(title: "Disconnect Viewer", action: #selector(disconnect), keyEquivalent: "")
     private let pauseItem = NSMenuItem(title: "Pause", action: #selector(togglePause), keyEquivalent: "")
@@ -115,6 +118,10 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             i.isEnabled = false
             menu.addItem(i)
         }
+        tailscaleItem.target = self
+        tailscaleItem.isHidden = true
+        tailscaleItem.toolTip = "Click to copy this Mac's Tailscale address"
+        menu.addItem(tailscaleItem)
         menu.addItem(.separator())
         for i in [disconnectItem, pauseItem, dialItem] { i.target = self; menu.addItem(i) }
         menu.addItem(.separator())
@@ -291,9 +298,22 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         else if let e = s.serverError { detail = e }
         else if s.paused { detail = "Not accepting or dialing connections" }
         else if s.viewer == nil, let t = s.dialTarget { detail = "Dialing \(t)" + (s.dialDetail.map { " — \($0)" } ?? "") }
-        else if s.viewer == nil, let p = s.listenPort { detail = "Listening on port \(p)" }
+        else if s.viewer == nil, let p = s.listenPort { detail = s.tailscaleOnly ? "Listening on Tailscale port \(p)" : "Listening on port \(p)" }
         detailItem.title = detail ?? ""
         detailItem.isHidden = detail == nil
+
+        let lanAllowedForTS = s.managed?.lanAllowed ?? true
+        if lanAllowedForTS, let ts = s.tailscale, ts.isRunning, let addr = ts.selfPreferredAddress {
+            let ipNote = (ts.selfNode?.ipv4 != nil && ts.selfNode?.ipv4 != addr) ? " (\(ts.selfNode!.ipv4!))" : ""
+            let prefix = s.tailscaleOnly ? "Tailscale (only)" : "Tailscale"
+            tailscaleItem.title = "\(prefix): \(addr)\(ipNote)"
+            tailscaleItem.isHidden = false
+            tailscaleItem.isEnabled = true
+            tailscaleCopyValue = addr
+        } else {
+            tailscaleItem.isHidden = true
+            tailscaleCopyValue = nil
+        }
 
         var warnings: [String] = []
         if !CGPreflightScreenCaptureAccess() { warnings.append("Screen Recording") }
@@ -548,6 +568,13 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     // MARK: Actions
 
     @objc private func disconnect() { log("menu: disconnect viewer"); actions.disconnect() }
+
+    @objc private func copyTailscaleAddress() {
+        guard let addr = tailscaleCopyValue else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(addr, forType: .string)
+        log("menu: copied Tailscale address \(addr)")
+    }
 
     /// NSOpenPanel (files and folders, multi-select) -> the connected viewer's Downloads\\Glide.
     @objc private func sendFiles() {

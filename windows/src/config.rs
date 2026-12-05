@@ -124,6 +124,8 @@ pub struct Config {
     pub connections: Vec<crate::connections::SavedConnection>,
     /// Id of the saved connection `host` came from (None = no saved connection in use).
     pub active_connection: Option<String>,
+    /// Prefer Tailscale peer addresses when connecting (docs/TAILSCALE.md; default on).
+    pub prefer_tailscale: bool,
 }
 
 impl Default for Config {
@@ -156,6 +158,7 @@ impl Default for Config {
             last_display: BTreeMap::new(),
             connections: Vec::new(),
             active_connection: None,
+            prefer_tailscale: true,
         }
     }
 }
@@ -329,6 +332,7 @@ pub fn parse(text: &str) -> Loaded {
     field!(last_display);
     field!(connections);
     field!(active_connection);
+    field!(prefer_tailscale);
     if c.listen_port == 0 {
         c.listen_port = d.listen_port;
         bad.push("listen_port");
@@ -918,5 +922,16 @@ mod tests {
         assert_eq!(fit_rect(Rect { l: -50, t: -50, r: 3000, b: 2000 }, work), work);
         // degenerate saved size: minimum size
         assert_eq!(fit_rect(Rect { l: 0, t: 0, r: 5, b: 5 }, work), Rect { l: 0, t: 0, r: 320, b: 200 });
+    }
+
+    #[test]
+    fn prefer_tailscale_defaults_true_and_roundtrips() {
+        let def = parse("{}").config;
+        assert!(def.prefer_tailscale);
+        let off = parse(r#"{"prefer_tailscale":false,"host":"192.168.1.20"}"#).config;
+        assert!(!off.prefer_tailscale);
+        assert_eq!(off.host.as_deref(), Some("192.168.1.20"));
+        let back = parse(&to_json(&off)).config;
+        assert!(!back.prefer_tailscale);
     }
 }

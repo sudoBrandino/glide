@@ -28,12 +28,15 @@ struct Options {
     var pair = false
     var noRemap = false
     var fullscreen = false
+    var tailscale = false
+    var noTailscale = false
     var forget: String?
 }
 
 func usage() -> Never {
     print("""
-    usage: glide-viewer [NAME|HOST[:PORT]] [--pair] [--no-remap] [--fullscreen]
+    usage: glide-viewer [NAME|HOST[:PORT]] [--pair] [--no-remap] [--fullscreen] [--tailscale] [--no-tailscale]
+           glide-viewer --tailscale             (list discovered Tailscale peers and exit)
            glide-viewer --forget HOST[:PORT]
     """)
     exit(2)
@@ -48,6 +51,8 @@ func parseOptions(_ argv: [String]) -> Options {
         case "--pair": o.pair = true
         case "--no-remap": o.noRemap = true
         case "--fullscreen": o.fullscreen = true
+        case "--tailscale": o.tailscale = true
+        case "--no-tailscale": o.noTailscale = true
         case "--forget":
             guard i + 1 < argv.count else { usage() }
             i += 1
@@ -89,6 +94,18 @@ print("glide-viewer \(GlideVersion.display), identity \(GlideHandshake.fingerpri
 // Managed mode (docs/ENTERPRISE.md): enrollment and sign-in from the managed settings.
 ManagedViewer.shared.prepare(identity: identity)
 
+// `--tailscale` alone: list the tailnet's Windows computers (after the policy is read: with LAN
+// mode off there is nothing to list). A command the user typed, so user CLI paths count too.
+if options.tailscale && options.target == nil {
+    if let why = ManagedViewer.shared.lanBlockedReason {
+        print("LAN connections are \(why), and Tailscale connections with them.")
+    } else {
+        let probe = Tailscale.probe(allowUserPaths: true)
+        print(Tailscale.formatStatusReport(probe: probe, preferOS: .windows, defaultPort: ViewerTarget.defaultPort) { loadedConfig.pinnedKey(for: $0) != nil }, terminator: "")
+    }
+    exit(0)
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     let options: Options
     let identity: Curve25519.KeyAgreement.PrivateKey
@@ -118,7 +135,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 return
             }
             let name = cfg.connections.first { $0.id == r.connectionID }?.name
-            open(target: r.target, connectionID: r.connectionID, label: (name?.isEmpty == false ? name : nil) ?? r.target.display, config: cfg)
+            let open = { self.open(target: r.target, connectionID: r.connectionID, label: (name?.isEmpty == false ? name : nil) ?? r.target.display, config: cfg) }
+            // The first Tailscale probe runs off the main thread; the session dials once it's in.
+            if usesTailscale(cfg) { TailscaleCache.shared.refresh { _ in open() } } else { open() }
         } else {
             showList()
         }
@@ -132,6 +151,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             self.list?.window.orderOut(nil)
             let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
             self.open(target: t, connectionID: c.id, label: c.name.isEmpty ? t.display : c.name, config: cfg)
+        }
+        l.onConnectTailscale = { [weak self] peer, status in
+            guard let self, let t = peer.hostTarget(magicDNSEnabled: status.magicDNSEnabled) else { return }
+            self.list?.window.orderOut(nil)
+            let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
+            let savedID = cfg.connectionIndex(id: nil, target: t).map { cfg.connections[$0].id }
+            self.open(target: t, connectionID: savedID, label: peer.displayName, config: cfg, forceTailscale: true)
         }
         l.onConnectCloud = { [weak self] host, viewOnly in
             guard let self else { return }
@@ -173,9 +199,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     private func showList() { connectionList().show() }
 
-    private func open(target: ViewerTarget, connectionID: String?, label: String, config: ViewerConfig) {
+    /// Tailscale-first dialing for this run: `--tailscale`, else the setting; `--no-tailscale` wins.
+    private func usesTailscale(_ cfg: ViewerConfig) -> Bool {
+        (options.tailscale || cfg.preferTailscale) && !options.noTailscale
+    }
+
+    private func open(target: ViewerTarget, connectionID: String?, label: String, config: ViewerConfig, forceTailscale: Bool = false) {
         session?.close()
-        let s = ViewerSession(target: target, connectionID: connectionID, label: label, identity: identity,
+        // Recomputed for every attempt from the latest snapshot (TailscaleCache), which the
+        // session refreshes in the background between attempts.
+        let preferTS = forceTailscale || usesTailscale(config)
+        let candidates: (() -> [ViewerTarget])? = preferTS ? {
+            TailscaleCache.shared.refresh()
+            return Tailscale.resolveDial(target: target, status: TailscaleCache.shared.current).candidates
+        } : nil
+        let s = ViewerSession(target: target, dialCandidates: candidates, connectionID: connectionID, label: label, identity: identity,
                               remap: config.remapModifiers && !options.noRemap, forcePair: options.pair,
                               fullscreen: options.fullscreen || config.startFullScreen)
         s.onEnd = { [weak self, weak s] in

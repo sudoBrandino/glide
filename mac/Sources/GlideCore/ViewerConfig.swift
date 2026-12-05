@@ -158,14 +158,16 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var remapModifiers: Bool
     /// Open session windows in full screen (Settings; `--fullscreen` forces it for one run).
     public var startFullScreen: Bool
+    /// Prefer Tailscale peer addresses when connecting (docs/TAILSCALE.md; default true).
+    public var preferTailscale: Bool
 
     public init(connections: [SavedConnection] = [], pinnedHosts: [String: PinnedHostEntry] = [:], remapModifiers: Bool = true,
-                startFullScreen: Bool = false) {
+                startFullScreen: Bool = false, preferTailscale: Bool = true) {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
-        self.startFullScreen = startFullScreen
+        self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
     }
 
-    enum CodingKeys: String, CodingKey { case connections, pinnedHosts, remapModifiers, startFullScreen }
+    enum CodingKeys: String, CodingKey { case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
     /// write over a file it can't fully understand (it may hold pins).
@@ -175,6 +177,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         pinnedHosts = try c.decodeIfPresent([String: PinnedHostEntry].self, forKey: .pinnedHosts) ?? [:]
         remapModifiers = try c.decodeIfPresent(Bool.self, forKey: .remapModifiers) ?? true
         startFullScreen = try c.decodeIfPresent(Bool.self, forKey: .startFullScreen) ?? false
+        preferTailscale = try c.decodeIfPresent(Bool.self, forKey: .preferTailscale) ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -183,6 +186,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         try c.encode(pinnedHosts, forKey: .pinnedHosts)
         try c.encode(remapModifiers, forKey: .remapModifiers)
         try c.encode(startFullScreen, forKey: .startFullScreen)
+        try c.encode(preferTailscale, forKey: .preferTailscale)
     }
 
     public static func timestamp(_ d: Date) -> String { ISO8601DateFormatter().string(from: d) }
@@ -217,7 +221,9 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         return connections.firstIndex { $0.target?.pinKey == t.pinKey }
     }
 
-    /// A command-line argument: a saved connection's name, else an address.
+    /// A command-line argument: a saved connection's name, else an address. Never rewritten to
+    /// a Tailscale address: the pin stays keyed by what the user typed (Tailscale only changes
+    /// which address is dialed first, `Tailscale.resolveDial`).
     public func resolve(_ arg: String) -> (target: ViewerTarget, connectionID: String?)? {
         if let c = connection(named: arg), let t = c.target { return (t, c.id) }
         guard let t = ViewerTarget.parse(arg) else { return nil }

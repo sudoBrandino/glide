@@ -66,6 +66,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     enum Phase: Equatable { case idle, connecting, handshaking, pairing, authenticating, streaming, stopped }
 
     let target: ViewerTarget
+    /// Dial candidates for the next attempt (Tailscale.resolveDial: maybe the peer's Tailscale
+    /// IPv4, then `target`); nil = just `target`.
+    private let candidatesProvider: (() -> [ViewerTarget])?
+    /// This attempt's candidates; `target` is always last.
+    private var dialCandidates: [ViewerTarget] = []
+    /// Which of them this attempt is on.
+    private var candidateIndex = 0
+    /// A substituted Tailscale address failed before authenticating: dial only `target` for the
+    /// rest of this session.
+    private var skipSubstitutes = false
     let connectionID: String?
     /// What the user called it (saved connection name, else the address).
     let label: String
@@ -116,10 +126,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// It never reconnects on its own: every attempt is a new session request (and approval).
     let cloud: CloudConnector?
 
-    init(target: ViewerTarget, connectionID: String?, label: String, identity: Curve25519.KeyAgreement.PrivateKey,
+    init(target: ViewerTarget, dialCandidates: (() -> [ViewerTarget])? = nil, connectionID: String?, label: String, identity: Curve25519.KeyAgreement.PrivateKey,
          remap: Bool, forcePair: Bool, fullscreen: Bool, cloud: CloudConnector? = nil) {
         self.cloud = cloud
         self.target = target
+        self.candidatesProvider = dialCandidates
         self.connectionID = connectionID
         self.label = label
         self.identity = identity
@@ -247,24 +258,79 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             stop(message: "LAN connections are \(why). Connect through your organization's list instead.")
             return
         }
-        setStatus("Connecting to \(label)…")
-        guard let port = NWEndpoint.Port(rawValue: target.port) else { stop(message: "Bad port \(target.port)"); return }
-        let conn = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: SecureChannel.tcpParameters())
+        var cands = skipSubstitutes ? [] : (candidatesProvider?() ?? [])
+        if cands.last != target { cands.removeAll { $0 == target }; cands.append(target) }
+        dialCandidates = cands
+        connectCandidate(index: 0, gen: gen)
+    }
+
+    /// A pre-auth failure (handshake, wrong key, refusal, close, timeout) while on a Tailscale
+    /// address substituted for `target`: not reported (only `target` itself can show "host key
+    /// changed"); remember it and go on with `target`. Returns false when on `target` already.
+    private func fallBackFromSubstitute(_ gen: Int, _ why: String) -> Bool {
+        guard gen == generation, cloud == nil, phase != .streaming, phase != .stopped,
+              candidateIndex < dialCandidates.count - 1 else { return false }
+        print("\(why) via \(dialCandidates[candidateIndex].display); trying \(target.display)")
+        skipSubstitutes = true
+        let last = dialCandidates.count - 1
+        drop()
+        phase = .connecting
+        connectCandidate(index: last, gen: generation)
+        return true
+    }
+
+    /// Dials `dialCandidates[index]` (Tailscale first when resolved, then the configured address).
+    /// A candidate that fails or doesn't connect within 4 s hands over to the next one; the last
+    /// one fails the attempt as before. Only the current candidate's events count: an abandoned
+    /// one is closed without reporting, so its late `.ready`/close can't touch the next attempt.
+    private func connectCandidate(index: Int, gen: Int) {
+        guard gen == generation, phase == .connecting, index < dialCandidates.count else { return }
+        candidateIndex = index
+        let cand = dialCandidates[index]
+        let viaTS = Tailscale.isTailscaleAddress(cand.host) && cand.host.lowercased() != target.host.lowercased()
+        setStatus(viaTS ? "Connecting to \(label) via Tailscale (\(cand.host))…" : "Connecting to \(label)…")
+        guard let port = NWEndpoint.Port(rawValue: cand.port) else { stop(message: "Bad port \(cand.port)"); return }
+        let conn = NWConnection(host: NWEndpoint.Host(cand.host), port: port, using: SecureChannel.tcpParameters())
         attach(conn, gen: gen)
+        let ch = channel
         let label = self.label
+        let hasFallback = index + 1 < dialCandidates.count
+        let isCurrent: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.generation == gen && self.phase == .connecting && self.channel === ch
+        }
+        let fallbackOrFail: (String) -> Void = { [weak self] msg in
+            guard let self, isCurrent() else { return }
+            if hasFallback {
+                print("\(msg); falling back to \(self.dialCandidates[index + 1].display)")
+                ch?.onClose = nil
+                ch?.close()
+                self.channel = nil
+                self.connectCandidate(index: index + 1, gen: gen)
+            } else {
+                self.failed(gen, msg, retryAfter: nil)
+            }
+        }
         conn.stateUpdateHandler = { [weak self] st in
             switch st {
             case .ready:
-                DispatchQueue.main.async { self?.connected(gen) }
+                DispatchQueue.main.async { if isCurrent() { self?.connected(gen) } }
             case .failed(let e):
-                DispatchQueue.main.async { self?.failed(gen, "Can't connect to \(label) (\(e))", retryAfter: nil) }
+                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e))") }
             case .waiting(let e):
-                DispatchQueue.main.async { self?.failed(gen, "Can't reach \(label) (\(e))", retryAfter: nil) }
+                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e))") }
             default:
                 break
             }
         }
-        arm(gen, seconds: 10, what: "connecting")
+        if hasFallback {
+            deadlineWork?.cancel()
+            let w = DispatchWorkItem { fallbackOrFail("Timed out connecting to \(cand.display)") }
+            deadlineWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
+        } else {
+            arm(gen, seconds: 10, what: "connecting")
+        }
         conn.start(queue: net)
     }
 
@@ -330,6 +396,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             guard let self, self.generation == gen else { return }
             switch self.phase {
             case .connecting, .handshaking, .pairing, .authenticating:
+                if self.fallBackFromSubstitute(gen, "Timed out \(what)") { return }
                 self.failed(gen, "Timed out \(what) (\(self.label))", retryAfter: nil)
             default: break
             }
@@ -366,6 +433,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         guard gen == generation, phase == .handshaking, let ch = channel else { return }
         switch res {
         case .failure(let e):
+            if fallBackFromSubstitute(gen, "Handshake failed (\(e))") { return }
             cloud?.reportError("handshake_failed", "\(e)")
             switch e {
             case SecureChannel.ViewerFailure.hostKeyChanged(_, let presented) where cloud != nil:
@@ -481,6 +549,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 return
             }
             let text = ViewerStatusText.authResult(code, host: label)
+            if code != .ok, fallBackFromSubstitute(gen, text) { return }
             if cloud != nil {
                 cloud?.reportError("handshake_failed", "the host refused the session (\(code))")
                 stop(message: "\(label) refused the managed session (\(code)).")
@@ -615,6 +684,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private func closed(_ gen: Int, _ err: Error?) {
         guard gen == generation, phase != .stopped else { return }
         let why = err.map { "\($0)" } ?? "closed"
+        if fallBackFromSubstitute(gen, "Closed (\(why))") { return }
         if cloud != nil {
             stop(message: phase == .streaming ? "The session with \(label) ended." : "\(label) closed the connection (\(why)).")
             return

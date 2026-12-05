@@ -30,6 +30,8 @@ pub struct TrayActions {
     pub cloud_session: Box<dyn Fn() -> Option<String> + Send>,
     /// End the managed session.
     pub end_session: Box<dyn Fn() + Send>,
+    /// This PC's Tailscale address (MagicDNS / IP) when running and LAN is allowed; None otherwise.
+    pub tailscale_address: Box<dyn Fn() -> Option<String> + Send>,
 }
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -221,6 +223,10 @@ unsafe fn show_menu(hwnd: HWND) {
                 add(m, 0, &label.replace('&', "&&"), MF_GRAYED);
                 add(m, ID_END_SESSION, "End session", MF_ENABLED);
             }
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        }
+        if let Some(ts) = (st.actions.tailscale_address)() {
+            add(m, 0, &format!("Tailscale: {}", ts.replace('&', "&&")), MF_GRAYED);
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         }
         if !(st.actions.pairing_allowed)() {

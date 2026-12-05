@@ -85,6 +85,10 @@ final class HostStatus: @unchecked Sendable {
         var managed: Managed?
         /// A managed session waiting for the approval prompt's answer (the user's label).
         var pendingApproval: String?
+        /// Local Tailscale status when running (nil when not installed / stopped).
+        var tailscale: TailscaleStatus?
+        /// Host listener is bound to Tailscale only (`--tailscale-only` / `tailscale.bindOnly`).
+        var tailscaleOnly = false
 
         var phase: Phase {
             if paused { return .paused }

@@ -9,6 +9,8 @@ final class SettingsController: NSObject {
     private let remapNote = NSTextField(wrappingLabelWithString: "")
     private let fullScreen = NSButton(checkboxWithTitle: "Open sessions in full screen", target: nil, action: nil)
     private let fullScreenNote = NSTextField(wrappingLabelWithString: "")
+    private let preferTailscale = NSButton(checkboxWithTitle: "Prefer Tailscale when connecting", target: nil, action: nil)
+    private let tailscaleNote = NSTextField(wrappingLabelWithString: "")
     private let fingerprint: String
     /// Glide Cloud (ENTERPRISE.md): organization, signed-in user, Sign In / Sign Out.
     private let orgTitle = NSTextField(labelWithString: "Organization")
@@ -36,7 +38,9 @@ final class SettingsController: NSObject {
         remap.action = #selector(remapChanged(_:))
         fullScreen.target = self
         fullScreen.action = #selector(fullScreenChanged(_:))
-        for n in [remapNote, fullScreenNote] { styleNote(n) }
+        preferTailscale.target = self
+        preferTailscale.action = #selector(preferTailscaleChanged(_:))
+        for n in [remapNote, fullScreenNote, tailscaleNote] { styleNote(n) }
 
         let keyTitle = NSTextField(labelWithString: "This Mac's viewer key")
         keyTitle.font = NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)
@@ -54,6 +58,8 @@ final class SettingsController: NSObject {
         keyboardTitle.font = keyTitle.font
         let windowTitle = NSTextField(labelWithString: "Sessions")
         windowTitle.font = keyTitle.font
+        let networkTitle = NSTextField(labelWithString: "Tailscale")
+        networkTitle.font = keyTitle.font
 
         let shortcutsTitle = NSTextField(labelWithString: "Session shortcuts")
         shortcutsTitle.font = keyTitle.font
@@ -80,13 +86,14 @@ final class SettingsController: NSObject {
         let orgRow = NSStackView(views: [orgStatus, orgButton])
         orgRow.spacing = 8
         orgRow.alignment = .top
-        let stack = NSStackView(views: [orgTitle, orgRow, keyboardTitle, remap, remapNote, windowTitle, fullScreen, fullScreenNote, shortcutsTitle, grid, shortcutsNote, keyTitle, keyRow, keyNote, showFile])
+        let stack = NSStackView(views: [orgTitle, orgRow, keyboardTitle, remap, remapNote, windowTitle, fullScreen, fullScreenNote, networkTitle, preferTailscale, tailscaleNote, shortcutsTitle, grid, shortcutsNote, keyTitle, keyRow, keyNote, showFile])
         stack.setCustomSpacing(16, after: orgRow)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
         stack.setCustomSpacing(16, after: remapNote)
         stack.setCustomSpacing(16, after: fullScreenNote)
+        stack.setCustomSpacing(16, after: tailscaleNote)
         stack.setCustomSpacing(16, after: shortcutsNote)
         stack.setCustomSpacing(16, after: keyNote)
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -100,6 +107,7 @@ final class SettingsController: NSObject {
             stack.widthAnchor.constraint(equalToConstant: 440),
             remapNote.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20),
             fullScreenNote.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20),
+            tailscaleNote.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20),
             shortcutsNote.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20),
             keyNote.widthAnchor.constraint(equalTo: stack.widthAnchor),
             orgRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
@@ -145,13 +153,17 @@ final class SettingsController: NSObject {
         do { c = try ViewerStore.load() } catch {
             remap.isEnabled = false
             fullScreen.isEnabled = false
+            preferTailscale.isEnabled = false
             remapNote.stringValue = "Can't read viewer.json (\(error)). Fix or move the file; settings can't be changed until then."
             return
         }
         remap.isEnabled = true
         fullScreen.isEnabled = true
+        preferTailscale.isEnabled = true
         remap.state = c.remapModifiers ? .on : .off
         fullScreen.state = c.startFullScreen ? .on : .off
+        preferTailscale.state = c.preferTailscale ? .on : .off
+        tailscaleNote.stringValue = "Automatically resolve Tailscale MagicDNS names and prefer Tailscale peer addresses with LAN fallback. Noise XX key pinning still applies."
         var r = "Command → Control, Control → Windows, Option → Alt, so ⌘C, ⌘V and ⌘Z do what they do on the Mac. Off: keys are sent as they are (Command → Windows)."
         if noRemapFlag { r += "\nThis run was started with --no-remap, which turns mapping off until you relaunch." }
         remapNote.stringValue = r
@@ -184,6 +196,11 @@ final class SettingsController: NSObject {
     @objc private func fullScreenChanged(_ sender: NSButton) {
         let on = sender.state == .on
         save { $0.startFullScreen = on }
+    }
+
+    @objc private func preferTailscaleChanged(_ sender: NSButton) {
+        let on = sender.state == .on
+        save { $0.preferTailscale = on }
     }
 
     @objc private func copyFingerprint(_ sender: Any?) {

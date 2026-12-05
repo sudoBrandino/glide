@@ -24,6 +24,9 @@ Lets a Mac running Glide Viewer see and control this PC.
 
   --port N          TCP port to listen on (default 7421; host.json \"port\")
   --bind ADDR       address to listen on (default all: 0.0.0.0 and [::]; host.json \"bind\")
+  --tailscale-only  listen only on this PC's Tailscale IP(s) (host.json \"tailscaleOnly\")
+  --no-tailscale    disable Tailscale-first status/display preference for this run
+  --tailscale-status print local Tailscale status and discovered Mac peers, then exit
   --pair            open the pairing window for 2 minutes at start (also: type `pair`)
   --name NAME       name shown on the Mac (default: the computer name; host.json \"name\")
   --bitrate KBPS    fixed video bitrate (default: automatic, ~30 Mbps at 1440p)
@@ -42,6 +45,9 @@ Console commands while running: pair, paired, unpair NAME|KEY, quit.";
 struct Args {
     port: Option<u16>,
     bind: Option<String>,
+    tailscale_only: bool,
+    no_tailscale: bool,
+    tailscale_status: bool,
     pair: bool,
     name: Option<String>,
     bitrate: Option<u32>,
@@ -60,6 +66,9 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         match s.as_str() {
             "--port" => a.port = Some(val("--port")?.parse().map_err(|_| "bad --port".to_string())?),
             "--bind" => a.bind = Some(val("--bind")?),
+            "--tailscale-only" => a.tailscale_only = true,
+            "--no-tailscale" => a.no_tailscale = true,
+            "--tailscale-status" => a.tailscale_status = true,
             "--pair" => a.pair = true,
             "--name" => a.name = Some(val("--name")?),
             "--bitrate" => a.bitrate = Some(val("--bitrate")?.parse().map_err(|_| "bad --bitrate".to_string())?),
@@ -71,6 +80,12 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--help" | "-h" | "/?" => return Err(String::new()),
             x => return Err(format!("unknown argument {x}")),
         }
+    }
+    if a.tailscale_only && a.no_tailscale {
+        return Err("--tailscale-only and --no-tailscale cannot be combined".into());
+    }
+    if a.tailscale_only && a.bind.is_some() {
+        return Err("--tailscale-only and --bind cannot be combined".into());
     }
     Ok(a)
 }
@@ -135,8 +150,14 @@ fn on_off(b: bool) -> &'static str {
 /// The LAN listeners. Managed mode can turn LAN mode off (and on again) at runtime: then the host
 /// stops listening altogether (docs/ENTERPRISE.md §7), not just refusing connections.
 struct Lan {
+    /// Where to listen (unless `tailscale_only`).
     addrs: Vec<String>,
+    /// `--tailscale-only` on this port: the address is this PC's Tailscale IP, looked up again
+    /// each time listening starts (Tailscale may come up after Glide Host).
+    tailscale_only: Option<u16>,
     explicit_bind: bool,
+    /// The last reason listening could not start (logged once, not every retry).
+    last_err: Mutex<Option<String>>,
     /// Local addresses of the running listeners (empty = not listening).
     bound: Mutex<Vec<std::net::SocketAddr>>,
     ctx: Arc<HostCtx>,
@@ -144,15 +165,21 @@ struct Lan {
 }
 
 impl Lan {
-    /// Binds and serves every address (once). Returns what it listens on.
+    /// Binds and serves every address (once; empty Ok = already listening). Returns what it
+    /// listens on, or why nothing is listening (never Ok with nothing bound). The lock is held
+    /// throughout, so concurrent calls can't both bind.
     fn start(&self) -> Result<Vec<String>, String> {
         let mut bound = self.bound.lock().unwrap();
         if !bound.is_empty() {
             return Ok(Vec::new());
         }
+        let addrs = match self.tailscale_only {
+            Some(port) => glide::tailscale::host_bind_addrs(&glide::tailscale::probe(), port)?,
+            None => self.addrs.clone(),
+        };
         let mut listeners = Vec::new();
         let mut names = Vec::new();
-        for a in &self.addrs {
+        for a in &addrs {
             match TcpListener::bind(a) {
                 Ok(l) => {
                     listeners.push(l);
@@ -162,6 +189,9 @@ impl Lan {
                 Err(e) if !self.explicit_bind && a.starts_with('[') => log(&format!("not listening on {a}: {e}")),
                 Err(e) => return Err(format!("cannot listen on {a}: {e}")),
             }
+        }
+        if listeners.is_empty() {
+            return Err(format!("not listening: could not bind {}", addrs.join(", ")));
         }
         for l in listeners {
             if let Ok(a) = l.local_addr() {
@@ -192,9 +222,12 @@ impl Lan {
     fn sync(&self) {
         if self.ctx.lan_allowed() {
             match self.start() {
-                Ok(n) if !n.is_empty() => log(&format!("LAN connections are on: listening on {}", n.join(", "))),
+                Ok(n) if !n.is_empty() => {
+                    *self.last_err.lock().unwrap() = None;
+                    log(&format!("LAN connections are on: listening on {}", n.join(", ")));
+                }
                 Ok(_) => {}
-                Err(e) => log(&format!("LAN connections: {e}")),
+                Err(e) => self.note_err(e),
             }
         } else {
             let was = !self.bound.lock().unwrap().is_empty();
@@ -204,6 +237,33 @@ impl Lan {
             }
         }
     }
+
+    fn note_err(&self, e: String) {
+        let mut last = self.last_err.lock().unwrap();
+        if last.as_deref() != Some(e.as_str()) {
+            log(&format!("LAN connections: {e}"));
+            *last = Some(e);
+        }
+    }
+}
+
+/// LAN mode allowed by this PC's managed policy (DisableLANMode) and the organization's settings
+/// cached at the last enrollment: for CLI listings before the host runs.
+fn cli_lan_allowed(dir: &std::path::Path) -> bool {
+    use glide::cloud::{enroll, managed, settings, store};
+    let m = match managed::load() {
+        Ok(Some(m)) => m,
+        Ok(None) | Err(_) => return true,
+    };
+    let cached = m.has_cloud().then(|| {
+        store::Store::new(dir, enroll::Kind::Host.file(), store::platform_seal())
+            .load()
+            .ok()
+            .flatten()
+            .filter(|e| e.cloud_url == m.cloud_url)
+            .and_then(|e| e.settings)
+    });
+    settings::lan_allowed(cached.flatten().as_ref(), m.disable_lan_mode)
 }
 
 /// Managed-mode prompt where there is no dialog (non-Windows builds): every request needing
@@ -258,6 +318,18 @@ fn main() -> ExitCode {
         eprintln!("glide-host: no configuration folder (%APPDATA% not set; set GLIDE_CONFIG_DIR)");
         return ExitCode::FAILURE;
     };
+    if args.tailscale_status {
+        if !cli_lan_allowed(&dir) {
+            println!("LAN connections are turned off by policy, and Tailscale connections with them.");
+            return ExitCode::SUCCESS;
+        }
+        let probe = glide::tailscale::probe_for_cli();
+        print!(
+            "{}",
+            glide::tailscale::format_status_report(&probe, Some(&glide::tailscale::Os::MacOS), DEFAULT_PORT, |_| false)
+        );
+        return ExitCode::SUCCESS;
+    }
     let cfg_path = dir.join(CONFIG_FILE);
     let cfg = match HostConfig::load(&cfg_path) {
         Ok(c) => c,
@@ -309,6 +381,8 @@ fn main() -> ExitCode {
     glide::host::win::set_dpi_awareness();
     let port = args.port.or(cfg.port).unwrap_or(DEFAULT_PORT);
     let bind = args.bind.clone().or(cfg.bind.clone());
+    let prefer_tailscale = !args.no_tailscale && cfg.prefer_tailscale.unwrap_or(true);
+    let tailscale_only = args.tailscale_only || cfg.tailscale_only.unwrap_or(false);
     let host_name = args.name.clone().or(cfg.name.clone()).unwrap_or_else(default_name);
     let console = Arc::new(ConsoleConfirm::default());
     #[cfg(windows)]
@@ -318,11 +392,15 @@ fn main() -> ExitCode {
     let fp = identity.fingerprint();
     let ctx = Arc::new(HostCtx::new(identity, TrustStore::new(Some(cfg_path.clone()), cfg), confirm));
 
-    let addrs: Vec<String> = match &bind {
+    // Tailscale-only fails closed: with Tailscale down nothing listens (Lan::start says why and
+    // is retried); a managed host with LAN mode off still serves through Glide Cloud.
+    let tailscale_only = tailscale_only && args.bind.is_none();
+    let addrs = match &bind {
         Some(b) if b.contains(':') && !b.starts_with('[') => vec![format!("[{b}]:{port}")],
         Some(b) => vec![format!("{b}:{port}")],
         None => vec![format!("0.0.0.0:{port}"), format!("[::]:{port}")],
     };
+    let explicit_bind = bind.is_some() && !tailscale_only;
     // Managed mode (Glide Cloud, docs/ENTERPRISE.md): the organization's policy, if any.
     let (managed, policy_read) = match glide::cloud::managed::load() {
         Ok(m) => (m, true),
@@ -340,6 +418,12 @@ fn main() -> ExitCode {
         ctx.set_policy(false, false);
         log("LAN connections are turned off by policy (DisableLANMode)");
     }
+    // Only now that the policy is known: nothing about Tailscale is probed while LAN mode is off.
+    let ts_probe = if (prefer_tailscale || tailscale_only) && ctx.lan_allowed() {
+        glide::tailscale::probe()
+    } else {
+        glide::tailscale::Probe::NotInstalled
+    };
     log(&format!("config: {}", cfg_path.display()));
     if args.test_mode {
         log("TEST MODE: no screen capture and no input injection");
@@ -380,7 +464,15 @@ fn main() -> ExitCode {
             run_session(a, Box::new(move || ctx2.trust.is_paired(&key) && ctx2.lan_allowed()));
         })
     };
-    let lan = Arc::new(Lan { addrs: addrs.clone(), explicit_bind: bind.is_some(), bound: Mutex::new(Vec::new()), ctx: ctx.clone(), on_authed: on_authed.clone() });
+    let lan = Arc::new(Lan {
+        addrs,
+        tailscale_only: tailscale_only.then_some(port),
+        explicit_bind,
+        last_err: Mutex::new(None),
+        bound: Mutex::new(Vec::new()),
+        ctx: ctx.clone(),
+        on_authed: on_authed.clone(),
+    });
 
     // Managed mode: enroll, hub, approval prompts, relayed sessions.
     let local_disable = managed.as_ref().is_some_and(|m| m.disable_lan_mode);
@@ -440,7 +532,18 @@ fn main() -> ExitCode {
 
     if ctx.lan_allowed() {
         match lan.start() {
-            Ok(bound) => log(&format!("glide-host {} “{host_name}” listening on {} (key {fp})", env!("CARGO_PKG_VERSION"), bound.join(", "))),
+            Ok(bound) => {
+                log(&format!(
+                    "glide-host {} “{host_name}” listening on {}{} (key {fp})",
+                    env!("CARGO_PKG_VERSION"),
+                    bound.join(", "),
+                    if tailscale_only { " [tailscale-only]" } else { "" }
+                ));
+                let lan_ip = if tailscale_only { None } else { glide::setup::local_ipv4_toward(None) };
+                let summary = glide::tailscale::format_this_pc_summary(&ts_probe, lan_ip, &host_name, Some(port));
+                log(&format!("connect from your Mac: {summary}"));
+            }
+            Err(e) if tailscale_only => lan.note_err(format!("{e}; retrying every minute")),
             Err(e) => {
                 eprintln!("glide-host: {e}");
                 return ExitCode::FAILURE;
@@ -453,14 +556,32 @@ fn main() -> ExitCode {
     } else {
         log(&format!("glide-host {} “{host_name}” (key {fp}): LAN connections are off; managed sessions only", env!("CARGO_PKG_VERSION")));
     }
+    if tailscale_only {
+        // Tailscale may start (or come back) after Glide Host: keep trying to listen on it.
+        let lan = lan.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(60));
+            lan.sync();
+        });
+    }
     if args.pair && ctx.open_pairing(PAIRING_WINDOW) {
         log("pairing window open for 2 minutes");
     }
     #[cfg(windows)]
     {
         use glide::host::win::tray::{start, TrayActions};
-        let (c1, c2, c3, c4, c5, slot2) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), slot.clone());
+        let (c1, c2, c3, c4, c5, c6, slot2) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), slot.clone());
         let (k1, k2, k3, k4) = (cloud.clone(), cloud.clone(), cloud.clone(), cloud.clone());
+        let ts_tray_addr: Option<String> = ts_probe.status().and_then(|st| {
+            let pref = st.self_preferred_address()?;
+            let mut s = format!("{pref}:{port}");
+            if let Some(ip) = st.self_node.as_ref().and_then(|n| n.ipv4()) {
+                if !ip.eq_ignore_ascii_case(pref) {
+                    s.push_str(&format!(" ({ip})"));
+                }
+            }
+            Some(s)
+        });
         start(TrayActions {
             pair: Box::new(move || {
                 if c1.open_pairing(PAIRING_WINDOW) {
@@ -468,6 +589,7 @@ fn main() -> ExitCode {
                 }
             }),
             pairing_allowed: Box::new(move || c5.local_pairing_allowed()),
+            tailscale_address: Box::new(move || if c6.lan_allowed() { ts_tray_addr.clone() } else { None }),
             cloud_status: Box::new(move || k1.as_ref().map(|c| c.status())),
             cloud_session: Box::new(move || k2.as_ref().and_then(|c| c.active()).map(|a| a.label())),
             end_session: Box::new(move || {
@@ -513,15 +635,32 @@ fn main() -> ExitCode {
                 Some(_) => cloud.as_ref().unwrap().end_session(),
                 None => eprintln!("no managed session is running"),
             },
-            "status" => match &cloud {
-                Some(c) => {
-                    println!("{}", c.status());
-                    if let Some(a) = c.active() {
-                        println!("{}", a.label());
-                    }
+            "status" => {
+                if ctx.lan_allowed() {
+                    let probe = if prefer_tailscale || tailscale_only { glide::tailscale::probe() } else { glide::tailscale::Probe::NotInstalled };
+                    let lan_ip = if tailscale_only { None } else { glide::setup::local_ipv4_toward(None) };
+                    println!("address: {}", glide::tailscale::format_this_pc_summary(&probe, lan_ip, &host_name, Some(port)));
+                } else {
+                    println!("address: LAN connections are turned off by policy");
                 }
-                None => println!("not managed (no Glide Cloud policy)"),
-            },
+                match &cloud {
+                    Some(c) => {
+                        println!("{}", c.status());
+                        if let Some(a) = c.active() {
+                            println!("{}", a.label());
+                        }
+                    }
+                    None => println!("not managed (no Glide Cloud policy)"),
+                }
+            }
+            "tailscale" | "peers" if !ctx.lan_allowed() => println!("LAN connections are turned off by policy, and Tailscale connections with them."),
+            "tailscale" | "peers" => {
+                let probe = glide::tailscale::probe_for_cli();
+                print!(
+                    "{}",
+                    glide::tailscale::format_status_report(&probe, Some(&glide::tailscale::Os::MacOS), DEFAULT_PORT, |_| false)
+                );
+            }
             "paired" => print_paired(&ctx.trust.list()),
             x if x.starts_with("unpair ") => match ctx.trust.remove(line.trim()[7..].trim()) {
                 Ok(r) if r.is_empty() => eprintln!("no paired Mac by that name or key"),
@@ -537,7 +676,7 @@ fn main() -> ExitCode {
                 std::thread::sleep(Duration::from_millis(300));
                 return ExitCode::SUCCESS;
             }
-            other => eprintln!("unknown command {other:?} (pair, paired, unpair NAME|KEY, status, end, quit)"),
+            other => eprintln!("unknown command {other:?} (pair, paired, unpair NAME|KEY, status, tailscale, end, quit)"),
         }
     }
     // No console (stdin closed, e.g. started detached): keep serving.
@@ -560,6 +699,11 @@ mod tests {
         let a = p(&["--port", "7500", "--pair", "--bind", "192.168.1.5", "--bitrate", "20000", "--test-mode"]).unwrap();
         assert_eq!((a.port, a.pair, a.bind.as_deref(), a.bitrate, a.test_mode), (Some(7500), true, Some("192.168.1.5"), Some(20000), true));
         assert_eq!(p(&["--unpair", "MacBook"]).unwrap().unpair.as_deref(), Some("MacBook"));
+        assert!(p(&["--tailscale-status"]).unwrap().tailscale_status);
+        assert!(p(&["--tailscale-only"]).unwrap().tailscale_only);
+        assert!(p(&["--no-tailscale"]).unwrap().no_tailscale);
+        assert!(p(&["--tailscale-only", "--no-tailscale"]).is_err());
+        assert!(p(&["--tailscale-only", "--bind", "192.168.1.5"]).is_err());
         assert!(p(&["--port"]).is_err());
         assert!(p(&["--port", "x"]).is_err());
         assert!(p(&["--bogus"]).is_err());
