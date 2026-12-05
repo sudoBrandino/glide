@@ -41,11 +41,28 @@ final class VideoView: NSView {
         return NSCursor(image: img, hotSpot: .zero)
     }()
 
+    private struct FormatKey: Equatable {
+        let width: Int
+        let height: Int
+        let pixelFormat: OSType
+    }
+
+    private let sampleLayer: AVSampleBufferDisplayLayer = {
+        let l = AVSampleBufferDisplayLayer()
+        l.videoGravity = .resizeAspect
+        l.backgroundColor = NSColor.black.cgColor
+        return l
+    }()
+    private let formatLock = NSLock()
+    private var cachedFormatKey: FormatKey?
+    private var cachedFormat: CMVideoFormatDescription?
+    private var streamHasFrame = false
+
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
 
-    var displayLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
+    var displayLayer: AVSampleBufferDisplayLayer { sampleLayer }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -55,19 +72,46 @@ final class VideoView: NSView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    override func makeBackingLayer() -> CALayer {
-        let l = AVSampleBufferDisplayLayer()
-        l.videoGravity = .resizeAspect
-        l.backgroundColor = NSColor.black.cgColor
-        return l
-    }
+    override func makeBackingLayer() -> CALayer { sampleLayer }
 
     // MARK: Video
 
-    /// Displays a decoded frame at once (no B-frames, no timing: every frame is shown on arrival).
-    func show(_ pb: CVPixelBuffer) {
+    private func formatDescription(for pb: CVPixelBuffer) -> CMVideoFormatDescription? {
+        let key = FormatKey(width: CVPixelBufferGetWidth(pb),
+                            height: CVPixelBufferGetHeight(pb),
+                            pixelFormat: CVPixelBufferGetPixelFormatType(pb))
+        formatLock.lock()
+        if cachedFormatKey == key, let fd = cachedFormat {
+            streamHasFrame = true
+            formatLock.unlock()
+            return fd
+        }
+        formatLock.unlock()
         var fd: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fd) == noErr, let fd else { return }
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fd) == noErr,
+              let fd else { return nil }
+        formatLock.lock()
+        cachedFormatKey = key
+        cachedFormat = fd
+        streamHasFrame = true
+        formatLock.unlock()
+        return fd
+    }
+
+    /// Resets per-stream format cache / first-frame state before a new connection starts.
+    func beginStream() {
+        formatLock.lock()
+        cachedFormatKey = nil
+        cachedFormat = nil
+        streamHasFrame = false
+        formatLock.unlock()
+    }
+
+    /// Displays a decoded frame at once (no B-frames, no timing: every frame is shown on arrival).
+    /// Called on the VideoToolbox output thread: `AVSampleBufferDisplayLayer` enqueue/flush are
+    /// thread-safe, so frames skip the main-queue hop.
+    func show(_ pb: CVPixelBuffer) {
+        guard let fd = formatDescription(for: pb) else { return }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
         var sb: CMSampleBuffer?
         guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pb, formatDescription: fd, sampleTiming: &timing, sampleBufferOut: &sb) == noErr,
@@ -78,13 +122,20 @@ final class VideoView: NSView {
             let yes: CFBoolean = kCFBooleanTrue
             CFDictionarySetValue(dict, Unmanaged.passUnretained(key).toOpaque(), Unmanaged.passUnretained(yes).toOpaque())
         }
-        let l = displayLayer
+        let l = sampleLayer
         if l.status == .failed { l.flush() }
         l.enqueue(sb)
     }
 
-    /// Drops the picture (new connection / new stream).
-    func clear() { displayLayer.flushAndRemoveImage() }
+    /// Drops a stale picture on `ServerHello` only if the new stream hasn't already displayed frame 1.
+    func clearIfUnframed() {
+        formatLock.lock()
+        let hadFrame = streamHasFrame
+        formatLock.unlock()
+        if !hadFrame {
+            sampleLayer.flushAndRemoveImage()
+        }
+    }
 
     /// The rectangle the video occupies (view points).
     var videoRect: CGRect { PointerMath.fitRect(content: videoSize, in: bounds) }

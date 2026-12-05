@@ -50,6 +50,13 @@ final class StreamGate: @unchecked Sendable {
     }
 
     var isStreaming: Bool { lock.lock(); defer { lock.unlock() }; return streaming }
+
+    func close() {
+        lock.lock()
+        helloSent = false
+        streaming = false
+        lock.unlock()
+    }
 }
 
 /// One viewer window connected to one host: connection, handshake and pairing (PROTOCOL.md
@@ -77,6 +84,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     private let net = DispatchQueue(label: "glide.viewer.net", qos: .userInteractive)
     private var channel: SecureChannel?
+    private var decoder: VideoDecoder?
     private var gate = StreamGate()
     private var generation = 0
     private(set) var phase: Phase = .idle
@@ -293,11 +301,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let ch = SecureChannel(connection: conn, queue: net)
         ch.maxRecordBytes = SecureChannel.preAuthMaxRecord
         channel = ch
+        self.gate.close()  // frames still in flight from an earlier attempt are dropped
         let gate = StreamGate()
         self.gate = gate
+        video.beginStream()
         let decoder = VideoDecoder()
-        decoder.onFrame = { [weak self] pb in
-            DispatchQueue.main.async { if let self, self.generation == gen { self.video.show(pb) } }
+        self.decoder = decoder
+        let videoView = self.video
+        decoder.onFrame = { [weak videoView] pb in
+            guard gate.isStreaming else { return }
+            videoView?.show(pb)
         }
         decoder.onError = { [weak self] why in
             DispatchQueue.main.async { self?.decodeError(gen, why) }
@@ -406,8 +419,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         return (Int((s.frame.width * s.backingScaleFactor).rounded()), Int((s.frame.height * s.backingScaleFactor).rounded()))
     }
 
-    /// Channel callback, on `net`. Video stays on this queue (decoder order = stream order);
-    /// everything else goes to the main thread.
+    /// Channel callback, on `net`. Video frames are handed off asynchronously to `VideoDecoder`'s
+    /// serial decode queue so `net` never blocks; non-video messages go to the main thread.
     private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: VideoDecoder, gate: StreamGate, permissions: CloudPermissions?) {
         guard let m = try? HostMessage.decode(d) else { return }  // unknown message types are ignored
         // Managed sessions also enforce the permissions on what the host sends (§6.3).
@@ -498,7 +511,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             }
             print("connected to '\(name)': \(cfg.width)x\(cfg.height) \(cfg.codec)")
             setStatus(nil)
-            video.clear()
+            video.clearIfUnframed()
             video.resetHostCursor()
             cursorShapes.removeAll()
             cursorBytes = 0
@@ -622,6 +635,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         pingTimer = nil
         dismissPairingAlert()
         if phase == .streaming { channel?.send(ClientMessage.releaseAll.encoded) }
+        gate.close()
+        decoder?.invalidate()
+        decoder = nil
         channel?.close()
         channel = nil
         cloud?.close(byUser: false)
