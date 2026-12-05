@@ -400,12 +400,14 @@ final class Server: @unchecked Sendable {
         case .waitForSession:
             lock.lock()
             waitingForPairing = false  // the viewer row replaces dialDetail
-            // Sleep until the active session's `onEnd` wakes us (no 2 s polling). Re-check after
-            // setting `waitingForSession` so a concurrent end cannot be missed.
+            // The active session's `onEnd` wakes us (resumeDialerIfWaitingForSession), so no 2 s
+            // polling; a slow re-check stays as a safety net. Re-check after setting
+            // `waitingForSession` so a concurrent end cannot be missed.
             if sessions.current != nil {
                 waitingForSession = true
                 dialLoopActive = false
                 lock.unlock()
+                scheduleRedial(host: host, port: port, generation: generation, idle: true, delay: Self.idleRecheck)
                 return
             }
             waitingForSession = false
@@ -430,6 +432,9 @@ final class Server: @unchecked Sendable {
                 log("dialer: no paired viewer and pairing is closed; not dialing \(host):\(port) until pairing opens (Pair New Viewer…)")
                 HostStatus.shared.update { $0.dialTarget = "\(host):\(port)"; $0.dialDetail = Self.waitingForPairingText }
             }
+            // Opening the pairing window dials right away (kickDialer); the slow re-check catches a
+            // viewer paired some other way (e.g. `glide-host trust` from a shell).
+            scheduleRedial(host: host, port: port, generation: generation, idle: true, delay: Self.idleRecheck)
             return
         case .dial:
             break
@@ -459,7 +464,7 @@ final class Server: @unchecked Sendable {
             self.lastDialError = text
             self.dialConnectFailures += 1
             self.lock.unlock()
-            if !repeated { log("dialer: \(host):\(port) not reachable (\(text)); retrying with backoff (2–15 s)") }
+            if !repeated { log("dialer: \(host):\(port) not reachable (\(text)); retrying with backoff (2–10 s)") }
             HostStatus.shared.update { $0.dialDetail = Self.dialErrorText(e) }
             redial()
         }
@@ -498,15 +503,15 @@ final class Server: @unchecked Sendable {
         conn.start(queue: queue)
     }
 
-    /// Gentle backoff for unreachable TCP dial errors: first 3 retries stay at 2 s for fast
-    /// reconnects, then step up (4 s → 8 s → 15 s) to reduce idle wakeups while the PC is off.
-    private static func connectBackoffDelay(failures: Int) -> TimeInterval {
-        switch failures {
-        case ...3: return DialPolicy.interval
-        case 4: return 4
-        case 5: return 8
-        default: return 15
-        }
+    /// Safety re-check while dialing waits for the active session to end or for pairing to open;
+    /// both normally wake the dialer directly (`onEnd`, `kickDialer`).
+    static let idleRecheck: TimeInterval = 30
+
+    /// Gentle backoff for unreachable TCP dial errors: the first 3 retries stay at 2 s for fast
+    /// reconnects, then 4 s, 6 s, 8 s, capped at 10 s (a PC that comes back is found within 10 s).
+    static func connectBackoffDelay(failures: Int) -> TimeInterval {
+        guard failures > 3 else { return DialPolicy.interval }
+        return min(10, DialPolicy.interval * Double(failures - 2))
     }
 
     /// Short, plain text for the menu and the setup window.
@@ -524,14 +529,17 @@ final class Server: @unchecked Sendable {
 
     /// Redial after 2 s, longer after repeated failed handshakes (2 s doubling to 60 s) so an
     /// unpaired/impostor viewer isn't hammered, or with gentle backoff (2 s → 15 s) while the PC
-    /// is unreachable. `kickDialer()` (pairing window opened) cuts it short.
-    private func scheduleRedial(host: String, port: UInt16, generation: Int, idle: Bool = false) {
+    /// is unreachable. `kickDialer()` (pairing window opened) cuts it short. `delay` overrides it
+    /// (idle re-checks).
+    private func scheduleRedial(host: String, port: UInt16, generation: Int, idle: Bool = false, delay override: TimeInterval? = nil) {
         lock.lock()
         guard generation == dialGeneration else { lock.unlock(); return }
         let authFails = idle ? 0 : dialFailures
         let connectFails = idle ? 0 : dialConnectFailures
         let delay: TimeInterval
-        if authFails > 0 {
+        if let override {
+            delay = override
+        } else if authFails > 0 {
             delay = DialPolicy.redialDelay(failures: authFails)
         } else if connectFails > 0 {
             delay = Self.connectBackoffDelay(failures: connectFails)
@@ -556,14 +564,17 @@ final class Server: @unchecked Sendable {
         DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// Resumes a dialer that went to sleep because another session was active.
+    /// Resumes a dialer that went to sleep because another session was active. The only redial
+    /// pending then is the slow safety re-check (dial() clears `waitingForSession` whenever it
+    /// dials), which this replaces with the usual 2 s.
     private func resumeDialerIfWaitingForSession() {
         lock.lock()
-        guard sessions.current == nil, waitingForSession, let t = dialTarget, !paused, lanAllowed, pendingRedial == nil else {
+        guard sessions.current == nil, waitingForSession, let t = dialTarget, !paused, lanAllowed else {
             lock.unlock()
             return
         }
         waitingForSession = false
+        pendingRedial?.work.cancel(); pendingRedial = nil
         let gen = dialGeneration
         lock.unlock()
         scheduleRedial(host: t.host, port: t.port, generation: gen, idle: true)

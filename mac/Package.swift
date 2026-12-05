@@ -21,6 +21,8 @@ let package = Package(
         .executableTarget(name: "glide-viewer", dependencies: ["GlideCore"],
                           linkerSettings: [.linkedFramework("AVFoundation"), .linkedFramework("VideoToolbox"), .linkedFramework("Carbon")]),
         .executableTarget(name: "glide-selftest", dependencies: ["GlideCore"]),
+        // Unit tests for glide-host internals (TileDiff, Annex-B packing, cursor hashing, dial backoff).
+        .testTarget(name: "GlideHostTests", dependencies: ["glide-host"]),
     ],
     swiftLanguageModes: [.v5]
 )

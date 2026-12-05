@@ -48,7 +48,12 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     let queue = DispatchQueue(label: "glide.video", qos: .userInteractive)
     private let diffQueue = DispatchQueue(label: "glide.video.diff", qos: .userInteractive)
     private let tileDiffer = TileDiff.Differ()
-    private(set) var options: Options
+    /// Read from any thread (Session, the pipeline queue); written inside `lifecycle` and by
+    /// `setMaxWidth`. Guarded by `optionsLock`.
+    var options: Options { optionsLock.withLock { optionsValue } }
+    private var optionsValue: Options
+    private let optionsLock = NSLock()
+    private func updateOptions(_ body: (inout Options) -> Void) { optionsLock.withLock { body(&optionsValue) } }
     /// The base stream of the current (or in-progress) start. Set and cleared on `queue`, only by
     /// operations inside `lifecycle`.
     private var baseStream: SCStream?
@@ -134,7 +139,12 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var basePtsIndex: Int64 = 0
     private var sharpPtsIndex: Int64 = 0
 
-    var hybrid: Bool { options.mode == .hybrid }
+    /// Mode / nominal rate of the current start, copied from `options` on `queue` when it starts
+    /// (queue-confined: read per frame without taking `optionsLock`).
+    private var hybridActive = false
+    private var ptsFps = 60
+    /// Queue-confined (see `hybridActive`).
+    private var hybrid: Bool { hybridActive }
 
     // Stats
     var stats = Stats()
@@ -150,8 +160,13 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         mutating func reset() { self = Stats() }
     }
 
+    /// Called on `queue` when the base SCStream stopped on its own (ScreenCaptureKit error: display
+    /// gone, WindowServer restart, permission revoked). The pipeline is still "started" until
+    /// `stop()`/`restart()`; the owner should re-capture (Session does, with backoff).
+    var onStreamStopped: ((Error) -> Void)?
+
     init(options: Options) {
-        self.options = options
+        self.optionsValue = options
         let env = ProcessInfo.processInfo.environment
         self.noDiff = env["GLIDE_NO_DIFF"] == "1"
         self.noSharpStream = env["GLIDE_NO_SHARP_STREAM"] == "1"
@@ -182,10 +197,12 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         epoch.requestStop()
         try await lifecycle.run {
             await self.stopLocked()
-            if let maxWidth, maxWidth > 0 { self.options.maxWidth = maxWidth }
-            if let mode { self.options.mode = mode }
-            if let bitrateKbps { self.options.bitrateKbps = bitrateKbps }
-            if let fps, fps > 0 { self.options.fps = fps }
+            self.updateOptions { o in
+                if let maxWidth, maxWidth > 0 { o.maxWidth = maxWidth }
+                if let mode { o.mode = mode }
+                if let bitrateKbps { o.bitrateKbps = bitrateKbps }
+                if let fps, fps > 0 { o.fps = fps }
+            }
             try await self.startLocked()
         }
     }
@@ -218,21 +235,23 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 ?? content.displays.first else {
             throw NSError(domain: "Glide", code: 1, userInfo: [NSLocalizedDescriptionKey: "no display to capture"])
         }
-        if display.displayID != options.displayID { log("capture: display \(options.displayID) -> \(display.displayID)") }
-        options.displayID = display.displayID
+        let prevDisplay = options.displayID
+        if display.displayID != prevDisplay { log("capture: display \(prevDisplay) -> \(display.displayID)") }
+        updateOptions { $0.displayID = display.displayID }
         // ActiveDisplay.mode: CoreGraphics reports no mode for our own virtual display.
         let mode = ActiveDisplay.mode(of: display.displayID)
         let nativeW = mode?.pixelWidth ?? display.width
         let scale = Float(nativeW) / Float(max(display.width, 1))
         // Downscale very large displays (keep aspect), round to even; never below 2x2 (a tiny
         // ViewSize used to make this 0x0, ViewSizeLimits).
-        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: mode?.pixelHeight ?? display.height, maxWidth: options.maxWidth)
-
-        if options.mode == .hybrid && options.codec != .hevc { options.mode = .fast }
-        let baseChroma: Chroma = (options.mode == .sharp && options.codec == .hevc) ? .yuv444 : .yuv420
-        let fps = max(1, min(options.fps, 240))
+        updateOptions { o in if o.mode == .hybrid && o.codec != .hevc { o.mode = .fast } }
+        let opts = options  // one consistent snapshot for this start
+        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: mode?.pixelHeight ?? display.height, maxWidth: opts.maxWidth)
+        let hybrid = opts.mode == .hybrid
+        let baseChroma: Chroma = (opts.mode == .sharp && opts.codec == .hevc) ? .yuv444 : .yuv420
+        let fps = max(1, min(opts.fps, 240))
         let autoBps = Int(Double(pw * ph * fps) * (baseChroma == .yuv444 ? 0.25 : 0.2))
-        let bps = options.bitrateKbps > 0 ? options.bitrateKbps * 1000 : min(autoBps, 250_000_000)
+        let bps = opts.bitrateKbps > 0 ? opts.bitrateKbps * 1000 : min(autoBps, 250_000_000)
 
         // Latency tuning knobs (docs/LATENCY.md hypothesis a): SCK's queue depth and frame-rate cap.
         let env = ProcessInfo.processInfo.environment
@@ -254,8 +273,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             return cfg
         }
 
-        let enc = try VideoEncoder(.init(width: pw, height: ph, codec: options.codec, chroma: baseChroma, fps: fps, bitrate: bps))
-        let vc = VideoConfig(width: UInt16(pw), height: UInt16(ph), codec: options.codec, chroma: baseChroma, scale: scale)
+        let enc = try VideoEncoder(.init(width: pw, height: ph, codec: opts.codec, chroma: baseChroma, fps: fps, bitrate: bps))
+        let vc = VideoConfig(width: UInt16(pw), height: UInt16(ph), codec: opts.codec, chroma: baseChroma, scale: scale)
         var sharpEnc: VideoEncoder?
         var sharpVC: VideoConfig?
         if hybrid {
@@ -302,6 +321,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.lastSharpAt = 0
             self.prevBase = nil
             self.frameSize = CGSize(width: pw, height: ph)
+            self.hybridActive = hybrid
+            self.ptsFps = fps
             self.running = true
         }
         nonisolated(unsafe) let configs = (vc, sharpVC)  // plain values, handed to the queue once
@@ -318,7 +339,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // A stop() from here on waits for this start to return, then stops what it started.
         if wallclockPts { log("capture: encoder PTS = wall clock (GLIDE_PTS=wallclock)") }
         if queueDepth != 5 || nativeInterval { log("capture: SCK queueDepth \(queueDepth), minimumFrameInterval \(nativeInterval ? "native (none)" : "1/\(fps)")") }
-        log("capture: display \(display.displayID) \(display.width)x\(display.height)pt (\(nativeW)px wide) -> \(pw)x\(ph)px, mode \(options.mode), \(options.codec) base \(baseChroma == .yuv444 ? "4:4:4" : "4:2:0")\(hybrid ? " + 4:4:4 sharp layer (on-demand)" : ""), \(fps)fps, \(bps / 1_000_000) Mbps")
+        log("capture: display \(display.displayID) \(display.width)x\(display.height)pt (\(nativeW)px wide) -> \(pw)x\(ph)px, mode \(opts.mode), \(opts.codec) base \(baseChroma == .yuv444 ? "4:4:4" : "4:2:0")\(hybrid ? " + 4:4:4 sharp layer (on-demand)" : ""), \(fps)fps, \(bps / 1_000_000) Mbps")
     }
 
     /// Inside `lifecycle`.
@@ -354,14 +375,13 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// Sets the max encoded width for the next (re)start without restarting now (used when a display
     /// mode switch is about to trigger a re-capture anyway).
-    func setMaxWidth(_ w: Int) { if w > 0 { options.maxWidth = w } }
+    func setMaxWidth(_ w: Int) { if w > 0 { updateOptions { $0.maxWidth = w } } }
 
     func requestKeyframe() {
         queue.async {
             self.encoder?.requestKeyframe()
             self.dirty = true
             self.dirtySinceSharp = true  // resend the sharp layer too
-            self.significantSinceSharp = true
             self.pump()
             self.scheduleIdleTimerIfNeeded()
         }
@@ -405,7 +425,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
         let prev = prevBase
         prevBase = pb
-        if hybrid, !noDiff, let prev {
+        // Bounded backlog: each diff holds two SCK surfaces, and SCK's pool is only `queueDepth`
+        // deep. If diffs fall behind, keep SCK's coarser rects for this frame instead.
+        if hybrid, !noDiff, let prev, inFlightDiffs.count < Self.maxInFlightDiffs {
             let gen = sessionGen
             let differ = tileDiffer
             inFlightDiffs.append(us)
@@ -423,6 +445,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             scheduleIdleTimerIfNeeded()
         }
     }
+
+    private static let maxInFlightDiffs = 2
 
     private func finishDiff(gen: UInt64, us: UInt64, sckRects: [CGRect]?, diff: [CGRect]?, diffUs: Double) {
         guard running, sessionGen == gen else { return }
@@ -486,6 +510,15 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         log("capture: stream stopped: \(error.localizedDescription)")
+        queue.async {
+            // Only the live base stream of a running capture; a stream we stopped ourselves (or one
+            // from an earlier start) is not news. `start()` returns early while `baseStream` is set,
+            // so the owner must stop() + start() (or restart()) to capture again.
+            guard self.running, stream === self.baseStream else { return }
+            self.running = false
+            self.cancelIdleTimer()
+            self.onStreamStopped?(error)
+        }
     }
 
     // MARK: Scheduling (queue)
@@ -529,19 +562,30 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         dirty = false
         let isRefresh = nextIsRefresh
         let gen = sessionGen
+        let forcedKey = enc.keyframePending
         encoding += 1
         // Encoder PTS: strictly increasing even when re-encoding the same buffer (see wallclockPts).
         let submitUs = hostTimeMicros()
         if !isRefresh { stats.waitMs.append(Double(Int64(submitUs) - Int64(f.cb)) / 1000) }
         basePtsIndex += 1
         let encPts = wallclockPts ? CMTime(value: CMTimeValue(submitUs), timescale: 1_000_000)
-                                  : CMTime(value: basePtsIndex, timescale: CMTimeScale(max(1, options.fps)))
+                                  : CMTime(value: basePtsIndex, timescale: CMTimeScale(max(1, ptsFps)))
         enc.encode(f.pb, pts: encPts) { [weak self] data, key, _, ms in
             let encodedUs = hostTimeMicros()
             guard let self else { return }
             self.queue.async {
+                // A completion from an earlier start: teardown already reset `encoding`.
                 guard self.running, self.sessionGen == gen else { return }
                 self.encoding -= 1
+                guard let data else {
+                    // Nothing came out (encoder error / real-time drop): re-encode the latest
+                    // buffer, its changes are still pending. Via the idle timer, not pump(), so an
+                    // encoder that keeps failing can't spin. A lost forced keyframe is re-requested.
+                    if forcedKey { self.encoder?.requestKeyframe() }
+                    self.dirty = true
+                    self.scheduleIdleTimerIfNeeded()
+                    return
+                }
                 self.stats.encoded += 1
                 self.stats.bytes += data.count
                 if key { self.stats.keyframes += 1 }
@@ -600,25 +644,15 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { [weak self] sb, error in
             let cbUs = hostTimeMicros()
-            let pb: CVPixelBuffer?
-            let ptsUs: UInt64
-            if error == nil, let sb, sb.isValid, let img = CMSampleBufferGetImageBuffer(sb) {
-                pb = img
-                let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-                if pts.isValid, pts.isNumeric {
-                    let secs = CMTimeGetSeconds(pts)
-                    let rawUs = secs > 0 ? UInt64(secs * 1_000_000) : 0
-                    ptsUs = (rawUs > 0 && abs(Int64(rawUs) - Int64(requestUs)) < 60_000_000) ? rawUs : requestUs
-                } else {
-                    ptsUs = requestUs
-                }
-            } else {
-                pb = nil
-                ptsUs = requestUs
-            }
+            var pb: CVPixelBuffer?
+            if error == nil, let sb, sb.isValid { pb = CMSampleBufferGetImageBuffer(sb) }
             guard let self else { return }
+            nonisolated(unsafe) let shot = pb  // handed to the queue once
             self.queue.async {
-                self.handleSharpScreenshot(gen: gen, pb: pb, captureUs: ptsUs, callbackUs: cbUs, error: error, wasSig: wasSig, prevSmall: prevSmall)
+                // The screenshot shows the screen at some point after the request. Treat it as
+                // captured at the request: every base change after that is patched on top of the
+                // sharp frame (a superset is harmless; a missed change would leave stale pixels).
+                self.handleSharpScreenshot(gen: gen, pb: shot, captureUs: requestUs, callbackUs: cbUs, error: error, wasSig: wasSig, prevSmall: prevSmall)
             }
         }
     }
@@ -663,7 +697,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 guard self.running, self.sessionGen == gen else { return }
                 self.sharpEncoding = false
                 self.stats.sharpMs.append(ms)
-                guard key else {
+                guard let data, key else {
                     self.stats.sharpDropped += 1
                     self.dirtySinceSharp = true
                     if wasSig { self.significantSinceSharp = true }
@@ -744,13 +778,13 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 if sinceNew < 1_000_000 { waitUs = max(waitUs, 1_000_000 - sinceNew) }
             }
             if waitUs == 0 && !canSend() { return 25_000 }
-            return waitUs == 0 ? 1_000 : waitUs + 1_000
+            return waitUs == 0 ? 5_000 : waitUs + 1_000
         }
         // 3. Fast-mode idle refinement.
         if refinesLeft > 0 {
             let sinceNew = now >= lastNewFrameAt ? now - lastNewFrameAt : 0
             if sinceNew <= 120_000 { return (120_000 - sinceNew) + 1_000 }
-            return canSend() ? 1_000 : 25_000
+            return canSend() ? 5_000 : 25_000
         }
         return nil
     }

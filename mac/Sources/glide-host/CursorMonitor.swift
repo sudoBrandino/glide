@@ -15,8 +15,6 @@ final class CursorMonitor {
     private var current: UInt32?
     private var nextId: UInt32 = 1
     private var sessionGen: UInt64 = 0
-    /// Reusable BGRA scratch buffers (main thread; recycled once off-thread processing finishes).
-    private var scratchPool: [Data] = []
 
     // Short-circuit state (main thread) so unchanged cursors skip CGContext/NSGraphicsContext work.
     private static let currentCursorSeed: (@convention(c) () -> Int32)? = {
@@ -50,7 +48,6 @@ final class CursorMonitor {
         DispatchQueue.main.async { [self] in
             timer?.invalidate(); timer = nil
             clearState()
-            scratchPool.removeAll()
         }
     }
 
@@ -103,16 +100,15 @@ final class CursorMonitor {
         let h = max(1, Int((size.height * currentScale).rounded()))
         guard w <= 256, h <= 256 else { return }
 
-        let byteCount = w * h * 4
-        var buf = scratchPool.popLast() ?? Data()
-        if buf.count != byteCount { buf.count = byteCount }
-
+        // Only reached when the cursor actually changed (the seed / identity checks above return
+        // early otherwise), so a fresh buffer per change is cheap; it becomes the Shape's bitmap
+        // when the shape is new. (A recycled pool would CoW-copy once the buffer is handed off.)
+        var buf = Data(count: w * h * 4)
         let ok = buf.withUnsafeMutableBytes { p -> Bool in
             guard let ctx = CGContext(data: p.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                                       space: Self.sRGBColorSpace,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
             else { return false }
-            ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
             let nsctx = NSGraphicsContext(cgContext: ctx, flipped: false)
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = nsctx
@@ -120,10 +116,7 @@ final class CursorMonitor {
             NSGraphicsContext.restoreGraphicsState()
             return true
         }
-        guard ok else {
-            if scratchPool.count < 2 { scratchPool.append(buf) }
-            return
-        }
+        guard ok else { return }
 
         lastSeed = seed
         lastScale = currentScale
@@ -141,8 +134,8 @@ final class CursorMonitor {
         let hotKeyY = Int(hot.y * 100)
 
         // Move un-premultiplication and hashing off the main thread.
-        workQueue.async { [weak self] in
-            var pixels = buf
+        workQueue.async { [weak self, buf] in
+            var pixels = buf  // normally the sole owner by now (tick returned): converted in place
             let hash = Self.unpremultiplyAndHash(&pixels, w: w, h: h, hotKeyX: hotKeyX, hotKeyY: hotKeyY)
             guard let self else { return }
             DispatchQueue.main.async {
@@ -152,12 +145,8 @@ final class CursorMonitor {
     }
 
     private func finishProcessed(gen: UInt64, hash: UInt64, w: Int, h: Int, hotX: Int, hotY: Int, buf: Data) {
-        guard gen == sessionGen else {
-            if scratchPool.count < 2 { scratchPool.append(buf) }
-            return
-        }
+        guard gen == sessionGen else { return }
         if let id = known[hash] {
-            if scratchPool.count < 2 { scratchPool.append(buf) }
             if id != current { current = id; onShape?(shapes[id]!, false) }
             return
         }
@@ -171,7 +160,7 @@ final class CursorMonitor {
 
     /// Un-premultiplies premultiplied BGRA pixels in place and returns a 64-bit FNV-1a hash
     /// over the pixels and cursor geometry for local shape deduplication.
-    private static func unpremultiplyAndHash(_ buf: inout Data, w: Int, h: Int, hotKeyX: Int, hotKeyY: Int) -> UInt64 {
+    static func unpremultiplyAndHash(_ buf: inout Data, w: Int, h: Int, hotKeyX: Int, hotKeyY: Int) -> UInt64 {
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         let prime: UInt64 = 0x0000_0100_0000_01b3
         buf.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in

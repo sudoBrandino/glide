@@ -59,7 +59,9 @@ final class AudioPipeline: NSObject, SCStreamOutput, @unchecked Sendable {
         queue.async {
             if on && !self.enabled {
                 self.sentConfig = nil
-                self.stats.lastCallbackUs = 0
+                // Muted buffers are skipped before packetize/noteStats; start a fresh stats window
+                // so the mute gap doesn't count as a delivery gap.
+                self.stats = Stats()
             }
             self.enabled = on
         }

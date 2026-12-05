@@ -65,7 +65,7 @@ func runEncodeBench(seconds: Double) -> Never {
             let pb = frame(scrollY: scroll ? i * 6 : 0, caret: scroll ? nil : i)
             let pts = syntheticPts ? CMTime(value: CMTimeValue(i), timescale: CMTimeScale(fps)) : CMTime(value: CMTimeValue(hostTimeMicros()), timescale: 1_000_000)
             enc.encode(pb, pts: pts) { data, _, _, ms in
-                if i > 0 { r.ms.append(ms); r.bytes += data.count }  // skip the first (IDR)
+                if i > 0, let data { r.ms.append(ms); r.bytes += data.count }  // skip the first (IDR)
                 sem.signal()
             }
             sem.wait()  // one frame in flight, like the host

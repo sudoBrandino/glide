@@ -14,7 +14,11 @@ final class VideoEncoder {
         var bitrate: Int  // bits/s
     }
 
-    typealias Output = (_ annexB: Data, _ keyframe: Bool, _ pts: CMTime, _ encodeMs: Double) -> Void
+    /// Called exactly once per `encode` call, on a VideoToolbox thread (or synchronously from
+    /// `encode` when the frame could not be submitted). `annexB` is nil when no access unit came
+    /// out: an encoder error, a frame VideoToolbox dropped (real-time mode), a failed submit, or an
+    /// invalidated session. Callers that count frames in flight must treat nil as completion.
+    typealias Output = (_ annexB: Data?, _ keyframe: Bool, _ pts: CMTime, _ encodeMs: Double) -> Void
 
     let settings: Settings
     private var session: VTCompressionSession?
@@ -78,7 +82,11 @@ final class VideoEncoder {
     var keyframePending: Bool { forceKey }
 
     func encode(_ pb: CVPixelBuffer, pts: CMTime, output: @escaping Output) {
-        guard let session else { return }
+        // VideoToolbox may or may not call the handler when EncodeFrame fails synchronously; the
+        // guard makes the completion exactly-once either way.
+        let once = OnceFlag()
+        let complete: Output = { data, key, pts, ms in if once.claim() { output(data, key, pts, ms) } }
+        guard let session else { complete(nil, false, pts, 0); return }
         let props: CFDictionary? = forceKey ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         forceKey = false
         let t0 = CACurrentMediaTimeCompat()
@@ -88,13 +96,20 @@ final class VideoEncoder {
             let ms = (CACurrentMediaTimeCompat() - t0) * 1000
             guard status == noErr, let sb, CMSampleBufferDataIsReady(sb) else {
                 if status != noErr { log("encoder: frame error \(status)") }
+                complete(nil, false, pts, ms)
                 return
             }
             if let (data, key) = VideoEncoder.annexB(sb, codec: codec) {
-                output(data, key, pts, ms)
+                complete(data, key, pts, ms)
+            } else {
+                complete(nil, false, pts, ms)
             }
         }
-        if st != noErr { log("encoder: EncodeFrame failed \(st)"); forceKey = true }
+        if st != noErr {
+            log("encoder: EncodeFrame failed \(st)")
+            forceKey = true
+            complete(nil, false, pts, (CACurrentMediaTimeCompat() - t0) * 1000)
+        }
     }
 
     /// Converts a length-prefixed (AVCC/HVCC) sample to Annex-B, prepending parameter sets on keyframes.
@@ -220,4 +235,17 @@ final class VideoEncoder {
 func log(_ s: String) {
     let ts = String(format: "%.3f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000))
     FileHandle.standardError.write(Data("[\(ts)] \(s)\n".utf8))
+}
+
+/// A flag that can be claimed once, from any thread.
+final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    /// True for the first caller only.
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
+    }
 }

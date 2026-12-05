@@ -565,8 +565,10 @@ final class Session: @unchecked Sendable {
         p.canSend = { [weak self] in (self?.channel.bytesInFlight ?? 0) < maxInFlight }
         if caps.contains(.audioPCM) { setUpAudio(p, maxInFlight: maxInFlight) }
         var sentHello = false
-        p.onConfig = { [weak self] cfg, sharpCfg in
-            guard let self else { return }
+        // Weak `p`: the pipeline owns these callbacks (a strong capture would keep every pipeline
+        // of the session alive forever).
+        p.onConfig = { [weak self, weak p] cfg, sharpCfg in
+            guard let self, let p else { return }
             if !sentHello {
                 sentHello = true
                 self.send(.serverHello(version: GlideHandshake.version, hostName: Host.current().localizedName ?? "Mac", config: cfg))
@@ -599,6 +601,14 @@ final class Session: @unchecked Sendable {
             let mode = ActiveDisplay.mode(of: shown)  // also right for Glide's own virtual display
             let native = CGFloat(mode?.pixelWidth ?? Int(cfg.width))
             self.cursor.scale = CGFloat(cfg.scale) * CGFloat(cfg.width) / max(native, 1)
+        }
+        p.onStreamStopped = { [weak self, weak p] error in
+            let text = error.localizedDescription
+            DispatchQueue.main.async {
+                guard let self, let p, !self.ended else { return }
+                let delay = self.nextStreamRestartDelay()
+                self.scheduleRecapture(p, after: delay, why: "capture stream stopped (\(text)), retrying in \(delay) s")
+            }
         }
         p.onFrame = { [weak self] f in
             guard let self else { return }
@@ -716,6 +726,18 @@ final class Session: @unchecked Sendable {
             // went away falls back to the default, and one that came back is captured again (§3.5).
             self.scheduleRecapture(p, after: 1.0, why: "display configuration changed")
         }
+    }
+
+    /// Main queue. Backoff for re-capturing after ScreenCaptureKit stopped the stream on its own:
+    /// 0.5 s doubling to 30 s while it keeps happening; reset after a minute without a stop.
+    private var streamStops = 0
+    private var lastStreamStop: Date?
+    private func nextStreamRestartDelay() -> TimeInterval {
+        let now = Date()
+        if let last = lastStreamStop, now.timeIntervalSince(last) > 60 { streamStops = 0 }
+        lastStreamStop = now
+        streamStops += 1
+        return min(30, 0.5 * pow(2, Double(min(streamStops - 1, 6))))
     }
 
     /// Main queue. Restarts capture after `delay` (replacing a pending restart).
