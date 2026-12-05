@@ -7,6 +7,7 @@ use crate::protocol::{Codec, VideoConfig};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use windows::core::{IUnknown, Interface, Result, GUID, PWSTR};
+use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -530,23 +531,47 @@ impl Decoder {
             self.staging = t;
         }
         let staging = self.staging.as_ref().unwrap();
-        // Source layout: prefer IMF2DBuffer pitch; else assume tightly packed at out_size.
-        let (src, pitch, locked2d) = if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
-            let mut p: *mut u8 = std::ptr::null_mut();
-            let mut pitch = 0i32;
-            b2.Lock2D(&mut p, &mut pitch)?;
-            (p as *const u8, pitch.unsigned_abs() as usize, Some(b2))
+        // Source layout: IMF2DBuffer2 gives the pitch and the locked length; else the contiguous
+        // 1D view, tightly packed at out_size.
+        let (src, pitch, len, locked2d) = if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
+            let mut scan0: *mut u8 = std::ptr::null_mut();
+            let mut start: *mut u8 = std::ptr::null_mut();
+            let (mut pitch, mut blen) = (0i32, 0u32);
+            b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut blen)?;
+            // Bytes from scan line 0 to the end of the buffer (scan line 0 isn't always first).
+            let avail = (start as usize + blen as usize).saturating_sub(scan0 as usize);
+            (scan0 as *const u8, pitch as isize, avail, Some(b2))
         } else {
             let mut p: *mut u8 = std::ptr::null_mut();
-            buffer.Lock(&mut p, None, None)?;
-            (p as *const u8, (ow * fmt.bytes_per_px()) as usize, None)
+            let mut cur = 0u32;
+            buffer.Lock(&mut p, None, Some(&mut cur))?;
+            (p as *const u8, (ow * fmt.bytes_per_px()) as isize, cur as usize, None)
         };
+        let row = (w * fmt.bytes_per_px()) as usize;
+        let unlock = || match &locked2d {
+            Some(b2) => b2.Unlock2D(),
+            None => buffer.Unlock(),
+        };
+        // The decoder's buffer must hold every row we copy; bottom-up (negative pitch) layouts
+        // aren't something these decoders produce, so refuse them rather than walk backwards.
+        let Some(pitch) = usize::try_from(pitch).ok().filter(|&p| p >= row) else {
+            let _ = unlock();
+            return Err(windows::core::Error::new(E_UNEXPECTED, format!("decoder output: unusable pitch {pitch} for {row}-byte rows")));
+        };
+        let span = |base: usize, rows: usize| if rows == 0 { 0 } else { base + (rows - 1) * pitch + row };
+        let mut needed = span(0, h as usize);
+        if fmt.planar() {
+            needed = needed.max(span(pitch * oh as usize, (h / 2) as usize));
+        }
+        if needed > len {
+            let _ = unlock();
+            return Err(windows::core::Error::new(E_UNEXPECTED, format!("decoder output: buffer holds {len} bytes, frame needs {needed}")));
+        }
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
         let map_r = self.gpu_context.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut m));
         if map_r.is_ok() {
             let dst = m.pData as *mut u8;
             let dp = m.RowPitch as usize;
-            let row = (w * fmt.bytes_per_px()) as usize;
             for y in 0..h as usize {
                 std::ptr::copy_nonoverlapping(src.add(y * pitch), dst.add(y * dp), row);
             }
@@ -559,10 +584,7 @@ impl Decoder {
             }
             self.gpu_context.Unmap(staging, 0);
         }
-        match locked2d {
-            Some(b2) => b2.Unlock2D()?,
-            None => buffer.Unlock()?,
-        }
+        unlock()?;
         map_r?;
         self.gpu_context.CopyResource(&self.frame.as_ref().unwrap().tex, staging);
         Ok(())

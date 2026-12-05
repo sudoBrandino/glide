@@ -13,12 +13,19 @@ fn blob(b: &[u8]) -> CRYPT_INTEGER_BLOB {
     CRYPT_INTEGER_BLOB { cbData: b.len() as u32, pbData: b.as_ptr() as *mut u8 }
 }
 
+/// Copy a DPAPI output blob and free it, zeroing it first: `unprotect` returns the identity's
+/// secret key, which must not linger in freed heap memory.
 fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+    if out.pbData.is_null() {
+        return Vec::new();
+    }
     unsafe {
-        let v = if out.pbData.is_null() { Vec::new() } else { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
-        if !out.pbData.is_null() {
-            let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        for i in 0..out.cbData as usize {
+            // Volatile so the wipe of memory about to be freed isn't optimized away.
+            std::ptr::write_volatile(out.pbData.add(i), 0);
         }
+        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
         v
     }
 }

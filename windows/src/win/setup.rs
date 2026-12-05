@@ -535,14 +535,9 @@ unsafe fn show(h: HWND, id: i32, on: bool) {
     }
 }
 
-/// Post `v` to the dialog, or drop it if the dialog is gone.
-fn post_box<T>(h: isize, msg: u32, v: T) {
-    let p = Box::into_raw(Box::new(v));
-    unsafe {
-        if PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(0), LPARAM(p as isize)).is_err() {
-            drop(Box::from_raw(p));
-        }
-    }
+/// Hand `v` to a window's UI thread (see `uimsg`), or drop it if the window is gone.
+fn post_box<T: Send + 'static>(h: isize, msg: u32, v: T) {
+    super::uimsg::post(h, msg, v);
 }
 
 /// The exe the firewall rule must name: the installed copy if "Install" is ticked.
@@ -731,8 +726,12 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             1
         }
+        WM_DESTROY => {
+            super::uimsg::discard(h);
+            0
+        }
         WM_SU_TESTED => {
-            let (gen, r, addr) = *Box::from_raw(lp.0 as *mut (u64, Result<String, String>, String));
+            let Some((gen, r, addr)) = super::uimsg::take::<(u64, Result<String, String>, String)>(h, WM_SU_TESTED) else { return 1 };
             if let Some(ctx) = ctx_of(h) {
                 enable(h, IDC_SU_TEST, true);
                 let current = logic::normalize_address(&get_text(h, IDC_SU_ADDR)).ok();
@@ -744,7 +743,7 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             1
         }
         WM_SU_FIREWALL => {
-            let st = *Box::from_raw(lp.0 as *mut Option<FirewallStatus>);
+            let Some(st) = super::uimsg::take::<Option<FirewallStatus>>(h, WM_SU_FIREWALL) else { return 1 };
             set_text(
                 h,
                 IDC_SU_FW_STATUS,

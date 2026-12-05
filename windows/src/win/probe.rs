@@ -243,8 +243,14 @@ fn test_clip(gpu: &Gpu, clip: &Clip) -> ClipResult {
 pub fn hevc444_supported() -> bool {
     static R: OnceLock<bool> = OnceLock::new();
     *R.get_or_init(|| {
-        let Ok(gpu) = Gpu::new() else { return false };
-        test_clip(&gpu, &CLIPS[2]).ok_444_gpu
+        // On a worker thread: MF joins its thread to the MTA, and this runs on the UI thread at
+        // startup, which must stay free to be an STA (file dialog, shell calls).
+        std::thread::spawn(|| {
+            let Ok(gpu) = Gpu::new() else { return false };
+            test_clip(&gpu, &CLIPS[2]).ok_444_gpu
+        })
+        .join()
+        .unwrap_or(false)
     })
 }
 

@@ -17,14 +17,24 @@ pub struct Gpu {
     pub feature_level: u32,
 }
 
+/// Media Foundation for the calling thread: COM (MTA) on this thread unless it already chose an
+/// apartment — an STA thread such as the viewer's UI thread (see `app::run`) stays STA — then
+/// `MFStartup` once per process. Every thread that uses MF calls this (via `Gpu::new` or the
+/// decoder/encoder constructors), so none relies on another thread having joined the MTA.
 pub fn mf_startup() -> Result<()> {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    let mut r = Ok(());
-    ONCE.call_once(|| unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        r = MFStartup(0x0002_0070 /* MF_VERSION */, 0 /* MFSTARTUP_FULL */);
+    thread_local! {
+        static COM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    COM.with(|c| {
+        if !c.replace(true) {
+            // S_FALSE (already MTA) and RPC_E_CHANGED_MODE (an STA thread) are both fine.
+            let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        }
     });
-    r
+    static STARTED: std::sync::OnceLock<std::result::Result<(), windows::core::HRESULT>> = std::sync::OnceLock::new();
+    STARTED
+        .get_or_init(|| unsafe { MFStartup(0x0002_0070 /* MF_VERSION */, 0 /* MFSTARTUP_FULL */) }.map_err(|e| e.code()))
+        .map_err(windows::core::Error::from)
 }
 
 impl Gpu {

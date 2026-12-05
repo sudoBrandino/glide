@@ -2392,10 +2392,8 @@ impl PairingUi for GuiPairing {
         let cancel = Arc::new(AtomicBool::new(false));
         *self.cancel.lock().unwrap() = Some(cancel.clone());
         let (tx, rx) = mpsc::channel();
-        let req = Box::into_raw(Box::new(PairRequest { prompt: p.clone(), cancel: cancel.clone(), reply: tx }));
-        let posted = unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_APP_PAIR, WPARAM(0), LPARAM(req as isize)) };
-        if posted.is_err() {
-            drop(unsafe { Box::from_raw(req) });
+        let req = PairRequest { prompt: p.clone(), cancel: cancel.clone(), reply: tx };
+        if !super::uimsg::post(self.hwnd, WM_APP_PAIR, req) {
             return false;
         }
         loop {
@@ -2674,8 +2672,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_PAIR => {
-            if lparam.0 != 0 {
-                let req = *Box::from_raw(lparam.0 as *mut PairRequest);
+            if let Some(req) = super::uimsg::take::<PairRequest>(hwnd, WM_APP_PAIR) {
                 show_pairing(hwnd, req);
             }
             LRESULT(0)
@@ -2977,6 +2974,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 t.remove();
             }
             clipboard::shutdown(hwnd);
+            super::uimsg::discard(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -3834,6 +3832,11 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     let _ = VIEWER_FINGERPRINT.set(connector.identity.fingerprint());
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // The UI thread is an STA: the file dialog and shell calls expect one. (Media Foundation
+        // runs on the render and probe threads, in the MTA.)
+        if let Err(e) = windows::Win32::System::Ole::OleInitialize(None) {
+            eprintln!("warning: OleInitialize: {e}");
+        }
     }
     let initial_status = match &connector.target {
         Target::Listen(port) if opts.start_paused => crate::signin::paused_status(crate::signin::PausedTarget::Listen(*port)),
