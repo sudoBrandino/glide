@@ -97,7 +97,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: mac/.build
-          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mac/Package.swift', 'mac/Sources/**') }}
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mac/Package.swift', 'mac/Sources/**', 'mac/Tests/**') }}
           restore-keys: swiftpm-${{ runner.os }}-${{ runner.arch }}-
       - name: Build (release)
         working-directory: mac
@@ -114,6 +114,19 @@ jobs:
           BIN="$(swift build -c release --show-bin-path 2>/dev/null || echo .build/release)"
           [ -x "$BIN/glide-selftest" ] || BIN=.build/release
           "$BIN/glide-selftest" ../docs/test-vectors.json
+      - name: Unit tests (GlideHostTests)
+        working-directory: mac
+        # With Xcode, plain `swift test` finds swift-testing. The native-backend fallback needs the
+        # Testing framework's location spelled out (Command Line Tools-only setups).
+        run: |
+          if ! swift test; then
+            echo "::warning::default build system failed; retrying with --build-system native"
+            DEV="$(xcode-select -p)"
+            F="$DEV/Library/Developer/Frameworks"; [ -d "$F" ] || F="$DEV/Platforms/MacOSX.platform/Developer/Library/Frameworks"
+            L="$DEV/Library/Developer/usr/lib"; [ -d "$L" ] || L="$DEV/Platforms/MacOSX.platform/Developer/usr/lib"
+            swift test --build-system native -Xswiftc -F -Xswiftc "$F" -Xlinker -F -Xlinker "$F" \
+              -Xlinker -rpath -Xlinker "$F" -Xlinker -rpath -Xlinker "$L"
+          fi
       - name: Installer (install.sh in a throwaway home; loads no LaunchAgent)
         run: |
           BIN="$(cd mac && swift build -c release --show-bin-path 2>/dev/null || echo .build/release)"

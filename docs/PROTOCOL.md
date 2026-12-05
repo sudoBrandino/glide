@@ -411,9 +411,13 @@ presents. Two independent decoders feed it:
 - **Sharp layer** (`flags` bit2 = 1): always a standalone keyframe (IDR, HEVC 4:4:4, format per
   `SharpLayerConfig`). Decode it with a separate decoder and copy the **whole** frame into the canvas.
 
-The host only sends a sharp frame when nothing changed since its capture, and it never sends a
-sharp frame whose capture is older than the newest base frame already sent; so "apply in arrival
-order" is always correct.
+The host requests a sharp frame (an on-demand screenshot) only once the screen has been still and
+every base frame captured before the request has been sent; the sharp frame's `capture_time_us`
+is the request time. Base frames captured after the request may arrive before the sharp frame
+(its capture and encode take a while), so the sharp frame can briefly overwrite newer content;
+the host then sends a base-layer patch (rects, or a full update) re-applying everything that
+changed since the request. Applying frames in arrival order is therefore always correct: the
+canvas ends up matching the host once the patch arrives.
 
 Rects are clamped to the frame, already padded by the host for codec bleed; the viewer applies
 them as-is. Hosts MUST align rect edges to multiples of 16 encoded pixels (so 4:2:0 chroma never
