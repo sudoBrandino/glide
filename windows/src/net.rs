@@ -678,34 +678,74 @@ fn read_host_msg(opener: &mut Opener, r: &mut BufReader<TcpStream>, buf: &mut Ve
 /// handshake errors.
 pub fn tcp_connect(addr: &str, timeout: Duration) -> Result<TcpStream, ConnectError> {
     let addr = parse_addr(addr);
-    let sa = addr
-        .to_socket_addrs()
-        .map_err(|_| ConnectError::Resolve(addr.clone()))?
-        .next()
-        .ok_or_else(|| ConnectError::Resolve(addr.clone()))?;
-    TcpStream::connect_timeout(&sa, timeout).map_err(ConnectError::Io)
+    let start = Instant::now();
+    let sa = resolve_within(&addr, timeout)?;
+    let left = timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(100));
+    TcpStream::connect_timeout(&sa, left).map_err(ConnectError::Io)
 }
 
-/// Try TCP connect to each candidate address in order (e.g. Tailscale IP first, LAN fallback).
-/// Returns the first connected stream and the address that answered, or the last error.
-pub fn tcp_connect_candidates(candidates: &[String], timeout: Duration) -> Result<(TcpStream, String), ConnectError> {
-    if candidates.is_empty() {
-        return Err(ConnectError::Resolve("empty target".into()));
+/// The first address `addr` (`host:port`) resolves to, within `timeout`: a name lookup can hang
+/// for many seconds (MagicDNS or mDNS names with their resolver gone). A lookup that runs over
+/// is left to finish on its own thread.
+fn resolve_within(addr: &str, timeout: Duration) -> Result<std::net::SocketAddr, ConnectError> {
+    if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+        return Ok(sa);
     }
-    let mut last_err = None;
-    let per_try = if candidates.len() > 1 {
-        timeout.min(Duration::from_millis(1500)).max(Duration::from_millis(400))
-    } else {
-        timeout
-    };
-    for (i, cand) in candidates.iter().enumerate() {
-        let t = if i + 1 == candidates.len() { timeout } else { per_try };
-        match tcp_connect(cand, t) {
-            Ok(stream) => return Ok((stream, cand.clone())),
-            Err(e) => last_err = Some(e),
+    let (tx, rx) = std::sync::mpsc::channel();
+    let a = addr.to_string();
+    thread::spawn(move || {
+        let _ = tx.send(a.to_socket_addrs().ok().and_then(|mut it| it.next()));
+    });
+    rx.recv_timeout(timeout).ok().flatten().ok_or_else(|| ConnectError::Resolve(addr.to_string()))
+}
+
+/// Time a substituted Tailscale address gets to connect before the target is tried.
+pub const SUBSTITUTE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Tries the substituted addresses of `candidates` (`tailscale::resolve_dial`: all but the last,
+/// which is the target) unless `*skip_substitute`, running `attempt` (the handshake) on each that
+/// connects within `SUBSTITUTE_TIMEOUT`. Any failure there is not reported: only the target's
+/// own result counts (so only it can report a changed host key). A substitute that connected
+/// but failed before authenticating sets `*skip_substitute`, which the caller keeps for the
+/// session. None = go on with the target.
+pub fn try_substitutes<T>(
+    candidates: &[String],
+    timeout: Duration,
+    skip_substitute: &mut bool,
+    attempt: &mut impl FnMut(TcpStream) -> Result<T, ConnectError>,
+) -> Option<T> {
+    let (target, substitutes) = candidates.split_last()?;
+    if *skip_substitute {
+        return None;
+    }
+    for cand in substitutes {
+        if let Ok(stream) = tcp_connect(cand, timeout.min(SUBSTITUTE_TIMEOUT)) {
+            match attempt(stream) {
+                Ok(v) => return Some(v),
+                Err(e) => {
+                    eprintln!("{cand} (Tailscale for {target}) failed before authenticating ({e}); using {target} from now on");
+                    *skip_substitute = true;
+                }
+            }
         }
     }
-    Err(last_err.unwrap_or_else(|| ConnectError::Resolve("no candidates".into())))
+    None
+}
+
+/// `try_substitutes`, then the target (the last candidate) with the full `timeout`.
+pub fn dial_candidates<T>(
+    candidates: &[String],
+    timeout: Duration,
+    skip_substitute: &mut bool,
+    mut attempt: impl FnMut(TcpStream) -> Result<T, ConnectError>,
+) -> Result<T, ConnectError> {
+    let Some(target) = candidates.last() else {
+        return Err(ConnectError::Resolve("empty target".into()));
+    };
+    if let Some(v) = try_substitutes(candidates, timeout, skip_substitute, &mut attempt) {
+        return Ok(v);
+    }
+    attempt(tcp_connect(target, timeout)?)
 }
 
 impl Connection {
@@ -714,10 +754,9 @@ impl Connection {
         Self::from_stream(tcp_connect(addr, Duration::from_secs(5))?, auth, hello)
     }
 
-    /// Connect using ordered candidate addresses (Tailscale-first with LAN fallback).
+    /// `connect` over `tailscale::resolve_dial` candidates (`dial_candidates`).
     pub fn connect_candidates(candidates: &[String], auth: &Auth, hello: &ClientMsg) -> Result<Connection, ConnectError> {
-        let (stream, _) = tcp_connect_candidates(candidates, Duration::from_secs(5))?;
-        Self::from_stream(stream, auth, hello)
+        dial_candidates(candidates, Duration::from_secs(5), &mut false, |s| Self::from_stream(s, auth, hello))
     }
 
     /// Reverse-connect mode: listen on `0.0.0.0:port`, accept ONE TCP connection from the
@@ -1629,19 +1668,59 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tcp_connect_candidates_falls_back_to_reachable_candidate() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let good_addr = listener.local_addr().unwrap();
-        // Reserve and immediately release a port so candidate #1 is refused immediately.
-        let closed_port = {
-            let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            tmp.local_addr().unwrap().port()
+    fn dial_candidates_falls_back_from_a_substitute_and_remembers_it() {
+        use std::net::TcpListener;
+        let accept_all = |l: TcpListener| {
+            thread::spawn(move || {
+                for c in l.incoming() {
+                    drop(c);
+                }
+            })
         };
-        let accept = std::thread::spawn(move || listener.accept().unwrap().0);
-        let candidates = vec![format!("127.0.0.1:{closed_port}"), good_addr.to_string()];
-        let (stream, used) = tcp_connect_candidates(&candidates, Duration::from_secs(2)).unwrap();
-        assert_eq!(stream.peer_addr().unwrap(), good_addr);
-        assert_eq!(used, good_addr.to_string());
-        let _ = accept.join().unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap().to_string();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let sub = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sub_addr = sub.local_addr().unwrap().to_string();
+        let _a = accept_all(target);
+        let _b = accept_all(sub);
+        let peer = |s: TcpStream| Ok::<_, ConnectError>(s.peer_addr().unwrap().to_string());
+
+        // Unreachable substitute: the target answers; nothing remembered.
+        let mut skip = false;
+        assert_eq!(dial_candidates(&[closed, target_addr.clone()], Duration::from_secs(2), &mut skip, peer).unwrap(), target_addr);
+        assert!(!skip);
+
+        // The substitute connects but fails before authenticating (e.g. a different key): the
+        // target is used, its result counts, and the substitute is skipped from now on.
+        let mut tried = Vec::new();
+        let r = dial_candidates(&[sub_addr.clone(), target_addr.clone()], Duration::from_secs(2), &mut skip, |s: TcpStream| {
+            let p = s.peer_addr().unwrap().to_string();
+            tried.push(p.clone());
+            if p == sub_addr { Err(ConnectError::HostKeyChanged { pinned: [1; 32], presented: [2; 32] }) } else { Ok(p) }
+        });
+        assert_eq!(r.unwrap(), target_addr);
+        assert_eq!(tried, [sub_addr.clone(), target_addr.clone()]);
+        assert!(skip);
+        let mut tried = Vec::new();
+        let _ = dial_candidates(&[sub_addr, target_addr.clone()], Duration::from_secs(2), &mut skip, |s: TcpStream| {
+            tried.push(s.peer_addr().unwrap().to_string());
+            Ok::<_, ConnectError>(())
+        });
+        assert_eq!(tried, std::slice::from_ref(&target_addr));
+
+        // Only the target reports its own error.
+        let r = dial_candidates(&[target_addr], Duration::from_secs(2), &mut false, |_| {
+            Err::<(), _>(ConnectError::HostKeyChanged { pinned: [1; 32], presented: [3; 32] })
+        });
+        assert!(matches!(r, Err(ConnectError::HostKeyChanged { presented: [3, ..], .. })));
     }
+
+    #[test]
+    fn tcp_connect_gives_up_on_unresolvable_names_within_the_timeout() {
+        let t = Instant::now();
+        assert!(matches!(tcp_connect("no-such-host.invalid:7420", Duration::from_millis(300)), Err(ConnectError::Resolve(_))));
+        assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
 }

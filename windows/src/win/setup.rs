@@ -648,6 +648,10 @@ unsafe fn start_test(h: HWND, ctx: &mut Ctx) {
 }
 
 unsafe fn start_tailscale_probe(h: HWND) {
+    // LAN mode off (organization policy): no tailnet address is offered or probed.
+    if !super::managed::lan_allowed() {
+        return;
+    }
     let hh = h.0 as isize;
     std::thread::spawn(move || post_box(hh, WM_SU_TAILSCALE, crate::tailscale::probe()));
 }
@@ -657,8 +661,10 @@ unsafe fn update_this_pc(h: HWND, ctx: &Ctx) {
     let toward = logic::normalize_address(&addr).ok();
     let name = std::env::var("COMPUTERNAME").unwrap_or_default();
     let lan_ip = logic::local_ipv4_toward(toward.as_deref());
-    let summary = crate::tailscale::format_this_pc_summary(&ctx.ts_probe, lan_ip, &name, None);
-    let text = if ctx.ts_probe.status().is_some() || lan_ip.is_some() {
+    let no_ts = crate::tailscale::Probe::NotInstalled;
+    let probe = if super::managed::lan_allowed() { &ctx.ts_probe } else { &no_ts };
+    let summary = crate::tailscale::format_this_pc_summary(probe, lan_ip, &name, None);
+    let text = if probe.status().is_some() || lan_ip.is_some() {
         format!("This PC's address: {summary}. If the Mac can't be reached from here, enter it in Glide Host's setup window on the Mac.")
     } else {
         "This PC's address: not connected to a network.".into()

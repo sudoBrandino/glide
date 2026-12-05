@@ -415,7 +415,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.tailscale && args.host.is_none() && args.listen.is_none() && args.connection.is_none() && !args.forget_host && !args.identity {
-        let probe = glide::tailscale::probe();
+        // LAN mode off (DisableLANMode or the org's cached settings) turns Tailscale off too.
+        if !bench_policy(glide::config::config_dir().as_deref()).0 {
+            println!("LAN connections are turned off by policy, and Tailscale connections with them.");
+            return ExitCode::SUCCESS;
+        }
+        let probe = glide::tailscale::probe_for_cli();
         print!(
             "{}",
             glide::tailscale::format_status_report(&probe, Some(&glide::tailscale::Os::MacOS), protocol::DEFAULT_PORT, |k| {
@@ -459,19 +464,10 @@ fn main() -> ExitCode {
             glide::win::setup::Startup::Exit => return ExitCode::SUCCESS,
         }
     }
+    // Tailscale only changes which address is dialed first (tailscale::resolve_dial); the target
+    // and its pin stay what the user gave.
     let prefer_tailscale = (args.tailscale || store.config.prefer_tailscale) && !args.no_tailscale;
-    // Resolve short Tailscale hostnames on the CLI into their canonical MagicDNS / IP target
-    // so key pinning (`pin_target`) stays stable across runs.
-    let ts_probe = if prefer_tailscale && args.host.is_some() {
-        Some(glide::tailscale::probe())
-    } else {
-        None
-    };
-    let resolved_cli_host = args.host.as_deref().map(|h| {
-        let (canon, _) = glide::tailscale::resolve_cli_host(h, ts_probe.as_ref().and_then(glide::tailscale::Probe::status), prefer_tailscale);
-        canon
-    });
-    let target = config::resolve_target(resolved_cli_host.as_deref(), args.listen, args.no_listen, &store.config);
+    let target = config::resolve_target(args.host.as_deref(), args.listen, args.no_listen, &store.config);
     let pin_target = config::pin_target(&target);
     // Saved connections carry their own pins; the listen-mode fallback only still applies to a
     // target that isn't one (a host on the command line).
@@ -642,7 +638,7 @@ fn main() -> ExitCode {
     let res = match &target {
         TargetSpec::Listen(port) => Connection::listen(*port, &auth, &hello),
         TargetSpec::Connect(h) | TargetSpec::Both { host: h, .. } => {
-            let probe = ts_probe.unwrap_or_else(|| if prefer_tailscale { glide::tailscale::probe() } else { glide::tailscale::Probe::NotInstalled });
+            let probe = if prefer_tailscale && lan_ok { glide::tailscale::probe() } else { glide::tailscale::Probe::NotInstalled };
             let r = glide::tailscale::resolve_dial(h, protocol::DEFAULT_PORT, probe.status(), prefer_tailscale);
             Connection::connect_candidates(&r.candidates, &auth, &hello)
         }

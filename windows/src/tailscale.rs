@@ -189,13 +189,14 @@ impl Node {
         self.dns_name.as_deref().and_then(|d| d.split('.').next()).filter(|s| !s.is_empty())
     }
 
-    /// Safe human-readable display name.
+    /// Name for lists and the CLI: the MagicDNS label (assigned by the tailnet), else the
+    /// self-reported HostName, else an IP.
     pub fn display_name(&self) -> &str {
-        if !self.host_name.is_empty() {
-            return &self.host_name;
-        }
         if let Some(s) = self.short_dns_name() {
             return s;
+        }
+        if !self.host_name.is_empty() {
+            return &self.host_name;
         }
         if let Some(ip) = self.ipv4() {
             return ip;
@@ -224,44 +225,29 @@ impl Node {
         self.ipv4().or_else(|| self.ipv6()).or(self.dns_name.as_deref())
     }
 
-    /// IP extracted from `cur_addr` (e.g. `"192.168.1.50:41641"` -> `"192.168.1.50"`).
-    pub fn current_endpoint_ip(&self) -> Option<String> {
-        let cur = self.cur_addr.as_deref()?.trim();
-        if cur.is_empty() {
-            return None;
-        }
-        let (host, _) = split_host_port(cur);
-        (!host.is_empty()).then_some(host)
-    }
-
-    /// Exact case-insensitive match on Tailscale IP, MagicDNS FQDN, short DNS name, hostname,
-    /// or `<name>.local`.
-    pub fn matches_exact_host(&self, raw_host: &str) -> bool {
+    /// Whether `raw_host` names this node by tailnet data the user can rely on: one of its
+    /// Tailscale IPs, its full MagicDNS name, or the bare first label of that name when the node
+    /// is in this tailnet (`own_suffix`, the tailnet's MagicDNS suffix). The self-reported
+    /// HostName, mDNS (`.local`) names and `CurAddr` never match: any node can claim a HostName,
+    /// a node shared in from another tailnet has the same labels, and peers behind one NAT share
+    /// a `CurAddr`.
+    pub fn is_named_by(&self, raw_host: &str, own_suffix: Option<&str>) -> bool {
         let q = normalize_host(raw_host);
         if q.is_empty() {
             return false;
         }
-        if self.tailscale_ips.iter().any(|ip| ip.eq_ignore_ascii_case(&q)) {
+        let q_ip = q.split('%').next().unwrap_or(&q);
+        if self.tailscale_ips.iter().any(|ip| ip.eq_ignore_ascii_case(q_ip)) {
             return true;
         }
-        if self.dns_name.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&q)) {
+        let Some(dns) = self.dns_name.as_deref().filter(|d| !d.is_empty()) else { return false };
+        if dns.eq_ignore_ascii_case(&q) {
             return true;
         }
-        if self.short_dns_name().is_some_and(|s| s.eq_ignore_ascii_case(&q)) {
-            return true;
+        match own_suffix.filter(|s| !s.is_empty()) {
+            Some(sfx) if !q.contains('.') && !q.contains(':') => dns.eq_ignore_ascii_case(&format!("{q}.{sfx}")),
+            _ => false,
         }
-        if !self.host_name.is_empty() && self.host_name.eq_ignore_ascii_case(&q) {
-            return true;
-        }
-        if let Some(bare) = q.strip_suffix(".local").filter(|s| !s.is_empty()) {
-            if self.short_dns_name().is_some_and(|s| s.eq_ignore_ascii_case(bare)) {
-                return true;
-            }
-            if !self.host_name.is_empty() && self.host_name.eq_ignore_ascii_case(bare) {
-                return true;
-            }
-        }
-        false
     }
 
     /// Substring search match for UI filtering.
@@ -346,22 +332,10 @@ impl Status {
         out
     }
 
-    /// Finds the best matching peer (online preferred).
-    pub fn find_peer(&self, raw_host: &str, match_cur_addr: bool) -> Option<&Node> {
-        let host = normalize_host(raw_host);
-        if host.is_empty() {
-            return None;
-        }
-        let ordered = self.ranked_peers(None, true, "");
-        if let Some(p) = ordered.iter().copied().find(|p| p.matches_exact_host(&host)) {
-            return Some(p);
-        }
-        if match_cur_addr {
-            return ordered
-                .into_iter()
-                .find(|p| p.online && p.current_endpoint_ip().is_some_and(|ip| ip.eq_ignore_ascii_case(&host)));
-        }
-        None
+    /// The peer `raw_host` names (`Node::is_named_by`), preferring an online one.
+    pub fn find_peer(&self, raw_host: &str) -> Option<&Node> {
+        let sfx = self.magic_dns_suffix.as_deref();
+        self.ranked_peers(None, true, "").into_iter().find(|p| p.is_named_by(raw_host, sfx))
     }
 }
 
@@ -399,12 +373,12 @@ impl Probe {
 pub struct Resolution {
     /// Canonical `host:port` target for display and key pinning.
     pub canonical_target: String,
-    /// Ordered `host:port` dial candidates (Tailscale first when available and online, falling
-    /// back to the configured target).
+    /// Ordered `host:port` dial candidates: at most the peer's Tailscale IPv4, then
+    /// `canonical_target`, which is always last.
     pub candidates: Vec<String>,
     /// Matched Tailscale peer, if any.
     pub peer: Option<Node>,
-    /// True when the first candidate routes over Tailscale.
+    /// True when a Tailscale IP was put ahead of `canonical_target`.
     pub uses_tailscale_first: bool,
 }
 
@@ -627,39 +601,47 @@ fn join_cli_path(base: &str, parts: &[&str], is_windows: bool) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Candidate executable paths for the local `tailscale` CLI (unit-tested for both Windows and Unix).
-pub fn candidate_cli_paths(env: impl Fn(&str) -> Option<String>, is_windows: bool) -> Vec<PathBuf> {
+/// Whether user-controlled CLI locations are searched by default: only in debug builds.
+pub const USER_CLI_PATHS_BY_DEFAULT: bool = cfg!(debug_assertions);
+
+/// Candidate executable paths for the local `tailscale` CLI (unit-tested for both Windows and
+/// Unix). Without `allow_user_paths` only system locations: `%ProgramFiles%` (writable by
+/// administrators only) on Windows, the app and `/usr/local/bin` on macOS. With it also
+/// `GLIDE_TAILSCALE_CLI`, `%LOCALAPPDATA%`, Homebrew and `PATH`, which the user (or anything
+/// running as the user) controls: debug builds and CLI listings the user typed.
+pub fn candidate_cli_paths(env: impl Fn(&str) -> Option<String>, is_windows: bool, allow_user_paths: bool) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
         if !out.contains(&p) {
             out.push(p);
         }
     };
-    if let Some(custom) = env("GLIDE_TAILSCALE_CLI").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        push(PathBuf::from(custom));
+    let var = |k: &str| env(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if allow_user_paths {
+        if let Some(custom) = var("GLIDE_TAILSCALE_CLI") {
+            push(PathBuf::from(custom));
+        }
     }
     if is_windows {
-        for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-            if let Some(base) = env(var).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        for v in ["ProgramFiles", "ProgramW6432"] {
+            if let Some(base) = var(v) {
                 push(join_cli_path(&base, &["Tailscale", "tailscale.exe"], true));
             }
         }
-        if let Some(path) = env("PATH") {
-            for dir in path.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if allow_user_paths {
+            if let Some(base) = var("LOCALAPPDATA") {
+                push(join_cli_path(&base, &["Tailscale", "tailscale.exe"], true));
+            }
+            for dir in var("PATH").unwrap_or_default().split(';').map(str::trim).filter(|s| !s.is_empty()) {
                 push(join_cli_path(dir, &["tailscale.exe"], true));
             }
         }
     } else {
-        for p in [
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-            "/opt/homebrew/bin/tailscale",
-            "/usr/local/bin/tailscale",
-            "/usr/bin/tailscale",
-        ] {
-            push(PathBuf::from(p));
-        }
-        if let Some(path) = env("PATH") {
-            for dir in path.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+        push(PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"));
+        push(PathBuf::from("/usr/local/bin/tailscale"));
+        if allow_user_paths {
+            push(PathBuf::from("/opt/homebrew/bin/tailscale"));
+            for dir in var("PATH").unwrap_or_default().split(':').map(str::trim).filter(|s| !s.is_empty()) {
                 push(join_cli_path(dir, &["tailscale"], false));
             }
         }
@@ -667,27 +649,44 @@ pub fn candidate_cli_paths(env: impl Fn(&str) -> Option<String>, is_windows: boo
     out
 }
 
-pub fn find_cli_with(env: impl Fn(&str) -> Option<String>, is_windows: bool, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    candidate_cli_paths(env, is_windows).into_iter().find(|p| exists(p))
+pub fn find_cli_with(env: impl Fn(&str) -> Option<String>, is_windows: bool, allow_user_paths: bool, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    candidate_cli_paths(env, is_windows, allow_user_paths).into_iter().find(|p| exists(p))
 }
 
-pub fn find_cli() -> Option<PathBuf> {
-    find_cli_with(|k| std::env::var(k).ok(), cfg!(windows), |p| p.is_file())
+pub fn find_cli(allow_user_paths: bool) -> Option<PathBuf> {
+    find_cli_with(|k| std::env::var(k).ok(), cfg!(windows), allow_user_paths, |p| p.is_file())
 }
 
 /// Probe the local Tailscale daemon with the default timeout (zero hard dependency; never panics).
 pub fn probe() -> Probe {
-    probe_timeout(PROBE_TIMEOUT)
+    probe_with(PROBE_TIMEOUT, USER_CLI_PATHS_BY_DEFAULT)
+}
+
+/// `probe` for a CLI listing the user typed (`--tailscale`): user CLI locations count too.
+pub fn probe_for_cli() -> Probe {
+    probe_with(PROBE_TIMEOUT, true)
 }
 
 pub fn probe_timeout(timeout: Duration) -> Probe {
-    let Some(cli) = find_cli() else {
+    probe_with(timeout, USER_CLI_PATHS_BY_DEFAULT)
+}
+
+fn probe_with(timeout: Duration, allow_user_paths: bool) -> Probe {
+    let Some(cli) = find_cli(allow_user_paths) else {
         return Probe::NotInstalled;
     };
     let Some((code, stdout, stderr)) = run_cli(&cli, &["status", "--json"], timeout) else {
         return Probe::NotRunning { state: BackendState::NoState, detail: Some("tailscale status timed out".into()) };
     };
-    if let Some(st) = parse_status_json(&stdout) {
+    interpret(code, &stdout, &stderr)
+}
+
+/// Longest `detail` kept from the CLI's error output (in characters).
+pub const MAX_DETAIL: usize = 200;
+
+/// What a `tailscale status --json` run means (pure; mirrored in GlideCore `Tailscale.interpret`).
+pub fn interpret(code: i32, stdout: &str, stderr: &str) -> Probe {
+    if let Some(st) = parse_status_json(stdout) {
         return if st.is_running() {
             Probe::Running(Box::new(st))
         } else {
@@ -695,20 +694,36 @@ pub fn probe_timeout(timeout: Duration) -> Probe {
             Probe::NotRunning { state: st.backend_state, detail }
         };
     }
-    let err_text = clean_display(if stderr.trim().is_empty() { &stdout } else { &stderr });
-    let state = if err_text.to_ascii_lowercase().contains("logged out") {
-        BackendState::NeedsLogin
-    } else {
-        BackendState::Stopped
-    };
-    let detail = if err_text.is_empty() {
-        Some(if code != 0 { format!("exit {code}") } else { "invalid tailscale status output".into() })
-    } else {
-        Some(err_text)
-    };
-    Probe::NotRunning { state, detail }
+    let err_text: String = clean_display(if stderr.trim().is_empty() { stdout } else { stderr }).chars().take(MAX_DETAIL).collect();
+    if code != 0 {
+        let state = if err_text.to_ascii_lowercase().contains("logged out") { BackendState::NeedsLogin } else { BackendState::Stopped };
+        let detail = Some(if err_text.is_empty() { format!("exit {code}") } else { err_text });
+        return Probe::NotRunning { state, detail };
+    }
+    let detail = Some(if err_text.is_empty() { "invalid tailscale status output".into() } else { err_text });
+    Probe::NotRunning { state: BackendState::NoState, detail }
 }
 
+/// Output kept per stream; the rest is read and dropped so the CLI never blocks on a full pipe.
+const MAX_OUTPUT: usize = 4 << 20;
+
+fn read_capped(mut r: impl Read) -> String {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = MAX_OUTPUT.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+            }
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+/// Runs the CLI with a hard timeout. The pipe readers are never joined: after a kill, a
+/// grandchild may still hold the pipes, so their output is awaited only until the deadline.
 fn run_cli(exe: &Path, args: &[&str], timeout: Duration) -> Option<(i32, String, String)> {
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -719,126 +734,66 @@ fn run_cli(exe: &Path, args: &[&str], timeout: Duration) -> Option<(i32, String,
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().ok()?;
-    let mut stdout_pipe = child.stdout.take()?;
-    let mut stderr_pipe = child.stderr.take()?;
-    let t_out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(p) = pipe {
+            std::thread::spawn(move || {
+                let _ = tx.send(read_capped(p));
+            });
+        }
+        rx
+    };
+    let out_rx = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_rx = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
+            Ok(Some(st)) => break st,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                return None;
             }
         }
     };
-    let out = t_out.join().unwrap_or_default();
-    let err = t_err.join().unwrap_or_default();
-    status.map(|st| (st.code().unwrap_or(-1), out, err))
+    let left = |now: Instant| deadline.saturating_duration_since(now).max(Duration::from_millis(200));
+    let out = out_rx.recv_timeout(left(Instant::now())).ok()?;
+    let err = err_rx.recv_timeout(left(Instant::now())).unwrap_or_default();
+    Some((status.code().unwrap_or(-1), out, err))
 }
 
 // ------------------------------------------------------------------ resolution & binding
 
-/// Resolve a CLI/config host string into a canonical target string (e.g. a short Tailscale name
-/// `"studio-mac"` becomes `"studio-mac.tail12345.ts.net"` or `"100.64.0.10"`, keeping any explicit
-/// `:port`) so `pin_target` stays stable across connections.
-pub fn resolve_cli_host(arg: &str, status: Option<&Status>, prefer_tailscale: bool) -> (String, Option<Node>) {
-    let trimmed = arg.trim();
-    if !prefer_tailscale {
-        return (trimmed.to_string(), None);
-    }
-    let Some(st) = status.filter(|s| s.is_running()) else {
-        return (trimmed.to_string(), None);
-    };
-    let (host, port) = split_host_port(trimmed);
-    let Some(peer) = st.find_peer(&host, false) else {
-        return (trimmed.to_string(), None);
-    };
-    let Some(pref) = peer.preferred_address(st.magic_dns_enabled) else {
-        return (trimmed.to_string(), Some(peer.clone()));
-    };
-    let canonical = match port {
-        Some(p) => format_host_port(pref, p),
-        None => pref.to_string(),
-    };
-    (canonical, Some(peer.clone()))
-}
-
-/// Resolve a target (`host` or `host:port`) into ordered dial candidates (`host:port`),
-/// putting Tailscale first when `prefer_tailscale` is on and a matching peer is found,
-/// with seamless fallback to the configured address.
+/// Dial candidates (`host:port`) for `target_addr`, Tailscale first. Only when its host names an
+/// online peer by MagicDNS name or bare label (`Node::is_named_by`) does the peer's Tailscale
+/// IPv4 go first (no DNS lookup, and it works when the resolver doesn't know MagicDNS). The
+/// target itself is always the last candidate: it is what the user gave and what the key is
+/// pinned under, and the dialers fall back to it when the substitute fails in any way before
+/// authentication (only the target reports a changed host key). Otherwise just the target.
+/// Mirrors GlideCore `Tailscale.resolveDial`.
 pub fn resolve_dial(target_addr: &str, default_port: u16, status: Option<&Status>, prefer_tailscale: bool) -> Resolution {
     let (host, opt_port) = split_host_port(target_addr);
     let port = opt_port.unwrap_or(default_port);
     let canonical = format_host_port(&host, port);
-    let Some(st) = status.filter(|s| prefer_tailscale && s.is_running()) else {
-        return Resolution {
+    let peer = status
+        .filter(|s| prefer_tailscale && s.is_running())
+        .and_then(|s| s.find_peer(&host))
+        .filter(|p| p.online)
+        .filter(|p| p.ipv4().is_some_and(|v4| !v4.eq_ignore_ascii_case(&normalize_host(&host))));
+    match peer {
+        Some(p) => Resolution {
             canonical_target: canonical.clone(),
-            candidates: vec![canonical],
-            peer: None,
-            uses_tailscale_first: false,
-        };
-    };
-    let Some(peer) = st.find_peer(&host, true) else {
-        let uses_ts = is_tailscale_address(&host);
-        return Resolution {
-            canonical_target: canonical.clone(),
-            candidates: vec![canonical],
-            peer: None,
-            uses_tailscale_first: uses_ts,
-        };
-    };
-
-    let mut ts_candidates: Vec<String> = Vec::new();
-    if let Some(v4) = peer.ipv4() {
-        ts_candidates.push(format_host_port(v4, port));
-    }
-    if st.magic_dns_enabled {
-        if let Some(dns) = peer.dns_name.as_deref() {
-            ts_candidates.push(format_host_port(dns, port));
-        }
-    }
-    if let Some(v6) = peer.ipv6() {
-        ts_candidates.push(format_host_port(v6, port));
-    }
-
-    let mut ordered: Vec<String> = Vec::new();
-    let mut push_unique = |cand: String| {
-        if !ordered.iter().any(|x| x.eq_ignore_ascii_case(&cand)) {
-            ordered.push(cand);
-        }
-    };
-
-    let target_is_ts = is_tailscale_address(&host) || (peer.matches_exact_host(&host) && !host.to_ascii_lowercase().ends_with(".local"));
-    if peer.online || target_is_ts {
-        for c in ts_candidates {
-            push_unique(c);
-        }
-        push_unique(canonical.clone());
-        let first_is_ts = ordered.first().map(|c| split_host_port(c).0).is_some_and(|h| is_tailscale_address(&h));
-        Resolution { canonical_target: canonical, candidates: ordered, peer: Some(peer.clone()), uses_tailscale_first: first_is_ts }
-    } else {
-        push_unique(canonical.clone());
-        for c in ts_candidates {
-            push_unique(c);
-        }
-        Resolution { canonical_target: canonical, candidates: ordered, peer: Some(peer.clone()), uses_tailscale_first: false }
+            candidates: vec![format_host_port(p.ipv4().unwrap_or_default(), port), canonical],
+            peer: Some(p.clone()),
+            uses_tailscale_first: true,
+        },
+        None => Resolution { canonical_target: canonical.clone(), candidates: vec![canonical], peer: None, uses_tailscale_first: false },
     }
 }
 
-/// Bind addresses for `glide-host.exe --tailscale-only` (IPv4 + IPv6 assigned by Tailscale).
-/// Fails closed if Tailscale is not running or has no Tailscale IP.
+/// Bind address for `glide-host.exe --tailscale-only`: this PC's Tailscale IPv4, else IPv6 (as
+/// Glide Host on the Mac). Fails closed if Tailscale is not running or has no Tailscale IP.
 pub fn host_bind_addrs(probe: &Probe, port: u16) -> Result<Vec<String>, String> {
     let st = match probe {
         Probe::Running(s) => s,
@@ -851,17 +806,10 @@ pub fn host_bind_addrs(probe: &Probe, port: u16) -> Result<Vec<String>, String> 
     let Some(me) = st.self_node.as_ref() else {
         return Err("tailscale-only mode requested, but Tailscale reported no local node".into());
     };
-    let mut addrs = Vec::new();
-    if let Some(v4) = me.ipv4() {
-        addrs.push(format_host_port(v4, port));
+    match me.ipv4().or_else(|| me.ipv6()) {
+        Some(ip) => Ok(vec![format_host_port(ip, port)]),
+        None => Err("tailscale-only mode requested, but Tailscale reported no local IP address".into()),
     }
-    if let Some(v6) = me.ipv6() {
-        addrs.push(format_host_port(v6, port));
-    }
-    if addrs.is_empty() {
-        return Err("tailscale-only mode requested, but Tailscale reported no local IP address".into());
-    }
-    Ok(addrs)
 }
 
 // ------------------------------------------------------------------ UI & CLI formatting
@@ -1116,6 +1064,16 @@ mod tests {
                 "Online": false,
                 "LastSeen": "2026-12-05T12:00:00.500Z"
             },
+            "nodekey:shared": {
+                "ID": "nShared",
+                "HostName": "old-mac",
+                "DNSName": "nas.other7777.ts.net.",
+                "OS": "linux",
+                "TailscaleIPs": ["100.64.0.50"],
+                "Online": true,
+                "Active": true,
+                "CurAddr": "203.0.113.5:41641"
+            },
             "nodekey:linux1": {
                 "ID": "nLin1",
                 "HostName": "server",
@@ -1142,7 +1100,24 @@ mod tests {
         assert_eq!(me.short_dns_name(), Some("gaming-pc"));
         let disp = st.self_display_addresses();
         assert_eq!(disp, vec![("gaming-pc.tail9876.ts.net".into(), "Tailscale MagicDNS"), ("100.64.0.20".into(), "Tailscale")]);
-        assert_eq!(st.peers.len(), 4);
+        assert_eq!(st.peers.len(), 5);
+    }
+
+    #[test]
+    fn only_tailnet_assigned_names_match() {
+        // Review H1: the shared-in node claims HostName "old-mac" and sits behind a NAT address;
+        // neither, nor mDNS names, nor its foreign label match. Mirrors the Swift selftest.
+        let st = parse_status_json(SAMPLE_STATUS).unwrap();
+        let id = |h: &str| st.find_peer(h).map(|p| p.id.as_str());
+        assert_eq!(id("old-mac"), Some("nMac3"), "HostName can't impersonate a tailnet label");
+        assert_eq!(id("studio-mac.local"), None, ".local never matches");
+        assert_eq!(id("nas"), None, "bare label of another tailnet's node doesn't match");
+        assert_eq!(id("nas.other7777.ts.net"), Some("nShared"), "full MagicDNS name of a shared-in node matches");
+        assert_eq!(id("203.0.113.5"), None, "CurAddr never matches");
+        assert_eq!(id("192.168.1.50"), None, "CurAddr never matches");
+        assert_eq!(id("STUDIO-MAC.tail9876.ts.net."), Some("nMac1"));
+        assert_eq!(id("100.64.0.10"), Some("nMac1"));
+        assert_eq!(st.find_peer("100.64.0.50").unwrap().display_name(), "nas", "lists show the DNS label, not HostName");
     }
 
     #[test]
@@ -1193,84 +1168,72 @@ mod tests {
         assert!(!is_tailscale_address("studio.local"));
         assert!(!is_tailscale_address(".ts.net"));
         assert!(is_tailscale_peer_ip("::ffff:100.64.0.10".parse().unwrap()));
+        assert!(is_tailscale_peer_ip("::ffff:6440:1".parse().unwrap()), "hex IPv4-mapped form (as Swift)");
+        assert!(!is_tailscale_ipv4("100.064.0.1") && !is_tailscale_ipv4("+100.64.0.1") && !is_tailscale_ipv4("100.64.1"), "strict dotted quad (as Swift)");
         assert!(!is_tailscale_peer_ip("192.168.1.50".parse().unwrap()));
     }
 
     #[test]
-    fn tailscale_first_resolution_and_fallback() {
+    fn tailscale_first_resolution_only_for_tailnet_names() {
+        // At most the peer's Tailscale IPv4 ahead of the target, which stays last. Mirrors Swift.
         let st = parse_status_json(SAMPLE_STATUS).unwrap();
-        // Short Tailscale name resolves to IPv4 -> MagicDNS -> IPv6 -> original
+        let dial = |h: &str| resolve_dial(h, 7420, Some(&st), true).candidates;
         let r = resolve_dial("studio-mac", 7420, Some(&st), true);
         assert!(r.uses_tailscale_first);
         assert_eq!(r.canonical_target, "studio-mac:7420");
-        assert_eq!(
-            r.candidates,
-            vec![
-                "100.64.0.10:7420",
-                "studio-mac.tail9876.ts.net:7420",
-                "[fd7a:115c:a1e0::10]:7420",
-                "studio-mac:7420",
-            ]
-        );
-        // CLI host resolution canonicalizes short name to MagicDNS for stable key pinning
-        let (canon, peer) = resolve_cli_host("studio-mac", Some(&st), true);
-        assert_eq!(canon, "studio-mac.tail9876.ts.net");
-        assert_eq!(peer.unwrap().id, "nMac1");
-        let (canon_port, _) = resolve_cli_host("studio-mac:7500", Some(&st), true);
-        assert_eq!(canon_port, "studio-mac.tail9876.ts.net:7500");
-        // LAN mDNS `.local` matching online Tailscale peer puts Tailscale first with LAN fallback
-        let r = resolve_dial("studio-mac.local", 7420, Some(&st), true);
-        assert!(r.uses_tailscale_first);
-        assert_eq!(r.candidates[0], "100.64.0.10:7420");
-        assert_eq!(r.candidates.last().unwrap(), "studio-mac.local:7420");
-        // LAN IP matching active CurAddr puts Tailscale first with LAN fallback
-        let r = resolve_dial("192.168.1.50", 7420, Some(&st), true);
-        assert!(r.uses_tailscale_first);
-        assert_eq!(r.candidates[0], "100.64.0.10:7420");
-        assert_eq!(r.candidates.last().unwrap(), "192.168.1.50:7420");
-        // Offline peer with LAN `.local` tries LAN first, Tailscale second
-        let r = resolve_dial("old-mac.local", 7420, Some(&st), true);
-        assert!(!r.uses_tailscale_first);
-        assert_eq!(r.candidates[0], "old-mac.local:7420");
-        assert_eq!(r.candidates[1], "100.64.0.12:7420");
-        // Disabled prefer_tailscale leaves target untouched
-        let r = resolve_dial("studio-mac.local", 7420, Some(&st), false);
-        assert!(!r.uses_tailscale_first);
-        assert_eq!(r.candidates, vec!["studio-mac.local:7420"]);
-        // Absent Tailscale falls back cleanly
-        let r = resolve_dial("192.168.1.50", 7420, None, true);
-        assert!(!r.uses_tailscale_first);
-        assert_eq!(r.candidates, vec!["192.168.1.50:7420"]);
+        assert_eq!(r.candidates, ["100.64.0.10:7420", "studio-mac:7420"]);
+        assert_eq!(dial("studio-mac.tail9876.ts.net:7500"), ["100.64.0.10:7500", "studio-mac.tail9876.ts.net:7500"]);
+        assert_eq!(dial("studio-mac.local"), ["studio-mac.local:7420"], ".local never redirected");
+        assert_eq!(dial("192.168.1.50"), ["192.168.1.50:7420"], "LAN address never redirected");
+        assert_eq!(dial("203.0.113.5"), ["203.0.113.5:7420"], "NAT address never redirected");
+        assert_eq!(dial("nas"), ["nas:7420"], "other tailnet's label never redirected");
+        assert_eq!(dial("old-mac"), ["old-mac:7420"], "offline peer: target only");
+        assert_eq!(dial("100.64.0.10"), ["100.64.0.10:7420"], "Tailscale IP unchanged");
+        assert_eq!(resolve_dial("studio-mac", 7420, Some(&st), false).candidates, ["studio-mac:7420"]);
+        assert_eq!(resolve_dial("studio-mac", 7420, None, true).candidates, ["studio-mac:7420"]);
+    }
+
+    #[test]
+    fn interprets_cli_output_like_swift() {
+        assert!(matches!(interpret(0, "garbage", ""), Probe::NotRunning { state: BackendState::NoState, .. }));
+        let long = format!("Logged out.{}", "x".repeat(500));
+        match interpret(1, "", &long) {
+            Probe::NotRunning { state: BackendState::NeedsLogin, detail: Some(d) } => assert_eq!(d.chars().count(), MAX_DETAIL),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(interpret(1, "", ""), Probe::NotRunning { state: BackendState::Stopped, detail: Some(d) } if d == "exit 1"));
+        assert!(interpret(0, SAMPLE_STATUS, "").is_running());
     }
 
     #[test]
     fn cli_path_discovery_windows_and_unix() {
+        // Review M4: system locations only unless user paths are allowed.
         let win_env = |k: &str| match k {
             "ProgramFiles" => Some(r"C:\Program Files".into()),
+            "LOCALAPPDATA" => Some(r"C:\Users\u\AppData\Local".into()),
             "PATH" => Some(r"C:\Windows\System32;C:\Tools".into()),
+            "GLIDE_TAILSCALE_CLI" => Some(r"D:\bin\tailscale.exe".into()),
             _ => None,
         };
-        let paths = candidate_cli_paths(win_env, true);
-        assert!(paths.iter().any(|p| p == Path::new(r"C:\Program Files\Tailscale\tailscale.exe")));
-        assert!(paths.iter().any(|p| p == Path::new(r"C:\Tools\tailscale.exe")));
-        let found = find_cli_with(win_env, true, |p| p == Path::new(r"C:\Program Files\Tailscale\tailscale.exe"));
-        assert_eq!(found, Some(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe")));
+        assert_eq!(candidate_cli_paths(win_env, true, false), [PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe")]);
+        let user = candidate_cli_paths(win_env, true, true);
+        assert_eq!(user[0], PathBuf::from(r"D:\bin\tailscale.exe"));
+        assert!(user.contains(&PathBuf::from(r"C:\Users\u\AppData\Local\Tailscale\tailscale.exe")));
+        assert!(user.contains(&PathBuf::from(r"C:\Tools\tailscale.exe")));
+        assert_eq!(find_cli_with(win_env, true, false, |p| p == Path::new(r"C:\Tools\tailscale.exe")), None);
+        assert_eq!(
+            find_cli_with(win_env, true, false, |p| p == Path::new(r"C:\Program Files\Tailscale\tailscale.exe")),
+            Some(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"))
+        );
 
         let mac_env = |k: &str| (k == "PATH").then(|| "/usr/bin:/custom/bin".into());
-        let mac_paths = candidate_cli_paths(mac_env, false);
-        assert_eq!(mac_paths[0], PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"));
-        assert!(mac_paths.contains(&PathBuf::from("/opt/homebrew/bin/tailscale")));
-        assert!(mac_paths.contains(&PathBuf::from("/usr/local/bin/tailscale")));
-        assert!(mac_paths.contains(&PathBuf::from("/custom/bin/tailscale")));
-
-        // GLIDE_TAILSCALE_CLI override takes highest priority
-        let custom_env = |k: &str| match k {
-            "GLIDE_TAILSCALE_CLI" => Some(r"D:\bin\tailscale.exe".into()),
-            "ProgramFiles" => Some(r"C:\Program Files".into()),
-            _ => None,
-        };
-        let custom_paths = candidate_cli_paths(custom_env, true);
-        assert_eq!(custom_paths[0], PathBuf::from(r"D:\bin\tailscale.exe"));
+        assert_eq!(
+            candidate_cli_paths(mac_env, false, false),
+            [PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"), PathBuf::from("/usr/local/bin/tailscale")]
+        );
+        let mac_user = candidate_cli_paths(mac_env, false, true);
+        assert!(mac_user.contains(&PathBuf::from("/opt/homebrew/bin/tailscale")));
+        assert!(mac_user.contains(&PathBuf::from("/custom/bin/tailscale")));
     }
 
     #[test]
@@ -1279,8 +1242,6 @@ mod tests {
         let st = parse_status_json(&json).unwrap();
         assert!(!st.magic_dns_enabled);
         assert_eq!(st.self_preferred_address(), Some("100.64.0.20"));
-        let (canonical, _) = resolve_cli_host("studio-mac", Some(&st), true);
-        assert_eq!(canonical, "100.64.0.10");
 
         let logged_out = Probe::NotRunning { state: BackendState::NeedsLogin, detail: Some("logged out".into()) };
         let err = host_bind_addrs(&logged_out, 7421).unwrap_err();
@@ -1295,7 +1256,7 @@ mod tests {
     fn bind_addrs_and_peer_rows_respect_policy() {
         let st = parse_status_json(SAMPLE_STATUS).unwrap();
         let bind = host_bind_addrs(&Probe::Running(Box::new(st.clone())), 7421).unwrap();
-        assert_eq!(bind, vec!["100.64.0.20:7421", "[fd7a:115c:a1e0::20]:7421"]);
+        assert_eq!(bind, vec!["100.64.0.20:7421"], "IPv4, else IPv6 (as the Mac host)");
         assert!(host_bind_addrs(&Probe::NotInstalled, 7421).is_err());
 
         let mut cfg = Config::default();

@@ -2815,6 +2815,9 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
     let last_refused: std::cell::RefCell<Option<(String, Instant)>> = std::cell::RefCell::new(None);
     // Cached Tailscale status for Tailscale-first dial resolution (refreshed periodically).
     let mut ts_cache: Option<(Instant, Option<crate::tailscale::Status>)> = None;
+    // A substituted Tailscale address that connected but failed before authenticating: dial the
+    // saved address only, for the rest of this session thread (net::try_substitutes).
+    let mut skip_substitute = false;
     loop {
         if shared.quit.load(Ordering::Relaxed) {
             return;
@@ -2944,7 +2947,7 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
             }
             Target::Connect(addr) => {
                 let ts = cached_tailscale(&mut ts_cache, connector.prefer_tailscale);
-                match dial(addr, Duration::from_secs(5), &auth, &hello, ts, connector.prefer_tailscale) {
+                match dial(addr, Duration::from_secs(5), &auth, &hello, ts, connector.prefer_tailscale, &mut skip_substitute) {
                     Ok(conn) => Attempt::Connected { conn, inbound: false },
                     Err(e) => Attempt::DialFailed(e),
                 }
@@ -2966,7 +2969,7 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
                     }
                 }
                 let ts = cached_tailscale(&mut ts_cache, connector.prefer_tailscale);
-                both_round(addr, listener.as_ref(), &auth, &hello, &shared, &mut backoff, &refused, ts, connector.prefer_tailscale)
+                both_round(addr, listener.as_ref(), &auth, &hello, &shared, &mut backoff, &refused, ts, connector.prefer_tailscale, &mut skip_substitute)
             }
         };
         let (conn, inbound) = match attempt {
@@ -3191,9 +3194,11 @@ impl Target {
     }
 }
 
-/// Lazily refresh Tailscale status at most once every 30 s while disconnected.
+/// Lazily refresh Tailscale status at most once every 30 s while disconnected (on this session
+/// thread, never the UI thread). None while LAN mode is off: a tailnet address is direct too.
 fn cached_tailscale(cache: &mut Option<(Instant, Option<crate::tailscale::Status>)>, prefer_tailscale: bool) -> Option<&crate::tailscale::Status> {
-    if !prefer_tailscale {
+    if !prefer_tailscale || !super::managed::lan_allowed() {
+        *cache = None;
         return None;
     }
     let stale = cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(30));
@@ -3204,7 +3209,8 @@ fn cached_tailscale(cache: &mut Option<(Instant, Option<crate::tailscale::Status
     cache.as_ref().and_then(|(_, st)| st.as_ref())
 }
 
-/// TCP connect (within `timeout`, Tailscale-first when enabled) + handshake.
+/// TCP connect (within `timeout`, the peer's Tailscale address first when enabled, then the
+/// saved address) + handshake (`net::dial_candidates`).
 fn dial(
     addr: &str,
     timeout: Duration,
@@ -3212,10 +3218,10 @@ fn dial(
     hello: &ClientMsg,
     ts: Option<&crate::tailscale::Status>,
     prefer_tailscale: bool,
+    skip_substitute: &mut bool,
 ) -> Result<Connection, ConnectError> {
     let res = crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, prefer_tailscale);
-    let (stream, _) = crate::net::tcp_connect_candidates(&res.candidates, timeout)?;
-    Connection::from_stream(stream, auth, hello)
+    crate::net::dial_candidates(&res.candidates, timeout, skip_substitute, |s| Connection::from_stream(s, auth, hello))
 }
 
 /// Accept one admitted peer (listen mode: wait forever; both mode: up to `wait`). `refused`
@@ -3271,6 +3277,7 @@ fn both_round(
     refused: &dyn Fn(String),
     ts: Option<&crate::tailscale::Status>,
     prefer_tailscale: bool,
+    skip_substitute: &mut bool,
 ) -> Attempt {
     if let Some(l) = listener {
         match accept_round(l, auth, hello, shared, backoff, Some(Duration::ZERO), refused) {
@@ -3279,8 +3286,13 @@ fn both_round(
         }
     }
     let res = crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, prefer_tailscale);
-    let no_answer = match crate::net::tcp_connect_candidates(&res.candidates, BOTH_DIAL_TIMEOUT) {
-        Ok((stream, _)) => {
+    let mut handshake = |s| Connection::from_stream(s, auth, hello);
+    if let Some(conn) = crate::net::try_substitutes(&res.candidates, BOTH_DIAL_TIMEOUT, skip_substitute, &mut handshake) {
+        return Attempt::Connected { conn, inbound: false };
+    }
+    let target = res.candidates.last().map(String::as_str).unwrap_or(addr);
+    let no_answer = match crate::net::tcp_connect(target, BOTH_DIAL_TIMEOUT) {
+        Ok(stream) => {
             return match Connection::from_stream(stream, auth, hello) {
                 Ok(conn) => Attempt::Connected { conn, inbound: false },
                 Err(e) => Attempt::DialFailed(e),

@@ -2,7 +2,7 @@
 //! unit-tested on macOS: where the viewer installs, whether to offer installing, the Mac address
 //! check, this PC's address as the Mac sees it, and the PowerShell the firewall step runs.
 
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -72,22 +72,14 @@ pub fn normalize_address(input: &str) -> Result<String, String> {
     Ok(a.to_string())
 }
 
-/// TCP connect test (no handshake): can this PC reach the Mac's Glide port?
-/// Resolves Tailscale peer names first when Tailscale is running, falling back to direct DNS/IP.
+/// TCP connect test (no handshake): can this PC reach the Mac's Glide port at the address the
+/// user typed? (Name lookup bounded by `timeout` too.)
 pub fn test_reachable(addr: &str, timeout: Duration) -> Result<SocketAddr, String> {
-    let ts = crate::tailscale::probe_timeout(Duration::from_millis(800));
-    let res = crate::tailscale::resolve_dial(addr, crate::protocol::DEFAULT_PORT, ts.status(), true);
-    let mut last_err = None;
-    for cand in &res.candidates {
-        match cand.to_socket_addrs().ok().and_then(|mut it| it.next()) {
-            Some(sa) => match TcpStream::connect_timeout(&sa, timeout) {
-                Ok(_) => return Ok(sa),
-                Err(e) => last_err = Some(e.to_string()),
-            },
-            None => last_err = Some(format!("can't find {addr}")),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| format!("can't find {addr}")))
+    let stream = crate::net::tcp_connect(addr, timeout).map_err(|e| match e {
+        crate::net::ConnectError::Resolve(_) => format!("can't find {addr}"),
+        e => e.to_string(),
+    })?;
+    stream.peer_addr().map_err(|e| e.to_string())
 }
 
 /// This PC's IPv4 address on the interface that leads toward `toward` (the Mac, or any routable
