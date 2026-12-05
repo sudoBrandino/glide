@@ -830,7 +830,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         if keyboardReleased && phase == .streaming { setKeyboardReleased(false) }
         // Modifiers already held when the window became key (⌘ still down after ⌘Tab, Shift
         // held while clicking in) produced no event here: send them now.
-        if capturingKeys { keys.modifiersHeld(UInt64(NSEvent.modifierFlags.rawValue)) }
+        if capturingKeys { keys.modifiersHeld() }
     }
 
     @objc private func screenParametersChanged(_ n: Notification) { sendViewSizeIfChanged() }

@@ -20,16 +20,22 @@ func viewerTests() throws {
     viewerPointerTests()
     viewerScrollTests()
     viewerAnnexBTests()
-    // Modifiers already down when the window becomes key (⌘ after ⌘Tab, right Shift): found from
-    // the current flags and fed to the filter as presses (⌘ sent, Shift held back as a chord key).
-    let heldFlags: UInt64 = 0x100000 | 0x0008 | 0x20000 | 0x0004
-    let heldCodes = MacKeymap.modifierKeyCodes.filter { MacKeymap.modifierIsDown(keyCode: $0, flags: heldFlags) == true }
+    // Modifiers already down when the window becomes key (⌘ after ⌘Tab, right Shift): taken
+    // per key (not from NSEvent.modifierFlags, which has no left/right bits), fed to the filter
+    // as presses; the later real releases (flags without device bits) leave nothing held.
+    let physicallyDown: Set<UInt16> = [0x3C, 0x37]
+    let heldCodes = MacKeymap.modifiersDown { physicallyDown.contains($0) }
     var heldFilter = ShortcutKeyFilter()
     var heldOut: [ShortcutKeyFilter.Output] = []
     for c in heldCodes { heldOut += heldFilter.modifier(c, down: true) }
-    heldOut += heldFilter.modifier(0x37, down: true)  // the real press event arriving later: ignored
-    check(Set(heldCodes) == [0x3C, 0x37] && heldOut == [.send(keyCode: 0x3C, down: true), .send(keyCode: 0x37, down: true)],
-          "viewer: modifiers held on focus reach the PC once \(heldCodes) \(heldOut)")
+    heldOut += heldFilter.modifier(0x37, down: true)  // a late press event for a key already sent: ignored
+    for (code, flags) in [(UInt16(0x37), UInt64(0x20000)), (UInt16(0x3C), UInt64(0))] {
+        if let down = MacKeymap.modifierIsDown(keyCode: code, flags: flags) { heldOut += heldFilter.modifier(code, down: down) }
+    }
+    var stillDown = Set<UInt16>()
+    for case let .send(code, down) in heldOut { if down { stillDown.insert(code) } else { stillDown.remove(code) } }
+    check(Set(heldCodes) == physicallyDown && heldOut.count == 4 && stillDown.isEmpty,
+          "viewer: modifiers held on focus reach the PC once, only the side held, and release cleanly \(heldOut)")
     var b = ReconnectBackoff()
     let delays = (0..<7).map { _ in Int(b.next()) }
     b.reset()
