@@ -2,7 +2,7 @@
 //! §1–2), a shared encrypted writer (single send counter), a dedicated receive thread, and a
 //! 1 Hz ping thread with RTT / clock-offset tracking. Platform independent (std::net only).
 
-use crate::cloud::hub::StopFlag;
+use crate::util::StopFlag;
 use crate::crypto::{CryptoError, Opener, Sealer};
 use crate::handshake::{
     commitment, fingerprint, parse_host_preamble, sas_code, sas_text, HsError, ViewerHandshake, HOST_PREAMBLE_LEN, VIEWER_FLAG_PAIR_REQUEST,
@@ -21,10 +21,10 @@ use std::time::{Duration, Instant};
 /// Records are written in `WRITE_PIECE` pieces, so this measures a stalled link (less than
 /// `WRITE_PIECE` accepted by the kernel in the whole interval), not a slow one.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Largest single socket write (see `WRITE_TIMEOUT`). 64 KiB sends a 256 KiB file chunk in 4
-/// writes instead of 16 while a link still counts as stalled only below ~13 KB/s (a larger
-/// piece would turn slow-but-moving links into `WRITE_TIMEOUT` disconnects).
-const WRITE_PIECE: usize = 64 << 10;
+/// Largest single socket write (see `WRITE_TIMEOUT`): a link counts as stalled below ~3 KB/s
+/// (16 KiB in 5 s). Keep it small: a bigger piece raises that floor, and a slow-but-moving link
+/// (a file upload on a weak uplink) would end the whole session.
+const WRITE_PIECE: usize = 16 << 10;
 /// The reusable record buffer is dropped after a record larger than this (a 16 MiB clipboard
 /// image) instead of being kept for the rest of the session.
 const MAX_RETAINED_SCRATCH: usize = 4 << 20;
