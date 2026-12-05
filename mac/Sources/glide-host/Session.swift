@@ -709,7 +709,9 @@ final class Session: @unchecked Sendable {
             self?.sendDisplayInfo()
             ActiveDisplay.refreshNames()
             self?.sendDisplayList()  // a display came or went, or a mode/arrangement changed (deduplicated)
-            guard let self, let p = self.pipeline, !self.ended else { return }
+            guard let self, !self.ended else { return }
+            self.inputQueue.async { self.injector.refreshDisplayBounds() }
+            guard let p = self.pipeline else { return }
             // Debounce mode-switch churn. The restart re-resolves the display: a selected display that
             // went away falls back to the default, and one that came back is captured again (§3.5).
             self.scheduleRecapture(p, after: 1.0, why: "display configuration changed")

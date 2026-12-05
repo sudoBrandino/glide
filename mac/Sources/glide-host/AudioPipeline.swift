@@ -57,13 +57,16 @@ final class AudioPipeline: NSObject, SCStreamOutput, @unchecked Sendable {
     /// AudioEnable from the viewer. Re-enabling re-sends AudioConfig before the next frame.
     func setEnabled(_ on: Bool) {
         queue.async {
-            if on && !self.enabled { self.sentConfig = nil }
+            if on && !self.enabled {
+                self.sentConfig = nil
+                self.stats.lastCallbackUs = 0
+            }
             self.enabled = on
         }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, sb.isValid else { return }
+        guard type == .audio, armed, enabled, sb.isValid else { return }
         let now = hostTimeMicros()
         let (cfg, packets): (AudioConfig, [AudioPacket])
         do { (cfg, packets) = try AudioPCM.packetize(sb) } catch {
@@ -76,7 +79,7 @@ final class AudioPipeline: NSObject, SCStreamOutput, @unchecked Sendable {
             log("audio: capturing \(AudioPCM.describe(a.pointee)), \(n) frames per buffer -> \(packets.count) wire frame(s) of ≤\(cfg.frameSamples)")
         }
         noteStats(now: now, frames: n, cfg: cfg, firstUs: packets.first?.captureUs)
-        guard armed, enabled, !packets.isEmpty else { return }
+        guard !packets.isEmpty else { return }
         if sentConfig != cfg {
             sentConfig = cfg
             onConfig?(cfg)

@@ -105,9 +105,10 @@ final class VideoEncoder {
            let a = atts.first, let notSync = a[kCMSampleAttachmentKey_NotSync] as? Bool {
             isKey = !notSync
         }
-        let start: [UInt8] = [0, 0, 0, 1]
-        var out = Data()
-        out.reserveCapacity(CMBlockBufferGetDataLength(block) + 256)
+
+        // Collect parameter sets on keyframes so we know the exact output size upfront.
+        var paramSets: [(ptr: UnsafePointer<UInt8>, size: Int)] = []
+        var paramBytes = 0
         if isKey, let fd = CMSampleBufferGetFormatDescription(sb) {
             var count = 0
             var nalHeaderLen: Int32 = 0
@@ -116,43 +117,101 @@ final class VideoEncoder {
             } else {
                 CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalHeaderLen)
             }
+            if count > 0 { paramSets.reserveCapacity(count) }
             for i in 0..<count {
                 var ptr: UnsafePointer<UInt8>?
                 var size = 0
                 let st = codec == .hevc
                     ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, parameterSetIndex: i, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
                     : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: i, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-                if st == noErr, let ptr { out.append(contentsOf: start); out.append(ptr, count: size) }
+                if st == noErr, let ptr {
+                    paramSets.append((ptr, size))
+                    paramBytes += 4 + size
+                }
             }
         }
-        // Walk the 4-byte length-prefixed NAL units.
+
+        @inline(__always)
+        func writeStartCode(_ dst: UnsafeMutablePointer<UInt8>) {
+            dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 1
+        }
+
+        @inline(__always)
+        func writeParamSets(into dst: UnsafeMutablePointer<UInt8>) -> Int {
+            var pos = 0
+            for ps in paramSets {
+                writeStartCode(dst + pos)
+                pos += 4
+                if ps.size > 0 {
+                    memcpy(dst + pos, ps.ptr, ps.size)
+                    pos += ps.size
+                }
+            }
+            return pos
+        }
+
+        // Fast path: contiguous CMBlockBuffer (the normal VideoToolbox case).
+        var atOffset = 0
         var total = 0
         var raw: UnsafeMutablePointer<CChar>?
-        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &total, dataPointerOut: &raw) == noErr, let raw else {
-            // Non-contiguous block buffer: copy out.
-            var tmp = Data(count: CMBlockBufferGetDataLength(block))
-            let ok = tmp.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!) } == noErr
-            guard ok else { return nil }
-            return appendNALs(from: tmp, into: &out, start: start) ? (out, isKey) : nil
-        }
-        let d = Data(bytesNoCopy: raw, count: total, deallocator: .none)
-        return appendNALs(from: d, into: &out, start: start) ? (out, isKey) : nil
-    }
-
-    private static func appendNALs(from d: Data, into out: inout Data, start: [UInt8]) -> Bool {
-        var off = 0
-        let n = d.count
-        return d.withUnsafeBytes { (p: UnsafeRawBufferPointer) -> Bool in
-            while off + 4 <= n {
-                let len = Int(UInt32(p[off]) << 24 | UInt32(p[off + 1]) << 16 | UInt32(p[off + 2]) << 8 | UInt32(p[off + 3]))
+        if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &atOffset, totalLengthOut: &total, dataPointerOut: &raw) == noErr,
+           let raw, atOffset == total {
+            let src = UnsafeRawPointer(raw).assumingMemoryBound(to: UInt8.self)
+            // Pass 1: validate 4-byte length-prefixed NALs and compute exact Annex-B byte length.
+            var off = 0
+            var nalBytes = 0
+            while off + 4 <= total {
+                let len = Int(UInt32(src[off]) << 24 | UInt32(src[off + 1]) << 16 | UInt32(src[off + 2]) << 8 | UInt32(src[off + 3]))
                 off += 4
-                guard len > 0, off + len <= n else { return false }
-                out.append(contentsOf: start)
-                out.append(p.baseAddress!.advanced(by: off).assumingMemoryBound(to: UInt8.self), count: len)
+                guard len > 0, off + len <= total else { return nil }
+                nalBytes += 4 + len
                 off += len
             }
-            return true
+            let exactLen = paramBytes + nalBytes
+            if exactLen == 0 { return (Data(), isKey) }
+            guard let buf = malloc(exactLen) else { return nil }
+            let dst = buf.assumingMemoryBound(to: UInt8.self)
+            var pos = writeParamSets(into: dst)
+            // Pass 2: write Annex-B start codes and copy each NAL directly into the exact buffer.
+            off = 0
+            while off + 4 <= total {
+                let len = Int(UInt32(src[off]) << 24 | UInt32(src[off + 1]) << 16 | UInt32(src[off + 2]) << 8 | UInt32(src[off + 3]))
+                off += 4
+                writeStartCode(dst + pos)
+                pos += 4
+                memcpy(dst + pos, src + off, len)
+                pos += len
+                off += len
+            }
+            return (Data(bytesNoCopy: buf, count: exactLen, deallocator: .free), isKey)
         }
+
+        // Non-contiguous block buffer: copy once directly into the final output buffer and patch
+        // the 4-byte length prefixes to 4-byte Annex-B start codes in place.
+        let blockLen = CMBlockBufferGetDataLength(block)
+        let allocLen = paramBytes + blockLen
+        if allocLen == 0 { return (Data(), isKey) }
+        guard let buf = malloc(allocLen) else { return nil }
+        let dst = buf.assumingMemoryBound(to: UInt8.self)
+        let pos = writeParamSets(into: dst)
+        if blockLen > 0 {
+            guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: blockLen, destination: dst + pos) == noErr else {
+                free(buf)
+                return nil
+            }
+        }
+        let nalBase = dst + pos
+        var off = 0
+        while off + 4 <= blockLen {
+            let len = Int(UInt32(nalBase[off]) << 24 | UInt32(nalBase[off + 1]) << 16 | UInt32(nalBase[off + 2]) << 8 | UInt32(nalBase[off + 3]))
+            guard len > 0, off + 4 + len <= blockLen else {
+                free(buf)
+                return nil
+            }
+            writeStartCode(nalBase + off)
+            off += 4 + len
+        }
+        return (Data(bytesNoCopy: buf, count: pos + off, deallocator: .free), isKey)
     }
 }
 

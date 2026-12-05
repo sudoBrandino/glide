@@ -10,89 +10,219 @@ import Foundation
 enum TileDiff {
     static let tileW = 64, tileH = 32
 
+    /// Reusable diff workspace (one per serial diff queue) that keeps flat bitsets and run-merge
+    /// buffers across frames to avoid per-frame allocations.
+    final class Differ {
+        private var checkedBits: [UInt64] = []
+        private var changedBits: [UInt64] = []
+        private var openRuns: [(key: Int, rect: CGRect)] = []
+        private var nextRuns: [(key: Int, rect: CGRect)] = []
+
+        /// Returns merged changed rects in pixel coordinates, or nil if the buffers can't be compared
+        /// (different size/format). An empty array means nothing changed.
+        func changedRects(prev: CVPixelBuffer, cur: CVPixelBuffer, within bounds: [CGRect]?) -> [CGRect]? {
+            let W = CVPixelBufferGetWidth(cur), H = CVPixelBufferGetHeight(cur)
+            guard CVPixelBufferGetWidth(prev) == W, CVPixelBufferGetHeight(prev) == H,
+                  CVPixelBufferGetPixelFormatType(prev) == CVPixelBufferGetPixelFormatType(cur),
+                  CVPixelBufferGetPlaneCount(cur) == 2 else { return nil }
+            CVPixelBufferLockBaseAddress(prev, .readOnly)
+            CVPixelBufferLockBaseAddress(cur, .readOnly)
+            defer {
+                CVPixelBufferUnlockBaseAddress(cur, .readOnly)
+                CVPixelBufferUnlockBaseAddress(prev, .readOnly)
+            }
+            guard let pY = CVPixelBufferGetBaseAddressOfPlane(prev, 0), let cY = CVPixelBufferGetBaseAddressOfPlane(cur, 0),
+                  let pC = CVPixelBufferGetBaseAddressOfPlane(prev, 1), let cC = CVPixelBufferGetBaseAddressOfPlane(cur, 1) else { return nil }
+            let pYs = CVPixelBufferGetBytesPerRowOfPlane(prev, 0), cYs = CVPixelBufferGetBytesPerRowOfPlane(cur, 0)
+            let pCs = CVPixelBufferGetBytesPerRowOfPlane(prev, 1), cCs = CVPixelBufferGetBytesPerRowOfPlane(cur, 1)
+
+            let tx = (W + tileW - 1) / tileW, ty = (H + tileH - 1) / tileH
+            let tileCount = tx * ty
+            let words = (tileCount + 63) >> 6
+            if checkedBits.count < words {
+                checkedBits = [UInt64](repeating: 0, count: words)
+                changedBits = [UInt64](repeating: 0, count: words)
+            } else {
+                for w in 0..<words {
+                    checkedBits[w] = 0
+                    changedBits[w] = 0
+                }
+            }
+
+            var anyChanged = false
+            var minChangedY = ty
+            var maxChangedY = -1
+
+            @inline(__always)
+            func compareRegion(_ r: CGRect) {
+                let x0 = max(0, Int(r.minX) / tileW)
+                let x1 = min(tx - 1, (Int(r.maxX.rounded(.up)) - 1) / tileW)
+                let y0 = max(0, Int(r.minY) / tileH)
+                let y1 = min(ty - 1, (Int(r.maxY.rounded(.up)) - 1) / tileH)
+                guard x1 >= x0, y1 >= y0 else { return }
+                for j in y0...y1 {
+                    let py = j * tileH
+                    let ph = min(tileH, H - py)
+                    let cStart = py >> 1
+                    let cEnd = (py + ph + 1) >> 1
+                    let rowBase = j * tx
+                    for i in x0...x1 {
+                        let k = rowBase + i
+                        let wordIdx = k >> 6
+                        let bit: UInt64 = 1 &<< (k & 63)
+                        if (checkedBits[wordIdx] & bit) != 0 { continue }
+                        checkedBits[wordIdx] |= bit
+
+                        let px = i * tileW
+                        let pw = min(tileW, W - px)
+                        var diff = false
+                        var pRow = pY + py * pYs + px
+                        var cRow = cY + py * cYs + px
+
+                        if pw == 64 {
+                            // Full 64-byte tile row: compare with SIMD8<UInt64> (no memcmp call overhead).
+                            for _ in 0..<ph {
+                                if pRow.loadUnaligned(as: SIMD8<UInt64>.self) != cRow.loadUnaligned(as: SIMD8<UInt64>.self) {
+                                    diff = true
+                                    break
+                                }
+                                pRow += pYs
+                                cRow += cYs
+                            }
+                            if !diff {
+                                var pCRow = pC + cStart * pCs + px
+                                var cCRow = cC + cStart * cCs + px
+                                for _ in cStart..<cEnd {
+                                    if pCRow.loadUnaligned(as: SIMD8<UInt64>.self) != cCRow.loadUnaligned(as: SIMD8<UInt64>.self) {
+                                        diff = true
+                                        break
+                                    }
+                                    pCRow += pCs
+                                    cCRow += cCs
+                                }
+                            }
+                        } else {
+                            // Partial rightmost tile (< 64 bytes wide).
+                            for _ in 0..<ph {
+                                if Self.rowsDiffer(pRow, cRow, width: pw) {
+                                    diff = true
+                                    break
+                                }
+                                pRow += pYs
+                                cRow += cYs
+                            }
+                            if !diff {
+                                let cw = pw & ~1
+                                if cw > 0 {
+                                    var pCRow = pC + cStart * pCs + px
+                                    var cCRow = cC + cStart * cCs + px
+                                    for _ in cStart..<cEnd {
+                                        if Self.rowsDiffer(pCRow, cCRow, width: cw) {
+                                            diff = true
+                                            break
+                                        }
+                                        pCRow += pCs
+                                        cCRow += cCs
+                                    }
+                                }
+                            }
+                        }
+
+                        if diff {
+                            changedBits[wordIdx] |= bit
+                            anyChanged = true
+                            if j < minChangedY { minChangedY = j }
+                            if j > maxChangedY { maxChangedY = j }
+                        }
+                    }
+                }
+            }
+
+            if let bounds {
+                for r in bounds { compareRegion(r) }
+            } else {
+                compareRegion(CGRect(x: 0, y: 0, width: W, height: H))
+            }
+
+            if !anyChanged { return [] }
+
+            // Merge: horizontal runs per tile row (strictly ascending key = s << 16 | e),
+            // merged vertically against the previous row's open runs in O(N) without Dictionaries.
+            openRuns.removeAll(keepingCapacity: true)
+            nextRuns.removeAll(keepingCapacity: true)
+            var out: [CGRect] = []
+
+            for j in minChangedY...maxChangedY {
+                let ry = j * tileH
+                let rh = min(tileH, H - ry)
+                let rowBase = j * tx
+                var oi = 0
+                var i = 0
+                while i < tx {
+                    let k = rowBase + i
+                    if (changedBits[k >> 6] & (1 &<< (k & 63))) != 0 {
+                        let s = i
+                        i += 1
+                        while i < tx {
+                            let k2 = rowBase + i
+                            if (changedBits[k2 >> 6] & (1 &<< (k2 & 63))) == 0 { break }
+                            i += 1
+                        }
+                        let e = i - 1
+                        let key = (s << 16) | e
+                        let rx = s * tileW
+                        let rw = min((e + 1) * tileW, W) - rx
+
+                        while oi < openRuns.count && openRuns[oi].key < key {
+                            out.append(openRuns[oi].rect)
+                            oi += 1
+                        }
+                        if oi < openRuns.count && openRuns[oi].key == key {
+                            var r = openRuns[oi].rect
+                            r.size.height += CGFloat(rh)
+                            nextRuns.append((key, r))
+                            oi += 1
+                        } else {
+                            nextRuns.append((key, CGRect(x: rx, y: ry, width: rw, height: rh)))
+                        }
+                    } else {
+                        i += 1
+                    }
+                }
+                while oi < openRuns.count {
+                    out.append(openRuns[oi].rect)
+                    oi += 1
+                }
+                swap(&openRuns, &nextRuns)
+                nextRuns.removeAll(keepingCapacity: true)
+            }
+            for (_, r) in openRuns { out.append(r) }
+            openRuns.removeAll(keepingCapacity: true)
+            return out
+        }
+
+        @inline(__always)
+        private static func rowsDiffer(_ a: UnsafeRawPointer, _ b: UnsafeRawPointer, width: Int) -> Bool {
+            var off = 0
+            while off + 8 <= width {
+                if a.loadUnaligned(fromByteOffset: off, as: UInt64.self) != b.loadUnaligned(fromByteOffset: off, as: UInt64.self) {
+                    return true
+                }
+                off += 8
+            }
+            while off < width {
+                if a.load(fromByteOffset: off, as: UInt8.self) != b.load(fromByteOffset: off, as: UInt8.self) {
+                    return true
+                }
+                off += 1
+            }
+            return false
+        }
+    }
+
     /// Returns merged changed rects in pixel coordinates, or nil if the buffers can't be compared
     /// (different size/format). An empty array means nothing changed.
     static func changedRects(prev: CVPixelBuffer, cur: CVPixelBuffer, within bounds: [CGRect]?) -> [CGRect]? {
-        let W = CVPixelBufferGetWidth(cur), H = CVPixelBufferGetHeight(cur)
-        guard CVPixelBufferGetWidth(prev) == W, CVPixelBufferGetHeight(prev) == H,
-              CVPixelBufferGetPixelFormatType(prev) == CVPixelBufferGetPixelFormatType(cur),
-              CVPixelBufferGetPlaneCount(cur) == 2 else { return nil }
-        CVPixelBufferLockBaseAddress(prev, .readOnly)
-        CVPixelBufferLockBaseAddress(cur, .readOnly)
-        defer {
-            CVPixelBufferUnlockBaseAddress(cur, .readOnly)
-            CVPixelBufferUnlockBaseAddress(prev, .readOnly)
-        }
-        guard let pY = CVPixelBufferGetBaseAddressOfPlane(prev, 0), let cY = CVPixelBufferGetBaseAddressOfPlane(cur, 0),
-              let pC = CVPixelBufferGetBaseAddressOfPlane(prev, 1), let cC = CVPixelBufferGetBaseAddressOfPlane(cur, 1) else { return nil }
-        let pYs = CVPixelBufferGetBytesPerRowOfPlane(prev, 0), cYs = CVPixelBufferGetBytesPerRowOfPlane(cur, 0)
-        let pCs = CVPixelBufferGetBytesPerRowOfPlane(prev, 1), cCs = CVPixelBufferGetBytesPerRowOfPlane(cur, 1)
-
-        let tx = (W + tileW - 1) / tileW, ty = (H + tileH - 1) / tileH
-        var checked = [Bool](repeating: false, count: tx * ty)
-        var changed = [Bool](repeating: false, count: tx * ty)
-        let regions = bounds ?? [CGRect(x: 0, y: 0, width: W, height: H)]
-
-        for r in regions {
-            let x0 = max(0, Int(r.minX) / tileW), x1 = min(tx - 1, (Int(r.maxX.rounded(.up)) - 1) / tileW)
-            let y0 = max(0, Int(r.minY) / tileH), y1 = min(ty - 1, (Int(r.maxY.rounded(.up)) - 1) / tileH)
-            guard x1 >= x0, y1 >= y0 else { continue }
-            for j in y0...y1 {
-                for i in x0...x1 {
-                    let k = j * tx + i
-                    if checked[k] { continue }
-                    checked[k] = true
-                    let px = i * tileW, pw = min(tileW, W - px)
-                    let py = j * tileH, ph = min(tileH, H - py)
-                    var diff = false
-                    // Luma rows
-                    var row = py
-                    while row < py + ph {
-                        if memcmp(pY + row * pYs + px, cY + row * cYs + px, pw) != 0 { diff = true; break }
-                        row += 1
-                    }
-                    // Chroma rows (half height, interleaved CbCr: same byte width as luma)
-                    if !diff {
-                        var crow = py / 2
-                        while crow < (py + ph + 1) / 2 {
-                            if memcmp(pC + crow * pCs + px, cC + crow * cCs + px, pw & ~1) != 0 { diff = true; break }
-                            crow += 1
-                        }
-                    }
-                    changed[k] = diff
-                }
-            }
-        }
-
-        // Merge: horizontal runs per tile row, then stack identical runs vertically.
-        var open: [Int: CGRect] = [:]  // key = x0 << 16 | x1 (tile indices)
-        var out: [CGRect] = []
-        for j in 0..<ty {
-            var runs: [(Int, Int)] = []
-            var i = 0
-            while i < tx {
-                if changed[j * tx + i] {
-                    let s = i
-                    while i < tx && changed[j * tx + i] { i += 1 }
-                    runs.append((s, i - 1))
-                } else { i += 1 }
-            }
-            var next: [Int: CGRect] = [:]
-            for (s, e) in runs {
-                let key = s << 16 | e
-                let rx = s * tileW, rw = min((e + 1) * tileW, W) - rx
-                let ry = j * tileH, rh = min(tileH, H - ry)
-                if var r = open.removeValue(forKey: key) {
-                    r.size.height += CGFloat(rh)
-                    next[key] = r
-                } else {
-                    next[key] = CGRect(x: rx, y: ry, width: rw, height: rh)
-                }
-            }
-            out.append(contentsOf: open.values)
-            open = next
-        }
-        out.append(contentsOf: open.values)
-        return out
+        Differ().changedRects(prev: prev, cur: cur, within: bounds)
     }
 }

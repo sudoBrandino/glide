@@ -60,7 +60,7 @@ func runSelfTestUI(outDir: String?) -> Never {
     ]
     for (name, set, phase) in states {
         HostStatus.shared.update(set)
-        menu.refresh()
+        menu.refresh(force: true)
         print("\n[\(name)]")
         print(menu.dump())
         check(HostStatus.shared.snapshot.phase == phase, "\(name): phase \(phase.rawValue)")
