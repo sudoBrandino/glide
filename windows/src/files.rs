@@ -357,13 +357,27 @@ fn create_part(dir: &Path, id: u32, index: u32) -> io::Result<(PathBuf, File)> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temp file name"))
 }
 
+/// A temp file name this code generates: `.glide-<8 hex>-<index>-<16 hex>.part`, or the older
+/// `.glide-<8 hex>-<index>.part`. Anything else (e.g. a received file named `.glide-x.part`) is not.
+fn is_part_name(name: &str) -> bool {
+    let Some(mid) = name.strip_prefix(PART_PREFIX).and_then(|n| n.strip_suffix(PART_SUFFIX)) else { return false };
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let fields: Vec<&str> = mid.split('-').collect();
+    let index_ok = |s: &str| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit());
+    match fields[..] {
+        [id, index] => hex(id, 8) && index_ok(index),
+        [id, index, rand] => hex(id, 8) && index_ok(index) && hex(rand, 16),
+        _ => false,
+    }
+}
+
 /// Removes temp files (not links or folders) in `dir` older than `age`: what a crash left behind.
 fn sweep_stale_parts(dir: &Path, age: Duration) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     let now = SystemTime::now();
     for e in rd.flatten() {
         let name = e.file_name();
-        if !name.to_str().is_some_and(|n| n.starts_with(PART_PREFIX) && n.ends_with(PART_SUFFIX)) {
+        if !name.to_str().is_some_and(is_part_name) {
             continue;
         }
         // DirEntry::metadata doesn't follow links.
@@ -471,6 +485,22 @@ fn space_needed(total: u64, files: usize) -> u64 {
     total.saturating_add(64 << 20).saturating_add(files as u64 * 4096)
 }
 
+/// Before accepting an offer: remove crash leftovers from `dir` (they may be what fills the disk),
+/// then check there is room for it. `free` is `free_space` (injectable for tests).
+fn check_room(dir: &Path, total: u64, files: usize, free: &dyn Fn(&Path) -> Option<u64>) -> Result<(), Fail> {
+    sweep_stale_parts(dir, STALE_PART_AGE);
+    let need = space_needed(total, files);
+    match free(dir) {
+        Some(f) if f < need => Err((status::NO_SPACE, format!("not enough free space ({} needed, {} free)", human_bytes(need), human_bytes(f)))),
+        _ => Ok(()),
+    }
+}
+
+/// A flush of already renamed (visible) files failed.
+fn saved_flush_fail(e: &io::Error) -> Fail {
+    io_fail("files were saved, but writing them to disk failed (they may be incomplete)", e)
+}
+
 fn io_fail(what: &str, e: &io::Error) -> Fail {
     let st = if e.kind() == io::ErrorKind::StorageFull { status::NO_SPACE } else { status::IO };
     (st, format!("{what}: {e}"))
@@ -501,14 +531,22 @@ pub struct Incoming {
     /// Top-level items created (files and folders), in order.
     pub saved: Vec<PathBuf>,
     mark: MarkFn,
-    /// Completed (verified, renamed) files whose data hasn't been flushed to disk yet. Flushed
-    /// together when the transfer completes (before `Done` goes out), or every `SYNC_BATCH` files,
-    /// instead of one blocking flush per file.
+    /// Small completed (verified, renamed) files not flushed to disk yet. Their handles stay open
+    /// (which keeps others from changing them), so they are flushed together, and closed, soon:
+    /// see `flush_saved`. Files of `SYNC_NOW_BYTES` or more are flushed before their rename.
     unsynced: Vec<File>,
+    /// When the oldest of `unsynced` was saved.
+    unsynced_since: Option<Instant>,
+    sync_batch: usize,
+    sync_age: Duration,
 }
 
-/// Completed files kept open for the deferred flush before they are flushed as a batch.
-const SYNC_BATCH: usize = 256;
+/// Files at least this big are flushed (and closed) on their own, before the rename.
+const SYNC_NOW_BYTES: u64 = 1 << 20;
+/// Most small saved files waiting for one flush pass...
+const SYNC_BATCH: usize = 64;
+/// ...and the longest one waits (checked on each chunk and file end).
+const SYNC_MAX_AGE: Duration = Duration::from_secs(2);
 /// Threads flushing a batch (FlushFileBuffers / fsync calls overlap).
 const SYNC_THREADS: usize = 8;
 
@@ -528,7 +566,6 @@ fn sync_files(files: Vec<File>) -> io::Result<()> {
 impl Incoming {
     pub fn new(id: u32, root: &Path, entries: Vec<FileEntry>, rel: Vec<Vec<String>>, mark: MarkFn) -> io::Result<Incoming> {
         fs::create_dir_all(root)?;
-        sweep_stale_parts(root, STALE_PART_AGE);
         let total = entries.iter().map(|e| e.size).sum();
         Ok(Incoming {
             id,
@@ -543,6 +580,9 @@ impl Incoming {
             saved: Vec::new(),
             mark,
             unsynced: Vec::new(),
+            unsynced_since: None,
+            sync_batch: SYNC_BATCH,
+            sync_age: SYNC_MAX_AGE,
         })
     }
 
@@ -635,7 +675,18 @@ impl Incoming {
         cur.hash.update(data);
         cur.written += data.len() as u64;
         self.received += data.len() as u64;
-        Ok(())
+        self.flush_saved(false)
+    }
+
+    /// Flushes the small saved files to disk and closes them: always with `all`, else once there
+    /// are `sync_batch` of them or the oldest waited `sync_age`.
+    fn flush_saved(&mut self, all: bool) -> Result<(), Fail> {
+        let Some(since) = self.unsynced_since else { return Ok(()) };
+        if !(all || self.unsynced.len() >= self.sync_batch || since.elapsed() >= self.sync_age) {
+            return Ok(());
+        }
+        self.unsynced_since = None;
+        sync_files(std::mem::take(&mut self.unsynced)).map_err(|err| saved_flush_fail(&err))
     }
 
     /// File `index` is complete. Returns the saved path; `all_done()` tells if it was the last.
@@ -658,23 +709,31 @@ impl Incoming {
             if let Err(err) = (self.mark)(&tmp, false) {
                 eprintln!("files: cannot mark {} as downloaded: {err}", tmp.display());
             }
+            // A big file costs one flush either way: do it before the rename (as a failure then
+            // leaves nothing behind) and close it at once.
+            let big = e.size >= SYNC_NOW_BYTES;
+            if big {
+                file.sync_all().map_err(|err| io_fail("flush failed", &err))?;
+            }
             let name = self.rel[index as usize].last().unwrap().clone();
-            // Renamed through the open handle, which stays open for the deferred flush below.
-            finalize(&file, &tmp, &dir, &name).map(|p| (p, file)).map_err(|err| io_fail("cannot save file", &err))
+            // Renamed through the open handle (on Windows nothing else can open it for writing,
+            // renaming or deleting meanwhile).
+            finalize(&file, &tmp, &dir, &name).map(|p| (p, (!big).then_some(file))).map_err(|err| io_fail("cannot save file", &err))
         })();
         match res {
-            Ok((p, file)) => {
+            Ok((p, small)) => {
                 if self.rel[index as usize].len() == 1 {
                     self.saved.push(p.clone());
                 }
                 self.next += 1;
-                self.unsynced.push(file);
-                // The verified temp file + no-replace rename already keep partial files out of
-                // the destination; the flush makes completed files durable before the peer is
-                // told `Done`. One flush pass per batch instead of a blocking flush per file.
-                if self.all_done() || self.unsynced.len() >= SYNC_BATCH {
-                    sync_files(std::mem::take(&mut self.unsynced)).map_err(|err| io_fail("flush failed", &err))?;
+                // The verified temp file + no-replace rename keep partial files out of the
+                // destination; the flush makes saved files durable before the peer is told
+                // `Done`, a pass for many small files instead of a blocking flush per file.
+                if let Some(f) = small {
+                    self.unsynced.push(f);
+                    self.unsynced_since.get_or_insert_with(Instant::now);
                 }
+                self.flush_saved(self.all_done())?;
                 Ok(p)
             }
             Err(f) => {
@@ -694,8 +753,8 @@ impl Incoming {
             drop(c.file);
             let _ = fs::remove_file(&c.tmp);
         }
-        if let Err(e) = sync_files(std::mem::take(&mut self.unsynced)) {
-            eprintln!("files: flushing received files failed: {e}");
+        if let Err((_, why)) = self.flush_saved(true) {
+            eprintln!("files: {why}");
         }
     }
 }
@@ -1429,10 +1488,8 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                         continue;
                     }
                 };
-                let need = space_needed(total, files.len());
-                if let Some(free) = free_space(&cfg.download_dir).filter(|&f| f < need) {
-                    let why = format!("not enough free space ({} needed, {} free)", human_bytes(need), human_bytes(free));
-                    answer(status::NO_SPACE, why.clone());
+                if let Err((s, why)) = check_room(&cfg.download_dir, total, files.len(), &free_space) {
+                    answer(s, why.clone());
                     (sh.notify)(Notice::Failed(format!("Cannot receive files: {why}")));
                     continue;
                 }
@@ -1680,6 +1737,14 @@ mod tests {
         v
     }
 
+    fn age(p: &Path, by: Duration) {
+        File::options().write(true).open(p).unwrap().set_modified(SystemTime::now() - by).unwrap();
+    }
+
+    fn part_count(root: &Path) -> usize {
+        walk_names(root).into_iter().filter(|n| is_part_name(n)).count()
+    }
+
     #[test]
     fn crash_leftover_temp_file_does_not_block_and_is_swept() {
         let root = tmpdir("stale");
@@ -1687,38 +1752,132 @@ mod tests {
         // under the current and the old fixed name.
         fs::write(root.join(".glide-00000001-0-0123456789abcdef.part"), b"ab").unwrap();
         fs::write(root.join(".glide-00000001-0.part"), b"x").unwrap();
-        let parts = || walk_names(&root).into_iter().filter(|n| n.starts_with(PART_PREFIX) && n.ends_with(PART_SUFFIX)).count();
-        assert_eq!(parts(), 2);
-        // Same transfer id again: still works, and fresh leftovers are kept (could be in use).
+        assert_eq!(part_count(&root), 2);
+        // Same transfer id again: still works.
         let files = vec![entry("a.txt", 4)];
         let rel = validate_offer(1, 4, &files, &Limits::default(), false).unwrap();
         let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
         inc.chunk(0, 0, b"abcd").unwrap();
         assert_eq!(inc.end(0, &sha(b"abcd")).unwrap(), root.join("a.txt"));
-        assert_eq!(parts(), 2);
-        // Once old enough they are removed; other files and folders are not touched.
-        fs::create_dir(root.join(".glide-dir.part")).unwrap();
+        // Fresh leftovers are kept (could be in use); old ones go. Folders, and received files
+        // that merely look similar, are never touched.
+        sweep_stale_parts(&root, STALE_PART_AGE);
+        assert_eq!(part_count(&root), 2);
+        fs::create_dir(root.join(".glide-0000000a-1.part")).unwrap();
+        let lookalikes = [".glide-x.part", ".glide-00000001-0-0123.part", ".glide-0000000g-0.part", ".glide-00000001-.part", ".glide-00000001-0-0123456789abcdef-1.part"];
+        for n in lookalikes {
+            fs::write(root.join(n), b"mine").unwrap();
+            age(&root.join(n), Duration::from_secs(3600));
+        }
         sweep_stale_parts(&root, Duration::ZERO);
-        assert_eq!(parts(), 1, "only the folder is left: {:?}", walk_names(&root));
+        let left = walk_names(&root);
+        assert_eq!(part_count(&root), 1, "only the folder is left: {left:?}");
+        for n in lookalikes {
+            assert!(left.iter().any(|l| l == n), "{n} must stay: {left:?}");
+        }
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"abcd");
         fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
-    fn completed_files_are_flushed_in_batches_and_at_the_end() {
+    fn part_names() {
+        assert!(is_part_name(".glide-80000001-0-0123456789abcdef.part"));
+        assert!(is_part_name(".glide-80000001-9999.part"));
+        for n in [".glide-.part", ".glide-x.part", ".glide-8000001-0.part", ".glide-80000001-a.part", ".glide-80000001-0-0123456789abcde.part", "glide-80000001-0.part", ".glide-80000001-0.part.txt"] {
+            assert!(!is_part_name(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn leftovers_are_swept_before_the_free_space_check() {
+        let root = tmpdir("room");
+        let stale = root.join(".glide-00000001-0-0123456789abcdef.part");
+        fs::write(&stale, b"a big leftover").unwrap();
+        age(&stale, STALE_PART_AGE + Duration::from_secs(60));
+        let free = |d: &Path| {
+            assert_eq!(part_count(d), 0, "swept before measuring");
+            Some(1 << 30)
+        };
+        assert!(check_room(&root, 100, 1, &free).is_ok());
+        assert_eq!(check_room(&root, 1 << 30, 1, &free).unwrap_err().0, status::NO_SPACE);
+        assert!(check_room(&root, u64::MAX, 1, &|_| None).is_ok(), "unknown free space doesn't block");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn saved_files_are_flushed_soon_and_big_ones_at_once() {
         let root = tmpdir("sync");
-        let n = SYNC_BATCH + 3;
-        let files: Vec<_> = (0..n).map(|i| entry(&format!("d/f{i}"), 1)).collect();
-        let rel = validate_offer(1, n as u64, &files, &Limits::default(), false).unwrap();
+        let big = SYNC_NOW_BYTES as usize + 3;
+        let mut files: Vec<_> = (0..6).map(|i| entry(&format!("d/f{i}"), 1)).collect();
+        files.push(entry("d/big", big as u64));
+        files.push(entry("d/last", 1));
+        let total = files.iter().map(|f| f.size).sum();
+        let rel = validate_offer(1, total, &files, &Limits::default(), false).unwrap();
         let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
-        for i in 0..n as u32 {
+        inc.sync_batch = 4;
+        inc.sync_age = Duration::from_secs(3600);
+        let small = |inc: &mut Incoming, i: u32| {
             inc.chunk(i, 0, b"z").unwrap();
             inc.end(i, &sha(b"z")).unwrap();
-            let expect = if inc.all_done() { 0 } else { (i as usize + 1) % SYNC_BATCH };
-            assert_eq!(inc.unsynced.len(), expect, "after file {i}");
+        };
+        for (i, expect) in [1, 2, 3, 0, 1].into_iter().enumerate() {
+            small(&mut inc, i as u32);
+            assert_eq!(inc.unsynced.len(), expect, "batch of 4, after file {i}");
         }
-        assert!(inc.all_done());
-        assert_eq!(fs::read_dir(root.join("d")).unwrap().count(), n);
+        // The oldest has waited long enough: the next chunk flushes.
+        inc.sync_age = Duration::ZERO;
+        inc.chunk(5, 0, b"z").unwrap();
+        assert!(inc.unsynced.is_empty() && inc.unsynced_since.is_none());
+        inc.end(5, &sha(b"z")).unwrap();
+        assert_eq!(inc.unsynced.len(), 0, "age 0: flushed right away");
+        inc.sync_age = Duration::from_secs(3600);
+        // A big file is flushed and closed by itself, never kept open.
+        let data = vec![7u8; big];
+        for (k, part) in data.chunks(FILE_CHUNK_MAX).enumerate() {
+            inc.chunk(6, (k * FILE_CHUNK_MAX) as u64, part).unwrap();
+        }
+        inc.end(6, &sha(&data)).unwrap();
+        assert!(inc.unsynced.is_empty());
+        // The last file flushes everything.
+        small(&mut inc, 7);
+        assert!(inc.all_done() && inc.unsynced.is_empty());
+        assert_eq!(fs::read_dir(root.join("d")).unwrap().count(), 8);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The real Win32 paths: Mark-of-the-Web on the saved file, the rename through the handle
+    /// on NTFS (never replacing), and a locked temp file while it is written.
+    #[cfg(windows)]
+    #[test]
+    fn windows_receive_marks_renames_and_locks() {
+        let root = tmpdir("win");
+        fs::write(root.join("a.txt"), b"existing").unwrap();
+        let files = vec![entry("a.txt", 3), entry("b.txt", 3)];
+        let rel = validate_offer(1, 6, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, mark_downloaded).unwrap();
+        inc.chunk(0, 0, b"new").unwrap();
+        // While written, others can read the temp file but not write, rename or delete it.
+        let tmp = inc.cur.as_ref().unwrap().tmp.clone();
+        assert!(is_part_name(tmp.file_name().unwrap().to_str().unwrap()));
+        assert!(File::open(&tmp).is_ok(), "readable");
+        assert!(File::options().write(true).open(&tmp).is_err(), "not writable by others");
+        assert!(fs::remove_file(&tmp).is_err(), "not deletable by others");
+        assert!(fs::rename(&tmp, root.join("stolen")).is_err(), "not renamable by others");
+        let p = inc.end(0, &sha(b"new")).unwrap();
+        assert_eq!(p, root.join("a (2).txt"));
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"existing", "never replaced");
+        assert_eq!(fs::read(&p).unwrap(), b"new");
+        assert!(!tmp.exists());
+        let zone = fs::read_to_string(format!("{}:Zone.Identifier", p.display())).expect("Zone.Identifier stream");
+        assert!(zone.contains("ZoneId=3"), "{zone}");
+        inc.chunk(1, 0, b"bbb").unwrap();
+        inc.end(1, &sha(b"bbb")).unwrap();
+        assert!(inc.all_done() && inc.unsynced.is_empty());
+        // All handles closed: the saved files can be changed and deleted.
+        fs::write(&p, b"edited").unwrap();
+        fs::remove_file(root.join("b.txt")).unwrap();
+        assert!(free_space(&root).is_some_and(|f| f > 0));
+        drop(inc);
         fs::remove_dir_all(&root).unwrap();
     }
 
