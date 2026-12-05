@@ -219,6 +219,39 @@ func pasteboardTests() {
     else { check(false, "text message") }
     check((try? ext!.message(seq: 3, maxBytes: 2).get()) == nil, "oversized text refused (no truncation)")
 
+    // The pasteboard changes while it is read (types checked, then a password copied before the
+    // text is fetched): nothing is returned, so a concealed copy never slips through.
+    let racePB = NSPasteboard(name: NSPasteboard.Name("glide.selftest.race.\(getpid())"))
+    defer { racePB.releaseGlobally() }
+    final class RacingProvider: NSObject, NSPasteboardItemDataProvider {
+        let target: NSPasteboard
+        var fired = false
+        init(_ t: NSPasteboard) { target = t }
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            // Empty text: reading falls through to the image types, which by then are the new copy.
+            item.setString("", forType: type)
+            guard !fired else { return }
+            fired = true
+            // A password manager copies a (concealed) secret image right now.
+            target.clearContents()
+            target.declareTypes([.png, ClipboardPasteboard.concealedType], owner: nil)
+            target.setData(Data([0x89, 0x50, 0x4E, 0x47, 1, 2, 3]), forType: .png)
+            target.setData(Data(), forType: ClipboardPasteboard.concealedType)
+        }
+    }
+    let racer = RacingProvider(racePB)
+    racePB.clearContents()
+    let lazyItem = NSPasteboardItem()
+    lazyItem.setDataProvider(racer, forTypes: [.string])
+    racePB.writeObjects([lazyItem])
+    let raced = ClipboardPasteboard.read(racePB)
+    if racer.fired {
+        check(raced == nil, "pasteboard changed mid-read -> nothing returned (got \(String(describing: raced)))")
+        check({ if case .skipped? = ClipboardPasteboard.read(racePB) { return true }; return false }(), "…and the next read sees the concealed copy and skips it")
+    } else {
+        check(false, "pasteboard race: lazy provider never ran")
+    }
+
     // Received image: PNG kept byte-for-byte + TIFF rendered; reading prefers the PNG.
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 3, bitsPerSample: 8, samplesPerPixel: 4,
                                hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 16, bitsPerPixel: 32)!
