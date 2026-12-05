@@ -116,6 +116,15 @@ final class KeyCapture {
     /// Sends the held-back Control/Option/Shift presses before a click or scroll they apply to.
     func flushModifiers() { deliver(filter.flush()) }
 
+    /// Modifiers that are down right now (`flags`: NSEvent/CGEvent modifier flags), e.g. when
+    /// the window becomes key: fed to the filter as presses (duplicates are ignored there).
+    func modifiersHeld(_ flags: UInt64) {
+        guard let sink, sink.capturingKeys else { return }
+        for code in MacKeymap.modifierKeyCodes where MacKeymap.modifierIsDown(keyCode: code, flags: flags) == true {
+            deliver(filter.modifier(code, down: true))
+        }
+    }
+
     /// A click in the session: sends held-back modifiers first, and tracks drags (modifiers
     /// pressed during one go straight through).
     func mouseButton(_ button: UInt8, down: Bool) { deliver(filter.pointerButton(button, down: down)) }

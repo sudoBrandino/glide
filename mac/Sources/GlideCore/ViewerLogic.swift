@@ -66,6 +66,8 @@ public enum MacKeymap {
     }
 
     public static let capsLockKeyCode: UInt16 = 0x39
+    /// The modifier keys `modifierIsDown` tracks: left/right Shift, Control, Option, Command.
+    public static let modifierKeyCodes: [UInt16] = [0x38, 0x3C, 0x3B, 0x3E, 0x3A, 0x3D, 0x37, 0x36]
 
     // Device-dependent modifier bits (IOKit NX_DEVICE*KEYMASK), present in NSEvent.modifierFlags
     // and CGEventFlags raw values, plus the device-independent masks.

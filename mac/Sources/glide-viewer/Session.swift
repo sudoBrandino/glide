@@ -777,6 +777,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     var capturingKeys: Bool {
         phase == .streaming && window.isKeyWindow && NSApp.isActive && window.attachedSheet == nil && !keyboardReleased && !menuOpen
+            && (cloud?.permissions?.control ?? true)  // view-only managed session: keys stay on this Mac
     }
 
     func sendKey(usage: UInt16, down: Bool) { send(.key(usage: usage, down: down)) }
@@ -827,6 +828,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     fileprivate func windowBecameKey() {
         // Coming back to the session (a click on it, ⌘Tab) ends "keyboard released".
         if keyboardReleased && phase == .streaming { setKeyboardReleased(false) }
+        // Modifiers already held when the window became key (⌘ still down after ⌘Tab, Shift
+        // held while clicking in) produced no event here: send them now.
+        if capturingKeys { keys.modifiersHeld(UInt64(NSEvent.modifierFlags.rawValue)) }
     }
 
     @objc private func screenParametersChanged(_ n: Notification) { sendViewSizeIfChanged() }
