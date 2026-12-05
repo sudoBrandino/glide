@@ -16,8 +16,34 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- **Managed mode for organizations (preview).** The Mac and Windows host and viewer can enroll with
+  Glide Cloud: people sign in through their organization's identity provider, see the hosts they
+  may reach, and connect through the cloud relay without opening ports. Encryption stays end to end
+  (the relay never sees screen, input, clipboard or files). Org settings (view only, clipboard,
+  file transfer, audio, host approval, LAN mode off) are enforced on both ends. A device is only in
+  managed mode when it is given a Cloud URL by policy; without one, nothing changes. Glide Cloud
+  itself is not generally available yet. See `docs/ENTERPRISE.md` and `docs/DEPLOYMENT.md`.
+- **Installers for IT deployment**: a signed `.pkg` for Glide Host and for Glide Viewer on macOS,
+  and a per-machine `Glide-X.Y.Z-windows-x64.msi` for Windows (Program Files, Start menu, optional
+  firewall rules, start at sign-in for the viewer and the host, policy values as MSI properties).
+- **Glide Viewer.app** for macOS ships as its own download, alongside Glide Host.
+- **Managed configuration**: Group Policy templates (`Glide.admx`/`.adml`) for Windows and Intune,
+  and MDM profiles for macOS (privacy permissions, managed preferences, login items) with a script
+  that fills in your signed build's code requirement. See `packaging/mdm/README.md`.
+
 ### Changed
 
+- **New Mac bundle id `dev.brandino.glide.host`** (was `io.github.sudobrandino.glide.host`). macOS
+  asks for Screen Recording and Accessibility once more after this update; `install.sh` replaces
+  the LaunchAgent left under the old bundle id.
+- **Windows viewer installed per machine** (by the MSI, or with a Glide machine policy present): the
+  setup window no longer offers to install into `%LOCALAPPDATA%`, and leaves start at sign-in and
+  the firewall to the installer. `install.ps1` steps aside when the MSI installed Glide.
+- **Release signing**: releases can be signed with an Apple Developer ID (notarized) and Azure
+  Artifact Signing on Windows. Until those are set up, the Mac apps keep the "Glide Release
+  Signing" certificate and the Windows files stay unsigned. Maintainers: see `docs/RELEASING.md`.
 - **Windows viewer: updated cryptography libraries** (x25519-dalek 3, chacha20poly1305 0.11, hkdf 0.13,
   sha2 0.11). The algorithms, key sizes, nonce layout and wire format are unchanged, so viewers and
   hosts of any version still pair and connect with each other; known-answer tests pin this.

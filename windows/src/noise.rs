@@ -6,7 +6,7 @@
 //! implementations through docs/test-vectors*.json. Platform independent.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
 use crate::crypto::os_rng;
 use sha2::{Digest, Sha256};
@@ -72,15 +72,15 @@ impl CipherState {
         self.k
     }
     pub fn encrypt_with_ad(&mut self, ad: &[u8], pt: &[u8]) -> Vec<u8> {
-        let Some(k) = self.k else { return pt.to_vec() };
-        let c = ChaCha20Poly1305::new(&Key::from(k));
+        let Some(k) = &self.k else { return pt.to_vec() };
+        let c = ChaCha20Poly1305::new_from_slice(k).expect("32-byte key");
         let out = c.encrypt(&Nonce::from(nonce(self.n)), Payload { msg: pt, aad: ad }).expect("encrypt");
         self.n += 1;
         out
     }
     pub fn decrypt_with_ad(&mut self, ad: &[u8], ct: &[u8]) -> Result<Vec<u8>, NoiseError> {
-        let Some(k) = self.k else { return Ok(ct.to_vec()) };
-        let c = ChaCha20Poly1305::new(&Key::from(k));
+        let Some(k) = &self.k else { return Ok(ct.to_vec()) };
+        let c = ChaCha20Poly1305::new_from_slice(k).expect("32-byte key");
         let out = c.decrypt(&Nonce::from(nonce(self.n)), Payload { msg: ct, aad: ad }).map_err(|_| NoiseError::Decrypt)?;
         self.n += 1;
         Ok(out)
