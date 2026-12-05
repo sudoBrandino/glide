@@ -306,7 +306,7 @@ impl ViewerHandshake {
     }
 }
 
-/// Host (responder) side. The real host is Swift; this one serves tests, vectors and tooling.
+/// Host (responder) side: the Windows host (`host::auth`), the test host, vectors and tooling.
 pub struct HostHandshake {
     hs: HandshakeXX,
     pub nonce: [u8; 32],
@@ -334,13 +334,14 @@ impl HostHandshake {
         Ok(HostHandshake { hs, nonce: nonce.unwrap_or_else(random32), viewer: None })
     }
 
-    /// HostPreamble || frame(msg2).
-    pub fn write_msg2(&mut self, flags: u8) -> Vec<u8> {
+    /// HostPreamble || frame(msg2). Fails (HsError::Noise(BadKey)) when msg1's ephemeral key is
+    /// a low-order point: msg1 is unauthenticated input, so this must never panic.
+    pub fn write_msg2(&mut self, flags: u8) -> Result<Vec<u8>, HsError> {
         let p = HostInfo { version: VERSION, flags, commitment: commitment(&self.nonce) }.encode();
-        let m2 = self.hs.write_message(&p).expect("msg2");
+        let m2 = self.hs.write_message(&p)?;
         let mut v = host_preamble(VERSION, ST_OK).to_vec();
         v.extend(frame(&m2));
-        v
+        Ok(v)
     }
 
     pub fn read_msg3(&mut self, msg3: &[u8]) -> Result<([u8; 32], ViewerInfo), HsError> {
@@ -355,6 +356,29 @@ impl HostHandshake {
         let (send, recv) = self.hs.split();
         Established { send, recv, handshake_hash: self.hs.handshake_hash(), remote_static: self.hs.remote_static().unwrap() }
     }
+}
+
+/// X25519 u-coordinates whose DH output is all zeros for every secret (0, 1, the two order-8
+/// points, p - 1, p, p + 1; each also with bit 255 set, which X25519 ignores). Test input for
+/// the "low-order key in msg1" path.
+#[cfg(test)]
+pub(crate) fn low_order_points() -> Vec<[u8; 32]> {
+    let mut v = Vec::new();
+    let mut le = |hex: &str| {
+        let b: [u8; 32] = crate::util::unhex(hex).try_into().unwrap();
+        let mut hi = b;
+        hi[31] |= 0x80;
+        v.push(b);
+        v.push(hi);
+    };
+    le("0000000000000000000000000000000000000000000000000000000000000000");
+    le("0100000000000000000000000000000000000000000000000000000000000000");
+    le("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800");
+    le("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157");
+    le("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    le("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    le("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    v
 }
 
 pub fn identity_public(s: &StaticSecret) -> [u8; 32] {
@@ -399,7 +423,7 @@ mod tests {
         let msg1 = f1[CLIENT_PREAMBLE_LEN + 2..].to_vec();
         let mut h = HostHandshake::read_first(sk(host_static), &f1[..CLIENT_PREAMBLE_LEN], &msg1, Some(sk(&g("host_ephemeral"))), Some(b32(&g("host_nonce"))))
             .unwrap();
-        let f2 = h.write_msg2(inp["host_flags"].as_u64().unwrap() as u8);
+        let f2 = h.write_msg2(inp["host_flags"].as_u64().unwrap() as u8).unwrap();
         let msg2 = f2[HOST_PREAMBLE_LEN + 2..].to_vec();
         let ver = parse_host_preamble(&f2[..HOST_PREAMBLE_LEN].try_into().unwrap()).unwrap();
         let (hk, info) = v.read_msg2(&msg2, ver).unwrap();
@@ -577,11 +601,21 @@ mod tests {
     }
 
     #[test]
+    fn low_order_ephemeral_in_msg1_is_an_error_not_a_panic() {
+        let pre = client_preamble();
+        for (i, e) in low_order_points().iter().enumerate() {
+            let id = StaticSecret::random_from_rng(&mut crate::crypto::os_rng());
+            let mut h = HostHandshake::read_first(id, &pre, e, None, None).unwrap();
+            assert_eq!(h.write_msg2(0).err(), Some(HsError::Noise(NoiseError::BadKey)), "point {i}");
+        }
+    }
+
+    #[test]
     fn version_mismatch_inside_msg2_is_detected() {
         let mut v = ViewerHandshake::new(StaticSecret::random_from_rng(&mut crate::crypto::os_rng()), "x", None, None);
         let f1 = v.first_flight();
         let mut h = HostHandshake::read_first(StaticSecret::random_from_rng(&mut crate::crypto::os_rng()), &f1[..24], &f1[26..], None, None).unwrap();
-        let f2 = h.write_msg2(0);
+        let f2 = h.write_msg2(0).unwrap();
         // A tampered preamble claiming another version can't be matched by msg2's authenticated copy.
         assert_eq!(v.read_msg2(&f2[10..], 3).err(), Some(HsError::VersionMismatch));
     }

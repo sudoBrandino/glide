@@ -345,7 +345,9 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     let n_h = hs.nonce;
     // A relay connection never pairs: its msg2 says the window is closed.
     let open = relay.is_none() && ctx.local_pairing_allowed() && ctx.window.is_open(Instant::now());
-    write_all(s, &hs.write_msg2(if open { HOST_FLAG_PAIRING_OPEN } else { 0 }))?;
+    // A low-order ephemeral key in msg1 fails the `ee` DH here: a charged handshake error.
+    let msg2 = hs.write_msg2(if open { HOST_FLAG_PAIRING_OPEN } else { 0 }).map_err(|e| err(format!("handshake: {e}")))?;
+    write_all(s, &msg2)?;
     // EOF here = the viewer has another key pinned for this address (or its pairing gate said no).
     let msg3 = read_frame(s, until).map_err(|e| err(format!("viewer left after msg2 ({e})")))?;
     let (vkey, info) = hs.read_msg3(&msg3).map_err(|e| err(format!("handshake: {e}")))?;
@@ -522,6 +524,22 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
     result.and_then(|()| opener.ok_or_else(|| err("internal: no opener")))
 }
 
+/// One of the `MAX_PREAUTH_CONNECTIONS` handshake slots; given back when dropped (also on unwind).
+struct PreauthSlot(Arc<AtomicUsize>);
+
+impl PreauthSlot {
+    fn take(active: &Arc<AtomicUsize>) -> PreauthSlot {
+        active.fetch_add(1, Ordering::SeqCst);
+        PreauthSlot(active.clone())
+    }
+}
+
+impl Drop for PreauthSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Accept loop: one thread per connection (at most `MAX_PREAUTH_CONNECTIONS` handshakes at a
 /// time); each authenticated viewer goes to `on_authed` on its connection's thread.
 pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Authed) + Send + Sync>) -> std::io::Result<()> {
@@ -546,11 +564,12 @@ pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Aut
             drop(stream);
             continue;
         }
-        active.fetch_add(1, Ordering::SeqCst);
-        let (ctx, on_authed, active) = (ctx.clone(), on_authed.clone(), active.clone());
+        let slot = PreauthSlot::take(&active);
+        let (ctx, on_authed) = (ctx.clone(), on_authed.clone());
         thread::spawn(move || {
             let r = accept(stream, addr.ip(), &ctx);
-            active.fetch_sub(1, Ordering::SeqCst);
+            // Released on every exit, a panic included (else 16 bad peers would block the listener).
+            drop(slot);
             if let Ok(a) = r {
                 super::log(&format!(
                     "conn {}: “{}” ({}) authenticated from {} (caps {:#x}, view {}x{}, mode {}, fps {})",
@@ -794,6 +813,66 @@ mod tests {
         assert_eq!(out.err(), Some(Failure::Rejected(AUTH_TIMEOUT)));
     }
 
+    /// Sends ClientPreamble + msg1 with ephemeral `e` and reads until the host closes.
+    fn low_order_attempt(addr: std::net::SocketAddr, e: &[u8; 32]) -> Vec<u8> {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(&[crate::handshake::client_preamble().to_vec(), crate::handshake::frame(e)].concat()).unwrap();
+        let mut got = Vec::new();
+        let _ = c.read_to_end(&mut got);
+        got
+    }
+
+    #[test]
+    fn low_order_ephemeral_is_a_charged_error() {
+        for (i, e) in crate::handshake::low_order_points().iter().enumerate() {
+            let (ctx, _) = ctx(Some(true));
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let c2 = ctx.clone();
+            let h = thread::spawn(move || {
+                let (s, peer) = l.accept().unwrap();
+                accept(s, peer.ip(), &c2).err()
+            });
+            assert!(low_order_attempt(addr, e).is_empty(), "point {i}: no msg2");
+            let f = h.join().expect("accept must not panic").expect("must fail");
+            assert!(matches!(&f, Failure::Error(m) if m.contains("invalid public key")), "point {i}: {f}");
+            assert!(f.charged());
+            assert!(ctx.backoff.lock().unwrap().blocked(IpAddr::from([127, 0, 0, 1]), Instant::now()).is_some(), "point {i}: charged");
+        }
+    }
+
+    #[test]
+    fn low_order_ephemerals_never_use_up_the_preauth_slots() {
+        let (ctx, _) = ctx(Some(true));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let c2 = ctx.clone();
+        thread::spawn(move || serve(l, c2, Arc::new(|_| {})));
+        let points = crate::handshake::low_order_points();
+        for i in 0..MAX_PREAUTH_CONNECTIONS + 4 {
+            // Forget the charge so every attempt reaches the DH (the rate limiter isn't under test).
+            *ctx.backoff.lock().unwrap() = Backoff::default();
+            low_order_attempt(addr, &points[i % points.len()]);
+        }
+        *ctx.backoff.lock().unwrap() = Backoff::default();
+        // An honest viewer still gets msg2 (a leaked slot would close it at once: "too many handshakes").
+        let viewer = Identity::generate();
+        let ok = (0..50).any(|_| {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut v = crate::handshake::ViewerHandshake::new(viewer.secret(), "t", None, None);
+            c.write_all(&v.first_flight()).unwrap();
+            let mut b = [0u8; crate::handshake::HOST_PREAMBLE_LEN];
+            let got = c.read_exact(&mut b).is_ok() && b == crate::handshake::host_preamble(VERSION, ST_OK);
+            if !got {
+                thread::sleep(Duration::from_millis(20)); // a slot can be given back just after the close
+            }
+            got
+        });
+        assert!(ok, "listener blocked after low-order handshakes");
+    }
+
     #[test]
     fn org_turning_pairing_off_cancels_a_pending_pairing() {
         let (ctx, _) = ctx(None); // the PC user never answers
@@ -889,7 +968,7 @@ mod tests {
                 Some(n_h),
             )
             .unwrap();
-            let f2 = h.write_msg2(s["host_flags"].as_u64().unwrap() as u8);
+            let f2 = h.write_msg2(s["host_flags"].as_u64().unwrap() as u8).unwrap();
             assert_eq!(hex(&f2), flights[1]["bytes"].as_str().unwrap());
             let f3 = unhex(flights[2]["bytes"].as_str().unwrap());
             let n = u16::from_le_bytes([f3[0], f3[1]]) as usize;
