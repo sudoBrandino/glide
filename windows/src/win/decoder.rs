@@ -205,6 +205,10 @@ pub struct Decoder {
     /// Reusable growable input `(sample, buffer, capacity, clean_point)` when MF has released it.
     in_sample: Option<(IMFSample, IMFMediaBuffer, u32, bool)>,
     sample_time: i64,
+    /// Sample time of the access unit last fed in, and of the frame last copied out (None: the
+    /// decoder didn't stamp it). Dirty rects describe their own access unit only.
+    pub last_input_time: i64,
+    pub last_output_time: Option<i64>,
     pub frame: Option<FrameTex>,
     staging: Option<ID3D11Texture2D>,
     /// True if the last output came from a D3D11 texture (vs system memory).
@@ -276,6 +280,8 @@ impl Decoder {
                 out_buf_size: 1,
                 in_sample: None,
                 sample_time: 0,
+                last_input_time: 0,
+                last_output_time: None,
                 frame: None,
                 staging: None,
                 last_output_gpu: false,
@@ -429,6 +435,7 @@ impl Decoder {
         buf.SetCurrentLength(len)?;
         s.SetSampleTime(self.sample_time)?;
         s.SetSampleDuration(166_667)?;
+        self.last_input_time = self.sample_time;
         self.sample_time += 166_667;
         Ok(s)
     }
@@ -485,6 +492,7 @@ impl Decoder {
 
     unsafe fn take_output(&mut self, s: &IMFSample) -> Result<()> {
         let fmt = self.out_fmt.unwrap_or(OutFormat::Nv12);
+        self.last_output_time = s.GetSampleTime().ok();
         let buffer = s.GetBufferByIndex(0)?;
         if let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() {
             let mut p: *mut c_void = std::ptr::null_mut();

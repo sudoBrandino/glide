@@ -716,6 +716,12 @@ fn plan_batch(items: &[BatchItem], need_key: bool, has_dec: bool, can_sharp: boo
     }
 }
 
+/// The D3D device is gone (TDR, driver update or crash, GPU removed): why. Every object on it
+/// fails from now on, so the render thread rebuilds instead of retrying.
+fn device_lost(gpu: &Gpu) -> Option<String> {
+    unsafe { gpu.device.GetDeviceRemovedReason() }.err().map(|e| e.to_string())
+}
+
 fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Shared>, init: (u32, u32)) {
     let hwnd = HWND(hwnd_raw as *mut _);
     let fail = |e: String| {
@@ -725,7 +731,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
             let _ = PostMessageW(Some(hwnd), WM_APP_CLOSED, WPARAM(0), LPARAM(0));
         }
     };
-    let gpu = match Gpu::new() {
+    let mut gpu = match Gpu::new() {
         Ok(g) => g,
         Err(e) => return fail(format!("D3D11 init failed: {e}")),
     };
@@ -764,8 +770,8 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
             *desc = want;
         }
     };
-    let new_decoder = |c: &VideoConfig| -> Option<Decoder> {
-        match Decoder::new(&gpu, c) {
+    let new_decoder = |gpu: &Gpu, c: &VideoConfig| -> Option<Decoder> {
+        match Decoder::new(gpu, c) {
             Ok(d) => Some(d),
             Err(e) => {
                 eprintln!("decoder create failed ({} {}): {e}", c.codec.name(), c.chroma_name());
@@ -780,10 +786,19 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         }
     };
     let mut dec: Option<Decoder> = None;
+    // The base decoder couldn't be created (when): retried about once a second (`DEC_RETRY`).
+    let mut dec_failed_at: Option<Instant> = None;
+    const DEC_RETRY: Duration = Duration::from_secs(1);
     update_decoder_desc(&dec, &sdec);
-    if let Some(s) = shared.status.lock().unwrap().clone() {
-        let _ = renderer.set_overlay(Some(&s), overlay_px());
+    // What the panels show, kept to rebuild them after a device loss.
+    let mut status_text: Option<String> = shared.status.lock().unwrap().clone();
+    let mut bar_text: Option<String> = None;
+    if let Some(s) = &status_text {
+        let _ = renderer.set_overlay(Some(s), overlay_px());
     }
+    // Graphics device lost (TDR, driver update): why. Rebuilt at the top of the next iteration.
+    let mut lost: Option<String> = None;
+    let mut recovered = false;
     // Latency instrumentation: present -> scan-out from DXGI frame statistics, and (test mode)
     // canvas readback of the host's block-code pattern.
     let mut scan = ScanoutClock::new();
@@ -827,11 +842,87 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         }
     };
     loop {
+        if let Some(why) = lost.take() {
+            // Everything on the old device is dead: decoders, renderer (swap chain, canvas,
+            // panels), readbacks. Rebuild it all, backing off while the driver comes back.
+            eprintln!("graphics device lost ({why}); rebuilding the renderer and decoders");
+            direct_src = None;
+            drop(dec.take());
+            drop(sdec.take());
+            lt = LatencyTest::default();
+            scan = ScanoutClock::new();
+            drop(renderer);
+            drop(gpu);
+            let mut backoff = [250u64, 1000, 5000].into_iter().map(Duration::from_millis);
+            let mut delay = backoff.next().unwrap();
+            loop {
+                let made = Gpu::new().and_then(|g| {
+                    let (w, h) = client_size(hwnd);
+                    Renderer::new(&g, hwnd, w, h, tearing).map(|r| (g, r))
+                });
+                match made {
+                    Ok((g, r)) => {
+                        gpu = g;
+                        renderer = r;
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("graphics device: still unavailable ({e}); retrying in {} ms", delay.as_millis());
+                        *shared.decoder_desc.lock().unwrap() = format!("decoder error: graphics device lost, retrying ({e})");
+                    }
+                }
+                // Wait, keeping what the panels and the next decoders need; frames are dropped
+                // (a keyframe is requested once the device is back).
+                let until = Instant::now() + delay;
+                while let Some(left) = until.checked_duration_since(Instant::now()) {
+                    match rx.recv_timeout(left) {
+                        Ok(RenderCmd::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Ok(RenderCmd::Config(c)) => {
+                            cfg = c;
+                            sharp_cfg = None;
+                        }
+                        Ok(RenderCmd::SharpConfig(c)) => sharp_cfg = Some(c),
+                        Ok(RenderCmd::Status(t)) => {
+                            dim = if t.is_some() { 0.35 } else { 1.0 };
+                            status_text = t;
+                        }
+                        Ok(RenderCmd::Hud(l)) => hud_lines = l,
+                        Ok(RenderCmd::Bar(t)) => bar_text = t,
+                        Ok(_) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    }
+                }
+                delay = backoff.next().unwrap_or(delay);
+            }
+            if cfg.width > 0 && cfg.height > 0 {
+                reset_canvas(&mut renderer, &cfg);
+            }
+            let _ = renderer.set_overlay(status_text.as_deref(), overlay_px());
+            let _ = renderer.set_hud(hud_lines.as_deref(), dpi_px(15));
+            if let Ok(Some((w, h))) = renderer.set_bar(bar_text.as_deref(), dpi_px(13)) {
+                cbar::set_size(w, h);
+            }
+            shared.decoder_desc.lock().unwrap().clear();
+            dec = (cfg.width > 0).then(|| new_decoder(&gpu, &cfg)).flatten();
+            dec_failed_at = (cfg.width > 0 && dec.is_none()).then(Instant::now);
+            update_decoder_desc(&dec, &sdec);
+            need_key = true;
+            shared.stats.showing_sharp.store(0, Ordering::Relaxed);
+            if let Some(s) = shared.sender.lock().unwrap().clone() {
+                let _ = s.send(&ClientMsg::RequestKeyframe);
+            }
+            let _ = renderer.set_toast(Some("Graphics driver reset — video restored"), dpi_px(19));
+            toast_since = Some(Instant::now());
+            recovered = true;
+            eprintln!("graphics device: rebuilt");
+        }
         // Poll every 2 ms only while HUD or latency test awaits scan-out (or readbacks are in
         // flight); while a toast is fading, wake up ~30x/s to animate it; otherwise block cleanly.
         let latency_on = shared.latency_active();
         let awaiting = latency_on && !renderer.is_offscreen() && shared.latency.lock().unwrap().awaiting_scanout(now_us());
-        let wait = if awaiting || !lt.pending.is_empty() {
+        let wait = if recovered {
+            Some(Duration::ZERO)
+        } else if awaiting || !lt.pending.is_empty() {
             Some(Duration::from_millis(2))
         } else if toast_since.is_some() {
             Some(Duration::from_millis(33))
@@ -871,7 +962,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
             let can_sharp = sdec.is_some() || sharp_cfg.is_some() || shared.has444;
             plan_batch(&batch_items, need_key, dec.is_some(), can_sharp, &mut frame_plan);
         }
-        let mut redraw = false;
+        let mut redraw = std::mem::take(&mut recovered);
         let mut new_frame = false;
         let mut desc_dirty = false;
         let mut resize = None;
@@ -883,11 +974,18 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
             match c {
                 RenderCmd::Quit => return finish(&renderer),
                 RenderCmd::Config(c) => {
-                    // New base configuration: reset base decoder and canvas.
+                    // New base configuration: reset the base decoder and canvas, and the sharp
+                    // layer with them (the host sends a SharpLayerConfig again, §3.1).
                     cfg = c;
                     direct_src = None;
                     drop(dec.take()); // release the old MFT before creating a new one
-                    dec = new_decoder(&cfg);
+                    drop(sdec.take());
+                    sharp_cfg = None;
+                    shared.stats.showing_sharp.store(0, Ordering::Relaxed);
+                    if lost.is_none() {
+                        dec = new_decoder(&gpu, &cfg);
+                        dec_failed_at = dec.is_none().then(Instant::now);
+                    }
                     desc_dirty = true;
                     reset_canvas(&mut renderer, &cfg);
                     need_key = true;
@@ -898,6 +996,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         eprintln!("overlay failed: {e}");
                     }
                     dim = if text.is_some() { 0.35 } else { 1.0 };
+                    status_text = text;
                     redraw = true;
                 }
                 RenderCmd::Hud(lines) => {
@@ -916,6 +1015,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         Ok(None) => {}
                         Err(e) => eprintln!("connection bar failed: {e}"),
                     }
+                    bar_text = text;
                     redraw = true;
                 }
                 RenderCmd::Toast(text) => {
@@ -931,20 +1031,22 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                     }
                     sharp_cfg = Some(c);
                     drop(sdec.take());
-                    sdec = new_decoder(&c);
+                    if lost.is_none() {
+                        sdec = new_decoder(&gpu, &c);
+                    }
                     desc_dirty = true;
                 }
                 RenderCmd::Resize(w, h) => resize = Some((w, h)),
                 RenderCmd::Redraw => redraw = true,
                 RenderCmd::Frame { frame_id, data, sharp: true, .. } => {
-                    if plan == FramePlan::SkipDecode {
+                    if plan == FramePlan::SkipDecode || lost.is_some() {
                         continue;
                     }
                     // Sharp layer: standalone IDR → whole frame. Independent of the base decoder's
                     // reference chain.
                     if sdec.is_none() {
                         let c = *sharp_cfg.get_or_insert(VideoConfig { codec: protocol::Codec::Hevc, chroma: 1, ..cfg });
-                        sdec = new_decoder(&c);
+                        sdec = new_decoder(&gpu, &c);
                         desc_dirty = true;
                     }
                     let Some(d) = sdec.as_mut() else { continue };
@@ -974,20 +1076,47 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         }
                         Err(e) => {
                             shared.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                            if let Some(why) = device_lost(&gpu) {
+                                eprintln!("sharp-layer decode error: {e}");
+                                lost = Some(why);
+                                continue;
+                            }
                             eprintln!("sharp-layer decode error: {e}; recreating sharp decoder");
                             if direct_src == Some(DirectSrc::Sharp) {
                                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
                             }
                             sdec = None;
                             if let Some(c) = sharp_cfg {
-                                sdec = new_decoder(&c);
+                                sdec = new_decoder(&gpu, &c);
                                 desc_dirty = true;
                             }
                         }
                     }
                 }
                 RenderCmd::Frame { frame_id, data, keyframe, sharp: false, rects } => {
-                    if plan == FramePlan::SkipDecode || (need_key && !keyframe) {
+                    if plan == FramePlan::SkipDecode || lost.is_some() {
+                        continue;
+                    }
+                    // No base decoder (creation failed): try again about once a second, else
+                    // video stays frozen until the next VideoConfig.
+                    if dec.is_none() && cfg.width > 0 && dec_failed_at.is_none_or(|t| t.elapsed() >= DEC_RETRY) {
+                        dec = new_decoder(&gpu, &cfg);
+                        if dec.is_some() {
+                            eprintln!("base decoder created on retry");
+                            dec_failed_at = None;
+                            shared.decoder_desc.lock().unwrap().clear();
+                            desc_dirty = true;
+                            need_key = true;
+                            if !keyframe {
+                                if let Some(s) = shared.sender.lock().unwrap().clone() {
+                                    let _ = s.send(&ClientMsg::RequestKeyframe);
+                                }
+                            }
+                        } else {
+                            dec_failed_at = Some(Instant::now());
+                        }
+                    }
+                    if need_key && !keyframe {
                         continue;
                     }
                     let copy_output = plan != FramePlan::SkipCopy;
@@ -1023,7 +1152,12 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                                     }
                                     continue;
                                 }
-                                if is_rect_update {
+                                // Rects describe this access unit only: use them only if the frame
+                                // copied out is this one (one output, stamped with its time).
+                                // Otherwise (delayed output, two outputs after NOTACCEPTING) the
+                                // decoded picture is still whole: repaint all of it.
+                                let own_output = n == 1 && d.last_output_time.is_none_or(|t| t == d.last_input_time);
+                                if is_rect_update && own_output {
                                     if let (Some(f), Some(rs)) = (d.frame.as_ref(), &rects) {
                                         let clamped: Vec<(u32, u32, u32, u32)> =
                                             rs.iter().filter_map(|r| r.clamped(f.w, f.h)).collect();
@@ -1048,6 +1182,12 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         }
                         Err(e) => {
                             shared.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                            if let Some(why) = device_lost(&gpu) {
+                                // Not the stream's fault: rebuild (and request one keyframe) then.
+                                eprintln!("decode error: {e}");
+                                lost = Some(why);
+                                continue;
+                            }
                             eprintln!("decode error: {e}; requesting keyframe");
                             if direct_src == Some(DirectSrc::Base) {
                                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
@@ -1056,7 +1196,8 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                                 let _ = s.send(&ClientMsg::RequestKeyframe);
                             }
                             drop(dec.take());
-                            dec = new_decoder(&cfg);
+                            dec = new_decoder(&gpu, &cfg);
+                            dec_failed_at = dec.is_none().then(Instant::now);
                             desc_dirty = true;
                             need_key = true;
                         }
@@ -1078,11 +1219,15 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                 redraw = true;
             }
         }
-        if let Some((w, h)) = resize {
+        if let Some((w, h)) = resize.filter(|_| lost.is_none()) {
             if let Err(e) = renderer.resize(w, h) {
                 eprintln!("resize failed: {e}");
+                lost = device_lost(&gpu);
             }
             redraw = true;
+        }
+        if lost.is_some() {
+            continue; // rebuilt at the top of the loop
         }
         // Present the picture (also on resize/expose, without needing a new frame).
         let latency_test_on = shared.latency_test.load(Ordering::Relaxed);
@@ -1108,7 +1253,13 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                 renderer.present(rect, dim)
             };
             match present_res {
-                Err(e) => eprintln!("present failed: {e}"),
+                Err(e) => {
+                    eprintln!("present failed: {e}");
+                    if let Some(why) = device_lost(&gpu) {
+                        lost = Some(why);
+                        continue;
+                    }
+                }
                 Ok(t_call) => {
                     if new_frame {
                         shared.stats.presented.fetch_add(1, Ordering::Relaxed);

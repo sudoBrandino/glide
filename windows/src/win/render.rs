@@ -38,7 +38,11 @@ float4 ps_main(VO i) : SV_Target {
     float y, u, v;
     if (mode == 0) {          // NV12 / P010: Y plane + interleaved CbCr plane
         y = t0.Sample(smp, i.uv).r;
-        float2 c = t1.Sample(smp, i.uv).rg;
+        // 4:2:0 chroma is left-sited (co-sited with even luma columns, as both hosts write it):
+        // chroma for this luma pixel sits half a luma pixel right of the chroma texel grid.
+        uint lw, lh;
+        t0.GetDimensions(lw, lh);
+        float2 c = t1.Sample(smp, i.uv + float2(0.5 / lw, 0.0)).rg;
         u = c.x; v = c.y;
     } else if (mode == 1) {   // AYUV viewed as RGBA: R=V G=U B=Y A=A
         float4 p = t0.Sample(smp, i.uv);
@@ -67,6 +71,10 @@ float4 ps_overlay(VO i) : SV_Target {
     return t0.Sample(smp, i.uv) * dim;
 }
 "#;
+
+fn no_render_target() -> windows::core::Error {
+    windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "no render target (back buffer lost)")
+}
 
 fn compile(entry: &str, target: &str) -> Result<Vec<u8>> {
     unsafe {
@@ -318,7 +326,11 @@ impl Renderer {
             self.context.OMSetRenderTargets(None, None);
             self.context.Flush();
             if let Some(s) = &self.swap {
-                s.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, self.flags)?;
+                if let Err(e) = s.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, self.flags) {
+                    // The old buffers are still there: keep drawing into them at the old size.
+                    let _ = self.create_rtv();
+                    return Err(e);
+                }
             }
         }
         self.size = (w, h);
@@ -644,7 +656,7 @@ impl Renderer {
     /// the intermediate RGB10A2 canvas.
     pub fn present_frame(&mut self, f: &FrameTex, rect: (i32, i32, i32, i32)) -> Result<u64> {
         unsafe {
-            let Some(rtv) = self.rtv.clone() else { return Ok(crate::util::now_us()) };
+            let Some(rtv) = self.rtv.clone() else { return Err(no_render_target()) };
             let (bw, bh) = (self.size.0 as i32, self.size.1 as i32);
             if rect != (0, 0, bw, bh) {
                 self.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
@@ -681,7 +693,7 @@ impl Renderer {
     /// `util::now_us()` time right before the `Present` call (latency instrumentation).
     pub fn present(&mut self, rect: (i32, i32, i32, i32), dim: f32) -> Result<u64> {
         unsafe {
-            let Some(rtv) = self.rtv.clone() else { return Ok(crate::util::now_us()) };
+            let Some(rtv) = self.rtv.clone() else { return Err(no_render_target()) };
             let (bw, bh) = (self.size.0 as i32, self.size.1 as i32);
             // When the canvas fills the entire back buffer 1:1, ps_copy overwrites every pixel.
             if !(self.canvas.is_some() && rect == (0, 0, bw, bh)) {

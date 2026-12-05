@@ -93,15 +93,20 @@ impl Gpu {
         }
     }
 
-    /// Block until all GPU work submitted so far has completed.
-    pub fn wait_idle(&self, query: &ID3D11Query) {
+    /// Block until all GPU work submitted so far has completed. False if it didn't within 2 s
+    /// (a hung or removed device): the caller's timing is then meaningless.
+    pub fn wait_idle(&self, query: &ID3D11Query) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         unsafe {
             self.context.End(query);
             let mut done = windows::core::BOOL(0);
-            for _ in 0..200_000 {
+            loop {
                 let _ = self.context.GetData(query, Some(&mut done as *mut _ as *mut _), 4, 0);
                 if done.as_bool() {
-                    return;
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
                 }
                 std::hint::spin_loop();
             }
