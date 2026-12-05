@@ -129,14 +129,28 @@ cmd_host() {
   [[ "$(uname -s)" == Darwin ]] || die "the host app can only be built on macOS"
   check_release_identity GLIDE_BUNDLE_ID "$GLIDE_BUNDLE_ID" "$DEFAULT_BUNDLE_ID"
   mkdir -p "$OUT"
-  if [[ "${GLIDE_SKIP_TESTS:-0}" != 1 ]]; then
-    say "host: release build + selftest"
-    (cd "$ROOT/mac" && swift build -c release --build-system native >/dev/null)
-    "$ROOT/mac/.build/release/glide-selftest" "$ROOT/docs/test-vectors.json" | tail -1
-  fi
   local stage; stage="$(mktemp -d)"
   say "host: Glide Host.app (sign id: $GLIDE_SIGN_ID, bundle id: $GLIDE_BUNDLE_ID)"
   GLIDE_APP_OUT="$stage/Glide Host.app" "$ROOT/tools/make-host-app.sh"
+  if [[ "${GLIDE_SKIP_TESTS:-0}" != 1 ]]; then
+    local selftest=""
+    if [[ -z "${GLIDE_HOST_ARCHS:-}" ]]; then
+      selftest="$ROOT/mac/.build/release/glide-selftest"
+    else
+      local host_arch; host_arch="$(uname -m)"
+      if [[ " $GLIDE_HOST_ARCHS " == *" $host_arch "* && -x "$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest" ]]; then
+        selftest="$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest"
+      else
+        (cd "$ROOT/mac" && swift build -c release --build-system native >/dev/null)
+        selftest="$ROOT/mac/.build/release/glide-selftest"
+      fi
+    fi
+    say "host: selftest"
+    if ! "$selftest" "$ROOT/docs/test-vectors.json" | tail -1; then
+      rm -rf "$stage"
+      return 1
+    fi
+  fi
   local app="$stage/Glide Host.app" bin arch_name
   bin="$app/Contents/MacOS/glide-host"
   arch_name="$(arch_name "$bin")"
@@ -498,7 +512,7 @@ case "${1:-all}" in
     cmd_check
     rm -rf "$OUT"
     cmd_host
-    cmd_mac_viewer
+    GLIDE_SKIP_BUILD=1 cmd_mac_viewer
     cmd_dmg
     cmd_pkg
     cmd_viewer

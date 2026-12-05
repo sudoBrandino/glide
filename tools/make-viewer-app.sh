@@ -6,6 +6,8 @@
 #
 #   GLIDE_VIEWER_APP_OUT=PATH     where to write the app (default: dist/Glide Viewer.app)
 #   GLIDE_HOST_ARCHS="arm64 x86_64"  universal binary, as for the host (default: this machine's)
+#   GLIDE_SKIP_BUILD=1            reuse the glide-viewer binaries in mac/.build when present (release.sh
+#                                 sets it after tools/make-host-app.sh has just built them)
 #   GLIDE_SIGN_ID, GLIDE_HARDENED_RUNTIME, GLIDE_SIGN_KEYCHAIN: see tools/mac-sign.sh
 #   GLIDE_BUILD_COMMIT=SHA        commit recorded in Info.plist (default: git rev-parse HEAD)
 set -euo pipefail
@@ -23,13 +25,19 @@ fi
 
 BINS=()
 if [[ -z "${GLIDE_HOST_ARCHS:-}" ]]; then
-  (cd "$ROOT/mac" && swift build -c release --build-system native --product glide-viewer >/dev/null)
-  BINS+=("$ROOT/mac/.build/release/glide-viewer")
+  viewer_bin="$ROOT/mac/.build/release/glide-viewer"
+  if [[ "${GLIDE_SKIP_BUILD:-0}" != 1 || ! -x "$viewer_bin" ]]; then
+    (cd "$ROOT/mac" && swift build -c release --build-system native --product glide-viewer >/dev/null)
+  fi
+  BINS+=("$viewer_bin")
 else
   for arch in $GLIDE_HOST_ARCHS; do
-    (cd "$ROOT/mac" && swift build -c release --build-system native --product glide-viewer \
-      --triple "$arch-apple-macosx14.0" >/dev/null)
-    BINS+=("$ROOT/mac/.build/$arch-apple-macosx/release/glide-viewer")
+    viewer_bin="$ROOT/mac/.build/$arch-apple-macosx/release/glide-viewer"
+    if [[ "${GLIDE_SKIP_BUILD:-0}" != 1 || ! -x "$viewer_bin" ]]; then
+      (cd "$ROOT/mac" && swift build -c release --build-system native --product glide-viewer \
+        --triple "$arch-apple-macosx14.0" >/dev/null)
+    fi
+    BINS+=("$viewer_bin")
   done
 fi
 rm -rf "$OUT"
