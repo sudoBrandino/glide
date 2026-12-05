@@ -23,6 +23,13 @@ public enum Quarantine {
         return setxattr(path, attribute, v, v.count, 0, XATTR_NOFOLLOW) == 0
     }
 
+    /// Marks an open file (before it is renamed into place, so it is never visible unmarked).
+    @discardableResult
+    public static func mark(fd: Int32, agent: String = "Glide") -> Bool {
+        let v = Array(value(agent: agent).utf8)
+        return fsetxattr(fd, attribute, v, v.count, 0, 0) == 0
+    }
+
     public static func read(_ path: String) -> String? {
         var buf = [UInt8](repeating: 0, count: 256)
         let n = getxattr(path, attribute, &buf, buf.count, 0, XATTR_NOFOLLOW)
@@ -45,6 +52,9 @@ public final class FileIncoming {
     let rel: [[String]]
     var tops: [String: String] = [:]
     var fd: Int32 = -1
+    /// The open temp file's folder (O_DIRECTORY | O_NOFOLLOW) and name in it. `tmp` is set only
+    /// once the file was created by us, so cleanup never removes anyone else's file.
+    var dirFD: Int32 = -1
     var tmp = ""
     var dir = ""
     var written: UInt64 = 0
@@ -55,11 +65,37 @@ public final class FileIncoming {
     /// Top-level items created (files and folders), in order.
     public private(set) var saved: [URL] = []
     var mark: (String) -> Void
+    /// Quarantines a received file through its descriptor, before it is renamed into place.
+    var markFile: (Int32) -> Void = { Quarantine.mark(fd: $0) }
+    /// The random part of temp names (test hook).
+    public var tempToken: () -> UInt64 = { UInt64.random(in: .min ... .max) }
 
     public init(id: UInt32, root: URL, entries: [FileEntry], rel: [[String]], mark: @escaping (String) -> Void = { Quarantine.mark($0) }) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         self.id = id; self.root = root; self.entries = entries; self.rel = rel; self.mark = mark
         total = entries.reduce(0) { $0 + $1.size }
+        Self.sweepStaleTemps(in: root)
+    }
+
+    /// Temp files are `.glide-<id>-<index>-<random>.part` in the file's final folder.
+    static let tempPrefix = ".glide-", tempSuffix = ".part"
+    /// A temp file untouched this long belongs to a transfer that died (crash, power loss): live
+    /// transfers write continuously and time out after 60–120 s without progress.
+    static let staleTempAge: TimeInterval = 3600
+
+    /// Removes stale temp files left directly in `root` (subfolders of a transfer are always
+    /// new). Only regular files with our name pattern that nobody wrote to for an hour.
+    static func sweepStaleTemps(in root: URL, now: Date = Date()) {
+        let dfd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dfd >= 0 else { return }
+        defer { Darwin.close(dfd) }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return }
+        for name in names where name.hasPrefix(tempPrefix) && name.hasSuffix(tempSuffix) {
+            var st = stat()
+            guard fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            let mtime = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1e9
+            if now.timeIntervalSince1970 - mtime >= staleTempAge { _ = unlinkat(dfd, name, 0) }
+        }
     }
 
     deinit { abort() }
@@ -102,12 +138,28 @@ public final class FileIncoming {
     }
 
     func open(_ index: Int) throws {
+        closeFiles()
         dir = try dirFor(index)
-        tmp = dir + "/" + String(format: ".glide-%08x-%d.part", id, index)
-        fd = Darwin.open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
-        if fd < 0 { throw errnoText("cannot create file") }
+        dirFD = Darwin.open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if dirFD < 0 { throw errnoText("cannot open folder") }
+        // Random bits: a leftover or someone else's file never collides with ours for long.
+        for _ in 0 ..< 8 {
+            let name = String(format: "%@%08x-%d-%016llx%@", Self.tempPrefix, id, index, tempToken(), Self.tempSuffix)
+            let f = openat(dirFD, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+            if f >= 0 { fd = f; tmp = name; break }
+            if errno != EEXIST { throw errnoText("cannot create file") }
+        }
+        if fd < 0 { throw FileFailure(FileStatus.io, "cannot create file: no free temporary name") }
         written = 0
         hash = SHA256()
+    }
+
+    /// Closes the temp file and folder, removing the temp file if it is still ours.
+    func closeFiles() {
+        if fd >= 0 { Darwin.close(fd); fd = -1 }
+        if !tmp.isEmpty, dirFD >= 0 { _ = unlinkat(dirFD, tmp, 0) }
+        tmp = ""
+        if dirFD >= 0 { Darwin.close(dirFD); dirFD = -1 }
     }
 
     func checkIndex(_ index: UInt32) throws {
@@ -143,7 +195,7 @@ public final class FileIncoming {
         if fd < 0 { try open(Int(index)) }  // empty file
         let e = entries[Int(index)]
         let digest = Data(hash.finalize())
-        defer { if fd >= 0 { Darwin.close(fd); fd = -1 }; if !tmp.isEmpty { unlink(tmp); tmp = "" } }
+        defer { closeFiles() }
         guard written == e.size, digest == sha256 else {
             throw FileFailure(FileStatus.verify, "'\(e.path)' does not match its SHA-256 / size")
         }
@@ -151,15 +203,24 @@ public final class FileIncoming {
             var tv = [timeval(tv_sec: t.sec, tv_usec: t.usec), timeval(tv_sec: t.sec, tv_usec: t.usec)]
             _ = futimes(fd, &tv)
         }
+        markFile(fd)
+        var before = stat()
+        if fstat(fd, &before) != 0 { throw errnoText("cannot save file") }
         Darwin.close(fd); fd = -1
-        mark(tmp)
         let name = rel[Int(index)].last!
         var n = 1
         while true {
-            let cand = dir + "/" + FileNames.withSuffix(name, n, isDir: false)
-            if renamex_np(tmp, cand, UInt32(RENAME_EXCL)) == 0 {
+            let candName = FileNames.withSuffix(name, n, isDir: false)
+            if renameatx_np(dirFD, tmp, dirFD, candName, UInt32(RENAME_EXCL)) == 0 {
                 tmp = ""
-                let url = URL(fileURLWithPath: cand)
+                // What now sits at the final name must be the file we wrote and verified.
+                var after = stat()
+                guard fstatat(dirFD, candName, &after, AT_SYMLINK_NOFOLLOW) == 0,
+                      after.st_dev == before.st_dev, after.st_ino == before.st_ino else {
+                    _ = unlinkat(dirFD, candName, 0)
+                    throw FileFailure(FileStatus.io, "'\(e.path)' was replaced while being saved")
+                }
+                let url = URL(fileURLWithPath: dir + "/" + candName)
                 if rel[Int(index)].count == 1 { saved.append(url) }
                 next += 1
                 return url
@@ -179,10 +240,7 @@ public final class FileIncoming {
     }
 
     /// Stop: delete the partial file (completed files stay).
-    public func abort() {
-        if fd >= 0 { Darwin.close(fd); fd = -1 }
-        if !tmp.isEmpty { unlink(tmp); tmp = "" }
-    }
+    public func abort() { closeFiles() }
 }
 
 public struct FileSource {
@@ -470,7 +528,7 @@ public final class FileTransferEngine: @unchecked Sendable {
             guard let o = out, o.id == id, phase == .offered else { return }
             if st == FileStatus.ok {
                 phase = .sending
-                outTimer?.cancel()
+                armStallTimeout()
                 onEvent(.started(incoming: false, files: o.fileCount, bytes: o.total))
                 pump()
             } else {
@@ -478,7 +536,9 @@ public final class FileTransferEngine: @unchecked Sendable {
             }
         case let .ack(id, n):
             guard let o = out, o.id == id else { return }
+            let before = acked
             acked = max(acked, min(n, o.total))
+            if acked > before, phase == .sending { armStallTimeout() }
             publishProgress()
             pump()
         case let .done(id, _):
@@ -567,6 +627,25 @@ public final class FileTransferEngine: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + s, execute: w)
     }
 
+    /// While sending: fails the transfer when the receiver acknowledges nothing for
+    /// `stallTimeout` while data is outstanding. Re-armed on every acknowledgement that makes
+    /// progress and every chunk sent; a pause on our side (video backlog, nothing unacknowledged)
+    /// just re-arms.
+    public var stallTimeout: Double = 60
+
+    func armStallTimeout() {
+        outTimer?.cancel()
+        let id = out?.id
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, let o = self.out, o.id == id, self.phase == .sending else { return }
+            if o.sent <= self.acked { self.armStallTimeout(); return }
+            self.send(.cancel(id: o.id, reason: FileStatus.cancelled, detail: "timed out"), false)
+            self.finishOut(.failed("File transfer timed out (the viewer stopped acknowledging)"))
+        }
+        outTimer = w
+        queue.asyncAfter(deadline: .now() + stallTimeout, execute: w)
+    }
+
     func finishOut(_ e: Event) {
         outTimer?.cancel(); outTimer = nil
         out = nil
@@ -594,6 +673,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                     return
                 }
                 if case .chunk = m { send(m, true) } else { send(m, false) }
+                armStallTimeout()
             } catch {
                 let f = error as? FileFailure ?? FileFailure(FileStatus.io, "\(error)")
                 send(.cancel(id: o.id, reason: f.status, detail: f.detail), false)
