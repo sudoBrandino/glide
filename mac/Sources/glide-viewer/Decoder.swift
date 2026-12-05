@@ -26,8 +26,17 @@ final class VideoDecoder: @unchecked Sendable {
         }
     }
 
+    /// At most this many frames wait for the decode queue; past that `decode` blocks its caller
+    /// (the network queue), so a slow decoder still pushes back on TCP instead of queueing
+    /// without bound.
+    static let maxQueuedFrames = 8
+    private let slots = DispatchSemaphore(value: VideoDecoder.maxQueuedFrames)
+
     func decode(_ annexB: Data) {
+        let slots = self.slots
+        slots.wait()
         decodeQueue.async { [weak self] in
+            defer { slots.signal() }
             self?.decodeOnQueue(annexB)
         }
     }
