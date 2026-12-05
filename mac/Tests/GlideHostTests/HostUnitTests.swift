@@ -103,9 +103,9 @@ import Testing
 @Suite struct EncoderCompletionTests {
     final class Calls: @unchecked Sendable {
         let lock = NSLock()
-        var results: [Data?] = []
-        func add(_ d: Data?) { lock.withLock { results.append(d) } }
-        var snapshot: [Data?] { lock.withLock { results } }
+        var results: [VideoEncoder.Result] = []
+        func add(_ r: VideoEncoder.Result) { lock.withLock { results.append(r) } }
+        var snapshot: [VideoEncoder.Result] { lock.withLock { results } }
     }
 
     static func pixelBuffer(_ w: Int, _ h: Int) -> CVPixelBuffer {
@@ -119,20 +119,22 @@ import Testing
         guard let enc = try? VideoEncoder(.init(width: 256, height: 256, codec: .hevc, chroma: .yuv420, fps: 30, bitrate: 1_000_000)) else { return }
         enc.invalidate()
         let calls = Calls()
-        enc.encode(Self.pixelBuffer(256, 256), pts: CMTime(value: 1, timescale: 30)) { d, _, _, _ in calls.add(d) }
+        enc.encode(Self.pixelBuffer(256, 256), pts: CMTime(value: 1, timescale: 30)) { r, _, _ in calls.add(r) }
         #expect(calls.snapshot.count == 1)
-        #expect(calls.snapshot.first! == nil)
+        if case .dropped = calls.snapshot.first! {} else { Issue.record("expected .dropped, got \(calls.snapshot)") }
     }
 
     @Test func encodedFrameCompletesOnceWithData() async throws {
         guard let enc = try? VideoEncoder(.init(width: 256, height: 256, codec: .hevc, chroma: .yuv420, fps: 30, bitrate: 1_000_000)) else { return }
         let calls = Calls()
-        enc.encode(Self.pixelBuffer(256, 256), pts: CMTime(value: 1, timescale: 30)) { d, _, _, _ in calls.add(d) }
+        enc.encode(Self.pixelBuffer(256, 256), pts: CMTime(value: 1, timescale: 30)) { r, _, _ in calls.add(r) }
         for _ in 0..<200 where calls.snapshot.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
         try await Task.sleep(nanoseconds: 50_000_000)  // a second call would land by now
         enc.invalidate()
         #expect(calls.snapshot.count == 1)
-        #expect((calls.snapshot.first ?? nil)?.isEmpty == false)
+        guard case let .frame(data, key)? = calls.snapshot.first else { Issue.record("expected a frame, got \(calls.snapshot)"); return }
+        #expect(!data.isEmpty)
+        #expect(key)  // the first frame is forced to a keyframe
     }
 
     @Test func onceFlag() {

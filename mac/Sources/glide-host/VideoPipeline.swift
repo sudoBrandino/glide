@@ -88,6 +88,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var nextIsRefresh = false
     private var lastNewFrameAt: UInt64 = 0
     private var lastBaseCaptureUs: UInt64 = 0
+    /// Capture time of the newest buffer handed to the base encoder.
+    private var lastSubmittedUs: UInt64 = 0
     /// Changes not yet delivered on the base layer: (capture time, rects or nil = full frame).
     /// Consumed by the encoded frame whose capture is at least as new (rects attach at send time,
     /// so the pixel diff runs in parallel with the hardware encode).
@@ -381,7 +383,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         queue.async {
             self.encoder?.requestKeyframe()
             self.dirty = true
-            self.dirtySinceSharp = true  // resend the sharp layer too
+            // The keyframe replaces the whole canvas: resend the sharp layer once it settles.
+            self.dirtySinceSharp = true
+            self.significantSinceSharp = true
             self.pump()
             self.scheduleIdleTimerIfNeeded()
         }
@@ -482,6 +486,13 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private func emitEncodedFrame(_ item: PendingEncoded) {
         let r = item.isRefresh ? nil : takeRects(upTo: item.captureUs, keyframe: item.keyframe)
         if let r { stats.rectFrames += 1; stats.rectCount += r.count }
+        if hybrid, r == nil {
+            // A full update (keyframe, or too many / too large rects) replaces the whole canvas,
+            // sharp pixels included: sharpen again once the screen settles.
+            lastSignificantAt = hostTimeMicros()
+            significantSinceSharp = true
+            dirtySinceSharp = true
+        }
         onFrame?(Frame(data: item.data, keyframe: item.keyframe, captureUs: item.captureUs, refresh: item.isRefresh, sharp: false, rects: r,
                        callbackUs: item.callbackUs, submitUs: item.submitUs, encodedUs: item.encodedUs))
     }
@@ -528,7 +539,11 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private func takeRects(upTo: UInt64, keyframe: Bool) -> [FrameRect]? {
         let taken = pendingChanges.filter { $0.us <= upTo }
         pendingChanges.removeAll { $0.us <= upTo }
-        if keyframe || !hybrid || taken.isEmpty || taken.contains(where: { $0.rects == nil }) { return nil }
+        if keyframe || !hybrid || taken.contains(where: { $0.rects == nil }) { return nil }
+        // Nothing changed since the last frame sent (e.g. a re-encode of a buffer whose changes an
+        // earlier frame already carried): decode only (§3.1 bit3 with n = 0). A full update here
+        // would paste 4:2:0 over the sharp layer.
+        if taken.isEmpty { return [] }
         let W = frameSize.width, H = frameSize.height
         let pad: CGFloat = 8, align: CGFloat = 16
         var out: [CGRect] = []
@@ -563,6 +578,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let isRefresh = nextIsRefresh
         let gen = sessionGen
         let forcedKey = enc.keyframePending
+        lastSubmittedUs = f.us
         encoding += 1
         // Encoder PTS: strictly increasing even when re-encoding the same buffer (see wallclockPts).
         let submitUs = hostTimeMicros()
@@ -570,18 +586,19 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         basePtsIndex += 1
         let encPts = wallclockPts ? CMTime(value: CMTimeValue(submitUs), timescale: 1_000_000)
                                   : CMTime(value: basePtsIndex, timescale: CMTimeScale(max(1, ptsFps)))
-        enc.encode(f.pb, pts: encPts) { [weak self] data, key, _, ms in
+        enc.encode(f.pb, pts: encPts) { [weak self] result, _, ms in
             let encodedUs = hostTimeMicros()
             guard let self else { return }
             self.queue.async {
                 // A completion from an earlier start: teardown already reset `encoding`.
                 guard self.running, self.sessionGen == gen else { return }
                 self.encoding -= 1
-                guard let data else {
-                    // Nothing came out (encoder error / real-time drop): re-encode the latest
-                    // buffer, its changes are still pending. Via the idle timer, not pump(), so an
-                    // encoder that keeps failing can't spin. A lost forced keyframe is re-requested.
-                    if forcedKey { self.encoder?.requestKeyframe() }
+                guard case let .frame(data, key) = result else {
+                    // Nothing delivered: re-encode the latest buffer (this frame's changes are still
+                    // pending). Via the idle timer, not pump(), so an encoder that keeps failing
+                    // can't spin. A frame that may have entered the reference chain (`lost`), or a
+                    // dropped forced keyframe, needs a keyframe next.
+                    if case .lost = result { self.encoder?.requestKeyframe() } else if forcedKey { self.encoder?.requestKeyframe() }
                     self.dirty = true
                     self.scheduleIdleTimerIfNeeded()
                     return
@@ -690,14 +707,15 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         sharpPtsIndex += 1
         let submitUs = hostTimeMicros()
         let encPts = wallclockPts ? CMTime(value: CMTimeValue(submitUs), timescale: 1_000_000) : CMTime(value: sharpPtsIndex, timescale: 5)
-        senc.encode(pb, pts: encPts) { [weak self] data, key, _, ms in
+        senc.encode(pb, pts: encPts) { [weak self] result, _, ms in
             let encodedUs = hostTimeMicros()
             guard let self else { return }
             self.queue.async {
                 guard self.running, self.sessionGen == gen else { return }
                 self.sharpEncoding = false
                 self.stats.sharpMs.append(ms)
-                guard let data, key else {
+                // Failed or not an IDR (each sharp frame is standalone): not sent, re-armed.
+                guard case let .frame(data, key) = result, key else {
                     self.stats.sharpDropped += 1
                     self.dirtySinceSharp = true
                     if wasSig { self.significantSinceSharp = true }
@@ -715,8 +733,12 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                     self.pendingChanges.append((cur.us, self.fullDuringSharp ? nil : self.rectsDuringSharp))
                     self.rectsDuringSharp = []
                     self.fullDuringSharp = false
-                    self.dirty = true
-                    self.pump()
+                    // If `latest` itself is being encoded right now, that frame goes out after this
+                    // sharp frame and carries the patch; another encode of it would be redundant.
+                    if !(self.encoding > 0 && self.lastSubmittedUs == cur.us) {
+                        self.dirty = true
+                        self.pump()
+                    }
                 }
                 self.scheduleIdleTimerIfNeeded()
             }

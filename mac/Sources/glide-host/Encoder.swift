@@ -14,11 +14,25 @@ final class VideoEncoder {
         var bitrate: Int  // bits/s
     }
 
+    enum Result {
+        /// An access unit (Annex-B, parameter sets prepended on keyframes).
+        case frame(Data, keyframe: Bool)
+        /// Nothing entered the reference chain: VideoToolbox dropped the frame (real-time mode),
+        /// the submit failed (the next frame is forced to a keyframe already), or the session is
+        /// invalidated. The next frame can follow normally.
+        case dropped
+        /// The frame may have been encoded but can't be delivered (encoder error, data not ready,
+        /// malformed output): the encoder's reference chain is now ahead of the viewer, so the
+        /// caller must request a keyframe.
+        case lost
+
+        var data: Data? { if case let .frame(d, _) = self { return d }; return nil }
+    }
+
     /// Called exactly once per `encode` call, on a VideoToolbox thread (or synchronously from
-    /// `encode` when the frame could not be submitted). `annexB` is nil when no access unit came
-    /// out: an encoder error, a frame VideoToolbox dropped (real-time mode), a failed submit, or an
-    /// invalidated session. Callers that count frames in flight must treat nil as completion.
-    typealias Output = (_ annexB: Data?, _ keyframe: Bool, _ pts: CMTime, _ encodeMs: Double) -> Void
+    /// `encode` when the frame could not be submitted). Callers that count frames in flight must
+    /// treat every result as completion.
+    typealias Output = (_ result: Result, _ pts: CMTime, _ encodeMs: Double) -> Void
 
     let settings: Settings
     private var session: VTCompressionSession?
@@ -85,30 +99,32 @@ final class VideoEncoder {
         // VideoToolbox may or may not call the handler when EncodeFrame fails synchronously; the
         // guard makes the completion exactly-once either way.
         let once = OnceFlag()
-        let complete: Output = { data, key, pts, ms in if once.claim() { output(data, key, pts, ms) } }
-        guard let session else { complete(nil, false, pts, 0); return }
+        let complete: Output = { r, pts, ms in if once.claim() { output(r, pts, ms) } }
+        guard let session else { complete(.dropped, pts, 0); return }
         let props: CFDictionary? = forceKey ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         forceKey = false
         let t0 = CACurrentMediaTimeCompat()
         let codec = settings.codec
         let st = VTCompressionSessionEncodeFrame(session, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid,
-                                                 frameProperties: props, infoFlagsOut: nil) { status, _, sb in
+                                                 frameProperties: props, infoFlagsOut: nil) { status, flags, sb in
             let ms = (CACurrentMediaTimeCompat() - t0) * 1000
+            if status == noErr && (sb == nil || flags.contains(.frameDropped)) { complete(.dropped, pts, ms); return }
             guard status == noErr, let sb, CMSampleBufferDataIsReady(sb) else {
-                if status != noErr { log("encoder: frame error \(status)") }
-                complete(nil, false, pts, ms)
+                log("encoder: frame error \(status)\(status == noErr ? " (data not ready)" : "")")
+                complete(.lost, pts, ms)
                 return
             }
             if let (data, key) = VideoEncoder.annexB(sb, codec: codec) {
-                complete(data, key, pts, ms)
+                complete(.frame(data, keyframe: key), pts, ms)
             } else {
-                complete(nil, false, pts, ms)
+                log("encoder: malformed encoder output, dropping the frame")
+                complete(.lost, pts, ms)
             }
         }
         if st != noErr {
             log("encoder: EncodeFrame failed \(st)")
             forceKey = true
-            complete(nil, false, pts, (CACurrentMediaTimeCompat() - t0) * 1000)
+            complete(.dropped, pts, (CACurrentMediaTimeCompat() - t0) * 1000)
         }
     }
 
