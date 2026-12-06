@@ -626,11 +626,11 @@ fn main() -> ExitCode {
             quit: Box::new(move || {
                 log("quitting");
                 if let Some(c) = &k4 {
-                    c.end_session();
-                    c.stop();
+                    // Ends the managed session and sends queued audit events (bounded).
+                    c.shutdown(Duration::from_secs(2));
                 }
                 slot2.stop_current();
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(300));
                 std::process::exit(0);
             }),
         });
@@ -688,8 +688,7 @@ fn main() -> ExitCode {
             },
             "quit" | "exit" => {
                 if let Some(c) = &cloud {
-                    c.end_session();
-                    c.stop();
+                    c.shutdown(Duration::from_secs(2));
                 }
                 slot.stop_current();
                 std::thread::sleep(Duration::from_millis(300));

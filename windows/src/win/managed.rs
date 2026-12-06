@@ -132,6 +132,15 @@ pub fn keyboard_control() -> bool {
     STATE.lock().unwrap().active.as_ref().is_none_or(|a| a.permissions.effective().control)
 }
 
+/// The app is quitting: end a running managed session at the cloud and send queued audit events
+/// (at most `wait`).
+pub fn shutdown(wait: Duration) {
+    if let Some(a) = AGENT.get() {
+        let sid = STATE.lock().unwrap().active.take().map(|s| s.session_id);
+        a.shutdown(sid.as_deref(), wait);
+    }
+}
+
 /// The managed session ended; `by_user` = this viewer's user ended it.
 pub fn ended(session_id: &str, by_user: bool) {
     if let Some(a) = AGENT.get() {

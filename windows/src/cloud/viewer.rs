@@ -556,6 +556,28 @@ impl ViewerAgent {
         self.stop.stop();
         self.link.close();
     }
+
+    /// Quitting: end `active` (a managed session still running) at the cloud as ended by this
+    /// viewer's user, send the queued audit events, then stop; at most `wait` in all.
+    pub fn shutdown(self: &Arc<Self>, active: Option<&str>, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        if let Some(c) = self.client() {
+            if let Some(sid) = active {
+                self.audit.local_end(sid, false);
+                let (me, c2, sid) = (self.clone(), c.clone(), sid.to_string());
+                let (tx, rx) = std::sync::mpsc::channel();
+                thread::spawn(move || {
+                    me.end_session(&c2, &sid);
+                    let _ = tx.send(());
+                });
+                let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+            if !self.audit.flush_bounded(&c, deadline.saturating_duration_since(Instant::now())) {
+                log(&format!("cloud: quitting with {} audit events not sent", self.audit.len()));
+            }
+        }
+        self.stop();
+    }
 }
 
 /// Row id prefix of organization hosts in the Connections window.

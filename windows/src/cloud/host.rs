@@ -195,6 +195,24 @@ impl HostCloud {
             a.link.close();
         }
     }
+
+    /// Quitting: end a managed session as ended by the host user, let its thread report
+    /// `session_state ended`, send the queued audit events, then stop. Waits at most `wait` in
+    /// all, so events from the last seconds (a transfer just before quitting) aren't lost and a
+    /// dead network can't hang the exit.
+    pub fn shutdown(&self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        if let Some(a) = self.agent.get().cloned() {
+            a.end_active_locally();
+            while a.active().is_some() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if !a.audit.flush_bounded(&a.client, deadline.saturating_duration_since(Instant::now())) {
+                log(&format!("cloud: quitting with {} audit events not sent", a.audit.len()));
+            }
+        }
+        self.stop();
+    }
 }
 
 /// Starts managed mode in the background: enroll (retrying), then the hub, heartbeat and audit.

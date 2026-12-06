@@ -585,10 +585,10 @@ fn main() -> ExitCode {
                 connect_label,
                 store,
             };
-            return match glide::win::app::run(
-                Connector { target, identity, pin_target, pin_fallback, hello, prefer_tailscale },
-                opts,
-            ) {
+            let r = glide::win::app::run(Connector { target, identity, pin_target, pin_fallback, hello, prefer_tailscale }, opts);
+            // Audit events from the last seconds must reach the organization's cloud.
+            glide::win::managed::shutdown(std::time::Duration::from_secs(2));
+            return match r {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");

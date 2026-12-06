@@ -113,6 +113,21 @@ impl AuditQueue {
         }
     }
 
+    /// `flush` on another thread, waiting at most `wait` (quitting: events from the last seconds
+    /// must reach the cloud, but a dead network must not hang the exit). True when everything
+    /// queued was sent in time.
+    pub fn flush_bounded(self: &std::sync::Arc<Self>, client: &CloudClient, wait: std::time::Duration) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (me, c) = (self.clone(), client.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(me.flush(&c).is_ok());
+        });
+        rx.recv_timeout(wait).unwrap_or(false)
+    }
+
     /// Sends everything queued. On a transport or server error the batch goes back (sent later);
     /// a 4xx (other than 401/429) drops it, since resending the same batch would fail again.
     pub fn flush(&self, client: &CloudClient) -> Result<usize, CloudError> {
@@ -142,6 +157,7 @@ mod tests {
     use super::*;
     use crate::cloud::client::fake::FakeHttp;
     use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn event_shapes() {
@@ -189,6 +205,19 @@ mod tests {
             q.local_end("s", true);
         }
         assert_eq!(q.len(), QUEUE_MAX);
+    }
+
+    #[test]
+    fn flush_bounded_sends_or_gives_up_in_time() {
+        let http = Arc::new(FakeHttp::default());
+        let c = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
+        let q = Arc::new(AuditQueue::default());
+        assert!(q.flush_bounded(&c, Duration::from_millis(10)), "nothing queued");
+        q.local_end("ses_1", true);
+        http.on("POST /v1/audit", 202, "");
+        assert!(q.flush_bounded(&c, Duration::from_secs(5)));
+        assert!(q.is_empty());
+        assert_eq!(http.count("POST /v1/audit"), 1);
     }
 
     #[test]
