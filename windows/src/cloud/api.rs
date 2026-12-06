@@ -178,7 +178,9 @@ pub struct ErrorBody {
 
 // ------------------------------------------------------------------ settings (§7)
 
-/// Effective org settings for a device.
+/// Effective org settings for a device. A key the cloud leaves out takes its §7 default, except
+/// `lan_mode` and `allow_local_pairing`: those stay off until the org says otherwise (fail closed,
+/// docs/ENTERPRISE.md §6.7). `Default` is that base, used only when nothing is known yet.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
@@ -195,8 +197,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            lan_mode: true,
-            allow_local_pairing: true,
+            lan_mode: false,
+            allow_local_pairing: false,
             owner_access: true,
             user_session_hours: 12,
             session_max_minutes: 480,
@@ -207,9 +209,10 @@ impl Default for Settings {
     }
 }
 
-/// A hub `settings` frame (§6.4): the keys it carries replace the current ones; a key it leaves
-/// out keeps its current value (never the permissive §7 default: a partial frame must not turn
-/// LAN mode back on). With nothing known yet, the §7 defaults are the base.
+/// Settings as the cloud sends them (`hello`, a hub `settings` frame, the `/v1/enroll` answer):
+/// the keys it carries replace the current ones; a key it leaves out keeps its current value
+/// (never the permissive §7 default: a partial or empty object must not turn LAN mode back on).
+/// With nothing known yet, `Settings::default()` is the base (LAN mode and LAN pairing off).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(transparent)]
 pub struct SettingsUpdate(pub serde_json::Map<String, serde_json::Value>);
@@ -358,17 +361,19 @@ pub struct EnrollRequest {
     pub tags: Option<Vec<String>>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct EnrollResponse {
     pub device_id: String,
     pub device_token: String,
     #[serde(default)]
     pub org: Org,
+    /// Applied over what is known (nothing, for a first enrollment): see `SettingsUpdate`.
     #[serde(default)]
-    pub settings: Settings,
+    pub settings: SettingsUpdate,
 }
 
-/// `GET /v1/device`.
+/// `GET /v1/device`. Its `settings` are not read: the hub's `hello` and `settings` frames are the
+/// source (§6.7), so an answer racing a newer frame can't roll the settings back.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct DeviceInfo {
@@ -379,7 +384,6 @@ pub struct DeviceInfo {
     #[serde(deserialize_with = "de_display_list")]
     pub tags: Vec<String>,
     pub org: Org,
-    pub settings: Settings,
 }
 
 /// `POST /v1/device/heartbeat`.
@@ -604,8 +608,9 @@ pub enum ServerFrame {
     Hello {
         #[serde(default)]
         device_id: String,
+        /// Applied over the current settings, like a `settings` frame.
         #[serde(default)]
-        settings: Settings,
+        settings: SettingsUpdate,
         #[serde(default)]
         server_time: String,
     },
@@ -754,9 +759,10 @@ mod tests {
   "audit_retention_days": 365,
   "min_app_version": null
 }"#);
-        assert_eq!(s, Settings::default());
-        let s: Settings = serde_json::from_str(r#"{"lan_mode":false,"min_app_version":"0.4.0","extra":1}"#).unwrap();
-        assert!(!s.lan_mode && s.allow_local_pairing);
+        assert_eq!(s, Settings { lan_mode: true, allow_local_pairing: true, ..Settings::default() });
+        let s: Settings = serde_json::from_str(r#"{"lan_mode":true,"min_app_version":"0.4.0","extra":1}"#).unwrap();
+        assert!(s.lan_mode && !s.allow_local_pairing, "a key left out: LAN pairing stays off");
+        assert_eq!((s.owner_access, s.user_session_hours), (true, 12), "other keys: the §7 defaults");
         assert_eq!(s.min_app_version.as_deref(), Some("0.4.0"));
     }
 
@@ -778,7 +784,29 @@ mod tests {
             json!({"enrollment_token":"enr_tok","kind":"host","public_key":"ab".repeat(32),"name":"GAMING-PC","platform":"windows","os_version":"10.0.26100","app_version":"0.3.1"})
         );
         let r: EnrollResponse = rt(r#"{"device_id":"dev_01","device_token":"gd_x","org":{"id":"org_1","slug":"acme","name":"Acme"},"settings":{"lan_mode":false}}"#);
-        assert_eq!((r.org.slug.as_str(), r.settings.lan_mode, r.settings.user_session_hours), ("acme", false, 12));
+        let st = r.settings.apply(None).unwrap();
+        assert_eq!((r.org.slug.as_str(), st.lan_mode, st.user_session_hours), ("acme", false, 12));
+    }
+
+    #[test]
+    fn missing_settings_fail_closed() {
+        // No `settings`, or an empty object, with nothing known: LAN mode and pairing stay off.
+        let r: EnrollResponse = rt(r#"{"device_id":"dev_01","device_token":"gd_x"}"#);
+        let st = r.settings.apply(None).unwrap();
+        assert!(!st.lan_mode && !st.allow_local_pairing);
+        let f: ServerFrame = serde_json::from_str(r#"{"type":"hello","device_id":"dev_1"}"#).unwrap();
+        let ServerFrame::Hello { settings: u, .. } = f else { panic!() };
+        let st = u.apply(None).unwrap();
+        assert!(!st.lan_mode && !st.allow_local_pairing);
+        // A partial hello over known settings: only the keys it carries change.
+        let cur = Settings { lan_mode: true, allow_local_pairing: true, min_app_version: Some("0.4.0".into()), ..Settings::default() };
+        let f: ServerFrame = serde_json::from_str(r#"{"type":"hello","settings":{"allow_local_pairing":false}}"#).unwrap();
+        let ServerFrame::Hello { settings: u, .. } = f else { panic!() };
+        let st = u.apply(Some(&cur)).unwrap();
+        assert!(st.lan_mode && !st.allow_local_pairing);
+        assert_eq!(st.min_app_version.as_deref(), Some("0.4.0"));
+        // A hello without settings keeps what is known.
+        assert_eq!(SettingsUpdate::default().apply(Some(&cur)).unwrap(), cur);
     }
 
     #[test]
@@ -815,7 +843,7 @@ mod tests {
     #[test]
     fn hub_frames() {
         let f: ServerFrame = serde_json::from_str(r#"{"type":"hello","device_id":"dev_1","settings":{"lan_mode":false},"server_time":"2026-11-25T10:00:00Z"}"#).unwrap();
-        assert!(matches!(f, ServerFrame::Hello { ref settings, .. } if !settings.lan_mode));
+        assert!(matches!(f, ServerFrame::Hello { ref settings, .. } if !settings.apply(None).unwrap().lan_mode));
         let f: ServerFrame = serde_json::from_str(
             r#"{"type":"session_offer","session_id":"ses_1","viewer":{"device_id":"dev_v","name":"PC","public_key":"aa"},"user":{"id":"usr_1","email":"a@example.com","name":"A"},"permissions":{"control":true,"clipboard":"both","files":"both","audio":true},"approval":"required","relay_url":"wss://c/v1/relay/ses_1","ticket":"t.s","expires_at":"2026-11-25T10:02:00Z"}"#,
         )
@@ -833,7 +861,7 @@ mod tests {
         match f {
             ServerFrame::Settings { settings: u } => {
                 let s = u.apply(None).unwrap();
-                assert!(!s.allow_local_pairing && s.lan_mode, "nothing known: §7 defaults for the rest");
+                assert!(!s.allow_local_pairing && !s.lan_mode, "nothing known: LAN mode stays off (§6.7)");
                 // A partial frame keeps the keys it leaves out (never the permissive defaults).
                 let cur = Settings { lan_mode: false, min_app_version: Some("0.4.0".into()), ..Settings::default() };
                 let s = u.apply(Some(&cur)).unwrap();

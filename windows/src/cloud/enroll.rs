@@ -113,7 +113,9 @@ pub fn ensure(managed: &ManagedConfig, store: &Store, client: &CloudClient, fact
         device_token: r.device_token,
         enrolled_at: crate::config::rfc3339_utc(std::time::SystemTime::now()),
         org_name: r.org.name,
-        settings: Some(r.settings),
+        // Over nothing known: keys left out keep LAN mode off (§6.7). A wrong type: no settings
+        // until the hub's `hello` (LAN stays off meanwhile).
+        settings: r.settings.apply(None).inspect_err(|err| crate::host::log(&format!("cloud: enrollment settings ignored: {err}"))).ok(),
         ..Default::default()
     };
     if !e.plausible() {
@@ -197,6 +199,26 @@ mod tests {
     }
 
     const OK: &str = r#"{"device_id":"dev_1","device_token":"gd_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","org":{"id":"org_1","slug":"acme","name":"Acme"},"settings":{"lan_mode":false}}"#;
+
+    #[test]
+    fn enrollment_without_settings_keeps_lan_off() {
+        for body in [
+            r#"{"device_id":"dev_1","device_token":"gd_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","org":{"id":"org_1","slug":"acme","name":"Acme"}}"#,
+            r#"{"device_id":"dev_1","device_token":"gd_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","settings":{"owner_access":false}}"#,
+        ] {
+            let (http, client, store, m, f, dir) = setup(Some("enr_x"));
+            http.on("POST /v1/enroll", 201, body);
+            let s = ensure(&m, &store, &client, &f).unwrap().settings.unwrap();
+            assert!(!s.lan_mode && !s.allow_local_pairing, "{body}");
+            assert!(!super::super::settings::lan_allowed(Some(&s), false));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // A wrong type: no settings until the hub's hello (LAN off meanwhile).
+        let (http, client, store, m, f, dir) = setup(Some("enr_x"));
+        http.on("POST /v1/enroll", 201, r#"{"device_id":"dev_1","device_token":"gd_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","settings":{"lan_mode":"yes"}}"#);
+        assert_eq!(ensure(&m, &store, &client, &f).unwrap().settings, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn enrolls_once_then_reuses() {

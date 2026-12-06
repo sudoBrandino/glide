@@ -52,6 +52,8 @@ struct State {
     revoked: bool,
     /// After revocation: the last org settings, still applied (§6.7).
     revoked_settings: Option<Settings>,
+    /// The hub's upgrade keeps getting a non-revocation 401 (`hub::REFUSED_AFTER` in a row).
+    refused: bool,
 }
 
 pub struct ViewerAgent {
@@ -258,9 +260,9 @@ impl ViewerAgent {
 
     /// The org line for the UI ("Acme — signed in as Ada (ada@example.com)").
     pub fn status_line(&self) -> String {
-        let (problem, revoked, enrolled) = {
+        let (problem, revoked, enrolled, refused) = {
             let st = self.state.lock().unwrap();
-            (st.problem.clone(), st.revoked, st.enrollment.is_some())
+            (st.problem.clone(), st.revoked, st.enrollment.is_some(), st.refused)
         };
         if revoked {
             return "This PC was removed from your organization's Glide Cloud.".into();
@@ -271,6 +273,9 @@ impl ViewerAgent {
         let org = self.org_name();
         if let Some(min) = self.settings().and_then(|s| s.min_app_version).filter(|m| !version_ok(app_version(), Some(m))) {
             return super::settings::update_required(&min);
+        }
+        if refused {
+            return format!("{org} — Glide Cloud refused this PC's credentials; retrying");
         }
         match self.signed_in() {
             Some(u) => format!("{org} — signed in as {}", u.label()),
@@ -628,17 +633,19 @@ struct ViewerHub(Arc<ViewerAgent>);
 impl HubHandler for ViewerHub {
     fn frame(&self, f: ServerFrame, _link: &HubLink) {
         match f {
-            ServerFrame::Hello { settings, .. } => self.0.apply_settings(settings),
-            // Keys the frame leaves out keep their current value (§6.4).
-            ServerFrame::Settings { settings: u } => match u.apply(self.0.settings().as_ref()) {
+            // Keys a frame leaves out keep their current value (§6.4, §6.7).
+            ServerFrame::Hello { settings: u, .. } | ServerFrame::Settings { settings: u } => match u.apply(self.0.settings().as_ref()) {
                 Ok(s) => self.0.apply_settings(s),
-                Err(e) => log(&format!("cloud: settings frame ignored: {e}")),
+                Err(e) => log(&format!("cloud: settings ignored: {e}")),
             },
             _ => {}
         }
     }
     fn connected(&self) {
         log("cloud: hub connected");
+        if std::mem::take(&mut self.0.state.lock().unwrap().refused) {
+            self.0.changed();
+        }
         // Refresh the device name, tags and org name (§6.7), off the hub thread.
         let me = self.0.clone();
         thread::spawn(move || me.refresh_device());
@@ -651,6 +658,11 @@ impl HubHandler for ViewerHub {
     }
     fn disconnected(&self, why: &str) {
         log(&format!("cloud: hub disconnected ({why})"));
+    }
+    fn credentials_refused(&self) {
+        log("cloud: Glide Cloud keeps refusing this device's token (401, not a revocation); still retrying");
+        self.0.state.lock().unwrap().refused = true;
+        self.0.changed();
     }
 }
 
@@ -709,9 +721,14 @@ mod tests {
         // No org settings known yet: fail closed (§6.7).
         assert!(!a.lan_allowed() && !a.local_pairing_allowed());
         a.apply_settings(Settings::default());
+        assert!(!a.lan_allowed() && !a.local_pairing_allowed(), "the base: LAN keys off");
+        a.apply_settings(Settings { lan_mode: true, allow_local_pairing: true, ..Settings::default() });
         assert!(a.lan_allowed() && a.local_pairing_allowed());
         a.apply_settings(Settings { lan_mode: false, ..Settings::default() });
         assert!(!a.lan_allowed() && !a.local_pairing_allowed());
+        ViewerHub(a.clone()).credentials_refused();
+        assert_eq!(a.status_line(), "Acme — Glide Cloud refused this PC's credentials; retrying");
+        a.state.lock().unwrap().refused = false;
         a.apply_settings(Settings { min_app_version: Some("999".into()), ..Settings::default() });
         assert!(a.status_line().starts_with("Update required"));
         assert!(a.connect("dev_h", "Studio", false, &|_| {}).err().unwrap().starts_with("Update required"));

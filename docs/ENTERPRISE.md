@@ -200,7 +200,7 @@ All with `Authorization: Bearer gd_…` unless noted; "user" = also needs `X-Gli
 | Method & path | Request → response |
 |---|---|
 | `POST /v1/enroll` | no bearer. `{enrollment_token, kind, public_key (64 hex), name, platform ("macos"\|"windows"), os_version, app_version, tags?}` → `201 {device_id, device_token, org:{id,slug,name}, settings}`. Errors: `400 invalid_request`, `401 invalid_enrollment_token` (unknown, expired, revoked or used up), `409 device_revoked`, `429 rate_limited` |
-| `GET /v1/device` | → `{device_id, kind, name, tags, org, settings}` |
+| `GET /v1/device` | → `{device_id, kind, name, tags, org, settings}`. Clients read the name, tags and org; they take settings only from `/v1/enroll` and the hub (§6.7) |
 | `POST /v1/device/heartbeat` | `{app_version, os_version, name?}` → `204` |
 | `POST /v1/audit` | `{events:[{type, ts, session_id?, detail}]}` (≤ 100) → `202`; only the client types of §9 |
 | `GET /v1/hub` | WebSocket upgrade → hub (§6.4) |
@@ -217,9 +217,15 @@ info (clients reject anything else); the client appends `?ticket=<ticket>`.
 
 Errors use the envelope `{"error":{"code","message"}}`. Once a device is revoked, every
 device-token call answers `401` with code `device_revoked`; that is the only `401` that means
-revocation. Any other `401` (no Glide envelope, a proxy or gateway, `unauthorized` on a user
-call) is not a revocation: clients treat it as transient (on a user call the user token is gone
-and the user is signed out) and confirm with `GET /v1/device`.
+revocation. Deleting a device in the console revokes it, so its token keeps answering
+`device_revoked`. A device token the service doesn't recognise at all (malformed, never issued,
+or from another deployment) answers `401` with code `invalid_device_token`. Any `401` other than
+`device_revoked` (that code, no Glide envelope, a proxy or gateway, `unauthorized` on a user
+call) is not a revocation: clients keep their credentials and retry with backoff (on a user call
+the user token is gone and the user is signed out) and confirm with `GET /v1/device`. After 3
+such confirmations in a row (`GET /v1/device` itself answering a non-revocation `401`), the app
+shows "credentials refused" instead of "offline" and keeps retrying; the next answer from the
+cloud clears it.
 
 ### 6.3 Session grant and permissions
 
@@ -269,7 +275,9 @@ declines by itself after 50 s.
 
 A `settings` frame's keys replace the current ones; a key it leaves out keeps its current value
 (never the §7 default, so a partial frame can't turn LAN mode back on). A key of the wrong type
-drops the frame. `hello`, `GET /v1/device` and `/v1/enroll` carry the full object.
+drops the frame. `hello` and `/v1/enroll` should carry the full object, but clients apply them
+the same way: keys left out keep their current value, and with nothing known yet `lan_mode` and
+`allow_local_pairing` stay off (§6.7). The `settings` in `GET /v1/device` are not applied.
 
 Clients reconnect with exponential backoff (1 s doubling to 60 s, ±20 % jitter). A `revoked`
 frame means the device is no longer enrolled. A `401` on the upgrade is retried with backoff;
@@ -331,10 +339,15 @@ So that the Mac and Windows apps behave the same and fail safe:
   parses as a loopback IP address (`127.0.0.0/8`, `::1`).
 - **Decoding.** Unknown fields are ignored. Missing optional or display fields take defaults (an
   offer without `user` is shown as "an organization user"). Missing permission fields mean the
-  most restrictive value; missing `approval` means `"required"`; missing settings in `hello`,
-  `/v1/device` and `/v1/enroll` mean the §7 defaults (in a `settings` frame they keep their
-  current value, §6.4). A frame or response missing a security field (`session_id`, a public key, `ticket`,
-  `relay_url`) is rejected, and an offer is then declined with reason `policy`.
+  most restrictive value; missing `approval` means `"required"`. Settings from `hello`,
+  `/v1/enroll` and `settings` frames are merged over the current ones (§6.4): a key left out
+  keeps its current value. With nothing known yet (a first enrollment, a lost enrollment file),
+  a missing key takes its §7 default except `lan_mode` and `allow_local_pairing`, which stay
+  off; an empty or missing `settings` object therefore never turns LAN mode on. `GET /v1/device`
+  settings are ignored, so a slow answer can't roll back a newer frame. A settings key of the
+  wrong type drops that object (an enrollment then has no settings until `hello`). A frame or
+  response missing a security field (`session_id`, a public key, `ticket`, `relay_url`) is
+  rejected, and an offer is then declined with reason `policy`.
 - **Offers.** A host declines an offer whose `expires_at` has passed (`timeout`), declines with
   `busy` without prompting while any session (LAN or managed) runs, and declines with `policy` if
   `relay_url` isn't `wss://<CloudURL host:port>/v1/relay/<session_id>`. The grant's lifetime
@@ -368,6 +381,15 @@ So that the Mac and Windows apps behave the same and fail safe:
   confirmed with `GET /v1/device` first), the app deletes its credentials but keeps a record
   `{cloud_url, revoked: true, settings}` and keeps applying those last settings, across restarts,
   until the managed `CloudURL` is removed or changes. A bare `401` never revokes.
+- **Cached settings (known limitation).** The last org settings are cached next to the
+  enrollment so they apply at launch before the cloud answers: on macOS in a plain JSON file
+  (`cloud-host.json` / `cloud-viewer.json`) in the user's Glide folder, on Windows
+  DPAPI-protected under the same user. A user (or a
+  process running as them) can edit that cache, for example to turn `lan_mode` back on until the
+  next `hello` replaces it, or for good while the cloud is unreachable. The cache is a
+  convenience for availability, not an enforcement boundary: `DisableLANMode` from MDM or Group
+  Policy is the control to use when LAN mode must stay off on a device the user administers.
+  Signing the settings (so a client can verify the cache came from the service) is future work.
 - **LAN settings at runtime.** When `lan_mode` becomes false, both apps stop listening and dialing
   on the LAN, end any LAN session at once, and refuse LAN connections at admission. When
   `allow_local_pairing` is false (or `lan_mode` is false), neither app starts or accepts a
@@ -384,12 +406,14 @@ So that the Mac and Windows apps behave the same and fail safe:
   by the local user (`session.local_end`); on quit, queued audit events are sent first, waiting
   at most 2 s.
 - **Refresh.** On each hub connection the app calls `GET /v1/device` to refresh its name, tags and
-  org name.
+  org name (not its settings: those come from `hello` on the same connection).
 - **View-only connect.** Both viewers offer "Connect" and "Connect (view only)".
 
 ## 7. Org settings (effective per device)
 
-Returned by `/v1/enroll`, `/v1/device` and the hub's `hello` and `settings` frames:
+Returned by `/v1/enroll`, `/v1/device` and the hub's `hello` and `settings` frames. These are the
+service's defaults for a new org; a client that is missing a key keeps its current value, and
+with nothing known keeps `lan_mode` and `allow_local_pairing` off (§6.7):
 
 ```json
 {

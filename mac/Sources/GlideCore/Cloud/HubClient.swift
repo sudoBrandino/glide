@@ -3,7 +3,7 @@ import Foundation
 /// What the hub tells the app (docs/ENTERPRISE.md §6.4).
 public enum HubEvent: Equatable, Sendable {
     /// `hello`: connected; the current org settings.
-    case connected(deviceId: String, settings: OrgSettings)
+    case connected(deviceId: String, settings: OrgSettingsUpdate)
     case offer(SessionOffer)
     /// An offer missing a security field (§6.7) whose `session_id` is known: decline with `policy`.
     case invalidOffer(sessionId: String, why: String)

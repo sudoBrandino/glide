@@ -226,11 +226,12 @@ func cloudWireTests() throws {
     }
     """#
     let st = try dec.decode(OrgSettings.self, from: Data(setJSON.utf8))
-    check(st == OrgSettings() && roundTrip(st), "wire: org settings (§7 example) = defaults")
+    check(st == OrgSettings(lanMode: true, allowLocalPairing: true) && roundTrip(st), "wire: org settings (§7 example)")
     let stEnc = String(decoding: try JSONEncoder.cloud.encode(st), as: UTF8.self)
     check(stEnc.contains(#""min_app_version":null"#) && stEnc.contains(#""lan_mode":true"#), "wire: settings encode with snake_case and explicit null")
     let partial = try dec.decode(OrgSettings.self, from: Data(#"{"lan_mode":false,"min_app_version":"0.5.0","new_field":[1]}"#.utf8))
-    check(!partial.lanMode && partial.allowLocalPairing && partial.minAppVersion == "0.5.0", "wire: partial settings take §7 defaults")
+    check(!partial.lanMode && !partial.allowLocalPairing && partial.ownerAccess && partial.minAppVersion == "0.5.0",
+          "wire: partial settings take §7 defaults, LAN keys off")
     check((try? dec.decode(OrgSettings.self, from: Data(#"{"lan_mode":"no"}"#.utf8))) == nil, "wire: a settings value of the wrong type is rejected")
 
     // §6.2 bodies (field names from the table).
@@ -243,7 +244,7 @@ func cloudWireTests() throws {
     check(enrollResp.deviceId == "dev_01" && enrollResp.org.name == "Example Corp" && enrollResp.deviceToken.hasPrefix("gd_") && roundTrip(enrollResp),
           "wire: enroll 201 response")
     let dev = try dec.decode(DeviceInfo.self, from: Data(#"{"device_id":"dev_01","kind":"viewer","name":"MacBook","tags":["a"],"org":{"id":"org_1","slug":"ex","name":"Ex"},"settings":{"lan_mode":false}}"#.utf8))
-    check(dev.kind == .viewer && dev.tags == ["a"] && !dev.settings.lanMode, "wire: GET /v1/device")
+    check(dev.kind == .viewer && dev.tags == ["a"], "wire: GET /v1/device")
     check(String(decoding: try JSONEncoder.cloud.encode(HeartbeatRequest(appVersion: "0.3.1", osVersion: "15.1.0")), as: UTF8.self)
           == #"{"app_version":"0.3.1","os_version":"15.1.0"}"#, "wire: heartbeat body")
     let audit = AuditBatch(events: [AuditEvent(type: "session.clipboard", ts: "2026-11-25T10:00:00Z", sessionId: "ses_1",
@@ -277,8 +278,9 @@ func cloudWireTests() throws {
     guard case let .sessionOffer(o) = try HubServerFrame.decode(offerJSON) else { check(false, "hub: session_offer"); return }
     check(o.sessionId == "ses_01" && o.viewer.publicKey == key && o.user.email == "ada@example.com" && o.approval == .required && o.permissions == .full,
           "hub: session_offer decodes")
-    check(try HubServerFrame.decode(#"{"type":"hello","device_id":"dev_1","settings":\#(setJSON),"server_time":"2026-11-25T10:00:00Z"}"#)
-          == .hello(deviceId: "dev_1", settings: OrgSettings(), serverTime: "2026-11-25T10:00:00Z"), "hub: hello")
+    if case let .hello(id, u, t) = try HubServerFrame.decode(#"{"type":"hello","device_id":"dev_1","settings":\#(setJSON),"server_time":"2026-11-25T10:00:00Z"}"#) {
+        check(try id == "dev_1" && t == "2026-11-25T10:00:00Z" && u.applied(to: nil) == OrgSettings(lanMode: true, allowLocalPairing: true), "hub: hello")
+    } else { check(false, "hub: hello") }
     check(try HubServerFrame.decode(#"{"type":"session_cancel","session_id":"ses_01","reason":"timeout"}"#) == .sessionCancel(sessionId: "ses_01", reason: "timeout"), "hub: session_cancel")
     if case let .settings(u) = try HubServerFrame.decode(#"{"type":"settings","settings":{"lan_mode":false}}"#) {
         check(try u.applied(to: nil) == OrgSettings(lanMode: false), "hub: settings")
@@ -312,13 +314,13 @@ func cloudWireTests() throws {
 // MARK: Policy (§7) and offers (§6.4)
 
 func cloudPolicyTests() {
-    let on = ManagedPolicy(settings: OrgSettings(), disableLANMode: false, appVersion: "0.3.1")
+    let on = ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: true), disableLANMode: false, appVersion: "0.3.1")
     check(on.lanAllowed && on.localPairingAllowed && !on.updateRequired, "policy: defaults allow LAN and pairing")
     let noLAN = ManagedPolicy(settings: OrgSettings(lanMode: false), disableLANMode: false, appVersion: "0.3.1")
     check(!noLAN.lanAllowed && !noLAN.localPairingAllowed, "policy: lan_mode false stops LAN (and so pairing)")
-    let noPair = ManagedPolicy(settings: OrgSettings(allowLocalPairing: false), disableLANMode: false, appVersion: "0.3.1")
+    let noPair = ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: false), disableLANMode: false, appVersion: "0.3.1")
     check(noPair.lanAllowed && !noPair.localPairingAllowed, "policy: allow_local_pairing false blocks only the pairing window")
-    check(!ManagedPolicy(settings: OrgSettings(), disableLANMode: true, appVersion: "0.3.1").lanAllowed
+    check(!ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: true), disableLANMode: true, appVersion: "0.3.1").lanAllowed
           && !ManagedPolicy(settings: nil, disableLANMode: true, appVersion: "0.3.1").lanAllowed,
           "policy: local DisableLANMode is stricter than the org, also unenrolled")
     check(ManagedPolicy(settings: nil, disableLANMode: false, appVersion: "0.3.1").lanAllowed, "policy: unmanaged = LAN as before")
@@ -329,7 +331,7 @@ func cloudPolicyTests() {
     let badURL = ManagedConfig.read(DictionarySource(["CloudURL": "ftp://g.example.com", "EnrollmentToken": "enr_x"]))
     check(badURL.cloudURL == nil && badURL.cloudURLInvalid && badURL.lanForcedOff && badURL.isManagedByPolicy && !badURL.disableLANMode
           && !ManagedPolicy(settings: nil, config: badURL, appVersion: "0.3.1").lanAllowed
-          && !ManagedPolicy(settings: OrgSettings(), config: badURL, appVersion: "0.3.1").lanAllowed,
+          && !ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: true), config: badURL, appVersion: "0.3.1").lanAllowed,
           "policy: an invalid CloudURL keeps LAN off")
     check(ManagedPolicy.lanOffReason(settings: nil, config: badURL, orgName: nil)?.contains("CloudURL") == true
           && ManagedPolicy.lanOffReason(settings: nil, disableLANMode: false, orgName: "Example", managed: true)?.contains("Example") == true,
@@ -565,9 +567,9 @@ func enrollmentStoreTests() throws {
     check(e.validUserToken() == nil, "enrollment: a user token whose expiry can't be read is not used")
     e.userTokenExpires = nil
     check(e.validUserToken() == nil, "enrollment: a user token without an expiry is not used")
-    check(!CloudDevice.plausible(EnrollResponse(deviceId: "dev_1", deviceToken: "", org: .unknown, settings: OrgSettings()))
-          && !CloudDevice.plausible(EnrollResponse(deviceId: "../x", deviceToken: "gd_tok", org: .unknown, settings: OrgSettings()))
-          && CloudDevice.plausible(EnrollResponse(deviceId: "dev_1", deviceToken: "gd_tok", org: .unknown, settings: OrgSettings())),
+    check(!CloudDevice.plausible(EnrollResponse(deviceId: "dev_1", deviceToken: "", org: .unknown))
+          && !CloudDevice.plausible(EnrollResponse(deviceId: "../x", deviceToken: "gd_tok", org: .unknown))
+          && CloudDevice.plausible(EnrollResponse(deviceId: "dev_1", deviceToken: "gd_tok", org: .unknown)),
           "enroll: the answer is checked before it is saved")
     chmod(host.url.path, 0o644)
     _ = try host.load()
@@ -643,7 +645,7 @@ func hubClientTests() {
     check(waitUntil { lock.withLock { sockets.count == 1 && sockets[0].started } }, "hub: connects on start")
     let s0 = lock.withLock { sockets[0] }
     s0.pushText(#"{"type":"hello","device_id":"dev_1","settings":{"lan_mode":false},"server_time":"2026-11-25T10:00:00Z"}"#)
-    check(waitUntil { lock.withLock { events.contains(.connected(deviceId: "dev_1", settings: OrgSettings(lanMode: false))) } }, "hub: hello -> connected with settings")
+    check(waitUntil { lock.withLock { events.contains(.connected(deviceId: "dev_1", settings: OrgSettingsUpdate(["lan_mode": .bool(false)]))) } }, "hub: hello -> connected with settings")
     s0.pushText(#"{"type":"ping","t":12345}"#)
     check(waitUntil { s0.sentTexts.contains(#"{"t":12345,"type":"pong"}"#) }, "hub: ping answered with pong (same t)")
     s0.pushText(#"{"type":"session_cancel","session_id":"ses_1","reason":"timeout"}"#)
@@ -843,7 +845,7 @@ func cloudDeviceTests() throws {
             lock.withLock { enrollBodies.append(String(decoding: r.httpBody ?? Data(), as: UTF8.self)) }
             return (201, #"{"device_id":"dev_h1","device_token":"gd_tok","org":{"id":"org_1","slug":"ex","name":"Example"},"settings":{"lan_mode":true}}"#)
         case ("GET", "/v1/device"):
-            return (200, #"{"device_id":"dev_h1","kind":"host","name":"Front Desk","tags":[],"org":{"id":"org_1","slug":"ex","name":"Example Corp"},"settings":{"lan_mode":false,"allow_local_pairing":false}}"#)
+            return (200, #"{"device_id":"dev_h1","kind":"host","name":"Front Desk","tags":[],"org":{"id":"org_1","slug":"ex","name":"Example Corp"},"settings":{"lan_mode":true,"allow_local_pairing":true}}"#)
         case ("POST", "/v1/device/heartbeat"): return (204, "")
         default: return (404, "")
         }
@@ -867,10 +869,10 @@ func cloudDeviceTests() throws {
     check((try? store.load())?.deviceToken == "gd_tok", "device: enrollment stored")
     let hubReq = lock.withLock { socks[0].request }
     check(hubReq?.value(forHTTPHeaderField: "Authorization") == "Bearer gd_tok", "device: hub upgrade with the new device token")
-    lock.withLock { socks[0] }.pushText(#"{"type":"hello","device_id":"dev_h1","settings":{"lan_mode":true}}"#)
+    lock.withLock { socks[0] }.pushText(#"{"type":"hello","device_id":"dev_h1","settings":{"lan_mode":false,"allow_local_pairing":true}}"#)
     check(waitUntil { dev.queue.sync { dev.status.state == .enrolled(connected: true) } }, "device: hub hello -> enrolled, connected")
     check(waitUntil { dev.queue.sync { dev.status.orgName == "Example Corp" && !dev.status.policy.lanAllowed && !dev.status.policy.localPairingAllowed } },
-          "device: GET /v1/device refreshes names and settings (lan_mode false applies)")
+          "device: GET /v1/device refreshes names; the hello's lan_mode false applies (the device answer's settings aren't read)")
     check(waitUntil { (try? store.load())?.settings?.lanMode == false }, "device: org settings cached in the enrollment")
     // The cached settings apply at the next launch before any network.
     let relaunch = CloudDevice(kind: .host, publicKey: key, store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })

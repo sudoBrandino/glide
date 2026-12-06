@@ -394,11 +394,10 @@ pub struct AgentHub(pub Arc<HostAgent>);
 impl HubHandler for AgentHub {
     fn frame(&self, f: ServerFrame, _link: &HubLink) {
         match f {
-            ServerFrame::Hello { settings, .. } => self.0.apply_settings(settings),
-            // Keys the frame leaves out keep their current value (§6.4).
-            ServerFrame::Settings { settings: u } => match u.apply(Some(&self.0.settings())) {
+            // Keys a frame leaves out keep their current value (§6.4, §6.7).
+            ServerFrame::Hello { settings: u, .. } | ServerFrame::Settings { settings: u } => match u.apply(Some(&self.0.settings())) {
                 Ok(s) => self.0.apply_settings(s),
-                Err(e) => log(&format!("cloud: settings frame ignored: {e}")),
+                Err(e) => log(&format!("cloud: settings ignored: {e}")),
             },
             ServerFrame::SessionOffer(o) => {
                 // `frame` runs on the hub thread; the offer may wait for a person for 50 s.
@@ -411,6 +410,7 @@ impl HubHandler for AgentHub {
     }
     fn connected(&self) {
         log("cloud: hub connected");
+        self.0.set_managed_status(false);
         // Refresh the device name, tags and org name (§6.7), off the hub thread.
         let me = self.0.clone();
         thread::spawn(move || me.refresh_device());
@@ -420,6 +420,10 @@ impl HubHandler for AgentHub {
     }
     fn disconnected(&self, why: &str) {
         log(&format!("cloud: hub disconnected ({why})"));
+    }
+    fn credentials_refused(&self) {
+        log("cloud: Glide Cloud keeps refusing this device's token (401, not a revocation); still retrying");
+        self.0.set_managed_status(true);
     }
 }
 
@@ -443,6 +447,14 @@ impl HostAgent {
     }
 
     /// The org's name, or "your organization".
+    /// The "Managed by …" status line, while it is the one shown (not a removal or an error).
+    fn set_managed_status(&self, refused: bool) {
+        let mut st = self.status.lock().unwrap();
+        if st.starts_with("Managed by ") {
+            *st = format!("Managed by {} (Glide Cloud){}", self.org_label(), if refused { ": credentials refused, retrying" } else { "" });
+        }
+    }
+
     pub fn org_label(&self) -> String {
         let n = self.org_name.lock().unwrap().clone();
         if n.is_empty() {
@@ -463,11 +475,7 @@ impl HostAgent {
         match enroll::refresh_device(&self.store, &self.client, &mut e) {
             Ok(d) => {
                 *self.org_name.lock().unwrap() = e.org_name.clone();
-                let mut st = self.status.lock().unwrap();
-                if st.starts_with("Managed by ") {
-                    *st = format!("Managed by {} (Glide Cloud)", self.org_label());
-                }
-                drop(st);
+                self.set_managed_status(false);
                 log(&format!("cloud: device “{}” (tags: {})", d.name, d.tags.join(", ")));
             }
             Err(err) if err.is_revocation() => {
@@ -1193,6 +1201,36 @@ pub(crate) mod tests {
         f.http.on("GET /v1/device", 401, r#"{"error":{"code":"device_revoked","message":"x"}}"#);
         f.agent.refresh_device();
         assert!(!f.agent.link.is_connected());
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn refused_credentials_show_in_the_status() {
+        let f = fixture(None, false);
+        let hub = AgentHub(f.agent.clone());
+        hub.credentials_refused();
+        assert_eq!(*f.agent.status.lock().unwrap(), "Managed by Acme (Glide Cloud): credentials refused, retrying");
+        hub.connected();
+        assert_eq!(*f.agent.status.lock().unwrap(), "Managed by Acme (Glide Cloud)");
+        // A removal or an error line is never overwritten.
+        *f.agent.status.lock().unwrap() = "Removed from Acme".into();
+        hub.credentials_refused();
+        assert_eq!(*f.agent.status.lock().unwrap(), "Removed from Acme");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn hello_merges_over_known_settings() {
+        let f = fixture(None, false);
+        let lan_off = Settings { lan_mode: false, allow_local_pairing: false, ..Settings::default() };
+        *f.agent.settings.lock().unwrap() = lan_off.clone();
+        let hub = AgentHub(f.agent.clone());
+        let link = HubLink::default();
+        // A hello without settings, then one with only an unrelated key: LAN mode stays off.
+        hub.frame(serde_json::from_str(r#"{"type":"hello","device_id":"dev_h"}"#).unwrap(), &link);
+        assert_eq!(f.agent.settings(), lan_off);
+        hub.frame(serde_json::from_str(r#"{"type":"hello","settings":{"owner_access":false}}"#).unwrap(), &link);
+        assert_eq!(f.agent.settings(), Settings { owner_access: false, ..lan_off });
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 

@@ -143,8 +143,8 @@ func originTests() {
 
 func tolerantDecodingTests() throws {
     let key = String(repeating: "07", count: 32)
-    check(try HubServerFrame.decode(#"{"type":"hello"}"#) == .hello(deviceId: "", settings: OrgSettings(), serverTime: nil),
-          "decode: hello without device_id or settings -> defaults")
+    check(try HubServerFrame.decode(#"{"type":"hello"}"#) == .hello(deviceId: "", settings: OrgSettingsUpdate(), serverTime: nil),
+          "decode: hello without device_id or settings -> defaults, settings unchanged")
     let bare = #"{"type":"session_offer","session_id":"ses_1","viewer":{"public_key":"\#(key)"},"relay_url":"wss://g.example.com/v1/relay/ses_1","ticket":"t"}"#
     if case let .sessionOffer(o) = try HubServerFrame.decode(bare) {
         check(o.user.label == "an organization user" && o.approval == .required && o.permissions == .none && o.viewer.name.isEmpty,
@@ -162,10 +162,23 @@ func tolerantDecodingTests() throws {
     else { check(false, "decode: offer without session_id") }
     let dec = JSONDecoder()
     let er = try dec.decode(EnrollResponse.self, from: Data(#"{"device_id":"dev_1","device_token":"gd_x"}"#.utf8))
-    check(er.settings == OrgSettings() && er.org.id.isEmpty, "decode: enrollment without settings or org -> defaults")
+    check(er.settings == OrgSettingsUpdate() && er.org.id.isEmpty, "decode: enrollment without settings or org -> defaults")
+    // Missing or partial settings with nothing known: LAN mode and LAN pairing stay off (§6.7).
+    let fresh = try er.settings.applied(to: nil)
+    check(!fresh.lanMode && !fresh.allowLocalPairing && fresh.ownerAccess && fresh.userSessionHours == 12
+          && !ManagedPolicy(settings: fresh, disableLANMode: false, appVersion: "1", managed: true).lanAllowed,
+          "decode: enrollment without settings -> LAN off, other keys the §7 defaults")
+    let partialEnroll = try dec.decode(EnrollResponse.self, from: Data(#"{"device_id":"dev_1","device_token":"gd_x","settings":{"lan_mode":true}}"#.utf8))
+    check(try partialEnroll.settings.applied(to: nil) == OrgSettings(lanMode: true), "decode: enrollment with only lan_mode -> pairing stays off")
+    if case let .hello(_, u, _) = try HubServerFrame.decode(#"{"type":"hello","settings":{"owner_access":false}}"#) {
+        let known = OrgSettings(lanMode: true, allowLocalPairing: true)
+        check(try u.applied(to: nil) == OrgSettings(ownerAccess: false) && (try u.applied(to: known)) == OrgSettings(lanMode: true, allowLocalPairing: true, ownerAccess: false)
+              && (try OrgSettingsUpdate().applied(to: OrgSettings(minAppVersion: "9"))) == OrgSettings(minAppVersion: "9"),
+              "decode: a partial or empty hello merges over the known settings (LAN off when nothing is known)")
+    } else { check(false, "decode: partial hello") }
     check((try? dec.decode(EnrollResponse.self, from: Data(#"{"device_id":"dev_1","org":{"id":"o"}}"#.utf8))) == nil, "decode: enrollment without device_token rejected")
     let di = try dec.decode(DeviceInfo.self, from: Data(#"{"settings":{"lan_mode":false}}"#.utf8))
-    check(!di.settings.lanMode && di.name.isEmpty && di.tags.isEmpty, "decode: GET /v1/device with only settings")
+    check(di.name.isEmpty && di.tags.isEmpty, "decode: GET /v1/device with only settings (not read: the hub's are the source)")
     let sr = try dec.decode(SessionResponse.self, from: Data(#"{"session_id":"ses_1","relay_url":"wss://g.example.com/v1/relay/ses_1","ticket":"t","host":{"public_key":"\#(key)"}}"#.utf8))
     check(RelayPin(sr)?.hostName == "the computer" && sr.permissions == .none, "decode: session without host.name/permissions -> defaults")
     check((try? dec.decode(SessionResponse.self, from: Data(#"{"session_id":"ses_1","relay_url":"wss://g.example.com/v1/relay/ses_1","host":{"public_key":"\#(key)"}}"#.utf8))) == nil,
@@ -345,8 +358,8 @@ func auditDropTests() {
 // MARK: 11. Viewer LAN gate
 
 func viewerLANGateTests() {
-    let on = ManagedPolicy(settings: OrgSettings(), disableLANMode: false, appVersion: "1")
-    let noPair = ManagedPolicy(settings: OrgSettings(allowLocalPairing: false), disableLANMode: false, appVersion: "1")
+    let on = ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: true), disableLANMode: false, appVersion: "1")
+    let noPair = ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: false), disableLANMode: false, appVersion: "1")
     let noLAN = ManagedPolicy(settings: OrgSettings(lanMode: false), disableLANMode: false, appVersion: "1")
     check(ViewerLANGate.mayPair(managedSession: false, policy: on) && !ViewerLANGate.mayPair(managedSession: false, policy: noPair)
           && !ViewerLANGate.mayPair(managedSession: false, policy: noLAN) && !ViewerLANGate.mayPair(managedSession: true, policy: on),
@@ -574,6 +587,20 @@ func deviceRefreshTests() throws {
     lock.withLock { socks.last }?.pushText(#"{"type":"hello","device_id":"dev_h1","settings":{"lan_mode":false}}"#)
     usleep(300_000)
     check(dev.queue.sync { dev.status.isEnrolled } && (try? store.load()) != nil, "refresh: a bare 401 on GET /v1/device keeps the enrollment")
+    // Confirmed non-revocation 401s in a row: "credentials refused" after the third (§6.2).
+    for _ in 0..<(CloudDevice.refusedAfter - 1) { dev.confirmRevocation() }
+    usleep(300_000)
+    check(dev.queue.sync { !dev.status.credentialsRefused }, "refused: not before \(CloudDevice.refusedAfter) confirmed 401s")
+    dev.confirmRevocation()
+    check(waitUntil(4) { dev.queue.sync { dev.status.credentialsRefused && dev.status.isEnrolled } },
+          "refused: \(CloudDevice.refusedAfter) confirmed non-revocation 401s -> credentials refused, still enrolled")
+    var offline = dev.queue.sync { dev.status }
+    offline.state = .enrolled(connected: false)
+    check(offline.summary.hasSuffix("(credentials refused, retrying)"), "refused: shown in the summary")
+    lock.withLock { unauthorized = false }
+    dev.confirmRevocation()
+    check(waitUntil(4) { dev.queue.sync { !dev.status.credentialsRefused } }, "refused: cleared when the cloud answers")
+    lock.withLock { unauthorized = true }
     // 401 device_revoked: revoked, last settings kept.
     lock.withLock { revokedCode = "device_revoked" }
     dev.deviceCallFailed(.http(status: 401, code: "unauthorized", message: ""))  // confirmed with GET /v1/device

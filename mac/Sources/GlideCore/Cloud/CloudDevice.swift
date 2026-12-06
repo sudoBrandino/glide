@@ -34,6 +34,10 @@ public final class CloudDevice: @unchecked Sendable {
         /// Problems in the managed configuration.
         public var configProblems: [String] = []
         public var disableLANMode = false
+        /// `GET /v1/device` answered a non-revocation 401 `refusedAfter` times in a row (§6.2):
+        /// the cloud doesn't accept this device's token. Retrying continues; cleared by the next
+        /// hub connection or device answer.
+        public var credentialsRefused = false
 
         public var isEnrolled: Bool { if case .enrolled = state { return true }; return false }
         /// Managed by an org (enrolled, or enrolling from a configuration profile).
@@ -44,7 +48,8 @@ public final class CloudDevice: @unchecked Sendable {
             switch state {
             case .unmanaged: return "Not managed"
             case .enrolling: return "Enrolling with Glide Cloud…"
-            case let .enrolled(connected): return "Managed by \(orgName ?? "your organization")" + (connected ? "" : " (offline)")
+            case let .enrolled(connected):
+                return "Managed by \(orgName ?? "your organization")" + (connected ? "" : credentialsRefused ? " (credentials refused, retrying)" : " (offline)")
             case let .failed(why, _): return "Glide Cloud: \(why)"
             case let .revoked(why): return "Removed from \(orgName ?? "the organization")" + (why.isEmpty ? "" : " (\(why))")
             }
@@ -177,18 +182,39 @@ public final class CloudDevice: @unchecked Sendable {
         else if e.isUnauthorized { confirmRevocation() }
     }
 
-    /// Asks `GET /v1/device`: revoked only on `401 device_revoked`.
+    /// Confirmed non-revocation 401s in a row before the status says "credentials refused".
+    public static let refusedAfter = 3
+    private var refusedCount = 0  // on `queue`
+
+    /// Asks `GET /v1/device`: revoked only on `401 device_revoked`. Any other 401 counts towards
+    /// "credentials refused"; an answer resets the count.
     public func confirmRevocation() {
         queue.async { [self] in
             guard let c = client else { return }
             Task {
-                do { _ = try await c.device() } catch let e as CloudError where e.isRevocation {
+                do {
+                    _ = try await c.device()
+                    queue.async { [self] in if client === c { setRefused(false) } }
+                } catch let e as CloudError where e.isRevocation {
                     queue.async { [self] in if client === c { revoked("device_revoked") } }
+                } catch let e as CloudError where e.isUnauthorized {
+                    log("cloud: GET /v1/device answered 401 (not a revocation)")
+                    queue.async { [self] in if client === c { setRefused(true) } }
                 } catch {
                     log("cloud: GET /v1/device failed: \(error)")
                 }
             }
         }
+    }
+
+    /// On `queue`. `true`: one more confirmed non-revocation 401; `false`: the cloud answered.
+    private func setRefused(_ refused: Bool) {
+        refusedCount = refused ? refusedCount + 1 : 0
+        let now = refusedCount >= Self.refusedAfter
+        guard now != status.credentialsRefused else { return }
+        status.credentialsRefused = now
+        if now { log("cloud: Glide Cloud keeps refusing this device's token (401, not a revocation); still retrying") }
+        onStatus(status)
     }
 
     // MARK: Enrollment
@@ -229,8 +255,15 @@ public final class CloudDevice: @unchecked Sendable {
             enrollFailed(.decoding("the enrollment answer has no usable device id or token"))
             return
         }
+        // Over nothing known: keys left out keep LAN mode off (§6.7). A wrong type: no settings
+        // until the hub's `hello` (LAN stays off meanwhile).
+        let settings: OrgSettings?
+        do { settings = try r.settings.applied(to: nil) } catch {
+            log("cloud: enrollment settings ignored: \(error)")
+            settings = nil
+        }
         var e = Enrollment(cloudURL: url.absoluteString, orgId: r.org.id, deviceId: r.deviceId, deviceToken: r.deviceToken,
-                           enrolledAt: CloudTime.format(Date()), orgName: r.org.name, orgSlug: r.org.slug, deviceName: name, settings: r.settings)
+                           enrolledAt: CloudTime.format(Date()), orgName: r.org.name, orgSlug: r.org.slug, deviceName: name, settings: settings)
         // Keep a viewer's sign-in across a re-enrollment with the same key? No: a new device token
         // means a new binding, and the user token is bound to the old one (§5.2).
         e.userToken = nil
@@ -279,8 +312,10 @@ public final class CloudDevice: @unchecked Sendable {
 
     private func hubEvent(_ ev: HubEvent) {
         switch ev {
-        case let .connected(_, settings):
-            setSettings(settings)
+        case let .connected(_, u):
+            setRefused(false)
+            // Keys the hello leaves out keep their current value (§6.7).
+            do { setSettings(try u.applied(to: status.settings)) } catch { log("cloud: hello settings ignored: \(error)") }
             setState(.enrolled(connected: true))
             refreshDevice()
             heartbeatIfDue()
@@ -325,12 +360,7 @@ public final class CloudDevice: @unchecked Sendable {
         onRevoked(reason)
     }
 
-    /// Counts settings updates (hub frames, device refreshes), so a refresh answered after a
-    /// newer hub update doesn't put older settings back. On `queue`.
-    private var settingsSeq = 0
-
     private func setSettings(_ s: OrgSettings) {
-        settingsSeq &+= 1
         guard s != status.settings else { return }
         status.settings = s
         status.policy = ManagedPolicy(settings: s, config: config, appVersion: appVersion)
@@ -341,10 +371,10 @@ public final class CloudDevice: @unchecked Sendable {
     }
 
     /// `GET /v1/device` on each hub connection (§6.7): name, tags and org name (they can change in
-    /// the console), and the settings. `401 device_revoked` means the device was revoked.
+    /// the console). Its settings are not applied: the hub's `hello` and `settings` frames are the
+    /// source. `401 device_revoked` means the device was revoked.
     private func refreshDevice() {
         guard let c = client else { return }
-        let seq = settingsSeq  // on `queue`
         Task {
             let d: DeviceInfo
             do { d = try await c.device() } catch let e as CloudError where e.isRevocation {
@@ -362,8 +392,6 @@ public final class CloudDevice: @unchecked Sendable {
                 status.tags = d.tags
                 let st = status
                 _ = try? store.update { $0.orgName = st.orgName; $0.orgSlug = st.orgSlug; $0.deviceName = st.deviceName; $0.tags = st.tags }
-                // Settings that arrived from the hub while this request ran are newer: keep them.
-                if settingsSeq == seq { setSettings(d.settings) }
                 onStatus(status)
             }
         }
