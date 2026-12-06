@@ -11,7 +11,12 @@
 use crate::protocol::{Mode, DEFAULT_PORT};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use serde_json::{Map, Value};
 
 pub const CONFIG_VERSION: u32 = 1;
 pub const CONFIG_FILE: &str = "config.json";
@@ -126,6 +131,8 @@ pub struct Config {
     pub active_connection: Option<String>,
     /// Prefer Tailscale peer addresses when connecting (docs/TAILSCALE.md; default on).
     pub prefer_tailscale: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Default for Config {
@@ -159,6 +166,7 @@ impl Default for Config {
             connections: Vec::new(),
             active_connection: None,
             prefer_tailscale: true,
+            extra: Map::new(),
         }
     }
 }
@@ -245,14 +253,16 @@ pub struct Loaded {
     pub needs_save: bool,
     /// Non-fatal problem (e.g. unparsable file, which was moved aside).
     pub warning: Option<String>,
+    needs_backup: bool,
+    read_only: bool,
 }
 
 /// Parse + migrate config JSON text. Never fails: bad input yields defaults plus a warning.
 pub fn parse(text: &str) -> Loaded {
     let mut v: serde_json::Value = match serde_json::from_str(text) {
         Ok(v @ serde_json::Value::Object(_)) => v,
-        Ok(_) => return Loaded { warning: Some("config is not a JSON object; using defaults".into()), ..Default::default() },
-        Err(e) => return Loaded { warning: Some(format!("config parse error: {e}; using defaults")), ..Default::default() },
+        Ok(_) => return Loaded { warning: Some("config is not a JSON object; using defaults".into()), needs_backup: true, needs_save: true, ..Default::default() },
+        Err(e) => return Loaded { warning: Some(format!("config parse error: {e}; using defaults")), needs_backup: true, needs_save: true, ..Default::default() },
     };
     let obj = v.as_object_mut().unwrap();
     let mut out = Loaded::default();
@@ -287,16 +297,15 @@ pub fn parse(text: &str) -> Loaded {
         out.legacy_password = true;
         out.needs_save = true;
     }
-    obj.insert("version".into(), CONFIG_VERSION.into());
+    obj.remove("version");
 
     // Field-by-field so one bad value doesn't discard everything else.
     let d = Config::default();
-    let get = |k: &str| obj.get(k).cloned();
     let mut c = d.clone();
     let mut bad = Vec::new();
     macro_rules! field {
         ($name:ident) => {
-            if let Some(x) = get(stringify!($name)) {
+            if let Some(x) = obj.remove(stringify!($name)) {
                 match serde_json::from_value(x) {
                     Ok(val) => c.$name = val,
                     Err(_) => bad.push(stringify!($name)),
@@ -373,10 +382,17 @@ pub fn parse(text: &str) -> Loaded {
     if crate::connections::sync_from_host(&mut c) {
         out.needs_save = true;
     }
-    c.version = CONFIG_VERSION;
+    c.version = version.max(u64::from(CONFIG_VERSION)).min(u64::from(u32::MAX)) as u32;
+    c.extra = std::mem::take(obj);
     if !bad.is_empty() {
         out.warning = Some(format!("ignored invalid config value(s): {}", bad.join(", ")));
+        out.needs_backup = true;
         out.needs_save = true;
+    }
+    if c.version > CONFIG_VERSION {
+        out.warning = Some(format!("config version {version} requires a newer Glide viewer; changes will not be saved"));
+        out.read_only = true;
+        out.needs_save = false;
     }
     out.config = c;
     out
@@ -386,31 +402,88 @@ pub fn to_json(c: &Config) -> String {
     serde_json::to_string_pretty(c).expect("config serializes") + "\n"
 }
 
-/// Load `path`. Missing file → defaults with `needs_save`. An unparsable file is renamed to
-/// `config.json.bad` so the user's edits aren't silently overwritten.
-pub fn load(path: &Path) -> Loaded {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            let l = parse(&text);
-            if l.warning.as_deref().is_some_and(|w| w.contains("parse error") || w.contains("not a JSON object")) {
-                let _ = std::fs::rename(path, path.with_extension("json.bad"));
-                return Loaded { needs_save: true, ..l };
+/// Retry temporary sharing or access errors before giving up on a config read or replace.
+fn retry_access<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..3 {
+        match operation() {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) => {
+                std::thread::sleep(Duration::from_millis(30));
             }
-            l
+            result => return result,
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded { needs_save: true, ..Default::default() },
-        Err(e) => Loaded { warning: Some(format!("cannot read {}: {e}", path.display())), ..Default::default() },
+    }
+    operation()
+}
+
+fn read_config(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match retry_access(|| fs::read(path)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
-/// Atomic save (write a temp file, then rename over the old one). Creates the directory.
-pub fn save(path: &Path, c: &Config) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+fn parse_file(bytes: Option<&[u8]>) -> Loaded {
+    match bytes {
+        Some(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => parse(text),
+            Err(e) => Loaded {
+                warning: Some(format!("config is not UTF-8 ({e}); using defaults")),
+                needs_backup: true,
+                needs_save: true,
+                ..Default::default()
+            },
+        },
+        None => Loaded { needs_save: true, ..Default::default() },
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, to_json(c))?;
-    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+fn load(path: &Path) -> Loaded {
+    parse_file(read_config(path).unwrap().as_deref())
+}
+
+/// Write and sync data to a new file in the same directory. Never replace an existing backup or
+/// share a staging file with another viewer.
+fn write_new(path: &Path, suffix: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = path.with_extension(format!("json.{suffix}.{time}.{}.{id}", std::process::id()));
+        let mut file = match File::options().write(true).create_new(true).open(&name) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = result {
+            let _ = fs::remove_file(&name);
+            return Err(e);
+        }
+        return Ok(name);
+    }
+}
+
+fn save(path: &Path, c: &Config) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = write_new(path, "tmp", to_json(c).as_bytes())?;
+    let result = retry_access(|| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn lock_config(path: &Path) -> io::Result<File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let lock = File::options().read(true).write(true).create(true).truncate(false).open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 /// `GLIDE_CONFIG_DIR`, else `%APPDATA%\Glide` (Windows) / `$XDG_CONFIG_HOME|~/.config/glide`.
@@ -437,6 +510,7 @@ pub struct Store {
     /// Config directory; None = not persisted (no APPDATA).
     pub dir: Option<PathBuf>,
     pub config: Config,
+    read_only: bool,
 }
 
 impl Store {
@@ -445,57 +519,141 @@ impl Store {
     pub fn open(dir: Option<PathBuf>) -> (Store, Vec<String>) {
         let mut warnings = Vec::new();
         let Some(d) = dir else { return (Store::default(), warnings) };
-        let l = load(&d.join(CONFIG_FILE));
+        let path = d.join(CONFIG_FILE);
+        let mut st = Store { dir: Some(d), ..Store::default() };
+        let read = || -> io::Result<_> {
+            let lock = lock_config(&path)?;
+            let bytes = read_config(&path)?;
+            Ok((lock, bytes))
+        };
+        let (_lock, bytes) = match read() {
+            Ok(data) => data,
+            Err(e) => {
+                st.read_only = true;
+                warnings.push(format!("cannot read {}: {e}; settings changes will not be saved", path.display()));
+                return (st, warnings);
+            }
+        };
+        let l = parse_file(bytes.as_deref());
+        st.config = l.config;
+        st.read_only = l.read_only;
         warnings.extend(l.warning);
-        if l.legacy_password {
-            warnings.push("removed the plaintext v1 \"password\" from config.json (passwords are no longer used; Glide v2 pairs keys)".into());
-        }
-        let st = Store { dir: Some(d), config: l.config };
         if l.needs_save {
-            if let Err(e) = st.save() {
-                warnings.push(format!("cannot write config: {e}"));
+            if let Some(bytes) = bytes.as_deref().filter(|_| l.needs_backup) {
+                match write_new(&path, "bad", bytes) {
+                    Ok(backup) => warnings.push(format!("original config backed up to {}", backup.display())),
+                    Err(e) => {
+                        st.read_only = true;
+                        warnings.push(format!("cannot back up {}: {e}; settings changes will not be saved", path.display()));
+                        return (st, warnings);
+                    }
+                }
+            }
+            match save(&path, &st.config) {
+                Ok(()) if l.legacy_password => warnings.push("removed the plaintext v1 password from config.json".into()),
+                Ok(()) => {}
+                Err(e) => warnings.push(format!("cannot write config: {e}")),
             }
         }
         (st, warnings)
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn path(&self) -> Option<PathBuf> {
         self.dir.as_ref().map(|d| d.join(CONFIG_FILE))
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        match self.path() {
-            Some(p) => save(&p, &self.config),
-            None => Ok(()),
+    /// After pairing: save the host key or report why the pairing could not be remembered.
+    pub fn pin_host(&mut self, target: &str, key: &[u8; 32], host_name: &str) -> io::Result<()> {
+        if self.dir.is_none() || self.read_only {
+            return Err(io::Error::other("config is unavailable for writing"));
+        }
+        let previous = self.config.pinned_hosts.get(target).cloned();
+        let pin = PinnedHost { key: crate::util::hex(key), name: host_name.to_string(), paired: rfc3339_utc(SystemTime::now()) };
+        if let Err(e) = self.try_update(|c| {
+            c.pinned_hosts.insert(target.to_string(), pin);
+        }) {
+            self.config.pinned_hosts.remove(target);
+            self.config.pinned_hosts.extend(previous.map(|pin| (target.to_string(), pin)));
+            return Err(e);
+        }
+        crate::viewer_log!("pinned host key {} for {target} (config pinned_hosts)", crate::handshake::fingerprint(key));
+        Ok(())
+    }
+
+    /// Unpair: forget the host key pinned for `target`. Returns the removed pin. Err when the
+    /// removal couldn't be saved: this process no longer trusts the key, but the file still
+    /// does, so a later viewer would (callers must say so instead of reporting success).
+    pub fn forget_host(&mut self, target: &str) -> io::Result<Option<PinnedHost>> {
+        let mut had = None;
+        self.try_update(|c| had = c.pinned_hosts.remove(target))?;
+        Ok(had)
+    }
+
+    /// Apply `f`; save if the config changed. Keep in-memory settings if a write fails.
+    pub fn update(&mut self, f: impl FnOnce(&mut Config)) {
+        if let Err(e) = self.try_update(f) {
+            crate::viewer_log!("warning: cannot save config: {e}");
         }
     }
 
-    /// After a successful pairing: pin the host key for `target` (replaces an older pin).
-    pub fn pin_host(&mut self, target: &str, key: &[u8; 32], host_name: &str) {
-        let pin = PinnedHost { key: crate::util::hex(key), name: host_name.to_string(), paired: rfc3339_utc(std::time::SystemTime::now()) };
-        self.update(|c| {
-            c.pinned_hosts.insert(target.to_string(), pin);
-        });
-        eprintln!("pinned host key {} for {target} (config pinned_hosts)", crate::handshake::fingerprint(key));
-    }
-
-    /// Unpair: forget the host key pinned for `target`. Returns the removed pin.
-    pub fn forget_host(&mut self, target: &str) -> Option<PinnedHost> {
-        let mut had = None;
-        self.update(|c| had = c.pinned_hosts.remove(target));
-        had
-    }
-
-    /// Apply `f`; save if the config changed. Errors are reported, not fatal.
-    pub fn update(&mut self, f: impl FnOnce(&mut Config)) {
+    /// `update` that reports a failed save (the change stays in memory either way).
+    pub fn try_update(&mut self, f: impl FnOnce(&mut Config)) -> io::Result<()> {
         let before = self.config.clone();
         f(&mut self.config);
-        if self.config != before {
-            if let Err(e) = self.save() {
-                eprintln!("warning: cannot save config: {e}");
+        if self.config == before {
+            return Ok(());
+        }
+        let Some(path) = self.path() else { return Ok(()) };
+        if self.read_only {
+            return Err(io::Error::other("config is read-only for this process"));
+        }
+        let _lock = lock_config(&path)?;
+        let bytes = read_config(&path)?;
+        let disk = parse_file(bytes.as_deref());
+        if disk.read_only || disk.needs_backup {
+            return Err(io::Error::other("config changed on disk and could not be safely updated"));
+        }
+        let config = if bytes.is_some() && disk.config != before {
+            merge_config(&before, &self.config, &disk.config)?
+        } else {
+            self.config.clone()
+        };
+        save(&path, &config)?;
+        self.config = config;
+        Ok(())
+    }
+}
+
+/// Apply only changed fields to the current file, including individual changes to keyed maps.
+fn merge_config(before: &Config, after: &Config, disk: &Config) -> io::Result<Config> {
+    fn object(config: &Config) -> Map<String, Value> {
+        serde_json::to_value(config).expect("config serializes").as_object_mut().map(std::mem::take).expect("config object")
+    }
+    fn merge(before: &Map<String, Value>, after: &Map<String, Value>, disk: &mut Map<String, Value>) {
+        for key in before.keys().filter(|key| !after.contains_key(*key)) {
+            disk.remove(key);
+        }
+        for (key, value) in after {
+            if before.get(key) != Some(value) {
+                disk.insert(key.clone(), value.clone());
             }
         }
     }
+    let mut before = object(before);
+    let mut after = object(after);
+    let mut disk = object(disk);
+    for key in ["pinned_hosts", "windows", "last_display"] {
+        let prior = before.remove(key).expect("config map");
+        let updated = after.remove(key).expect("config map");
+        let current = disk.get_mut(key).and_then(Value::as_object_mut).expect("config map");
+        merge(prior.as_object().expect("config map"), updated.as_object().expect("config map"), current);
+    }
+    merge(&before, &after, &mut disk);
+    Ok(serde_json::from_value(Value::Object(disk))?)
 }
 
 // ------------------------------------------------------------------ connection target
@@ -561,15 +719,10 @@ pub struct Rect {
 
 impl Rect {
     pub fn w(&self) -> i32 {
-        self.r - self.l
+        self.r.saturating_sub(self.l)
     }
     pub fn h(&self) -> i32 {
-        self.b - self.t
-    }
-    fn intersect_area(&self, o: &Rect) -> i64 {
-        let w = (self.r.min(o.r) - self.l.max(o.l)).max(0) as i64;
-        let h = (self.b.min(o.b) - self.t.max(o.t)).max(0) as i64;
-        w * h
+        self.b.saturating_sub(self.t)
     }
 }
 
@@ -605,27 +758,30 @@ pub fn choose_placement(c: &Config, monitors: &[MonitorDesc], cursor_monitor: Op
         })?;
     let (i, ws) = pick;
     let m = &monitors[i];
+    if m.work.w() <= 0 || m.work.h() <= 0 || ws.mon_w > 0 && ws.mon_w != m.rect.w() || ws.mon_h > 0 && ws.mon_h != m.rect.h() {
+        return None;
+    }
+    let l = m.rect.l.saturating_add(ws.x);
+    let t = m.rect.t.saturating_add(ws.y);
     Some(Placement {
         monitor: i,
-        rect: fit_rect(Rect { l: m.rect.l + ws.x, t: m.rect.t + ws.y, r: m.rect.l + ws.x + ws.w, b: m.rect.t + ws.y + ws.h }, m.work),
+        rect: fit_rect(Rect { l, t, r: l.saturating_add(ws.w), b: t.saturating_add(ws.h) }, m.work),
         maximized: ws.maximized,
         fullscreen: ws.fullscreen,
     })
 }
 
-/// Make a saved rect usable on the monitor's work area: shrink to fit, and move it fully inside
-/// if it is partly off-screen (e.g. the monitor's resolution or taskbar changed).
+/// Fit a saved rect inside the monitor's work area.
 pub fn fit_rect(r: Rect, work: Rect) -> Rect {
-    let (ww, wh) = (work.w().max(1), work.h().max(1));
+    let (ww, wh) = (work.w(), work.h());
+    if ww <= 0 || wh <= 0 {
+        return r;
+    }
     let w = r.w().clamp(320.min(ww), ww);
     let h = r.h().clamp(200.min(wh), wh);
-    let mut out = Rect { l: r.l, t: r.t, r: r.l + w, b: r.t + h };
-    if out.intersect_area(&work) < (w as i64 * h as i64) {
-        let l = out.l.clamp(work.l, work.r - w);
-        let t = out.t.clamp(work.t, work.b - h);
-        out = Rect { l, t, r: l + w, b: t + h };
-    }
-    out
+    let l = r.l.clamp(work.l, work.r - w);
+    let t = r.t.clamp(work.t, work.b - h);
+    Rect { l, t, r: l + w, b: t + h }
 }
 
 /// Record the window's state on monitor `m`. Returns true if the config changed.
@@ -735,7 +891,9 @@ mod tests {
         assert!(l.warning.as_deref().unwrap().contains("parse error"));
         // future version with unknown keys: tolerated
         let l = parse(r#"{"version":7,"hud":true,"new_thing":{"a":1}}"#);
-        assert!(l.warning.is_none());
+        assert!(l.read_only);
+        assert_eq!(l.config.version, 7);
+        assert_eq!(l.config.extra["new_thing"]["a"], 1);
         assert!(l.config.hud);
     }
 
@@ -752,13 +910,14 @@ mod tests {
         let l = load(&path);
         assert_eq!(l.config, c);
         assert!(!l.needs_save);
-        // corrupt file is moved aside, defaults used
         std::fs::write(&path, "{oops").unwrap();
-        let l = load(&path);
-        assert!(l.warning.is_some() && l.needs_save);
-        assert_eq!(l.config, Config::default());
-        assert!(path.with_extension("json.bad").exists());
-        assert!(!path.exists());
+        let (store, warnings) = Store::open(path.parent().map(Path::to_path_buf));
+        assert_eq!(store.config, Config::default());
+        assert!(warnings.iter().any(|message| message.contains("backed up")));
+        let backup = fs::read_dir(path.parent().unwrap()).unwrap().flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("config.json.bad.")).unwrap();
+        assert_eq!(fs::read(backup.path()).unwrap(), b"{oops");
+        assert!(parse(&fs::read_to_string(&path).unwrap()).warning.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -770,8 +929,13 @@ mod tests {
         let (mut st, warn) = Store::open(Some(dir.clone()));
         assert!(warn.is_empty());
         assert!(dir.join(CONFIG_FILE).exists());
+        let (mut other, _) = Store::open(Some(dir.clone()));
         st.update(|c| c.hud = true);
-        assert!(load(&dir.join(CONFIG_FILE)).config.hud);
+        other.pin_host("listen:7420", &[1; 32], "Mac").unwrap();
+        st.update(|c| c.bar_pinned = true);
+        let saved = load(&dir.join(CONFIG_FILE)).config;
+        assert!(saved.hud && saved.bar_pinned);
+        assert_eq!(saved.pinned_key("listen:7420"), Some([1; 32]));
         // legacy plaintext password: dropped from the file with a notice
         std::fs::write(dir.join(CONFIG_FILE), r#"{"port": 7444, "password": "pw"}"#).unwrap();
         let (st, warn) = Store::open(Some(dir.clone()));

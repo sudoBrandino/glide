@@ -110,6 +110,7 @@ const WM_APP_PAIR: u32 = WM_APP + 7;
 pub(super) const WM_APP_TRAY: u32 = WM_APP + 8;
 /// Enter while paused (posted from the keyboard hook): Connect.
 const WM_APP_CONNECT: u32 = WM_APP + 9;
+const WM_APP_CONFIG_WARNING: u32 = WM_APP + 10;
 const TITLE_TIMER: usize = 1;
 const EXIT_TIMER: usize = 2;
 const VIEW_TIMER: usize = 3;
@@ -408,6 +409,11 @@ pub(super) fn update_store(f: impl FnOnce(&mut config::Config)) {
     ui().store.lock().unwrap().update(f);
 }
 
+/// `update_store` for changes the user must hear about when they can't be saved (unpairing).
+pub(super) fn try_update_store(f: impl FnOnce(&mut config::Config)) -> std::io::Result<()> {
+    ui().store.lock().unwrap().try_update(f)
+}
+
 /// This viewer's key fingerprint (Settings → Network & security).
 static VIEWER_FINGERPRINT: OnceLock<String> = OnceLock::new();
 
@@ -648,7 +654,7 @@ fn check_view(hwnd: HWND) {
             c
         };
         if changed {
-            eprintln!("view size -> {w}x{h} (monitor changed); sending ViewSize");
+            crate::viewer_log!("view size -> {w}x{h} (monitor changed); sending ViewSize");
             send(ClientMsg::ViewSize { view_w: w, view_h: h });
         }
     }
@@ -809,7 +815,7 @@ fn device_lost(gpu: &Gpu) -> Option<String> {
 fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Shared>, init: (u32, u32)) {
     let hwnd = HWND(hwnd_raw as *mut _);
     let fail = |e: String| {
-        eprintln!("fatal: {e}");
+        crate::viewer_log!("fatal: {e}");
         *shared.status.lock().unwrap() = Some(e);
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_APP_CLOSED, WPARAM(0), LPARAM(0));
@@ -858,7 +864,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         match Decoder::new(gpu, c) {
             Ok(d) => Some(d),
             Err(e) => {
-                eprintln!("decoder create failed ({} {}): {e}", c.codec.name(), c.chroma_name());
+                crate::viewer_log!("decoder create failed ({} {}): {e}", c.codec.name(), c.chroma_name());
                 *shared.decoder_desc.lock().unwrap() = format!("decoder error: {e}");
                 None
             }
@@ -866,7 +872,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
     };
     let reset_canvas = |renderer: &mut Renderer, c: &VideoConfig| {
         if let Err(e) = renderer.reset_canvas(c.width as u32, c.height as u32) {
-            eprintln!("canvas create failed: {e}");
+            crate::viewer_log!("canvas create failed: {e}");
         }
     };
     let mut dec: Option<Decoder> = None;
@@ -924,8 +930,8 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
     let finish = |renderer: &Renderer| {
         if let Some(p) = &dump {
             match renderer.dump_bmp(p) {
-                Ok(()) => eprintln!("dumped last rendered frame to {p} (offscreen={})", renderer.is_offscreen()),
-                Err(e) => eprintln!("dump failed: {e}"),
+                Ok(()) => crate::viewer_log!("dumped last rendered frame to {p} (offscreen={})", renderer.is_offscreen()),
+                Err(e) => crate::viewer_log!("dump failed: {e}"),
             }
         }
     };
@@ -933,7 +939,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         if let Some(why) = lost.take() {
             // Everything on the old device is dead: decoders, renderer (swap chain, canvas,
             // panels), readbacks. Rebuild it all, backing off while the driver comes back.
-            eprintln!("graphics device lost ({why}); rebuilding the renderer and decoders");
+            crate::viewer_log!("graphics device lost ({why}); rebuilding the renderer and decoders");
             direct_src = None;
             drop(dec.take());
             drop(sdec.take());
@@ -979,7 +985,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                     }
                     Err(e) => {
                         delay = backoff.next().unwrap_or(Duration::from_secs(5));
-                        eprintln!("graphics device: still unavailable ({e}); retrying in {} ms", delay.as_millis());
+                        crate::viewer_log!("graphics device: still unavailable ({e}); retrying in {} ms", delay.as_millis());
                         *shared.decoder_desc.lock().unwrap() = format!("decoder error: graphics device lost, retrying ({e})");
                     }
                 }
@@ -1006,7 +1012,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
             let _ = renderer.set_toast(Some("Graphics driver reset — video restored"), dpi_px(19));
             toast_since = Some(Instant::now());
             recovered = true;
-            eprintln!("graphics device: rebuilt");
+            crate::viewer_log!("graphics device: rebuilt");
         }
         // Poll every 2 ms only while HUD or latency test awaits scan-out (or readbacks are in
         // flight); while a toast is fading, wake up ~30x/s to animate it; otherwise block cleanly.
@@ -1086,7 +1092,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                 }
                 RenderCmd::Status(text) => {
                     if let Err(e) = renderer.set_overlay(text.as_deref(), overlay_px()) {
-                        eprintln!("overlay failed: {e}");
+                        crate::viewer_log!("overlay failed: {e}");
                     }
                     dim = if text.is_some() { 0.35 } else { 1.0 };
                     status_text = text;
@@ -1096,7 +1102,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                     // Re-rasterize only when the text changed (≤ 2x/s).
                     if lines != hud_lines {
                         if let Err(e) = renderer.set_hud(lines.as_deref(), dpi_px(15)) {
-                            eprintln!("hud failed: {e}");
+                            crate::viewer_log!("hud failed: {e}");
                         }
                         hud_lines = lines;
                         redraw = true;
@@ -1106,14 +1112,14 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                     match renderer.set_bar(text.as_deref(), dpi_px(13)) {
                         Ok(Some((w, h))) => cbar::set_size(w, h),
                         Ok(None) => {}
-                        Err(e) => eprintln!("connection bar failed: {e}"),
+                        Err(e) => crate::viewer_log!("connection bar failed: {e}"),
                     }
                     bar_text = text;
                     redraw = true;
                 }
                 RenderCmd::Toast(text) => {
                     if let Err(e) = renderer.set_toast(Some(&text), dpi_px(19)) {
-                        eprintln!("toast failed: {e}");
+                        crate::viewer_log!("toast failed: {e}");
                     }
                     toast_since = Some(Instant::now());
                     redraw = true;
@@ -1170,11 +1176,11 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         Err(e) => {
                             shared.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                             if let Some(why) = device_lost(&gpu) {
-                                eprintln!("sharp-layer decode error: {e}");
+                                crate::viewer_log!("sharp-layer decode error: {e}");
                                 lost = Some(why);
                                 continue;
                             }
-                            eprintln!("sharp-layer decode error: {e}; recreating sharp decoder");
+                            crate::viewer_log!("sharp-layer decode error: {e}; recreating sharp decoder");
                             if direct_src == Some(DirectSrc::Sharp) {
                                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
                             }
@@ -1196,7 +1202,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         dec = new_decoder(&gpu, &cfg);
                         rect_q.clear();
                         if dec.is_some() {
-                            eprintln!("base decoder created on retry");
+                            crate::viewer_log!("base decoder created on retry");
                             dec_failed_at = None;
                             shared.decoder_desc.lock().unwrap().clear();
                             desc_dirty = true;
@@ -1255,7 +1261,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                                 // rects of every access unit up to the one it shows, or all of it.
                                 let (repaint, unmatched) = rect_q.take(d.last_output_time);
                                 if unmatched && !std::mem::replace(&mut rect_q.warned, true) {
-                                    eprintln!("decoder output times don't match the input: dirty rects become full repaints");
+                                    crate::viewer_log!("decoder output times don't match the input: dirty rects become full repaints");
                                 }
                                 // (Rects only onto a canvas brought up to date before the decode.)
                                 let rect_union = match repaint {
@@ -1289,11 +1295,11 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                             shared.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                             if let Some(why) = device_lost(&gpu) {
                                 // Not the stream's fault: rebuild (and request one keyframe) then.
-                                eprintln!("decode error: {e}");
+                                crate::viewer_log!("decode error: {e}");
                                 lost = Some(why);
                                 continue;
                             }
-                            eprintln!("decode error: {e}; requesting keyframe");
+                            crate::viewer_log!("decode error: {e}; requesting keyframe");
                             if direct_src == Some(DirectSrc::Base) {
                                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
                             }
@@ -1327,7 +1333,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         }
         if let Some((w, h)) = resize.filter(|_| lost.is_none()) {
             if let Err(e) = renderer.resize(w, h) {
-                eprintln!("resize failed: {e}");
+                crate::viewer_log!("resize failed: {e}");
                 lost = device_lost(&gpu);
             }
             redraw = true;
@@ -1360,7 +1366,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
             };
             match present_res {
                 Err(e) => {
-                    eprintln!("present failed: {e}");
+                    crate::viewer_log!("present failed: {e}");
                     if let Some(why) = device_lost(&gpu) {
                         lost = Some(why);
                         continue;
@@ -1458,7 +1464,7 @@ impl LatencyTest {
             let code = if m.full {
                 let found = blockcode::locate(&luma, w, h, w);
                 if let Some((loc, _)) = found {
-                    eprintln!("latency test: pattern found at x={:.0} y={} cell {:.1}px", loc.x0, loc.y, loc.cell);
+                    crate::viewer_log!("latency test: pattern found at x={:.0} y={} cell {:.1}px", loc.x0, loc.y, loc.cell);
                     self.loc = Some(loc);
                     self.misses = 0;
                 }
@@ -1485,7 +1491,7 @@ impl LatencyTest {
                 None if !m.full => {
                     self.misses += 1;
                     if self.misses > 30 {
-                        eprintln!("latency test: pattern lost; searching again");
+                        crate::viewer_log!("latency test: pattern lost; searching again");
                         self.loc = None;
                         self.misses = 0;
                     }
@@ -1634,7 +1640,7 @@ fn check_input_desktop(hwnd: HWND) {
             let _ = CloseDesktop(d);
         },
         Err(_) => {
-            eprintln!("input: secure desktop has the keyboard; releasing held keys");
+            crate::viewer_log!("input: secure desktop has the keyboard; releasing held keys");
             release_all(hwnd);
         }
     }
@@ -1798,7 +1804,7 @@ fn reinstall_hook(why: &str) {
     if STATE.with(|s| s.borrow().hook.is_none()) {
         return;
     }
-    eprintln!("input: reinstalling the keyboard hook ({why})");
+    crate::viewer_log!("input: reinstalling the keyboard hook ({why})");
     remove_hook();
     install_hook();
 }
@@ -2177,7 +2183,7 @@ fn latency_tick() -> Option<crate::latency::Summary> {
         send(ClientMsg::LatencyReport(report));
     }
     if log && sh.latency_test.load(Ordering::Relaxed) {
-        eprintln!("latency: {}", hud::latency_lines(&summary, true).join(" | "));
+        crate::viewer_log!("latency: {}", hud::latency_lines(&summary, true).join(" | "));
     }
     Some(summary)
 }
@@ -2206,7 +2212,7 @@ fn write_latency_report() -> Option<String> {
         l.report_json()
     );
     drop(l);
-    eprintln!("latency report: {json}");
+    crate::viewer_log!("latency report: {json}");
     let path = std::env::var("GLIDE_LATENCY_OUT").unwrap_or_else(|_| {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         std::env::temp_dir().join(format!("glide-latency-{secs}.json")).to_string_lossy().into_owned()
@@ -2214,7 +2220,7 @@ fn write_latency_report() -> Option<String> {
     match std::fs::write(&path, json + "\n") {
         Ok(()) => Some(path),
         Err(e) => {
-            eprintln!("latency report: cannot write {path}: {e}");
+            crate::viewer_log!("latency report: cannot write {path}: {e}");
             None
         }
     }
@@ -2371,7 +2377,7 @@ fn cycle_display(step: i32) {
 
 /// Ask the host to stream display `id` (0 = its default).
 fn select_display(id: u32, st: &DisplayState) {
-    eprintln!("display: SelectDisplay {id}");
+    crate::viewer_log!("display: SelectDisplay {id}");
     send(ClientMsg::SelectDisplay { display_id: id });
     toast(if id == 0 { "Switching to the Mac's main display…".to_string() } else { format!("Switching to “{}”…", st.name(id)) });
 }
@@ -2394,7 +2400,7 @@ fn switch_mode(hwnd: HWND, next: Mode, persist: bool) {
         ui().store.lock().unwrap().update(|c| c.set_mode(next));
     }
     if connected() {
-        eprintln!("mode -> {} (SetMode)", next.name());
+        crate::viewer_log!("mode -> {} (SetMode)", next.name());
         send(ClientMsg::SetMode { mode: next as u8, bitrate_kbps: 0, max_fps: 0 });
         toast(format!("Mode: {}", hotkeys::mode_label(next)));
     } else {
@@ -2456,7 +2462,7 @@ fn open_menu(hwnd: HWND, anchor: menu::Anchor) {
 
 /// A command from the context menu, the system menu or the test hook.
 fn run_menu_cmd(hwnd: HWND, c: Cmd) {
-    eprintln!("menu: {}", c.name());
+    crate::viewer_log!("menu: {}", c.name());
     if let Some(m) = c.mode() {
         if m != current_mode() {
             set_mode(hwnd, m);
@@ -2704,11 +2710,11 @@ fn show_pairing(hwnd: HWND, req: PairRequest) {
     let ok = match prompt::ask_pairing(Some(hwnd), text, req.cancel.clone()) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("{e}");
+            crate::viewer_log!("{e}");
             false
         }
     };
-    eprintln!("pairing dialog: {}", if ok { "codes match" } else { "cancelled" });
+    crate::viewer_log!("pairing dialog: {}", if ok { "codes match" } else { "cancelled" });
     let _ = req.reply.send(ok);
     if unsafe { GetForegroundWindow() } == hwnd {
         set_focus_state(hwnd, true);
@@ -2732,18 +2738,33 @@ fn forget_host(hwnd: HWND) {
     if r != IDYES {
         return;
     }
-    let had = ui().store.lock().unwrap().forget_host(&target);
+    let mut saved = ui().store.lock().unwrap().forget_host(&target);
     if let Some(fb) = ui().shared.pin_fallback.as_deref() {
-        let _ = ui().store.lock().unwrap().forget_host(fb);
+        let r = ui().store.lock().unwrap().forget_host(fb);
+        if saved.is_ok() {
+            if let Err(e) = r {
+                saved = Err(e);
+            }
+        }
     }
+    let had = match saved {
+        Ok(had) => had,
+        Err(e) => {
+            crate::viewer_log!("warning: unpair of {target} not saved: {e}");
+            let msg = format!("Glide stopped trusting “{name}” for now, but couldn't save that, so it will be trusted again the next time Glide starts.\n\n{e}");
+            let w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe { MessageBoxW(Some(hwnd), PCWSTR(w.as_ptr()), w!("Glide — Forget host"), MB_OK | MB_ICONWARNING) };
+            None
+        }
+    };
     if ui().shared.listening {
         let mut old = Vec::new();
         ui().store.lock().unwrap().update(|c| old = std::mem::take(&mut c.allowed_peers));
         if !old.is_empty() {
-            eprintln!("also forgot pinned host IPs {old:?}");
+            crate::viewer_log!("also forgot pinned host IPs {old:?}");
         }
     }
-    eprintln!("unpaired {target}: {:?}", had.map(|p| p.key));
+    crate::viewer_log!("unpaired {target}: {:?}", had.map(|p| p.key));
     ui().shared.repair.store(false, Ordering::Relaxed);
     // Pairing again from the Mac must work right away (the toast says to).
     ui().shared.inbound_pairing.lock().unwrap().open(Instant::now());
@@ -2786,7 +2807,7 @@ fn record_last_use(pin_target: &str) {
 fn allow_inbound_pairing(announce: bool) {
     ui().shared.inbound_pairing.lock().unwrap().open(Instant::now());
     let mins = peers::INBOUND_PAIRING_WINDOW.as_secs() / 60;
-    eprintln!("inbound pairing allowed for {mins} min");
+    crate::viewer_log!("inbound pairing allowed for {mins} min");
     if announce {
         toast(format!("The Mac can pair with this PC for {mins} minutes: on the Mac choose Glide → Pair New Viewer…"));
     }
@@ -2812,7 +2833,7 @@ fn toggle_mute(hwnd: HWND) {
         return;
     };
     let muted = a.set_muted(!a.muted());
-    eprintln!("audio: {}", if muted { "muted" } else { "unmuted" });
+    crate::viewer_log!("audio: {}", if muted { "muted" } else { "unmuted" });
     send(ClientMsg::AudioEnable { enabled: !muted });
     ui().store.lock().unwrap().update(|c| c.audio_muted = muted);
     toast(if muted { "Audio muted" } else { "Audio on" });
@@ -2860,8 +2881,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOVE | WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => {
-            if msg == WM_EXITSIZEMOVE {
-                STATE.with(|s| s.borrow_mut().placement_hold = false); // the user moved or resized it
+            if msg != WM_MOVE {
+                // The shell can reposition windows during dock/undock or an RDP switch.
+                STATE.with(|s| s.borrow_mut().placement_hold = msg == WM_DISPLAYCHANGE);
             }
             if relative() {
                 confine_cursor(hwnd);
@@ -2904,7 +2926,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == TEST_ACTION_TIMER => {
             match STATE.with(|s| s.borrow_mut().test_actions.pop()) {
                 Some(step) => {
-                    eprintln!("test action: {step:?}");
+                    crate::viewer_log!("test action: {step:?}");
                     match step {
                         TestStep::Action(a) => do_action(hwnd, a),
                         TestStep::Menu(c) => run_menu_cmd(hwnd, c),
@@ -3156,7 +3178,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         files::WM_APP_FILES => {
             let tray = STATE.with(|s| s.borrow().tray.clone());
             for n in files::take_notices() {
-                eprintln!("files: {}", n.toast);
+                crate::viewer_log!("files: {}", n.toast);
                 toast(n.toast);
                 if let (Some((title, body)), Some(t)) = (n.balloon, &tray) {
                     STATE.with(|s| s.borrow_mut().balloon_shows_files = title.starts_with("Received"));
@@ -3169,15 +3191,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if crate::util::test_hook("GLIDE_DUMP_MENU").as_deref() == Some("1") {
                 // Test hook: the menu as text (session 0 can't show real menus).
                 let st = menu_state();
-                eprintln!("context menu:\n{}", menu_model::to_text(&menu_model::build(&st)));
-                eprintln!("system menu additions:\n{}", menu_model::to_text(&menu_model::system_items(&st)));
+                crate::viewer_log!("context menu:\n{}", menu_model::to_text(&menu_model::build(&st)));
+                crate::viewer_log!("system menu additions:\n{}", menu_model::to_text(&menu_model::system_items(&st)));
             }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            let r = &*(lparam.0 as *const RECT);
-            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            if let Some(r) = (lparam.0 as *const RECT).as_ref() {
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top), SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            cbar::dpi_changed(hwnd);
             schedule_view_check(hwnd);
             LRESULT(0)
         }
@@ -3202,6 +3226,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             apply_cursor_if_inside(hwnd);
             update_title(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_CONFIG_WARNING => {
+            if let Some(message) = super::uimsg::take::<String>(hwnd, WM_APP_CONFIG_WARNING) {
+                let mut text: Vec<u16> = message.encode_utf16().collect();
+                text.push(0);
+                MessageBoxW(Some(hwnd), windows::core::PCWSTR(text.as_ptr()), w!("Glide — Settings"), MB_OK | MB_ICONWARNING);
+            }
             LRESULT(0)
         }
         WM_APP_CONNECTED => {
@@ -3287,7 +3319,7 @@ fn set_status(shared: &Shared, tx: &mpsc::Sender<RenderCmd>, hwnd_raw: isize, te
     };
     if changed {
         if let Some(t) = &text {
-            eprintln!("status: {t}");
+            crate::viewer_log!("status: {t}");
         }
         let _ = tx.send(RenderCmd::Status(text));
         post(hwnd_raw, WM_APP_CLOSED); // refresh title
@@ -3471,9 +3503,9 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
         let attempt = match &connector.target {
             Target::Listen(port) => {
                 if listener.is_none() {
-                    match std::net::TcpListener::bind(("0.0.0.0", *port)) {
+                    match crate::net::bind_listener(*port) {
                         Ok(l) => {
-                            eprintln!("listening on 0.0.0.0:{port}");
+                            crate::viewer_log!("listening on port {port}");
                             listener = Some(l);
                         }
                         Err(e) => {
@@ -3496,15 +3528,15 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
             }
             Target::Both { addr, port } => {
                 if listener.is_none() {
-                    match std::net::TcpListener::bind(("0.0.0.0", *port)) {
+                    match crate::net::bind_listener(*port) {
                         Ok(l) => {
-                            eprintln!("listening on 0.0.0.0:{port} (the Mac may connect too)");
+                            crate::viewer_log!("listening on port {port} (the Mac may connect too)");
                             listener = Some(l);
                             listen_problem = None;
                         }
                         Err(e) => {
                             if listen_problem.is_none() {
-                                eprintln!("cannot listen on port {port}: {e}; dialing only");
+                                crate::viewer_log!("cannot listen on port {port}: {e}; dialing only");
                             }
                             listen_problem = Some(format!("port {port} is in use, so the Mac can't connect to this PC"));
                         }
@@ -3520,7 +3552,7 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
             Attempt::Connected { conn, inbound } => (conn, inbound),
             Attempt::InboundFailed(e) | Attempt::DialFailed(e) | Attempt::NoAnswer(e) if e.is_unknown_viewer() => {
                 // The host no longer knows our key: ask to pair (same pinned host key) next time.
-                eprintln!("connection attempt failed: {e}");
+                crate::viewer_log!("connection attempt failed: {e}");
                 shared.repair.store(true, Ordering::Relaxed);
                 note = Some(e.user_message(&host));
                 if sleep_or_quit(&shared, Duration::from_secs(2)) {
@@ -3528,15 +3560,15 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
                 }
                 continue;
             }
-            Attempt::InboundFailed(e) if matches!(connector.target, Target::Both { .. }) && matches!(e, ConnectError::HostIsV1 | ConnectError::Io(_)) => {
+            Attempt::InboundFailed(e) if matches!(connector.target, Target::Both { .. }) && matches!(e, ConnectError::HostIsV1 | ConnectError::ClosedBeforeHandshake | ConnectError::Io(_)) => {
                 // Both mode: usually a connection the Mac made while this PC was busy dialing,
                 // already given up by the Mac (closed before its preamble). Not worth a message.
-                eprintln!("inbound connection dropped: {e}");
+                crate::viewer_log!("inbound connection dropped: {e}");
                 continue;
             }
             Attempt::InboundFailed(e) => {
                 // Inbound peers are untrusted until their key checks out: keep listening.
-                eprintln!("connection attempt failed: {e}");
+                crate::viewer_log!("connection attempt failed: {e}");
                 let label = match &connector.target {
                     Target::Listen(port) if !ever_connected => format!("the host on port {port}"),
                     _ => host.clone(),
@@ -3558,7 +3590,7 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
                 continue;
             }
             Attempt::DialFailed(e) => {
-                eprintln!("connection attempt failed: {e}");
+                crate::viewer_log!("connection attempt failed: {e}");
                 let label = match &connector.target {
                     Target::Connect(addr) | Target::Both { addr, .. } if !ever_connected => addr.clone(),
                     _ => host.clone(),
@@ -3577,13 +3609,13 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
             }
             Attempt::NoAnswer(e) => {
                 // Both mode: the round already waited for the Mac to dial in; go again at once.
-                eprintln!("no connection yet: {e}");
+                crate::viewer_log!("no connection yet: {e}");
                 note = Some(format!("No answer from {} ({})", if ever_connected { host.clone() } else { connector.target.addr().unwrap_or_default() }, short_error(&e.to_string())));
                 continue;
             }
         };
         if inbound {
-            eprintln!("the Mac connected to this PC");
+            crate::viewer_log!("the Mac connected to this PC");
         }
         {
             // A pin found under the listen-mode fallback key moves to the address key, so the
@@ -3603,7 +3635,7 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
         }
         if conn.paired && !super::managed::local_pairing_allowed() {
             // The organization turned pairing off while the codes were being compared.
-            eprintln!("pairing was turned off by your organization while pairing; not pinning");
+            crate::viewer_log!("pairing was turned off by your organization while pairing; not pinning");
             drop(conn);
             note = Some("Your organization turned off pairing with new computers.".into());
             if sleep_or_quit(&shared, Duration::from_secs(1)) {
@@ -3612,11 +3644,17 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
             continue;
         }
         if conn.paired {
-            ui().store.lock().unwrap().pin_host(&shared.pin_target, &conn.host_key, &conn.host_name);
+            let saved = ui().store.lock().unwrap().pin_host(&shared.pin_target, &conn.host_key, &conn.host_name);
+            if let Err(e) = saved {
+                crate::viewer_log!("warning: could not save the pairing: {e}");
+                let notice = format!("Glide connected for this session, but could not save the pairing. You may need to pair again next time.\n\n{e}");
+                let _ = super::uimsg::post(hwnd_raw, WM_APP_CONFIG_WARNING, notice);
+            } else {
+                *shared.just_paired.lock().unwrap() = Some(crate::handshake::fingerprint(&conn.host_key));
+            }
             shared.repair.store(false, Ordering::Relaxed);
             // Like the Mac's window, one successful pairing closes this PC's inbound window.
             shared.inbound_pairing.lock().unwrap().close(Instant::now());
-            *shared.just_paired.lock().unwrap() = Some(crate::handshake::fingerprint(&conn.host_key));
         }
         record_last_use(&shared.pin_target);
         ever_connected = true;
@@ -3625,7 +3663,7 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<Re
         match reason {
             None => return, // quitting
             Some(r) => {
-                eprintln!("connection closed: {r}");
+                crate::viewer_log!("connection closed: {r}");
                 if shared.reconnect.swap(false, Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
                     note = None; // on purpose: reconnect right away (or pause)
                     continue;
@@ -3684,7 +3722,7 @@ fn run_managed(
     let mut conn = match Connection::from_stream(stream, &auth, &hello) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("managed session {session_id}: {e}");
+            crate::viewer_log!("managed session {session_id}: {e}");
             bridge.close();
             let reason = bridge.close_reason().filter(|(c, _)| *c >= 4000).map(|(c, _)| crate::cloud::api::close::describe(c).to_string());
             let text = reason.unwrap_or_else(|| e.user_message(&host_name));
@@ -3697,7 +3735,7 @@ fn run_managed(
         }
     };
     conn.restrict(permissions);
-    eprintln!("managed session {session_id} with {host_name}: {}", permissions_line(permissions));
+    crate::viewer_log!("managed session {session_id} with {host_name}: {}", permissions_line(permissions));
     super::managed::set_active(Some(super::managed::Active { session_id: session_id.clone(), host_name: host_name.clone(), permissions }));
     let reason = run_connection(conn, shared, tx, hwnd_raw);
     super::managed::set_active(None);
@@ -3788,11 +3826,11 @@ fn accept_round(
             let note = match change {
                 peers::PinChange::Unchanged => None,
                 peers::PinChange::Pinned => {
-                    eprintln!("pinned host {ip} (config allowed_peers); other IPs are now refused");
+                    crate::viewer_log!("pinned host {ip} (config allowed_peers); other IPs are now refused");
                     Some(format!("pinned host {ip}"))
                 }
                 peers::PinChange::Moved { from } => {
-                    eprintln!("the paired Mac now connects from {ip} (was {from}); allowed_peers updated");
+                    crate::viewer_log!("the paired Mac now connects from {ip} (was {from}); allowed_peers updated");
                     Some(format!("the Mac's address changed to {ip}"))
                 }
             };
@@ -3897,7 +3935,7 @@ fn short_error(e: &str) -> String {
 /// Run one authenticated connection until it closes. Returns the close reason, or None on quit.
 fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<RenderCmd>, hwnd_raw: isize) -> Option<String> {
     let cfg = conn.config;
-    eprintln!(
+    crate::viewer_log!(
         "connected to {} ({}x{} {} {}, scale {})",
         conn.host_name,
         cfg.width,
@@ -4003,14 +4041,14 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
                 }
             }
             NetEvent::Msg(HostMsg::InputCaps { flags }) => {
-                eprintln!("host input extensions: {flags:#x}");
+                crate::viewer_log!("host input extensions: {flags:#x}");
                 shared.input_caps.store(flags, Ordering::Relaxed);
                 post(hwnd_raw, WM_APP_INPUTCAPS);
             }
             NetEvent::Msg(HostMsg::ClipboardCaps { formats, max_bytes }) => clipboard::enable(sender.clone(), formats, max_bytes),
             NetEvent::Msg(HostMsg::DisplayInfo { preference, mode_w, mode_h, hidpi }) => {
                 let d = menu_model::DisplayInfo { preference, mode_w, mode_h, hidpi };
-                eprintln!("mac display: {} ({})", d.describe(), menu_model::display_pref_name(preference));
+                crate::viewer_log!("mac display: {} ({})", d.describe(), menu_model::display_pref_name(preference));
                 *shared.display_info.lock().unwrap() = Some(d);
             }
             NetEvent::Msg(HostMsg::DisplayList { streamed, selected, displays }) => {
@@ -4020,7 +4058,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
                     st.apply_list(streamed, selected, displays);
                     st.clone()
                 };
-                eprintln!(
+                crate::viewer_log!(
                     "mac displays: {} (streaming {}{})",
                     st.displays.iter().map(|d| format!("{} {}", d.id, displays::label(d))).collect::<Vec<_>>().join("; "),
                     st.streamed,
@@ -4032,12 +4070,12 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
                     let remembered = ui().store.lock().unwrap().config.last_display.get(&shared.pin_target).cloned();
                     match displays::restore_choice(remembered.as_ref(), &st) {
                         Some(id) => {
-                            eprintln!("display: re-selecting remembered “{}” (now id {id})", st.name(id));
+                            crate::viewer_log!("display: re-selecting remembered “{}” (now id {id})", st.name(id));
                             *shared.display_restoring.lock().unwrap() = Some(id);
                             let _ = sender.send(&ClientMsg::SelectDisplay { display_id: id });
                         }
                         None if remembered.is_some() && st.selected == 0 => {
-                            eprintln!("display: remembered “{}” isn't connected to the Mac; showing the default", remembered.unwrap().name)
+                            crate::viewer_log!("display: remembered “{}” isn't connected to the Mac; showing the default", remembered.unwrap().name)
                         }
                         None => {}
                     }
@@ -4066,7 +4104,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
                     });
                 }
                 let t = displays::changed_toast(&st, display_id, reason, requested, restoring);
-                eprintln!("display: {t} (id {display_id}, reason {reason}, requested {requested})");
+                crate::viewer_log!("display: {t} (id {display_id}, reason {reason}, requested {requested})");
                 let _ = tx.send(RenderCmd::Toast(t));
             }
             NetEvent::Msg(HostMsg::Clipboard(c)) => clipboard::incoming(c),
@@ -4099,7 +4137,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
     // policy callback found no sender to close then. Checked after publishing the sender, so a
     // change from now on finds it instead (managed sessions are exempt: `active` is set first).
     if super::managed::active().is_none() && !super::managed::lan_allowed() {
-        eprintln!("LAN mode was turned off by your organization while connecting; closing");
+        crate::viewer_log!("LAN mode was turned off by your organization while connecting; closing");
         close_connection(conn.sender.clone(), None);
     }
     files::connected(conn.sender.clone());
@@ -4144,7 +4182,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         // runs on the render and probe threads, in the MTA.) Never OleUninitialize'd, on purpose:
         // COM stays up for the life of the process and the OS tears it down at exit.
         if let Err(e) = windows::Win32::System::Ole::OleInitialize(None) {
-            eprintln!("warning: OleInitialize: {e}");
+            crate::viewer_log!("warning: OleInitialize: {e}");
         }
     }
     let initial_status = match &connector.target {
@@ -4288,7 +4326,24 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         };
         let style = WS_OVERLAPPEDWINDOW;
         let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
-        let dpi = GetDpiForSystem();
+        // The frame for the monitor the window opens on (cursor's, or the restored one), not
+        // the primary's: on mixed-DPI setups the system DPI made the client area ~20 px off.
+        let dpi = {
+            use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+            use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+            let mut pt = POINT::default();
+            match &restore {
+                Some(p) => pt = POINT { x: p.rect.l + p.rect.w() / 2, y: p.rect.t + p.rect.h() / 2 },
+                None => {
+                    let _ = GetCursorPos(&mut pt);
+                }
+            }
+            let (mut dx, mut dy) = (0u32, 0u32);
+            match GetDpiForMonitor(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dx, &mut dy) {
+                Ok(()) if dx > 0 => dx,
+                _ => GetDpiForSystem(),
+            }
+        };
         let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), dpi);
         let title: Vec<u16> = format!("Glide — {}", initial_status.lines().next().unwrap_or_default()).encode_utf16().chain(std::iter::once(0)).collect();
         // Restore the remembered placement (last monitor) if any, else centered on the cursor monitor.
@@ -4337,7 +4392,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         _ => SW_SHOW,
     };
     if let Some(p) = &restore {
-        eprintln!("restored window on monitor {} (fullscreen={}, maximized={})", p.monitor, p.fullscreen, p.maximized);
+        crate::viewer_log!("restored window on monitor {} (fullscreen={}, maximized={})", p.monitor, p.fullscreen, p.maximized);
     }
     if opts_audio_muted {
         if let Some(a) = &shared.audio {
@@ -4429,7 +4484,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     // --- message loop
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -4449,12 +4504,12 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     let _ = rt.join();
     if shared.latency_test.load(Ordering::Relaxed) {
         if let Some(p) = write_latency_report() {
-            eprintln!("latency report written to {p}");
+            crate::viewer_log!("latency report written to {p}");
         }
     }
     if exit_after.is_some() {
         let st = &shared.stats;
-        eprintln!(
+        crate::viewer_log!(
             "viewer exit: decoded={} sharp={} rect_frames={} presented={} bytes={} decode_errors={} decoder={:?} status={:?} last_title={:?} mode={} hud={:?}",
             st.decoded.load(Ordering::Relaxed),
             st.sharp.load(Ordering::Relaxed),

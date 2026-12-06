@@ -139,7 +139,7 @@ pub fn start(actions: TrayActions) {
         // A managed session may have started before the tray existed.
         update_tip(hwnd);
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

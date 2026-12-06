@@ -21,6 +21,7 @@ struct UiBar {
     label: String,
     /// What the renderer currently shows (None = hidden).
     drawn: Option<String>,
+    timer: bool,
     show: Box<dyn Fn(Option<String>)>,
 }
 
@@ -30,7 +31,7 @@ thread_local! {
 
 /// UI thread, once. `show(Some(text))` / `show(None)` asks the renderer to draw / hide the tab.
 pub fn init(hwnd: HWND, pinned: bool, label: &str, show: Box<dyn Fn(Option<String>)>) {
-    BAR.with(|b| *b.borrow_mut() = Some(UiBar { bar: ConnBar::new(pinned), label: label.into(), drawn: None, show }));
+    BAR.with(|b| *b.borrow_mut() = Some(UiBar { bar: ConnBar::new(pinned), label: label.into(), drawn: None, timer: false, show }));
     sync(hwnd);
 }
 
@@ -65,24 +66,30 @@ fn with<R>(f: impl FnOnce(&mut UiBar) -> R) -> Option<R> {
 
 /// Push the desired state to the renderer if it changed, and run the timer while needed.
 fn sync(hwnd: HWND) {
-    let (want, timer) = with(|u| {
-        let want = u.bar.visible().then(|| format!("{}{}   ▾", u.label, if u.bar.pinned { "  •" } else { "" }));
-        (want, u.bar.visible() && !u.bar.pinned || u.bar.needs_timer())
-    })
-    .unwrap_or((None, false));
     with(|u| {
+        let want = u.bar.visible().then(|| format!("{}{}   ▾", u.label, if u.bar.pinned { "  •" } else { "" }));
+        let timer = u.bar.visible() && !u.bar.pinned || u.bar.needs_timer();
         if u.drawn != want {
             u.drawn = want.clone();
             (u.show)(want);
         }
-    });
-    unsafe {
-        if timer {
-            SetTimer(Some(hwnd), BAR_TIMER, 100, None);
-        } else {
-            let _ = KillTimer(Some(hwnd), BAR_TIMER);
+        if u.timer != timer {
+            unsafe {
+                if timer {
+                    u.timer = SetTimer(Some(hwnd), BAR_TIMER, 100, None) != 0;
+                } else {
+                    let _ = KillTimer(Some(hwnd), BAR_TIMER);
+                    u.timer = false;
+                }
+            }
         }
-    }
+    });
+}
+
+pub fn dpi_changed(hwnd: HWND) {
+    SIZE.store(0, Ordering::Relaxed);
+    with(|u| u.drawn = None);
+    sync(hwnd);
 }
 
 /// WM_MOUSEMOVE at client (x, y). Returns true if the pointer is over the tab: don't forward it.

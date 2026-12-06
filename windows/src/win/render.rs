@@ -193,7 +193,7 @@ impl Renderer {
                 Some(Err(e)) if e.code() != DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => return Err(e),
                 other => {
                     if let Some(Err(e)) = other {
-                        eprintln!("warning: no swap chain ({e}); rendering offscreen (headless session?)");
+                        crate::viewer_log!("warning: no swap chain ({e}); rendering offscreen (headless session?)");
                     }
                     (None, HANDLE::default())
                 }
@@ -395,7 +395,7 @@ impl Renderer {
     /// Some → only those (already clamped) rectangles, in canvas pixels.
     pub fn apply(&mut self, f: &FrameTex, rects: Option<&[(u32, u32, u32, u32)]>) {
         if let Err(e) = self.ensure_canvas(rects.is_some()) {
-            eprintln!("canvas create failed: {e}");
+            crate::viewer_log!("canvas create failed: {e}");
             return;
         }
         let Some((_, rtv, _, cw, ch)) = self.canvas.clone() else { return };
