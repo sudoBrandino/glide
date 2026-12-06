@@ -1034,8 +1034,10 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
   first open; Windows writes the Mark-of-the-Web stream `<file>:Zone.Identifier` with
   `[ZoneTransfer] ZoneId=3` (SmartScreen, Office Protected View). On file systems without
   streams (FAT/exFAT) the mark is skipped and logged.
-- Windows saves file types that Explorer acts on just by listing or selecting them (`.url`,
-  `.lnk`, `.scf`, `.library-ms`, `.searchConnector-ms`, `desktop.ini`) with `.txt` appended, so a
+- Windows saves file types that Explorer acts on just by listing, selecting or previewing them
+  (`.url`, `.lnk`, `.scf`, `.library-ms`, `.searchConnector-ms`, `.search-ms`,
+  `.settingcontent-ms`, `.website`, `.appref-ms`, `.theme`, `.themepack`, `.desktopthemepack`,
+  `desktop.ini`) with `.txt` appended, so a
   remote icon path can't leak credentials. This happens after sanitizing (step 2 above stays
   identical on both platforms).
 - A transfer that stops before every file arrived (cancel, error, disconnect) deletes only the
