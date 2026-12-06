@@ -1428,7 +1428,7 @@ fn handle_key(hwnd: HWND, vk: u32, scan: u32, extended: bool, down: bool) -> boo
     // fallback path (WM_KEYDOWN) can't see that bit and sends the fake down as a real LCtrl; if
     // the up then arrives through the hook, release that LCtrl instead of leaving it stuck.
     if scan & 0x200 != 0 {
-        if !down && STATE.with(|s| s.borrow().keys.down.contains(&hid::HID_LCTRL)) {
+        if STATE.with(|s| s.borrow_mut().keys.on_altgr_ctrl(down)) {
             return handle_key(hwnd, VK_LCONTROL.0 as u32, 0x1D, false, false);
         }
         return true;
@@ -1486,7 +1486,8 @@ fn handle_key(hwnd: HWND, vk: u32, scan: u32, extended: bool, down: bool) -> boo
         locks_local: host_has(protocol::INPUT_CAPS_LOCKS),
     };
     // Matched on physical keys; a hotkey's action runs later on the UI thread (we may be in the LL hook).
-    match STATE.with(|s| s.borrow_mut().keys.on_key(sc, usage, down, ctx)) {
+    let key = input::physical_key(scan, extended, vk);
+    match STATE.with(|s| s.borrow_mut().keys.on_key(key, usage, down, ctx)) {
         KeyOutcome::Hotkey(a) => {
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY, WPARAM(a as usize), LPARAM(0));

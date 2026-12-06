@@ -49,6 +49,8 @@ pub struct KeyRouter {
     /// the same usage: with Num Lock off, Shift+keypad 8 goes down as Up and comes up as
     /// keypad 8, which left Up stuck on the Mac.
     held_as: HashMap<u16, u16>,
+    /// The hook dropped AltGr's fake LCtrl down (scancode 0x21D); its up is still to come.
+    altgr_ctrl_down: bool,
 }
 
 impl KeyRouter {
@@ -107,7 +109,31 @@ impl KeyRouter {
         self.down.clear();
         self.swallow_up.clear();
         self.held_as.clear();
+        self.altgr_ctrl_down = false;
     }
+
+    /// AltGr's fake LCtrl (scancode 0x21D as the low-level hook sees it; dropped, RAlt is sent on
+    /// its own). Returns true when the caller must release LCtrl instead: an up whose down this
+    /// didn't see came through the WM_KEYDOWN fallback path, which can't tell the fake LCtrl from
+    /// the real one and sent it as LCtrl. A Left Ctrl the user really holds stays down.
+    pub fn on_altgr_ctrl(&mut self, down: bool) -> bool {
+        if down {
+            self.altgr_ctrl_down = true;
+            return false;
+        }
+        !std::mem::take(&mut self.altgr_ctrl_down) && self.down.contains(&hid::HID_LCTRL)
+    }
+}
+
+/// The physical key behind a Win32 key event, for `KeyRouter::on_key`: scancode | EXT, or, for an
+/// event without a scancode (injected by software with only a VK), the VK in a range no scancode
+/// uses, so two such keys don't share one slot.
+pub fn physical_key(scan: u32, extended: bool, vk: u32) -> u16 {
+    let sc = (scan & 0xFF) as u16;
+    if sc == 0 {
+        return 0x0100 | (vk & 0xFF) as u16;
+    }
+    sc | if extended { hid::EXT } else { 0 }
 }
 
 /// With Num Lock off, Windows reports keypad keys with navigation virtual keys (same scancode).
@@ -386,6 +412,53 @@ mod tests {
         assert_eq!(r.on_key(KP5, 0x5D, false, FWD), KeyOutcome::Swallow);
         assert_eq!(r.on_key(KP5, 0, true, KeyCtx { forwarding: false, ..FWD }), KeyOutcome::Local);
         assert_eq!(r.on_key(KP5, 0x5D, false, KeyCtx { forwarding: false, ..FWD }), KeyOutcome::Local);
+    }
+
+    #[test]
+    fn altgr_keeps_a_held_left_ctrl() {
+        const LCTRL_SC: u16 = 0x1D;
+        const RALT_SC: u16 = 0x38 | hid::EXT;
+        const X: u16 = 0x1B;
+        let mut r = KeyRouter::default();
+        assert_eq!(r.on_key(LCTRL_SC, HID_LCTRL, true, FWD), KeyOutcome::Send(HID_LGUI));
+        for _ in 0..2 {
+            // AltGr+X while Left Ctrl is physically held: the hook sees the fake LCtrl both ways.
+            assert!(!r.on_altgr_ctrl(true));
+            assert_eq!(r.on_key(RALT_SC, hid::HID_RALT, true, FWD), KeyOutcome::Send(hid::HID_RALT));
+            assert_eq!(r.on_key(X, X, true, FWD), KeyOutcome::Send(X));
+            assert_eq!(r.on_key(X, X, false, FWD), KeyOutcome::Send(X));
+            assert_eq!(r.on_key(RALT_SC, hid::HID_RALT, false, FWD), KeyOutcome::Send(hid::HID_RALT));
+            assert!(!r.on_altgr_ctrl(false), "the real Left Ctrl must stay down");
+        }
+        assert!(r.down.contains(&HID_LCTRL));
+        assert_eq!(r.on_key(LCTRL_SC, HID_LCTRL, false, FWD), KeyOutcome::Send(HID_LGUI));
+    }
+
+    #[test]
+    fn altgr_up_releases_a_fake_ctrl_sent_by_the_fallback_path() {
+        // The fallback path (hook off) saw AltGr's fake LCtrl as a plain LCtrl down; the hook is
+        // back for the up, which carries 0x21D.
+        let mut r = KeyRouter::default();
+        assert_eq!(r.on_key(0x1D, HID_LCTRL, true, FWD), KeyOutcome::Send(HID_LGUI));
+        assert!(r.on_altgr_ctrl(false), "release LCtrl");
+        // Without a held LCtrl there is nothing to release.
+        let mut r = KeyRouter::default();
+        assert!(!r.on_altgr_ctrl(false));
+    }
+
+    #[test]
+    fn keys_without_a_scancode_get_their_own_slot() {
+        // Software-injected keys (VK only, scancode 0) must not share one physical key.
+        let (a, b) = (physical_key(0, false, 0x41), physical_key(0, false, 0x42));
+        assert_ne!(a, b);
+        assert_eq!(physical_key(0x48, false, 0x26), 0x48);
+        assert_eq!(physical_key(0x48, true, 0x26), 0x48 | hid::EXT);
+        assert_ne!(physical_key(0, false, 0x48), 0x48, "no clash with a real scancode");
+        let mut r = KeyRouter::default();
+        assert_eq!(r.on_key(a, 0x04, true, FWD), KeyOutcome::Send(0x04));
+        assert_eq!(r.on_key(b, 0x05, true, FWD), KeyOutcome::Send(0x05), "B is not a repeat of A");
+        assert_eq!(r.on_key(a, 0x04, false, FWD), KeyOutcome::Send(0x04));
+        assert_eq!(r.on_key(b, 0x05, false, FWD), KeyOutcome::Send(0x05));
     }
 
     #[test]
