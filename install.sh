@@ -101,13 +101,35 @@ confirm() {
 # Helpers
 
 TMP="" STAGE=""
+# What install_files turned off, so a run that stops halfway (an error, Ctrl+C) can turn it back on
+# instead of leaving the Mac without a host at login: the app whose login item was removed, whether
+# the LaunchAgent was running, and whether the new LaunchAgent was written.
+LOGIN_ITEM_REMOVED="" AGENT_STOPPED=0 FILES_DONE=0
 cleanup() {
+  local rc=$?
   perm_stop 2>/dev/null || true   # Ctrl+C while waiting for the permissions
   [[ -n "$TMP" && -d "$TMP" ]] && rm -rf "$TMP"
   if [[ -n "$STAGE" && -d "$STAGE" ]]; then
     # Stopped between moving the old app aside and moving the new one in: put the old one back.
     [[ ! -e "$APP" && -d "$STAGE/previous" ]] && mv "$STAGE/previous" "$APP" 2>/dev/null
     rm -rf "$STAGE"
+  fi
+  [[ $rc != 0 ]] && restore_start_at_login
+  return 0
+}
+
+# After a failed or interrupted run: start the host again the way it started before (or, once the
+# new LaunchAgent is in place, with it). Best effort and quiet; it says what it did.
+restore_start_at_login() {
+  [[ -n "${PLIST:-}" && "${HOST_STARTED:-0}" != 1 && "${OPT_NO_START:-0}" != 1 ]] || return 0
+  if [[ -f "$PLIST" ]] && { [[ $FILES_DONE == 1 || $AGENT_STOPPED == 1 ]]; }; then
+    if launchctl bootstrap "gui/$(id -u)" "$PLIST" >/dev/null 2>&1; then
+      printf '    (stopped early: started Glide Host again from %s)\n' "$PLIST" >&2
+    fi
+  elif [[ -n "$LOGIN_ITEM_REMOVED" && -x "$LOGIN_ITEM_REMOVED/Contents/MacOS/glide-host" ]]; then
+    if "$LOGIN_ITEM_REMOVED/Contents/MacOS/glide-host" --login-item on >/dev/null 2>&1; then
+      printf '    (stopped early: turned the login item of %s back on)\n' "$LOGIN_ITEM_REMOVED" >&2
+    fi
   fi
   return 0
 }
@@ -425,7 +447,7 @@ migrate_legacy_agent() {
 
 install_files() {
   step "Installing"
-  local label_x="" app_x="" home_x="" parent="" a="" seen=":" err="" l=""
+  local label_x="" app_x="" home_x="" parent="" a="" seen=":" err="" l="" old_id="" reset=""
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
   if [[ $IN_PLACE != 1 ]]; then
     # Copy next to the destination first, then swap it in with two renames: a copy that fails
@@ -446,6 +468,7 @@ install_files() {
     if login_item_on "$a"; then
       info "$a starts at login as a login item (Start at Login in its setup window)."
       if err="$(login_item_unregister "$a")"; then
+        LOGIN_ITEM_REMOVED="$a"
         ok "removed the login item: the LaunchAgent below starts the host instead"
       elif [[ -f "$PLIST" ]]; then
         # macOS can count this script's own LaunchAgent (same label) as the app's login item and
@@ -462,15 +485,26 @@ install_files() {
     fi
   done
   # An earlier release's own login item (its old bundle id, KeepAlive) can't be unregistered by
-  # this build, but it must not restart the old host meanwhile; its privacy grants no longer apply.
-  # (Only for the real bundle id: the earlier ids are its predecessors, not a test build's.)
+  # this build, but it must not restart the old host meanwhile. The privacy grants recorded for an
+  # earlier id no longer apply (System Settings would list Glide Host twice): cleared whenever the
+  # app being replaced, or a job still running, has that id. (Only for the real bundle id: the
+  # earlier ids are its predecessors, not a test build's.)
+  [[ -d "$APP" ]] && old_id="$(plist_get "$APP" CFBundleIdentifier)"
   for l in $LEGACY_LABELS; do
-    if [[ "$LABEL" != "$DEFAULT_LABEL" || "$l" == "$LABEL" ]] || ! agent_loaded "$l"; then continue; fi
-    stop_agent "$l"
+    if [[ "$LABEL" != "$DEFAULT_LABEL" || "$l" == "$LABEL" ]]; then continue; fi
+    if agent_loaded "$l"; then
+      stop_agent "$l"
+      ok "stopped $l (the earlier bundle id)"
+      reset="$reset $l"
+    elif [[ "$old_id" == "$l" ]]; then
+      reset="$reset $l"
+    fi
+  done
+  for l in $reset; do
     tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || true
     tccutil reset Accessibility "$l" >/dev/null 2>&1 || true
-    ok "stopped $l (the earlier bundle id)"
   done
+  if agent_loaded "$LABEL"; then AGENT_STOPPED=1; fi
   stop_agent "$LABEL"
   if [[ $IN_PLACE != 1 ]]; then
     if [[ -e "$APP" ]]; then
@@ -514,6 +548,7 @@ install_files() {
 </plist>
 PLIST
   plutil -lint "$PLIST" >/dev/null || die "wrote an invalid $PLIST"
+  FILES_DONE=1
   ok "$PLIST (starts at login, restarts if it exits)"
 }
 
@@ -611,6 +646,17 @@ permissions() {
 
 # The host always listens on port 7420 (unless "listen": false with a PC address); with the PC's
 # address it also dials the PC. One direction that the network allows is enough.
+# set_listen on|off: host.json "listen" (off = false, on = the default: no key).
+set_listen() {
+  local out="" cfg=""
+  cfg="$(config_dir)/host.json"
+  out="$("$APP/Contents/MacOS/glide-host" --set-listen "$1" 2>&1)" && return 0
+  grep -q '^usage:' <<<"$out" || { printf '%s\n' "$out" >&2; return 1; }
+  if [[ "$1" == off ]]; then plutil -replace listen -bool NO "$cfg" >/dev/null 2>&1 || return 1
+  else plutil -remove listen "$cfg" >/dev/null 2>&1 || return 1; fi
+  chmod 600 "$cfg"
+}
+
 connection() {
   local current="" addr="" listen=1 was_listening=1 ip="" bin="$APP/Contents/MacOS/glide-host" cfg=""
   cfg="$(config_dir)/host.json"
@@ -638,19 +684,21 @@ connection() {
     esac
   fi
 
+  # Through the host's own setters: they change host.json under the lock the running host and
+  # its CLI use, and keep every other key. (plutil edits only for a build before 0.5 without
+  # --set-listen.)
   if [[ "$addr" != "$current" ]]; then
     if [[ -n "$addr" ]]; then
       "$bin" --set-connect "$addr" >/dev/null || die "could not save the PC's address"
     else
-      plutil -remove connect "$cfg" >/dev/null 2>&1 && chmod 600 "$cfg"
+      "$bin" --set-connect "" >/dev/null || die "could not forget the PC's address"
       ok "the Mac no longer dials $current"
     fi
   fi
   if [[ -n "$addr" && $listen == 0 ]]; then
-    plutil -replace listen -bool NO "$cfg" >/dev/null 2>&1 || die "could not save \"listen\": false in $cfg"
-    chmod 600 "$cfg"
+    set_listen off || die "could not save \"listen\": false in $cfg"
   elif [[ -f "$cfg" ]] && plutil -extract listen raw -o - "$cfg" >/dev/null 2>&1; then
-    plutil -remove listen "$cfg" >/dev/null 2>&1 && chmod 600 "$cfg"
+    set_listen on || die "could not remove \"listen\" from $cfg"
   fi
 
   ip="$(lan_address)"
@@ -677,7 +725,7 @@ connection() {
 HOST_STARTED=0
 start_host() {
   step "Starting Glide Host"
-  local i="" sock="" err="" loaded_from=""
+  local i="" sock="" err="" loaded_from="" unloaded=0
   sock="$(config_dir)/control.sock"
   # "Quit & Reopen" in the Screen Recording prompt starts a host outside launchd, and only one
   # host may run.
@@ -690,13 +738,16 @@ start_host() {
     # Whatever runs under the label now goes first: a KeepAlive job only stops with bootout
     # (pkill just makes launchd start it again).
     stop_agent "$LABEL"
+    unloaded=0
+    agent_loaded "$LABEL" || unloaded=1
     if err="$(launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>&1)"; then HOST_STARTED=1; break; fi
-    # launchd loaded this very plist meanwhile: it runs.
+    # launchd loaded this very plist between our bootout and bootstrap: it runs. Only trusted when
+    # the label was gone just before (else it may be the old job, still being booted out).
     loaded_from="$(agent_path "$LABEL")"
-    if [[ -n "$loaded_from" && "$loaded_from" == "$PLIST" ]]; then HOST_STARTED=1; break; fi
+    if [[ $unloaded == 1 && -n "$loaded_from" && "$loaded_from" == "$PLIST" ]]; then HOST_STARTED=1; break; fi
     # Right after a bootout, launchd often refuses with error 5 (Input/output error) and accepts
     # the same bootstrap a moment later.
-    sleep "$i"
+    [[ $i == 5 ]] || sleep "$i"
   done
   if [[ $HOST_STARTED != 1 ]]; then
     warn "could not start it now. launchctl bootstrap said: ${err:-nothing}"
