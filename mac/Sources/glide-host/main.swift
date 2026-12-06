@@ -1104,19 +1104,15 @@ pairing.instanceCommand = { line in
 }
 /// Reopening the running app (Finder, Dock, `open`) shows the setup window.
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    /// Not halfway through installing (Instance.installAndRelaunch): the old host may be stopped
-    /// and the new copy not yet in place.
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
-        return .terminateNow
-    }
-
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         showSetup()
         return false
     }
 
+    /// Not halfway through installing (Instance.installAndRelaunch): the old host may be stopped
+    /// and the new copy not yet in place.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
         unlink(PairingController.socketPath)
         if !hostTestMode { restoreDisplaysBeforeExit(reason: "application quit") }
         return .terminateNow
