@@ -14,6 +14,8 @@ public final class AuditReporter: @unchecked Sendable {
     private var events: [AuditEvent] = []
     private var flushScheduled = false
     private var sending = false
+    /// `flush` callers waiting for the batch in flight.
+    private var waiters: [() -> Void] = []
     /// While a batch is being sent: how many of the events at the front of `events` belong to it
     /// (the cap can evict some of them meanwhile, and only these may be removed afterwards).
     private var inFlight = 0
@@ -77,6 +79,23 @@ public final class AuditReporter: @unchecked Sendable {
 
     public var queuedCount: Int { queue.sync { events.count } }
 
+    /// Quitting: sends everything queued, batch after batch, waiting at most `timeout` (events from
+    /// the last seconds must reach the cloud, but a dead network must not hang the exit). True
+    /// when nothing is left. Blocks; never call it on the audit queue.
+    @discardableResult
+    public func drain(timeout: TimeInterval) -> Bool {
+        let deadline = DispatchTime.now() + timeout
+        while true {
+            let before = queuedCount
+            if before == 0 { return true }
+            let sem = DispatchSemaphore(value: 0)
+            flush { sem.signal() }
+            guard sem.wait(timeout: deadline) == .success else { return false }
+            // A failed attempt keeps the events: give up rather than spin.
+            if queuedCount >= before { return queuedCount == 0 }
+        }
+    }
+
     /// Splits `events` into batches within the count and size limits (oversized single events are
     /// dropped). Pure, for tests.
     public static func batches(_ events: [AuditEvent]) -> [AuditBatch] {
@@ -115,7 +134,8 @@ public final class AuditReporter: @unchecked Sendable {
     }
 
     private func flushOnQueue(_ done: (() -> Void)?) {
-        guard !sending, !events.isEmpty else { done?(); return }
+        if sending { if let done { waiters.append(done) }; return }
+        guard !events.isEmpty else { done?(); return }
         guard let first = Self.batches(events).first else { events = []; done?(); return }
         sending = true
         let n = first.events.count
@@ -143,6 +163,9 @@ public final class AuditReporter: @unchecked Sendable {
                     queue.asyncAfter(deadline: .now() + 30) { [self] in scheduleFlush() }
                 }
                 done?()
+                let w = waiters
+                waiters = []
+                w.forEach { $0() }
             }
         }
     }

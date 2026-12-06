@@ -182,6 +182,19 @@ final class ManagedViewer: @unchecked Sendable {
     var cloudURL: URL? { status?.cloudURL }
     var audit: AuditReporter? { isEnrolled ? device?.audit : nil }
     var client: CloudClient? { device?.client }
+
+    /// Quitting: ends the running managed session at the cloud (the person at this Mac ended it)
+    /// and sends queued audit events, waiting at most `timeout` in all.
+    func prepareToExit(active: CloudConnector?, timeout: TimeInterval = 2) {
+        let deadline = DispatchTime.now() + timeout
+        if let a = active, a.sessionId != nil {
+            let sem = DispatchSemaphore(value: 0)
+            a.close(byUser: true) { sem.signal() }
+            _ = sem.wait(timeout: deadline)
+        }
+        let left = max(0.2, Double(deadline.uptimeNanoseconds &- min(deadline.uptimeNanoseconds, DispatchTime.now().uptimeNanoseconds)) / 1e9)
+        if let a = audit, !a.drain(timeout: left) { print("cloud: quitting with \(a.queuedCount) audit event(s) not sent") }
+    }
 }
 
 /// One managed session's way in, for ViewerSession: asks the cloud for the session, waits for the
@@ -287,7 +300,7 @@ final class CloudConnector {
     /// Ends the managed session (window closed, Disconnect, reconnect, failure): whenever this
     /// side closes a session it calls `POST /v1/sessions/{id}/end` (idempotent; a 404 is fine).
     /// `byUser`: the person at this Mac ended it (audit `session.local_end`).
-    func close(byUser: Bool) {
+    func close(byUser: Bool, ended: (() -> Void)? = nil) {
         attempt += 1
         bridge?.close(byUser ? "ended by the viewer" : "closed")
         bridge = nil
@@ -299,11 +312,16 @@ final class CloudConnector {
             if let c = ManagedViewer.shared.client {
                 Task {
                     do { try await c.endSession(sid, as: .user) } catch { print("cloud: ending session \(sid): \(error)") }
+                    ended?()
                 }
+                sessionId = nil
+                pin = nil
+                return
             }
         }
         sessionId = nil
         pin = nil
+        ended?()
     }
 }
 

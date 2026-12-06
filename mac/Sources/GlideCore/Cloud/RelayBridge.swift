@@ -310,7 +310,12 @@ public final class RelayBridge: @unchecked Sendable {
         guard let sq = sessionQueue else { return }
         // `LoopbackPair.make` invokes its completion on `bridgeQueue` (`queue`).
         LoopbackPair.make(sessionQueue: sq, bridgeQueue: queue, peerCheck: peerCheck) { [weak self] r in
-            self?.handlePairResult(r)
+            guard let self else {
+                // The bridge is gone: nobody will use or close the pair.
+                if case let .success((d, a)) = r { d.cancel(); a.cancel() }
+                return
+            }
+            self.handlePairResult(r)
         }
     }
 

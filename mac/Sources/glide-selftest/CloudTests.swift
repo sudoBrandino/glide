@@ -664,6 +664,19 @@ func auditTests() {
     check(evs[0].detail == .object(["direction": .string("to_host"), "kind": .string("text"), "bytes": .int(42)]), "audit: clipboard detail (never contents)")
     check(evs[1].detail["names"] == nil && evs[1].detail["count"] == .int(2), "audit: audit_file_names false -> counts and sizes only")
     check(evs[2].detail == .object(["by": .string("host_user")]), "audit: session.local_end by host_user")
+
+    // Quitting: drain sends every batch, bounded.
+    var batches = 0
+    let d = AuditReporter(delay: 60) { _ in lock.withLock { batches += 1 } }
+    for i in 0..<250 { d.clipboard(sessionId: "ses_1", toHost: true, image: false, bytes: i) }
+    check(d.drain(timeout: 5) && d.queuedCount == 0 && lock.withLock { batches } == 3, "audit: drain on quit sends all 3 batches")
+    let failing = AuditReporter(delay: 60) { _ in throw CloudError.transport("offline") }
+    failing.localEnd(sessionId: "ses_1", byHostUser: true)
+    check(!failing.drain(timeout: 5) && failing.queuedCount == 1, "audit: drain gives up after a failed attempt (no spin)")
+    let hanging = AuditReporter(delay: 60) { _ in try await Task.sleep(nanoseconds: 5_000_000_000) }
+    hanging.localEnd(sessionId: "ses_1", byHostUser: true)
+    let t0 = Date()
+    check(!hanging.drain(timeout: 0.3) && Date().timeIntervalSince(t0) < 2, "audit: drain is bounded by its timeout")
 }
 
 // MARK: Relay bridge (§6.5–6.6)

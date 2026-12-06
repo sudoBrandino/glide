@@ -259,6 +259,29 @@ final class ManagedHost: @unchecked Sendable {
         s.end()
     }
 
+    /// Quitting (menu Quit / Restart): ends managed sessions at the cloud (the person at this Mac
+    /// ended them) and sends queued audit events, waiting at most `timeout` in all.
+    func prepareToExit(timeout: TimeInterval = 2) {
+        let deadline = DispatchTime.now() + timeout
+        prompt?.dismiss(); prompt = nil
+        let group = DispatchGroup()
+        for (sid, r) in relays where !r.finished {
+            if let s = r.session {
+                r.endedByHostUser = true
+                audit?.localEnd(sessionId: sid, byHostUser: true)
+                s.end()
+            }
+            if let c = device?.client {
+                group.enter()
+                Task { try? await c.endSession(sid, as: .device); group.leave() }
+            }
+            finish(sid, detail: "ended by the host user")
+        }
+        _ = group.wait(timeout: deadline)
+        let left = max(0.2, Double(deadline.uptimeNanoseconds &- min(deadline.uptimeNanoseconds, DispatchTime.now().uptimeNanoseconds)) / 1e9)
+        if let a = audit, !a.drain(timeout: left) { log("cloud: quitting with \(a.queuedCount) audit event(s) not sent") }
+    }
+
     private func revoked() {
         log("cloud: removed from the organization; ending managed sessions")
         grants.revokeAll()

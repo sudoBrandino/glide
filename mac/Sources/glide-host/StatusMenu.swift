@@ -710,18 +710,21 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     @objc private func restart() {
         log("menu: restart (launchd relaunches the host)")
         restoreDisplaysBeforeExit(reason: "restart")
+        ManagedHost.shared.prepareToExit()
         exit(0)
     }
 
     @objc private func quit() {
         restoreDisplaysBeforeExit(reason: "quit")
         log("menu: quit")
+        ManagedHost.shared.prepareToExit()
         exit(0)
     }
 
     @objc private func quitUntilLogin() {
         guard let label = launchdLabel else { quit(); return }
         restoreDisplaysBeforeExit(reason: "quit until next login")
+        ManagedHost.shared.prepareToExit()
         log("menu: quit until next login (launchctl bootout gui/\(getuid())/\(label))")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
