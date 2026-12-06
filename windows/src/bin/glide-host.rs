@@ -430,7 +430,7 @@ fn main() -> ExitCode {
         log("TEST MODE: no screen capture and no input injection");
     }
 
-    let slot = Arc::new(SessionSlot::default());
+    let slot: Arc<SessionSlot> = ctx.slot.clone();
     #[cfg(windows)]
     let opts = Arc::new(glide::host::win::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
@@ -439,9 +439,19 @@ fn main() -> ExitCode {
         let (slot, test_mode, host_name) = (slot.clone(), args.test_mode, host_name.clone());
         #[cfg(windows)]
         let opts = opts.clone();
-        Arc::new(move |a: Authed, authorized: Box<dyn Fn() -> bool + Send>| {
+        Arc::new(move |mut a: Authed, authorized: Box<dyn Fn() -> bool + Send>| {
             let id = a.conn_id;
-            let stop = slot.enter(id, Duration::from_secs(10));
+            // A managed session takes the slot its agent reserved; a LAN session replaces a LAN
+            // session but is refused while a managed one holds or reserved the slot.
+            let stop = if a.grant.is_some() { slot.enter_managed(id) } else { slot.enter(id, Duration::from_secs(10)) };
+            let Some(stop) = stop else {
+                log(&format!("session {id}: refused (busy with a managed session)"));
+                // Where ServerHello would come: AuthResult 5 (busy).
+                let rec = a.sealer.seal(&glide::protocol::HostMsg::AuthResult { code: glide::protocol::AUTH_BUSY }.encode());
+                let _ = std::io::Write::write_all(&mut &a.stream, &rec);
+                glide::host::auth::close_gracefully(&a.stream);
+                return;
+            };
             if test_mode {
                 let _ = &authorized;
                 run_test_session(a, &host_name, stop);
@@ -497,6 +507,14 @@ fn main() -> ExitCode {
                 busy: Box::new({
                     let slot = slot.clone();
                     move || slot.busy()
+                }),
+                reserve: Box::new({
+                    let slot = slot.clone();
+                    move || slot.reserve_managed()
+                }),
+                release: Box::new({
+                    let slot = slot.clone();
+                    move || slot.release_managed()
                 }),
                 run_session: Box::new({
                     let (ctx, run_session) = (ctx.clone(), run_session.clone());

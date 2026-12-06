@@ -15,11 +15,11 @@ use crate::util::StopFlag;
 use super::managed::ManagedConfig;
 use super::settings::{app_version, version_ok};
 use super::store::Store;
-use super::transport::Http;
+use super::transport::{Http, WebSocket};
 use crate::host::log;
 use std::collections::HashMap;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -134,6 +134,12 @@ impl ActiveSession {
 pub struct HostHooks {
     /// Another session (LAN or managed) is running.
     pub busy: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The person accepted: reserve the session slot for this managed session, atomically
+    /// refusing if any session holds it. While reserved, LAN viewers are answered busy and can
+    /// never replace the managed session (§6.7). False = busy.
+    pub reserve: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The managed session ended (or never started): free the reservation.
+    pub release: Box<dyn Fn() + Send + Sync>,
     /// Runs one accepted managed session on the loopback end of the bridge (handshake against the
     /// grant, then streaming) and returns when it ends. Must call `ActiveSession::authenticated`
     /// after the handshake and stop once `ActiveSession::live` turns false. `Err` = the handshake
@@ -171,6 +177,7 @@ impl HostCloud {
     pub fn stop(&self) {
         self.stop.stop();
         if let Some(a) = self.agent.get() {
+            a.abort_connecting(None, "stopped");
             a.link.close();
         }
     }
@@ -240,6 +247,7 @@ pub fn start(managed: ManagedConfig, store: Store, http: Arc<dyn Http>, facts: D
                 audit,
                 pending: Mutex::new(HashMap::new()),
                 active: Mutex::new(None),
+                connecting: Mutex::new(None),
                 accepting: AtomicBool::new(false),
                 settings: Mutex::new(enrollment.settings.clone().unwrap_or_default()),
                 stop: c.stop.clone(),
@@ -270,9 +278,13 @@ pub struct HostAgent {
     ui: Arc<dyn HostUi>,
     hooks: HostHooks,
     pub audit: Arc<AuditQueue>,
-    /// Cancel flags + condvar wakeups of offers waiting for an answer, by session id.
-    pending: Mutex<HashMap<String, (Arc<AtomicBool>, Arc<StopFlag>)>>,
+    /// Offers waiting for the person's answer, by session id.
+    pending: Mutex<HashMap<String, Prompt>>,
     active: Mutex<Option<Arc<ActiveSession>>>,
+    /// An accepted session between the answer and `active`: opening the relay and waiting for
+    /// the viewer to join (up to `bridge::JOIN_WAIT`). `session_cancel`, revocation and stop
+    /// close its relay socket at once instead of waiting.
+    connecting: Mutex<Option<Connecting>>,
     /// An offer is being accepted (between the answer and the session starting).
     accepting: AtomicBool,
     settings: Mutex<Settings>,
@@ -283,6 +295,56 @@ pub struct HostAgent {
     status: Arc<Mutex<String>>,
     /// The org's name (refreshed with `GET /v1/device` on each hub connection).
     org_name: Mutex<String>,
+}
+
+/// An approval prompt's outcome, decided once by whoever gets there first.
+const PROMPT_OPEN: u8 = 0;
+const PROMPT_ANSWERED: u8 = 1;
+const PROMPT_TIMED_OUT: u8 = 2;
+const PROMPT_CANCELLED: u8 = 3;
+
+/// An open approval prompt. `state` is decided exactly once (answered here, timed out, or
+/// cancelled by the cloud), so a timeout racing a cancel can't leave the offer unanswered.
+#[derive(Clone)]
+struct Prompt {
+    state: Arc<AtomicU8>,
+    /// Tells the dialog to close (it then returns Decline).
+    close: Arc<AtomicBool>,
+    /// Wakes the timeout thread.
+    wakeup: Arc<StopFlag>,
+}
+
+impl Prompt {
+    fn new() -> Prompt {
+        Prompt { state: Arc::new(AtomicU8::new(PROMPT_OPEN)), close: Arc::new(AtomicBool::new(false)), wakeup: StopFlag::new() }
+    }
+    /// Decides the outcome if nobody has yet; true when this call decided it.
+    fn decide(&self, outcome: u8) -> bool {
+        let won = self.state.compare_exchange(PROMPT_OPEN, outcome, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        self.close.store(true, Ordering::SeqCst);
+        self.wakeup.stop();
+        won
+    }
+}
+
+/// An accepted session whose relay is being opened.
+struct Connecting {
+    session_id: String,
+    ws: Option<Arc<dyn WebSocket>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// A session id or reason from the cloud, safe to log (no control characters, bounded).
+fn loggable(s: &str) -> String {
+    super::api::truncate_display(&super::api::clean_display(s), 80)
+}
+
+/// Frees the session slot reservation on every exit.
+struct Reservation<'a>(&'a HostHooks);
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        (self.0.release)();
+    }
 }
 
 /// The hub's view of the agent.
@@ -403,8 +465,8 @@ impl HostAgent {
             log("cloud: ignoring an offer without a session_id (it can't be answered)");
             return;
         }
-        let who = o.user.label();
-        log(&format!("cloud: session {} requested by {who} from “{}”", o.session_id, o.viewer.name));
+        // Never the email address in the local log (`User::log_label`).
+        log(&format!("cloud: session {} requested by {} from “{}”", loggable(&o.session_id), o.user.log_label(), loggable(&o.viewer.name)));
         if let Some(field) = o.missing_security_field() {
             log(&format!("cloud: declining {}: the offer has no {field}", o.session_id));
             self.answer(&o.session_id, false, Some(decline::POLICY));
@@ -414,6 +476,12 @@ impl HostAgent {
         if !version_ok(app_version(), settings.min_app_version.as_deref()) {
             log(&format!("cloud: declining {}: this app is older than the org's minimum {:?}", o.session_id, settings.min_app_version));
             self.ui.notice(&super::settings::update_required(settings.min_app_version.as_deref().unwrap_or("")));
+            self.answer(&o.session_id, false, Some(decline::POLICY));
+            return;
+        }
+        // Everything below logs the id: it must be a plain cloud id first.
+        if !o.session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') || o.session_id.len() > 64 {
+            log(&format!("cloud: declining {}: not a session id", loggable(&o.session_id)));
             self.answer(&o.session_id, false, Some(decline::POLICY));
             return;
         }
@@ -440,43 +508,53 @@ impl HostAgent {
         }
         let _accepting = ResetOnDrop(&self.accepting);
         if o.approval_required() {
-            let cancel = Arc::new(AtomicBool::new(false));
-            let wakeup = StopFlag::new();
-            let timed_out = Arc::new(AtomicBool::new(false));
-            self.pending.lock().unwrap().insert(o.session_id.clone(), (cancel.clone(), wakeup.clone()));
+            let prompt = Prompt::new();
+            self.pending.lock().unwrap().insert(o.session_id.clone(), prompt.clone());
             {
-                let (cancel, wakeup, timed_out) = (cancel.clone(), wakeup.clone(), timed_out.clone());
+                let prompt = prompt.clone();
                 thread::spawn(move || {
-                    if wakeup.sleep(APPROVAL_TIMEOUT) && !cancel.swap(true, Ordering::SeqCst) {
-                        timed_out.store(true, Ordering::SeqCst);
+                    if prompt.wakeup.sleep(APPROVAL_TIMEOUT) {
+                        prompt.decide(PROMPT_TIMED_OUT);
                     }
                 });
             }
-            let answer = self.ui.approve(&o, cancel.clone());
-            let was_cancelled = cancel.swap(true, Ordering::SeqCst);
-            wakeup.stop();
+            let answer = self.ui.approve(&o, prompt.close.clone());
+            prompt.decide(PROMPT_ANSWERED);
             self.pending.lock().unwrap().remove(&o.session_id);
-            if timed_out.load(Ordering::SeqCst) {
-                log(&format!("cloud: {} not answered in {} s; declined", o.session_id, APPROVAL_TIMEOUT.as_secs()));
-                self.answer(&o.session_id, false, Some(decline::TIMEOUT));
-                return;
-            }
-            if was_cancelled && answer == Approval::Decline {
-                log(&format!("cloud: {} was cancelled", o.session_id));
-                return; // session_cancel: nobody waits for an answer
+            match prompt.state.load(Ordering::SeqCst) {
+                PROMPT_TIMED_OUT => {
+                    log(&format!("cloud: {} not answered in {} s; declined", o.session_id, APPROVAL_TIMEOUT.as_secs()));
+                    self.answer(&o.session_id, false, Some(decline::TIMEOUT));
+                    return;
+                }
+                PROMPT_CANCELLED => {
+                    log(&format!("cloud: {} was cancelled", o.session_id));
+                    return; // session_cancel: nobody waits for an answer
+                }
+                _ => {}
             }
             if answer == Approval::Decline {
                 log(&format!("cloud: {} declined here", o.session_id));
                 self.answer(&o.session_id, false, Some(decline::DECLINED));
                 return;
             }
+            // The org may have raised its minimum version while the prompt was open.
+            let settings = self.settings();
+            if !version_ok(app_version(), settings.min_app_version.as_deref()) {
+                log(&format!("cloud: declining {}: the org's minimum version changed while waiting for approval", o.session_id));
+                self.answer(&o.session_id, false, Some(decline::POLICY));
+                return;
+            }
         }
-        // A LAN session may have started while the prompt was open: never displace it.
-        if (self.hooks.busy)() || self.active().is_some() {
+        // Reserve the session slot (atomically refused if a LAN session started while the prompt
+        // was open: never displace it). From here until the session ends, LAN viewers are
+        // answered busy instead of replacing this session.
+        if (self.hooks.busy)() || self.active().is_some() || !(self.hooks.reserve)() {
             log(&format!("cloud: declining {}: another session started while waiting for approval", o.session_id));
             self.answer(&o.session_id, false, Some(decline::BUSY));
             return;
         }
+        let _reservation = Reservation(&self.hooks);
         // The grant's lifetime starts now, at acceptance (§6.7).
         let (now, wall) = (Instant::now(), SystemTime::now());
         if expired(&o.expires_at, wall) {
@@ -493,31 +571,46 @@ impl HostAgent {
 
     fn accept(&self, o: SessionOffer, grant: Grant, now: Instant) {
         let sid = o.session_id.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        *self.connecting.lock().unwrap() = Some(Connecting { session_id: sid.clone(), ws: None, cancelled: cancelled.clone() });
+        let _connecting = ClearConnecting(&self.connecting);
         self.grants.insert(grant.clone(), now);
         if !self.answer(&sid, true, None) {
             self.grants.cancel(&sid);
             return;
         }
         log(&format!("cloud: accepted {sid}; opening the relay"));
+        // A relay failure after accepting: reported as client.error and session_state ended (the
+        // cloud and viewer stop waiting). After a cancel nothing is reported: nobody waits.
+        let failed = |what: &str, e: &str| {
+            self.grants.cancel(&sid);
+            if cancelled.load(Ordering::SeqCst) {
+                log(&format!("cloud: {sid} was cancelled while the relay was opening"));
+                return;
+            }
+            log(&format!("cloud: relay for {sid}: {e}"));
+            self.audit.client_error(Some(&sid), what, e);
+            let _ = self.link.send(&DeviceFrame::SessionState { session_id: sid.clone(), state: "ended".into(), detail: Some(format!("{what}: {e}")) });
+            let _ = self.audit.flush(&self.client);
+        };
         let ws = match self.client.relay(&o.relay_url, &sid, &o.ticket) {
             Ok(ws) => ws,
-            Err(e) => {
-                log(&format!("cloud: relay for {sid}: {e}"));
-                self.audit.client_error(Some(&sid), "relay_connect", &e.to_string());
-                self.grants.cancel(&sid);
-                let _ = self.audit.flush(&self.client);
-                return;
-            }
+            Err(e) => return failed("relay_connect", &e.to_string()),
         };
+        {
+            let mut c = self.connecting.lock().unwrap();
+            match c.as_mut() {
+                Some(c) if !c.cancelled.load(Ordering::SeqCst) => c.ws = Some(ws.clone()),
+                _ => {
+                    drop(c);
+                    ws.close(super::api::close::NORMAL, "cancelled");
+                    return failed("relay", "cancelled");
+                }
+            }
+        }
         let (stream, bridge) = match bridge::open(ws, &|| log(&format!("cloud: {sid}: waiting for the viewer on the relay"))) {
             Ok(x) => x,
-            Err(e) => {
-                log(&format!("cloud: relay for {sid}: {e}"));
-                self.audit.client_error(Some(&sid), "relay", &e.to_string());
-                self.grants.cancel(&sid);
-                let _ = self.audit.flush(&self.client);
-                return;
-            }
+            Err(e) => return failed("relay", &e.to_string()),
         };
         let active = Arc::new(ActiveSession {
             session_id: sid.clone(),
@@ -530,9 +623,15 @@ impl HostAgent {
             authenticated: AtomicBool::new(false),
         });
         *self.active.lock().unwrap() = Some(active.clone());
+        // A cancel that came in while the bridge was opening (before `active` was set).
+        if cancelled.load(Ordering::SeqCst) {
+            active.end();
+        }
         self.accepting.store(false, Ordering::SeqCst);
         self.ui.session_changed();
-        if let Err(e) = (self.hooks.run_session)(stream, active.clone()) {
+        if !active.live() {
+            log(&format!("cloud: {sid} was cancelled before it started"));
+        } else if let Err(e) = (self.hooks.run_session)(stream, active.clone()) {
             log(&format!("cloud: session {sid}: handshake failed: {e}"));
             self.audit.client_error(Some(&sid), "handshake", &e);
         }
@@ -547,13 +646,31 @@ impl HostAgent {
         let _ = self.audit.flush(&self.client);
     }
 
+    /// Closes the relay of the session being connected (`session_id`, or any): the bridge's
+    /// wait for the viewer ends at once.
+    fn abort_connecting(&self, session_id: Option<&str>, why: &str) {
+        let ws = {
+            let c = self.connecting.lock().unwrap();
+            match c.as_ref() {
+                Some(c) if session_id.is_none_or(|s| s == c.session_id) => {
+                    c.cancelled.store(true, Ordering::SeqCst);
+                    c.ws.clone()
+                }
+                _ => None,
+            }
+        };
+        if let Some(ws) = ws {
+            ws.close(super::api::close::NORMAL, why);
+        }
+    }
+
     fn cancel(&self, session_id: &str, reason: &str) {
-        log(&format!("cloud: session {session_id} cancelled ({reason})"));
-        if let Some((c, w)) = self.pending.lock().unwrap().remove(session_id) {
-            c.store(true, Ordering::SeqCst);
-            w.stop();
+        log(&format!("cloud: session {} cancelled ({})", loggable(session_id), loggable(reason)));
+        if let Some(p) = self.pending.lock().unwrap().remove(session_id) {
+            p.decide(PROMPT_CANCELLED);
         }
         self.grants.cancel(session_id);
+        self.abort_connecting(Some(session_id), "cancelled");
         if let Some(a) = self.active().filter(|a| a.session_id == session_id) {
             a.end();
         }
@@ -580,15 +697,22 @@ impl HostAgent {
             log(&format!("cloud: {e}"));
         }
         self.grants.clear();
-        for (_, (c, w)) in self.pending.lock().unwrap().drain() {
-            c.store(true, Ordering::SeqCst);
-            w.stop();
+        for (_, p) in self.pending.lock().unwrap().drain() {
+            p.decide(PROMPT_CANCELLED);
         }
+        self.abort_connecting(None, "revoked");
         if let Some(a) = self.active() {
             a.end();
         }
         self.stop.stop();
         self.ui.notice("This PC was removed from your organization's Glide Cloud.");
+    }
+}
+
+struct ClearConnecting<'a>(&'a Mutex<Option<Connecting>>);
+impl Drop for ClearConnecting<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
     }
 }
 
@@ -653,6 +777,10 @@ pub(crate) mod tests {
         dir: std::path::PathBuf,
         /// What the `busy` hook answers (a LAN session in progress).
         busy: Arc<AtomicBool>,
+        /// The session slot reservation (`reserve` / `release` hooks).
+        reserved: Arc<AtomicBool>,
+        /// The reservation was held when the last session ran.
+        reserved_in_session: Arc<AtomicBool>,
     }
 
     fn fixture(answer: Option<Approval>, busy: bool) -> Fixture {
@@ -670,6 +798,9 @@ pub(crate) mod tests {
         let (g2, e2) = (grants.clone(), grant_expiry.clone());
         let busy = Arc::new(AtomicBool::new(busy));
         let b2 = busy.clone();
+        let reserved = Arc::new(AtomicBool::new(false));
+        let reserved_in_session = Arc::new(AtomicBool::new(false));
+        let (r3, ris) = (reserved.clone(), reserved_in_session.clone());
         let agent = Arc::new(HostAgent {
             client: CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x"),
             store: Store::new(&dir, "cloud-host.dpapi", Arc::new(Plain)),
@@ -678,8 +809,17 @@ pub(crate) mod tests {
             ui: Arc::new(ScriptUi { answer, asked: Mutex::new(vec![]), delay }),
             hooks: HostHooks {
                 busy: Box::new(move || b2.load(Ordering::SeqCst)),
+                reserve: Box::new({
+                    let (b, r) = (busy.clone(), reserved.clone());
+                    move || !b.load(Ordering::SeqCst) && !r.swap(true, Ordering::SeqCst)
+                }),
+                release: Box::new({
+                    let r = reserved.clone();
+                    move || r.store(false, Ordering::SeqCst)
+                }),
                 run_session: Box::new(move |mut stream: TcpStream, a: Arc<ActiveSession>| {
                     *e2.lock().unwrap() = g2.expires_of(&a.session_id);
+                    ris.store(r3.load(Ordering::SeqCst), Ordering::SeqCst);
                     s2.lock().unwrap().push(a.session_id.clone());
                     a.authenticated();
                     let _ = stream.write_all(b"host-bytes");
@@ -696,6 +836,7 @@ pub(crate) mod tests {
             audit: Arc::new(AuditQueue::default()),
             pending: Mutex::new(HashMap::new()),
             active: Mutex::new(None),
+            connecting: Mutex::new(None),
             accepting: AtomicBool::new(false),
             settings: Mutex::new(Settings::default()),
             stop: StopFlag::new(),
@@ -706,7 +847,7 @@ pub(crate) mod tests {
         });
         let (hub_client, hub_server) = pair();
         agent.link.set_for_test(hub_client);
-        Fixture { agent, hub_server, http, sessions, grant_expiry, dir, busy }
+        Fixture { agent, hub_server, http, sessions, grant_expiry, dir, busy, reserved, reserved_in_session }
     }
 
     fn answers(ws: &FakeWs) -> Vec<serde_json::Value> {
@@ -901,6 +1042,10 @@ pub(crate) mod tests {
         f.agent.handle_offer(offer("ses_r1", "none"));
         let ev = audit_events(&f);
         assert_eq!((ev[0]["type"].as_str(), ev[0]["session_id"].as_str(), ev[0]["detail"]["code"].as_str()), (Some("client.error"), Some("ses_r1"), Some("relay_connect")));
+        // The cloud and the viewer stop waiting: session_state ended after the accept.
+        let a = answers(&f.hub_server);
+        assert_eq!((a[0]["accept"].as_bool(), a[1]["type"].as_str(), a[1]["state"].as_str()), (Some(true), Some("session_state"), Some("ended")));
+        assert!(!f.reserved.load(Ordering::SeqCst), "the slot reservation is released");
         // The relay opens but the viewer never joins.
         let f = fixture(None, false);
         f.http.on("POST /v1/audit", 202, "");
@@ -920,6 +1065,55 @@ pub(crate) mod tests {
         f.agent.handle_offer(offer("ses_fail1", "none"));
         let ev = audit_events(&f);
         assert_eq!((ev[0]["type"].as_str(), ev[0]["session_id"].as_str(), ev[0]["detail"]["code"].as_str()), (Some("client.error"), Some("ses_fail1"), Some("handshake")));
+    }
+
+    /// `session_cancel` while the relay waits for the viewer closes the relay at once: no 70 s
+    /// wait holding the slot, no client.error, no session.
+    #[test]
+    fn cancel_while_the_relay_waits_for_the_viewer() {
+        let f = fixture(None, false);
+        f.http.on("POST /v1/audit", 202, "");
+        let (relay_client, relay_server) = pair();
+        f.http.sockets.lock().unwrap().push_back(Ok(relay_client.clone()));
+        relay_server.send(WsMsg::Text(r#"{"type":"waiting"}"#.into())).unwrap();
+        let a2 = f.agent.clone();
+        let t = Instant::now();
+        let h = thread::spawn(move || a2.handle_offer(offer("ses_w", "none")));
+        while f.agent.connecting.lock().unwrap().as_ref().is_none_or(|c| c.ws.is_none()) {
+            assert!(t.elapsed() < Duration::from_secs(5), "the relay never opened");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(f.reserved.load(Ordering::SeqCst), "LAN viewers are refused while the relay opens");
+        f.agent.cancel("ses_w", "viewer gave up");
+        h.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(relay_client.closed.lock().unwrap().is_some(), "the relay socket was closed");
+        assert!(f.sessions.lock().unwrap().is_empty());
+        assert!(!f.reserved.load(Ordering::SeqCst) && f.agent.connecting.lock().unwrap().is_none());
+        assert!(f.agent.grants.is_empty());
+        assert_eq!(f.http.count("POST /v1/audit"), 0, "a cancel is not a client error");
+        let a = answers(&f.hub_server);
+        assert_eq!(a.len(), 1, "only the accept: {a:?}");
+    }
+
+    /// The slot reservation is taken at acceptance (a LAN session holding the slot means busy)
+    /// and released when the session ends.
+    #[test]
+    fn the_slot_is_reserved_for_the_session_and_released_after() {
+        let f = fixture(None, false);
+        f.reserved.store(true, Ordering::SeqCst); // another managed session has it
+        f.agent.handle_offer(offer("ses_x", "none"));
+        assert_eq!(answers(&f.hub_server)[0]["reason"], "busy");
+        assert!(f.agent.grants.is_empty());
+        f.reserved.store(false, Ordering::SeqCst);
+        let (relay_client, relay_server) = pair();
+        f.http.sockets.lock().unwrap().push_back(Ok(relay_client.clone()));
+        relay_server.send(WsMsg::Text(r#"{"type":"peer_joined"}"#.into())).unwrap();
+        relay_server.send(WsMsg::Binary(b"ping".to_vec())).unwrap();
+        f.agent.handle_offer(offer("ses_y", "none"));
+        assert_eq!(*f.sessions.lock().unwrap(), vec!["ses_y"]);
+        assert!(f.reserved_in_session.load(Ordering::SeqCst), "reserved while the session ran");
+        assert!(!f.reserved.load(Ordering::SeqCst), "released after it ended");
     }
 
     #[test]
@@ -977,7 +1171,7 @@ pub(crate) mod tests {
         let managed = ManagedConfig { cloud_url: "https://c.example.com".into(), enrollment_token: Some("enr".into()), ..Default::default() };
         let applied = Arc::new(Mutex::new(Vec::new()));
         let a2 = applied.clone();
-        let hooks = HostHooks { busy: Box::new(|| false), run_session: Box::new(|_, _| Ok(())), settings: Box::new(move |s: &Settings| a2.lock().unwrap().push(s.clone())) };
+        let hooks = HostHooks { busy: Box::new(|| false), reserve: Box::new(|| true), release: Box::new(|| {}), run_session: Box::new(|_, _| Ok(())), settings: Box::new(move |s: &Settings| a2.lock().unwrap().push(s.clone())) };
         let ui: Arc<dyn HostUi> = Arc::new(ScriptUi { answer: None, asked: Mutex::new(vec![]), delay: Duration::ZERO });
         let facts = DeviceFacts { kind: enroll::Kind::Host, public_key: [1; 32], name: "PC".into(), os_version: "10".into(), app_version: "0.4.0".into() };
         let cloud = start(managed, f.agent.store.clone(), f.http.clone(), facts, Arc::new(GrantStore::default()), ui, hooks);
@@ -1005,6 +1199,22 @@ pub(crate) mod tests {
         assert!(!text.contains("control"));
         assert!(detail.starts_with("This session: view only;"), "{detail}");
         assert!(!text.chars().any(|c| crate::cloud::api::unsafe_display_char(c) && c != '\n'));
+    }
+
+    /// The prompt's outcome is decided once: a cancel after a timeout can't make the agent skip
+    /// the timeout answer, and an answer after either doesn't count.
+    #[test]
+    fn prompt_outcome_is_decided_once() {
+        let p = Prompt::new();
+        assert!(p.decide(PROMPT_TIMED_OUT));
+        assert!(!p.decide(PROMPT_CANCELLED));
+        assert!(!p.decide(PROMPT_ANSWERED));
+        assert_eq!(p.state.load(Ordering::SeqCst), PROMPT_TIMED_OUT);
+        assert!(p.close.load(Ordering::SeqCst) && p.wakeup.is_stopped());
+        let p = Prompt::new();
+        assert!(p.decide(PROMPT_ANSWERED));
+        assert!(!p.decide(PROMPT_TIMED_OUT));
+        assert_eq!(p.state.load(Ordering::SeqCst), PROMPT_ANSWERED);
     }
 
     #[test]

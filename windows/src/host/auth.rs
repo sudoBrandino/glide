@@ -164,6 +164,9 @@ pub struct HostCtx {
     /// Managed mode: viewer keys the cloud granted for one session each (docs/ENTERPRISE.md §6.3).
     /// In memory only; never written to host.json.
     pub grants: Arc<GrantStore>,
+    /// The one streaming session (LAN or managed). A managed session that holds or reserved it
+    /// makes LAN logins answer busy (docs/ENTERPRISE.md §6.7).
+    pub slot: Arc<super::stream::SessionSlot>,
     /// Org setting `allow_local_pairing` (and LAN mode): false = the pairing window can't open.
     local_pairing: AtomicBool,
     /// Org setting `lan_mode` / `DisableLANMode`: false = LAN connections are refused.
@@ -187,6 +190,7 @@ impl HostCtx {
             confirm_timeout: CONFIRM_TIMEOUT,
             next_id: AtomicU64::new(1),
             grants: Arc::new(GrantStore::default()),
+            slot: Arc::new(super::stream::SessionSlot::default()),
             local_pairing: AtomicBool::new(true),
             lan: AtomicBool::new(true),
             log_budget: Mutex::new(LogBudget::default()),
@@ -268,6 +272,8 @@ pub enum Failure {
     Rejected(u8),
     /// The viewer's user declined the pairing.
     ViewerDeclined,
+    /// A paired viewer was answered busy (AuthResult 5): a managed session is running.
+    Busy,
     /// Handshake error, timeout, protocol violation, disconnect.
     Error(String),
 }
@@ -279,16 +285,17 @@ impl std::fmt::Display for Failure {
             Failure::Refused(s) => write!(f, "refused with HostPreamble status {s}"),
             Failure::Rejected(c) => write!(f, "rejected with AuthResult {c}"),
             Failure::ViewerDeclined => write!(f, "pairing declined on the viewer"),
+            Failure::Busy => write!(f, "busy with a managed session (AuthResult 5)"),
             Failure::Error(e) => write!(f, "{e}"),
         }
     }
 }
 
 impl Failure {
-    /// Counted by the rate limiter (§2.5): everything except our own refusals and a viewer
-    /// that declined a pairing.
+    /// Counted by the rate limiter (§2.5): everything except our own refusals, a viewer that
+    /// declined a pairing, and a paired viewer turned away because a managed session runs.
     pub fn charged(&self) -> bool {
-        !matches!(self, Failure::Refused(_) | Failure::ViewerDeclined)
+        !matches!(self, Failure::Refused(_) | Failure::ViewerDeclined | Failure::Busy)
     }
 }
 
@@ -434,7 +441,10 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     // A LAN viewer sends its first flight at once. Relay sessions get the whole deadline (the
     // bridge may be up before the viewer is).
     let first = if relay.is_some() { until } else { start + ctx.preauth_timeout.min(FIRST_FLIGHT_TIMEOUT) };
-    let blocked = || ctx.backoff.lock().unwrap().blocked(peer, Instant::now());
+    // The inbound rate limiter is for LAN peers only. A relay connection arrives from 127.0.0.1
+    // through the host's own bridge: LAN failures from 127.0.0.1 (any local process) must never
+    // refuse a managed session, which is admitted by its single-use grant instead.
+    let blocked = || if relay.is_some() { None } else { ctx.backoff.lock().unwrap().blocked(peer, Instant::now()) };
     let mut pre = [0u8; CLIENT_PREAMBLE_LEN];
     read_exact(s, first, &mut pre[..4])?;
     if &pre[..4] == MAGIC_V1 {
@@ -545,6 +555,11 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     } else if !ctx.trust.is_paired(&vkey) {
         log_event(ctx, peer, &format!("conn {id}: rejected unknown viewer “{name}” ({fp}) from {peer}"));
         return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
+    } else if ctx.slot.managed_busy() {
+        // A managed session was accepted here: it is never replaced by a LAN viewer.
+        super::log(&format!("conn {id}: “{name}” ({fp}) from {peer} answered busy: a managed session is running"));
+        let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_BUSY });
+        return Err(Failure::Busy);
     }
     let pt = read_record(s, &mut opener, hello_until).map_err(|e| err(format!("waiting for ClientHello: {e}")))?;
     match ClientMsg::decode(&pt) {
@@ -1422,6 +1437,50 @@ mod tests {
         assert_eq!(out.err(), Some(Failure::Rejected(AUTH_UNKNOWN_VIEWER)));
         // Relay failures are not charged to the inbound rate limiter.
         assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
+    }
+
+    /// Relay sessions have their own admission (the single-use grant): LAN failures charged to
+    /// 127.0.0.1 by any local process never refuse a managed session, and the relay never
+    /// clears or adds to the LAN limiter.
+    #[test]
+    fn relay_sessions_ignore_the_lan_rate_limiter() {
+        let (ctx, _) = ctx(Some(true));
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..5 {
+            ctx.backoff.lock().unwrap().failed(local, Instant::now());
+        }
+        assert!(ctx.backoff.lock().unwrap().blocked(local, Instant::now()).is_some());
+        let viewer = Identity::generate();
+        ctx.grants.insert(grant_for("ses_rl", viewer.public()), Instant::now());
+        let mut a = viewer_auth(&viewer, Some(ctx.identity.public()), TestUi::new(true));
+        a.target = crate::cloud::relay_target("ses_rl");
+        let (r, out) = run_relay(&ctx, "ses_rl", &a);
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert!(out.unwrap().is_some(), "admitted by grant despite the LAN backoff on 127.0.0.1");
+        // The LAN limiter is untouched: a LAN viewer from 127.0.0.1 is still refused.
+        assert!(ctx.backoff.lock().unwrap().blocked(local, Instant::now()).is_some());
+        let lan = Identity::generate();
+        ctx.trust.add("lan", &lan.public()).unwrap();
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(r.is_err());
+        assert_eq!(out.err(), Some(Failure::Refused(ST_RATE_LIMITED)));
+    }
+
+    /// While a managed session holds or reserved the session slot, a paired LAN viewer is
+    /// answered busy (AuthResult 5) and not charged; afterwards it gets in again.
+    #[test]
+    fn lan_viewer_is_busy_while_a_managed_session_runs() {
+        let (ctx, _) = ctx(Some(true));
+        let lan = Identity::generate();
+        ctx.trust.add("lan", &lan.public()).unwrap();
+        assert!(ctx.slot.reserve_managed());
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_BUSY))), "{:?}", r.err());
+        assert_eq!(out.err(), Some(Failure::Busy));
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none(), "not charged");
+        ctx.slot.release_managed();
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(r.is_ok() && out.is_ok());
     }
 
     #[test]
