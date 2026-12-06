@@ -31,7 +31,7 @@ use crate::host::auth::Authed;
 use crate::host::input::PxRect;
 use crate::host::log;
 use crate::host::stream::{dispatch_permitted, sender, Action};
-use crate::host::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
+use crate::host::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config, EncoderFailures};
 use crate::net::Sender;
 use crate::protocol::{Codec, HostMsg, VideoConfig, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
 use crate::util::now_us;
@@ -233,7 +233,7 @@ pub fn run(a: Authed, opts: &SessionOpts, authorized: &dyn Fn() -> bool, stop: A
         pipe: None,
         last_error: None,
         keyframe_acked: 0,
-        failed_encoders: Vec::new(),
+        encoder_failures: EncoderFailures::default(),
     };
     let mut last_trust_check = Instant::now();
     while !stop.load(Ordering::SeqCst) && !tx.is_closed() {
@@ -357,8 +357,8 @@ struct Video {
     last_error: Option<String>,
     /// Highest keyframe request generation a sent keyframe answered.
     keyframe_acked: u64,
-    /// Encoders that failed at runtime on the current capture device (tried last).
-    failed_encoders: Vec<String>,
+    /// Runtime failures per encoder on the current capture device (repeat offenders tried last).
+    encoder_failures: EncoderFailures,
 }
 
 impl Video {
@@ -375,17 +375,29 @@ impl Video {
         cursor.set_dxgi(false);
     }
 
-    /// The encoder failed while streaming: re-create it, trying the one that failed last.
+    /// The encoder failed while streaming: re-create it. After repeated failures it is tried
+    /// after the others (`EncoderFailures`).
     fn encoder_failed(&mut self, what: &str, e: &windows::core::Error) {
         let Some(p) = self.pipe.as_mut() else { return };
-        let failed = p.enc.take().map(|enc| enc.name.clone());
+        let failed = p.enc.take().map(|enc| (enc.name.clone(), enc.created.elapsed()));
         p.enc_params = None;
-        if let Some(name) = failed {
-            self.error(format!("{what} failed on {name} ({}); re-creating the encoder", hr(e)));
-            if !self.failed_encoders.contains(&name) {
-                self.failed_encoders.push(name);
-            }
+        if let Some((name, ran)) = failed {
+            let n = self.encoder_failures.record(&name, ran);
+            let next = if n >= EncoderFailures::DEMOTE_AFTER { "trying other encoders first" } else { "re-creating it" };
+            self.error(format!("{what} failed on {name} ({}); {next}", hr(e)));
         }
+        self.control.reconfig.store(true, Ordering::SeqCst);
+        self.control.request_keyframe();
+    }
+
+    /// The video processor failed: rebuild it (and the encoder, which reads its textures), without
+    /// holding it against the encoder.
+    fn converter_failed(&mut self, e: &windows::core::Error) {
+        let Some(p) = self.pipe.as_mut() else { return };
+        p.conv = None;
+        p.enc = None;
+        p.enc_params = None;
+        self.error(format!("video processor failed ({}); re-creating it", hr(e)));
         self.control.reconfig.store(true, Ordering::SeqCst);
         self.control.request_keyframe();
     }
@@ -414,7 +426,7 @@ impl Video {
                     // Rotated outputs: the cursor thread polls GetCursorInfo instead.
                     cursor.set_dxgi(matches!(p.out.rotation, DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED));
                     self.last_error = None;
-                    self.failed_encoders.clear(); // a new device: give every encoder a new chance
+                    self.encoder_failures.clear(); // a new device: give every encoder a new chance
                     self.pipe = Some(p);
                     self.control.reconfig.store(true, Ordering::SeqCst);
                     self.control.request_keyframe();
@@ -479,9 +491,11 @@ impl Video {
         let keyframe = keyframe_req > self.keyframe_acked;
         if !(p.has_frame && (p.dirty || keyframe) && Instant::now() >= p.next_due && !self.out.busy()) {
             // Nothing to encode now: still collect a frame the encoder finished late, or the
-            // viewer would keep the previous picture until the screen changes again. This also
-            // notices an encoder that stopped producing output.
-            match p.enc.as_mut().map(|e| e.poll()) {
+            // viewer would keep the previous picture until the screen changes again. An encoder
+            // that keeps its last input until the next one gets the same picture again. This
+            // also notices an encoder that stopped producing output.
+            self.flush_encoder();
+            match self.pipe.as_mut().and_then(|p| p.enc.as_mut()).map(|e| e.poll()) {
                 Some(Ok(late)) => self.send_frames(late),
                 Some(Err(e)) => self.encoder_failed("encoder", &e),
                 None => {}
@@ -506,11 +520,45 @@ impl Video {
             }
         }
         let start = Instant::now();
-        let r = conv.convert(&src).and_then(|nv12| enc.encode(&nv12, keyframe, p.frame_us, keyframe_req));
-        p.dirty = false;
-        p.next_due = next_frame_due(p.next_due, start, period);
-        match r {
-            Ok(frames) => self.send_frames(frames),
+        let nv12 = match conv.convert(&src) {
+            Ok(t) => t,
+            Err(e) => {
+                self.converter_failed(&e);
+                return;
+            }
+        };
+        match enc.encode(&nv12, keyframe, p.frame_us, keyframe_req) {
+            Ok(Some(frames)) => {
+                p.dirty = false;
+                p.next_due = next_frame_due(p.next_due, start, period);
+                self.send_frames(frames);
+            }
+            // Busy with an earlier input: this picture is encoded on a later step.
+            Ok(None) => {}
+            Err(e) => self.encoder_failed("encode", &e),
+        }
+    }
+
+    /// Idle: if the encoder still holds an input after `encoder::FLUSH_AFTER`, submits the last
+    /// picture again so it comes out (some encoders keep one input until the next arrives).
+    fn flush_encoder(&mut self) {
+        let Some(p) = self.pipe.as_mut() else { return };
+        let (Some(conv), Some(enc), Some(src)) = (p.conv.as_mut(), p.enc.as_mut(), p.dup.frame.clone()) else { return };
+        if !enc.flush_due() {
+            return;
+        }
+        match enc.reserve(MAX_IN_FLIGHT, Duration::ZERO) {
+            Ok(true) => {}
+            Ok(false) => return, // poll notices a real stall
+            Err(e) => return self.encoder_failed("encoder", &e),
+        }
+        let nv12 = match conv.convert(&src) {
+            Ok(t) => t,
+            Err(e) => return self.converter_failed(&e),
+        };
+        match enc.encode_filler(&nv12) {
+            Ok(Some(frames)) => self.send_frames(frames),
+            Ok(None) => {}
             Err(e) => self.encoder_failed("encode", &e),
         }
     }
@@ -557,7 +605,7 @@ impl Video {
             Converter::new(&p.dev.device, &p.dev.context, p.dup.tex_w, p.dup.tex_h, ew, eh, p.dup.rotation)
                 .map_err(|e| format!("video processor: {}", hr(&e)))?,
         );
-        let avoid = &self.failed_encoders;
+        let avoid = &self.encoder_failures.avoid();
         let enc = match Encoder::new(&p.dev, codec, ew, eh, fps, kbps, Some(p.out.luid), avoid) {
             Ok(e) => e,
             Err(e) if codec == Codec::Hevc => {

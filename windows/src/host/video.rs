@@ -67,6 +67,43 @@ pub fn default_bitrate_kbps(w: u32, h: u32, fps: u32, codec: Codec) -> u32 {
     (kbps as u32).clamp(6_000, 80_000)
 }
 
+/// Runtime failures per encoder on one capture device. An encoder is tried last ("avoided") only
+/// after `DEMOTE_AFTER` failures: one failure is often transient (a mode change, a driver hiccup)
+/// and the GPU encoder is worth another try. A failure after the encoder ran `FRESH_AFTER` counts
+/// as the first one again.
+#[derive(Debug, Default)]
+pub struct EncoderFailures {
+    counts: Vec<(String, u32)>,
+}
+
+impl EncoderFailures {
+    pub const DEMOTE_AFTER: u32 = 2;
+    pub const FRESH_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+
+    /// Records a failure of `name`, which had run for `ran`; returns its failure count.
+    pub fn record(&mut self, name: &str, ran: std::time::Duration) -> u32 {
+        let i = match self.counts.iter().position(|(n, _)| n == name) {
+            Some(i) => i,
+            None => {
+                self.counts.push((name.to_string(), 0));
+                self.counts.len() - 1
+            }
+        };
+        let c = &mut self.counts[i].1;
+        *c = if ran >= Self::FRESH_AFTER { 1 } else { c.saturating_add(1) };
+        *c
+    }
+
+    /// Encoders to try last.
+    pub fn avoid(&self) -> Vec<String> {
+        self.counts.iter().filter(|(_, c)| *c >= Self::DEMOTE_AFTER).map(|(n, _)| n.clone()).collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.counts.clear();
+    }
+}
+
 /// When the frame after one started at `start` (scheduled for `due`) may start, at `period` per
 /// frame: on the schedule (`due + period`, so encode and send time don't add to the interval),
 /// except after a frame that started a whole period late (idle screen, slow encode): then
@@ -556,6 +593,24 @@ fn downscale(img: &CursorImage, scale: f32) -> CursorImage {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn encoder_failures_demote_after_two() {
+        use std::time::Duration;
+        let mut f = EncoderFailures::default();
+        assert_eq!(f.record("NVENC", Duration::from_secs(10)), 1);
+        assert!(f.avoid().is_empty(), "one failure: try it again first");
+        assert_eq!(f.record("NVENC", Duration::from_secs(1)), 2);
+        assert_eq!(f.avoid(), vec!["NVENC".to_string()]);
+        assert_eq!(f.record("MS", Duration::from_secs(1)), 1);
+        assert_eq!(f.avoid(), vec!["NVENC".to_string()]);
+        // After a long good run, a failure counts as the first again.
+        assert_eq!(f.record("NVENC", EncoderFailures::FRESH_AFTER), 1);
+        assert!(f.avoid().is_empty());
+        f.record("NVENC", Duration::ZERO);
+        f.clear();
+        assert!(f.avoid().is_empty());
+    }
+
     use super::*;
     use crate::protocol::{HostMsg, CAP_H264_420, CAP_HEVC_444};
 
