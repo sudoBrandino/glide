@@ -95,17 +95,29 @@ public final class PairingWindow: @unchecked Sendable {
 
     public enum Claim: Equatable { case granted, closed, busy }
 
+    /// Failed pairings one opening allows; then the window closes (a peer that keeps asking
+    /// can't re-raise the prompt for the whole two minutes).
+    public static let failuresPerWindow = 3
+
     private let lock = NSLock()
     private var until: Date?
     private var holder: Int?
+    /// Bumped whenever the window opens or closes: a claim from an older generation no longer
+    /// holds the slot (cancelled, contested or superseded).
+    private var generation = 0
+    private var holderGeneration = 0
+    private var failures = 0
 
     public init() {}
 
     public func open(now: Date = Date(), duration: TimeInterval = defaultDuration) {
-        lock.lock(); until = now.addingTimeInterval(duration); lock.unlock()
+        lock.lock(); until = now.addingTimeInterval(duration); generation += 1; failures = 0; lock.unlock()
     }
 
-    public func close() { lock.lock(); until = nil; lock.unlock() }
+    /// Closes the window; a pairing in progress stops at its next check (`holds`).
+    public func close() { lock.lock(); shut(); lock.unlock() }
+
+    private func shut() { until = nil; generation += 1 }
 
     public func isOpen(now: Date = Date()) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -121,22 +133,36 @@ public final class PairingWindow: @unchecked Sendable {
 
     public var busyWith: Int? { lock.lock(); defer { lock.unlock() }; return holder }
 
-    /// A viewer asked to pair on session `id`.
+    /// A viewer asked to pair on session `id`. A second device asking while another one is
+    /// pairing gets `.busy` and the window closes: two devices at once may be an attack (the
+    /// first may be an impostor that raced the real viewer), so both stop and the user opens
+    /// pairing again.
     public func claim(_ id: Int, now: Date = Date()) -> Claim {
         lock.lock(); defer { lock.unlock() }
         guard let u = until, now < u else { return .closed }
-        if let h = holder, h != id { return .busy }
+        if let h = holder, h != id { shut(); return .busy }
         holder = id
+        holderGeneration = generation
         return .granted
     }
 
+    /// Session `id` still holds the slot of the opening it claimed: the window wasn't closed,
+    /// re-opened or contested since. Expiry alone doesn't stop a pairing that started.
+    public func holds(_ id: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return holder == id && holderGeneration == generation
+    }
+
     /// Session `id` finished pairing. A successful pairing closes the window (one viewer per
-    /// "Pair New Viewer…"); a failed one leaves it open for another try.
+    /// "Pair New Viewer…"); a failed one leaves it open for another try, up to
+    /// `failuresPerWindow`.
     public func release(_ id: Int, paired: Bool) {
         lock.lock(); defer { lock.unlock() }
         guard holder == id else { return }
         holder = nil
-        if paired { until = nil }
+        if paired { shut(); return }
+        failures += 1
+        if failures >= Self.failuresPerWindow && until != nil { shut() }
     }
 }
 

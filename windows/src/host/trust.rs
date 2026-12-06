@@ -284,18 +284,38 @@ pub struct PairingWindow {
     inner: Mutex<WindowState>,
 }
 
+/// Failed pairings one opening of the window allows; then it closes. A peer that keeps asking
+/// can't re-raise the prompt for the whole two minutes.
+pub const PAIRING_FAILURES_PER_WINDOW: u32 = 3;
+
 #[derive(Default)]
 struct WindowState {
     until: Option<Instant>,
     holder: Option<u64>,
+    /// Bumped whenever the window opens or closes. A pairing whose claim is from an older
+    /// generation no longer holds the slot: it was cancelled, contested or superseded.
+    generation: u64,
+    holder_generation: u64,
+    failures: u32,
+}
+
+impl WindowState {
+    fn shut(&mut self) {
+        self.until = None;
+        self.generation += 1;
+    }
 }
 
 impl PairingWindow {
     pub fn open(&self, now: Instant, duration: Duration) {
-        self.inner.lock().unwrap().until = Some(now + duration);
+        let mut g = self.inner.lock().unwrap();
+        g.until = Some(now + duration);
+        g.generation += 1;
+        g.failures = 0;
     }
+    /// Closes the window. A pairing in progress stops at its next check (`holds`).
     pub fn close(&self) {
-        self.inner.lock().unwrap().until = None;
+        self.inner.lock().unwrap().shut();
     }
     pub fn is_open(&self, now: Instant) -> bool {
         self.remaining(now).is_some()
@@ -304,7 +324,10 @@ impl PairingWindow {
         let g = self.inner.lock().unwrap();
         g.until.filter(|u| now < *u).map(|u| u - now)
     }
-    /// Connection `id` asks to pair.
+    /// Connection `id` asks to pair. A second device asking while another one is pairing gets
+    /// `Busy`, and the window closes: two devices pairing at once may be an attack (the first
+    /// one may be an impostor that raced the real viewer), so both stop and the user opens
+    /// pairing again.
     pub fn claim(&self, id: u64, now: Instant) -> Claim {
         let mut g = self.inner.lock().unwrap();
         match g.until {
@@ -312,13 +335,21 @@ impl PairingWindow {
             _ => return Claim::Closed,
         }
         if g.holder.is_some_and(|h| h != id) {
+            g.shut();
             return Claim::Busy;
         }
         g.holder = Some(id);
+        g.holder_generation = g.generation;
         Claim::Granted
     }
+    /// Connection `id` still holds the slot of the opening it claimed: the window wasn't
+    /// closed, re-opened or contested since. Expiry alone doesn't stop a pairing that started.
+    pub fn holds(&self, id: u64) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.holder == Some(id) && g.holder_generation == g.generation
+    }
     /// Connection `id` finished pairing. Success closes the window (one viewer per opening); a
-    /// failure leaves it open for another try.
+    /// failure leaves it open for another try, up to `PAIRING_FAILURES_PER_WINDOW`.
     pub fn release(&self, id: u64, paired: bool) {
         let mut g = self.inner.lock().unwrap();
         if g.holder != Some(id) {
@@ -326,7 +357,12 @@ impl PairingWindow {
         }
         g.holder = None;
         if paired {
-            g.until = None;
+            g.shut();
+        } else {
+            g.failures += 1;
+            if g.failures >= PAIRING_FAILURES_PER_WINDOW && g.until.is_some() {
+                g.shut();
+            }
         }
     }
 }
@@ -520,13 +556,41 @@ mod tests {
         assert!(w.is_open(t0));
         assert_eq!(w.claim(1, t0), Claim::Granted);
         assert_eq!(w.claim(1, t0), Claim::Granted, "same connection again");
-        assert_eq!(w.claim(2, t0), Claim::Busy);
-        w.release(2, true); // not the holder: no effect
-        assert_eq!(w.claim(2, t0), Claim::Busy);
+        assert!(w.holds(1));
         w.release(1, false); // failed: stays open
+        assert!(w.is_open(t0) && !w.holds(1));
         assert_eq!(w.claim(2, t0), Claim::Granted);
+        w.release(3, true); // not the holder: no effect
+        assert!(w.holds(2));
         w.release(2, true); // success closes it
         assert!(!w.is_open(t0));
+
+        // A second device while one is pairing: busy, the window closes, the first one stops.
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(1, t0), Claim::Granted);
+        assert_eq!(w.claim(2, t0), Claim::Busy);
+        assert!(!w.is_open(t0) && !w.holds(1), "contention stops the pairing in progress");
+        assert_eq!(w.claim(2, t0), Claim::Closed);
+        w.release(1, false);
+
+        // Cancelling stops a pairing that already started; expiry doesn't.
+        w.open(t0, Duration::from_secs(1));
+        assert_eq!(w.claim(4, t0), Claim::Granted);
+        assert!(w.holds(4) && !w.is_open(t0 + Duration::from_secs(2)), "expired, still held");
+        w.close();
+        assert!(!w.holds(4), "cancelled");
+        w.release(4, false);
+
+        // Failed pairings per opening are limited.
+        w.open(t0, PAIRING_WINDOW);
+        for id in 10..10 + PAIRING_FAILURES_PER_WINDOW as u64 {
+            assert!(w.is_open(t0));
+            assert_eq!(w.claim(id, t0), Claim::Granted);
+            w.release(id, false);
+        }
+        assert!(!w.is_open(t0), "closed after {PAIRING_FAILURES_PER_WINDOW} failures");
+        w.open(t0, PAIRING_WINDOW);
+        assert!(w.is_open(t0), "re-opening resets the budget");
         w.open(t0, Duration::from_secs(1));
         assert!(!w.is_open(t0 + Duration::from_secs(2)));
         assert_eq!(w.claim(3, t0 + Duration::from_secs(2)), Claim::Closed);

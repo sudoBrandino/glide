@@ -269,8 +269,10 @@ final class Session: @unchecked Sendable {
             HostStatus.shared.note("“\(name)” (\(address)) asked to pair — use Pair New Viewer…", warning: true)
             reject(.pairingClosed)
         case .reject(.busy):
-            securityLog("session \(id): viewer “\(name)” asked to pair while another pairing is in progress")
-            reject(.busy)
+            // Not charged: the second of two devices is as likely the real viewer as the attacker.
+            securityLog("session \(id): viewer “\(name)” (\(fp)) at \(address) asked to pair while another device was pairing; pairing stopped for both (possible attack)")
+            pc.pairingContested(by: name, address: address)
+            reject(.busy, charge: false)
         case let .reject(code):
             securityLog("session \(id): rejected unknown viewer “\(name)” (\(fp)) from \(address)")
             HostStatus.shared.note("Rejected unknown viewer “\(name)” (\(address))", warning: true)
@@ -287,6 +289,13 @@ final class Session: @unchecked Sendable {
     private func evaluateVote() {
         guard phase == .pairing, !ended, let acc = accepted else { return }
         let pc = PairingController.shared
+        if vote.outcome != .pending, !pc.window.holds(id) {
+            // The window was closed or another device asked to pair since this pairing began,
+            // possibly after the Mac user already confirmed: never pin the key then.
+            securityLog("session \(id): pairing with “\(clientName)” stopped (pairing window closed, or another device asked to pair); not paired")
+            reject(.pairingClosed, charge: false)
+            return
+        }
         switch vote.outcome {
         case .pending: return
         case .paired:
@@ -316,14 +325,14 @@ final class Session: @unchecked Sendable {
         }
     }
 
-    /// Sends AuthResult(code), closes once it is flushed, and counts the failure.
-    private func reject(_ code: AuthCode) {
+    /// Sends AuthResult(code), closes once it is flushed, and counts the failure (`charge`).
+    private func reject(_ code: AuthCode, charge: Bool = true) {
         let pc = PairingController.shared
         if phase == .pairing {
             pc.window.release(id, paired: false)
             pc.finished(sessionId: id, result: "failed \(code)")
         }
-        chargeFailure()
+        if charge { chargeFailure() }
         phase = .rejected  // ignore whatever else arrives (e.g. a pipelined ClientHello) until flushed
         channel.send(HostMessage.authResult(code).encoded) { [weak self] _ in
             self?.channel.queue.async { self?.end() }

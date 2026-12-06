@@ -174,7 +174,7 @@ AuthResult codes — the host closes the connection after any nonzero code:
 | 2 | pair request, but the host's pairing window is closed | "Not paired yet — Pair New Viewer…" |
 | 3 | pairing declined (on the Mac, or a typed code didn't match) | "declined on the Mac" |
 | 4 | pairing timed out (nobody confirmed on the Mac within 60 s) | "timed out" |
-| 5 | busy: another pairing is in progress | "busy, try again" |
+| 5 | busy: another device was already pairing; the host stopped both pairings (see §2.4) | "another device tried to pair at the same time — open pairing again" |
 
 Reference bytes: `AuthResult{1}` = `08 01`, `PairConfirm{1}` = `0a 01`, `PairReveal` = `09` ‖ 32 bytes.
 
@@ -219,6 +219,19 @@ Rules:
 
 The host's **pairing window** opens for **2 minutes** from the menu (*Pair New Viewer…*) or
 `glide-host --pair`; one successful pairing closes it; only one pairing runs at a time.
+
+- **Contention.** A second pair request while a pairing runs gets AuthResult 5, and the window
+  closes. The pairing in progress stops too: AuthResult 2, and the key is never pinned, even if
+  both users already confirmed. One of two devices pairing at once may be an impostor that
+  raced the real viewer, and the host can't tell which, so it warns the user, who opens the
+  window again.
+- **Closing.** Closing the window (*Stop Pairing*, `glide-host --pair` cancelled, policy) stops
+  a pairing in progress the same way. Expiry doesn't: a pairing that started before the window
+  ran out may finish within its 60 s.
+- **Failure budget.** After 3 failed pairings (declined on either side, timed out, viewer
+  left), the window closes.
+- **Charging** (§2.5). AuthResult 5 and a pairing the host stopped are not charged to the rate
+  limiter; the budget above limits retries instead.
 
 ```
 viewer                                   host

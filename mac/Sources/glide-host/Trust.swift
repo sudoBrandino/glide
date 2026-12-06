@@ -151,6 +151,13 @@ final class PairingController: NSObject, @unchecked Sendable {
         broadcast("done closed")
     }
 
+    /// A second device asked to pair while one was pairing (the window already closed itself in
+    /// `claim`). Withdraw the prompt; the pairing in progress then stops without pinning.
+    func pairingContested(by name: String, address: String) {
+        cancelWindow(source: "“\(name)” at \(address) asked to pair while another device was pairing")
+        HostStatus.shared.note("Two devices tried to pair at once, so pairing stopped. If you paired only one, someone else tried too. Use Pair New Viewer… to try again.", warning: true)
+    }
+
     private func windowExpired() {
         guard !window.isOpen() else { return }
         HostStatus.shared.update { $0.pairingUntil = nil }

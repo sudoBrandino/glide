@@ -543,7 +543,9 @@ impl ConnectError {
             ),
             ConnectError::Rejected(AUTH_DECLINED) => "Pairing was declined on the Mac".into(),
             ConnectError::Rejected(AUTH_TIMEOUT) => "Pairing timed out (nobody confirmed the code on the Mac)".into(),
-            ConnectError::Rejected(AUTH_BUSY) => format!("{host} is busy pairing another viewer; try again"),
+            ConnectError::Rejected(AUTH_BUSY) => format!(
+                "Another device asked to pair with {host} at the same time, so {host} stopped pairing. If that wasn't you, someone else may be trying to pair. Choose Pair New Viewer… on the Mac again"
+            ),
             ConnectError::Rejected(c) => format!("{host} rejected this viewer (code {c})"),
             ConnectError::PairingCancelled => "Pairing cancelled on this PC".into(),
             ConnectError::PairingFailed(s) => format!("Pairing failed: {s}"),
