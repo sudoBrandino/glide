@@ -9,7 +9,7 @@ use crate::cloud::grants::{Grant, GrantStore};
 use crate::crypto::{CryptoError, Opener, Sealer};
 use crate::handshake::*;
 use crate::identity::Identity;
-use crate::peers::{canonical, Backoff};
+use crate::peers::{backoff_key, canonical, Backoff};
 use crate::protocol::{ClientMsg, HostMsg, AUTH_BUSY, AUTH_DECLINED, AUTH_OK, AUTH_PAIRING_CLOSED, AUTH_TIMEOUT, AUTH_UNKNOWN_VIEWER};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
@@ -25,6 +25,14 @@ pub const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PREAUTH_MAX_RECORD: usize = 64 * 1024;
 /// Most handshakes in progress at once; more connections are closed right after accept().
 pub const MAX_PREAUTH_CONNECTIONS: usize = 16;
+/// Most of those from one address (IPv4) or /64 (IPv6), so one peer can't hold them all.
+pub const MAX_PREAUTH_PER_ADDRESS: usize = 4;
+/// Deadline for the ClientPreamble and msg1 (about 100 bytes): a silent connection gives its slot
+/// back after this, not after the whole `PREAUTH_TIMEOUT`.
+pub const FIRST_FLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most rate-limited connections being answered (status 3, then a graceful close) at once; more
+/// are closed without an answer.
+const MAX_REFUSING: usize = 16;
 
 /// What the PC user is asked while pairing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,13 +382,7 @@ pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, 
                 format!("conn {id}: {peer}: {f}")
             };
             // Any peer can cause these: bounded per address (and in total) per minute.
-            let (log_it, summary) = ctx.log_budget.lock().unwrap().admit(peer, now);
-            if let Some(s) = summary {
-                super::log(&s);
-            }
-            if log_it {
-                super::log(&line);
-            }
+            log_preauth(ctx, peer, &line);
             close_gracefully(&stream);
             Err(f)
         }
@@ -413,13 +415,17 @@ pub fn accept_relay(stream: TcpStream, session_id: &str, ctx: &HostCtx) -> Resul
 type Accepted = (Sealer, Opener, [u8; 32], String, Hello, bool, Option<Grant>);
 
 fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Option<&str>) -> Result<Accepted, Failure> {
-    let until = Instant::now() + ctx.preauth_timeout;
+    let start = Instant::now();
+    let until = start + ctx.preauth_timeout;
+    // A LAN viewer sends its first flight at once. Relay sessions get the whole deadline (the
+    // bridge may be up before the viewer is).
+    let first = if relay.is_some() { until } else { start + ctx.preauth_timeout.min(FIRST_FLIGHT_TIMEOUT) };
     let blocked = || ctx.backoff.lock().unwrap().blocked(peer, Instant::now());
     let mut pre = [0u8; CLIENT_PREAMBLE_LEN];
-    read_exact(s, until, &mut pre[..4])?;
+    read_exact(s, first, &mut pre[..4])?;
     if &pre[..4] == MAGIC_V1 {
         let mut rest = [0u8; V1_CLIENT_HS_LEN - 4];
-        read_exact(s, until, &mut rest)?;
+        read_exact(s, first, &mut rest)?;
         if blocked().is_some() {
             return Err(Failure::Refused(ST_RATE_LIMITED));
         }
@@ -429,8 +435,8 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     if &pre[..4] != MAGIC_V2 {
         return Err(err("not a Glide viewer (bad magic)"));
     }
-    read_exact(s, until, &mut pre[4..])?;
-    let msg1 = read_frame(s, until)?;
+    read_exact(s, first, &mut pre[4..])?;
+    let msg1 = read_frame(s, first)?;
     // Admission, before any DH.
     if blocked().is_some() {
         // Logged by `accept`, within the log budget.
@@ -628,26 +634,76 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
     result.and_then(|()| opener.ok_or_else(|| err("internal: no opener")))
 }
 
-/// One of the `MAX_PREAUTH_CONNECTIONS` handshake slots; given back when dropped (also on unwind).
-struct PreauthSlot(Arc<AtomicUsize>);
+/// Handshakes in progress, in total and per `backoff_key`.
+#[derive(Default)]
+struct Slots {
+    total: usize,
+    per_key: std::collections::HashMap<IpAddr, usize>,
+}
+
+/// One of the `MAX_PREAUTH_CONNECTIONS` handshake slots (at most `MAX_PREAUTH_PER_ADDRESS` per
+/// address); given back when dropped (also on unwind).
+struct PreauthSlot {
+    slots: Arc<Mutex<Slots>>,
+    key: IpAddr,
+}
 
 impl PreauthSlot {
-    fn take(active: &Arc<AtomicUsize>) -> PreauthSlot {
-        active.fetch_add(1, Ordering::SeqCst);
-        PreauthSlot(active.clone())
+    fn take(slots: &Arc<Mutex<Slots>>, peer: IpAddr) -> Result<PreauthSlot, &'static str> {
+        let key = backoff_key(peer);
+        let mut g = slots.lock().unwrap_or_else(|e| e.into_inner());
+        if g.total >= MAX_PREAUTH_CONNECTIONS {
+            return Err("too many handshakes in progress");
+        }
+        let n = g.per_key.entry(key).or_insert(0);
+        if *n >= MAX_PREAUTH_PER_ADDRESS {
+            return Err("too many handshakes from this address");
+        }
+        *n += 1;
+        g.total += 1;
+        Ok(PreauthSlot { slots: slots.clone(), key })
     }
 }
 
 impl Drop for PreauthSlot {
     fn drop(&mut self) {
+        let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        g.total -= 1;
+        if let Some(n) = g.per_key.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                g.per_key.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Gives a refusal thread back to `MAX_REFUSING` when dropped.
+struct RefusingGuard(Arc<AtomicUsize>);
+
+impl Drop for RefusingGuard {
+    fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
+/// Logs a line about an unauthenticated peer within the routine-connection budget.
+fn log_preauth(ctx: &HostCtx, peer: IpAddr, line: &str) {
+    let (log_it, summary) = ctx.log_budget.lock().unwrap().admit(peer, Instant::now());
+    if let Some(s) = summary {
+        super::log(&s);
+    }
+    if log_it {
+        super::log(line);
+    }
+}
+
 /// Accept loop: one thread per connection (at most `MAX_PREAUTH_CONNECTIONS` handshakes at a
-/// time); each authenticated viewer goes to `on_authed` on its connection's thread.
+/// time, `MAX_PREAUTH_PER_ADDRESS` per address); each authenticated viewer goes to `on_authed` on
+/// its connection's thread. A rate-limited address is answered status 3 without taking a slot.
 pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Authed) + Send + Sync>) -> std::io::Result<()> {
-    let active = Arc::new(AtomicUsize::new(0));
+    let slots = Arc::new(Mutex::new(Slots::default()));
+    let refusing = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, addr) = match listener.accept() {
             Ok(x) => x,
@@ -663,15 +719,35 @@ pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Aut
             super::log("LAN connections are turned off by your organization; not listening");
             return Ok(());
         }
-        if active.load(Ordering::SeqCst) >= MAX_PREAUTH_CONNECTIONS {
-            super::log(&format!("{}: too many handshakes in progress; closing", addr.ip()));
-            drop(stream);
+        let peer = canonical(addr.ip());
+        if let Some(d) = ctx.backoff.lock().unwrap().blocked(peer, Instant::now()) {
+            // Before any slot: a rate-limited address must not hold handshakes open (§2.5).
+            log_preauth(&ctx, peer, &format!("{peer}: rate-limited for {} more s; refused", d.as_secs_f32().ceil() as u64));
+            if refusing.fetch_add(1, Ordering::SeqCst) < MAX_REFUSING {
+                let guard = RefusingGuard(refusing.clone());
+                thread::spawn(move || {
+                    let _guard = guard;
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    let _ = (&stream).write_all(&host_preamble(VERSION, ST_RATE_LIMITED));
+                    close_gracefully(&stream);
+                });
+            } else {
+                refusing.fetch_sub(1, Ordering::SeqCst);
+                drop(stream);
+            }
             continue;
         }
-        let slot = PreauthSlot::take(&active);
+        let slot = match PreauthSlot::take(&slots, peer) {
+            Ok(s) => s,
+            Err(why) => {
+                log_preauth(&ctx, peer, &format!("{peer}: {why}; closing"));
+                drop(stream);
+                continue;
+            }
+        };
         let (ctx, on_authed) = (ctx.clone(), on_authed.clone());
         thread::spawn(move || {
-            let r = accept(stream, addr.ip(), &ctx);
+            let r = accept(stream, peer, &ctx);
             // Released on every exit, a panic included (else 16 bad peers would block the listener).
             drop(slot);
             if let Ok(a) = r {
@@ -1006,6 +1082,122 @@ mod tests {
             got
         });
         assert!(ok, "listener blocked after low-order handshakes");
+    }
+
+    /// Opens a connection to `addr` and reads the HostPreamble it gets within `wait`, if any.
+    fn preamble_within(c: &mut TcpStream, wait: Duration) -> Option<[u8; crate::handshake::HOST_PREAMBLE_LEN]> {
+        c.set_read_timeout(Some(wait)).unwrap();
+        let mut b = [0u8; crate::handshake::HOST_PREAMBLE_LEN];
+        c.read_exact(&mut b).ok().map(|_| b)
+    }
+
+    fn honest_viewer_gets_msg2(addr: std::net::SocketAddr) -> bool {
+        let viewer = Identity::generate();
+        let mut c = TcpStream::connect(addr).unwrap();
+        let mut v = crate::handshake::ViewerHandshake::new(viewer.secret(), "t", None, None);
+        c.write_all(&v.first_flight()).unwrap();
+        preamble_within(&mut c, Duration::from_secs(3)) == Some(crate::handshake::host_preamble(VERSION, ST_OK))
+    }
+
+    #[test]
+    fn rate_limited_address_is_refused_without_taking_slots() {
+        let (ctx, _) = ctx(Some(true));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let c2 = ctx.clone();
+        thread::spawn(move || serve(l, c2, Arc::new(|_| {})));
+        let local = IpAddr::from([127, 0, 0, 1]);
+        for _ in 0..6 {
+            ctx.backoff.lock().unwrap().failed(local, Instant::now()); // blocked for 32 s
+        }
+        // Silent connections from the blocked address, all held open: each is answered status 3
+        // at once (it doesn't wait for the first flight) and none holds a handshake slot.
+        let mut held = vec![];
+        for i in 0..MAX_PREAUTH_CONNECTIONS + 4 {
+            let mut c = TcpStream::connect(addr).unwrap();
+            if i < 8 {
+                let t = Instant::now();
+                assert_eq!(preamble_within(&mut c, Duration::from_secs(2)), Some(host_preamble(VERSION, ST_RATE_LIMITED)), "conn {i}");
+                assert!(t.elapsed() < Duration::from_secs(1), "conn {i}: answered promptly");
+            }
+            held.push(c);
+        }
+        // The block ends: the next viewer from that address gets msg2 while all of those are open.
+        *ctx.backoff.lock().unwrap() = Backoff::default();
+        assert!(honest_viewer_gets_msg2(addr), "blocked connections must not hold slots");
+        drop(held);
+    }
+
+    #[test]
+    fn one_address_holds_at_most_four_slots() {
+        let (ctx, _) = ctx(Some(true));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let c2 = ctx.clone();
+        thread::spawn(move || serve(l, c2, Arc::new(|_| {})));
+        let held: Vec<TcpStream> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        thread::sleep(Duration::from_millis(200)); // all four accepted
+        // The fifth silent connection is closed at once, not after the deadline.
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let t = Instant::now();
+        let mut b = [0u8; 1];
+        let r = c.read(&mut b);
+        assert!(matches!(r, Ok(0)) || matches!(&r, Err(e) if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::TimedOut), "{r:?}");
+        assert!(t.elapsed() < Duration::from_millis(900));
+        drop(held);
+        // Their slots come back after the first-flight deadline (silent peers aren't charged
+        // until then; forget the charge so the next attempt isn't refused).
+        thread::sleep(FIRST_FLIGHT_TIMEOUT + Duration::from_millis(300));
+        *ctx.backoff.lock().unwrap() = Backoff::default();
+        assert!(honest_viewer_gets_msg2(addr));
+    }
+
+    #[test]
+    fn preauth_slots_total_and_per_address() {
+        let slots = Arc::new(Mutex::new(Slots::default()));
+        let a = IpAddr::from([10, 0, 0, 1]);
+        let mut held: Vec<PreauthSlot> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| PreauthSlot::take(&slots, a).unwrap()).collect();
+        assert_eq!(PreauthSlot::take(&slots, a).err(), Some("too many handshakes from this address"));
+        // IPv4-mapped is the same address; an IPv6 /64 is one address.
+        let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        assert!(PreauthSlot::take(&slots, mapped).is_err());
+        let v6: Vec<IpAddr> = ["2001:db8::1", "2001:db8::2:3", "2001:db8::ffff", "2001:db8::4", "2001:db8::5"].iter().map(|s| s.parse().unwrap()).collect();
+        for ip in &v6[..4] {
+            held.push(PreauthSlot::take(&slots, *ip).unwrap());
+        }
+        assert!(PreauthSlot::take(&slots, v6[4]).is_err(), "one /64");
+        // Fill the rest from distinct addresses.
+        let mut i = 2u8;
+        while held.len() < MAX_PREAUTH_CONNECTIONS {
+            held.push(PreauthSlot::take(&slots, IpAddr::from([10, 0, 0, i])).unwrap());
+            i += 1;
+        }
+        assert_eq!(PreauthSlot::take(&slots, IpAddr::from([10, 0, 1, 1])).err(), Some("too many handshakes in progress"));
+        held.pop();
+        assert!(PreauthSlot::take(&slots, IpAddr::from([10, 0, 1, 1])).is_ok());
+        held.clear();
+        let g = slots.lock().unwrap();
+        assert_eq!(g.total, 0);
+        assert!(g.per_key.is_empty(), "no entries left behind");
+    }
+
+    #[test]
+    fn silent_peer_gives_its_slot_back_after_the_first_flight_deadline() {
+        let (ctx, _) = ctx(Some(true));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let c2 = ctx.clone();
+        let h = thread::spawn(move || {
+            let (s, p) = l.accept().unwrap();
+            accept(s, p.ip(), &c2).err().unwrap()
+        });
+        let _c = TcpStream::connect(addr).unwrap();
+        let t = Instant::now();
+        let f = h.join().unwrap();
+        assert!(matches!(f, Failure::Error(_)), "{f:?}");
+        let e = t.elapsed();
+        assert!(e >= FIRST_FLIGHT_TIMEOUT - Duration::from_millis(100) && e < PREAUTH_TIMEOUT - Duration::from_millis(500), "{e:?}");
     }
 
     #[test]
