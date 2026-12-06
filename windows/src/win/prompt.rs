@@ -15,11 +15,15 @@
 //! `ask_pairing_typed` (the Windows host) shows no code: the user types the code the Mac shows,
 //! and the confirm button is enabled only when it matches. Comparing invites clicking "Pair" for
 //! whatever code an attacker who raced the real Mac produced; typing makes the user look at the Mac.
+//! There "Pair" is the default button: a stray Return can't confirm (it needs the right code
+//! typed), and Return on a half-typed code doesn't cancel either. Without the edit box the dialog
+//! returns Err (the caller asks elsewhere) rather than show the code to compare.
 //!
 //! Test hooks (session 0 / SSH, nobody to click; `test-hooks` builds only, see
 //! `util::test_hook`): `GLIDE_PAIR_CONFIRM=yes|no` presses the button once it is enabled;
 //! `GLIDE_PROMPT_DUMP=x.bmp` saves a PrintWindow capture of the dialog first.
 
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::core::PCWSTR;
@@ -71,13 +75,15 @@ pub struct PromptSpec {
     pub live_code: Option<Box<dyn Fn() -> String>>,
 }
 
+/// Shared with the dialog procedure through GWLP_USERDATA, which re-enters (SetFocus, EndDialog,
+/// SendMessageW to the entry): only shared references, with Cell/RefCell for what changes.
 struct Ctx {
     t: PairText,
     title: String,
     cancel: Arc<AtomicBool>,
-    answer: bool,
-    icons: Vec<HICON>,
-    font: Option<HFONT>,
+    answer: Cell<bool>,
+    icons: RefCell<Vec<HICON>>,
+    font: Cell<Option<HFONT>>,
     confirm_label: String,
     cancel_label: String,
     code_pt: i32,
@@ -86,7 +92,9 @@ struct Ctx {
     /// Some(digits): the user must type these (`ask_pairing_typed`); the edit box exists.
     typed: Option<String>,
     /// The confirm delay has passed (the button may be enabled once the code matches).
-    armed: bool,
+    armed: Cell<bool>,
+    /// Typed mode, but the edit box couldn't be created: the dialog closed at once.
+    no_entry: Cell<bool>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -168,27 +176,28 @@ fn show(owner: Option<HWND>, spec: PromptSpec, cancel: Arc<AtomicBool>, typed: O
     if cancel.load(Ordering::SeqCst) {
         return Ok(false);
     }
-    let mut ctx = Ctx {
+    let ctx = Ctx {
         t: spec.t,
         title: spec.title,
         cancel,
-        answer: false,
-        icons: Vec::new(),
-        font: None,
+        answer: Cell::new(false),
+        icons: RefCell::new(Vec::new()),
+        font: Cell::new(None),
         confirm_label: spec.confirm,
         cancel_label: spec.cancel,
         code_pt: spec.code_pt,
         on_confirm: spec.on_confirm,
         live_code: spec.live_code,
         typed,
-        armed: false,
+        armed: Cell::new(false),
+        no_entry: Cell::new(false),
     };
     let r = unsafe {
         let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
-        DialogBoxParamW(Some(HINSTANCE(hinst.0)), PCWSTR(IDD_PAIR as usize as *const u16), owner, Some(dlg_proc), LPARAM(&mut ctx as *mut Ctx as isize))
+        DialogBoxParamW(Some(HINSTANCE(hinst.0)), PCWSTR(IDD_PAIR as usize as *const u16), owner, Some(dlg_proc), LPARAM(&ctx as *const Ctx as isize))
     };
     unsafe {
-        for i in ctx.icons.drain(..) {
+        for i in ctx.icons.borrow_mut().drain(..) {
             let _ = DestroyIcon(i);
         }
         if let Some(f) = ctx.font.take() {
@@ -198,19 +207,23 @@ fn show(owner: Option<HWND>, spec: PromptSpec, cancel: Arc<AtomicBool>, typed: O
     if r == -1 {
         return Err(format!("pairing dialog unavailable: {}", windows::core::Error::from_thread()));
     }
-    Ok(ctx.answer && !ctx.cancel.load(Ordering::SeqCst))
+    if ctx.no_entry.get() {
+        // Showing the code under "type the code" would turn typing back into comparing.
+        return Err("can't create the pairing code entry".into());
+    }
+    Ok(ctx.answer.get() && !ctx.cancel.load(Ordering::SeqCst))
 }
 
-unsafe fn ctx_of(h: HWND) -> Option<&'static mut Ctx> {
-    let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Ctx;
-    p.as_mut()
+unsafe fn ctx_of(h: HWND) -> Option<&'static Ctx> {
+    let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Ctx;
+    p.as_ref()
 }
 
 /// Disable "Codes Match — Pair" for `CONFIRM_DELAY_MS` (ARM_TIMER enables it again), keeping
 /// the focus on Cancel.
 unsafe fn guard_confirm(h: HWND) {
     if let Some(c) = ctx_of(h) {
-        c.armed = false;
+        c.armed.set(false);
     }
     if let Ok(ok) = GetDlgItem(Some(h), IDOK.0) {
         if GetFocus() == ok {
@@ -230,7 +243,7 @@ unsafe fn confirm_enabled(h: HWND) -> bool {
 
 /// Typed mode: the entry holds the expected code. Always true otherwise.
 unsafe fn typed_matches(h: HWND) -> bool {
-    let Some(want) = ctx_of(h).and_then(|c| c.typed.clone()) else { return true };
+    let Some(want) = ctx_of(h).and_then(|c| c.typed.as_deref()) else { return true };
     let mut buf = [0u16; 32];
     let n = GetDlgItemTextW(h, IDC_PAIR_ENTRY, &mut buf) as usize;
     !want.is_empty() && code_digits(&String::from_utf16_lossy(&buf[..n.min(buf.len())])) == want
@@ -238,14 +251,14 @@ unsafe fn typed_matches(h: HWND) -> bool {
 
 /// Enable the confirm button once armed (and, in typed mode, once the code matches).
 unsafe fn sync_confirm(h: HWND) {
-    let armed = ctx_of(h).is_some_and(|c| c.armed);
+    let armed = ctx_of(h).is_some_and(|c| c.armed.get());
     if let Ok(ok) = GetDlgItem(Some(h), IDOK.0) {
         let _ = EnableWindow(ok, armed && typed_matches(h));
     }
 }
 
 /// Typed mode: replace the code line with an edit box for the code (same place and font).
-/// Returns false if it couldn't be created (the dialog then shows the code to compare).
+/// Returns false if it couldn't be created (the dialog then closes; the caller asks elsewhere).
 unsafe fn create_entry(h: HWND, font: Option<HFONT>) -> bool {
     let Ok(code) = GetDlgItem(Some(h), IDC_PAIR_CODE) else { return false };
     let mut rc = RECT::default();
@@ -298,7 +311,7 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     match msg {
         WM_INITDIALOG => {
             SetWindowLongPtrW(h, GWLP_USERDATA, lp.0);
-            let ctx = &mut *(lp.0 as *mut Ctx);
+            let ctx = &*(lp.0 as *const Ctx);
             let _ = SetWindowTextW(h, PCWSTR(wide(&ctx.title).as_ptr()));
             let _ = SetDlgItemTextW(h, IDC_PAIR_TEXT, PCWSTR(wide(&ctx.t.text).as_ptr()));
             let shown_code = if ctx.typed.is_some() { String::new() } else { ctx.t.code.clone() };
@@ -328,27 +341,28 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 if let Ok(c) = GetDlgItem(Some(h), IDC_PAIR_CODE) {
                     SendMessageW(c, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
                 }
-                ctx.font = Some(font);
+                ctx.font.set(Some(font));
             }
             let big = GetSystemMetricsForDpi(SM_CXICON, dpi);
             let small = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
-            if let (Some(ib), Some(is)) = (app_icon(big), app_icon(small)) {
-                SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ib.0 as isize)));
-                SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(is.0 as isize)));
+            if let Some(ib) = dialog_icons(h, big, small, &ctx.icons) {
                 if let Ok(ic) = GetDlgItem(Some(h), IDC_PAIR_ICON) {
                     SendMessageW(ic, STM_SETICON, Some(WPARAM(ib.0 as usize)), None);
                 }
-                ctx.icons.extend([ib, is]);
             }
-            if ctx.typed.is_some() && !create_entry(h, ctx.font) {
-                // No edit box: fall back to comparing the code.
-                ctx.typed = None;
-                let _ = SetDlgItemTextW(h, IDC_PAIR_CODE, PCWSTR(wide(&ctx.t.code).as_ptr()));
+            if ctx.typed.is_some() && !create_entry(h, ctx.font.get()) {
+                ctx.no_entry.set(true);
+                let _ = EndDialog(h, 2);
+                return 0;
             }
-            // Cancel is the default button (also in res/glide.rc) and gets the focus; the confirm
-            // button starts disabled. No SetForegroundWindow (nor DS_SETFOREGROUND): FLASH_TIMER
-            // flashes the taskbar button instead when another app has the foreground.
-            SendMessageW(h, DM_SETDEFID, Some(WPARAM(IDCANCEL.0 as usize)), None);
+            // Comparing: Cancel is the default button (also in res/glide.rc) and gets the focus.
+            // Typing: "Pair" is the default, so Return with the code typed pairs and Return with a
+            // partial or wrong one does nothing (the button is disabled) instead of cancelling.
+            // The confirm button starts disabled either way. No SetForegroundWindow (nor
+            // DS_SETFOREGROUND): FLASH_TIMER flashes the taskbar button instead when another app
+            // has the foreground.
+            let default = if ctx.typed.is_some() { IDOK.0 } else { IDCANCEL.0 };
+            SendMessageW(h, DM_SETDEFID, Some(WPARAM(default as usize)), None);
             guard_confirm(h);
             SetTimer(Some(h), FLASH_TIMER, 150, None);
             SetTimer(Some(h), POLL_TIMER, 200, None);
@@ -374,7 +388,7 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         WM_TIMER if wp.0 == ARM_TIMER => {
             let _ = KillTimer(Some(h), ARM_TIMER);
             if let Some(c) = ctx_of(h) {
-                c.armed = true;
+                c.armed.set(true);
             }
             sync_confirm(h);
             1
@@ -413,8 +427,8 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             let yes = crate::util::test_hook("GLIDE_PAIR_CONFIRM").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "y" | "yes"));
             if yes {
-                if let Some(want) = ctx_of(h).and_then(|c| c.typed.clone()) {
-                    let _ = SetDlgItemTextW(h, IDC_PAIR_ENTRY, PCWSTR(wide(&want).as_ptr()));
+                if let Some(want) = ctx_of(h).and_then(|c| c.typed.as_deref()) {
+                    let _ = SetDlgItemTextW(h, IDC_PAIR_ENTRY, PCWSTR(wide(want).as_ptr()));
                 }
             }
             eprintln!("prompt: GLIDE_PAIR_CONFIRM -> {}", if yes { "Codes Match" } else { "Cancel" });
@@ -432,12 +446,6 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             if id == IDC_PAIR_ENTRY {
                 if ((wp.0 >> 16) & 0xFFFF) as u32 == EN_CHANGE {
                     sync_confirm(h);
-                    if typed_matches(h) && confirm_enabled(h) {
-                        // The right code: Return now pairs.
-                        SendMessageW(h, DM_SETDEFID, Some(WPARAM(IDOK.0 as usize)), None);
-                    } else {
-                        SendMessageW(h, DM_SETDEFID, Some(WPARAM(IDCANCEL.0 as usize)), None);
-                    }
                 }
                 return 1;
             }
@@ -450,7 +458,7 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         f();
                         return 1;
                     }
-                    ctx.answer = true;
+                    ctx.answer.set(true);
                 }
                 let _ = EndDialog(h, 1);
                 1
