@@ -139,10 +139,10 @@ impl Audio {
     pub fn on_config(&self, c: &AudioConfig) {
         let ok = c.codec == AUDIO_CODEC_PCM_S16 && (1..=8).contains(&c.channels) && (8_000..=192_000).contains(&c.sample_rate);
         if !ok && c.codec != 0 {
-            eprintln!("audio: unsupported AudioConfig {c:?}; ignoring audio");
+            crate::viewer_log!("audio: unsupported AudioConfig {c:?}; ignoring audio");
         }
         let fmt = ok.then_some((c.sample_rate, c.channels as u16));
-        eprintln!("audio: stream {}", match fmt {
+        crate::viewer_log!("audio: stream {}", match fmt {
             Some((r, ch)) => format!("PCM {r} Hz {ch} ch, {} samples/frame", c.frame_samples),
             None => "off".into(),
         });
@@ -316,10 +316,10 @@ impl Device {
                     .and_then(|_| c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, min, &fmt.Format, None));
                 match r {
                     Ok(()) => {
-                        eprintln!("audio: low-latency shared stream, period {min} frames (default {def}, fundamental {fund})");
+                        crate::viewer_log!("audio: low-latency shared stream, period {min} frames (default {def}, fundamental {fund})");
                         low = Some(c3.cast::<IAudioClient>()?);
                     }
-                    Err(e) => eprintln!("audio: low-latency stream unavailable ({e}); using the standard shared stream"),
+                    Err(e) => crate::viewer_log!("audio: low-latency stream unavailable ({e}); using the standard shared stream"),
                 }
             }
             let client = match low {
@@ -533,7 +533,7 @@ fn audio_thread(inner: Arc<Inner>) {
                 let msg = format!("cannot open output device: {err}");
                 let mut st = inner.status.lock().unwrap();
                 if st.error.as_deref() != Some(&msg) {
-                    eprintln!("audio: {msg}");
+                    crate::viewer_log!("audio: {msg}");
                 }
                 st.error = Some(msg);
                 drop(st);
@@ -541,7 +541,7 @@ fn audio_thread(inner: Arc<Inner>) {
                 continue;
             }
         };
-        eprintln!(
+        crate::viewer_log!(
             "audio: playing on '{}' ({} Hz {} ch float, buffer {} frames = {:.1} ms, period {:.1}/{:.1} ms, stream latency {:.1} ms)",
             dev.name,
             dev.rate,
@@ -562,10 +562,10 @@ fn audio_thread(inner: Arc<Inner>) {
         drop(dev);
         match why {
             Stop::Inactive => {}
-            Stop::FormatChanged => eprintln!("audio: stream format changed; reopening"),
-            Stop::DeviceChanged => eprintln!("audio: default output device changed; switching"),
+            Stop::FormatChanged => crate::viewer_log!("audio: stream format changed; reopening"),
+            Stop::DeviceChanged => crate::viewer_log!("audio: default output device changed; switching"),
             Stop::Error(msg) => {
-                eprintln!("audio: {msg}; reopening");
+                crate::viewer_log!("audio: {msg}; reopening");
                 inner.status.lock().unwrap().error = Some(msg);
                 enumr = None;
                 sleep_while(&inner, Duration::from_millis(200), gen);
