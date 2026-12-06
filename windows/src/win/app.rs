@@ -3866,6 +3866,19 @@ fn hello_name(hello: &ClientMsg) -> String {
     }
 }
 
+/// The active layout of the viewer window is a proxy for physical geometry. Leave
+/// unrecognized layouts unspecified so the host can use its own keyboard settings.
+fn keyboard_caps(hwnd: HWND) -> u32 {
+    let lang = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(hwnd, None)).0 as usize as u16 };
+    match lang {
+        0x0411 => protocol::CAP_KEYBOARD_JIS, // Japanese
+        0x0409 => protocol::CAP_KEYBOARD_ANSI, // US
+        0x0809 | 0x1809 | 0x0407 | 0x0807 | 0x0c07 | 0x040c | 0x080c | 0x100c |
+        0x0406 | 0x040b | 0x0410 | 0x0414 | 0x0416 | 0x0816 | 0x040a | 0x0c0a | 0x041d => protocol::CAP_KEYBOARD_ISO,
+        _ => 0,
+    }
+}
+
 /// ClientHello with the current monitor's view size / refresh (the window may have moved).
 fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
     match template {
@@ -3876,7 +3889,7 @@ fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
             let codec_caps = if clipboard::is_active() { *codec_caps } else { *codec_caps & !protocol::CAP_CLIPBOARD };
             ClientMsg::ClientHello {
                 version: *version,
-                codec_caps,
+                codec_caps: codec_caps | keyboard_caps(HWND(shared.hwnd.load(Ordering::Relaxed) as *mut _)),
                 view_w: w,
                 view_h: h,
                 // The mode may have been changed with Ctrl+Alt+Shift+M since startup.

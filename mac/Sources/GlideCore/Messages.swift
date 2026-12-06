@@ -16,6 +16,11 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let hevc420 = CodecCaps(rawValue: 1 << 0)
     public static let hevc444 = CodecCaps(rawValue: 1 << 1)
     public static let h264 = CodecCaps(rawValue: 1 << 2)
+    /// ClientHello bits 14–15: 0 unknown, 1 ANSI, 2 ISO, 3 JIS.
+    public var viewerKeyboardType: UInt32? {
+        let layout = (rawValue >> 14) & 3
+        return layout == 0 ? nil : 39 + layout
+    }
     /// Bits 0-7: video codecs. Bits 8+: non-video features.
     public static let codecMask = CodecCaps(rawValue: 0xFF)
     /// Clipboard sync (PROTOCOL.md §5).

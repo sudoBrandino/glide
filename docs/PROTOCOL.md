@@ -658,6 +658,10 @@ Optional input messages for native-feeling control: scrolling that keeps its sou
 or wheel), relative pointer motion for games and 3D apps, lock-key sync and media keys. They are
 negotiated, so old peers on either side lose nothing:
 
+- Bits 14–15 of `ClientHello.codec_caps` report the viewer keyboard geometry (0 unspecified,
+  1 ANSI, 2 ISO, 3 JIS). Older hosts ignore these bits. The Mac host applies this geometry
+  to injected events and the ISO physical-key swap. An unspecified layout uses the host
+  default. The explicit host override `GLIDE_KEYBOARD_TYPE` takes precedence.
 - The viewer sets `codec_caps` bit **12** in `ClientHello` when it implements this section.
 - A host that implements it answers such a viewer with **`InputCaps` (`0x44`)** once, after
   `ServerHello` (next to `ClipboardCaps` / `FileCaps`). It never sends `InputCaps` to a viewer

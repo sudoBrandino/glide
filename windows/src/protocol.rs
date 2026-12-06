@@ -24,6 +24,11 @@ pub const CAP_DISPLAYS: u32 = 1 << 13;
 /// Input extensions (§3.6): the viewer understands InputCaps and sends Scroll/MouseDelta/KeyExtra.
 pub const CAP_INPUT_EXT: u32 = 1 << 12;
 
+/// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
+pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
+pub const CAP_KEYBOARD_ISO: u32 = 2 << 14;
+pub const CAP_KEYBOARD_JIS: u32 = 3 << 14;
+
 // Client -> Host message types
 pub const MSG_CLIENT_HELLO: u8 = 0x01;
 pub const MSG_MOUSE_MOVE: u8 = 0x10;

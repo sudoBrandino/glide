@@ -433,6 +433,7 @@ final class Session: @unchecked Sendable {
             // display bounds and refreshes them from this observer.
             if displayObserver == nil { watchDisplayChanges() }
             log("session \(id): '\(name)' (\(GlideHandshake.fingerprint(viewerKey ?? Data()))) authenticated from \(peer) (proto v\(version), view \(vw)x\(vh)\(viewW != Int(vw) || viewH != Int(vh) ? " -> \(viewW)x\(viewH)" : ""), caps \(caps.rawValue), mode \(mode), fps \(maxFps))")
+            inputQueue.async { self.injector.setViewerKeyboardType(caps.viewerKeyboardType) }
             displaysEnabled = caps.contains(.displays)
             // Managed sessions: the grant's permissions narrow what is offered and accepted (§6.3).
             let perms = permissions
