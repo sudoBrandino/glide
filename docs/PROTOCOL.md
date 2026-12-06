@@ -284,7 +284,8 @@ The host counts failed attempts per address (IPv4-mapped IPv6 as IPv4): handshak
 timeouts, AuthResult 1–4, a viewer hanging up after msg2 (not AuthResult 5, and not a pairing
 the host stopped, §2.4). The address is then refused with HostPreamble status 3 for 1 s,
 doubling to 60 s. An IPv6 /64 is refused as a whole, for 60 s, once 8 different addresses in
-it failed within 60 s (a peer rotating addresses inside its prefix). Below that threshold IPv6
+it failed within 10 minutes (a peer rotating addresses inside its prefix); while those are
+remembered, every further failure in the /64 refuses it again. Below that threshold IPv6
 is limited per address, because every device on a home LAN, and every link-local address,
 shares one /64. A successful session clears only its own address (never a neighbour's record
 or the /64 block). Opening the pairing window clears all of it (the viewer being paired may

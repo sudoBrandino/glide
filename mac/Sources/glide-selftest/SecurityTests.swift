@@ -237,6 +237,8 @@ func pairingLogicTests() {
     check(b.blocked("2001:db8:1:2::1", now: t0) != nil && b.blocked("2001:db8:1:2::abcd", now: t0) != nil,
           "backoff: a neighbour's success clears neither the attacker nor the /64 block")
     check(b.blocked("2001:db8:1:2::abcd", now: t0.addingTimeInterval(60)) == nil, "backoff: the /64 block expires")
+    b.failed("2001:db8:1:2::1234", now: t0.addingTimeInterval(61))
+    check(b.blocked("2001:db8:1:2::abcd", now: t0.addingTimeInterval(61)) != nil, "backoff: rotating after the block expired re-trips it at once")
     check(HandshakeBackoff.key("fe80::1%en0") == "fe80::/64" && HandshakeBackoff.addressKey("[fe80::1%en0]") == "fe80::1"
           && HandshakeBackoff.addressKey("::ffff:10.0.0.9") == "10.0.0.9", "backoff: zone stripped, v4-mapped as IPv4")
     b.succeeded("192.168.10.9")

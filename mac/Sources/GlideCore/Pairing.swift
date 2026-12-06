@@ -168,7 +168,7 @@ public final class PairingWindow: @unchecked Sendable {
 
 /// Host-side rate limiting of failed handshakes / rejected viewers (mirrors `peers::Backoff`):
 /// 1 s doubling to 60 s per address (IPv4-mapped IPv6 as its IPv4). An IPv6 /64 is blocked as a
-/// whole only once `prefixDistinctFailures` of its addresses failed within 60 s (a peer rotating
+/// whole only once `prefixDistinctFailures` of its addresses failed within 10 min (a peer rotating
 /// inside its prefix): every device on a home LAN, and every link-local address, shares one /64.
 /// A blocked address gets HostPreamble status 3 before any DH. Opening the pairing window
 /// clears it.
@@ -176,6 +176,9 @@ public final class HandshakeBackoff: @unchecked Sendable {
     public static let start: TimeInterval = 1
     public static let max: TimeInterval = 60
     public static let prefixDistinctFailures = 8
+    /// How long a /64 remembers its failed addresses (longer than `max`: once it tripped, each
+    /// further failure re-blocks it, so rotating never buys a fresh set of attempts).
+    public static let prefixMemory: TimeInterval = 600
     private let lock = NSLock()
     /// Exact address → consecutive failures and block end.
     private var state: [String: (failures: Int, until: Date)] = [:]
@@ -230,14 +233,14 @@ public final class HandshakeBackoff: @unchecked Sendable {
         if k != p {
             var entry = prefixes[p] ?? (addresses: [:], until: nil)
             entry.addresses[k] = now
-            entry.addresses = entry.addresses.filter { now.timeIntervalSince($0.value) <= Self.max }
+            entry.addresses = entry.addresses.filter { now.timeIntervalSince($0.value) <= Self.prefixMemory }
             if entry.addresses.count >= Self.prefixDistinctFailures { entry.until = now.addingTimeInterval(Self.max) }
             prefixes[p] = entry
         }
         if state.count > 1024 { state = state.filter { now < $0.value.until.addingTimeInterval(Self.max) } }
         if prefixes.count > 1024 {
             prefixes = prefixes.filter { e in
-                e.value.addresses.contains { now.timeIntervalSince($0.value) <= Self.max } || e.value.until.map { now < $0 } ?? false
+                e.value.addresses.contains { now.timeIntervalSince($0.value) <= Self.prefixMemory } || e.value.until.map { now < $0 } ?? false
             }
         }
         return d

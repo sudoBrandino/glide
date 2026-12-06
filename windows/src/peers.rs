@@ -260,11 +260,15 @@ pub const GLOBAL_FAILURES: usize = 10;
 pub const GLOBAL_WINDOW: Duration = Duration::from_secs(60);
 pub const GLOBAL_LOCKOUT: Duration = Duration::from_secs(60);
 
-/// Distinct addresses of one IPv6 /64 that must fail within `BACKOFF_MAX` before the whole /64
+/// Distinct addresses of one IPv6 /64 that must fail within `PREFIX_MEMORY` before the whole /64
 /// is blocked (a peer rotating addresses inside its prefix). Below that, IPv6 is limited per
 /// address: every device on a home LAN (and every link-local address) shares one /64, so one
 /// misbehaving device must not lock out its neighbours.
 pub const PREFIX_DISTINCT_FAILURES: usize = 8;
+/// How long a /64 remembers which of its addresses failed. Longer than `BACKOFF_MAX`: once a
+/// /64 tripped, each further failure from it re-blocks it, so rotating addresses never buys a
+/// fresh set of attempts (about one per `BACKOFF_MAX`, like a single address).
+pub const PREFIX_MEMORY: Duration = Duration::from_secs(600);
 
 /// Prefix bucket for an address: IPv4 per address, IPv6 per /64, IPv4-mapped IPv6 as its IPv4.
 /// Used for the /64 tier of `Backoff` and for per-source handshake slots.
@@ -321,7 +325,7 @@ impl Backoff {
         if ip.is_ipv6() {
             let (addrs, until) = self.prefixes.entry(backoff_key(ip)).or_default();
             addrs.insert(ip, now);
-            addrs.retain(|_, t| now.duration_since(*t) <= BACKOFF_MAX);
+            addrs.retain(|_, t| now.duration_since(*t) <= PREFIX_MEMORY);
             if addrs.len() >= PREFIX_DISTINCT_FAILURES {
                 *until = Some(now + BACKOFF_MAX);
             }
@@ -332,7 +336,7 @@ impl Backoff {
         }
         if self.prefixes.len() > 1024 {
             self.prefixes.retain(|_, (addrs, until)| {
-                addrs.retain(|_, t| now.duration_since(*t) <= BACKOFF_MAX);
+                addrs.retain(|_, t| now.duration_since(*t) <= PREFIX_MEMORY);
                 !addrs.is_empty() || until.is_some_and(|u| now < u)
             });
         }
@@ -591,6 +595,11 @@ mod tests {
         assert!(b.blocked(ip("2001:db8:1:2::1"), t0).is_some());
         assert!(b.blocked(ip("2001:db8:1:2::abcd"), t0).is_some(), "the /64 block stays");
         assert!(b.blocked(ip("2001:db8:1:2::abcd"), t0 + BACKOFF_MAX).is_none(), "and expires");
+        // After a trip, one more new address re-blocks the /64 at once: no fresh set of attempts.
+        let t1 = t0 + BACKOFF_MAX + Duration::from_secs(1);
+        b.failed(ip("2001:db8:1:2::1234"), t1);
+        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t1).is_some(), "rotation after the block expired re-trips it");
+        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t1 + PREFIX_MEMORY + BACKOFF_MAX).is_none());
         assert_eq!(backoff_key(ip("::ffff:10.0.0.9")), ip("10.0.0.9"));
         assert_eq!(backoff_key(ip("10.0.0.9")), ip("10.0.0.9"), "IPv4 stays per address");
         assert_eq!(backoff_key(ip("2001:db8:1:2::77")), ip("2001:db8:1:2::"));
