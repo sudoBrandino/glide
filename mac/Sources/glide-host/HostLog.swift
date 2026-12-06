@@ -7,7 +7,9 @@ final class HostLog: @unchecked Sendable {
     private let lock = NSLock()
     private let timestamp = ISO8601DateFormatter()
     private var file: URL?
+    private var nextRotationAttempt = DispatchTime.now()
     private static let maxBytes = 10 * 1024 * 1024
+    private static let rotationRetryDelay: TimeInterval = 60
 
     private init() {
         timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -23,17 +25,25 @@ final class HostLog: @unchecked Sendable {
             guard lstat(url.path, &path) == 0, fstat(STDERR_FILENO, &stream) == 0,
                   Self.sameFile(path, stream), (path.st_mode & S_IFMT) == S_IFREG else { return }
             file = url
-            _ = Self.rotateIfNeeded(url, maxBytes: Self.maxBytes, stderr: STDERR_FILENO, stdout: STDOUT_FILENO)
+            rotateStandardLog()
         }
     }
 
     func write(_ message: String) {
         lock.withLock {
-            if let file {
-                _ = Self.rotateIfNeeded(file, maxBytes: Self.maxBytes, stderr: STDERR_FILENO, stdout: STDOUT_FILENO)
-            }
+            rotateStandardLog()
             let line = "[\(timestamp.string(from: Date()))] \(message)\n"
             try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+        }
+    }
+
+    /// Called with lock held. A full disk or permission error gets one retry per minute.
+    private func rotateStandardLog() {
+        guard let file, DispatchTime.now() >= nextRotationAttempt else { return }
+        var stream = stat()
+        guard fstat(STDERR_FILENO, &stream) == 0, stream.st_size >= Self.maxBytes else { return }
+        if !Self.rotateIfNeeded(file, maxBytes: Self.maxBytes, stderr: STDERR_FILENO, stdout: STDOUT_FILENO) {
+            nextRotationAttempt = .now() + Self.rotationRetryDelay
         }
     }
 
@@ -50,19 +60,45 @@ final class HostLog: @unchecked Sendable {
               stream.st_size >= maxBytes, lstat(file.path, &path) == 0, sameFile(stream, path) else { return false }
         let redirectOut = fstat(stdout, &out) == 0 && sameFile(stream, out)
         let archive = file.path + ".1"
-        guard rename(file.path, archive) == 0 else { return false }
-        let fd = open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND, 0o600)
-        guard fd >= 0 else {
-            // Do not overwrite a new path if another process opened the log after the rename.
-            if errno != EEXIST { _ = rename(archive, file.path) }
+        let fm = FileManager.default
+        let stage = file.deletingLastPathComponent().appendingPathComponent(".glide-log-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        } catch {
             return false
         }
-        defer { close(fd) }
-        guard dup2(fd, stderr) >= 0 else {
-            _ = rename(archive, file.path)
+        let previous = stage.appendingPathComponent("previous").path
+        let replacement = stage.appendingPathComponent("replacement").path
+        var hasPrevious = false
+        defer { if !hasPrevious { try? fm.removeItem(at: stage) } }
+
+        // Make sure a new log can be created before touching either existing log.
+        let prepared = open(replacement, O_WRONLY | O_CREAT | O_EXCL | O_APPEND, 0o600)
+        guard prepared >= 0 else { return false }
+        defer { close(prepared) }
+        guard lstat(file.path, &path) == 0, sameFile(stream, path), rename(file.path, previous) == 0 else { return false }
+        hasPrevious = true
+
+        let active: Int32
+        if renamex_np(replacement, file.path, UInt32(RENAME_EXCL)) == 0 {
+            active = prepared
+        } else if errno == EEXIST {
+            // Another opener created the new path. Append there without following a symlink.
+            active = open(file.path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK)
+        } else {
+            active = -1
+        }
+        defer { if active >= 0, active != prepared { close(active) } }
+        var newStream = stat()
+        guard active >= 0, fstat(active, &newStream) == 0, (newStream.st_mode & S_IFMT) == S_IFREG,
+              !sameFile(stream, newStream), dup2(active, stderr) >= 0 else {
+            // If a competing file occupies the path, preserve the old log in staging.
+            if renamex_np(previous, file.path, UInt32(RENAME_EXCL)) == 0 { hasPrevious = false }
             return false
         }
-        if redirectOut { _ = dup2(fd, stdout) }
+        if redirectOut { _ = dup2(active, stdout) }
+        guard rename(previous, archive) == 0 else { return false }
+        hasPrevious = false
         return true
     }
 }

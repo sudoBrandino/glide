@@ -31,7 +31,8 @@ final class Session: @unchecked Sendable {
     private var displayAssertion: IOPMAssertionID?
     private var statsTimer: DispatchSourceTimer?
     private var clientName = "?"
-    private var peerLogCount = 0
+    private lazy var sessionLog = LogCoalescer(perKey: 20, total: 20, subject: "routine peer messages")
+    private var peerLogFlushScheduled = false
     private var lastViewSize: (Int, Int)?
     private var modeChangeInProgress: (StreamMode, Int, Int)?
     private var nextMode: (StreamMode, Int, Int)?
@@ -137,11 +138,22 @@ final class Session: @unchecked Sendable {
 
     private func peerLog(_ line: @autoclosure () -> String) {
         guard authed else { PeerLog.line(address, line()); return }
-        peerLogCount += 1
-        if peerLogCount <= 20 {
-            log(line())
-        } else if peerLogCount.nonzeroBitCount == 1 {
-            log(line() + " (\(peerLogCount) peer log events so far)")
+        let decision = sessionLog.admit(address, now: ProcessInfo.processInfo.systemUptime)
+        if let summary = decision.summary { log("session \(id): " + summary) }
+        if decision.log { log(line()) } else { schedulePeerLogSummary() }
+    }
+
+    private func schedulePeerLogSummary() {
+        guard !peerLogFlushScheduled, let at = sessionLog.pendingSummaryAt else { return }
+        peerLogFlushScheduled = true
+        let delay = max(0, at - ProcessInfo.processInfo.systemUptime)
+        channel.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.ended else { return }
+            self.peerLogFlushScheduled = false
+            if let summary = self.sessionLog.flush(now: ProcessInfo.processInfo.systemUptime) {
+                log("session \(self.id): " + summary)
+            }
+            self.schedulePeerLogSummary()
         }
     }
 
@@ -152,11 +164,11 @@ final class Session: @unchecked Sendable {
 
     func start() {
         channel.connection.stateUpdateHandler = { [weak self] st in
-            guard let self else { return }
+            guard let self, !self.ended else { return }
             switch st {
             case .ready:
                 self.runHandshake()
-            case .failed(let e): self.peerLog("session \(self.id): connection failed: \(e)"); self.end()
+            case .failed(let e): log("session \(self.id): connection failed: \(e)"); self.end()
             case .cancelled: self.end()
             default: break
             }
@@ -165,12 +177,14 @@ final class Session: @unchecked Sendable {
         // Outbound (dialed) connections can sit in the viewer's accept backlog for a moment: allow longer.
         armDeadline(Session.authTimeout * (channel.connection.state == .ready ? 2 : 1), what: "handshake")
         channel.onClose = { [weak self] err in
-            guard let self else { return }
+            guard let self, !self.ended else { return }
             if let err, !self.authed {
-                self.peerLog("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
+                log("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
                 if self.phase == .handshake || self.phase == .awaitHello { self.chargeFailure() }
             } else if let err {
                 log("session \(self.id): closed: \(err)")
+            } else {
+                log("session \(self.id): peer disconnected")
             }
             self.end()
         }
@@ -193,7 +207,7 @@ final class Session: @unchecked Sendable {
                 self.reject(.timeout)
                 return
             }
-            self.peerLog("session \(self.id): no \(what) within \(Int(seconds))s from \(self.peer); closing")
+            log("session \(self.id): no \(what) within \(Int(seconds))s from \(self.peer); closing")
             self.chargeFailure()
             self.end()
         }
@@ -383,7 +397,10 @@ final class Session: @unchecked Sendable {
         // Final: also cancels a capture start still in progress, and any later one (captureLoop).
         if let p { Task { await p.shutdown() } }
         if authed && !hostTestMode { DisplayModeController.shared.sessionEnded(id: id); HostStatus.shared.sessionEnded(id: id) }
-        peerLog("session \(id): ended")
+        if authed, let summary = sessionLog.flush(now: ProcessInfo.processInfo.systemUptime, force: true) {
+            log("session \(id): " + summary)
+        }
+        log("session \(id): ended")
         onEnd?(self)
     }
 
@@ -403,7 +420,11 @@ final class Session: @unchecked Sendable {
     private func handle(_ d: Data) {
         guard !ended else { return }
         let msg: ClientMessage
-        do { msg = try ClientMessage.decode(d) } catch { peerLog("session \(id): bad message: \(error)"); if !authed { end() }; return }
+        do { msg = try ClientMessage.decode(d) } catch {
+            log("session \(id): bad message: \(error)")
+            if !authed { end() }
+            return
+        }
         if !authed {
             switch (phase, msg) {
             case (.rejected, _):
@@ -415,7 +436,7 @@ final class Session: @unchecked Sendable {
             case (.awaitHello, .hello):
                 break
             default:
-                peerLog("session \(id): unexpected message type \(d.first ?? 0) during \(phase); closing")
+                log("session \(id): unexpected message type \(d.first ?? 0) during \(phase); closing")
                 end()
                 return
             }
@@ -532,7 +553,10 @@ final class Session: @unchecked Sendable {
                 let target = min(self.settings.maxWidth, vw)
                 if switched { p.setMaxWidth(target); return }
                 guard target != p.options.maxWidth else { return }
-                log("session \(self.id): viewer now \(vw)px wide -> re-capturing at max width \(target)")
+                self.channel.queue.async {
+                    guard !self.ended else { return }
+                    self.peerLog("session \(self.id): viewer now \(vw)px wide -> re-capturing at max width \(target)")
+                }
                 Task {
                     do { try await p.restart(maxWidth: target) }
                     catch { log("session \(self.id): restart failed: \(error)") }
@@ -589,7 +613,7 @@ final class Session: @unchecked Sendable {
         Task {
             do { try await p.restart(mode: mode, bitrateKbps: br, fps: fps) }
             catch {
-                channel.queue.async { [self] in peerLog("session \(id): restart failed: \(error)") }
+                log("session \(id): restart failed: \(error)")
                 if !(error is VideoPipeline.Stopped) { await captureLoop(p) }
             }
             channel.queue.async { [self] in

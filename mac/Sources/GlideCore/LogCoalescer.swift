@@ -1,7 +1,6 @@
 import Foundation
 
-/// Bounds the log lines that peers can cause before they authenticate. Anyone who can reach the
-/// port can open connections, and each one used to log two or three lines, even while rate-limited.
+/// Bounds the routine log lines that peers can cause.
 ///
 /// Within each window (60 s by default), a key (the peer's address bucket) may log `perKey` lines,
 /// and all keys together `total` lines. Later lines are counted instead. When the window is over,
@@ -67,9 +66,9 @@ public final class LogCoalescer: @unchecked Sendable {
     /// The summary of a window that is over (and starts afresh), or nil if the window isn't over or
     /// suppressed nothing. Call it some time after a suppressed line, so the count isn't held back
     /// until the next connection.
-    public func flush(now: TimeInterval) -> String? {
+    public func flush(now: TimeInterval, force: Bool = false) -> String? {
         lock.lock(); defer { lock.unlock() }
-        guard let start = windowStart, now >= start + window else { return nil }
+        guard let start = windowStart, force || now >= start + window else { return nil }
         return rollLocked()
     }
 

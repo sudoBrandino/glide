@@ -3,8 +3,8 @@ import Foundation
 /// Bounds on viewer-requested encoder settings. Dimensions are negotiated separately via ViewSize.
 public enum SetModeLimits {
     public static func clamp(bitrateKbps: UInt32, maxFps: UInt8, hostFps: Int, currentFps: Int) -> (bitrateKbps: Int, fps: Int) {
-        let bitrate = bitrateKbps == 0 ? 0 : min(max(Int(bitrateKbps), 1_000), 200_000)
-        let requestedFps = maxFps == 0 ? currentFps : min(max(Int(maxFps), 10), 144)
+        let bitrate = bitrateKbps == 0 ? 0 : min(max(Int(bitrateKbps), 1_000), 250_000)
+        let requestedFps = maxFps == 0 ? currentFps : min(max(Int(maxFps), 10), 240)
         return (bitrate, min(max(requestedFps, 1), max(hostFps, 1)))
     }
 }

@@ -28,7 +28,7 @@ private func wireLimitTests() {
         let y = ClientMessage.scroll(precise: true, dx: 0, dy: value).encoded
         check((try? ClientMessage.decode(x)) == nil && (try? ClientMessage.decode(y)) == nil, "Scroll rejects \(value) on either axis")
     }
-    check(SetModeLimits.clamp(bitrateKbps: .max, maxFps: .max, hostFps: 240, currentFps: 60) == (200_000, 144),
+    check(SetModeLimits.clamp(bitrateKbps: .max, maxFps: .max, hostFps: 300, currentFps: 60) == (250_000, 240),
           "SetMode clamps excessive bitrate and refresh")
     check(SetModeLimits.clamp(bitrateKbps: 1, maxFps: 1, hostFps: 60, currentFps: 60) == (1_000, 10),
           "SetMode clamps tiny bitrate and refresh")

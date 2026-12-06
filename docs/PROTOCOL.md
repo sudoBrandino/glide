@@ -360,7 +360,7 @@ is malformed. The Mac host applies the same finite-value and ±10000 checks to b
 of `Scroll`. The host drops malformed input and keeps the session open. Finite mouse
 coordinates outside 0..1 are clamped to the display.
 
-The Mac host clamps nonzero `SetMode` requests to 1000–200000 kbps and 10–144 fps, subject to
+The Mac host clamps nonzero `SetMode` requests to 1000–250000 kbps and 10–240 fps, subject to
 the host's configured frame-rate cap. A zero bitrate selects automatic bitrate, and zero fps
 keeps the current limit subject to the host cap. `ViewSize` carries the dimensions separately.
 
