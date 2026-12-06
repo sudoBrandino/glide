@@ -27,7 +27,9 @@ pub fn mf_startup() -> Result<()> {
     }
     COM.with(|c| {
         if !c.replace(true) {
-            // S_FALSE (already MTA) and RPC_E_CHANGED_MODE (an STA thread) are both fine.
+            // S_FALSE (already MTA) and RPC_E_CHANGED_MODE (an STA thread) are both fine. No
+            // CoUninitialize, on purpose: MF objects may outlive any scope here, and the
+            // apartment ends with the thread. Likewise MFShutdown is never called.
             let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
         }
     });

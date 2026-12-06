@@ -247,7 +247,8 @@ struct Shared {
     /// The connected host's InputCaps flags (§3.6); 0 while disconnected or for older hosts.
     input_caps: AtomicU32,
     /// Wakes `sleep_or_quit` (session thread) on quit, pause/resume and managed-session progress.
-    session_wake: (Mutex<()>, Condvar),
+    /// Wake-up generation for `sleep_or_quit` (bumped by every `wake_session`).
+    session_wake: (Mutex<u64>, Condvar),
 }
 
 impl Shared {
@@ -258,7 +259,7 @@ impl Shared {
 
     /// Wake the session thread out of `sleep_or_quit`. Call after changing what it waits on.
     fn wake_session(&self) {
-        let _g = self.session_wake.0.lock().unwrap();
+        *self.session_wake.0.lock().unwrap() += 1;
         self.session_wake.1.notify_all();
     }
 
@@ -733,6 +734,70 @@ fn plan_batch(items: &[BatchItem], need_key: bool, has_dec: bool, can_sharp: boo
     }
 }
 
+/// What the base decoder's latest output changes on the canvas.
+#[derive(Debug, PartialEq, Eq)]
+enum Repaint {
+    Rects(Vec<protocol::Rect>),
+    Full,
+}
+
+/// Dirty rects (§3.1) by the sample time of the access unit they came with. A decoder may output
+/// a frame later than its input, or two at once, so an output's rects are the union over every
+/// access unit up to the one it shows (each output copied over the previous one).
+#[derive(Default)]
+struct RectQueue {
+    /// (input sample time, rects; None = a full change).
+    q: std::collections::VecDeque<(i64, Option<Vec<protocol::Rect>>)>,
+    /// Logged once that this decoder restamps its outputs.
+    warned: bool,
+}
+
+impl RectQueue {
+    /// More than any decoder's delay; the oldest entry goes first.
+    const MAX: usize = 16;
+
+    fn push(&mut self, t: i64, rects: Option<Vec<protocol::Rect>>) {
+        if self.q.len() >= Self::MAX {
+            self.q.pop_front();
+        }
+        self.q.push_back((t, rects));
+    }
+
+    fn clear(&mut self) {
+        self.q.clear();
+    }
+
+    /// The change for the decoder's latest output, stamped `out` (None: not stamped). Also
+    /// returns true when `out` matches no queued input (the decoder restamps its outputs).
+    fn take(&mut self, out: Option<i64>) -> (Repaint, bool) {
+        // Unstamped, it is one of the queued units: outside the union of all of them nothing
+        // changed since the canvas, so that union covers it (and later outputs repaint fully).
+        let upto = match out {
+            Some(t) if !self.q.iter().any(|(it, _)| *it == t) => {
+                self.q.clear();
+                return (Repaint::Full, true);
+            }
+            Some(t) => t,
+            None => i64::MAX,
+        };
+        if self.q.is_empty() {
+            return (Repaint::Full, false);
+        }
+        let mut union = Some(Vec::new());
+        while self.q.front().is_some_and(|(it, _)| *it <= upto) {
+            let (_, r) = self.q.pop_front().unwrap();
+            union = match (union, r) {
+                (Some(mut u), Some(rs)) => {
+                    u.extend(rs);
+                    Some(u)
+                }
+                _ => None,
+            };
+        }
+        (union.map_or(Repaint::Full, Repaint::Rects), false)
+    }
+}
+
 /// The D3D device is gone (TDR, driver update or crash, GPU removed): why. Every object on it
 /// fails from now on, so the render thread rebuilds instead of retrying.
 fn device_lost(gpu: &Gpu) -> Option<String> {
@@ -816,6 +881,10 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
     // Graphics device lost (TDR, driver update): why. Rebuilt at the top of the next iteration.
     let mut lost: Option<String> = None;
     let mut recovered = false;
+    let mut last_rebuild: Option<Instant> = None;
+    const MIN_REBUILD: Duration = Duration::from_secs(1);
+    // Dirty rects by access unit, matched to the decoder's output (see `RectQueue`).
+    let mut rect_q = RectQueue::default();
     // Latency instrumentation: present -> scan-out from DXGI frame statistics, and (test mode)
     // canvas readback of the host's block-code pattern.
     let mut scan = ScanoutClock::new();
@@ -871,27 +940,14 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
             drop(renderer);
             drop(gpu);
             let mut backoff = [250u64, 1000, 5000].into_iter().map(Duration::from_millis);
-            let mut delay = backoff.next().unwrap();
+            // A device that keeps dying right after each rebuild isn't rebuilt more than once
+            // per MIN_REBUILD.
+            let mut delay = last_rebuild.map_or(Duration::ZERO, |t| MIN_REBUILD.saturating_sub(t.elapsed()));
             loop {
-                let made = Gpu::new().and_then(|g| {
-                    let (w, h) = client_size(hwnd);
-                    Renderer::new(&g, hwnd, w, h, tearing).map(|r| (g, r))
-                });
-                match made {
-                    Ok((g, r)) => {
-                        gpu = g;
-                        renderer = r;
-                        break;
-                    }
-                    Err(e) => {
-                        eprintln!("graphics device: still unavailable ({e}); retrying in {} ms", delay.as_millis());
-                        *shared.decoder_desc.lock().unwrap() = format!("decoder error: graphics device lost, retrying ({e})");
-                    }
-                }
                 // Wait, keeping what the panels and the next decoders need; frames are dropped
                 // (a keyframe is requested once the device is back).
                 let until = Instant::now() + delay;
-                while let Some(left) = until.checked_duration_since(Instant::now()) {
+                while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) {
                     match rx.recv_timeout(left) {
                         Ok(RenderCmd::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
                         Ok(RenderCmd::Config(c)) => {
@@ -909,8 +965,24 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         Err(mpsc::RecvTimeoutError::Timeout) => break,
                     }
                 }
-                delay = backoff.next().unwrap_or(delay);
+                let made = Gpu::new().and_then(|g| {
+                    let (w, h) = client_size(hwnd);
+                    Renderer::new(&g, hwnd, w, h, tearing).map(|r| (g, r))
+                });
+                match made {
+                    Ok((g, r)) => {
+                        gpu = g;
+                        renderer = r;
+                        break;
+                    }
+                    Err(e) => {
+                        delay = backoff.next().unwrap_or(Duration::from_secs(5));
+                        eprintln!("graphics device: still unavailable ({e}); retrying in {} ms", delay.as_millis());
+                        *shared.decoder_desc.lock().unwrap() = format!("decoder error: graphics device lost, retrying ({e})");
+                    }
+                }
             }
+            last_rebuild = Some(Instant::now());
             if cfg.width > 0 && cfg.height > 0 {
                 reset_canvas(&mut renderer, &cfg);
             }
@@ -920,6 +992,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                 cbar::set_size(w, h);
             }
             shared.decoder_desc.lock().unwrap().clear();
+            rect_q.clear();
             dec = (cfg.width > 0).then(|| new_decoder(&gpu, &cfg)).flatten();
             dec_failed_at = (cfg.width > 0 && dec.is_none()).then(Instant::now);
             update_decoder_desc(&dec, &sdec);
@@ -996,6 +1069,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                     cfg = c;
                     direct_src = None;
                     drop(dec.take()); // release the old MFT before creating a new one
+                    rect_q.clear();
                     drop(sdec.take());
                     sharp_cfg = None;
                     shared.stats.showing_sharp.store(0, Ordering::Relaxed);
@@ -1118,6 +1192,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                     // video stays frozen until the next VideoConfig.
                     if dec.is_none() && cfg.width > 0 && dec_failed_at.is_none_or(|t| t.elapsed() >= DEC_RETRY) {
                         dec = new_decoder(&gpu, &cfg);
+                        rect_q.clear();
                         if dec.is_some() {
                             eprintln!("base decoder created on retry");
                             dec_failed_at = None;
@@ -1149,6 +1224,10 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                     let t0 = now_us();
                     let res = d.decode_opt(&data, keyframe, copy_output);
                     let sc_changed = d.stream_changes != prev_sc;
+                    // What this access unit changes, for whichever output shows it. A superseded
+                    // burst frame's output is never copied: count it as a full change.
+                    let changed = if keyframe || !copy_output { None } else { rects.clone() };
+                    rect_q.push(d.last_input_time, changed);
                     match res {
                         Ok(n) => {
                             let t1 = now_us();
@@ -1169,13 +1248,20 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                                     }
                                     continue;
                                 }
-                                // Rects describe this access unit only: use them only if the frame
-                                // copied out is this one (one output, stamped with its time).
-                                // Otherwise (delayed output, two outputs after NOTACCEPTING) the
-                                // decoded picture is still whole: repaint all of it.
-                                let own_output = n == 1 && d.last_output_time.is_none_or(|t| t == d.last_input_time);
-                                if is_rect_update && own_output {
-                                    if let (Some(f), Some(rs)) = (d.frame.as_ref(), &rects) {
+                                // The frame copied out may not be this access unit's (delayed
+                                // output, two outputs after NOTACCEPTING): repaint the union of the
+                                // rects of every access unit up to the one it shows, or all of it.
+                                let (repaint, unmatched) = rect_q.take(d.last_output_time);
+                                if unmatched && !std::mem::replace(&mut rect_q.warned, true) {
+                                    eprintln!("decoder output times don't match the input: dirty rects become full repaints");
+                                }
+                                // (Rects only onto a canvas brought up to date before the decode.)
+                                let rect_union = match repaint {
+                                    Repaint::Rects(rs) if is_rect_update => Some(rs),
+                                    _ => None,
+                                };
+                                if let Some(rs) = rect_union {
+                                    if let Some(f) = d.frame.as_ref() {
                                         let clamped: Vec<(u32, u32, u32, u32)> =
                                             rs.iter().filter_map(|r| r.clamped(f.w, f.h)).collect();
                                         renderer.apply(f, Some(&clamped));
@@ -1213,6 +1299,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                                 let _ = s.send(&ClientMsg::RequestKeyframe);
                             }
                             drop(dec.take());
+                            rect_q.clear();
                             dec = new_decoder(&gpu, &cfg);
                             dec_failed_at = dec.is_none().then(Instant::now);
                             desc_dirty = true;
@@ -3205,21 +3292,20 @@ fn set_status(shared: &Shared, tx: &mpsc::Sender<RenderCmd>, hwnd_raw: isize, te
     }
 }
 
-/// Sleep up to `d`, returning early (true) if quit was requested. A managed session that was just
-/// started also cuts the wait short (returns false).
-/// Blocks on `session_wake` (quit, pause/resume and managed-session progress notify it) instead
-/// of polling; `d` still bounds the wait for everything else the callers re-check.
+/// Sleep up to `d`. Returns true if quit was requested, false once `d` has passed or anything
+/// else called `wake_session` (pause/resume, managed-session progress): callers re-check their
+/// state either way. Blocks on `session_wake` instead of polling.
 fn sleep_or_quit(shared: &Shared, d: Duration) -> bool {
     let end = Instant::now() + d;
-    let managed_before = super::managed::busy();
     let mut g = shared.session_wake.0.lock().unwrap();
+    let gen = *g;
     loop {
-        // Checked under the lock: a notifier stores first, then takes the lock to notify, so a
-        // change made after this check still wakes the wait below.
+        // Checked under the lock: a notifier stores first, then bumps the generation under the
+        // lock, so a change made after this check still ends the wait below.
         if shared.quit.load(Ordering::Relaxed) {
             return true;
         }
-        if !managed_before && super::managed::busy() {
+        if *g != gen {
             return false;
         }
         let left = end.saturating_duration_since(Instant::now());
@@ -4010,7 +4096,8 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // The UI thread is an STA: the file dialog and shell calls expect one. (Media Foundation
-        // runs on the render and probe threads, in the MTA.)
+        // runs on the render and probe threads, in the MTA.) Never OleUninitialize'd, on purpose:
+        // COM stays up for the life of the process and the OS tears it down at exit.
         if let Err(e) = windows::Win32::System::Ole::OleInitialize(None) {
             eprintln!("warning: OleInitialize: {e}");
         }
@@ -4076,7 +4163,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         display_restore_done: AtomicBool::new(false),
         display_restoring: Mutex::new(None),
         input_caps: AtomicU32::new(0),
-        session_wake: (Mutex::new(()), Condvar::new()),
+        session_wake: (Mutex::new(0), Condvar::new()),
     });
     let (render_tx, render_rx) = mpsc::channel::<RenderCmd>();
     let latency_test = opts.latency_test || std::env::var("GLIDE_LATENCY_TEST").is_ok_and(|v| v == "1");
@@ -4342,7 +4429,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{plan_batch, BatchItem, FramePlan};
+    use super::{plan_batch, protocol, BatchItem, FramePlan, RectQueue, Repaint};
     use BatchItem::*;
     use FramePlan::*;
 
@@ -4405,5 +4492,69 @@ mod tests {
         let mut out = Vec::new();
         plan_batch(&[RECTS, KEY], false, false, true, &mut out);
         assert_eq!(out, [Normal, Normal]);
+    }
+
+    fn r(x: u16) -> protocol::Rect {
+        protocol::Rect { x, y: 0, w: 1, h: 1 }
+    }
+
+    #[test]
+    fn rects_of_the_shown_unit() {
+        let mut q = RectQueue::default();
+        q.push(10, Some(vec![r(1)]));
+        assert_eq!(q.take(Some(10)), (Repaint::Rects(vec![r(1)]), false));
+        assert!(q.q.is_empty());
+    }
+
+    #[test]
+    fn delayed_output_takes_the_union_up_to_its_unit() {
+        let mut q = RectQueue::default();
+        q.push(10, Some(vec![r(1)]));
+        q.push(20, Some(vec![r(2)]));
+        q.push(30, Some(vec![r(3)]));
+        // Output for 20 arrives after input 30: rects of 10 and 20, 30 stays queued.
+        assert_eq!(q.take(Some(20)), (Repaint::Rects(vec![r(1), r(2)]), false));
+        assert_eq!(q.take(Some(30)), (Repaint::Rects(vec![r(3)]), false));
+    }
+
+    #[test]
+    fn a_full_unit_in_the_span_repaints_fully() {
+        let mut q = RectQueue::default();
+        q.push(10, None);
+        q.push(20, Some(vec![]));
+        assert_eq!(q.take(Some(20)), (Repaint::Full, false));
+        // An empty-rect unit on its own changes nothing.
+        q.push(30, Some(vec![]));
+        assert_eq!(q.take(Some(30)), (Repaint::Rects(vec![]), false));
+    }
+
+    #[test]
+    fn restamped_output_repaints_fully_and_says_so() {
+        let mut q = RectQueue::default();
+        q.push(10, Some(vec![r(1)]));
+        assert_eq!(q.take(Some(12345)), (Repaint::Full, true));
+        assert!(q.q.is_empty());
+        q.push(20, Some(vec![r(2)]));
+        assert_eq!(q.take(Some(20)), (Repaint::Rects(vec![r(2)]), false));
+    }
+
+    #[test]
+    fn unstamped_output_takes_everything_queued() {
+        let mut q = RectQueue::default();
+        q.push(10, Some(vec![r(1)]));
+        q.push(20, Some(vec![r(2)]));
+        assert_eq!(q.take(None), (Repaint::Rects(vec![r(1), r(2)]), false));
+        assert_eq!(q.take(None), (Repaint::Full, false));
+    }
+
+    #[test]
+    fn queue_is_bounded() {
+        let mut q = RectQueue::default();
+        for t in 0..40 {
+            q.push(t, Some(vec![]));
+        }
+        assert_eq!(q.q.len(), RectQueue::MAX);
+        // The dropped units' rects are unknown: their outputs repaint fully.
+        assert_eq!(q.take(Some(0)), (Repaint::Full, true));
     }
 }
