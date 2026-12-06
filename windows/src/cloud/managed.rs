@@ -185,9 +185,15 @@ fn non_empty(s: Option<String>) -> Option<String> {
 /// and LAN mode off (`lan_forced_off`), so a typo in the policy can't turn LAN mode back on.
 pub fn read(scopes: &[&dyn PolicySource]) -> Option<ManagedConfig> {
     let disable_lan_mode = scopes.iter().any(|s| s.dword("DisableLANMode").is_some_and(|v| v != 0));
-    let Some(src) = scopes.iter().find(|s| non_empty(s.string("CloudURL")).is_some()) else {
+    let Some(at) = scopes.iter().position(|s| non_empty(s.string("CloudURL")).is_some()) else {
         return disable_lan_mode.then(|| ManagedConfig { disable_lan_mode, ..Default::default() });
     };
+    let src = &scopes[at];
+    // The first scope with a CloudURL is used as a set (ENTERPRISE.md §11.2): enrollment values
+    // in an earlier scope (HKLM) without its own CloudURL are ignored. Say so.
+    if scopes[..at].iter().any(|s| non_empty(s.string("EnrollmentToken")).is_some() || non_empty(s.string("DeviceName")).is_some() || s.multi_string("Tags").is_some()) {
+        crate::host::log("cloud: managed settings: enrollment values in the machine policy are ignored because it has no CloudURL; the user policy's set is used");
+    }
     let cloud_url = match normalize_cloud_url(&non_empty(src.string("CloudURL")).unwrap_or_default()) {
         Ok(u) => u,
         Err(e) => return Some(ManagedConfig { disable_lan_mode, cloud_url_error: Some(e), ..Default::default() }),

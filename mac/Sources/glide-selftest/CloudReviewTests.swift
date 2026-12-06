@@ -420,12 +420,14 @@ func approvalTextTests() {
     }
     let full = ApprovalText.body(offer(control: true), orgName: "Example\u{202E} Corp")
     let view = ApprovalText.body(offer(control: false), orgName: nil)
-    check(full.contains("asked to see and control this Mac") && view.contains("asked to see this Mac (view only)") && !view.contains("control this Mac"),
+    check(full.contains("asked to see and control this Mac") && view.contains("asked to see this Mac (view only)") && !view.contains("control this Mac")
+          && ApprovalText.title(offer(control: false)).contains("see this Mac (view only)"),
           "prompt: \"see and control\" or \"see (view only)\" by permissions.control")
     let all = full + view + ApprovalText.title(offer(control: true))
     check(!all.unicodeScalars.contains { $0 != "\n" && CloudText.isRemoved($0) } && full.contains("“Helpdesk”") && full.contains("Example Corp's")
-          && ApprovalText.title(offer(control: true)) == "Allow Ada L (ada@example.com) to connect to this Mac?",
-          "prompt: user, viewer and org names are cleaned")
+          && full.contains("Name: Ada L\nEmail: ada@example.com\nFrom: “Helpdesk”")
+          && ApprovalText.title(offer(control: true)) == "Someone from your organization asks to see and control this Mac. Allow?",
+          "prompt: user, viewer and org names are cleaned; name and email on their own labelled lines")
     check(view.contains("your organization's Glide Cloud"), "prompt: no org name -> your organization")
 }
 

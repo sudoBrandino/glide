@@ -347,7 +347,11 @@ public struct CloudBackoff: Sendable {
 /// control" or "see (view only)" according to `permissions.control`, and shows only cleaned
 /// names (CloudText).
 public enum ApprovalText {
-    public static func title(_ o: SessionOffer) -> String { "Allow \(o.user.label) to connect to this Mac?" }
+    /// Fixed text first; who asks goes on its own labelled lines in `body`, so a name can't pass
+    /// itself off as the label format ("IT (it@corp.com)") or push the warning out of view.
+    public static func title(_ o: SessionOffer) -> String {
+        "Someone from your organization asks to \(access(o.permissions)). Allow?"
+    }
 
     /// "see and control this Mac" / "see this Mac (view only)".
     public static func access(_ p: CloudPermissions) -> String {
@@ -357,8 +361,15 @@ public enum ApprovalText {
     public static func body(_ o: SessionOffer, orgName: String?) -> String {
         let viewer = CloudText.name(o.viewer.name, fallback: "unnamed viewer")
         let org = CloudText.name(orgName ?? "", fallback: "your organization")
-        return ["\(o.user.label) asked to \(access(o.permissions)) from “\(viewer)” through \(org)'s Glide Cloud.",
-                "Allowed: \(o.permissions.summary).",
+        let name = CloudText.clean(o.user.name, max: 32)
+        let email = CloudText.email(o.user.email, max: 48)
+        var who: [String] = []
+        if !name.isEmpty { who.append("Name: \(name)") }
+        if !email.isEmpty { who.append("Email: \(email)") }
+        if who.isEmpty { who.append("Name: \(CloudUser.unknownLabel)") }
+        who.append("From: “\(viewer)” through \(org)'s Glide Cloud")
+        return [who.joined(separator: "\n"),
+                "They asked to \(access(o.permissions)). Allowed: \(o.permissions.summary).",
                 "You can end the session at any time from the Glide menu. If you didn't expect this, click Decline."]
             .joined(separator: "\n\n")
     }
