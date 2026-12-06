@@ -38,12 +38,15 @@ fn open(dir: &Path, limit: u64) -> io::Result<File> {
 }
 
 impl Log {
-    /// Some(new file) when the current one is past `limit`.
+    /// Some(new file) when the current one is past `limit`. None when the rename failed (the
+    /// reopened file is still past it): keep the current handle rather than swap (and leak) one
+    /// per line; the next rotation attempt is at the next line.
     fn rotated(&self, limit: u64) -> Option<File> {
         if self.file.metadata().ok()?.len() < limit {
             return None;
         }
-        open(&self.dir, limit).ok()
+        let file = open(&self.dir, limit).ok()?;
+        (file.metadata().ok()?.len() < limit).then_some(file)
     }
 }
 
