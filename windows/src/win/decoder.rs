@@ -491,6 +491,18 @@ impl Decoder {
     }
 
     unsafe fn take_output(&mut self, s: &IMFSample) -> Result<()> {
+        let before = self.frame.as_ref().map(|f| f.tex.as_raw());
+        let r = self.copy_output(s);
+        if r.is_err() && self.frame.as_ref().map(|f| f.tex.as_raw()) != before {
+            // The copy failed after `ensure_frame` (re)created the texture: never let an
+            // uninitialised frame be shown or synced to the canvas. (An existing frame keeps the
+            // last picture copied into it.)
+            self.frame = None;
+        }
+        r
+    }
+
+    unsafe fn copy_output(&mut self, s: &IMFSample) -> Result<()> {
         let fmt = self.out_fmt.unwrap_or(OutFormat::Nv12);
         self.last_output_time = s.GetSampleTime().ok();
         let buffer = s.GetBufferByIndex(0)?;
