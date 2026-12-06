@@ -51,17 +51,30 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - **Release signing**: releases can be signed with an Apple Developer ID (notarized) and Azure
   Artifact Signing on Windows. Until those are set up, the Mac apps keep the "Glide Release
   Signing" certificate and the Windows files stay unsigned. Maintainers: see `docs/RELEASING.md`.
+- **MSI build validation (maintainers):** `build-msi.ps1` runs the Windows Installer ICE checks in
+  advisory mode by default (errors are printed, the build continues); `-StrictIce` makes ICE
+  errors fail the build. The release workflow still runs it advisory: add `-StrictIce` there once
+  one release run shows ICE validation works on the runner.
 - **Windows viewer: latency timing only while it's shown.** The viewer asks the host for per-frame
   timing only while the stats HUD or the latency test is on (before, always), which halves the
   records the host sends during normal use. The Mac menu bar's `glass ~N ms` latency figure is
   therefore shown only while the viewer's HUD is on. The viewer also does less GPU and decoder
   work per frame and wakes up less when idle.
+- **Windows host refuses to run as administrator (behaviour change).** `glide-host.exe` started
+  with "Run as administrator" (UAC on) now shows a message and exits, because paired Macs could
+  then control administrator windows. **A scheduled task set to "Run with highest privileges", or
+  any other elevated launch, stops starting the host after this update:** change the task to run
+  without highest privileges, or add `--allow-elevated` to accept the risk. With UAC off nothing
+  changes.
 - **Windows viewer: updated cryptography libraries** (x25519-dalek 3, chacha20poly1305 0.11, hkdf 0.13,
   sha2 0.11). The algorithms, key sizes, nonce layout and wire format are unchanged, so viewers and
   hosts of any version still pair and connect with each other; known-answer tests pin this.
 
 ### Fixed
 
+- **Windows MSI without "Start at sign-in"** (the default) keeps a start-at-sign-in entry you set
+  up with an earlier per-user install, now pointed at the installed viewer, and Settings still
+  lets you turn it on or off.
 - **Windows viewer** recovers from a graphics driver reset (it froze before), retries a video
   decoder that failed to start, no longer captures the keyboard in a view-only managed session,
   no longer repeats a held hotkey's action, and no longer leaves a key stuck down on the Mac after

@@ -315,6 +315,19 @@ impl Drop for SlotLease {
     }
 }
 
+#[cfg(windows)]
+const ELEVATED_REFUSAL: &str = "Glide Host was started as administrator (\"Run as administrator\", or a scheduled task set to \"Run with highest privileges\") and did not start.\n\nRunning elevated would let paired Macs control administrator windows. Start it as a normal user, or add --allow-elevated to its command line to accept that.";
+
+#[cfg(windows)]
+fn refusal_box(text: &str) {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND};
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Glide Host"), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    }
+}
+
 /// Started with "Run as administrator" while UAC is on (a full token with a linked limited one).
 /// With UAC off every process is elevated and there is no UIPI boundary to lose, so that case is
 /// left alone rather than silently failing to start at sign-in.
@@ -435,7 +448,9 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     if run_as_administrator() {
         if !args.allow_elevated {
-            eprintln!("glide-host: running as administrator; start it as a normal user (or pass --allow-elevated to accept that paired Macs can control elevated windows)");
+            eprintln!("glide-host: {ELEVATED_REFUSAL}");
+            // Started from a shortcut, the Run key or a scheduled task there is no console to read.
+            refusal_box(ELEVATED_REFUSAL);
             return ExitCode::FAILURE;
         }
         log("warning: running as administrator (--allow-elevated): paired Macs can control elevated windows");

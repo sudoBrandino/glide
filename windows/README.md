@@ -467,8 +467,9 @@ glide-host.exe --paired | --unpair NAME|KEY | --identity | --version
 | `--name NAME` | name shown on the Mac (default the computer name; host.json `"name"`) |
 | `--bitrate KBPS` | fixed bitrate (default automatic: about 0.13 bit/pixel/frame, ≈ 29 Mbps H.264 at 1440p60, 6–80 Mbps) |
 | `--test-mode` | handshake + ServerHello + Pong only: no capture, no input (diagnostics; also runs on Linux/macOS) |
-| `--paired` / `--unpair NAME\|KEY` | list / remove paired Macs and exit (a running host ends that Mac's session within 2 s) |
+| `--paired` / `--unpair NAME\|KEY` | list / remove paired Macs and exit (a running host ends that Mac's session within about a second) |
 | `--identity` | print this PC's key fingerprint and exit |
+| `--allow-elevated` | start even when run as administrator (refused otherwise: paired Macs could control elevated windows) |
 
 **Pairing.** Open the pairing window (tray icon → *Pair New Mac…*, type `pair` in the console, or start with
 `--pair`), then connect from the Mac. The PC shows the 6-digit code, both key fingerprints and the Mac's address
@@ -500,7 +501,8 @@ per-monitor-DPI aware.
 **Limits.** A normal user process can't see or control the **secure desktop**: UAC prompts, the lock screen and
 the sign-in screen. While one is up the stream pauses (capture fails with an access error) and input is ignored;
 glide-host logs it, retries every 0.5 s and resumes on its own. Input into windows of elevated programs is also
-blocked unless glide-host runs elevated. Windows Firewall must allow inbound TCP 7421 (Private network). Not yet
+blocked: glide-host refuses to start elevated (it shows a message and exits) unless `--allow-elevated` is given,
+since paired Macs could then control administrator windows; with UAC off it starts as before. Windows Firewall must allow inbound TCP 7421 (Private network). Not yet
 tested on real hardware: rotated monitors, every vendor's encoder MFT.
 
 ## Managed mode (Glide Cloud)
