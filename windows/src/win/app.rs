@@ -4326,7 +4326,24 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         };
         let style = WS_OVERLAPPEDWINDOW;
         let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
-        let dpi = GetDpiForSystem();
+        // The frame for the monitor the window opens on (cursor's, or the restored one), not
+        // the primary's: on mixed-DPI setups the system DPI made the client area ~20 px off.
+        let dpi = {
+            use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+            use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+            let mut pt = POINT::default();
+            match &restore {
+                Some(p) => pt = POINT { x: p.rect.l + p.rect.w() / 2, y: p.rect.t + p.rect.h() / 2 },
+                None => {
+                    let _ = GetCursorPos(&mut pt);
+                }
+            }
+            let (mut dx, mut dy) = (0u32, 0u32);
+            match GetDpiForMonitor(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dx, &mut dy) {
+                Ok(()) if dx > 0 => dx,
+                _ => GetDpiForSystem(),
+            }
+        };
         let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), dpi);
         let title: Vec<u16> = format!("Glide — {}", initial_status.lines().next().unwrap_or_default()).encode_utf16().chain(std::iter::once(0)).collect();
         // Restore the remembered placement (last monitor) if any, else centered on the cursor monitor.
