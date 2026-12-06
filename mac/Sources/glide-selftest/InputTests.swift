@@ -11,6 +11,23 @@ struct InputVectors: Decodable {
 }
 
 func inputTests(vectorsDir: URL) throws {
+    let v = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: vectorsDir.appendingPathComponent("clipboard-privacy-vectors.json")))
+    let hello = ClientMessage.hello(version: 2, caps: [.clipboard, .clipboardPrivacy, CodecCaps(rawValue: 2 << 14)],
+                                    viewW: 1, viewH: 1, mode: .fast, maxFps: 60, name: "")
+    check(hello.encoded.hex == v["helloISO"], "privacy and ISO ClientHello vector")
+    for (kind, expected) in [(0, nil), (1, UInt32(40)), (2, UInt32(41)), (3, UInt32(42))] {
+        check(CodecCaps(rawValue: UInt32(kind) << 14).viewerKeyboardType == expected, "keyboard geometry \(kind)")
+    }
+    let caps = HostMessage.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG | ClipboardData.capsPrivacy, maxBytes: UInt32(ClipboardData.maxBytes))
+    check(caps.encoded.hex == v["caps"], "clipboard privacy capabilities vector")
+    for (name, item) in [("concealed", ClipboardData(seq: 1, text: "hi", privacy: .concealed)),
+                         ("clear", ClipboardData(seq: 2, privacy: .clear))] {
+        let raw = Data(hex: v[name]!)!
+        check(ClientMessage.clipboard(item).encoded == raw && HostMessage.clipboard(item).encoded == raw, "privacy vector encode " + name)
+        if case .clipboard(let c)? = try? ClientMessage.decode(raw), case .clipboard(let h)? = try? HostMessage.decode(raw) {
+            check(c == item && h == item, "privacy vector decode " + name)
+        } else { check(false, "privacy vector decode " + name) }
+    }
     try inputWireTests(vectorsDir: vectorsDir)
     pointerMappingTests()
     clickCounterTests()

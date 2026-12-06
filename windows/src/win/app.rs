@@ -3886,7 +3886,7 @@ fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
             let (w, h, fps) = *shared.view.lock().unwrap();
             *shared.sent_view.lock().unwrap() = (w, h);
             // Clipboard sync is advertised only while the user switch is on (menu → Clipboard sync).
-            let codec_caps = if clipboard::is_active() { *codec_caps } else { *codec_caps & !protocol::CAP_CLIPBOARD };
+            let codec_caps = if clipboard::is_active() && *codec_caps & protocol::CAP_CLIPBOARD != 0 { *codec_caps | protocol::CAP_CLIPBOARD_PRIVACY } else { *codec_caps & !protocol::CAP_CLIPBOARD };
             ClientMsg::ClientHello {
                 version: *version,
                 codec_caps: codec_caps | keyboard_caps(HWND(shared.hwnd.load(Ordering::Relaxed) as *mut _)),
@@ -4082,7 +4082,8 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
                 eprintln!("display: {t} (id {display_id}, reason {reason}, requested {requested})");
                 let _ = tx.send(RenderCmd::Toast(t));
             }
-            NetEvent::Msg(HostMsg::Clipboard(c)) => clipboard::incoming(c),
+            NetEvent::Msg(HostMsg::Clipboard(c)) => clipboard::incoming(c, protocol::ClipboardPrivacy::Ordinary),
+            NetEvent::Msg(HostMsg::ClipboardWithPrivacy(c, privacy)) => clipboard::incoming(c, privacy),
             NetEvent::Msg(HostMsg::File(m)) => files::incoming(m),
             NetEvent::Msg(_) => {}
             NetEvent::Closed(reason) => {

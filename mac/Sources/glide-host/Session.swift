@@ -444,7 +444,7 @@ final class Session: @unchecked Sendable {
             } else if caps.contains(.clipboard) && !clipSend && !clipRecv {
                 log("session \(id): clipboard sync not allowed for this managed session")
             } else if caps.contains(.clipboard) {
-                let c = ClipboardSync(sessionId: id, syncConcealed: settings.clipboardSyncConcealed, allowSend: clipSend, allowReceive: clipRecv) { [weak self] c in self?.send(.clipboard(c)) }
+                let c = ClipboardSync(sessionId: id, privacyNegotiated: caps.contains(.clipboardPrivacy), syncConcealed: settings.clipboardSyncConcealed, allowSend: clipSend, allowReceive: clipRecv) { [weak self] c in self?.send(.clipboard(c)) }
                 if let g = grant, let audit {
                     c.onTransfer = { toHost, image, bytes in audit.clipboard(sessionId: g.sessionId, toHost: toHost, image: image, bytes: bytes) }
                 }
@@ -579,7 +579,7 @@ final class Session: @unchecked Sendable {
                 if let sharpCfg { self.send(.sharpLayerConfig(sharpCfg)) }
                 if let clip = self.clipboard {
                     // Only to viewers with caps bit 8 (PROTOCOL.md §5), and only after ServerHello.
-                    self.send(.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG, maxBytes: UInt32(ClipboardData.maxBytes)))
+                    self.send(.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG | (clip.privacyNegotiated ? ClipboardData.capsPrivacy : 0), maxBytes: UInt32(ClipboardData.maxBytes)))
                     clip.start()
                 }
                 // Only to viewers with caps bit 11 (PROTOCOL.md §6), after ServerHello.

@@ -280,9 +280,11 @@ func pasteboardTests() {
     if case .skipped? = ClipboardPasteboard.read(pb) { check(true, "transient content skipped") } else { check(false, "transient content skipped") }
     pb.clearContents(); pb.setString("hunter2", forType: .string); pb.setString("", forType: ClipboardPasteboard.concealedType)
     if case .skipped? = ClipboardPasteboard.read(pb) { check(true, "concealed content skipped by default") } else { check(false, "concealed content skipped by default") }
-    check(ClipboardPasteboard.read(pb, syncConcealed: true) == .text("hunter2"), "concealed content sent when syncConcealed")
+    ClipboardPasteboard.write(ClipboardData(text: "marked", privacy: .concealed), tiff: nil, to: pb)
+    check(pb.types?.contains(ClipboardPasteboard.concealedType) == true && pb.string(forType: .string) == "marked", "remote secret published with concealment")
+    check(ClipboardPasteboard.read(pb, syncConcealed: true) == .concealed(.text("marked")), "concealed content sent when syncConcealed")
     pb.clearContents()
-    check(ClipboardPasteboard.read(pb) == nil, "empty pasteboard -> nothing")
+    check(ClipboardPasteboard.read(pb) == .clear, "empty pasteboard -> explicit clear")
 
     // Untrusted PNG: signature + IHDR checked before decoding.
     func pngHeader(_ w: UInt32, _ h: UInt32) -> Data {
