@@ -64,6 +64,8 @@ pub struct LogBudget {
     total: u32,
     max_tracked: usize,
     max_listed: usize,
+    /// What the summary line counts ("log lines about unauthenticated connections").
+    subject: &'static str,
     start: Option<Instant>,
     logged: std::collections::HashMap<IpAddr, u32>,
     logged_total: u32,
@@ -85,12 +87,19 @@ impl LogBudget {
             total,
             max_tracked: 64,
             max_listed: 4,
+            subject: "log lines about unauthenticated connections",
             start: None,
             logged: Default::default(),
             logged_total: 0,
             suppressed: Default::default(),
             suppressed_other: 0,
         }
+    }
+
+    /// The same budget with another subject in its summary line.
+    pub fn with_subject(mut self, subject: &'static str) -> LogBudget {
+        self.subject = subject;
+        self
     }
 
     /// Whether a line about `peer` may be logged at `now`, and a summary of the previous window to
@@ -134,7 +143,8 @@ impl LogBudget {
             parts.push(format!("{rest} from other addresses"));
         }
         Some(format!(
-            "{count} more log lines about unauthenticated connections suppressed ({} s window): {}",
+            "{count} more {} suppressed ({} s window): {}",
+            self.subject,
             self.window.as_secs(),
             parts.join(", ")
         ))
@@ -160,6 +170,9 @@ pub struct HostCtx {
     lan: AtomicBool,
     /// Failed pre-auth connections are logged within this budget.
     pub log_budget: Mutex<LogBudget>,
+    /// Security events before authentication (unknown viewers, pair requests), within their own
+    /// budget so routine noise can't hide them (PROTOCOL.md §2.5).
+    pub event_budget: Mutex<LogBudget>,
 }
 
 impl HostCtx {
@@ -177,6 +190,7 @@ impl HostCtx {
             local_pairing: AtomicBool::new(true),
             lan: AtomicBool::new(true),
             log_budget: Mutex::new(LogBudget::default()),
+            event_budget: Mutex::new(LogBudget::default().with_subject("unknown-viewer and pairing-request log lines")),
         }
     }
 
@@ -474,7 +488,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     let mut grant = None;
     if let Some(sid) = relay {
         if info.pair_request() {
-            super::log(&format!("conn {id}: managed session {sid}: viewer “{name}” ({fp}) asked to pair; refused"));
+            log_event(ctx, peer, &format!("conn {id}: managed session {sid}: viewer “{name}” ({fp}) asked to pair; refused"));
             return Err(reject(&mut sealer, AUTH_PAIRING_CLOSED));
         }
         match ctx.grants.take(sid, &vkey, Instant::now()) {
@@ -483,18 +497,18 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
                 grant = Some(g);
             }
             Err(e) => {
-                super::log(&format!("conn {id}: managed session {sid}: rejected viewer “{name}” ({fp}): {e}"));
+                log_event(ctx, peer, &format!("conn {id}: managed session {sid}: rejected viewer “{name}” ({fp}): {e}"));
                 return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
             }
         }
     } else if info.pair_request() {
         match ctx.window.claim(id, Instant::now()) {
             Claim::Closed => {
-                super::log(&format!("conn {id}: viewer “{name}” ({fp}) at {peer} asked to pair, but pairing isn't open (glide-host --pair)"));
+                log_event(ctx, peer, &format!("conn {id}: viewer “{name}” ({fp}) at {peer} asked to pair, but pairing isn't open (glide-host --pair)"));
                 return Err(reject(&mut sealer, AUTH_PAIRING_CLOSED));
             }
             Claim::Busy => {
-                super::log(&format!("conn {id}: viewer “{name}” asked to pair while another pairing is in progress"));
+                log_event(ctx, peer, &format!("conn {id}: viewer “{name}” at {peer} asked to pair while another pairing is in progress"));
                 return Err(reject(&mut sealer, AUTH_BUSY));
             }
             Claim::Granted => {}
@@ -529,7 +543,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         paired_now = true;
         hello_until = Instant::now() + ctx.preauth_timeout;
     } else if !ctx.trust.is_paired(&vkey) {
-        super::log(&format!("conn {id}: rejected unknown viewer “{name}” ({fp}) from {peer}"));
+        log_event(ctx, peer, &format!("conn {id}: rejected unknown viewer “{name}” ({fp}) from {peer}"));
         return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
     }
     let pt = read_record(s, &mut opener, hello_until).map_err(|e| err(format!("waiting for ClientHello: {e}")))?;
@@ -690,6 +704,18 @@ impl Drop for RefusingGuard {
 /// Logs a line about an unauthenticated peer within the routine-connection budget.
 fn log_preauth(ctx: &HostCtx, peer: IpAddr, line: &str) {
     let (log_it, summary) = ctx.log_budget.lock().unwrap().admit(peer, Instant::now());
+    if let Some(s) = summary {
+        super::log(&s);
+    }
+    if log_it {
+        super::log(line);
+    }
+}
+
+/// Logs a security event before authentication (unknown viewer, pair request) within its own
+/// budget (§2.5).
+fn log_event(ctx: &HostCtx, peer: IpAddr, line: &str) {
+    let (log_it, summary) = ctx.event_budget.lock().unwrap().admit(peer, Instant::now());
     if let Some(s) = summary {
         super::log(&s);
     }
@@ -1022,6 +1048,19 @@ mod tests {
         }
         assert_eq!(lb.logged.len(), 2);
         assert!(lb.suppressed.len() <= 64);
+        // The security-event budget is separate and says what it counted.
+        let (ctx, _) = ctx(Some(true));
+        let p = IpAddr::from([10, 2, 0, 1]);
+        for _ in 0..40 {
+            ctx.log_budget.lock().unwrap().admit(p, t0);
+        }
+        let mut ev = ctx.event_budget.lock().unwrap();
+        assert!(ev.admit(p, t0).0, "routine lines don't spend the event budget");
+        for _ in 0..10 {
+            ev.admit(p, t0);
+        }
+        let s = ev.flush(t0 + Duration::from_secs(60)).unwrap();
+        assert!(s.starts_with("5 more unknown-viewer and pairing-request log lines suppressed"), "{s}");
     }
 
     /// Sends ClientPreamble + msg1 with ephemeral `e` and reads until the host closes.
