@@ -140,7 +140,13 @@ pub(crate) fn mutate(input: &[u8], rng: &mut Rng, corpus: &[Vec<u8>]) -> Vec<u8>
 }
 
 pub(crate) fn seed() -> u64 {
-    std::env::var("GLIDE_FUZZ_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x6C69_6465_2D66_757A)
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+        let seed = std::env::var("GLIDE_FUZZ_SEED").ok().map(|s| s.parse().expect("invalid GLIDE_FUZZ_SEED"))
+            .unwrap_or_else(|| { let mut bytes = [0u8; 8]; getrandom::fill(&mut bytes).expect("random fuzz seed"); u64::from_le_bytes(bytes) });
+        eprintln!("GLIDE_FUZZ_SEED={seed}");
+        seed
+    })
 }
 
 pub(crate) fn iters() -> usize {

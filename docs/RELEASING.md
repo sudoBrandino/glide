@@ -17,15 +17,29 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | `windows` | Windows | both exes signed with Azure Artifact Signing, `Glide-Viewer-X.Y.Z-windows-x64.zip`, `Glide-X.Y.Z-windows-x64.msi` (signed) |
 | `publish` | Ubuntu | `SHA256SUMS`, the Homebrew cask, release notes, build provenance attestation, a **draft** GitHub Release |
 
-Every signing step is skipped when its secrets are missing, so the same workflow builds a working
-release without any of them: the Mac apps are then signed ad hoc (or with the self-signed
-fallback certificate, below), the pkgs and the Windows files are unsigned, and the release notes
-say so. Secrets are only handed to tag pushes; manual runs and pull requests that touch the release
-tooling always build unsigned, so a branch's scripts never run with a signing key. Within a job a
-secret is visible only to the step that uses it (the certificate imports, the notarization steps,
-the signing action's inputs); the other steps see a true/false flag. The build steps can still use
-the imported certificates through the temporary keychain, since they sign the apps, but never see a
-`.p12` password, the API key or the Azure client secret.
+Tag builds fail if any Developer ID Application, Developer ID Installer, Apple notarization, or
+Azure signing credential is missing. Pull request and manual dry runs emit warnings and build
+unsigned artifacts. Workflow conditionals limit normal secret use, but **repository secrets are
+not protected from a modified workflow on a branch**. Apply the protections below before adding
+production keys. Imported certificates are available to build steps through a temporary keychain.
+
+### GitHub settings requiring maintainer approval
+
+1. Protect `main` with a ruleset requiring reviewed changes and appropriate status checks.
+2. Add a ruleset restricting creation, updates, and deletion of `v*` tags.
+3. Create a protected `release` environment limited to `v*` tags and requiring a reviewer; move
+   `MACOS_*`, `APPLE_*`, and `AZURE_*` production secrets into it. Then add
+   `environment: release` to the `mac` and `windows` jobs. Environment deployment rules must
+   allow tag releases while preserving the desired unsigned PR and manual dry runs; use separate
+   release jobs or a carefully reviewed conditional environment before enabling this.
+4. Protect the Homebrew tap token in a separate environment for the tap update job, and limit its
+   token to contents access on the tap repository. Configure environment rules compatible with
+   published release events and intended manual runs.
+5. Require full commit SHA pins for Actions in repository or organization Actions settings, and
+   enable Dependabot alerts. Review and update the pinned gitleaks and WiX versions periodically.
+
+These settings are not configured by this repository. Job permissions and pinned actions reduce
+exposure but do not replace protected environments or tag and branch rules.
 
 `tools/release.sh` runs the same steps locally (`tools/release.sh --help`), and
 `tools/notarize.sh` notarizes and staples with the same API key.
@@ -52,8 +66,7 @@ name keeps it.
 ## Secrets
 
 Add them under the repository's **Settings → Secrets and variables → Actions → Repository
-secrets** (or an environment's secrets if you add a protected environment to the jobs). Each
-platform's group is independent: set all of a group or none of it.
+secrets** (or an environment's secrets if you add a protected environment to the jobs). For tag releases, all production groups are required.
 
 ### macOS: Developer ID signing and notarization
 
@@ -73,9 +86,7 @@ Optional, only used when `MACOS_CERT_P12` is absent:
 |---|---|
 | `MACOS_SELF_SIGN_P12`, `MACOS_SELF_SIGN_P12_PASSWORD` | the project's self-signed "Glide Release Signing" certificate. It gives every release the same designated requirement, so macOS keeps the privacy grants across updates, but Gatekeeper still blocks the first launch and MDMs can't target it reliably. Superseded by the Developer ID; keep it only until that is in place |
 
-Notarization runs only with a Developer ID (Apple rejects anything else) and the pkgs are only
-notarized when they are signed. Without the Installer certificate the pkgs are still built,
-unsigned; MDMs such as Intune and Jamf need a signed pkg.
+Production tag releases require both Developer ID identities and notarization. Dry runs are unsigned.
 
 ### Windows: Azure Artifact Signing
 
