@@ -226,9 +226,35 @@ fn run_value_get(root: HKEY) -> Option<String> {
     registry_string(root, RUN_KEY, PCWSTR(name.as_ptr()))
 }
 
-/// Disable only the launch of the old copy at sign-in. Manual/portable launches still work.
+/// The MSI's own sign-in entry (its Autostart feature) is installed.
+fn machine_signin() -> bool {
+    run_value_get(HKEY_LOCAL_MACHINE).is_some()
+}
+
+/// A sign-in launch of an older per-user copy after the MSI was installed: true when this copy
+/// should exit. With the MSI's Autostart feature the machine entry starts the MSI viewer, so
+/// this launch is a duplicate. Without it (the default), the user's own start-at-sign-in choice
+/// moves to the MSI viewer, which is started in this copy's place.
 pub fn replaced_signin_launch(startup: bool) -> bool {
-    startup && msi_viewer().is_some_and(|msi| !logic::same_path(&current_exe(), &msi))
+    if !startup {
+        return false;
+    }
+    let Some(msi) = msi_viewer().filter(|msi| !logic::same_path(&current_exe(), msi)) else { return false };
+    if machine_signin() {
+        return true;
+    }
+    if let Err(e) = set_autostart(true, &msi) {
+        crate::viewer_log!("setup: {e}");
+        return false;
+    }
+    crate::viewer_log!("setup: sign-in entry now starts {}", msi.display());
+    match spawn_args(&msi, &["--startup".to_string()]) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::viewer_log!("setup: {e}");
+            false
+        }
+    }
 }
 
 fn delete_user_run() -> Result<(), String> {
@@ -248,17 +274,37 @@ fn remove_shortcut(path: &Path) -> Result<(), String> {
     }
 }
 
-fn migrate_msi_signin() {
+/// Running as the MSI viewer: per-user sign-in entries for a viewer copy. With the MSI's own
+/// entry they'd start a second viewer, so they go. Without it they are the user's only
+/// start-at-sign-in choice, so they are pointed at this exe instead.
+fn migrate_msi_signin(exe: &Path) {
+    let machine = machine_signin();
     if let Some((target, _)) = run_value_get(HKEY_CURRENT_USER).as_deref().and_then(crate::signin::split_run_value) {
-        if is_viewer_path(Path::new(&target)) {
+        let target = Path::new(&target);
+        if machine && is_viewer_path(target) {
             match delete_user_run() {
                 Ok(()) => crate::viewer_log!("setup: removed the per-user Glide Run entry"),
                 Err(e) => crate::viewer_log!("setup: {e}"),
             }
+        } else if !machine && is_viewer_path(target) && !logic::same_path(target, exe) {
+            match set_autostart(true, exe) {
+                Ok(()) => crate::viewer_log!("setup: sign-in entry now starts {}", exe.display()),
+                Err(e) => crate::viewer_log!("setup: {e}"),
+            }
         }
     }
-    for link in [startup_shortcut(), start_menu_shortcut()].into_iter().flatten() {
-        if link.exists() && read_shortcut(link.clone()).is_some_and(|(exe, _)| is_viewer_path(&exe)) {
+    if let Some(link) = startup_shortcut().filter(|l| l.exists()) {
+        if read_shortcut(link.clone()).is_some_and(|(target, _)| is_viewer_path(&target)) {
+            // set_autostart writes the Run entry, then removes this shortcut.
+            let r = if machine { remove_shortcut(&link) } else { set_autostart(true, exe) };
+            match r {
+                Ok(()) => crate::viewer_log!("setup: replaced per-user Startup shortcut {}", link.display()),
+                Err(e) => crate::viewer_log!("setup: {e}"),
+            }
+        }
+    }
+    if let Some(link) = start_menu_shortcut().filter(|l| l.exists()) {
+        if read_shortcut(link.clone()).is_some_and(|(target, _)| is_viewer_path(&target) && !logic::same_path(&target, exe)) {
             match remove_shortcut(&link) {
                 Ok(()) => crate::viewer_log!("setup: removed per-user shortcut {}", link.display()),
                 Err(e) => crate::viewer_log!("setup: {e}"),
@@ -271,13 +317,19 @@ fn is_viewer_path(exe: &Path) -> bool {
     exe.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case(EXE_NAME))
 }
 
-/// Starts at sign-in now, from the MSI or from per-user setup.
+/// Starts at sign-in now, from the MSI's Autostart feature or the user's own entry.
 pub(super) fn autostart_on() -> bool {
-    let exe = current_exe();
-    if msi_viewer().is_some_and(|msi| logic::same_path(&msi, &exe)) {
-        return run_value_get(HKEY_LOCAL_MACHINE).is_some();
-    }
-    run_value_get(HKEY_CURRENT_USER).is_some() || startup_shortcut().is_some_and(|p| p.exists())
+    (is_msi_viewer() && machine_signin()) || run_value_get(HKEY_CURRENT_USER).is_some() || startup_shortcut().is_some_and(|p| p.exists())
+}
+
+/// The user can turn start-at-sign-in on and off: everywhere except an MSI viewer whose
+/// Autostart feature is installed (the machine entry owns it; turning it off is the installer's job).
+pub(super) fn autostart_user_managed() -> bool {
+    !(is_msi_viewer() && machine_signin())
+}
+
+fn is_msi_viewer() -> bool {
+    msi_viewer().is_some_and(|msi| logic::same_path(&msi, &current_exe()))
 }
 
 /// Update the registry first, then remove a legacy Startup shortcut.
@@ -303,8 +355,8 @@ pub(super) fn set_autostart(on: bool, exe: &Path) -> Result<(), String> {
 /// that start this exe: an older copy elsewhere wouldn't know the flag (`signin` has the rules).
 pub fn migrate_signin_entry() {
     let exe = current_exe();
-    if msi_viewer().is_some_and(|msi| logic::same_path(&msi, &exe)) {
-        migrate_msi_signin();
+    if is_msi_viewer() {
+        migrate_msi_signin(&exe);
         return;
     }
     if deployed() {
@@ -440,6 +492,9 @@ pub(super) fn spawn(exe: &Path) -> Result<(), String> {
 pub(super) fn spawn_args(exe: &Path, args: &[String]) -> Result<(), String> {
     let mut c = std::process::Command::new(exe);
     c.args(args);
+    // Not our stderr: when it is the viewer log, the new viewer opens the log itself
+    // (timestamps, rotation) instead of writing raw lines into an inherited handle.
+    c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     if let Some(d) = exe.parent() {
         c.current_dir(d);
     }
