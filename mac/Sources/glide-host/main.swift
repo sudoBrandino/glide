@@ -59,9 +59,9 @@ extension HostConfig {
     static func load() -> HostConfig {
         do {
             if let c = try ConfigFile.read(HostConfig.self, from: url) { return c }
-            let c = HostConfig()
-            c.save()
-            return c
+            // Create it under the update lock: another writer may have created it meanwhile, and
+            // its change must not be replaced by defaults.
+            return try ConfigFile.update(url, defaults: { HostConfig() }) { _ in }
         } catch {
             log("config: \(error); using defaults without saving — fix the file")
             return HostConfig()
@@ -71,7 +71,8 @@ extension HostConfig {
     /// Read-modify-write of host.json for callers that show the error (setup window, CLI). A
     /// missing file starts from defaults; an existing file that can't be read or decoded is never
     /// overwritten: this throws `ConfigFile.Failure` and writes nothing. (`modify`, in
-    /// DisplayModeController.swift, refuses the same way and only logs.)
+    /// DisplayModeController.swift, refuses the same way and only logs.) Every writer of host.json
+    /// goes through here: it's locked across threads and processes, and keeps unknown keys.
     @discardableResult
     static func update(_ change: (inout HostConfig) -> Void) throws -> HostConfig {
         try ConfigFile.update(url, defaults: { HostConfig() }, change)
@@ -85,12 +86,6 @@ extension HostConfig {
     /// The message for a refused change (setup window, CLI).
     static func notSavedText(_ error: Error, what: String) -> String {
         "Couldn't save \(what): \(error). Nothing was changed, so your paired viewers are kept. Fix the file or move it away, then try again."
-    }
-
-    /// Writes this config as host.json. Never call it on a config from `load()` (that may be
-    /// defaults standing in for a file it couldn't decode): change the file with `update`.
-    func save() {
-        do { try ConfigFile.write(self, to: HostConfig.url) } catch { log("config: \(error)") }
     }
 }
 

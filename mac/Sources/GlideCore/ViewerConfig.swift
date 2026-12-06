@@ -305,17 +305,13 @@ public enum ViewerIdentity {
         }
         let k = Curve25519.KeyAgreement.PrivateKey()
         let data = Data((k.rawRepresentation.hex + "\n").utf8)
-        // O_EXCL: never overwrite a key that appeared meanwhile (a second instance).
-        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-        guard fd >= 0 else {
-            if errno == EEXIST { return try loadOrCreate(at: url) }
-            throw Failure.unwritable(path: url.path, reason: String(cString: strerror(errno)))
-        }
-        let written = data.withUnsafeBytes { p -> Int in write(fd, p.baseAddress, p.count) }
-        close(fd)
-        guard written == data.count else {
-            unlink(url.path)
-            throw Failure.unwritable(path: url.path, reason: "short write")
+        // Written in full to a temporary file first, then published without replacing: another
+        // instance never sees an empty key file, and a key that appeared meanwhile wins.
+        do {
+            if try !ConfigFile.writeAtomically(data, to: url, replace: false) { return try loadOrCreate(at: url) }
+        } catch let e as ConfigFile.Failure {
+            if case let .unwritable(_, reason) = e { throw Failure.unwritable(path: url.path, reason: reason) }
+            throw e
         }
         return k
     }

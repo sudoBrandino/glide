@@ -5,14 +5,11 @@ import GlideCore
 // DisplaySettings (host.json "display") lives in GlideCore/ModeRestore.swift.
 
 extension HostConfig {
-    /// Read-modify-write of host.json that refuses to write if the file can't be decoded
-    /// (HostConfig.load() would otherwise replace it with a fresh salt).
+    /// Read-modify-write of host.json for callers with nobody to show an error to: the same locked
+    /// `update` (serialized with every other writer, in this process and the CLI), which refuses to
+    /// write over a file it can't read or decode; that is only logged.
     static func modify(_ f: (inout HostConfig) -> Void) {
-        guard let d = try? Data(contentsOf: url), var c = try? JSONDecoder().decode(HostConfig.self, from: d) else {
-            log("display: host.json unreadable; not saving display settings"); return
-        }
-        f(&c)
-        c.save()
+        do { try update(f) } catch { log("config: \(error); not saved") }
     }
 }
 

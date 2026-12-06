@@ -31,11 +31,13 @@ enum HostIdentity {
             throw NSError(domain: "glide", code: 2, userInfo: [NSLocalizedDescriptionKey: "cannot read \(url.path)"])
         }
         let k = Curve25519.KeyAgreement.PrivateKey()
-        let tmp = url.appendingPathExtension("tmp")
-        guard FileManager.default.createFile(atPath: tmp.path, contents: Data((k.rawRepresentation.hex + "\n").utf8), attributes: [.posixPermissions: 0o600]),
-              rename(tmp.path, url.path) == 0 else {
-            throw NSError(domain: "glide", code: 3, userInfo: [NSLocalizedDescriptionKey: "cannot write \(url.path)"])
+        // Created 0600 from the start, published only once complete, and never over a key another
+        // process (the CLI, a second launch) created meanwhile: then that one is used.
+        let created: Bool
+        do { created = try ConfigFile.writeAtomically(Data((k.rawRepresentation.hex + "\n").utf8), to: url, replace: false) } catch {
+            throw NSError(domain: "glide", code: 3, userInfo: [NSLocalizedDescriptionKey: "cannot write \(url.path): \(error)"])
         }
+        if !created { return try loadOrCreate() }
         log("identity: created this Mac's key \(GlideHandshake.fingerprint(k.publicKey.rawRepresentation)) at \(url.path)")
         return k
     }
@@ -59,11 +61,16 @@ final class TrustStore: @unchecked Sendable {
     func name(of key: Data) -> String? { lock.lock(); defer { lock.unlock() }; return viewers.first { $0.keyData == key }?.name }
 
     func add(name: String, key: Data) {
+        let now = Date()
         lock.lock()
-        viewers = PairedViewers.adding(viewers, name: name, key: key, at: Date())
+        viewers = PairedViewers.adding(viewers, name: name, key: key, at: now)
         let v = viewers
+        // Apply the same change to the file as read now (not this snapshot), still under the lock,
+        // so changes reach host.json in the order they were made and no other writer's change
+        // (a display setting, an unpair from the CLI) is overwritten.
+        HostConfig.modify { $0.pairedViewers = PairedViewers.adding($0.pairedViewers ?? [], name: name, key: key, at: now) }
         lock.unlock()
-        persist(v)
+        HostStatus.shared.update { $0.pairedViewers = v }
     }
 
     /// Removes by full key hex, key prefix (≥ 8 hex chars), fingerprint prefix, or exact name.
@@ -77,14 +84,13 @@ final class TrustStore: @unchecked Sendable {
         }
         viewers.removeAll { v in gone.contains(v) }
         let v = viewers
+        if !gone.isEmpty {
+            let keys = Set(gone.map { $0.key.lowercased() })
+            HostConfig.modify { c in c.pairedViewers = (c.pairedViewers ?? []).filter { !keys.contains($0.key.lowercased()) } }
+        }
         lock.unlock()
-        if !gone.isEmpty { persist(v) }
+        if !gone.isEmpty { HostStatus.shared.update { $0.pairedViewers = v } }
         return gone
-    }
-
-    private func persist(_ v: [PairedViewer]) {
-        HostConfig.modify { $0.pairedViewers = v }
-        HostStatus.shared.update { $0.pairedViewers = v }
     }
 }
 
