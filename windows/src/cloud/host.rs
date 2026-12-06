@@ -71,15 +71,29 @@ pub enum Approval {
     Decline,
 }
 
-/// The approval prompt's text and detail lines (§6.4, §6.7): names the user and email and the
-/// viewer device (cleaned of control and bidirectional-override characters), and says "see and
-/// control this PC" or "see this PC (view only)" according to `permissions.control`.
+/// The approval prompt's text and detail lines (§6.4, §6.7). The fixed request and warning come
+/// first, so a long name can never push them out of the dialog; it says "see and control this PC"
+/// or "see this PC (view only)" according to `permissions.control`. The user's name and email
+/// (cleaned of control, bidirectional and invisible characters, capped for the dialog) each get
+/// their own labelled line, so a name can't pass itself off as an email address, followed by the
+/// viewer device and the session's permissions.
 pub fn approval_text(o: &SessionOffer) -> (String, String) {
     let viewer = crate::host::trust::display_name(&super::api::clean_display(&o.viewer.name));
     let what = if o.permissions.control { "see and control this PC" } else { "see this PC (view only)" };
+    let (name, email) = o.user.parts(32, 48);
+    let mut who = String::new();
+    if !name.is_empty() {
+        who.push_str(&format!("Name: {name}\n"));
+    }
+    if !email.is_empty() {
+        who.push_str(&format!("Email: {email}\n"));
+    }
+    if who.is_empty() {
+        who.push_str("Name: an organization user\n");
+    }
     (
-        format!("{} from your organization asks to {what} (from “{viewer}”).\nAccept only if you expect this.", o.user.label()),
-        format!("This session: {}.\nYou can end it at any time from the Glide Host icon (End session).", o.permissions.describe()),
+        format!("Someone from your organization asks to {what}.\nAccept only if you expect this."),
+        format!("{who}From: “{viewer}”\nThis session: {}.\nEnd it any time from the Glide Host icon (End session).", o.permissions.describe()),
     )
 }
 
@@ -480,7 +494,7 @@ impl HostAgent {
             return;
         }
         // Everything below logs the id: it must be a plain cloud id first.
-        if !o.session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') || o.session_id.len() > 64 {
+        if !o.session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || o.session_id.len() > 64 {
             log(&format!("cloud: declining {}: not a session id", loggable(&o.session_id)));
             self.answer(&o.session_id, false, Some(decline::POLICY));
             return;
@@ -1189,15 +1203,22 @@ pub(crate) mod tests {
     fn approval_prompt_text() {
         let mut o = offer("ses_t", "required");
         let (text, detail) = approval_text(&o);
-        assert!(text.starts_with("Ada (ada@example.com) from your organization asks to see and control this PC (from “Viewer PC”)."), "{text}");
-        assert!(detail.starts_with("This session: can use the keyboard and mouse;"), "{detail}");
+        assert_eq!(text, "Someone from your organization asks to see and control this PC.\nAccept only if you expect this.");
+        assert!(detail.starts_with("Name: Ada\nEmail: ada@example.com\nFrom: “Viewer PC”\nThis session: can use the keyboard and mouse;"), "{detail}");
         o.permissions.control = false;
         o.user = User { name: "\u{202e}moc.live\u{202c}".into(), email: "x@example.com\u{7}".into(), ..Default::default() };
         o.viewer.name = "Evil\u{2066}PC\u{2069}\n".into();
         let (text, detail) = approval_text(&o);
-        assert!(text.starts_with("moc.live (x@example.com) from your organization asks to see this PC (view only) (from “EvilPC”)."), "{text}");
+        assert_eq!(text, "Someone from your organization asks to see this PC (view only).\nAccept only if you expect this.");
         assert!(!text.contains("control"));
-        assert!(detail.starts_with("This session: view only;"), "{detail}");
+        assert!(detail.starts_with("Name: moc.live\nEmail: x@example.com\nFrom: “EvilPC”\nThis session: view only;"), "{detail}");
+        assert!(!detail.chars().any(|c| crate::cloud::api::unsafe_display_char(c) && c != '\n'));
+        // Long names are capped for the dialog; the email keeps its domain.
+        o.user = User { name: "N".repeat(100), email: format!("{}@corp.example.com", "l".repeat(100)), ..Default::default() };
+        let (_, detail) = approval_text(&o);
+        let lines: Vec<&str> = detail.lines().collect();
+        assert_eq!(lines[0].chars().count(), "Name: ".len() + 32);
+        assert!(lines[1].ends_with("@corp.example.com") && lines[1].chars().count() == "Email: ".len() + 48, "{}", lines[1]);
         assert!(!text.chars().any(|c| crate::cloud::api::unsafe_display_char(c) && c != '\n'));
     }
 

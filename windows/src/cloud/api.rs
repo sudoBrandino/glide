@@ -41,9 +41,24 @@ const FORMAT_CHARS: &[(u32, u32)] = &[
 ];
 
 /// Other invisible characters that can disguise text: the line and paragraph separators
-/// (`Zl`/`Zp`, U+2028/2029), the whole tag block (U+E0000–E007F), and variation selectors
-/// (U+FE00–FE0F, U+E0100–E01EF, and the Mongolian free variation selectors U+180B–180F).
-const INVISIBLE_CHARS: &[(u32, u32)] = &[(0x180B, 0x180F), (0x2028, 0x2029), (0xFE00, 0xFE0F), (0xE0000, 0xE007F), (0xE0100, 0xE01EF)];
+/// (`Zl`/`Zp`, U+2028/2029), the whole tag block (U+E0000–E007F), variation selectors
+/// (U+FE00–FE0F, U+E0100–E01EF, and the Mongolian free variation selectors U+180B–180F), and
+/// letters that render blank (combining grapheme joiner U+034F, Hangul fillers U+115F/1160,
+/// U+3164, U+FFA0, braille blank U+2800, object replacement U+FFFC), so a visually empty name
+/// still falls back to a placeholder. Same set as `CloudText.swift`.
+const INVISIBLE_CHARS: &[(u32, u32)] = &[
+    (0x034F, 0x034F),
+    (0x115F, 0x1160),
+    (0x180B, 0x180F),
+    (0x2028, 0x2029),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFFA0, 0xFFA0),
+    (0xFFFC, 0xFFFC),
+    (0xE0000, 0xE007F),
+    (0xE0100, 0xE01EF),
+];
 
 fn in_ranges(c: char, ranges: &[(u32, u32)]) -> bool {
     let c = c as u32;
@@ -254,13 +269,19 @@ impl User {
     /// `LABEL_PART_MAX` characters (the name at its end, the email in its local part, so the
     /// domain shown is always the real one: `truncate_email`).
     pub fn label(&self) -> String {
-        let (n, e) = (truncate_display(&clean_display(&self.name), LABEL_PART_MAX), truncate_email(&clean_display(&self.email), LABEL_PART_MAX));
+        let (n, e) = self.parts(LABEL_PART_MAX, LABEL_PART_MAX);
         match (n.is_empty(), e.is_empty()) {
             (false, false) if n != e => format!("{n} ({e})"),
             (false, _) => n,
             (true, false) => e,
             (true, true) => "an organization user".into(),
         }
+    }
+
+    /// The cleaned name and email, capped at `name_max` / `email_max` characters (the email
+    /// keeps its whole domain, `truncate_email`). Either may be empty.
+    pub fn parts(&self, name_max: usize, email_max: usize) -> (String, String) {
+        (truncate_display(&clean_display(&self.name), name_max), truncate_email(&clean_display(&self.email), email_max))
     }
 
     /// For local log files: the name and the user id, never the email address (the cloud's audit
@@ -866,9 +887,14 @@ mod tests {
         ] {
             assert!(unsafe_display_char(c), "{:04x}", c as u32);
         }
-        for c in ['a', ' ', 'é', '日', '😀', '\u{2065}', '\u{FE10}', '\u{E0080}', '\u{E01F0}', '\u{2027}', '\u{202F}', '\u{FFFC}'] {
+        for c in ['a', ' ', 'é', '日', '😀', '\u{2065}', '\u{FE10}', '\u{E0080}', '\u{E01F0}', '\u{2027}', '\u{202F}', '\u{FFFD}'] {
             assert!(!unsafe_display_char(c), "{:04x}", c as u32);
         }
+        // Letters that render blank: a visually empty name falls back to a placeholder.
+        for c in ['\u{34F}', '\u{115F}', '\u{1160}', '\u{2800}', '\u{3164}', '\u{FFA0}', '\u{FFFC}'] {
+            assert!(unsafe_display_char(c), "{:04x}", c as u32);
+        }
+        assert_eq!(clean_display("\u{3164}\u{2800}\u{FFA0}"), "");
         assert_eq!(clean_display("pay\u{200B}pal\u{FEFF}.com\u{AD}"), "paypal.com");
         assert_eq!(clean_display("ad\u{E0061}\u{E0064}min\u{FE0F}\u{E0100}"), "admin", "tags and variation selectors");
         assert_eq!(clean_display("Ada\u{2028}\u{2029}Lovelace"), "AdaLovelace", "separators are removed");

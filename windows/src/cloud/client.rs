@@ -219,10 +219,13 @@ impl CloudClient {
 }
 
 /// `relay_url` names this cloud's relay for `session_id`: same host and port as `cloud_base`,
-/// WSS (WS only when the cloud itself is plain HTTP on loopback), path `/v1/relay/<session_id>`.
-/// Returns it without query.
+/// WSS (WS only when the cloud itself is plain HTTP on loopback), path `/v1/relay/<session_id>`,
+/// no query or fragment (the client appends `?ticket=`; same rule as the Mac). Returns it.
 pub fn check_relay_url(cloud_base: &str, relay_url: &str, session_id: &str) -> Result<String, String> {
     let c = Url::parse(cloud_base)?;
+    if relay_url.contains(['?', '#']) {
+        return Err("relay URL must not have a query or fragment".into());
+    }
     let r = Url::parse(relay_url)?;
     let want_scheme = if c.secure() { "wss" } else { "ws" };
     if r.scheme != want_scheme {
@@ -366,6 +369,8 @@ mod tests {
         assert!(ok("ws://glide.example.com/v1/relay/ses_1").is_err());
         assert!(ok("wss://glide.example.com:8443/v1/relay/ses_1").is_err());
         assert!(ok("wss://glide.example.com/v1/relay/ses_2").is_err());
+        assert!(ok("wss://glide.example.com/v1/relay/ses_1?x=1").is_err(), "no query (the Mac's rule)");
+        assert!(ok("wss://glide.example.com/v1/relay/ses_1#f").is_err(), "no fragment");
         assert!(check_relay_url("https://glide.example.com", "wss://glide.example.com/v1/relay/../x", "../x").is_err());
         assert_eq!(check_relay_url("http://127.0.0.1:8787", "ws://127.0.0.1:8787/v1/relay/ses_1", "ses_1"), Ok("ws://127.0.0.1:8787/v1/relay/ses_1".into()));
         let lo = CloudClient::new("http://127.0.0.1:8787", http.clone());
