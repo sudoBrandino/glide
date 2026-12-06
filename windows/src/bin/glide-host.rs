@@ -251,10 +251,10 @@ impl Lan {
 /// cached at the last enrollment: for CLI listings before the host runs.
 fn cli_lan_allowed(dir: &std::path::Path) -> bool {
     use glide::cloud::{enroll, managed, settings, store};
-    let m = match managed::load() {
-        Ok(Some(m)) => m,
-        Ok(None) | Err(_) => return true,
-    };
+    let Some(m) = managed::load() else { return true };
+    if m.lan_forced_off() {
+        return false;
+    }
     let cached = m.has_cloud().then(|| {
         store::Store::new(dir, enroll::Kind::Host.file(), store::platform_seal())
             .load()
@@ -402,21 +402,22 @@ fn main() -> ExitCode {
     };
     let explicit_bind = bind.is_some() && !tailscale_only;
     // Managed mode (Glide Cloud, docs/ENTERPRISE.md): the organization's policy, if any.
-    let (managed, policy_read) = match glide::cloud::managed::load() {
-        Ok(m) => (m, true),
-        Err(e) => {
-            log(&format!("managed configuration ignored: {e}"));
-            (None, false)
-        }
-    };
-    if policy_read && !managed.as_ref().is_some_and(|m| m.has_cloud()) {
+    let managed = glide::cloud::managed::load();
+    if let Some(e) = managed.as_ref().and_then(|m| m.cloud_url_error.as_ref()) {
+        // Still managed: a broken CloudURL must not turn LAN mode back on (fail closed, §6.7).
+        log(&format!("managed CloudURL ignored ({e}); LAN connections stay off until it is fixed"));
+    } else if !managed.as_ref().is_some_and(|m| m.has_cloud()) {
         // No CloudURL (any more): a revocation record from an earlier one stops applying (§6.7).
         use glide::cloud::{enroll, store};
         store::Store::new(&dir, enroll::Kind::Host.file(), store::platform_seal()).forget_revoked();
     }
     if managed.as_ref().is_some_and(|m| m.disable_lan_mode) {
-        ctx.set_policy(false, false);
         log("LAN connections are turned off by policy (DisableLANMode)");
+    }
+    // A managed host starts with LAN mode off: the org's cached settings (applied when the agent
+    // starts) or the hub's turn it on if the org allows it. Unknown settings keep it off.
+    if managed.is_some() {
+        ctx.set_policy(false, false);
     }
     // Only now that the policy is known: nothing about Tailscale is probed while LAN mode is off.
     let ts_probe = if (prefer_tailscale || tailscale_only) && ctx.lan_allowed() {
@@ -524,7 +525,7 @@ fn main() -> ExitCode {
             Some(chost::start(m, st, http, facts, ctx.grants.clone(), ui, hooks))
         }
         (Some(_), None) => {
-            log("managed mode needs Windows (WinHTTP); running unmanaged");
+            log("managed mode needs Windows (WinHTTP); LAN connections stay off (the organization's settings are unknown)");
             None
         }
         _ => None,

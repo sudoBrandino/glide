@@ -203,6 +203,14 @@ pub fn start(managed: ManagedConfig, store: Store, http: Arc<dyn Http>, facts: D
                             return;
                         }
                     }
+                    // The enrollment file can't be read or written right now: no org settings are
+                    // known, so LAN mode stays off; try again.
+                    Err(EnrollError::Storage(e)) => {
+                        c.set_status(&format!("Glide Cloud: {e}; retrying"));
+                        if !sleep(backoff.next_delay()) {
+                            return;
+                        }
+                    }
                     Err(EnrollError::Revoked) => {
                         // The last settings (applied above from the revocation record) stay.
                         let org = store.revoked_for(&managed.cloud_url).map(|r| r.org_name).filter(|n| !n.is_empty()).unwrap_or_else(|| "your organization".into());
@@ -316,8 +324,8 @@ impl HostAgent {
                 let _ = me.audit.flush(&me.client);
                 if me.beat.due() {
                     if let Err(e) = me.heartbeat() {
-                        if e.is_unauthorized() {
-                            // The hub sees the same 401 on its next upgrade and ends with Revoked.
+                        if e.is_revocation() {
+                            // The hub reconnects, sees the revocation and ends with Revoked.
                             me.link.close();
                         }
                     }
@@ -337,8 +345,8 @@ impl HostAgent {
     }
 
     /// `GET /v1/device`: refresh the device name, tags and org name (and the status line). A
-    /// `401` means the device was revoked: the hub is closed, its reconnect sees the same `401`
-    /// and ends with `Revoked`.
+    /// `401 device_revoked` means the device was revoked: the hub is closed, its reconnect sees
+    /// the revocation and ends with `Revoked`. A bare `401` is only logged.
     pub fn refresh_device(&self) {
         let Ok(Some(mut e)) = self.store.load() else { return };
         if e.revoked {
@@ -354,8 +362,8 @@ impl HostAgent {
                 drop(st);
                 log(&format!("cloud: device “{}” (tags: {})", d.name, d.tags.join(", ")));
             }
-            Err(err) if err.is_unauthorized() => {
-                log("cloud: GET /v1/device was refused; this device was revoked");
+            Err(err) if err.is_revocation() => {
+                log("cloud: GET /v1/device: this device was revoked");
                 self.link.close();
             }
             Err(err) => log(&format!("cloud: GET /v1/device: {err}")),
@@ -562,7 +570,7 @@ impl HostAgent {
         }
     }
 
-    /// `revoked` frame or 401: delete the enrollment, end everything.
+    /// `revoked` frame or a confirmed `401 device_revoked`: delete the enrollment, end everything.
     fn revoked(&self, reason: &str) {
         log(&format!("cloud: this device was revoked ({reason}); deleting its credentials"));
         // Keep {cloud_url, revoked, settings}: the last org settings stay in force, across
@@ -936,10 +944,13 @@ pub(crate) mod tests {
         assert_eq!(*f.agent.status.lock().unwrap(), "Managed by Acme Europe (Glide Cloud)");
         let e = f.agent.store.load().unwrap().unwrap();
         assert_eq!((e.device_name.as_str(), e.tags.clone(), e.org_name.as_str()), ("Reception PC", vec!["lobby".to_string()], "Acme Europe"));
-        // A 401 closes the hub (whose reconnect then ends with Revoked).
-        f.http.routes.lock().unwrap().clear();
+        // A bare 401 is only logged.
         f.http.on("GET /v1/device", 401, "");
+        f.agent.refresh_device();
         assert!(f.agent.link.is_connected());
+        f.http.routes.lock().unwrap().clear();
+        // 401 device_revoked closes the hub (whose reconnect then ends with Revoked).
+        f.http.on("GET /v1/device", 401, r#"{"error":{"code":"device_revoked","message":"x"}}"#);
         f.agent.refresh_device();
         assert!(!f.agent.link.is_connected());
         let _ = std::fs::remove_dir_all(&f.dir);

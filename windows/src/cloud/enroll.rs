@@ -4,7 +4,7 @@
 use super::api::{DeviceInfo, EnrollRequest, Settings};
 use super::client::{CloudClient, CloudError};
 use super::managed::ManagedConfig;
-use super::store::{Enrollment, Store};
+use super::store::{Enrollment, LoadError, Store};
 use crate::util::hex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +49,8 @@ pub enum EnrollError {
     Refused(String),
     /// Couldn't reach the cloud, or a server error: retry later.
     Retry(String),
-    /// The enrollment file can't be read or written.
+    /// The enrollment file can't be read or written right now: retry later (fail closed
+    /// meanwhile: no org settings are known, so LAN mode stays off).
     Storage(String),
 }
 
@@ -68,7 +69,7 @@ impl std::fmt::Display for EnrollError {
 /// The stored enrollment if it is for `managed.cloud_url`; otherwise enrolls (replacing one for
 /// another cloud) and stores the result.
 pub fn ensure(managed: &ManagedConfig, store: &Store, client: &CloudClient, facts: &DeviceFacts) -> Result<Enrollment, EnrollError> {
-    match store.load() {
+    match store.load_checked() {
         // Revoked at this CloudURL: never enroll again until the CloudURL changes (§6.7).
         Ok(Some(e)) if e.cloud_url == managed.cloud_url && e.revoked => return Err(EnrollError::Revoked),
         Ok(Some(e)) if e.cloud_url == managed.cloud_url && e.plausible() => return Ok(e),
@@ -77,7 +78,14 @@ pub fn ensure(managed: &ManagedConfig, store: &Store, client: &CloudClient, fact
             store.wipe().map_err(EnrollError::Storage)?;
         }
         Ok(None) => {}
-        Err(e) => return Err(EnrollError::Storage(e)),
+        // Locked by a scanner, a sharing violation: try again later; nothing is replaced.
+        Err(LoadError::Unreadable(e)) => return Err(EnrollError::Storage(e)),
+        // Will never decode (DPAPI key changed, damaged JSON): enroll again. The same key gets
+        // the same device and a fresh token, or `409 device_revoked` if it was revoked.
+        Err(LoadError::Damaged(e)) => {
+            crate::host::log(&format!("cloud: {e}; enrolling again"));
+            store.wipe().map_err(EnrollError::Storage)?;
+        }
     }
     let token = managed.enrollment_token.clone().ok_or(EnrollError::NoToken)?;
     let req = EnrollRequest {
@@ -251,6 +259,25 @@ mod tests {
         http.routes.lock().unwrap().clear();
         assert!(matches!(ensure(&m, &store, &client, &f), Err(EnrollError::Retry(_))));
         assert_eq!(store.load(), Ok(None), "nothing stored on failure");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file that will never decode is replaced by a fresh enrollment; one that can't be read
+    /// right now is kept and retried (fail closed meanwhile).
+    #[test]
+    fn damaged_file_enrolls_again_unreadable_retries() {
+        let (http, client, store, m, f, dir) = setup(Some("enr_x"));
+        http.on("POST /v1/enroll", 201, OK);
+        std::fs::write(&store.path, b"\x00not json").unwrap();
+        let e = ensure(&m, &store, &client, &f).unwrap();
+        assert_eq!(e.device_id, "dev_1");
+        assert_eq!(http.count("POST /v1/enroll"), 1);
+        assert_eq!(store.load().unwrap().unwrap().device_id, "dev_1");
+        // A directory where the file should be: reading fails with an I/O error, not "damaged".
+        std::fs::remove_file(&store.path).unwrap();
+        std::fs::create_dir(&store.path).unwrap();
+        assert!(matches!(ensure(&m, &store, &client, &f), Err(EnrollError::Storage(_))));
+        assert_eq!(http.count("POST /v1/enroll"), 1, "not re-enrolled over a file it couldn't read");
         let _ = std::fs::remove_dir_all(dir);
     }
 

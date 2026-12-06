@@ -1,7 +1,8 @@
 //! Hub client (docs/ENTERPRISE.md §6.4): one WebSocket to `GET /v1/hub` per enrolled device,
 //! reconnecting with backoff (1 s → 60 s, ±20 %). Pings are answered here; every other frame goes
-//! to a `HubHandler`. A `revoked` frame or a 401 on the upgrade ends the loop with
-//! `HubExit::Revoked`: the caller deletes the enrollment and ends sessions.
+//! to a `HubHandler`. A `revoked` frame, or a 401 on the upgrade that `GET /v1/device` confirms
+//! with `401 device_revoked`, ends the loop with `HubExit::Revoked`: the caller deletes the
+//! enrollment and ends sessions. A bare 401 is retried with backoff like any other failure.
 
 use super::api::{DeviceFrame, ServerFrame};
 use super::backoff::Backoff;
@@ -26,7 +27,8 @@ pub trait HubHandler: Send + Sync {
 pub enum HubExit {
     /// `stop` was set.
     Stopped,
-    /// `revoked` frame (its reason), or 401 on the upgrade ("unauthorized").
+    /// `revoked` frame (its reason), or a 401 on the upgrade confirmed as a revocation
+    /// ("device_revoked").
     Revoked(String),
 }
 
@@ -69,7 +71,8 @@ pub fn run(client: &CloudClient, handler: &dyn HubHandler, link: &HubLink, stop:
         }
         let ws = match client.hub() {
             Ok(ws) => ws,
-            Err(WsConnectError::Status(401)) => return HubExit::Revoked("unauthorized".into()),
+            // The upgrade carries no error body: ask the device API whether this is a revocation.
+            Err(WsConnectError::Status(401)) if client.device().is_err_and(|e| e.is_revocation()) => return HubExit::Revoked("device_revoked".into()),
             Err(e) => {
                 handler.disconnected(&e.to_string());
                 if !sleep(backoff.next_delay()) {
@@ -216,23 +219,45 @@ mod tests {
     }
 
     #[test]
-    fn unauthorized_upgrade_means_revoked_and_backoff_grows() {
+    fn confirmed_revocation_ends_the_hub_and_backoff_grows() {
         let http = Arc::new(FakeHttp::default());
         for _ in 0..3 {
             http.sockets.lock().unwrap().push_back(Err(WsConnectError::Status(503)));
         }
         http.sockets.lock().unwrap().push_back(Err(WsConnectError::Status(401)));
+        http.on("GET /v1/device", 401, r#"{"error":{"code":"device_revoked","message":"This device was revoked."}}"#);
         let delays = Mutex::new(Vec::new());
         let client = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
         let exit = run(&client, &Rec::default(), &HubLink::default(), &AtomicBool::new(false), &|d| {
             delays.lock().unwrap().push(d);
             true
         });
-        assert_eq!(exit, HubExit::Revoked("unauthorized".into()));
+        assert_eq!(exit, HubExit::Revoked("device_revoked".into()));
         let secs: Vec<f64> = delays.lock().unwrap().iter().map(|d| d.as_secs_f64()).collect();
         assert_eq!(secs.len(), 3);
         for (s, base) in secs.iter().zip([1.0, 2.0, 4.0]) {
             assert!(*s >= base * 0.8 && *s <= base * 1.2, "{secs:?}");
+        }
+    }
+
+    /// A bare 401 (a proxy or gateway, or another error code) never revokes: it is retried.
+    #[test]
+    fn bare_401_on_the_upgrade_is_retried() {
+        for body in ["", "<html>401 Authorization Required</html>", r#"{"error":{"code":"unauthorized","message":"x"}}"#] {
+            let http = Arc::new(FakeHttp::default());
+            for _ in 0..3 {
+                http.sockets.lock().unwrap().push_back(Err(WsConnectError::Status(401)));
+            }
+            http.on("GET /v1/device", 401, body);
+            let client = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
+            let n = Mutex::new(0);
+            let exit = run(&client, &Rec::default(), &HubLink::default(), &AtomicBool::new(false), &|_| {
+                let mut n = n.lock().unwrap();
+                *n += 1;
+                *n < 3
+            });
+            assert_eq!(exit, HubExit::Stopped, "{body}");
+            assert_eq!(*n.lock().unwrap(), 3, "retried with backoff: {body}");
         }
     }
 

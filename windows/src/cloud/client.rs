@@ -42,6 +42,14 @@ impl CloudError {
         self.status() == Some(401)
     }
 
+    /// The cloud says this device was revoked (§6.7): `401` with the error code
+    /// `device_revoked` in a Glide error envelope. A bare `401` (no envelope, as a proxy or an
+    /// access gateway in front of the service would send, or another code) is not: it is treated
+    /// as transient, so it can never wipe a device's credentials.
+    pub fn is_revocation(&self) -> bool {
+        matches!(self, CloudError::Api { status: 401, code, .. } if code == "device_revoked")
+    }
+
     /// A user-facing sentence.
     pub fn user_message(&self) -> String {
         match self {
