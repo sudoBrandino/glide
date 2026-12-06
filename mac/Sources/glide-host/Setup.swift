@@ -41,6 +41,9 @@ final class SetupModel: ObservableObject {
     @Published var status = HostStatus.shared.snapshot
     @Published var paired: [PairedViewer] = TrustStore.shared.list
     @Published var busy: String?
+    /// Installing or replacing the app: the window can't be closed and Cancel is off until it ends
+    /// (quitting halfway could leave the old host stopped and the new copy not in place).
+    @Published var installing = false
     @Published var error: String?
     /// host.json exists but can't be read: nothing is saved until it's fixed (HostConfig.update).
     @Published var configProblem: String? = HostConfig.problem
@@ -105,9 +108,10 @@ final class SetupModel: ObservableObject {
         let dest = Instance.installDestination(existing: installer?.path)
         let stop = installer != nil, running = installer?.path
         busy = stop && Instance.installsInPlace(existing: running) ? "Restarting Glide Host…" : "Installing…"
+        installing = true
         DispatchQueue.global().async {
             let err = Instance.installAndRelaunch(to: dest, stopRunning: stop, runningPath: running)  // returns only on failure
-            DispatchQueue.main.async { self.busy = nil; self.error = err }
+            DispatchQueue.main.async { self.busy = nil; self.installing = false; self.error = err }
         }
     }
 
@@ -251,7 +255,7 @@ struct SetupView: View {
                 Button(m.allDone ? "Done" : "Finish Later") { if m.finish() { close() } }
                     .keyboardShortcut(m.allDone ? .defaultAction : .cancelAction)
             } else {
-                Button("Cancel") { NSApp.terminate(nil) }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { NSApp.terminate(nil) }.keyboardShortcut(.cancelAction).disabled(m.installing)
             }
         }
         .padding(.horizontal, 20).padding(.vertical, 12)
@@ -440,6 +444,11 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         // Cmd-Tab and keyboard focus.
         AppWindows.opened()
         window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if model.installing || Instance.installing.isSet { NSSound.beep(); return false }
+        return true
     }
 
     func windowWillClose(_ notification: Notification) {

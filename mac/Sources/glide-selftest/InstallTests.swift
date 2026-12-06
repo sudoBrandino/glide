@@ -57,6 +57,31 @@ func installPlanTests() {
           "a LaunchAgent under an earlier bundle id is removed")
     check(!HostInstance.keepsAgent(label: id, program: nil, bundleID: id, installedApp: app), "a LaunchAgent without a program is removed")
 
+    // Across the bundle-id change (0.4.x io.github… → dev.brandino…): the old script agent that
+    // starts the installed copy moves to the new label instead of disappearing.
+    let home = "/Users/you"
+    check(HostInstance.isInApplications("/Applications/Glide Host.app", home: home), "Applications: /Applications")
+    check(HostInstance.isInApplications("/Applications/Utilities/Glide Host.app", home: home), "Applications: a folder inside /Applications")
+    check(HostInstance.isInApplications("/Users/you/Applications/Tools/Glide Host.app", home: home), "Applications: a folder inside ~/Applications")
+    check(!HostInstance.isInApplications("/Users/you/Downloads/Glide Host.app", home: home), "Applications: Downloads is not")
+    check(!HostInstance.isInApplications("/ApplicationsX/Glide Host.app", home: home) && !HostInstance.isInApplications("/Applications", home: home),
+          "Applications: a look-alike folder, or the folder itself, is not")
+    check(!HostInstance.isInApplications("/Applications/../tmp/Glide Host.app", home: home), "Applications: .. is resolved first")
+
+    let newID = "dev.brandino.glide.host", bin = app + "/Contents/MacOS/glide-host"
+    check(HostInstance.migratesAgent(label: id, program: bin, bundleID: newID, installedApp: app, alreadyKept: false),
+          "an earlier release's LaunchAgent for the installed copy moves to the new bundle id")
+    check(!HostInstance.migratesAgent(label: id, program: bin, bundleID: newID, installedApp: app, alreadyKept: true),
+          "not when the new bundle id already has its own LaunchAgent")
+    check(!HostInstance.migratesAgent(label: id, program: "/Users/you/Downloads/Glide Host.app/Contents/MacOS/glide-host", bundleID: newID, installedApp: app, alreadyKept: false),
+          "not one that starts another copy")
+    check(!HostInstance.migratesAgent(label: "com.example.glide.host", program: bin, bundleID: newID, installedApp: app, alreadyKept: false),
+          "not a developer build's label (only known earlier bundle ids)")
+    check(!HostInstance.migratesAgent(label: newID, program: bin, bundleID: newID, installedApp: app, alreadyKept: false), "not this app's own label")
+    let printed = "gui/501/dev.brandino.glide.host = {\n\tactive count = 1\n\tpath = /Users/you/Library/LaunchAgents/dev.brandino.glide.host.plist\n\ttype = LaunchAgent\n}"
+    check(HostInstance.launchctlPath(printed) == "/Users/you/Library/LaunchAgents/dev.brandino.glide.host.plist", "launchctl print: the job's plist path")
+    check(HostInstance.launchctlPath("gui/501/x = {\n\tstate = running\n}") == nil, "launchctl print without a path (a login item from the app bundle)")
+
     let v = "0.3.0 (abc1234)", token = HostInstance.versionToken(v)
     let old = HostInstance.Seen.host(.init(version: "0.2.0", agent: true, path: app))
     let new = HostInstance.Seen.host(.init(version: token, agent: true, path: app))
@@ -120,7 +145,7 @@ func configFileTests() throws {
     check(threw.map { if case .undecodable = $0 { return true } else { return false } } ?? false, "undecodable file -> update throws")
     check(threw?.description.contains("listen") == true, "the error names the bad key (\(threw?.description ?? "-"))")
     check(String(decoding: try Data(contentsOf: url), as: UTF8.self) == bad, "undecodable file left byte for byte (paired viewer kept)")
-    check(!FileManager.default.fileExists(atPath: url.appendingPathExtension("tmp").path), "no temporary file left behind")
+    check(try FileManager.default.contentsOfDirectory(atPath: dir.path).allSatisfy { !$0.hasPrefix(".host.json.") && !$0.hasSuffix(".tmp") }, "no temporary file left behind")
 
     try Data("not json".utf8).write(to: url)
     check((try? ConfigFile.update(url, defaults: { Config() }) { $0.connect = "x" }) == nil, "invalid JSON -> refused")
@@ -143,4 +168,204 @@ func configFileTests() throws {
     let sub = dir.appendingPathComponent("folder.json", isDirectory: true)
     try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
     check((try? ConfigFile.update(sub, defaults: { Config() }) { $0.connect = "x" }) == nil, "a folder in the file's place -> refused")
+    try FileManager.default.removeItem(at: sub)
+
+    try configUnknownKeyTests(dir)
+    try configNullKeyTests(dir)
+    try configModeTests(dir)
+    try configPrivacyTests(dir)
+    try configLockTests(dir)
+}
+
+/// A key the config knows that is `null` in the file is not "unknown": a later change to it is written.
+private func configNullKeyTests(_ dir: URL) throws {
+    print("config file: null known keys:")
+    let host = dir.appendingPathComponent("host-null.json")
+    try Data(#"{"connect": null, "listen": true, "future": 1}"#.utf8).write(to: host)
+    try ConfigFile.update(host, defaults: { HostConfig() }) { $0.connect = "pc" }
+    var h = try JSONSerialization.jsonObject(with: try Data(contentsOf: host)) as? [String: Any] ?? [:]
+    check(h["connect"] as? String == "pc" && h["future"] as? Int == 1, "host.json: {connect: null} then connect = pc writes pc (\(h["connect"] ?? "-"))")
+    try ConfigFile.update(host, defaults: { HostConfig() }) { $0.listen = nil }
+    h = try JSONSerialization.jsonObject(with: try Data(contentsOf: host)) as? [String: Any] ?? [:]
+    check(h["listen"] == nil && h["connect"] as? String == "pc", "host.json: a known key set to nil is removed")
+    // A type without ConfigKeys: the change still wins over the stale null.
+    struct Plain: Codable { var connect: String?; var listen: Bool? }
+    let plain = dir.appendingPathComponent("plain-null.json")
+    try Data(#"{"connect": null, "listen": true}"#.utf8).write(to: plain)
+    try ConfigFile.update(plain, defaults: { Plain() }) { $0.connect = "pc" }
+    let p = try ConfigFile.read(Plain.self, from: plain)
+    check(p?.connect == "pc" && p?.listen == true, "any config: {connect: null} then connect = pc writes pc")
+    let fields = Set(Mirror(reflecting: HostConfig()).children.compactMap(\.label))
+    check(fields == HostConfig.knownKeys, "HostConfig.knownKeys lists every field (missing: \(fields.subtracting(HostConfig.knownKeys).sorted()))")
+    let vfields = Set(Mirror(reflecting: ViewerConfig()).children.compactMap(\.label))
+    check(vfields == ViewerConfig.knownKeys, "ViewerConfig.knownKeys lists every field")
+}
+
+/// Folder and files that hold keys and pairings: private, owned by this user, never created
+/// through a dangling symlink.
+private func configPrivacyTests(_ dir: URL) throws {
+    print("config file: folder and file privacy:")
+    let fm = FileManager.default
+    func mode(_ p: String) -> Int { var st = stat(); return lstat(p, &st) == 0 ? Int(st.st_mode & 0o777) : -1 }
+    let folder = dir.appendingPathComponent("private", isDirectory: true)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    chmod(folder.path, 0o755)
+    try ConfigFile.secureDirectory(folder)
+    check(mode(folder.path) == 0o700, "a 0755 config folder becomes 0700")
+    try ConfigFile.secureDirectory(folder.appendingPathComponent("missing"))
+    check(true, "a missing folder is fine (created later)")
+    let notDir = folder.appendingPathComponent("file")
+    try Data().write(to: notDir)
+    check((try? ConfigFile.secureDirectory(notDir)) == nil, "a file in the folder's place is refused")
+    // Owned by someone else: /var/root's parent can't be used, /usr/bin stands in (root-owned).
+    check((try? ConfigFile.secureDirectory(URL(fileURLWithPath: "/usr/bin"))) == nil, "a folder owned by another user is refused")
+
+    let loose = folder.appendingPathComponent("host.json")
+    try Data("{}".utf8).write(to: loose)
+    chmod(loose.path, 0o644)
+    check(ConfigFile.tighten(loose) && mode(loose.path) == 0o600, "a 0644 file an older build wrote becomes 0600")
+    check(!ConfigFile.tighten(loose), "a 0600 file is left alone")
+    let target = folder.appendingPathComponent("target")
+    try Data().write(to: target)
+    chmod(target.path, 0o644)
+    let link = folder.appendingPathComponent("link")
+    try fm.createSymbolicLink(at: link, withDestinationURL: target)
+    check(!ConfigFile.tighten(link) && mode(target.path) == 0o644, "tighten never follows a symlink")
+    check(!ConfigFile.tighten(folder.appendingPathComponent("nothing")), "a missing file is left alone")
+
+    // A dangling symlink where the key should be: an error, not endless retries.
+    let dangling = folder.appendingPathComponent("viewer-key")
+    try fm.createSymbolicLink(atPath: dangling.path, withDestinationPath: folder.appendingPathComponent("gone").path)
+    check(ConfigFile.entryExists(dangling) && !fm.fileExists(atPath: dangling.path), "entryExists sees a dangling symlink")
+    var threw = false
+    do { _ = try ViewerIdentity.loadOrCreate(at: dangling) } catch { threw = true }
+    check(threw && !fm.fileExists(atPath: folder.appendingPathComponent("gone").path), "a dangling key symlink -> error; nothing created through it")
+    check(try !ConfigFile.writeAtomically(Data("k".utf8), to: dangling, replace: false), "a new key is never published over a dangling symlink")
+}
+
+/// Keys a newer release wrote survive a change made by this one (a downgrade, or the CLI of
+/// another version), and a known key set to nil really goes away.
+private func configUnknownKeyTests(_ dir: URL) throws {
+    print("config file: unknown keys:")
+    struct Config: Codable, Equatable { var connect: String?; var listen: Bool?; var rate: Double? }
+    let url = dir.appendingPathComponent("unknown.json")
+    let doc = #"{"connect": "pc", "listen": false, "rate": 59.94, "futureKey": 1, "futureBig": 18446744073709551615, "futureNested": {"a": [1, 2.5, "x/y", null, true]}, "futureNull": null}"#
+    try Data(doc.utf8).write(to: url)
+    try ConfigFile.update(url, defaults: { Config() }) { $0.connect = nil; $0.listen = true }
+    let obj = try JSONSerialization.jsonObject(with: try Data(contentsOf: url)) as? [String: Any] ?? [:]
+    check((obj["futureKey"] as? NSNumber)?.intValue == 1, "unknown integer key kept")
+    check((obj["futureBig"] as? NSNumber)?.uint64Value == UInt64.max, "unknown UInt64 key kept exactly")
+    let nested = (obj["futureNested"] as? [String: Any])?["a"] as? [Any]
+    check(nested?.count == 5 && (nested?[1] as? NSNumber)?.doubleValue == 2.5 && nested?[2] as? String == "x/y" && nested?[3] is NSNull,
+          "unknown nested object kept as it was")
+    check(obj.keys.contains("futureNull"), "unknown null key kept")
+    check(obj["connect"] == nil, "a known key set to nil is removed, not kept as unknown")
+    check((obj["listen"] as? Bool) == true, "the change itself is written")
+    let text = String(decoding: try Data(contentsOf: url), as: UTF8.self)
+    check(text.contains("59.94") && !text.contains("59.939"), "numbers keep their short form")
+    // Changing it again keeps them again (and doesn't duplicate anything).
+    try ConfigFile.update(url, defaults: { Config() }) { $0.listen = false }
+    let again = try JSONSerialization.jsonObject(with: try Data(contentsOf: url)) as? [String: Any] ?? [:]
+    check(Set(again.keys) == ["listen", "rate", "futureKey", "futureBig", "futureNested", "futureNull"], "a second change keeps the same keys (\(again.keys.sorted()))")
+
+    // The real files: host.json and viewer.json.
+    let host = dir.appendingPathComponent("host-unknown.json")
+    try Data(#"{"connect": "pc", "pairedViewers": [], "future": {"x": 1}}"#.utf8).write(to: host)
+    try ConfigFile.update(host, defaults: { HostConfig() }) { $0.listen = false }
+    let h = try JSONSerialization.jsonObject(with: try Data(contentsOf: host)) as? [String: Any] ?? [:]
+    check(h["future"] != nil && h["connect"] as? String == "pc" && h["listen"] as? Bool == false, "host.json: unknown key kept through a change")
+    let viewer = dir.appendingPathComponent("viewer-unknown.json")
+    try Data(#"{"connections": [], "pinnedHosts": {}, "futureViewerKey": "v"}"#.utf8).write(to: viewer)
+    try ConfigFile.update(viewer, defaults: { ViewerConfig() }) { $0.startFullScreen = true }
+    let v = try JSONSerialization.jsonObject(with: try Data(contentsOf: viewer)) as? [String: Any] ?? [:]
+    check(v["futureViewerKey"] as? String == "v" && v["startFullScreen"] as? Bool == true, "viewer.json: unknown key kept through a change")
+}
+
+/// Config and key files are 0600 from the moment they exist, under any umask, and no temporary
+/// file is left behind.
+private func configModeTests(_ dir: URL) throws {
+    print("config file: modes:")
+    struct Config: Codable { var n: Int }
+    let sub = dir.appendingPathComponent("modes", isDirectory: true)
+    try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+    let old = umask(0o022)
+    defer { umask(old) }
+    let url = sub.appendingPathComponent("host.json")
+    func mode(_ u: URL) -> Int { (try? FileManager.default.attributesOfItem(atPath: u.path)[.posixPermissions] as? NSNumber)??.intValue ?? -1 }
+    // Watch the folder while writing: every file seen, temporary or final, must be 0600.
+    let stop = AtomicFlag()
+    var loose: [String] = []
+    let watcher = Thread {
+        while !stop.isSet {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: sub.path)) ?? [] {
+                var st = stat()
+                if lstat(sub.appendingPathComponent(name).path, &st) == 0, st.st_size > 0, st.st_mode & 0o077 != 0 { loose.append(name) }
+            }
+        }
+    }
+    watcher.start()
+    for i in 0..<300 { try ConfigFile.update(url, defaults: { Config(n: 0) }) { $0.n = i } }
+    stop.set()
+    while !watcher.isFinished { usleep(1000) }
+    check(loose.isEmpty, "no config file is ever readable by others while written (\(Set(loose).sorted()))")
+    check(mode(url) == 0o600, "host.json is 0600")
+    let left = try FileManager.default.contentsOfDirectory(atPath: sub.path).sorted()
+    check(left == ["host.json", "host.json.lock"], "no temporary file left behind (\(left))")
+    check(mode(sub.appendingPathComponent("host.json.lock")) == 0o600, "the lock file is 0600")
+
+    let key = sub.appendingPathComponent("key")
+    check(try ConfigFile.writeAtomically(Data("one".utf8), to: key, replace: false), "a key file is created")
+    check(try !ConfigFile.writeAtomically(Data("two".utf8), to: key, replace: false), "an existing key file is never replaced")
+    check(String(decoding: try Data(contentsOf: key), as: UTF8.self) == "one" && mode(key) == 0o600, "the first key stays, mode 0600")
+}
+
+/// Concurrent read-modify-writes lose nothing: threads in this process and other processes
+/// (the app and the CLI both write host.json).
+private func configLockTests(_ dir: URL) throws {
+    print("config file: locking:")
+    let url = dir.appendingPathComponent("counter.json")
+    try ConfigFile.write(LockCounter(), to: url)
+    let threads = 8, perThread = 40
+    DispatchQueue.concurrentPerform(iterations: threads) { t in
+        for _ in 0..<perThread { _ = try? ConfigFile.update(url, defaults: { LockCounter() }) { $0.count += 1; $0.marks.append("t\(t)") } }
+    }
+    var c = try ConfigFile.read(LockCounter.self, from: url)
+    check(c?.count == threads * perThread && c?.marks.count == threads * perThread, "threads: \(threads * perThread) updates, none lost (\(c?.count ?? -1))")
+
+    let procs = 4, perProc = 25
+    let me = URL(fileURLWithPath: CommandLine.arguments[0])
+    var running: [Process] = []
+    for p in 0..<procs {
+        let pr = Process()
+        pr.executableURL = me
+        pr.arguments = ["--config-lock-worker", url.path, "\(perProc)", "p\(p)"]
+        try pr.run()
+        running.append(pr)
+    }
+    // This process writes at the same time.
+    for _ in 0..<perProc { try ConfigFile.update(url, defaults: { LockCounter() }) { $0.count += 1; $0.marks.append("main") } }
+    running.forEach { $0.waitUntilExit() }
+    check(running.allSatisfy { $0.terminationStatus == 0 }, "worker processes finished")
+    c = try ConfigFile.read(LockCounter.self, from: url)
+    let want = threads * perThread + (procs + 1) * perProc
+    check(c?.count == want && c?.marks.count == want, "processes: \((procs + 1) * perProc) more updates from \(procs + 1) processes, none lost (\(c?.count ?? -1) of \(want))")
+}
+
+struct LockCounter: Codable { var count = 0; var marks: [String] = [] }
+
+/// `glide-selftest --config-lock-worker FILE N TAG`: N locked increments (configLockTests).
+func runConfigLockWorker(_ args: [String]) -> Never {
+    guard args.count == 3, let n = Int(args[1]) else { exit(2) }
+    let url = URL(fileURLWithPath: args[0])
+    for _ in 0..<n {
+        do { try ConfigFile.update(url, defaults: { LockCounter() }) { $0.count += 1; $0.marks.append(args[2]) } } catch { print("worker: \(error)"); exit(1) }
+    }
+    exit(0)
+}
+
+final class AtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    func set() { lock.lock(); value = true; lock.unlock() }
 }

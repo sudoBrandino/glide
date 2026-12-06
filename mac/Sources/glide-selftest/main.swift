@@ -475,6 +475,7 @@ func trackerChecks() {
 }
 
 if CommandLine.arguments.dropFirst().first == "--file-host" { runFileHost(Array(CommandLine.arguments.dropFirst(2))) }
+if CommandLine.arguments.dropFirst().first == "--config-lock-worker" { runConfigLockWorker(Array(CommandLine.arguments.dropFirst(2))) }
 /// PROTOCOL.md §3.4 reference bytes and the docs/LATENCY.md block code (the Rust viewer and
 /// tools/mock_host.py --selftest check the same vectors).
 func latencyTests() throws {

@@ -16,12 +16,8 @@ enum ViewerStore {
     static func update(_ change: (inout ViewerConfig) -> Void) -> Error? {
         do {
             try ViewerPaths.ensureDirectory()
-            // Several glide-viewer processes share viewer.json: hold an exclusive lock on a
-            // sidecar file across the whole read-modify-write so no update (a new pin) is lost.
-            let lockPath = ViewerPaths.config.path + ".lock"
-            let fd = open(lockPath, O_RDWR | O_CREAT, 0o600)
-            if fd >= 0 { _ = flock(fd, LOCK_EX) }
-            defer { if fd >= 0 { _ = flock(fd, LOCK_UN); _ = Darwin.close(fd) } }
+            // Several glide-viewer processes share viewer.json: ConfigFile.update holds a lock
+            // (viewer.json.lock) across the whole read-modify-write, so no update (a new pin) is lost.
             _ = try ConfigFile.update(ViewerPaths.config, defaults: { ViewerConfig() }) { c in change(&c) }
             return nil
         } catch {
