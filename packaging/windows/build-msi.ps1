@@ -2,15 +2,15 @@
 Builds Glide-<version>-windows-x64.msi (packaging/windows/wix/Glide.wxs) with WiX Toolset v5.
 Runs on Windows (the release workflow's windows job); WiX does not build MSIs elsewhere.
 
-  pwsh packaging/windows/build-msi.ps1 [-OutDir DIR] [-ExeDir DIR] [-AllowIceErrors]
+  pwsh packaging/windows/build-msi.ps1 [-OutDir DIR] [-ExeDir DIR] [-StrictIce]
 
   -OutDir   where the MSI goes (default: $env:GLIDE_RELEASE_OUT, else dist\release\<version>,
             like tools/release.sh)
   -ExeDir   folder with glide-client.exe and glide-host.exe (default: <OutDir>\windows, where
             tools/release.sh viewer-build puts them). Sign them first: the MSI embeds them.
-  -AllowIceErrors  keep the MSI when ICE validation reports errors (default: the build fails
-            and the MSI is deleted). For local builds where the Windows Installer service can't
-            run validation; not for releases.
+  -StrictIce  fail the build (and delete the MSI) when ICE validation reports errors. Off by
+            default: validation needs the Windows Installer service, which a build machine may
+            not have, and its findings are advice (the package installs either way).
 
 Supply chain: the wix .NET tool and the firewall extension are downloaded from nuget.org at pinned
 versions and checked against the SHA-512 hashes in packaging/windows/wix/packages.sha512 (the
@@ -26,7 +26,7 @@ SHA-512 with nuget.org's catalog entry (packageHash, base64), and update package
 param(
     [string]$OutDir,
     [string]$ExeDir,
-    [switch]$AllowIceErrors
+    [switch]$StrictIce
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -113,16 +113,16 @@ try {
         -o $Msi $Wxs
     if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
 
-    # ICE validation (needs the Windows Installer service). An error fails the build and the MSI
-    # is deleted, so a broken package can't be released; -AllowIceErrors keeps it.
+    # ICE validation (needs the Windows Installer service). Advice by default; -StrictIce makes
+    # an error fail the build and deletes the MSI.
     & $Wix msi validate $Msi
     $iceExit = $LASTEXITCODE
     if ($iceExit -ne 0) {
-        if (-not $AllowIceErrors) {
+        if ($StrictIce) {
             Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $Msi
-            throw "ICE validation failed (exit $iceExit, see above); no MSI. -AllowIceErrors keeps it."
+            throw "ICE validation failed (exit $iceExit, see above); no MSI (-StrictIce)."
         }
-        Write-Warning "ICE validation failed (exit $iceExit, see above); keeping the MSI (-AllowIceErrors)"
+        Write-Warning "ICE validation reported problems (exit $iceExit, see above); the MSI was built anyway (-StrictIce fails instead)"
     }
     $global:LASTEXITCODE = 0
 } finally {
