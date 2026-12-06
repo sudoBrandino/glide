@@ -90,9 +90,10 @@ impl LogBudget {
     pub fn admit(&mut self, peer: IpAddr, now: Instant) -> (bool, Option<String>) {
         let summary = self.flush(now);
         self.start.get_or_insert(now);
-        let n = self.logged.entry(peer).or_insert(0);
-        if *n < self.per_key && self.logged_total < self.total {
-            *n += 1;
+        // Only admitted lines create an entry, so `logged` holds at most `total` addresses.
+        let n = self.logged.get(&peer).copied().unwrap_or(0);
+        if n < self.per_key && self.logged_total < self.total {
+            self.logged.insert(peer, n + 1);
             self.logged_total += 1;
             return (true, summary);
         }
@@ -935,8 +936,16 @@ mod tests {
         for i in 0..100u8 {
             lb.admit(IpAddr::from([10, 1, 0, i]), t0);
         }
+        assert!(lb.logged.is_empty(), "refused lines don't create entries");
         let s = lb.flush(t0 + Duration::from_secs(60)).unwrap();
         assert!(s.starts_with("100 more") && s.ends_with("96 from other addresses"), "{s}");
+        // With the total spent, new addresses don't grow the per-address map.
+        let mut lb = LogBudget::new(Duration::from_secs(60), 6, 2);
+        for i in 0..1000u16 {
+            lb.admit(IpAddr::from([0xfd00, 0, 0, 0, 0, 0, 0, i]), t0);
+        }
+        assert_eq!(lb.logged.len(), 2);
+        assert!(lb.suppressed.len() <= 64);
     }
 
     /// Sends ClientPreamble + msg1 with ephemeral `e` and reads until the host closes.
