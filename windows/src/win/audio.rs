@@ -16,8 +16,7 @@ use crate::audio::{JitterBuffer, JitterParams};
 use crate::net::ClockSync;
 use crate::protocol::{AudioConfig, AUDIO_CODEC_PCM_S16};
 use crate::util::{json_opt, json_str, now_us, percentile};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -57,26 +56,35 @@ struct RunStats {
     padding_ms: Vec<f64>,
 }
 
+struct Control {
+    /// Some((rate, channels)) while the host is sending PCM.
+    format: Option<(u32, u16)>,
+    generation: u64,
+    muted: bool,
+    quit: bool,
+}
+
+impl Control {
+    fn active(&self) -> Option<(u32, u16)> {
+        if self.muted { None } else { self.format }
+    }
+}
+
 struct Inner {
     jb: Mutex<JitterBuffer>,
-    /// Some((rate, channels)) while the host is sending PCM.
-    format: Mutex<Option<(u32, u16)>>,
-    generation: AtomicU64,
-    muted: AtomicBool,
-    quit: AtomicBool,
+    control: Mutex<Control>,
+    wake: Condvar,
     clock: Mutex<Option<Arc<Mutex<ClockSync>>>>,
     status: Mutex<AudioStatus>,
-    run_stats: Mutex<RunStats>,
+    /// Populated only in `--audio-selftest` mode so production sessions do zero stats locking/allocation.
+    run_stats: Option<Mutex<RunStats>>,
     buffer_ms: f64,
     fill_ms: f64,
 }
 
 impl Inner {
     fn active(&self) -> Option<(u32, u16)> {
-        if self.muted.load(Ordering::Relaxed) {
-            return None;
-        }
-        *self.format.lock().unwrap()
+        self.control.lock().unwrap().active()
     }
 }
 
@@ -89,6 +97,10 @@ pub struct Audio {
 impl Audio {
     /// Spawns the audio thread (idle until an AudioConfig arrives).
     pub fn start() -> Audio {
+        Self::start_with_stats(false)
+    }
+
+    fn start_with_stats(collect_stats: bool) -> Audio {
         let buffer_ms = std::env::var("GLIDE_AUDIO_BUFFER_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(20.0).clamp(3.0, 200.0);
         let fill_ms = std::env::var("GLIDE_AUDIO_FILL_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0).clamp(2.0, 500.0);
         let mut params = JitterParams::default();
@@ -98,13 +110,11 @@ impl Audio {
         }
         let inner = Arc::new(Inner {
             jb: Mutex::new(JitterBuffer::new(48_000, 2, params)),
-            format: Mutex::new(None),
-            generation: AtomicU64::new(0),
-            muted: AtomicBool::new(false),
-            quit: AtomicBool::new(false),
+            control: Mutex::new(Control { format: None, generation: 0, muted: false, quit: false }),
+            wake: Condvar::new(),
             clock: Mutex::new(None),
             status: Mutex::new(AudioStatus::default()),
-            run_stats: Mutex::new(RunStats::default()),
+            run_stats: collect_stats.then(|| Mutex::new(RunStats::default())),
             buffer_ms,
             fill_ms,
         });
@@ -118,9 +128,11 @@ impl Audio {
     }
 
     pub fn on_disconnected(&self) {
-        *self.inner.format.lock().unwrap() = None;
         *self.inner.clock.lock().unwrap() = None;
-        self.inner.generation.fetch_add(1, Ordering::Relaxed);
+        let mut ctl = self.inner.control.lock().unwrap();
+        ctl.format = None;
+        ctl.generation = ctl.generation.wrapping_add(1);
+        self.inner.wake.notify_all();
     }
 
     /// AudioConfig: a new stream (flush), or codec 0 = no audio from this host.
@@ -137,8 +149,10 @@ impl Audio {
         if let Some((r, ch)) = fmt {
             self.inner.jb.lock().unwrap().reset(r, ch as usize);
         }
-        *self.inner.format.lock().unwrap() = fmt;
-        self.inner.generation.fetch_add(1, Ordering::Relaxed);
+        let mut ctl = self.inner.control.lock().unwrap();
+        ctl.format = fmt;
+        ctl.generation = ctl.generation.wrapping_add(1);
+        self.inner.wake.notify_all();
     }
 
     pub fn on_frame(&self, seq: u32, capture_time_us: u64, data: &[u8]) {
@@ -148,18 +162,20 @@ impl Audio {
     }
 
     pub fn muted(&self) -> bool {
-        self.inner.muted.load(Ordering::Relaxed)
+        self.inner.control.lock().unwrap().muted
     }
 
     /// Returns the new muted state. The caller tells the host (AudioEnable).
     pub fn set_muted(&self, m: bool) -> bool {
-        self.inner.muted.store(m, Ordering::Relaxed);
         if m {
             // Unmuting starts fresh: the host re-sends AudioConfig, which resets the buffer.
             let mut jb = self.inner.jb.lock().unwrap();
             let (r, c) = (jb.rate(), jb.channels());
             jb.reset(r, c);
         }
+        let mut ctl = self.inner.control.lock().unwrap();
+        ctl.muted = m;
+        self.inner.wake.notify_all();
         m
     }
 
@@ -169,11 +185,14 @@ impl Audio {
 
     /// Short title-bar text, e.g. "audio 58 ms", "audio muted", or "" when there is no stream.
     pub fn status_text(&self) -> String {
-        if self.muted() {
-            return "audio muted".into();
-        }
-        if self.inner.format.lock().unwrap().is_none() {
-            return String::new();
+        {
+            let ctl = self.inner.control.lock().unwrap();
+            if ctl.muted {
+                return "audio muted".into();
+            }
+            if ctl.format.is_none() {
+                return String::new();
+            }
         }
         let s = self.status();
         if let Some(e) = &s.error {
@@ -190,7 +209,9 @@ impl Audio {
     }
 
     pub fn shutdown(&self) {
-        self.inner.quit.store(true, Ordering::Relaxed);
+        let mut ctl = self.inner.control.lock().unwrap();
+        ctl.quit = true;
+        self.inner.wake.notify_all();
     }
 }
 
@@ -368,11 +389,14 @@ fn render_loop(inner: &Inner, e: &IMMDeviceEnumerator, dev: &Device, gen: u64) -
     let mut started = false;
     loop {
         let woke = unsafe { WaitForSingleObject(dev.event, 100) } == WAIT_OBJECT_0;
-        if inner.quit.load(Ordering::Relaxed) || inner.active().is_none() {
-            return Stop::Inactive;
-        }
-        if inner.generation.load(Ordering::Relaxed) != gen && inner.active() != Some((dev.rate, dev.channels)) {
-            return Stop::FormatChanged;
+        {
+            let ctl = inner.control.lock().unwrap();
+            if ctl.quit || ctl.active().is_none() {
+                return Stop::Inactive;
+            }
+            if ctl.generation != gen && ctl.active() != Some((dev.rate, dev.channels)) {
+                return Stop::FormatChanged;
+            }
         }
         if last_check.elapsed() >= Duration::from_secs(1) {
             last_check = Instant::now();
@@ -383,15 +407,17 @@ fn render_loop(inner: &Inner, e: &IMMDeviceEnumerator, dev: &Device, gen: u64) -
             }
         }
         if woke {
-            let now = now_us();
-            let mut rs = inner.run_stats.lock().unwrap();
-            rs.events += 1;
-            if let Some(l) = last_event {
-                if rs.event_gaps_ms.len() < 100_000 {
-                    rs.event_gaps_ms.push((now - l) as f64 / 1000.0);
+            if let Some(rs_mu) = &inner.run_stats {
+                let now = now_us();
+                let mut rs = rs_mu.lock().unwrap();
+                rs.events += 1;
+                if let Some(l) = last_event {
+                    if rs.event_gaps_ms.len() < 100_000 {
+                        rs.event_gaps_ms.push((now - l) as f64 / 1000.0);
+                    }
                 }
+                last_event = Some(now);
             }
-            last_event = Some(now);
         }
         let padding = match unsafe { dev.client.GetCurrentPadding() } {
             Ok(p) => p,
@@ -421,8 +447,8 @@ fn render_loop(inner: &Inner, e: &IMMDeviceEnumerator, dev: &Device, gen: u64) -
             (jb.is_playing(), ts)
         };
         let queued_ms = padding as f64 * 1000.0 / dev.rate as f64;
-        {
-            let mut rs = inner.run_stats.lock().unwrap();
+        if let Some(rs_mu) = &inner.run_stats {
+            let mut rs = rs_mu.lock().unwrap();
             if rs.padding_ms.len() < 100_000 {
                 rs.padding_ms.push(queued_ms);
             }
@@ -458,8 +484,14 @@ fn render_loop(inner: &Inner, e: &IMMDeviceEnumerator, dev: &Device, gen: u64) -
 
 fn sleep_while(inner: &Inner, d: Duration, gen: u64) {
     let end = Instant::now() + d;
-    while Instant::now() < end && !inner.quit.load(Ordering::Relaxed) && inner.generation.load(Ordering::Relaxed) == gen {
-        std::thread::sleep(Duration::from_millis(20));
+    let mut ctl = inner.control.lock().unwrap();
+    while !ctl.quit && ctl.generation == gen && ctl.active().is_some() {
+        let Some(rem) = end.checked_duration_since(Instant::now()) else { break };
+        let (guard, res) = inner.wake.wait_timeout(ctl, rem).unwrap();
+        ctl = guard;
+        if res.timed_out() {
+            break;
+        }
     }
 }
 
@@ -470,12 +502,20 @@ fn audio_thread(inner: Arc<Inner>) {
     let mut task = 0u32;
     let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.ok();
     let mut enumr: Option<IMMDeviceEnumerator> = None;
-    while !inner.quit.load(Ordering::Relaxed) {
-        let Some((rate, ch)) = inner.active() else {
-            std::thread::sleep(Duration::from_millis(20));
-            continue;
+    loop {
+        let next = {
+            let mut ctl = inner.control.lock().unwrap();
+            loop {
+                if ctl.quit {
+                    break None;
+                }
+                if let Some((rate, ch)) = ctl.active() {
+                    break Some((rate, ch, ctl.generation));
+                }
+                ctl = inner.wake.wait(ctl).unwrap();
+            }
         };
-        let gen = inner.generation.load(Ordering::Relaxed);
+        let Some((rate, ch, gen)) = next else { break };
         if enumr.is_none() {
             match enumerator() {
                 Ok(e) => enumr = Some(e),
@@ -528,7 +568,7 @@ fn audio_thread(inner: Arc<Inner>) {
                 eprintln!("audio: {msg}; reopening");
                 inner.status.lock().unwrap().error = Some(msg);
                 enumr = None;
-                std::thread::sleep(Duration::from_millis(200));
+                sleep_while(&inner, Duration::from_millis(200), gen);
             }
         }
     }
@@ -581,7 +621,7 @@ pub fn selftest_json(seconds: f64) -> String {
     }
 
     // Real path: Audio handle + thread, fed zeros at 10 ms cadence like the network would.
-    let audio = Audio::start();
+    let audio = Audio::start_with_stats(true);
     audio.on_config(&AudioConfig { codec: AUDIO_CODEC_PCM_S16, sample_rate: 48_000, channels: 2, frame_samples: 480 });
     let silence = vec![0u8; 480 * 2 * 2];
     let t0 = Instant::now();
@@ -599,7 +639,7 @@ pub fn selftest_json(seconds: f64) -> String {
         let jb = audio.inner.jb.lock().unwrap();
         (jb.stats.frames_out, jb.level_ms())
     };
-    let rs = std::mem::take(&mut *audio.inner.run_stats.lock().unwrap());
+    let rs = std::mem::take(&mut *audio.inner.run_stats.as_ref().unwrap().lock().unwrap());
     audio.shutdown();
     std::thread::sleep(Duration::from_millis(150));
     if let Some(e) = &st.error {

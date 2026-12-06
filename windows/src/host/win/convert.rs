@@ -1,5 +1,8 @@
 //! GPU scaling + BGRA → NV12 (BT.709, limited range) with the D3D11 video processor, into a small
-//! ring of NV12 textures the encoder reads (so a frame still being encoded is never overwritten).
+//! ring of NV12 textures the encoder reads. A texture is only reused once the encoder is done with
+//! it: the session calls `Encoder::reserve(MAX_IN_FLIGHT, …)` before every `convert`, so at most
+//! `RING - 1` earlier textures (the most recent ones) can still be in the encoder, never the one
+//! `convert` writes next.
 
 use windows::core::{Interface, Result};
 use windows::Win32::Foundation::RECT;
@@ -7,6 +10,8 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 const RING: usize = 3;
+/// Most inputs the encoder may hold while `convert` writes the next texture of the ring.
+pub const MAX_IN_FLIGHT: usize = RING - 1;
 
 pub struct Converter {
     vdev: ID3D11VideoDevice,

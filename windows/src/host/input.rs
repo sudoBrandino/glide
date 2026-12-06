@@ -62,38 +62,110 @@ fn reverse_table() -> &'static [Option<u16>] {
 pub const MAX_BUTTON: u8 = 4;
 
 /// Keys and buttons currently held down by the viewer, so they can all be released (ReleaseAll,
-/// disconnect) and nothing stays stuck on the PC.
+/// disconnect) and nothing stays stuck on the PC. A key or button leaves the set only once its
+/// release was actually injected: a release SendInput refused (secure desktop, UIPI) stays
+/// `pending` and is retried (`pending`) when injection works again.
 #[derive(Debug, Default)]
 pub struct Held {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
+    /// Released by the viewer (or ReleaseAll), but the release couldn't be injected yet.
+    pending_keys: BTreeSet<u16>,
+    pending_buttons: BTreeSet<u8>,
+}
+
+/// A release to inject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    Key(u16),
+    Button(u8),
 }
 
 impl Held {
-    /// Records a key event; returns false for an up of a key that isn't held (dropped).
+    /// Records a key event; returns whether to inject it (false = an up of a key that isn't
+    /// held). An up only becomes final with `released`.
     pub fn key(&mut self, usage: u16, down: bool) -> bool {
         if down {
+            self.pending_keys.remove(&usage); // held again on purpose: not a stuck release any more
             self.keys.insert(usage);
             true
         } else {
-            self.keys.remove(&usage)
+            self.keys.contains(&usage)
         }
     }
-    /// Records a button event; returns false for a duplicate down or an up of a button not held.
+    /// Records a button event; returns whether to inject it (false = a duplicate down, or an up of
+    /// a button not held). An up only becomes final with `released`.
     pub fn button(&mut self, b: u8, down: bool) -> bool {
         if down {
+            self.pending_buttons.remove(&b);
             self.buttons.insert(b)
         } else {
-            self.buttons.remove(&b)
+            self.buttons.contains(&b)
         }
     }
-    /// Everything held, cleared: (key usages, buttons) to release.
-    pub fn take_all(&mut self) -> (Vec<u16>, Vec<u8>) {
-        (std::mem::take(&mut self.keys).into_iter().collect(), std::mem::take(&mut self.buttons).into_iter().collect())
+    /// The result of injecting release `r`: done (forgotten) or pending (retried later).
+    pub fn released(&mut self, r: Release, injected: bool) {
+        match (r, injected) {
+            (Release::Key(k), true) => {
+                self.keys.remove(&k);
+                self.pending_keys.remove(&k);
+            }
+            (Release::Button(b), true) => {
+                self.buttons.remove(&b);
+                self.pending_buttons.remove(&b);
+            }
+            (Release::Key(k), false) => {
+                self.pending_keys.insert(k);
+            }
+            (Release::Button(b), false) => {
+                self.pending_buttons.insert(b);
+            }
+        }
+    }
+    /// Everything held, to release (ReleaseAll): buttons first, so a modifier still applies to the
+    /// button-up (a Ctrl-drag stays a copy).
+    pub fn all(&self) -> Vec<Release> {
+        self.buttons.iter().map(|&b| Release::Button(b)).chain(self.keys.iter().map(|&k| Release::Key(k))).collect()
+    }
+    /// Releases that couldn't be injected yet, buttons first.
+    pub fn pending(&self) -> Vec<Release> {
+        self.pending_buttons.iter().map(|&b| Release::Button(b)).chain(self.pending_keys.iter().map(|&k| Release::Key(k))).collect()
+    }
+    /// Takes over releases still pending from an earlier session: held and pending here, so they
+    /// are retried (and a new press of the same key or button cancels the retry).
+    pub fn adopt(&mut self, releases: &[Release]) {
+        for &r in releases {
+            match r {
+                Release::Key(k) => {
+                    self.keys.insert(k);
+                    self.pending_keys.insert(k);
+                }
+                Release::Button(b) => {
+                    self.buttons.insert(b);
+                    self.pending_buttons.insert(b);
+                }
+            }
+        }
+    }
+    pub fn has_pending(&self) -> bool {
+        !self.pending_keys.is_empty() || !self.pending_buttons.is_empty()
     }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
     }
+}
+
+/// For the log: "left button, key 0xE1".
+pub fn describe(releases: &[Release]) -> String {
+    const BUTTONS: [&str; 5] = ["left button", "right button", "middle button", "back button", "forward button"];
+    releases
+        .iter()
+        .map(|r| match *r {
+            Release::Button(b) => BUTTONS.get(b as usize).map_or_else(|| format!("button {b}"), |s| s.to_string()),
+            Release::Key(k) => format!("key {k:#04X}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Accumulates fractional wheel notches; emits whole Windows wheel units (1/120 notch).
@@ -215,12 +287,60 @@ mod tests {
         assert!(h.key(0xE1, true));
         assert!(!h.key(0x05, false), "up without down is dropped");
         assert!(h.key(0x04, false));
+        h.released(Release::Key(0x04), true);
+        assert!(!h.key(0x04, false), "released");
         assert!(h.button(0, true));
         assert!(!h.button(0, true));
         assert!(h.button(4, true));
-        assert_eq!(h.take_all(), (vec![0xE1], vec![0, 4]));
-        assert!(h.is_empty());
+        assert_eq!(h.all(), vec![Release::Button(0), Release::Button(4), Release::Key(0xE1)], "buttons before keys");
+        for r in h.all() {
+            h.released(r, true);
+        }
+        assert!(h.is_empty() && !h.has_pending());
         assert!(!h.button(0, false));
+    }
+
+    #[test]
+    fn refused_release_stays_held_and_pending() {
+        let mut h = Held::default();
+        h.key(0xE0, true);
+        h.button(0, true);
+        // Key-up refused (secure desktop): still held, retried later.
+        assert!(h.key(0xE0, false));
+        h.released(Release::Key(0xE0), false);
+        assert!(!h.is_empty());
+        assert_eq!(h.pending(), vec![Release::Key(0xE0)]);
+        // ReleaseAll where only the first release (the button) got through.
+        let all = h.all();
+        assert_eq!(all, vec![Release::Button(0), Release::Key(0xE0)]);
+        h.released(all[0], true);
+        h.released(all[1], false);
+        assert_eq!(h.pending(), vec![Release::Key(0xE0)]);
+        // Injection works again: the retry clears it.
+        h.released(Release::Key(0xE0), true);
+        assert!(h.is_empty() && !h.has_pending());
+        // Pressed again before the retry: held on purpose, no longer pending.
+        h.key(0x04, true);
+        h.released(Release::Key(0x04), false);
+        h.key(0x04, true);
+        assert!(!h.has_pending());
+    }
+
+    #[test]
+    fn adopted_releases_are_held_and_pending() {
+        let mut h = Held::default();
+        h.adopt(&[Release::Key(0xE1), Release::Button(0), Release::Key(0x04)]);
+        assert_eq!(h.pending(), vec![Release::Button(0), Release::Key(0x04), Release::Key(0xE1)]);
+        assert_eq!(describe(&h.pending()), "left button, key 0x04, key 0xE1");
+        // The new viewer presses one of them: held on purpose, no longer a stuck release.
+        h.key(0xE1, true);
+        assert_eq!(h.pending(), vec![Release::Button(0), Release::Key(0x04)]);
+        assert!(h.key(0xE1, false), "its up is injected as usual");
+        h.released(Release::Button(0), true);
+        h.released(Release::Key(0x04), true);
+        h.released(Release::Key(0xE1), true);
+        assert!(h.is_empty() && !h.has_pending());
+        assert_eq!(describe(&[Release::Button(7)]), "button 7");
     }
 
     #[test]

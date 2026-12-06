@@ -67,6 +67,11 @@ impl crate::cloud::host::HostUi for CloudPrompt {
         }
     }
 
+    fn session_changed(&self) {
+        // The tray's "NAME (email) is connected" tooltip/notification (no timer polls for it).
+        super::tray::refresh();
+    }
+
     fn notice(&self, text: &str) {
         log(text);
     }

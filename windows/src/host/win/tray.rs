@@ -1,9 +1,17 @@
 //! The host's notification-area icon (own hidden window and message loop on a dedicated thread):
 //! right click → "Pair New Mac…" (the label the Mac viewer tells users to look for), "Paired
 //! Macs" ▸ name ▸ Remove…, "Open config file", "Quit Glide Host". Left click opens the menu too.
+//!
+//! No timer: the menu is built when it opens, and the managed-session tooltip is refreshed when
+//! the cloud agent reports a session change (`refresh`, from `HostUi::session_changed`).
+//! Modal loops (the menu, "Remove …?", ShellExecute) dispatch our messages re-entrantly, so the
+//! state is never borrowed across them, and handlers use `try_borrow*` (a refresh that finds the
+//! state busy is redone afterwards).
 
 use crate::host::log;
 use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,17 +43,17 @@ pub struct TrayActions {
 }
 
 const WM_TRAY: u32 = WM_APP + 1;
+/// Posted by `refresh`: recompute the tooltip.
+const WM_REFRESH: u32 = WM_APP + 2;
 const ID_PAIR: usize = 1;
 const ID_CONFIG: usize = 2;
 const ID_QUIT: usize = 3;
 const ID_END_SESSION: usize = 4;
-/// Refreshes the tooltip (the managed session indicator).
-const TIP_TIMER: usize = 1;
 const DEFAULT_TIP: &str = "Glide Host — this PC can be controlled from a paired Mac";
 const ID_UNPAIR_BASE: usize = 100;
 
 struct State {
-    actions: TrayActions,
+    actions: Rc<TrayActions>,
     keys: Vec<(String, String)>,
     icon: HICON,
     tip: String,
@@ -53,6 +61,21 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// The tray window (0 = not created yet), for `refresh` from other threads.
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// A tooltip refresh found the state busy (inside a modal loop): redo it afterwards.
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Recomputes the tray tooltip (managed session started or ended). Any thread; returns at once.
+pub fn refresh() {
+    let h = TRAY_HWND.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut std::ffi::c_void)), WM_REFRESH, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -105,14 +128,16 @@ pub fn start(actions: TrayActions) {
         };
         let size = GetSystemMetrics(SM_CXSMICON);
         let icon = crate::win::prompt::app_icon(size).or_else(|| LoadIconW(None, IDI_APPLICATION).ok()).unwrap_or_default();
-        STATE.with(|s| *s.borrow_mut() = Some(State { actions, keys: Vec::new(), icon, tip: DEFAULT_TIP.into() }));
+        STATE.with(|s| *s.borrow_mut() = Some(State { actions: Rc::new(actions), keys: Vec::new(), icon, tip: DEFAULT_TIP.into() }));
         let d = icon_data(hwnd, icon);
         if Shell_NotifyIconW(NIM_ADD, &d).as_bool() {
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
         } else {
             log("tray: couldn't add the notification icon (no shell?); use the console commands");
         }
-        SetTimer(Some(hwnd), TIP_TIMER, 1000, None);
+        TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        // A managed session may have started before the tray existed.
+        update_tip(hwnd);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -134,77 +159,101 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             LRESULT(0)
         }
-        WM_TIMER if wp.0 == TIP_TIMER => {
-            // The persistent "NAME (email) is connected" indicator of a managed session (§3.2).
-            STATE.with(|s| {
-                let mut s = s.borrow_mut();
-                let Some(st) = s.as_mut() else { return };
-                let tip = match (st.actions.cloud_session)() {
-                    Some(label) => format!("Glide Host — {label}"),
-                    None => DEFAULT_TIP.to_string(),
-                };
-                if tip != st.tip {
-                    let mut d = icon_data_tip(hwnd, st.icon, &tip);
-                    if tip != DEFAULT_TIP {
-                        // Also say it once in a notification.
-                        d.uFlags |= NIF_INFO;
-                        wcopy(&mut d.szInfoTitle, "Glide Host");
-                        wcopy(&mut d.szInfo, &format!("{} — you can end the session from this icon.", tip.trim_start_matches("Glide Host — ")));
-                    }
-                    let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
-                    st.tip = tip;
-                }
-            });
+        WM_REFRESH => {
+            update_tip(hwnd);
             LRESULT(0)
         }
         WM_COMMAND => {
             let id = wp.0 & 0xFFFF;
-            STATE.with(|s| {
-                let s = s.borrow();
-                let Some(st) = s.as_ref() else { return };
-                match id {
-                    ID_END_SESSION => (st.actions.end_session)(),
-                    ID_PAIR => (st.actions.pair)(),
-                    ID_CONFIG => {
-                        let p = wide(&format!("\"{}\"", st.actions.config_path.display()));
-                        ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(p.as_ptr()), None, SW_SHOWNORMAL);
-                    }
-                    ID_QUIT => (st.actions.quit)(),
-                    n if n >= ID_UNPAIR_BASE => {
-                        if let Some((name, key)) = st.keys.get(n - ID_UNPAIR_BASE) {
-                            let text = wide(&format!(
-                                "Remove “{name}”? That Mac will have to pair again to control this PC, and its session (if any) ends."
-                            ));
-                            if MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("Glide Host"), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) == IDOK
-                            {
-                                (st.actions.unpair)(key);
-                            }
+            // Copy what's needed and let go of the state: the actions, MessageBoxW and
+            // ShellExecuteW below may run modal loops that dispatch messages back to us.
+            let Some((actions, keys)) = STATE.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().map(|st| (st.actions.clone(), st.keys.clone()))))
+            else {
+                return LRESULT(0);
+            };
+            match id {
+                ID_END_SESSION => (actions.end_session)(),
+                ID_PAIR => (actions.pair)(),
+                ID_CONFIG => {
+                    let p = wide(&format!("\"{}\"", actions.config_path.display()));
+                    ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(p.as_ptr()), None, SW_SHOWNORMAL);
+                }
+                ID_QUIT => (actions.quit)(),
+                n if n >= ID_UNPAIR_BASE => {
+                    if let Some((name, key)) = keys.get(n - ID_UNPAIR_BASE) {
+                        let text =
+                            wide(&format!("Remove “{name}”? That Mac will have to pair again to control this PC, and its session (if any) ends."));
+                        if MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("Glide Host"), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) == IDOK {
+                            (actions.unpair)(key);
                         }
                     }
-                    _ => {}
                 }
-            });
+                _ => {}
+            }
+            redo_pending_refresh(hwnd);
             LRESULT(0)
         }
         m if m == taskbar_created() && m != 0 => {
             // Explorer restarted: add the icon again.
-            STATE.with(|s| {
-                if let Some(st) = s.borrow().as_ref() {
-                    let _ = Shell_NotifyIconW(NIM_ADD, &icon_data(hwnd, st.icon));
-                }
-            });
+            if let Some(icon) = icon_of() {
+                let _ = Shell_NotifyIconW(NIM_ADD, &icon_data(hwnd, icon));
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
-            STATE.with(|s| {
-                if let Some(st) = s.borrow().as_ref() {
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd, st.icon));
-                }
-            });
+            TRAY_HWND.store(0, Ordering::SeqCst);
+            if let Some(icon) = icon_of() {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd, icon));
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn icon_of() -> Option<HICON> {
+    STATE.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().map(|st| st.icon)))
+}
+
+/// Shows the managed session indicator ("Glide Host — NAME (email) is connected") in the tooltip,
+/// and says it once in a notification when it appears.
+unsafe fn update_tip(hwnd: HWND) {
+    let Some(actions) = STATE.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().map(|st| st.actions.clone()))) else {
+        REFRESH_PENDING.store(true, Ordering::SeqCst);
+        return;
+    };
+    let tip = match (actions.cloud_session)() {
+        Some(label) => format!("Glide Host — {label}"),
+        None => DEFAULT_TIP.to_string(),
+    };
+    let changed = STATE.with(|s| match s.try_borrow_mut() {
+        Ok(mut s) => s.as_mut().and_then(|st| {
+            (st.tip != tip).then(|| {
+                st.tip = tip.clone();
+                st.icon
+            })
+        }),
+        Err(_) => {
+            REFRESH_PENDING.store(true, Ordering::SeqCst);
+            None
+        }
+    });
+    if let Some(icon) = changed {
+        let mut d = icon_data_tip(hwnd, icon, &tip);
+        if tip != DEFAULT_TIP {
+            d.uFlags |= NIF_INFO;
+            wcopy(&mut d.szInfoTitle, "Glide Host");
+            wcopy(&mut d.szInfo, &format!("{} — you can end the session from this icon.", tip.trim_start_matches("Glide Host — ")));
+        }
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
+}
+
+/// After a modal loop: redo a tooltip refresh that found the state busy.
+unsafe fn redo_pending_refresh(hwnd: HWND) {
+    if REFRESH_PENDING.swap(false, Ordering::SeqCst) {
+        let _ = PostMessageW(Some(hwnd), WM_REFRESH, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -214,9 +263,11 @@ unsafe fn show_menu(hwnd: HWND) {
         let t = wide(text);
         let _ = AppendMenuW(menu, MF_STRING | flags, id, PCWSTR(t.as_ptr()));
     };
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let Some(st) = s.as_mut() else { return };
+    // Built under a short borrow (the callbacks don't pump messages); TrackPopupMenu's modal loop
+    // runs after it is released.
+    let built = STATE.with(|s| {
+        let Ok(mut s) = s.try_borrow_mut() else { return false };
+        let Some(st) = s.as_mut() else { return false };
         if let Some(status) = (st.actions.cloud_status)() {
             add(m, 0, &status.replace('&', "&&"), MF_GRAYED);
             if let Some(label) = (st.actions.cloud_session)() {
@@ -253,7 +304,12 @@ unsafe fn show_menu(hwnd: HWND) {
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         add(m, 0, &format!("Glide Host {}", env!("CARGO_PKG_VERSION")), MF_GRAYED);
         add(m, ID_QUIT, "Quit Glide Host", MF_ENABLED);
+        true
     });
+    if !built {
+        let _ = DestroyMenu(m);
+        return;
+    }
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     // Required so the menu closes when clicking elsewhere (KB135788).
@@ -261,4 +317,5 @@ unsafe fn show_menu(hwnd: HWND) {
     let _ = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None);
     let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(m);
+    redo_pending_refresh(hwnd);
 }
