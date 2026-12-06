@@ -188,6 +188,18 @@ func clipboardTests() throws {
     check(g.changed(marker: 11) && g.shouldSend(hash: h1, marker: 11), "guard: new local content after apply sent")
     g.didApply(hash: h1, marker: 12)             // peer sends back what we sent: applied, never re-sent
     check(!g.changed(marker: 12) && !g.shouldSend(hash: h1, marker: 12), "guard: ping-pong stops")
+    check(g.changed(marker: 13) && !g.changed(marker: 13), "guard: marker consumed")
+    g.recheck()
+    check(g.changed(marker: 13), "guard: recheck reads the same marker again (empty read may be a copy in progress)")
+    g.didApply(hash: h2, marker: 14)
+    g.recheck()
+    check(!g.changed(marker: 14), "guard: recheck never echoes our own write")
+    // Privacy-aware hashes: concealed, ordinary and clear snapshots never collide.
+    let plain = ClipboardData(text: "two"), hidden = ClipboardData(text: "two", privacy: .concealed), clear = ClipboardData(privacy: .clear)
+    let hashes = Set([plain, hidden, clear].compactMap(ClipboardEchoGuard.hash))
+    check(hashes.count == 3, "hash distinguishes concealed, ordinary and clear")
+    check(PasteboardContent.concealed(.text("two")).hash == ClipboardEchoGuard.hash(hidden)
+          && PasteboardContent.clear.hash == ClipboardEchoGuard.hash(clear), "pasteboard and wire hashes agree")
 }
 
 /// NSPasteboard read/write rules on a private named pasteboard (never the user's general one).

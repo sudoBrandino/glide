@@ -27,6 +27,10 @@ final class ClipboardSync: @unchecked Sendable {
     private var echo = ClipboardEchoGuard()
     private var timer: Timer?
     private var seq: UInt32 = 0
+    /// changeCount at which the pasteboard was last read as empty. Another app's copy clears the
+    /// pasteboard and then writes it without a new changeCount, so a single empty read may be a
+    /// copy in progress: it counts as a clear only if the next poll still finds it empty.
+    private var emptyMarker: Int?
     private var stopped = false
 
     init(sessionId: Int, privacyNegotiated: Bool, syncConcealed: Bool = false, allowSend: Bool = true, allowReceive: Bool = true, send: @escaping (ClipboardData) -> Void) {
@@ -90,7 +94,10 @@ final class ClipboardSync: @unchecked Sendable {
             log(String(format: "reading the pasteboard took %.1f s (privacy alert or huge content?)", Date().timeIntervalSince(t0)))
         }
         guard let content, pb.changeCount == marker else { return }
-        if case .clear = content, !privacyNegotiated { return }
+        if case .clear = content {
+            guard emptyMarker == marker else { emptyMarker = marker; echo.recheck(); return }
+            guard privacyNegotiated else { return }
+        }
         if case let .skipped(why) = content { return log(why) }
         guard let hash = content.hash, echo.shouldSend(hash: hash, marker: marker) else { return }
         let seq = nextSeq()

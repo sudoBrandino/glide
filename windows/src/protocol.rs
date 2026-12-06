@@ -13,7 +13,9 @@ pub const CAP_HEVC_444: u32 = 1 << 1;
 pub const CAP_H264_420: u32 = 1 << 2;
 /// Bits 8+ are non-video features. Clipboard sync (§5).
 pub const CAP_CLIPBOARD: u32 = 1 << 8;
+/// Clipboard privacy metadata: concealed items and guarded clears (§5, step 4).
 pub const CAP_CLIPBOARD_PRIVACY: u32 = 1 << 16;
+/// `ClipboardCaps.formats` bit: the host accepted `CAP_CLIPBOARD_PRIVACY`.
 pub const CLIP_CAPS_PRIVACY: u32 = 1 << 2;
 /// Viewer plays PCM s16le audio (§3.2).
 pub const CAP_AUDIO_PCM: u32 = 1 << 9;

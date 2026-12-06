@@ -74,6 +74,9 @@ public struct ClipboardEchoGuard {
 
     public func owns(marker: Int) -> Bool { ownMarker == marker }
 
+    /// Look at the current marker again on the next `changed` call (the last read was not final).
+    public mutating func recheck() { lastMarker = nil }
+
     /// Called after writing received content to the local clipboard; `marker` is the OS change
     /// marker right after the write.
     public mutating func didApply(hash: UInt64?, marker: Int) {

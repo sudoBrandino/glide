@@ -21,6 +21,7 @@ public struct CodecCaps: OptionSet, Sendable {
         let layout = (rawValue >> 14) & 3
         return layout == 0 ? nil : 39 + layout
     }
+    /// Clipboard privacy metadata: concealed items and guarded clears (PROTOCOL.md §5, step 4).
     public static let clipboardPrivacy = CodecCaps(rawValue: 1 << 16)
     /// Bits 0-7: video codecs. Bits 8+: non-video features.
     public static let codecMask = CodecCaps(rawValue: 0xFF)

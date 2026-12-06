@@ -58,7 +58,7 @@ arithmetic that CryptoKit doesn't expose. Static keys + pinning + a one-time SAS
 X25519/ChaCha20-Poly1305/SHA-256/HMAC, available on both platforms.
 
 Implementations: Swift `mac/Sources/GlideCore/{Noise,Crypto,Channel}.swift`, Rust
-`windows/src/{noise,handshake,net}.rs`, Python reference `tools/glide_noise.py`. All three are
+`windows/src/{noise,handshake,net}.rs` (viewer) and `windows/src/host/auth.rs` (host), Python reference `tools/glide_noise.py`. All three are
 hand-written from the Noise spec and checked against the official vectors (§4).
 
 ### 1.2 Wire sequence
@@ -339,7 +339,8 @@ in place (unused) so a rollback to v1 binaries still works.
 `codec_caps` bits (despite the name, a general capability mask): bits 0–7 are video codecs —
 `0` HEVC 4:2:0, `1` HEVC 4:4:4, `2` H.264 4:2:0; bits 8+ are non-video features — `8` clipboard
 sync (§5), `9` audio PCM, `10` audio Opus (reserved) (§3.2), `11` file transfer (§6), `12` input
-extensions (§3.6), `13` display selection (§3.5). Hosts ignore bits they don't know;
+extensions (§3.6), `13` display selection (§3.5), `14–15` viewer keyboard geometry (a 2-bit
+field, §3.6), `16` clipboard privacy (§5). Hosts ignore bits they don't know;
 codec selection looks at bits 0–7 only.
 `mode`: `0` fast (4:2:0 only), `1` sharp (4:4:4 every frame), `2` **hybrid** (4:2:0 while the screen
 changes + a 4:4:4 refinement layer once it settles; see §3.1). Hybrid requires `codec_caps` bit 1;
@@ -658,10 +659,13 @@ Optional input messages for native-feeling control: scrolling that keeps its sou
 or wheel), relative pointer motion for games and 3D apps, lock-key sync and media keys. They are
 negotiated, so old peers on either side lose nothing:
 
-- Bits 14–15 of `ClientHello.codec_caps` report the viewer keyboard geometry (0 unspecified,
-  1 ANSI, 2 ISO, 3 JIS). Older hosts ignore these bits. The Mac host applies this geometry
-  to injected events and the ISO physical-key swap. An unspecified layout uses the host
-  default. The explicit host override `GLIDE_KEYBOARD_TYPE` takes precedence.
+- Bits 14–15 of `ClientHello.codec_caps` are a 2-bit field (`(codec_caps >> 14) & 3`) with the
+  viewer's physical keyboard geometry: `0` unspecified, `1` ANSI, `2` ISO, `3` JIS. It is
+  independent of bit 12 and needs no answer. Older hosts ignore these bits, and older viewers
+  send `0`. The Mac host uses it for the session's injected keyboard type and the ISO key swap
+  (HID `0x35` ↔ `0x64`). `0` keeps the host's own keyboard type, and the host override
+  `GLIDE_KEYBOARD_TYPE` always wins. The Windows viewer derives it from the active keyboard
+  layout: US → ANSI, Japanese → JIS, common European layouts → ISO, anything else `0`.
 - The viewer sets `codec_caps` bit **12** in `ClientHello` when it implements this section.
 - A host that implements it answers such a viewer with **`InputCaps` (`0x44`)** once, after
   `ServerHello` (next to `ClipboardCaps` / `FileCaps`). It never sends `InputCaps` to a viewer
@@ -779,9 +783,11 @@ push either side's current clipboard to the other).
    `0x50` with the old reserved `str` layout and would drop the connection).
 
 4. A viewer supporting concealed items and clears sets bit 16 alongside bit 8. A supporting
-   host echoes this with bit 2 of `ClipboardCaps.formats`. Both bits must be negotiated before
-   either peer sends privacy metadata. A new sender skips marked items when using an older peer,
-   even when local secret sync is enabled. Older senders supply no privacy information.
+   host answers it with bit 2 of `ClipboardCaps.formats`, and never sets that bit for a viewer
+   without bit 16. Neither peer sends format-3 items unless both bits were exchanged. A new
+   sender skips marked (private) items when talking to an older peer, even when local secret
+   sync is enabled, because the older receiver can't keep them out of clipboard history. Older
+   senders supply no privacy information, and their items are applied as ordinary content.
 
 ### `0x50` Clipboard (both directions)
 
@@ -797,14 +803,18 @@ Item formats (each at most once; a receiver uses the first and skips duplicates)
 |----|----|
 | `1` | text: UTF-8, **LF** line endings, no NUL terminator |
 | `2` | image: a complete PNG file |
-| `3` | privacy metadata, exactly one byte. 1 marks all content concealed. 2 clears the last clipboard written by this session, only if its OS change marker still matches. A clear must be the only item. Invalid or duplicate privacy metadata invalidates the snapshot. |
+| `3` | privacy metadata (only once negotiated, see step 4 above), exactly one byte. `1` marks all content concealed. `2` is a clear: the receiver empties its clipboard only if the clipboard still holds what this session last wrote there (its OS change marker is unchanged); otherwise the clear is ignored. A clear must be the only item. A format-3 item with a length other than 1, a value other than 1 or 2, a second format-3 item, or a clear next to other items makes the whole message malformed: it is never applied. New values need a new capability bit. |
 
-A negotiated sender emits a clear on an empty system clipboard. Unsupported clipboard formats
-and a read failure do not mean clear. Privacy metadata is excluded from the content byte limit.
+A negotiated sender emits a clear when its system clipboard becomes empty (no formats at all).
+A clipboard with only unsupported formats, private content that isn't sent, and a read failure
+do not mean clear. macOS confirms an empty pasteboard on the next poll before sending a clear,
+because another app's copy empties the pasteboard and then fills it at the same change count. Privacy metadata is excluded from the content byte limit.
 A concealed receiver publishes its privacy markers along with the content. macOS uses
 `org.nspasteboard.ConcealedType`. Windows installs the monitor exclusion plus DWORD zero for
 history and cloud upload while holding the clipboard lock, before adding text or image data.
-Content hashes distinguish concealed, ordinary, and clear snapshots.
+Content hashes distinguish concealed, ordinary, and clear snapshots. Reference encodings (a
+ClientHello with bits 8, 15 and 16, `ClipboardCaps` with the privacy bit, a concealed text item
+and a clear) are in `docs/clipboard-privacy-vectors.json`; Swift and Rust both test them.
 
 All items of one message describe the same clipboard content (alternative representations); the
 receiver replaces its whole clipboard with them. Unknown formats are skipped (forward compatible).
