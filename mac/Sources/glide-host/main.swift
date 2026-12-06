@@ -323,6 +323,7 @@ case let .installer(version, path):
     app.run()
     exit(0)
 }
+if !hostTestMode { HostLog.shared.manageStandardLog() }
 let showSetupAtLaunch = Instance.isAppBundle && !hostTestMode && SetupModel.shouldShowAtLaunch()
 
 // Permissions (the setup window asks for them itself, with explanations)
