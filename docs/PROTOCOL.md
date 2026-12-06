@@ -515,8 +515,10 @@ informational: a peer that doesn't implement it loses nothing but numbers.
 | C→H | `0x82` | LatencyReport | `u16 samples`, `u8 flags`, then eight `u32` µs: `host`, `network`, `queue`, `decode`, `render`, `scanout`, `total`, `ground_truth` |
 
 Rules:
-- A viewer that wants timing sends `LatencyEnable(1)` once after `ServerHello` (it is not
-  gated by a caps bit; a v1.2 host ignores the unknown message). The host then follows **every**
+- A viewer that wants timing sends `LatencyEnable(1)` after `ServerHello`, and `LatencyEnable(0)`
+  when it no longer does (it is not gated by a caps bit; a v1.2 host ignores the unknown message).
+  The Windows viewer enables timing only while its HUD or latency test is on, and toggles it
+  during the session as they change. While enabled, the host follows **every**
   `VideoFrame` (base and sharp layer, refresh frames included) with a `FrameTiming` carrying
   the same `frame_id`, sent once the network stack has accepted the whole `VideoFrame` record
   (so it usually arrives right after the frame, possibly after later frames — match by id).
@@ -531,7 +533,8 @@ Rules:
   `docs/LATENCY.md`); `0xFFFFFFFF` = not measured. `flags` bit0: `total` ends at scan-out
   (else at the `Present()` call); bit1: `ground_truth` is valid (latency test mode). Viewers send
   it at most every 2 s and only after receiving at least one `FrameTiming` (proof that the host
-  implements §3.4). The host only logs/displays it.
+  implements §3.4). A viewer that stops timing sends one report with every field `0xFFFFFFFF`, so
+  the host stops showing the last breakdown. The host only logs/displays it.
 
 Reference encodings (Rust, Swift `glide-selftest` and `mock_host.py --selftest` check these):
 

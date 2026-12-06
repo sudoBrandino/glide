@@ -44,9 +44,21 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - **Release signing**: releases can be signed with an Apple Developer ID (notarized) and Azure
   Artifact Signing on Windows. Until those are set up, the Mac apps keep the "Glide Release
   Signing" certificate and the Windows files stay unsigned. Maintainers: see `docs/RELEASING.md`.
+- **Windows viewer: latency timing only while it's shown.** The viewer asks the host for per-frame
+  timing only while the stats HUD or the latency test is on (before, always), which halves the
+  records the host sends during normal use. The Mac menu bar's `glass ~N ms` latency figure is
+  therefore shown only while the viewer's HUD is on. The viewer also does less GPU and decoder
+  work per frame and wakes up less when idle.
 - **Windows viewer: updated cryptography libraries** (x25519-dalek 3, chacha20poly1305 0.11, hkdf 0.13,
   sha2 0.11). The algorithms, key sizes, nonce layout and wire format are unchanged, so viewers and
   hosts of any version still pair and connect with each other; known-answer tests pin this.
+
+### Fixed
+
+- **Windows viewer** recovers from a graphics driver reset (it froze before), retries a video
+  decoder that failed to start, no longer captures the keyboard in a view-only managed session,
+  no longer repeats a held hotkey's action, and no longer leaves a key stuck down on the Mac after
+  Shift+keypad keys with Num Lock off or AltGr while the keyboard hook was off.
 
 ## [0.4.0] - 2026-11-18
 

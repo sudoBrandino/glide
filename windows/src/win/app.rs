@@ -264,18 +264,35 @@ impl Shared {
 
     /// Tell the connected host to start/stop per-frame FrameTiming (§3.4) to match
     /// `latency_active()`. Without it the host sends a second record per video frame for
-    /// nothing. Starting also resets the tracker so stale half-records don't linger.
+    /// nothing. Starting also resets the tracker so stale half-records don't linger; stopping
+    /// sends an all-unknown LatencyReport so the host stops showing the last breakdown.
+    /// Queued on the input thread (`send`): the UI thread never writes to the socket, and the
+    /// messages stay in order with everything else this viewer sends.
     fn sync_latency_enable(&self) {
         let mut enabled = self.latency_enabled.lock().unwrap();
         let want = self.latency_active();
-        if *enabled == want {
+        if *enabled == want || self.sender.lock().unwrap().is_none() {
             return;
         }
-        let Some(s) = self.sender.lock().unwrap().clone() else { return };
         if want {
             self.latency.lock().unwrap().reset();
         }
-        let _ = s.send(&ClientMsg::LatencyEnable { flags: want as u8 });
+        send(ClientMsg::LatencyEnable { flags: want as u8 });
+        if !want {
+            let u = protocol::TIMING_UNKNOWN;
+            send(ClientMsg::LatencyReport(protocol::LatencyReport {
+                samples: 0,
+                flags: 0,
+                host_us: u,
+                network_us: u,
+                queue_us: u,
+                decode_us: u,
+                render_us: u,
+                scanout_us: u,
+                total_us: u,
+                ground_truth_us: u,
+            }));
+        }
         *enabled = want;
     }
 }
