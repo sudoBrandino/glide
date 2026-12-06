@@ -7,7 +7,9 @@
 //! pointer updates DXGI reports with its frames (`dxgi_update`) and this thread just waits for
 //! them: no polling. Otherwise (no capture, e.g. the secure desktop, or a rotated output), and
 //! until the first DXGI update after capture starts, it polls GetCursorInfo (~120 Hz, 4 Hz while
-//! waiting for that first update).
+//! waiting for that first update). DXGI positions are coalesced to one CursorPos per
+//! `POS_INTERVAL` (a newer position replaces one not yet sent), so a fast mouse on a high
+//! refresh-rate display doesn't flood the connection.
 
 use crate::host::input::{normalize, PxRect};
 use crate::host::log;
@@ -19,7 +21,7 @@ use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -92,6 +94,8 @@ const MAX_CACHE: usize = 512;
 const POLL: Duration = Duration::from_millis(8);
 /// With DXGI as the source: longest wait between checks (scale changes, the fallback below).
 const DXGI_IDLE: Duration = Duration::from_millis(250);
+/// With DXGI as the source: least time between two CursorPos messages.
+const POS_INTERVAL: Duration = Duration::from_millis(4);
 
 /// Identity of a shape: the GDI cursor handle (polling) or a hash of the image (DXGI).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -113,6 +117,8 @@ struct Viewer {
     next_id: u32,
     last_shape: Option<(ShapeKey, u32)>,
     last_pos: Option<(f32, f32, bool)>,
+    /// When the last CursorPos was sent.
+    last_pos_at: Option<Instant>,
 }
 
 impl Viewer {
@@ -151,6 +157,7 @@ impl Viewer {
             return Ok(());
         }
         self.last_pos = Some(pos);
+        self.last_pos_at = Some(Instant::now());
         self.tx.send_plaintext(&HostMsg::CursorPos { x: pos.0, y: pos.1, visible }.encode()).map_err(|_| ())
     }
 
@@ -172,7 +179,7 @@ impl Viewer {
 }
 
 pub fn run(tx: Sender, shared: Arc<CursorShared>, stop: Arc<AtomicBool>) {
-    let mut v = Viewer { tx, cache: HashMap::new(), next_id: 1, last_shape: None, last_pos: None };
+    let mut v = Viewer { tx, cache: HashMap::new(), next_id: 1, last_shape: None, last_pos: None, last_pos_at: None };
     // The last DXGI shape, kept to re-send it when the encoded scale changes.
     let mut dxgi_shape: Option<(ShapeKey, CursorImage)> = None;
     let mut last_xy = (0, 0);
@@ -183,6 +190,16 @@ pub fn run(tx: Sender, shared: Arc<CursorShared>, stop: Arc<AtomicBool>) {
             let timeout = if d.active { DXGI_IDLE } else { POLL };
             if !d.stop && d.pos.is_none() && d.shape.is_none() {
                 d = shared.wake.wait_timeout(d, timeout).unwrap().0;
+            }
+            // Only a new position (no shape): wait out POS_INTERVAL since the last one sent,
+            // without the lock, so later updates replace it.
+            if d.active && d.seen && d.shape.is_none() && d.pos.is_some() {
+                let wait = v.last_pos_at.map_or(Duration::ZERO, |t| (t + POS_INTERVAL).saturating_duration_since(Instant::now()));
+                if !wait.is_zero() {
+                    drop(d);
+                    std::thread::sleep(wait);
+                    d = shared.dxgi.lock().unwrap();
+                }
             }
             if d.stop {
                 break;
