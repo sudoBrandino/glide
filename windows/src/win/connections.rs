@@ -303,14 +303,9 @@ fn confirm(owner: HWND, text: &str) -> bool {
     unsafe { MessageBoxW(Some(owner), PCWSTR(t.as_ptr()), TITLE, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES }
 }
 
-/// Post `v` to a window, or drop it if the window is gone.
-fn post_box<T>(h: isize, msg: u32, v: T) {
-    let p = Box::into_raw(Box::new(v));
-    unsafe {
-        if PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(0), LPARAM(p as isize)).is_err() {
-            drop(Box::from_raw(p));
-        }
-    }
+/// Hand `v` to a window's UI thread (see `uimsg`), or drop it if the window is gone.
+fn post_box<T: Send + 'static>(h: isize, msg: u32, v: T) {
+    super::uimsg::post(h, msg, v);
 }
 
 /// "Last used 2 hours ago" / "Never used".
@@ -953,8 +948,12 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             send(item(h, IDC_CE_NAME), EM_SETSEL, 0, -1);
             0
         }
+        WM_DESTROY => {
+            super::uimsg::discard(h);
+            0
+        }
         WM_CE_TESTED => {
-            let (gen, r, addr) = *Box::from_raw(lp.0 as *mut (u64, Result<String, String>, String));
+            let Some((gen, r, addr)) = super::uimsg::take::<(u64, Result<String, String>, String)>(h, WM_CE_TESTED) else { return 1 };
             if let Some(ctx) = ctx_of::<EditCtx>(h) {
                 enable(h, IDC_CE_TEST, true);
                 let current = crate::setup::normalize_address(&get_text(h, IDC_CE_ADDR)).ok();

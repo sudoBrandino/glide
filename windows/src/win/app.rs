@@ -36,7 +36,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -234,14 +234,77 @@ struct Shared {
     /// Per-frame latency breakdown (docs/LATENCY.md). Written by the receive and render
     /// threads, summarized by the UI thread.
     latency: Mutex<Tracker>,
+    /// Mirror of the UI thread's `hud_on`: per-frame latency tracking (and the host's per-frame
+    /// FrameTiming) runs only while the HUD or the latency test shows it.
+    hud_on: AtomicBool,
     /// Latency test mode: read the host's block-code test pattern back from the canvas.
     latency_test: AtomicBool,
+    /// What the current connection was last told with `LatencyEnable` (false for a new one).
+    /// Locked before `sender` (see `sync_latency_enable`).
+    latency_enabled: Mutex<bool>,
     /// Present path facts for latency reports (set by the render thread).
     present_info: Mutex<String>,
     /// Clock-sync facts for latency reports (kept after a disconnect).
     clock_info: Mutex<String>,
     /// The connected host's InputCaps flags (§3.6); 0 while disconnected or for older hosts.
     input_caps: AtomicU32,
+    /// Wakes `sleep_or_quit` (session thread) on quit, pause/resume and managed-session progress.
+    /// Wake-up generation for `sleep_or_quit` (bumped by every `wake_session`).
+    session_wake: (Mutex<u64>, Condvar),
+}
+
+impl Shared {
+    /// Per-frame latency tracking is wanted: the HUD is visible or the latency test runs.
+    fn latency_active(&self) -> bool {
+        self.hud_on.load(Ordering::Relaxed) || self.latency_test.load(Ordering::Relaxed)
+    }
+
+    /// Wake the session thread out of `sleep_or_quit`. Call after changing what it waits on.
+    fn wake_session(&self) {
+        *self.session_wake.0.lock().unwrap() += 1;
+        self.session_wake.1.notify_all();
+    }
+
+    /// Tell the connected host to start/stop per-frame FrameTiming (§3.4) to match
+    /// `latency_active()`. Without it the host sends a second record per video frame for
+    /// nothing. Starting also resets the tracker so stale half-records don't linger; stopping
+    /// sends an all-unknown LatencyReport so the host stops showing the last breakdown.
+    /// Queued on the input thread (`send`): the UI thread never writes to the socket, and the
+    /// messages stay in order with everything else this viewer sends.
+    fn sync_latency_enable(&self) {
+        let mut enabled = self.latency_enabled.lock().unwrap();
+        let want = self.latency_active();
+        if *enabled == want || self.sender.lock().unwrap().is_none() {
+            return;
+        }
+        if want {
+            self.latency.lock().unwrap().reset();
+        }
+        send(ClientMsg::LatencyEnable { flags: want as u8 });
+        if !want {
+            let u = protocol::TIMING_UNKNOWN;
+            send(ClientMsg::LatencyReport(protocol::LatencyReport {
+                samples: 0,
+                flags: 0,
+                host_us: u,
+                network_us: u,
+                queue_us: u,
+                decode_us: u,
+                render_us: u,
+                scanout_us: u,
+                total_us: u,
+                ground_truth_us: u,
+            }));
+        }
+        *enabled = want;
+    }
+}
+
+/// Wake the session thread (managed-session progress from `managed.rs`).
+pub(super) fn wake_session() {
+    if let Some(ctx) = UI.get() {
+        ctx.shared.wake_session();
+    }
 }
 
 /// Process-wide UI context (the low-level keyboard hook has no user pointer).
@@ -300,6 +363,8 @@ struct UiState {
     desktop_tick: Option<Instant>,
     hud_on: bool,
     last_hud: Vec<String>,
+    /// What the render thread was last sent: Some(true) = HUD lines, Some(false) = hidden.
+    hud_sent: Option<bool>,
     /// Last normal (not maximized / fullscreen / minimized) outer window rect.
     normal_rect: Option<RECT>,
     test_actions: Vec<TestStep>,
@@ -364,8 +429,7 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
     for &l in changes {
         match l {
             Live::Hud(on) => {
-                STATE.with(|s| s.borrow_mut().hud_on = on);
-                update_title(hwnd);
+                set_hud_on(hwnd, on);
             }
             Live::BarPinned(on) => cbar::set_pinned(hwnd, on),
             Live::Mode(m) => {
@@ -540,9 +604,9 @@ fn modifier_held() -> bool {
     [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0)
 }
 
-/// Keys go to the Mac (connected, keyboard not released).
+/// Keys go to the Mac (connected, keyboard not released, and not a view-only managed session).
 fn forwarding() -> bool {
-    connected() && !STATE.with(|s| s.borrow().kb_released)
+    connected() && !STATE.with(|s| s.borrow().kb_released) && super::managed::keyboard_control()
 }
 
 fn connected() -> bool {
@@ -593,6 +657,155 @@ fn check_view(hwnd: HWND) {
 
 // ------------------------------------------------------------------ render thread
 
+/// What the render thread does with one command of a drained batch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FramePlan {
+    Normal,
+    /// Base frame: decode (the decoder's reference chain needs it) but don't copy the output or
+    /// touch the canvas — a later full base frame in the same batch repaints everything.
+    SkipCopy,
+    /// Don't decode at all: a sharp-layer IDR a later full frame (base or sharp) repaints, or a
+    /// base frame before a Config (which resets the decoder and canvas anyway).
+    SkipDecode,
+}
+
+/// A batch command as `plan_batch` sees it.
+#[derive(Clone, Copy, Debug)]
+enum BatchItem {
+    Config,
+    /// `full`: repaints the whole canvas (keyframe, or no dirty rects).
+    Base { keyframe: bool, full: bool },
+    Sharp,
+    Other,
+}
+
+/// Plans a batch of render commands drained together (decode bursts after a stall). Only a full
+/// base frame (or a Config) supersedes earlier base frames: if it fails to decode, the decoder is
+/// reset and a keyframe requested, so the picture heals. A sharp frame never supersedes base
+/// frames — if its decode failed, the dirty rects of skipped base frames would be lost from the
+/// canvas until the next full frame. `need_key`/`has_dec`: the base decoder's state before the
+/// batch; `can_sharp`: a sharp decoder exists or can be created.
+fn plan_batch(items: &[BatchItem], need_key: bool, has_dec: bool, can_sharp: bool, out: &mut Vec<FramePlan>) {
+    out.clear();
+    out.resize(items.len(), FramePlan::Normal);
+    // Forward: which base frames the decoder will take (after a Config only from a keyframe on).
+    let mut accepted = vec![false; items.len()];
+    let (mut sim_need_key, mut sim_has_dec) = (need_key, has_dec);
+    for (i, it) in items.iter().enumerate() {
+        match *it {
+            BatchItem::Config => {
+                sim_need_key = true;
+                sim_has_dec = true;
+            }
+            BatchItem::Base { keyframe, .. } => {
+                accepted[i] = sim_has_dec && (!sim_need_key || keyframe);
+                if accepted[i] {
+                    sim_need_key = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Backward: what a later command repaints.
+    let (mut later_base_full, mut later_config, mut later_sharp) = (false, false, false);
+    for i in (0..items.len()).rev() {
+        match items[i] {
+            BatchItem::Config => {
+                later_base_full = true;
+                later_config = true;
+            }
+            BatchItem::Sharp => {
+                if later_base_full || later_sharp {
+                    out[i] = FramePlan::SkipDecode;
+                } else if can_sharp {
+                    later_sharp = true;
+                }
+            }
+            BatchItem::Base { full, .. } => {
+                if later_config {
+                    out[i] = FramePlan::SkipDecode;
+                } else if later_base_full {
+                    out[i] = FramePlan::SkipCopy;
+                }
+                if accepted[i] && full {
+                    later_base_full = true;
+                }
+            }
+            BatchItem::Other => {}
+        }
+    }
+}
+
+/// What the base decoder's latest output changes on the canvas.
+#[derive(Debug, PartialEq, Eq)]
+enum Repaint {
+    Rects(Vec<protocol::Rect>),
+    Full,
+}
+
+/// Dirty rects (§3.1) by the sample time of the access unit they came with. A decoder may output
+/// a frame later than its input, or two at once, so an output's rects are the union over every
+/// access unit up to the one it shows (each output copied over the previous one).
+#[derive(Default)]
+struct RectQueue {
+    /// (input sample time, rects; None = a full change).
+    q: std::collections::VecDeque<(i64, Option<Vec<protocol::Rect>>)>,
+    /// Logged once that this decoder restamps its outputs.
+    warned: bool,
+}
+
+impl RectQueue {
+    /// More than any decoder's delay; the oldest entry goes first.
+    const MAX: usize = 16;
+
+    fn push(&mut self, t: i64, rects: Option<Vec<protocol::Rect>>) {
+        if self.q.len() >= Self::MAX {
+            self.q.pop_front();
+        }
+        self.q.push_back((t, rects));
+    }
+
+    fn clear(&mut self) {
+        self.q.clear();
+    }
+
+    /// The change for the decoder's latest output, stamped `out` (None: not stamped). Also
+    /// returns true when `out` matches no queued input (the decoder restamps its outputs).
+    fn take(&mut self, out: Option<i64>) -> (Repaint, bool) {
+        // Unstamped, it is one of the queued units: outside the union of all of them nothing
+        // changed since the canvas, so that union covers it (and later outputs repaint fully).
+        let upto = match out {
+            Some(t) if !self.q.iter().any(|(it, _)| *it == t) => {
+                self.q.clear();
+                return (Repaint::Full, true);
+            }
+            Some(t) => t,
+            None => i64::MAX,
+        };
+        if self.q.is_empty() {
+            return (Repaint::Full, false);
+        }
+        let mut union = Some(Vec::new());
+        while self.q.front().is_some_and(|(it, _)| *it <= upto) {
+            let (_, r) = self.q.pop_front().unwrap();
+            union = match (union, r) {
+                (Some(mut u), Some(rs)) => {
+                    u.extend(rs);
+                    Some(u)
+                }
+                _ => None,
+            };
+        }
+        (union.map_or(Repaint::Full, Repaint::Rects), false)
+    }
+}
+
+/// The D3D device is gone (TDR, driver update or crash, GPU removed): why. Every object on it
+/// fails from now on, so the render thread rebuilds instead of retrying.
+fn device_lost(gpu: &Gpu) -> Option<String> {
+    unsafe { gpu.device.GetDeviceRemovedReason() }.err().map(|e| e.to_string())
+}
+
 fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Shared>, init: (u32, u32)) {
     let hwnd = HWND(hwnd_raw as *mut _);
     let fail = |e: String| {
@@ -602,7 +815,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
             let _ = PostMessageW(Some(hwnd), WM_APP_CLOSED, WPARAM(0), LPARAM(0));
         }
     };
-    let gpu = match Gpu::new() {
+    let mut gpu = match Gpu::new() {
         Ok(g) => g,
         Err(e) => return fail(format!("D3D11 init failed: {e}")),
     };
@@ -632,8 +845,17 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         }
         t
     };
-    let new_decoder = |c: &VideoConfig| -> Option<Decoder> {
-        match Decoder::new(&gpu, c) {
+    // The HUD's decoder line. Only recomputed when a decoder is created or its output format
+    // changes (not per frame); a "decoder error" stays until the next session.
+    let update_decoder_desc = |d: &Option<Decoder>, s: &Option<Decoder>| {
+        let want = describe(d, s);
+        let mut desc = shared.decoder_desc.lock().unwrap();
+        if !desc.starts_with("decoder error") && *desc != want {
+            *desc = want;
+        }
+    };
+    let new_decoder = |gpu: &Gpu, c: &VideoConfig| -> Option<Decoder> {
+        match Decoder::new(gpu, c) {
             Ok(d) => Some(d),
             Err(e) => {
                 eprintln!("decoder create failed ({} {}): {e}", c.codec.name(), c.chroma_name());
@@ -648,14 +870,55 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         }
     };
     let mut dec: Option<Decoder> = None;
-    if let Some(s) = shared.status.lock().unwrap().clone() {
-        let _ = renderer.set_overlay(Some(&s), overlay_px());
+    // The base decoder couldn't be created (when): retried about once a second (`DEC_RETRY`).
+    let mut dec_failed_at: Option<Instant> = None;
+    const DEC_RETRY: Duration = Duration::from_secs(1);
+    update_decoder_desc(&dec, &sdec);
+    // What the panels show, kept to rebuild them after a device loss.
+    let mut status_text: Option<String> = shared.status.lock().unwrap().clone();
+    let mut bar_text: Option<String> = None;
+    if let Some(s) = &status_text {
+        let _ = renderer.set_overlay(Some(s), overlay_px());
     }
+    // Graphics device lost (TDR, driver update): why. Rebuilt at the top of the next iteration.
+    let mut lost: Option<String> = None;
+    let mut recovered = false;
+    let mut last_rebuild: Option<Instant> = None;
+    const MIN_REBUILD: Duration = Duration::from_secs(1);
+    // Dirty rects by access unit, matched to the decoder's output (see `RectQueue`).
+    let mut rect_q = RectQueue::default();
     // Latency instrumentation: present -> scan-out from DXGI frame statistics, and (test mode)
     // canvas readback of the host's block-code pattern.
     let mut scan = ScanoutClock::new();
     let mut lt = LatencyTest::default();
     let mut last_info = Instant::now() - Duration::from_secs(10);
+
+    // Direct back-buffer render path: when Some, the latest full frame lives in `dec.frame` or
+    // `sdec.frame` and has not been applied to the RGB10A2 canvas yet. Full-frame un-dimmed
+    // presents render YUV directly to the back buffer in one GPU pass; dirty-rect updates,
+    // dimming, latency-test readback, or decoder teardown materialize the canvas lazily.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DirectSrc {
+        Base,
+        Sharp,
+    }
+    let mut direct_src: Option<DirectSrc> = None;
+    let sync_canvas = |renderer: &mut Renderer, direct_src: &mut Option<DirectSrc>, dec: &Option<Decoder>, sdec: &Option<Decoder>| {
+        if let Some(src) = direct_src.take() {
+            let frame = match src {
+                DirectSrc::Base => dec.as_ref().and_then(|d| d.frame.as_ref()),
+                DirectSrc::Sharp => sdec.as_ref().and_then(|d| d.frame.as_ref()),
+            };
+            if let Some(f) = frame {
+                renderer.apply(f, None);
+            }
+        }
+    };
+
+    let mut cmds: Vec<RenderCmd> = Vec::new();
+    let mut shown: Vec<u32> = Vec::new();
+    let mut batch_items: Vec<BatchItem> = Vec::new();
+    let mut frame_plan: Vec<FramePlan> = Vec::new();
 
     let dump = crate::util::test_hook("GLIDE_DUMP_FRAME");
     let finish = |renderer: &Renderer| {
@@ -667,10 +930,91 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         }
     };
     loop {
-        // While presents await their scan-out time (or readbacks are in flight), poll every 2 ms;
-        // while a toast is fading, wake up ~30x/s to animate it; otherwise block.
-        let awaiting = !renderer.is_offscreen() && shared.latency.lock().unwrap().awaiting_scanout(now_us());
-        let wait = if awaiting || !lt.pending.is_empty() {
+        if let Some(why) = lost.take() {
+            // Everything on the old device is dead: decoders, renderer (swap chain, canvas,
+            // panels), readbacks. Rebuild it all, backing off while the driver comes back.
+            eprintln!("graphics device lost ({why}); rebuilding the renderer and decoders");
+            direct_src = None;
+            drop(dec.take());
+            drop(sdec.take());
+            lt = LatencyTest::default();
+            scan = ScanoutClock::new();
+            drop(renderer);
+            drop(gpu);
+            let mut backoff = [250u64, 1000, 5000].into_iter().map(Duration::from_millis);
+            // A device that keeps dying right after each rebuild isn't rebuilt more than once
+            // per MIN_REBUILD.
+            let mut delay = last_rebuild.map_or(Duration::ZERO, |t| MIN_REBUILD.saturating_sub(t.elapsed()));
+            loop {
+                // Wait, keeping what the panels and the next decoders need; frames are dropped
+                // (a keyframe is requested once the device is back).
+                let until = Instant::now() + delay;
+                while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) {
+                    match rx.recv_timeout(left) {
+                        Ok(RenderCmd::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Ok(RenderCmd::Config(c)) => {
+                            cfg = c;
+                            sharp_cfg = None;
+                        }
+                        Ok(RenderCmd::SharpConfig(c)) => sharp_cfg = Some(c),
+                        Ok(RenderCmd::Status(t)) => {
+                            dim = if t.is_some() { 0.35 } else { 1.0 };
+                            status_text = t;
+                        }
+                        Ok(RenderCmd::Hud(l)) => hud_lines = l,
+                        Ok(RenderCmd::Bar(t)) => bar_text = t,
+                        Ok(_) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    }
+                }
+                let made = Gpu::new().and_then(|g| {
+                    let (w, h) = client_size(hwnd);
+                    Renderer::new(&g, hwnd, w, h, tearing).map(|r| (g, r))
+                });
+                match made {
+                    Ok((g, r)) => {
+                        gpu = g;
+                        renderer = r;
+                        break;
+                    }
+                    Err(e) => {
+                        delay = backoff.next().unwrap_or(Duration::from_secs(5));
+                        eprintln!("graphics device: still unavailable ({e}); retrying in {} ms", delay.as_millis());
+                        *shared.decoder_desc.lock().unwrap() = format!("decoder error: graphics device lost, retrying ({e})");
+                    }
+                }
+            }
+            last_rebuild = Some(Instant::now());
+            if cfg.width > 0 && cfg.height > 0 {
+                reset_canvas(&mut renderer, &cfg);
+            }
+            let _ = renderer.set_overlay(status_text.as_deref(), overlay_px());
+            let _ = renderer.set_hud(hud_lines.as_deref(), dpi_px(15));
+            if let Ok(Some((w, h))) = renderer.set_bar(bar_text.as_deref(), dpi_px(13)) {
+                cbar::set_size(w, h);
+            }
+            shared.decoder_desc.lock().unwrap().clear();
+            rect_q.clear();
+            dec = (cfg.width > 0).then(|| new_decoder(&gpu, &cfg)).flatten();
+            dec_failed_at = (cfg.width > 0 && dec.is_none()).then(Instant::now);
+            update_decoder_desc(&dec, &sdec);
+            need_key = true;
+            shared.stats.showing_sharp.store(0, Ordering::Relaxed);
+            if let Some(s) = shared.sender.lock().unwrap().clone() {
+                let _ = s.send(&ClientMsg::RequestKeyframe);
+            }
+            let _ = renderer.set_toast(Some("Graphics driver reset — video restored"), dpi_px(19));
+            toast_since = Some(Instant::now());
+            recovered = true;
+            eprintln!("graphics device: rebuilt");
+        }
+        // Poll every 2 ms only while HUD or latency test awaits scan-out (or readbacks are in
+        // flight); while a toast is fading, wake up ~30x/s to animate it; otherwise block cleanly.
+        let latency_on = shared.latency_active();
+        let awaiting = latency_on && !renderer.is_offscreen() && shared.latency.lock().unwrap().awaiting_scanout(now_us());
+        let wait = if recovered {
+            Some(Duration::ZERO)
+        } else if awaiting || !lt.pending.is_empty() {
             Some(Duration::from_millis(2))
         } else if toast_since.is_some() {
             Some(Duration::from_millis(33))
@@ -689,23 +1033,53 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                 Err(_) => break,
             }
         };
-        let mut cmds: Vec<RenderCmd> = first.into_iter().collect();
+        cmds.clear();
+        if let Some(c) = first {
+            cmds.push(c);
+        }
         while let Ok(c) = rx.try_recv() {
             cmds.push(c);
         }
-        let mut redraw = false;
+        // Burst frame skipping (several frames drained in one batch): frames a later full frame
+        // in the same batch repaints entirely skip the canvas work; see `plan_batch`.
+        frame_plan.clear();
+        if cmds.len() > 1 {
+            batch_items.clear();
+            batch_items.extend(cmds.iter().map(|c| match c {
+                RenderCmd::Config(_) => BatchItem::Config,
+                RenderCmd::Frame { sharp: true, .. } => BatchItem::Sharp,
+                RenderCmd::Frame { keyframe, rects, .. } => BatchItem::Base { keyframe: *keyframe, full: *keyframe || rects.is_none() },
+                _ => BatchItem::Other,
+            }));
+            let can_sharp = sdec.is_some() || sharp_cfg.is_some() || shared.has444;
+            plan_batch(&batch_items, need_key, dec.is_some(), can_sharp, &mut frame_plan);
+        }
+        let mut redraw = std::mem::take(&mut recovered);
         let mut new_frame = false;
+        let mut desc_dirty = false;
         let mut resize = None;
-        // Frames whose canvas updates the next present shows (latency tracking).
-        let mut shown: Vec<u32> = Vec::new();
-        for c in cmds {
+        // Frames whose canvas/screen updates the next present shows (latency tracking).
+        shown.clear();
+        let latency_on = shared.latency_active();
+        for (idx, c) in cmds.drain(..).enumerate() {
+            let plan = frame_plan.get(idx).copied().unwrap_or(FramePlan::Normal);
             match c {
                 RenderCmd::Quit => return finish(&renderer),
                 RenderCmd::Config(c) => {
-                    // New base configuration: reset base decoder and canvas.
+                    // New base configuration: reset the base decoder and canvas, and the sharp
+                    // layer with them (the host sends a SharpLayerConfig again, §3.1).
                     cfg = c;
+                    direct_src = None;
                     drop(dec.take()); // release the old MFT before creating a new one
-                    dec = new_decoder(&cfg);
+                    rect_q.clear();
+                    drop(sdec.take());
+                    sharp_cfg = None;
+                    shared.stats.showing_sharp.store(0, Ordering::Relaxed);
+                    if lost.is_none() {
+                        dec = new_decoder(&gpu, &cfg);
+                        dec_failed_at = dec.is_none().then(Instant::now);
+                    }
+                    desc_dirty = true;
                     reset_canvas(&mut renderer, &cfg);
                     need_key = true;
                     redraw = true;
@@ -715,6 +1089,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         eprintln!("overlay failed: {e}");
                     }
                     dim = if text.is_some() { 0.35 } else { 1.0 };
+                    status_text = text;
                     redraw = true;
                 }
                 RenderCmd::Hud(lines) => {
@@ -733,6 +1108,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         Ok(None) => {}
                         Err(e) => eprintln!("connection bar failed: {e}"),
                     }
+                    bar_text = text;
                     redraw = true;
                 }
                 RenderCmd::Toast(text) => {
@@ -743,34 +1119,48 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                     redraw = true;
                 }
                 RenderCmd::SharpConfig(c) => {
+                    if direct_src == Some(DirectSrc::Sharp) {
+                        sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
+                    }
                     sharp_cfg = Some(c);
                     drop(sdec.take());
-                    sdec = new_decoder(&c);
+                    if lost.is_none() {
+                        sdec = new_decoder(&gpu, &c);
+                    }
+                    desc_dirty = true;
                 }
                 RenderCmd::Resize(w, h) => resize = Some((w, h)),
                 RenderCmd::Redraw => redraw = true,
                 RenderCmd::Frame { frame_id, data, sharp: true, .. } => {
-                    // Sharp layer: standalone IDR → whole frame into the canvas. Independent of
-                    // the base decoder's reference chain.
+                    if plan == FramePlan::SkipDecode || lost.is_some() {
+                        continue;
+                    }
+                    // Sharp layer: standalone IDR → whole frame. Independent of the base decoder's
+                    // reference chain.
                     if sdec.is_none() {
                         let c = *sharp_cfg.get_or_insert(VideoConfig { codec: protocol::Codec::Hevc, chroma: 1, ..cfg });
-                        sdec = new_decoder(&c);
+                        sdec = new_decoder(&gpu, &c);
+                        desc_dirty = true;
                     }
                     let Some(d) = sdec.as_mut() else { continue };
+                    let prev_sc = d.stream_changes;
                     let t0 = now_us();
-                    match d.decode(&data, true) {
+                    let res = d.decode(&data, true);
+                    let sc_changed = d.stream_changes != prev_sc;
+                    match res {
                         Ok(n) => {
                             let t1 = now_us();
+                            desc_dirty |= sc_changed;
                             shared.stats.decode_us_total.fetch_add(t1 - t0, Ordering::Relaxed);
                             if n > 0 {
-                                if let Some(f) = d.frame.as_ref() {
-                                    renderer.apply(f, None);
+                                direct_src = Some(DirectSrc::Sharp);
+                                if latency_on {
+                                    let mut l = shared.latency.lock().unwrap();
+                                    l.on_decode(frame_id, t0, t1);
+                                    l.on_canvas(frame_id, now_us());
+                                    drop(l);
+                                    shown.push(frame_id);
                                 }
-                                let mut l = shared.latency.lock().unwrap();
-                                l.on_decode(frame_id, t0, t1);
-                                l.on_canvas(frame_id, now_us());
-                                drop(l);
-                                shown.push(frame_id);
                                 shared.stats.decoded.fetch_add(n as u64, Ordering::Relaxed);
                                 shared.stats.sharp.fetch_add(1, Ordering::Relaxed);
                                 shared.stats.showing_sharp.store(1, Ordering::Relaxed);
@@ -779,64 +1169,150 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         }
                         Err(e) => {
                             shared.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                            if let Some(why) = device_lost(&gpu) {
+                                eprintln!("sharp-layer decode error: {e}");
+                                lost = Some(why);
+                                continue;
+                            }
                             eprintln!("sharp-layer decode error: {e}; recreating sharp decoder");
+                            if direct_src == Some(DirectSrc::Sharp) {
+                                sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
+                            }
                             sdec = None;
                             if let Some(c) = sharp_cfg {
-                                sdec = new_decoder(&c);
+                                sdec = new_decoder(&gpu, &c);
+                                desc_dirty = true;
                             }
                         }
                     }
                 }
                 RenderCmd::Frame { frame_id, data, keyframe, sharp: false, rects } => {
+                    if plan == FramePlan::SkipDecode || lost.is_some() {
+                        continue;
+                    }
+                    // No base decoder (creation failed): try again about once a second, else
+                    // video stays frozen until the next VideoConfig.
+                    if dec.is_none() && cfg.width > 0 && dec_failed_at.is_none_or(|t| t.elapsed() >= DEC_RETRY) {
+                        dec = new_decoder(&gpu, &cfg);
+                        rect_q.clear();
+                        if dec.is_some() {
+                            eprintln!("base decoder created on retry");
+                            dec_failed_at = None;
+                            shared.decoder_desc.lock().unwrap().clear();
+                            desc_dirty = true;
+                            need_key = true;
+                            if !keyframe {
+                                if let Some(s) = shared.sender.lock().unwrap().clone() {
+                                    let _ = s.send(&ClientMsg::RequestKeyframe);
+                                }
+                            }
+                        } else {
+                            dec_failed_at = Some(Instant::now());
+                        }
+                    }
                     if need_key && !keyframe {
                         continue;
                     }
+                    let copy_output = plan != FramePlan::SkipCopy;
+                    let is_rect_update = copy_output && rects.is_some() && !keyframe;
+                    if is_rect_update {
+                        // Materialize any pending direct full frame into the canvas before
+                        // `d.decode_opt()` overwrites `dec.frame`.
+                        sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
+                    }
                     let Some(d) = dec.as_mut() else { continue };
                     need_key = false;
+                    let prev_sc = d.stream_changes;
                     let t0 = now_us();
-                    match d.decode(&data, keyframe) {
+                    let res = d.decode_opt(&data, keyframe, copy_output);
+                    let sc_changed = d.stream_changes != prev_sc;
+                    // What this access unit changes, for whichever output shows it. A superseded
+                    // burst frame's output is never copied: count it as a full change.
+                    let changed = if keyframe || !copy_output { None } else { rects.clone() };
+                    rect_q.push(d.last_input_time, changed);
+                    match res {
                         Ok(n) => {
                             let t1 = now_us();
+                            desc_dirty |= sc_changed;
                             shared.stats.decode_us_total.fetch_add(t1 - t0, Ordering::Relaxed);
                             if n > 0 {
-                                if let Some(f) = d.frame.as_ref() {
-                                    // Rects apply only to non-keyframes (§3.1).
-                                    match (&rects, keyframe) {
-                                        (Some(rs), false) => {
-                                            let clamped: Vec<(u32, u32, u32, u32)> =
-                                                rs.iter().filter_map(|r| r.clamped(f.w, f.h)).collect();
-                                            renderer.apply(f, Some(&clamped));
-                                            shared.stats.rect_frames.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        _ => {
-                                            renderer.apply(f, None);
-                                            // A full base update replaces any sharp pixels.
-                                            shared.stats.showing_sharp.store(0, Ordering::Relaxed);
-                                        }
-                                    }
-                                }
                                 shared.stats.decoded.fetch_add(n as u64, Ordering::Relaxed);
+                                if !copy_output {
+                                    // Superseded burst frame: decoded for the reference chain
+                                    // only. For latency it counts as shown by this present (as
+                                    // when it was drawn and then overdrawn in the canvas).
+                                    if latency_on {
+                                        let mut l = shared.latency.lock().unwrap();
+                                        l.on_decode(frame_id, t0, t1);
+                                        l.on_canvas(frame_id, t1);
+                                        drop(l);
+                                        shown.push(frame_id);
+                                    }
+                                    continue;
+                                }
+                                // The frame copied out may not be this access unit's (delayed
+                                // output, two outputs after NOTACCEPTING): repaint the union of the
+                                // rects of every access unit up to the one it shows, or all of it.
+                                let (repaint, unmatched) = rect_q.take(d.last_output_time);
+                                if unmatched && !std::mem::replace(&mut rect_q.warned, true) {
+                                    eprintln!("decoder output times don't match the input: dirty rects become full repaints");
+                                }
+                                // (Rects only onto a canvas brought up to date before the decode.)
+                                let rect_union = match repaint {
+                                    Repaint::Rects(rs) if is_rect_update => Some(rs),
+                                    _ => None,
+                                };
+                                if let Some(rs) = rect_union {
+                                    if let Some(f) = d.frame.as_ref() {
+                                        let clamped: Vec<(u32, u32, u32, u32)> =
+                                            rs.iter().filter_map(|r| r.clamped(f.w, f.h)).collect();
+                                        renderer.apply(f, Some(&clamped));
+                                        shared.stats.rect_frames.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    // Full base update replaces any sharp pixels; defer canvas
+                                    // write so un-dimmed presents can render YUV directly.
+                                    direct_src = Some(DirectSrc::Base);
+                                    shared.stats.showing_sharp.store(0, Ordering::Relaxed);
+                                }
                                 new_frame = true;
-                                let mut l = shared.latency.lock().unwrap();
-                                l.on_decode(frame_id, t0, t1);
-                                l.on_canvas(frame_id, now_us());
-                                drop(l);
-                                shown.push(frame_id);
+                                if latency_on {
+                                    let mut l = shared.latency.lock().unwrap();
+                                    l.on_decode(frame_id, t0, t1);
+                                    l.on_canvas(frame_id, now_us());
+                                    drop(l);
+                                    shown.push(frame_id);
+                                }
                             }
                         }
                         Err(e) => {
                             shared.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                            if let Some(why) = device_lost(&gpu) {
+                                // Not the stream's fault: rebuild (and request one keyframe) then.
+                                eprintln!("decode error: {e}");
+                                lost = Some(why);
+                                continue;
+                            }
                             eprintln!("decode error: {e}; requesting keyframe");
+                            if direct_src == Some(DirectSrc::Base) {
+                                sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
+                            }
                             if let Some(s) = shared.sender.lock().unwrap().clone() {
                                 let _ = s.send(&ClientMsg::RequestKeyframe);
                             }
                             drop(dec.take());
-                            dec = new_decoder(&cfg);
+                            rect_q.clear();
+                            dec = new_decoder(&gpu, &cfg);
+                            dec_failed_at = dec.is_none().then(Instant::now);
+                            desc_dirty = true;
                             need_key = true;
                         }
                     }
                 }
             }
+        }
+        if desc_dirty {
+            update_decoder_desc(&dec, &sdec);
         }
         if let Some(t0) = toast_since {
             let age = t0.elapsed();
@@ -849,44 +1325,63 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                 redraw = true;
             }
         }
-        if let Some((w, h)) = resize {
+        if let Some((w, h)) = resize.filter(|_| lost.is_none()) {
             if let Err(e) = renderer.resize(w, h) {
                 eprintln!("resize failed: {e}");
+                lost = device_lost(&gpu);
             }
             redraw = true;
         }
-        if new_frame || redraw {
-            let want = describe(&dec, &sdec);
-            let mut desc = shared.decoder_desc.lock().unwrap();
-            if !desc.starts_with("decoder error") && *desc != want {
-                *desc = want;
-            }
+        if lost.is_some() {
+            continue; // rebuilt at the top of the loop
         }
-        // Present the canvas (also on resize/expose, without needing a new frame).
+        // Present the picture (also on resize/expose, without needing a new frame).
+        let latency_test_on = shared.latency_test.load(Ordering::Relaxed);
         if (new_frame || redraw) && !unsafe { IsIconic(hwnd) }.as_bool() {
             renderer.wait_ready(100);
             let (bw, bh) = renderer.size;
             let (vw, vh) = renderer.canvas_size().unwrap_or((cfg.width as u32, cfg.height as u32));
             // 1:1 when the video matches the window/monitor (no resample blur), else filtered fit.
             let rect = present_rect(bw, bh, vw, vh);
-            match renderer.present(rect, dim) {
-                Err(e) => eprintln!("present failed: {e}"),
+            let direct_frame = if dim == 1.0 && !latency_test_on {
+                match direct_src {
+                    Some(DirectSrc::Base) => dec.as_ref().and_then(|d| d.frame.as_ref()),
+                    Some(DirectSrc::Sharp) => sdec.as_ref().and_then(|d| d.frame.as_ref()),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let present_res = if let Some(f) = direct_frame {
+                renderer.present_frame(f, rect)
+            } else {
+                sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
+                renderer.present(rect, dim)
+            };
+            match present_res {
+                Err(e) => {
+                    eprintln!("present failed: {e}");
+                    if let Some(why) = device_lost(&gpu) {
+                        lost = Some(why);
+                        continue;
+                    }
+                }
                 Ok(t_call) => {
                     if new_frame {
                         shared.stats.presented.fetch_add(1, Ordering::Relaxed);
                     }
-                    let present_id = renderer.last_present_count().map(|c| c as u64);
                     if !shown.is_empty() {
+                        let present_id = renderer.last_present_count().map(|c| c as u64);
                         shared.latency.lock().unwrap().on_present(&shown, t_call, present_id);
-                        if shared.latency_test.load(Ordering::Relaxed) {
+                        if latency_test_on {
                             lt.after_present(&renderer, t_call, present_id, shown.last().copied());
                         }
                     }
                 }
             }
         }
-        // Scan-out times of earlier presents.
-        if !renderer.is_offscreen() {
+        // Scan-out times of earlier presents (only while HUD or latency test is active).
+        if shared.latency_active() && !renderer.is_offscreen() {
             if let Some(st) = renderer.frame_stats() {
                 let hz = shared.view.lock().unwrap().2.max(1) as f64;
                 if let Some((pc, t)) = scan.poll(st, hz) {
@@ -897,7 +1392,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         if !lt.pending.is_empty() {
             lt.poll(&renderer, &shared);
         }
-        if last_info.elapsed() > Duration::from_secs(2) {
+        if latency_test_on && last_info.elapsed() > Duration::from_secs(2) {
             last_info = Instant::now();
             *shared.present_info.lock().unwrap() = format!(
                 "{{\"offscreen\":{},\"tearing\":{},\"refresh_hz_measured\":{},\"monitor_hz\":{}}}",
@@ -1018,8 +1513,13 @@ fn release_all(hwnd: HWND) {
 
 /// Translate one key event (from the LL hook or WM_KEY*). Returns true if consumed.
 fn handle_key(hwnd: HWND, vk: u32, scan: u32, extended: bool, down: bool) -> bool {
-    // AltGr produces a fake LCtrl with scancode 0x21D: drop it (RAlt is sent on its own).
+    // AltGr produces a fake LCtrl with scancode 0x21D: drop it (RAlt is sent on its own). The
+    // fallback path (WM_KEYDOWN) can't see that bit and sends the fake down as a real LCtrl; if
+    // the up then arrives through the hook, release that LCtrl instead of leaving it stuck.
     if scan & 0x200 != 0 {
+        if STATE.with(|s| s.borrow_mut().keys.on_altgr_ctrl(down)) {
+            return handle_key(hwnd, VK_LCONTROL.0 as u32, 0x1D, false, false);
+        }
         return true;
     }
     // Paused (Disconnected, e.g. started at sign-in): a plain Enter connects. Nothing is forwarded
@@ -1052,8 +1552,7 @@ fn handle_key(hwnd: HWND, vk: u32, scan: u32, extended: bool, down: bool) -> boo
     }
     let sc = (scan & 0xFF) as u16 | if extended { hid::EXT } else { 0 };
     let usage = match (input::keypad_nav(sc, vk), VIRTUAL_KEY(vk as u16)) {
-        // Num Lock off: keypad keys are navigation keys (keypad 5 does nothing).
-        (Some(0), _) => return forwarding(),
+        // Num Lock off: keypad keys are navigation keys (keypad 5 does nothing: usage 0).
         (Some(u), _) => Some(u),
         (None, VK_PAUSE) => Some(hid::HID_PAUSE),
         (None, VK_NUMLOCK) => Some(hid::HID_NUMLOCK),
@@ -1076,7 +1575,8 @@ fn handle_key(hwnd: HWND, vk: u32, scan: u32, extended: bool, down: bool) -> boo
         locks_local: host_has(protocol::INPUT_CAPS_LOCKS),
     };
     // Matched on physical keys; a hotkey's action runs later on the UI thread (we may be in the LL hook).
-    match STATE.with(|s| s.borrow_mut().keys.on_key(usage, down, ctx)) {
+    let key = input::physical_key(scan, extended, vk);
+    match STATE.with(|s| s.borrow_mut().keys.on_key(key, usage, down, ctx)) {
         KeyOutcome::Hotkey(a) => {
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY, WPARAM(a as usize), LPARAM(0));
@@ -1224,7 +1724,8 @@ unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
             let ours = ctx.shared.hwnd.load(Ordering::Relaxed);
             let fg = GetForegroundWindow();
             // While a Glide menu is open, keys navigate the menu (not the Mac).
-            if fg.0 as isize == ours && ours != 0 && !MENU_OPEN.load(Ordering::Relaxed) {
+            // View-only managed session: keys stay with Windows (hotkeys still reach the window).
+            if fg.0 as isize == ours && ours != 0 && !MENU_OPEN.load(Ordering::Relaxed) && super::managed::keyboard_control() {
                 let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
                 let msg = wparam.0 as u32;
                 let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -1270,6 +1771,8 @@ fn set_focus_state(hwnd: HWND, active: bool) {
 }
 
 fn install_hook() {
+    // Installed during a view-only managed session too: `ll_keyboard` lets every key through
+    // then, and capture resumes by itself when the session ends.
     if STATE.with(|s| s.borrow().hook.is_some()) {
         return;
     }
@@ -1524,63 +2027,28 @@ fn current_mode() -> Mode {
     Mode::from_u8(ui().shared.mode.load(Ordering::Relaxed))
 }
 
-/// Sample the stats (every 500 ms) → window title + HUD.
+/// Sample the stats (every 500 ms) → window title + HUD. With the HUD hidden only the title is
+/// kept current: no HUD text is built and the render thread isn't woken.
 fn update_title(hwnd: HWND) {
     let ctx = ui();
     let sh = &ctx.shared;
-    let now = hud::Counters {
-        t_us: now_us(),
-        decoded: sh.stats.decoded.load(Ordering::Relaxed),
-        presented: sh.stats.presented.load(Ordering::Relaxed),
-        bytes: sh.stats.bytes.load(Ordering::Relaxed),
-        decode_us: sh.stats.decode_us_total.load(Ordering::Relaxed),
-    };
-    let prev = STATE.with(|s| s.borrow_mut().stats_last.replace(now));
-    let cfg = *sh.config.lock().unwrap();
     let host_name = sh.host_name.lock().unwrap().clone();
     let status = sh.status.lock().unwrap().clone();
-    let (vw, vh, _) = *sh.view.lock().unwrap();
     let kb_released = STATE.with(|s| s.borrow().kb_released);
-    // Outside the literal below: its `sh.clock` guard temporary lives until the end of the
-    // statement, and latency_tick() locks `sh.clock` too.
-    let latency = latency_tick();
-    let info = hud::HudInfo {
-        host_name: host_name.clone(),
-        status: status.clone(),
-        video: (cfg.width, cfg.height),
-        codec: cfg.codec.name().to_string(),
-        chroma: cfg.chroma_name().to_string(),
-        decoder: sh.decoder_desc.lock().unwrap().clone(),
-        rates: prev.map(|p| hud::rates(&p, &now)).unwrap_or_default(),
-        rtt_ms: sh.clock.lock().unwrap().as_ref().and_then(|c| c.lock().unwrap().last_rtt_ms),
-        mode: Some(current_mode()),
-        showing_sharp: sh.stats.showing_sharp.load(Ordering::Relaxed) == 1,
-        sharp_frames: sh.stats.sharp.load(Ordering::Relaxed),
-        rect_frames: sh.stats.rect_frames.load(Ordering::Relaxed),
-        decode_errors: sh.stats.decode_errors.load(Ordering::Relaxed),
-        view: (vw, vh),
-        keyboard_captured: !kb_released,
-        audio: audio_hud(),
-        latency,
-        latency_test: sh.latency_test.load(Ordering::Relaxed),
-        mac_display: {
-            // "DELL U2723QE · 1920×1080 Retina (automatic)": which Mac display (§3.5) and its mode (§3.3).
-            let name = sh.displays.lock().unwrap().as_ref().map(|d| d.name(d.streamed));
-            let mode = sh.display_info.lock().unwrap().map(|d| format!("{} ({})", d.describe(), menu_model::display_pref_name(d.preference)));
-            match (name, mode) {
-                (Some(n), Some(m)) => Some(format!("{n} · {m}")),
-                (n, m) => n.or(m),
-            }
-            .filter(|_| status.is_none())
-        },
-    };
-    let lines = hud::lines(&info);
-    let hud_on = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.last_hud = lines.clone();
-        s.hud_on
-    });
-    render_cmd(RenderCmd::Hud(hud_on.then_some(lines)));
+    let hud_on = STATE.with(|s| s.borrow().hud_on);
+    if hud_on {
+        update_hud(sh, &host_name, &status, kb_released);
+    } else {
+        // Hidden: tell the render thread once, then leave it alone.
+        let was_shown = STATE.with(|s| s.borrow_mut().hud_sent.replace(false)).unwrap_or(true);
+        if was_shown {
+            render_cmd(RenderCmd::Hud(None));
+        }
+        // The latency test runs without the HUD too (its report needs the tick).
+        if sh.latency_test.load(Ordering::Relaxed) {
+            let _ = latency_tick();
+        }
+    }
     // File transfer progress: keep a toast line up while transfers run (this runs every 500 ms).
     if let Some(line) = files::progress_line() {
         toast(line);
@@ -1612,6 +2080,60 @@ fn update_title(hwnd: HWND) {
     }
 }
 
+/// Build the HUD lines and hand them to the render thread (which re-rasterizes only on change).
+fn update_hud(sh: &Shared, host_name: &str, status: &Option<String>, kb_released: bool) {
+    let now = hud::Counters {
+        t_us: now_us(),
+        decoded: sh.stats.decoded.load(Ordering::Relaxed),
+        presented: sh.stats.presented.load(Ordering::Relaxed),
+        bytes: sh.stats.bytes.load(Ordering::Relaxed),
+        decode_us: sh.stats.decode_us_total.load(Ordering::Relaxed),
+    };
+    let prev = STATE.with(|s| s.borrow_mut().stats_last.replace(now));
+    let cfg = *sh.config.lock().unwrap();
+    let (vw, vh, _) = *sh.view.lock().unwrap();
+    // Outside the literal below: its `sh.clock` guard temporary lives until the end of the
+    // statement, and latency_tick() locks `sh.clock` too.
+    let latency = latency_tick();
+    let info = hud::HudInfo {
+        host_name: host_name.to_string(),
+        status: status.clone(),
+        video: (cfg.width, cfg.height),
+        codec: cfg.codec.name().to_string(),
+        chroma: cfg.chroma_name().to_string(),
+        decoder: sh.decoder_desc.lock().unwrap().clone(),
+        rates: prev.map(|p| hud::rates(&p, &now)).unwrap_or_default(),
+        rtt_ms: sh.clock.lock().unwrap().as_ref().and_then(|c| c.lock().unwrap().last_rtt_ms),
+        mode: Some(current_mode()),
+        showing_sharp: sh.stats.showing_sharp.load(Ordering::Relaxed) == 1,
+        sharp_frames: sh.stats.sharp.load(Ordering::Relaxed),
+        rect_frames: sh.stats.rect_frames.load(Ordering::Relaxed),
+        decode_errors: sh.stats.decode_errors.load(Ordering::Relaxed),
+        view: (vw, vh),
+        keyboard_captured: !kb_released,
+        audio: audio_hud(),
+        latency,
+        latency_test: sh.latency_test.load(Ordering::Relaxed),
+        mac_display: {
+            // "DELL U2723QE · 1920×1080 Retina (automatic)": which Mac display (§3.5) and its mode (§3.3).
+            let name = sh.displays.lock().unwrap().as_ref().map(|d| d.name(d.streamed));
+            let mode = sh.display_info.lock().unwrap().map(|d| format!("{} ({})", d.describe(), menu_model::display_pref_name(d.preference)));
+            match (name, mode) {
+                (Some(n), Some(m)) => Some(format!("{n} · {m}")),
+                (n, m) => n.or(m),
+            }
+            .filter(|_| status.is_none())
+        },
+    };
+    let lines = hud::lines(&info);
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.last_hud = lines.clone();
+        s.hud_sent = Some(true);
+    });
+    render_cmd(RenderCmd::Hud(Some(lines)));
+}
+
 /// Finalize latency records, send the viewer's breakdown to the host every 2 s (§3.4), and in
 /// test mode log it every 10 s. Returns the HUD summary once the host sends FrameTiming.
 fn latency_tick() -> Option<crate::latency::Summary> {
@@ -1622,12 +2144,15 @@ fn latency_tick() -> Option<crate::latency::Summary> {
         Some(c) => {
             let c = c.lock().unwrap();
             l.tick(now_us(), c.offset_us.is_some().then_some(&*c));
-            *sh.clock_info.lock().unwrap() = format!(
-                "{{\"min_rtt_ms\":{},\"drift_ppm\":{:.2},\"window_samples\":{}}}",
-                crate::util::json_opt(c.min_rtt_us().map(|u| u as f64 / 1000.0)),
-                c.drift_ppm(),
-                c.window_samples()
-            );
+            // Only the latency test report reads it.
+            if sh.latency_test.load(Ordering::Relaxed) {
+                *sh.clock_info.lock().unwrap() = format!(
+                    "{{\"min_rtt_ms\":{},\"drift_ppm\":{:.2},\"window_samples\":{}}}",
+                    crate::util::json_opt(c.min_rtt_us().map(|u| u as f64 / 1000.0)),
+                    c.drift_ppm(),
+                    c.window_samples()
+                );
+            }
         }
         None => l.tick(now_us(), None),
     }
@@ -1698,12 +2223,25 @@ fn write_latency_report() -> Option<String> {
 fn set_latency_test(on: bool) {
     let sh = &ui().shared;
     sh.latency_test.store(on, Ordering::Relaxed);
-    let mut l = sh.latency.lock().unwrap();
-    l.keep_all = on;
-    if on {
-        l.all.clear();
-        l.all_gt.clear();
+    {
+        let mut l = sh.latency.lock().unwrap();
+        l.keep_all = on;
+        if on {
+            l.all.clear();
+            l.all_gt.clear();
+        }
     }
+    sh.sync_latency_enable();
+}
+
+/// Show or hide the stats HUD (hotkey, menu, settings). Per-frame latency timing from the host
+/// runs only while something shows it.
+fn set_hud_on(hwnd: HWND, on: bool) {
+    STATE.with(|s| s.borrow_mut().hud_on = on);
+    let sh = &ui().shared;
+    sh.hud_on.store(on, Ordering::Relaxed);
+    sh.sync_latency_enable();
+    update_title(hwnd);
 }
 
 fn toast(text: impl Into<String>) {
@@ -1715,13 +2253,9 @@ fn do_action(hwnd: HWND, a: Action) {
     let sh = &ui().shared;
     match a {
         Action::ToggleHud => {
-            let on = STATE.with(|s| {
-                let mut s = s.borrow_mut();
-                s.hud_on = !s.hud_on;
-                s.hud_on
-            });
+            let on = !STATE.with(|s| s.borrow().hud_on);
             ui().store.lock().unwrap().update(|c| c.hud = on);
-            update_title(hwnd);
+            set_hud_on(hwnd, on);
             toast(if on { "Stats overlay on" } else { "Stats overlay off" });
         }
         Action::CycleMode => {
@@ -2021,6 +2555,7 @@ fn toggle_clipboard(hwnd: HWND) {
 fn set_paused(hwnd: HWND, paused: bool) {
     let sh = &ui().shared;
     sh.paused.store(paused, Ordering::Relaxed);
+    sh.wake_session();
     if paused {
         sh.abort_accept.store(true, Ordering::Relaxed);
         if let Some(s) = sh.sender.lock().unwrap().clone() {
@@ -2038,6 +2573,7 @@ fn set_paused(hwnd: HWND, paused: bool) {
 /// resume after a paused start opens the inbound pairing window that startup deferred.
 fn resume(sh: &Shared) {
     sh.paused.store(false, Ordering::Relaxed);
+    sh.wake_session();
     if sh.open_pairing_on_connect.swap(false, Ordering::Relaxed) {
         sh.inbound_pairing.lock().unwrap().open(Instant::now());
     }
@@ -2121,10 +2657,8 @@ impl PairingUi for GuiPairing {
         let cancel = Arc::new(AtomicBool::new(false));
         *self.cancel.lock().unwrap() = Some(cancel.clone());
         let (tx, rx) = mpsc::channel();
-        let req = Box::into_raw(Box::new(PairRequest { prompt: p.clone(), cancel: cancel.clone(), reply: tx }));
-        let posted = unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_APP_PAIR, WPARAM(0), LPARAM(req as isize)) };
-        if posted.is_err() {
-            drop(unsafe { Box::from_raw(req) });
+        let req = PairRequest { prompt: p.clone(), cancel: cancel.clone(), reply: tx };
+        if !super::uimsg::post(self.hwnd, WM_APP_PAIR, req) {
             return false;
         }
         loop {
@@ -2403,8 +2937,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_PAIR => {
-            if lparam.0 != 0 {
-                let req = *Box::from_raw(lparam.0 as *mut PairRequest);
+            if let Some(req) = super::uimsg::take::<PairRequest>(hwnd, WM_APP_PAIR) {
                 show_pairing(hwnd, req);
             }
             LRESULT(0)
@@ -2563,8 +3096,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let sc = hid::scancode_from_lparam(lparam.0);
             if handle_key(hwnd, wparam.0 as u32, (sc & 0xFF) as u32, sc & hid::EXT != 0, down) {
-                // The hook would have consumed this key: it is gone (Windows removed it).
-                if down && !MENU_OPEN.load(Ordering::Relaxed) {
+                // The hook would have consumed this key: it is gone (Windows removed it). (In a
+                // view-only session the hook lets keys through on purpose.)
+                if down && !MENU_OPEN.load(Ordering::Relaxed) && super::managed::keyboard_control() {
                     reinstall_hook("a key it should have taken reached the window");
                 }
                 LRESULT(0)
@@ -2706,6 +3240,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 t.remove();
             }
             clipboard::shutdown(hwnd);
+            super::uimsg::discard(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -2759,21 +3294,28 @@ fn set_status(shared: &Shared, tx: &mpsc::Sender<RenderCmd>, hwnd_raw: isize, te
     }
 }
 
-/// Sleep up to `d`, returning early (true) if quit was requested. A managed session that was just
-/// started also cuts the wait short (returns false).
+/// Sleep up to `d`. Returns true if quit was requested, false once `d` has passed or anything
+/// else called `wake_session` (pause/resume, managed-session progress): callers re-check their
+/// state either way. Blocks on `session_wake` instead of polling.
 fn sleep_or_quit(shared: &Shared, d: Duration) -> bool {
     let end = Instant::now() + d;
-    let managed_before = super::managed::busy();
-    while Instant::now() < end {
+    let mut g = shared.session_wake.0.lock().unwrap();
+    let gen = *g;
+    loop {
+        // Checked under the lock: a notifier stores first, then bumps the generation under the
+        // lock, so a change made after this check still ends the wait below.
         if shared.quit.load(Ordering::Relaxed) {
             return true;
         }
-        if !managed_before && super::managed::busy() {
+        if *g != gen {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        g = shared.session_wake.1.wait_timeout(g, left).unwrap().0;
     }
-    shared.quit.load(Ordering::Relaxed)
 }
 
 /// Connect/listen forever; run one connection at a time; survive disconnects and auth failures.
@@ -3108,6 +3650,7 @@ pub(super) fn begin_managed() {
         sh.reconnect.store(true, Ordering::Relaxed);
         close_connection(s, None);
     }
+    sh.wake_session();
 }
 
 /// Runs one managed (relayed) session on the bridge's loopback stream: the handshake with the host
@@ -3389,7 +3932,9 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
         let sender = conn.sender.clone();
         conn.spawn_receiver(move |ev| match ev {
             NetEvent::Msg(HostMsg::VideoFrame { frame_id, flags, rects, data, .. }) => {
-                shared.latency.lock().unwrap().on_recv(frame_id, flags, now_us());
+                if shared.latency_active() {
+                    shared.latency.lock().unwrap().on_recv(frame_id, flags, now_us());
+                }
                 shared.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 let _ = tx.send(RenderCmd::Frame {
                     frame_id,
@@ -3402,7 +3947,11 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
             NetEvent::Msg(HostMsg::SharpLayerConfig(c)) => {
                 let _ = tx.send(RenderCmd::SharpConfig(c));
             }
-            NetEvent::Msg(HostMsg::FrameTiming(ft)) => shared.latency.lock().unwrap().on_timing(ft, now_us()),
+            NetEvent::Msg(HostMsg::FrameTiming(ft)) => {
+                if shared.latency_active() {
+                    shared.latency.lock().unwrap().on_timing(ft, now_us());
+                }
+            }
             NetEvent::Msg(HostMsg::VideoConfig(c)) | NetEvent::Msg(HostMsg::ServerHello { config: c, .. }) => {
                 *shared.config.lock().unwrap() = c;
                 let _ = tx.send(RenderCmd::Config(c));
@@ -3529,8 +4078,6 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
         });
     }
     let _pinger = conn.spawn_pinger(crate::net::PING_INTERVAL);
-    // Per-frame host timestamps for the latency breakdown (§3.4); older hosts ignore this.
-    let _ = conn.sender.send(&ClientMsg::LatencyEnable { flags: 1 });
     if let Some(a) = &shared.audio {
         a.on_connected(conn.clock.clone());
         if a.muted() {
@@ -3538,7 +4085,16 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
             let _ = conn.sender.send(&ClientMsg::AudioEnable { enabled: false });
         }
     }
-    *shared.sender.lock().unwrap() = Some(conn.sender.clone());
+    {
+        // Published together with "this connection has not been sent LatencyEnable yet" (same
+        // lock order as `sync_latency_enable`), so a HUD toggle racing the connect can't skip it.
+        let mut enabled = shared.latency_enabled.lock().unwrap();
+        *shared.sender.lock().unwrap() = Some(conn.sender.clone());
+        *enabled = false;
+    }
+    // Per-frame host timestamps for the latency breakdown (§3.4), only while the HUD or the
+    // latency test shows them; older hosts ignore this.
+    shared.sync_latency_enable();
     // LAN mode may have been turned off while this connection was dialing or authenticating; the
     // policy callback found no sender to close then. Checked after publishing the sender, so a
     // change from now on finds it instead (managed sessions are exempt: `active` is set first).
@@ -3584,6 +4140,12 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     let _ = VIEWER_FINGERPRINT.set(connector.identity.fingerprint());
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // The UI thread is an STA: the file dialog and shell calls expect one. (Media Foundation
+        // runs on the render and probe threads, in the MTA.) Never OleUninitialize'd, on purpose:
+        // COM stays up for the life of the process and the OS tears it down at exit.
+        if let Err(e) = windows::Win32::System::Ole::OleInitialize(None) {
+            eprintln!("warning: OleInitialize: {e}");
+        }
     }
     let initial_status = match &connector.target {
         Target::Listen(port) if opts.start_paused => crate::signin::paused_status(crate::signin::PausedTarget::Listen(*port)),
@@ -3636,7 +4198,9 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         hwnd: AtomicIsize::new(0),
         audio: opts.audio.then(Audio::start),
         latency: Mutex::new(Tracker::new(true)),
+        hud_on: AtomicBool::new(false),
         latency_test: AtomicBool::new(false),
+        latency_enabled: Mutex::new(false),
         present_info: Mutex::new("null".into()),
         clock_info: Mutex::new("null".into()),
         display_info: Mutex::new(None),
@@ -3644,6 +4208,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         display_restore_done: AtomicBool::new(false),
         display_restoring: Mutex::new(None),
         input_caps: AtomicU32::new(0),
+        session_wake: (Mutex::new(0), Condvar::new()),
     });
     let (render_tx, render_rx) = mpsc::channel::<RenderCmd>();
     let latency_test = opts.latency_test || std::env::var("GLIDE_LATENCY_TEST").is_ok_and(|v| v == "1");
@@ -3678,6 +4243,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     if latency_test {
         set_latency_test(true);
     }
+    shared.hud_on.store(hud_on, Ordering::Relaxed);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.hud_on = hud_on;
@@ -3871,6 +4437,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
 
     // User closed the window: stop everything (the session thread notices `quit`).
     shared.quit.store(true, Ordering::Relaxed);
+    shared.wake_session();
     shared.abort_accept.store(true, Ordering::Relaxed);
     if let Some(s) = shared.sender.lock().unwrap().take() {
         close_connection(s, Some(Duration::from_millis(500)));
@@ -3903,4 +4470,136 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{plan_batch, protocol, BatchItem, FramePlan, RectQueue, Repaint};
+    use BatchItem::*;
+    use FramePlan::*;
+
+    const KEY: BatchItem = Base { keyframe: true, full: true };
+    const FULL_P: BatchItem = Base { keyframe: false, full: true };
+    const RECTS: BatchItem = Base { keyframe: false, full: false };
+
+    fn plan(items: &[BatchItem], need_key: bool) -> Vec<FramePlan> {
+        let mut out = Vec::new();
+        plan_batch(items, need_key, true, true, &mut out);
+        out
+    }
+
+    #[test]
+    fn last_frame_always_drawn() {
+        assert_eq!(plan(&[RECTS], false), [Normal]);
+        assert_eq!(plan(&[RECTS, RECTS, RECTS], false), [Normal, Normal, Normal]);
+        assert_eq!(plan(&[Sharp], false), [Normal]);
+    }
+
+    #[test]
+    fn full_base_frame_supersedes_earlier_base_frames() {
+        assert_eq!(plan(&[RECTS, FULL_P, RECTS], false), [SkipCopy, Normal, Normal]);
+        assert_eq!(plan(&[FULL_P, RECTS, KEY], false), [SkipCopy, SkipCopy, Normal]);
+    }
+
+    #[test]
+    fn sharp_frame_never_supersedes_base_frames() {
+        // A failed sharp decode must not lose the base frames' dirty rects.
+        assert_eq!(plan(&[RECTS, Sharp], false), [Normal, Normal]);
+        assert_eq!(plan(&[FULL_P, Sharp], false), [Normal, Normal]);
+    }
+
+    #[test]
+    fn superseded_sharp_frames_are_not_decoded() {
+        assert_eq!(plan(&[Sharp, Sharp], false), [SkipDecode, Normal]);
+        assert_eq!(plan(&[Sharp, FULL_P], false), [SkipDecode, Normal]);
+        assert_eq!(plan(&[Sharp, RECTS], false), [Normal, Normal]);
+        // No sharp decoder possible: a later sharp frame repaints nothing.
+        let mut out = Vec::new();
+        plan_batch(&[Sharp, Sharp], false, true, false, &mut out);
+        assert_eq!(out, [Normal, Normal]);
+    }
+
+    #[test]
+    fn frames_before_config_are_not_decoded() {
+        assert_eq!(plan(&[RECTS, Sharp, Config, KEY], false), [SkipDecode, SkipDecode, Normal, Normal]);
+        assert_eq!(plan(&[FULL_P, Config], false), [SkipDecode, Normal]);
+    }
+
+    #[test]
+    fn frames_the_decoder_drops_supersede_nothing() {
+        // Waiting for a keyframe: the full P-frame is dropped, so the rects frame before it (also
+        // dropped by the decoder, but planned normally) isn't counted as repainted.
+        assert_eq!(plan(&[RECTS, FULL_P], true), [Normal, Normal]);
+        // After a Config only a keyframe is taken.
+        assert_eq!(plan(&[Config, FULL_P, RECTS], false), [Normal, Normal, Normal]);
+        assert_eq!(plan(&[Config, KEY, RECTS, FULL_P], false), [Normal, SkipCopy, SkipCopy, Normal]);
+        // No decoder: nothing repaints.
+        let mut out = Vec::new();
+        plan_batch(&[RECTS, KEY], false, false, true, &mut out);
+        assert_eq!(out, [Normal, Normal]);
+    }
+
+    fn r(x: u16) -> protocol::Rect {
+        protocol::Rect { x, y: 0, w: 1, h: 1 }
+    }
+
+    #[test]
+    fn rects_of_the_shown_unit() {
+        let mut q = RectQueue::default();
+        q.push(10, Some(vec![r(1)]));
+        assert_eq!(q.take(Some(10)), (Repaint::Rects(vec![r(1)]), false));
+        assert!(q.q.is_empty());
+    }
+
+    #[test]
+    fn delayed_output_takes_the_union_up_to_its_unit() {
+        let mut q = RectQueue::default();
+        q.push(10, Some(vec![r(1)]));
+        q.push(20, Some(vec![r(2)]));
+        q.push(30, Some(vec![r(3)]));
+        // Output for 20 arrives after input 30: rects of 10 and 20, 30 stays queued.
+        assert_eq!(q.take(Some(20)), (Repaint::Rects(vec![r(1), r(2)]), false));
+        assert_eq!(q.take(Some(30)), (Repaint::Rects(vec![r(3)]), false));
+    }
+
+    #[test]
+    fn a_full_unit_in_the_span_repaints_fully() {
+        let mut q = RectQueue::default();
+        q.push(10, None);
+        q.push(20, Some(vec![]));
+        assert_eq!(q.take(Some(20)), (Repaint::Full, false));
+        // An empty-rect unit on its own changes nothing.
+        q.push(30, Some(vec![]));
+        assert_eq!(q.take(Some(30)), (Repaint::Rects(vec![]), false));
+    }
+
+    #[test]
+    fn restamped_output_repaints_fully_and_says_so() {
+        let mut q = RectQueue::default();
+        q.push(10, Some(vec![r(1)]));
+        assert_eq!(q.take(Some(12345)), (Repaint::Full, true));
+        assert!(q.q.is_empty());
+        q.push(20, Some(vec![r(2)]));
+        assert_eq!(q.take(Some(20)), (Repaint::Rects(vec![r(2)]), false));
+    }
+
+    #[test]
+    fn unstamped_output_takes_everything_queued() {
+        let mut q = RectQueue::default();
+        q.push(10, Some(vec![r(1)]));
+        q.push(20, Some(vec![r(2)]));
+        assert_eq!(q.take(None), (Repaint::Rects(vec![r(1), r(2)]), false));
+        assert_eq!(q.take(None), (Repaint::Full, false));
+    }
+
+    #[test]
+    fn queue_is_bounded() {
+        let mut q = RectQueue::default();
+        for t in 0..40 {
+            q.push(t, Some(vec![]));
+        }
+        assert_eq!(q.q.len(), RectQueue::MAX);
+        // The dropped units' rects are unknown: their outputs repaint fully.
+        assert_eq!(q.take(Some(0)), (Repaint::Full, true));
+    }
 }
