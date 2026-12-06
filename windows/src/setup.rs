@@ -2,7 +2,7 @@
 //! unit-tested on macOS: where the viewer installs, whether to offer installing, the Mac address
 //! check, this PC's address as the Mac sees it, and the PowerShell the firewall step runs.
 
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -84,9 +84,9 @@ pub fn test_reachable(addr: &str, timeout: Duration) -> Result<SocketAddr, Strin
 
 /// This PC's IPv4 address on the interface that leads toward `toward` (the Mac, or any routable
 /// address): what the Mac should dial. A UDP "connect" picks the route without sending anything.
-pub fn local_ipv4_toward(toward: Option<&str>) -> Option<std::net::Ipv4Addr> {
+pub fn local_ipv4_toward(toward: Option<SocketAddr>) -> Option<std::net::Ipv4Addr> {
     let target = toward
-        .and_then(|t| crate::net::parse_addr(t).to_socket_addrs().ok()?.find(|a| a.is_ipv4()))
+        .filter(SocketAddr::is_ipv4)
         .unwrap_or_else(|| SocketAddr::from(([10, 255, 255, 255], 9)));
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect(target).ok()?;

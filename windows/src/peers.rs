@@ -195,8 +195,9 @@ pub enum Outcome {
 ///   answers about its own state. The real Mac sends them while the user hasn't opened its
 ///   pairing window yet; blocking it for up to 60 s then ate the window when it did open.
 /// - `HostPairingClosed` / `InboundPairingClosed`: this viewer chose not to ask to pair.
-/// - `HostIsV1`: closed before sending a single byte (a connection the Mac abandoned in the
-///   listen backlog), or a v1 host — except from a roaming peer, which must prove the pinned key.
+/// - `ClosedBeforeHandshake` / `HostIsV1`: closed before sending a single byte (a connection the
+///   Mac abandoned in the listen backlog), or a v1 host — except from a roaming peer, which must
+///   prove the pinned key.
 ///
 /// Everything else (timeouts, bad handshakes, a key mismatch, a declined or broken pairing — the
 /// prompt is the thing worth rate-limiting) is a failure.
@@ -205,7 +206,7 @@ pub fn classify(e: &ConnectError, roaming: bool) -> Outcome {
     match e {
         ConnectError::Rejected(AUTH_UNKNOWN_VIEWER | AUTH_PAIRING_CLOSED | AUTH_BUSY) => Outcome::Neutral,
         ConnectError::HostPairingClosed | ConnectError::InboundPairingClosed { .. } => Outcome::Neutral,
-        ConnectError::HostIsV1 if !roaming => Outcome::Neutral,
+        ConnectError::ClosedBeforeHandshake | ConnectError::HostIsV1 if !roaming => Outcome::Neutral,
         _ => Outcome::Failure,
     }
 }
@@ -584,6 +585,7 @@ mod tests {
             (ConnectError::HostPairingClosed, Neutral, Neutral),
             (ConnectError::InboundPairingClosed { peer: "192.168.50.9".into() }, Neutral, Neutral),
             (ConnectError::HostIsV1, Neutral, Failure),
+            (ConnectError::ClosedBeforeHandshake, Neutral, Failure),
             (ConnectError::Rejected(AUTH_DECLINED), Failure, Failure),
             (ConnectError::Rejected(AUTH_TIMEOUT), Failure, Failure),
             (ConnectError::Rejected(77), Failure, Failure),
@@ -882,7 +884,7 @@ mod accept_tests {
         let a = auth(&Identity::generate(), None, TestUi::new(true));
         let mut b = Backoff::default();
         let r = accept_admitted_within(&l, &a, &hello(), &abort, &none, &mut b, Duration::from_secs(5), Some(Duration::ZERO), &|_| {});
-        assert!(matches!(r, Err(ConnectError::HostIsV1)), "{:?}", r.as_ref().err());
+        assert!(matches!(r, Err(ConnectError::ClosedBeforeHandshake)), "{:?}", r.as_ref().err());
         assert!(b.blocked(lo, Instant::now()).is_none());
     }
 
