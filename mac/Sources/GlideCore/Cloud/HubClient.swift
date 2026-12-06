@@ -9,9 +9,12 @@ public enum HubEvent: Equatable, Sendable {
     case invalidOffer(sessionId: String, why: String)
     case cancel(sessionId: String, reason: String)
     case settings(OrgSettings)
-    /// A `revoked` frame, or `401` on the upgrade: the device is no longer enrolled. The client has
-    /// stopped; the app wipes the enrollment and ends its managed sessions.
+    /// A `revoked` frame: the device is no longer enrolled. The client has stopped; the app wipes
+    /// the enrollment and ends its managed sessions.
     case revoked(reason: String)
+    /// `401` on the upgrade: maybe revoked. The client keeps reconnecting with backoff; the app
+    /// asks `GET /v1/device`, and only `401 device_revoked` there revokes (§6.2).
+    case unauthorized
     /// The socket closed or failed; the client reconnects after `retryIn` seconds.
     case disconnected(retryIn: TimeInterval, why: String)
 }
@@ -105,11 +108,7 @@ public final class HubClient: @unchecked Sendable {
                     if case let .text(t) = m { self.handle(t, s) }
                     if id == self.connectionId, !self.stopped { self.receive(id: id, s) }
                 case let .failure(e):
-                    if s.upgradeStatus == 401 {
-                        self.stopOnQueue(code: RelayCloseCode.normal)
-                        self.onEvent(.revoked(reason: "unauthorized"))
-                        return
-                    }
+                    if s.upgradeStatus == 401 { self.onEvent(.unauthorized) }
                     let why = s.upgradeStatus.map { "HTTP \($0)" } ?? s.closeCode.map { "closed (\($0))" } ?? (e as NSError).localizedDescription
                     self.reconnectLater(id: id, why: why)
                 }

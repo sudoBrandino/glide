@@ -17,22 +17,38 @@ public struct ManagedPolicy: Equatable, Sendable {
     /// Report file names in audit events.
     public var auditFileNames: Bool
 
-    /// Settings nil = not enrolled (or not yet known): only the local override applies.
-    public init(settings: OrgSettings?, disableLANMode: Bool, appVersion: String) {
+    /// Settings nil = not enrolled, or not known yet. `managed`: a configuration profile names a
+    /// Glide Cloud (valid or not); its org's settings are then unknown and LAN mode stays off until
+    /// they arrive (fail closed, ENTERPRISE.md §6.7): deleting or damaging the enrollment file
+    /// must not turn LAN mode back on. Unmanaged: only the local override applies.
+    public init(settings: OrgSettings?, disableLANMode: Bool, appVersion: String, managed: Bool = false) {
         let s = settings
-        lanAllowed = !disableLANMode && (s?.lanMode ?? true)
+        lanAllowed = !disableLANMode && (s?.lanMode ?? !managed)
         // Pairing is a LAN feature: without LAN mode there is nothing to pair over.
-        localPairingAllowed = lanAllowed && (s?.allowLocalPairing ?? true)
+        localPairingAllowed = lanAllowed && (s?.allowLocalPairing ?? !managed)
         minAppVersion = s?.minAppVersion
         updateRequired = s?.minAppVersion.map { AppVersion.compare(appVersion, $0) < 0 } ?? false
         auditFileNames = s?.auditFileNames ?? true
     }
 
+    /// The policy for `config` (its DisableLANMode, an invalid CloudURL, managed or not).
+    public init(settings: OrgSettings?, config: ManagedConfig, appVersion: String) {
+        self.init(settings: settings, disableLANMode: config.lanForcedOff, appVersion: appVersion, managed: config.isManagedByPolicy)
+    }
+
     /// Why LAN mode is off, for the UI ("Turned off by ORG", or the local setting).
-    public static func lanOffReason(settings: OrgSettings?, disableLANMode: Bool, orgName: String?) -> String? {
+    public static func lanOffReason(settings: OrgSettings?, disableLANMode: Bool, orgName: String?,
+                                    managed: Bool = false, cloudURLInvalid: Bool = false) -> String? {
         if disableLANMode { return "turned off by this Mac's managed settings (DisableLANMode)" }
+        if cloudURLInvalid { return "turned off: the managed CloudURL setting is invalid" }
         if settings?.lanMode == false { return "turned off by \(orgName ?? "your organization")" }
+        if settings == nil, managed { return "off until \(orgName ?? "your organization")'s settings are known" }
         return nil
+    }
+
+    public static func lanOffReason(settings: OrgSettings?, config: ManagedConfig, orgName: String?) -> String? {
+        lanOffReason(settings: settings, disableLANMode: config.disableLANMode, orgName: orgName,
+                     managed: config.isManagedByPolicy, cloudURLInvalid: config.cloudURLInvalid)
     }
 }
 

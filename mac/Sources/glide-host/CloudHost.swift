@@ -33,7 +33,7 @@ final class ManagedHost: @unchecked Sendable {
 
     /// The policy now (cached org settings + DisableLANMode before the cloud answers).
     var policy: ManagedPolicy {
-        device?.status.policy ?? ManagedPolicy(settings: nil, disableLANMode: config.disableLANMode, appVersion: GlideVersion.version)
+        device?.status.policy ?? ManagedPolicy(settings: nil, config: config, appVersion: GlideVersion.version)
     }
 
     var audit: AuditReporter? { device?.status.isEnrolled == true ? device?.audit : nil }
@@ -44,6 +44,7 @@ final class ManagedHost: @unchecked Sendable {
         config = ManagedConfig.read()
         for p in config.problems { log("cloud: managed settings: \(p)") }
         if config.disableLANMode { log("cloud: DisableLANMode is set: LAN connections are off on this Mac") }
+        if config.cloudURLInvalid { log("cloud: the managed CloudURL is invalid: LAN connections stay off on this Mac") }
         guard config.cloudURL != nil else {
             publish(nil)
             return
@@ -79,16 +80,18 @@ final class ManagedHost: @unchecked Sendable {
             m.enrolled = s.isEnrolled
             if case let .enrolled(c) = s.state { m.connected = c }
             m.lanAllowed = p.lanAllowed
-            m.lanOffReason = ManagedPolicy.lanOffReason(settings: s.settings, disableLANMode: s.disableLANMode, orgName: s.orgName)
+            m.lanOffReason = ManagedPolicy.lanOffReason(settings: s.settings, config: config, orgName: s.orgName)
             m.pairingAllowed = p.localPairingAllowed
             m.updateRequired = p.updateRequired
             m.minAppVersion = p.minAppVersion
             m.problems = s.configProblems
             return m
-        } ?? (config.disableLANMode ? {
-            var m = HostStatus.Managed(summary: "LAN mode turned off by this Mac's managed settings")
+        } ?? (config.lanForcedOff ? {
+            var m = HostStatus.Managed(summary: config.cloudURLInvalid ? "Glide Cloud: the managed CloudURL is invalid"
+                                                                       : "LAN mode turned off by this Mac's managed settings")
             m.lanAllowed = false
-            m.lanOffReason = ManagedPolicy.lanOffReason(settings: nil, disableLANMode: true, orgName: nil)
+            m.lanOffReason = ManagedPolicy.lanOffReason(settings: nil, config: config, orgName: nil)
+            m.problems = config.problems
             m.pairingAllowed = false
             return m
         }() : nil)

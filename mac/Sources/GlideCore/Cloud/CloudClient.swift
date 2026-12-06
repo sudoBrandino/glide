@@ -52,6 +52,10 @@ public enum CloudError: Error, Equatable, CustomStringConvertible {
     public var status: Int? { if case let .http(s, _, _) = self { return s }; return nil }
     public var code: String? { if case let .http(_, c, _) = self { return c }; return nil }
     public var isUnauthorized: Bool { status == 401 }
+    /// The cloud says this device was revoked (ENTERPRISE.md §6.2): `401` with code
+    /// `device_revoked`. Only this (or a hub `revoked` frame) removes the enrollment; a bare 401
+    /// (a proxy, a cloud bug, a rotated user token) is not a revocation.
+    public var isRevocation: Bool { status == 401 && code == "device_revoked" }
 
     public var description: String {
         switch self {

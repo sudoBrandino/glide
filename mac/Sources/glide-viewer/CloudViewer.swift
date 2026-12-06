@@ -26,13 +26,13 @@ final class ManagedViewer: @unchecked Sendable {
     var orgName: String { status?.orgName ?? "your organization" }
 
     var policy: ManagedPolicy {
-        status?.policy ?? ManagedPolicy(settings: nil, disableLANMode: config.disableLANMode, appVersion: GlideVersion.version)
+        status?.policy ?? ManagedPolicy(settings: nil, config: config, appVersion: GlideVersion.version)
     }
 
     /// Why LAN connections are refused, or nil when they are allowed.
     var lanBlockedReason: String? {
         guard !policy.lanAllowed else { return nil }
-        return ManagedPolicy.lanOffReason(settings: status?.settings, disableLANMode: config.disableLANMode, orgName: status?.orgName) ?? "turned off"
+        return ManagedPolicy.lanOffReason(settings: status?.settings, config: config, orgName: status?.orgName) ?? "turned off"
     }
 
     func prepare(identity: Curve25519.KeyAgreement.PrivateKey) {
@@ -71,7 +71,7 @@ final class ManagedViewer: @unchecked Sendable {
             let start: DeviceAuthStart
             do { start = try await c.deviceAuthStart() } catch {
                 let e = error as? CloudError
-                if e?.isUnauthorized == true { d.tokenRejected() }
+                if let e { d.deviceCallFailed(e) }
                 await MainActor.run { done("Couldn't start signing in: \(e?.description ?? "\(error)")") }
                 return
             }
@@ -91,7 +91,7 @@ final class ManagedViewer: @unchecked Sendable {
                     self.signedIn(t, client: c)
                     done(nil)
                 case let .failure(e):
-                    if e.isUnauthorized { d.tokenRejected() }  // the device token is gone: revoked
+                    d.deviceCallFailed(e)  // revoked only on 401 device_revoked
                     done(isCancelled() ? nil : e.description)
                 }
             }
@@ -130,14 +130,11 @@ final class ManagedViewer: @unchecked Sendable {
         post()
     }
 
-    /// A user call got 401: the user token is gone; if the device token fails too, the device was
-    /// revoked (CloudDevice wipes the enrollment).
+    /// A user call got 401: the user token is gone (signed out here); GET /v1/device tells whether
+    /// the device itself was revoked (401 device_revoked: CloudDevice wipes the enrollment).
     private func userCallUnauthorized() {
         signedOutLocally()
-        guard let d = device, let c = d.client else { return }
-        Task {
-            do { _ = try await c.device() } catch let e as CloudError where e.isUnauthorized { d.tokenRejected() } catch {}
-        }
+        device?.confirmRevocation()
     }
 
     // MARK: Hosts (§6.2)

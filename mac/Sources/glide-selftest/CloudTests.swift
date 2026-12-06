@@ -313,6 +313,20 @@ func cloudPolicyTests() {
           && !ManagedPolicy(settings: nil, disableLANMode: true, appVersion: "0.3.1").lanAllowed,
           "policy: local DisableLANMode is stricter than the org, also unenrolled")
     check(ManagedPolicy(settings: nil, disableLANMode: false, appVersion: "0.3.1").lanAllowed, "policy: unmanaged = LAN as before")
+    // Fail closed (§6.7): a configuration profile names a cloud, its org's settings are unknown.
+    check(!ManagedPolicy(settings: nil, disableLANMode: false, appVersion: "0.3.1", managed: true).lanAllowed
+          && !ManagedPolicy(settings: nil, disableLANMode: false, appVersion: "0.3.1", managed: true).localPairingAllowed,
+          "policy: managed, settings unknown (no or deleted enrollment) -> LAN and pairing off")
+    let badURL = ManagedConfig.read(DictionarySource(["CloudURL": "ftp://g.example.com", "EnrollmentToken": "enr_x"]))
+    check(badURL.cloudURL == nil && badURL.cloudURLInvalid && badURL.lanForcedOff && badURL.isManagedByPolicy && !badURL.disableLANMode
+          && !ManagedPolicy(settings: nil, config: badURL, appVersion: "0.3.1").lanAllowed
+          && !ManagedPolicy(settings: OrgSettings(), config: badURL, appVersion: "0.3.1").lanAllowed,
+          "policy: an invalid CloudURL keeps LAN off")
+    check(ManagedPolicy.lanOffReason(settings: nil, config: badURL, orgName: nil)?.contains("CloudURL") == true
+          && ManagedPolicy.lanOffReason(settings: nil, disableLANMode: false, orgName: "Example", managed: true)?.contains("Example") == true,
+          "policy: LAN-off reasons for an invalid CloudURL and unknown settings")
+    let userURL = ManagedConfig.read(DictionarySource(["CloudURL": "nope"], forced: []))
+    check(!userURL.cloudURLInvalid && !userURL.lanForcedOff, "policy: a CloudURL in ordinary preferences (not a profile) doesn't manage this Mac")
     check(ManagedPolicy(settings: OrgSettings(minAppVersion: "0.4.0"), disableLANMode: false, appVersion: "0.3.1").updateRequired
           && !ManagedPolicy(settings: OrgSettings(minAppVersion: "0.3.1"), disableLANMode: false, appVersion: "0.3.1").updateRequired
           && !ManagedPolicy(settings: OrgSettings(minAppVersion: "0.3"), disableLANMode: false, appVersion: "0.3.1").updateRequired,
@@ -607,9 +621,9 @@ func hubClientTests() {
     lock.withLock { let w = pendingWork.removeFirst(); w() }
     check(waitUntil { lock.withLock { sockets.count == 4 } }, "hub: reconnect 3")
     lock.withLock { sockets[3] }.fail(status: 401)
-    check(waitUntil { lock.withLock { events.last == .revoked(reason: "unauthorized") } }, "hub: 401 on the upgrade = revoked")
-    usleep(50_000)
-    check(lock.withLock { delays.count == 3 && sockets.count == 4 }, "hub: no reconnect after 401")
+    check(waitUntil { lock.withLock { events.contains(.unauthorized) && !events.contains { if case .revoked = $0 { return true }; return false } } },
+          "hub: 401 on the upgrade = unauthorized (to be confirmed), not revoked")
+    check(waitUntil { lock.withLock { delays.count == 4 } }, "hub: a bare 401 is retried with backoff")
 
     // A revoked frame stops the client too.
     var ev2: [HubEvent] = []
@@ -783,7 +797,7 @@ func cloudDeviceTests() throws {
     var offers: [SessionOffer] = []
     dev.onRevoked = { r in lock.withLock { revokedReason = r } }
     dev.onHubEvent = { e in if case let .offer(o) = e { lock.withLock { offers.append(o) } } }
-    check(dev.status.policy.lanAllowed && dev.status.state == .unmanaged, "device: nothing known before start")
+    check(!dev.status.policy.lanAllowed && dev.status.state == .unmanaged, "device: nothing known before start (managed: LAN off until the org's settings arrive)")
     dev.start()
     check(waitUntil { lock.withLock { socks.count == 1 } }, "device: enrolls, then connects to the hub")
     let body = lock.withLock { enrollBodies.first } ?? ""

@@ -409,6 +409,9 @@ final class Session: @unchecked Sendable {
     // MARK: Messages
 
     private func handle(_ d: Data) {
+        // Refused (busy, paused) or over: nothing more from this viewer is acted on, even after
+        // authentication (a refusal from onAuthenticated comes after `authed = true`).
+        if ended || phase == .rejected { return }
         let msg: ClientMessage
         do { msg = try ClientMessage.decode(d) } catch { peerLog("session \(id): bad message: \(error)"); if !authed { end() }; return }
         if !authed {

@@ -47,6 +47,7 @@ func cloudReviewTests() throws {
     endSessionTests()
     try revocationTests()
     try deviceRefreshTests()
+    enrollmentFileFailureTests()
 }
 
 // MARK: Display strings (Windows parity)
@@ -473,7 +474,8 @@ func revocationTests() throws {
     // CloudURL changes: the record no longer applies; the device enrolls with the new cloud.
     let other = ManagedConfig.read(DictionarySource(["CloudURL": "https://other.example.com", "EnrollmentToken": "enr_y"]))
     let moved = CloudDevice(kind: .viewer, publicKey: key, store: store, config: other, transport: t, wsFactory: { _ in FakeSocket() })
-    check(moved.status.policy.lanAllowed, "revoke: another CloudURL -> the old record no longer applies")
+    check(moved.status.settings == nil && moved.status.state != .revoked("removed by an administrator") && !moved.status.policy.lanAllowed,
+          "revoke: another CloudURL -> the old record no longer applies (the new org's settings are unknown: LAN off)")
     moved.start()
     check(waitUntil { t.count("POST", "/v1/enroll") == before + 1 }, "revoke: another CloudURL enrolls again")
     moved.stop()
@@ -485,18 +487,54 @@ func revocationTests() throws {
 
 // MARK: 13. GET /v1/device on each hub connection
 
+/// A damaged enrollment file is replaced by a new enrollment; one that can't be read right now
+/// is never enrolled over (its token may still be good). Either way LAN stays off (§6.7).
+func enrollmentFileFailureTests() {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-enrfile-\(getpid())-\(UInt32.random(in: 0...UInt32.max))")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let t = ScriptTransport { r in
+        r.url?.path == "/v1/enroll" ? (201, #"{"device_id":"dev_e1","device_token":"gd_tok","org":{"id":"org_1","name":"Example"},"settings":{}}"#) : (404, "")
+    }
+    let cfg = ManagedConfig.read(DictionarySource(["CloudURL": "https://g.example.com", "EnrollmentToken": "enr_x"]))
+    let store = EnrollmentStore.file(for: .host, in: dir)
+    let file = dir.appendingPathComponent("cloud-host.json")
+    // Damaged: enrolled again.
+    try? Data("{not json".utf8).write(to: file)
+    do { _ = try store.load(); check(false, "store: undecodable file = damaged") } catch EnrollmentStore.Failure.damaged {
+        check(true, "store: undecodable file = damaged")
+    } catch { check(false, "store: undecodable file = damaged (\(error))") }
+    let d1 = CloudDevice(kind: .host, publicKey: Data(repeating: 3, count: 32), store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
+    check(!d1.status.policy.lanAllowed, "enrollment file: damaged -> LAN off from launch")
+    d1.start()
+    check(waitUntil { t.count("POST", "/v1/enroll") == 1 } && waitUntil { (try? store.load())??.deviceId == "dev_e1" },
+          "enrollment file: damaged -> enrolled again")
+    d1.stop()
+    // Unreadable (no permission): retried later, never enrolled over.
+    guard getuid() != 0 else { return }  // root reads anything
+    chmod(file.path, 0o000)
+    defer { chmod(file.path, 0o600) }
+    let d2 = CloudDevice(kind: .host, publicKey: Data(repeating: 3, count: 32), store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
+    d2.start()
+    check(waitUntil { d2.queue.sync { if case .failed(_, false) = d2.status.state { return true }; return false } }
+          && t.count("POST", "/v1/enroll") == 1 && d2.queue.sync { !d2.status.policy.lanAllowed },
+          "enrollment file: unreadable -> not enrolled over, retried, LAN off")
+    d2.stop()
+}
+
 func deviceRefreshTests() throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-refresh-\(getpid())-\(UInt32.random(in: 0...UInt32.max))")
     defer { try? FileManager.default.removeItem(at: dir) }
     let lock = NSLock()
     var gets = 0
     var unauthorized = false
+    var revokedCode = "unauthorized"
     let t = ScriptTransport { r in
         switch (r.httpMethod ?? "", r.url?.path ?? "") {
         case ("POST", "/v1/enroll"): return (201, #"{"device_id":"dev_h1","device_token":"gd_tok","org":{"id":"org_1","name":"Example"},"settings":{}}"#)
         case ("GET", "/v1/device"):
             return lock.withLock {
-                if unauthorized { return (401, #"{"error":{"code":"unauthorized","message":""}}"#) }
+                if unauthorized { return (401, #"{"error":{"code":"\#(revokedCode)","message":""}}"#) }
                 gets += 1
                 return (200, #"{"device_id":"dev_h1","name":"Desk \#(gets)","tags":["t\#(gets)","‮owner"],"org":{"id":"org_1","name":"Example Corp \#(gets)"},"settings":{"lan_mode":false}}"#)
             }
@@ -520,13 +558,18 @@ func deviceRefreshTests() throws {
     lock.withLock { socks[1] }.pushText(#"{"type":"hello","device_id":"dev_h1","settings":{"lan_mode":false}}"#)
     check(waitUntil { dev.queue.sync { dev.status.tags.first == "t2" && dev.status.orgName == "Example Corp 2" } } && lock.withLock { gets } == 2,
           "refresh: …and again on each hub connection")
-    // A 401 on GET /v1/device: revoked, last settings kept.
+    // A bare 401 on GET /v1/device (a proxy, a cloud bug): not a revocation.
     lock.withLock { unauthorized = true }
     lock.withLock { socks[1] }.fail(code: 1006)
     _ = waitUntil(4) { lock.withLock { socks.count == 3 } }
     lock.withLock { socks.last }?.pushText(#"{"type":"hello","device_id":"dev_h1","settings":{"lan_mode":false}}"#)
+    usleep(300_000)
+    check(dev.queue.sync { dev.status.isEnrolled } && (try? store.load()) != nil, "refresh: a bare 401 on GET /v1/device keeps the enrollment")
+    // 401 device_revoked: revoked, last settings kept.
+    lock.withLock { revokedCode = "device_revoked" }
+    dev.deviceCallFailed(.http(status: 401, code: "unauthorized", message: ""))  // confirmed with GET /v1/device
     check(waitUntil(4) { dev.queue.sync { if case .revoked = dev.status.state { return true }; return false } }
           && dev.queue.sync { !dev.status.policy.lanAllowed } && store.loadRevoked()?.settings?.lanMode == false,
-          "refresh: 401 on GET /v1/device = revoked, last settings kept")
+          "refresh: 401 device_revoked on GET /v1/device = revoked, last settings kept")
     dev.stop()
 }

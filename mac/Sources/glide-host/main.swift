@@ -152,7 +152,7 @@ if args.contains("--tailscale-status") {
     // LAN mode off (DisableLANMode, or the org's cached settings) turns Tailscale off too.
     let mc = ManagedConfig.read()
     let cached = mc.cloudURL == nil ? nil : (try? EnrollmentStore.file(for: .host, in: HostConfig.dir).load())??.settings
-    if ManagedPolicy(settings: cached, disableLANMode: mc.disableLANMode, appVersion: GlideVersion.version).lanAllowed {
+    if ManagedPolicy(settings: cached, config: mc, appVersion: GlideVersion.version).lanAllowed {
         print(Tailscale.formatStatusReport(probe: Tailscale.probe(allowUserPaths: true), preferOS: .windows), terminator: "")
     } else {
         print("LAN connections are turned off by policy, and Tailscale connections with them.")

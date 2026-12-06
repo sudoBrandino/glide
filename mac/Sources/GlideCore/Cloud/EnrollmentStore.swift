@@ -89,10 +89,13 @@ public struct EnrollmentStore: Sendable {
     }
 
     public enum Failure: Error, CustomStringConvertible {
-        case unreadable(String), unwritable(String)
+        /// `unreadable`: the file is there but can't be read now (permissions, I/O): retried, never
+        /// replaced. `damaged`: read, but not an enrollment: a new enrollment replaces it.
+        case unreadable(String), damaged(String), unwritable(String)
         public var description: String {
             switch self {
             case let .unreadable(s): return "can't read the enrollment: \(s)"
+            case let .damaged(s): return "the enrollment is damaged: \(s)"
             case let .unwritable(s): return "can't save the enrollment: \(s)"
             }
         }
@@ -106,7 +109,7 @@ public struct EnrollmentStore: Sendable {
         guard let data = try readData() else { return nil }
         if (try? JSONDecoder().decode(RevokedProbe.self, from: data))?.revoked == true { return nil }
         do { return try JSONDecoder().decode(Enrollment.self, from: data) } catch {
-            throw Failure.unreadable("\(url.path) is not a valid enrollment (\(error))")
+            throw Failure.damaged("\(url.path) is not a valid enrollment (\(error))")
         }
     }
 
