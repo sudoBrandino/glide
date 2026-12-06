@@ -131,12 +131,41 @@ impl Held {
     pub fn pending(&self) -> Vec<Release> {
         self.pending_buttons.iter().map(|&b| Release::Button(b)).chain(self.pending_keys.iter().map(|&k| Release::Key(k))).collect()
     }
+    /// Takes over releases still pending from an earlier session: held and pending here, so they
+    /// are retried (and a new press of the same key or button cancels the retry).
+    pub fn adopt(&mut self, releases: &[Release]) {
+        for &r in releases {
+            match r {
+                Release::Key(k) => {
+                    self.keys.insert(k);
+                    self.pending_keys.insert(k);
+                }
+                Release::Button(b) => {
+                    self.buttons.insert(b);
+                    self.pending_buttons.insert(b);
+                }
+            }
+        }
+    }
     pub fn has_pending(&self) -> bool {
         !self.pending_keys.is_empty() || !self.pending_buttons.is_empty()
     }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
     }
+}
+
+/// For the log: "left button, key 0xE1".
+pub fn describe(releases: &[Release]) -> String {
+    const BUTTONS: [&str; 5] = ["left button", "right button", "middle button", "back button", "forward button"];
+    releases
+        .iter()
+        .map(|r| match *r {
+            Release::Button(b) => BUTTONS.get(b as usize).map_or_else(|| format!("button {b}"), |s| s.to_string()),
+            Release::Key(k) => format!("key {k:#04X}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Accumulates fractional wheel notches; emits whole Windows wheel units (1/120 notch).
@@ -295,6 +324,23 @@ mod tests {
         h.released(Release::Key(0x04), false);
         h.key(0x04, true);
         assert!(!h.has_pending());
+    }
+
+    #[test]
+    fn adopted_releases_are_held_and_pending() {
+        let mut h = Held::default();
+        h.adopt(&[Release::Key(0xE1), Release::Button(0), Release::Key(0x04)]);
+        assert_eq!(h.pending(), vec![Release::Button(0), Release::Key(0x04), Release::Key(0xE1)]);
+        assert_eq!(describe(&h.pending()), "left button, key 0x04, key 0xE1");
+        // The new viewer presses one of them: held on purpose, no longer a stuck release.
+        h.key(0xE1, true);
+        assert_eq!(h.pending(), vec![Release::Button(0), Release::Key(0x04)]);
+        assert!(h.key(0xE1, false), "its up is injected as usual");
+        h.released(Release::Button(0), true);
+        h.released(Release::Key(0x04), true);
+        h.released(Release::Key(0xE1), true);
+        assert!(h.is_empty() && !h.has_pending());
+        assert_eq!(describe(&[Release::Button(7)]), "button 7");
     }
 
     #[test]

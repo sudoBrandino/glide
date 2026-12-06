@@ -252,7 +252,12 @@ pub fn run(a: Authed, opts: &SessionOpts, authorized: &dyn Fn() -> bool, stop: A
     v.out.finish();
     let _ = receiver.join();
     let _ = cursor_thread.join();
-    injector.lock().unwrap().release_all();
+    // The receiver is joined, so this is the last reference: the Injector's Drop releases what
+    // the viewer held and hands what SendInput refuses to the host-level retry.
+    match Arc::try_unwrap(injector) {
+        Ok(m) => drop(m),
+        Err(shared) => shared.lock().unwrap_or_else(|e| e.into_inner()).release_all(),
+    }
     log(&format!("session {id}: ended ({} frames sent)", v.frame_id));
 }
 
