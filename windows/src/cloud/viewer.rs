@@ -427,7 +427,8 @@ impl ViewerAgent {
         if self.signed_in().is_none() {
             return Err("Sign in to your organization first.".into());
         }
-        let approval = self.hosts().iter().find(|h| h.id == host_id).is_some_and(|h| h.approval == "required");
+        // Anything but "none" (missing included) means the host asks first (§6.7).
+        let approval = self.hosts().iter().find(|h| h.id == host_id).is_some_and(|h| h.approval != "none");
         status(if approval { format!("Waiting for {host_label} to approve…") } else { format!("Connecting to {host_label}…") });
         let r = c.create_session(&SessionRequest { host_id: host_id.into(), view_only: view_only.then_some(true) }).map_err(|e| {
             self.on_user_error(&e);
@@ -592,7 +593,7 @@ pub fn host_rows(hosts: &[HostEntry], org: &str, filter: &str, now: SystemTime) 
         .filter(|h| f.is_empty() || h.name.to_lowercase().contains(&f) || h.tags.iter().any(|t| t.to_lowercase().contains(&f)) || "organization".contains(&f))
         .map(|h| {
             let mut status = if h.online { "Online".to_string() } else { "Offline".to_string() };
-            if h.approval == "required" {
+            if h.approval != "none" {
                 status.push_str(" · asks for approval");
             }
             if !h.permissions.control {

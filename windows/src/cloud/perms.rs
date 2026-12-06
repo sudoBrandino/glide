@@ -96,6 +96,8 @@ impl Permissions {
                     p.clipboard.to_viewer()
                 }
             }
+            // Capabilities go host → viewer only: a viewer sending them is tampering.
+            MSG_CLIPBOARD_CAPS | MSG_FILE_CAPS if viewer => false,
             MSG_CLIPBOARD_CAPS if !viewer => p.clipboard != Direction::Off,
             MSG_AUDIO_CONFIG | MSG_AUDIO_FRAME if !viewer => p.audio,
             MSG_FILE_CAPS if !viewer => p.files != Direction::Off,
@@ -170,6 +172,12 @@ mod tests {
         let pref = ClientMsg::SetDisplayPreference { mode: DISPLAY_PREF_RETINA }.encode();
         assert!(!view.allows(Flow::FromViewer, &pref));
         assert!(full.allows(Flow::FromViewer, &pref));
+        // Capabilities only ever come from the host.
+        for ty in [crate::protocol::MSG_CLIPBOARD_CAPS, crate::protocol::MSG_FILE_CAPS] {
+            let m = [ty, 3, 0, 0, 0, 0, 0, 0, 1];
+            assert!(!full.allows(Flow::FromViewer, &m), "{ty:#x}");
+            assert!(full.allows(Flow::FromHost, &m), "{ty:#x}");
+        }
     }
 
     #[test]

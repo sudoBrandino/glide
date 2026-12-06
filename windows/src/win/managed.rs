@@ -240,11 +240,19 @@ pub fn sign_in(owner: HWND) {
     }
     let url = start.browser_uri().to_string();
     let spec = super::prompt::PromptSpec {
-        title: format!("Glide — Sign in to {}", agent.org_name()),
+        title: format!("Glide — Sign in to {}", crate::cloud::api::truncate_display(&clean_display(&agent.org_name()), 64)),
         t: super::prompt::PairText {
             text: "Finish signing in in your browser with your work account. If the page asks, check that it shows this code:".into(),
             code: clean_display(&start.user_code),
-            detail: format!("Page: {}\nGlide never sees your password. This window closes by itself once you're signed in.", clean_display(&start.verification_uri)),
+            // Only a page Glide would open itself (https on the CloudURL's host) is named.
+            detail: format!(
+                "Page: {}\nGlide never sees your password. This window closes by itself once you're signed in.",
+                if crate::cloud::managed::browser_url_allowed(&cloud_url, &start.verification_uri) {
+                    crate::cloud::api::truncate_display(&clean_display(&start.verification_uri), 120)
+                } else {
+                    format!("{}/… (your organization's Glide Cloud)", clean_display(&cloud_url))
+                }
+            ),
         },
         confirm: "Open browser again".into(),
         cancel: "Cancel".into(),
