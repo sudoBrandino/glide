@@ -509,29 +509,45 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             return
         }
         Info 'Windows Firewall has to let the Mac in. Changing it needs administrator rights (Windows asks).'
-        $what = @($Items | ForEach-Object { "$($_.Label) (TCP $($_.Port))" }) -join ' and '
-        $question = "Allow $what on Private and Domain networks"
-        if ($stale -gt 0) { $question += ", and remove $stale old rule(s) for Glide in other folders" }
+        # Only what is missing: a rule that already admits the Mac (perhaps narrowed to its IP by
+        # the user) is left as it is.
+        $what = @($todo | ForEach-Object { "$($_.Label) (TCP $($_.Port))" }) -join ' and '
+        $parts = @()
+        if ($todo.Count -gt 0) { $parts += "Allow $what on Private and Domain networks" }
+        if ($stale -gt 0) { $parts += "remove $stale old rule(s) for Glide in other folders" }
+        $question = $parts -join ', and '
+        if ($todo.Count -eq 0) { $question = $question.Substring(0, 1).ToUpper() + $question.Substring(1) }
         if (-not (Confirm "${question}?" $true)) {
             Info 'No firewall rules. Windows asks on the first connection from the Mac instead.'
             return
         }
-        $remote = Ask "Only allow the Mac's IP address? (Enter for any address)" ''
-        $remoteList = @($remote -split '[,\s]+' | Where-Object { $_ })
+        $remoteList = @()
+        if ($todo.Count -gt 0) {
+            $remote = Ask "Only allow the Mac's IP address? (Enter for any address)" ''
+            $remoteList = @($remote -split '[,\s]+' | Where-Object { $_ })
+        }
         # All programs in the same elevated step, so Windows asks once.
         $cmd = ''
         foreach ($item in $Items) {
+            $add = $todo -contains $item
+            # Every program: rules for a copy in another folder go. A program getting a new rule
+            # also loses its Block rules and its previous rule of the same name.
+            $replaced = if ($add) { " -or `$_.Action -eq 'Block' -or `$_.DisplayName -eq $(Quote $item.Rule)" } else { '' }
             $cmd += "`$p = $(Quote $item.Exe); `$n = $(Quote ('*\' + [IO.Path]::GetFileName($item.Exe))); " +
                 "foreach (`$f in @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Where-Object { `$_.Program -like `$n })) { " +
                 "`$same = [string]::Equals([Environment]::ExpandEnvironmentVariables(`$f.Program), `$p, [StringComparison]::OrdinalIgnoreCase); " +
-                "`$f | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { `$_.Direction -eq 'Inbound' -and (-not `$same -or `$_.Action -eq 'Block' -or `$_.DisplayName -eq $(Quote $item.Rule)) } | Remove-NetFirewallRule -ErrorAction Continue }; " +
-                "New-NetFirewallRule -PolicyStore PersistentStore -DisplayName $(Quote $item.Rule) -Direction Inbound -Program `$p -Protocol TCP -LocalPort $($item.Port) -Action Allow -Profile Private,Domain"
+                "`$f | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { `$_.Direction -eq 'Inbound' -and (-not `$same$replaced) } | Remove-NetFirewallRule -ErrorAction Continue }; "
+            if (-not $add) { continue }
+            $cmd += "New-NetFirewallRule -PolicyStore PersistentStore -DisplayName $(Quote $item.Rule) -Direction Inbound -Program `$p -Protocol TCP -LocalPort $($item.Port) -Action Allow -Profile Private,Domain"
             if ($remoteList.Count -gt 0) { $cmd += ' -RemoteAddress @(' + (($remoteList | ForEach-Object { Quote $_ }) -join ', ') + ')' }
             $cmd += ' | Out-Null; '
         }
         try {
             $code = Invoke-Elevated $cmd
-            if ($code -eq 0) { Ok "added the firewall rules: $(($Items | ForEach-Object { $_.Rule }) -join ', ')" } else { Warn "the firewall command failed (exit $code)" }
+            if ($code -eq 0) {
+                if ($todo.Count -gt 0) { Ok "added the firewall rules: $(($todo | ForEach-Object { $_.Rule }) -join ', ')" }
+                if ($stale -gt 0) { Ok "removed $stale old firewall rule(s)" }
+            } else { Warn "the firewall command failed (exit $code)" }
         } catch {
             Warn 'no firewall rules (administrator rights declined). Windows asks on the first connection instead.'
         }
