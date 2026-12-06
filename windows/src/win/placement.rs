@@ -24,11 +24,12 @@ pub fn monitor_desc(hmon: HMONITOR) -> Option<MonitorDesc> {
             return None;
         }
         let n = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
-        Some(MonitorDesc {
-            key: String::from_utf16_lossy(&mi.szDevice[..n]),
-            rect: rect(mi.monitorInfo.rcMonitor),
-            work: rect(mi.monitorInfo.rcWork),
-        })
+        let work = rect(mi.monitorInfo.rcWork);
+        let screen = rect(mi.monitorInfo.rcMonitor);
+        if screen.w() <= 0 || screen.h() <= 0 || work.w() <= 0 || work.h() <= 0 {
+            return None;
+        }
+        Some(MonitorDesc { key: String::from_utf16_lossy(&mi.szDevice[..n]), rect: screen, work })
     }
 }
 

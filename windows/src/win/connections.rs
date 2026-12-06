@@ -128,7 +128,7 @@ pub fn manage(hwnd: HWND) {
         }
     }
     if r == -1 {
-        eprintln!("connections window unavailable: {}", windows::core::Error::from_thread());
+        crate::viewer_log!("connections window unavailable: {}", windows::core::Error::from_thread());
         return;
     }
     if let Some((host, view_only)) = ctx.connect_org.borrow_mut().take() {
@@ -210,7 +210,7 @@ fn refresh_org_hosts(h: HWND) {
     let hh = h.0 as isize;
     std::thread::spawn(move || {
         if let Err(e) = a.refresh_hosts() {
-            eprintln!("organization hosts: {e}");
+            crate::viewer_log!("organization hosts: {e}");
         }
         unsafe {
             let _ = PostMessageW(Some(HWND(hh as *mut _)), WM_CN_ORG, WPARAM(0), LPARAM(0));
@@ -676,11 +676,7 @@ unsafe fn set_icons(h: HWND, ctx: &Ctx) {
     let dpi = GetDpiForWindow(h).max(96);
     let big = GetSystemMetricsForDpi(SM_CXICON, dpi);
     let small = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
-    if let (Some(ib), Some(is)) = (super::prompt::app_icon(big), super::prompt::app_icon(small)) {
-        SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ib.0 as isize)));
-        SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(is.0 as isize)));
-        ctx.icons.borrow_mut().extend([ib, is]);
-    }
+    super::prompt::dialog_icons(h, big, small, &ctx.icons);
 }
 
 unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
@@ -714,7 +710,7 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             1
         }
         WM_CN_TS => {
-            let st = *Box::from_raw(lp.0 as *mut Option<crate::tailscale::Status>);
+            let Some(st) = super::uimsg::take::<Option<crate::tailscale::Status>>(h, WM_CN_TS) else { return 1 };
             if let Some(ctx) = ctx_of::<Ctx>(h) {
                 let keep = selected(h, ctx).map(|r| r.id);
                 *ctx.ts_status.borrow_mut() = st;
@@ -726,8 +722,8 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = KillTimer(Some(h), HOOK_TIMER);
             if let Some(p) = crate::util::test_hook("GLIDE_CONNS_DUMP") {
                 match super::prompt::dump_window(h, &p) {
-                    Ok((w, hh)) => eprintln!("connections: dumped {w}x{hh} window to {p}"),
-                    Err(e) => eprintln!("connections: dump failed: {e}"),
+                    Ok((w, hh)) => crate::viewer_log!("connections: dumped {w}x{hh} window to {p}"),
+                    Err(e) => crate::viewer_log!("connections: dump failed: {e}"),
                 }
                 let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0));
             }
@@ -839,7 +835,7 @@ unsafe fn edit_dialog(owner: HWND, editing: Option<String>) -> Option<(String, b
     let hinst = GetModuleHandleW(None).ok()?;
     let r = DialogBoxParamW(Some(HINSTANCE(hinst.0)), PCWSTR(IDD_CONN_EDIT as usize as *const u16), Some(owner), Some(edit_proc), LPARAM(&ctx as *const EditCtx as isize));
     if r == -1 {
-        eprintln!("connection form unavailable: {}", windows::core::Error::from_thread());
+        crate::viewer_log!("connection form unavailable: {}", windows::core::Error::from_thread());
         return None;
     }
     ctx.outcome.into_inner()
@@ -955,9 +951,9 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_CE_TESTED => {
             let Some((gen, r, addr)) = super::uimsg::take::<(u64, Result<String, String>, String)>(h, WM_CE_TESTED) else { return 1 };
             if let Some(ctx) = ctx_of::<EditCtx>(h) {
-                enable(h, IDC_CE_TEST, true);
                 let current = crate::setup::normalize_address(&get_text(h, IDC_CE_ADDR)).ok();
                 if gen == ctx.test_gen.get() && current.as_deref() == Some(addr.as_str()) {
+                    enable(h, IDC_CE_TEST, true);
                     set_text(h, IDC_CE_TEST_RESULT, &r.unwrap_or_else(|e| e));
                 }
             }
@@ -980,7 +976,8 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             match id {
                 IDC_CE_TEST => start_test(h, ctx),
                 IDC_CE_ADDR if code == EN_CHANGE => {
-                    // A result for the old text no longer applies.
+                    ctx.test_gen.set(ctx.test_gen.get().wrapping_add(1));
+                    enable(h, IDC_CE_TEST, true);
                     set_text(h, IDC_CE_TEST_RESULT, "");
                     sync_accept(h);
                 }

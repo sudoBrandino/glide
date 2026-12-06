@@ -94,6 +94,18 @@ pub fn app_icon(size: i32) -> Option<HICON> {
     }
 }
 
+/// Install each loaded icon independently. The dialog owns them until it closes.
+pub(super) unsafe fn dialog_icons(h: HWND, big: i32, small: i32, icons: &std::cell::RefCell<Vec<HICON>>) -> Option<HICON> {
+    let large = app_icon(big);
+    for (icon, kind) in [(large, ICON_BIG), (app_icon(small), ICON_SMALL)] {
+        if let Some(icon) = icon {
+            icons.borrow_mut().push(icon);
+            SendMessageW(h, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+        }
+    }
+    large
+}
+
 /// Show the pairing dialog (modal to `owner`). Ok(true) = the user says the codes match.
 /// Returns Ok(false) on Cancel or when `cancel` is set (the host ended the pairing).
 /// Err if the dialog resource is missing.
