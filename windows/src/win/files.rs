@@ -115,7 +115,7 @@ fn elevated() -> bool {
 /// UI thread, once, after the window exists. Returns a message for the user, if any.
 pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
     let cfg = service_config(c);
-    eprintln!(
+    crate::viewer_log!(
         "files: transfer {} — receive {} into {}, limits {} / {} files",
         if c.file_transfer { "on" } else { "off" },
         if c.file_receive { "on" } else { "off" },
@@ -156,7 +156,7 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
     // would let any lower-integrity process post WM_DROPFILES and make us send arbitrary files to
     // the Mac. Elevated, drops from a normal Explorer are blocked by Windows; say so.
     if elevated() {
-        eprintln!("files: running elevated: drag & drop from Explorer is blocked by Windows (UIPI); use the Glide menu's Send files…");
+        crate::viewer_log!("files: running elevated: drag & drop from Explorer is blocked by Windows (UIPI); use the Glide menu's Send files…");
         return Some("Drag & drop is disabled while Glide runs as administrator — use the Glide menu → Send files to the Mac…".into());
     }
     None
@@ -200,7 +200,7 @@ pub fn disconnected() {
 pub fn incoming(m: FileMsg) {
     let Some(c) = ctx() else { return };
     if let FileMsg::Caps { flags, max_total_bytes, max_files } = &m {
-        eprintln!("files: host caps flags {flags:#x}, accepts up to {} / {max_files} files", human_bytes(*max_total_bytes));
+        crate::viewer_log!("files: host caps flags {flags:#x}, accepts up to {} / {max_files} files", human_bytes(*max_total_bytes));
         // Test hook: GLIDE_TEST_SEND_FILES="C:\a;C:\b" sends these once the host is ready
         // (drag & drop can't be scripted over SSH).
         if let Some(v) = crate::util::test_hook("GLIDE_TEST_SEND_FILES") {
@@ -209,7 +209,7 @@ pub fn incoming(m: FileMsg) {
                 let svc = c.service.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(500));
-                    eprintln!("files: test hook sending {paths:?}");
+                    crate::viewer_log!("files: test hook sending {paths:?}");
                     svc.send_paths(paths);
                 });
             }
@@ -232,7 +232,7 @@ pub fn on_drop(hdrop: HDROP) -> Option<String> {
         DragFinish(hdrop);
     }
     let c = ctx()?;
-    eprintln!("files: dropped {paths:?}");
+    crate::viewer_log!("files: dropped {paths:?}");
     if paths.is_empty() {
         return None;
     }
@@ -280,7 +280,7 @@ pub fn pick_and_send(hwnd: HWND, folders: bool) -> Option<String> {
     if paths.is_empty() {
         return None;
     }
-    eprintln!("files: picked {paths:?}");
+    crate::viewer_log!("files: picked {paths:?}");
     let what = match paths.as_slice() {
         [one] => format!("“{}”", one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
         many => format!("{} items", many.len()),

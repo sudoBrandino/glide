@@ -31,6 +31,7 @@ Lets a Mac running Glide Viewer see and control this PC.
   --name NAME       name shown on the Mac (default: the computer name; host.json \"name\")
   --bitrate KBPS    fixed video bitrate (default: automatic, ~30 Mbps at 1440p)
   --test-mode       handshake and ServerHello only: no screen capture, no input (diagnostics)
+  --allow-elevated  run even as administrator (paired Macs could then control elevated windows)
   --paired          list paired Macs and exit
   --unpair NAME|KEY remove a paired Mac (by name or 64-hex key) and exit
   --identity        print this PC's key fingerprint and exit
@@ -52,6 +53,7 @@ struct Args {
     name: Option<String>,
     bitrate: Option<u32>,
     test_mode: bool,
+    allow_elevated: bool,
     paired: bool,
     unpair: Option<String>,
     identity: bool,
@@ -73,6 +75,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--name" => a.name = Some(val("--name")?),
             "--bitrate" => a.bitrate = Some(val("--bitrate")?.parse().map_err(|_| "bad --bitrate".to_string())?),
             "--test-mode" => a.test_mode = true,
+            "--allow-elevated" => a.allow_elevated = true,
             "--paired" => a.paired = true,
             "--unpair" => a.unpair = Some(val("--unpair")?),
             "--identity" => a.identity = true,
@@ -298,6 +301,86 @@ fn print_paired(list: &[glide::host::trust::PairedViewer]) {
     }
 }
 
+/// A session's hold on the slot: `leave` (and the watcher's end) on drop, also on a panic.
+struct SlotLease {
+    slot: Arc<SessionSlot>,
+    id: u64,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        self.slot.leave(self.id);
+    }
+}
+
+#[cfg(windows)]
+const ELEVATED_REFUSAL: &str = "Glide Host was started as administrator (\"Run as administrator\", or a scheduled task set to \"Run with highest privileges\") and did not start.\n\nRunning elevated would let paired Macs control administrator windows. Start it as a normal user, or add --allow-elevated to its command line to accept that.";
+
+#[cfg(windows)]
+fn refusal_box(text: &str) {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND};
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Glide Host"), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    }
+}
+
+/// Started with "Run as administrator" while UAC is on (a full token with a linked limited one).
+/// With UAC off every process is elevated and there is no UIPI boundary to lose, so that case is
+/// left alone rather than silently failing to start at sign-in.
+#[cfg(windows)]
+fn run_as_administrator() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevationType, TokenElevationTypeFull, TOKEN_ELEVATION_TYPE, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return false;
+        }
+        let mut t = TOKEN_ELEVATION_TYPE::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(tok, TokenElevationType, Some(&mut t as *mut _ as *mut _), std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32, &mut len).is_ok();
+        let _ = CloseHandle(tok);
+        ok && t == TokenElevationTypeFull
+    }
+}
+
+/// How often a running session re-checks that its viewer is still authorized.
+const AUTHORIZATION_CHECK: Duration = Duration::from_secs(1);
+
+/// Ask `authorized` every second on its own thread and set `stop` once it says no (the Mac was
+/// unpaired, LAN mode was turned off, or the managed session ended): the session's input thread
+/// checks `stop` before every message, so injection ends within about a second even while the
+/// video loop is busy.
+fn watch_authorization(id: u64, authorized: Box<dyn Fn() -> bool + Send>, stop: Arc<AtomicBool>, done: Arc<AtomicBool>) {
+    let watched = stop.clone();
+    let spawned = std::thread::Builder::new().name("glide-authz".into()).spawn(move || {
+        let stop = watched;
+        let tick = Duration::from_millis(100);
+        let mut waited = Duration::ZERO;
+        while !done.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(tick);
+            waited += tick;
+            if waited < AUTHORIZATION_CHECK {
+                continue;
+            }
+            waited = Duration::ZERO;
+            if !done.load(Ordering::SeqCst) && !authorized() {
+                log(&format!("session {id}: the viewer is no longer authorized (unpaired, LAN mode off, or the managed session ended); ending the session"));
+                stop.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log(&format!("session {id}: can't watch authorization ({e}); ending the session"));
+        stop.store(true, Ordering::SeqCst);
+    }
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse(&argv) {
@@ -356,9 +439,21 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         for v in removed {
-            println!("Removed {} ({}). A running glide-host ends its session within 2 s.", v.name, v.fingerprint());
+            println!("Removed {} ({}). A running glide-host ends its session within about a second.", v.name, v.fingerprint());
         }
         return ExitCode::SUCCESS;
+    }
+    // A network-facing host running as administrator would let paired Macs drive elevated
+    // windows, past the UIPI boundary the non-elevated host relies on (docs/SECURITY).
+    #[cfg(windows)]
+    if run_as_administrator() {
+        if !args.allow_elevated {
+            eprintln!("glide-host: {ELEVATED_REFUSAL}");
+            // Started from a shortcut, the Run key or a scheduled task there is no console to read.
+            refusal_box(ELEVATED_REFUSAL);
+            return ExitCode::FAILURE;
+        }
+        log("warning: running as administrator (--allow-elevated): paired Macs can control elevated windows");
     }
     let identity = match load_or_create_identity(&dir) {
         Ok((id, created)) => {
@@ -434,7 +529,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     let opts = Arc::new(glide::host::win::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
-    // 2 s while it streams.
+    // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {
         let (slot, test_mode, host_name) = (slot.clone(), args.test_mode, host_name.clone());
         #[cfg(windows)]
@@ -452,20 +547,21 @@ fn main() -> ExitCode {
                 glide::host::auth::close_gracefully(&a.stream);
                 return;
             };
+            // Only once the slot is ours: leaves it even if the session panics (else busy() stays
+            // true and managed offers are declined), and ends the watcher.
+            let _lease = SlotLease { slot: slot.clone(), id, done: Arc::new(AtomicBool::new(false)) };
+            watch_authorization(id, authorized, stop.clone(), _lease.done.clone());
             if test_mode {
-                let _ = &authorized;
                 run_test_session(a, &host_name, stop);
             } else {
                 #[cfg(windows)]
-                glide::host::win::session::run(a, &opts, &*authorized, stop);
+                glide::host::win::session::run(a, &opts, &|| true, stop);
                 #[cfg(not(windows))]
                 {
-                    let _ = &authorized;
                     log("screen capture is only implemented on Windows; running as --test-mode");
                     run_test_session(a, &host_name, stop);
                 }
             }
-            slot.leave(id);
         })
     };
     let on_authed: Arc<dyn Fn(Authed) + Send + Sync> = {
@@ -720,6 +816,7 @@ mod tests {
         assert!(p(&["--tailscale-status"]).unwrap().tailscale_status);
         assert!(p(&["--tailscale-only"]).unwrap().tailscale_only);
         assert!(p(&["--no-tailscale"]).unwrap().no_tailscale);
+        assert!(p(&["--allow-elevated"]).unwrap().allow_elevated);
         assert!(p(&["--tailscale-only", "--no-tailscale"]).is_err());
         assert!(p(&["--tailscale-only", "--bind", "192.168.1.5"]).is_err());
         assert!(p(&["--port"]).is_err());

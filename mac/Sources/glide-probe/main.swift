@@ -139,8 +139,19 @@ struct Stats {
     var hostName = ""
 }
 
-func pp(_ a: [Double]) -> String { String(format: "%.1f/%.1f", pct(a, 0.5), pct(a, 0.95)) }
-func pct(_ a: [Double], _ p: Double) -> Double { let s = a.sorted(); return s.isEmpty ? -1 : s[min(s.count - 1, Int(Double(s.count) * p))] }
+func pp(_ samples: [Double]) -> String {
+    "\(formatPercentile(samples, 0.5))/\(formatPercentile(samples, 0.95))"
+}
+
+func percentile(_ samples: [Double], _ p: Double) -> Double? {
+    let sorted = samples.sorted()
+    guard !sorted.isEmpty else { return nil }
+    return sorted[min(sorted.count - 1, Int(Double(sorted.count) * p))]
+}
+
+func formatPercentile(_ samples: [Double], _ p: Double, format: String = "%.1f") -> String {
+    percentile(samples, p).map { String(format: format, $0) } ?? "–"
+}
 
 // MARK: Latency test pattern (docs/LATENCY.md)
 
@@ -286,9 +297,11 @@ if animate {
 
 // MARK: Identity + pins (probe.json)
 
-struct ProbeConfig: Codable {
+struct ProbeConfig: Codable, ConfigKeys {
     var key: String
     var pins: [String: String] = [:]
+    enum CodingKeys: String, CodingKey, CaseIterable { case key, pins }
+    static var knownKeys: Set<String> { keys(CodingKeys.self) }
     static var url: URL {
         if let p = ProcessInfo.processInfo.environment["GLIDE_PROBE_CONFIG"], !p.isEmpty { return URL(fileURLWithPath: p) }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Glide/probe.json")
@@ -311,7 +324,8 @@ struct ProbeConfig: Codable {
     }
     func save() {
         try? FileManager.default.createDirectory(at: ProbeConfig.url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        do { try ConfigFile.write(self, to: ProbeConfig.url) } catch { print("error: \(error)") }
+        // Locked read-modify-write: keys another version wrote stay in the file.
+        do { try ConfigFile.update(ProbeConfig.url, defaults: { self }) { $0 = self } } catch { print("error: \(error)") }
     }
 }
 var probeConfig = ProbeConfig.load()
@@ -341,12 +355,12 @@ func finish(_ reason: String) {
     == glide-probe (\(reason)) ==
     host: \(s.hostName)  config: \(s.config.map { "\($0.width)x\($0.height) \($0.codec) \($0.chroma == .yuv444 ? "4:4:4" : "4:2:0") scale \($0.scale)" } ?? "-")
     frames: \(s.frames) in \(String(format: "%.1f", dur))s (\(String(format: "%.1f", Double(s.frames) / dur)) fps), keyframes \(s.keyframes), \(String(format: "%.1f", Double(s.bytes) * 8 / dur / 1e6)) Mbps, cursor shapes \(s.cursorShapes)
-    capture->received   ms: p50 \(String(format: "%.1f", pct(s.e2eRecvMs, 0.5)))  p95 \(String(format: "%.1f", pct(s.e2eRecvMs, 0.95)))  max \(String(format: "%.1f", pct(s.e2eRecvMs, 1)))
-    capture->decoded    ms: p50 \(String(format: "%.1f", pct(s.e2eDecodedMs, 0.5)))  p95 \(String(format: "%.1f", pct(s.e2eDecodedMs, 0.95)))
-    decode only         ms: p50 \(String(format: "%.2f", pct(decoder.decodeMs, 0.5)))  errors \(decoder.errors)
-    rtt                 ms: p50 \(String(format: "%.2f", pct(s.rttMs, 0.5)))
+    capture->received   ms: p50 \(formatPercentile(s.e2eRecvMs, 0.5))  p95 \(formatPercentile(s.e2eRecvMs, 0.95))  max \(formatPercentile(s.e2eRecvMs, 1))
+    capture->decoded    ms: p50 \(formatPercentile(s.e2eDecodedMs, 0.5))  p95 \(formatPercentile(s.e2eDecodedMs, 0.95))
+    decode only         ms: p50 \(formatPercentile(decoder.decodeMs, 0.5, format: "%.2f"))  errors \(decoder.errors)
+    rtt                 ms: p50 \(formatPercentile(s.rttMs, 0.5, format: "%.2f"))
     host stages (FrameTiming, \(s.timings) frames) ms p50/p95: capture->callback \(pp(s.capCbMs))  callback->encode \(pp(s.waitMs))  encode \(pp(s.encodeMs))  encoded->sent \(pp(s.sendMs))  network \(pp(s.netMs))
-    ground truth (pattern clock -> decoded, \(s.gtMs.count) codes) ms: p5 \(String(format: "%.1f", pct(s.gtMs, 0.05)))  p50 \(String(format: "%.1f", pct(s.gtMs, 0.5)))  p95 \(String(format: "%.1f", pct(s.gtMs, 0.95)));  same frames capture->decoded p50 \(String(format: "%.1f", pct(s.gtCaptureMs, 0.5)))
+    ground truth (pattern clock -> decoded, \(s.gtMs.count) codes) ms: p5 \(formatPercentile(s.gtMs, 0.05))  p50 \(formatPercentile(s.gtMs, 0.5))  p95 \(formatPercentile(s.gtMs, 0.95));  same frames capture->decoded p50 \(formatPercentile(s.gtCaptureMs, 0.5))
     hybrid: sharp frames \(s.sharpFrames), rect frames \(s.rectFrames) (avg \(s.rectFrames > 0 ? s.rectCount / s.rectFrames : 0) rects)
     sample rects: \(s.sampleRects.joined(separator: " || "))
     """)
@@ -412,6 +426,7 @@ ch.onMessage = { d in
             recvAt[ft.frameId] = nil
             lock.unlock()
         case let .pong(c, _):
+            guard now >= c else { break }
             lock.lock(); stats.rttMs.append(Double(now - c) / 1000); lock.unlock()
         case .cursorShape: lock.lock(); stats.cursorShapes += 1; lock.unlock()
         default: break

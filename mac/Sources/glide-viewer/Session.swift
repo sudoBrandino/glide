@@ -16,12 +16,8 @@ enum ViewerStore {
     static func update(_ change: (inout ViewerConfig) -> Void) -> Error? {
         do {
             try ViewerPaths.ensureDirectory()
-            // Several glide-viewer processes share viewer.json: hold an exclusive lock on a
-            // sidecar file across the whole read-modify-write so no update (a new pin) is lost.
-            let lockPath = ViewerPaths.config.path + ".lock"
-            let fd = open(lockPath, O_RDWR | O_CREAT, 0o600)
-            if fd >= 0 { _ = flock(fd, LOCK_EX) }
-            defer { if fd >= 0 { _ = flock(fd, LOCK_UN); _ = Darwin.close(fd) } }
+            // Several glide-viewer processes share viewer.json: ConfigFile.update holds a lock
+            // (viewer.json.lock) across the whole read-modify-write, so no update (a new pin) is lost.
             _ = try ConfigFile.update(ViewerPaths.config, defaults: { ViewerConfig() }) { c in change(&c) }
             return nil
         } catch {
@@ -490,7 +486,20 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// Channel callback, on `net`. Video frames are handed off asynchronously to `VideoDecoder`'s
     /// serial decode queue so `net` never blocks; non-video messages go to the main thread.
     private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: VideoDecoder, gate: StreamGate, permissions: CloudPermissions?) {
-        guard let m = try? HostMessage.decode(d) else { return }  // unknown message types are ignored
+        let m: HostMessage
+        do { m = try HostMessage.decode(d) }
+        catch WireError.unknownMessage { return }
+        catch {
+            // A malformed ServerHello would otherwise look like a generic handshake timeout.
+            if d.first == 0x02 {
+                let reason = String(describing: error)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == gen, self.phase == .authenticating else { return }
+                    self.stop(message: "The host sent an invalid stream configuration: \(reason).")
+                }
+            }
+            return
+        }
         // Managed sessions also enforce the permissions on what the host sends (§6.3).
         if let p = permissions, !ManagedPermissions.viewerAccepts(m, p) { return }
         switch m {
@@ -531,13 +540,15 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             deadlineWork?.cancel()
             arm(gen, seconds: 120, what: "waiting for the codes to be confirmed")
             let code = GlideHandshake.sasText(GlideHandshake.sasCode(handshakeHash: vc.handshakeHash, viewerNonce: vc.viewerNonce, hostNonce: nH))
-            print("pairing with \(target.display): code \(code) (host key \(GlideHandshake.fingerprint(vc.hostKey)))")
             askToPair(gen, code: code, hostKey: vc.hostKey, channel: ch)
         case let .authResult(code):
             dismissPairingAlert()
             if code == .ok, phase == .pairing, pairConfirmed, let vc = pendingPair {
                 let t = target, key = vc.hostKey
-                ViewerStore.update { $0.pin(t, key: key, name: "", at: Date()) }
+                if let error = ViewerStore.update({ $0.pin(t, key: key, name: "", at: Date()) }) {
+                    stop(message: "The host accepted pairing, but Glide could not save its key: \(error.localizedDescription)")
+                    return
+                }
                 print("paired; pinned host key \(GlideHandshake.fingerprint(key)) for \(t.pinKey)")
                 repair = false
                 forcePair = false
@@ -602,6 +613,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .cursorShape(id, w, h, hx, hy, bgra):
             guard w <= 256, h <= 256 else { return }
             let s = HostCursorShape(w: Int(w), h: Int(h), hotX: Int(hx), hotY: Int(hy), bgra: bgra)
+            if let old = cursorShapes.removeValue(forKey: id) { cursorBytes -= old.bgra.count }
             if cursorShapes.count >= 1024 || cursorBytes + bgra.count > 64 << 20 { cursorShapes.removeAll(); cursorBytes = 0 }
             cursorShapes[id] = s
             cursorBytes += bgra.count

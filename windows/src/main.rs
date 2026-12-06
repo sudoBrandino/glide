@@ -386,10 +386,23 @@ fn main() -> ExitCode {
         }
     }
 
+    #[cfg(windows)]
+    if args.bench.is_none() && !args.list_connections && !args.forget_host && !args.identity {
+        glide::viewer_log::start();
+        if glide::win::setup::replaced_signin_launch(args.startup) {
+            glide::viewer_log!("skipped sign-in launch because Glide is installed per machine");
+            return ExitCode::SUCCESS;
+        }
+    }
+
     // Persistent settings.
     let (mut store, warnings) = Store::open(config::config_dir());
     for w in &warnings {
-        eprintln!("warning: {w}");
+        glide::viewer_log!("warning: {w}");
+    }
+    #[cfg(windows)]
+    if store.read_only() && args.bench.is_none() && !args.list_connections && !args.forget_host && !args.identity {
+        glide::win::setup::show_config_warning(&warnings.join("\n"));
     }
     let cfg_dir = store.dir.clone();
     for v in glide::util::ignored_test_hooks() {
@@ -470,22 +483,26 @@ fn main() -> ExitCode {
     let pin_fallback = config::pin_fallback(&target).filter(|_| glide::connections::use_pin_fallback(&store.config, &pin_target));
     if args.forget_host {
         match store.forget_host(&pin_target) {
-            Some(p) => eprintln!("forgot host key {} for {pin_target} ({})", p.key, p.name),
-            None => eprintln!("no host key pinned for {pin_target}"),
+            Ok(Some(p)) => eprintln!("forgot host key {} for {pin_target} ({})", p.key, p.name),
+            Ok(None) => eprintln!("no host key pinned for {pin_target}"),
+            Err(e) => {
+                eprintln!("error: could not save config, so the host key for {pin_target} is still pinned: {e}");
+                return ExitCode::from(1);
+            }
         }
         return ExitCode::SUCCESS;
     }
     let identity = match glide::identity::load_or_create(cfg_dir.as_deref()) {
         Ok((id, how)) => {
             match how {
-                glide::identity::Loaded::Created => eprintln!("created this viewer's key ({})", id.fingerprint()),
-                glide::identity::Loaded::Ephemeral => eprintln!("warning: no config folder; using a temporary key (pairing won't be remembered)"),
+                glide::identity::Loaded::Created => glide::viewer_log!("created this viewer's key ({})", id.fingerprint()),
+                glide::identity::Loaded::Ephemeral => glide::viewer_log!("warning: no config folder; using a temporary key (pairing won't be remembered)"),
                 glide::identity::Loaded::Existing => {}
             }
             id
         }
         Err(e) => {
-            eprintln!("error: {e}\n(move the file away to create a new key; the viewer must then be paired again)");
+            glide::viewer_log!("error: {e}\n(move the file away to create a new key; the viewer must then be paired again)");
             return ExitCode::from(1);
         }
     };
@@ -654,7 +671,9 @@ fn main() -> ExitCode {
         }
     };
     if conn.paired && pairing_ok {
-        store.pin_host(&pin_target, &conn.host_key, &conn.host_name);
+        if let Err(e) = store.pin_host(&pin_target, &conn.host_key, &conn.host_name) {
+            glide::viewer_log!("warning: could not save the pairing; you may need to pair again next time ({e})");
+        }
     }
     eprintln!(
         "connected to {} ({}x{} {} {}, scale {}), caps={:#05b}, mode={}",

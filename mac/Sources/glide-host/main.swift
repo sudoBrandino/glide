@@ -59,9 +59,9 @@ extension HostConfig {
     static func load() -> HostConfig {
         do {
             if let c = try ConfigFile.read(HostConfig.self, from: url) { return c }
-            let c = HostConfig()
-            c.save()
-            return c
+            // Create it under the update lock: another writer may have created it meanwhile, and
+            // its change must not be replaced by defaults.
+            return try ConfigFile.update(url, defaults: { HostConfig() }) { _ in }
         } catch {
             log("config: \(error); using defaults without saving — fix the file")
             return HostConfig()
@@ -71,7 +71,8 @@ extension HostConfig {
     /// Read-modify-write of host.json for callers that show the error (setup window, CLI). A
     /// missing file starts from defaults; an existing file that can't be read or decoded is never
     /// overwritten: this throws `ConfigFile.Failure` and writes nothing. (`modify`, in
-    /// DisplayModeController.swift, refuses the same way and only logs.)
+    /// DisplayModeController.swift, refuses the same way and only logs.) Every writer of host.json
+    /// goes through here: it's locked across threads and processes, and keeps unknown keys.
     @discardableResult
     static func update(_ change: (inout HostConfig) -> Void) throws -> HostConfig {
         try ConfigFile.update(url, defaults: { HostConfig() }, change)
@@ -85,12 +86,6 @@ extension HostConfig {
     /// The message for a refused change (setup window, CLI).
     static func notSavedText(_ error: Error, what: String) -> String {
         "Couldn't save \(what): \(error). Nothing was changed, so your paired viewers are kept. Fix the file or move it away, then try again."
-    }
-
-    /// Writes this config as host.json. Never call it on a config from `load()` (that may be
-    /// defaults standing in for a file it couldn't decode): change the file with `update`.
-    func save() {
-        do { try ConfigFile.write(self, to: HostConfig.url) } catch { log("config: \(error)") }
     }
 }
 
@@ -111,8 +106,12 @@ func usage() -> Never {
            glide-host --permission-status   (print whether both are granted, without prompting; run it
                                              with `open -W -a "Glide Host" --stdout F --args …` so
                                              the answer is about Glide Host, not the terminal)
-           glide-host --set-connect HOST[:PORT] (save the PC's address: the host dials it as well as listening)
-           glide-host --login-item on|off|status (start this app at login, like the setup window's button)
+           glide-host --set-connect HOST[:PORT] (save the PC's address: the host dials it as well as listening;
+                                                "" forgets it)
+           glide-host --set-listen on|off      (off: nothing listens while a PC address is set; host.json "listen")
+           glide-host --login-item on|off|unregister|status (start this app at login, like the setup
+                      window's button; off also removes install.sh's LaunchAgent, unregister only
+                      the app's own login item)
            glide-host --setup-preview OUT.png [--installer] (render the setup window to a PNG; no server)
            glide-host --settings-preview OUT.png [--tab NAME] [--dark] (render a Settings tab to a PNG: general,
                                                 connection, display, viewers, sharing, advanced; no server)
@@ -187,11 +186,15 @@ if let v = takeValue("--login-item") {  // the setup window's Start at Login, fo
     do {
         switch v {
         case "on": try Instance.enableLoginItem()
-        case "off": try Instance.disableLoginItem()
+        case "off": try Instance.disableLoginItem()  // the app's login item and install.sh's LaunchAgent
+        case "unregister": try Instance.unregisterAppLoginItem()  // the app's login item only
         case "status": break
         default: usage()
         }
+        // Line 1 as before (install.sh of earlier releases matches it whole); line 2 is the app's
+        // own registration whatever else starts the host (install.sh, the .pkg).
         print("login-item=\(Instance.loginItem)")
+        print("app-login-item=\(Instance.appLoginItemStatus)")
         exit(0)
     } catch { print("error: \(error.localizedDescription)"); exit(1) }
 }
@@ -252,6 +255,28 @@ if args.contains("--drag-helper-preview") {  // opens System Settings' Screen Re
     app.run()
 }
 
+// Every command below reads or writes the config folder: it must be this user's and private
+// (it holds this Mac's key and the paired viewers). Files an older build wrote 0644 become 0600.
+do { try ConfigFile.secureDirectory(HostConfig.dir) } catch {
+    FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+    log("config: \(error)")
+    exit(1)
+}
+for name in ["host.json", "host-key", "host.json.lock"] where ConfigFile.tighten(HostConfig.dir.appendingPathComponent(name)) {
+    log("config: \(name) was readable by other users; made it private (0600)")
+}
+
+if let v = takeValue("--set-listen") {  // install.sh: "off" = host.json "listen": false; "on" = the default
+    guard v == "on" || v == "off" else { usage() }
+    do {
+        try HostConfig.update { $0.listen = v == "off" ? false : nil }
+        print(v == "off" ? "saved listen: false (nothing listens while a PC address is set)" : "listening (the default)")
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("error: \(HostConfig.notSavedText(error, what: "the listen setting"))\n".utf8))
+        exit(1)
+    }
+}
 if let v = takeValue("--set-connect") {
     let target = v.trimmingCharacters(in: .whitespaces)
     do {
@@ -323,6 +348,7 @@ case let .installer(version, path):
     app.run()
     exit(0)
 }
+if !hostTestMode { HostLog.shared.manageStandardLog() }
 let showSetupAtLaunch = Instance.isAppBundle && !hostTestMode && SetupModel.shouldShowAtLaunch()
 
 // Permissions (the setup window asks for them itself, with explanations)
@@ -1101,6 +1127,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showSetup()
         return false
     }
+
+    /// Not halfway through installing (Instance.installAndRelaunch): the old host may be stopped
+    /// and the new copy not yet in place.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
+        unlink(PairingController.socketPath)
+        if !hostTestMode { restoreDisplaysBeforeExit(reason: "application quit") }
+        // Cmd-Q, logout, shutdown: end a managed session at the cloud and send queued audit
+        // events (at most 2 s), like menu Quit.
+        if !hostTestMode { ManagedHost.shared.prepareToExit() }
+        return .terminateNow
+    }
 }
 let appDelegate = AppDelegate()
 app.delegate = appDelegate
@@ -1126,7 +1164,7 @@ if !hostTestMode { DispatchQueue.main.async { Instance.reviveLoginItemIfNeeded()
 if let target = config.launchDialTarget(cli: cliConnect) { server.setDialTarget(target) }
 else if let saved = config.connect { log("dialer: not dialing \(saved) at launch (connectAtLaunch is off); menu bar → Connect to PC, or Settings → Connection, dials it") }
 if !hostTestMode { managed.start(server: server) }
-// SIGTERM (launchctl, install scripts) and SIGINT: give the Mac its display arrangement back,
+// Graceful signals (including SIGTERM from launchd): give the Mac its display arrangement back,
 // remove the virtual display and restore the monitor's own mode before exiting (a mirror set whose
 // master vanishes is dissolved by macOS, which can leave the monitor in another mode). Handled on
 // the main queue, where the display state lives; the restore waits up to 1.5 s for the monitor to
@@ -1134,18 +1172,18 @@ if !hostTestMode { managed.start(server: server) }
 // after which it sends SIGKILL, is 20 s).
 let exitBackstop: TimeInterval = 10
 var signalSources: [DispatchSourceSignal] = []
-for sig in [SIGINT, SIGTERM] {
+for (sig, name) in [(SIGINT, "SIGINT"), (SIGTERM, "SIGTERM"), (SIGHUP, "SIGHUP"), (SIGQUIT, "SIGQUIT")] {
     signal(sig, SIG_IGN)
     let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
     src.setEventHandler {
         unlink(PairingController.socketPath)
-        if !hostTestMode { restoreDisplaysBeforeExit(reason: sig == SIGTERM ? "SIGTERM" : "SIGINT") }
+        if !hostTestMode { restoreDisplaysBeforeExit(reason: name) }
         exit(0)
     }
     src.resume()
     signalSources.append(src)
     let backstop = DispatchSource.makeSignalSource(signal: sig, queue: .global())
-    backstop.setEventHandler { DispatchQueue.global().asyncAfter(deadline: .now() + exitBackstop) { exit(0) } }
+    backstop.setEventHandler { DispatchQueue.global().asyncAfter(deadline: .now() + exitBackstop) { _exit(0) } }
     backstop.resume()
     signalSources.append(backstop)
 }

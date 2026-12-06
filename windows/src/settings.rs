@@ -251,9 +251,10 @@ pub fn restart_args(current: &[String]) -> Vec<String> {
 /// Does `s` look like a full Windows folder path ("C:\…", "\\server\share", or starting with an
 /// environment variable such as "%USERPROFILE%\…")?
 pub fn looks_like_folder(s: &str) -> bool {
+    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
     let b = s.as_bytes();
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
-    let unc = s.starts_with("\\\\") && s.len() > 2;
+    let unc = (s.starts_with("\\\\") || s.starts_with("UNC\\")) && s.len() > 2;
     let var = s.starts_with('%') && s[1..].contains('%');
     let bad = s.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control());
     (drive || unc || var) && !bad

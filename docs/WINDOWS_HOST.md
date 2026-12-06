@@ -33,8 +33,10 @@ other can't handle.
 
 - **Secure desktop:** UAC prompts and the lock screen can't be seen or controlled. Capturing them
   needs a service running as SYSTEM; the host logs and retries until the normal desktop returns.
-- **Elevated windows:** Windows blocks input to windows running as administrator unless
-  `glide-host.exe` itself runs elevated.
+- **Elevated windows:** Windows blocks input to windows running as administrator. `glide-host.exe`
+  refuses to start elevated ("Run as administrator", or a scheduled task with "Run with highest
+  privileges"), because paired Macs could then control administrator windows: it shows a message
+  and exits. Pass `--allow-elevated` to accept that. With UAC turned off it starts as before.
 - **Primary display only**, and whole frames are encoded when the screen changes (no dirty-rect
   patches yet).
 - Cursor shapes are scaled to encoded pixels, as the Mac host does.

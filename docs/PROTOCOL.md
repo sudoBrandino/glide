@@ -354,10 +354,15 @@ own units, e.g. points), clamped inside the display. Viewers send the center of 
 the pointer within the drawn video rectangle, `(px + 0.5) / rect_width` (likewise for `y`),
 clamped to 0..1 when the pointer is over a letterbox bar.
 
-Input values are untrusted: a `MouseMove` or `MouseWheel` with a NaN or infinite `f32`, a
-`MouseMove` coordinate outside ±1000 or a `MouseWheel` delta outside ±10000 notches is malformed,
-and the host drops the message (it logs it; the session continues). Finite coordinates outside
-0..1 are clamped to the display.
+Input values are untrusted. A `MouseMove` or `MouseWheel` with a NaN or infinite `f32`,
+a `MouseMove` coordinate outside ±1000, or a `MouseWheel` delta outside ±10000 notches
+is malformed. The Mac host applies the same finite-value and ±10000 checks to both axes
+of `Scroll`. The host drops malformed input and keeps the session open. Finite mouse
+coordinates outside 0..1 are clamped to the display.
+
+The Mac host clamps nonzero `SetMode` requests to 1000–250000 kbps and 10–240 fps, subject to
+the host's configured frame-rate cap. A zero bitrate selects automatic bitrate, and zero fps
+keeps the current limit subject to the host cap. `ViewSize` carries the dimensions separately.
 
 ### Host → Client
 
@@ -537,8 +542,9 @@ Rules:
   `docs/LATENCY.md`); `0xFFFFFFFF` = not measured. `flags` bit0: `total` ends at scan-out
   (else at the `Present()` call); bit1: `ground_truth` is valid (latency test mode). Viewers send
   it at most every 2 s and only after receiving at least one `FrameTiming` (proof that the host
-  implements §3.4). A viewer that stops timing sends one report with every field `0xFFFFFFFF`, so
-  the host stops showing the last breakdown. The host only logs/displays it.
+  implements §3.4). The host uses the breakdown for its log and display. A viewer that stops
+  timing sends one report with all eight timing fields set to `0xFFFFFFFF` to clear the last
+  breakdown. The Mac host also clears it on `LatencyEnable(0)` and when the session ends.
 
 Reference encodings (Rust, Swift `glide-selftest` and `mock_host.py --selftest` check these):
 

@@ -500,6 +500,7 @@ func trackerChecks() {
 }
 
 if CommandLine.arguments.dropFirst().first == "--file-host" { runFileHost(Array(CommandLine.arguments.dropFirst(2))) }
+if CommandLine.arguments.dropFirst().first == "--config-lock-worker" { runConfigLockWorker(Array(CommandLine.arguments.dropFirst(2))) }
 /// PROTOCOL.md §3.4 reference bytes and the docs/LATENCY.md block code (the Rust viewer and
 /// tools/mock_host.py --selftest check the same vectors).
 func latencyTests() throws {
@@ -514,7 +515,15 @@ func latencyTests() throws {
         check(r.samples == 120 && r.totalUs == 21600 && r.groundTruthUs == timingUnknown, "LatencyReport decode")
         check(ClientMessage.latencyReport(r).encoded.hex == lrHex, "LatencyReport re-encode")
         check(r.summary.hasSuffix("total(glass) 21.6"), "LatencyReport summary: \(r.summary)")
+        check(r.hasTimingData, "LatencyReport with a partial breakdown has timing data")
     } else { check(false, "LatencyReport decode") }
+    let clear = Data([0x82, 0xff, 0xff, 0xff]) + Data(repeating: 0xff, count: 32)
+    if case let .latencyReport(report) = try ClientMessage.decode(clear) {
+        check(!report.hasTimingData, "LatencyReport with all timings unknown clears the prior report")
+        var groundTruthOnly = report
+        groundTruthOnly.groundTruthUs = 1_000
+        check(groundTruthOnly.hasTimingData, "ground-truth-only LatencyReport is retained")
+    } else { check(false, "LatencyReport clear sentinel decode") }
     check(BlockCode.crc8(Array("123456789".utf8)) == 0xF4, "CRC-8/SMBUS check value")
     let bits = BlockCode.bits(value: 0x1234_5678, kind: 1, counter: 5).map { $0 ? "1" : "0" }.joined()
     check(bits == "10110010000100100011010001010110011110000001010100111111", "block code reference bits")

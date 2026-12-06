@@ -428,7 +428,8 @@ struct SettingsView: View {
                     LabeledContent("Start Glide Host at login", value: "Managed by your organization")
                 } else {
                     toggle("Start Glide Host at login", m.startsAtLogin) { m.setStartAtLogin($0) }
-                        .disabled(m.loginItem == .onViaScript || !Instance.isAppBundle)
+                        .disabled(m.loginItem == .onViaScript || !Instance.isAppBundle
+                                  || (!m.startsAtLogin && (!Instance.isInApplications || Instance.isTranslocated)))
                 }
                 switch m.loginItem {
                 case .managed:
@@ -440,7 +441,7 @@ struct SettingsView: View {
                         Button("Open Login Items") { SMAppServiceHelper.openLoginItems() }
                     }
                 case .onViaScript:
-                    note("Started at login by the LaunchAgent the install script set up. Remove it with tools/install-host.sh --uninstall.")
+                    note("Started at login by the LaunchAgent the install script set up. Turn it off with glide-host --login-item off, or remove Glide with the install script's --uninstall.")
                 case .on:
                     note("Glide Host also restarts on its own if it quits unexpectedly. Whether it connects out to the PC when it starts is under Connection.")
                 case .off:

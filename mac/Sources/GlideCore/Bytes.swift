@@ -38,7 +38,10 @@ public struct ByteWriter {
             u16(UInt16(count))
             utf8(s)
         } else {
-            let prefix = s.utf8.prefix(Int(UInt16.max))
+            let utf8 = s.utf8
+            var end = utf8.index(utf8.startIndex, offsetBy: Int(UInt16.max))
+            while utf8[end] & 0xc0 == 0x80 { utf8.formIndex(before: &end) }
+            let prefix = utf8[..<end]
             u16(UInt16(prefix.count))
             data.append(contentsOf: prefix)
         }

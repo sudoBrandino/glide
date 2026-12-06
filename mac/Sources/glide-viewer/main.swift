@@ -71,6 +71,14 @@ func parseOptions(_ argv: [String]) -> Options {
 
 let options = parseOptions(Array(CommandLine.arguments.dropFirst()))
 
+// The folder holds this viewer's key and the pinned host keys: it must be this user's and
+// private. Files an older build wrote 0644 become 0600.
+do { try ConfigFile.secureDirectory(ViewerPaths.directory) } catch {
+    print("error: \(error)")
+    exit(1)
+}
+for f in [ViewerPaths.config, ViewerPaths.key] { ConfigFile.tighten(f) }
+
 let loadedConfig: ViewerConfig
 do { loadedConfig = try ViewerStore.load() } catch {
     print("error: \(error)\nFix or move the file (it may hold pinned host keys).")

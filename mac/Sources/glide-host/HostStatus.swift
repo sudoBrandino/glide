@@ -166,5 +166,5 @@ final class HostStatus: @unchecked Sendable {
     func stats(id: Int, fps: Double, mbps: Double, encodeMs: Double, captureMs: Double? = nil) {
         updateViewer(id) { $0.fps = fps; $0.mbps = mbps; $0.encodeMs = encodeMs; $0.captureMs = captureMs; $0.statsAt = Date() }
     }
-    func viewerLatency(id: Int, _ r: LatencyReport) { updateViewer(id) { $0.latency = r } }
+    func viewerLatency(id: Int, _ r: LatencyReport?) { updateViewer(id) { $0.latency = r } }
 }

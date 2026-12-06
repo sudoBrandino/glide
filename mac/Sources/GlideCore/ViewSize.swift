@@ -1,5 +1,14 @@
 import Foundation
 
+/// Bounds on viewer-requested encoder settings. Dimensions are negotiated separately via ViewSize.
+public enum SetModeLimits {
+    public static func clamp(bitrateKbps: UInt32, maxFps: UInt8, hostFps: Int, currentFps: Int) -> (bitrateKbps: Int, fps: Int) {
+        let bitrate = bitrateKbps == 0 ? 0 : min(max(Int(bitrateKbps), 1_000), 250_000)
+        let requestedFps = maxFps == 0 ? currentFps : min(max(Int(maxFps), 10), 240)
+        return (bitrate, min(max(requestedFps, 1), max(hostFps, 1)))
+    }
+}
+
 /// Sanity limits for the viewer's view size (ClientHello / ViewSize `view_w` x `view_h`,
 /// PROTOCOL.md §3). The host sizes capture, the virtual display and the display-mode policy
 /// from it, so a nonsense value (1 x 1 makes a 0 x 0 capture once rounded to even) must never get

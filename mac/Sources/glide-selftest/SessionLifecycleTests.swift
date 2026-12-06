@@ -43,6 +43,10 @@ private func logCoalescerTests() {
     let s = c.flush(now: 61) ?? ""
     check(s.hasPrefix("3 more log lines") && s.contains("2 from 10.0.0.1") && s.contains("1 from 10.0.0.2"), "coalescer: one summary line when the window ends: \(s)")
     check(c.flush(now: 200) == nil && c.pendingSummaryAt == nil, "coalescer: summary reported once")
+    let session = LogCoalescer(perKey: 20, total: 20, subject: "routine peer messages")
+    let burst = (0..<21).map { _ in session.admit("viewer", now: 100) }
+    check(burst.filter(\.log).count == 20 && session.flush(now: 101, force: true)?.hasPrefix("1 more routine peer messages suppressed") == true,
+          "coalescer: session end reports suppression before the window expires")
     let fresh = c.admit("10.0.0.1", now: 62)
     check(fresh.log && fresh.summary == nil, "coalescer: new window logs again")
 
