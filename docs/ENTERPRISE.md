@@ -212,7 +212,14 @@ All with `Authorization: Bearer gd_…` unless noted; "user" = also needs `X-Gli
 | `POST /v1/sessions` | user. `{host_id, view_only?}` → `201 {session_id, relay_url, ticket, host:{id,name,public_key}, permissions, approval_required, expires_at}`. Errors: `403 not_allowed`, `409 host_offline`, `403 denied_by_host`, `409 host_busy`, `504 host_no_answer` |
 | `POST /v1/sessions/{id}/end` | user (the session's viewer) or the session's host device → `204`; idempotent: an already-ended session also answers `204`; a session the caller is not part of answers `404` |
 
-`relay_url` is `wss://<cloud>/v1/relay/<session_id>`; the client appends `?ticket=<ticket>`.
+`relay_url` is exactly `wss://<cloud>/v1/relay/<session_id>`, with no query, fragment or user
+info (clients reject anything else); the client appends `?ticket=<ticket>`.
+
+Errors use the envelope `{"error":{"code","message"}}`. Once a device is revoked, every
+device-token call answers `401` with code `device_revoked`; that is the only `401` that means
+revocation. Any other `401` (no Glide envelope, a proxy or gateway, `unauthorized` on a user
+call) is not a revocation: clients treat it as transient (on a user call the user token is gone
+and the user is signed out) and confirm with `GET /v1/device`.
 
 ### 6.3 Session grant and permissions
 
@@ -243,7 +250,7 @@ One JSON object per frame, with a `type`. Server → device:
 | `hello` | `device_id`, `settings`, `server_time` | first frame |
 | `session_offer` | `session_id`, `viewer:{device_id,name,public_key}`, `user:{id,email,name}`, `permissions`, `approval` (`"none"`\|`"required"`), `relay_url`, `ticket`, `expires_at` | hosts only |
 | `session_cancel` | `session_id`, `reason` | viewer gave up, admin ended it, or timeout |
-| `settings` | `settings` | org settings or policies changed |
+| `settings` | `settings` (the keys that changed, or all of them) | org settings or policies changed |
 | `revoked` | `reason` | delete the stored enrollment, end sessions, close |
 | `ping` | `t` | every 30 s |
 
@@ -256,11 +263,18 @@ Device → server:
 | `pong` | `t` |
 
 With `approval: "none"` the host accepts at once unless it is busy with another session. With
-`"required"` it shows a prompt naming the user and email: **Decline** is the default button,
-Accept is enabled after 1 s, and the prompt declines by itself after 50 s.
+`"required"` it shows a prompt: fixed text first, then the user's name and email on their own
+labelled lines. **Decline** is the default button, Accept is enabled after 1 s, and the prompt
+declines by itself after 50 s.
 
-Clients reconnect with exponential backoff (1 s doubling to 60 s, ±20 % jitter). A `401` on the
-upgrade or a `revoked` frame means the device is no longer enrolled.
+A `settings` frame's keys replace the current ones; a key it leaves out keeps its current value
+(never the §7 default, so a partial frame can't turn LAN mode back on). A key of the wrong type
+drops the frame. `hello`, `GET /v1/device` and `/v1/enroll` carry the full object.
+
+Clients reconnect with exponential backoff (1 s doubling to 60 s, ±20 % jitter). A `revoked`
+frame means the device is no longer enrolled. A `401` on the upgrade is retried with backoff;
+the client asks `GET /v1/device` and treats the device as revoked only on `401 device_revoked`
+(§6.2).
 
 ### 6.5 Relay protocol (`GET /v1/relay/{session_id}?ticket=…`, WebSocket)
 
@@ -289,7 +303,8 @@ The apps' session code runs on TCP streams. A managed session plugs the relay in
    binary → socket. Either side closing closes both.
 3. Hand the other end to the existing code: the viewer treats it as a connection it dialed to
    target `relay:<session_id>`; the host treats it as a connection it dialed out (not charged to
-   the inbound rate limiter, PROTOCOL.md §2.5).
+   the inbound rate limiter, PROTOCOL.md §2.5). A relayed connection is never refused by the LAN
+   rate limiter either: failed LAN handshakes from `127.0.0.1` must not block managed sessions.
 
 Noise authenticates the peer whatever happens on the loopback hop.
 
@@ -300,30 +315,59 @@ So that the Mac and Windows apps behave the same and fail safe:
 - **Managed configuration source.** `CloudURL` and `EnrollmentToken` are honoured only when an
   administrator set them: on macOS only when `CFPreferencesAppValueIsForced` is true (a
   configuration profile), on Windows only from the `Policies` keys. A value a user or process
-  wrote to ordinary preferences is ignored. `DisableLANMode` is read from anywhere, since it can
-  only make things stricter.
+  wrote to ordinary preferences is ignored. `DisableLANMode` can only make things stricter: on
+  macOS it is read from any preference source, on Windows from the `Policies` keys only (HKLM or
+  HKCU).
+- **Fail closed.** A device whose managed configuration names a Glide Cloud keeps LAN mode off
+  (no listening, dialing or pairing) until it knows its org's settings: before the first
+  enrollment answer, while the stored enrollment can't be read, after it was deleted or
+  damaged, and after a revocation recorded without settings. An invalid `CloudURL` keeps LAN off
+  too, and `DisableLANMode` keeps it off whatever the cloud says. An enrollment file that can't
+  be read right now (locked, no permission) is retried with the enrollment backoff and never
+  enrolled over; one that reads but doesn't decode is replaced by a new enrollment (the same key
+  gets the same device, or `409 device_revoked`).
 - **CloudURL** is an origin: `https://host[:port]` with no path, query or fragment (a lone `/` is
   allowed). Anything else is a configuration error. Plain `http` is accepted only when the host
   parses as a loopback IP address (`127.0.0.0/8`, `::1`).
 - **Decoding.** Unknown fields are ignored. Missing optional or display fields take defaults (an
   offer without `user` is shown as "an organization user"). Missing permission fields mean the
-  most restrictive value; missing `approval` means `"required"`; missing settings mean the §7
-  defaults. A frame or response missing a security field (`session_id`, a public key, `ticket`,
+  most restrictive value; missing `approval` means `"required"`; missing settings in `hello`,
+  `/v1/device` and `/v1/enroll` mean the §7 defaults (in a `settings` frame they keep their
+  current value, §6.4). A frame or response missing a security field (`session_id`, a public key, `ticket`,
   `relay_url`) is rejected, and an offer is then declined with reason `policy`.
 - **Offers.** A host declines an offer whose `expires_at` has passed (`timeout`), declines with
   `busy` without prompting while any session (LAN or managed) runs, and declines with `policy` if
   `relay_url` isn't `wss://<CloudURL host:port>/v1/relay/<session_id>`. The grant's lifetime
-  starts at acceptance and ends at the earlier of `expires_at` and acceptance + 120 s.
-- **Prompts and labels.** Names, emails and device names from the cloud have control and
-  bidirectional-override characters removed before display. The approval prompt says "see and
-  control" or "see (view only)" according to `permissions.control`.
+  starts at acceptance and ends at the earlier of `expires_at` and acceptance + 120 s, on a
+  monotonic clock (at most 16 grants are kept). After the prompt the host checks again for
+  expiry, busy, pause and `min_app_version`.
+- **One session.** From acceptance until the managed session ends, the host reserves its session
+  slot. A LAN viewer that authenticates meanwhile is answered AuthResult busy (not counted as a
+  failed attempt); a managed session never replaces a LAN session and is never replaced by one
+  (it is declined `busy` if a LAN session holds the slot). A `session_cancel` closes the relay
+  even while it is still opening or waiting for the viewer.
+- **Prompts and labels.** Every display string from the cloud or a peer has controls, bidi
+  marks and overrides, format characters, tag characters, variation selectors and invisible
+  letters (Hangul fillers, braille blank, U+034F, U+FFFC) removed. Names are capped at 64
+  characters (the Mac also keeps at most 4 combining marks per character), tags at 64 and 32 of
+  them, cloud error messages at 200 and device codes at 16; an email is shortened in its local
+  part, never its domain. The approval prompt says "see and control" or "see (view only)"
+  according to `permissions.control`. Local logs never contain email addresses; ids and reasons
+  from the cloud are cleaned before they are logged.
 - **Browser.** The viewer opens only `https` URLs on the CloudURL's host.
 - **View only.** With `control: false` the host still uses the viewer's size for scaling, but
   never changes its display mode or resolution because of the viewer; the viewer also doesn't send
-  `SetDisplayPreference`. With `audio: false` the viewer doesn't send `AudioEnable`.
-- **Revocation.** After `revoked` (or a `401` on `GET /v1/device` or the hub), the app deletes its
-  credentials but keeps a record `{cloud_url, revoked: true, settings}` and keeps applying those
-  last settings, across restarts, until the managed `CloudURL` is removed or changes.
+  `SetDisplayPreference`. With `audio: false` the viewer doesn't send `AudioEnable(true)`
+  (turning sound off is always allowed).
+- **Permissions on the wire.** Each side filters what it sends and what it accepts. File
+  messages belong to a transfer whose id says who sends the data (host ids have bit 31 set): every
+  message of a forbidden transfer is refused whichever way it travels, except declines
+  (`FileAnswer` with a nonzero status) and `FileCancel`. View only applies first: nothing the
+  viewer would push, and no `FileCaps` / `ClipboardCaps` when nothing is left.
+- **Revocation.** After a `revoked` frame or `401 device_revoked` (a `401` on the hub upgrade is
+  confirmed with `GET /v1/device` first), the app deletes its credentials but keeps a record
+  `{cloud_url, revoked: true, settings}` and keeps applying those last settings, across restarts,
+  until the managed `CloudURL` is removed or changes. A bare `401` never revokes.
 - **LAN settings at runtime.** When `lan_mode` becomes false, both apps stop listening and dialing
   on the LAN, end any LAN session at once, and refuse LAN connections at admission. When
   `allow_local_pairing` is false (or `lan_mode` is false), neither app starts or accepts a
@@ -333,8 +377,12 @@ So that the Mac and Windows apps behave the same and fail safe:
   retries network errors, `429` and `5xx` (at least `interval` apart, backing off) until
   `expires_in`, and stops on any other error. Audit batches rejected with a `4xx` other than `401`
   or `429` are dropped (logged locally), not retried.
-- **Ending.** The viewer calls `POST /v1/sessions/{id}/end` whenever its side closes a session
-  (the call is idempotent). Both apps report relay and handshake failures as `client.error`.
+- **Ending.** The viewer calls `POST /v1/sessions/{id}/end` whenever its side closes a session,
+  including when it rejects the cloud's answer (the call is idempotent). Both apps report relay
+  and handshake failures as `client.error`; a host whose relay fails after accepting also sends
+  `session_state ended`. Pausing the host or quitting either app ends a managed session as ended
+  by the local user (`session.local_end`); on quit, queued audit events are sent first, waiting
+  at most 2 s.
 - **Refresh.** On each hub connection the app calls `GET /v1/device` to refresh its name, tags and
   org name.
 - **View-only connect.** Both viewers offer "Connect" and "Connect (view only)".
@@ -361,7 +409,9 @@ Returned by `/v1/enroll`, `/v1/device` and the hub's `hello` and `settings` fram
   still work while `lan_mode` is true.
 - `owner_access`: enables the built-in owner rule (§8).
 - `audit_file_names: false`: clients report file counts and sizes but not names.
-- `min_app_version`: an older app says "update required" and refuses managed sessions.
+- `min_app_version`: an older app says "update required" and refuses managed sessions. A
+  leading `v`/`V` and a `-…`/`+…` suffix are ignored; a value that isn't dotted numbers
+  (`latest`, `1.x`) can't be met, so it also means update required. Empty means no minimum.
 
 A device's local `DisableLANMode` (§11) can only make this stricter.
 
@@ -459,6 +509,10 @@ Registry, machine policy first, then user policy: `HKLM\SOFTWARE\Policies\Glide`
 `DeviceName` (REG_SZ), `Tags` (REG_MULTI_SZ), `DisableLANMode` (REG_DWORD). ADMX and ADML
 templates in `packaging/windows/admx/` work with Group Policy and Intune.
 
+The first scope that has a `CloudURL` is used as a set (`CloudURL`, `EnrollmentToken`,
+`DeviceName`, `Tags`): enrollment values in HKLM without a `CloudURL` are ignored (and logged).
+`DisableLANMode` applies from either scope.
+
 ### 11.3 Enrollment state
 
 - Mac host: `~/Library/Application Support/Glide/cloud-host.json` (0600, folder 0700).
@@ -468,7 +522,8 @@ templates in `packaging/windows/admx/` work with Group Policy and Intune.
 
 Content: `{"cloud_url", "org_id", "device_id", "device_token", "enrolled_at"}`; the viewer also
 keeps `user_token` and `user_token_expires` there so a restart within the token lifetime doesn't
-force a new sign-in.
+force a new sign-in (a user token whose expiry is missing or unreadable is not used). An
+enrollment answer is saved only if it has a valid `device_id` and a `gd_` token.
 
 ## 12. Limits
 
