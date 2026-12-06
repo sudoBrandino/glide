@@ -1,17 +1,24 @@
 //! SendInput: keys by scancode (KEYEVENTF_SCANCODE, KEYEVENTF_EXTENDEDKEY for E0 keys) from HID
 //! usages, absolute mouse over the captured output (MOUSEEVENTF_ABSOLUTE | VIRTUALDESK), buttons
 //! incl. X buttons, wheel / horizontal wheel in WHEEL_DELTA units with fractions accumulated.
-//! Everything held is released on ReleaseAll and when the session ends (Drop).
+//! Everything held is released on ReleaseAll and when the session ends (Drop), buttons first.
 //!
 //! SendInput is blocked by UIPI for windows of elevated processes when the host isn't elevated,
 //! and does nothing while the secure desktop (UAC, lock screen) is up; failures are logged
-//! (rate-limited) and the session continues.
+//! (rate-limited) and the session continues. A release that wasn't injected stays held and pending
+//! (`input::Held`) and is retried with the next input event and when capture recovers
+//! (`retry_releases`). Releases still pending when the session ends are logged and handed to a
+//! host-level thread that retries them every second for up to 10 minutes (the UAC prompt or lock
+//! screen may still be up); the next session takes over whatever is left. Only after that are
+//! they given up, with a log line naming them.
 
-use crate::host::input::{hid_to_key, to_absolute, to_pixel, Held, KeyCode, PxRect, WheelAccumulator};
+use crate::host::input::{describe, hid_to_key, to_absolute, to_pixel, Held, KeyCode, PxRect, Release, WheelAccumulator};
 use crate::host::log;
 use crate::host::stream::InputEvent;
 use crate::protocol::{MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
@@ -25,6 +32,73 @@ pub struct Injector {
     pub output: PxRect,
     failures: u32,
     last_failure_log: Option<Instant>,
+    last_retry: Option<Instant>,
+}
+
+/// Pending releases are retried at most this often from input events (while the secure desktop is
+/// up, every attempt fails).
+const RETRY_EVERY: Duration = Duration::from_millis(250);
+
+/// Releases still pending when a session ended (see the module doc).
+static LEFTOVER: Mutex<Vec<Release>> = Mutex::new(Vec::new());
+/// The host-level retry thread is running.
+static RETRYING: AtomicBool = AtomicBool::new(false);
+const LEFTOVER_RETRY_EVERY: Duration = Duration::from_secs(1);
+const LEFTOVER_RETRY_FOR: Duration = Duration::from_secs(600);
+
+fn release_input(r: Release) -> Option<INPUT> {
+    match r {
+        Release::Key(k) => hid_to_key(k).map(|c| key_input(c, false)),
+        Release::Button(b) => button_input(b, false),
+    }
+}
+
+fn leftover() -> std::sync::MutexGuard<'static, Vec<Release>> {
+    LEFTOVER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts the host-level retry of `LEFTOVER` unless it is running.
+fn retry_leftover() {
+    if RETRYING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("glide-input-release".into()).spawn(|| {
+        let until = Instant::now() + LEFTOVER_RETRY_FOR;
+        loop {
+            std::thread::sleep(LEFTOVER_RETRY_EVERY);
+            let mut l = leftover();
+            if l.is_empty() {
+                break; // a new session took them over
+            }
+            l.retain(|&r| release_input(r).is_some());
+            let inputs: Vec<INPUT> = l.iter().filter_map(|&r| release_input(r)).collect();
+            let n = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+            let n = n.min(l.len());
+            let done: Vec<Release> = l.drain(..n).collect();
+            if l.is_empty() {
+                log(&format!("input: released {} left over from the last session", describe(&done)));
+                break;
+            }
+            if Instant::now() >= until {
+                log(&format!(
+                    "input: gave up releasing {} after {} min; they may still be held on this PC",
+                    describe(&l),
+                    LEFTOVER_RETRY_FOR.as_secs() / 60
+                ));
+                l.clear();
+                break;
+            }
+        }
+        RETRYING.store(false, Ordering::SeqCst);
+        // Leftovers added after the last check (another session ended just then).
+        if !leftover().is_empty() {
+            retry_leftover();
+        }
+    });
+    if spawned.is_err() {
+        RETRYING.store(false, Ordering::SeqCst);
+        log(&format!("input: can't retry releasing {}; they may still be held on this PC", describe(&leftover())));
+    }
 }
 
 pub fn virtual_desktop() -> PxRect {
@@ -73,22 +147,31 @@ fn button_input(b: u8, down: bool) -> Option<INPUT> {
 
 impl Injector {
     pub fn new(output: PxRect) -> Injector {
+        // Releases a previous session couldn't inject: this session retries them.
+        let mut held = Held::default();
+        let adopted = std::mem::take(&mut *leftover());
+        if !adopted.is_empty() {
+            log(&format!("input: taking over releases left from the last session ({})", describe(&adopted)));
+            held.adopt(&adopted);
+        }
         Injector {
-            held: Held::default(),
+            held,
             wheel_x: WheelAccumulator::default(),
             wheel_y: WheelAccumulator::default(),
             output,
             failures: 0,
             last_failure_log: None,
+            last_retry: None,
         }
     }
 
-    fn send(&mut self, inputs: &[INPUT]) {
+    /// Injects `inputs` in order; returns how many SendInput took (the first n).
+    fn send(&mut self, inputs: &[INPUT]) -> usize {
         if inputs.is_empty() {
-            return;
+            return 0;
         }
-        let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
-        if (n as usize) < inputs.len() {
+        let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+        if n < inputs.len() {
             self.failures += 1;
             let now = Instant::now();
             if self.last_failure_log.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
@@ -101,9 +184,44 @@ impl Injector {
                 self.last_failure_log = Some(now);
             }
         }
+        n.min(inputs.len())
+    }
+
+    /// Injects `releases` in order; each one injected is forgotten, the rest stay pending.
+    fn release(&mut self, releases: &[Release]) {
+        let mut todo = Vec::with_capacity(releases.len());
+        let mut inputs = Vec::with_capacity(releases.len());
+        for &r in releases {
+            match release_input(r) {
+                Some(i) => {
+                    todo.push(r);
+                    inputs.push(i);
+                }
+                None => self.held.released(r, true), // nothing to inject for it
+            }
+        }
+        let n = self.send(&inputs);
+        for (k, r) in todo.into_iter().enumerate() {
+            self.held.released(r, k < n);
+        }
+    }
+
+    /// Retries releases SendInput refused earlier (call when injection may work again).
+    pub fn retry_releases(&mut self) {
+        if self.held.has_pending() {
+            self.last_retry = Some(Instant::now());
+            let p = self.held.pending();
+            self.release(&p);
+            if !self.held.has_pending() {
+                log(&format!("input: released {} stuck keys/buttons", p.len()));
+            }
+        }
     }
 
     pub fn handle(&mut self, ev: &InputEvent) {
+        if self.held.has_pending() && self.last_retry.is_none_or(|t| t.elapsed() >= RETRY_EVERY) {
+            self.retry_releases();
+        }
         match *ev {
             InputEvent::MouseMove { x, y } => {
                 let (px, py) = to_pixel(x, y, self.output);
@@ -112,8 +230,12 @@ impl Injector {
             }
             InputEvent::MouseButton { button, down } => {
                 if self.held.button(button, down) {
-                    if let Some(i) = button_input(button, down) {
-                        self.send(&[i]);
+                    if down {
+                        if let Some(i) = button_input(button, true) {
+                            self.send(&[i]);
+                        }
+                    } else {
+                        self.release(&[Release::Button(button)]);
                     }
                 }
             }
@@ -132,29 +254,45 @@ impl Injector {
             InputEvent::Key { usage, down } => {
                 let Some(code) = hid_to_key(usage) else { return };
                 if self.held.key(usage, down) {
-                    self.send(&[key_input(code, down)]);
+                    if down {
+                        self.send(&[key_input(code, true)]);
+                    } else {
+                        self.release(&[Release::Key(usage)]);
+                    }
                 }
             }
             InputEvent::ReleaseAll => self.release_all(),
         }
     }
 
-    /// Releases every key and button the viewer holds.
+    /// Releases every key and button the viewer holds (buttons first, so a Ctrl-drag ends as a
+    /// copy). Whatever SendInput refuses stays held and pending.
     pub fn release_all(&mut self) {
-        let (keys, buttons) = self.held.take_all();
-        let mut v: Vec<INPUT> = keys.iter().filter_map(|&u| hid_to_key(u).map(|c| key_input(c, false))).collect();
-        v.extend(buttons.iter().filter_map(|&b| button_input(b, false)));
+        let all = self.held.all();
         self.wheel_x.reset();
         self.wheel_y.reset();
-        if !v.is_empty() {
-            log(&format!("input: releasing {} keys and {} buttons", keys.len(), buttons.len()));
+        if !all.is_empty() {
+            log(&format!("input: releasing {} keys/buttons", all.len()));
         }
-        self.send(&v);
+        self.release(&all);
     }
 }
 
 impl Drop for Injector {
+    /// Releases everything; what SendInput still refuses goes to the host-level retry.
     fn drop(&mut self) {
         self.release_all();
+        let p = self.held.pending();
+        if !p.is_empty() {
+            log(&format!("input: {} still held on this PC after the session (the secure desktop or an elevated window has the input); retrying in the background", describe(&p)));
+            let mut l = leftover();
+            for r in p {
+                if !l.contains(&r) {
+                    l.push(r);
+                }
+            }
+            drop(l);
+            retry_leftover();
+        }
     }
 }

@@ -5,13 +5,21 @@
 //! - `IDXGIOutput5::DuplicateOutput1` (BGRA only) is tried first, then `IDXGIOutput1::DuplicateOutput`.
 //! - Each updated frame is copied into our own BGRA texture right away and the duplication frame is
 //!   released, so the GPU-side copy can be re-encoded later (keyframe on request) without a new frame.
+//!   Only the regions DXGI reports as changed (dirty rects, move destinations) are copied, unless
+//!   that is most of the screen, the metadata can't be read, the output is rotated, or our copy
+//!   missed an update (`need_full`): then the whole texture.
+//! - The pointer (not part of the image) comes with the frames too: position and shape updates
+//!   (also pointer-only frames, `AccumulatedFrames == 0`), handed to the cursor thread. Rotated
+//!   outputs don't report it (the cursor thread polls GetCursorInfo instead).
 //! - DXGI_ERROR_ACCESS_LOST (mode change, desktop switch, full-screen app) → the caller re-creates
 //!   the duplicator. On the secure desktop creation fails with E_ACCESSDENIED until it goes away.
 
 use super::hr;
 use crate::host::input::PxRect;
+use crate::host::video::{dxgi_color_cursor, dxgi_masked_color_cursor, dxgi_mono_cursor, plan_partial_copy, CursorImage, MAX_PARTIAL_REGIONS};
+use std::ffi::c_void;
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::{HMODULE, LUID, POINT};
+use windows::Win32::Foundation::{HMODULE, LUID, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -134,12 +142,27 @@ impl Device {
     }
 }
 
-pub enum Acquired {
-    /// Nothing new on screen within the timeout (or only the pointer moved).
-    NoChange,
-    /// `Duplicator::frame` holds a new image.
-    Updated,
+/// Pointer position/visibility reported by Desktop Duplication: the hotspot, in pixels relative to
+/// the output's top-left corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerPos {
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
 }
+
+/// Result of one `Duplicator::acquire` call.
+pub struct AcquireResult {
+    /// True when `Duplicator::frame` was updated with new desktop pixels.
+    pub updated: bool,
+    /// New cursor shape reported by DXGI on this frame, if any.
+    pub pointer_shape: Option<CursorImage>,
+    /// New cursor position/visibility reported by DXGI on this frame, if any.
+    pub pointer_pos: Option<PointerPos>,
+}
+
+/// Cap pointer shape buffer allocation (a 1024x1024 32-bpp cursor is 4 MiB).
+const MAX_POINTER_SHAPE_BYTES: usize = 4 * 1024 * 1024;
 
 /// One Desktop Duplication session.
 pub struct Duplicator {
@@ -152,6 +175,16 @@ pub struct Duplicator {
     pub tex_w: u32,
     pub tex_h: u32,
     pub rotation: DXGI_MODE_ROTATION,
+    /// Reusable metadata buffers for dirty/move rect updates.
+    move_rects: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    dirty_rects: Vec<RECT>,
+    /// `frame` doesn't hold the latest desktop image (new texture, or an update that couldn't be
+    /// applied): the next update must be a full copy, as partial ones only patch what changed.
+    need_full: bool,
+    /// Reusable buffer for `GetFramePointerShape`.
+    pointer_buf: Vec<u8>,
+    /// Last DXGI cursor hotspot (added to `PointerPosition.Position`, which is top-left).
+    pointer_hotspot: (i32, i32),
 }
 
 impl Duplicator {
@@ -176,19 +209,26 @@ impl Duplicator {
                 tex_w: d.ModeDesc.Width,
                 tex_h: d.ModeDesc.Height,
                 rotation: d.Rotation,
+                move_rects: Vec::new(),
+                dirty_rects: Vec::new(),
+                need_full: true,
+                pointer_buf: Vec::new(),
+                pointer_hotspot: (0, 0),
             })
         }
     }
 
-    /// Waits up to `timeout_ms` for a new desktop image. Err(DXGI_ERROR_ACCESS_LOST etc.) means
-    /// this duplicator is dead: drop it and create a new one.
-    pub fn acquire(&mut self, timeout_ms: u32) -> Result<Acquired> {
+    /// Waits up to `timeout_ms` for a new desktop image or pointer update.
+    /// `Err(DXGI_ERROR_ACCESS_LOST etc.)` means this duplicator is dead: drop and re-create it.
+    pub fn acquire(&mut self, timeout_ms: u32) -> Result<AcquireResult> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
             match self.dup.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
                 Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(Acquired::NoChange),
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    return Ok(AcquireResult { updated: false, pointer_shape: None, pointer_pos: None });
+                }
                 Err(e) => return Err(e),
             }
             let r = self.take(&info, res);
@@ -197,12 +237,36 @@ impl Duplicator {
         }
     }
 
-    unsafe fn take(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, res: Option<IDXGIResource>) -> Result<Acquired> {
-        // AccumulatedFrames == 0 / LastPresentTime == 0: only the pointer changed.
-        if info.AccumulatedFrames == 0 || info.LastPresentTime == 0 {
-            return Ok(Acquired::NoChange);
+    unsafe fn take(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, res: Option<IDXGIResource>) -> Result<AcquireResult> {
+        // Pointer first: pointer-only frames (AccumulatedFrames == 0) carry nothing else.
+        let unrotated = matches!(self.rotation, DXGI_MODE_ROTATION_UNSPECIFIED | DXGI_MODE_ROTATION_IDENTITY);
+        let (mut pointer_shape, mut pointer_pos) = (None, None);
+        if unrotated {
+            if info.PointerShapeBufferSize > 0 {
+                if let Some(img) = self.read_pointer_shape(info.PointerShapeBufferSize) {
+                    self.pointer_hotspot = (img.hot_x as i32, img.hot_y as i32);
+                    pointer_shape = Some(img);
+                }
+            }
+            if info.LastMouseUpdateTime != 0 {
+                // Position is the shape's top-left corner; report the hotspot.
+                pointer_pos = Some(PointerPos {
+                    x: info.PointerPosition.Position.x.saturating_add(self.pointer_hotspot.0),
+                    y: info.PointerPosition.Position.y.saturating_add(self.pointer_hotspot.1),
+                    visible: info.PointerPosition.Visible.as_bool(),
+                });
+            }
         }
-        let Some(res) = res else { return Ok(Acquired::NoChange) };
+        // AccumulatedFrames == 0 / LastPresentTime == 0: only the pointer changed.
+        let res = match res {
+            Some(r) if info.AccumulatedFrames > 0 && info.LastPresentTime != 0 => r,
+            _ => {
+                if info.AccumulatedFrames > 0 {
+                    self.need_full = true; // an image update we didn't apply: never patch on top of it
+                }
+                return Ok(AcquireResult { updated: false, pointer_shape, pointer_pos });
+            }
+        };
         let src: ID3D11Texture2D = res.cast()?;
         let mut sd = D3D11_TEXTURE2D_DESC::default();
         src.GetDesc(&mut sd);
@@ -227,13 +291,108 @@ impl Duplicator {
             let mut t = None;
             self.device.CreateTexture2D(&desc, None, Some(&mut t))?;
             self.frame = t;
+            self.need_full = true;
             self.tex_w = sd.Width;
             self.tex_h = sd.Height;
             crate::host::log(&format!("capture: desktop texture {}x{} format {}", sd.Width, sd.Height, sd.Format.0));
         }
-        if let Some(f) = &self.frame {
-            self.context.CopyResource(f, &src);
+        if let Some(f) = self.frame.clone() {
+            // The acquired surface is the whole current desktop, so the changed regions (dirty
+            // rects and move destinations) are copied from it as they are.
+            let plan = if !self.need_full && unrotated && info.TotalMetadataBufferSize > 0 {
+                self.changed_regions(info.TotalMetadataBufferSize).and_then(|r| plan_partial_copy(&r, sd.Width, sd.Height))
+            } else {
+                None
+            };
+            match plan {
+                Some(boxes) => {
+                    for (l, t, r, b) in boxes {
+                        let bx = D3D11_BOX { left: l, top: t, front: 0, right: r, bottom: b, back: 1 };
+                        self.context.CopySubresourceRegion(&f, 0, l, t, 0, &src, 0, Some(&bx));
+                    }
+                }
+                None => self.context.CopyResource(&f, &src),
+            }
+            self.need_full = false;
         }
-        Ok(Acquired::Updated)
+        Ok(AcquireResult { updated: true, pointer_shape, pointer_pos })
+    }
+
+    /// This frame's dirty rects and move destinations, or None if DXGI can't say (any error):
+    /// the caller then copies the whole frame.
+    unsafe fn changed_regions(&mut self, meta_bytes: u32) -> Option<Vec<(i32, i32, i32, i32)>> {
+        let move_sz = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+        let rect_sz = std::mem::size_of::<RECT>();
+        // Both kinds share the metadata buffer, so `meta_bytes` bounds each of them.
+        let cap_moves = (meta_bytes as usize).div_ceil(move_sz).max(1);
+        if self.move_rects.len() < cap_moves {
+            self.move_rects.resize(cap_moves, DXGI_OUTDUPL_MOVE_RECT::default());
+        }
+        let mut move_bytes = 0u32;
+        self.dup.GetFrameMoveRects((self.move_rects.len() * move_sz) as u32, self.move_rects.as_mut_ptr(), &mut move_bytes).ok()?;
+        let cap_dirty = (meta_bytes as usize).div_ceil(rect_sz).max(1);
+        if self.dirty_rects.len() < cap_dirty {
+            self.dirty_rects.resize(cap_dirty, RECT::default());
+        }
+        let mut dirty_bytes = 0u32;
+        self.dup.GetFrameDirtyRects((self.dirty_rects.len() * rect_sz) as u32, self.dirty_rects.as_mut_ptr(), &mut dirty_bytes).ok()?;
+        let moves = (move_bytes as usize / move_sz).min(self.move_rects.len());
+        let dirty = (dirty_bytes as usize / rect_sz).min(self.dirty_rects.len());
+        if moves + dirty > MAX_PARTIAL_REGIONS {
+            return None;
+        }
+        let rect = |r: &RECT| (r.left, r.top, r.right, r.bottom);
+        Some(self.move_rects[..moves].iter().map(|m| rect(&m.DestinationRect)).chain(self.dirty_rects[..dirty].iter().map(rect)).collect())
+    }
+
+    /// Reads the DXGI pointer shape bitmap and converts monochrome/color/masked-color to BGRA.
+    unsafe fn read_pointer_shape(&mut self, buf_size: u32) -> Option<CursorImage> {
+        let want = buf_size as usize;
+        if want == 0 || want > MAX_POINTER_SHAPE_BYTES {
+            return None;
+        }
+        if self.pointer_buf.len() < want {
+            self.pointer_buf.resize(want, 0);
+        }
+        let mut req_size = 0u32;
+        let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+        if let Err(e) = self.dup.GetFramePointerShape(
+            self.pointer_buf.len() as u32,
+            self.pointer_buf.as_mut_ptr() as *mut c_void,
+            &mut req_size,
+            &mut shape_info,
+        ) {
+            if e.code() == DXGI_ERROR_MORE_DATA && req_size > 0 && (req_size as usize) <= MAX_POINTER_SHAPE_BYTES {
+                self.pointer_buf.resize(req_size as usize, 0);
+                self.dup
+                    .GetFramePointerShape(
+                        self.pointer_buf.len() as u32,
+                        self.pointer_buf.as_mut_ptr() as *mut c_void,
+                        &mut req_size,
+                        &mut shape_info,
+                    )
+                    .ok()?;
+            } else {
+                return None;
+            }
+        }
+        let len = (req_size as usize).min(self.pointer_buf.len());
+        let data = &self.pointer_buf[..len];
+        let w = shape_info.Width;
+        let (h, bgra) = if shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+            let h = shape_info.Height / 2;
+            (h, dxgi_mono_cursor(data, w, h, shape_info.Pitch)?)
+        } else if shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
+            let h = shape_info.Height;
+            (h, dxgi_color_cursor(data, w, h, shape_info.Pitch)?)
+        } else if shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
+            let h = shape_info.Height;
+            (h, dxgi_masked_color_cursor(data, w, h, shape_info.Pitch)?)
+        } else {
+            return None;
+        };
+        let hot_x = (shape_info.HotSpot.x.max(0) as u32).min(w.saturating_sub(1));
+        let hot_y = (shape_info.HotSpot.y.max(0) as u32).min(h.saturating_sub(1));
+        Some(CursorImage { w, h, hot_x, hot_y, bgra })
     }
 }
