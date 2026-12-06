@@ -57,6 +57,22 @@ func installPlanTests() {
           "a LaunchAgent under an earlier bundle id is removed")
     check(!HostInstance.keepsAgent(label: id, program: nil, bundleID: id, installedApp: app), "a LaunchAgent without a program is removed")
 
+    // Across the bundle-id change (0.4.x io.github… → dev.brandino…): the old script agent that
+    // starts the installed copy moves to the new label instead of disappearing.
+    let newID = "dev.brandino.glide.host", bin = app + "/Contents/MacOS/glide-host"
+    check(HostInstance.migratesAgent(label: id, program: bin, bundleID: newID, installedApp: app, alreadyKept: false),
+          "an earlier release's LaunchAgent for the installed copy moves to the new bundle id")
+    check(!HostInstance.migratesAgent(label: id, program: bin, bundleID: newID, installedApp: app, alreadyKept: true),
+          "not when the new bundle id already has its own LaunchAgent")
+    check(!HostInstance.migratesAgent(label: id, program: "/Users/you/Downloads/Glide Host.app/Contents/MacOS/glide-host", bundleID: newID, installedApp: app, alreadyKept: false),
+          "not one that starts another copy")
+    check(!HostInstance.migratesAgent(label: "com.example.glide.host", program: bin, bundleID: newID, installedApp: app, alreadyKept: false),
+          "not a developer build's label (only known earlier bundle ids)")
+    check(!HostInstance.migratesAgent(label: newID, program: bin, bundleID: newID, installedApp: app, alreadyKept: false), "not this app's own label")
+    let printed = "gui/501/dev.brandino.glide.host = {\n\tactive count = 1\n\tpath = /Users/you/Library/LaunchAgents/dev.brandino.glide.host.plist\n\ttype = LaunchAgent\n}"
+    check(HostInstance.launchctlPath(printed) == "/Users/you/Library/LaunchAgents/dev.brandino.glide.host.plist", "launchctl print: the job's plist path")
+    check(HostInstance.launchctlPath("gui/501/x = {\n\tstate = running\n}") == nil, "launchctl print without a path (a login item from the app bundle)")
+
     let v = "0.3.0 (abc1234)", token = HostInstance.versionToken(v)
     let old = HostInstance.Seen.host(.init(version: "0.2.0", agent: true, path: app))
     let new = HostInstance.Seen.host(.init(version: token, agent: true, path: app))

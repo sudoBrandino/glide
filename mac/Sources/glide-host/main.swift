@@ -107,7 +107,9 @@ func usage() -> Never {
                                              with `open -W -a "Glide Host" --stdout F --args …` so
                                              the answer is about Glide Host, not the terminal)
            glide-host --set-connect HOST[:PORT] (save the PC's address: the host dials it as well as listening)
-           glide-host --login-item on|off|status (start this app at login, like the setup window's button)
+           glide-host --login-item on|off|unregister|status (start this app at login, like the setup
+                      window's button; off also removes install.sh's LaunchAgent, unregister only
+                      the app's own login item)
            glide-host --setup-preview OUT.png [--installer] (render the setup window to a PNG; no server)
            glide-host --settings-preview OUT.png [--tab NAME] [--dark] (render a Settings tab to a PNG: general,
                                                 connection, display, viewers, sharing, advanced; no server)
@@ -182,11 +184,15 @@ if let v = takeValue("--login-item") {  // the setup window's Start at Login, fo
     do {
         switch v {
         case "on": try Instance.enableLoginItem()
-        case "off": try Instance.disableLoginItem()
+        case "off": try Instance.disableLoginItem()  // the app's login item and install.sh's LaunchAgent
+        case "unregister": try Instance.unregisterAppLoginItem()  // the app's login item only
         case "status": break
         default: usage()
         }
+        // Line 1 as before (install.sh of earlier releases matches it whole); line 2 is the app's
+        // own registration whatever else starts the host (install.sh, the .pkg).
         print("login-item=\(Instance.loginItem)")
+        print("app-login-item=\(Instance.appLoginItemStatus)")
         exit(0)
     } catch { print("error: \(error.localizedDescription)"); exit(1) }
 }
@@ -1073,6 +1079,13 @@ pairing.instanceCommand = { line in
 }
 /// Reopening the running app (Finder, Dock, `open`) shows the setup window.
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Not halfway through installing (Instance.installAndRelaunch): the old host may be stopped
+    /// and the new copy not yet in place.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
+        return .terminateNow
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         showSetup()
         return false
