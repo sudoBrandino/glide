@@ -134,26 +134,29 @@ fn base64(b: &[u8]) -> String {
     out
 }
 
-/// Read-only firewall check (runs unelevated): enabled inbound Allow / Block rules for `exe`, and
-/// whether a connected network is Public (a Private/Domain rule doesn't apply there).
-/// Prints one line: `allow=N block=N public=0|1`.
-pub fn firewall_check_script(exe: &str) -> String {
+/// Read-only firewall check (runs unelevated): enabled inbound Block rules for `exe`, Allow rules
+/// for it that actually admit TCP `port` on a Private or Domain network (a rule for another port,
+/// or Public-only, doesn't count), and whether a connected network is Public (a Private/Domain
+/// rule doesn't apply there). Prints one line: `allow=N block=N public=0|1`.
+pub fn firewall_check_script(exe: &str, port: u16) -> String {
     format!(
         "$p={}; $r=@(Get-NetFirewallApplicationFilter -Program $p -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' }}); \
+         $ok=@($r | Where-Object {{ $_.Action -eq 'Allow' -and \"$($_.Profile)\" -match 'Any|Private|Domain' }} | Where-Object {{ $f=@($_ | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue); $f.Count -eq 0 -or @($f | Where-Object {{ ($_.Protocol -eq 'Any' -or $_.Protocol -eq 'TCP') -and ($_.LocalPort -contains 'Any' -or $_.LocalPort -contains '{port}') }}).Count -gt 0 }}); \
          $pub=@(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object {{ $_.NetworkCategory -eq 'Public' }}).Count; \
-         \"allow=$(@($r | Where-Object {{ $_.Action -eq 'Allow' }}).Count) block=$(@($r | Where-Object {{ $_.Action -eq 'Block' }}).Count) public=$([int]($pub -gt 0))\"",
+         \"allow=$($ok.Count) block=$(@($r | Where-Object {{ $_.Action -eq 'Block' }}).Count) public=$([int]($pub -gt 0))\"",
         ps_quote(exe)
     )
 }
 
 /// The elevated firewall step: remove inbound Block rules for `exe` (Windows adds one when
 /// someone clicks Cancel on its own prompt) and any old "Glide Viewer" rule, then allow inbound
-/// TCP `port` for `exe` on Private and Domain networks.
-pub fn firewall_allow_script(exe: &str, port: u16) -> String {
+/// TCP for `exe` on Private and Domain networks. Not tied to a port: the rule names the program,
+/// and a later change of the listen port (Settings) must not silently break inbound.
+pub fn firewall_allow_script(exe: &str) -> String {
     format!(
         "$p={}; Get-NetFirewallApplicationFilter -Program $p -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' }} | Remove-NetFirewallRule; \
          Get-NetFirewallRule -DisplayName {} -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
-         New-NetFirewallRule -DisplayName {} -Direction Inbound -Program $p -Protocol TCP -LocalPort {port} -Profile Private,Domain -Action Allow | Out-Null",
+         New-NetFirewallRule -DisplayName {} -Direction Inbound -Program $p -Protocol TCP -Profile Private,Domain -Action Allow | Out-Null",
         ps_quote(exe),
         ps_quote(FIREWALL_RULE),
         ps_quote(FIREWALL_RULE)
@@ -284,11 +287,14 @@ mod tests {
         assert_eq!(ps_quote("C:\\O\u{2019}Brien"), "'C:\\O\u{2019}\u{2019}Brien'");
         assert_eq!(ps_quote("a\u{2018}b\u{201A}c\u{201B}d"), "'a\u{2018}\u{2018}b\u{201A}\u{201A}c\u{201B}\u{201B}d'");
         assert_eq!(ps_quote("x'; calc; '"), "'x''; calc; '''");
-        let s = firewall_allow_script("C:\\x\\glide-client.exe", 7420);
+        let s = firewall_allow_script("C:\\x\\glide-client.exe");
         assert!(s.starts_with("$p='C:\\x\\glide-client.exe';"));
-        assert!(s.contains("-LocalPort 7420 -Profile Private,Domain -Action Allow"));
+        assert!(s.contains("-Protocol TCP -Profile Private,Domain -Action Allow"));
+        assert!(!s.contains("-LocalPort"));
         assert!(s.contains("-DisplayName 'Glide Viewer'"));
-        assert!(firewall_check_script("C:\\x.exe").contains("allow=$("));
+        let c = firewall_check_script("C:\\x.exe", 7444);
+        assert!(c.contains("allow=$($ok.Count)"));
+        assert!(c.contains("-contains '7444'"), "only rules that admit the listen port count");
     }
 
     #[test]

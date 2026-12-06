@@ -512,11 +512,16 @@ unsafe fn do_unpair(h: HWND, ctx: &Ctx) {
 
 /// IFileOpenDialog in folder mode. None = cancelled or failed (the failure is logged).
 unsafe fn pick_folder(h: HWND, start: &str) -> Option<String> {
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::*;
+    // The UI thread is already an STA (OleInitialize in app::run): S_FALSE, balanced below.
+    // RPC_E_CHANGED_MODE would mean an MTA thread, where the shell dialog doesn't belong.
+    let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    if com.is_err() {
+        crate::viewer_log!("settings: folder picker needs a single-threaded apartment ({com:?})");
+        return None;
+    }
     let run = || -> windows::core::Result<Option<String>> {
-        // The UI thread is (or becomes) an STA; S_FALSE / RPC_E_CHANGED_MODE are fine here.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dlg.SetOptions(dlg.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
         dlg.SetTitle(w!("Save received files in"))?;
@@ -535,7 +540,9 @@ unsafe fn pick_folder(h: HWND, start: &str) -> Option<String> {
         CoTaskMemFree(Some(p.0 as *const _));
         Ok(Some(s).filter(|s| !s.is_empty()))
     };
-    run().unwrap_or_else(|e| {
+    let picked = run();
+    CoUninitialize();
+    picked.unwrap_or_else(|e| {
         crate::viewer_log!("settings: folder picker failed: {e}");
         None
     })

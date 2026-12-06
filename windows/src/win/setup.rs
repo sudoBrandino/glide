@@ -639,12 +639,12 @@ fn powershell_path() -> PathBuf {
     sys.join(r"WindowsPowerShell\v1.0\powershell.exe")
 }
 
-fn run_firewall_check(exe: &Path) -> Option<FirewallStatus> {
+fn run_firewall_check(exe: &Path, port: u16) -> Option<FirewallStatus> {
     use std::os::windows::process::CommandExt;
     use std::io::Read;
     use std::process::Stdio;
     let mut child = std::process::Command::new(powershell_path())
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &logic::ps_encode(&logic::firewall_check_script(&exe.to_string_lossy()))])
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &logic::ps_encode(&logic::firewall_check_script(&exe.to_string_lossy(), port))])
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -676,9 +676,10 @@ unsafe fn start_firewall_check(h: HWND, ctx: &Ctx) {
     set_text(h, IDC_SU_FW_STATUS, "Checking Windows Firewall…");
     let exe = firewall_exe(h, ctx);
     let hh = h.0 as isize;
+    let port = ctx.init.port;
     let generation = ctx.firewall_gen.get().wrapping_add(1);
     ctx.firewall_gen.set(generation);
-    std::thread::spawn(move || post_box(hh, WM_SU_FIREWALL, (generation, run_firewall_check(&exe))));
+    std::thread::spawn(move || post_box(hh, WM_SU_FIREWALL, (generation, run_firewall_check(&exe, port))));
 }
 
 /// The elevated step (UAC prompt), then a fresh check once it has finished.
@@ -686,7 +687,7 @@ unsafe fn allow_in_firewall(h: HWND, ctx: &Ctx) {
     let exe = firewall_exe(h, ctx);
     let params = wide(&format!(
         "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}",
-        logic::ps_encode(&logic::firewall_allow_script(&exe.to_string_lossy(), ctx.init.port))
+        logic::ps_encode(&logic::firewall_allow_script(&exe.to_string_lossy()))
     ));
     let ps = wide(&powershell_path().to_string_lossy());
     let mut sei = SHELLEXECUTEINFOW {
@@ -708,6 +709,7 @@ unsafe fn allow_in_firewall(h: HWND, ctx: &Ctx) {
     set_text(h, IDC_SU_FW_STATUS, "Updating Windows Firewall…");
     let proc = sei.hProcess.0 as isize;
     let hh = h.0 as isize;
+    let port = ctx.init.port;
     let generation = ctx.firewall_gen.get().wrapping_add(1);
     ctx.firewall_gen.set(generation);
     std::thread::spawn(move || {
@@ -716,7 +718,7 @@ unsafe fn allow_in_firewall(h: HWND, ctx: &Ctx) {
             WaitForSingleObject(p, 60_000);
             let _ = CloseHandle(p);
         }
-        post_box(hh, WM_SU_FIREWALL, (generation, run_firewall_check(&exe)));
+        post_box(hh, WM_SU_FIREWALL, (generation, run_firewall_check(&exe, port)));
     });
 }
 
