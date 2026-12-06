@@ -251,6 +251,7 @@ dependencies = [
  "sha2",
  "windows",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

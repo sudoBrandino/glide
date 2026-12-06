@@ -18,13 +18,13 @@ impl LocalConfirm for DialogConfirm {
     fn confirm(&self, req: &PairRequest, cancel: Arc<AtomicBool>) -> bool {
         let t = PairText {
             text: format!(
-                "A Mac at {} (“{}”) asks to control this PC.\nAllow it only if you started pairing on that Mac and it shows the same code.",
-                req.peer, req.viewer_name
+                "A Mac at {} asks to control this PC.\nAllow it only if you started pairing on that Mac and it shows the same code.",
+                req.peer
             ),
             code: req.code.clone(),
             detail: format!(
-                "Mac (viewer) key: {}\nThis PC's key: {}\nOnce paired, this Mac can see this screen and use the keyboard and mouse.",
-                req.viewer_fingerprint, req.host_fingerprint
+                "Mac name: {}\nMac (viewer) key: {}\nThis PC's key: {}\nOnce paired, this Mac can see this screen and use the keyboard and mouse.",
+                req.viewer_name, req.viewer_fingerprint, req.host_fingerprint
             ),
         };
         match ask_pairing_titled(None, t, cancel.clone(), "Glide — Pair with a Mac") {

@@ -475,8 +475,8 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     let msg3 = read_frame(s, until).map_err(|e| err(format!("viewer left after msg2 ({e})")))?;
     let (vkey, info) = hs.read_msg3(&msg3).map_err(|e| err(format!("handshake: {e}")))?;
     let est = hs.finish();
-    let mut sealer = Sealer::new(&est.send_key());
-    let mut opener = Opener::new(&est.recv_key());
+    let mut sealer = Sealer::new(est.send_key());
+    let mut opener = Opener::new(est.recv_key());
     let name = display_name(&info.name);
     let fp = fingerprint(&vkey);
     let reject = |sealer: &mut Sealer, code: u8| -> Failure {
@@ -941,7 +941,7 @@ mod tests {
         v.read_msg2(&m2, ver).unwrap();
         s.write_all(&v.write_msg3(VIEWER_FLAG_PAIR_REQUEST)).unwrap();
         let est = v.finish();
-        let mut o = Opener::new(&est.recv_key());
+        let mut o = Opener::new(est.recv_key());
         let pt = o.read_record(&mut s, &mut Vec::new()).ok()?;
         let _ = h.join();
         match HostMsg::decode(pt).ok()? {
@@ -1341,8 +1341,8 @@ mod tests {
             let (_, info) = h.read_msg3(&f3[2..2 + n]).unwrap();
             assert_eq!(info.name, g("viewer_name"));
             let est = h.finish();
-            assert_eq!(hex(&est.send_key()), g("s2c_key"));
-            let mut sealer = Sealer::new(&est.send_key());
+            assert_eq!(hex(est.send_key()), g("s2c_key"));
+            let mut sealer = Sealer::new(est.send_key());
             // Host records in order: what our encoders produce for the decoded plaintexts.
             for r in s["records"].as_array().unwrap().iter().filter(|r| r["dir"] == "s2c") {
                 let pt = unhex(r["plaintext"].as_str().unwrap());

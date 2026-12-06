@@ -103,7 +103,7 @@ func transcriptTests(_ path: String) throws {
               && vinfo.flags == UInt8(sess["viewer_flags"] as! Int), "\(tag): host reads the viewer's key, name, nonce, flags")
         let he = host.finish()
         check(he.handshakeHash.hex == s("handshake_hash"), "\(tag): handshake hash")
-        check(he.recvKeyData.hex == s("c2s_key") && he.sendKeyData.hex == s("s2c_key"), "\(tag): transport keys (host)")
+        check(he.recvKey.withUnsafeBytes { Data($0) }.hex == s("c2s_key") && he.sendKey.withUnsafeBytes { Data($0) }.hex == s("s2c_key"), "\(tag): transport keys (host)")
 
         // Viewer engine (glide-probe) produces the viewer's bytes.
         let viewer = GlideHandshake.Viewer(identity: vs, name: s("viewer_name"), ephemeral: try key(s("viewer_ephemeral")), nonce: Data(hex: s("viewer_nonce"))!)
@@ -114,7 +114,7 @@ func transcriptTests(_ path: String) throws {
         let f3 = viewer.writeMsg3(flags: UInt8(sess["viewer_flags"] as! Int))
         check(f3 == GlideHandshake.frame(msg3) && flights[2].prefix(f3.count) == f3, "\(tag): viewer writes msg3 byte for byte")
         let ve = viewer.finish()
-        check(ve.sendKeyData == he.recvKeyData && ve.recvKeyData == he.sendKeyData && ve.handshakeHash == he.handshakeHash, "\(tag): both sides agree")
+        check(ve.sendKey.withUnsafeBytes { Data($0) } == he.recvKey.withUnsafeBytes { Data($0) } && ve.recvKey.withUnsafeBytes { Data($0) } == he.sendKey.withUnsafeBytes { Data($0) } && ve.handshakeHash == he.handshakeHash, "\(tag): both sides agree")
         let sas = GlideHandshake.sasCode(handshakeHash: he.handshakeHash, viewerNonce: vinfo.nonce, hostNonce: host.nonce)
         check(GlideHandshake.sasText(sas) == s("sas") && GlideHandshake.commitment(host.nonce).hex == s("commitment"), "\(tag): SAS \(s("sas")) + commitment")
 
@@ -170,7 +170,11 @@ func wireUnitTests() throws {
     catch GlideHandshake.HandshakeError.status(_, let st) { check(st == 1, "no common version → status 1") }
     let long = GlideHandshake.ViewerInfo(flags: 1, nonce: Data(count: 32), name: String(repeating: "é", count: 200))
     let back = try GlideHandshake.ViewerInfo.decode(long.encoded)
-    check(back.name.utf8.count <= 255 && back.name.allSatisfy { $0 == "é" }, "viewer name truncated to 255 bytes on a character boundary")
+    check(back.name.utf8.count == 254 && back.name.allSatisfy { $0 == "é" }, "viewer name truncated to 255 bytes on a character boundary")
+    // Truncation is per Unicode scalar (as in Rust and glide_noise.py), not per grapheme: a
+    // combining mark may be cut off its base letter, and the byte count still matches.
+    let combining = GlideHandshake.ViewerInfo(flags: 0, nonce: Data(count: 32), name: "ab" + String(repeating: "e\u{301}", count: 90))
+    check(combining.encoded.count == 1 + 32 + 2 + 255, "viewer name truncated per scalar (255 bytes)")
     check(GlideHandshake.sasText(7) == "000 007" && GlideHandshake.sasText(123_456) == "123 456", "SAS formatting")
     check(HostMessage.authResult(.unknownViewer).encoded.hex == "0801" && ClientMessage.pairConfirm(true).encoded.hex == "0a01", "AuthResult / PairConfirm bytes")
 }

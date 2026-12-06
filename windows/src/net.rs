@@ -841,8 +841,8 @@ impl Connection {
         let mut out = hs.write_msg3(if pairing { VIEWER_FLAG_PAIR_REQUEST } else { 0 });
         let n_v = hs.nonce();
         let est = hs.finish();
-        let mut sealer = Sealer::new(&est.send_key());
-        let mut opener = Opener::new(&est.recv_key());
+        let mut sealer = Sealer::new(est.send_key());
+        let mut opener = Opener::new(est.recv_key());
         if !pairing {
             out.extend(sealer.seal(&hello.encode()));
         }

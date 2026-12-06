@@ -54,14 +54,8 @@ pub fn iso8601(t: SystemTime) -> String {
 
 /// Display name for a viewer: control characters removed, trimmed, at most 40 characters.
 pub fn display_name(raw: &str) -> String {
-    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
-    let clean = clean.trim();
-    let s = if clean.is_empty() { "unnamed viewer" } else { clean };
-    if s.chars().count() > 40 {
-        s.chars().take(39).collect::<String>() + "…"
-    } else {
-        s.to_string()
-    }
+    let clean = crate::cloud::api::clean_display(raw);
+    crate::cloud::api::truncate_display(if clean.is_empty() { "unnamed viewer" } else { &clean }, 40)
 }
 
 /// One viewer allowed to connect: host.json `"pairedViewers": [...]`.
@@ -369,35 +363,26 @@ fn unseal(blob: &[u8]) -> Result<Vec<u8>, String> {
 /// Returns (identity, created).
 pub fn load_or_create_identity(dir: &Path) -> Result<(Identity, bool), String> {
     let path = identity_path(dir);
+    let load = |blob: Vec<u8>| -> Result<Identity, String> {
+        let raw = unseal(&blob).map_err(|e| format!("cannot read {}: {e} (delete it to make this PC a new, unpaired host)", path.display()))?;
+        let b: [u8; 32] = raw.try_into().map_err(|_| format!("{}: wrong key length", path.display()))?;
+        Ok(Identity::from_bytes(b))
+    };
     match std::fs::read(&path) {
-        Ok(blob) => {
-            let raw = unseal(&blob).map_err(|e| format!("cannot read {}: {e} (delete it to make this PC a new, unpaired host)", path.display()))?;
-            let b: [u8; 32] = raw.try_into().map_err(|_| format!("{}: wrong key length", path.display()))?;
-            Ok((Identity::from_bytes(b), false))
-        }
+        Ok(blob) => Ok((load(blob)?, false)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let id = Identity::generate();
             let blob = seal(&id.secret().to_bytes())?;
-            let tmp = path.with_extension("tmp");
-            write_private(&tmp, &blob)?;
-            std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok((id, true))
+            if crate::identity::publish(&path, &blob)? {
+                return Ok((id, true));
+            }
+            // Another process published first: use its key (read once, never loop).
+            let blob = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            Ok((load(blob)?, false))
         }
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
-}
-
-fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|e| e.to_string())?;
-        f.write_all(data).map_err(|e| e.to_string())
-    }
-    #[cfg(not(unix))]
-    std::fs::write(path, data).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

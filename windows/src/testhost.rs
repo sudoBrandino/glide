@@ -108,8 +108,8 @@ pub fn serve(mut s: TcpStream, cfg: &HostCfg) -> Outcome {
         Err(e) => return Outcome::Closed(e.to_string()),
     };
     let est = h.finish();
-    let mut seal = Sealer::new(&est.send_key());
-    let mut open = Opener::new(&est.recv_key());
+    let mut seal = Sealer::new(est.send_key());
+    let mut open = Opener::new(est.recv_key());
     let mut buf = Vec::new();
     let mut send = |s: &mut TcpStream, m: HostMsg| {
         let _ = s.write_all(&seal.seal(&m.encode()));

@@ -73,23 +73,33 @@ fn unseal(blob: &[u8]) -> Result<Vec<u8>, String> {
     Ok(crate::util::unhex(s))
 }
 
-/// Write the identity atomically (temp file + rename), 0600 on Unix.
-fn store(path: &Path, id: &Identity) -> Result<(), String> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-    }
-    let blob = seal(&id.secret)?;
-    let tmp = path.with_extension("tmp");
+/// Publish only a fully written private file. If two processes start together the loser
+/// reads the winner's key. Never reuse a stale temporary file.
+pub(crate) fn publish(path: &Path, blob: &[u8]) -> Result<bool, String> {
+    use std::io::Write;
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("{}.tmp", crate::util::hex(&nonce)));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(&blob).map_err(|e| e.to_string())?;
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    std::fs::write(&tmp, &blob).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| {
+        f.write_all(blob)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::hard_link(&tmp, path)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -105,16 +115,23 @@ pub enum Loaded {
 pub fn load_or_create(dir: Option<&Path>) -> Result<(Identity, Loaded), String> {
     let Some(dir) = dir else { return Ok((Identity::generate(), Loaded::Ephemeral)) };
     let path = identity_path(dir);
+    let load = |blob: Vec<u8>| -> Result<Identity, String> {
+        let raw = unseal(&blob).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let b: [u8; 32] = raw.try_into().map_err(|_| format!("{}: wrong key length", path.display()))?;
+        Ok(Identity::from_bytes(b))
+    };
     match std::fs::read(&path) {
-        Ok(blob) => {
-            let raw = unseal(&blob).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            let b: [u8; 32] = raw.try_into().map_err(|_| format!("{}: wrong key length", path.display()))?;
-            Ok((Identity::from_bytes(b), Loaded::Existing))
-        }
+        Ok(blob) => Ok((load(blob)?, Loaded::Existing)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let id = Identity::generate();
-            store(&path, &id)?;
-            Ok((id, Loaded::Created))
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            if publish(&path, &seal(&id.secret)?)? {
+                return Ok((id, Loaded::Created));
+            }
+            // Another process published first: use its key. Read once only: a name that exists
+            // but can't be read (a dangling link) is an error, not a retry loop.
+            let blob = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            Ok((load(blob)?, Loaded::Existing))
         }
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
@@ -145,5 +162,30 @@ mod tests {
         assert_eq!(load_or_create(None).unwrap().1, Loaded::Ephemeral);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(a.fingerprint().len(), 19);
+    }
+
+    #[test]
+    fn publish_never_replaces_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("glide-id-publish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key");
+        assert!(publish(&path, b"first").unwrap());
+        assert!(!publish(&path, b"second").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temp files removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dangling link reads as NotFound but blocks publishing: one error, no endless retry.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_link_is_an_error_not_a_loop() {
+        let dir = std::env::temp_dir().join(format!("glide-id-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), identity_path(&dir)).unwrap();
+        assert!(load_or_create(Some(&dir)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

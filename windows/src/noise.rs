@@ -8,6 +8,7 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
+use zeroize::{Zeroize, Zeroizing};
 use crate::crypto::os_rng;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -49,11 +50,11 @@ fn nonce(n: u64) -> [u8; 12] {
 }
 
 /// Noise HKDF with two outputs: RFC 5869 HKDF-SHA256 with salt = chaining key, empty info.
-pub fn hkdf2(ck: &[u8; HASHLEN], ikm: &[u8]) -> ([u8; 32], [u8; 32]) {
+pub fn hkdf2(ck: &[u8; HASHLEN], ikm: &[u8]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
     let hk = Hkdf::<Sha256>::new(Some(ck), ikm);
-    let mut okm = [0u8; 64];
-    hk.expand(&[], &mut okm).expect("64 bytes is a valid HKDF length");
-    (okm[..32].try_into().unwrap(), okm[32..].try_into().unwrap())
+    let mut okm = Zeroizing::new([0u8; 64]);
+    hk.expand(&[], &mut okm[..]).expect("64 bytes is a valid HKDF length");
+    (Zeroizing::new(okm[..32].try_into().unwrap()), Zeroizing::new(okm[32..].try_into().unwrap()))
 }
 
 /// A Noise CipherState. Transport records use these keys with Glide's own u32 framing
@@ -64,12 +65,16 @@ pub struct CipherState {
     n: u64,
 }
 
+impl Drop for CipherState {
+    fn drop(&mut self) { self.k.zeroize(); }
+}
+
 impl CipherState {
     fn empty() -> Self {
         CipherState { k: None, n: 0 }
     }
-    pub fn key(&self) -> Option<[u8; 32]> {
-        self.k
+    pub fn key(&self) -> Option<&[u8; 32]> {
+        self.k.as_ref()
     }
     pub fn encrypt_with_ad(&mut self, ad: &[u8], pt: &[u8]) -> Vec<u8> {
         let Some(k) = &self.k else { return pt.to_vec() };
@@ -93,6 +98,10 @@ struct SymmetricState {
     cs: CipherState,
 }
 
+impl Drop for SymmetricState {
+    fn drop(&mut self) { self.ck.zeroize(); }
+}
+
 impl SymmetricState {
     fn new() -> Self {
         // Protocol name is exactly 32 bytes: h = name (no padding / hashing needed, but handle both).
@@ -106,8 +115,8 @@ impl SymmetricState {
     }
     fn mix_key(&mut self, ikm: &[u8]) {
         let (ck, k) = hkdf2(&self.ck, ikm);
-        self.ck = ck;
-        self.cs = CipherState { k: Some(k), n: 0 };
+        self.ck = *ck;
+        self.cs = CipherState { k: Some(*k), n: 0 };
     }
     fn mix_hash(&mut self, data: &[u8]) {
         let mut d = Sha256::new();
@@ -129,7 +138,7 @@ impl SymmetricState {
     }
     fn split(&self) -> (CipherState, CipherState) {
         let (k1, k2) = hkdf2(&self.ck, &[]);
-        (CipherState { k: Some(k1), n: 0 }, CipherState { k: Some(k2), n: 0 })
+        (CipherState { k: Some(*k1), n: 0 }, CipherState { k: Some(*k2), n: 0 })
     }
 }
 
@@ -374,8 +383,8 @@ mod tests {
         let ck: [u8; 32] = std::array::from_fn(|i| 100 + i as u8);
         let ikm: [u8; 32] = std::array::from_fn(|i| i as u8);
         let (o1, o2) = hkdf2(&ck, &ikm);
-        assert_eq!(hex(&o1), "ebd88cc897feccb318891f3706718c7e605ff89cb10bda74651309473bc5e99e");
-        assert_eq!(hex(&o2), "d7b7c00c25348f173026e96791bb73b42823b1a76f143d2feb80f1f04cd79b53");
+        assert_eq!(hex(&o1[..]), "ebd88cc897feccb318891f3706718c7e605ff89cb10bda74651309473bc5e99e");
+        assert_eq!(hex(&o2[..]), "d7b7c00c25348f173026e96791bb73b42823b1a76f143d2feb80f1f04cd79b53");
 
         // CipherState: ChaCha20-Poly1305, nonce = 4 zero bytes || u64 LE counter, with AD.
         let key: [u8; 32] = std::array::from_fn(|i| i as u8);
