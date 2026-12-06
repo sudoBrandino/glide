@@ -809,10 +809,20 @@ final class Server: @unchecked Sendable {
             conn.cancel()
             return
         }
-        if let evicted = sessions.admit(s, source: source) {
-            PeerLog.line(source, "server: too many unauthenticated connections; dropping pending session \(evicted.id)")
-            evicted.end()
+        // Rate limits are per address bucket; a rate-limited peer still gets its status-3 answer
+        // but may not push anyone else out. Outbound (dialed) and relay sessions are never evicted.
+        let inbound = !outbound && s.relaySessionId == nil
+        let rateLimited = inbound && PairingController.shared.backoff.blocked(source) != nil
+        if let drop = sessions.admit(s, source: HandshakeBackoff.key(source), mayEvict: !rateLimited, protected: !inbound) {
+            if drop === s {
+                PeerLog.line(source, "server: too many unauthenticated connections; refusing connection \(id)")
+                conn.cancel()
+                return
+            }
+            PeerLog.line(source, "server: too many unauthenticated connections; dropping pending session \(drop.id)")
+            drop.end()
         }
+        s.onPairing = { [weak self] s in self?.sessions.protect(s) }
         // Coalesced per address: an unauthenticated peer can open any number of connections.
         PeerLog.line(source, "server: connection \(id) with \(conn.endpoint) (authenticating)")
         s.onAuthenticated = { [weak self] s in

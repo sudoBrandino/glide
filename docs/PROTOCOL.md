@@ -275,15 +275,25 @@ NNNNNN`); a typed code is compared by the host, so a mismatch declines (AuthResu
 - The host enters the pairing state only after an authenticated msg3 with the pair request bit
   **and** an open window; it waits at most **60 s** for both confirmations (then AuthResult 4).
   Records from an unauthenticated (not yet streaming) peer are capped at 64 KiB.
-- Cancelling the window on the Mac declines a pairing in progress.
+- Closing the window on either host stops a pairing in progress, even one both users already
+  confirmed (see Contention/Closing above).
 
 ### 2.5 Rate limiting
 
-The host counts failed attempts per IPv4 address / IPv6 /64 (IPv4-mapped IPv6 as IPv4):
-handshake errors, timeouts, AuthResult 1–5, a viewer hanging up after msg2. The address is then
-refused with HostPreamble status 3 for 1 s, doubling to 60 s; a successful session clears it,
-and opening the pairing window clears all of it (the viewer being paired may have been refused a
-moment ago). When the host dials out, its redial interval backs off the same way (2 s → 60 s)
+The host counts failed attempts per address (IPv4-mapped IPv6 as IPv4): handshake errors,
+timeouts, AuthResult 1–4, a viewer hanging up after msg2 (not AuthResult 5, and not a pairing
+the host stopped, §2.4). The address is then refused with HostPreamble status 3 for 1 s,
+doubling to 60 s. An IPv6 /64 is refused as a whole, for 60 s, once 8 different addresses in
+it failed within 60 s (a peer rotating addresses inside its prefix). Below that threshold IPv6
+is limited per address, because every device on a home LAN, and every link-local address,
+shares one /64. A successful session clears only its own address (never a neighbour's record
+or the /64 block). Opening the pairing window clears all of it (the viewer being paired may
+have been refused a moment ago).
+
+Unauthenticated connections are capped in total and per IPv4 address / IPv6 /64. A
+rate-limited address is answered status 3 without taking a slot that would push anyone else
+out. A pairing in progress and connections the host dialed (or bridged from the relay) are never
+evicted to make room. When the host dials out, its redial interval backs off the same way (2 s → 60 s)
 while the viewer keeps refusing it, and opening the pairing window redials immediately.
 Sessions the host dialed are never charged to the inbound limiter (its own failed dials must not
 refuse the viewer when it dials in).

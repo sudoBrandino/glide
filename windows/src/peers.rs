@@ -260,8 +260,14 @@ pub const GLOBAL_FAILURES: usize = 10;
 pub const GLOBAL_WINDOW: Duration = Duration::from_secs(60);
 pub const GLOBAL_LOCKOUT: Duration = Duration::from_secs(60);
 
-/// Backoff bucket for an address: IPv4 per address, IPv6 per /64 (a peer can rotate freely
-/// within its /64), IPv4-mapped IPv6 as its IPv4.
+/// Distinct addresses of one IPv6 /64 that must fail within `BACKOFF_MAX` before the whole /64
+/// is blocked (a peer rotating addresses inside its prefix). Below that, IPv6 is limited per
+/// address: every device on a home LAN (and every link-local address) shares one /64, so one
+/// misbehaving device must not lock out its neighbours.
+pub const PREFIX_DISTINCT_FAILURES: usize = 8;
+
+/// Prefix bucket for an address: IPv4 per address, IPv6 per /64, IPv4-mapped IPv6 as its IPv4.
+/// Used for the /64 tier of `Backoff` and for per-source handshake slots.
 pub fn backoff_key(ip: IpAddr) -> IpAddr {
     match canonical(ip) {
         IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
@@ -269,12 +275,15 @@ pub fn backoff_key(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Exponential backoff after failed handshakes, per IPv4 address / IPv6 /64, plus a global
-/// failure budget that applies while no host is pinned.
+/// Exponential backoff after failed handshakes, per address (IPv4-mapped IPv6 as its IPv4),
+/// plus an IPv6 /64 tier that trips when `PREFIX_DISTINCT_FAILURES` addresses in it fail, plus
+/// a global failure budget that applies while no host is pinned.
 #[derive(Debug, Default)]
 pub struct Backoff {
-    /// key → (consecutive failures, blocked until)
+    /// address → (consecutive failures, blocked until)
     state: HashMap<IpAddr, (u32, Instant)>,
+    /// IPv6 /64 → (its addresses that failed recently, with the last failure; blocked until)
+    prefixes: HashMap<IpAddr, (HashMap<IpAddr, Instant>, Option<Instant>)>,
     /// Times of recent failed handshakes (any peer), for the global budget.
     recent: std::collections::VecDeque<Instant>,
     global_until: Option<Instant>,
@@ -283,8 +292,11 @@ pub struct Backoff {
 impl Backoff {
     /// Some(remaining) if connections from `ip` must be dropped right now.
     pub fn blocked(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
-        let (_, until) = self.state.get(&backoff_key(ip))?;
-        (now < *until).then(|| *until - now)
+        let ip = canonical(ip);
+        let exact = self.state.get(&ip).map(|&(_, until)| until);
+        let prefix = if ip.is_ipv6() { self.prefixes.get(&backoff_key(ip)).and_then(|p| p.1) } else { None };
+        let until = exact.into_iter().chain(prefix).max()?;
+        (now < until).then(|| until - now)
     }
 
     /// Some(remaining) while the global budget is exhausted. Only enforced for *unpinned*
@@ -301,13 +313,28 @@ impl Backoff {
 
     /// `failed`, counting as `weight` consecutive failures (`ROAMING_FAILURE_WEIGHT`).
     pub fn failed_weighted(&mut self, ip: IpAddr, now: Instant, weight: u32) -> Duration {
-        let e = self.state.entry(backoff_key(ip)).or_insert((0, now));
+        let ip = canonical(ip);
+        let e = self.state.entry(ip).or_insert((0, now));
         e.0 = e.0.saturating_add(weight.max(1));
         let d = BACKOFF_START.saturating_mul(1u32 << (e.0 - 1).min(16)).min(BACKOFF_MAX);
         e.1 = now + d;
+        if ip.is_ipv6() {
+            let (addrs, until) = self.prefixes.entry(backoff_key(ip)).or_default();
+            addrs.insert(ip, now);
+            addrs.retain(|_, t| now.duration_since(*t) <= BACKOFF_MAX);
+            if addrs.len() >= PREFIX_DISTINCT_FAILURES {
+                *until = Some(now + BACKOFF_MAX);
+            }
+        }
         // Bound memory: forget long-expired entries.
         if self.state.len() > 1024 {
             self.state.retain(|_, (_, until)| now < *until + BACKOFF_MAX);
+        }
+        if self.prefixes.len() > 1024 {
+            self.prefixes.retain(|_, (addrs, until)| {
+                addrs.retain(|_, t| now.duration_since(*t) <= BACKOFF_MAX);
+                !addrs.is_empty() || until.is_some_and(|u| now < u)
+            });
         }
         // Global budget.
         self.recent.push_back(now);
@@ -321,9 +348,14 @@ impl Backoff {
         d
     }
 
-    /// A successful authenticated session clears the peer's record.
+    /// A successful authenticated session clears that address's record only: not its /64's
+    /// block, and not other addresses' records (an attacker on the same LAN stays limited).
     pub fn succeeded(&mut self, ip: IpAddr) {
-        self.state.remove(&backoff_key(ip));
+        let ip = canonical(ip);
+        self.state.remove(&ip);
+        if let Some((addrs, _)) = self.prefixes.get_mut(&backoff_key(ip)) {
+            addrs.remove(&ip);
+        }
     }
 }
 
@@ -543,11 +575,25 @@ mod tests {
         let mut b = Backoff::default();
         let t0 = Instant::now();
         b.failed(ip("2001:db8:1:2::1"), t0);
-        assert!(b.blocked(ip("2001:db8:1:2:ffff:1234:5678:9abc"), t0).is_some(), "same /64");
+        assert!(b.blocked(ip("2001:db8:1:2::1"), t0).is_some());
+        assert!(b.blocked(ip("2001:db8:1:2:ffff:1234:5678:9abc"), t0).is_none(), "a neighbour in the same /64 is not blocked");
+        assert!(b.blocked(ip("fe80::1"), t0).is_none());
+        // Rotating inside the /64: after PREFIX_DISTINCT_FAILURES addresses the whole /64 is blocked.
+        for i in 2..PREFIX_DISTINCT_FAILURES as u32 {
+            b.failed(ip(&format!("2001:db8:1:2::{i:x}")), t0);
+            assert!(b.blocked(ip("2001:db8:1:2::abcd"), t0).is_none(), "{i}");
+        }
+        b.failed(ip("2001:db8:1:2::99"), t0);
+        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t0).is_some(), "rotation blocks the /64");
         assert!(b.blocked(ip("2001:db8:1:3::1"), t0).is_none(), "other /64");
-        assert_eq!(b.failed(ip("2001:db8:1:2::77"), t0), Duration::from_secs(2), "rotation keeps doubling");
+        // A neighbour's success clears only its own record, never the attacker's or the /64 block.
+        b.succeeded(ip("2001:db8:1:2::abcd"));
+        assert!(b.blocked(ip("2001:db8:1:2::1"), t0).is_some());
+        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t0).is_some(), "the /64 block stays");
+        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t0 + BACKOFF_MAX).is_none(), "and expires");
         assert_eq!(backoff_key(ip("::ffff:10.0.0.9")), ip("10.0.0.9"));
         assert_eq!(backoff_key(ip("10.0.0.9")), ip("10.0.0.9"), "IPv4 stays per address");
+        assert_eq!(backoff_key(ip("2001:db8:1:2::77")), ip("2001:db8:1:2::"));
         b.failed(ip("10.0.0.9"), t0);
         assert!(b.blocked(ip("10.0.0.10"), t0).is_none());
     }

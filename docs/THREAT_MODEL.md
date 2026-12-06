@@ -10,9 +10,16 @@ mechanism is specified in [`PROTOCOL.md`](PROTOCOL.md) §1–2; how to report a 
   the logged-in Mac user can do.
 - **What the Mac shows and plays:** screen content and system audio.
 - **Clipboards** on both machines, and **files** sent in either direction.
-- **Identity keys:** the host key (`~/Library/Application Support/Glide/host-key`, mode 0600 in a
-  0700 folder) and the viewer key (`identity.dpapi`, encrypted with DPAPI for the Windows user).
-  Whoever holds one of these keys, plus the other side's pin, can impersonate that machine.
+- **Identity keys.** Whoever holds one of these keys, plus the other side's pin, can impersonate
+  that machine:
+  - Mac host key: `~/Library/Application Support/Glide/host-key`, mode 0600 in a 0700 folder.
+  - Windows viewer key: `identity.dpapi`, encrypted with DPAPI for the Windows user.
+  - Windows host key (PC as host): `%APPDATA%\Glide\host-identity.dpapi`, DPAPI with its own
+    extra entropy.
+  - Mac viewer key (Mac as viewer): `viewer-key`, mode 0600.
+- **Pairing lists:** the Mac host's `host.json` and the Windows host's `host.json`. The
+  Windows file's integrity rests only on the `%APPDATA%` permissions: whoever can write it can
+  add a viewer.
 
 ## Actors
 
@@ -20,7 +27,7 @@ mechanism is specified in [`PROTOCOL.md`](PROTOCOL.md) §1–2; how to report a 
 |---|---|---|
 | Passive observer on the network | See every byte | All traffic after the handshake is encrypted and authenticated (ChaCha20-Poly1305 with Noise XX keys, forward secret). See *What leaks* below |
 | Active attacker on the network (spoofing, ARP poisoning, a rogue Wi-Fi AP) | Read, drop, change or inject traffic; impersonate either side | Mutual authentication against pinned static keys. A man in the middle can't complete a handshake with a paired peer. During pairing it has one chance in 10⁶ per attempt, and every failed attempt shows two different codes (§2.4) |
-| Unpaired peer that can reach the port | Open TCP connections, send anything | Before the handshake: at most 1 KiB per handshake message, a 5 s deadline, a cap on pending sessions, and a per-address backoff (1 s doubling to 60 s). Until authenticated: 64 KiB records. An unknown key is refused unless the user opened the pairing window *and* confirms the code on both screens |
+| Unpaired peer that can reach the port | Open TCP connections, send anything | Before the handshake: at most 1 KiB per handshake message, a 5 s deadline, a cap on pending sessions (total and per address or /64; a pairing in progress, dialed and relay sessions are never evicted, and a rate-limited peer can't push anyone out), and a per-address backoff (1 s doubling to 60 s; a whole IPv6 /64 only after 8 of its addresses fail). Until authenticated: 64 KiB records. An unknown key is refused unless the user opened the pairing window *and* confirms the code on both screens |
 | Paired viewer | Full control of the Mac (by design) | Can't go beyond the protocol: file names are sanitized, files land only in the download folder and never overwrite anything, clipboard and image sizes are capped, malformed messages are dropped |
 | Compromised or malicious host | Send the viewer arbitrary video, cursor images, clipboard content, audio and files | Treated as untrusted input by the viewer: same size caps and name sanitizing, bounded caches; received files get Mark-of-the-Web and are never opened; it can't make the viewer send input it didn't produce. It can still drop files into `Downloads\Glide` without a prompt (`file_receive`, on by default) and keep the viewer busy |
 | Another local user on either machine | Read world-readable files, connect to local sockets | Key files and the host's control socket are owner-only (0600 / 0700, DPAPI on Windows) |
@@ -38,6 +45,21 @@ derived from the handshake (Short Authentication String). From then on:
   recorded handshake gives an attacker nothing to work with.
 
 The pairing commitment (§2.4) stops a man in the middle from grinding keys until both codes match.
+
+Pairing works the same in both directions: Mac host with a Windows viewer, and Windows host
+(`glide-host.exe`) with a Mac viewer. In the reverse direction, the Windows host asks in a
+dialog, or on the console where the user types the code, which the host then compares itself.
+
+**Pairing races.** An attacker on the LAN can see that the window is open (msg2 says so) and can
+ask to pair first. It can't pass the code comparison, but it could keep raising prompts whose
+name mimics the real viewer, hoping the user clicks through. The hosts limit this:
+- When a second device asks while one is pairing, both pairings stop, the window closes, and the
+  host warns that two devices tried at once.
+- A window allows 3 failed pairings, then closes.
+- A pairing never completes after the window was closed, even if both users had confirmed.
+- The viewer name is shown cleaned (control, bidi and format characters removed), in a field of
+  its own, never inside the instruction text.
+The user still has to compare the codes; that comparison is the defence.
 What it can't stop is a user who confirms without comparing the codes. **The comparison is the
 security step.** Decline any pairing prompt you didn't start.
 

@@ -106,6 +106,17 @@ func registryChecks() {
     let r2 = SessionRegistry<S>(maxPending: 8, maxPendingPerSource: 2)
     r2.admit(x1, source: "x"); r2.admit(x2, source: "x")
     check(r2.admit(x3, source: "x") === x1 && r2.pendingCount == 2, "registry: per-source cap evicts that source's oldest")
+    // A pairing (protected) is never evicted; nothing evictable means the newcomer is refused.
+    let r3 = SessionRegistry<S>(maxPending: 2, maxPendingPerSource: 2)
+    let p1 = S(20), p2 = S(21), p3 = S(22), p4 = S(23), relay = S(24)
+    r3.admit(p1, source: "a"); r3.protect(p1); r3.admit(p2, source: "b")
+    check(r3.admit(p3, source: "c") === p2, "registry: full -> evicts the oldest unprotected, not the pairing")
+    r3.protect(p3)
+    check(r3.admit(p4, source: "d") === p4 && r3.pendingCount == 2, "registry: only protected pending -> newcomer refused")
+    r3.ended(p3)
+    check(r3.admit(p4, source: "d", mayEvict: false) == nil, "registry: a rate-limited peer is admitted while there is room")
+    check(r3.admit(S(25), source: "e", mayEvict: false) != nil && r3.pendingCount == 2, "registry: a rate-limited peer never evicts")
+    check(r3.admit(relay, source: "relay", protected: true) === p4 && r3.pendingCount == 2, "registry: a relay session evicts the oldest unprotected and is protected itself")
     r.ended(b)  // evicted / wrong password / auth timeout
     check(r.current === a && r.pendingCount == 2, "registry: failed auth leaves active session alone")
     let rc = r.authenticated(c)

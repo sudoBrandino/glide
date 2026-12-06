@@ -166,34 +166,46 @@ public final class PairingWindow: @unchecked Sendable {
     }
 }
 
-/// Host-side rate limiting of failed handshakes / rejected viewers, per IPv4 address or IPv6 /64
-/// (mirrors the viewer's `peers::Backoff`): 1 s doubling to 60 s. A blocked address gets
-/// HostPreamble status 3 before any DH. Opening the pairing window clears it.
+/// Host-side rate limiting of failed handshakes / rejected viewers (mirrors `peers::Backoff`):
+/// 1 s doubling to 60 s per address (IPv4-mapped IPv6 as its IPv4). An IPv6 /64 is blocked as a
+/// whole only once `prefixDistinctFailures` of its addresses failed within 60 s (a peer rotating
+/// inside its prefix): every device on a home LAN, and every link-local address, shares one /64.
+/// A blocked address gets HostPreamble status 3 before any DH. Opening the pairing window
+/// clears it.
 public final class HandshakeBackoff: @unchecked Sendable {
     public static let start: TimeInterval = 1
     public static let max: TimeInterval = 60
+    public static let prefixDistinctFailures = 8
     private let lock = NSLock()
+    /// Exact address → consecutive failures and block end.
     private var state: [String: (failures: Int, until: Date)] = [:]
+    /// IPv6 /64 → its recently failed addresses (last failure) and the /64's block end.
+    private var prefixes: [String: (addresses: [String: Date], until: Date?)] = [:]
 
     public init() {}
 
-    /// Bucket key: IPv4 address, IPv6 /64 prefix, IPv4-mapped IPv6 as IPv4. Strips a zone.
-    public static func key(_ address: String) -> String {
+    /// Exact key: the address in canonical form, IPv4-mapped IPv6 as IPv4, zone stripped.
+    public static func addressKey(_ address: String) -> String { canonical(address, prefixOnly: false) }
+
+    /// Prefix key: IPv4 address, IPv6 /64 prefix, IPv4-mapped IPv6 as IPv4. Strips a zone.
+    public static func key(_ address: String) -> String { canonical(address, prefixOnly: true) }
+
+    private static func canonical(_ address: String, prefixOnly: Bool) -> String {
         var a = address
-        if let pct = a.firstIndex(of: "%") { a = String(a[..<pct]) }
         if a.hasPrefix("[") && a.hasSuffix("]") { a = String(a.dropFirst().dropLast()) }
+        if let pct = a.firstIndex(of: "%") { a = String(a[..<pct]) }
         var v6 = in6_addr()
         if a.contains(":"), inet_pton(AF_INET6, a, &v6) == 1 {
             var b = withUnsafeBytes(of: &v6) { Array($0) }
             if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff {
                 return "\(b[12]).\(b[13]).\(b[14]).\(b[15])"
             }
-            for i in 8..<16 { b[i] = 0 }
+            if prefixOnly { for i in 8..<16 { b[i] = 0 } }
             var masked = in6_addr()
             withUnsafeMutableBytes(of: &masked) { $0.copyBytes(from: b) }
             var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             inet_ntop(AF_INET6, &masked, &buf, socklen_t(buf.count))
-            return String(cString: buf) + "/64"
+            return String(cString: buf) + (prefixOnly ? "/64" : "")
         }
         return a
     }
@@ -201,25 +213,42 @@ public final class HandshakeBackoff: @unchecked Sendable {
     /// Seconds left if `address` must be refused right now.
     public func blocked(_ address: String, now: Date = Date()) -> TimeInterval? {
         lock.lock(); defer { lock.unlock() }
-        guard let s = state[Self.key(address)], now < s.until else { return nil }
-        return s.until.timeIntervalSince(now)
+        let k = Self.addressKey(address), p = Self.key(address)
+        let until = [state[k]?.until, k == p ? nil : prefixes[p]?.until].compactMap { $0 }.max()
+        guard let until, now < until else { return nil }
+        return until.timeIntervalSince(now)
     }
 
     /// Record a failure; returns the block duration.
     @discardableResult
     public func failed(_ address: String, now: Date = Date()) -> TimeInterval {
         lock.lock(); defer { lock.unlock() }
-        let k = Self.key(address)
+        let k = Self.addressKey(address), p = Self.key(address)
         let n = (state[k]?.failures ?? 0) + 1
         let d = Swift.min(Self.start * pow(2, Double(Swift.min(n - 1, 16))), Self.max)
         state[k] = (n, now.addingTimeInterval(d))
+        if k != p {
+            var entry = prefixes[p] ?? (addresses: [:], until: nil)
+            entry.addresses[k] = now
+            entry.addresses = entry.addresses.filter { now.timeIntervalSince($0.value) <= Self.max }
+            if entry.addresses.count >= Self.prefixDistinctFailures { entry.until = now.addingTimeInterval(Self.max) }
+            prefixes[p] = entry
+        }
         if state.count > 1024 { state = state.filter { now < $0.value.until.addingTimeInterval(Self.max) } }
+        if prefixes.count > 1024 {
+            prefixes = prefixes.filter { e in
+                e.value.addresses.contains { now.timeIntervalSince($0.value) <= Self.max } || e.value.until.map { now < $0 } ?? false
+            }
+        }
         return d
     }
 
+    /// Clears that address's record only: not its /64's block, and not other addresses'
+    /// records (an attacker on the same LAN stays limited).
     public func succeeded(_ address: String) {
-        lock.lock(); state[Self.key(address)] = nil; lock.unlock()
+        let k = Self.addressKey(address), p = Self.key(address)
+        lock.lock(); state[k] = nil; prefixes[p]?.addresses[k] = nil; lock.unlock()
     }
 
-    public func reset() { lock.lock(); state = [:]; lock.unlock() }
+    public func reset() { lock.lock(); state = [:]; prefixes = [:]; lock.unlock() }
 }

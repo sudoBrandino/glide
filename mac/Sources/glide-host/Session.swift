@@ -66,6 +66,8 @@ final class Session: @unchecked Sendable {
     private var pendingSwitch: (reason: DisplayChangeReason, requested: UInt32)?
     private var lastDisplayList: Data?
     var onEnd: ((Session) -> Void)?
+    /// Called (on the session queue) when the viewer starts pairing.
+    var onPairing: ((Session) -> Void)?
     /// Called (on the session queue) once a paired viewer sent a valid ClientHello, before
     /// streaming starts. Until then the session must not affect any other session.
     var onAuthenticated: ((Session) -> Void)?
@@ -252,6 +254,7 @@ final class Session: @unchecked Sendable {
             phase = .awaitHello
         case .pair:
             phase = .pairing
+            onPairing?(self)
             let code = GlideHandshake.sasCode(handshakeHash: acc.handshakeHash, viewerNonce: acc.info.nonce, hostNonce: acc.hostNonce)
             log("session \(id): pairing with “\(name)” (\(fp)) at \(address); code \(GlideHandshake.sasText(code))")
             armDeadline(PairingWindow.confirmTimeout, what: "pairing confirmation")
