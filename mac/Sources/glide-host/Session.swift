@@ -395,7 +395,12 @@ final class Session: @unchecked Sendable {
         onEnd?(self)
     }
 
-    func send(_ m: HostMessage) { channel.send(m.encoded) }
+    /// Everything permission-bound (clipboard, files, audio) goes through here: a managed session's
+    /// grant filters what this host sends (ENTERPRISE.md §6.3), whatever the features decided.
+    func send(_ m: HostMessage) {
+        if let p = permissions, !ManagedPermissions.hostMaySend(m, p) { return }
+        channel.send(m.encoded)
+    }
 
     /// Menu "Send Files to Viewer…". False if this viewer can't take files.
     func sendFiles(_ urls: [URL]) -> Bool {
@@ -479,7 +484,10 @@ final class Session: @unchecked Sendable {
                 fc.receive = fc.receive && filesRecv
                 let f = SessionFiles(sessionId: id, viewerName: name, config: fc,
                                      capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive), allowSend: filesSend,
-                                     send: { m, onSent in ch.send(HostMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } }) },
+                                     send: { m, onSent in
+                                         if let p = perms, !ManagedPermissions.hostMaySend(.file(m), p) { onSent?(); return }
+                                         ch.send(HostMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } })
+                                     },
                                      backlog: { ch.bytesInFlight })
                 if let g = grant, let audit {
                     f.onAudit = { sent, count, bytes, names in audit.files(sent: sent, sessionId: g.sessionId, count: count, bytes: bytes, names: names) }

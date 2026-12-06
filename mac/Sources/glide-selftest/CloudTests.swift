@@ -415,12 +415,29 @@ func permissionTests() {
           "permissions: viewer sends no input when view only")
     check(!ManagedPermissions.viewerMaySend(.clipboard(clip), toViewer) && ManagedPermissions.viewerMaySend(.clipboard(clip), toHost)
           && !ManagedPermissions.viewerMaySend(.file(offer), toViewer) && !ManagedPermissions.viewerMaySend(.audioEnable(true), toHost)
-          && !ManagedPermissions.viewerMaySend(.audioEnable(false), toHost) && ManagedPermissions.viewerMaySend(.audioEnable(false), .full),
-          "permissions: viewer send directions (no AudioEnable at all without audio, §6.7)")
+          && ManagedPermissions.viewerMaySend(.audioEnable(false), toHost) && ManagedPermissions.viewerMaySend(.audioEnable(false), .full),
+          "permissions: viewer send directions (AudioEnable(true) needs audio; turning it off is always fine, like Windows)")
     check(!ManagedPermissions.viewerAccepts(.clipboard(clip), toHost) && ManagedPermissions.viewerAccepts(.clipboard(clip), toViewer)
           && !ManagedPermissions.viewerAccepts(.audioFrame(seq: 1, captureTimeUs: 0, pcm: Data()), toHost)
-          && !ManagedPermissions.viewerAccepts(.file(offer), toHost) && ManagedPermissions.viewerAccepts(.pong(clientTimeUs: 1, hostTimeUs: 2), .none),
+          && !ManagedPermissions.viewerAccepts(.file(.offer(id: 0x8000_0001, totalBytes: 1, files: [])), toHost)
+          && ManagedPermissions.viewerAccepts(.pong(clientTimeUs: 1, hostTimeUs: 2), .none),
           "permissions: viewer receive directions")
+    // Transfer ids decide (same rule as Windows): every message of a forbidden transfer is refused
+    // either way; declines and cancels always go; view only applies before FileCaps.
+    let viewOnlyToHost = CloudPermissions(control: false, clipboard: .toHost, files: .toHost, audio: false)
+    check(!ManagedPermissions.viewerAccepts(.file(.caps(flags: 3, maxTotalBytes: 1, maxFiles: 1)), viewOnlyToHost)
+          && ManagedPermissions.viewerAccepts(.file(.caps(flags: 3, maxTotalBytes: 1, maxFiles: 1)), toHost)
+          && !ManagedPermissions.hostAccepts(.file(.caps(flags: 3, maxTotalBytes: 1, maxFiles: 1)), .full)
+          && !ManagedPermissions.viewerAccepts(.clipboardCaps(formats: 1, maxBytes: 1), viewOnlyToHost),
+          "permissions: view only applies before caps (FileCaps / ClipboardCaps refused when nothing is left)")
+    check(!ManagedPermissions.viewerAccepts(.file(.ack(id: 1, bytes: 1)), toViewer) && ManagedPermissions.viewerAccepts(.file(.ack(id: 1, bytes: 1)), toHost)
+          && ManagedPermissions.viewerAccepts(.file(.answer(id: 1, status: 3, detail: "")), toViewer)
+          && !ManagedPermissions.viewerAccepts(.file(.answer(id: 1, status: 0, detail: "")), toViewer)
+          && !ManagedPermissions.hostAccepts(.file(.chunk(id: 0x8000_0002, index: 0, offset: 0, data: Data())), toHost),
+          "permissions: file messages judged by the transfer id's host bit; declines always go")
+    check(ManagedPermissions.hostMaySend(.audioConfig(.off), toHost) && !ManagedPermissions.hostMaySend(.audioFrame(seq: 1, captureTimeUs: 0, pcm: Data()), toHost)
+          && !ManagedPermissions.hostMaySend(.clipboard(clip), toHost) && ManagedPermissions.hostMaySend(.clipboard(clip), toViewer),
+          "permissions: the host filters what it sends")
     let caps: CodecCaps = [.hevc420, .h264, .clipboard, .files, .audioPCM]
     check(ManagedPermissions.viewerCaps(caps, .none) == [.hevc420, .h264] && ManagedPermissions.viewerCaps(caps, .full) == caps
           && ManagedPermissions.viewerCaps(caps, CloudPermissions(control: false, clipboard: .toHost, files: .toViewer, audio: false)) == [.hevc420, .h264, .files],

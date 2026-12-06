@@ -122,6 +122,32 @@ public enum AppVersion {
 /// Permission enforcement (§6.3). LAN sessions have no permissions object and are unrestricted;
 /// a managed session enforces on both sides what it sends and what it accepts.
 public enum ManagedPermissions {
+    /// The rules as enforced (same as Windows `Permissions::effective`): view only also stops
+    /// everything the viewer would push (clipboard and files toward the host).
+    public static func effective(_ p: CloudPermissions) -> CloudPermissions {
+        guard !p.control else { return p }
+        func toViewerOnly(_ d: DataDirection) -> DataDirection { d.toViewerAllowed ? .toViewer : .off }
+        return CloudPermissions(control: false, clipboard: toViewerOnly(p.clipboard), files: toViewerOnly(p.files), audio: p.audio)
+    }
+
+    /// A file message, either way (same rule as Windows, PROTOCOL.md §6.2): it belongs to a
+    /// transfer whose id says who sends the data (the host's ids have bit 31 set), so every
+    /// message of a forbidden transfer is refused whichever way it travels — except declines
+    /// (FileAnswer with a nonzero status) and FileCancel, which only stop a transfer. FileCaps and
+    /// FilePullResult go host → viewer only, FilePull viewer → host only.
+    public static func fileAllowed(_ f: FileMessage, _ perms: CloudPermissions, fromViewer: Bool) -> Bool {
+        let p = effective(perms)
+        func byTransfer(_ id: UInt32) -> Bool { FileOffers.isHostId(id) ? p.files.toViewerAllowed : p.files.toHostAllowed }
+        switch f {
+        case .cancel: return true
+        case let .answer(id, status, _): return status != 0 || byTransfer(id)
+        case let .offer(id, _, _), let .chunk(id, _, _, _), let .end(id, _, _), let .ack(id, _), let .done(id, _): return byTransfer(id)
+        case .pull: return fromViewer && p.files.toViewerAllowed
+        case let .pullResult(status, _): return !fromViewer && (p.files.toViewerAllowed || status != 0)
+        case .caps: return !fromViewer && p.files != .off
+        }
+    }
+
     // MARK: Host side
 
     /// Input (and anything that changes the host) needs `control`.
@@ -161,15 +187,14 @@ public enum ManagedPermissions {
         }
     }
 
-    /// File messages from the viewer: its offers and data need to-host; the viewer's answers to the
-    /// host's transfers, and the pull request, need to-viewer.
-    public static func hostAcceptsFile(_ f: FileMessage, _ p: CloudPermissions) -> Bool {
-        switch f {
-        case .offer, .chunk, .end: return hostAcceptsFiles(p)
-        case .pull, .answer, .ack, .done: return hostSendsFiles(p)
-        case .cancel: return true  // stopping a transfer is always allowed
-        case .caps, .pullResult: return false  // host → viewer only
-        }
+    /// File messages from the viewer (`fileAllowed`).
+    public static func hostAcceptsFile(_ f: FileMessage, _ p: CloudPermissions) -> Bool { fileAllowed(f, p, fromViewer: true) }
+
+    /// The host's single send filter (§6.3: each side filters what it sends): what the viewer
+    /// would accept. AudioConfig(off) only turns sound off and always goes.
+    public static func hostMaySend(_ m: HostMessage, _ p: CloudPermissions) -> Bool {
+        if case .audioConfig(.off) = m { return true }
+        return viewerAccepts(m, p)
     }
 
     /// FileCaps flags the host advertises for these permissions (and its own settings).
@@ -187,14 +212,9 @@ public enum ManagedPermissions {
             return p.control
         case .releaseAll: return true
         case .clipboard: return p.control && p.clipboard.toHostAllowed
-        case let .file(f):
-            switch f {
-            case .offer, .chunk, .end: return p.control && p.files.toHostAllowed
-            case .pull, .answer, .ack, .done: return p.files.toViewerAllowed
-            case .cancel: return true
-            case .caps, .pullResult: return false
-            }
-        case .audioEnable: return p.audio  // §6.7: no AudioEnable at all without audio
+        case let .file(f): return fileAllowed(f, p, fromViewer: true)
+        // No audio: the viewer never asks for it; turning it off is always fine (like Windows).
+        case let .audioEnable(on): return p.audio || !on
         case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay:
             return true
         }
@@ -203,16 +223,10 @@ public enum ManagedPermissions {
     /// Whether the viewer processes `m` from the host.
     public static func viewerAccepts(_ m: HostMessage, _ p: CloudPermissions) -> Bool {
         switch m {
-        case .clipboard, .clipboardCaps: return p.clipboard.toViewerAllowed
+        case .clipboard: return p.clipboard.toViewerAllowed
+        case .clipboardCaps: return effective(p).clipboard != .off  // what the host accepts, too (like Windows)
         case .audioConfig, .audioFrame: return p.audio
-        case let .file(f):
-            switch f {
-            case .offer, .chunk, .end: return p.files.toViewerAllowed
-            case .answer, .ack, .done: return p.control && p.files.toHostAllowed
-            case .caps, .pullResult: return p.files != .off
-            case .cancel: return true
-            case .pull: return false
-            }
+        case let .file(f): return fileAllowed(f, p, fromViewer: false)
         default: return true
         }
     }
