@@ -22,6 +22,7 @@ pub mod scanout;
 pub mod settings;
 pub mod setup;
 pub mod tray;
+pub mod uimsg;
 
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;

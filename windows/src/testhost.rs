@@ -94,7 +94,11 @@ pub fn serve(mut s: TcpStream, cfg: &HostCfg) -> Outcome {
         Err(e) => return Outcome::Closed(e.to_string()),
     };
     let n_h = h.nonce;
-    s.write_all(&h.write_msg2(if cfg.pairing_open { HOST_FLAG_PAIRING_OPEN } else { 0 })).unwrap();
+    let msg2 = match h.write_msg2(if cfg.pairing_open { HOST_FLAG_PAIRING_OPEN } else { 0 }) {
+        Ok(m) => m,
+        Err(e) => return Outcome::Closed(e.to_string()),
+    };
+    s.write_all(&msg2).unwrap();
     let msg3 = match frame_in(&mut s) {
         Ok(m) => m,
         Err(e) => return Outcome::Closed(format!("viewer left before msg3: {e}")),

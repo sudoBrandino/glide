@@ -17,14 +17,26 @@ pub struct Gpu {
     pub feature_level: u32,
 }
 
+/// Media Foundation for the calling thread: COM (MTA) on this thread unless it already chose an
+/// apartment — an STA thread such as the viewer's UI thread (see `app::run`) stays STA — then
+/// `MFStartup` once per process. Every thread that uses MF calls this (via `Gpu::new` or the
+/// decoder/encoder constructors), so none relies on another thread having joined the MTA.
 pub fn mf_startup() -> Result<()> {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    let mut r = Ok(());
-    ONCE.call_once(|| unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        r = MFStartup(0x0002_0070 /* MF_VERSION */, 0 /* MFSTARTUP_FULL */);
+    thread_local! {
+        static COM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    COM.with(|c| {
+        if !c.replace(true) {
+            // S_FALSE (already MTA) and RPC_E_CHANGED_MODE (an STA thread) are both fine. No
+            // CoUninitialize, on purpose: MF objects may outlive any scope here, and the
+            // apartment ends with the thread. Likewise MFShutdown is never called.
+            let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        }
     });
-    r
+    static STARTED: std::sync::OnceLock<std::result::Result<(), windows::core::HRESULT>> = std::sync::OnceLock::new();
+    STARTED
+        .get_or_init(|| unsafe { MFStartup(0x0002_0070 /* MF_VERSION */, 0 /* MFSTARTUP_FULL */) }.map_err(|e| e.code()))
+        .map_err(windows::core::Error::from)
 }
 
 impl Gpu {
@@ -83,15 +95,20 @@ impl Gpu {
         }
     }
 
-    /// Block until all GPU work submitted so far has completed.
-    pub fn wait_idle(&self, query: &ID3D11Query) {
+    /// Block until all GPU work submitted so far has completed. False if it didn't within 2 s
+    /// (a hung or removed device): the caller's timing is then meaningless.
+    pub fn wait_idle(&self, query: &ID3D11Query) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         unsafe {
             self.context.End(query);
             let mut done = windows::core::BOOL(0);
-            for _ in 0..200_000 {
+            loop {
                 let _ = self.context.GetData(query, Some(&mut done as *mut _ as *mut _), 4, 0);
                 if done.as_bool() {
-                    return;
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
                 }
                 std::hint::spin_loop();
             }

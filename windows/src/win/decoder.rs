@@ -6,7 +6,8 @@ use super::d3d::Gpu;
 use crate::protocol::{Codec, VideoConfig};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use windows::core::{Interface, Result, GUID, PWSTR};
+use windows::core::{IUnknown, Interface, Result, GUID, PWSTR};
+use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -177,6 +178,14 @@ pub fn input_type(codec: Codec, w: u32, h: u32, h265_profile: Option<u32>) -> Re
     }
 }
 
+/// Current COM reference count (non-destructive because `obj` holds at least one valid reference).
+unsafe fn com_refcount<T: Interface>(obj: &T) -> u32 {
+    let raw = obj.as_raw();
+    let vt = obj.assume_vtable::<IUnknown>();
+    (vt.AddRef)(raw);
+    (vt.Release)(raw)
+}
+
 pub struct Decoder {
     gpu_device: ID3D11Device,
     gpu_context: ID3D11DeviceContext,
@@ -190,7 +199,16 @@ pub struct Decoder {
     pub out_size: (u32, u32),
     display: (u32, u32),
     prefer_444: bool,
+    /// Cached from `GetOutputStreamInfo(0)` in `negotiate_output()`.
+    out_provides_samples: bool,
+    out_buf_size: u32,
+    /// Reusable growable input `(sample, buffer, capacity, clean_point)` when MF has released it.
+    in_sample: Option<(IMFSample, IMFMediaBuffer, u32, bool)>,
     sample_time: i64,
+    /// Sample time of the access unit last fed in, and of the frame last copied out (None: the
+    /// decoder didn't stamp it). Dirty rects describe their own access unit only.
+    pub last_input_time: i64,
+    pub last_output_time: Option<i64>,
     pub frame: Option<FrameTex>,
     staging: Option<ID3D11Texture2D>,
     /// True if the last output came from a D3D11 texture (vs system memory).
@@ -258,7 +276,12 @@ impl Decoder {
                 out_size: (w, h),
                 display: (w & !1, h & !1),
                 prefer_444,
+                out_provides_samples: false,
+                out_buf_size: 1,
+                in_sample: None,
                 sample_time: 0,
+                last_input_time: 0,
+                last_output_time: None,
                 frame: None,
                 staging: None,
                 last_output_gpu: false,
@@ -316,28 +339,40 @@ impl Decoder {
             if let Ok(sz) = t.GetUINT64(&MF_MT_FRAME_SIZE) {
                 self.out_size = ((sz >> 32) as u32, sz as u32);
             }
+            let info = self.mft.GetOutputStreamInfo(0)?;
+            self.out_provides_samples = info.dwFlags
+                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32
+                != 0;
+            self.out_buf_size = info.cbSize.max(1);
             Ok(())
         }
     }
 
     /// Feed one Annex-B access unit; returns how many frames were produced (copied to `self.frame`).
     pub fn decode(&mut self, data: &[u8], keyframe: bool) -> Result<u32> {
-        let sample = unsafe { self.make_sample(data, keyframe)? };
+        self.decode_opt(data, keyframe, true)
+    }
+
+    /// Feed one Annex-B access unit. When `copy_output` is false, decoded outputs are drained so
+    /// the decoder's DPB stays in sync without running `CopySubresourceRegion` / CPU upload.
+    pub fn decode_opt(&mut self, data: &[u8], keyframe: bool, copy_output: bool) -> Result<u32> {
         let mut produced = 0;
         unsafe {
+            let sample = self.make_sample(data, keyframe)?;
             let mut tries = 0;
             loop {
                 match self.mft.ProcessInput(0, &sample, 0) {
                     Ok(()) => break,
                     Err(e) if e.code() == MF_E_NOTACCEPTING && tries < 4 => {
                         tries += 1;
-                        produced += self.drain_outputs()?;
+                        produced += self.drain_outputs(copy_output)?;
                     }
                     Err(e) => return Err(e),
                 }
             }
+            drop(sample);
+            produced += self.drain_outputs(copy_output)?;
         }
-        produced += unsafe { self.drain_outputs()? };
         Ok(produced)
     }
 
@@ -345,7 +380,7 @@ impl Decoder {
     pub fn drain(&mut self) -> Result<u32> {
         unsafe {
             self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
-            self.drain_outputs()
+            self.drain_outputs(true)
         }
     }
 
@@ -358,35 +393,61 @@ impl Decoder {
     }
 
     unsafe fn make_sample(&mut self, data: &[u8], keyframe: bool) -> Result<IMFSample> {
-        let buf = MFCreateMemoryBuffer(data.len() as u32)?;
+        let len = data.len() as u32;
+        let reuse = self
+            .in_sample
+            .as_ref()
+            .is_some_and(|(s, b, _, _)| com_refcount(s) == 1 && com_refcount(b) == 2);
+        let (s, buf) = if reuse {
+            let (s, buf, cap, prev_key) = self.in_sample.as_mut().unwrap();
+            if *cap < len {
+                let new_cap = len.saturating_add(len / 2).max(64 * 1024);
+                let new_buf = MFCreateMemoryBuffer(new_cap)?;
+                s.RemoveAllBuffers()?;
+                s.AddBuffer(&new_buf)?;
+                *buf = new_buf;
+                *cap = new_cap;
+            }
+            if keyframe != *prev_key {
+                if keyframe {
+                    s.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+                } else {
+                    let _ = s.DeleteItem(&MFSampleExtension_CleanPoint);
+                }
+                *prev_key = keyframe;
+            }
+            (s.clone(), buf.clone())
+        } else {
+            let cap = len.saturating_add(len / 2).max(64 * 1024);
+            let buf = MFCreateMemoryBuffer(cap)?;
+            let s = MFCreateSample()?;
+            s.AddBuffer(&buf)?;
+            if keyframe {
+                s.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+            }
+            self.in_sample = Some((s.clone(), buf.clone(), cap, keyframe));
+            (s, buf)
+        };
         let mut p: *mut u8 = std::ptr::null_mut();
         buf.Lock(&mut p, None, None)?;
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         buf.Unlock()?;
-        buf.SetCurrentLength(data.len() as u32)?;
-        let s = MFCreateSample()?;
-        s.AddBuffer(&buf)?;
+        buf.SetCurrentLength(len)?;
         s.SetSampleTime(self.sample_time)?;
         s.SetSampleDuration(166_667)?;
-        if keyframe {
-            s.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
-        }
+        self.last_input_time = self.sample_time;
         self.sample_time += 166_667;
         Ok(s)
     }
 
-    unsafe fn drain_outputs(&mut self) -> Result<u32> {
+    unsafe fn drain_outputs(&mut self, copy_output: bool) -> Result<u32> {
         let mut n = 0;
         for _ in 0..32 {
-            let info = self.mft.GetOutputStreamInfo(0)?;
-            let provides = info.dwFlags
-                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32
-                != 0;
-            let own = if provides {
+            let own = if self.out_provides_samples {
                 None
             } else {
                 let s = MFCreateSample()?;
-                let b = MFCreateMemoryBuffer(info.cbSize.max(1))?;
+                let b = MFCreateMemoryBuffer(self.out_buf_size)?;
                 s.AddBuffer(&b)?;
                 Some(s)
             };
@@ -403,7 +464,9 @@ impl Decoder {
             match r {
                 Ok(()) => {
                     if let Some(s) = sample {
-                        self.take_output(&s)?;
+                        if copy_output {
+                            self.take_output(&s)?;
+                        }
                         n += 1;
                     }
                 }
@@ -428,7 +491,20 @@ impl Decoder {
     }
 
     unsafe fn take_output(&mut self, s: &IMFSample) -> Result<()> {
+        let before = self.frame.as_ref().map(|f| f.tex.as_raw());
+        let r = self.copy_output(s);
+        if r.is_err() && self.frame.as_ref().map(|f| f.tex.as_raw()) != before {
+            // The copy failed after `ensure_frame` (re)created the texture: never let an
+            // uninitialised frame be shown or synced to the canvas. (An existing frame keeps the
+            // last picture copied into it.)
+            self.frame = None;
+        }
+        r
+    }
+
+    unsafe fn copy_output(&mut self, s: &IMFSample) -> Result<()> {
         let fmt = self.out_fmt.unwrap_or(OutFormat::Nv12);
+        self.last_output_time = s.GetSampleTime().ok();
         let buffer = s.GetBufferByIndex(0)?;
         if let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() {
             let mut p: *mut c_void = std::ptr::null_mut();
@@ -475,23 +551,47 @@ impl Decoder {
             self.staging = t;
         }
         let staging = self.staging.as_ref().unwrap();
-        // Source layout: prefer IMF2DBuffer pitch; else assume tightly packed at out_size.
-        let (src, pitch, locked2d) = if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
-            let mut p: *mut u8 = std::ptr::null_mut();
-            let mut pitch = 0i32;
-            b2.Lock2D(&mut p, &mut pitch)?;
-            (p as *const u8, pitch.unsigned_abs() as usize, Some(b2))
+        // Source layout: IMF2DBuffer2 gives the pitch and the locked length; else the contiguous
+        // 1D view, tightly packed at out_size.
+        let (src, pitch, len, locked2d) = if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
+            let mut scan0: *mut u8 = std::ptr::null_mut();
+            let mut start: *mut u8 = std::ptr::null_mut();
+            let (mut pitch, mut blen) = (0i32, 0u32);
+            b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut blen)?;
+            // Bytes from scan line 0 to the end of the buffer (scan line 0 isn't always first).
+            let avail = (start as usize + blen as usize).saturating_sub(scan0 as usize);
+            (scan0 as *const u8, pitch as isize, avail, Some(b2))
         } else {
             let mut p: *mut u8 = std::ptr::null_mut();
-            buffer.Lock(&mut p, None, None)?;
-            (p as *const u8, (ow * fmt.bytes_per_px()) as usize, None)
+            let mut cur = 0u32;
+            buffer.Lock(&mut p, None, Some(&mut cur))?;
+            (p as *const u8, (ow * fmt.bytes_per_px()) as isize, cur as usize, None)
         };
+        let row = (w * fmt.bytes_per_px()) as usize;
+        let unlock = || match &locked2d {
+            Some(b2) => b2.Unlock2D(),
+            None => buffer.Unlock(),
+        };
+        // The decoder's buffer must hold every row we copy; bottom-up (negative pitch) layouts
+        // aren't something these decoders produce, so refuse them rather than walk backwards.
+        let Some(pitch) = usize::try_from(pitch).ok().filter(|&p| p >= row) else {
+            let _ = unlock();
+            return Err(windows::core::Error::new(E_UNEXPECTED, format!("decoder output: unusable pitch {pitch} for {row}-byte rows")));
+        };
+        let span = |base: usize, rows: usize| if rows == 0 { 0 } else { base + (rows - 1) * pitch + row };
+        let mut needed = span(0, h as usize);
+        if fmt.planar() {
+            needed = needed.max(span(pitch * oh as usize, (h / 2) as usize));
+        }
+        if needed > len {
+            let _ = unlock();
+            return Err(windows::core::Error::new(E_UNEXPECTED, format!("decoder output: buffer holds {len} bytes, frame needs {needed}")));
+        }
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
         let map_r = self.gpu_context.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut m));
         if map_r.is_ok() {
             let dst = m.pData as *mut u8;
             let dp = m.RowPitch as usize;
-            let row = (w * fmt.bytes_per_px()) as usize;
             for y in 0..h as usize {
                 std::ptr::copy_nonoverlapping(src.add(y * pitch), dst.add(y * dp), row);
             }
@@ -504,10 +604,7 @@ impl Decoder {
             }
             self.gpu_context.Unmap(staging, 0);
         }
-        match locked2d {
-            Some(b2) => b2.Unlock2D()?,
-            None => buffer.Unlock()?,
-        }
+        unlock()?;
         map_r?;
         self.gpu_context.CopyResource(&self.frame.as_ref().unwrap().tex, staging);
         Ok(())

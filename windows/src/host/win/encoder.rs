@@ -1,26 +1,47 @@
 //! Media Foundation video encoder MFT (H.264 always; HEVC when the viewer decodes it and an
 //! encoder exists), fed NV12 D3D11 textures.
 //!
-//! - Hardware MFTs (`MFT_ENUM_FLAG_HARDWARE`, the GPU's encoder) first, preferring the one on
-//!   the capture adapter (`MFT_ENUM_ADAPTER_LUID`); they are asynchronous: unlocked with
-//!   `MF_TRANSFORM_ASYNC_UNLOCK` and driven by METransformNeedInput / METransformHaveOutput events.
-//! - Fallback: the synchronous software MFT (Microsoft's), fed system-memory NV12 read back from
-//!   the texture when it isn't D3D11-aware.
+//! - Hardware MFTs (`MFT_ENUM_FLAG_HARDWARE`, the GPU's encoder) on the capture adapter
+//!   (`MFT_ENUM_ADAPTER_LUID`; encoders known to sit on another adapter are skipped: they can't
+//!   read the capture device's textures), then the synchronous software MFT (Microsoft's), fed
+//!   system-memory NV12 read back from the texture. Encoders that failed at runtime earlier in the
+//!   session (`avoid`) are tried last, so a broken GPU encoder isn't picked again and again.
+//! - Hardware MFTs are asynchronous: unlocked with `MF_TRANSFORM_ASYNC_UNLOCK` and driven by
+//!   METransformNeedInput / METransformHaveOutput events, read with a blocking `GetEvent(0)` on a
+//!   small event thread and handed over a channel, so the video thread wakes the moment the GPU is
+//!   done (no sleep polling) yet can still give up after a deadline. Every event's status is
+//!   checked; MEError or a failed event is an encoder failure.
+//! - Inputs in flight are tracked (`in_flight`): the caller converts into a new NV12 texture only
+//!   after `reserve` confirmed the ring has a free slot and the encoder asked for input. Some
+//!   encoders keep the last input until the next one arrives: once an input has waited
+//!   `FLUSH_AFTER`, `flush_due` asks the caller to submit the same picture again (a filler) to
+//!   push it out. Only an input held `STALL` without output (fillers aside) fails the encoder.
+//! - Output starts with the first keyframe a viewer can start from: anything a new encoder emits
+//!   before it is dropped (the viewer still has the previous encoder's parameter sets).
+//! - An MFT whose event thread doesn't stop at shutdown (no working `IMFShutdown`) is leaked once
+//!   and never created again in this process.
 //! - `CODECAPI_AVLowLatencyMode`, no B-frames, CBR at the given bitrate, a long GOP (keyframes on
-//!   demand with `CODECAPI_AVEncVideoForceKeyFrame`).
-//! - Output is Annex-B; keyframes get the parameter sets from `MF_MT_MPEG_SEQUENCE_HEADER` if the
-//!   encoder didn't put them in-band (`video::prepare_access_unit`).
-//! - One frame in flight: `encode` submits one frame and waits briefly for its output.
+//!   demand with `CODECAPI_AVEncVideoForceKeyFrame`). Sample times count frames (1/fps apart), not
+//!   wall-clock time, so CBR rate control isn't thrown off by idle gaps; each output carries the
+//!   capture time of the input it came from.
+//! - Output is Annex-B with 4-byte start codes; keyframes get the parameter sets cached from an
+//!   earlier in-band keyframe or `MF_MT_MPEG_SEQUENCE_HEADER` if the encoder didn't put them
+//!   in-band (`video::prepare_access_unit_cow`). A keyframe still without a complete set isn't
+//!   marked as one (a viewer couldn't start from it), and repeated ones fail the encoder.
 
 use super::capture::Device;
 use super::hr;
 use crate::host::log;
-use crate::host::video::{is_keyframe, prepare_access_unit};
+use crate::host::video::{extract_parameter_sets, has_parameter_sets, is_keyframe, normalize_annexb, prepare_access_unit_cow};
 use crate::protocol::Codec;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use windows::core::{Interface, Result, GUID, PWSTR};
+use windows::core::{Interface, Result, GUID, HRESULT, PWSTR};
 use windows::Win32::Foundation::{E_FAIL, LUID};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -28,9 +49,131 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 
+/// An input held this long without any output (fillers aside): the encoder is stuck.
+const STALL: Duration = Duration::from_millis(1500);
+/// An input held this long while the screen is idle: submit a filler to push it out.
+const FLUSH_AFTER: Duration = Duration::from_millis(100);
+/// How long `encode` waits for the encoder to ask for input.
+const NEED_INPUT_WAIT: Duration = Duration::from_millis(500);
+/// How long `encode` waits for the frame it just submitted (later output comes with `poll`).
+const OUTPUT_WAIT: Duration = Duration::from_millis(250);
+/// Keyframes in a row without usable parameter sets before the encoder counts as broken.
+const MAX_BAD_KEYFRAMES: u32 = 3;
+
 pub struct EncodedFrame {
     pub data: Vec<u8>,
+    /// An IDR/IRAP access unit that carries its parameter sets (a viewer can start from it).
     pub keyframe: bool,
+    /// Capture time (µs) of the input this access unit was encoded from.
+    pub capture_us: u64,
+    /// The caller's keyframe-request generation when that input was submitted.
+    pub request_gen: u64,
+}
+
+/// An input handed to the encoder whose output hasn't come out yet.
+struct InFlight {
+    pts: i64,
+    capture_us: u64,
+    request_gen: u64,
+    submitted: Instant,
+    /// The previous picture again, submitted only to push earlier inputs out.
+    filler: bool,
+}
+
+/// What the event thread reports.
+enum Ev {
+    NeedInput,
+    HaveOutput,
+    Other,
+    /// MEError, a failed event status, or GetEvent failing (MF_E_SHUTDOWN included).
+    Failed(HRESULT, &'static str),
+}
+
+struct SendGen(IMFMediaEventGenerator);
+// The MFT's event generator is free-threaded (MTA); only the event thread calls GetEvent.
+unsafe impl Send for SendGen {}
+
+/// The async MFT's event thread: blocks in `GetEvent(0)` and forwards each event.
+struct Events {
+    rx: mpsc::Receiver<Ev>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Events {
+    fn start(generator: IMFMediaEventGenerator) -> Result<Events> {
+        let (tx, rx) = mpsc::channel();
+        let g = SendGen(generator);
+        let thread = std::thread::Builder::new()
+            .name("glide-mft-events".into())
+            .spawn(move || {
+                let g = g;
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+                }
+                loop {
+                    let ev = match unsafe { g.0.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) } {
+                        Ok(e) => classify(&e),
+                        Err(e) => Ev::Failed(e.code(), "GetEvent failed"),
+                    };
+                    let last = matches!(ev, Ev::Failed(..));
+                    if tx.send(ev).is_err() || last {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| windows::core::Error::new(E_FAIL, format!("encoder event thread: {e}")))?;
+        Ok(Events { rx, thread: Some(thread) })
+    }
+
+    /// After the MFT was shut down (GetEvent then fails): wait briefly for the thread to end.
+    /// If it doesn't, the MFT (`name`) is leaked with it and never created again.
+    fn finish(&mut self, name: &str) {
+        let until = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(t) = self.thread.take() {
+                        let _ = t.join();
+                    }
+                    return;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // An MFT without a working IMFShutdown: the thread stays blocked in GetEvent
+                    // and keeps the MFT alive. Leak it once, not on every re-create.
+                    log(&format!("encoder: {name}: event thread didn't stop at shutdown; leaving it and not using {name} again"));
+                    leaked().lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string());
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Encoders whose MFT and event thread were leaked (see `Events::finish`).
+fn leaked() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static LEAKED: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    LEAKED.get_or_init(Default::default)
+}
+
+fn classify(e: &IMFMediaEvent) -> Ev {
+    unsafe {
+        let Ok(t) = e.GetType() else { return Ev::Failed(E_FAIL, "event without a type") };
+        let status = e.GetStatus().unwrap_or(windows::Win32::Foundation::S_OK);
+        if t == MEError.0 as u32 {
+            return Ev::Failed(if status.is_err() { status } else { E_FAIL }, "encoder reported MEError");
+        }
+        if status.is_err() {
+            return Ev::Failed(status, "encoder event failed");
+        }
+        if t == METransformNeedInput.0 as u32 {
+            Ev::NeedInput
+        } else if t == METransformHaveOutput.0 as u32 {
+            Ev::HaveOutput
+        } else {
+            Ev::Other
+        }
+    }
 }
 
 fn subtype(c: Codec) -> GUID {
@@ -93,22 +236,55 @@ fn enumerate(codec: Codec, flags: MFT_ENUM_FLAG, hardware: bool, luid: Option<LU
     out
 }
 
-/// Whether any encoder (hardware or software) for `codec` is registered.
+/// Whether any encoder (hardware or software) for `codec` is registered. A yes is cached per
+/// process (`MFTEnumEx` is slow, and sessions ask before their ServerHello); a no is asked again
+/// next time (Media Foundation may not have been ready, or a codec pack was installed since).
 pub fn available(codec: Codec) -> bool {
-    if crate::win::d3d::mf_startup().is_err() {
-        return false;
+    static HEVC: AtomicBool = AtomicBool::new(false);
+    static H264: AtomicBool = AtomicBool::new(false);
+    let cell = if codec == Codec::Hevc { &HEVC } else { &H264 };
+    if cell.load(Ordering::Relaxed) {
+        return true;
     }
-    !enumerate(codec, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true, None).is_empty()
-        || !enumerate(codec, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, false, None).is_empty()
+    let yes = crate::win::d3d::mf_startup().is_ok()
+        && (!enumerate(codec, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true, None).is_empty()
+            || !enumerate(codec, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, false, None).is_empty());
+    if yes {
+        cell.store(true, Ordering::Relaxed);
+    }
+    yes
+}
+
+/// Encoder candidates in the order to try: hardware on the capture adapter (or unknown), then
+/// software; names in `avoid` (failed at runtime earlier) last. Hardware encoders known to be on
+/// another adapter, and ones leaked at an earlier shutdown, are dropped.
+fn candidates(codec: Codec, luid: Option<LUID>, avoid: &[String]) -> Vec<Candidate> {
+    let leaked = leaked().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut v: Vec<Candidate> = enumerate(codec, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true, luid)
+        .into_iter()
+        .filter(|c| {
+            let other = c.same_adapter == Some(false);
+            if other {
+                log(&format!("encoder: skipping {} (on another GPU than the captured display)", c.name));
+            }
+            !other && !leaked.contains(&c.name)
+        })
+        .collect();
+    v.extend(enumerate(codec, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, false, None));
+    v.sort_by_key(|c| avoid.contains(&c.name)); // stable: keeps the order within each group
+    v
 }
 
 pub struct Encoder {
     mft: IMFTransform,
-    events: Option<IMFMediaEventGenerator>,
+    /// Async (hardware) MFTs: their event thread.
+    events: Option<Events>,
     codec_api: Option<ICodecAPI>,
     pub codec: Codec,
     pub name: String,
     pub hardware: bool,
+    /// When it was created (a failure after a long run counts afresh).
+    pub created: Instant,
     /// Takes D3D11 textures (else system-memory NV12).
     d3d: bool,
     w: u32,
@@ -116,24 +292,38 @@ pub struct Encoder {
     fps: u32,
     /// Async MFTs: METransformNeedInput events not yet answered.
     need_input: u32,
+    /// Next sample time (100 ns units): frame count × 1/fps.
     sample_time: i64,
+    /// MF_MT_MPEG_SEQUENCE_HEADER (Annex-B, 4-byte start codes).
     seq_header: Option<Vec<u8>>,
+    /// Parameter sets from the latest keyframe that carried them in-band.
+    inband_params: Option<Vec<u8>>,
+    bad_keyframes: u32,
+    /// A keyframe a viewer can start from came out; output before it is dropped.
+    started: bool,
+    in_flight: VecDeque<InFlight>,
+    /// Async MFTs: when `reserve` started waiting for METransformNeedInput with nothing in flight.
+    input_wait: Option<Instant>,
+    /// Capture time of the latest real (non-filler) input.
+    last_input_us: u64,
+    /// Capture time of the last output (for output that matches no input).
+    last_capture_us: u64,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     staging: Option<ID3D11Texture2D>,
     pending: Vec<EncodedFrame>,
 }
 
-// The MFT and D3D objects are used from the session's video thread only.
+// The MFT and D3D objects are used from the session's video thread only (the event thread has
+// its own reference to the event generator).
 unsafe impl Send for Encoder {}
 
 impl Encoder {
-    pub fn new(dev: &Device, codec: Codec, w: u32, h: u32, fps: u32, bitrate_kbps: u32, luid: Option<LUID>) -> Result<Encoder> {
+    /// `avoid`: encoder names that failed at runtime in this session (tried last).
+    pub fn new(dev: &Device, codec: Codec, w: u32, h: u32, fps: u32, bitrate_kbps: u32, luid: Option<LUID>, avoid: &[String]) -> Result<Encoder> {
         crate::win::d3d::mf_startup()?;
-        let mut cands = enumerate(codec, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true, luid);
-        cands.extend(enumerate(codec, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, false, None));
         let mut last = windows::core::Error::new(E_FAIL, format!("no {} encoder found", codec.name()));
-        for c in cands {
+        for c in candidates(codec, luid, avoid) {
             match Encoder::try_create(dev, &c, codec, w, h, fps, bitrate_kbps) {
                 Ok(e) => {
                     log(&format!(
@@ -169,14 +359,12 @@ impl Encoder {
                 }
                 let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
             }
-            let aware = attrs.as_ref().is_some_and(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0);
-            let mut d3d = false;
-            if aware || c.hardware {
-                match mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dev.manager.as_raw() as usize) {
-                    Ok(()) => d3d = true,
-                    Err(e) if c.hardware => return Err(e),
-                    Err(_) => {}
-                }
+            // Only hardware encoders read the D3D11 textures directly. Software ones get a
+            // system-memory copy made in `encode`, so a sample they hold on to never references
+            // an NV12 texture the converter is about to overwrite.
+            let d3d = c.hardware;
+            if d3d {
+                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dev.manager.as_raw() as usize)?;
             }
             let codec_api = mft.cast::<ICodecAPI>().ok();
             if let Some(api) = &codec_api {
@@ -232,16 +420,17 @@ impl Encoder {
             let _ = input.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
             let _ = input.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
             mft.SetInputType(0, &input, 0)?;
-            let events = if is_async { Some(mft.cast::<IMFMediaEventGenerator>()?) } else { None };
+            let generator = if is_async { Some(mft.cast::<IMFMediaEventGenerator>()?) } else { None };
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             let mut e = Encoder {
                 mft,
-                events,
+                events: None,
                 codec_api,
                 codec,
                 name: c.name.clone(),
                 hardware: c.hardware,
+                created: Instant::now(),
                 d3d,
                 w,
                 h,
@@ -249,11 +438,23 @@ impl Encoder {
                 need_input: 0,
                 sample_time: 0,
                 seq_header: None,
+                inband_params: None,
+                bad_keyframes: 0,
+                started: false,
+                in_flight: VecDeque::new(),
+                input_wait: None,
+                last_input_us: 0,
+                last_capture_us: 0,
                 device: dev.device.clone(),
                 context: dev.context.clone(),
                 staging: None,
                 pending: Vec::new(),
             };
+            // Last, so an error above never leaves an event thread behind (from here on, Drop
+            // shuts the MFT down, which ends the thread). Early events wait in the MFT's queue.
+            if let Some(g) = generator {
+                e.events = Some(Events::start(g)?);
+            }
             e.refresh_sequence_header();
             Ok(e)
         }
@@ -265,14 +466,15 @@ impl Encoder {
                 if let Ok(n) = t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
                     let mut b = vec![0u8; n as usize];
                     if n > 0 && t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut b, None).is_ok() {
-                        self.seq_header = Some(b);
+                        self.seq_header = Some(normalize_annexb(&b));
                     }
                 }
             }
         }
     }
 
-    unsafe fn make_sample(&mut self, tex: &ID3D11Texture2D, time_us: u64) -> Result<IMFSample> {
+    /// Wraps `tex` in a sample stamped with the next frame time; returns it and its time.
+    unsafe fn make_sample(&mut self, tex: &ID3D11Texture2D) -> Result<(IMFSample, i64)> {
         let buf = if self.d3d {
             let b = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false)?;
             if let Ok(b2) = b.cast::<IMF2DBuffer>() {
@@ -286,11 +488,14 @@ impl Encoder {
         };
         let s = MFCreateSample()?;
         s.AddBuffer(&buf)?;
-        let t = (time_us as i64) * 10;
-        self.sample_time = t.max(self.sample_time + 1);
-        s.SetSampleTime(self.sample_time)?;
-        s.SetSampleDuration(10_000_000 / self.fps as i64)?;
-        Ok(s)
+        // Frame-counter time (100 ns units): rate control sees a steady 1/fps cadence however
+        // long the screen sat still.
+        let duration = 10_000_000 / self.fps as i64;
+        let pts = self.sample_time;
+        s.SetSampleTime(pts)?;
+        s.SetSampleDuration(duration)?;
+        self.sample_time = pts.saturating_add(duration);
+        Ok((s, pts))
     }
 
     /// Software encoder without D3D11: NV12 texture → tightly packed system-memory NV12.
@@ -339,39 +544,106 @@ impl Encoder {
         Ok(buf)
     }
 
-    /// Encodes one frame (keyframe = force an IDR). Returns the access units that came out (the
-    /// one for this frame, normally; possibly none yet if the encoder is slow, then it comes with
-    /// the next call).
-    pub fn encode(&mut self, tex: &ID3D11Texture2D, keyframe: bool, time_us: u64) -> Result<Vec<EncodedFrame>> {
+    /// Inputs handed to the encoder whose output hasn't come out yet.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Waits up to `timeout` until fewer than `max` inputs are in flight (so the caller may
+    /// overwrite the next NV12 texture of its ring) and the encoder asked for input. Ok(false) =
+    /// busy (nothing to do now; output comes with `poll`); Err = the encoder failed, stalled, or
+    /// hasn't asked for input for `NEED_INPUT_WAIT` with nothing in flight.
+    pub fn reserve(&mut self, max: usize, timeout: Duration) -> Result<bool> {
         unsafe {
+            self.drain()?;
+            if self.events.is_none() {
+                return Ok(true); // synchronous: every input is done with when `encode` returns
+            }
+            let until = Instant::now() + timeout;
+            while self.in_flight.len() >= max || self.need_input == 0 {
+                self.check_stall()?;
+                if !self.wait(until)? {
+                    if self.in_flight.len() < max && self.need_input > 0 {
+                        break;
+                    }
+                    if self.need_input == 0 && self.in_flight.is_empty() {
+                        // Nothing in flight that could explain the silence.
+                        let since = *self.input_wait.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= NEED_INPUT_WAIT {
+                            return Err(windows::core::Error::new(E_FAIL, "encoder stopped asking for input"));
+                        }
+                    } else {
+                        self.input_wait = None;
+                    }
+                    return Ok(false);
+                }
+            }
+            self.input_wait = None;
+            Ok(true)
+        }
+    }
+
+    /// Async MFTs: an input has waited `FLUSH_AFTER` for its output and nothing was submitted
+    /// since then; the caller should submit a filler (`encode_filler`) if it has nothing new.
+    pub fn flush_due(&self) -> bool {
+        self.events.is_some()
+            && self.in_flight.iter().any(|f| !f.filler && f.submitted.elapsed() >= FLUSH_AFTER)
+            && self.in_flight.back().is_some_and(|f| f.submitted.elapsed() >= FLUSH_AFTER)
+    }
+
+    /// Encodes one frame (keyframe = force an IDR). `capture_us` and `request_gen` come back
+    /// with the access unit made from it. Returns the access units that came out: this frame's,
+    /// normally; if the encoder is slow it comes from a later `encode` or `poll`. Ok(None) = the
+    /// encoder is busy with an earlier input and didn't take this one (try again later).
+    pub fn encode(&mut self, tex: &ID3D11Texture2D, keyframe: bool, capture_us: u64, request_gen: u64) -> Result<Option<Vec<EncodedFrame>>> {
+        self.submit(tex, keyframe, capture_us, request_gen, false)
+    }
+
+    /// Submits the previous picture again (`tex` holds it) to push out inputs the encoder keeps
+    /// back; see `flush_due`. Its output is sent like any other (later frames refer to it).
+    pub fn encode_filler(&mut self, tex: &ID3D11Texture2D) -> Result<Option<Vec<EncodedFrame>>> {
+        self.submit(tex, false, self.last_input_us, 0, true)
+    }
+
+    fn submit(&mut self, tex: &ID3D11Texture2D, keyframe: bool, capture_us: u64, request_gen: u64, filler: bool) -> Result<Option<Vec<EncodedFrame>>> {
+        unsafe {
+            if self.events.is_some() {
+                self.drain()?;
+                let until = Instant::now() + NEED_INPUT_WAIT;
+                while self.need_input == 0 {
+                    if !self.wait(until)? {
+                        // Still working on an earlier input: busy, not broken (`check_stall`
+                        // decides that).
+                        if self.in_flight.front().is_some_and(|f| f.submitted.elapsed() < STALL) {
+                            return Ok(None);
+                        }
+                        return Err(windows::core::Error::new(E_FAIL, "encoder stopped asking for input"));
+                    }
+                }
+            }
             if keyframe {
                 if let Some(api) = &self.codec_api {
                     let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
                 }
             }
-            let sample = self.make_sample(tex, time_us)?;
+            let (sample, pts) = self.make_sample(tex)?;
+            let entry = InFlight { pts, capture_us, request_gen, submitted: Instant::now(), filler };
+            if !filler {
+                self.last_input_us = capture_us;
+            }
             if self.events.is_some() {
-                // Wait for the encoder to ask for input (one frame in flight).
-                let until = Instant::now() + Duration::from_millis(500);
-                while self.need_input == 0 {
-                    self.pump()?;
-                    if self.need_input > 0 {
-                        break;
-                    }
-                    if Instant::now() >= until {
-                        return Err(windows::core::Error::new(E_FAIL, "encoder stopped asking for input"));
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
                 self.mft.ProcessInput(0, &sample, 0)?;
                 self.need_input -= 1;
-                let until = Instant::now() + Duration::from_millis(250);
-                while self.pending.is_empty() && Instant::now() < until {
-                    self.pump()?;
-                    if self.pending.is_empty() {
-                        std::thread::sleep(Duration::from_micros(500));
+                self.in_flight.push_back(entry);
+                // Block (woken by the event thread) until this frame's output is out (a filler:
+                // until the inputs before it are).
+                let until = Instant::now() + OUTPUT_WAIT;
+                while self.in_flight.iter().any(|f| if filler { !f.filler } else { f.pts == pts }) {
+                    if !self.wait(until)? {
+                        break;
                     }
                 }
+                self.drain()?;
             } else {
                 match self.mft.ProcessInput(0, &sample, 0) {
                     Ok(()) => {}
@@ -381,35 +653,87 @@ impl Encoder {
                     }
                     Err(e) => return Err(e),
                 }
+                self.in_flight.push_back(entry);
                 while self.output_once()? {}
+                // A buffering software encoder: keep only recent entries for the timestamps.
+                while self.in_flight.len() > 16 {
+                    self.in_flight.pop_front();
+                }
             }
-            Ok(std::mem::take(&mut self.pending))
+            Ok(Some(std::mem::take(&mut self.pending)))
         }
     }
 
     /// Collects output an async encoder finished after `encode` stopped waiting for it (a slow
     /// encoder's frame would otherwise stay unread while the screen is static). Never blocks.
+    /// Err = the encoder failed, or has held an input for `STALL` without output.
     pub fn poll(&mut self) -> Result<Vec<EncodedFrame>> {
-        unsafe { self.pump()? };
+        unsafe {
+            self.drain()?;
+            self.check_stall()?;
+        }
         Ok(std::mem::take(&mut self.pending))
     }
 
-    /// Async MFTs: handle every queued event without waiting.
-    unsafe fn pump(&mut self) -> Result<()> {
+    fn check_stall(&self) -> Result<()> {
+        // Fillers don't count: a filler the encoder keeps back is harmless (the next input
+        // pushes it out), and the real input before it is what must come out.
+        match self.in_flight.iter().find(|f| !f.filler) {
+            Some(f) if self.events.is_some() && f.submitted.elapsed() >= STALL => {
+                Err(windows::core::Error::new(E_FAIL, format!("encoder stalled (no output for {} ms)", STALL.as_millis())))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Async MFTs: handles every event already received, without waiting.
+    unsafe fn drain(&mut self) -> Result<()> {
         loop {
             let Some(ev) = self.events.as_ref() else { return Ok(()) };
-            let e = match ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                Ok(e) => e,
-                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            let t = e.GetType()?;
-            if t == METransformNeedInput.0 as u32 {
-                self.need_input += 1;
-            } else if t == METransformHaveOutput.0 as u32 {
-                self.output_once()?;
+            match ev.rx.try_recv() {
+                Ok(e) => self.handle(e)?,
+                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(windows::core::Error::new(E_FAIL, "encoder event thread ended")),
             }
         }
+    }
+
+    /// Async MFTs: waits for one event until `until`. Ok(false) = timed out.
+    unsafe fn wait(&mut self, until: Instant) -> Result<bool> {
+        let Some(ev) = self.events.as_ref() else { return Ok(false) };
+        match ev.rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(e) => {
+                self.handle(e)?;
+                Ok(true)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(windows::core::Error::new(E_FAIL, "encoder event thread ended")),
+        }
+    }
+
+    unsafe fn handle(&mut self, e: Ev) -> Result<()> {
+        match e {
+            Ev::NeedInput => self.need_input += 1,
+            Ev::HaveOutput => {
+                self.output_once()?;
+            }
+            Ev::Other => {}
+            Ev::Failed(code, what) => return Err(windows::core::Error::new(code, what)),
+        }
+        Ok(())
+    }
+
+    /// The in-flight entry an output sample with time `pts` belongs to. Entries before it were
+    /// dropped by the encoder (their inputs are released too). Without a usable time: the oldest
+    /// (no B-frames, so outputs come in input order).
+    fn take_in_flight(&mut self, pts: Option<i64>) -> Option<InFlight> {
+        if let Some(t) = pts {
+            if let Some(k) = self.in_flight.iter().position(|f| f.pts == t) {
+                self.in_flight.drain(..k);
+                return self.in_flight.pop_front();
+            }
+        }
+        self.in_flight.pop_front()
     }
 
     /// One ProcessOutput call. Ok(true) = got (or handled) output, try again; Ok(false) = needs input.
@@ -436,27 +760,65 @@ impl Encoder {
                 log(&format!("encoder: {}: output format changed", self.name));
                 let t = self.mft.GetOutputAvailableType(0, 0)?;
                 self.mft.SetOutputType(0, &t, 0)?;
+                // New parameters: neither cached set applies any more.
+                self.seq_header = None;
+                self.inband_params = None;
                 self.refresh_sequence_header();
                 return Ok(true);
             }
             Err(e) => return Err(e),
         }
         let Some(sample) = sample else { return Ok(true) };
+        let pts = sample.GetSampleTime().ok();
         let buf = sample.ConvertToContiguousBuffer()?;
         let mut p: *mut u8 = std::ptr::null_mut();
         let mut len = 0u32;
         buf.Lock(&mut p, None, Some(&mut len))?;
-        let data = std::slice::from_raw_parts(p, len as usize).to_vec();
-        buf.Unlock()?;
-        if data.is_empty() {
+        let slice = std::slice::from_raw_parts(p, len as usize);
+        // Whatever it holds, this output used up its input.
+        let entry = self.take_in_flight(pts);
+        if slice.is_empty() {
+            buf.Unlock()?;
             return Ok(true);
         }
-        let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 || is_keyframe(&data, self.codec);
-        if key && self.seq_header.is_none() {
-            self.refresh_sequence_header();
+        let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 || is_keyframe(slice, self.codec);
+        if key {
+            if let Some(ps) = extract_parameter_sets(slice, self.codec) {
+                self.inband_params = Some(ps);
+            } else if self.seq_header.is_none() {
+                self.refresh_sequence_header();
+            }
         }
-        let data = prepare_access_unit(&data, self.codec, key, self.seq_header.as_deref());
-        self.pending.push(EncodedFrame { data, keyframe: key });
+        // Copies straight out of the locked MF buffer once (no intermediate Vec).
+        let params = self.inband_params.as_deref().or(self.seq_header.as_deref());
+        let data = prepare_access_unit_cow(slice, self.codec, key, params).into_owned();
+        buf.Unlock()?;
+        // A keyframe a viewer can't start from (no complete parameter sets, even after adding the
+        // cached ones) isn't sent as one: the keyframe request stays open and the next frame
+        // forces another IDR. Several in a row: this encoder is unusable.
+        let usable = key && has_parameter_sets(&data, self.codec);
+        if key && !usable {
+            self.bad_keyframes += 1;
+            log(&format!("encoder: {}: keyframe without parameter sets ({} in a row)", self.name, self.bad_keyframes));
+            if self.bad_keyframes >= MAX_BAD_KEYFRAMES {
+                return Err(windows::core::Error::new(E_FAIL, "encoder produces keyframes without parameter sets"));
+            }
+        } else if usable {
+            self.bad_keyframes = 0;
+        }
+        if usable {
+            self.started = true;
+        } else if !self.started {
+            // Before this encoder's first usable keyframe the viewer can't decode its output
+            // (it still has the previous encoder's parameter sets): send nothing.
+            return Ok(true);
+        }
+        let (capture_us, request_gen) = match &entry {
+            Some(f) => (f.capture_us, f.request_gen),
+            None => (self.last_capture_us, 0),
+        };
+        self.last_capture_us = capture_us;
+        self.pending.push(EncodedFrame { data, keyframe: usable, capture_us, request_gen });
         Ok(true)
     }
 }
@@ -470,6 +832,10 @@ impl Drop for Encoder {
             if let Ok(s) = self.mft.cast::<IMFShutdown>() {
                 let _ = s.Shutdown();
             }
+        }
+        // Shutdown makes the blocked GetEvent fail, which ends the event thread.
+        if let Some(ev) = &mut self.events {
+            ev.finish(&self.name);
         }
     }
 }
