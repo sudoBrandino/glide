@@ -276,8 +276,10 @@ Unblock-File "$env:LOCALAPPDATA\Glide\glide-client.exe"
 **Firewall.** Besides dialing the Mac, the viewer *listens* on TCP port 7420 so the Mac can
 connect to it, unless **Let the Mac connect to this PC** is off in its setup window
 (`"accept_incoming": false`, or `--no-listen`). Without the Mac's address it only listens. The
-setup window's **Allow in Windows Firewall** (and `install.ps1`) adds a rule for Private networks;
-otherwise Windows Defender Firewall asks the first time. Allow it on **Private** networks only.
+setup window's **Allow in Windows Firewall** adds a rule for the viewer program on Private and
+Domain networks; `install.ps1` adds the same "Glide Viewer" rule for the listen port and, when it
+installs `glide-host.exe`, a "Glide Host" rule for TCP 7421 (or host.json `"port"`). Otherwise
+Windows Defender Firewall asks the first time. Allow it on **Private** networks only.
 For a tighter rule that admits only your Mac (run in an elevated PowerShell, with your path and
 the Mac's address):
 

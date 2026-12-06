@@ -34,6 +34,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Clipboard images (PNG <-> DIB). Pure Rust (miniz_oxide/fdeflate), cross-compiles with MinGW.
 png = "0.18.1"
+socket2 = "0.6"
 
 [build-dependencies]
 # MSVC targets only: compiles res/glide.rc with rc.exe (the GNU target uses MinGW windres directly).

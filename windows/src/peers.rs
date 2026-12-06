@@ -80,6 +80,14 @@ pub fn is_allowed(allowed: &[String], ip: IpAddr) -> bool {
     allowed.iter().filter_map(|s| parse_net(s).ok()).any(|n| n.contains(ip))
 }
 
+/// `ip` is named by a single-address entry of `allowed` (the pinned Mac, or a hand-written
+/// host): its backoff is kept per exact address, so failures from neighbours in its IPv6 /64
+/// (roaming attempts, other devices on the LAN) never lock it out.
+pub fn is_pinned_address(allowed: &[String], ip: IpAddr) -> bool {
+    let ip = canonical(ip);
+    allowed.iter().filter_map(|s| parse_net(s).ok()).any(|n| n.addr == ip && n.prefix == if ip.is_ipv4() { 32 } else { 128 })
+}
+
 /// Entries of `allowed` that don't parse (to warn about).
 pub fn invalid_entries(allowed: &[String]) -> Vec<String> {
     allowed.iter().filter(|s| parse_net(s).is_err()).cloned().collect()
@@ -171,7 +179,7 @@ pub fn admit(allowed: &[String], ip: IpAddr, host_key_pinned: bool, backoff: &Ba
             return Admission::Refuse(Refusal::Global(rem));
         }
     }
-    if let Some(rem) = backoff.blocked(ip, now) {
+    if let Some(rem) = backoff.blocked_in(ip, is_pinned_address(allowed, ip), now) {
         return Admission::Refuse(Refusal::Backoff(rem));
     }
     if roaming {
@@ -195,8 +203,9 @@ pub enum Outcome {
 ///   answers about its own state. The real Mac sends them while the user hasn't opened its
 ///   pairing window yet; blocking it for up to 60 s then ate the window when it did open.
 /// - `HostPairingClosed` / `InboundPairingClosed`: this viewer chose not to ask to pair.
-/// - `HostIsV1`: closed before sending a single byte (a connection the Mac abandoned in the
-///   listen backlog), or a v1 host — except from a roaming peer, which must prove the pinned key.
+/// - `ClosedBeforeHandshake` / `HostIsV1`: closed before sending a single byte (a connection the
+///   Mac abandoned in the listen backlog), or a v1 host — except from a roaming peer, which must
+///   prove the pinned key.
 ///
 /// Everything else (timeouts, bad handshakes, a key mismatch, a declined or broken pairing — the
 /// prompt is the thing worth rate-limiting) is a failure.
@@ -205,7 +214,7 @@ pub fn classify(e: &ConnectError, roaming: bool) -> Outcome {
     match e {
         ConnectError::Rejected(AUTH_UNKNOWN_VIEWER | AUTH_PAIRING_CLOSED | AUTH_BUSY) => Outcome::Neutral,
         ConnectError::HostPairingClosed | ConnectError::InboundPairingClosed { .. } => Outcome::Neutral,
-        ConnectError::HostIsV1 if !roaming => Outcome::Neutral,
+        ConnectError::ClosedBeforeHandshake | ConnectError::HostIsV1 if !roaming => Outcome::Neutral,
         _ => Outcome::Failure,
     }
 }
@@ -281,7 +290,9 @@ pub fn backoff_key(ip: IpAddr) -> IpAddr {
 
 /// Exponential backoff after failed handshakes, per address (IPv4-mapped IPv6 as its IPv4),
 /// plus an IPv6 /64 tier that trips when `PREFIX_DISTINCT_FAILURES` addresses in it fail, plus
-/// a global failure budget that applies while no host is pinned.
+/// a global failure budget that applies while no host is pinned. A pinned peer
+/// (`is_pinned_address`, the `*_in(…, exact = true)` calls) uses only its exact address: the /64
+/// tier neither blocks it nor counts its failures, so neighbours in its /64 can't lock it out.
 #[derive(Debug, Default)]
 pub struct Backoff {
     /// address → (consecutive failures, blocked until)
@@ -296,10 +307,15 @@ pub struct Backoff {
 impl Backoff {
     /// Some(remaining) if connections from `ip` must be dropped right now.
     pub fn blocked(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
+        self.blocked_in(ip, false, now)
+    }
+
+    /// `blocked`, without the /64 tier when `exact` (a pinned peer).
+    pub fn blocked_in(&self, ip: IpAddr, exact: bool, now: Instant) -> Option<Duration> {
         let ip = canonical(ip);
-        let exact = self.state.get(&ip).map(|&(_, until)| until);
-        let prefix = if ip.is_ipv6() { self.prefixes.get(&backoff_key(ip)).and_then(|p| p.1) } else { None };
-        let until = exact.into_iter().chain(prefix).max()?;
+        let own = self.state.get(&ip).map(|&(_, until)| until);
+        let prefix = if ip.is_ipv6() && !exact { self.prefixes.get(&backoff_key(ip)).and_then(|p| p.1) } else { None };
+        let until = own.into_iter().chain(prefix).max()?;
         (now < until).then(|| until - now)
     }
 
@@ -317,12 +333,17 @@ impl Backoff {
 
     /// `failed`, counting as `weight` consecutive failures (`ROAMING_FAILURE_WEIGHT`).
     pub fn failed_weighted(&mut self, ip: IpAddr, now: Instant, weight: u32) -> Duration {
+        self.failed_in(ip, false, now, weight)
+    }
+
+    /// `failed_weighted`; when `exact` (a pinned peer) the failure isn't counted in the /64 tier.
+    pub fn failed_in(&mut self, ip: IpAddr, exact: bool, now: Instant, weight: u32) -> Duration {
         let ip = canonical(ip);
         let e = self.state.entry(ip).or_insert((0, now));
         e.0 = e.0.saturating_add(weight.max(1));
         let d = BACKOFF_START.saturating_mul(1u32 << (e.0 - 1).min(16)).min(BACKOFF_MAX);
         e.1 = now + d;
-        if ip.is_ipv6() {
+        if ip.is_ipv6() && !exact {
             let (addrs, until) = self.prefixes.entry(backoff_key(ip)).or_default();
             addrs.insert(ip, now);
             addrs.retain(|_, t| now.duration_since(*t) <= PREFIX_MEMORY);
@@ -355,6 +376,12 @@ impl Backoff {
     /// A successful authenticated session clears that address's record only: not its /64's
     /// block, and not other addresses' records (an attacker on the same LAN stays limited).
     pub fn succeeded(&mut self, ip: IpAddr) {
+        self.succeeded_in(ip, false);
+    }
+
+    /// `succeeded`. Records are per address either way; `exact` is accepted for symmetry with
+    /// `blocked_in` / `failed_in`.
+    pub fn succeeded_in(&mut self, ip: IpAddr, _exact: bool) {
         let ip = canonical(ip);
         self.state.remove(&ip);
         if let Some((addrs, _)) = self.prefixes.get_mut(&backoff_key(ip)) {
@@ -433,6 +460,7 @@ pub fn accept_admitted_within(
             }
         };
         let weight = if roaming { ROAMING_FAILURE_WEIGHT } else { 1 };
+        let exact = is_pinned_address(&allowed, ip);
         // Accepted sockets inherit non-blocking mode on Windows.
         stream.set_nonblocking(false).map_err(ConnectError::Io)?;
         eprintln!("host connected from {peer}");
@@ -451,12 +479,12 @@ pub fn accept_admitted_within(
         let timed_out = timer.disarm();
         match res {
             Ok(c) if !timed_out => {
-                backoff.succeeded(ip);
+                backoff.succeeded_in(ip, exact);
                 return Ok(Some((c, ip)));
             }
             Ok(c) => {
                 c.stop();
-                let d = backoff.failed_weighted(ip, Instant::now(), weight);
+                let d = backoff.failed_in(ip, exact, Instant::now(), weight);
                 eprintln!("handshake from {peer} exceeded {deadline:?}; refusing {ip} for {d:?}");
                 return Err(ConnectError::Protocol("handshake timed out".into()));
             }
@@ -477,7 +505,7 @@ pub fn accept_admitted_within(
                 match classify(&e, roaming) {
                     Outcome::Neutral => eprintln!("handshake from {peer} ended: {e} (not counted as a failed attempt)"),
                     Outcome::Failure => {
-                        let d = backoff.failed_weighted(ip, Instant::now(), weight);
+                        let d = backoff.failed_in(ip, exact, Instant::now(), weight);
                         eprintln!("handshake from {peer} failed: {e}; refusing {ip} for {d:?}");
                     }
                 }
@@ -639,6 +667,7 @@ mod tests {
             (ConnectError::HostPairingClosed, Neutral, Neutral),
             (ConnectError::InboundPairingClosed { peer: "192.168.50.9".into() }, Neutral, Neutral),
             (ConnectError::HostIsV1, Neutral, Failure),
+            (ConnectError::ClosedBeforeHandshake, Neutral, Failure),
             (ConnectError::Rejected(AUTH_DECLINED), Failure, Failure),
             (ConnectError::Rejected(AUTH_TIMEOUT), Failure, Failure),
             (ConnectError::Rejected(77), Failure, Failure),
@@ -687,6 +716,29 @@ mod tests {
         let line = Refusal::Backoff(Duration::from_millis(3200)).describe(new);
         assert!(line.contains("192.168.50.77") && line.contains("4 s"), "{line}");
         assert!(Refusal::NotAllowed.describe(new).contains("allowed_peers"));
+    }
+
+    #[test]
+    fn neighbours_in_the_macs_ipv6_prefix_cant_lock_it_out() {
+        let mut b = Backoff::default();
+        let t = Instant::now();
+        let mac = ip("2001:db8:1:2::4");
+        let pinned = vec!["2001:db8:1:2::4".to_string()];
+        assert!(is_pinned_address(&pinned, mac) && !is_pinned_address(&pinned, ip("2001:db8:1:2::5")));
+        assert!(!is_pinned_address(&["2001:db8:1:2::/64".to_string()], mac), "a range is not a pin");
+        assert!(is_pinned_address(&["::ffff:10.0.0.4".to_string()], ip("10.0.0.4")));
+        // Roaming peers across the same /64 fail repeatedly: the /64 is backed off, the Mac isn't.
+        for n in 0..PREFIX_DISTINCT_FAILURES {
+            b.failed_in(ip(&format!("2001:db8:1:2::{:x}", 0x90 + n)), false, t, ROAMING_FAILURE_WEIGHT);
+        }
+        assert!(matches!(admit(&pinned, ip("2001:db8:1:2::77"), true, &b, t), Admission::Refuse(Refusal::Backoff(_))));
+        assert_eq!(admit(&pinned, mac, true, &b, t), Admission::Admit);
+        // The Mac's own failures still back it off, and its success clears them.
+        b.failed_in(mac, true, t, 1);
+        assert!(matches!(admit(&pinned, mac, true, &b, t), Admission::Refuse(Refusal::Backoff(_))));
+        b.succeeded_in(mac, true);
+        assert_eq!(admit(&pinned, mac, true, &b, t), Admission::Admit);
+        assert!(b.blocked(ip("2001:db8:1:2::77"), t).is_some(), "the Mac's success doesn't clear its neighbours");
     }
 
     #[test]
@@ -937,7 +989,7 @@ mod accept_tests {
         let a = auth(&Identity::generate(), None, TestUi::new(true));
         let mut b = Backoff::default();
         let r = accept_admitted_within(&l, &a, &hello(), &abort, &none, &mut b, Duration::from_secs(5), Some(Duration::ZERO), &|_| {});
-        assert!(matches!(r, Err(ConnectError::HostIsV1)), "{:?}", r.as_ref().err());
+        assert!(matches!(r, Err(ConnectError::ClosedBeforeHandshake)), "{:?}", r.as_ref().err());
         assert!(b.blocked(lo, Instant::now()).is_none());
     }
 

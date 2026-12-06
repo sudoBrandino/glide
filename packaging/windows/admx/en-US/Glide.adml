@@ -62,7 +62,9 @@ Registry: SOFTWARE\Policies\Glide, DisableLANMode (REG_DWORD, 1 = off).</string>
         </textBox>
       </presentation>
       <presentation id="Tags">
-        <multiTextBox refId="Tags">Tags (one per line):</multiTextBox>
+        <!-- PolicyDefinitions.xsd: multiTextBox has no content, so the prompt is a text element. -->
+        <text>Tags (one per line):</text>
+        <multiTextBox refId="Tags" />
       </presentation>
     </presentationTable>
   </resources>

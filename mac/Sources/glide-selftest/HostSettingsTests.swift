@@ -50,13 +50,16 @@ func hostSettingsTests() throws {
     var dirty = full
     dirty.salt = "s"; dirty.password = "p"
     let restore = DisplayModeInfo(width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60)
-    dirty.display = DisplaySettings(mode: "retina", highDPIViewer: "smooth", restoreOnDisconnect: false, restore: restore, restoreDisplay: 3)
+    let restoreBootSession = "74AB36A7-2D98-480F-A3F2-81AE3746D3AB"
+    dirty.display = DisplaySettings(mode: "retina", highDPIViewer: "smooth", restoreOnDisconnect: false, restore: restore, restoreDisplay: 3,
+                                    restoreBootSession: restoreBootSession)
     let reset = dirty.resettingPreferences()
     check(reset.connect == nil && reset.connectAtLaunch == nil && reset.listen == nil && reset.clipboard == nil && reset.audio == nil
           && reset.files == nil && reset.virtualDisplay == nil, "reset: every preference back to its default")
     check(reset.pairedViewers == full.pairedViewers && reset.salt == "s" && reset.password == "p" && reset.setupVersion == "0.3.1",
           "reset: paired viewers, v1 leftovers and finished setup kept")
-    check(reset.display == DisplaySettings(restore: restore, restoreDisplay: 3), "reset: display policy cleared, pending restore kept")
+    check(reset.display == DisplaySettings(restore: restore, restoreDisplay: 3, restoreBootSession: restoreBootSession),
+          "reset: display policy cleared, pending restore and its boot session kept")
     check(reset.display?.preference == .automatic && reset.display?.restoreEnabled == true, "reset: display back to automatic, restore on")
     check(HostConfig(connect: "pc", display: DisplaySettings(mode: "crisp")).resettingPreferences() == HostConfig(),
           "reset: nothing left over when there is nothing to keep")

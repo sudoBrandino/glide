@@ -323,6 +323,7 @@ case let .installer(version, path):
     app.run()
     exit(0)
 }
+if !hostTestMode { HostLog.shared.manageStandardLog() }
 let showSetupAtLaunch = Instance.isAppBundle && !hostTestMode && SetupModel.shouldShowAtLaunch()
 
 // Permissions (the setup window asks for them itself, with explanations)
@@ -1092,6 +1093,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showSetup()
         return false
     }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        unlink(PairingController.socketPath)
+        if !hostTestMode { restoreDisplaysBeforeExit(reason: "application quit") }
+        return .terminateNow
+    }
 }
 let appDelegate = AppDelegate()
 app.delegate = appDelegate
@@ -1117,7 +1124,7 @@ if !hostTestMode { DispatchQueue.main.async { Instance.reviveLoginItemIfNeeded()
 if let target = config.launchDialTarget(cli: cliConnect) { server.setDialTarget(target) }
 else if let saved = config.connect { log("dialer: not dialing \(saved) at launch (connectAtLaunch is off); menu bar → Connect to PC, or Settings → Connection, dials it") }
 if !hostTestMode { managed.start(server: server) }
-// SIGTERM (launchctl, install scripts) and SIGINT: give the Mac its display arrangement back,
+// Graceful signals (including SIGTERM from launchd): give the Mac its display arrangement back,
 // remove the virtual display and restore the monitor's own mode before exiting (a mirror set whose
 // master vanishes is dissolved by macOS, which can leave the monitor in another mode). Handled on
 // the main queue, where the display state lives; the restore waits up to 1.5 s for the monitor to
@@ -1125,18 +1132,18 @@ if !hostTestMode { managed.start(server: server) }
 // after which it sends SIGKILL, is 20 s).
 let exitBackstop: TimeInterval = 10
 var signalSources: [DispatchSourceSignal] = []
-for sig in [SIGINT, SIGTERM] {
+for (sig, name) in [(SIGINT, "SIGINT"), (SIGTERM, "SIGTERM"), (SIGHUP, "SIGHUP"), (SIGQUIT, "SIGQUIT")] {
     signal(sig, SIG_IGN)
     let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
     src.setEventHandler {
         unlink(PairingController.socketPath)
-        if !hostTestMode { restoreDisplaysBeforeExit(reason: sig == SIGTERM ? "SIGTERM" : "SIGINT") }
+        if !hostTestMode { restoreDisplaysBeforeExit(reason: name) }
         exit(0)
     }
     src.resume()
     signalSources.append(src)
     let backstop = DispatchSource.makeSignalSource(signal: sig, queue: .global())
-    backstop.setEventHandler { DispatchQueue.global().asyncAfter(deadline: .now() + exitBackstop) { exit(0) } }
+    backstop.setEventHandler { DispatchQueue.global().asyncAfter(deadline: .now() + exitBackstop) { _exit(0) } }
     backstop.resume()
     signalSources.append(backstop)
 }

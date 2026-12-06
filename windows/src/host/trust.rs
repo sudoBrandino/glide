@@ -22,6 +22,10 @@ pub const IDENTITY_ENTROPY: &[u8] = b"glide windows host identity key v2";
 pub const PAIRING_WINDOW: Duration = Duration::from_secs(120);
 /// How long one pairing may wait for both confirmations (then AuthResult 4).
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+/// Failed or declined pairings that close the pairing window (the user reopens it from the tray).
+/// Without a limit, anyone on the LAN could keep claiming the slot (and raising the prompt) for
+/// the whole window while the real Mac gets "busy".
+pub const MAX_FAILED_PAIRINGS: u32 = 3;
 
 /// `%APPDATA%\Glide` (or `GLIDE_CONFIG_DIR`). Elsewhere `$HOME/.config/glide`.
 pub fn config_dir() -> Option<PathBuf> {
@@ -284,10 +288,6 @@ pub struct PairingWindow {
     inner: Mutex<WindowState>,
 }
 
-/// Failed pairings one opening of the window allows; then it closes. A peer that keeps asking
-/// can't re-raise the prompt for the whole two minutes.
-pub const PAIRING_FAILURES_PER_WINDOW: u32 = 3;
-
 #[derive(Default)]
 struct WindowState {
     until: Option<Instant>,
@@ -296,6 +296,7 @@ struct WindowState {
     /// generation no longer holds the slot: it was cancelled, contested or superseded.
     generation: u64,
     holder_generation: u64,
+    /// Failed pairings since the window was opened.
     failures: u32,
 }
 
@@ -349,21 +350,24 @@ impl PairingWindow {
         g.holder == Some(id) && g.holder_generation == g.generation
     }
     /// Connection `id` finished pairing. Success closes the window (one viewer per opening); a
-    /// failure leaves it open for another try, up to `PAIRING_FAILURES_PER_WINDOW`.
-    pub fn release(&self, id: u64, paired: bool) {
+    /// failure leaves it open for another try, up to `MAX_FAILED_PAIRINGS`. Returns true when
+    /// this release closed the window because of failures.
+    pub fn release(&self, id: u64, paired: bool) -> bool {
         let mut g = self.inner.lock().unwrap();
         if g.holder != Some(id) {
-            return;
+            return false;
         }
         g.holder = None;
         if paired {
             g.shut();
-        } else {
-            g.failures += 1;
-            if g.failures >= PAIRING_FAILURES_PER_WINDOW && g.until.is_some() {
-                g.shut();
-            }
+            return false;
         }
+        g.failures += 1;
+        if g.failures >= MAX_FAILED_PAIRINGS && g.until.is_some() {
+            g.shut();
+            return true;
+        }
+        false
     }
 }
 
@@ -442,6 +446,9 @@ mod tests {
     fn display_names() {
         assert_eq!(display_name("  MacBook\u{7}  "), "MacBook");
         assert_eq!(display_name("\n"), "unnamed viewer");
+        // Bidi overrides, isolates and zero-width characters can't disguise the name.
+        assert_eq!(display_name("Mac\u{202E}koob\u{200B}\u{2066}\u{FEFF}"), "Mackoob");
+        assert_eq!(display_name("\u{200F}\u{061C}"), "unnamed viewer");
         let long = "x".repeat(50);
         assert_eq!(display_name(&long).chars().count(), 40);
         assert!(display_name(&long).ends_with('…'));
@@ -583,12 +590,12 @@ mod tests {
 
         // Failed pairings per opening are limited.
         w.open(t0, PAIRING_WINDOW);
-        for id in 10..10 + PAIRING_FAILURES_PER_WINDOW as u64 {
+        for id in 10..10 + MAX_FAILED_PAIRINGS as u64 {
             assert!(w.is_open(t0));
             assert_eq!(w.claim(id, t0), Claim::Granted);
             w.release(id, false);
         }
-        assert!(!w.is_open(t0), "closed after {PAIRING_FAILURES_PER_WINDOW} failures");
+        assert!(!w.is_open(t0), "closed after {MAX_FAILED_PAIRINGS} failures");
         w.open(t0, PAIRING_WINDOW);
         assert!(w.is_open(t0), "re-opening resets the budget");
         w.open(t0, Duration::from_secs(1));
@@ -596,6 +603,25 @@ mod tests {
         assert_eq!(w.claim(3, t0 + Duration::from_secs(2)), Claim::Closed);
         w.close();
         assert_eq!(w.remaining(t0), None);
+    }
+
+    #[test]
+    fn repeated_failed_pairings_close_the_window() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        for id in 1..MAX_FAILED_PAIRINGS as u64 {
+            assert_eq!(w.claim(id, t0), Claim::Granted);
+            assert!(!w.release(id, false), "failure {id} leaves it open");
+        }
+        assert_eq!(w.claim(99, t0), Claim::Granted);
+        assert!(w.release(99, false), "the last allowed failure closes it");
+        assert_eq!(w.claim(100, t0), Claim::Closed);
+        // Reopening (tray) starts the count again.
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(101, t0), Claim::Granted);
+        assert!(!w.release(101, false));
+        assert!(w.is_open(t0));
     }
 
     #[test]

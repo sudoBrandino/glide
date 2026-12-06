@@ -22,13 +22,14 @@
 
 use crate::config::{Config, Store};
 use crate::setup::{self as logic, FirewallStatus};
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows::core::{w, Interface, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RRF_RT_REG_EXPAND_SZ, RRF_SUBKEY_WOW6464KEY};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Controls::{CheckDlgButton, IsDlgButtonChecked, BCM_SETSHIELD, BST_CHECKED, BST_UNCHECKED};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -92,7 +93,7 @@ struct Init {
 /// Installed per machine (the MSI, under Program Files) or the organization's Glide policy key
 /// exists in HKLM.
 pub(super) fn deployed() -> bool {
-    logic::machine_installed(&current_exe(), |k| std::env::var(k).ok()) || crate::cloud::managed::registry::RegSource::machine_policy_exists()
+    msi_viewer().is_some_and(|path| logic::same_path(&path, &current_exe())) || logic::machine_installed(&current_exe(), |k| std::env::var(k).ok()) || crate::cloud::managed::registry::RegSource::machine_policy_exists()
 }
 
 /// What the user chose (Connect).
@@ -106,11 +107,13 @@ struct Choice {
 
 struct Ctx {
     init: Init,
-    choice: Option<Choice>,
+    choice: RefCell<Option<Choice>>,
     /// Test generation: a late answer for an address that has since changed is ignored.
-    test_gen: u64,
-    icons: Vec<HICON>,
-    ts_probe: crate::tailscale::Probe,
+    test_gen: Cell<u64>,
+    icons: RefCell<Vec<HICON>>,
+    ts_probe: RefCell<crate::tailscale::Probe>,
+    peer: Cell<Option<std::net::SocketAddr>>,
+    firewall_gen: Cell<u64>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -197,42 +200,152 @@ fn install_dir() -> PathBuf {
     logic::default_install_dir(|k| std::env::var(k).ok()).unwrap_or_else(|| PathBuf::from("C:\\Glide"))
 }
 
-fn run_value_get() -> Option<String> {
+fn registry_string(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<String> {
     unsafe {
-        let name = wide(logic::RUN_VALUE);
-        let mut buf = [0u16; 1024];
-        let mut len = (buf.len() * 2) as u32;
-        let r = RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut len));
-        if r != ERROR_SUCCESS {
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_SUBKEY_WOW6464KEY;
+        let mut len = 0;
+        if RegGetValueW(root, key, name, flags, None, None, Some(&mut len)) != ERROR_SUCCESS {
             return None;
         }
-        let n = (len as usize / 2).saturating_sub(1).min(buf.len());
-        Some(String::from_utf16_lossy(&buf[..n]))
-    }
-}
-
-/// Starts at sign-in now: the Run value, or install.ps1's Startup shortcut.
-pub(super) fn autostart_on() -> bool {
-    run_value_get().is_some() || startup_shortcut().is_some_and(|p| p.exists())
-}
-
-/// Turn start-at-sign-in on (Run value → `exe --startup`) or off. An install.ps1 Startup
-/// shortcut is removed either way (it may carry old arguments, and two entries start twice).
-pub(super) fn set_autostart(on: bool, exe: &Path) -> Result<(), String> {
-    if let Some(s) = startup_shortcut().filter(|p| p.exists()) {
-        let _ = std::fs::remove_file(s);
-    }
-    unsafe {
-        let name = wide(logic::RUN_VALUE);
-        if on {
-            let v = wide(&logic::run_value(exe));
-            let r = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(name.as_ptr()), REG_SZ.0, Some(v.as_ptr().cast()), (v.len() * 2) as u32);
-            if r != ERROR_SUCCESS {
-                return Err(format!("can't write the sign-in entry ({})", windows::core::Error::from(r.to_hresult())));
-            }
-        } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(name.as_ptr()));
+        let mut buf = vec![0u16; len as usize / 2];
+        if RegGetValueW(root, key, name, flags, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) != ERROR_SUCCESS {
+            return None;
         }
+        Some(String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]))
+    }
+}
+
+fn msi_viewer() -> Option<PathBuf> {
+    let dir = registry_string(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Glide\\Installer"), w!("InstallDir"))?;
+    let exe = PathBuf::from(dir).join(EXE_NAME);
+    (exe.is_absolute() && exe.is_file()).then_some(exe)
+}
+
+fn run_value_get(root: HKEY) -> Option<String> {
+    let name = wide(logic::RUN_VALUE);
+    registry_string(root, RUN_KEY, PCWSTR(name.as_ptr()))
+}
+
+/// The MSI's own sign-in entry (its Autostart feature) is installed.
+fn machine_signin() -> bool {
+    run_value_get(HKEY_LOCAL_MACHINE).is_some()
+}
+
+/// A sign-in launch of an older per-user copy after the MSI was installed: true when this copy
+/// should exit. With the MSI's Autostart feature the machine entry starts the MSI viewer, so
+/// this launch is a duplicate. Without it (the default), the user's own start-at-sign-in choice
+/// moves to the MSI viewer, which is started in this copy's place.
+pub fn replaced_signin_launch(startup: bool) -> bool {
+    if !startup {
+        return false;
+    }
+    let Some(msi) = msi_viewer().filter(|msi| !logic::same_path(&current_exe(), msi)) else { return false };
+    if machine_signin() {
+        return true;
+    }
+    if let Err(e) = set_autostart(true, &msi) {
+        crate::viewer_log!("setup: {e}");
+        return false;
+    }
+    crate::viewer_log!("setup: sign-in entry now starts {}", msi.display());
+    match spawn_args(&msi, &["--startup".to_string()]) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::viewer_log!("setup: {e}");
+            false
+        }
+    }
+}
+
+fn delete_user_run() -> Result<(), String> {
+    let name = wide(logic::RUN_VALUE);
+    let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(name.as_ptr())) };
+    match result {
+        ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
+        error => Err(format!("can't remove the sign-in entry ({})", windows::core::Error::from(error.to_hresult()))),
+    }
+}
+
+fn remove_shortcut(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("can't remove {}: {e}", path.display())),
+    }
+}
+
+/// Running as the MSI viewer: per-user sign-in entries for a viewer copy. With the MSI's own
+/// entry they'd start a second viewer, so they go. Without it they are the user's only
+/// start-at-sign-in choice, so they are pointed at this exe instead.
+fn migrate_msi_signin(exe: &Path) {
+    let machine = machine_signin();
+    if let Some((target, _)) = run_value_get(HKEY_CURRENT_USER).as_deref().and_then(crate::signin::split_run_value) {
+        let target = Path::new(&target);
+        if machine && is_viewer_path(target) {
+            match delete_user_run() {
+                Ok(()) => crate::viewer_log!("setup: removed the per-user Glide Run entry"),
+                Err(e) => crate::viewer_log!("setup: {e}"),
+            }
+        } else if !machine && is_viewer_path(target) && !logic::same_path(target, exe) {
+            match set_autostart(true, exe) {
+                Ok(()) => crate::viewer_log!("setup: sign-in entry now starts {}", exe.display()),
+                Err(e) => crate::viewer_log!("setup: {e}"),
+            }
+        }
+    }
+    if let Some(link) = startup_shortcut().filter(|l| l.exists()) {
+        if read_shortcut(link.clone()).is_some_and(|(target, _)| is_viewer_path(&target)) {
+            // set_autostart writes the Run entry, then removes this shortcut.
+            let r = if machine { remove_shortcut(&link) } else { set_autostart(true, exe) };
+            match r {
+                Ok(()) => crate::viewer_log!("setup: replaced per-user Startup shortcut {}", link.display()),
+                Err(e) => crate::viewer_log!("setup: {e}"),
+            }
+        }
+    }
+    if let Some(link) = start_menu_shortcut().filter(|l| l.exists()) {
+        if read_shortcut(link.clone()).is_some_and(|(target, _)| is_viewer_path(&target) && !logic::same_path(&target, exe)) {
+            match remove_shortcut(&link) {
+                Ok(()) => crate::viewer_log!("setup: removed per-user shortcut {}", link.display()),
+                Err(e) => crate::viewer_log!("setup: {e}"),
+            }
+        }
+    }
+}
+
+fn is_viewer_path(exe: &Path) -> bool {
+    exe.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case(EXE_NAME))
+}
+
+/// Starts at sign-in now, from the MSI's Autostart feature or the user's own entry.
+pub(super) fn autostart_on() -> bool {
+    (is_msi_viewer() && machine_signin()) || run_value_get(HKEY_CURRENT_USER).is_some() || startup_shortcut().is_some_and(|p| p.exists())
+}
+
+/// The user can turn start-at-sign-in on and off: everywhere except an MSI viewer whose
+/// Autostart feature is installed (the machine entry owns it; turning it off is the installer's job).
+pub(super) fn autostart_user_managed() -> bool {
+    !(is_msi_viewer() && machine_signin())
+}
+
+fn is_msi_viewer() -> bool {
+    msi_viewer().is_some_and(|msi| logic::same_path(&msi, &current_exe()))
+}
+
+/// Update the registry first, then remove a legacy Startup shortcut.
+pub(super) fn set_autostart(on: bool, exe: &Path) -> Result<(), String> {
+    if on {
+        let name = wide(logic::RUN_VALUE);
+        let v = wide(&logic::run_value(exe));
+        let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(name.as_ptr()), REG_SZ.0, Some(v.as_ptr().cast()), (v.len() * 2) as u32) };
+        if r != ERROR_SUCCESS {
+            return Err(format!("can't write the sign-in entry ({})", windows::core::Error::from(r.to_hresult())));
+        }
+    } else {
+        delete_user_run()?;
+    }
+    if let Some(path) = startup_shortcut() {
+        remove_shortcut(&path)?;
     }
     Ok(())
 }
@@ -241,26 +354,30 @@ pub(super) fn set_autostart(on: bool, exe: &Path) -> Result<(), String> {
 /// install.ps1's Startup shortcut) gets it, so sign-in opens without connecting. Only entries
 /// that start this exe: an older copy elsewhere wouldn't know the flag (`signin` has the rules).
 pub fn migrate_signin_entry() {
-    if deployed() {
-        return; // a per-machine install manages sign-in start itself
-    }
     let exe = current_exe();
-    if let Some(v) = run_value_get().and_then(|v| crate::signin::migrate_run_value(&v, &exe)) {
+    if is_msi_viewer() {
+        migrate_msi_signin(&exe);
+        return;
+    }
+    if deployed() {
+        return;
+    }
+    if let Some(v) = run_value_get(HKEY_CURRENT_USER).and_then(|v| crate::signin::migrate_run_value(&v, &exe)) {
         let name = wide(logic::RUN_VALUE);
         let w = wide(&v);
         let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(name.as_ptr()), REG_SZ.0, Some(w.as_ptr().cast()), (w.len() * 2) as u32) };
         if r == ERROR_SUCCESS {
-            eprintln!("setup: sign-in entry now opens Glide without connecting ({v})");
+            crate::viewer_log!("setup: sign-in entry now opens Glide without connecting ({v})");
         } else {
-            eprintln!("setup: can't update the sign-in entry ({})", windows::core::Error::from(r.to_hresult()));
+            crate::viewer_log!("setup: can't update the sign-in entry ({})", windows::core::Error::from(r.to_hresult()));
         }
     }
     let Some(lnk) = startup_shortcut().filter(|p| p.exists()) else { return };
     if let Some((target, args)) = read_shortcut(lnk.clone()) {
         if let Some(new_args) = crate::signin::migrate_shortcut_args(&target, &args, &exe) {
             match write_shortcut_with_args(lnk, target, new_args) {
-                Ok(()) => eprintln!("setup: Startup shortcut now opens Glide without connecting"),
-                Err(e) => eprintln!("setup: can't update the Startup shortcut: {e}"),
+                Ok(()) => crate::viewer_log!("setup: Startup shortcut now opens Glide without connecting"),
+                Err(e) => crate::viewer_log!("setup: can't update the Startup shortcut: {e}"),
             }
         }
     }
@@ -316,20 +433,26 @@ fn install(owner: Option<HWND>, exe: &Path, dir: &Path) -> Result<PathBuf, Strin
     std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let dest = dir.join(EXE_NAME);
     // The old exe can stay locked for a moment after its process exits.
-    let mut last = None;
-    for _ in 0..20 {
-        match std::fs::copy(exe, &dest) {
-            Ok(_) => {
-                last = None;
+    let staging = dir.join(format!("glide-client.exe.{}.new", std::process::id()));
+    let copy = || -> std::io::Result<()> {
+        use std::fs::File;
+        let mut input = File::open(exe)?;
+        let mut output = File::options().write(true).create_new(true).open(&staging)?;
+        let result = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+        drop(output);
+        result?;
+        let mut result = std::fs::rename(&staging, &dest);
+        for _ in 0..19 {
+            if result.is_ok() {
                 break;
             }
-            Err(e) => {
-                last = Some(e);
-                std::thread::sleep(Duration::from_millis(250));
-            }
+            std::thread::sleep(Duration::from_millis(250));
+            result = std::fs::rename(&staging, &dest);
         }
-    }
-    if let Some(e) = last {
+        result
+    };
+    if let Err(e) = copy() {
+        let _ = std::fs::remove_file(&staging);
         return Err(format!("can't copy to {}: {e}", dest.display()));
     }
     if let Some(src) = exe.parent() {
@@ -341,10 +464,10 @@ fn install(owner: Option<HWND>, exe: &Path, dir: &Path) -> Result<PathBuf, Strin
     }
     if let Some(lnk) = start_menu_shortcut() {
         if let Err(e) = write_shortcut(lnk, dest.clone()) {
-            eprintln!("setup: Start Menu shortcut: {e}");
+            crate::viewer_log!("setup: Start Menu shortcut: {e}");
         }
     }
-    eprintln!("setup: installed {} → {}", exe.display(), dest.display());
+    crate::viewer_log!("setup: installed {} → {}", exe.display(), dest.display());
     Ok(dest)
 }
 
@@ -355,7 +478,7 @@ fn fix_shortcut_arguments(exe: &Path) {
     if let Some((target, args)) = read_shortcut(lnk.clone()) {
         if !args.trim().is_empty() && logic::same_path(&target, exe) {
             if let Err(e) = write_shortcut(lnk, target) {
-                eprintln!("setup: can't update the Start Menu shortcut: {e}");
+                crate::viewer_log!("setup: can't update the Start Menu shortcut: {e}");
             }
         }
     }
@@ -369,10 +492,17 @@ pub(super) fn spawn(exe: &Path) -> Result<(), String> {
 pub(super) fn spawn_args(exe: &Path, args: &[String]) -> Result<(), String> {
     let mut c = std::process::Command::new(exe);
     c.args(args);
+    // Not our stderr: when it is the viewer log, the new viewer opens the log itself
+    // (timestamps, rotation) instead of writing raw lines into an inherited handle.
+    c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     if let Some(d) = exe.parent() {
         c.current_dir(d);
     }
     c.spawn().map(|_| ()).map_err(|e| format!("can't start {}: {e}", exe.display()))
+}
+
+pub fn show_config_warning(text: &str) {
+    message(None, text, MB_OK | MB_ICONWARNING);
 }
 
 pub(super) fn current_exe() -> PathBuf {
@@ -486,26 +616,29 @@ pub fn from_menu(hwnd: HWND) {
 }
 
 fn run_dialog(owner: Option<HWND>, init: Init) -> Option<Choice> {
-    let mut ctx = Ctx { init, choice: None, test_gen: 0, icons: Vec::new(), ts_probe: crate::tailscale::Probe::NotInstalled };
+    let mut ctx = Ctx {
+        init, choice: RefCell::new(None), test_gen: Cell::new(0), icons: RefCell::new(Vec::new()),
+        ts_probe: RefCell::new(crate::tailscale::Probe::NotInstalled), peer: Cell::new(None), firewall_gen: Cell::new(0),
+    };
     let r = unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
         DialogBoxParamW(Some(HINSTANCE(hinst.0)), PCWSTR(IDD_SETUP as usize as *const u16), owner, Some(dlg_proc), LPARAM(&mut ctx as *mut Ctx as isize))
     };
     unsafe {
-        for i in ctx.icons.drain(..) {
+        for i in ctx.icons.get_mut().drain(..) {
             let _ = DestroyIcon(i);
         }
     }
     if r == -1 {
-        eprintln!("setup dialog unavailable: {}", windows::core::Error::from_thread());
+        crate::viewer_log!("setup dialog unavailable: {}", windows::core::Error::from_thread());
         return None;
     }
-    ctx.choice
+    ctx.choice.into_inner()
 }
 
-unsafe fn ctx_of(h: HWND) -> Option<&'static mut Ctx> {
+unsafe fn ctx_of(h: HWND) -> Option<&'static Ctx> {
     let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Ctx;
-    p.as_mut()
+    p.as_ref()
 }
 
 unsafe fn set_text(h: HWND, id: i32, s: &str) {
@@ -561,14 +694,34 @@ fn powershell_path() -> PathBuf {
     sys.join(r"WindowsPowerShell\v1.0\powershell.exe")
 }
 
-fn run_firewall_check(exe: &Path) -> Option<FirewallStatus> {
+fn run_firewall_check(exe: &Path, port: u16) -> Option<FirewallStatus> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(powershell_path())
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &logic::ps_encode(&logic::firewall_check_script(&exe.to_string_lossy()))])
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(powershell_path())
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &logic::ps_encode(&logic::firewall_check_script(&exe.to_string_lossy(), port))])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    FirewallStatus::parse(&String::from_utf8_lossy(&out.stdout))
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let mut text = String::new();
+                child.stdout.take()?.take(1024).read_to_string(&mut text).ok()?;
+                return FirewallStatus::parse(&text);
+            }
+            Ok(Some(_)) => return None,
+            Ok(None) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 unsafe fn start_firewall_check(h: HWND, ctx: &Ctx) {
@@ -578,7 +731,10 @@ unsafe fn start_firewall_check(h: HWND, ctx: &Ctx) {
     set_text(h, IDC_SU_FW_STATUS, "Checking Windows Firewall…");
     let exe = firewall_exe(h, ctx);
     let hh = h.0 as isize;
-    std::thread::spawn(move || post_box(hh, WM_SU_FIREWALL, run_firewall_check(&exe)));
+    let port = ctx.init.port;
+    let generation = ctx.firewall_gen.get().wrapping_add(1);
+    ctx.firewall_gen.set(generation);
+    std::thread::spawn(move || post_box(hh, WM_SU_FIREWALL, (generation, run_firewall_check(&exe, port))));
 }
 
 /// The elevated step (UAC prompt), then a fresh check once it has finished.
@@ -586,7 +742,7 @@ unsafe fn allow_in_firewall(h: HWND, ctx: &Ctx) {
     let exe = firewall_exe(h, ctx);
     let params = wide(&format!(
         "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}",
-        logic::ps_encode(&logic::firewall_allow_script(&exe.to_string_lossy(), ctx.init.port))
+        logic::ps_encode(&logic::firewall_allow_script(&exe.to_string_lossy()))
     ));
     let ps = wide(&powershell_path().to_string_lossy());
     let mut sei = SHELLEXECUTEINFOW {
@@ -608,17 +764,20 @@ unsafe fn allow_in_firewall(h: HWND, ctx: &Ctx) {
     set_text(h, IDC_SU_FW_STATUS, "Updating Windows Firewall…");
     let proc = sei.hProcess.0 as isize;
     let hh = h.0 as isize;
+    let port = ctx.init.port;
+    let generation = ctx.firewall_gen.get().wrapping_add(1);
+    ctx.firewall_gen.set(generation);
     std::thread::spawn(move || {
         let p = HANDLE(proc as *mut _);
         if !p.is_invalid() {
             WaitForSingleObject(p, 60_000);
             let _ = CloseHandle(p);
         }
-        post_box(hh, WM_SU_FIREWALL, run_firewall_check(&exe));
+        post_box(hh, WM_SU_FIREWALL, (generation, run_firewall_check(&exe, port)));
     });
 }
 
-unsafe fn start_test(h: HWND, ctx: &mut Ctx) {
+unsafe fn start_test(h: HWND, ctx: &Ctx) {
     let addr = match logic::normalize_address(&get_text(h, IDC_SU_ADDR)) {
         Ok(a) => a,
         Err(e) => {
@@ -626,19 +785,19 @@ unsafe fn start_test(h: HWND, ctx: &mut Ctx) {
             return;
         }
     };
-    ctx.test_gen += 1;
-    let gen = ctx.test_gen;
+    let gen = ctx.test_gen.get().wrapping_add(1);
+    ctx.test_gen.set(gen);
     set_text(h, IDC_SU_TEST_RESULT, &format!("Trying {addr}…"));
     enable(h, IDC_SU_TEST, false);
     let hh = h.0 as isize;
     std::thread::spawn(move || {
-        let r = match logic::test_reachable(&addr, Duration::from_secs(3)) {
-            Ok(sa) => Ok(format!("The Mac answers on port {}. Click Connect.", sa.port())),
-            Err(e) => Err(format!(
-                "No answer from {addr} ({e}). The network may block PC → Mac connections: the Mac can still connect to this PC if you allow it below."
-            )),
+        let result = logic::test_reachable(&addr, Duration::from_secs(3));
+        let peer = result.as_ref().ok().copied();
+        let message = match result {
+            Ok(sa) => format!("The Mac answers on port {}. Click Connect.", sa.port()),
+            Err(e) => format!("No answer from {addr} ({e}). The network may block PC → Mac connections: the Mac can still connect to this PC if you allow it below."),
         };
-        post_box(hh, WM_SU_TESTED, (gen, r, addr));
+        post_box(hh, WM_SU_TESTED, (gen, message, peer));
     });
 }
 
@@ -652,17 +811,18 @@ unsafe fn start_tailscale_probe(h: HWND) {
 }
 
 unsafe fn update_this_pc(h: HWND, ctx: &Ctx) {
-    let addr = get_text(h, IDC_SU_ADDR);
-    let toward = logic::normalize_address(&addr).ok();
     let name = std::env::var("COMPUTERNAME").unwrap_or_default();
-    let lan_ip = logic::local_ipv4_toward(toward.as_deref());
-    let no_ts = crate::tailscale::Probe::NotInstalled;
-    let probe = if super::managed::lan_allowed() { &ctx.ts_probe } else { &no_ts };
-    let summary = crate::tailscale::format_this_pc_summary(probe, lan_ip, &name, None);
-    let text = if probe.status().is_some() || lan_ip.is_some() {
-        format!("This PC's address: {summary}. If the Mac can't be reached from here, enter it in Glide Host's setup window on the Mac.")
-    } else {
-        "This PC's address: not connected to a network.".into()
+    let lan_ip = logic::local_ipv4_toward(ctx.peer.get());
+    let text = {
+        let probe = ctx.ts_probe.borrow();
+        let no_ts = crate::tailscale::Probe::NotInstalled;
+        let probe = if super::managed::lan_allowed() { &*probe } else { &no_ts };
+        let summary = crate::tailscale::format_this_pc_summary(probe, lan_ip, &name, None);
+        if probe.status().is_some() || lan_ip.is_some() {
+            format!("This PC's address: {summary}. If the Mac can't be reached from here, enter it in Glide Host's setup window on the Mac.")
+        } else {
+            "This PC's address: not connected to a network.".into()
+        }
     };
     set_text(h, IDC_SU_THIS_PC, &text);
 }
@@ -677,7 +837,7 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     match msg {
         WM_INITDIALOG => {
             SetWindowLongPtrW(h, GWLP_USERDATA, lp.0);
-            let ctx = &mut *(lp.0 as *mut Ctx);
+            let ctx = &*(lp.0 as *const Ctx);
             let _ = SetWindowTextW(h, w!("Glide — Set up"));
             set_text(h, IDC_SU_ADDR, &ctx.init.addr);
             check(h, IDC_SU_ACCEPT, ctx.init.accept);
@@ -705,13 +865,10 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let dpi = GetDpiForWindow(h).max(96);
             let big = GetSystemMetricsForDpi(SM_CXICON, dpi);
             let small = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
-            if let (Some(ib), Some(is)) = (super::prompt::app_icon(big), super::prompt::app_icon(small)) {
-                SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ib.0 as isize)));
-                SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(is.0 as isize)));
+            if let Some(ib) = super::prompt::dialog_icons(h, big, small, &ctx.icons) {
                 if let Ok(ic) = GetDlgItem(Some(h), IDC_SU_ICON) {
                     SendMessageW(ic, STM_SETICON, Some(WPARAM(ib.0 as usize)), None);
                 }
-                ctx.icons.extend([ib, is]);
             }
             update_this_pc(h, ctx);
             start_tailscale_probe(h);
@@ -734,8 +891,8 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let _ = KillTimer(Some(h), HOOK_TIMER);
             if let Some(p) = crate::util::test_hook("GLIDE_SETUP_DUMP") {
                 match super::prompt::dump_window(h, &p) {
-                    Ok((w, hh)) => eprintln!("setup: dumped {w}x{hh} dialog to {p}"),
-                    Err(e) => eprintln!("setup: dump failed: {e}"),
+                    Ok((w, hh)) => crate::viewer_log!("setup: dumped {w}x{hh} dialog to {p}"),
+                    Err(e) => crate::viewer_log!("setup: dump failed: {e}"),
                 }
             }
             if let Some(a) = crate::util::test_hook("GLIDE_SETUP_ANSWER") {
@@ -749,27 +906,28 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             0
         }
         WM_SU_TESTED => {
-            let Some((gen, r, addr)) = super::uimsg::take::<(u64, Result<String, String>, String)>(h, WM_SU_TESTED) else { return 1 };
-            if let Some(ctx) = ctx_of(h) {
+            let Some((gen, message, peer)) = super::uimsg::take::<(u64, String, Option<std::net::SocketAddr>)>(h, WM_SU_TESTED) else { return 1 };
+            if let Some(ctx) = ctx_of(h).filter(|ctx| ctx.test_gen.get() == gen) {
+                ctx.peer.set(peer);
                 enable(h, IDC_SU_TEST, true);
-                let current = logic::normalize_address(&get_text(h, IDC_SU_ADDR)).ok();
-                if gen == ctx.test_gen && current.as_deref() == Some(addr.as_str()) {
-                    set_text(h, IDC_SU_TEST_RESULT, &r.unwrap_or_else(|e| e));
-                }
+                set_text(h, IDC_SU_TEST_RESULT, &message);
                 update_this_pc(h, ctx);
             }
             1
         }
         WM_SU_TAILSCALE => {
-            let probe = *Box::from_raw(lp.0 as *mut crate::tailscale::Probe);
+            let Some(probe) = super::uimsg::take::<crate::tailscale::Probe>(h, WM_SU_TAILSCALE) else { return 1 };
             if let Some(ctx) = ctx_of(h) {
-                ctx.ts_probe = probe;
+                ctx.ts_probe.replace(probe);
                 update_this_pc(h, ctx);
             }
             1
         }
         WM_SU_FIREWALL => {
-            let Some(st) = super::uimsg::take::<Option<FirewallStatus>>(h, WM_SU_FIREWALL) else { return 1 };
+            let Some((generation, st)) = super::uimsg::take::<(u64, Option<FirewallStatus>)>(h, WM_SU_FIREWALL) else { return 1 };
+            if !ctx_of(h).is_some_and(|ctx| ctx.firewall_gen.get() == generation) {
+                return 1;
+            }
             set_text(
                 h,
                 IDC_SU_FW_STATUS,
@@ -790,7 +948,9 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     1
                 }
                 IDC_SU_ADDR if code == EN_CHANGE => {
-                    // A result for the old text no longer applies.
+                    ctx.test_gen.set(ctx.test_gen.get().wrapping_add(1));
+                    ctx.peer.set(None);
+                    enable(h, IDC_SU_TEST, true);
                     set_text(h, IDC_SU_TEST_RESULT, "");
                     1
                 }
@@ -828,12 +988,12 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                             }
                         }
                     };
-                    ctx.choice = Some(Choice {
+                    ctx.choice.replace(Some(Choice {
                         host,
                         accept,
                         autostart: checked(h, IDC_SU_AUTOSTART),
                         install: ctx.init.offer_install && checked(h, IDC_SU_INSTALL),
-                    });
+                    }));
                     let _ = EndDialog(h, 1);
                     1
                 }

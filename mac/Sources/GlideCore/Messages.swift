@@ -251,7 +251,10 @@ public struct VideoConfig: Equatable {
 
     static func read(_ r: inout ByteReader) throws -> VideoConfig {
         let w = try r.u16(), h = try r.u16()
-        guard let c = Codec(rawValue: try r.u8()), let ch = Chroma(rawValue: try r.u8()) else { throw WireError.truncated }
+        let codec = try r.u8(), chroma = try r.u8()
+        guard let c = Codec(rawValue: codec), let ch = Chroma(rawValue: chroma) else {
+            throw WireError.malformed("unsupported video codec \(codec) or chroma \(chroma)")
+        }
         let color = try r.u8()
         return VideoConfig(width: w, height: h, codec: c, chroma: ch, color: color, scale: try r.f32())
     }
@@ -302,6 +305,14 @@ public struct LatencyReport: Equatable, Sendable {
                 scanoutUs: UInt32, totalUs: UInt32, groundTruthUs: UInt32) {
         self.samples = samples; self.flags = flags; self.hostUs = hostUs; self.networkUs = networkUs; self.queueUs = queueUs
         self.decodeUs = decodeUs; self.renderUs = renderUs; self.scanoutUs = scanoutUs; self.totalUs = totalUs; self.groundTruthUs = groundTruthUs
+    }
+
+    /// An all-unknown breakdown clears the host's last report. The sample count and flags are
+    /// metadata and do not carry timings.
+    public var hasTimingData: Bool {
+        hostUs != timingUnknown || networkUs != timingUnknown || queueUs != timingUnknown ||
+        decodeUs != timingUnknown || renderUs != timingUnknown || scanoutUs != timingUnknown ||
+        totalUs != timingUnknown || groundTruthUs != timingUnknown
     }
 
     /// One log line, e.g. `n=118 p50 ms: host 11.0 net 1.2 … total(glass) 21.6`.
@@ -404,7 +415,7 @@ public enum ClientMessage {
         }
     }
 
-    /// Largest |MouseWheel| delta accepted, in notches (PROTOCOL.md §3). Real viewers send a few.
+    /// Largest |MouseWheel| or |Scroll| delta accepted (PROTOCOL.md §3).
     public static let maxWheelNotches: Float = 10_000
     /// Largest |MouseMove| coordinate accepted (normalized 0..1; the host clamps what is in range).
     public static let maxMouseCoordinate: Float = 1_000
@@ -445,7 +456,7 @@ public enum ClientMessage {
                                                 renderUs: try r.u32(), scanoutUs: try r.u32(), totalUs: try r.u32(), groundTruthUs: try r.u32()))
         case 0x16: return .setDisplayPreference(mode: try r.u8())
         case 0x1A: return .selectDisplay(id: try r.u32())
-        case 0x17: return .scroll(precise: try r.u8() & 1 != 0, dx: try r.f32(), dy: try r.f32())
+        case 0x17: return .scroll(precise: try r.u8() & 1 != 0, dx: try inputF32(&r, limit: maxWheelNotches), dy: try inputF32(&r, limit: maxWheelNotches))
         case 0x18: return .mouseDelta(dx: Int16(bitPattern: try r.u16()), dy: Int16(bitPattern: try r.u16()))
         case 0x19:
             switch try r.u8() {
