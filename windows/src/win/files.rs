@@ -96,7 +96,7 @@ fn expand_env(s: &str) -> String {
 }
 
 /// Is this process elevated (UAC "Run as administrator")?
-pub fn elevated() -> bool {
+fn elevated() -> bool {
     use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     unsafe {

@@ -315,6 +315,27 @@ impl Drop for SlotLease {
     }
 }
 
+/// Started with "Run as administrator" while UAC is on (a full token with a linked limited one).
+/// With UAC off every process is elevated and there is no UIPI boundary to lose, so that case is
+/// left alone rather than silently failing to start at sign-in.
+#[cfg(windows)]
+fn run_as_administrator() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevationType, TokenElevationTypeFull, TOKEN_ELEVATION_TYPE, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return false;
+        }
+        let mut t = TOKEN_ELEVATION_TYPE::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(tok, TokenElevationType, Some(&mut t as *mut _ as *mut _), std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32, &mut len).is_ok();
+        let _ = CloseHandle(tok);
+        ok && t == TokenElevationTypeFull
+    }
+}
+
 /// How often a running session re-checks that its viewer is still authorized.
 const AUTHORIZATION_CHECK: Duration = Duration::from_secs(1);
 
@@ -412,7 +433,7 @@ fn main() -> ExitCode {
     // A network-facing host running as administrator would let paired Macs drive elevated
     // windows, past the UIPI boundary the non-elevated host relies on (docs/SECURITY).
     #[cfg(windows)]
-    if glide::win::files::elevated() {
+    if run_as_administrator() {
         if !args.allow_elevated {
             eprintln!("glide-host: running as administrator; start it as a normal user (or pass --allow-elevated to accept that paired Macs can control elevated windows)");
             return ExitCode::FAILURE;
