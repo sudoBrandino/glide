@@ -385,7 +385,12 @@ pub struct AgentHub(pub Arc<HostAgent>);
 impl HubHandler for AgentHub {
     fn frame(&self, f: ServerFrame, _link: &HubLink) {
         match f {
-            ServerFrame::Hello { settings, .. } | ServerFrame::Settings { settings } => self.0.apply_settings(settings),
+            ServerFrame::Hello { settings, .. } => self.0.apply_settings(settings),
+            // Keys the frame leaves out keep their current value (§6.4).
+            ServerFrame::Settings { settings: u } => match u.apply(Some(&self.0.settings())) {
+                Ok(s) => self.0.apply_settings(s),
+                Err(e) => log(&format!("cloud: settings frame ignored: {e}")),
+            },
             ServerFrame::SessionOffer(o) => {
                 // `frame` runs on the hub thread; the offer may wait for a person for 50 s.
                 let me = self.0.clone();

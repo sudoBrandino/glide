@@ -127,6 +127,23 @@ public struct OrgSettings: Codable, Equatable, Sendable {
     }
 }
 
+/// A hub `settings` frame (§6.4): the keys it carries replace the current ones; a key it leaves
+/// out keeps its current value (never the permissive §7 default: a partial frame must not turn
+/// LAN mode back on). With nothing known yet, the §7 defaults are the base.
+public struct OrgSettingsUpdate: Decodable, Equatable, Sendable {
+    public var fields: [String: JSONValue]
+    public init(_ fields: [String: JSONValue]) { self.fields = fields }
+    public init(from decoder: Decoder) throws { fields = try decoder.singleValueContainer().decode([String: JSONValue].self) }
+
+    /// The update over `base`; throws when a key has the wrong type (the frame is ignored).
+    public func applied(to base: OrgSettings?) throws -> OrgSettings {
+        let data = try JSONEncoder().encode(base ?? OrgSettings())
+        guard case var .object(o) = try JSONDecoder().decode(JSONValue.self, from: data) else { throw CloudError.decoding("settings") }
+        for (k, v) in fields { o[k] = v }
+        return try JSONDecoder().decode(OrgSettings.self, from: JSONEncoder().encode(JSONValue.object(o)))
+    }
+}
+
 // MARK: Shared objects
 
 public struct OrgRef: Codable, Equatable, Sendable {
@@ -472,7 +489,7 @@ public enum HubServerFrame: Equatable, Sendable {
     /// `session_id` is known.
     case invalidOffer(sessionId: String?, why: String)
     case sessionCancel(sessionId: String, reason: String)
-    case settings(OrgSettings)
+    case settings(OrgSettingsUpdate)
     case revoked(reason: String)
     case ping(t: JSONValue?)
     /// A type this client doesn't know (ignored).
@@ -486,7 +503,7 @@ public enum HubServerFrame: Equatable, Sendable {
     private struct HelloSettings: Decodable { let settings: OrgSettings? }
     private struct SessionIdProbe: Decodable { let session_id: String? }
     private struct Cancel: Decodable { let session_id: String; let reason: String? }
-    private struct Settings: Decodable { let settings: OrgSettings }
+    private struct Settings: Decodable { let settings: OrgSettingsUpdate }
     private struct Revoked: Decodable { let reason: String? }
     private struct Ping: Decodable { let t: JSONValue? }
 

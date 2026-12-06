@@ -280,9 +280,18 @@ func cloudWireTests() throws {
     check(try HubServerFrame.decode(#"{"type":"hello","device_id":"dev_1","settings":\#(setJSON),"server_time":"2026-11-25T10:00:00Z"}"#)
           == .hello(deviceId: "dev_1", settings: OrgSettings(), serverTime: "2026-11-25T10:00:00Z"), "hub: hello")
     check(try HubServerFrame.decode(#"{"type":"session_cancel","session_id":"ses_01","reason":"timeout"}"#) == .sessionCancel(sessionId: "ses_01", reason: "timeout"), "hub: session_cancel")
-    check(try HubServerFrame.decode(#"{"type":"settings","settings":{"lan_mode":false}}"#) == .settings(OrgSettings(lanMode: false)), "hub: settings")
+    if case let .settings(u) = try HubServerFrame.decode(#"{"type":"settings","settings":{"lan_mode":false}}"#) {
+        check(try u.applied(to: nil) == OrgSettings(lanMode: false), "hub: settings")
+        // A partial frame keeps the keys it leaves out (never the permissive defaults).
+        let partial = try OrgSettingsUpdate(["allow_local_pairing": .bool(false)]).applied(to: OrgSettings(lanMode: false, minAppVersion: "0.4.0"))
+        check(partial == OrgSettings(lanMode: false, allowLocalPairing: false, minAppVersion: "0.4.0"), "hub: a partial settings frame doesn't turn LAN back on")
+        check((try? OrgSettingsUpdate(["lan_mode": .string("yes")]).applied(to: nil)) == nil, "hub: a settings key of the wrong type -> frame ignored")
+    } else { check(false, "hub: settings") }
+    if case let .ping(t) = try HubServerFrame.decode(#"{"type":"ping","t":9007199254740993}"#) {
+        check(t.map { HubClientFrame.pong(t: $0).json.contains("9007199254740993") } == true, "hub: ping.t echoed exactly (integers above 2^53)")
+    } else { check(false, "hub: ping") }
     check(try HubServerFrame.decode(#"{"type":"revoked","reason":"device revoked"}"#) == .revoked(reason: "device revoked"), "hub: revoked")
-    check(try HubServerFrame.decode(#"{"type":"ping","t":1732550400123}"#) == .ping(t: .number(1732550400123)), "hub: ping")
+    check(try HubServerFrame.decode(#"{"type":"ping","t":1732550400123}"#) == .ping(t: .integer(1732550400123)), "hub: ping")
     check(try HubServerFrame.decode(#"{"type":"future_thing","x":1}"#) == .unknown("future_thing"), "hub: unknown frame type tolerated")
     check(HubClientFrame.sessionAnswer(sessionId: "ses_01", accept: true, reason: nil).json == #"{"accept":true,"session_id":"ses_01","type":"session_answer"}"#
           && HubClientFrame.sessionAnswer(sessionId: "ses_01", accept: false, reason: "declined").json == #"{"accept":false,"reason":"declined","session_id":"ses_01","type":"session_answer"}"#,

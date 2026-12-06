@@ -8,7 +8,8 @@ public enum HubEvent: Equatable, Sendable {
     /// An offer missing a security field (§6.7) whose `session_id` is known: decline with `policy`.
     case invalidOffer(sessionId: String, why: String)
     case cancel(sessionId: String, reason: String)
-    case settings(OrgSettings)
+    /// Merged over the current settings by the app (`OrgSettingsUpdate.applied(to:)`).
+    case settings(OrgSettingsUpdate)
     /// A `revoked` frame: the device is no longer enrolled. The client has stopped; the app wipes
     /// the enrollment and ends its managed sessions.
     case revoked(reason: String)

@@ -187,6 +187,26 @@ impl Default for Settings {
     }
 }
 
+/// A hub `settings` frame (§6.4): the keys it carries replace the current ones; a key it leaves
+/// out keeps its current value (never the permissive §7 default: a partial frame must not turn
+/// LAN mode back on). With nothing known yet, the §7 defaults are the base.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(transparent)]
+pub struct SettingsUpdate(pub serde_json::Map<String, serde_json::Value>);
+
+impl SettingsUpdate {
+    /// The update over `base`; an error when a key has the wrong type (the frame is ignored).
+    pub fn apply(&self, base: Option<&Settings>) -> Result<Settings, serde_json::Error> {
+        let mut v = serde_json::to_value(base.cloned().unwrap_or_default())?;
+        if let serde_json::Value::Object(m) = &mut v {
+            for (k, x) in &self.0 {
+                m.insert(k.clone(), x.clone());
+            }
+        }
+        serde_json::from_value(v)
+    }
+}
+
 // ------------------------------------------------------------------ permissions (§6.3)
 
 /// Direction of clipboard / file data, from the data's point of view (`to_host` = viewer → host).
@@ -576,7 +596,7 @@ pub enum ServerFrame {
         reason: String,
     },
     Settings {
-        settings: Settings,
+        settings: SettingsUpdate,
     },
     Revoked {
         #[serde(default, deserialize_with = "de_display")]
@@ -790,7 +810,19 @@ mod tests {
         let f: ServerFrame = serde_json::from_str(r#"{"type":"session_cancel","session_id":"ses_1","reason":"timeout"}"#).unwrap();
         assert_eq!(f, ServerFrame::SessionCancel { session_id: "ses_1".into(), reason: "timeout".into() });
         let f: ServerFrame = serde_json::from_str(r#"{"type":"settings","settings":{"allow_local_pairing":false}}"#).unwrap();
-        assert!(matches!(f, ServerFrame::Settings { ref settings } if !settings.allow_local_pairing));
+        match f {
+            ServerFrame::Settings { settings: u } => {
+                let s = u.apply(None).unwrap();
+                assert!(!s.allow_local_pairing && s.lan_mode, "nothing known: §7 defaults for the rest");
+                // A partial frame keeps the keys it leaves out (never the permissive defaults).
+                let cur = Settings { lan_mode: false, min_app_version: Some("0.4.0".into()), ..Settings::default() };
+                let s = u.apply(Some(&cur)).unwrap();
+                assert!(!s.lan_mode && !s.allow_local_pairing && s.min_app_version.as_deref() == Some("0.4.0"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let f: ServerFrame = serde_json::from_str(r#"{"type":"settings","settings":{"lan_mode":"yes"}}"#).unwrap();
+        assert!(matches!(f, ServerFrame::Settings { settings: ref u } if u.apply(None).is_err()), "wrong type: frame ignored");
         let f: ServerFrame = serde_json::from_str(r#"{"type":"revoked","reason":"admin"}"#).unwrap();
         assert_eq!(f, ServerFrame::Revoked { reason: "admin".into() });
         let f: ServerFrame = serde_json::from_str(r#"{"type":"ping","t":1732530000000}"#).unwrap();

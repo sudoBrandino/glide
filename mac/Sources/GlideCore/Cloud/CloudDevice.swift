@@ -284,8 +284,9 @@ public final class CloudDevice: @unchecked Sendable {
             setState(.enrolled(connected: true))
             refreshDevice()
             heartbeatIfDue()
-        case let .settings(s):
-            setSettings(s)
+        case let .settings(u):
+            // Keys the frame leaves out keep their current value (§6.4).
+            do { setSettings(try u.applied(to: status.settings)) } catch { log("cloud: settings frame ignored: \(error)") }
             onHubEvent(ev)
         case let .revoked(reason):
             revoked(reason)

@@ -5,6 +5,8 @@ import Foundation
 public enum JSONValue: Codable, Equatable, Sendable, CustomStringConvertible {
     case null
     case bool(Bool)
+    /// A whole number that fits in 64 bits, kept exactly (`ping.t` is echoed byte for byte).
+    case integer(Int64)
     case number(Double)
     case string(String)
     case array([JSONValue])
@@ -14,6 +16,7 @@ public enum JSONValue: Codable, Equatable, Sendable, CustomStringConvertible {
         let c = try decoder.singleValueContainer()
         if c.decodeNil() { self = .null }
         else if let b = try? c.decode(Bool.self) { self = .bool(b) }
+        else if let i = try? c.decode(Int64.self) { self = .integer(i) }
         else if let n = try? c.decode(Double.self) { self = .number(n) }
         else if let s = try? c.decode(String.self) { self = .string(s) }
         else if let a = try? c.decode([JSONValue].self) { self = .array(a) }
@@ -26,6 +29,7 @@ public enum JSONValue: Codable, Equatable, Sendable, CustomStringConvertible {
         switch self {
         case .null: try c.encodeNil()
         case let .bool(b): try c.encode(b)
+        case let .integer(i): try c.encode(i)
         case let .number(n):
             // Whole numbers go out without a fraction (`1732550400`, not `1732550400.0`).
             if n.rounded() == n, abs(n) < 9.0e15 { try c.encode(Int64(n)) } else { try c.encode(n) }
@@ -40,7 +44,7 @@ public enum JSONValue: Codable, Equatable, Sendable, CustomStringConvertible {
         return String(decoding: d, as: UTF8.self)
     }
 
-    public static func int<I: BinaryInteger>(_ v: I) -> JSONValue { .number(Double(v)) }
+    public static func int<I: BinaryInteger>(_ v: I) -> JSONValue { Int64(exactly: v).map { .integer($0) } ?? .number(Double(v)) }
 
     public subscript(key: String) -> JSONValue? {
         if case let .object(o) = self { return o[key] }
@@ -48,7 +52,13 @@ public enum JSONValue: Codable, Equatable, Sendable, CustomStringConvertible {
     }
 
     public var stringValue: String? { if case let .string(s) = self { return s }; return nil }
-    public var doubleValue: Double? { if case let .number(n) = self { return n }; return nil }
+    public var doubleValue: Double? {
+        switch self {
+        case let .number(n): return n
+        case let .integer(i): return Double(i)
+        default: return nil
+        }
+    }
 }
 
 public extension JSONEncoder {

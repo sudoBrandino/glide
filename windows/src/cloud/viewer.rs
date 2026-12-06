@@ -628,7 +628,12 @@ struct ViewerHub(Arc<ViewerAgent>);
 impl HubHandler for ViewerHub {
     fn frame(&self, f: ServerFrame, _link: &HubLink) {
         match f {
-            ServerFrame::Hello { settings, .. } | ServerFrame::Settings { settings } => self.0.apply_settings(settings),
+            ServerFrame::Hello { settings, .. } => self.0.apply_settings(settings),
+            // Keys the frame leaves out keep their current value (§6.4).
+            ServerFrame::Settings { settings: u } => match u.apply(self.0.settings().as_ref()) {
+                Ok(s) => self.0.apply_settings(s),
+                Err(e) => log(&format!("cloud: settings frame ignored: {e}")),
+            },
             _ => {}
         }
     }
