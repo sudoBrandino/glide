@@ -78,6 +78,8 @@ final class Session: @unchecked Sendable {
     /// LAN mode is on (org policy). A LAN connection is refused while it is off (backstop to the
     /// server's admission check).
     var lanAllowed: () -> Bool = { true }
+    /// A managed session is active or reserved: a LAN viewer is answered busy (ENTERPRISE.md §6.7).
+    var managedBusy: () -> Bool = { false }
     /// The live grants (ManagedHost's store).
     var grants = GrantStore()
     /// Client audit events of a managed session (§9).
@@ -248,6 +250,9 @@ final class Session: @unchecked Sendable {
             clientName = g.user.label
             log("session \(id): managed session \(g.sessionId): \(g.user.logLabel) on “\(g.viewerName)” (\(fp)); \(g.permissions.summary)")
             phase = .awaitHello
+        case .paired where managedBusy():
+            log("session \(id): “\(name)” (\(fp)) answered busy: a managed session is running")
+            refuseBusy()
         case .paired:
             phase = .awaitHello
         case .pair:
@@ -314,6 +319,20 @@ final class Session: @unchecked Sendable {
             pc.finished(sessionId: id, result: "failed declined on the PC")
             end()
         }
+    }
+
+    /// A paired LAN viewer while a managed session is active or reserved: AuthResult busy, closed
+    /// once flushed, not charged to the rate limiter (it did nothing wrong). Also usable from
+    /// `onAuthenticated` (the session then never starts streaming).
+    func refuseBusy() {
+        let run = { [self] in
+            guard phase != .rejected, !ended else { return }
+            phase = .rejected
+            channel.send(HostMessage.authResult(.busy).encoded) { [weak self] _ in
+                self?.channel.queue.async { self?.end() }
+            }
+        }
+        if DispatchQueue.getSpecific(key: Session.queueKey) == id { run() } else { channel.queue.async(execute: run) }
     }
 
     /// Sends AuthResult(code), closes once it is flushed, and counts the failure.
@@ -424,7 +443,7 @@ final class Session: @unchecked Sendable {
                 return
             }
             onAuthenticated?(self)
-            if ended { return }  // rejected by the server (e.g. paused)
+            if ended || phase == .rejected { return }  // rejected by the server (paused, busy)
             HostStatus.shared.sessionAuthed(id: id, name: name, endpoint: channel.connection.endpoint, viewW: viewW, viewH: viewH)
             if let g = grant { HostStatus.shared.managedSession(id: id, grant: g) }
             Power.wakeDisplay()

@@ -153,7 +153,8 @@ final class ManagedHost: @unchecked Sendable {
                 HostStatus.shared.update { $0.pendingApproval = nil }
                 log("cloud: session \(o.sessionId) \(accepted ? "accepted" : "declined") by the person at this Mac\(reason == "timeout" ? " (no answer in 50 s)" : "")")
                 // The grant's lifetime starts now, at acceptance (accept() → SessionGrant).
-                switch OfferDecision.afterPrompt(accepted: accepted, reason: reason, expiresAt: o.expiresAt, busy: self.isBusy) {
+                switch OfferDecision.afterPrompt(accepted: accepted, reason: reason, expiresAt: o.expiresAt, busy: self.isBusy,
+                                                 paused: self.server?.isPaused ?? true, updateRequired: self.policy.updateRequired) {
                 case .accept: self.accept(o)
                 case let .decline(why): self.answer(o, accept: false, reason: why)
                 case .prompt: self.answer(o, accept: false, reason: "declined")
@@ -172,6 +173,12 @@ final class ManagedHost: @unchecked Sendable {
               let g = SessionGrant(offer: o),
               let url = RelayEndpoint.url(o.relayURL, ticket: o.ticket, sessionId: o.sessionId, cloudURL: cloud) else {
             answer(o, accept: false, reason: "policy")
+            return
+        }
+        // The session slot is held for this session from now until it ends: a LAN viewer can't
+        // take it meanwhile, and a running LAN session means busy (ENTERPRISE.md §6.7).
+        guard server.sessions.reserveManaged() else {
+            answer(o, accept: false, reason: "busy")
             return
         }
         grants.add(g)
@@ -233,6 +240,8 @@ final class ManagedHost: @unchecked Sendable {
         guard let r = relays[sid], !r.finished else { return }
         r.finished = true
         relays[sid] = nil
+        r.bridge.close(detail ?? "finished")
+        server?.sessions.releaseManaged()
         device?.send(.sessionState(sessionId: sid, state: "ended", detail: detail))
     }
 
@@ -257,6 +266,7 @@ final class ManagedHost: @unchecked Sendable {
             r.session?.end()
             relays[sid] = nil
         }
+        server?.sessions.releaseManaged()
         for s in server?.sessions.all ?? [] where s.relaySessionId != nil { s.end() }
     }
 }

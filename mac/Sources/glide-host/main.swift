@@ -795,6 +795,7 @@ final class Server: @unchecked Sendable {
             return
         }
         s.lanAllowed = { [weak self] in self?.isLANAllowed ?? false }
+        s.managedBusy = { [weak self] in self?.sessions.managedBusy ?? false }
         // A paused host still answers the handshake preamble (status 2) so the viewer can say why.
         s.isPaused = { [weak self] in
             guard let self else { return true }
@@ -822,8 +823,15 @@ final class Server: @unchecked Sendable {
             if !LANGate.admits(relaySessionId: s.relaySessionId, lanAllowed: self.isLANAllowed) {
                 log("server: LAN mode is off; closing LAN session \(s.id)"); s.end(); return
             }
-            // Only now may the new viewer replace the active one.
-            let r = self.sessions.authenticated(s)
+            // Only now may the new viewer replace the active one, and never across managed and LAN
+            // sessions (ENTERPRISE.md §6.7): a managed session is never replaced by a LAN viewer,
+            // and never replaces a LAN session.
+            let r = self.sessions.authenticated(s, managed: s.relaySessionId != nil)
+            if r.refused {
+                log("server: session \(s.id) refused: busy with \(s.relaySessionId == nil ? "a managed" : "another") session")
+                if s.relaySessionId == nil { s.refuseBusy() } else { s.end() }
+                return
+            }
             if let old = r.replaced { log("server: session \(s.id) replaces session \(old.id)"); old.end() }
             onAuth?(s)
         }

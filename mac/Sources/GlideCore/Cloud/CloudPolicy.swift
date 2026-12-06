@@ -226,9 +226,13 @@ public enum OfferDecision: Equatable, Sendable {
     }
 
     /// After the prompt: accepted in time and still idle, else the decline reason.
-    public static func afterPrompt(accepted: Bool, reason: String, expiresAt: String?, busy: Bool, now: Date = Date()) -> OfferDecision {
+    public static func afterPrompt(accepted: Bool, reason: String, expiresAt: String?, busy: Bool,
+                                   paused: Bool = false, updateRequired: Bool = false, now: Date = Date()) -> OfferDecision {
         guard accepted else { return .decline(reason.isEmpty ? "declined" : reason) }
         if let exp = CloudTime.parse(expiresAt), exp <= now { return .decline("timeout") }
+        // Re-checked: the host may have paused, or the org raised its minimum, while asking.
+        if updateRequired { return .decline("policy") }
+        if paused { return .decline("declined") }
         if busy { return .decline("busy") }
         return .accept
     }

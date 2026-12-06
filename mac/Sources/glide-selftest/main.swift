@@ -113,6 +113,31 @@ func registryChecks() {
     check(!r.ended(a) && r.current === c, "registry: replaced session ending doesn't clear current")
     check(!r.authenticated(e).promoted, "registry: never-admitted session can't be promoted")
     check(r.ended(c) && r.current == nil, "registry: active session ending clears current")
+
+    // Managed sessions (ENTERPRISE.md §6.7 "busy"): never replaced, never replacing.
+    let m = SessionRegistry<S>(maxPending: 8, maxPendingPerSource: 8)
+    let lan1 = S(20), lan2 = S(21), relay = S(22), lan3 = S(23), relay2 = S(24)
+    m.admit(lan1, source: "a"); m.authenticated(lan1)
+    check(!m.reserveManaged() && !m.managedBusy, "registry: no managed reservation while a LAN session runs")
+    m.admit(relay2, source: "relay")
+    let rr = m.authenticated(relay2, managed: true)
+    check(rr.refused && !rr.promoted && m.current === lan1, "registry: a managed session never replaces a LAN session")
+    m.ended(lan1)
+    check(m.reserveManaged() && m.managedBusy && !m.reserveManaged(), "registry: one managed reservation")
+    m.admit(lan2, source: "b")
+    let rl = m.authenticated(lan2)
+    check(rl.refused && !rl.promoted && m.current == nil, "registry: a LAN viewer is refused while a managed session is reserved")
+    m.admit(relay, source: "relay")
+    check(m.authenticated(relay, managed: true).promoted && m.current === relay, "registry: the managed session takes the reserved slot")
+    m.admit(lan3, source: "c")
+    let rl3 = m.authenticated(lan3)
+    check(rl3.refused && rl3.replaced == nil && m.current === relay, "registry: a LAN viewer never replaces a managed session")
+    m.ended(relay)
+    check(m.managedBusy, "registry: still reserved until released")
+    m.releaseManaged()
+    check(!m.managedBusy, "registry: released")
+    m.admit(lan3, source: "c")
+    check(m.authenticated(lan3).promoted, "registry: LAN viewers get in again")
 }
 
 /// Clipboard sync (PROTOCOL.md §5): wire format, line endings, echo suppression.

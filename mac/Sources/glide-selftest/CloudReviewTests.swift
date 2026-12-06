@@ -207,6 +207,9 @@ func offerReviewTests() {
     check(OfferDecision.afterPrompt(accepted: false, reason: "declined", expiresAt: nil, busy: false) == .decline("declined")
           && OfferDecision.afterPrompt(accepted: false, reason: "timeout", expiresAt: nil, busy: false) == .decline("timeout"),
           "prompt: Decline -> declined, no answer in 50 s -> timeout")
+    check(OfferDecision.afterPrompt(accepted: true, reason: "", expiresAt: nil, busy: false, paused: true, now: now) == .decline("declined")
+          && OfferDecision.afterPrompt(accepted: true, reason: "", expiresAt: nil, busy: false, updateRequired: true, now: now) == .decline("policy"),
+          "prompt: paused or the org minimum raised while asking -> declined / policy")
 }
 
 func grantLifetimeTests() {
