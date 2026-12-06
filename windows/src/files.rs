@@ -442,7 +442,7 @@ fn rename_noreplace(_file: &File, from: &Path, to: &Path) -> io::Result<()> {
 const EXPLORER_ACTIVE_EXTENSIONS: &[&str] = &[
     "url", "lnk", "scf", "library-ms", "searchconnector-ms", "search-ms", "settingcontent-ms", "website", "appref-ms",
     // Theme files: Explorer's preview loads their wallpaper/cursor paths (CVE-2023-38146 class).
-    "theme", "themepack", "desktopthemepack",
+    "theme", "themepack", "deskthemepack", "msstyles",
 ];
 
 /// `name` as the Windows receiver saves it: `desktop.ini` and `EXPLORER_ACTIVE_EXTENSIONS` get
@@ -1759,7 +1759,7 @@ mod tests {
         for (sent, saved) in [("a.url", "a.url.txt"), ("Link.LNK", "Link.LNK.txt"), ("x.scf", "x.scf.txt"), ("y.library-ms", "y.library-ms.txt"),
                               ("z.searchConnector-ms", "z.searchConnector-ms.txt"), ("Desktop.ini", "Desktop.ini.txt"), ("notes.txt", "notes.txt"),
                               ("url", "url"), ("a.lnk.zip", "a.lnk.zip"), (".url", ".url.txt"), ("Dark.theme", "Dark.theme.txt"),
-                              ("x.themepack", "x.themepack.txt"), ("x.deskthemepack", "x.deskthemepack"), ("x.desktopthemepack", "x.desktopthemepack.txt"),
+                              ("x.themepack", "x.themepack.txt"), ("x.deskthemepack", "x.deskthemepack.txt"), ("x.msstyles", "x.msstyles.txt"),
                               ("s.search-ms", "s.search-ms.txt"), ("s.SettingContent-ms", "s.SettingContent-ms.txt"), ("w.website", "w.website.txt"),
                               ("a.appref-ms", "a.appref-ms.txt")] {
             assert_eq!(inert_name(sent), saved, "{sent}");
