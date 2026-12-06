@@ -155,6 +155,7 @@ func fuzzTests(vectorsDir docs: URL) {
     ]
     let client: [ClientMessage] = [
         .mouseMove(x: 0.25, y: 0.75), .mouseButton(button: 0, down: true), .mouseWheel(dx: 0, dy: 1),
+        .scroll(precise: true, dx: 1.25, dy: -0.5),
         .key(usage: 4, down: true), .releaseAll, .viewSize(w: 3840, h: 2160), .requestKeyframe,
         .setMode(mode: .hybrid, bitrateKbps: 0, maxFps: 60), .ping(clientTimeUs: 5), .audioEnable(false),
         .latencyEnable(flags: 1), .setDisplayPreference(mode: 3),
@@ -177,7 +178,7 @@ func fuzzTests(vectorsDir docs: URL) {
             if (try? ClientMessage.decode(c.encoded)) == nil { reencodeOK = false; print("    client re-encode failed: \(m.hex)") }
             switch c {
             case let .mouseMove(x, y): if !x.isFinite || !y.isFinite { reencodeOK = false }
-            case let .mouseWheel(dx, dy):
+            case let .mouseWheel(dx, dy), let .scroll(_, dx, dy):
                 if !dx.isFinite || !dy.isFinite || abs(dx) > ClientMessage.maxWheelNotches || abs(dy) > ClientMessage.maxWheelNotches { reencodeOK = false }
             case let .file(.offer(id, total, files)):
                 if case let .success(rel) = FileOffers.validate(id: id, total: total, files: files, limits: limits, fromHost: false) {

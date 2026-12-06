@@ -251,11 +251,6 @@ final class VideoEncoder {
 
 @inline(__always) func CACurrentMediaTimeCompat() -> Double { Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9 }
 
-func log(_ s: String) {
-    let ts = String(format: "%.3f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000))
-    FileHandle.standardError.write(Data("[\(ts)] \(s)\n".utf8))
-}
-
 /// A flag that can be claimed once, from any thread.
 final class OnceFlag: @unchecked Sendable {
     private let lock = NSLock()

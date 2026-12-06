@@ -119,7 +119,7 @@ public struct HostConfig: Codable, Equatable {
         var c = HostConfig(salt: salt, password: password, pairedViewers: pairedViewers, setupVersion: setupVersion)
         if let d = display, d.restore != nil || d.restoreDisplay != nil || d.restoreIdentity != nil || d.restoreFromMirror != nil {
             c.display = DisplaySettings(restore: d.restore, restoreDisplay: d.restoreDisplay, restoreIdentity: d.restoreIdentity,
-                                        restoreFromMirror: d.restoreFromMirror)
+                                        restoreFromMirror: d.restoreFromMirror, restoreBootSession: d.restoreBootSession)
         }
         return c
     }

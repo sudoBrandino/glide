@@ -12,10 +12,36 @@ struct InputVectors: Decodable {
 
 func inputTests(vectorsDir: URL) throws {
     try inputWireTests(vectorsDir: vectorsDir)
+    wireLimitTests()
     pointerMappingTests()
     clickCounterTests()
     scrollConverterTests()
     keymapTests()
+}
+
+private func wireLimitTests() {
+    let limit = ClientMessage.maxWheelNotches
+    let edge = ClientMessage.scroll(precise: true, dx: limit, dy: -limit).encoded
+    check((try? ClientMessage.decode(edge))?.encoded == edge, "Scroll accepts signed deltas at the limit")
+    for value in [Float.nan, .infinity, -.infinity, limit.nextUp, -limit.nextUp, .greatestFiniteMagnitude] {
+        let x = ClientMessage.scroll(precise: false, dx: value, dy: 0).encoded
+        let y = ClientMessage.scroll(precise: true, dx: 0, dy: value).encoded
+        check((try? ClientMessage.decode(x)) == nil && (try? ClientMessage.decode(y)) == nil, "Scroll rejects \(value) on either axis")
+    }
+    check(SetModeLimits.clamp(bitrateKbps: .max, maxFps: .max, hostFps: 300, currentFps: 60) == (250_000, 240),
+          "SetMode clamps excessive bitrate and refresh")
+    check(SetModeLimits.clamp(bitrateKbps: 1, maxFps: 1, hostFps: 60, currentFps: 60) == (1_000, 10),
+          "SetMode clamps tiny bitrate and refresh")
+    check(SetModeLimits.clamp(bitrateKbps: 24_000, maxFps: 120, hostFps: 60, currentFps: 30) == (24_000, 60),
+          "SetMode respects the host refresh cap")
+    check(SetModeLimits.clamp(bitrateKbps: 0, maxFps: 0, hostFps: 60, currentFps: 48) == (0, 48),
+          "SetMode preserves auto bitrate and keeps the current refresh when requested")
+
+    let prefix = String(repeating: "x", count: Int(UInt16.max) - 1)
+    var writer = ByteWriter()
+    writer.str(prefix + "€")
+    var reader = ByteReader(writer.data)
+    check((try? reader.str()) == prefix && reader.remaining == 0, "wire strings truncate without splitting UTF-8")
 }
 
 private func inputWireTests(vectorsDir: URL) throws {
