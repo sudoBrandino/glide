@@ -566,7 +566,9 @@ struct PairingSlotGuard<'a> {
 
 impl Drop for PairingSlotGuard<'_> {
     fn drop(&mut self) {
-        self.window.release(self.id, self.paired);
+        if self.window.release(self.id, self.paired) {
+            super::log(&format!("pairing: {} failed or declined pairings; pairing closed until Pair New Mac… opens it again", super::trust::MAX_FAILED_PAIRINGS));
+        }
     }
 }
 

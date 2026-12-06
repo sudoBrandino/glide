@@ -22,6 +22,10 @@ pub const IDENTITY_ENTROPY: &[u8] = b"glide windows host identity key v2";
 pub const PAIRING_WINDOW: Duration = Duration::from_secs(120);
 /// How long one pairing may wait for both confirmations (then AuthResult 4).
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+/// Failed or declined pairings that close the pairing window (the user reopens it from the tray).
+/// Without a limit, anyone on the LAN could keep claiming the slot (and raising the prompt) for
+/// the whole window while the real Mac gets "busy".
+pub const MAX_FAILED_PAIRINGS: u32 = 3;
 
 /// `%APPDATA%\Glide` (or `GLIDE_CONFIG_DIR`). Elsewhere `$HOME/.config/glide`.
 pub fn config_dir() -> Option<PathBuf> {
@@ -53,8 +57,18 @@ pub fn iso8601(t: SystemTime) -> String {
 }
 
 /// Display name for a viewer: control characters removed, trimmed, at most 40 characters.
+/// Unicode format characters (category Cf): bidi controls, zero-width characters and the like,
+/// which can reorder or hide parts of a name shown in a prompt.
+fn is_format_char(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
+        | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+}
+
 pub fn display_name(raw: &str) -> String {
-    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let clean: String = raw.chars().filter(|&c| !c.is_control() && !is_format_char(c)).collect();
     let clean = clean.trim();
     let s = if clean.is_empty() { "unnamed viewer" } else { clean };
     if s.chars().count() > 40 {
@@ -294,11 +308,15 @@ pub struct PairingWindow {
 struct WindowState {
     until: Option<Instant>,
     holder: Option<u64>,
+    /// Failed pairings since the window was opened.
+    failures: u32,
 }
 
 impl PairingWindow {
     pub fn open(&self, now: Instant, duration: Duration) {
-        self.inner.lock().unwrap().until = Some(now + duration);
+        let mut g = self.inner.lock().unwrap();
+        g.until = Some(now + duration);
+        g.failures = 0;
     }
     pub fn close(&self) {
         self.inner.lock().unwrap().until = None;
@@ -324,16 +342,24 @@ impl PairingWindow {
         Claim::Granted
     }
     /// Connection `id` finished pairing. Success closes the window (one viewer per opening); a
-    /// failure leaves it open for another try.
-    pub fn release(&self, id: u64, paired: bool) {
+    /// failure leaves it open for another try, up to `MAX_FAILED_PAIRINGS`. Returns true when
+    /// this release closed the window because of failures.
+    pub fn release(&self, id: u64, paired: bool) -> bool {
         let mut g = self.inner.lock().unwrap();
         if g.holder != Some(id) {
-            return;
+            return false;
         }
         g.holder = None;
         if paired {
             g.until = None;
+            return false;
         }
+        g.failures += 1;
+        if g.failures >= MAX_FAILED_PAIRINGS && g.until.is_some() {
+            g.until = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -421,6 +447,9 @@ mod tests {
     fn display_names() {
         assert_eq!(display_name("  MacBook\u{7}  "), "MacBook");
         assert_eq!(display_name("\n"), "unnamed viewer");
+        // Bidi overrides, isolates and zero-width characters can't disguise the name.
+        assert_eq!(display_name("Mac\u{202E}koob\u{200B}\u{2066}\u{FEFF}"), "Mackoob");
+        assert_eq!(display_name("\u{200F}\u{061C}"), "unnamed viewer");
         let long = "x".repeat(50);
         assert_eq!(display_name(&long).chars().count(), 40);
         assert!(display_name(&long).ends_with('…'));
@@ -547,6 +576,25 @@ mod tests {
         assert_eq!(w.claim(3, t0 + Duration::from_secs(2)), Claim::Closed);
         w.close();
         assert_eq!(w.remaining(t0), None);
+    }
+
+    #[test]
+    fn repeated_failed_pairings_close_the_window() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        for id in 1..MAX_FAILED_PAIRINGS as u64 {
+            assert_eq!(w.claim(id, t0), Claim::Granted);
+            assert!(!w.release(id, false), "failure {id} leaves it open");
+        }
+        assert_eq!(w.claim(99, t0), Claim::Granted);
+        assert!(w.release(99, false), "the last allowed failure closes it");
+        assert_eq!(w.claim(100, t0), Claim::Closed);
+        // Reopening (tray) starts the count again.
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(101, t0), Claim::Granted);
+        assert!(!w.release(101, false));
+        assert!(w.is_open(t0));
     }
 
     #[test]
