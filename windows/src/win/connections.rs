@@ -98,6 +98,10 @@ pub(super) fn restart(hwnd: HWND) {
     }
 }
 
+fn unpair_not_saved(e: &std::io::Error) -> String {
+    format!("The pairing was forgotten for now, but Glide couldn't save that, so it comes back the next time Glide starts.\n\n{e}")
+}
+
 fn error_box(owner: Option<HWND>, text: &str) {
     let t: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -649,7 +653,9 @@ unsafe fn do_unpair(h: HWND, ctx: &Ctx) {
             return;
         }
         let mut removed = false;
-        super::app::update_store(|c| removed = c.pinned_hosts.remove(&key).is_some());
+        if let Err(e) = super::app::try_update_store(|c| removed = c.pinned_hosts.remove(&key).is_some()) {
+            error_box(Some(h), &unpair_not_saved(&e));
+        }
         if removed && key == super::app::running_pin_target() {
             ctx.restart.set(true);
         }
@@ -664,7 +670,9 @@ unsafe fn do_unpair(h: HWND, ctx: &Ctx) {
         return;
     }
     let mut any = false;
-    super::app::update_store(|c| any = logic::unpair(c, &r.id));
+    if let Err(e) = super::app::try_update_store(|c| any = logic::unpair(c, &r.id)) {
+        error_box(Some(h), &unpair_not_saved(&e));
+    }
     if any && r.active {
         // The running session holds the old pin; a fresh viewer pairs cleanly.
         ctx.restart.set(true);

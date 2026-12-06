@@ -487,8 +487,12 @@ fn main() -> ExitCode {
     let pin_fallback = config::pin_fallback(&target).filter(|_| glide::connections::use_pin_fallback(&store.config, &pin_target));
     if args.forget_host {
         match store.forget_host(&pin_target) {
-            Some(p) => eprintln!("forgot host key {} for {pin_target} ({})", p.key, p.name),
-            None => eprintln!("no host key pinned for {pin_target}"),
+            Ok(Some(p)) => eprintln!("forgot host key {} for {pin_target} ({})", p.key, p.name),
+            Ok(None) => eprintln!("no host key pinned for {pin_target}"),
+            Err(e) => {
+                eprintln!("error: could not save config, so the host key for {pin_target} is still pinned: {e}");
+                return ExitCode::from(1);
+            }
         }
         return ExitCode::SUCCESS;
     }

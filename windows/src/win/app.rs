@@ -409,6 +409,11 @@ pub(super) fn update_store(f: impl FnOnce(&mut config::Config)) {
     ui().store.lock().unwrap().update(f);
 }
 
+/// `update_store` for changes the user must hear about when they can't be saved (unpairing).
+pub(super) fn try_update_store(f: impl FnOnce(&mut config::Config)) -> std::io::Result<()> {
+    ui().store.lock().unwrap().try_update(f)
+}
+
 /// This viewer's key fingerprint (Settings → Network & security).
 static VIEWER_FINGERPRINT: OnceLock<String> = OnceLock::new();
 
@@ -2733,10 +2738,25 @@ fn forget_host(hwnd: HWND) {
     if r != IDYES {
         return;
     }
-    let had = ui().store.lock().unwrap().forget_host(&target);
+    let mut saved = ui().store.lock().unwrap().forget_host(&target);
     if let Some(fb) = ui().shared.pin_fallback.as_deref() {
-        let _ = ui().store.lock().unwrap().forget_host(fb);
+        let r = ui().store.lock().unwrap().forget_host(fb);
+        if saved.is_ok() {
+            if let Err(e) = r {
+                saved = Err(e);
+            }
+        }
     }
+    let had = match saved {
+        Ok(had) => had,
+        Err(e) => {
+            crate::viewer_log!("warning: unpair of {target} not saved: {e}");
+            let msg = format!("Glide stopped trusting “{name}” for now, but couldn't save that, so it will be trusted again the next time Glide starts.\n\n{e}");
+            let w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe { MessageBoxW(Some(hwnd), PCWSTR(w.as_ptr()), w!("Glide — Forget host"), MB_OK | MB_ICONWARNING) };
+            None
+        }
+    };
     if ui().shared.listening {
         let mut old = Vec::new();
         ui().store.lock().unwrap().update(|c| old = std::mem::take(&mut c.allowed_peers));

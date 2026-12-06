@@ -584,11 +584,13 @@ impl Store {
         Ok(())
     }
 
-    /// Unpair: forget the host key pinned for `target`. Returns the removed pin.
-    pub fn forget_host(&mut self, target: &str) -> Option<PinnedHost> {
+    /// Unpair: forget the host key pinned for `target`. Returns the removed pin. Err when the
+    /// removal couldn't be saved: this process no longer trusts the key, but the file still
+    /// does, so a later viewer would (callers must say so instead of reporting success).
+    pub fn forget_host(&mut self, target: &str) -> io::Result<Option<PinnedHost>> {
         let mut had = None;
-        self.update(|c| had = c.pinned_hosts.remove(target));
-        had
+        self.try_update(|c| had = c.pinned_hosts.remove(target))?;
+        Ok(had)
     }
 
     /// Apply `f`; save if the config changed. Keep in-memory settings if a write fails.
@@ -598,7 +600,8 @@ impl Store {
         }
     }
 
-    fn try_update(&mut self, f: impl FnOnce(&mut Config)) -> io::Result<()> {
+    /// `update` that reports a failed save (the change stays in memory either way).
+    pub fn try_update(&mut self, f: impl FnOnce(&mut Config)) -> io::Result<()> {
         let before = self.config.clone();
         f(&mut self.config);
         if self.config == before {
