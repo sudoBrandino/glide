@@ -116,6 +116,7 @@ cat > "$SYSAPP/Contents/MacOS/glide-host" <<STUB
 #!/bin/sh
 case "\$*" in
   "--login-item status") echo "login-item=on" ;;
+  "--login-item unregister") echo "usage: glide-host (a build before 0.5)"; exit 2 ;;
   "--login-item off") echo off >> "$T/login-item.log"; echo "login-item=off" ;;
 esac
 STUB

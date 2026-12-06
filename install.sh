@@ -134,6 +134,11 @@ system_agent() {
 
 agent_loaded() { launchctl print "gui/$(id -u)/$1" >/dev/null 2>&1; }
 agent_pid() { launchctl print "gui/$(id -u)/$1" 2>/dev/null | awk '$1 == "pid" { print $3; exit }'; }
+# The plist launchd loaded the job LABEL from, if it is loaded.
+agent_path() { { launchctl print "gui/$(id -u)/$1" 2>/dev/null || true; } | sed -n 's/^[[:space:]]*path = //p' | head -n 1; }
+
+# A path as a literal pkill/grep -E pattern.
+regex_escape() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
 
 stop_agent() { # stop_agent LABEL: unload and wait, since bootout is asynchronous
   local label="$1" i
@@ -312,12 +317,24 @@ existing_app() {
 
 # Is APP registered as a login item (Start at Login in its setup window, SMAppService)? That job
 # has the bundle id as its launchd label, like the LaunchAgent this script writes. Hosts before
-# 0.3 have no --login-item (they print their usage instead): never a login item.
+# 0.3 have no --login-item (they print their usage instead): never a login item. Hosts from 0.5
+# report the app's own registration on a second line (app-login-item=), also while this
+# script's LaunchAgent exists (then the first line says onViaScript).
 login_item_on() {
   local out=""
   [[ -x "$1/Contents/MacOS/glide-host" ]] || return 1
   out="$("$1/Contents/MacOS/glide-host" --login-item status 2>/dev/null || true)"
-  grep -qxE 'login-item=(on|needsApproval)' <<<"$out"
+  grep -qxE 'login-item=(on|needsApproval)|app-login-item=(enabled|requiresApproval)' <<<"$out"
+}
+
+# Unregisters APP's own login item, leaving this script's LaunchAgent alone (`unregister`, 0.5 and
+# later; earlier hosts only know `off`, which is the same for them). Prints the host's error.
+login_item_unregister() {
+  local bin="$1/Contents/MacOS/glide-host" out=""
+  out="$("$bin" --login-item unregister 2>&1)" && return 0
+  if grep -q '^usage:' <<<"$out"; then out="$("$bin" --login-item off 2>&1)" && return 0; fi
+  printf '%s' "$out" | grep -v '^login-item=\|^app-login-item=' | head -n 3
+  return 1
 }
 
 # Fills LABEL, NEW_VERSION, APP, PLIST from the app to install.
@@ -408,7 +425,7 @@ migrate_legacy_agent() {
 
 install_files() {
   step "Installing"
-  local label_x="" app_x="" home_x="" parent="" a="" seen=":"
+  local label_x="" app_x="" home_x="" parent="" a="" seen=":" err="" l=""
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
   if [[ $IN_PLACE != 1 ]]; then
     # Copy next to the destination first, then swap it in with two renames: a copy that fails
@@ -428,13 +445,31 @@ install_files() {
     seen="$seen$a:"
     if login_item_on "$a"; then
       info "$a starts at login as a login item (Start at Login in its setup window)."
-      "$a/Contents/MacOS/glide-host" --login-item off >/dev/null 2>&1 \
-        || die "could not turn that login item off. Turn off Start at Login in Glide Host's setup window, then run this again."
-      ok "removed the login item: the LaunchAgent below starts the host instead"
+      if err="$(login_item_unregister "$a")"; then
+        ok "removed the login item: the LaunchAgent below starts the host instead"
+      elif [[ -f "$PLIST" ]]; then
+        # macOS can count this script's own LaunchAgent (same label) as the app's login item and
+        # then refuses to unregister it ("Requestor lacks required entitlement"). Starting the
+        # host below replaces whatever runs under the label.
+        info "${D}macOS reports the existing LaunchAgent as its login item (${err:-no details}); it is replaced below.${N}"
+      else
+        warn "could not turn that login item off: ${err:-no details}"
+        warn "If Glide Host starts twice at login, turn off Start at Login in its setup window."
+      fi
     fi
     if [[ "$a" != "$APP" && -d "$a" ]]; then
       warn "another copy is at $a; it doesn't start at login. Delete it if you don't use it."
     fi
+  done
+  # An earlier release's own login item (its old bundle id, KeepAlive) can't be unregistered by
+  # this build, but it must not restart the old host meanwhile; its privacy grants no longer apply.
+  # (Only for the real bundle id: the earlier ids are its predecessors, not a test build's.)
+  for l in $LEGACY_LABELS; do
+    if [[ "$LABEL" != "$DEFAULT_LABEL" || "$l" == "$LABEL" ]] || ! agent_loaded "$l"; then continue; fi
+    stop_agent "$l"
+    tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || true
+    tccutil reset Accessibility "$l" >/dev/null 2>&1 || true
+    ok "stopped $l (the earlier bundle id)"
   done
   stop_agent "$LABEL"
   if [[ $IN_PLACE != 1 ]]; then
@@ -505,7 +540,7 @@ perm_request() { # background `glide-host --request-permissions`: shows the macO
 
 perm_stop() {
   [[ -n "$PERM_PID" ]] || return 0
-  pkill -f "$APP/Contents/MacOS/glide-host --request-permissions" 2>/dev/null || true
+  pkill -f "^$(regex_escape "$APP")/Contents/MacOS/glide-host --request-permissions" 2>/dev/null || true
   wait "$PERM_PID" 2>/dev/null || true
   PERM_PID=""
 }
@@ -642,21 +677,34 @@ connection() {
 HOST_STARTED=0
 start_host() {
   step "Starting Glide Host"
-  local i="" sock=""
+  local i="" sock="" err="" loaded_from=""
   sock="$(config_dir)/control.sock"
   # "Quit & Reopen" in the Screen Recording prompt starts a host outside launchd, and only one
   # host may run.
-  pkill -f "^$(printf '%s' "$APP" | sed 's/[][\.*^$+?(){}|]/\\&/g')/Contents/MacOS/glide-host\$" 2>/dev/null || true
+  pkill -f "^$(regex_escape "$APP")/Contents/MacOS/glide-host\$" 2>/dev/null || true
+  # The app's own login item has this same label. One registered since the install step (an
+  # earlier build opened by hand re-registers it) would be loaded already, and launchd refuses a
+  # second job under the label.
+  if login_item_on "$APP"; then login_item_unregister "$APP" >/dev/null || true; fi
   for i in 1 2 3 4 5; do
-    launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break
-    if [[ $i == 5 ]]; then
-      # For example over SSH, with nobody logged in at the Mac: it starts at the next login.
-      warn "could not start it now (launchctl bootstrap failed); it starts at your next login"
-      return 0
-    fi
-    sleep 1
+    # Whatever runs under the label now goes first: a KeepAlive job only stops with bootout
+    # (pkill just makes launchd start it again).
+    stop_agent "$LABEL"
+    if err="$(launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>&1)"; then HOST_STARTED=1; break; fi
+    # launchd loaded this very plist meanwhile: it runs.
+    loaded_from="$(agent_path "$LABEL")"
+    if [[ -n "$loaded_from" && "$loaded_from" == "$PLIST" ]]; then HOST_STARTED=1; break; fi
+    # Right after a bootout, launchd often refuses with error 5 (Input/output error) and accepts
+    # the same bootstrap a moment later.
+    sleep "$i"
   done
-  HOST_STARTED=1
+  if [[ $HOST_STARTED != 1 ]]; then
+    warn "could not start it now. launchctl bootstrap said: ${err:-nothing}"
+    [[ -n "$loaded_from" ]] && warn "another job with the label $LABEL is loaded from $loaded_from"
+    # For example over SSH, with nobody logged in at the Mac.
+    warn "It starts at your next login. To start it now: launchctl bootstrap gui/$(id -u) \"$PLIST\""
+    return 0
+  fi
   for i in $(seq 1 50); do [[ -S "$sock" ]] && break; sleep 0.2; done
   if [[ -S "$sock" ]]; then
     ok "running (pid $(agent_pid "$LABEL")); the Glide icon is in the menu bar"
@@ -668,7 +716,7 @@ start_host() {
 pairing() {
   local bin="$APP/Contents/MacOS/glide-host"
   step "Pair the PC"
-  if "$bin" --paired 2>/dev/null | grep -qv '^No paired viewers'; then
+  if grep -qv '^No paired viewers' < <("$bin" --paired 2>/dev/null); then
     ok "already paired:"
     "$bin" --paired 2>/dev/null | sed 's/^/      /'
     confirm "Pair another viewer now?" n || return 0

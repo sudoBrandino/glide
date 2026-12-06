@@ -26,6 +26,11 @@ gui_uids() {
 
 home_of() { dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null | awk 'NR == 1 { print $2 }'; }
 
+# Deletes paths in a user's home as that user, never as root: a user who replaced a folder on the
+# way (~/Library/Application Support, ~/Library/LaunchAgents) with a symlink can then only delete
+# what they could delete anyway, not another user's or the system's files.
+rm_as() { local user="$1"; shift; sudo -n -u "$user" /bin/rm -rf -- "$@" </dev/null; }
+
 main() {
   local purge=0 keep_viewer=0 a=""
   for a in "$@"; do
@@ -39,35 +44,48 @@ main() {
   [[ "$(id -u)" == 0 ]] || { echo "run this with sudo (it changes every user's setup)" >&2; exit 1; }
 
   local uid="" l="" user="" home="" f="" id=""
+  # The system-wide agent goes first: while it exists, hosts before 0.5 refuse to turn their
+  # login item off (below). Its job is stopped with the others.
+  for f in /Library/LaunchAgents/*.glide.host.plist; do
+    [[ -e "$f" || -L "$f" ]] || continue
+    rm -f "$f" && say "removed the system-wide LaunchAgent $f"
+  done
   # Running hosts and viewers, and their launchd jobs (system-wide agent, install.sh's agents and
   # the app's login item share the label).
   for uid in $(gui_uids); do
     user="$(id -un "$uid" 2>/dev/null)" || continue
     if [[ -x "$APPS_DIR/Glide Host.app/Contents/MacOS/glide-host" ]]; then
       launchctl asuser "$uid" sudo -u "$user" "$APPS_DIR/Glide Host.app/Contents/MacOS/glide-host" \
-        --login-item off >/dev/null 2>&1 || true
+        --login-item off >/dev/null 2>&1 && say "turned off the login item for $user"
     fi
     for l in $LABELS; do launchctl bootout "gui/$uid/$l" 2>/dev/null && say "stopped $l for $user"; done
   done
 
-  rm -f /Library/LaunchAgents/*.glide.host.plist && say "removed the system-wide LaunchAgent"
   while read -r user uid; do
     [[ "$uid" -ge 500 ]] 2>/dev/null || continue
     home="$(home_of "$user")"
     [[ -n "$home" && -d "$home" ]] || continue
     for f in "$home/Library/LaunchAgents/"*.glide.host.plist; do
-      [[ -e "$f" ]] && rm -f "$f" && say "removed $f"
+      [[ -e "$f" || -L "$f" ]] || continue
+      rm_as "$user" "$f" && say "removed $f"
     done
     if [[ $purge == 1 ]]; then
-      rm -rf "$home/Library/Application Support/Glide" "$home/Library/Logs/glide-host.log"
-      say "removed $user's Glide settings, keys, pairings and log"
+      if rm_as "$user" "$home/Library/Application Support/Glide" "$home/Library/Logs/glide-host.log"; then
+        say "removed $user's Glide settings, keys, pairings and log"
+      else
+        say "could not remove all of $user's Glide settings"
+      fi
     fi
   done < <(dscl . -list /Users UniqueID 2>/dev/null)
 
-  rm -rf "$APPS_DIR/Glide Host.app" && say "removed $APPS_DIR/Glide Host.app"
+  if [[ -e "$APPS_DIR/Glide Host.app" ]]; then
+    rm -rf "$APPS_DIR/Glide Host.app" && say "removed $APPS_DIR/Glide Host.app"
+  fi
   if [[ $keep_viewer != 1 ]]; then
     pkill -x glide-viewer 2>/dev/null || true
-    rm -rf "$APPS_DIR/Glide Viewer.app" && say "removed $APPS_DIR/Glide Viewer.app"
+    if [[ -e "$APPS_DIR/Glide Viewer.app" ]]; then
+      rm -rf "$APPS_DIR/Glide Viewer.app" && say "removed $APPS_DIR/Glide Viewer.app"
+    fi
   fi
   for id in $RECEIPTS; do pkgutil --forget "$id" >/dev/null 2>&1 && say "forgot receipt $id"; done
   if [[ $purge == 1 ]]; then
