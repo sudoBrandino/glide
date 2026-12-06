@@ -31,8 +31,9 @@
 #   -h, --help
 #
 # Environment: GLIDE_REPO (default sudoBrandino/glide), NO_COLOR, GLIDE_HOST_CONFIG_DIR,
-# GLIDE_APPLICATIONS_DIR and GLIDE_SYSTEM_AGENTS_DIR (tests: stand in for the settings folder,
-# /Applications and /Library/LaunchAgents).
+# GLIDE_APPLICATIONS_DIR, GLIDE_SYSTEM_AGENTS_DIR, GLIDE_DEFAULT_LABEL and GLIDE_LEGACY_LABELS
+# (tests: stand in for the settings folder, /Applications, /Library/LaunchAgents and the real and
+# earlier bundle ids).
 #
 # A Mac where the .pkg installed Glide Host (usually through MDM: docs/DEPLOYMENT.md) is managed
 # by its administrator: this script then changes nothing and says so.
@@ -43,10 +44,12 @@
 set -euo pipefail
 
 GLIDE_REPO="${GLIDE_REPO:-sudoBrandino/glide}"
-DEFAULT_LABEL="dev.brandino.glide.host"
+# GLIDE_DEFAULT_LABEL and GLIDE_LEGACY_LABELS stand in for both in tools/test-install.sh, so a test
+# run never stops or resets the privacy grants of the real Glide Host.
+DEFAULT_LABEL="${GLIDE_DEFAULT_LABEL:-dev.brandino.glide.host}"
 # Bundle ids (= LaunchAgent labels) of earlier releases. Their agent and app are replaced without
 # asking, also with --yes: it's the same program under its old name.
-LEGACY_LABELS="io.github.sudobrandino.glide.host"
+LEGACY_LABELS="${GLIDE_LEGACY_LABELS-io.github.sudobrandino.glide.host}"
 # Where the .pkg (MDM deployments, packaging/macos/) puts its LaunchAgent: for every user.
 SYSTEM_AGENTS="${GLIDE_SYSTEM_AGENTS_DIR:-/Library/LaunchAgents}"
 DEFAULT_PORT=7420

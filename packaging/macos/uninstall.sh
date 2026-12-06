@@ -31,6 +31,29 @@ home_of() { dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null | awk 'NR == 1
 # what they could delete anyway, not another user's or the system's files.
 rm_as() { local user="$1"; shift; sudo -n -u "$user" /bin/rm -rf -- "$@" </dev/null; }
 
+# Installed with Homebrew (`brew install --cask glide-host`): let Homebrew remove it, as the user
+# who owns that Homebrew, so `brew list` forgets it and its glide-setup/glide-host/glide-viewer
+# links go too. If brew can't, the links (left dangling once the app is gone) are removed and the
+# admin is told what's left.
+uninstall_cask() {
+  local prefix="" owner="" link=""
+  for prefix in /opt/homebrew /usr/local; do
+    [[ -d "$prefix/Caskroom/glide-host" ]] || continue
+    owner="$(stat -f %Su "$prefix/Caskroom" 2>/dev/null)"
+    [[ -n "$owner" && "$owner" != root ]] || continue
+    if [[ -x "$prefix/bin/brew" ]] && sudo -n -u "$owner" env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 \
+        "$prefix/bin/brew" uninstall --cask --force glide-host </dev/null >/dev/null 2>&1; then
+      say "removed the Homebrew cask glide-host ($prefix, $owner)"
+      continue
+    fi
+    for link in glide-setup glide-host glide-viewer; do
+      [[ -L "$prefix/bin/$link" && "$(readlink "$prefix/bin/$link")" == *"/Glide Host.app/"* ]] || continue
+      rm_as "$owner" "$prefix/bin/$link" && say "removed $prefix/bin/$link"
+    done
+    say "Homebrew still lists glide-host: as $owner, run  brew uninstall --cask --force glide-host"
+  done
+}
+
 main() {
   local purge=0 keep_viewer=0 a=""
   for a in "$@"; do
@@ -78,6 +101,7 @@ main() {
     fi
   done < <(dscl . -list /Users UniqueID 2>/dev/null)
 
+  uninstall_cask
   if [[ -e "$APPS_DIR/Glide Host.app" ]]; then
     rm -rf "$APPS_DIR/Glide Host.app" && say "removed $APPS_DIR/Glide Host.app"
   fi

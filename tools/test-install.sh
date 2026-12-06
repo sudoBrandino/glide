@@ -11,11 +11,43 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${1:-$ROOT/mac/.build/release/glide-host}"
 [[ -x "$BIN" ]] || { echo "no glide-host binary at $BIN (swift build -c release in mac/)" >&2; exit 1; }
-LABEL="org.example.installtest.glide.host"   # ends in .glide.host like the real ones
+LABEL="${GLIDE_TEST_LABEL:-org.example.installtest.glide.host}"   # ends in .glide.host like the real ones
+LEGACY="org.example.installtest-old.glide.host"                     # stands in for the earlier bundle id
+REAL_IDS="dev.brandino.glide.host io.github.sudobrandino.glide.host"
+# Never touch the real Glide Host: its privacy grants, its LaunchAgent, its login item. The labels
+# used here must be test ones, unless GLIDE_TEST_ALLOW_REAL_TCC=1 says otherwise on purpose.
+for id in $REAL_IDS; do
+  if [[ "$LABEL" == "$id" && "${GLIDE_TEST_ALLOW_REAL_TCC:-}" != 1 ]]; then
+    echo "refusing to test with the real bundle id $id (set GLIDE_TEST_ALLOW_REAL_TCC=1 to allow it)" >&2; exit 2
+  fi
+done
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 export HOME="$T/home" GLIDE_HOST_CONFIG_DIR="$T/cfg" GLIDE_APPLICATIONS_DIR="$T/sysapps" NO_COLOR=1
-mkdir -p "$HOME" "$GLIDE_APPLICATIONS_DIR"
+export GLIDE_SYSTEM_AGENTS_DIR="$T/sysagents" GLIDE_DEFAULT_LABEL="$LABEL" GLIDE_LEGACY_LABELS="$LEGACY"
+mkdir -p "$HOME" "$GLIDE_APPLICATIONS_DIR" "$GLIDE_SYSTEM_AGENTS_DIR"
+
+# Shims first on PATH: tccutil and launchctl calls are logged, and any that names a real Glide id
+# fails (and is never passed on; for tccutil, unless GLIDE_TEST_ALLOW_REAL_TCC=1). Test labels go
+# to the real launchctl (read-only `print`, and bootout of jobs that don't exist); tccutil is never
+# really run without that opt-in.
+mkdir -p "$T/bin"
+cat > "$T/bin/tccutil" <<SHIM
+#!/bin/bash
+echo "tccutil \$*" >> "$T/tcc.log"
+[[ "\${GLIDE_TEST_ALLOW_REAL_TCC:-}" == 1 ]] && exec /usr/bin/tccutil "\$@"
+for id in $REAL_IDS; do [[ " \$* " == *" \$id "* ]] && { echo "REAL tccutil \$*" >> "$T/real.log"; exit 1; }; done
+exit 0
+SHIM
+cat > "$T/bin/launchctl" <<SHIM
+#!/bin/bash
+echo "launchctl \$*" >> "$T/launchctl.log"
+for id in $REAL_IDS; do [[ "\$*" == *"\$id"* ]] && { echo "REAL launchctl \$*" >> "$T/real.log"; exit 1; }; done
+case "\$1" in print|bootout) exec /bin/launchctl "\$@" ;; esac
+exit 1   # bootstrap and the rest: never with --no-start; refuse anything unexpected
+SHIM
+chmod +x "$T/bin/tccutil" "$T/bin/launchctl"
+export PATH="$T/bin:$PATH"
 fails=0
 pass() { echo "ok   $*"; }
 fail() { echo "FAIL $*"; fails=$((fails + 1)); }
@@ -132,10 +164,21 @@ check "  app in ~/Applications" test -x "$APP/Contents/MacOS/glide-host"
 check "  says the other copy is there" grep -qF "another copy is at $SYSAPP" "$T/out"
 rm -rf "$SYSAPP"
 
+# An install of the earlier bundle id is replaced and its grants cleared (test ids only).
+mkdir -p "$HOME/Library/LaunchAgents"
+plutil -create xml1 "$HOME/Library/LaunchAgents/$LEGACY.plist"
+plutil -insert Label -string "$LEGACY" "$HOME/Library/LaunchAgents/$LEGACY.plist"
+check "an earlier bundle id's LaunchAgent is migrated" run --yes --no-start --app "$SRC"
+check "  its plist removed" test ! -e "$HOME/Library/LaunchAgents/$LEGACY.plist"
+check "  its grants reset (test id)" grep -qx "tccutil reset ScreenCapture $LEGACY" "$T/tcc.log"
+
 check "uninstall --purge" run --uninstall --purge
 check "  app removed" test ! -e "$APP"
 check "  agent removed" test ! -e "$PLIST"
 check "  settings removed" test ! -e "$GLIDE_HOST_CONFIG_DIR"
 
-if [[ $fails -gt 0 ]]; then echo "$fails check(s) failed; last installer output:"; cat "$T/out"; exit 1; fi
+check "no launchctl or tccutil call named a real Glide id" test ! -s "$T/real.log"
+check "no tccutil call for anything but test ids" bash -c '! grep -v -e "$1" -e "$2" "$0" 2>/dev/null | grep -q .' "$T/tcc.log" "$LABEL" "$LEGACY"
+
+if [[ $fails -gt 0 ]]; then echo "$fails check(s) failed; last installer output:"; cat "$T/out"; [[ -s "$T/real.log" ]] && cat "$T/real.log"; exit 1; fi
 echo "all install.sh checks passed"
