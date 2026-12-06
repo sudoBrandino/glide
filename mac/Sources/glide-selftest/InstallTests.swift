@@ -59,6 +59,15 @@ func installPlanTests() {
 
     // Across the bundle-id change (0.4.x io.github… → dev.brandino…): the old script agent that
     // starts the installed copy moves to the new label instead of disappearing.
+    let home = "/Users/you"
+    check(HostInstance.isInApplications("/Applications/Glide Host.app", home: home), "Applications: /Applications")
+    check(HostInstance.isInApplications("/Applications/Utilities/Glide Host.app", home: home), "Applications: a folder inside /Applications")
+    check(HostInstance.isInApplications("/Users/you/Applications/Tools/Glide Host.app", home: home), "Applications: a folder inside ~/Applications")
+    check(!HostInstance.isInApplications("/Users/you/Downloads/Glide Host.app", home: home), "Applications: Downloads is not")
+    check(!HostInstance.isInApplications("/ApplicationsX/Glide Host.app", home: home) && !HostInstance.isInApplications("/Applications", home: home),
+          "Applications: a look-alike folder, or the folder itself, is not")
+    check(!HostInstance.isInApplications("/Applications/../tmp/Glide Host.app", home: home), "Applications: .. is resolved first")
+
     let newID = "dev.brandino.glide.host", bin = app + "/Contents/MacOS/glide-host"
     check(HostInstance.migratesAgent(label: id, program: bin, bundleID: newID, installedApp: app, alreadyKept: false),
           "an earlier release's LaunchAgent for the installed copy moves to the new bundle id")
@@ -162,8 +171,76 @@ func configFileTests() throws {
     try FileManager.default.removeItem(at: sub)
 
     try configUnknownKeyTests(dir)
+    try configNullKeyTests(dir)
     try configModeTests(dir)
+    try configPrivacyTests(dir)
     try configLockTests(dir)
+}
+
+/// A key the config knows that is `null` in the file is not "unknown": a later change to it is written.
+private func configNullKeyTests(_ dir: URL) throws {
+    print("config file: null known keys:")
+    let host = dir.appendingPathComponent("host-null.json")
+    try Data(#"{"connect": null, "listen": true, "future": 1}"#.utf8).write(to: host)
+    try ConfigFile.update(host, defaults: { HostConfig() }) { $0.connect = "pc" }
+    var h = try JSONSerialization.jsonObject(with: try Data(contentsOf: host)) as? [String: Any] ?? [:]
+    check(h["connect"] as? String == "pc" && h["future"] as? Int == 1, "host.json: {connect: null} then connect = pc writes pc (\(h["connect"] ?? "-"))")
+    try ConfigFile.update(host, defaults: { HostConfig() }) { $0.listen = nil }
+    h = try JSONSerialization.jsonObject(with: try Data(contentsOf: host)) as? [String: Any] ?? [:]
+    check(h["listen"] == nil && h["connect"] as? String == "pc", "host.json: a known key set to nil is removed")
+    // A type without ConfigKeys: the change still wins over the stale null.
+    struct Plain: Codable { var connect: String?; var listen: Bool? }
+    let plain = dir.appendingPathComponent("plain-null.json")
+    try Data(#"{"connect": null, "listen": true}"#.utf8).write(to: plain)
+    try ConfigFile.update(plain, defaults: { Plain() }) { $0.connect = "pc" }
+    let p = try ConfigFile.read(Plain.self, from: plain)
+    check(p?.connect == "pc" && p?.listen == true, "any config: {connect: null} then connect = pc writes pc")
+    let fields = Set(Mirror(reflecting: HostConfig()).children.compactMap(\.label))
+    check(fields == HostConfig.knownKeys, "HostConfig.knownKeys lists every field (missing: \(fields.subtracting(HostConfig.knownKeys).sorted()))")
+    let vfields = Set(Mirror(reflecting: ViewerConfig()).children.compactMap(\.label))
+    check(vfields == ViewerConfig.knownKeys, "ViewerConfig.knownKeys lists every field")
+}
+
+/// Folder and files that hold keys and pairings: private, owned by this user, never created
+/// through a dangling symlink.
+private func configPrivacyTests(_ dir: URL) throws {
+    print("config file: folder and file privacy:")
+    let fm = FileManager.default
+    func mode(_ p: String) -> Int { var st = stat(); return lstat(p, &st) == 0 ? Int(st.st_mode & 0o777) : -1 }
+    let folder = dir.appendingPathComponent("private", isDirectory: true)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    chmod(folder.path, 0o755)
+    try ConfigFile.secureDirectory(folder)
+    check(mode(folder.path) == 0o700, "a 0755 config folder becomes 0700")
+    try ConfigFile.secureDirectory(folder.appendingPathComponent("missing"))
+    check(true, "a missing folder is fine (created later)")
+    let notDir = folder.appendingPathComponent("file")
+    try Data().write(to: notDir)
+    check((try? ConfigFile.secureDirectory(notDir)) == nil, "a file in the folder's place is refused")
+    // Owned by someone else: /var/root's parent can't be used, /usr/bin stands in (root-owned).
+    check((try? ConfigFile.secureDirectory(URL(fileURLWithPath: "/usr/bin"))) == nil, "a folder owned by another user is refused")
+
+    let loose = folder.appendingPathComponent("host.json")
+    try Data("{}".utf8).write(to: loose)
+    chmod(loose.path, 0o644)
+    check(ConfigFile.tighten(loose) && mode(loose.path) == 0o600, "a 0644 file an older build wrote becomes 0600")
+    check(!ConfigFile.tighten(loose), "a 0600 file is left alone")
+    let target = folder.appendingPathComponent("target")
+    try Data().write(to: target)
+    chmod(target.path, 0o644)
+    let link = folder.appendingPathComponent("link")
+    try fm.createSymbolicLink(at: link, withDestinationURL: target)
+    check(!ConfigFile.tighten(link) && mode(target.path) == 0o644, "tighten never follows a symlink")
+    check(!ConfigFile.tighten(folder.appendingPathComponent("nothing")), "a missing file is left alone")
+
+    // A dangling symlink where the key should be: an error, not endless retries.
+    let dangling = folder.appendingPathComponent("viewer-key")
+    try fm.createSymbolicLink(atPath: dangling.path, withDestinationPath: folder.appendingPathComponent("gone").path)
+    check(ConfigFile.entryExists(dangling) && !fm.fileExists(atPath: dangling.path), "entryExists sees a dangling symlink")
+    var threw = false
+    do { _ = try ViewerIdentity.loadOrCreate(at: dangling) } catch { threw = true }
+    check(threw && !fm.fileExists(atPath: folder.appendingPathComponent("gone").path), "a dangling key symlink -> error; nothing created through it")
+    check(try !ConfigFile.writeAtomically(Data("k".utf8), to: dangling, replace: false), "a new key is never published over a dangling symlink")
 }
 
 /// Keys a newer release wrote survive a change made by this one (a downgrade, or the CLI of

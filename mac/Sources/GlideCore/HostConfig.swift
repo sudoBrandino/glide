@@ -46,7 +46,14 @@ public struct FileSettings: Codable, Equatable, Sendable {
 /// host.json (`~/Library/Application Support/Glide`, or $GLIDE_HOST_CONFIG_DIR). Every key is
 /// optional; nil means the default. Reading, writing and the folder are in glide-host (main.swift);
 /// the decisions made from it are here so glide-selftest can check them.
-public struct HostConfig: Codable, Equatable {
+public struct HostConfig: Codable, Equatable, ConfigKeys {
+    /// Every key (the synthesized Codable uses this enum); ConfigFile keeps any other key as is.
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case salt, password, connect, connectAtLaunch, listen, display, clipboard, audio, pairedViewers, files
+        case virtualDisplay, tailscale, setupVersion
+    }
+    public static var knownKeys: Set<String> { keys(CodingKeys.self) }
+
     /// v1 leftovers: no longer used (security v2 pairs keys), but kept untouched in the file so a
     /// rollback to the v1 host still finds its password.
     public var salt: String?

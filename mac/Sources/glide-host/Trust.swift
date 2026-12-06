@@ -18,7 +18,8 @@ enum HostIdentity {
 
     /// Loads the key, creating it on first run. A present but unreadable file is fatal: silently
     /// replacing it would make every paired viewer report "host key changed".
-    static func loadOrCreate() throws -> Curve25519.KeyAgreement.PrivateKey {
+    /// `retry`: read again once if another process created the file first.
+    static func loadOrCreate(retry: Bool = true) throws -> Curve25519.KeyAgreement.PrivateKey {
         if let d = try? Data(contentsOf: url) {
             let s = String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             guard s.count == 64, let raw = Data(hex: s), raw.count == 32,
@@ -27,7 +28,8 @@ enum HostIdentity {
             }
             return k
         }
-        guard !FileManager.default.fileExists(atPath: url.path) else {
+        // Something is there (lstat: a dangling symlink counts) but can't be read.
+        guard !ConfigFile.entryExists(url) else {
             throw NSError(domain: "glide", code: 2, userInfo: [NSLocalizedDescriptionKey: "cannot read \(url.path)"])
         }
         let k = Curve25519.KeyAgreement.PrivateKey()
@@ -37,7 +39,10 @@ enum HostIdentity {
         do { created = try ConfigFile.writeAtomically(Data((k.rawRepresentation.hex + "\n").utf8), to: url, replace: false) } catch {
             throw NSError(domain: "glide", code: 3, userInfo: [NSLocalizedDescriptionKey: "cannot write \(url.path): \(error)"])
         }
-        if !created { return try loadOrCreate() }
+        if !created {
+            guard retry else { throw NSError(domain: "glide", code: 2, userInfo: [NSLocalizedDescriptionKey: "cannot read \(url.path)"]) }
+            return try loadOrCreate(retry: false)
+        }
         log("identity: created this Mac's key \(GlideHandshake.fingerprint(k.publicKey.rawRepresentation)) at \(url.path)")
         return k
     }

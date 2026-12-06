@@ -286,9 +286,11 @@ if animate {
 
 // MARK: Identity + pins (probe.json)
 
-struct ProbeConfig: Codable {
+struct ProbeConfig: Codable, ConfigKeys {
     var key: String
     var pins: [String: String] = [:]
+    enum CodingKeys: String, CodingKey, CaseIterable { case key, pins }
+    static var knownKeys: Set<String> { keys(CodingKeys.self) }
     static var url: URL {
         if let p = ProcessInfo.processInfo.environment["GLIDE_PROBE_CONFIG"], !p.isEmpty { return URL(fileURLWithPath: p) }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Glide/probe.json")
@@ -311,7 +313,8 @@ struct ProbeConfig: Codable {
     }
     func save() {
         try? FileManager.default.createDirectory(at: ProbeConfig.url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        do { try ConfigFile.write(self, to: ProbeConfig.url) } catch { print("error: \(error)") }
+        // Locked read-modify-write: keys another version wrote stay in the file.
+        do { try ConfigFile.update(ProbeConfig.url, defaults: { self }) { $0 = self } } catch { print("error: \(error)") }
     }
 }
 var probeConfig = ProbeConfig.load()

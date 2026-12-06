@@ -309,9 +309,9 @@ enum Instance {
 
     // MARK: Install / replace
 
+    /// In /Applications or ~/Applications, or a folder inside one (/Applications/Utilities).
     static var isInApplications: Bool {
-        let p = (bundlePath as NSString).deletingLastPathComponent
-        return p == "/Applications" || p == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+        HostInstance.isInApplications(bundlePath, home: FileManager.default.homeDirectoryForCurrentUser.path)
     }
 
     /// Launch Services runs quarantined downloads from a random read-only copy.
@@ -422,21 +422,20 @@ enum Instance {
             } else {
                 stopped = agents.filter(notMine).filter { bootout($0) }
             }
-            let existed = fm.fileExists(atPath: dest.path)
-            var trashed: NSURL?
-            do {
-                if existed { try fm.trashItem(at: dest, resultingItemURL: &trashed) }
-                try fm.moveItem(at: stage, to: dest)
-            } catch {
-                // Put the old app back and start what ran before.
-                if trashed != nil || (!existed && fm.fileExists(atPath: dest.path)) { try? fm.removeItem(at: dest) }
-                if let t = trashed as URL? { try? fm.moveItem(at: t, to: dest) }
+            let existed = ConfigFile.entryExists(dest)
+            // One atomic step: the new copy takes the destination's place and the old app ends up at
+            // `stage` (RENAME_SWAP), so there is never a moment without an app there. Into an empty
+            // place, a plain rename.
+            let swapped = existed ? renamex_np(stage.path, dest.path, UInt32(RENAME_SWAP)) == 0 : rename(stage.path, dest.path) == 0
+            guard swapped else {
+                let reason = String(cString: strerror(errno))
                 try? fm.removeItem(at: stage)
                 stopped.forEach { bootstrap($0) }
                 if stopRunning { reopen(runningPath ?? (existed ? dest.path : nil), if: stopped.isEmpty) }
-                log("install: moving the copy into place failed (\(error.localizedDescription)); previous state restored")
-                return "Couldn't put Glide Host in \(dest.deletingLastPathComponent().path): \(error.localizedDescription)"
+                log("install: moving the copy into place failed (\(reason)); previous state restored")
+                return "Couldn't put Glide Host in \(dest.deletingLastPathComponent().path): \(reason)"
             }
+            if existed { trashReplaced(stage, name: dest.lastPathComponent) }
             removeAgents(stale.filter(notMine))
             if let legacy, let moved = migrateLegacyAgent(legacy, plist: legacyPlist) { keep.append(moved) }
             // The kept LaunchAgent starts the installed copy, now this version (RunAtLoad).
@@ -452,6 +451,23 @@ enum Instance {
             }
             finishInstall(dest, outcome, isHost: false)
         }
+    }
+
+    /// The app swapped out of the destination (now at the hidden `old`) goes to the Trash under its
+    /// usual name; deleted when the Trash refuses it.
+    private static func trashReplaced(_ old: URL, name: String) {
+        let fm = FileManager.default
+        let holder = old.deletingLastPathComponent().appendingPathComponent(".glide-replaced-\(UUID().uuidString)", isDirectory: true)
+        var item = old
+        if (try? fm.createDirectory(at: holder, withIntermediateDirectories: false)) != nil,
+           (try? fm.moveItem(at: old, to: holder.appendingPathComponent(name))) != nil {
+            item = holder.appendingPathComponent(name)
+        }
+        do { try fm.trashItem(at: item, resultingItemURL: nil); log("install: moved the previous copy to the Trash") } catch {
+            try? fm.removeItem(at: item)
+            log("install: deleted the previous copy (Trash: \(error.localizedDescription))")
+        }
+        try? fm.removeItem(at: holder)
     }
 
     /// An install is under way (the Setup window and the menu don't quit meanwhile).

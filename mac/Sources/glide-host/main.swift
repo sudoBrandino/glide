@@ -106,7 +106,9 @@ func usage() -> Never {
            glide-host --permission-status   (print whether both are granted, without prompting; run it
                                              with `open -W -a "Glide Host" --stdout F --args …` so
                                              the answer is about Glide Host, not the terminal)
-           glide-host --set-connect HOST[:PORT] (save the PC's address: the host dials it as well as listening)
+           glide-host --set-connect HOST[:PORT] (save the PC's address: the host dials it as well as listening;
+                                                "" forgets it)
+           glide-host --set-listen on|off      (off: nothing listens while a PC address is set; host.json "listen")
            glide-host --login-item on|off|unregister|status (start this app at login, like the setup
                       window's button; off also removes install.sh's LaunchAgent, unregister only
                       the app's own login item)
@@ -253,6 +255,28 @@ if args.contains("--drag-helper-preview") {  // opens System Settings' Screen Re
     app.run()
 }
 
+// Every command below reads or writes the config folder: it must be this user's and private
+// (it holds this Mac's key and the paired viewers). Files an older build wrote 0644 become 0600.
+do { try ConfigFile.secureDirectory(HostConfig.dir) } catch {
+    FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+    log("config: \(error)")
+    exit(1)
+}
+for name in ["host.json", "host-key", "host.json.lock"] where ConfigFile.tighten(HostConfig.dir.appendingPathComponent(name)) {
+    log("config: \(name) was readable by other users; made it private (0600)")
+}
+
+if let v = takeValue("--set-listen") {  // install.sh: "off" = host.json "listen": false; "on" = the default
+    guard v == "on" || v == "off" else { usage() }
+    do {
+        try HostConfig.update { $0.listen = v == "off" ? false : nil }
+        print(v == "off" ? "saved listen: false (nothing listens while a PC address is set)" : "listening (the default)")
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("error: \(HostConfig.notSavedText(error, what: "the listen setting"))\n".utf8))
+        exit(1)
+    }
+}
 if let v = takeValue("--set-connect") {
     let target = v.trimmingCharacters(in: .whitespaces)
     do {

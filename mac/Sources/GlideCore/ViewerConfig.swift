@@ -150,7 +150,9 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
 }
 
 /// `~/Library/Application Support/Glide/viewer.json`.
-public struct ViewerConfig: Codable, Equatable, Sendable {
+public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
+    public static var knownKeys: Set<String> { keys(CodingKeys.self) }
+
     public var connections: [SavedConnection]
     /// Keyed by `ViewerTarget.pinKey`.
     public var pinnedHosts: [String: PinnedHostEntry]
@@ -167,7 +169,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
     }
 
-    enum CodingKeys: String, CodingKey { case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale }
+    enum CodingKeys: String, CodingKey, CaseIterable { case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
     /// write over a file it can't fully understand (it may hold pins).
@@ -288,9 +290,10 @@ public enum ViewerIdentity {
         return try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: d)
     }
 
-    public static func loadOrCreate(at url: URL = ViewerPaths.key) throws -> Curve25519.KeyAgreement.PrivateKey {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: url.path) {
+    /// `retry`: read again once if another instance created the file first.
+    public static func loadOrCreate(at url: URL = ViewerPaths.key, retry: Bool = true) throws -> Curve25519.KeyAgreement.PrivateKey {
+        // lstat: a dangling symlink is "there but unreadable", never something to create through.
+        if ConfigFile.entryExists(url) {
             let text: String
             do { text = try String(contentsOf: url, encoding: .utf8) } catch {
                 // Not UTF-8 at all: as corrupt as a wrong length.
@@ -308,7 +311,10 @@ public enum ViewerIdentity {
         // Written in full to a temporary file first, then published without replacing: another
         // instance never sees an empty key file, and a key that appeared meanwhile wins.
         do {
-            if try !ConfigFile.writeAtomically(data, to: url, replace: false) { return try loadOrCreate(at: url) }
+            if try !ConfigFile.writeAtomically(data, to: url, replace: false) {
+                guard retry else { throw Failure.unreadable(path: url.path, reason: "it appeared while being created, and can't be read") }
+                return try loadOrCreate(at: url, retry: false)
+            }
         } catch let e as ConfigFile.Failure {
             if case let .unwritable(_, reason) = e { throw Failure.unwritable(path: url.path, reason: reason) }
             throw e

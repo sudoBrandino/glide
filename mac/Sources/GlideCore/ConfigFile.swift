@@ -4,6 +4,17 @@ import Foundation
 /// without ever replacing a file that exists but can't be decoded. Such a file still holds what
 /// the user cares about (paired viewers, pinned host keys); writing defaults over it would lose
 /// that for good, so a change is refused with an error the caller shows instead.
+/// A config type that lists every top-level key it reads and writes: `ConfigFile.update` then
+/// never treats one of them as a key from a newer release (one that is `null` in the file, say).
+public protocol ConfigKeys {
+    static var knownKeys: Set<String> { get }
+}
+
+extension ConfigKeys where Self: Codable {
+    /// Convenience for types with a `CodingKeys: CaseIterable` enum.
+    public static func keys<K: CodingKey & CaseIterable>(_: K.Type) -> Set<String> { Set(K.allCases.map(\.stringValue)) }
+}
+
 public enum ConfigFile {
     public enum Failure: Error, CustomStringConvertible, Equatable {
         /// The file exists but couldn't be read (permissions, a folder, I/O).
@@ -54,7 +65,7 @@ public enum ConfigFile {
             var unknown: [String: JSONValue] = [:]
             if let data = try readData(url) {
                 value = try decode(T.self, data, url)
-                unknown = unknownKeys(in: data, decoded: value)
+                unknown = try unknownKeys(in: data, decoded: value, url: url)
             } else {
                 value = defaults()
             }
@@ -73,9 +84,25 @@ public enum ConfigFile {
         guard fd >= 0 else { throw Failure.unwritable(path: url.path, reason: "can't open \(lockPath): \(String(cString: strerror(errno)))") }
         defer { _ = Darwin.close(fd) }  // closing releases the flock
         while flock(fd, LOCK_EX) != 0 {
-            guard errno == EINTR else { throw Failure.unwritable(path: url.path, reason: "can't lock \(lockPath): \(String(cString: strerror(errno)))") }
+            let e = errno
+            if e == EINTR { continue }
+            // A file system without flock (some network shares): the in-process lock still
+            // serializes this process's writers; say once that other processes aren't.
+            if e == ENOTSUP || e == EOPNOTSUPP || e == ENOLCK {
+                warnNoFlockOnce(lockPath, e)
+                break
+            }
+            throw Failure.unwritable(path: url.path, reason: "can't lock \(lockPath): \(String(cString: strerror(e)))")
         }
         return try body()
+    }
+
+    private static var warnedNoFlock = false
+    /// Called with `processLock` held.
+    private static func warnNoFlockOnce(_ lockPath: String, _ e: Int32) {
+        guard !warnedNoFlock else { return }
+        warnedNoFlock = true
+        FileHandle.standardError.write(Data("config: can't lock \(lockPath) (\(String(cString: strerror(e)))); changes from other processes at the same moment may be lost\n".utf8))
     }
 
     /// Publishes `data` at `url` with mode 0600: written to a unique temporary file (created 0600
@@ -124,6 +151,43 @@ public enum ConfigFile {
         return true
     }
 
+    /// Startup check of the config folder (it holds keys and pairings): it must be a folder owned by
+    /// this user, followed through a symlink the user made. Access for group and others is removed
+    /// (an existing folder keeps whatever mode it had when Glide didn't create it). Throws a
+    /// readable reason when it belongs to someone else or isn't a folder. Nothing when missing.
+    public static func secureDirectory(_ url: URL) throws {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else {
+            if errno == ENOENT { return }
+            throw Failure.unreadable(path: url.path, reason: String(cString: strerror(errno)))
+        }
+        guard st.st_mode & S_IFMT == S_IFDIR else { throw Failure.unreadable(path: url.path, reason: "not a folder") }
+        guard st.st_uid == getuid() else {
+            throw Failure.unreadable(path: url.path, reason: "owned by user id \(st.st_uid), not you (\(getuid())); Glide keeps its keys and pairings there, so it won't use it")
+        }
+        if st.st_mode & 0o077 != 0, chmod(url.path, 0o700) != 0 {
+            throw Failure.unwritable(path: url.path, reason: "can't make it private: \(String(cString: strerror(errno)))")
+        }
+    }
+
+    /// Removes group and other access from a file an older build wrote (0644), without following a
+    /// symlink. Files of other owners and missing files are left alone. True if it changed the mode.
+    @discardableResult
+    public static func tighten(_ url: URL) -> Bool {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_uid == getuid(), st.st_mode & 0o077 != 0 else { return false }
+        return fchmod(fd, 0o600) == 0
+    }
+
+    /// True when anything is at `url`, a dangling symlink included (lstat, not stat).
+    public static func entryExists(_ url: URL) -> Bool {
+        var st = stat()
+        return lstat(url.path, &st) == 0
+    }
+
     // MARK: Internals
 
     private static let processLock = NSLock()
@@ -156,25 +220,36 @@ public enum ConfigFile {
         try writeAtomically(data, to: url)
     }
 
-    /// Top-level keys of the file that `T` doesn't know: present in the file, absent when the
-    /// decoded value is encoded again. (A key `T` knows comes back whenever it held a value; one
-    /// set to null comes back as null, which means the default either way.)
-    static func unknownKeys<T: Encodable>(in data: Data, decoded: T) -> [String: JSONValue] {
-        guard let file = try? JSONDecoder().decode([String: JSONValue].self, from: data),
-              let again = try? encoder().encode(decoded),
-              let known = try? JSONDecoder().decode([String: JSONValue].self, from: again) else { return [:] }
+    /// Top-level keys of the file that `T` doesn't know. With `ConfigKeys`, every key not in
+    /// `knownKeys`; otherwise the keys absent when the decoded value is encoded again (a key `T`
+    /// knows comes back whenever it held a value). Throws rather than dropping them all when the
+    /// file can't be read as a JSON object.
+    static func unknownKeys<T: Encodable>(in data: Data, decoded: T, url: URL) throws -> [String: JSONValue] {
+        let file: [String: JSONValue]
+        do { file = try JSONDecoder().decode([String: JSONValue].self, from: data) } catch {
+            throw Failure.undecodable(path: url.path, reason: "not a JSON object (\(describe(error)))")
+        }
+        if let k = T.self as? ConfigKeys.Type {
+            let known = k.knownKeys
+            return file.filter { !known.contains($0.key) }
+        }
+        let known: [String: JSONValue]
+        do { known = try JSONDecoder().decode([String: JSONValue].self, from: try encoder().encode(decoded)) } catch {
+            throw Failure.unwritable(path: url.path, reason: "\(error)")
+        }
         return file.filter { known[$0.key] == nil }
     }
 
-    /// Encodes `value`, then the extra keys it doesn't have, into the same JSON object.
+    /// Encodes the extra keys, then `value` (whose keys win: a stale extra can never hide a change).
     private struct Merged<T: Encodable>: Encodable {
         let value: T
         let extra: [String: JSONValue]
         func encode(to encoder: Encoder) throws {
+            if !extra.isEmpty {
+                var c = encoder.container(keyedBy: AnyKey.self)
+                for (k, v) in extra { try c.encode(v, forKey: AnyKey(k)) }
+            }
             try value.encode(to: encoder)
-            guard !extra.isEmpty else { return }
-            var c = encoder.container(keyedBy: AnyKey.self)
-            for (k, v) in extra { try c.encode(v, forKey: AnyKey(k)) }
         }
     }
 

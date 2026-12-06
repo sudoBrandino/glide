@@ -103,6 +103,14 @@ public enum HostInstance {
         return samePath(program, (installedApp as NSString).appendingPathComponent("Contents/MacOS/glide-host"))
     }
 
+    /// `bundlePath` is in /Applications or `home`/Applications, directly or in a folder inside it.
+    public static func isInApplications(_ bundlePath: String, home: String) -> Bool {
+        let p = (bundlePath as NSString).standardizingPath
+        return ["/Applications", (home as NSString).appendingPathComponent("Applications")].contains { root in
+            p.hasPrefix(root + "/") && p.count > root.count + 1
+        }
+    }
+
     /// Bundle ids (= launchd labels) of earlier releases (install.sh's LEGACY_LABELS).
     public static let legacyBundleIDs = ["io.github.sudobrandino.glide.host"]
 
