@@ -135,9 +135,29 @@ fn de_display<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(d)?.map(|s| clean_display(&s)).unwrap_or_default())
 }
 
-/// serde: a list of display strings (tags), cleaned; `null` reads as empty.
+/// Org, device and host names and tags are capped at this many characters (like the Mac).
+pub const NAME_MAX: usize = 64;
+
+/// serde: a name (org, device, host, viewer), cleaned and capped at `NAME_MAX`.
+fn de_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(truncate_display(&de_display(d)?, NAME_MAX))
+}
+
+/// serde: an error message from the cloud, cleaned and capped at 200 (like the Mac).
+fn de_message<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(truncate_display(&de_display(d)?, 200))
+}
+
+/// serde: a list of display strings (tags), cleaned, each capped at `NAME_MAX`, at most 32;
+/// `null` reads as empty.
 fn de_display_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default().iter().map(|s| clean_display(s)).filter(|s| !s.is_empty()).collect())
+    Ok(Option::<Vec<String>>::deserialize(d)?
+        .unwrap_or_default()
+        .iter()
+        .map(|s| truncate_display(&clean_display(s), NAME_MAX))
+        .filter(|s| !s.is_empty())
+        .take(32)
+        .collect())
 }
 
 // ------------------------------------------------------------------ errors
@@ -152,7 +172,7 @@ pub struct ErrorEnvelope {
 #[serde(default)]
 pub struct ErrorBody {
     pub code: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_message")]
     pub message: String,
 }
 
@@ -265,9 +285,9 @@ pub struct Permissions {
 #[serde(default)]
 pub struct Org {
     pub id: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub slug: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub name: String,
 }
 
@@ -354,7 +374,7 @@ pub struct EnrollResponse {
 pub struct DeviceInfo {
     pub device_id: String,
     pub kind: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub name: String,
     #[serde(deserialize_with = "de_display_list")]
     pub tags: Vec<String>,
@@ -445,7 +465,7 @@ pub struct MeResponse {
 #[serde(default)]
 pub struct HostEntry {
     pub id: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub name: String,
     pub platform: String,
     #[serde(deserialize_with = "de_display_list")]
@@ -475,7 +495,7 @@ pub struct SessionRequest {
 #[serde(default)]
 pub struct SessionHost {
     pub id: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub name: String,
     #[serde(deserialize_with = "de_string")]
     pub public_key: String,
@@ -524,7 +544,7 @@ fn de_or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(d: D)
 #[serde(default)]
 pub struct OfferViewer {
     pub device_id: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub name: String,
     #[serde(deserialize_with = "de_string")]
     pub public_key: String,
@@ -984,5 +1004,18 @@ mod tests {
         assert_eq!(e.error.message, "bad[0m");
         let f: ServerFrame = serde_json::from_str("{\"type\":\"revoked\",\"reason\":\"gone\\u202e\"}").unwrap();
         assert_eq!(f, ServerFrame::Revoked { reason: "gone".into() });
+    }
+
+    #[test]
+    fn names_tags_and_messages_are_capped_like_the_mac() {
+        let long = "n".repeat(100);
+        let tags: Vec<String> = (0..40).map(|i| format!("t{i}")).collect();
+        let h: HostEntry = serde_json::from_value(json!({"id":"dev_h","name": long, "tags": tags})).unwrap();
+        assert_eq!(h.name.chars().count(), NAME_MAX);
+        assert_eq!(h.tags.len(), 32);
+        let e: ErrorEnvelope = serde_json::from_value(json!({"error":{"code":"x","message":"m".repeat(300)}})).unwrap();
+        assert_eq!(e.error.message.chars().count(), 200);
+        let o: Org = serde_json::from_value(json!({"id":"org_1","name": long})).unwrap();
+        assert_eq!(o.name.chars().count(), NAME_MAX);
     }
 }

@@ -122,8 +122,17 @@ pub struct ActiveSession {
 
 impl ActiveSession {
     /// "Ada Lovelace (ada@example.com) is connected".
+    /// "Name (email) is connected", short enough for the tray tooltip (127 UTF-16 units with
+    /// "Glide Host — "): the name at most 32, the email at most 48 (its domain always whole).
     pub fn label(&self) -> String {
-        format!("{} is connected", self.user.label())
+        let (n, e) = self.user.parts(32, 48);
+        let who = match (n.is_empty(), e.is_empty()) {
+            (false, false) if n != e => format!("{n} ({e})"),
+            (false, _) => n,
+            (true, false) => e,
+            (true, true) => "An organization user".into(),
+        };
+        format!("{who} is connected")
     }
 
     /// The session may continue (not ended here, by the cloud or by the relay).
