@@ -331,6 +331,9 @@ func cloudPolicyTests() {
           && !ManagedPolicy(settings: OrgSettings(minAppVersion: "0.3.1"), disableLANMode: false, appVersion: "0.3.1").updateRequired
           && !ManagedPolicy(settings: OrgSettings(minAppVersion: "0.3"), disableLANMode: false, appVersion: "0.3.1").updateRequired,
           "policy: min_app_version")
+    check(AppVersion.isBelow("0.4.0", minimum: "latest") && AppVersion.isBelow("0.4.0", minimum: "1.x") && !AppVersion.isBelow("0.4.0", minimum: "V0.4.0")
+          && AppVersion.isBelow("0.4.0", minimum: "V0.4.1") && !AppVersion.isBelow("0.4.0", minimum: " ") && AppVersion.components("1..2") == nil,
+          "policy: an unreadable min_app_version can't be met (like Windows); V prefix and empty minimum accepted")
     check(AppVersion.compare("0.10.0", "0.9.9") == 1 && AppVersion.compare("1.0", "1.0.0") == 0 && AppVersion.compare("v0.3.1-beta", "0.3.2") == -1,
           "policy: version comparison is numeric")
     check(ManagedPolicy.lanOffReason(settings: OrgSettings(lanMode: false), disableLANMode: false, orgName: "Example") == "turned off by Example",
@@ -462,6 +465,16 @@ func grantTests() {
     check(s.claim(sessionId: "ses_1", viewerKey: key, now: now) == nil && s.isLive("ses_2", now: now), "grants: bound to their own session")
     s.revoke("ses_2")
     check(!s.isLive("ses_2", now: now), "grants: revoked (session cancelled)")
+    // Monotonic expiry: moving the wall clock back doesn't extend a grant; at most 16 kept.
+    var up: TimeInterval = 1000
+    let m = GrantStore(uptime: { up })
+    m.add(grant(exp: 10), now: now)
+    up += 9
+    check(m.isLive("ses_1"), "grants: alive before the monotonic deadline")
+    up += 2
+    check(!m.isLive("ses_1"), "grants: expire on the monotonic clock (whatever the wall clock says)")
+    for i in 0..<20 { up += 0.001; m.add(grant("ses_\(i)"), now: now) }
+    check(m.count == GrantStore.maxGrants && !m.isLive("ses_0") && m.isLive("ses_19"), "grants: at most 16, oldest dropped")
 
     let j = #"{"session_id":"ses_9","viewer":{"device_id":"dev_v","name":"V\u0007","public_key":"\#(String(repeating: "07", count: 32))"},"user":{"id":"u","email":"e@x.com","name":"E"},"permissions":{"control":false},"approval":"none","relay_url":"wss://x/v1/relay/ses_9","ticket":"t","expires_at":"2099-01-01T00:00:00Z"}"#
     let o = try! JSONDecoder().decode(SessionOffer.self, from: Data(j.utf8))
@@ -522,6 +535,14 @@ func enrollmentStoreTests() throws {
     check(try viewer.load()?.validUserToken() == "gu_tok", "enrollment: viewer keeps its user token")
     e.userTokenExpires = CloudTime.format(Date().addingTimeInterval(-5))
     check(e.validUserToken() == nil, "enrollment: an expired user token is not used")
+    e.userTokenExpires = "soon"
+    check(e.validUserToken() == nil, "enrollment: a user token whose expiry can't be read is not used")
+    e.userTokenExpires = nil
+    check(e.validUserToken() == nil, "enrollment: a user token without an expiry is not used")
+    check(!CloudDevice.plausible(EnrollResponse(deviceId: "dev_1", deviceToken: "", org: .unknown, settings: OrgSettings()))
+          && !CloudDevice.plausible(EnrollResponse(deviceId: "../x", deviceToken: "gd_tok", org: .unknown, settings: OrgSettings()))
+          && CloudDevice.plausible(EnrollResponse(deviceId: "dev_1", deviceToken: "gd_tok", org: .unknown, settings: OrgSettings())),
+          "enroll: the answer is checked before it is saved")
     chmod(host.url.path, 0o644)
     _ = try host.load()
     let tightened = ((try FileManager.default.attributesOfItem(atPath: host.url.path))[.posixPermissions] as? NSNumber)?.intValue

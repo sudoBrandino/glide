@@ -49,7 +49,8 @@ public struct Enrollment: Codable, Equatable, Sendable {
     /// The user token, if present and not expired (with a minute of margin).
     public func validUserToken(now: Date = Date()) -> String? {
         guard let t = userToken, !t.isEmpty else { return nil }
-        if let exp = CloudTime.parse(userTokenExpires), exp.timeIntervalSince(now) < 60 { return nil }
+        // An expiry that is missing or can't be read is not trusted (like Windows).
+        guard let exp = CloudTime.parse(userTokenExpires), exp.timeIntervalSince(now) >= 60 else { return nil }
         return t
     }
 }

@@ -299,7 +299,8 @@ public struct DeviceAuthStart: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         deviceCode = try c.decode(String.self, forKey: .deviceCode)
-        userCode = try c.decode(String.self, forKey: .userCode)
+        // Shown to the user to compare with the browser: cleaned and short.
+        userCode = CloudText.clean(try c.decode(String.self, forKey: .userCode), max: 16)
         verificationURI = try c.decode(String.self, forKey: .verificationURI)
         verificationURIComplete = try c.decodeIfPresent(String.self, forKey: .verificationURIComplete) ?? verificationURI
         interval = try c.decodeIfPresent(Int.self, forKey: .interval) ?? 5
@@ -344,7 +345,7 @@ public struct CloudHost: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         // Display fields are cleaned here, so every list and menu shows safe text (§6.7).
-        name = CloudText.name((try? c.decodeIfPresent(String.self, forKey: .name)) ?? "", fallback: id)
+        name = CloudText.name((try? c.decodeIfPresent(String.self, forKey: .name)) ?? "", fallback: CloudID.isValid(id) ? id : "unnamed computer")
         platform = (try? c.decodeIfPresent(String.self, forKey: .platform)) ?? ""
         tags = ((try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []).map { CloudText.clean($0) }.filter { !$0.isEmpty }
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
@@ -414,8 +415,9 @@ public struct CloudErrorEnvelope: Codable, Equatable, Sendable {
         enum CodingKeys: String, CodingKey { case code, message }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            code = try c.decodeIfPresent(String.self, forKey: .code) ?? "unknown"
-            message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+            code = CloudText.clean(try c.decodeIfPresent(String.self, forKey: .code) ?? "unknown")
+            // Shown in host lists, sign-in and session failure text (§6.7).
+            message = CloudText.clean(try c.decodeIfPresent(String.self, forKey: .message) ?? "", max: 200)
         }
     }
     public var error: Body
@@ -585,6 +587,7 @@ public enum CloudID {
     public static func isValid(_ s: String, prefix: String? = nil) -> Bool {
         guard !s.isEmpty, s.count <= 64 else { return false }
         if let prefix, !s.hasPrefix(prefix) { return false }
-        return s.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "_" || $0 == "-" }
+        // `[A-Za-z0-9_]`, the same set as Windows (`-` is never in a Glide ID).
+        return s.unicodeScalars.allSatisfy { ($0.isASCII && CharacterSet.alphanumerics.contains($0)) || $0 == "_" }
     }
 }

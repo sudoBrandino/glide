@@ -247,6 +247,11 @@ final class CloudConnector {
     private func started(_ s: SessionResponse, queue: DispatchQueue, status: @escaping (String) -> Void, completion: @escaping (Result<NWConnection, CloudFailure>) -> Void) {
         guard let pin = RelayPin(s), s.host.id == host.id, let cloud = ManagedViewer.shared.cloudURL,
               let url = RelayEndpoint.url(s.relayURL, ticket: s.ticket, sessionId: s.sessionId, cloudURL: cloud) else {
+            // The host may have accepted already: end the session so it doesn't wait for us.
+            if CloudID.isValid(s.sessionId), let c = ManagedViewer.shared.client {
+                let sid = s.sessionId
+                Task { do { try await c.endSession(sid, as: .user) } catch { print("cloud: ending session \(sid): \(error)") } }
+            }
             completion(.failure(CloudFailure("Glide Cloud sent an invalid session (host key or relay address).")))
             return
         }

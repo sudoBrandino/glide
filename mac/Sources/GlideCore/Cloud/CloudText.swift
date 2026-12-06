@@ -20,18 +20,33 @@ public enum CloudText {
         case 0x2028, 0x2029: return true                                          // line / paragraph separator
         case 0xE0000...0xE007F: return true                                       // tag characters
         case 0xFE00...0xFE0F, 0xE0100...0xE01EF, 0x180B...0x180D, 0x180F: return true  // variation selectors
+        // Shown as nothing (a name of only these would look blank and skip the fallback): combining
+        // grapheme joiner, Hangul fillers, braille blank, object replacement (same set as Windows).
+        case 0x034F, 0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0, 0xFFFC: return true
         default: return false
         }
     }
+
+    /// Combining marks kept after one base character: the length cap counts characters
+    /// (grapheme clusters), so unbounded marks would make a "64-character" name arbitrarily tall.
+    public static let maxMarks = 4
 
     /// Removed characters dropped, whitespace runs collapsed, trimmed. No length cap.
     public static func strip(_ s: String) -> String {
         var out = String.UnicodeScalarView()
         var pendingSpace = false
+        var marks = 0
         for u in s.unicodeScalars where !isRemoved(u) {
             if u.properties.isWhitespace {
                 pendingSpace = !out.isEmpty
+                marks = 0
                 continue
+            }
+            switch u.properties.generalCategory {
+            case .nonspacingMark, .enclosingMark, .spacingMark:
+                marks += 1
+                if marks > maxMarks { continue }
+            default: marks = 0
             }
             if pendingSpace { out.append(" "); pendingSpace = false }
             out.append(u)
@@ -62,6 +77,9 @@ public enum CloudText {
         }
         return "…" + String(domain.suffix(max - 1))
     }
+
+    /// A cloud-supplied id or reason for the local log (one line, no controls, capped).
+    public static func loggable(_ s: String, max: Int = 80) -> String { clean(s, max: max) }
 
     /// `clean`, or `fallback` when nothing is left.
     public static func name(_ s: String, fallback: String, max: Int = maxName) -> String {

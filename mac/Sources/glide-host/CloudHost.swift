@@ -120,10 +120,10 @@ final class ManagedHost: @unchecked Sendable {
         case let .offer(o): handleOffer(o)
         case let .invalidOffer(sid, why):
             // A security field is missing (§6.7): refuse without prompting.
-            log("cloud: session offer \(sid) is missing a required field (\(why)); declining (policy)")
+            log("cloud: session offer \(sid) is missing a required field (\(CloudText.loggable(why))); declining (policy)")
             device?.send(.sessionAnswer(sessionId: sid, accept: false, reason: "policy"))
         case let .cancel(id, reason):
-            log("cloud: session \(id) cancelled (\(reason.isEmpty ? "no reason" : reason))")
+            log("cloud: session \(CloudText.loggable(id)) cancelled (\(reason.isEmpty ? "no reason" : CloudText.loggable(reason)))")
             grants.revoke(id)
             if prompt?.offer.sessionId == id { prompt?.dismiss(); prompt = nil; HostStatus.shared.update { $0.pendingApproval = nil } }
             if let r = relays[id] { r.session?.end(); finish(id, detail: "cancelled: \(reason)") }
@@ -141,7 +141,7 @@ final class ManagedHost: @unchecked Sendable {
     private func handleOffer(_ o: SessionOffer) {
         guard let d = device, let url = d.status.cloudURL, let server else { return }
         let decision = OfferDecision.decide(o, cloudURL: url, busy: isBusy, paused: server.isPaused, updateRequired: policy.updateRequired)
-        log("cloud: session offer \(o.sessionId) from \(o.user.logLabel) on “\(CloudText.name(o.viewer.name, fallback: "unnamed viewer"))” (\(o.permissions.summary), approval \(o.approval.rawValue)) -> \(decision)")
+        log("cloud: session offer \(CloudText.loggable(o.sessionId)) from \(o.user.logLabel) on “\(CloudText.name(o.viewer.name, fallback: "unnamed viewer"))” (\(o.permissions.summary), approval \(o.approval.rawValue)) -> \(decision)")
         switch decision {
         case .accept: accept(o)
         case let .decline(reason): answer(o, accept: false, reason: reason)
@@ -231,7 +231,7 @@ final class ManagedHost: @unchecked Sendable {
 
     private func relayClosed(_ sid: String, _ why: String, failed: Bool) {
         guard let r = relays[sid] else { return }
-        log("cloud: session \(sid): relay closed (\(why))")
+        log("cloud: session \(sid): relay closed (\(CloudText.loggable(why)))")
         if failed { audit?.error(code: "relay_failed", message: why, sessionId: sid) }
         r.session?.end()
         finish(sid, detail: why)

@@ -216,8 +216,19 @@ public final class CloudDevice: @unchecked Sendable {
         }
     }
 
+    /// An enrollment answer worth saving: a valid device id and a `gd_` token (a buggy answer
+    /// saved as is would end in a 401 loop, §6.7).
+    public static func plausible(_ r: EnrollResponse) -> Bool {
+        CloudID.isValid(r.deviceId) && r.deviceToken.hasPrefix("gd_") && r.deviceToken.count > 3 && r.deviceToken.count <= 512
+            && r.deviceToken.unicodeScalars.allSatisfy { $0.isASCII && $0.value > 0x20 && $0.value < 0x7F }
+    }
+
     private func enrolled(_ r: EnrollResponse, url: URL, name: String) {
         guard started else { return }
+        guard Self.plausible(r) else {
+            enrollFailed(.decoding("the enrollment answer has no usable device id or token"))
+            return
+        }
         var e = Enrollment(cloudURL: url.absoluteString, orgId: r.org.id, deviceId: r.deviceId, deviceToken: r.deviceToken,
                            enrolledAt: CloudTime.format(Date()), orgName: r.org.name, orgSlug: r.org.slug, deviceName: name, settings: r.settings)
         // Keep a viewer's sign-in across a re-enrollment with the same key? No: a new device token

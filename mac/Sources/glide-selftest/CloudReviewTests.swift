@@ -75,6 +75,13 @@ func cloudTextTests() {
     check(u.label.hasPrefix(String(repeating: "N", count: 63) + "… (") && u.label.hasSuffix("…@evil.example)") && !u.label.unicodeScalars.contains("\u{202E}"),
           "text: user label = name (≤ 64) and email (≤ 64, domain kept), cleaned")
     check(PairedViewer.displayName("PC\u{202E}gpj.exe\u{200B}") == "PCgpj.exe", "text: paired viewer names use the same rules")
+    check(CloudText.name("\u{3164}\u{115F}\u{2800}\u{FFA0}\u{034F}\u{FFFC}", fallback: "unnamed") == "unnamed",
+          "text: invisible letters (Hangul fillers, braille blank, CGJ, U+FFFC) removed, like Windows")
+    check(CloudText.strip("e" + String(repeating: "\u{0301}", count: 40)).unicodeScalars.count == 1 + CloudText.maxMarks,
+          "text: at most 4 combining marks per character")
+    check(!CloudID.isValid("ses-1") && CloudID.isValid("ses_1A"), "ids: [A-Za-z0-9_] only, like Windows")
+    let env = try? JSONDecoder().decode(CloudErrorEnvelope.self, from: Data(#"{"error":{"code":"x","message":"\#(String(repeating: "m", count: 300))\u202E"}}"#.utf8))
+    check(env.map { $0.error.message.count == 200 && !$0.error.message.unicodeScalars.contains("\u{202E}") } == true, "text: cloud error messages cleaned, at most 200")
 }
 
 // MARK: 1. Managed configuration source (§6.7)

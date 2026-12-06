@@ -27,7 +27,7 @@ public struct ManagedPolicy: Equatable, Sendable {
         // Pairing is a LAN feature: without LAN mode there is nothing to pair over.
         localPairingAllowed = lanAllowed && (s?.allowLocalPairing ?? !managed)
         minAppVersion = s?.minAppVersion
-        updateRequired = s?.minAppVersion.map { AppVersion.compare(appVersion, $0) < 0 } ?? false
+        updateRequired = s?.minAppVersion.map { AppVersion.isBelow(appVersion, minimum: $0) } ?? false
         auditFileNames = s?.auditFileNames ?? true
     }
 
@@ -86,15 +86,31 @@ public enum ViewerLANGate {
 
 /// Dotted numeric versions ("0.3.1", "1.0", "0.4.0-beta.2": the suffix is ignored).
 public enum AppVersion {
-    public static func components(_ v: String) -> [Int] {
+    /// `1.2.3` (an optional `v`/`V`, a `-…`/`+…` suffix ignored); nil when a part isn't a number
+    /// (`latest`, `1.x`): like Windows, such a minimum can't be met.
+    public static func components(_ v: String) -> [Int]? {
         let core = v.trimmingCharacters(in: .whitespaces).split(whereSeparator: { $0 == "-" || $0 == "+" || $0 == " " }).first.map(String.init) ?? ""
         let trimmed = core.hasPrefix("v") || core.hasPrefix("V") ? String(core.dropFirst()) : core
-        return trimmed.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return nil }
+        var out: [Int] = []
+        for p in parts {
+            guard !p.isEmpty, p.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(p) else { return nil }
+            out.append(n)
+        }
+        return out
     }
 
-    /// -1, 0 or 1.
+    /// The org's `min_app_version` isn't met: older, or either version unreadable (fail closed).
+    public static func isBelow(_ app: String, minimum: String) -> Bool {
+        if minimum.trimmingCharacters(in: .whitespaces).isEmpty { return false }  // no minimum
+        guard components(app) != nil, components(minimum) != nil else { return true }
+        return compare(app, minimum) < 0
+    }
+
+    /// -1, 0 or 1 (an unreadable version counts as 0).
     public static func compare(_ a: String, _ b: String) -> Int {
-        let x = components(a), y = components(b)
+        let x = components(a) ?? [0], y = components(b) ?? [0]
         for i in 0..<max(x.count, y.count) {
             let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
             if p != q { return p < q ? -1 : 1 }

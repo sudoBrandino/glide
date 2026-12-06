@@ -872,7 +872,18 @@ final class Server: @unchecked Sendable {
         lock.unlock()
         HostStatus.shared.update { $0.paused = p; if p { $0.dialDetail = nil } }
         log("server: \(p ? "paused" : "resumed")")
-        if p { sessions.all.forEach { $0.end() } }
+        if p {
+            // A managed session ended by pausing is ended by the person at this Mac: reported to
+            // the cloud and audited like menu → End Session (ENTERPRISE.md §9).
+            for s in sessions.all {
+                if s.relaySessionId != nil {
+                    let end = { ManagedHost.shared.endByHostUser(s) }
+                    if Thread.isMainThread { end() } else { DispatchQueue.main.async(execute: end) }
+                } else {
+                    s.end()
+                }
+            }
+        }
         if needDial, let t = target { dial(host: t.host, port: t.port) }
     }
 
