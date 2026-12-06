@@ -444,9 +444,7 @@ public enum VirtualDisplayLayout: Equatable, Sendable {
 
     /// One step that brings the recorded layout back in line with the displays online now.
     public enum Fix: Equatable, Sendable {
-        /// The layout's physical display went offline (lid closed, unplugged): forget it without a
-        /// display-configuration transaction on the offline display. If it mirrored the virtual
-        /// display, its mode is restored once it is back.
+        /// The physical display left Glide's mirror or went offline. Forget the recorded layout.
         case forget(UInt32)
         /// A monitor mirrors the virtual display outside the layout (it came back online still
         /// mirroring, for example the built-in panel when the lid opens): end that mirror, then
@@ -463,7 +461,8 @@ public enum VirtualDisplayLayout: Equatable, Sendable {
                                  displays: [VirtualDisplayTopology.Display]) -> [Fix] {
         var fixes: [Fix] = []
         var layout = layout
-        if let p = layout.physical, !displays.contains(where: { $0.id == p }) {
+        if let p = layout.physical,
+           !displays.contains(where: { $0.id == p && (layout.mirroring != p || $0.mirrorOf == virtual) }) {
             fixes.append(.forget(p))
             layout = .none
         }
@@ -517,6 +516,17 @@ public enum VirtualDisplayTopology: Equatable, Sendable {
 
 /// Display arrangement helpers (global display coordinates, points).
 public enum VirtualDisplayArrangement {
+    /// Keep saved positions for displays still online, including the monitor leaving a Glide mirror.
+    /// Newly attached displays keep their observed positions. A disconnected display is omitted.
+    public static func restoredDesktop(saved: [UInt32: CGRect], online: [UInt32: CGRect]) -> [UInt32: CGRect] {
+        online.merging(saved.filter { online[$0.key] != nil }) { _, original in original }
+    }
+
+    public static func besideDesktop(_ bounds: some Sequence<CGRect>) -> CGPoint? {
+        let rightmost = bounds.max { lhs, rhs in (lhs.maxX, -lhs.minY) < (rhs.maxX, -rhs.minY) }
+        return rightmost.map { CGPoint(x: $0.maxX, y: $0.minY) }
+    }
+
     /// Origins that make `target` the main display (macOS: the display at (0,0)) by translating
     /// the whole arrangement, so relative positions are kept and nothing overlaps.
     public static func makingMain(_ target: UInt32, origins: [UInt32: (x: Double, y: Double)]) -> [UInt32: (x: Double, y: Double)]? {

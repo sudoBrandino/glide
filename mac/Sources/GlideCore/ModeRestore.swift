@@ -25,13 +25,16 @@ public struct DisplaySettings: Codable, Equatable, Sendable {
     /// `restore` was saved before the monitor mirrored the virtual display: it is the monitor's own
     /// mode, restored regardless of "restore on disconnect" and never dropped as a manual change.
     public var restoreFromMirror: Bool?
+    /// Boot in which the temporary display mode was selected. WindowServer resets it on reboot.
+    public var restoreBootTime: Int64?
 
     public init(mode: String? = nil, highDPIViewer: String? = nil, restoreOnDisconnect: Bool? = nil,
                 restore: DisplayModeInfo? = nil, restoreDisplay: UInt32? = nil, restoreIdentity: DisplayIdentity? = nil,
-                restoreFromMirror: Bool? = nil) {
+                restoreFromMirror: Bool? = nil, restoreBootTime: Int64? = nil) {
         self.mode = mode; self.highDPIViewer = highDPIViewer; self.restoreOnDisconnect = restoreOnDisconnect
         self.restore = restore; self.restoreDisplay = restoreDisplay; self.restoreIdentity = restoreIdentity
         self.restoreFromMirror = restoreFromMirror
+        self.restoreBootTime = restoreBootTime
     }
 
     public var preference: DisplayModePreference { mode.flatMap { DisplayModePreference(rawValue: $0.lowercased()) } ?? .automatic }
