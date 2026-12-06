@@ -436,6 +436,46 @@ fn rename_noreplace(_file: &File, from: &Path, to: &Path) -> io::Result<()> {
     fs::remove_file(from)
 }
 
+/// File types Explorer acts on just by listing or selecting them (icons or targets fetched from a
+/// path the file names, possibly `\\attacker\share`, which can leak the user's NTLM hash). The
+/// Windows receiver saves them with `.txt` appended, so they are inert until the user renames them.
+const EXPLORER_ACTIVE_EXTENSIONS: &[&str] = &["url", "lnk", "scf", "library-ms", "searchconnector-ms"];
+
+/// `name` as the Windows receiver saves it: `desktop.ini` and `EXPLORER_ACTIVE_EXTENSIONS` get
+/// `.txt` appended. Not part of `sanitize_component`, which both platforms share byte for byte.
+pub fn inert_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e);
+    if lower == "desktop.ini" || ext.is_some_and(|e| EXPLORER_ACTIVE_EXTENSIONS.contains(&e)) {
+        format!("{name}.txt")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Renames folder `from` to `to`, failing (AlreadyExists) instead of replacing anything.
+#[cfg(windows)]
+fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    let (f, t) = (verbatim(from)?, verbatim(to)?);
+    let (f, t) = ([f, vec![0]].concat(), [t, vec![0]].concat());
+    // SAFETY: both are NUL-terminated wide strings that outlive the call. No REPLACE_EXISTING.
+    unsafe { MoveFileExW(PCWSTR(f.as_ptr()), PCWSTR(t.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|e| {
+        let hr = e.code().0 as u32;
+        io::Error::from_raw_os_error((if hr & 0xFFFF_0000 == 0x8007_0000 { hr & 0xFFFF } else { hr }) as i32)
+    })
+}
+
+/// Renames folder `from` to `to` unless `to` exists (tests and bench builds only: not atomic).
+#[cfg(not(windows))]
+fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
+}
+
 /// Moves `tmp` (open as `file`) to `dir/name`, or `dir/name (2)` … if taken. Never replaces anything.
 fn finalize(file: &File, tmp: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
     for n in 1..=9999 {
@@ -715,7 +755,7 @@ impl Incoming {
             if big {
                 file.sync_all().map_err(|err| io_fail("flush failed", &err))?;
             }
-            let name = self.rel[index as usize].last().unwrap().clone();
+            let name = inert_name(self.rel[index as usize].last().unwrap());
             // Renamed through the open handle (on Windows nothing else can open it for writing,
             // renaming or deleting meanwhile).
             finalize(&file, &tmp, &dir, &name).map(|p| (p, (!big).then_some(file))).map_err(|err| io_fail("cannot save file", &err))
@@ -747,7 +787,9 @@ impl Incoming {
         self.next as usize == self.entries.len()
     }
 
-    /// Stop: delete the partial file (completed files stay, flushed to disk).
+    /// Stop: delete the partial file (completed files stay, flushed to disk). Folders this
+    /// transfer created are renamed "<name> (incomplete)" unless every file arrived, so a cut-off
+    /// folder doesn't pass for a complete one under its real name.
     pub fn abort(&mut self) {
         if let Some(c) = self.cur.take() {
             drop(c.file);
@@ -755,6 +797,29 @@ impl Incoming {
         }
         if let Err((_, why)) = self.flush_saved(true) {
             eprintln!("files: {why}");
+        }
+        if self.all_done() {
+            return;
+        }
+        for made in std::mem::take(&mut self.tops).into_values() {
+            let from = self.root.join(&made);
+            let renamed = (1..=9999).find_map(|n| {
+                let to = self.root.join(with_suffix(&format!("{made} (incomplete)"), n, true));
+                match rename_dir_noreplace(&from, &to) {
+                    Ok(()) => Some(Ok(to)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
+                }
+            });
+            match renamed {
+                Some(Ok(to)) => {
+                    if let Some(s) = self.saved.iter_mut().find(|s| **s == from) {
+                        *s = to;
+                    }
+                }
+                Some(Err(e)) => eprintln!("files: cannot mark {} as incomplete: {e}", from.display()),
+                None => eprintln!("files: cannot mark {} as incomplete: no free name", from.display()),
+            }
         }
     }
 }
@@ -1683,6 +1748,51 @@ mod tests {
 
     fn no_mark(_: &Path, _: bool) -> io::Result<()> {
         Ok(())
+    }
+
+    #[test]
+    fn explorer_active_files_are_saved_inert() {
+        for (sent, saved) in [("a.url", "a.url.txt"), ("Link.LNK", "Link.LNK.txt"), ("x.scf", "x.scf.txt"), ("y.library-ms", "y.library-ms.txt"),
+                              ("z.searchConnector-ms", "z.searchConnector-ms.txt"), ("Desktop.ini", "Desktop.ini.txt"), ("notes.txt", "notes.txt"),
+                              ("url", "url"), ("a.lnk.zip", "a.lnk.zip"), (".url", ".url.txt")] {
+            assert_eq!(inert_name(sent), saved, "{sent}");
+        }
+        let root = tmpdir("inert");
+        let files = vec![entry("share.url", 2), entry("Pics/desktop.ini", 1)];
+        let rel = validate_offer(1, 3, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"ab").unwrap();
+        assert_eq!(inc.end(0, &sha(b"ab")).unwrap(), root.join("share.url.txt"));
+        inc.chunk(1, 0, b"c").unwrap();
+        assert_eq!(inc.end(1, &sha(b"c")).unwrap(), root.join("Pics").join("desktop.ini.txt"));
+        drop(inc);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupted_folders_are_marked_incomplete() {
+        let root = tmpdir("incomplete");
+        fs::create_dir(root.join("Photos (incomplete)")).unwrap();
+        let files = vec![entry("Photos/a", 1), entry("Photos/b", 1), entry("top.txt", 1)];
+        let rel = validate_offer(1, 3, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"a").unwrap();
+        inc.end(0, &sha(b"a")).unwrap();
+        inc.chunk(1, 0, b"b").unwrap();
+        inc.abort(); // cut off during file 1
+        assert!(!root.join("Photos").exists(), "not left under its real name");
+        assert_eq!(fs::read(root.join("Photos (incomplete) (2)").join("a")).unwrap(), b"a", "never replaces, keeps what arrived");
+        assert_eq!(inc.saved, vec![root.join("Photos (incomplete) (2)")]);
+        drop(inc);
+        // A finished transfer keeps its names.
+        let files = vec![entry("Done/a", 1)];
+        let rel = validate_offer(2, 1, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(2, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"a").unwrap();
+        inc.end(0, &sha(b"a")).unwrap();
+        drop(inc);
+        assert!(root.join("Done").join("a").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

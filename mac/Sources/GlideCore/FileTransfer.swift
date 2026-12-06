@@ -275,7 +275,28 @@ public final class FileIncoming {
     }
 
     /// Stop: delete the partial file (completed files stay).
-    public func abort() { closeFiles() }
+    /// Stop: remove the partial file (completed files stay). Folders this transfer created are
+    /// renamed "<name> (incomplete)" unless every file arrived, so a cut-off folder doesn't pass
+    /// for a complete one under its real name. Never replaces anything.
+    public func abort() {
+        closeFiles()
+        guard !allDone else { return }
+        for made in tops.values {
+            let from = root.appendingPathComponent(made).path
+            var done = false
+            for n in 1...9999 {
+                let to = root.appendingPathComponent(FileNames.withSuffix("\(made) (incomplete)", n, isDir: true))
+                if renamex_np(from, to.path, UInt32(RENAME_EXCL)) == 0 {
+                    if let i = saved.firstIndex(where: { $0.path == from }) { saved[i] = URL(fileURLWithPath: to.path, isDirectory: true) }
+                    done = true
+                    break
+                }
+                if errno != EEXIST { break }
+            }
+            if !done { NSLog("glide: cannot mark %@ as incomplete: %s", from, strerror(errno)) }
+        }
+        tops = [:]
+    }
 }
 
 public struct FileSource {
