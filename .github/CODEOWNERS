@@ -1,0 +1,20 @@
+# Review routing. Later lines win, so the explicit lines below keep the owner on the release,
+# signing and CI paths even if the catch-all ever changes. Enforced only if branch protection
+# requires code-owner review.
+*                           @sudoBrandino
+
+# CI, release automation and repository policy
+/.github/                   @sudoBrandino
+/.github/workflows/         @sudoBrandino
+/.github/CODEOWNERS         @sudoBrandino
+
+# Signing, notarization and release
+/tools/*sign*               @sudoBrandino
+/tools/release.sh           @sudoBrandino
+/tools/notarize.sh          @sudoBrandino
+/VERSION                    @sudoBrandino
+
+# Installers and packaging
+/packaging/                 @sudoBrandino
+/install.sh                 @sudoBrandino
+/install.ps1                @sudoBrandino
