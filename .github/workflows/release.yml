@@ -8,17 +8,20 @@ name: Release
 # - Run it by hand (workflow_dispatch) for a dry run: build only, artifacts on the run page.
 #   Pull requests that touch the release tooling get the same dry run.
 #
-# Tag releases require all production signing and notarization credentials. Dry runs warn and
-# build unsigned. Workflow guards alone do not protect repository secrets from branch workflows;
-# configure the protected environments and rules documented in docs/RELEASING.md.
-# docs/RELEASING.md lists every secret, how to obtain it, and the migration from the old
-# MACOS_SIGN_* / MACOS_NOTARY_* names.
+# Tag releases require all production signing and notarization credentials: the `check` job's
+# signing preflight fails before anything is built if a group is missing. The one exception is
+# the repository variable GLIDE_ALLOW_UNSIGNED (`mac`, `windows` or `mac,windows`), a deliberate,
+# logged override: that platform then ships self-signed (mac) or unsigned (Windows) and the
+# release notes say so. Dry runs warn and build unsigned. Workflow guards alone do not protect
+# repository secrets from branch workflows; configure the protected environments and rules
+# documented in docs/RELEASING.md. docs/RELEASING.md lists every secret, how to obtain it, the
+# override and its risks, and the migration from the old MACOS_SIGN_* / MACOS_NOTARY_* names.
 #
 #   macOS   MACOS_CERT_P12, MACOS_CERT_PASSWORD            Developer ID Application (.p12, base64)
 #           MACOS_INSTALLER_P12, MACOS_INSTALLER_PASSWORD  Developer ID Installer (.p12, base64)
 #           APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER   App Store Connect API key (notary)
-#           MACOS_SELF_SIGN_P12, MACOS_SELF_SIGN_P12_PASSWORD      self-signed fallback, used only
-#                                                                 without a Developer ID
+#           MACOS_SELF_SIGN_P12, MACOS_SELF_SIGN_P12_PASSWORD      self-signed certificate, used only
+#                                                     without a Developer ID under the mac override
 #   Windows AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT,
 #           AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE      Azure Artifact Signing
 #
@@ -69,7 +72,71 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.v.outputs.version }}
+      # production | override (GLIDE_ALLOW_UNSIGNED) | dry-run
+      mac_signing: ${{ steps.signing.outputs.mac }}
+      windows_signing: ${{ steps.signing.outputs.windows }}
+    env:
+      # Non-secret flags: "true" only for a tag push with that whole secret group set.
+      HAS_DEVELOPER_ID: ${{ github.event_name == 'push' && secrets.MACOS_CERT_P12 != '' && secrets.MACOS_CERT_PASSWORD != '' }}
+      HAS_INSTALLER_ID: ${{ github.event_name == 'push' && secrets.MACOS_INSTALLER_P12 != '' && secrets.MACOS_INSTALLER_PASSWORD != '' }}
+      HAS_NOTARY_KEY: ${{ github.event_name == 'push' && secrets.APPLE_API_KEY_P8 != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER != '' }}
+      HAS_SELF_SIGN: ${{ github.event_name == 'push' && secrets.MACOS_SELF_SIGN_P12 != '' }}
+      HAS_AZURE_SIGNING: ${{ github.event_name == 'push' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_CERT_PROFILE != '' }}
+      GLIDE_ALLOW_UNSIGNED: ${{ vars.GLIDE_ALLOW_UNSIGNED }}
     steps:
+      # One gate for both platforms, before any job builds, signs or notarizes anything.
+      - name: Signing preflight
+        id: signing
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != push ]; then
+            echo "::warning::Dry run: macOS and Windows artifacts are not production signed or notarized."
+            { echo "mac=dry-run"; echo "windows=dry-run"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          allow_mac=false allow_windows=false
+          IFS=', ' read -r -a allowed <<< "$GLIDE_ALLOW_UNSIGNED"
+          for p in "${allowed[@]}"; do
+            case "$p" in
+              mac) allow_mac=true ;;
+              windows) allow_windows=true ;;
+              *) echo "::error::GLIDE_ALLOW_UNSIGNED='$GLIDE_ALLOW_UNSIGNED': '$p' is not mac or windows (docs/RELEASING.md)"; exit 1 ;;
+            esac
+          done
+          docs="see docs/RELEASING.md#secrets"
+          fail=0
+          missing=()
+          [ "$HAS_DEVELOPER_ID" = true ] || missing+=("Developer ID Application (MACOS_CERT_P12, MACOS_CERT_PASSWORD)")
+          [ "$HAS_INSTALLER_ID" = true ] || missing+=("Developer ID Installer (MACOS_INSTALLER_P12, MACOS_INSTALLER_PASSWORD)")
+          [ "$HAS_NOTARY_KEY" = true ] || missing+=("Apple notarization (APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER)")
+          if [ ${#missing[@]} -eq 0 ]; then
+            mac=production
+            [ "$allow_mac" = false ] || echo "::warning::GLIDE_ALLOW_UNSIGNED includes mac but every macOS secret is set: signing normally. Remove mac from the variable."
+          elif [ "$allow_mac" = true ]; then
+            if [ "$HAS_DEVELOPER_ID" != true ] && [ "$HAS_SELF_SIGN" != true ]; then
+              echo "::error::GLIDE_ALLOW_UNSIGNED=mac needs the self-signed certificate (MACOS_SELF_SIGN_P12, MACOS_SELF_SIGN_P12_PASSWORD) when there is no Developer ID: an ad hoc signature resets users' privacy grants on every update; $docs"
+              fail=1
+            fi
+            mac=override
+            for m in "${missing[@]}"; do
+              echo "::warning::UNSIGNED RELEASE (GLIDE_ALLOW_UNSIGNED=mac): missing ${m}. macOS downloads will not be production signed or notarized."
+            done
+          else
+            for m in "${missing[@]}"; do echo "::error::Tag releases require the ${m} secrets; $docs"; done
+            fail=1
+          fi
+          if [ "$HAS_AZURE_SIGNING" = true ]; then
+            windows=production
+            [ "$allow_windows" = false ] || echo "::warning::GLIDE_ALLOW_UNSIGNED includes windows but every Azure secret is set: signing normally. Remove windows from the variable."
+          elif [ "$allow_windows" = true ]; then
+            windows=override
+            echo "::warning::UNSIGNED RELEASE (GLIDE_ALLOW_UNSIGNED=windows): missing Azure Artifact Signing (AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE). Windows exes and MSI will be unsigned."
+          else
+            echo "::error::Tag releases require the Azure Artifact Signing secrets (AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE); $docs"
+            fail=1
+          fi
+          [ "$fail" = 0 ] || exit 1
+          { echo "mac=$mac"; echo "windows=$windows"; } >> "$GITHUB_OUTPUT"
+          echo "Signing: macOS $mac, Windows $windows" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -111,8 +178,10 @@ jobs:
     timeout-minutes: 90
     outputs:
       notarized: ${{ steps.notarize.outputs.notarized }}
+      signature: ${{ steps.signature.outputs.signature }}
     env:
       GLIDE_RELEASE_OUT: ${{ github.workspace }}/out
+      MAC_SIGNING: ${{ needs.check.outputs.mac_signing }}
       # Non-secret flags for the step guards: "true" only for a tag push with that secret set.
       HAS_DEVELOPER_ID: ${{ github.event_name == 'push' && secrets.MACOS_CERT_P12 != '' && secrets.MACOS_CERT_PASSWORD != '' }}
       HAS_INSTALLER_ID: ${{ github.event_name == 'push' && secrets.MACOS_INSTALLER_P12 != '' && secrets.MACOS_INSTALLER_PASSWORD != '' }}
@@ -122,15 +191,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Require production signing credentials
+      # The check job's preflight is the gate; this re-checks its verdict (defense in depth).
+      - name: Signing mode
         run: |
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            if [ "$HAS_DEVELOPER_ID" != true ] || [ "$HAS_INSTALLER_ID" != true ] || [ "$HAS_NOTARY_KEY" != true ]; then
-              echo "::error::Tag releases require complete Developer ID Application, Installer and notarization credentials."; exit 1
-            fi
-          else
-            echo "::warning::Dry run: macOS artifacts are not production signed or notarized."
-          fi
+          case "$GITHUB_EVENT_NAME:$MAC_SIGNING" in
+            push:production)
+              if [ "$HAS_DEVELOPER_ID" != true ] || [ "$HAS_INSTALLER_ID" != true ] || [ "$HAS_NOTARY_KEY" != true ]; then
+                echo "::error::macOS signing secrets changed since the preflight; see docs/RELEASING.md#secrets"; exit 1
+              fi ;;
+            push:override)
+              echo "::warning::UNSIGNED RELEASE: GLIDE_ALLOW_UNSIGNED includes mac. These macOS artifacts are not production signed and notarized (self-signed without a Developer ID); the release notes say so." ;;
+            push:*) echo "::error::no signing preflight verdict for macOS ('$MAC_SIGNING')"; exit 1 ;;
+            *) echo "::warning::Dry run: macOS artifacts are not production signed or notarized." ;;
+          esac
       - name: Toolchain
         run: |
           sw_vers
@@ -205,8 +278,10 @@ jobs:
           fi
           echo "Signing pkgs as: $ID"
           echo "GLIDE_INSTALLER_SIGN_ID=$ID" >> "$GITHUB_ENV"
-      - name: Import the self-signed release certificate (only without a Developer ID)
-        if: env.HAS_DEVELOPER_ID != 'true' && env.HAS_SELF_SIGN == 'true'
+      # Reached only under the GLIDE_ALLOW_UNSIGNED=mac override: production tag releases have a
+      # Developer ID, and dry runs have no secrets.
+      - name: Import the self-signed release certificate (override only, without a Developer ID)
+        if: env.MAC_SIGNING == 'override' && env.HAS_DEVELOPER_ID != 'true' && env.HAS_SELF_SIGN == 'true'
         env:
           MACOS_SELF_SIGN_P12: ${{ github.event_name == 'push' && secrets.MACOS_SELF_SIGN_P12 || '' }}
           MACOS_SELF_SIGN_P12_PASSWORD: ${{ github.event_name == 'push' && secrets.MACOS_SELF_SIGN_P12_PASSWORD || '' }}
@@ -276,6 +351,14 @@ jobs:
           for p in "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.pkg; do
             pkgutil --check-signature "$p" | sed -n '1,4p' || true
           done
+      - name: Signature kind (for the release notes)
+        id: signature
+        run: |
+          case "${GLIDE_SIGN_ID:-}" in
+            "Developer ID Application:"*) echo "signature=developer-id" ;;
+            "Glide Release Signing") echo "signature=self-signed" ;;
+            *) echo "signature=ad-hoc" ;;
+          esac >> "$GITHUB_OUTPUT"
       - name: Remove the signing keychain
         if: always()
         run: |
@@ -328,7 +411,7 @@ jobs:
     permissions:
       contents: read
     name: Windows (sign, zip, MSI)
-    needs: windows-build
+    needs: [check, windows-build]
     runs-on: windows-latest
     timeout-minutes: 30
     outputs:
@@ -338,21 +421,24 @@ jobs:
         shell: bash
     env:
       GLIDE_RELEASE_OUT: ${{ github.workspace }}/out
+      WINDOWS_SIGNING: ${{ needs.check.outputs.windows_signing }}
       # Non-secret flag for the step guards; the Azure values only reach the signing action.
       HAS_AZURE_SIGNING: ${{ github.event_name == 'push' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_CERT_PROFILE != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Require production signing credentials
+      # The check job's preflight is the gate; this re-checks its verdict (defense in depth).
+      - name: Signing mode
         run: |
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            if [ "$HAS_AZURE_SIGNING" != true ]; then
-              echo "::error::Tag releases require all Azure Artifact Signing credentials."; exit 1
-            fi
-          else
-            echo "::warning::Dry run: Windows artifacts are unsigned."
-          fi
+          case "$GITHUB_EVENT_NAME:$WINDOWS_SIGNING" in
+            push:production)
+              [ "$HAS_AZURE_SIGNING" = true ] || { echo "::error::Azure signing secrets changed since the preflight; see docs/RELEASING.md#secrets"; exit 1; } ;;
+            push:override)
+              echo "::warning::UNSIGNED RELEASE: GLIDE_ALLOW_UNSIGNED includes windows. These Windows exes and the MSI are not code-signed; the release notes say so." ;;
+            push:*) echo "::error::no signing preflight verdict for Windows ('$WINDOWS_SIGNING')"; exit 1 ;;
+            *) echo "::warning::Dry run: Windows artifacts are unsigned." ;;
+          esac
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-exes
@@ -438,6 +524,7 @@ jobs:
       GLIDE_RELEASE_OUT: ${{ github.workspace }}/out
       VERSION: ${{ needs.check.outputs.version }}
       GLIDE_MAC_NOTARIZED: ${{ needs.mac.outputs.notarized || '0' }}
+      GLIDE_MAC_SIGNATURE: ${{ needs.mac.outputs.signature || 'ad-hoc' }}
       GLIDE_WINDOWS_SIGNED: ${{ needs.windows.outputs.signed || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

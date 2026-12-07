@@ -28,8 +28,10 @@
 #   GLIDE_SIGN_ID, GLIDE_BUNDLE_ID, GLIDE_VIEWER_BUNDLE_ID, GLIDE_HARDENED_RUNTIME,
 #   GLIDE_SIGN_KEYCHAIN: see tools/mac-sign.sh and tools/build-env.sh (.dev/build.env is read)
 #   GLIDE_INSTALLER_SIGN_ID   "Developer ID Installer: …" identity for the .pkg (default: unsigned)
-#   GLIDE_MAC_NOTARIZED=1, GLIDE_WINDOWS_SIGNED=1   notes: say the downloads are notarized / signed
-#                             (the release workflow sets them; docs/RELEASING.md)
+#   GLIDE_MAC_NOTARIZED=1, GLIDE_WINDOWS_SIGNED=1   notes: say the downloads are notarized / signed;
+#                             without them the notes open with an "unsigned/self-signed build" notice
+#   GLIDE_MAC_SIGNATURE=developer-id|self-signed|ad-hoc   notes: how the Mac apps are signed
+#                             (the release workflow sets all three; docs/RELEASING.md)
 # The version is the VERSION file (tools/version.sh). Nothing is uploaded or tagged.
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -394,12 +396,34 @@ EOF
 cmd_notes() {
   mkdir -p "$OUT"
   local notes="$OUT/RELEASE_NOTES.md" body z desc
-  local notarized="${GLIDE_MAC_NOTARIZED:-0}" signed="${GLIDE_WINDOWS_SIGNED:-0}"
+  local notarized="${GLIDE_MAC_NOTARIZED:-0}" signed="${GLIDE_WINDOWS_SIGNED:-0}" mac_how
+  case "${GLIDE_MAC_SIGNATURE:-ad-hoc}" in
+    developer-id) mac_how="signed with a Developer ID" ;;
+    self-signed) mac_how="signed with the project's self-signed certificate (\"Glide Release Signing\")" ;;
+    *) mac_how="signed ad hoc" ;;
+  esac
   local blob="https://github.com/sudoBrandino/glide/blob/v$VERSION"
   # Relative links (docs/INSTALL.md) don't resolve on the release page: point them at the tag.
   body="$(changelog_section "$VERSION" | sed -E "s#\]\((docs/|[A-Z]+\.md)#]($blob/\1#g")"
   [[ -n "${body//[[:space:]]/}" ]] || die "CHANGELOG.md has no '## [$VERSION]' section"
   {
+    # A tag release gets here only under the GLIDE_ALLOW_UNSIGNED override (docs/RELEASING.md).
+    if [[ $notarized != 1 || $signed != 1 ]]; then
+      echo "> [!WARNING]"
+      echo "> **Unsigned/self-signed build.**"
+      if [[ $notarized != 1 ]]; then
+        echo "> The macOS downloads are $mac_how"
+        echo "> and not notarized by Apple: Gatekeeper blocks the first launch until you allow it, and"
+        echo "> MDM profiles can't target them by team ID."
+      fi
+      if [[ $signed != 1 ]]; then
+        echo "> The Windows exes and the MSI are not code-signed: SmartScreen warns before they run and"
+        echo "> the publisher shows as unknown."
+      fi
+      echo "> Check every download against \`SHA256SUMS\` and its build provenance:"
+      echo "> \`gh attestation verify <file> --repo sudoBrandino/glide\`."
+      echo
+    fi
     echo "$body"
     echo
     echo "## Downloads"
