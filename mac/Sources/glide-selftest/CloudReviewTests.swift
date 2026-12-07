@@ -160,6 +160,11 @@ func tolerantDecodingTests() throws {
     }
     if case .invalidOffer(sessionId: nil, _) = try HubServerFrame.decode(#"{"type":"session_offer","ticket":"t"}"#) { check(true, "decode: offer without session_id -> rejected, nothing to answer") }
     else { check(false, "decode: offer without session_id") }
+    let longReason = String(repeating: "x", count: 300)
+    if case let .revoked(r) = try HubServerFrame.decode(#"{"type":"revoked","reason":"bad\u202e\u0007 \#(longReason)"}"#) {
+        check(!r.unicodeScalars.contains { $0.value == 0x202E || $0.value == 0x07 } && r.count <= CloudText.maxName,
+              "decode: a revoked reason is cleaned and capped like other cloud display text")
+    } else { check(false, "decode: revoked frame") }
     let dec = JSONDecoder()
     let er = try dec.decode(EnrollResponse.self, from: Data(#"{"device_id":"dev_1","device_token":"gd_x"}"#.utf8))
     check(er.settings == OrgSettingsUpdate() && er.org.id.isEmpty, "decode: enrollment without settings or org -> defaults")

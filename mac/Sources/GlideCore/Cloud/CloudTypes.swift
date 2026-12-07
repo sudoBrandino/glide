@@ -535,7 +535,9 @@ public enum HubServerFrame: Equatable, Sendable {
             let c = try dec.decode(Cancel.self, from: d)
             return .sessionCancel(sessionId: c.session_id, reason: c.reason ?? "")
         case "settings": return .settings(try dec.decode(Settings.self, from: d).settings)
-        case "revoked": return .revoked(reason: (try? dec.decode(Revoked.self, from: d).reason) ?? "")
+        case "revoked":
+            // Shown in the menu and settings: cleaned like every other cloud display string.
+            return .revoked(reason: CloudText.clean((try? dec.decode(Revoked.self, from: d).reason) ?? ""))
         case "ping": return .ping(t: (try? dec.decode(Ping.self, from: d))?.t)
         default: return .unknown(type)
         }
