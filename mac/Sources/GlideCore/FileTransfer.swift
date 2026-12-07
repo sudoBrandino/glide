@@ -41,8 +41,9 @@ func errnoText(_ what: String, _ e: Int32 = errno) -> FileFailure {
     FileFailure(e == ENOSPC || e == EDQUOT ? FileStatus.noSpace : FileStatus.io, "\(what): \(String(cString: strerror(e)))")
 }
 
-/// One incoming transfer, written under `root`. Each file goes to a hidden temp file in its final
-/// folder, is verified (size + SHA-256), quarantined, then renamed into place with RENAME_EXCL
+/// One incoming transfer, written under `root`. Each file goes to a temp file in the receiver's
+/// own hidden staging folder (`root/.glide-staging`), is verified (size + SHA-256), quarantined,
+/// then renamed into its final folder with RENAME_EXCL
 /// (never replacing anything; "a (2).txt" if taken). Each top-level folder of the offer becomes a
 /// new folder ("Photos (2)" if "Photos" exists): nothing is merged into an existing folder.
 public final class FileIncoming {
@@ -57,6 +58,8 @@ public final class FileIncoming {
     /// The open temp file's folder (O_DIRECTORY | O_NOFOLLOW) and name in it. `tmp` is set only
     /// once the file was created by us, so cleanup never removes anyone else's file.
     var dirFD: Int32 = -1
+    /// The staging folder (`stagingName` in `root`, O_NOFOLLOW) holding the temp file.
+    var stagingFD: Int32 = -1
     var tmp = ""
     var dir = ""
     var written: UInt64 = 0
@@ -86,15 +89,17 @@ public final class FileIncoming {
         Self.sweepStaleTemps(in: root)
     }
 
-    /// Temp files are `.glide-<id>-<index>-<random>.part` in the file's final folder.
+    /// Temp files are `.glide-<id>-<index>-<random>.part` in `root/<stagingName>`: a folder only
+    /// the receiver writes to, so cleaning it up can never touch a received or a user's file,
+    /// whatever it is named. Removed again once empty.
     static let tempPrefix = ".glide-", tempSuffix = ".part"
+    public static let stagingName = ".glide-staging"
     /// A temp file untouched this long belongs to a transfer that died (crash, power loss): live
     /// transfers write continuously and time out after 60–120 s without progress.
     static let staleTempAge: TimeInterval = 3600
 
-    /// Removes stale temp files left directly in `root` (subfolders of a transfer are always
-    /// new). Only regular files with our name pattern that nobody wrote to for an hour.
-    /// Exactly `.glide-<8 hex>-<index>-<16 hex>.part`, or the older `.glide-<8 hex>-<index>.part`.
+    /// Our temp file names: exactly `.glide-<8 hex>-<index>-<16 hex>.part`, or the older
+    /// `.glide-<8 hex>-<index>.part`.
     static func isTempName(_ name: String) -> Bool {
         guard name.hasPrefix(tempPrefix), name.hasSuffix(tempSuffix) else { return false }
         let parts = name.dropFirst(tempPrefix.count).dropLast(tempSuffix.count).split(separator: "-", omittingEmptySubsequences: false)
@@ -107,17 +112,60 @@ public final class FileIncoming {
         }
     }
 
+    /// Removes stale temp files from `root`'s staging folder only (never anything in `root`
+    /// itself or elsewhere): regular files with our name pattern that nobody wrote to for an
+    /// hour. Then removes the staging folder if that left it empty.
     static func sweepStaleTemps(in root: URL, now: Date = Date()) {
-        let dfd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        guard dfd >= 0 else { return }
-        defer { Darwin.close(dfd) }
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return }
+        let rfd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard rfd >= 0 else { return }
+        defer { Darwin.close(rfd) }
+        let sfd = openat(rfd, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard sfd >= 0 else { return }  // none (or not a real folder: then not ours)
+        defer { Darwin.close(sfd) }
+        // Names via the descriptor's directory stream: never another folder swapped in by path.
+        var names: [String] = []
+        let dup = Darwin.dup(sfd)
+        if dup >= 0, let dir = fdopendir(dup) {
+            while let ent = readdir(dir) {
+                let name = withUnsafeBytes(of: ent.pointee.d_name) { String(decoding: $0.prefix(Int(ent.pointee.d_namlen)), as: UTF8.self) }
+                names.append(name)
+            }
+            closedir(dir)
+        } else if dup >= 0 {
+            Darwin.close(dup)
+        }
         for name in names where isTempName(name) {
             var st = stat()
-            guard fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            guard fstatat(sfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
             let mtime = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1e9
-            if now.timeIntervalSince1970 - mtime >= staleTempAge { _ = unlinkat(dfd, name, 0) }
+            if now.timeIntervalSince1970 - mtime >= staleTempAge { _ = unlinkat(sfd, name, 0) }
         }
+        _ = unlinkat(rfd, stagingName, AT_REMOVEDIR)  // only succeeds when empty
+    }
+
+    /// Opens (creating it if needed) `root`'s staging folder. A symlink or anything but a real
+    /// folder there is refused.
+    func openStaging() throws {
+        if stagingFD >= 0 { return }
+        let rfd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if rfd < 0 { throw errnoText("cannot open folder") }
+        defer { Darwin.close(rfd) }
+        // Twice: another transfer's cleanup may remove the (empty) folder between the two calls.
+        for _ in 0 ..< 2 {
+            if mkdirat(rfd, Self.stagingName, 0o700) != 0, errno != EEXIST { throw errnoText("cannot create the staging folder") }
+            let s = openat(rfd, Self.stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if s >= 0 { stagingFD = s; return }
+            if errno != ENOENT { throw errnoText("cannot open the staging folder") }
+        }
+        throw errnoText("cannot open the staging folder")
+    }
+
+    /// Closes the staging folder and removes it if it is empty.
+    func closeStaging() {
+        guard stagingFD >= 0 else { return }
+        Darwin.close(stagingFD); stagingFD = -1
+        let rfd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if rfd >= 0 { _ = unlinkat(rfd, Self.stagingName, AT_REMOVEDIR); Darwin.close(rfd) }
     }
 
     deinit { abort() }
@@ -170,10 +218,11 @@ public final class FileIncoming {
         // created are opened without following one.
         dirFD = Darwin.open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (dir == root.path ? 0 : O_NOFOLLOW))
         if dirFD < 0 { throw errnoText("cannot open folder") }
-        // Random bits: a leftover or someone else's file never collides with ours for long.
+        try openStaging()
+        // Random bits: a leftover never collides with ours for long.
         for _ in 0 ..< 8 {
             let name = String(format: "%@%08x-%d-%016llx%@", Self.tempPrefix, id, index, tempToken(), Self.tempSuffix)
-            let f = openat(dirFD, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+            let f = openat(stagingFD, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
             if f >= 0 { fd = f; tmp = name; break }
             if errno != EEXIST { throw errnoText("cannot create file") }
         }
@@ -182,12 +231,14 @@ public final class FileIncoming {
         hash = SHA256()
     }
 
-    /// Closes the temp file and folder, removing the temp file if it is still ours.
+    /// Closes the temp file and folders, removing the temp file if it is still ours, and the
+    /// staging folder if that left it empty.
     func closeFiles() {
         if fd >= 0 { Darwin.close(fd); fd = -1 }
-        if !tmp.isEmpty, dirFD >= 0 { _ = unlinkat(dirFD, tmp, 0) }
+        if !tmp.isEmpty, stagingFD >= 0 { _ = unlinkat(stagingFD, tmp, 0) }
         tmp = ""
         if dirFD >= 0 { Darwin.close(dirFD); dirFD = -1 }
+        closeStaging()
     }
 
     func checkIndex(_ index: UInt32) throws {
@@ -231,7 +282,7 @@ public final class FileIncoming {
             var tv = [timeval(tv_sec: t.sec, tv_usec: t.usec), timeval(tv_sec: t.sec, tv_usec: t.usec)]
             _ = futimes(fd, &tv)
         }
-        if let mark { mark(dir + "/" + tmp) } else { Quarantine.mark(fd: fd) }
+        if let mark { mark(root.path + "/" + Self.stagingName + "/" + tmp) } else { Quarantine.mark(fd: fd) }
         // The descriptor stays open until the result is checked: our inode can't be reused.
         var before = stat()
         if fstat(fd, &before) != 0 { throw errnoText("cannot save file") }
@@ -239,7 +290,7 @@ public final class FileIncoming {
         var n = 1
         while true {
             let candName = FileNames.withSuffix(name, n, isDir: false)
-            if renameatx_np(dirFD, tmp, dirFD, candName, UInt32(RENAME_EXCL)) == 0 {
+            if renameatx_np(stagingFD, tmp, dirFD, candName, UInt32(RENAME_EXCL)) == 0 {
                 tmp = ""
                 // What now sits at the final name must be the file we wrote and verified.
                 var after = stat()
@@ -504,6 +555,11 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     var queuedChunkBytes: UInt64 = 0
     var overflowed = false
+    /// Offers handed to `queue` but not yet answered (under `lock`). A sender runs one transfer
+    /// at a time, so more than a couple means it ignores that: extra offers are dropped instead
+    /// of queueing up (each can carry a large file list). Matches the Windows receiver.
+    var pendingOffers = 0
+    public static let maxPendingOffers = 2
 
     public func handle(_ m: FileMessage) {
         // Bound memory against a peer that ignores the ack window: chunks wait on `queue`.
@@ -527,7 +583,18 @@ public final class FileTransferEngine: @unchecked Sendable {
             }
             return
         }
-        if case .offer = m { lock.lock(); overflowed = false; lock.unlock() }
+        if case let .offer(id, _, _) = m {
+            lock.lock()
+            let full = pendingOffers >= Self.maxPendingOffers
+            if !full { pendingOffers += 1 }
+            lock.unlock()
+            if full { NSLog("glide: files: dropping offer %08x: the peer sent offers faster than they can be answered", id); return }
+            queue.async { [self] in
+                defer { lock.lock(); pendingOffers -= 1; lock.unlock() }
+                if !stopped { handleOnQueue(m) }
+            }
+            return
+        }
         queue.async { [self] in if !stopped { handleOnQueue(m) } }
     }
 
@@ -615,6 +682,9 @@ public final class FileTransferEngine: @unchecked Sendable {
         let answer = { (st: UInt8, d: String) in self.send(.answer(id: id, status: st, detail: d), false) }
         guard config.receive else { return answer(FileStatus.declined, "receiving files is turned off on this Mac") }
         guard inc == nil else { return answer(FileStatus.busy, "another transfer is in progress") }
+        // No incoming transfer is active: a new one starts with a clean flow-control state (never
+        // cleared while one runs, so an offer can't re-arm a sender that ignored the window).
+        lock.lock(); overflowed = false; lock.unlock()
         switch FileOffers.validate(id: id, total: total, files: files, limits: config.limits, fromHost: !config.hostRole) {
         case let .failure(f):
             answer(f.status, f.detail)

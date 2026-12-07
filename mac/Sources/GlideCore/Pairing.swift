@@ -179,6 +179,21 @@ public final class PairingWindow: @unchecked Sendable {
         return holder == id && holderGeneration == generation
     }
 
+    /// Session `id` is about to pin its viewer key: atomically checks it still holds the slot of
+    /// the opening it claimed (as `holds`) and, if so, gives the slot up and closes the window,
+    /// all under one lock. From then on no cancellation, contest or retry can race the commit:
+    /// they find the window closed. False = the slot was lost; pin nothing. The window stays
+    /// closed whether or not persisting the key then succeeds (a failed save is reported, and
+    /// the user opens pairing again).
+    public func commit(_ id: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard holder == id, holderGeneration == generation else { return false }
+        holder = nil
+        holderKey = nil
+        shut()
+        return true
+    }
+
     /// Session `id` finished pairing. A successful pairing closes the window (one viewer per
     /// "Pair New Viewer…"); a failed one leaves it open for another try, up to
     /// `failuresPerWindow`.

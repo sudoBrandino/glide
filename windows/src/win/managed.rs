@@ -13,7 +13,7 @@ use crate::cloud::audit::AuditQueue;
 use crate::cloud::devauth::SignInError;
 use crate::cloud::viewer::{ManagedSession, ViewerAgent};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -24,7 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const NOTE_SHOWN: Duration = Duration::from_secs(8);
 
 static AGENT: OnceLock<Arc<ViewerAgent>> = OnceLock::new();
-static STATE: Mutex<State> = Mutex::new(State { connecting: None, note: None, pending: None, active: None });
+static STATE: Mutex<State> = Mutex::new(State { connecting: None, note: None, pending: None, active: None, ending: 0, ended_by_shutdown: None });
+/// Signalled whenever an `ended` report finishes (`State::ending` went down).
+static ENDING_DONE: Condvar = Condvar::new();
 
 struct State {
     /// A request is in progress: the status line ("Waiting for Studio to approve…").
@@ -33,7 +35,15 @@ struct State {
     note: Option<(String, Instant)>,
     /// A bridged session waiting for the session thread.
     pending: Option<ManagedSession>,
+    /// The running managed session. Stays set until `ended` (or `shutdown`) takes it, so a quit
+    /// always finds a session whose end hasn't been reported yet.
     active: Option<Active>,
+    /// `ended` reports still running (session.local_end and POST /v1/sessions/{id}/end):
+    /// `shutdown` waits for them before the final audit flush.
+    ending: usize,
+    /// The session `shutdown` took over (it logs session.local_end and ends it at the cloud):
+    /// a later `ended` for it reports nothing more.
+    ended_by_shutdown: Option<String>,
 }
 
 /// The running managed session.
@@ -133,19 +143,69 @@ pub fn keyboard_control() -> bool {
 }
 
 /// The app is quitting: end a running managed session at the cloud and send queued audit events
-/// (at most `wait`).
+/// (at most `wait`). A session whose end the session thread is already reporting (`ended`) is
+/// waited for (within `wait`) instead of being dropped when the process exits; one it hasn't
+/// reached yet is ended here, and its later `ended` adds nothing (no second local_end).
 pub fn shutdown(wait: Duration) {
-    if let Some(a) = AGENT.get() {
-        let sid = STATE.lock().unwrap().active.take().map(|s| s.session_id);
-        a.shutdown(sid.as_deref(), wait);
-    }
+    let Some(a) = AGENT.get() else { return };
+    let deadline = Instant::now() + wait;
+    let sid = {
+        let mut st = STATE.lock().unwrap();
+        let sid = st.active.take().map(|s| s.session_id);
+        st.ended_by_shutdown = sid.clone();
+        // Reports already under way finish first: their local_end must be queued before the
+        // final flush below.
+        while st.ending > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                eprintln!("managed: quitting before a session end was reported");
+                break;
+            }
+            st = ENDING_DONE.wait_timeout(st, left).unwrap().0;
+        }
+        sid
+    };
+    a.shutdown(sid.as_deref(), deadline.saturating_duration_since(Instant::now()));
 }
 
-/// The managed session ended; `by_user` = this viewer's user ended it.
+/// The managed session ended; `by_user` = this viewer's user ended it. Takes the session out of
+/// `active` and reports its end in the background (tracked, so `shutdown` waits for it). Nothing
+/// is reported for a session `shutdown` already ended.
 pub fn ended(session_id: &str, by_user: bool) {
-    if let Some(a) = AGENT.get() {
-        let (a, sid) = (a.clone(), session_id.to_string());
-        std::thread::spawn(move || a.ended(&sid, by_user));
+    let Some(a) = AGENT.get() else {
+        clear_active(session_id);
+        return;
+    };
+    {
+        let mut st = STATE.lock().unwrap();
+        if st.active.as_ref().is_some_and(|x| x.session_id == session_id) {
+            st.active = None;
+        }
+        if st.ended_by_shutdown.as_deref() == Some(session_id) {
+            return;
+        }
+        st.ending += 1;
+    }
+    let (a, sid) = (a.clone(), session_id.to_string());
+    std::thread::spawn(move || {
+        /// Counts the report as done even if it panics.
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                st.ending = st.ending.saturating_sub(1);
+                ENDING_DONE.notify_all();
+            }
+        }
+        let _done = Done;
+        a.ended(&sid, by_user);
+    });
+}
+
+fn clear_active(session_id: &str) {
+    let mut st = STATE.lock().unwrap();
+    if st.active.as_ref().is_some_and(|x| x.session_id == session_id) {
+        st.active = None;
     }
 }
 

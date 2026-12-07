@@ -124,7 +124,8 @@ msiexec /i Glide-<version>-windows-x64.msi CLOUDURL=https://glide.example.com EN
 
 Values given at install are kept across upgrades (an upgrade without the properties keeps them)
 and removed on uninstall. Values set by Group Policy or Intune (ADMX) take the same registry
-places; prefer one channel per value. Tags have no MSI property: set them by policy (§4.3) or as
+places; prefer one channel per value. The MSI only carries over and removes values it wrote
+itself: a value already set by policy is never adopted by an upgrade or deleted by an uninstall. Tags have no MSI property: set them by policy (§4.3) or as
 the enrollment token's default tags.
 
 Tip: machine policy is read before user policy. The enrollment values come as one set from the

@@ -128,15 +128,22 @@ impl HostConfig {
         }
     }
 
-    /// Atomic write (temp file + rename).
+    /// Atomic write: a new, uniquely named temp file in the same folder (owner-only on Unix),
+    /// synced, then renamed over `path` (retried while another process briefly has the file
+    /// open on Windows). The temp file is removed on any failure; `path` is either the old file
+    /// or the complete new one.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+        let tmp = write_new_private(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        let result = retry_sharing(|| std::fs::rename(&tmp, path));
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        Ok(())
     }
 
     pub fn is_paired(&self, key: &[u8; 32]) -> bool {
@@ -158,6 +165,51 @@ impl HostConfig {
         self.paired_viewers.retain(|v| !hit(v));
         removed
     }
+}
+
+/// Writes and syncs `bytes` to a new file next to `path` with a unique name (never shared with
+/// another writer, never an existing file), owner read/write only on Unix. Removed on failure.
+fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = path.with_extension(format!("json.tmp.{time}.{}.{id}", std::process::id()));
+        let mut opts = std::fs::File::options();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = match opts.open(&name) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            r => r?,
+        };
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&name);
+            return Err(e);
+        }
+        return Ok(name);
+    }
+}
+
+/// Retries `op` a few times on a sharing violation or access denial (an antivirus scanner or
+/// backup tool briefly holding host.json open on Windows).
+fn retry_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 0..5 {
+        match op() {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) => {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            r => return r,
+        }
+    }
+    op()
 }
 
 /// The paired-viewer list, re-read from host.json on every query so `glide-host --unpair` from
@@ -319,6 +371,10 @@ struct WindowState {
     replacements: u32,
     /// Failed pairings since the window was opened.
     failures: u32,
+    /// Granted claims so far (never reset): each claim gets the next number, so a newer pairing
+    /// (a retry replacing an older one) always has a larger `claim_seq`.
+    claims: u64,
+    holder_seq: u64,
 }
 
 impl WindowState {
@@ -379,11 +435,34 @@ impl PairingWindow {
             g.replaced.push_back(h);
             claim = Claim::Replaced;
         }
+        g.claims += 1;
         g.holder = Some(id);
+        g.holder_seq = g.claims;
         g.holder_generation = g.generation;
         g.holder_label = label.to_string();
         g.holder_key = key.copied();
         (claim, None)
+    }
+    /// The claim number of connection `id`'s pairing (larger = newer), if it still holds the slot.
+    /// Lets the confirmation prompt tell a newer pairing from a delayed older one.
+    pub fn claim_seq(&self, id: u64) -> Option<u64> {
+        let g = self.inner.lock().unwrap();
+        (g.holder == Some(id) && g.holder_generation == g.generation).then_some(g.holder_seq)
+    }
+    /// Connection `id` is about to pin its viewer key: atomically checks that it still holds the
+    /// slot of the opening it claimed (as `holds`) and, if so, gives up the slot and closes the
+    /// window, under one lock. A cancel, a rival or a retry arriving afterwards finds the window
+    /// closed instead of racing the pin. False = the slot was lost; pin nothing. The window stays
+    /// closed even if saving the key then fails (the user opens pairing again).
+    pub fn commit(&self, id: u64) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.holder != Some(id) || g.holder_generation != g.generation {
+            return false;
+        }
+        g.holder = None;
+        g.holder_key = None;
+        g.shut();
+        true
     }
     /// Connection `id` lost the slot to a newer connection of the same viewer (`Claim::Replaced`).
     pub fn was_replaced(&self, id: u64) -> bool {
@@ -728,6 +807,70 @@ mod tests {
     }
 
     #[test]
+    fn commit_checks_and_closes_in_one_step() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        let k1 = [1u8; 32];
+        assert_eq!(w.claim_as(1, Some(&k1), "a", t0).0, Claim::Granted);
+        assert!(!w.commit(2), "a non-holder can't commit");
+        assert!(w.commit(1) && !w.is_open(t0) && !w.holds(1), "the holder commits; the window closes");
+        assert!(!w.commit(1), "only once");
+        assert_eq!(w.claim_as(2, Some(&k1), "a", t0).0, Claim::Closed, "a retry after the commit finds the window closed");
+        assert_eq!(w.claim_as(3, Some(&[2; 32]), "b", t0).0, Claim::Closed, "so does a rival");
+        // A failed save after the commit: the slot guard's release doesn't re-open anything.
+        assert!(!w.release(1, false));
+        assert!(!w.is_open(t0));
+        // Cancelled, replaced or contested pairings can't commit.
+        w.open(t0, PAIRING_WINDOW);
+        w.claim_as(5, Some(&k1), "a", t0);
+        w.close();
+        assert!(!w.commit(5));
+        w.open(t0, PAIRING_WINDOW);
+        w.claim_as(6, Some(&k1), "a", t0);
+        assert_eq!(w.claim_as(7, Some(&k1), "a", t0).0, Claim::Replaced);
+        assert!(!w.commit(6) && w.commit(7));
+        w.open(t0, PAIRING_WINDOW);
+        w.claim_as(8, Some(&k1), "a", t0);
+        assert_eq!(w.claim_as(9, Some(&[2; 32]), "b", t0).0, Claim::Busy);
+        assert!(!w.commit(8) && !w.commit(9));
+    }
+
+    #[test]
+    fn commit_racing_close_is_atomic() {
+        for _ in 0..200 {
+            let w = std::sync::Arc::new(PairingWindow::default());
+            let t0 = Instant::now();
+            w.open(t0, PAIRING_WINDOW);
+            w.claim_as(1, Some(&[1; 32]), "a", t0);
+            let w2 = w.clone();
+            let closer = std::thread::spawn(move || w2.close());
+            let committed = w.commit(1);
+            closer.join().unwrap();
+            assert!(!(committed && w.holds(1)));
+            assert!(!w.commit(1) && !w.is_open(t0));
+        }
+    }
+
+    #[test]
+    fn claim_seq_orders_retries() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        w.claim_as(1, Some(&[1; 32]), "a", t0);
+        let s1 = w.claim_seq(1).unwrap();
+        w.claim_as(2, Some(&[1; 32]), "a", t0);
+        let s2 = w.claim_seq(2).unwrap();
+        assert!(s2 > s1, "a retry has a larger claim number");
+        assert_eq!(w.claim_seq(1), None, "the replaced claim no longer holds");
+        w.close();
+        assert_eq!(w.claim_seq(2), None);
+        w.open(t0, PAIRING_WINDOW);
+        w.claim_as(3, None, "c", t0);
+        assert!(w.claim_seq(3).unwrap() > s2, "never reset by re-opening");
+    }
+
+    #[test]
     fn reopening_an_open_window_keeps_the_pairing_in_progress() {
         let w = PairingWindow::default();
         let t0 = Instant::now();
@@ -762,6 +905,33 @@ mod tests {
         assert_eq!(w.claim(101, t0), Claim::Granted);
         assert!(!w.release(101, false));
         assert!(w.is_open(t0));
+    }
+
+    #[test]
+    fn save_is_atomic_private_and_leaves_no_temp_files() {
+        let dir = tmpdir("save");
+        let path = dir.join("host.json");
+        let mut c = HostConfig::default();
+        c.add("Mac", &[3; 32], SystemTime::now());
+        c.save(&path).unwrap();
+        c.add("Mac 2", &[4; 32], SystemTime::now());
+        c.save(&path).unwrap();
+        let back: HostConfig = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.paired_viewers.len(), 2);
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["host.json".to_string()], "no temp files left behind");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // A rename that can't happen (the target is a non-empty folder) fails and cleans up.
+        let blocked = dir.join("blocked.json");
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        assert!(c.save(&blocked).is_err());
+        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp.")).collect();
+        assert!(left.is_empty(), "temp file removed after a failed rename: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

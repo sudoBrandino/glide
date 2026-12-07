@@ -44,6 +44,9 @@ pub struct PairRequest {
     pub host_fingerprint: String,
     /// The address the connection came from.
     pub peer: String,
+    /// The pairing's claim number (`PairingWindow::claim_seq`): larger = newer. A prompt for a
+    /// newer pairing is never replaced by a delayed older one.
+    pub seq: u64,
 }
 
 /// Asks the PC user to compare the pairing code (dialog on Windows).
@@ -482,6 +485,12 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         write_all(s, &host_preamble(VERSION, ST_RATE_LIMITED))?;
         return Err(Failure::Refused(ST_RATE_LIMITED));
     }
+    // LAN mode turned off (managed mode) after this connection was accepted: answer "paused"
+    // before any DH, like a host that isn't taking connections (not charged).
+    if relay.is_none() && !ctx.lan_allowed() {
+        write_all(s, &host_preamble(VERSION, ST_PAUSED))?;
+        return Err(Failure::Refused(ST_PAUSED));
+    }
     let mut hs = match HostHandshake::read_first(ctx.identity.secret(), &pre, &msg1, None, None) {
         Ok(h) => h,
         Err(HsError::Status { status, .. }) => {
@@ -562,6 +571,8 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
             viewer_fingerprint: fp.clone(),
             host_fingerprint: ctx.identity.fingerprint(),
             peer: peer.to_string(),
+            // 0 if the slot is already gone (a retry took it): this pairing stops at once anyway.
+            seq: ctx.window.claim_seq(id).unwrap_or(0),
         };
         // The slot guard releases the claim if this (or anything below) fails.
         opener = pairing(s, ctx, id, req, &mut sealer, opener, n_h)?;
@@ -572,7 +583,9 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
             return Err(Failure::PairingStopped); // stopped by the host: not charged (§2.4)
         }
         // Cancelled or contested after both users said yes, but before we pinned the key.
-        if !ctx.window.holds(id) {
+        // `commit` takes the slot and closes the window in one step, so nothing can race in
+        // between the check and the pin; if saving then fails, the window stays closed.
+        if !ctx.window.commit(id) {
             if ctx.window.was_replaced(id) {
                 log_event(ctx, peer, &format!("conn {id}: “{name}” connected again to pair; this earlier attempt ends"));
             } else {
@@ -591,6 +604,12 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_OK })?;
         paired_now = true;
         hello_until = Instant::now() + ctx.preauth_timeout;
+    } else if !ctx.lan_allowed() {
+        // LAN mode turned off during the handshake: a paired (or unknown) viewer is told busy,
+        // not charged; it is never streamed to.
+        super::log(&format!("conn {id}: “{name}” ({fp}) from {peer}: LAN connections were turned off during the handshake; refused"));
+        let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_BUSY });
+        return Err(Failure::Busy);
     } else if !ctx.trust.is_paired(&vkey) {
         log_event(ctx, peer, &format!("conn {id}: rejected unknown viewer “{name}” ({fp}) from {peer}"));
         return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
@@ -1248,8 +1267,9 @@ mod tests {
         assert!(ctx.window.is_open(Instant::now()), "a failed pairing leaves the window open");
     }
 
-    /// host.json can't be saved: the viewer is told no, and the pairing slot is freed (the next
-    /// pairing attempt is not answered with AUTH_BUSY).
+    /// host.json can't be saved: the viewer is told no, the pairing slot is freed and the window
+    /// stays closed (the commit closed it before the save); re-opening it lets the next attempt
+    /// reach the PC prompt again, not AUTH_BUSY.
     #[test]
     fn save_failure_frees_the_pairing_slot() {
         let blocker = std::env::temp_dir().join(format!("glide-host-savefail-{}-{:?}", std::process::id(), thread::current().id()));
@@ -1262,6 +1282,9 @@ mod tests {
         let (r, out) = run(&ctx, &viewer_auth(&viewer, None, TestUi::new(true)));
         assert!(r.is_err());
         assert_eq!(out.err(), Some(Failure::Rejected(AUTH_DECLINED)));
+        assert!(!ctx.window.is_open(Instant::now()), "the commit closed the window; a failed save doesn't re-open it");
+        assert_eq!(ctx.window.claim(12345, Instant::now()), Claim::Closed);
+        ctx.open_pairing(Duration::from_secs(120));
         assert_eq!(ctx.window.claim(12345, Instant::now()), Claim::Granted, "the pairing slot stayed held");
         ctx.window.release(12345, false);
         // A second attempt (past the failure backoff) reaches the PC prompt again, not AUTH_BUSY.
@@ -1787,6 +1810,23 @@ mod tests {
         let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
         assert!(r.is_err());
         assert_eq!(out.err(), Some(Failure::Refused(ST_RATE_LIMITED)));
+    }
+
+    /// LAN mode turned off after the listener accepted a connection: the handshake is answered
+    /// "paused" before any DH, never authenticated, and not charged.
+    #[test]
+    fn lan_off_refuses_in_flight_lan_handshakes() {
+        let (ctx, _) = ctx(Some(true));
+        let lan = Identity::generate();
+        ctx.trust.add("lan", &lan.public()).unwrap();
+        ctx.set_policy(false, false);
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(r.is_err());
+        assert_eq!(out.err(), Some(Failure::Refused(ST_PAUSED)));
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none(), "not charged");
+        ctx.set_policy(true, true);
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(r.is_ok() && out.is_ok());
     }
 
     /// While a managed session holds or reserved the session slot, a paired LAN viewer is

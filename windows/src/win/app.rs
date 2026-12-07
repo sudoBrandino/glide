@@ -852,7 +852,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         t
     };
     // The HUD's decoder line. Only recomputed when a decoder is created or its output format
-    // changes (not per frame); a "decoder error" stays until the next session.
+    // changes (not per frame); a "decoder error" stays until the next configuration.
     let update_decoder_desc = |d: &Option<Decoder>, s: &Option<Decoder>| {
         let want = describe(d, s);
         let mut desc = shared.decoder_desc.lock().unwrap();
@@ -1082,6 +1082,10 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                     sharp_cfg = None;
                     shared.stats.showing_sharp.store(0, Ordering::Relaxed);
                     if lost.is_none() {
+                        // A new configuration gets a fresh HUD decoder line: an earlier
+                        // "decoder error" (another codec, size or session) no longer applies.
+                        // `new_decoder` sets it again if this one fails too.
+                        shared.decoder_desc.lock().unwrap().clear();
                         dec = new_decoder(&gpu, &cfg);
                         dec_failed_at = dec.is_none().then(Instant::now);
                     }
@@ -3740,7 +3744,8 @@ fn run_managed(
     crate::viewer_log!("managed session {session_id} with {host_name}: {}", permissions_line(permissions));
     super::managed::set_active(Some(super::managed::Active { session_id: session_id.clone(), host_name: host_name.clone(), permissions }));
     let reason = run_connection(conn, shared, tx, hwnd_raw);
-    super::managed::set_active(None);
+    // `active` stays set until `managed::ended` below takes it: a quit meanwhile still finds the
+    // session and reports its end (managed::shutdown).
     bridge.close();
     bridge.join();
     let by_user = shared.paused.load(Ordering::Relaxed) || shared.reconnect.swap(false, Ordering::Relaxed) || super::managed::busy() || reason.is_none();

@@ -24,7 +24,9 @@
     HOSTAUTOSTART=1  → the HostAutostart feature
   docs/ENTERPRISE.md §11.2 defines the values; packaging/windows/admx/ sets the same ones through
   Group Policy (Tags too). A value given at install is kept across upgrades (read back from the
-  registry when the property isn't passed again) and removed on uninstall.
+  registry when the property isn't passed again) and removed on uninstall. Only values the MSI
+  wrote itself (marked under HKLM\SOFTWARE\Glide\Installer) are carried over: a value Group
+  Policy owns is never adopted by an upgrade, nor removed by an uninstall.
 
   The UpgradeCode never changes: every Glide MSI upgrades any earlier one (MajorUpgrade).
 -->
@@ -61,7 +63,9 @@
     <!-- Managed configuration. Secure: passed from the client to the elevated install. Each is
          remembered across upgrades: SAVED_* reads the current value, and it is used when the
          property isn't on the command line (an upgrade otherwise removes it with the old
-         product). -->
+         product). Only when MSIWROTE_* says the MSI wrote that value: a value set by Group Policy
+         (or by hand) is left alone, so an upgrade never takes it over and an uninstall never
+         deletes it. -->
     <Property Id="CLOUDURL" Secure="yes" />
     <Property Id="ENROLLMENTTOKEN" Secure="yes" Hidden="yes" />
     <Property Id="DEVICENAME" Secure="yes" />
@@ -72,28 +76,40 @@
     <Property Id="SAVED_CLOUDURL" Secure="yes">
       <RegistrySearch Id="FindCloudURL" Root="HKLM" Bitness="always64" Key="SOFTWARE\Policies\Glide" Name="CloudURL" Type="raw" />
     </Property>
+    <Property Id="MSIWROTE_CLOUDURL" Secure="yes">
+      <RegistrySearch Id="FindMsiWroteCloudURL" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="PolicyCloudURL" Type="raw" />
+    </Property>
     <Property Id="SAVED_ENROLLMENTTOKEN" Secure="yes" Hidden="yes">
       <RegistrySearch Id="FindEnrollmentToken" Root="HKLM" Bitness="always64" Key="SOFTWARE\Policies\Glide" Name="EnrollmentToken" Type="raw" />
+    </Property>
+    <Property Id="MSIWROTE_ENROLLMENTTOKEN" Secure="yes">
+      <RegistrySearch Id="FindMsiWroteEnrollmentToken" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="PolicyEnrollmentToken" Type="raw" />
     </Property>
     <Property Id="SAVED_DEVICENAME" Secure="yes">
       <RegistrySearch Id="FindDeviceName" Root="HKLM" Bitness="always64" Key="SOFTWARE\Policies\Glide" Name="DeviceName" Type="raw" />
     </Property>
+    <Property Id="MSIWROTE_DEVICENAME" Secure="yes">
+      <RegistrySearch Id="FindMsiWroteDeviceName" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="PolicyDeviceName" Type="raw" />
+    </Property>
     <!-- A REG_DWORD reads back as "#1". -->
     <Property Id="SAVED_DISABLELANMODE" Secure="yes">
       <RegistrySearch Id="FindDisableLANMode" Root="HKLM" Bitness="always64" Key="SOFTWARE\Policies\Glide" Name="DisableLANMode" Type="raw" />
+    </Property>
+    <Property Id="MSIWROTE_DISABLELANMODE" Secure="yes">
+      <RegistrySearch Id="FindMsiWroteDisableLANMode" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="PolicyDisableLANMode" Type="raw" />
     </Property>
     <Property Id="SAVED_AUTOSTART" Secure="yes">
       <RegistrySearch Id="FindAutostart" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="Autostart" Type="raw" />
     </Property>
 
     <SetProperty Id="CLOUDURL" Value="[SAVED_CLOUDURL]" After="AppSearch" Sequence="both"
-                 Condition="NOT CLOUDURL AND SAVED_CLOUDURL" />
+                 Condition="NOT CLOUDURL AND SAVED_CLOUDURL AND MSIWROTE_CLOUDURL = &quot;#1&quot;" />
     <SetProperty Id="ENROLLMENTTOKEN" Value="[SAVED_ENROLLMENTTOKEN]" After="AppSearch" Sequence="both"
-                 Condition="NOT ENROLLMENTTOKEN AND SAVED_ENROLLMENTTOKEN" />
+                 Condition="NOT ENROLLMENTTOKEN AND SAVED_ENROLLMENTTOKEN AND MSIWROTE_ENROLLMENTTOKEN = &quot;#1&quot;" />
     <SetProperty Id="DEVICENAME" Value="[SAVED_DEVICENAME]" After="AppSearch" Sequence="both"
-                 Condition="NOT DEVICENAME AND SAVED_DEVICENAME" />
+                 Condition="NOT DEVICENAME AND SAVED_DEVICENAME AND MSIWROTE_DEVICENAME = &quot;#1&quot;" />
     <SetProperty Id="DISABLELANMODE" Value="1" After="AppSearch" Sequence="both"
-                 Condition="NOT DISABLELANMODE AND SAVED_DISABLELANMODE = &quot;#1&quot;" />
+                 Condition="NOT DISABLELANMODE AND SAVED_DISABLELANMODE = &quot;#1&quot; AND MSIWROTE_DISABLELANMODE = &quot;#1&quot;" />
     <SetProperty Id="AUTOSTART" Value="1" After="AppSearch" Sequence="both"
                  Condition="NOT AUTOSTART AND SAVED_AUTOSTART = &quot;#1&quot;" />
     <Property Id="SAVED_HOSTAUTOSTART" Secure="yes">
@@ -191,24 +207,29 @@
   </Fragment>
 
   <!-- HKLM\SOFTWARE\Policies\Glide (ENTERPRISE.md §11.2): one component per value, installed only
-       when its property is set. -->
+       when its property is set. Each also writes its Installer\Policy* marker: the record that
+       the MSI owns that value (an upgrade carries over only marked values). -->
   <Fragment>
     <ComponentGroup Id="PolicyValues" Directory="INSTALLFOLDER">
       <Component Id="PolicyCloudURL" Bitness="always64" Condition="CLOUDURL">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\Glide" Name="CloudURL" Type="string"
                        Value="[CLOUDURL]" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="PolicyCloudURL" Type="integer" Value="1" />
       </Component>
       <Component Id="PolicyEnrollmentToken" Bitness="always64" Condition="ENROLLMENTTOKEN">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\Glide" Name="EnrollmentToken" Type="string"
                        Value="[ENROLLMENTTOKEN]" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="PolicyEnrollmentToken" Type="integer" Value="1" />
       </Component>
       <Component Id="PolicyDeviceName" Bitness="always64" Condition="DEVICENAME">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\Glide" Name="DeviceName" Type="string"
                        Value="[DEVICENAME]" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="PolicyDeviceName" Type="integer" Value="1" />
       </Component>
       <Component Id="PolicyDisableLANMode" Bitness="always64" Condition="DISABLELANMODE = 1">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\Glide" Name="DisableLANMode" Type="integer"
                        Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="PolicyDisableLANMode" Type="integer" Value="1" />
       </Component>
     </ComponentGroup>
   </Fragment>

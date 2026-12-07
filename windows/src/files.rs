@@ -321,7 +321,11 @@ pub fn mark_downloaded(path: &Path, is_dir: bool) -> io::Result<()> {
 
 pub type MarkFn = fn(&Path, bool) -> io::Result<()>;
 
-/// Received data is written to `<PART_PREFIX><id>-<index>-<random><PART_SUFFIX>` in its final folder.
+/// Received data is written to `<PART_PREFIX><id>-<index>-<random><PART_SUFFIX>` in the
+/// receiver's own staging folder `<download folder>/<STAGING_DIR>`, then renamed into its final
+/// folder (same volume). Only the receiver writes there, so cleaning up can never remove a
+/// received or a user's file, whatever its name. The folder is removed again once empty.
+const STAGING_DIR: &str = ".glide-staging";
 const PART_PREFIX: &str = ".glide-";
 const PART_SUFFIX: &str = ".part";
 /// Temp files untouched this long are leftovers of a crashed transfer (`Incoming::new` removes them).
@@ -341,8 +345,50 @@ fn part_options() -> fs::OpenOptions {
     o
 }
 
-/// Creates the temp file for file `index` of transfer `id` in `dir`. The random part keeps a
-/// leftover from a crashed session (transfer ids restart every session) from blocking it.
+/// `root`'s staging folder, created if needed. Must be a real folder (not a link or junction).
+fn ensure_staging(root: &Path) -> io::Result<PathBuf> {
+    let d = root.join(STAGING_DIR);
+    match fs::create_dir(&d) {
+        Ok(()) => {
+            #[cfg(windows)]
+            hide(&d);
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let m = fs::symlink_metadata(&d)?;
+    if m.file_type().is_symlink() || !m.is_dir() {
+        return Err(io::Error::other(format!("{} is not a folder", d.display())));
+    }
+    Ok(d)
+}
+
+/// Removes `root`'s staging folder if it is empty (it stays while anything is in it).
+fn remove_staging_if_empty(root: &Path) {
+    let _ = fs::remove_dir(root.join(STAGING_DIR));
+}
+
+#[cfg(windows)]
+fn hide(p: &Path) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+    if let Ok(w) = verbatim(p) {
+        let w = [w, vec![0]].concat();
+        let _ = unsafe { SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_ATTRIBUTE_HIDDEN) };
+    }
+}
+
+/// Creates the temp file for file `index` of transfer `id` in `root`'s staging folder. The
+/// random part keeps a leftover from a crashed session (transfer ids restart every session) from
+/// blocking it.
+fn create_part_staged(root: &Path, id: u32, index: u32) -> io::Result<(PathBuf, File)> {
+    // Twice: another transfer's cleanup may remove the (empty) folder in between.
+    match create_part(&ensure_staging(root)?, id, index) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create_part(&ensure_staging(root)?, id, index),
+        r => r,
+    }
+}
+
 fn create_part(dir: &Path, id: u32, index: u32) -> io::Result<(PathBuf, File)> {
     for _ in 0..8 {
         let mut r = [0u8; 8];
@@ -371,8 +417,20 @@ fn is_part_name(name: &str) -> bool {
     }
 }
 
-/// Removes temp files (not links or folders) in `dir` older than `age`: what a crash left behind.
-fn sweep_stale_parts(dir: &Path, age: Duration) {
+/// Removes temp files (not links or folders) older than `age` from `root`'s staging folder only:
+/// what a crash left behind. Nothing in `root` itself is ever touched. Then removes the staging
+/// folder if that left it empty.
+fn sweep_stale_parts(root: &Path, age: Duration) {
+    let dir = root.join(STAGING_DIR);
+    // Not a real folder (a link or junction someone put there): not ours, never followed.
+    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+        return;
+    }
+    sweep_parts_in(&dir, age);
+    remove_staging_if_empty(root);
+}
+
+fn sweep_parts_in(dir: &Path, age: Duration) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     let now = SystemTime::now();
     for e in rd.flatten() {
@@ -721,7 +779,7 @@ impl Incoming {
 
     fn open(&mut self, index: u32) -> Result<(), Fail> {
         let dir = self.dir_for(index as usize).map_err(|e| io_fail("cannot create folder", &e))?;
-        let (tmp, file) = create_part(&dir, self.id, index).map_err(|e| io_fail("cannot create file", &e))?;
+        let (tmp, file) = create_part_staged(&self.root, self.id, index).map_err(|e| io_fail("cannot create file", &e))?;
         self.cur = Some(Current { tmp, dir, file, written: 0, hash: Sha256::new() });
         Ok(())
     }
@@ -793,6 +851,13 @@ impl Incoming {
             // renaming or deleting meanwhile).
             finalize(&file, &tmp, &dir, &name).map(|p| (p, (!big).then_some(file))).map_err(|err| io_fail("cannot save file", &err))
         })();
+        match &res {
+            Ok(_) => remove_staging_if_empty(&self.root),
+            Err(_) => {
+                let _ = fs::remove_file(&tmp);
+                remove_staging_if_empty(&self.root);
+            }
+        }
         match res {
             Ok((p, mut small)) => {
                 if self.rel[index as usize].len() == 1 {
@@ -887,6 +952,7 @@ impl Incoming {
         if let Some(c) = self.cur.take() {
             drop(c.file);
             let _ = fs::remove_file(&c.tmp);
+            remove_staging_if_empty(&self.root);
         }
         if let Err((_, why)) = self.flush_saved(true) {
             eprintln!("files: {why}");
@@ -993,6 +1059,39 @@ pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
     Ok(out)
 }
 
+/// Opens a collected source file for reading without following a link: it may have been replaced
+/// by a symlink (or junction) since `collect`, which must not make the sender stream whatever it
+/// points to. Refuses anything but a regular file.
+fn open_source_nofollow(p: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        // The handle is the reparse point itself, never its target. (Cloud placeholders are not
+        // name surrogates: they open as files and their data reads as usual.)
+        fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(p)?
+    };
+    #[cfg(not(windows))]
+    let file = File::open(p)?;
+    let m = file.metadata()?;
+    // On Windows `is_symlink` covers symlinks, junctions and mount points (name surrogates).
+    if m.file_type().is_symlink() || !m.is_file() {
+        return Err(io::Error::other("not a regular file (a link or folder now)"));
+    }
+    #[cfg(unix)]
+    {
+        // No O_NOFOLLOW without libc: the path must not be a link now, and must still be the
+        // very file the handle has open (a link swapped in before the open, then swapped back,
+        // shows as another inode).
+        use std::os::unix::fs::MetadataExt;
+        let l = fs::symlink_metadata(p)?;
+        if l.file_type().is_symlink() || !l.is_file() || l.dev() != m.dev() || l.ino() != m.ino() {
+            return Err(io::Error::other("replaced by a link while being sent"));
+        }
+    }
+    Ok(file)
+}
+
 /// One outgoing transfer: yields Chunk/End messages in order, hashing as it reads.
 pub struct Outgoing {
     pub id: u32,
@@ -1032,7 +1131,7 @@ impl Outgoing {
         let size = f.entry.size;
         let changed = |what: &str| (status::SOURCE_CHANGED, format!("'{}' {what}", f.entry.path));
         if self.cur.is_none() {
-            let file = File::open(&f.abs).map_err(|e| (status::IO, format!("cannot read '{}': {e}", f.entry.path)))?;
+            let file = open_source_nofollow(&f.abs).map_err(|e| (status::IO, format!("cannot read '{}': {e}", f.entry.path)))?;
             if file.metadata().map(|m| m.len()).ok() != Some(size) {
                 return Err(changed("changed size"));
             }
@@ -2017,10 +2116,12 @@ mod tests {
     #[test]
     fn crash_leftover_temp_file_does_not_block_and_is_swept() {
         let root = tmpdir("stale");
+        let staging = root.join(STAGING_DIR);
+        fs::create_dir_all(&staging).unwrap();
         // A crashed session left file 0 of transfer 1 half-written (ids restart every session),
         // under the current and the old fixed name.
-        fs::write(root.join(".glide-00000001-0-0123456789abcdef.part"), b"ab").unwrap();
-        fs::write(root.join(".glide-00000001-0.part"), b"x").unwrap();
+        fs::write(staging.join(".glide-00000001-0-0123456789abcdef.part"), b"ab").unwrap();
+        fs::write(staging.join(".glide-00000001-0.part"), b"x").unwrap();
         assert_eq!(part_count(&root), 2);
         // Same transfer id again: still works.
         let files = vec![entry("a.txt", 4)];
@@ -2028,23 +2129,76 @@ mod tests {
         let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
         inc.chunk(0, 0, b"abcd").unwrap();
         assert_eq!(inc.end(0, &sha(b"abcd")).unwrap(), root.join("a.txt"));
-        // Fresh leftovers are kept (could be in use); old ones go. Folders, and received files
-        // that merely look similar, are never touched.
+        // Fresh leftovers are kept (could be in use); old ones go. Folders, and files that merely
+        // look similar, are never touched.
         sweep_stale_parts(&root, STALE_PART_AGE);
         assert_eq!(part_count(&root), 2);
-        fs::create_dir(root.join(".glide-0000000a-1.part")).unwrap();
+        fs::create_dir(staging.join(".glide-0000000a-1.part")).unwrap();
         let lookalikes = [".glide-x.part", ".glide-00000001-0-0123.part", ".glide-0000000g-0.part", ".glide-00000001-.part", ".glide-00000001-0-0123456789abcdef-1.part"];
         for n in lookalikes {
-            fs::write(root.join(n), b"mine").unwrap();
-            age(&root.join(n), Duration::from_secs(3600));
+            fs::write(staging.join(n), b"mine").unwrap();
+            age(&staging.join(n), Duration::from_secs(3600));
         }
+        // A received file (or the user's) in the download folder itself with a temp-file name and
+        // an old preserved modification time: outside the staging folder, never touched.
+        let received = root.join(".glide-00000002-0-0123456789abcdef.part");
+        fs::write(&received, b"a received file").unwrap();
+        age(&received, Duration::from_secs(3600 * 24));
         sweep_stale_parts(&root, Duration::ZERO);
-        let left = walk_names(&root);
-        assert_eq!(part_count(&root), 1, "only the folder is left: {left:?}");
+        let left = walk_names(&staging);
+        assert_eq!(walk_names(&staging).into_iter().filter(|n| is_part_name(n)).count(), 1, "only the folder is left: {left:?}");
         for n in lookalikes {
             assert!(left.iter().any(|l| l == n), "{n} must stay: {left:?}");
         }
+        assert_eq!(fs::read(&received).unwrap(), b"a received file", "nothing outside the staging folder is removed");
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"abcd");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn staging_folder_is_removed_when_empty_and_never_followed() {
+        let root = tmpdir("staging");
+        let files = vec![entry("a.txt", 2)];
+        let rel = validate_offer(1, 2, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"hi").unwrap();
+        let tmp = inc.cur.as_ref().unwrap().tmp.clone();
+        assert_eq!(tmp.parent(), Some(root.join(STAGING_DIR).as_path()), "written in the staging folder");
+        inc.end(0, &sha(b"hi")).unwrap();
+        assert!(!root.join(STAGING_DIR).exists(), "removed once empty");
+        // An empty staging folder left behind is removed by the sweep.
+        fs::create_dir(root.join(STAGING_DIR)).unwrap();
+        sweep_stale_parts(&root, STALE_PART_AGE);
+        assert!(!root.join(STAGING_DIR).exists());
+        #[cfg(unix)]
+        {
+            // A link in its place is never followed (not swept through, not written through).
+            let elsewhere = tmpdir("staging-elsewhere");
+            let victim = elsewhere.join(".glide-00000003-0-0123456789abcdef.part");
+            fs::write(&victim, b"x").unwrap();
+            age(&victim, Duration::from_secs(3600));
+            std::os::unix::fs::symlink(&elsewhere, root.join(STAGING_DIR)).unwrap();
+            sweep_stale_parts(&root, Duration::ZERO);
+            assert!(victim.exists(), "a symlinked staging folder is not followed");
+            assert!(ensure_staging(&root).is_err(), "nor written through");
+            fs::remove_dir_all(&elsewhere).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sender_refuses_a_source_replaced_by_a_link() {
+        let root = tmpdir("nofollow");
+        fs::write(root.join("a.txt"), b"abc").unwrap();
+        fs::write(root.join("secret"), b"xyz").unwrap();
+        let c = collect(&[root.join("a.txt")], &Limits::default()).unwrap();
+        // Swapped for a link (same size) after it was collected.
+        fs::remove_file(root.join("a.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), root.join("a.txt")).unwrap();
+        let mut out = Outgoing::new(1, c);
+        let e = out.next_msg().unwrap_err();
+        assert_eq!(e.0, status::IO, "{e:?}");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2060,7 +2214,8 @@ mod tests {
     #[test]
     fn leftovers_are_swept_before_the_free_space_check() {
         let root = tmpdir("room");
-        let stale = root.join(".glide-00000001-0-0123456789abcdef.part");
+        fs::create_dir_all(root.join(STAGING_DIR)).unwrap();
+        let stale = root.join(STAGING_DIR).join(".glide-00000001-0-0123456789abcdef.part");
         fs::write(&stale, b"a big leftover").unwrap();
         age(&stale, STALE_PART_AGE + Duration::from_secs(60));
         let free = |d: &Path| {
@@ -2206,9 +2361,10 @@ mod tests {
         let rel = validate_offer(2, 10, &files, &Limits::default(), false).unwrap();
         let mut inc = Incoming::new(2, &root, files, rel, no_mark).unwrap();
         inc.chunk(0, 0, b"12345").unwrap();
-        assert_eq!(walk_names(&root).len(), 1);
+        assert_eq!(walk_names(&root).len(), 2, "the staging folder and the partial file in it");
+        assert_eq!(part_count(&root.join(STAGING_DIR)), 1);
         drop(inc);
-        assert!(walk_names(&root).is_empty());
+        assert!(walk_names(&root).is_empty(), "partial file and (empty) staging folder removed");
         fs::remove_dir_all(&root).unwrap();
     }
 

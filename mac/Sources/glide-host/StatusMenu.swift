@@ -477,7 +477,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private func refreshFiles(_ s: HostStatus.Snapshot) {
         sendFilesItem.isEnabled = s.viewer?.files == true
         sendFilesItem.toolTip = s.viewer == nil ? "No viewer connected" : (s.viewer?.files == true ? nil : "This viewer doesn't support file transfer")
-        let progress = HostStatus.shared.fileProgress?() ?? []
+        let progress = HostStatus.shared.fileProgress
         fileProgressItem.title = progress.map { p in
             let pct = p.total == 0 ? 100 : Int(min(100, p.done * 100 / p.total))
             return "\(p.incoming ? "Receiving" : "Sending") \(FileOffers.fileText(p.files)) — \(pct)% of \(FileOffers.byteText(p.total))"

@@ -351,6 +351,10 @@ impl Encoder {
     fn try_create(dev: &Device, c: &Candidate, codec: Codec, w: u32, h: u32, fps: u32, bitrate_kbps: u32) -> Result<Encoder> {
         unsafe {
             let mft: IMFTransform = c.act.ActivateObject()?;
+            // Until the Encoder below owns it (its Drop shuts the MFT down), any `?` failure must
+            // shut the activated MFT down too: a hardware encoder left running holds a session
+            // of the GPU's limited encoder sessions until the process exits.
+            let mut guard = MftShutdownGuard(Some(mft.clone()));
             let attrs = mft.GetAttributes().ok();
             let is_async = attrs.as_ref().is_some_and(|a| a.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0);
             if let Some(a) = &attrs {
@@ -423,6 +427,7 @@ impl Encoder {
             let generator = if is_async { Some(mft.cast::<IMFMediaEventGenerator>()?) } else { None };
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            guard.disarm(); // from here on the Encoder's Drop shuts the MFT down
             let mut e = Encoder {
                 mft,
                 events: None,
@@ -774,13 +779,15 @@ impl Encoder {
         let mut p: *mut u8 = std::ptr::null_mut();
         let mut len = 0u32;
         buf.Lock(&mut p, None, Some(&mut len))?;
-        let slice = std::slice::from_raw_parts(p, len as usize);
         // Whatever it holds, this output used up its input.
         let entry = self.take_in_flight(pts);
-        if slice.is_empty() {
+        // An empty output (or a buffer that locked without memory): nothing to send, and never a
+        // slice from a null pointer.
+        if len == 0 || p.is_null() {
             buf.Unlock()?;
             return Ok(true);
         }
+        let slice = std::slice::from_raw_parts(p, len as usize);
         let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 || is_keyframe(slice, self.codec);
         if key {
             if let Some(ps) = extract_parameter_sets(slice, self.codec) {
@@ -820,6 +827,29 @@ impl Encoder {
         self.last_capture_us = capture_us;
         self.pending.push(EncodedFrame { data, keyframe: usable, capture_us, request_gen });
         Ok(true)
+    }
+}
+
+/// Shuts an activated MFT down when dropped while still armed (`Encoder::try_create` failed
+/// before an `Encoder` took ownership).
+struct MftShutdownGuard(Option<IMFTransform>);
+
+impl MftShutdownGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for MftShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(mft) = self.0.take() {
+            unsafe {
+                let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                if let Ok(s) = mft.cast::<IMFShutdown>() {
+                    let _ = s.Shutdown();
+                }
+            }
+        }
     }
 }
 

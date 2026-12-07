@@ -256,6 +256,44 @@ func pairingLogicTests() {
     w2.open(now: t0.addingTimeInterval(2))
     check(w2.holds(7), "window: re-opening after expiry keeps the pairing")
 
+    // commit: holder check + close in one step, before the key is pinned.
+    let wc = PairingWindow()
+    wc.open(now: t0)
+    _ = wc.claim(1, key: pk1, now: t0)
+    check(!wc.commit(2), "commit: a non-holder can't commit")
+    check(wc.commit(1) && !wc.isOpen(now: t0) && !wc.holds(1), "commit: the holder commits; the window closes and the slot is given up")
+    check(!wc.commit(1), "commit: only once")
+    check(wc.claim(2, key: pk1, now: t0) == .closed && wc.claim(3, key: pk2, now: t0) == .closed, "commit: a retry or a rival after the commit finds the window closed")
+    wc.release(1, paired: false)
+    check(!wc.isOpen(now: t0), "commit: a release after a failed save doesn't re-open the window")
+    wc.open(now: t0)
+    _ = wc.claim(5, key: pk1, now: t0)
+    wc.close()
+    check(!wc.commit(5), "commit: a cancelled pairing can't commit")
+    wc.open(now: t0)
+    _ = wc.claim(6, key: pk1, now: t0)
+    _ = wc.claim(7, key: pk1, now: t0)  // replaced
+    check(!wc.commit(6) && wc.commit(7), "commit: a replaced session can't commit; its retry can")
+    wc.open(now: t0)
+    _ = wc.claim(8, key: pk1, now: t0)
+    _ = wc.claim(9, key: pk2, now: t0)  // contested
+    check(!wc.commit(8) && !wc.commit(9), "commit: nobody commits after contention")
+    // Racing commit against close from many threads: exactly one outcome, never both.
+    var raceOK = true
+    for _ in 0..<200 {
+        let wr = PairingWindow()
+        wr.open(now: t0)
+        _ = wr.claim(1, key: pk1, now: t0)
+        var committed = false
+        let g = DispatchGroup()
+        DispatchQueue.global().async(group: g) { committed = wr.commit(1) }
+        DispatchQueue.global().async(group: g) { wr.close() }
+        g.wait()
+        if committed && wr.holds(1) { raceOK = false }
+        if wr.commit(1) || wr.isOpen(now: t0) { raceOK = false }
+    }
+    check(raceOK, "commit: commit racing close is atomic")
+
     let b = HandshakeBackoff()
     check(b.blocked("192.168.10.9", now: t0) == nil, "backoff: clean")
     let ds = (0..<9).map { _ in Int(b.failed("192.168.10.9", now: t0)) }

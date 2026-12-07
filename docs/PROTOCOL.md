@@ -1022,9 +1022,11 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
 2. After an accept, S sends the files in offer order. For each file: `FileChunk`s with
    contiguous offsets starting at 0 (each 1..262144 bytes, summing to the file's size), then
    `FileEnd` with the SHA-256 — also for empty files (no chunks).
-3. R writes each file to a hidden temp file (`.glide-<id>-<index>.part`) in its final folder.
-   On `FileEnd` it checks the size and SHA-256; only then it applies `mtime`, marks the file as
-   downloaded (§6.6) and renames it into place (§6.3). A chunk for the wrong file, a gap, an
+3. R writes each file to a temp file (`.glide-<id>-<index>-<random>.part`) in its own hidden
+   staging folder, `.glide-staging` in the download folder (removed again once empty; leftovers
+   of a crash are swept only from there, never from the download folder itself). On `FileEnd`
+   it checks the size and SHA-256; only then it applies `mtime`, marks the file as downloaded
+   (§6.6) and renames it into its final folder (§6.3). A chunk for the wrong file, a gap, an
    overlap, data beyond the declared size, or a mismatch at `FileEnd` → R sends `FileCancel`
    (reason 9 or 8) and deletes the temp file. Files already completed stay.
 4. **Flow control.** R sends `FileAck` after writing each chunk (and after each `FileEnd`). S keeps

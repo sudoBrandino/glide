@@ -125,21 +125,35 @@ final class ManagedHost: @unchecked Sendable {
         case let .cancel(id, reason):
             log("cloud: session \(CloudText.loggable(id)) cancelled (\(reason.isEmpty ? "no reason" : CloudText.loggable(reason)))")
             grants.revoke(id)
+            // Remembered (bounded, like Windows) so an offer arriving after its own cancel is
+            // dropped without prompting or answering.
+            if cancelledIds.count >= Self.cancelledKept { cancelledIds.removeFirst() }
+            cancelledIds.append(String(id.prefix(64)))
             if prompt?.offer.sessionId == id { prompt?.dismiss(); prompt = nil; HostStatus.shared.update { $0.pendingApproval = nil } }
             if let r = relays[id] { r.session?.end(); finish(id, detail: "cancelled: \(reason)") }
         default: break
         }
     }
 
-    /// Any session (LAN or managed) runs, or another offer is being prompted (§6.7: `busy`
-    /// without prompting).
+    /// Recently cancelled session ids (an early `session_cancel`), oldest first.
+    private var cancelledIds: [String] = []
+    static let cancelledKept = 64
+
+    /// Any session (LAN or managed) runs or holds the slot, or another offer is being prompted
+    /// (§6.7: `busy` without prompting).
     private var isBusy: Bool {
         guard let server else { return true }
-        return server.current != nil || prompt != nil || relays.values.contains { !$0.finished }
+        return server.current != nil || server.sessions.managedBusy || prompt != nil || relays.values.contains { !$0.finished }
     }
 
     private func handleOffer(_ o: SessionOffer) {
         guard let d = device, let url = d.status.cloudURL, let server else { return }
+        if let i = cancelledIds.firstIndex(of: String(o.sessionId.prefix(64))) {
+            cancelledIds.remove(at: i)
+            log("cloud: session offer \(CloudText.loggable(o.sessionId)) was cancelled before it arrived; dropped")
+            return
+        }
+        if exiting { answer(o, accept: false, reason: "busy"); return }
         let decision = OfferDecision.decide(o, cloudURL: url, busy: isBusy, paused: server.isPaused, updateRequired: policy.updateRequired)
         log("cloud: session offer \(CloudText.loggable(o.sessionId)) from \(o.user.logLabel) on “\(CloudText.name(o.viewer.name, fallback: "unnamed viewer"))” (\(o.permissions.summary), approval \(o.approval.rawValue)) -> \(decision)")
         switch decision {
@@ -188,10 +202,16 @@ final class ManagedHost: @unchecked Sendable {
         // The relay opens only once the accept reached the hub. If it can't be sent (the hub is
         // down), the session is withdrawn: nobody would come, and the slot would stay held.
         let sid = o.sessionId
-        d.send(.sessionAnswer(sessionId: sid, accept: true, reason: nil)) { ok in
-            DispatchQueue.main.async { [weak self] in
+        d.send(.sessionAnswer(sessionId: sid, accept: true, reason: nil)) { [weak self] ok in
+            DispatchQueue.main.async {
                 guard let self, let server = self.server else { return }
-                if !ok {
+                if self.exiting {
+                    // Quitting: prepareToExit already ended managed sessions; never open a relay now.
+                    log("cloud: session \(sid): quitting before the relay opened")
+                    self.grants.revoke(sid)
+                    server.sessions.releaseManaged()
+                    if ok { self.device?.send(.sessionState(sessionId: sid, state: "ended", detail: "ended by the host user")) }
+                } else if !ok {
                     log("cloud: session \(sid): the accept couldn't be sent (hub not connected); withdrawn")
                     self.grants.revoke(sid)
                     server.sessions.releaseManaged()

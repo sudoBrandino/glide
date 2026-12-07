@@ -97,10 +97,19 @@ enum Instance {
             return "ok"
         case "handoff":
             guard launchdLabel == nil else { return "error this host is the login item" }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { quit("handoff to the login item") }
+            // Halfway through installing (moving itself), quitting could leave no host at all.
+            guard !installing.isSet else { return "error installing" }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                guard !installing.isSet else { log("instance: handoff ignored while installing"); return }
+                quit("handoff to the login item")
+            }
             return "ok handoff"
         case "quit":
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { quit("asked to quit (installer)") }
+            guard !installing.isSet else { return "error installing" }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                guard !installing.isSet else { log("instance: quit ignored while installing"); return }
+                quit("asked to quit (installer)")
+            }
             return "ok quit"
         default:
             return nil
@@ -440,6 +449,10 @@ enum Instance {
             if existed { trashReplaced(stage, name: dest.lastPathComponent) }
             removeAgents(stale.filter(notMine))
             if let legacy, let moved = migrateLegacyAgent(legacy, plist: legacyPlist) { keep.append(moved) }
+            // This process is the running host moving itself: run the exit steps (control socket
+            // removed, displays back) before the kept LaunchAgent starts the new copy, so its
+            // control socket isn't ours and it doesn't take over displays we still hold.
+            if !stopRunning { HostShutdown.prepare(reason: "moved to \(dest.path)") }
             // The kept LaunchAgent starts the installed copy, now this version (RunAtLoad).
             let launchdStartsIt = !keep.filter { bootstrap($0) }.isEmpty
             if !stopRunning {

@@ -221,10 +221,6 @@ if args.contains("--request-permissions") {
     exit(0)
 }
 
-// Pairing / identity commands talk to the running host over its control socket.
-if args.contains("--pair") || args.contains("--paired") || args.contains("--unpair") || args.contains("--pair-code") || args.contains("--identity") {
-    runTrustCommand(&args)  // exits
-}
 for legacy in ["--password", "--password-file", "--set-password-file"] where args.contains(legacy) {
     _ = takeValue(legacy)
     print("note: \(legacy) is ignored: Glide v2 pairs viewers instead of using a password (glide-host --pair)")
@@ -271,6 +267,13 @@ do { try ConfigFile.secureDirectory(HostConfig.dir) } catch {
 }
 for name in ["host.json", "host-key", "host.json.lock"] where ConfigFile.tighten(HostConfig.dir.appendingPathComponent(name)) {
     log("config: \(name) was readable by other users; made it private (0600)")
+}
+
+// Pairing / identity commands talk to the running host over its control socket, or (--paired,
+// --unpair, --identity with no host running) read and write the config folder: only once it is
+// known to be private.
+if args.contains("--pair") || args.contains("--paired") || args.contains("--unpair") || args.contains("--pair-code") || args.contains("--identity") {
+    runTrustCommand(&args)  // exits
 }
 
 if let v = takeValue("--set-listen") {  // install.sh: "off" = host.json "listen": false; "on" = the default
@@ -350,10 +353,17 @@ case let .installer(version, path):
     // A new download (or another copy) while a host runs: only offer to replace it.
     log("instance: Glide Host \(version ?? "(older)") is running from \(path ?? "?"); opening the installer")
     let app = NSApplication.shared
+    // This process has no control socket, displays or cloud connection of its own: an exit
+    // must never unlink the running host's socket. While it installs (the running host may be
+    // stopped and the new copy not yet in place) Cmd-Q and signals wait for the install.
+    HostShutdown.steps = .init(armBackstop: HostShutdown.real.armBackstop, unlinkSocket: {}, restoreDisplays: { _ in }, endManaged: {})
+    let installerDelegate = InstallerAppDelegate()
+    app.delegate = installerDelegate
+    HostShutdown.installSignalHandlers()
     let ctl = SetupWindowController(model: SetupModel(installer: (version, path), actions: .init()))
     SetupWindowController.shared = ctl
     ctl.show()
-    app.run()
+    withExtendedLifetime(installerDelegate) { app.run() }
     exit(0)
 }
 if !hostTestMode { HostLog.shared.manageStandardLog() }
@@ -977,7 +987,8 @@ final class Server: @unchecked Sendable {
             dialConnectFailures = 0
             dialTarget = nil
             lock.unlock()
-            HostStatus.shared.update { $0.dialTarget = nil; $0.dialDetail = nil; $0.listenPort = nil }
+            // Not listening on purpose: an earlier listener error no longer applies.
+            HostStatus.shared.update { $0.dialTarget = nil; $0.dialDetail = nil; $0.listenPort = nil; $0.serverError = nil }
             setTailscaleStatus(nil, probed: false)
             if PairingController.shared.window.isOpen() { PairingController.shared.cancelWindow(source: "LAN mode turned off") }
             for s in sessions.all where s.relaySessionId == nil {
@@ -995,9 +1006,17 @@ final class Server: @unchecked Sendable {
         if on { startListening() } else { log("server: not listening: LAN mode is turned off by the organization") }
     }
 
+    /// The listener's callbacks, one serial queue for every listener (old and new), so a stale
+    /// listener's last callbacks run in order with its replacement's.
+    private let listenerQueue = DispatchQueue(label: "glide.listener")
+
     private func stopListening() {
         lock.lock(); let l = listener; listener = nil; listenerBindIP = nil; lock.unlock()
-        l?.cancel()
+        guard let l else { return }
+        // Its `.cancelled` callback is stale by then (no longer the current listener) and
+        // changes nothing, so the status is cleared here.
+        HostStatus.shared.update { $0.listenPort = nil }
+        l.cancel()
     }
 
     private func startListening() {
@@ -1034,11 +1053,20 @@ final class Server: @unchecked Sendable {
         listener = l
         listenerBindIP = bindIP
         lock.unlock()
-        let forget = { [weak self, weak l] in
-            guard let self else { return }
-            self.lock.lock()
-            if let l, self.listener === l { self.listener = nil; self.listenerBindIP = nil }
-            self.lock.unlock()
+        // A listener that was stopped or replaced may still report `.ready`, `.failed` or
+        // `.cancelled`: only the current one changes the status (or exits).
+        let isCurrent = { [weak self, weak l] () -> Bool in
+            guard let self, let l else { return false }
+            self.lock.lock(); defer { self.lock.unlock() }
+            return self.listener === l
+        }
+        /// Forgets the listener if it is still the current one; true then.
+        let forget = { [weak self, weak l] () -> Bool in
+            guard let self, let l else { return false }
+            self.lock.lock(); defer { self.lock.unlock() }
+            guard self.listener === l else { return false }
+            self.listener = nil; self.listenerBindIP = nil
+            return true
         }
         l.newConnectionHandler = { [weak self] conn in
             self?.adopt(conn)
@@ -1046,10 +1074,11 @@ final class Server: @unchecked Sendable {
         l.stateUpdateHandler = { st in
             switch st {
             case .ready:
+                guard isCurrent() else { return }
                 log("server: listening on \(bindDesc)")
                 HostStatus.shared.update { $0.listenPort = self.settings.port; $0.serverError = nil }
             case .failed(let e):
-                forget()
+                guard forget() else { log("server: an old listener (\(bindDesc)) failed after it was replaced: \(e)"); return }
                 log("server: listener failed: \(e)")
                 HostStatus.shared.update { $0.serverError = "Can't listen on \(bindDesc): \(e)"; $0.listenPort = nil }
                 // Port in use: another host (or app) has it. With a PC address the dialer still
@@ -1057,14 +1086,16 @@ final class Server: @unchecked Sendable {
                 // managed host still takes sessions through Glide Cloud, and a tailscale-only
                 // listener is rebuilt by the next Tailscale probe.
                 self.lock.lock(); let dialing = self.dialTarget != nil; self.lock.unlock()
-                if !dialing && !ManagedHost.shared.isManaged && !bindOnly { exit(1) }
+                if !dialing && !ManagedHost.shared.isManaged && !bindOnly {
+                    // The usual exit steps (control socket, displays back), then exit 1.
+                    DispatchQueue.main.async { shutdown(reason: "listener failed", code: 1) }
+                }
             case .cancelled:
-                forget()
-                HostStatus.shared.update { $0.listenPort = nil }
+                if forget() { HostStatus.shared.update { $0.listenPort = nil } }
             default: break
             }
         }
-        l.start(queue: DispatchQueue(label: "glide.listener"))
+        l.start(queue: listenerQueue)
     }
 }
 
@@ -1097,7 +1128,15 @@ let statusMenu = StatusMenu(actions: .init(disconnect: {
                                            openPairing: { pairing.openWindow(source: "menu") },
                                            cancelPairing: { pairing.cancelWindow(source: "menu") },
                                            removeViewer: { v in
-                                               let gone = TrustStore.shared.remove(matching: v.key)
+                                               let gone: [PairedViewer]
+                                               do { gone = try TrustStore.shared.remove(matching: v.key) } catch {
+                                                   // Fails closed: removed from memory and disconnected anyway; only the file is stale.
+                                                   let removed = (error as? TrustStore.NotSaved)?.removed ?? []
+                                                   log("pairing: removing “\(v.name)” via menu not saved: \(error); refused until the host restarts")
+                                                   HostStatus.shared.note("Couldn't save the removal of “\(v.name)”: \(error). It is disconnected and refused until Glide Host restarts, then paired again. Fix the file or move it away, then remove it again.", warning: true)
+                                                   server.endSessions(of: removed.compactMap(\.keyData))
+                                                   return
+                                               }
                                                for g in gone { log("pairing: removed viewer “\(g.name)” (\(g.fingerprint)) via menu") }
                                                server.endSessions(of: gone.compactMap(\.keyData))
                                            },
@@ -1134,7 +1173,15 @@ func showSettings() {
         openPairing: { pairing.openWindow(source: "settings window") },
         cancelPairing: { pairing.cancelWindow(source: "settings window") },
         removeViewer: { v in
-            let gone = TrustStore.shared.remove(matching: v.key)
+            let gone: [PairedViewer]
+            do { gone = try TrustStore.shared.remove(matching: v.key) } catch {
+                // Fails closed: removed from memory and disconnected anyway; only the file is stale.
+                let removed = (error as? TrustStore.NotSaved)?.removed ?? []
+                log("pairing: removing “\(v.name)” via settings window not saved: \(error); refused until the host restarts")
+                HostStatus.shared.note("Couldn't save the removal of “\(v.name)”: \(error). It is disconnected and refused until Glide Host restarts, then paired again. Fix the file or move it away, then remove it again.", warning: true)
+                server.endSessions(of: removed.compactMap(\.keyData))
+                return
+            }
             for g in gone { log("pairing: removed viewer “\(g.name)” (\(g.fingerprint)) via settings window") }
             server.endSessions(of: gone.compactMap(\.keyData))
         },
@@ -1154,6 +1201,14 @@ pairing.instanceCommand = { line in
     })
 }
 /// Reopening the running app (Finder, Dock, `open`) shows the setup window.
+/// The installer role's app delegate: no quitting halfway through an install.
+final class InstallerAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
+        return .terminateNow
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         showSetup()
@@ -1193,32 +1248,10 @@ if !hostTestMode { DispatchQueue.main.async { Instance.reviveLoginItemIfNeeded()
 if let target = config.launchDialTarget(cli: cliConnect) { server.setDialTarget(target) }
 else if let saved = config.connect { log("dialer: not dialing \(saved) at launch (connectAtLaunch is off); menu bar → Connect to PC, or Settings → Connection, dials it") }
 if !hostTestMode { managed.start(server: server) }
-// Graceful signals (SIGTERM from launchd, install.sh, the pkg, Homebrew): the usual exit steps
-// (Shutdown.swift: control socket, displays back, managed sessions ended and audit sent). A mirror
-// set whose master vanishes is dissolved by macOS, which can leave the monitor in another mode, so
-// the displays are restored first. Handled on the main queue, where the display state lives. A
-// wedged main queue still exits after 10 s (launchd's ExitTimeOut, after which it sends SIGKILL,
-// is 20 s). While this host is installing itself the signal is deferred: a successful install
-// runs the exit steps itself (Instance.finishInstall) and exits; a failed one returns and then
-// runs the deferred shutdown (HostShutdown.runDeferredSignal).
-let exitBackstop = HostShutdown.backstop
-var signalSources: [DispatchSourceSignal] = []
-for (sig, name) in [(SIGINT, "SIGINT"), (SIGTERM, "SIGTERM"), (SIGHUP, "SIGHUP"), (SIGQUIT, "SIGQUIT")] {
-    signal(sig, SIG_IGN)
-    let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-    src.setEventHandler {
-        if Instance.installing.isSet {
-            log("\(name): installing; exiting once the install is done")
-            HostShutdown.deferredSignal = name  // a failed install returns: HostShutdown.runDeferredSignal
-            return
-        }
-        shutdown(reason: name)
-    }
-    src.resume()
-    signalSources.append(src)
-    let backstop = DispatchSource.makeSignalSource(signal: sig, queue: .global())
-    backstop.setEventHandler { DispatchQueue.global().asyncAfter(deadline: .now() + exitBackstop) { _exit(0) } }
-    backstop.resume()
-    signalSources.append(backstop)
-}
+// Graceful signals: the usual exit steps (Shutdown.swift: control socket, displays back, managed
+// sessions ended and audit sent). A mirror set whose master vanishes is dissolved by macOS, which
+// can leave the monitor in another mode, so the displays are restored first. Deferred while this
+// host is installing itself (Instance.finishInstall exits; a failed install runs the deferred
+// shutdown).
+HostShutdown.installSignalHandlers()
 app.run()
