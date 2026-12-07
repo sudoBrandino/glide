@@ -48,9 +48,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - **Windows viewer installed per machine** (by the MSI, or with a Glide machine policy present): the
   setup window no longer offers to install into `%LOCALAPPDATA%`, and leaves start at sign-in and
   the firewall to the installer. `install.ps1` steps aside when the MSI installed Glide.
-- **Release signing**: releases can be signed with an Apple Developer ID (notarized) and Azure
-  Artifact Signing on Windows. Until those are set up, the Mac apps keep the "Glide Release
-  Signing" certificate and the Windows files stay unsigned. Maintainers: see `docs/RELEASING.md`.
+- **Release signing**: tag releases are signed with an Apple Developer ID (notarized) and with
+  Azure Artifact Signing on Windows, and fail if those credentials are missing. Until they are set
+  up, a maintainer can release with the explicit `GLIDE_ALLOW_UNSIGNED` override: the Mac apps
+  then keep the self-signed "Glide Release Signing" certificate, the Windows files are unsigned,
+  and the release notes open with a notice saying so. Maintainers: see `docs/RELEASING.md`.
 - **MSI build validation (maintainers):** `build-msi.ps1` runs the Windows Installer ICE checks in
   advisory mode by default (errors are printed, the build continues); `-StrictIce` makes ICE
   errors fail the build. The release workflow still runs it advisory: add `-StrictIce` there once

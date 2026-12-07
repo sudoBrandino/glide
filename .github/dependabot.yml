@@ -15,3 +15,12 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+  # Swift currently has no external package dependencies or Package.resolved.
+  - package-ecosystem: swift
+    directory: /mac
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /tools
+    schedule:
+      interval: weekly

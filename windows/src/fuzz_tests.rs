@@ -9,8 +9,9 @@
 //! or Err", never a panic; decoded messages must re-encode to something that decodes again, and
 //! sanitized file names must be safe.
 //!
-//! Deterministic: `GLIDE_FUZZ_SEED` and `GLIDE_FUZZ_ITERS` reproduce or extend a run. A panic
-//! prints the seed, the target and the input (hex) before it unwinds.
+//! Deterministic: `GLIDE_FUZZ_SEED` and `GLIDE_FUZZ_ITERS` reproduce or extend a run (a blank seed
+//! counts as unset). A panic in a decoder prints the seed, the target and the input (hex) before
+//! it unwinds; any other failure in a fuzz test prints the seed with that test's output.
 
 use crate::annexb;
 use crate::audio::{JitterBuffer, JitterParams};
@@ -20,6 +21,7 @@ use crate::files;
 use crate::handshake::{self, HostHandshake, HostInfo, ViewerHandshake, ViewerInfo};
 use crate::protocol::*;
 use crate::util::{hex, unhex};
+use std::io::Write as _;
 use x25519_dalek::StaticSecret;
 
 /// SplitMix64: tiny, seedable, identical to the Swift harness.
@@ -139,8 +141,43 @@ pub(crate) fn mutate(input: &[u8], rng: &mut Rng, corpus: &[Vec<u8>]) -> Vec<u8>
     b
 }
 
+/// `GLIDE_FUZZ_SEED`, if set to something other than blank (blank means unset, as in the Swift
+/// harness and as `workflow_dispatch` passes an empty input).
+fn seed_override(var: Option<String>) -> Option<u64> {
+    let v = var?;
+    let v = v.trim();
+    (!v.is_empty()).then(|| v.parse().unwrap_or_else(|_| panic!("invalid GLIDE_FUZZ_SEED {v:?}")))
+}
+
 pub(crate) fn seed() -> u64 {
-    std::env::var("GLIDE_FUZZ_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x6C69_6465_2D66_757A)
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+        let seed = seed_override(std::env::var("GLIDE_FUZZ_SEED").ok())
+            .unwrap_or_else(|| { let mut bytes = [0u8; 8]; getrandom::fill(&mut bytes).expect("random fuzz seed"); u64::from_le_bytes(bytes) });
+        // Straight to the process's stderr: `eprintln!` would land in the output captured for
+        // whichever test got here first, shown only if that one test fails.
+        let _ = writeln!(std::io::stderr(), "GLIDE_FUZZ_SEED={seed}");
+        seed
+    })
+}
+
+/// Reports the seed when a fuzz test fails outside `guard` (a plain assert, a mutator bug). It
+/// prints from the failing test's thread while it unwinds, so the harness shows the line with
+/// that test's captured output.
+pub(crate) struct SeedOnPanic;
+
+impl Drop for SeedOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("fuzz test failed; reproduce with GLIDE_FUZZ_SEED={}", seed());
+        }
+    }
+}
+
+/// The RNG for one fuzz target (`salt` keeps targets independent), and the guard that reports
+/// the seed if the test fails. Keep the guard alive for the whole test: `let (rng, _seed) = …`.
+fn fuzz_rng(salt: u64) -> (Rng, SeedOnPanic) {
+    (Rng::new(seed() ^ salt), SeedOnPanic)
 }
 
 pub(crate) fn iters() -> usize {
@@ -263,7 +300,7 @@ fn component_is_safe(c: &str) -> bool {
 #[test]
 fn fuzz_host_messages() {
     let corpus = message_corpus();
-    let mut rng = Rng::new(seed());
+    let (mut rng, _seed) = fuzz_rng(0);
     let (mut decoded, n) = (0usize, iters() * 8);
     let limits = files::Limits::default();
     let mut displays = crate::displays::DisplayState::default();
@@ -321,7 +358,7 @@ fn fuzz_host_messages() {
 fn fuzz_handshake() {
     let t = transcripts();
     let all: Vec<Vec<u8>> = [&t.preambles, &t.msg1, &t.msg2, &t.msg3].into_iter().flatten().cloned().collect();
-    let mut rng = Rng::new(seed() ^ 1);
+    let (mut rng, _seed) = fuzz_rng(1);
     let identity = StaticSecret::from([0x42; 32]);
     for _ in 0..iters() {
         let k = rng.below(t.msg1.len());
@@ -384,7 +421,7 @@ fn fuzz_file_names() {
         "\"", "<", ">", "|", "~", "%2e", "日本", "😀",
     ];
     let long = "x".repeat(120);
-    let mut rng = Rng::new(seed() ^ 2);
+    let (mut rng, _seed) = fuzz_rng(2);
     for _ in 0..iters() * 2 {
         let p = if rng.below(2) == 0 {
             String::from_utf8_lossy(&mutate(&paths[rng.below(paths.len())], &mut rng, &paths)).into_owned()
@@ -417,7 +454,7 @@ fn fuzz_media_parsers() {
     dib.extend_from_slice(&[0x10; 16]);
     let clips: Vec<Vec<u8>> = vec![include_bytes!("../assets/hevc_main_420_8.h265")[..4096].to_vec(), include_bytes!("../assets/h264_high_420_8.h264")[..4096].to_vec()];
     let images = vec![png.clone(), dib.clone()];
-    let mut rng = Rng::new(seed() ^ 3);
+    let (mut rng, _seed) = fuzz_rng(3);
     let mut jb = JitterBuffer::new(48000, 2, JitterParams::default());
     for i in 0..iters() {
         let p = mutate(&png, &mut rng, &images);
@@ -462,6 +499,16 @@ fn mutator_is_deterministic() {
     };
     assert_eq!(run(7), run(7));
     assert_ne!(run(7), run(8));
+}
+
+#[test]
+fn blank_seed_means_unset() {
+    for blank in [None, Some(""), Some("  "), Some("\t\n")] {
+        assert_eq!(seed_override(blank.map(String::from)), None, "{blank:?}");
+    }
+    assert_eq!(seed_override(Some("42".into())), Some(42));
+    assert_eq!(seed_override(Some(" 18446744073709551615\n".into())), Some(u64::MAX));
+    assert!(std::panic::catch_unwind(|| seed_override(Some("0x2a".into()))).is_err(), "non-decimal seeds are rejected");
 }
 
 /// Regression tests for the hardening findings (each was a panic, a debug-overflow or a

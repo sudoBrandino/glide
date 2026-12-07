@@ -110,7 +110,14 @@ func componentIsSafe(_ c: String) -> Bool {
 func fuzzTests(vectorsDir docs: URL) {
     print("fuzz (seeded mutation of the vectors):")
     let env = ProcessInfo.processInfo.environment
-    fuzzSeed = env["GLIDE_FUZZ_SEED"].flatMap { UInt64($0) } ?? 0x6C69_6465_2D66_757A  // "lide-fuz"
+    // Blank counts as unset (as in the Rust harness; workflow_dispatch passes an empty input).
+    if let override = env["GLIDE_FUZZ_SEED"]?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+        guard let seed = UInt64(override) else { fatalError("invalid GLIDE_FUZZ_SEED") }
+        fuzzSeed = seed
+    } else {
+        fuzzSeed = UInt64.random(in: UInt64.min...UInt64.max)
+    }
+    print("GLIDE_FUZZ_SEED=\(fuzzSeed)")
     let iters = env["GLIDE_FUZZ_ITERS"].flatMap { Int($0) } ?? 4000
     var rng = FuzzRNG(state: fuzzSeed)
     installCrashReporter()

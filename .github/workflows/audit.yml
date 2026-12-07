@@ -1,0 +1,49 @@
+name: Rust advisories
+
+# cargo audit over windows/Cargo.lock (RustSec advisories, yanked crates). It runs on pull requests
+# and pushes that change the dependency set, so a lockfile change can't land with a known
+# advisory, and daily and by hand, so a newly published advisory shows up without blocking
+# unrelated pull requests (fix it with a precise `cargo update -p <crate>`).
+#
+# Path-filtered: don't add it as a required status check in branch protection, or pull requests
+# that don't touch the lockfile wait for it forever. The failing run on the lockfile change itself
+# is the gate.
+on:
+  push:
+    branches: [main]
+    paths:
+      - windows/Cargo.lock
+      - windows/Cargo.toml
+      - .github/workflows/audit.yml
+  pull_request:
+    paths:
+      - windows/Cargo.lock
+      - windows/Cargo.toml
+      - .github/workflows/audit.yml
+  schedule:
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Rust dependency advisories
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - run: cargo install cargo-audit --version 0.22.1 --locked
+      - run: cargo audit --file windows/Cargo.lock
