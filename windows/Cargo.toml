@@ -22,6 +22,7 @@ name = "glide-host"
 path = "src/bin/glide-host.rs"
 
 [dependencies]
+zeroize = "1.9"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }  # 0.10 zeroized keys unconditionally; keep that
 hkdf = "0.13.0"
@@ -33,6 +34,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Clipboard images (PNG <-> DIB). Pure Rust (miniz_oxide/fdeflate), cross-compiles with MinGW.
 png = "0.18.1"
+socket2 = "0.6"
 
 [build-dependencies]
 # MSVC targets only: compiles res/glide.rc with rc.exe (the GNU target uses MinGW windres directly).

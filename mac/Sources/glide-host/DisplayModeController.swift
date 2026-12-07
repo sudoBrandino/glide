@@ -5,14 +5,11 @@ import GlideCore
 // DisplaySettings (host.json "display") lives in GlideCore/ModeRestore.swift.
 
 extension HostConfig {
-    /// Read-modify-write of host.json that refuses to write if the file can't be decoded
-    /// (HostConfig.load() would otherwise replace it with a fresh salt).
+    /// Read-modify-write of host.json for callers with nobody to show an error to: the same locked
+    /// `update` (serialized with every other writer, in this process and the CLI), which refuses to
+    /// write over a file it can't read or decode; that is only logged.
     static func modify(_ f: (inout HostConfig) -> Void) {
-        guard let d = try? Data(contentsOf: url), var c = try? JSONDecoder().decode(HostConfig.self, from: d) else {
-            log("display: host.json unreadable; not saving display settings"); return
-        }
-        f(&c)
-        c.save()
+        do { try update(f) } catch { log("config: \(error); not saved") }
     }
 }
 
@@ -35,6 +32,13 @@ final class DisplayModeController: @unchecked Sendable {
     private(set) var settings = DisplaySettings()
     private var loaded = false
     private var started = false
+    private var exiting = false
+    private static let bootSession: String? = {
+        var bytes = [CChar](repeating: 0, count: 37)  // UUID plus its terminating NUL
+        var length = bytes.count
+        guard sysctlbyname("kern.bootsessionuuid", &bytes, &length, nil, 0) == 0, bytes.last == 0 else { return nil }
+        return UUID(uuidString: String(cString: bytes))?.uuidString
+    }()
     private var owner: Int?                    // session currently driving the policy
     /// Preference chosen by the owning session's viewer (SetDisplayPreference, PROTOCOL.md §3.3).
     /// Overrides `settings.preference` until the session ends or the menu bar changes the policy.
@@ -47,6 +51,7 @@ final class DisplayModeController: @unchecked Sendable {
     /// re-entrantly, before CGCompleteDisplayConfiguration returns).
     private var notifiedSinceSwitch = false
     private var pendingRestore: DispatchWorkItem?
+    private var retryMirrorAfterRestore = false
     /// A restore is waiting for its display to come back online (lid closed, unplugged).
     private var awaitingDisplay = false
     /// A restore is waiting for its display to stop mirroring a Glide display (heldByMirror).
@@ -88,6 +93,7 @@ final class DisplayModeController: @unchecked Sendable {
             guard !started else { return }
             started = true
             loadSettings()
+            discardRestoreFromEarlierBoot()
             trackedDisplay = displayID
             tracker.reset(current: currentMode())
             NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -116,6 +122,7 @@ final class DisplayModeController: @unchecked Sendable {
     func sessionBegan(id: Int, viewW: Int, viewH: Int, viewerHz: Int, then: @escaping () -> Void) {
         DispatchQueue.main.async { [self] in
             pendingRestore?.cancel(); pendingRestore = nil
+            retryMirrorAfterRestore = false
             viewDebounce?.cancel(); viewDebounce = nil
             owner = id
             sessionPreference = nil
@@ -130,13 +137,15 @@ final class DisplayModeController: @unchecked Sendable {
             let proceed = { [self] in
                 guard !answered else { return }
                 answered = true
-                guard owner == id else { return }
+                guard !exiting, owner == id else { return }
                 trackedDisplay = displayID
                 tracker.reset(current: currentMode())
                 if settings.restore != nil, case let .display(rd) = restoreDestination(), rd != displayID {
                     // Left by a session that streamed another display (§3.5): that display isn't watched now.
                     // A mirror's saved mode is the monitor's own: restored regardless (after it settles).
+                    retryMirrorAfterRestore = true
                     if settings.restoreEnabled || fromMirror { restore(reason: "display \(rd) not streamed now") } else { setRestoreTarget(nil) }
+                    retryDeferredMirror()
                 }
                 if applyPolicy(reason: "viewer connected") { waitForSettle(then) } else { then() }
             }
@@ -170,6 +179,7 @@ final class DisplayModeController: @unchecked Sendable {
         DispatchQueue.main.async { [self] in
             guard owner == id else { return }
             owner = nil
+            retryMirrorAfterRestore = false
             sessionPreference = nil
             viewer = nil
             viewDebounce?.cancel(); viewDebounce = nil
@@ -267,8 +277,10 @@ final class DisplayModeController: @unchecked Sendable {
 
     /// Applies the policy for the current viewer. Returns true if the mode was switched.
     private func applyPolicy(reason: String) -> Bool {
-        guard owner != nil, let v = viewer else { return false }
-        if ActiveDisplay.isVirtual(displayID) {
+        guard !exiting, owner != nil, let v = viewer else { return false }
+        let served = displayID
+        if served != trackedDisplay { return followServedDisplay(reason: reason) }
+        if ActiveDisplay.isVirtual(served) {
             // Never CGConfigureDisplayWithDisplayMode a virtual display (VirtualDisplay.swift):
             // re-apply its own settings instead.
             let switched = VirtualDisplayManager.shared.applyPolicy(reason: reason)
@@ -277,17 +289,23 @@ final class DisplayModeController: @unchecked Sendable {
         }
         if userOverride { log("display: not switching (\(reason)) — mode was changed manually this session"); return false }
         // A laptop with the lid open and no monitor: its panel is streamed as it is (VirtualDisplay).
-        if CGDisplayIsBuiltin(displayID) != 0 && VirtualDisplayManager.shared.streamsBuiltInAsIs {
+        if CGDisplayIsBuiltin(served) != 0 && VirtualDisplayManager.shared.streamsBuiltInAsIs {
             log("display: not switching the built-in display (\(reason)) — it is streamed as it is"); return false
         }
-        let all = modes()
-        let cur = currentMode()
+        let all = modes(of: served)
+        let cur = currentMode(of: served)
         guard let target = DisplayModePolicy.choose(preference: effectivePreference, viewerW: v.w, viewerH: v.h,
                                                     modes: all.map(\.info), current: cur, highDPIChoice: settings.highDPIChoice) else { return false }
         if let cur, target.sameSize(cur) { return false }
         guard let mode = all.first(where: { $0.info == target })?.mode else { return false }
-        if settings.restore == nil, let cur { setRestoreTarget(cur) }
-        let ok = configure(mode, from: cur)
+        let pending = settings.restore.map { _ in restoreDestination() }
+        if pending == nil || pending == .notConnected {
+            guard let cur, setRestoreTarget(cur, on: served) else { return false }
+        } else if case let .display(savedDisplay) = pending, savedDisplay != served {
+            log("display: keeping display \(served) in its current mode while another restore is pending")
+            return false
+        }
+        let ok = configure(mode, on: served, from: cur)
         let msg = "\(ok ? "switched" : "FAILED to switch") \(cur.map { "\($0)" } ?? "?") -> \(target) for viewer \(v.w)x\(v.h) (\(effectivePreference.rawValue)\(sessionPreference != nil ? " [viewer]" : ""); \(reason))"
         log("display: " + msg)
         lastAction = msg
@@ -317,25 +335,31 @@ final class DisplayModeController: @unchecked Sendable {
     /// A restore already pending for this monitor is never overwritten: it holds the monitor's real
     /// mode, and the current one may already be Glide's (an earlier mirror whose restore failed or
     /// is still due, or a switch while the display was created).
-    func rememberBeforeMirror(_ display: CGDirectDisplayID) {
+    func rememberBeforeMirror(_ display: CGDirectDisplayID) -> Bool {
         loadSettings()
+        discardRestoreFromEarlierBoot()
         switch ModeRestore.beforeMirror(pending: settings.restore == nil ? nil : restoreDestination(), display: display, served: displayID) {
         case .keepPending:
+            if !fromMirror || settings.restoreBootSession == nil {
+                guard persist({ $0.restoreFromMirror = true; $0.restoreBootSession = Self.bootSession }) else { return false }
+            }
             log("display: display \(display) mirrors the virtual display; keeping its saved mode \(settings.restore.map { "\($0)" } ?? "?")")
         case .otherPending:
-            log("display: display \(display) mirrors the virtual display; not saving its mode (a restore for another display is pending)")
+            log("display: keeping display \(display) extended while another restore is pending")
+            return false
         case .remember:
-            guard let m = currentMode(of: display) else { return }
+            guard let m = currentMode(of: display), persist({
+                $0.restore = m
+                $0.restoreDisplay = display
+                $0.restoreIdentity = Self.identity(of: display)
+                $0.restoreFromMirror = true
+                $0.restoreBootSession = Self.bootSession
+            }) else { return false }
             awaitingDisplay = false
             awaitingUnmirror = false
-            persist { $0.restore = m; $0.restoreDisplay = display; $0.restoreIdentity = Self.identity(of: display); $0.restoreFromMirror = true }
             log("display: remembering display \(display)'s mode \(m) @ \(Int(m.refreshRate.rounded())) Hz while it mirrors the virtual display")
         }
-    }
-
-    /// The mode remembered for `display` (rememberBeforeMirror or an earlier switch), if any.
-    func rememberedMode(of display: CGDirectDisplayID) -> DisplayModeInfo? {
-        restoreDestination() == .display(display) ? settings.restore : nil
+        return true
     }
 
     /// `display` stopped mirroring the virtual display at `at` (uptime): until restoreAfterMirror
@@ -349,22 +373,22 @@ final class DisplayModeController: @unchecked Sendable {
     /// mode, so it is restored regardless of "restore on disconnect"). Checked once more after
     /// MirrorSettle.grace: if macOS changed the monitor again after the restore, it is re-applied.
     func restoreAfterMirror(_ display: CGDirectDisplayID) {
+        guard !exiting else { return }
         mirrorSettle.restoreRan(display, at: ProcessInfo.processInfo.systemUptime)
         guard settings.restore != nil else { return }
         let applied: (display: CGDirectDisplayID, mode: DisplayModeInfo)?
         switch restoreDestination() {
-        case let .display(id) where id == display: applied = restore(reason: "mirror ended")
+        case let .display(id) where id == display: applied = restore(reason: "mirror ended", keepSaved: true)
         case .notConnected: applied = restore(reason: "mirror ended")  // went offline while mirroring: restored when it is back
         default: return
         }
         guard let a = applied else { return }
+        let saved = settings.restore
+        let end = mirrorSettle.endedAt(a.display)
         DispatchQueue.main.asyncAfter(deadline: .now() + MirrorSettle.grace) { [self] in
-            guard ActiveDisplay.isOnline(a.display), !heldByMirror(a.display), let cur = currentMode(of: a.display) else { return }
-            guard case let .switchTo(m) = ModeRestore.choose(saved: a.mode, current: cur, available: modes(of: a.display).map(\.info)),
-                  let mode = modes(of: a.display).first(where: { $0.info == m })?.mode else { return }
-            let ok = configure(mode, on: a.display, from: cur)
-            lastAction = "\(ok ? "restored" : "FAILED to restore") \(m) @ \(Int(m.refreshRate.rounded())) Hz on display \(a.display) (macOS changed it to \(cur) after the restore; re-applied)"
-            log("display: " + lastAction!)
+            guard !exiting, settings.restore == saved, restoreTargetID() == a.display,
+                  mirrorSettle.endedAt(a.display) == end else { return }
+            restore(reason: "verifying after mirror settled")
         }
     }
 
@@ -374,7 +398,7 @@ final class DisplayModeController: @unchecked Sendable {
     /// takes to give it a mode of its own (else macOS undoes the restore); the wait is bounded.
     func restoreBeforeExit(reason: String, unmirrored: (display: CGDirectDisplayID, at: TimeInterval)?) {
         loadSettings()
-        pendingRestore?.cancel(); pendingRestore = nil
+        discardRestoreFromEarlierBoot()
         guard let r = settings.restore else { log("display: nothing to restore (\(reason))"); return }
         if case let .display(t) = restoreDestination() {
             // Waits from the latest time this monitor stopped mirroring: at shutdown, or earlier
@@ -387,7 +411,15 @@ final class DisplayModeController: @unchecked Sendable {
             }
             mirrorSettle.restoreRan(t, at: ProcessInfo.processInfo.systemUptime)  // this is that restore
         }
-        restore(reason: reason)
+        restore(reason: reason, freshCurrent: true)
+    }
+
+    func prepareForExit() -> Bool {
+        guard !exiting else { return false }
+        exiting = true
+        viewDebounce?.cancel(); viewDebounce = nil
+        pendingRestore?.cancel(); pendingRestore = nil
+        return true
     }
 
     /// `display` currently mirrors a Glide virtual display (ours, or one whose removal macOS
@@ -419,8 +451,9 @@ final class DisplayModeController: @unchecked Sendable {
     /// Restores the saved mode on its display. Cleared (host.json) only once it is in place, so a
     /// failed switch is retried at the next start. Returns the display and mode it switched to.
     @discardableResult
-    private func restore(reason: String) -> (display: CGDirectDisplayID, mode: DisplayModeInfo)? {
+    private func restore(reason: String, keepSaved: Bool = false, freshCurrent: Bool = false) -> (display: CGDirectDisplayID, mode: DisplayModeInfo)? {
         pendingRestore?.cancel(); pendingRestore = nil
+        discardRestoreFromEarlierBoot()
         guard let r = settings.restore else { return nil }
         // The display Glide switched, which need not be the one served now (§3.5 selection).
         guard let target = restoreTargetID() else {
@@ -447,17 +480,24 @@ final class DisplayModeController: @unchecked Sendable {
         awaitingDisplay = false
         awaitingUnmirror = false
         let all = modes(of: target)
-        let cur = currentMode(of: target)
+        let cur = freshCurrent ? DisplayModeProbe.current(of: target, timeout: 2) : currentMode(of: target)
+        let alreadyThere = cur.map { $0.sameSize(r) && ModeRestore.sameRate($0.refreshRate, r.refreshRate) } ?? false
+        guard !all.isEmpty || alreadyThere else {
+            log("display: mode list for display \(target) is empty; keeping its saved mode")
+            if !exiting { scheduleRestore(after: Self.startupRestoreGrace, reason: reason, evenInSession: true) }
+            return nil
+        }
         let rateText = { (m: DisplayModeInfo) in "\(m) @ \(Int(m.refreshRate.rounded())) Hz" }
         switch ModeRestore.choose(saved: r, current: cur, available: all.map(\.info)) {
         case .alreadyThere:
-            clearRestore()
+            if !keepSaved { clearRestore() }
             lastAction = "restored \(rateText(cur ?? r)) on display \(target) (already in that mode; \(reason))"
             log("display: " + lastAction!)
-            return nil
+            return (target, cur ?? r)
         case .unavailable:
-            clearRestore()
-            log("display: can't restore \(rateText(r)) on display \(target): mode no longer available; dropped")
+            let retain = exiting || keepSaved
+            if !retain { clearRestore() }
+            log("display: can't restore \(rateText(r)) on display \(target): mode no longer available; \(retain ? "keeping saved mode for retry" : "dropped")")
             return nil
         case let .switchTo(m):
             guard let mode = all.first(where: { $0.info == m })?.mode else { return nil }
@@ -469,7 +509,7 @@ final class DisplayModeController: @unchecked Sendable {
                 log("display: keeping the saved mode \(rateText(r)) for display \(target); retried at the next start or session end")
                 return nil
             }
-            clearRestore()
+            if !keepSaved { clearRestore() }
             return (target, m)
         }
     }
@@ -478,7 +518,27 @@ final class DisplayModeController: @unchecked Sendable {
     private func clearRestore() {
         awaitingDisplay = false
         awaitingUnmirror = false
-        persist { $0.restore = nil; $0.restoreDisplay = nil; $0.restoreIdentity = nil; $0.restoreFromMirror = nil }
+        let clear: (inout DisplaySettings) -> Void = {
+            $0.restore = nil; $0.restoreDisplay = nil; $0.restoreIdentity = nil
+            $0.restoreFromMirror = nil; $0.restoreBootSession = nil
+        }
+        if !persist(clear) { clear(&settings) }
+        if retryMirrorAfterRestore {
+            DispatchQueue.main.async { [weak self] in self?.retryDeferredMirror() }
+        }
+    }
+
+    private func retryDeferredMirror() {
+        guard retryMirrorAfterRestore, !exiting, owner != nil, settings.restore == nil else { return }
+        retryMirrorAfterRestore = false
+        VirtualDisplayManager.shared.retryStreamingMirror()
+    }
+
+    private func discardRestoreFromEarlierBoot() {
+        guard let saved = settings.restoreBootSession.flatMap(UUID.init(uuidString:)),
+              let boot = Self.bootSession.flatMap(UUID.init(uuidString:)), saved != boot else { return }
+        log("display: dropping saved mode from before the last reboot")
+        clearRestore()
     }
 
     private func configure(_ mode: CGDisplayMode, on display: CGDirectDisplayID? = nil, from: DisplayModeInfo?) -> Bool {
@@ -494,10 +554,12 @@ final class DisplayModeController: @unchecked Sendable {
         var cfg: CGDisplayConfigRef?
         var ok = CGBeginDisplayConfiguration(&cfg) == .success
         if ok {
-            CGConfigureDisplayWithDisplayMode(cfg, display, mode, nil)
-            // forSession: an automatic change never outlives the login session (the user's own
-            // permanent choice comes back after logout/reboot).
-            ok = CGCompleteDisplayConfiguration(cfg, .forSession) == .success
+            if CGConfigureDisplayWithDisplayMode(cfg, display, mode, nil) == .success {
+                ok = CGCompleteDisplayConfiguration(cfg, .forSession) == .success
+            } else {
+                CGCancelDisplayConfiguration(cfg)
+                ok = false
+            }
         }
         if tracked { tracker.didSwitch(ok: ok, actual: currentMode(of: display), now: ProcessInfo.processInfo.systemUptime) }
         return ok
@@ -533,6 +595,7 @@ final class DisplayModeController: @unchecked Sendable {
     }
 
     private func screenParametersChanged() {
+        guard !exiting else { return }
         if !settleWaiters.isEmpty {
             let w = settleWaiters; settleWaiters = []
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { w.forEach { $0() } }
@@ -600,14 +663,19 @@ final class DisplayModeController: @unchecked Sendable {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { once() }
     }
 
-    private func setRestoreTarget(_ m: DisplayModeInfo?) {
+    @discardableResult
+    private func setRestoreTarget(_ m: DisplayModeInfo?, on display: CGDirectDisplayID? = nil) -> Bool {
         // A monitor mirroring the virtual display keeps its remembered mode until the mirror ends.
-        if m == nil, let rd = restoreTargetID(), heldByMirror(rd) { return }
-        let d = m == nil ? nil : UInt32(trackedDisplay)
+        if m == nil, let rd = restoreTargetID(), heldByMirror(rd) { return false }
+        let d = m == nil ? nil : display ?? trackedDisplay
         let ident = d.map(Self.identity(of:))
-        guard settings.restore != m || settings.restoreDisplay != d || settings.restoreIdentity != ident else { return }
-        if m == nil { awaitingDisplay = false; awaitingUnmirror = false }
-        persist { $0.restore = m; $0.restoreDisplay = d; $0.restoreIdentity = ident; $0.restoreFromMirror = nil }
+        guard settings.restore != m || settings.restoreDisplay != d || settings.restoreIdentity != ident else { return true }
+        let saved = persist {
+            $0.restore = m; $0.restoreDisplay = d; $0.restoreIdentity = ident
+            $0.restoreFromMirror = nil; $0.restoreBootSession = m == nil ? nil : Self.bootSession
+        }
+        if saved { awaitingDisplay = false; awaitingUnmirror = false }
+        return saved
     }
 
     /// The §3.5 identity a saved mode is matched by (the name is informational).
@@ -624,11 +692,19 @@ final class DisplayModeController: @unchecked Sendable {
         }
     }
 
-    private func persist(_ f: (inout DisplaySettings) -> Void) {
+    @discardableResult
+    private func persist(_ f: (inout DisplaySettings) -> Void) -> Bool {
         loadSettings()
-        f(&settings)
-        let s = settings
-        HostConfig.modify { $0.display = s }
+        var updated = settings
+        f(&updated)
+        do {
+            try HostConfig.update { $0.display = updated }
+            settings = updated
+            return true
+        } catch {
+            log("display: could not save display settings: \(error)")
+            return false
+        }
     }
 
     // MARK: CoreGraphics
@@ -646,16 +722,18 @@ final class DisplayModeController: @unchecked Sendable {
     }
 }
 
-/// Quit, Restart, SIGTERM and SIGINT (main thread): end the mirror and remove the virtual display
+/// Quit, Restart and graceful termination signals (main thread): end the mirror and remove the virtual display
 /// first, then give the monitor its own mode back synchronously, so the restore isn't deferred
-/// behind a mirror that is about to end, nor lost to the exit that follows. Clears host.json
-/// `display.restore` once restored. The wait for the monitor to settle runs from the last time it
+/// behind a mirror that is about to end. A failed restore stays pending for the next startup.
+/// The wait for the monitor to settle runs from the last time it
 /// stopped mirroring: at this shutdown, or earlier (a session that ended just before).
 func restoreDisplaysBeforeExit(reason: String) {
+    let controller = DisplayModeController.shared
+    guard controller.prepareForExit() else { return }
     log("display: \(reason): restoring the displays before exiting")
     let vdm = VirtualDisplayManager.shared
     let unmirrored = vdm.shutdown(reason: reason) ?? vdm.lastUnmirror
-    DisplayModeController.shared.restoreBeforeExit(reason: reason, unmirrored: unmirrored)
+    controller.restoreBeforeExit(reason: reason, unmirrored: unmirrored)
 }
 
 extension DisplayModeInfo {

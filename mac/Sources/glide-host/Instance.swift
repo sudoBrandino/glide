@@ -187,29 +187,104 @@ enum Instance {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(bundleID).plist")
     }
 
+    static var hasScriptAgent: Bool { FileManager.default.fileExists(atPath: scriptAgentURL.path) }
+
+    /// What starts Glide Host at login. The install script's LaunchAgent wins over the app's own
+    /// registration: macOS can report the login item as enabled because of that very plist (same
+    /// label), and it is what launchd actually loads.
     static var loginItem: LoginItem {
         if hasSystemAgent { return .managed }
+        if hasScriptAgent { return .onViaScript }
         switch loginService.status {
         case .enabled: return .on
         case .requiresApproval: return .needsApproval
-        default:
-            if FileManager.default.fileExists(atPath: scriptAgentURL.path) { return .onViaScript }
-            return .off
+        default: return .off
         }
+    }
+
+    /// The app's own registration (SMAppService) as macOS reports it, whatever else starts the
+    /// host: `--login-item status` prints it as `app-login-item=` for install.sh and the .pkg.
+    static var appLoginItemStatus: String {
+        switch loginService.status {
+        case .enabled: return "enabled"
+        case .requiresApproval: return "requiresApproval"
+        case .notRegistered: return "notRegistered"
+        case .notFound: return "notFound"
+        @unknown default: return "unknown"
+        }
+    }
+
+    struct LoginItemRefused: LocalizedError {
+        let errorDescription: String?
     }
 
     /// Register the bundled LaunchAgent (Contents/Library/LaunchAgents). launchd starts it right
     /// away; that instance takes over from this one (see `resolveRole`).
     static func enableLoginItem() throws {
         guard !hasSystemAgent else { throw ManagedLoginItem() }
+        // Two jobs with one label: launchd loads one of them, and which is undefined.
+        guard !hasScriptAgent else {
+            throw LoginItemRefused(errorDescription: "Glide Host already starts at login through the install script's LaunchAgent (\(scriptAgentURL.path)).")
+        }
+        // Registered from Downloads or a translocated copy, the login item would point at a copy
+        // that moves or disappears.
+        if isAppBundle, !isInApplications || isTranslocated {
+            throw LoginItemRefused(errorDescription: "Move Glide Host to Applications first, so it can start at login.")
+        }
         try loginService.register()
         log("login item: registered (\(loginService.status.rawValue))")
     }
 
+    /// Stop starting at login, however it's set up for this user: the app's own login item and the
+    /// install script's LaunchAgent. An organization's system-wide agent stays (only its admin
+    /// removes it), but a login item left over next to it is still removed: it would be a second
+    /// job with the same label.
     static func disableLoginItem() throws {
-        guard !hasSystemAgent else { throw ManagedLoginItem() }
-        try loginService.unregister()
-        log("login item: unregistered")
+        let removedScript = removeScriptAgent()
+        do {
+            try unregisterAppLoginItem()
+        } catch {
+            // macOS can report the script's LaunchAgent as this app's login item, and then refuse
+            // to unregister what the app never registered ("Requestor lacks required entitlement").
+            guard removedScript else { throw error }
+            log("login item: \(error.localizedDescription) (ignored: the LaunchAgent was what started it)")
+        }
+    }
+
+    /// Unregister the app's own login item only (SMAppService); nothing when it isn't registered.
+    /// `--login-item unregister`: install.sh and the .pkg, which keep their own LaunchAgent.
+    static func unregisterAppLoginItem() throws {
+        switch loginService.status {
+        case .enabled, .requiresApproval:
+            try loginService.unregister()
+            log("login item: unregistered")
+        default:
+            return
+        }
+    }
+
+    /// Deletes ~/Library/LaunchAgents/<bundle id>.plist and stops its job, but only when launchd
+    /// loaded that job from this plist (the same label may belong to the organization's agent or
+    /// to the login item). True if there was a plist.
+    @discardableResult
+    static func removeScriptAgent() -> Bool {
+        let url = scriptAgentURL
+        guard hasScriptAgent else { return false }
+        let loadedFromIt = loadedJobPath(bundleID).map { HostInstance.samePath($0, url.path) } ?? false
+        do { try FileManager.default.removeItem(at: url) } catch {
+            log("login item: couldn't remove \(url.path): \(error.localizedDescription)")
+            return false
+        }
+        log("login item: removed the install script's LaunchAgent \(url.path)")
+        if loadedFromIt { run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(bundleID)"]) }
+        return true
+    }
+
+    /// The plist launchd loaded the job `label` from (`launchctl print`'s `path = …`), if loaded.
+    static func loadedJobPath(_ label: String) -> String? {
+        let r = run("/bin/launchctl", ["print", "gui/\(getuid())/\(label)"])
+        guard r.status == 0 else { return nil }
+        return HostInstance.launchctlPath(r.output)
     }
 
     /// The login item is on, yet this copy was opened by hand and no other host runs: launchd
@@ -217,8 +292,12 @@ enum Instance {
     /// requirement tied to that exact build (for apps not signed by an Apple developer team), and
     /// refuses a newer build with EX_CONFIG until it registers again. Registering again starts it,
     /// and it takes over from this copy (handoff). Call once this host's control socket is up.
+    /// Not when the install script's LaunchAgent starts the host (registering would add a second
+    /// job under the same label), and not from a copy outside Applications (the login item would
+    /// then point at a download or a translocated copy).
     static func reviveLoginItemIfNeeded() {
-        guard launchdLabel == nil, isAppBundle, !hasSystemAgent, loginService.status == .enabled else { return }
+        guard launchdLabel == nil, isAppBundle, isInApplications, !isTranslocated, !hasSystemAgent, !hasScriptAgent,
+              loginService.status == .enabled else { return }
         log("login item: on, but not running; registering it again (it starts and takes over from this copy)")
         do {
             try loginService.unregister()
@@ -230,9 +309,9 @@ enum Instance {
 
     // MARK: Install / replace
 
+    /// In /Applications or ~/Applications, or a folder inside one (/Applications/Utilities).
     static var isInApplications: Bool {
-        let p = (bundlePath as NSString).deletingLastPathComponent
-        return p == "/Applications" || p == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+        HostInstance.isInApplications(bundlePath, home: FileManager.default.homeDirectoryForCurrentUser.path)
     }
 
     /// Launch Services runs quarantined downloads from a random read-only copy.
@@ -271,11 +350,18 @@ enum Instance {
     /// one that starts the installed copy under this app's label is kept (it now starts this
     /// version at login).
     static func installAndRelaunch(to dest: URL, stopRunning: Bool, runningPath: String?) -> String {
+        installing.set(true)
+        defer { installing.set(false) }
         let plan = HostInstance.installPlan(destination: dest.path, bundlePath: bundlePath, otherHostRunning: stopRunning)
         log("install: \(bundlePath) → \(dest.path) (\(plan))")
         let agents = scriptAgents()
-        let keep = agents.filter { HostInstance.keepsAgent(label: $0.label, program: $0.program, bundleID: bundleID, installedApp: dest.path) }
+        var keep = agents.filter { HostInstance.keepsAgent(label: $0.label, program: $0.program, bundleID: bundleID, installedApp: dest.path) }
         let stale = agents.filter { a in !keep.contains(a) }
+        // install.sh's LaunchAgent of an earlier release (older bundle id) that starts the
+        // installed copy: moved to this app's label once the old one is removed, so the host still
+        // starts at login after the bundle id changed.
+        let legacy = stale.first { HostInstance.migratesAgent(label: $0.label, program: $0.program, bundleID: bundleID, installedApp: dest.path, alreadyKept: !keep.isEmpty) }
+        let legacyPlist = legacy.flatMap { try? Data(contentsOf: $0.url) }  // read before it's removed
         // This process's own job (a LaunchAgent started us): booting it out now would end us.
         let notMine = { (a: ScriptAgent) in a.label != launchdLabel }
 
@@ -286,19 +372,38 @@ enum Instance {
         case .restartInPlace:
             // LaunchAgents that start another copy would bring an old host back: stop them first.
             let stopped = stale.filter(notMine).filter { bootout($0) }
+            stopLegacyLoginItems()
             let launchdStartsIt = isLoaded(bundleID)
             log("install: in place; asking the running host to quit (\(launchdStartsIt ? "launchd restarts this version" : "then opening this copy"))")
             send("quit")
-            let outcome = waitForTakeover(installed: dest, launchdStartsIt: launchdStartsIt)
+            var outcome = waitForTakeover(installed: dest, launchdStartsIt: launchdStartsIt)
             if outcome == .oldStillRunning {
                 stopped.forEach { bootstrap($0) }
                 return "The running Glide Host didn't quit. Quit it from its menu (or log out and back in), then open this copy again."
             }
             removeAgents(stale)
+            if outcome == .openNew, let legacy, let moved = migrateLegacyAgent(legacy, plist: legacyPlist), bootstrap(moved) {
+                outcome = waitForTakeover(installed: dest, launchdStartsIt: true, oldHostGone: true)
+            }
             finishInstall(dest, outcome, isHost: false)
 
         case .copy:
             let fm = FileManager.default
+            // Copy first, next to the destination and while the old host still runs: a copy that
+            // fails, or an installer that is quit meanwhile, leaves the installed app and its
+            // host as they were. Swapping it in later is a rename.
+            let stage = dest.deletingLastPathComponent().appendingPathComponent(".\(dest.lastPathComponent).installing")
+            do {
+                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: stage.path) { try fm.removeItem(at: stage) }
+                try fm.copyItem(atPath: bundlePath, toPath: stage.path)
+            } catch {
+                try? fm.removeItem(at: stage)
+                log("install: copy failed (\(error.localizedDescription)); nothing changed")
+                return "Couldn't copy Glide Host to \(dest.deletingLastPathComponent().path): \(error.localizedDescription)"
+            }
+            // Signed ad hoc and not notarized: Gatekeeper would block the copy while it's quarantined.
+            run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", stage.path])
             var stopped: [ScriptAgent] = []
             if stopRunning {
                 // A login item or LaunchAgent restarts the host it runs (KeepAlive): stop those
@@ -306,33 +411,33 @@ enum Instance {
                 if loginService.status == .enabled, isLoaded(bundleID) {
                     run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(bundleID)"])
                 }
+                stopLegacyLoginItems()
                 stopped = agents.filter(notMine).filter { bootout($0) }
                 if !stopOtherHost() {
                     // Still running: leave it be, and its LaunchAgents as they were.
                     stopped.forEach { bootstrap($0) }
+                    try? fm.removeItem(at: stage)
                     return "The running Glide Host didn't quit. Quit it from its menu, then try again."
                 }
             } else {
                 stopped = agents.filter(notMine).filter { bootout($0) }
             }
-            let existed = fm.fileExists(atPath: dest.path)
-            var trashed: NSURL?
-            do {
-                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if existed { try fm.trashItem(at: dest, resultingItemURL: &trashed) }
-                try fm.copyItem(atPath: bundlePath, toPath: dest.path)
-            } catch {
-                // Put the old app back and start what ran before.
-                if trashed != nil || (!existed && fm.fileExists(atPath: dest.path)) { try? fm.removeItem(at: dest) }
-                if let t = trashed as URL? { try? fm.moveItem(at: t, to: dest) }
+            let existed = ConfigFile.entryExists(dest)
+            // One atomic step: the new copy takes the destination's place and the old app ends up at
+            // `stage` (RENAME_SWAP), so there is never a moment without an app there. Into an empty
+            // place, a plain rename.
+            let swapped = existed ? renamex_np(stage.path, dest.path, UInt32(RENAME_SWAP)) == 0 : rename(stage.path, dest.path) == 0
+            guard swapped else {
+                let reason = String(cString: strerror(errno))
+                try? fm.removeItem(at: stage)
                 stopped.forEach { bootstrap($0) }
                 if stopRunning { reopen(runningPath ?? (existed ? dest.path : nil), if: stopped.isEmpty) }
-                log("install: copy failed (\(error.localizedDescription)); previous state restored")
-                return "Couldn't copy Glide Host to \(dest.deletingLastPathComponent().path): \(error.localizedDescription)"
+                log("install: moving the copy into place failed (\(reason)); previous state restored")
+                return "Couldn't put Glide Host in \(dest.deletingLastPathComponent().path): \(reason)"
             }
-            // Signed ad hoc and not notarized: Gatekeeper would block the copy while it's quarantined.
-            run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", dest.path])
+            if existed { trashReplaced(stage, name: dest.lastPathComponent) }
             removeAgents(stale.filter(notMine))
+            if let legacy, let moved = migrateLegacyAgent(legacy, plist: legacyPlist) { keep.append(moved) }
             // The kept LaunchAgent starts the installed copy, now this version (RunAtLoad).
             let launchdStartsIt = !keep.filter { bootstrap($0) }.isEmpty
             if !stopRunning {
@@ -345,6 +450,59 @@ enum Instance {
                 return "Glide Host \(GlideVersion.display) is installed in \(dest.deletingLastPathComponent().path), but another Glide Host keeps running. Quit it from its menu, then open the new copy."
             }
             finishInstall(dest, outcome, isHost: false)
+        }
+    }
+
+    /// The app swapped out of the destination (now at the hidden `old`) goes to the Trash under its
+    /// usual name; deleted when the Trash refuses it.
+    private static func trashReplaced(_ old: URL, name: String) {
+        let fm = FileManager.default
+        let holder = old.deletingLastPathComponent().appendingPathComponent(".glide-replaced-\(UUID().uuidString)", isDirectory: true)
+        var item = old
+        if (try? fm.createDirectory(at: holder, withIntermediateDirectories: false)) != nil,
+           (try? fm.moveItem(at: old, to: holder.appendingPathComponent(name))) != nil {
+            item = holder.appendingPathComponent(name)
+        }
+        do { try fm.trashItem(at: item, resultingItemURL: nil); log("install: moved the previous copy to the Trash") } catch {
+            try? fm.removeItem(at: item)
+            log("install: deleted the previous copy (Trash: \(error.localizedDescription))")
+        }
+        try? fm.removeItem(at: holder)
+    }
+
+    /// An install is under way (the Setup window and the menu don't quit meanwhile).
+    static let installing = AtomicBool()
+
+    /// Writes `old` (install.sh's LaunchAgent under an earlier bundle id, already removed; `data`
+    /// is its plist as read before) again as
+    /// ~/Library/LaunchAgents/<bundle id>.plist with this app's label, and clears the privacy
+    /// grants recorded for the old id (they no longer apply; install.sh does the same). The new
+    /// agent, or nil if it couldn't be written.
+    static func migrateLegacyAgent(_ old: ScriptAgent, plist data: Data?) -> ScriptAgent? {
+        guard let data, var plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            log("install: couldn't read \(old.label)'s LaunchAgent; not moving it to \(bundleID)")
+            return nil
+        }
+        plist["Label"] = bundleID
+        let url = scriptAgentURL
+        do {
+            let out = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try out.write(to: url, options: .atomic)
+        } catch {
+            log("install: couldn't write \(url.path): \(error.localizedDescription)")
+            return nil
+        }
+        for service in ["ScreenCapture", "Accessibility"] { run("/usr/bin/tccutil", ["reset", service, old.label]) }
+        log("install: moved LaunchAgent \(old.label) → \(bundleID)")
+        return ScriptAgent(label: bundleID, url: url, program: old.program)
+    }
+
+    /// An earlier release's own login item (SMAppService under its bundle id, KeepAlive): this
+    /// app can't unregister it, but it can stop it so it doesn't restart the old host meanwhile.
+    static func stopLegacyLoginItems() {
+        for id in HostInstance.legacyBundleIDs where id != bundleID && id != launchdLabel && isLoaded(id) {
+            run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(id)"])
+            log("install: stopped the earlier release's job \(id)")
         }
     }
 
@@ -485,4 +643,12 @@ enum Instance {
         }
         return out
     }
+}
+
+/// A Bool shared between threads.
+final class AtomicBool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    func set(_ v: Bool) { lock.lock(); value = v; lock.unlock() }
 }

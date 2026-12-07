@@ -241,7 +241,8 @@ tools/make-host-app.sh && tools/install-host.sh
   `--no-start` installs without starting the app; `--uninstall` removes the app and the agent but
   keeps the config. For the guided setup (permissions, connection, pairing), run
   `./install.sh --app "dist/Glide Host.app"`.
-- The log is written to `~/Library/Logs/glide-host.log`.
+- The host rotates `~/Library/Logs/glide-host.log` at 10 MiB and keeps one archive (`.log.1`).
+  If you set a custom launchd `StandardErrorPath`, manage rotation for that file separately.
 
 **Permissions.** The host needs **Screen Recording** to capture and **Accessibility** to inject
 input. Grant both to *Glide Host*, not to Terminal:

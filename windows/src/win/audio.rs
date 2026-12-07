@@ -8,16 +8,19 @@
 //!   engine needs one period per pass, so this keeps ~6 ms of slack for thread wake-up lateness
 //!   while not parking an extra ~6 ms of latency in the device. `GLIDE_AUDIO_LOWLAT=1` tries
 //!   IAudioClient3 at the engine's minimum period.
-//! - The default render device is re-checked every second; a switch (or a device error such as
-//!   `AUDCLNT_E_DEVICE_INVALIDATED`) reopens on the new default device.
+//! - The default render device is re-checked every 2 s, right after a fill (when the engine
+//!   has a full period queued, so the check never delays a refill); a switch (or a device error
+//!   such as `AUDCLNT_E_DEVICE_INVALIDATED`) reopens on the new default device. (An
+//!   IMMNotificationClient would be event-driven, but `#[implement]` needs `windows-core` as a
+//!   direct dependency.)
 //! - The device is only open while the host is sending audio and the viewer isn't muted.
 
-use crate::audio::{JitterBuffer, JitterParams};
+use crate::audio::{decode_s16le, fill_cap_frames, speaker_mask, JitterBuffer, JitterParams};
 use crate::net::ClockSync;
 use crate::protocol::{AudioConfig, AUDIO_CODEC_PCM_S16};
 use crate::util::{json_opt, json_str, now_us, percentile};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::cell::RefCell;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -57,27 +60,41 @@ struct RunStats {
     padding_ms: Vec<f64>,
 }
 
-struct Inner {
-    jb: Mutex<JitterBuffer>,
+struct Control {
     /// Some((rate, channels)) while the host is sending PCM.
-    format: Mutex<Option<(u32, u16)>>,
-    generation: AtomicU64,
-    muted: AtomicBool,
-    quit: AtomicBool,
-    clock: Mutex<Option<Arc<Mutex<ClockSync>>>>,
-    status: Mutex<AudioStatus>,
-    run_stats: Mutex<RunStats>,
-    buffer_ms: f64,
-    fill_ms: f64,
+    format: Option<(u32, u16)>,
+    generation: u64,
+    muted: bool,
+    quit: bool,
 }
 
-impl Inner {
+impl Control {
     fn active(&self) -> Option<(u32, u16)> {
-        if self.muted.load(Ordering::Relaxed) {
-            return None;
-        }
-        *self.format.lock().unwrap()
+        if self.muted { None } else { self.format }
     }
+}
+
+/// The jitter buffer plus whether frames may go into it, under one lock so a mute or a new
+/// AudioConfig can't race a frame that is being pushed.
+struct Stream {
+    jb: JitterBuffer,
+    /// True from an AudioConfig until the next mute / disconnect. After an unmute, frames still in
+    /// flight from before belong to no stream: dropped until the host's fresh AudioConfig.
+    accept: bool,
+    muted: bool,
+}
+
+struct Inner {
+    jb: Mutex<Stream>,
+    control: Mutex<Control>,
+    wake: Condvar,
+    clock: Mutex<Option<Arc<Mutex<ClockSync>>>>,
+    status: Mutex<AudioStatus>,
+    /// Populated only in `--audio-selftest` mode so production sessions do zero stats locking/allocation.
+    run_stats: Option<Mutex<RunStats>>,
+    buffer_ms: f64,
+    fill_ms: f64,
+    params: JitterParams,
 }
 
 /// Handle shared by the UI / network threads. Cheap to clone.
@@ -89,6 +106,10 @@ pub struct Audio {
 impl Audio {
     /// Spawns the audio thread (idle until an AudioConfig arrives).
     pub fn start() -> Audio {
+        Self::start_with_stats(false)
+    }
+
+    fn start_with_stats(collect_stats: bool) -> Audio {
         let buffer_ms = std::env::var("GLIDE_AUDIO_BUFFER_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(20.0).clamp(3.0, 200.0);
         let fill_ms = std::env::var("GLIDE_AUDIO_FILL_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0).clamp(2.0, 500.0);
         let mut params = JitterParams::default();
@@ -97,19 +118,21 @@ impl Audio {
             params.max_target_ms = params.max_target_ms.max(params.target_ms);
         }
         let inner = Arc::new(Inner {
-            jb: Mutex::new(JitterBuffer::new(48_000, 2, params)),
-            format: Mutex::new(None),
-            generation: AtomicU64::new(0),
-            muted: AtomicBool::new(false),
-            quit: AtomicBool::new(false),
+            jb: Mutex::new(Stream { jb: JitterBuffer::new(48_000, 2, params), accept: false, muted: false }),
+            control: Mutex::new(Control { format: None, generation: 0, muted: false, quit: false }),
+            wake: Condvar::new(),
             clock: Mutex::new(None),
             status: Mutex::new(AudioStatus::default()),
-            run_stats: Mutex::new(RunStats::default()),
+            run_stats: collect_stats.then(|| Mutex::new(RunStats::default())),
             buffer_ms,
             fill_ms,
+            params,
         });
         let i = inner.clone();
-        let _ = std::thread::Builder::new().name("glide-audio".into()).spawn(move || audio_thread(i));
+        if let Err(e) = std::thread::Builder::new().name("glide-audio".into()).spawn(move || audio_thread(i)) {
+            crate::viewer_log!("audio: cannot start the audio thread ({e}); audio unavailable");
+            inner.status.lock().unwrap().error = Some(format!("unavailable ({e})"));
+        }
         Audio { inner }
     }
 
@@ -118,48 +141,75 @@ impl Audio {
     }
 
     pub fn on_disconnected(&self) {
-        *self.inner.format.lock().unwrap() = None;
         *self.inner.clock.lock().unwrap() = None;
-        self.inner.generation.fetch_add(1, Ordering::Relaxed);
+        let mut st = self.inner.jb.lock().unwrap();
+        st.accept = false;
+        // Lock order: jb, then control (nothing takes jb while holding control).
+        let mut ctl = self.inner.control.lock().unwrap();
+        ctl.format = None;
+        ctl.generation = ctl.generation.wrapping_add(1);
+        self.inner.wake.notify_all();
     }
 
     /// AudioConfig: a new stream (flush), or codec 0 = no audio from this host.
     pub fn on_config(&self, c: &AudioConfig) {
         let ok = c.codec == AUDIO_CODEC_PCM_S16 && (1..=8).contains(&c.channels) && (8_000..=192_000).contains(&c.sample_rate);
         if !ok && c.codec != 0 {
-            eprintln!("audio: unsupported AudioConfig {c:?}; ignoring audio");
+            crate::viewer_log!("audio: unsupported AudioConfig {c:?}; ignoring audio");
         }
         let fmt = ok.then_some((c.sample_rate, c.channels as u16));
-        eprintln!("audio: stream {}", match fmt {
+        crate::viewer_log!("audio: stream {}", match fmt {
             Some((r, ch)) => format!("PCM {r} Hz {ch} ch, {} samples/frame", c.frame_samples),
             None => "off".into(),
         });
+        // Buffer and control change together (jb held across both): the render thread never sees
+        // a buffer in the new format while the control still says the old one.
+        let mut st = self.inner.jb.lock().unwrap();
         if let Some((r, ch)) = fmt {
-            self.inner.jb.lock().unwrap().reset(r, ch as usize);
+            st.jb.reset(r, ch as usize);
         }
-        *self.inner.format.lock().unwrap() = fmt;
-        self.inner.generation.fetch_add(1, Ordering::Relaxed);
+        st.accept = fmt.is_some() && !st.muted;
+        let mut ctl = self.inner.control.lock().unwrap();
+        ctl.format = fmt;
+        ctl.generation = ctl.generation.wrapping_add(1);
+        self.inner.wake.notify_all();
     }
 
     pub fn on_frame(&self, seq: u32, capture_time_us: u64, data: &[u8]) {
-        if self.inner.active().is_some() {
-            self.inner.jb.lock().unwrap().push(seq, capture_time_us, data);
-        }
+        thread_local!(static SAMPLES: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) });
+        SAMPLES.with_borrow_mut(|samples| {
+            // Convert before taking the lock the render thread needs every period.
+            decode_s16le(data, samples);
+            let mut st = self.inner.jb.lock().unwrap();
+            if !st.accept {
+                return;
+            }
+            if !data.len().is_multiple_of(2) {
+                st.jb.stats.malformed += 1;
+                return;
+            }
+            st.jb.push_samples(seq, capture_time_us, samples);
+        });
     }
 
     pub fn muted(&self) -> bool {
-        self.inner.muted.load(Ordering::Relaxed)
+        self.inner.control.lock().unwrap().muted
     }
 
     /// Returns the new muted state. The caller tells the host (AudioEnable).
     pub fn set_muted(&self, m: bool) -> bool {
-        self.inner.muted.store(m, Ordering::Relaxed);
+        let mut st = self.inner.jb.lock().unwrap();
+        st.muted = m;
+        // Muting stops the stream; unmuting starts fresh when the host re-sends AudioConfig (which
+        // resets the buffer and accepts frames again), not with frames still in flight.
+        st.accept = false;
         if m {
-            // Unmuting starts fresh: the host re-sends AudioConfig, which resets the buffer.
-            let mut jb = self.inner.jb.lock().unwrap();
-            let (r, c) = (jb.rate(), jb.channels());
-            jb.reset(r, c);
+            let (r, c) = (st.jb.rate(), st.jb.channels());
+            st.jb.reset(r, c);
         }
+        let mut ctl = self.inner.control.lock().unwrap();
+        ctl.muted = m;
+        self.inner.wake.notify_all();
         m
     }
 
@@ -169,11 +219,14 @@ impl Audio {
 
     /// Short title-bar text, e.g. "audio 58 ms", "audio muted", or "" when there is no stream.
     pub fn status_text(&self) -> String {
-        if self.muted() {
-            return "audio muted".into();
-        }
-        if self.inner.format.lock().unwrap().is_none() {
-            return String::new();
+        {
+            let ctl = self.inner.control.lock().unwrap();
+            if ctl.muted {
+                return "audio muted".into();
+            }
+            if ctl.format.is_none() {
+                return String::new();
+            }
         }
         let s = self.status();
         if let Some(e) = &s.error {
@@ -190,7 +243,9 @@ impl Audio {
     }
 
     pub fn shutdown(&self) {
-        self.inner.quit.store(true, Ordering::Relaxed);
+        let mut ctl = self.inner.control.lock().unwrap();
+        ctl.quit = true;
+        self.inner.wake.notify_all();
     }
 }
 
@@ -227,17 +282,6 @@ fn default_device(e: &IMMDeviceEnumerator) -> windows::core::Result<IMMDevice> {
     unsafe { e.GetDefaultAudioEndpoint(eRender, eConsole) }
 }
 
-fn channel_mask(ch: u16) -> u32 {
-    match ch {
-        1 => 0x4,   // front center
-        2 => 0x3,   // front left | right
-        4 => 0x33,  // quad
-        6 => 0x3F,  // 5.1
-        8 => 0x63F, // 7.1
-        n => (1u32 << n) - 1,
-    }
-}
-
 fn float_format(rate: u32, ch: u16) -> WAVEFORMATEXTENSIBLE {
     WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
@@ -250,15 +294,26 @@ fn float_format(rate: u32, ch: u16) -> WAVEFORMATEXTENSIBLE {
             cbSize: 22,
         },
         Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
-        dwChannelMask: channel_mask(ch),
+        dwChannelMask: speaker_mask(ch),
         SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+    }
+}
+
+/// An event handle, closed on drop (also when `Device::open` fails partway).
+struct Event(HANDLE);
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
     }
 }
 
 struct Device {
     client: IAudioClient,
     render: IAudioRenderClient,
-    event: HANDLE,
+    event: Event,
     id: String,
     name: String,
     buffer_frames: u32,
@@ -267,13 +322,14 @@ struct Device {
     latency_ms: f64,
     default_period_ms: f64,
     min_period_ms: f64,
+    /// The period this stream actually runs at (the low-latency one if that stream opened).
+    period_ms: f64,
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
         unsafe {
             let _ = self.client.Stop();
-            let _ = CloseHandle(self.event);
         }
     }
 }
@@ -288,21 +344,24 @@ impl Device {
             // AUTOCONVERTPCM); otherwise fall back to the normal shared-mode stream.
             let mut low = None;
             if std::env::var("GLIDE_AUDIO_LOWLAT").as_deref() == Ok("1") {
-                let c3: IAudioClient3 = dev.Activate(CLSCTX_ALL, None)?;
-                let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
-                let r = c3
-                    .GetSharedModeEnginePeriod(&fmt.Format, &mut def, &mut fund, &mut min, &mut max)
-                    .and_then(|_| c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, min, &fmt.Format, None));
+                // Any failure here (activation included) falls back to the standard stream.
+                let r = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None).and_then(|c3| {
+                    let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
+                    c3.GetSharedModeEnginePeriod(&fmt.Format, &mut def, &mut fund, &mut min, &mut max)?;
+                    c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, min, &fmt.Format, None)?;
+                    Ok((c3.cast::<IAudioClient>()?, min, def, fund))
+                });
                 match r {
-                    Ok(()) => {
-                        eprintln!("audio: low-latency shared stream, period {min} frames (default {def}, fundamental {fund})");
-                        low = Some(c3.cast::<IAudioClient>()?);
+                    Ok((c, min, def, fund)) => {
+                        crate::viewer_log!("audio: low-latency shared stream, period {min} frames (default {def}, fundamental {fund})");
+                        low = Some((c, min as f64 * 1000.0 / rate.max(1) as f64));
                     }
-                    Err(e) => eprintln!("audio: low-latency stream unavailable ({e}); using the standard shared stream"),
+                    Err(e) => crate::viewer_log!("audio: low-latency stream unavailable ({e}); using the standard shared stream"),
                 }
             }
+            let low_period_ms = low.as_ref().map(|l| l.1);
             let client = match low {
-                Some(c) => c,
+                Some((c, _)) => c,
                 None => {
                     let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
                     let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -311,8 +370,8 @@ impl Device {
                     client
                 }
             };
-            let event = CreateEventW(None, false, false, None)?;
-            client.SetEventHandle(event)?;
+            let event = Event(CreateEventW(None, false, false, None)?);
+            client.SetEventHandle(event.0)?;
             let buffer_frames = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             let (mut def, mut min) = (0i64, 0i64);
@@ -330,6 +389,7 @@ impl Device {
                 latency_ms,
                 default_period_ms: def as f64 / 10_000.0,
                 min_period_ms: min as f64 / 10_000.0,
+                period_ms: low_period_ms.unwrap_or(def as f64 / 10_000.0),
             })
         }
     }
@@ -350,8 +410,11 @@ enum Stop {
 fn render_loop(inner: &Inner, e: &IMMDeviceEnumerator, dev: &Device, gen: u64) -> Stop {
     let ch = dev.channels as usize;
     let mut buf: Vec<f32> = Vec::with_capacity(dev.buffer_frames as usize * ch);
+    // Fill cap: GLIDE_AUDIO_FILL_MS, at least one (actual) engine period + 1 ms, at most the whole
+    // buffer, and below the max jitter target.
+    let fill_cap = fill_cap_frames(inner.fill_ms, dev.period_ms, &inner.params, dev.rate, dev.buffer_frames);
     // Start from the steady-state fill level of silence; the loop tops it up on each event.
-    let pre = ((inner.fill_ms * dev.rate as f64 / 1000.0) as u32).min(dev.buffer_frames);
+    let pre = fill_cap;
     let prefill = unsafe { dev.render.GetBuffer(pre).and_then(|_| dev.render.ReleaseBuffer(pre, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) };
     if let Err(err) = prefill {
         return Stop::Error(format!("prefill: {err}"));
@@ -362,19 +425,102 @@ fn render_loop(inner: &Inner, e: &IMMDeviceEnumerator, dev: &Device, gen: u64) -
     let mut last_check = Instant::now();
     let mut last_event: Option<u64> = None;
     let mut e2e_ema: Option<f64> = None;
-    // Fill cap: at least one engine period (+1 ms), at most the whole buffer.
-    let period = (dev.default_period_ms.max(1.0) * dev.rate as f64 / 1000.0) as u32;
-    let fill_cap = ((inner.fill_ms * dev.rate as f64 / 1000.0) as u32).max(period + dev.rate / 1000).min(dev.buffer_frames);
     let mut started = false;
+    // Published to `status` with try_lock (the UI reads it), so keep what didn't make it yet.
+    let mut starved_unpublished = 0u64;
     loop {
-        let woke = unsafe { WaitForSingleObject(dev.event, 100) } == WAIT_OBJECT_0;
-        if inner.quit.load(Ordering::Relaxed) || inner.active().is_none() {
-            return Stop::Inactive;
+        let woke = unsafe { WaitForSingleObject(dev.event.0, 100) } == WAIT_OBJECT_0;
+        {
+            let ctl = inner.control.lock().unwrap();
+            if ctl.quit || ctl.active().is_none() {
+                return Stop::Inactive;
+            }
+            if ctl.generation != gen && ctl.active() != Some((dev.rate, dev.channels)) {
+                return Stop::FormatChanged;
+            }
         }
-        if inner.generation.load(Ordering::Relaxed) != gen && inner.active() != Some((dev.rate, dev.channels)) {
-            return Stop::FormatChanged;
+        if woke {
+            if let Some(rs_mu) = &inner.run_stats {
+                let now = now_us();
+                let mut rs = rs_mu.lock().unwrap();
+                rs.events += 1;
+                if let Some(l) = last_event {
+                    if rs.event_gaps_ms.len() < 100_000 {
+                        rs.event_gaps_ms.push((now - l) as f64 / 1000.0);
+                    }
+                }
+                last_event = Some(now);
+            }
         }
-        if last_check.elapsed() >= Duration::from_secs(1) {
+        let padding = match unsafe { dev.client.GetCurrentPadding() } {
+            Ok(p) => p,
+            Err(err) => return Stop::Error(format!("GetCurrentPadding: {err}")),
+        };
+        if woke && started && padding == 0 {
+            starved_unpublished += 1;
+        }
+        started = true;
+        let avail = fill_cap.saturating_sub(padding) as usize;
+        if avail > 0 {
+            buf.clear();
+            buf.resize(avail * ch, 0.0); // within the capacity reserved above: no allocation
+            let (playing, ts, level, target, underruns, lost, trims, resampling) = {
+                let mut st = inner.jb.lock().unwrap();
+                // on_config switches buffer and control together; if the buffer is already in a
+                // new format, this device is stale: never pull with the wrong channel count.
+                if st.jb.rate() != dev.rate || st.jb.channels() != ch {
+                    return Stop::FormatChanged;
+                }
+                let jb = &mut st.jb;
+                let ts = jb.next_play_ts_us();
+                jb.pull(&mut buf);
+                (jb.is_playing(), ts, jb.level_ms(), jb.target_ms(), jb.stats.underruns, jb.stats.lost_packets, jb.stats.trims, jb.ratio() != 1.0)
+            };
+            let queued_ms = padding as f64 * 1000.0 / dev.rate as f64;
+            unsafe {
+                let p = match dev.render.GetBuffer(avail as u32) {
+                    Ok(p) => p,
+                    Err(err) => return Stop::Error(format!("GetBuffer: {err}")),
+                };
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), p as *mut f32, avail * ch);
+                if let Err(err) = dev.render.ReleaseBuffer(avail as u32, 0) {
+                    return Stop::Error(format!("ReleaseBuffer: {err}"));
+                }
+            }
+            // Bookkeeping after the device has its audio.
+            if let Some(rs_mu) = &inner.run_stats {
+                let mut rs = rs_mu.lock().unwrap();
+                if rs.padding_ms.len() < 100_000 {
+                    rs.padding_ms.push(queued_ms);
+                }
+            }
+            // Capture → speaker estimate for the first frame just pulled: it plays after the
+            // `padding` frames already queued plus the engine's stream latency. Skipped this
+            // period if the clock is busy.
+            if let (true, Some(ts)) = (playing, ts) {
+                let host_to_client = inner.clock.try_lock().ok().and_then(|c| c.as_ref().and_then(|c| c.try_lock().ok().and_then(|c| c.host_to_client_us(ts))));
+                if let Some(cap) = host_to_client {
+                    let e2e = (now_us() as i64 - cap) as f64 / 1000.0 + queued_ms + dev.latency_ms;
+                    if (0.0..2000.0).contains(&e2e) {
+                        e2e_ema = Some(e2e_ema.map_or(e2e, |v| v + 0.05 * (e2e - v)));
+                    }
+                }
+            }
+            if let Ok(mut st) = inner.status.try_lock() {
+                st.jitter_ms = level;
+                st.target_ms = target;
+                st.underruns = underruns;
+                st.lost = lost;
+                st.trims = trims;
+                st.resampling = resampling;
+                st.device_ms = queued_ms + dev.latency_ms;
+                st.e2e_ms = e2e_ema;
+                st.device_starved += std::mem::take(&mut starved_unpublished);
+            }
+        }
+        // Default-device check, after the fill: the engine now has a full fill queued, so this
+        // (a COM call or two) can't make the next refill late.
+        if last_check.elapsed() >= Duration::from_secs(2) {
             last_check = Instant::now();
             match default_device(e) {
                 Ok(d) if device_id(&d) != dev.id => return Stop::DeviceChanged,
@@ -382,84 +528,19 @@ fn render_loop(inner: &Inner, e: &IMMDeviceEnumerator, dev: &Device, gen: u64) -
                 Err(err) => return Stop::Error(format!("default device: {err}")),
             }
         }
-        if woke {
-            let now = now_us();
-            let mut rs = inner.run_stats.lock().unwrap();
-            rs.events += 1;
-            if let Some(l) = last_event {
-                if rs.event_gaps_ms.len() < 100_000 {
-                    rs.event_gaps_ms.push((now - l) as f64 / 1000.0);
-                }
-            }
-            last_event = Some(now);
-        }
-        let padding = match unsafe { dev.client.GetCurrentPadding() } {
-            Ok(p) => p,
-            Err(err) => return Stop::Error(format!("GetCurrentPadding: {err}")),
-        };
-        if woke && started && padding == 0 {
-            inner.status.lock().unwrap().device_starved += 1;
-        }
-        started = true;
-        let avail = fill_cap.saturating_sub(padding) as usize;
-        if avail == 0 {
-            continue;
-        }
-        buf.clear();
-        buf.resize(avail * ch, 0.0);
-        let (playing, ts) = {
-            let mut jb = inner.jb.lock().unwrap();
-            let ts = jb.next_play_ts_us();
-            jb.pull(&mut buf);
-            let mut st = inner.status.lock().unwrap();
-            st.jitter_ms = jb.level_ms();
-            st.target_ms = jb.target_ms();
-            st.underruns = jb.stats.underruns;
-            st.lost = jb.stats.lost_packets;
-            st.trims = jb.stats.trims;
-            st.resampling = jb.ratio() != 1.0;
-            (jb.is_playing(), ts)
-        };
-        let queued_ms = padding as f64 * 1000.0 / dev.rate as f64;
-        {
-            let mut rs = inner.run_stats.lock().unwrap();
-            if rs.padding_ms.len() < 100_000 {
-                rs.padding_ms.push(queued_ms);
-            }
-        }
-        // Capture → speaker estimate for the first frame just pulled: it plays after the
-        // `padding` frames already queued plus the engine's stream latency.
-        if let (true, Some(ts)) = (playing, ts) {
-            let host_to_client = inner.clock.lock().unwrap().as_ref().and_then(|c| c.lock().unwrap().host_to_client_us(ts));
-            if let Some(cap) = host_to_client {
-                let e2e = (now_us() as i64 - cap) as f64 / 1000.0 + queued_ms + dev.latency_ms;
-                if (0.0..2000.0).contains(&e2e) {
-                    e2e_ema = Some(e2e_ema.map_or(e2e, |v| v + 0.05 * (e2e - v)));
-                }
-            }
-        }
-        {
-            let mut st = inner.status.lock().unwrap();
-            st.device_ms = queued_ms + dev.latency_ms;
-            st.e2e_ms = e2e_ema;
-        }
-        unsafe {
-            let p = match dev.render.GetBuffer(avail as u32) {
-                Ok(p) => p,
-                Err(err) => return Stop::Error(format!("GetBuffer: {err}")),
-            };
-            std::ptr::copy_nonoverlapping(buf.as_ptr(), p as *mut f32, avail * ch);
-            if let Err(err) = dev.render.ReleaseBuffer(avail as u32, 0) {
-                return Stop::Error(format!("ReleaseBuffer: {err}"));
-            }
-        }
     }
 }
 
 fn sleep_while(inner: &Inner, d: Duration, gen: u64) {
     let end = Instant::now() + d;
-    while Instant::now() < end && !inner.quit.load(Ordering::Relaxed) && inner.generation.load(Ordering::Relaxed) == gen {
-        std::thread::sleep(Duration::from_millis(20));
+    let mut ctl = inner.control.lock().unwrap();
+    while !ctl.quit && ctl.generation == gen && ctl.active().is_some() {
+        let Some(rem) = end.checked_duration_since(Instant::now()) else { break };
+        let (guard, res) = inner.wake.wait_timeout(ctl, rem).unwrap();
+        ctl = guard;
+        if res.timed_out() {
+            break;
+        }
     }
 }
 
@@ -470,12 +551,20 @@ fn audio_thread(inner: Arc<Inner>) {
     let mut task = 0u32;
     let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.ok();
     let mut enumr: Option<IMMDeviceEnumerator> = None;
-    while !inner.quit.load(Ordering::Relaxed) {
-        let Some((rate, ch)) = inner.active() else {
-            std::thread::sleep(Duration::from_millis(20));
-            continue;
+    loop {
+        let next = {
+            let mut ctl = inner.control.lock().unwrap();
+            loop {
+                if ctl.quit {
+                    break None;
+                }
+                if let Some((rate, ch)) = ctl.active() {
+                    break Some((rate, ch, ctl.generation));
+                }
+                ctl = inner.wake.wait(ctl).unwrap();
+            }
         };
-        let gen = inner.generation.load(Ordering::Relaxed);
+        let Some((rate, ch, gen)) = next else { break };
         if enumr.is_none() {
             match enumerator() {
                 Ok(e) => enumr = Some(e),
@@ -493,7 +582,7 @@ fn audio_thread(inner: Arc<Inner>) {
                 let msg = format!("cannot open output device: {err}");
                 let mut st = inner.status.lock().unwrap();
                 if st.error.as_deref() != Some(&msg) {
-                    eprintln!("audio: {msg}");
+                    crate::viewer_log!("audio: {msg}");
                 }
                 st.error = Some(msg);
                 drop(st);
@@ -501,7 +590,7 @@ fn audio_thread(inner: Arc<Inner>) {
                 continue;
             }
         };
-        eprintln!(
+        crate::viewer_log!(
             "audio: playing on '{}' ({} Hz {} ch float, buffer {} frames = {:.1} ms, period {:.1}/{:.1} ms, stream latency {:.1} ms)",
             dev.name,
             dev.rate,
@@ -518,17 +607,19 @@ fn audio_thread(inner: Arc<Inner>) {
             st.error = None;
             st.opens += 1;
         }
+        // Audio that piled up while the device was closed or reopening is latency now.
+        inner.jb.lock().unwrap().jb.trim_to_target();
         let why = render_loop(&inner, e, &dev, gen);
         drop(dev);
         match why {
             Stop::Inactive => {}
-            Stop::FormatChanged => eprintln!("audio: stream format changed; reopening"),
-            Stop::DeviceChanged => eprintln!("audio: default output device changed; switching"),
+            Stop::FormatChanged => crate::viewer_log!("audio: stream format changed; reopening"),
+            Stop::DeviceChanged => crate::viewer_log!("audio: default output device changed; switching"),
             Stop::Error(msg) => {
-                eprintln!("audio: {msg}; reopening");
+                crate::viewer_log!("audio: {msg}; reopening");
                 inner.status.lock().unwrap().error = Some(msg);
                 enumr = None;
-                std::thread::sleep(Duration::from_millis(200));
+                sleep_while(&inner, Duration::from_millis(200), gen);
             }
         }
     }
@@ -581,7 +672,7 @@ pub fn selftest_json(seconds: f64) -> String {
     }
 
     // Real path: Audio handle + thread, fed zeros at 10 ms cadence like the network would.
-    let audio = Audio::start();
+    let audio = Audio::start_with_stats(true);
     audio.on_config(&AudioConfig { codec: AUDIO_CODEC_PCM_S16, sample_rate: 48_000, channels: 2, frame_samples: 480 });
     let silence = vec![0u8; 480 * 2 * 2];
     let t0 = Instant::now();
@@ -596,10 +687,10 @@ pub fn selftest_json(seconds: f64) -> String {
     }
     let st = audio.status();
     let (frames_out, level) = {
-        let jb = audio.inner.jb.lock().unwrap();
-        (jb.stats.frames_out, jb.level_ms())
+        let st = audio.inner.jb.lock().unwrap();
+        (st.jb.stats.frames_out, st.jb.level_ms())
     };
-    let rs = std::mem::take(&mut *audio.inner.run_stats.lock().unwrap());
+    let rs = std::mem::take(&mut *audio.inner.run_stats.as_ref().unwrap().lock().unwrap());
     audio.shutdown();
     std::thread::sleep(Duration::from_millis(150));
     if let Some(e) = &st.error {

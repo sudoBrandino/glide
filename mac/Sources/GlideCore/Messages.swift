@@ -16,6 +16,13 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let hevc420 = CodecCaps(rawValue: 1 << 0)
     public static let hevc444 = CodecCaps(rawValue: 1 << 1)
     public static let h264 = CodecCaps(rawValue: 1 << 2)
+    /// ClientHello bits 14–15: 0 unknown, 1 ANSI, 2 ISO, 3 JIS.
+    public var viewerKeyboardType: UInt32? {
+        let layout = (rawValue >> 14) & 3
+        return layout == 0 ? nil : 39 + layout
+    }
+    /// Clipboard privacy metadata: concealed items and guarded clears (PROTOCOL.md §5, step 4).
+    public static let clipboardPrivacy = CodecCaps(rawValue: 1 << 16)
     /// Bits 0-7: video codecs. Bits 8+: non-video features.
     public static let codecMask = CodecCaps(rawValue: 0xFF)
     /// Clipboard sync (PROTOCOL.md §5).
@@ -171,6 +178,9 @@ public struct ClipboardData: Equatable, Sendable {
     /// `ClipboardCaps.formats` bits.
     public static let capsText: UInt32 = 1 << 0
     public static let capsPNG: UInt32 = 1 << 1
+    public static let capsPrivacy: UInt32 = 1 << 2
+    public enum Privacy: UInt8, Sendable { case ordinary = 0, concealed = 1, clear = 2 }
+    public var privacy: Privacy
     /// Max total item payload (CLIPBOARD_MAX).
     public static let maxBytes = 16 * 1024 * 1024
 
@@ -180,7 +190,8 @@ public struct ClipboardData: Equatable, Sendable {
     /// A complete PNG file.
     public var png: Data?
 
-    public init(seq: UInt32 = 0, text: String? = nil, png: Data? = nil) {
+    public init(seq: UInt32 = 0, text: String? = nil, png: Data? = nil, privacy: Privacy = .ordinary) {
+        self.privacy = privacy
         self.seq = seq; self.text = text; self.png = png
     }
 
@@ -190,14 +201,15 @@ public struct ClipboardData: Equatable, Sendable {
 
     /// Exact wire byte length of this ClipboardData payload (without the 1-byte message type).
     var encodedSize: Int {
-        5 + (text.map { 5 + $0.utf8.count } ?? 0) + (png.map { 5 + $0.count } ?? 0)
+        5 + (privacy == .ordinary ? 0 : 6) + (text.map { 5 + $0.utf8.count } ?? 0) + (png.map { 5 + $0.count } ?? 0)
     }
 
     func write(_ w: inout ByteWriter) {
         w.u32(seq)
-        w.u8(UInt8((text != nil ? 1 : 0) + (png != nil ? 1 : 0)))
+        w.u8(UInt8((text != nil ? 1 : 0) + (png != nil ? 1 : 0) + (privacy == .ordinary ? 0 : 1)))
         if let text { w.u8(Self.formatText); w.u32(UInt32(text.utf8.count)); w.utf8(text) }
         if let png { w.u8(Self.formatPNG); w.u32(UInt32(png.count)); w.bytes(png) }
+        if privacy != .ordinary { w.u8(3); w.u32(1); w.u8(privacy.rawValue) }
     }
 
     static func read(_ r: inout ByteReader) throws -> ClipboardData {
@@ -207,6 +219,11 @@ public struct ClipboardData: Equatable, Sendable {
             let fmt = try r.u8(), len = Int(try r.u32())
             let b = try r.bytes(len)
             switch fmt {
+            case 3:
+                guard c.privacy == .ordinary, b.count == 1, let value = b.first,
+                      let privacy = Privacy(rawValue: value), privacy != .ordinary,
+                      privacy != .clear || n == 1 else { throw WireError.malformed("clipboard privacy") }
+                c.privacy = privacy
             case formatText where c.text == nil: c.text = String(decoding: b, as: UTF8.self)
             case formatPNG where c.png == nil: c.png = b
             default: break  // unknown format or duplicate: skip
@@ -234,7 +251,10 @@ public struct VideoConfig: Equatable {
 
     static func read(_ r: inout ByteReader) throws -> VideoConfig {
         let w = try r.u16(), h = try r.u16()
-        guard let c = Codec(rawValue: try r.u8()), let ch = Chroma(rawValue: try r.u8()) else { throw WireError.truncated }
+        let codec = try r.u8(), chroma = try r.u8()
+        guard let c = Codec(rawValue: codec), let ch = Chroma(rawValue: chroma) else {
+            throw WireError.malformed("unsupported video codec \(codec) or chroma \(chroma)")
+        }
         let color = try r.u8()
         return VideoConfig(width: w, height: h, codec: c, chroma: ch, color: color, scale: try r.f32())
     }
@@ -285,6 +305,14 @@ public struct LatencyReport: Equatable, Sendable {
                 scanoutUs: UInt32, totalUs: UInt32, groundTruthUs: UInt32) {
         self.samples = samples; self.flags = flags; self.hostUs = hostUs; self.networkUs = networkUs; self.queueUs = queueUs
         self.decodeUs = decodeUs; self.renderUs = renderUs; self.scanoutUs = scanoutUs; self.totalUs = totalUs; self.groundTruthUs = groundTruthUs
+    }
+
+    /// An all-unknown breakdown clears the host's last report. The sample count and flags are
+    /// metadata and do not carry timings.
+    public var hasTimingData: Bool {
+        hostUs != timingUnknown || networkUs != timingUnknown || queueUs != timingUnknown ||
+        decodeUs != timingUnknown || renderUs != timingUnknown || scanoutUs != timingUnknown ||
+        totalUs != timingUnknown || groundTruthUs != timingUnknown
     }
 
     /// One log line, e.g. `n=118 p50 ms: host 11.0 net 1.2 … total(glass) 21.6`.
@@ -387,7 +415,7 @@ public enum ClientMessage {
         }
     }
 
-    /// Largest |MouseWheel| delta accepted, in notches (PROTOCOL.md §3). Real viewers send a few.
+    /// Largest |MouseWheel| or |Scroll| delta accepted (PROTOCOL.md §3).
     public static let maxWheelNotches: Float = 10_000
     /// Largest |MouseMove| coordinate accepted (normalized 0..1; the host clamps what is in range).
     public static let maxMouseCoordinate: Float = 1_000
@@ -428,7 +456,7 @@ public enum ClientMessage {
                                                 renderUs: try r.u32(), scanoutUs: try r.u32(), totalUs: try r.u32(), groundTruthUs: try r.u32()))
         case 0x16: return .setDisplayPreference(mode: try r.u8())
         case 0x1A: return .selectDisplay(id: try r.u32())
-        case 0x17: return .scroll(precise: try r.u8() & 1 != 0, dx: try r.f32(), dy: try r.f32())
+        case 0x17: return .scroll(precise: try r.u8() & 1 != 0, dx: try inputF32(&r, limit: maxWheelNotches), dy: try inputF32(&r, limit: maxWheelNotches))
         case 0x18: return .mouseDelta(dx: Int16(bitPattern: try r.u16()), dy: Int16(bitPattern: try r.u16()))
         case 0x19:
             switch try r.u8() {

@@ -166,11 +166,18 @@ impl Tray {
     pub fn add(&self) {
         let mut d = self.data(NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP);
         wcopy(&mut d.szTip, "Glide");
-        unsafe {
-            if Shell_NotifyIconW(NIM_ADD, &d).as_bool() {
-                let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
+        // NIM_ADD fails while Explorer is still busy at sign-in: retry for about a second
+        // (an Explorer that starts later sends TaskbarCreated, which adds it again).
+        for attempt in 0..5 {
+            if unsafe { Shell_NotifyIconW(NIM_ADD, &d) }.as_bool() {
+                let _ = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &d) };
+                return;
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
             }
         }
+        crate::viewer_log!("tray: couldn't add the notification-area icon");
     }
 
     pub fn set_tip(&self, tip: &str) {

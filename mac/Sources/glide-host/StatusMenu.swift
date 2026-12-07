@@ -708,18 +708,21 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     }
 
     @objc private func restart() {
+        guard !Instance.installing.isSet else { NSSound.beep(); return }
         log("menu: restart (launchd relaunches the host)")
         restoreDisplaysBeforeExit(reason: "restart")
         exit(0)
     }
 
     @objc private func quit() {
+        guard !Instance.installing.isSet else { NSSound.beep(); log("menu: quit ignored while installing"); return }
         restoreDisplaysBeforeExit(reason: "quit")
         log("menu: quit")
         exit(0)
     }
 
     @objc private func quitUntilLogin() {
+        guard !Instance.installing.isSet else { NSSound.beep(); return }
         guard let label = launchdLabel else { quit(); return }
         restoreDisplaysBeforeExit(reason: "quit until next login")
         log("menu: quit until next login (launchctl bootout gui/\(getuid())/\(label))")

@@ -22,6 +22,10 @@ pub const IDENTITY_ENTROPY: &[u8] = b"glide windows host identity key v2";
 pub const PAIRING_WINDOW: Duration = Duration::from_secs(120);
 /// How long one pairing may wait for both confirmations (then AuthResult 4).
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+/// Failed or declined pairings that close the pairing window (the user reopens it from the tray).
+/// Without a limit, anyone on the LAN could keep claiming the slot (and raising the prompt) for
+/// the whole window while the real Mac gets "busy".
+pub const MAX_FAILED_PAIRINGS: u32 = 3;
 
 /// `%APPDATA%\Glide` (or `GLIDE_CONFIG_DIR`). Elsewhere `$HOME/.config/glide`.
 pub fn config_dir() -> Option<PathBuf> {
@@ -54,14 +58,8 @@ pub fn iso8601(t: SystemTime) -> String {
 
 /// Display name for a viewer: control characters removed, trimmed, at most 40 characters.
 pub fn display_name(raw: &str) -> String {
-    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
-    let clean = clean.trim();
-    let s = if clean.is_empty() { "unnamed viewer" } else { clean };
-    if s.chars().count() > 40 {
-        s.chars().take(39).collect::<String>() + "…"
-    } else {
-        s.to_string()
-    }
+    let clean = crate::cloud::api::clean_display(raw);
+    crate::cloud::api::truncate_display(if clean.is_empty() { "unnamed viewer" } else { &clean }, 40)
 }
 
 /// One viewer allowed to connect: host.json `"pairedViewers": [...]`.
@@ -294,14 +292,33 @@ pub struct PairingWindow {
 struct WindowState {
     until: Option<Instant>,
     holder: Option<u64>,
+    /// Bumped whenever the window closes (cancelled, contested, paired or out of tries). A
+    /// pairing whose claim is from an older generation no longer holds the slot. Re-opening an
+    /// open window doesn't bump it, so a pairing in progress carries on.
+    generation: u64,
+    holder_generation: u64,
+    /// Who holds the slot (name, address, fingerprint), for the contention warning.
+    holder_label: String,
+    /// Failed pairings since the window was opened.
+    failures: u32,
+}
+
+impl WindowState {
+    fn shut(&mut self) {
+        self.until = None;
+        self.generation += 1;
+    }
 }
 
 impl PairingWindow {
     pub fn open(&self, now: Instant, duration: Duration) {
-        self.inner.lock().unwrap().until = Some(now + duration);
+        let mut g = self.inner.lock().unwrap();
+        g.until = Some(now + duration);
+        g.failures = 0;
     }
+    /// Closes the window. A pairing in progress stops at its next check (`holds`).
     pub fn close(&self) {
-        self.inner.lock().unwrap().until = None;
+        self.inner.lock().unwrap().shut();
     }
     pub fn is_open(&self, now: Instant) -> bool {
         self.remaining(now).is_some()
@@ -310,30 +327,61 @@ impl PairingWindow {
         let g = self.inner.lock().unwrap();
         g.until.filter(|u| now < *u).map(|u| u - now)
     }
-    /// Connection `id` asks to pair.
+    /// Connection `id` asks to pair. A second device asking while another one is pairing gets
+    /// `Busy`, and the window closes: two devices pairing at once may be an attack (the first
+    /// one may be an impostor that raced the real viewer), so both stop and the user opens
+    /// pairing again.
     pub fn claim(&self, id: u64, now: Instant) -> Claim {
+        self.claim_as(id, "", now).0
+    }
+    /// `claim`, remembering `label` (who is asking) for the holder. On `Busy` also returns the
+    /// label of the device that was pairing, so the warning can name both: two legitimate
+    /// devices asking at once (the user's second PC) look the same as an attack.
+    pub fn claim_as(&self, id: u64, label: &str, now: Instant) -> (Claim, Option<String>) {
         let mut g = self.inner.lock().unwrap();
         match g.until {
             Some(u) if now < u => {}
-            _ => return Claim::Closed,
+            _ => return (Claim::Closed, None),
         }
-        if g.holder.is_some_and(|h| h != id) {
-            return Claim::Busy;
+        // A holder from an earlier opening (closed since) is gone, not a rival.
+        let current = g.holder.filter(|_| g.holder_generation == g.generation);
+        if current.is_some_and(|h| h != id) {
+            g.shut();
+            return (Claim::Busy, Some(g.holder_label.clone()));
         }
         g.holder = Some(id);
-        Claim::Granted
+        g.holder_generation = g.generation;
+        g.holder_label = label.to_string();
+        (Claim::Granted, None)
+    }
+    /// Connection `id` still holds the slot of the opening it claimed: the window wasn't
+    /// closed or contested since. Expiry alone doesn't stop a pairing that started.
+    pub fn holds(&self, id: u64) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.holder == Some(id) && g.holder_generation == g.generation
     }
     /// Connection `id` finished pairing. Success closes the window (one viewer per opening); a
-    /// failure leaves it open for another try.
-    pub fn release(&self, id: u64, paired: bool) {
+    /// failure leaves it open for another try, up to `MAX_FAILED_PAIRINGS`. Returns true when
+    /// this release closed the window because of failures.
+    pub fn release(&self, id: u64, paired: bool) -> bool {
         let mut g = self.inner.lock().unwrap();
         if g.holder != Some(id) {
-            return;
+            return false;
         }
         g.holder = None;
-        if paired {
-            g.until = None;
+        if g.holder_generation != g.generation {
+            return false; // stopped already; not a failure of the current opening
         }
+        if paired {
+            g.shut();
+            return false;
+        }
+        g.failures += 1;
+        if g.failures >= MAX_FAILED_PAIRINGS && g.until.is_some() {
+            g.shut();
+            return true;
+        }
+        false
     }
 }
 
@@ -369,35 +417,26 @@ fn unseal(blob: &[u8]) -> Result<Vec<u8>, String> {
 /// Returns (identity, created).
 pub fn load_or_create_identity(dir: &Path) -> Result<(Identity, bool), String> {
     let path = identity_path(dir);
+    let load = |blob: Vec<u8>| -> Result<Identity, String> {
+        let blob = zeroize::Zeroizing::new(blob);
+        let raw = zeroize::Zeroizing::new(unseal(&blob).map_err(|e| format!("cannot read {}: {e} (delete it to make this PC a new, unpaired host)", path.display()))?);
+        Identity::from_slice(&raw).ok_or_else(|| format!("{}: wrong key length", path.display()))
+    };
     match std::fs::read(&path) {
-        Ok(blob) => {
-            let raw = unseal(&blob).map_err(|e| format!("cannot read {}: {e} (delete it to make this PC a new, unpaired host)", path.display()))?;
-            let b: [u8; 32] = raw.try_into().map_err(|_| format!("{}: wrong key length", path.display()))?;
-            Ok((Identity::from_bytes(b), false))
-        }
+        Ok(blob) => Ok((load(blob)?, false)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let id = Identity::generate();
-            let blob = seal(&id.secret().to_bytes())?;
-            let tmp = path.with_extension("tmp");
-            write_private(&tmp, &blob)?;
-            std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok((id, true))
+            let blob = zeroize::Zeroizing::new(seal(&zeroize::Zeroizing::new(id.secret().to_bytes()))?);
+            if crate::identity::publish(&path, &blob)? {
+                return Ok((id, true));
+            }
+            // Another process published first: use its key (read once, never loop).
+            let blob = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            Ok((load(blob)?, false))
         }
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
-}
-
-fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|e| e.to_string())?;
-        f.write_all(data).map_err(|e| e.to_string())
-    }
-    #[cfg(not(unix))]
-    std::fs::write(path, data).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -421,6 +460,9 @@ mod tests {
     fn display_names() {
         assert_eq!(display_name("  MacBook\u{7}  "), "MacBook");
         assert_eq!(display_name("\n"), "unnamed viewer");
+        // Bidi overrides, isolates and zero-width characters can't disguise the name.
+        assert_eq!(display_name("Mac\u{202E}koob\u{200B}\u{2066}\u{FEFF}"), "Mackoob");
+        assert_eq!(display_name("\u{200F}\u{061C}"), "unnamed viewer");
         let long = "x".repeat(50);
         assert_eq!(display_name(&long).chars().count(), 40);
         assert!(display_name(&long).ends_with('…'));
@@ -535,18 +577,122 @@ mod tests {
         assert!(w.is_open(t0));
         assert_eq!(w.claim(1, t0), Claim::Granted);
         assert_eq!(w.claim(1, t0), Claim::Granted, "same connection again");
-        assert_eq!(w.claim(2, t0), Claim::Busy);
-        w.release(2, true); // not the holder: no effect
-        assert_eq!(w.claim(2, t0), Claim::Busy);
+        assert!(w.holds(1));
         w.release(1, false); // failed: stays open
+        assert!(w.is_open(t0) && !w.holds(1));
         assert_eq!(w.claim(2, t0), Claim::Granted);
+        w.release(3, true); // not the holder: no effect
+        assert!(w.holds(2));
         w.release(2, true); // success closes it
         assert!(!w.is_open(t0));
+
+        // A second device while one is pairing: busy, the window closes, the first one stops.
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(1, t0), Claim::Granted);
+        assert_eq!(w.claim(2, t0), Claim::Busy);
+        assert!(!w.is_open(t0) && !w.holds(1), "contention stops the pairing in progress");
+        assert_eq!(w.claim(2, t0), Claim::Closed);
+        w.release(1, false);
+
+        // Cancelling stops a pairing that already started; expiry doesn't.
+        w.open(t0, Duration::from_secs(1));
+        assert_eq!(w.claim(4, t0), Claim::Granted);
+        assert!(w.holds(4) && !w.is_open(t0 + Duration::from_secs(2)), "expired, still held");
+        w.close();
+        assert!(!w.holds(4), "cancelled");
+        w.release(4, false);
+
+        // Failed pairings per opening are limited.
+        w.open(t0, PAIRING_WINDOW);
+        for id in 10..10 + MAX_FAILED_PAIRINGS as u64 {
+            assert!(w.is_open(t0));
+            assert_eq!(w.claim(id, t0), Claim::Granted);
+            w.release(id, false);
+        }
+        assert!(!w.is_open(t0), "closed after {MAX_FAILED_PAIRINGS} failures");
+        w.open(t0, PAIRING_WINDOW);
+        assert!(w.is_open(t0), "re-opening resets the budget");
         w.open(t0, Duration::from_secs(1));
         assert!(!w.is_open(t0 + Duration::from_secs(2)));
         assert_eq!(w.claim(3, t0 + Duration::from_secs(2)), Claim::Closed);
         w.close();
         assert_eq!(w.remaining(t0), None);
+    }
+
+    #[test]
+    fn a_stopped_pairing_does_not_contest_the_next_opening() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        // Opened, claimed, cancelled while the first device is still connected: the next
+        // opening belongs to whoever asks next, and the stale holder can't fail it.
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(1, t0), Claim::Granted);
+        w.close();
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(2, t0), Claim::Granted, "a stale holder is not a rival");
+        assert!(w.is_open(t0) && w.holds(2) && !w.holds(1));
+        assert!(!w.release(1, false), "stale release: no effect");
+        assert!(w.holds(2));
+        // The same after contention closed the window.
+        w.release(2, false);
+        assert_eq!(w.claim(3, t0), Claim::Granted);
+        assert_eq!(w.claim(4, t0), Claim::Busy);
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(5, t0), Claim::Granted);
+        w.release(3, false);
+        w.release(4, false);
+        assert!(w.holds(5) && w.is_open(t0));
+        // Stale releases never count against the new opening's failure budget.
+        for id in [1, 2, 3] {
+            assert!(!w.release(id, false));
+        }
+        assert!(w.is_open(t0));
+    }
+
+    #[test]
+    fn contention_names_the_device_that_was_pairing() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim_as(1, "“Laptop” at 10.0.0.5", t0), (Claim::Granted, None));
+        assert_eq!(w.claim_as(2, "“Desk” at 10.0.0.6", t0), (Claim::Busy, Some("“Laptop” at 10.0.0.5".into())));
+    }
+
+    #[test]
+    fn reopening_an_open_window_keeps_the_pairing_in_progress() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(1, t0), Claim::Granted);
+        w.open(t0 + Duration::from_secs(5), PAIRING_WINDOW); // "Pair New Mac…" again, or --pair twice
+        assert!(w.holds(1), "re-opening doesn't stop it");
+        assert_eq!(w.claim(2, t0 + Duration::from_secs(6)), Claim::Busy, "still contested by a second device");
+        // Re-opening after the window expired, while the first pairing still confirms.
+        w.open(t0, Duration::from_secs(1));
+        assert_eq!(w.claim(7, t0), Claim::Granted);
+        w.open(t0 + Duration::from_secs(2), PAIRING_WINDOW);
+        assert!(w.holds(7));
+        assert!(!w.release(7, true));
+        assert!(!w.is_open(t0 + Duration::from_secs(3)), "success closes it");
+    }
+
+    #[test]
+    fn repeated_failed_pairings_close_the_window() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        for id in 1..MAX_FAILED_PAIRINGS as u64 {
+            assert_eq!(w.claim(id, t0), Claim::Granted);
+            assert!(!w.release(id, false), "failure {id} leaves it open");
+        }
+        assert_eq!(w.claim(99, t0), Claim::Granted);
+        assert!(w.release(99, false), "the last allowed failure closes it");
+        assert_eq!(w.claim(100, t0), Claim::Closed);
+        // Reopening (tray) starts the count again.
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(101, t0), Claim::Granted);
+        assert!(!w.release(101, false));
+        assert!(w.is_open(t0));
     }
 
     #[test]

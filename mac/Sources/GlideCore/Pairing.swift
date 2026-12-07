@@ -95,17 +95,30 @@ public final class PairingWindow: @unchecked Sendable {
 
     public enum Claim: Equatable { case granted, closed, busy }
 
+    /// Failed pairings one opening allows; then the window closes (a peer that keeps asking
+    /// can't re-raise the prompt for the whole two minutes).
+    public static let failuresPerWindow = 3
+
     private let lock = NSLock()
     private var until: Date?
     private var holder: Int?
+    /// Bumped whenever the window closes (cancelled, contested, paired or out of tries): a claim
+    /// from an older generation no longer holds the slot. Re-opening an open window doesn't bump
+    /// it, so a pairing in progress carries on.
+    private var generation = 0
+    private var holderGeneration = 0
+    private var failures = 0
 
     public init() {}
 
     public func open(now: Date = Date(), duration: TimeInterval = defaultDuration) {
-        lock.lock(); until = now.addingTimeInterval(duration); lock.unlock()
+        lock.lock(); until = now.addingTimeInterval(duration); failures = 0; lock.unlock()
     }
 
-    public func close() { lock.lock(); until = nil; lock.unlock() }
+    /// Closes the window; a pairing in progress stops at its next check (`holds`).
+    public func close() { lock.lock(); shut(); lock.unlock() }
+
+    private func shut() { until = nil; generation += 1 }
 
     public func isOpen(now: Date = Date()) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -121,53 +134,92 @@ public final class PairingWindow: @unchecked Sendable {
 
     public var busyWith: Int? { lock.lock(); defer { lock.unlock() }; return holder }
 
-    /// A viewer asked to pair on session `id`.
+    /// A viewer asked to pair on session `id`. A second device asking while another one is
+    /// pairing gets `.busy` and the window closes: two devices at once may be an attack (the
+    /// first may be an impostor that raced the real viewer), so both stop and the user opens
+    /// pairing again.
     public func claim(_ id: Int, now: Date = Date()) -> Claim {
         lock.lock(); defer { lock.unlock() }
         guard let u = until, now < u else { return .closed }
-        if let h = holder, h != id { return .busy }
+        // A holder from an earlier opening (closed since) is gone, not a rival.
+        if let h = holder, holderGeneration == generation, h != id { shut(); return .busy }
         holder = id
+        holderGeneration = generation
         return .granted
     }
 
+    /// Session `id` still holds the slot of the opening it claimed: the window wasn't closed,
+    /// or contested since. Expiry alone doesn't stop a pairing that started.
+    public func holds(_ id: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return holder == id && holderGeneration == generation
+    }
+
     /// Session `id` finished pairing. A successful pairing closes the window (one viewer per
-    /// "Pair New Viewer…"); a failed one leaves it open for another try.
+    /// "Pair New Viewer…"); a failed one leaves it open for another try, up to
+    /// `failuresPerWindow`.
     public func release(_ id: Int, paired: Bool) {
         lock.lock(); defer { lock.unlock() }
         guard holder == id else { return }
         holder = nil
-        if paired { until = nil }
+        guard holderGeneration == generation else { return }  // stopped already: not a failure now
+        if paired { shut(); return }
+        failures += 1
+        if failures >= Self.failuresPerWindow && until != nil { shut() }
     }
 }
 
-/// Host-side rate limiting of failed handshakes / rejected viewers, per IPv4 address or IPv6 /64
-/// (mirrors the viewer's `peers::Backoff`): 1 s doubling to 60 s. A blocked address gets
-/// HostPreamble status 3 before any DH. Opening the pairing window clears it.
+/// Host-side rate limiting of failed handshakes / rejected viewers (mirrors `peers::Backoff`):
+/// 1 s doubling to 60 s per address (IPv4-mapped IPv6 as its IPv4). An IPv6 /64 is blocked as a
+/// whole only once `prefixDistinctFailures` of its addresses failed within 10 min (a peer rotating
+/// inside its prefix): every device on a home LAN shares one /64. The /64 tier skips link-local
+/// addresses (all of fe80::/64; limited per address) and addresses that authenticated within
+/// `trustedFor`, so neighbours can't lock out a device that recently worked. A blocked address
+/// gets HostPreamble status 3 before any DH. Opening the pairing window clears the failures.
 public final class HandshakeBackoff: @unchecked Sendable {
     public static let start: TimeInterval = 1
     public static let max: TimeInterval = 60
+    public static let prefixDistinctFailures = 8
+    /// How long a /64 remembers its failed addresses (longer than `max`: once it tripped, each
+    /// further failure re-blocks it, so rotating never buys a fresh set of attempts).
+    public static let prefixMemory: TimeInterval = 600
+    /// An address that authenticated within this long is exempt from the /64 tier.
+    public static let trustedFor: TimeInterval = 24 * 3600
     private let lock = NSLock()
+    /// Exact address → consecutive failures and block end.
     private var state: [String: (failures: Int, until: Date)] = [:]
+    /// IPv6 /64 → its recently failed addresses (last failure) and the /64's block end.
+    private var prefixes: [String: (addresses: [String: Date], until: Date?)] = [:]
+    /// Exact address → its last successful session (kept by `reset`).
+    private var trusted: [String: Date] = [:]
 
     public init() {}
 
-    /// Bucket key: IPv4 address, IPv6 /64 prefix, IPv4-mapped IPv6 as IPv4. Strips a zone.
-    public static func key(_ address: String) -> String {
+    /// Exact key: the address in canonical form, IPv4-mapped IPv6 as IPv4, zone stripped.
+    public static func addressKey(_ address: String) -> String { canonical(address, prefixOnly: false) }
+
+    /// Prefix key: IPv4 address, IPv6 /64 prefix, IPv4-mapped IPv6 as IPv4, IPv6 link-local as
+    /// the address itself (every device on the link shares fe80::/64). Strips a zone.
+    public static func key(_ address: String) -> String { canonical(address, prefixOnly: true) }
+
+    private static func canonical(_ address: String, prefixOnly: Bool) -> String {
         var a = address
-        if let pct = a.firstIndex(of: "%") { a = String(a[..<pct]) }
         if a.hasPrefix("[") && a.hasSuffix("]") { a = String(a.dropFirst().dropLast()) }
+        if let pct = a.firstIndex(of: "%") { a = String(a[..<pct]) }
         var v6 = in6_addr()
         if a.contains(":"), inet_pton(AF_INET6, a, &v6) == 1 {
             var b = withUnsafeBytes(of: &v6) { Array($0) }
             if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff {
                 return "\(b[12]).\(b[13]).\(b[14]).\(b[15])"
             }
-            for i in 8..<16 { b[i] = 0 }
+            let linkLocal = b[0] == 0xfe && b[1] & 0xc0 == 0x80
+            let prefixOnly = prefixOnly && !linkLocal
+            if prefixOnly { for i in 8..<16 { b[i] = 0 } }
             var masked = in6_addr()
             withUnsafeMutableBytes(of: &masked) { $0.copyBytes(from: b) }
             var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             inet_ntop(AF_INET6, &masked, &buf, socklen_t(buf.count))
-            return String(cString: buf) + "/64"
+            return String(cString: buf) + (prefixOnly ? "/64" : "")
         }
         return a
     }
@@ -175,25 +227,53 @@ public final class HandshakeBackoff: @unchecked Sendable {
     /// Seconds left if `address` must be refused right now.
     public func blocked(_ address: String, now: Date = Date()) -> TimeInterval? {
         lock.lock(); defer { lock.unlock() }
-        guard let s = state[Self.key(address)], now < s.until else { return nil }
-        return s.until.timeIntervalSince(now)
+        let k = Self.addressKey(address), p = Self.key(address)
+        let until = [state[k]?.until, prefixTier(k, p, now) ? prefixes[p]?.until : nil].compactMap { $0 }.max()
+        guard let until, now < until else { return nil }
+        return until.timeIntervalSince(now)
     }
 
     /// Record a failure; returns the block duration.
     @discardableResult
     public func failed(_ address: String, now: Date = Date()) -> TimeInterval {
         lock.lock(); defer { lock.unlock() }
-        let k = Self.key(address)
+        let k = Self.addressKey(address), p = Self.key(address)
         let n = (state[k]?.failures ?? 0) + 1
         let d = Swift.min(Self.start * pow(2, Double(Swift.min(n - 1, 16))), Self.max)
         state[k] = (n, now.addingTimeInterval(d))
+        if prefixTier(k, p, now) {
+            var entry = prefixes[p] ?? (addresses: [:], until: nil)
+            entry.addresses[k] = now
+            entry.addresses = entry.addresses.filter { now.timeIntervalSince($0.value) <= Self.prefixMemory }
+            if entry.addresses.count >= Self.prefixDistinctFailures { entry.until = now.addingTimeInterval(Self.max) }
+            prefixes[p] = entry
+        }
         if state.count > 1024 { state = state.filter { now < $0.value.until.addingTimeInterval(Self.max) } }
+        if prefixes.count > 1024 {
+            prefixes = prefixes.filter { e in
+                e.value.addresses.contains { now.timeIntervalSince($0.value) <= Self.prefixMemory } || e.value.until.map { now < $0 } ?? false
+            }
+        }
         return d
     }
 
-    public func succeeded(_ address: String) {
-        lock.lock(); state[Self.key(address)] = nil; lock.unlock()
+    /// Does the /64 tier apply (lock held)? Not to IPv4 or link-local (k == p), nor to an address
+    /// that authenticated recently.
+    private func prefixTier(_ k: String, _ p: String, _ now: Date) -> Bool {
+        k != p && !(trusted[k].map { now.timeIntervalSince($0) < Self.trustedFor } ?? false)
     }
 
-    public func reset() { lock.lock(); state = [:]; lock.unlock() }
+    /// Clears that address's record only: not its /64's block, and not other addresses'
+    /// records (an attacker on the same LAN stays limited). The address is then exempt from the
+    /// /64 tier for `trustedFor`.
+    public func succeeded(_ address: String, now: Date = Date()) {
+        let k = Self.addressKey(address), p = Self.key(address)
+        lock.lock(); defer { lock.unlock() }
+        state[k] = nil; prefixes[p]?.addresses[k] = nil
+        trusted[k] = now
+        if trusted.count > 1024 { trusted = trusted.filter { now.timeIntervalSince($0.value) < Self.trustedFor } }
+    }
+
+    /// Opening the pairing window: forget every failure, not which addresses recently worked.
+    public func reset() { lock.lock(); state = [:]; prefixes = [:]; lock.unlock() }
 }

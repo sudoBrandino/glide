@@ -354,6 +354,8 @@ const MAX_PONG_SAMPLES: usize = 256;
 pub const PING_BURST: u32 = 8;
 /// Default ping interval after the burst: 2 Hz keeps several samples per clock-sync bucket.
 pub const PING_INTERVAL: Duration = Duration::from_millis(500);
+/// A streaming connection that delivers nothing (not even Pong) for this long is dead.
+pub const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Per-read timeout during the handshake (an idle pre-auth peer is dropped after this).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -486,9 +488,9 @@ pub enum ConnectError {
     Crypto(CryptoError),
     Protocol(String),
     Handshake(HsError),
-    /// The host closed the connection without answering the preamble (a v1 host does this:
-    /// it reads 54 bytes, sees the wrong magic and closes), or answered with the v1 magic.
+    /// The response carried the v1 magic.
     HostIsV1,
+    ClosedBeforeHandshake,
     /// HostPreamble status != 0: 1 unsupported version, 2 paused, 3 rate limited.
     Refused { status: u16, version: u16 },
     /// The host presented a different key than the one pinned for this target.
@@ -519,7 +521,10 @@ impl ConnectError {
         use crate::protocol::*;
         match self {
             ConnectError::HostIsV1 => {
-                format!("{host} closed the connection without answering — it is probably still running Glide v1. Update Glide Host on the Mac")
+                format!("{host} uses Glide v1. Update Glide Host on the Mac")
+            }
+            ConnectError::ClosedBeforeHandshake => {
+                format!("{host} closed the connection before the handshake. Check that Glide Host accepts LAN connections and that the address and port are correct")
             }
             ConnectError::Refused { status: 1, version } => {
                 format!("{host} speaks Glide protocol v{version}; this viewer speaks v{} — update the older side", crate::handshake::VERSION)
@@ -543,7 +548,9 @@ impl ConnectError {
             ),
             ConnectError::Rejected(AUTH_DECLINED) => "Pairing was declined on the Mac".into(),
             ConnectError::Rejected(AUTH_TIMEOUT) => "Pairing timed out (nobody confirmed the code on the Mac)".into(),
-            ConnectError::Rejected(AUTH_BUSY) => format!("{host} is busy pairing another viewer; try again"),
+            ConnectError::Rejected(AUTH_BUSY) => format!(
+                "Another device asked to pair with {host} at the same time, so {host} stopped pairing. If that wasn't you, someone else may be trying to pair. Choose Pair New Viewer… on the Mac again"
+            ),
             ConnectError::Rejected(c) => format!("{host} rejected this viewer (code {c})"),
             ConnectError::PairingCancelled => "Pairing cancelled on this PC".into(),
             ConnectError::PairingFailed(s) => format!("Pairing failed: {s}"),
@@ -560,7 +567,8 @@ impl std::fmt::Display for ConnectError {
             ConnectError::Crypto(e) => write!(f, "{e}"),
             ConnectError::Protocol(s) => write!(f, "{s}"),
             ConnectError::Handshake(e) => write!(f, "{e}"),
-            ConnectError::HostIsV1 => write!(f, "host closed the connection before answering (Glide v1 host?)"),
+            ConnectError::HostIsV1 => write!(f, "host answered with Glide v1"),
+            ConnectError::ClosedBeforeHandshake => write!(f, "host closed the connection before the handshake"),
             ConnectError::Refused { status, version } => write!(f, "host refused the handshake (status {status}, version {version})"),
             ConnectError::HostKeyChanged { pinned, presented } => write!(
                 f,
@@ -655,26 +663,41 @@ impl HasSocket for BufReader<TcpStream> {
 struct Timed<'a, R: HasSocket> {
     r: &'a mut R,
     until: Instant,
+    cancelled: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 impl<R: HasSocket> Read for Timed<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "handshake deadline exceeded"));
+        loop {
+            let left = self.until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "connection read deadline exceeded"));
+            }
+            if self.cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "pairing cancelled"));
+            }
+            let timeout = if self.cancelled.is_some() { left.min(Duration::from_millis(200)) } else { left };
+            self.r.socket().set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+            let read = self.r.read(buf);
+            if self.cancelled.is_some() && read.as_ref().is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)) {
+                continue;
+            }
+            return read;
         }
-        self.r.socket().set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
-        self.r.read(buf)
     }
 }
 
 fn timed<R: HasSocket>(r: &mut R, until: Instant) -> Timed<'_, R> {
-    Timed { r, until }
+    Timed { r, until, cancelled: None }
 }
 
 /// Read + decrypt + decode one host record during the auth phase (bounded size and time).
 fn read_host_msg(opener: &mut Opener, r: &mut BufReader<TcpStream>, buf: &mut Vec<u8>, max: usize, until: Instant) -> Result<HostMsg, ConnectError> {
-    match opener.read_record_max_into(&mut timed(r, until), buf, max) {
+    read_host_record(opener, timed(r, until), buf, max)
+}
+
+fn read_host_record(opener: &mut Opener, mut reader: impl Read, buf: &mut Vec<u8>, max: usize) -> Result<HostMsg, ConnectError> {
+    match opener.read_record_max_into(&mut reader, buf, max) {
         Ok(()) => {}
         Err(CryptoError::Io(e)) => return Err(ConnectError::Io(e)),
         Err(e) => return Err(ConnectError::Crypto(e)),
@@ -689,24 +712,53 @@ fn read_host_msg(opener: &mut Opener, r: &mut BufReader<TcpStream>, buf: &mut Ve
 pub fn tcp_connect(addr: &str, timeout: Duration) -> Result<TcpStream, ConnectError> {
     let addr = parse_addr(addr);
     let start = Instant::now();
-    let sa = resolve_within(&addr, timeout)?;
-    let left = timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(100));
-    TcpStream::connect_timeout(&sa, left).map_err(ConnectError::Io)
+    let addresses = resolve_within(&addr, timeout)?;
+    let prefer_v6 = addresses[0].is_ipv6();
+    let (primary, secondary): (Vec<_>, Vec<_>) = addresses.into_iter().partition(|a| a.is_ipv6() == prefer_v6);
+    let mut primary = primary.into_iter();
+    let mut secondary = secondary.into_iter();
+    let count = primary.len() + secondary.len();
+    let mut last = std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect deadline exceeded");
+    for i in 0..count {
+        let address = if i % 2 == 0 { primary.next().or_else(|| secondary.next()) } else { secondary.next().or_else(|| primary.next()) };
+        let Some(address) = address else { break };
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        let slice = (left / (count - i) as u32).max(Duration::from_millis(1)).min(left);
+        match TcpStream::connect_timeout(&address, slice) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
+        }
+    }
+    Err(ConnectError::Io(last))
 }
 
-/// The first address `addr` (`host:port`) resolves to, within `timeout`: a name lookup can hang
-/// for many seconds (MagicDNS or mDNS names with their resolver gone). A lookup that runs over
-/// is left to finish on its own thread.
-fn resolve_within(addr: &str, timeout: Duration) -> Result<std::net::SocketAddr, ConnectError> {
+/// Resolve all addresses within the caller's deadline. A slow lookup finishes on its own thread.
+fn resolve_within(addr: &str, timeout: Duration) -> Result<Vec<std::net::SocketAddr>, ConnectError> {
     if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
-        return Ok(sa);
+        return Ok(vec![sa]);
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let a = addr.to_string();
-    thread::spawn(move || {
-        let _ = tx.send(a.to_socket_addrs().ok().and_then(|mut it| it.next()));
-    });
-    rx.recv_timeout(timeout).ok().flatten().ok_or_else(|| ConnectError::Resolve(addr.to_string()))
+    thread::Builder::new().name("glide-resolve".into()).spawn(move || {
+        let mut seen = std::collections::HashSet::new();
+        let result = a.to_socket_addrs().map(|it| it.filter(|addr| seen.insert(*addr)).collect::<Vec<_>>());
+        let _ = tx.send(result);
+    }).map_err(ConnectError::Io)?;
+    rx.recv_timeout(timeout).ok().and_then(Result::ok).filter(|list| !list.is_empty()).ok_or_else(|| ConnectError::Resolve(addr.to_string()))
+}
+
+pub fn bind_listener(port: u16) -> std::io::Result<std::net::TcpListener> {
+    fn dual_stack(port: u16) -> std::io::Result<std::net::TcpListener> {
+        let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        socket.set_only_v6(false)?;
+        socket.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+        socket.listen(128)?;
+        Ok(socket.into())
+    }
+    dual_stack(port).or_else(|_| std::net::TcpListener::bind(("0.0.0.0", port)))
 }
 
 /// Time a substituted Tailscale address gets to connect before the target is tried.
@@ -772,8 +824,8 @@ impl Connection {
     /// Reverse-connect mode: listen on `0.0.0.0:port`, accept ONE TCP connection from the
     /// host, then run the normal client protocol on it (the viewer still sends first).
     pub fn listen(port: u16, auth: &Auth, hello: &ClientMsg) -> Result<Connection, ConnectError> {
-        let l = std::net::TcpListener::bind(("0.0.0.0", port)).map_err(ConnectError::Io)?;
-        eprintln!("listening on 0.0.0.0:{port}, waiting for the host to connect...");
+        let l = bind_listener(port).map_err(ConnectError::Io)?;
+        eprintln!("listening on port {port}, waiting for the host to connect...");
         let (stream, peer) = l.accept().map_err(ConnectError::Io)?;
         drop(l);
         eprintln!("host connected from {peer}");
@@ -809,13 +861,17 @@ impl Connection {
         if let Err(e) = stream.write_all(&hs.first_flight()) {
             // Already closed by the peer (e.g. a connection the Mac gave up on while it waited in
             // the listen backlog): like closing before the preamble, nothing came from the host.
-            return Err(if is_eof(&e) || e.kind() == std::io::ErrorKind::BrokenPipe { ConnectError::HostIsV1 } else { ConnectError::Io(e) });
+            return Err(if is_eof(&e) || e.kind() == std::io::ErrorKind::BrokenPipe { ConnectError::ClosedBeforeHandshake } else { ConnectError::Io(e) });
         }
         // <- HostPreamble, msg2
         let mut pre = [0u8; HOST_PREAMBLE_LEN];
-        if let Err(e) = timed(&mut stream, preauth).read_exact(&mut pre) {
-            return Err(if is_eof(&e) { ConnectError::HostIsV1 } else { ConnectError::Io(e) });
+        let mut reading = timed(&mut stream, preauth);
+        let closed = |e: std::io::Error| if is_eof(&e) { ConnectError::ClosedBeforeHandshake } else { ConnectError::Io(e) };
+        reading.read_exact(&mut pre[..4]).map_err(closed)?;
+        if &pre[..4] == b"GLD1" {
+            return Err(ConnectError::HostIsV1);
         }
+        reading.read_exact(&mut pre[4..]).map_err(closed)?;
         let version = match parse_host_preamble(&pre) {
             Ok(v) => v,
             Err(HsError::BadMagic { v1: true }) => return Err(ConnectError::HostIsV1),
@@ -841,8 +897,8 @@ impl Connection {
         let mut out = hs.write_msg3(if pairing { VIEWER_FLAG_PAIR_REQUEST } else { 0 });
         let n_v = hs.nonce();
         let est = hs.finish();
-        let mut sealer = Sealer::new(&est.send_key());
-        let mut opener = Opener::new(&est.recv_key());
+        let mut sealer = Sealer::new(est.send_key());
+        let mut opener = Opener::new(est.recv_key());
         if !pairing {
             out.extend(sealer.seal(&hello.encode()));
         }
@@ -875,15 +931,18 @@ impl Connection {
                 peer: peer_label(&auth.target, inbound),
                 inbound: inbound.is_some(),
             };
-            eprintln!("pairing with {} ({}): code {} (host key {})", prompt.peer, prompt.target, prompt.code, prompt.host_fingerprint);
+            crate::viewer_log!("pairing with {} ({}, host key {})", prompt.peer, prompt.target, prompt.host_fingerprint);
             // The host's verdict may arrive while the prompt is open (declined/timeout on the Mac),
             // and the whole pairing has a total deadline: a helper thread reads the verdict until
             // then and closes the prompt as soon as it has one (or time is up).
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
             let ui = auth.pairing.clone();
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reading_cancelled = cancelled.clone();
             let watcher = thread::spawn(move || {
                 let mut b = Vec::new();
-                let r = read_host_msg(&mut opener, &mut reader, &mut b, AUTH_RESULT_MAX_RECORD, pairing_deadline);
+                let reading = Timed { r: &mut reader, until: pairing_deadline, cancelled: Some(&reading_cancelled) };
+                let r = read_host_record(&mut opener, reading, &mut b, AUTH_RESULT_MAX_RECORD);
                 let _ = done_tx.send(());
                 ui.dismiss();
                 (r, opener, reader)
@@ -905,12 +964,13 @@ impl Connection {
             }
             let confirm = sealer.seal(&ClientMsg::PairConfirm { matched }.encode());
             let wrote = stream.write_all(&confirm);
-            if !matched {
+            if !matched || wrote.is_err() {
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
                 let _ = stream.shutdown(Shutdown::Both);
                 let _ = watcher.join();
+                wrote?;
                 return Err(ConnectError::PairingCancelled);
             }
-            wrote?;
             let (r, op, rd) = watcher.join().expect("pairing watcher");
             opener = op;
             reader = rd;
@@ -945,9 +1005,11 @@ impl Connection {
             }
             Err(e) => return Err(e),
         };
-        // Streaming: no read timeout (the host only sends on change; pings keep it alive).
-        stream.set_read_timeout(None).map_err(ConnectError::Io)?;
-        reader.get_ref().set_read_timeout(None).map_err(ConnectError::Io)?;
+        // Streaming: the host answers the viewer's pings (PING_INTERVAL) even on a static screen,
+        // so silence this long means a dead link. Without a timeout, a peer that vanished (Wi-Fi
+        // drop, sleep) leaves the receiver blocked forever: Windows' shutdown() doesn't wake recv().
+        stream.set_read_timeout(Some(STREAM_READ_TIMEOUT)).map_err(ConnectError::Io)?;
+        reader.get_ref().set_read_timeout(Some(STREAM_READ_TIMEOUT)).map_err(ConnectError::Io)?;
         Ok(Connection {
             sender: Sender::new(stream, sealer, WRITE_TIMEOUT).map_err(ConnectError::Io)?,
             host_name,
@@ -992,7 +1054,13 @@ impl Connection {
                         return;
                     }
                     if let Err(e) = r {
-                        handler(NetEvent::Closed(e.to_string()));
+                        let why = match &e {
+                            CryptoError::Io(io) if matches!(io.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                                format!("no data from the host for {} s (connection lost)", STREAM_READ_TIMEOUT.as_secs())
+                            }
+                            _ => e.to_string(),
+                        };
+                        handler(NetEvent::Closed(why));
                         sender.shutdown();
                         return;
                     }
@@ -1392,8 +1460,8 @@ pub(crate) mod tests {
         cfg.v1 = true;
         let (r, _) = run(cfg, &auth(&viewer, None, TestUi::new(true)));
         let e = r.err().unwrap();
-        assert!(matches!(e, ConnectError::HostIsV1), "{e:?}");
-        assert!(e.user_message("mac").contains("Glide v1"));
+        assert!(matches!(e, ConnectError::ClosedBeforeHandshake), "{e:?}");
+        assert!(e.user_message("mac").contains("before the handshake"));
         // rate limited / paused
         for st in [crate::handshake::ST_RATE_LIMITED, crate::handshake::ST_PAUSED] {
             let mut cfg = HostCfg::new(host.clone());

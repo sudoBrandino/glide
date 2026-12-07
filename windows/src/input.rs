@@ -3,7 +3,7 @@
 //! off, media keys, scroll source/direction, and relative-motion splitting (PROTOCOL.md §3, §3.6).
 //! `win::app` feeds it the raw Win32 events.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::hid::{self, HID_NUMLOCK};
 use crate::hotkeys::{self, Action, Mods};
@@ -43,12 +43,40 @@ pub struct KeyCtx {
 pub struct KeyRouter {
     /// Physical (pre-remap) keys held, for hotkey modifier matching.
     pub down: HashSet<u16>,
-    /// Keys whose down was a hotkey: their up is swallowed too.
+    /// Keys whose down was a hotkey: their repeats and up are swallowed too.
     swallow_up: HashSet<u16>,
+    /// Physical key (scancode | EXT) → the usage its down was routed as. A key's up must use
+    /// the same usage: with Num Lock off, Shift+keypad 8 goes down as Up and comes up as
+    /// keypad 8, which left Up stuck on the Mac.
+    held_as: HashMap<u16, u16>,
+    /// The hook dropped AltGr's fake LCtrl down (scancode 0x21D); its up is still to come.
+    altgr_ctrl_down: bool,
 }
 
 impl KeyRouter {
-    pub fn on_key(&mut self, usage: u16, down: bool, ctx: KeyCtx) -> KeyOutcome {
+    /// Route one key event. `key` identifies the physical key (scancode | EXT); `usage` is what
+    /// this event maps to, 0 for a key that sends nothing (keypad 5 with Num Lock off).
+    pub fn on_key(&mut self, key: u16, usage: u16, down: bool, ctx: KeyCtx) -> KeyOutcome {
+        let usage = if down {
+            match self.held_as.get(&key) {
+                // A repeat: the key is still held as what it went down as.
+                Some(&u) if u == 0 || self.down.contains(&u) || self.swallow_up.contains(&u) => u,
+                // A new press (or a stale entry whose up went elsewhere).
+                _ => {
+                    self.held_as.insert(key, usage);
+                    usage
+                }
+            }
+        } else {
+            self.held_as.remove(&key).unwrap_or(usage)
+        };
+        if usage == 0 {
+            return if ctx.forwarding { KeyOutcome::Swallow } else { KeyOutcome::Local };
+        }
+        // A held hotkey's typematic repeats must not run its action again.
+        if down && self.swallow_up.contains(&usage) {
+            return KeyOutcome::Swallow;
+        }
         // Local hotkeys (F11, Alt+Enter, Ctrl+Alt+Shift+letter), matched on physical keys.
         if down {
             if let Some(a) = hotkeys::match_hotkey(Mods::from_held(self.down.iter().copied()), usage) {
@@ -80,7 +108,32 @@ impl KeyRouter {
     pub fn reset(&mut self) {
         self.down.clear();
         self.swallow_up.clear();
+        self.held_as.clear();
+        self.altgr_ctrl_down = false;
     }
+
+    /// AltGr's fake LCtrl (scancode 0x21D as the low-level hook sees it; dropped, RAlt is sent on
+    /// its own). Returns true when the caller must release LCtrl instead: an up whose down this
+    /// didn't see came through the WM_KEYDOWN fallback path, which can't tell the fake LCtrl from
+    /// the real one and sent it as LCtrl. A Left Ctrl the user really holds stays down.
+    pub fn on_altgr_ctrl(&mut self, down: bool) -> bool {
+        if down {
+            self.altgr_ctrl_down = true;
+            return false;
+        }
+        !std::mem::take(&mut self.altgr_ctrl_down) && self.down.contains(&hid::HID_LCTRL)
+    }
+}
+
+/// The physical key behind a Win32 key event, for `KeyRouter::on_key`: scancode | EXT, or, for an
+/// event without a scancode (injected by software with only a VK), the VK in a range no scancode
+/// uses, so two such keys don't share one slot.
+pub fn physical_key(scan: u32, extended: bool, vk: u32) -> u16 {
+    let sc = (scan & 0xFF) as u16;
+    if sc == 0 {
+        return 0x0100 | (vk & 0xFF) as u16;
+    }
+    sc | if extended { hid::EXT } else { 0 }
 }
 
 /// With Num Lock off, Windows reports keypad keys with navigation virtual keys (same scancode).
@@ -325,23 +378,117 @@ mod tests {
     }
 
     #[test]
+    fn held_hotkey_repeats_are_swallowed() {
+        let mut r = KeyRouter::default();
+        for m in [HID_LCTRL, HID_LALT, HID_LSHIFT] {
+            r.on_key(m, m, true, FWD);
+        }
+        assert_eq!(r.on_key(KEY_H, KEY_H, true, FWD), KeyOutcome::Hotkey(Action::ToggleHud));
+        // Typematic repeats while H is held: the HUD must not flicker on and off.
+        assert_eq!(r.on_key(KEY_H, KEY_H, true, FWD), KeyOutcome::Swallow);
+        assert_eq!(r.on_key(KEY_H, KEY_H, true, FWD), KeyOutcome::Swallow);
+        assert_eq!(r.on_key(KEY_H, KEY_H, false, FWD), KeyOutcome::Swallow);
+        assert_eq!(r.on_key(KEY_H, KEY_H, true, FWD), KeyOutcome::Hotkey(Action::ToggleHud), "a new press runs it again");
+    }
+
+    #[test]
+    fn key_up_uses_the_usage_its_down_was_sent_as() {
+        const KP8: u16 = 0x48; // scancode of keypad 8 (no EXT)
+        const HID_UP: u16 = 0x52;
+        const HID_KP8: u16 = 0x60;
+        let mut r = KeyRouter::default();
+        // Shift+keypad 8 (Num Lock on) goes down as Up; Shift released, the repeats and the up
+        // come as keypad 8: all of them must stay Up.
+        assert_eq!(r.on_key(KP8, HID_UP, true, FWD), KeyOutcome::Send(HID_UP));
+        assert_eq!(r.on_key(KP8, HID_KP8, true, FWD), KeyOutcome::Send(HID_UP));
+        assert_eq!(r.on_key(KP8, HID_KP8, false, FWD), KeyOutcome::Send(HID_UP));
+        assert!(r.down.is_empty());
+        // The next press maps afresh.
+        assert_eq!(r.on_key(KP8, HID_KP8, true, FWD), KeyOutcome::Send(HID_KP8));
+        assert_eq!(r.on_key(KP8, HID_KP8, false, FWD), KeyOutcome::Send(HID_KP8));
+        // Keypad 5 with Num Lock off sends nothing, and neither does its up as keypad 5.
+        const KP5: u16 = 0x4C;
+        assert_eq!(r.on_key(KP5, 0, true, FWD), KeyOutcome::Swallow);
+        assert_eq!(r.on_key(KP5, 0x5D, false, FWD), KeyOutcome::Swallow);
+        assert_eq!(r.on_key(KP5, 0, true, KeyCtx { forwarding: false, ..FWD }), KeyOutcome::Local);
+        assert_eq!(r.on_key(KP5, 0x5D, false, KeyCtx { forwarding: false, ..FWD }), KeyOutcome::Local);
+    }
+
+    #[test]
+    fn altgr_keeps_a_held_left_ctrl() {
+        const LCTRL_SC: u16 = 0x1D;
+        const RALT_SC: u16 = 0x38 | hid::EXT;
+        const X: u16 = 0x1B;
+        let mut r = KeyRouter::default();
+        assert_eq!(r.on_key(LCTRL_SC, HID_LCTRL, true, FWD), KeyOutcome::Send(HID_LGUI));
+        for _ in 0..2 {
+            // AltGr+X while Left Ctrl is physically held: the hook sees the fake LCtrl both ways.
+            assert!(!r.on_altgr_ctrl(true));
+            assert_eq!(r.on_key(RALT_SC, hid::HID_RALT, true, FWD), KeyOutcome::Send(hid::HID_RALT));
+            assert_eq!(r.on_key(X, X, true, FWD), KeyOutcome::Send(X));
+            assert_eq!(r.on_key(X, X, false, FWD), KeyOutcome::Send(X));
+            assert_eq!(r.on_key(RALT_SC, hid::HID_RALT, false, FWD), KeyOutcome::Send(hid::HID_RALT));
+            assert!(!r.on_altgr_ctrl(false), "the real Left Ctrl must stay down");
+        }
+        assert!(r.down.contains(&HID_LCTRL));
+        assert_eq!(r.on_key(LCTRL_SC, HID_LCTRL, false, FWD), KeyOutcome::Send(HID_LGUI));
+    }
+
+    #[test]
+    fn altgr_up_releases_a_fake_ctrl_sent_by_the_fallback_path() {
+        // The fallback path (hook off) saw AltGr's fake LCtrl as a plain LCtrl down; the hook is
+        // back for the up, which carries 0x21D.
+        let mut r = KeyRouter::default();
+        assert_eq!(r.on_key(0x1D, HID_LCTRL, true, FWD), KeyOutcome::Send(HID_LGUI));
+        assert!(r.on_altgr_ctrl(false), "release LCtrl");
+        // Without a held LCtrl there is nothing to release.
+        let mut r = KeyRouter::default();
+        assert!(!r.on_altgr_ctrl(false));
+    }
+
+    #[test]
+    fn keys_without_a_scancode_get_their_own_slot() {
+        // Software-injected keys (VK only, scancode 0) must not share one physical key.
+        let (a, b) = (physical_key(0, false, 0x41), physical_key(0, false, 0x42));
+        assert_ne!(a, b);
+        assert_eq!(physical_key(0x48, false, 0x26), 0x48);
+        assert_eq!(physical_key(0x48, true, 0x26), 0x48 | hid::EXT);
+        assert_ne!(physical_key(0, false, 0x48), 0x48, "no clash with a real scancode");
+        let mut r = KeyRouter::default();
+        assert_eq!(r.on_key(a, 0x04, true, FWD), KeyOutcome::Send(0x04));
+        assert_eq!(r.on_key(b, 0x05, true, FWD), KeyOutcome::Send(0x05), "B is not a repeat of A");
+        assert_eq!(r.on_key(a, 0x04, false, FWD), KeyOutcome::Send(0x04));
+        assert_eq!(r.on_key(b, 0x05, false, FWD), KeyOutcome::Send(0x05));
+    }
+
+    #[test]
+    fn stale_held_entry_does_not_outlive_its_key() {
+        // An up that went elsewhere (no reset): the next press must not reuse the old usage.
+        const KP8: u16 = 0x48;
+        let mut r = KeyRouter::default();
+        assert_eq!(r.on_key(KP8, 0x52, true, FWD), KeyOutcome::Send(0x52));
+        r.down.clear(); // its up was lost and something else forgot the key
+        assert_eq!(r.on_key(KP8, 0x60, true, FWD), KeyOutcome::Send(0x60));
+    }
+
+    #[test]
     fn forwards_with_remap_and_tracks_physical_keys() {
         let mut r = KeyRouter::default();
-        assert_eq!(r.on_key(HID_LCTRL, true, FWD), KeyOutcome::Send(HID_LGUI), "Ctrl -> Cmd");
-        assert_eq!(r.on_key(0x06, true, FWD), KeyOutcome::Send(0x06));
-        assert_eq!(r.on_key(0x06, false, FWD), KeyOutcome::Send(0x06));
-        assert_eq!(r.on_key(HID_LCTRL, false, FWD), KeyOutcome::Send(HID_LGUI));
+        assert_eq!(r.on_key(HID_LCTRL, HID_LCTRL, true, FWD), KeyOutcome::Send(HID_LGUI), "Ctrl -> Cmd");
+        assert_eq!(r.on_key(0x06, 0x06, true, FWD), KeyOutcome::Send(0x06));
+        assert_eq!(r.on_key(0x06, 0x06, false, FWD), KeyOutcome::Send(0x06));
+        assert_eq!(r.on_key(HID_LCTRL, HID_LCTRL, false, FWD), KeyOutcome::Send(HID_LGUI));
         assert!(r.down.is_empty());
         let plain = KeyCtx { ctrl_as_cmd: false, ..FWD };
-        assert_eq!(r.on_key(HID_LCTRL, true, plain), KeyOutcome::Send(HID_LCTRL), "swap off");
-        assert_eq!(r.on_key(HID_LGUI, true, plain), KeyOutcome::Send(HID_LGUI), "Win -> Cmd with the swap off");
+        assert_eq!(r.on_key(HID_LCTRL, HID_LCTRL, true, plain), KeyOutcome::Send(HID_LCTRL), "swap off");
+        assert_eq!(r.on_key(HID_LGUI, HID_LGUI, true, plain), KeyOutcome::Send(HID_LGUI), "Win -> Cmd with the swap off");
     }
 
     #[test]
     fn local_when_not_forwarding() {
         let mut r = KeyRouter::default();
         let off = KeyCtx { forwarding: false, ..FWD };
-        assert_eq!(r.on_key(0x04, true, off), KeyOutcome::Local);
+        assert_eq!(r.on_key(0x04, 0x04, true, off), KeyOutcome::Local);
         assert!(r.down.contains(&0x04), "still tracked for hotkeys");
     }
 
@@ -349,11 +496,11 @@ mod tests {
     fn hotkey_and_its_release_are_swallowed() {
         let mut r = KeyRouter::default();
         for m in [HID_LCTRL, HID_LALT, HID_LSHIFT] {
-            assert!(matches!(r.on_key(m, true, FWD), KeyOutcome::Send(_)));
+            assert!(matches!(r.on_key(m, m, true, FWD), KeyOutcome::Send(_)));
         }
-        assert_eq!(r.on_key(KEY_H, true, FWD), KeyOutcome::Hotkey(Action::ToggleHud));
-        assert_eq!(r.on_key(KEY_H, false, FWD), KeyOutcome::Swallow);
-        assert_eq!(r.on_key(KEY_H, true, FWD), KeyOutcome::Hotkey(Action::ToggleHud), "modifiers still held");
+        assert_eq!(r.on_key(KEY_H, KEY_H, true, FWD), KeyOutcome::Hotkey(Action::ToggleHud));
+        assert_eq!(r.on_key(KEY_H, KEY_H, false, FWD), KeyOutcome::Swallow);
+        assert_eq!(r.on_key(KEY_H, KEY_H, true, FWD), KeyOutcome::Hotkey(Action::ToggleHud), "modifiers still held");
     }
 
     #[test]
@@ -361,13 +508,13 @@ mod tests {
         // Ctrl+Alt+Shift+Space opens the menu; the releases go to the menu, not to us.
         let mut r = KeyRouter::default();
         for m in [HID_LCTRL, HID_LALT, HID_LSHIFT] {
-            r.on_key(m, true, FWD);
+            r.on_key(m, m, true, FWD);
         }
-        assert_eq!(r.on_key(KEY_SPACE, true, FWD), KeyOutcome::Hotkey(Action::OpenMenu));
+        assert_eq!(r.on_key(KEY_SPACE, KEY_SPACE, true, FWD), KeyOutcome::Hotkey(Action::OpenMenu));
         r.reset(); // what open_menu does now
-        assert_eq!(r.on_key(KEY_H, true, FWD), KeyOutcome::Send(KEY_H), "plain H types h, not the HUD hotkey");
-        assert_eq!(r.on_key(KEY_SPACE, true, FWD), KeyOutcome::Send(KEY_SPACE));
-        assert_eq!(r.on_key(KEY_SPACE, false, FWD), KeyOutcome::Send(KEY_SPACE), "Space up reaches the Mac");
+        assert_eq!(r.on_key(KEY_H, KEY_H, true, FWD), KeyOutcome::Send(KEY_H), "plain H types h, not the HUD hotkey");
+        assert_eq!(r.on_key(KEY_SPACE, KEY_SPACE, true, FWD), KeyOutcome::Send(KEY_SPACE));
+        assert_eq!(r.on_key(KEY_SPACE, KEY_SPACE, false, FWD), KeyOutcome::Send(KEY_SPACE), "Space up reaches the Mac");
     }
 
     #[test]
@@ -375,13 +522,13 @@ mod tests {
         // Hook passes a lock key through to Windows, then WM_KEYDOWN delivers the same event again.
         let mut r = KeyRouter::default();
         let ctx = KeyCtx { locks_local: true, ..FWD };
-        assert_eq!(r.on_key(HID_CAPSLOCK, true, ctx), KeyOutcome::Local);
-        assert_eq!(r.on_key(HID_CAPSLOCK, true, ctx), KeyOutcome::Local);
-        assert_eq!(r.on_key(HID_NUMLOCK, true, ctx), KeyOutcome::Local);
-        assert_eq!(r.on_key(HID_CAPSLOCK, false, ctx), KeyOutcome::Local);
-        assert_eq!(r.on_key(HID_CAPSLOCK, false, ctx), KeyOutcome::Local);
+        assert_eq!(r.on_key(HID_CAPSLOCK, HID_CAPSLOCK, true, ctx), KeyOutcome::Local);
+        assert_eq!(r.on_key(HID_CAPSLOCK, HID_CAPSLOCK, true, ctx), KeyOutcome::Local);
+        assert_eq!(r.on_key(HID_NUMLOCK, HID_NUMLOCK, true, ctx), KeyOutcome::Local);
+        assert_eq!(r.on_key(HID_CAPSLOCK, HID_CAPSLOCK, false, ctx), KeyOutcome::Local);
+        assert_eq!(r.on_key(HID_CAPSLOCK, HID_CAPSLOCK, false, ctx), KeyOutcome::Local);
         assert!(!r.down.contains(&HID_CAPSLOCK));
-        assert_eq!(r.on_key(HID_CAPSLOCK, true, FWD), KeyOutcome::Send(HID_CAPSLOCK), "old host: forwarded as before");
+        assert_eq!(r.on_key(HID_CAPSLOCK, HID_CAPSLOCK, true, FWD), KeyOutcome::Send(HID_CAPSLOCK), "old host: forwarded as before");
     }
 
     #[test]

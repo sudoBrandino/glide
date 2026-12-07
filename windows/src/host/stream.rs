@@ -93,7 +93,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::Ping { client_time_us } => Action::Pong { client_time_us },
         ClientMsg::ClientHello { .. } => Action::Ignore("ClientHello (again)"),
         ClientMsg::PairConfirm { .. } => Action::Ignore("PairConfirm after auth"),
-        ClientMsg::Clipboard(_) => Action::Ignore("Clipboard (not negotiated)"),
+        ClientMsg::Clipboard(_) | ClientMsg::ClipboardWithPrivacy(..) => Action::Ignore("Clipboard (not negotiated)"),
         ClientMsg::AudioEnable { .. } => Action::Ignore("AudioEnable"),
         ClientMsg::File(_) => Action::Ignore("file transfer (not negotiated)"),
         ClientMsg::LatencyEnable { .. } => Action::Ignore("LatencyEnable"),

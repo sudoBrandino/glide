@@ -12,13 +12,15 @@ pub struct MfBenchDecoder {
     gpu: Gpu,
     dec: Option<Decoder>,
     query: ID3D11Query,
+    /// Frames whose GPU work didn't finish within `wait_idle`'s bound (their decode_ms is short).
+    gpu_wait_timeouts: u32,
 }
 
 impl MfBenchDecoder {
     pub fn new() -> windows::core::Result<Self> {
         let gpu = Gpu::new()?;
         let query = gpu.event_query()?;
-        Ok(MfBenchDecoder { gpu, dec: None, query })
+        Ok(MfBenchDecoder { gpu, dec: None, query, gpu_wait_timeouts: 0 })
     }
 }
 
@@ -32,8 +34,11 @@ impl BenchDecoder for MfBenchDecoder {
     fn decode(&mut self, data: &[u8], keyframe: bool) -> Result<u32, String> {
         let dec = self.dec.as_mut().ok_or("no decoder")?;
         let n = dec.decode(data, keyframe).map_err(|e| e.to_string())?;
-        if n > 0 {
-            self.gpu.wait_idle(&self.query);
+        if n > 0 && !self.gpu.wait_idle(&self.query) {
+            if self.gpu_wait_timeouts == 0 {
+                eprintln!("bench: GPU work didn't finish within 2 s; decode times are unreliable");
+            }
+            self.gpu_wait_timeouts += 1;
         }
         Ok(n)
     }
@@ -42,13 +47,14 @@ impl BenchDecoder for MfBenchDecoder {
         match &self.dec {
             None => format!("{{\"name\":null,\"adapter\":{}}}", json_str(&self.gpu.adapter_name)),
             Some(d) => format!(
-                "{{\"name\":{},\"hw\":{},\"d3d11\":{},\"output_format\":{},\"output_on_gpu\":{},\"adapter\":{}}}",
+                "{{\"name\":{},\"hw\":{},\"d3d11\":{},\"output_format\":{},\"output_on_gpu\":{},\"adapter\":{},\"gpu_wait_timeouts\":{}}}",
                 json_str(&d.info.name),
-                d.d3d,
+                d.info.is_hardware(),
                 d.d3d,
                 json_str(d.out_fmt.map(|f| f.name()).unwrap_or("none")),
                 d.last_output_gpu,
-                json_str(&self.gpu.adapter_name)
+                json_str(&self.gpu.adapter_name),
+                self.gpu_wait_timeouts
             ),
         }
     }

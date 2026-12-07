@@ -48,6 +48,9 @@ final class VirtualDisplayManager: @unchecked Sendable {
     private var started = false
     private var lifecycle = VirtualDisplayLifecycle()
     private var display: GLDVirtualDisplay?
+    private var displayToken: UUID?
+    /// Bounds of the physical desktop before Glide changed its arrangement.
+    private var desktopBeforeArrangement: [CGDirectDisplayID: CGRect]?
     /// The settings applied to `display`.
     private(set) var plan: VirtualDisplayPlan?
     /// The viewer size (or fixed size) `plan` was made for.
@@ -73,7 +76,7 @@ final class VirtualDisplayManager: @unchecked Sendable {
     /// `applyPolicy`): given once the display is online and arranged, or failed. Kept while a
     /// creation is in flight, which answers them itself (`answerReady`).
     private var readyWaiters: [(Bool) -> Void] = []
-    /// Bumped on every create/destroy/apply so stale async completions do nothing.
+    /// Bumped on create and release so stale async work does nothing.
     private var generation = 0
     private(set) var lastError: String?
     private(set) var lastAction: String?
@@ -422,10 +425,14 @@ final class VirtualDisplayManager: @unchecked Sendable {
             var lastErr: Error?
             for serial in Self.serialNumbers {
                 do {
+                    let token = UUID()
                     d = try GLDVirtualDisplay(name: Self.displayName, vendorID: Self.vendorID, productID: Self.productID, serialNumber: serial,
                                               maxPixelsWide: UInt32(limits.w), maxPixelsHigh: UInt32(limits.h),
                                               sizeInMillimeters: CGSize(width: mm.w, height: mm.h), queue: .main,
-                                              onTerminate: { [weak self] in self?.terminated(gen) })
+                                              onTerminate: { [weak self] in
+                                                  DispatchQueue.main.async { self?.terminated(token) }
+                                              })
+                    displayToken = token
                     if serial != Self.serialNumbers[0] { log("virtual display: serial \(Self.serialNumbers[0]) is taken by a leftover display; using serial \(serial)") }
                     break
                 } catch { lastErr = error }
@@ -520,7 +527,10 @@ final class VirtualDisplayManager: @unchecked Sendable {
         standbyRetry?.cancel(); standbyRetry = nil
         guard exists else { return }
         let target = standbyTarget()
-        if setArrangement(target) {
+        let arranged = target == .none && arrangement == .none
+            ? retryDesktopRestore(placingVirtual: displayID)
+            : setArrangement(target)
+        if arranged {
             standbyAttempts = 0
             if target != .none { note(action: "idle, hidden behind display \(target.physical ?? 0) (\(reason))") }
             return
@@ -606,6 +616,7 @@ final class VirtualDisplayManager: @unchecked Sendable {
         releaseOnWake = false
         d.invalidate()
         display = nil
+        retryDesktopRestore()
         plan = nil
         note(action: "removed display \(id) (\(reason))")
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
@@ -634,6 +645,7 @@ final class VirtualDisplayManager: @unchecked Sendable {
             let id = d.displayID
             d.invalidate()
             display = nil
+            retryDesktopRestore()
             plan = nil
             note(action: "removed display \(id) (displays woke)")
         }
@@ -646,17 +658,19 @@ final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     /// The system ended the display (WindowServer restart, ...).
-    private func terminated(_ gen: Int) {
-        guard gen == generation, let d = display else { return }
+    private func terminated(_ token: UUID) {
+        guard token == displayToken, let d = display else { return }
         note(error: "macOS removed display \(d.displayID)")
         // The mirror ended with it: the monitor gets its own mode back.
-        if let p = arrangement.mirroring { mirrorEnded(p) }
+        if let p = arrangement.mirroring ?? restoreOnWake { mirrorEnded(p) }
+        restoreOnWake = nil
         standbyRetry?.cancel(); standbyRetry = nil
         arrangement = .none
         generation += 1
         ActiveDisplay.setVirtual(nil, mode: nil)
         d.invalidate()
         display = nil
+        retryDesktopRestore()
         plan = nil
         releaseOnWake = false
         lifecycle.lost()
@@ -755,27 +769,34 @@ final class VirtualDisplayManager: @unchecked Sendable {
             let others = Self.onlineDisplays().filter { $0 != v && !Self.isGlideDisplay($0) }.map {
                 VirtualDisplayTopology.Display(id: $0, mirrorOf: CGDisplayMirrorsDisplay($0))
             }
-            for fix in VirtualDisplayLayout.reconcile(arrangement, virtual: v, streaming: lifecycle.phase == .inUse, mode: monitorMode, displays: others) {
+            let streaming = lifecycle.phase == .inUse
+            let online = Set(others.map(\.id))
+            desktopBeforeArrangement = desktopBeforeArrangement?.filter { online.contains($0.key) }
+            for fix in VirtualDisplayLayout.reconcile(arrangement, virtual: v, streaming: streaming, mode: monitorMode, displays: others) {
                 switch fix {
                 case let .forget(p):
                     let was = arrangement
                     arrangement = .none
                     switch was {
                     case .mirror:
-                        // No transaction on an offline display; its mode is restored when it is back.
-                        note(action: "display \(p) went offline while it mirrored the virtual display")
-                        DisplayModeController.shared.restoreAfterMirror(p)
+                        note(action: "display \(p) no longer mirrors the virtual display")
+                        mirrorEnded(p)
+                        if !streaming { retryDesktopRestore(placingVirtual: v) }
                     case .hidden:
+                        desktopBeforeArrangement = nil
                         note(action: "display \(p), which the idle display was hidden behind, went offline")
                         if CGDisplayMirrorsDisplay(v) != kCGNullDirectDisplay { _ = Self.configure { CGConfigureDisplayMirrorOfDisplay($0, v, kCGNullDirectDisplay) } }
-                    case .extendMain, .none:
+                    case .extendMain:
+                        note(action: "the previous main display \(p) went offline")
+                        if !streaming { retryDesktopRestore(placingVirtual: v) }
+                    case .none:
                         note(action: "display \(p) went offline")
                     }
                 case let .unmirror(p):
                     // Typically the built-in panel coming back (lid opened) still in the mirror set.
                     let ok = Self.configure { CGConfigureDisplayMirrorOfDisplay($0, p, kCGNullDirectDisplay) }
                     note(action: "display \(p) came back mirroring the virtual display: \(ok ? "mirror ended" : "could not end the mirror")")
-                    mirrorEnded(p)
+                    if ok { mirrorEnded(p) }
                 case let .adopt(p):
                     arrangement = .mirror(physical: p)
                     note(action: "display \(p) came back and mirrors the virtual display again")
@@ -821,6 +842,13 @@ final class VirtualDisplayManager: @unchecked Sendable {
         }
     }
 
+    /// A mirror can be deferred until the previous display's mode is restored.
+    func retryStreamingMirror() {
+        guard exists, lifecycle.phase == .inUse, !lifecycle.creating, arrangement.mirroring == nil else { return }
+        let target = streamingArrangement()
+        if case .mirror = target { _ = setArrangement(target) }
+    }
+
     /// Moves from the current arrangement to `target`. Mirror changes are one display-configuration
     /// transaction; leaving or entering "main" is a separate translation. Always `.forSession`.
     @discardableResult
@@ -832,12 +860,17 @@ final class VirtualDisplayManager: @unchecked Sendable {
         if !mirrorKind(from) || !mirrorKind(target) {
             // Via .none: undo "main", then apply the target.
             if case let .extendMain(prev) = from {
-                if CGMainDisplayID() == v, ActiveDisplay.isOnline(prev), Self.arrange(main: prev) { log("virtual display: display \(prev) is the main display again") }
+                if CGMainDisplayID() == v {
+                    guard Self.configure({ restoreDesktop($0, placingVirtual: v) }) else { return false }
+                    log("virtual display: restored the physical desktop (previous main display \(prev))")
+                }
                 arrangement = .none
+                desktopBeforeArrangement = nil
             } else if from != .none {
-                _ = setArrangement(.none)
+                guard setArrangement(.none) else { return false }
             }
             if case let .extendMain(prev) = target {
+                let tookSnapshot = snapshotDesktopIfNeeded(excluding: v)
                 guard CGMainDisplayID() != v else { arrangement = target; return true }
                 if Self.arrange(main: v) {
                     arrangement = .extendMain(previousMain: prev)
@@ -845,48 +878,63 @@ final class VirtualDisplayManager: @unchecked Sendable {
                     return true
                 }
                 note(error: "could not make it the main display")
+                if tookSnapshot { desktopBeforeArrangement = nil }
                 return false
             }
-            return true
+            return target == .none || setArrangement(target)
         }
         // Remember the monitor's own mode before it mirrors us: macOS switches a mirror slave to a
         // matching mode (and normally restores it when the mirror ends; if it doesn't, Glide does).
-        if case let .mirror(p) = target { DisplayModeController.shared.rememberBeforeMirror(p) }
+        var tookSnapshot = false
+        if case let .mirror(p) = target {
+            guard DisplayModeController.shared.rememberBeforeMirror(p) else {
+                note(error: "could not save display \(p)'s mode before mirroring")
+                return false
+            }
+            if from.mirroring == nil { tookSnapshot = snapshotDesktopIfNeeded(excluding: v) }
+        }
         let online = Self.onlineDisplays()
         let ok = Self.configure { cfg in
             switch from {
             case let .mirror(p):
                 // A monitor that went offline (lid closed) is left out: configuring an offline
                 // display fails the whole transaction.
-                if online.contains(p) {
-                    CGConfigureDisplayMirrorOfDisplay(cfg, p, kCGNullDirectDisplay)
-                    CGConfigureDisplayOrigin(cfg, p, 0, 0)
-                }
-                if target == .none {  // keep the (soon removed) virtual display out of the way, to the right
-                    let w = DisplayModeController.shared.rememberedMode(of: p)?.width ?? Int(CGDisplayBounds(p).width)
-                    CGConfigureDisplayOrigin(cfg, v, Int32(clamping: w), 0)
+                if online.contains(p), CGDisplayMirrorsDisplay(p) == v {
+                    let error = CGConfigureDisplayMirrorOfDisplay(cfg, p, kCGNullDirectDisplay)
+                    guard error == .success else { return error }
                 }
             case .hidden:
-                CGConfigureDisplayMirrorOfDisplay(cfg, v, kCGNullDirectDisplay)
+                let error = CGConfigureDisplayMirrorOfDisplay(cfg, v, kCGNullDirectDisplay)
+                guard error == .success else { return error }
             case .none, .extendMain:
                 break
             }
             switch target {
             case let .mirror(p):
-                CGConfigureDisplayMirrorOfDisplay(cfg, p, v)
-                CGConfigureDisplayOrigin(cfg, v, 0, 0)
+                let error = CGConfigureDisplayMirrorOfDisplay(cfg, p, v)
+                guard error == .success else { return error }
+                return CGConfigureDisplayOrigin(cfg, v, 0, 0)
             case let .hidden(p):
-                CGConfigureDisplayMirrorOfDisplay(cfg, v, p)
-            case .none, .extendMain:
-                break
+                let error = CGConfigureDisplayMirrorOfDisplay(cfg, v, p)
+                guard error == .success else { return error }
+                return desktopBeforeArrangement == nil ? .success : restoreDesktop(cfg, unmirroring: from.mirroring)
+            case .none:
+                if case .hidden = from { return .success }
+                return restoreDesktop(cfg, placingVirtual: v, unmirroring: from.mirroring)
+            case .extendMain: return .success  // handled via .none above
             }
         }
         guard ok else {
             note(error: "could not change the arrangement (\(Self.describe(from)) -> \(Self.describe(target)))")
+            if tookSnapshot { desktopBeforeArrangement = nil }
             if case let .mirror(p) = target { DisplayModeController.shared.restoreAfterMirror(p) }
             return false
         }
         arrangement = target
+        switch target {
+        case .none, .hidden: desktopBeforeArrangement = nil
+        case .mirror, .extendMain: break
+        }
         if case let .mirror(p) = target { note(action: "display \(p) mirrors the virtual display \(v) (one desktop, at 0,0)") }
         if case let .mirror(p) = from {
             log("virtual display: display \(p) no longer mirrors it")
@@ -905,10 +953,51 @@ final class VirtualDisplayManager: @unchecked Sendable {
         }
     }
 
-    private static func configure(_ f: (CGDisplayConfigRef?) -> Void) -> Bool {
+    private func snapshotDesktopIfNeeded(excluding virtual: CGDirectDisplayID) -> Bool {
+        guard desktopBeforeArrangement == nil else { return false }
+        desktopBeforeArrangement = Self.physicalDisplays(excluding: virtual).reduce(into: [:]) { bounds, id in
+            if CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay { bounds[id] = CGDisplayBounds(id) }
+        }
+        return true
+    }
+
+    private func restoreDesktop(_ cfg: CGDisplayConfigRef?, placingVirtual virtual: CGDirectDisplayID? = nil,
+                                unmirroring physical: CGDirectDisplayID? = nil) -> CGError {
+        let saved = desktopBeforeArrangement ?? [:]
+        var online: [CGDirectDisplayID: CGRect] = [:]
+        for id in Self.physicalDisplays(excluding: virtual) where id == physical || CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay {
+            online[id] = CGDisplayBounds(id)
+        }
+        let bounds = VirtualDisplayArrangement.restoredDesktop(saved: saved, online: online)
+        if let virtual, let beside = VirtualDisplayArrangement.besideDesktop(bounds.values) {
+            let error = CGConfigureDisplayOrigin(cfg, virtual, Int32(clamping: Int(beside.x)), Int32(clamping: Int(beside.y)))
+            guard error == .success else { return error }
+        }
+        for (id, rect) in bounds where saved[id] != nil {
+            let error = CGConfigureDisplayOrigin(cfg, id, Int32(clamping: Int(rect.minX)), Int32(clamping: Int(rect.minY)))
+            guard error == .success else { return error }
+        }
+        return .success
+    }
+
+    @discardableResult
+    private func retryDesktopRestore(placingVirtual virtual: CGDirectDisplayID? = nil) -> Bool {
+        guard desktopBeforeArrangement != nil else { return true }
+        let restored = Self.configure { restoreDesktop($0, placingVirtual: virtual) }
+        if restored || display == nil {
+            desktopBeforeArrangement = nil
+        }
+        if !restored { log("virtual display: could not restore the physical desktop origins") }
+        return restored
+    }
+
+    private static func configure(_ f: (CGDisplayConfigRef?) -> CGError) -> Bool {
         var cfg: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&cfg) == .success else { return false }
-        f(cfg)
+        guard f(cfg) == .success else {
+            CGCancelDisplayConfiguration(cfg)
+            return false
+        }
         // forSession: never outlives the login session.
         return CGCompleteDisplayConfiguration(cfg, .forSession) == .success
     }
@@ -922,7 +1011,11 @@ final class VirtualDisplayManager: @unchecked Sendable {
         }
         guard let new = VirtualDisplayArrangement.makingMain(id, origins: origins) else { return false }
         return configure { cfg in
-            for (d, o) in new { CGConfigureDisplayOrigin(cfg, d, Int32(o.x.rounded()), Int32(o.y.rounded())) }
+            for (d, o) in new {
+                let error = CGConfigureDisplayOrigin(cfg, d, Int32(clamping: Int(o.x.rounded())), Int32(clamping: Int(o.y.rounded())))
+                guard error == .success else { return error }
+            }
+            return .success
         }
     }
 
@@ -974,7 +1067,7 @@ final class VirtualDisplayManager: @unchecked Sendable {
 
 /// Reads a display's current mode from a child process (`glide-host --list-display-modes ID`):
 /// CoreGraphics reports no mode for a virtual display to the process that created it, but other
-/// processes see it normally. Blocking; call off the main thread.
+/// processes see it normally. Blocking; call off main except during synchronous shutdown.
 enum DisplayModeProbe {
     static func current(of id: CGDirectDisplayID, timeout: TimeInterval = 3) -> DisplayModeInfo? {
         guard let exe = Bundle.main.executableURL else { return nil }
@@ -984,12 +1077,18 @@ enum DisplayModeProbe {
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
         do { try p.run() } catch { return nil }
-        let watchdog = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
+        let deadline = DispatchTime.now() + timeout
+        let watchdog = DispatchWorkItem {
+            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        }
+        DispatchQueue.global().asyncAfter(deadline: deadline, execute: watchdog)
+        defer { watchdog.cancel() }
+        // Drain while the child writes so a long mode listing cannot fill the pipe.
         let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        watchdog.cancel()
+        guard exited.wait(timeout: deadline) == .success, p.terminationStatus == 0 else { return nil }
         return DisplayModeInfo.parseListing(String(decoding: data, as: UTF8.self))
     }
 }

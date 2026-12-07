@@ -1,4 +1,6 @@
 #import "GLDVirtualDisplay.h"
+#import <objc/runtime.h>
+#include <string.h>
 
 #if !__has_feature(objc_arc)
 #error "GLDVirtualDisplay.m must be compiled with ARC"
@@ -42,36 +44,53 @@ static NSError *GLDError(NSInteger code, NSString *msg) {
     return [NSError errorWithDomain:GLDErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey : msg}];
 }
 
-static NSString *GLDCheckClass(NSString *name, NSArray<NSString *> *selectors) {
+static BOOL GLDMatchesMethod(Class cls, Protocol *protocol, SEL selector, BOOL required) {
+    Method actual = class_getInstanceMethod(cls, selector);
+    struct objc_method_description declared = protocol_getMethodDescription(protocol, selector, required, YES);
+    if (!actual || !declared.types) return NO;
+    NSMethodSignature *expected = [NSMethodSignature signatureWithObjCTypes:declared.types];
+    NSMethodSignature *found = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(actual)];
+    if (found.numberOfArguments != expected.numberOfArguments ||
+        strcmp(found.methodReturnType, expected.methodReturnType) != 0) return NO;
+    for (NSUInteger i = 0; i < found.numberOfArguments; ++i) {
+        if (strcmp([found getArgumentTypeAtIndex:i], [expected getArgumentTypeAtIndex:i]) != 0) return NO;
+    }
+    return YES;
+}
+
+static NSString *GLDCheckClass(NSString *name, Protocol *protocol, NSArray<NSString *> *selectors) {
     Class cls = NSClassFromString(name);
     if (!cls) return [NSString stringWithFormat:@"%@ is not present in this macOS", name];
     for (NSString *s in selectors) {
-        if (![cls instancesRespondToSelector:NSSelectorFromString(s)])
-            return [NSString stringWithFormat:@"%@ does not respond to -%@", name, s];
+        if (!GLDMatchesMethod(cls, protocol, NSSelectorFromString(s), YES))
+            return [NSString stringWithFormat:@"%@ has no compatible -%@", name, s];
     }
     return nil;
 }
 
 @implementation GLDVirtualDisplay {
     id<GLDCGVirtualDisplay> _display;
+    CGDirectDisplayID _displayID;
 }
 
 + (NSString *)unavailableReason {
     static NSString *reason;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *r = GLDCheckClass(@"CGVirtualDisplayDescriptor", @[
+        Protocol *descriptor = @protocol(GLDCGVirtualDisplayDescriptor);
+        NSString *r = GLDCheckClass(@"CGVirtualDisplayDescriptor", descriptor, @[
             @"setName:", @"setVendorID:", @"setProductID:", @"setMaxPixelsWide:", @"setMaxPixelsHigh:",
             @"setSizeInMillimeters:", @"setQueue:", @"setTerminationHandler:"
         ]);
         if (!r) {
             Class d = NSClassFromString(@"CGVirtualDisplayDescriptor");
-            if (![d instancesRespondToSelector:@selector(setSerialNumber:)] && ![d instancesRespondToSelector:@selector(setSerialNum:)])
-                r = @"CGVirtualDisplayDescriptor has no serial number setter";
+            if (!GLDMatchesMethod(d, descriptor, @selector(setSerialNumber:), NO) &&
+                !GLDMatchesMethod(d, descriptor, @selector(setSerialNum:), NO))
+                r = @"CGVirtualDisplayDescriptor has no compatible serial number setter";
         }
-        if (!r) r = GLDCheckClass(@"CGVirtualDisplayMode", @[ @"initWithWidth:height:refreshRate:" ]);
-        if (!r) r = GLDCheckClass(@"CGVirtualDisplaySettings", @[ @"setModes:", @"setHiDPI:" ]);
-        if (!r) r = GLDCheckClass(@"CGVirtualDisplay", @[ @"initWithDescriptor:", @"applySettings:", @"displayID" ]);
+        if (!r) r = GLDCheckClass(@"CGVirtualDisplayMode", @protocol(GLDCGVirtualDisplayMode), @[ @"initWithWidth:height:refreshRate:" ]);
+        if (!r) r = GLDCheckClass(@"CGVirtualDisplaySettings", @protocol(GLDCGVirtualDisplaySettings), @[ @"setModes:", @"setHiDPI:" ]);
+        if (!r) r = GLDCheckClass(@"CGVirtualDisplay", @protocol(GLDCGVirtualDisplay), @[ @"initWithDescriptor:", @"applySettings:", @"displayID" ]);
         reason = r;
     });
     return reason;
@@ -102,7 +121,7 @@ static NSString *GLDCheckClass(NSString *name, NSArray<NSString *> *selectors) {
         [desc setName:name];
         [desc setVendorID:vendorID];
         [desc setProductID:productID];
-        if ([desc respondsToSelector:@selector(setSerialNumber:)]) [desc setSerialNumber:serialNumber];
+        if (GLDMatchesMethod([desc class], @protocol(GLDCGVirtualDisplayDescriptor), @selector(setSerialNumber:), NO)) [desc setSerialNumber:serialNumber];
         else [desc setSerialNum:serialNumber];
         [desc setMaxPixelsWide:maxPixelsWide];
         [desc setMaxPixelsHigh:maxPixelsHigh];
@@ -114,6 +133,7 @@ static NSString *GLDCheckClass(NSString *name, NSArray<NSString *> *selectors) {
             if (term) term();
         }];
         _display = [[NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:desc];
+        if (_display) _displayID = _display.displayID;
     } @catch (NSException *e) {
         if (error) *error = GLDError(3, [NSString stringWithFormat:@"CGVirtualDisplay threw %@: %@", e.name, e.reason]);
         _display = nil;
@@ -122,7 +142,7 @@ static NSString *GLDCheckClass(NSString *name, NSArray<NSString *> *selectors) {
         if (error && !*error) *error = GLDError(4, @"WindowServer refused the virtual display (initWithDescriptor: returned nil)");
         return nil;
     }
-    if (_display.displayID == 0) {
+    if (_displayID == 0) {
         if (error) *error = GLDError(5, @"virtual display has no display ID");
         _display = nil;
         return nil;
@@ -133,7 +153,7 @@ static NSString *GLDCheckClass(NSString *name, NSArray<NSString *> *selectors) {
 }
 
 - (CGDirectDisplayID)displayID {
-    return _display ? (CGDirectDisplayID)_display.displayID : 0;
+    return _displayID;
 }
 
 - (BOOL)applyModeWidth:(uint32_t)width
@@ -166,6 +186,7 @@ static NSString *GLDCheckClass(NSString *name, NSArray<NSString *> *selectors) {
 }
 
 - (void)invalidate {
+    _displayID = 0;
     _display = nil;
 }
 

@@ -8,6 +8,7 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
+use zeroize::{Zeroize, Zeroizing};
 use crate::crypto::os_rng;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -49,11 +50,11 @@ fn nonce(n: u64) -> [u8; 12] {
 }
 
 /// Noise HKDF with two outputs: RFC 5869 HKDF-SHA256 with salt = chaining key, empty info.
-pub fn hkdf2(ck: &[u8; HASHLEN], ikm: &[u8]) -> ([u8; 32], [u8; 32]) {
+pub fn hkdf2(ck: &[u8; HASHLEN], ikm: &[u8]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
     let hk = Hkdf::<Sha256>::new(Some(ck), ikm);
-    let mut okm = [0u8; 64];
-    hk.expand(&[], &mut okm).expect("64 bytes is a valid HKDF length");
-    (okm[..32].try_into().unwrap(), okm[32..].try_into().unwrap())
+    let mut okm = Zeroizing::new([0u8; 64]);
+    hk.expand(&[], &mut okm[..]).expect("64 bytes is a valid HKDF length");
+    (Zeroizing::new(okm[..32].try_into().unwrap()), Zeroizing::new(okm[32..].try_into().unwrap()))
 }
 
 /// A Noise CipherState. Transport records use these keys with Glide's own u32 framing
@@ -64,12 +65,16 @@ pub struct CipherState {
     n: u64,
 }
 
+impl Drop for CipherState {
+    fn drop(&mut self) { self.k.zeroize(); }
+}
+
 impl CipherState {
     fn empty() -> Self {
         CipherState { k: None, n: 0 }
     }
-    pub fn key(&self) -> Option<[u8; 32]> {
-        self.k
+    pub fn key(&self) -> Option<&[u8; 32]> {
+        self.k.as_ref()
     }
     pub fn encrypt_with_ad(&mut self, ad: &[u8], pt: &[u8]) -> Vec<u8> {
         let Some(k) = &self.k else { return pt.to_vec() };
@@ -93,6 +98,10 @@ struct SymmetricState {
     cs: CipherState,
 }
 
+impl Drop for SymmetricState {
+    fn drop(&mut self) { self.ck.zeroize(); }
+}
+
 impl SymmetricState {
     fn new() -> Self {
         // Protocol name is exactly 32 bytes: h = name (no padding / hashing needed, but handle both).
@@ -106,8 +115,8 @@ impl SymmetricState {
     }
     fn mix_key(&mut self, ikm: &[u8]) {
         let (ck, k) = hkdf2(&self.ck, ikm);
-        self.ck = ck;
-        self.cs = CipherState { k: Some(k), n: 0 };
+        self.ck = *ck;
+        self.cs = CipherState { k: Some(*k), n: 0 };
     }
     fn mix_hash(&mut self, data: &[u8]) {
         let mut d = Sha256::new();
@@ -129,17 +138,18 @@ impl SymmetricState {
     }
     fn split(&self) -> (CipherState, CipherState) {
         let (k1, k2) = hkdf2(&self.ck, &[]);
-        (CipherState { k: Some(k1), n: 0 }, CipherState { k: Some(k2), n: 0 })
+        (CipherState { k: Some(*k1), n: 0 }, CipherState { k: Some(*k2), n: 0 })
     }
 }
 
-fn dh(sk: &StaticSecret, pk: &[u8; 32]) -> Result<[u8; 32], NoiseError> {
+/// The shared secret, wiped when dropped (as is `SharedSecret` itself).
+fn dh(sk: &StaticSecret, pk: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, NoiseError> {
     let ss = sk.diffie_hellman(&PublicKey::from(*pk));
     // A low-order peer key yields all zeros (Noise §9.1 allows either behavior; we reject).
     if !ss.was_contributory() {
         return Err(NoiseError::BadKey);
     }
-    Ok(*ss.as_bytes())
+    Ok(Zeroizing::new(*ss.as_bytes()))
 }
 
 /// XX handshake: `-> e`, `<- e, ee, s, es`, `-> s, se`.
@@ -180,18 +190,18 @@ impl HandshakeXX {
                 out.extend_from_slice(&e);
                 let re = self.re.ok_or(NoiseError::State)?;
                 let ee = dh(self.e.as_ref().unwrap(), &re)?;
-                self.ss.mix_key(&ee);
+                self.ss.mix_key(&*ee);
                 let spub = *PublicKey::from(&self.s).as_bytes();
                 out.extend(self.ss.encrypt_and_hash(&spub));
                 let es = dh(&self.s, &re)?;
-                self.ss.mix_key(&es);
+                self.ss.mix_key(&*es);
             }
             (true, 2) => {
                 let spub = *PublicKey::from(&self.s).as_bytes();
                 out.extend(self.ss.encrypt_and_hash(&spub));
                 let re = self.re.ok_or(NoiseError::State)?;
                 let se = dh(&self.s, &re)?;
-                self.ss.mix_key(&se);
+                self.ss.mix_key(&*se);
             }
             _ => return Err(NoiseError::State),
         }
@@ -219,11 +229,11 @@ impl HandshakeXX {
                 self.ss.mix_hash(&re);
                 self.re = Some(re);
                 let ee = dh(self.e.as_ref().ok_or(NoiseError::State)?, &re)?;
-                self.ss.mix_key(&ee);
+                self.ss.mix_key(&*ee);
                 let rs: [u8; 32] = self.ss.decrypt_and_hash(&msg[DHLEN..DHLEN + DHLEN + TAGLEN])?.try_into().unwrap();
                 self.rs = Some(rs);
                 let es = dh(self.e.as_ref().unwrap(), &rs)?;
-                self.ss.mix_key(&es);
+                self.ss.mix_key(&*es);
                 &msg[DHLEN + DHLEN + TAGLEN..]
             }
             (false, 2) => {
@@ -233,7 +243,7 @@ impl HandshakeXX {
                 let rs: [u8; 32] = self.ss.decrypt_and_hash(&msg[..DHLEN + TAGLEN])?.try_into().unwrap();
                 self.rs = Some(rs);
                 let se = dh(self.e.as_ref().ok_or(NoiseError::State)?, &rs)?;
-                self.ss.mix_key(&se);
+                self.ss.mix_key(&*se);
                 &msg[DHLEN + TAGLEN..]
             }
             _ => return Err(NoiseError::State),
@@ -362,8 +372,8 @@ mod tests {
         assert_eq!(hex(&public_key(&a)), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
         assert_eq!(hex(&public_key(&b)), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
         let k = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
-        assert_eq!(hex(&dh(&a, &public_key(&b)).unwrap()), k);
-        assert_eq!(hex(&dh(&b, &public_key(&a)).unwrap()), k);
+        assert_eq!(hex(&*dh(&a, &public_key(&b)).unwrap()), k);
+        assert_eq!(hex(&*dh(&b, &public_key(&a)).unwrap()), k);
         // Low-order point (all zeros) is still rejected.
         assert_eq!(dh(&a, &[0u8; 32]).err(), Some(NoiseError::BadKey));
 
@@ -374,8 +384,8 @@ mod tests {
         let ck: [u8; 32] = std::array::from_fn(|i| 100 + i as u8);
         let ikm: [u8; 32] = std::array::from_fn(|i| i as u8);
         let (o1, o2) = hkdf2(&ck, &ikm);
-        assert_eq!(hex(&o1), "ebd88cc897feccb318891f3706718c7e605ff89cb10bda74651309473bc5e99e");
-        assert_eq!(hex(&o2), "d7b7c00c25348f173026e96791bb73b42823b1a76f143d2feb80f1f04cd79b53");
+        assert_eq!(hex(&o1[..]), "ebd88cc897feccb318891f3706718c7e605ff89cb10bda74651309473bc5e99e");
+        assert_eq!(hex(&o2[..]), "d7b7c00c25348f173026e96791bb73b42823b1a76f143d2feb80f1f04cd79b53");
 
         // CipherState: ChaCha20-Poly1305, nonce = 4 zero bytes || u64 LE counter, with AD.
         let key: [u8; 32] = std::array::from_fn(|i| i as u8);

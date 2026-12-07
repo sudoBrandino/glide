@@ -233,6 +233,8 @@ func virtualDisplayTests() throws {
     typealias L = VirtualDisplayLayout
     check(L.reconcile(.mirror(physical: LID), virtual: V, streaming: true, mode: .mirror, displays: [D(id: OMEN)]) == [.forget(LID)],
           "vd reconcile: lid closed while the built-in panel mirrors it -> forget it (no transaction on the offline panel)")
+    check(L.reconcile(.mirror(physical: LID), virtual: V, streaming: true, mode: .mirror, displays: [D(id: OMEN), D(id: LID)]) == [.forget(LID)],
+          "vd reconcile: forget a mirror removed in System Settings")
     check(L.reconcile(.hidden(behind: LID), virtual: V, streaming: false, mode: .mirror, displays: []) == [.forget(LID)],
           "vd reconcile: lid closed while idle and hidden behind the panel -> forget it")
     check(L.reconcile(.none, virtual: V, streaming: false, mode: .mirror, displays: [D(id: LID, mirrorOf: V)]) == [.unmirror(LID)],
@@ -462,4 +464,13 @@ func virtualDisplayTests() throws {
     check(o?[2].map { $0 == (0, 0) } == true && o?[1].map { $0 == (1920, 0) } == true && o?[3].map { $0 == (4480, -200) } == true,
           "vd arrangement: target at (0,0), others translated")
     check(VirtualDisplayArrangement.makingMain(9, origins: [1: (0, 0)]) == nil, "vd arrangement: unknown display -> nil")
+    let saved: [UInt32: CGRect] = [1: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+                                   2: CGRect(x: -1920, y: 120, width: 1920, height: 1080),
+                                   3: CGRect(x: 2560, y: -200, width: 1920, height: 1080)]
+    let shifted = saved.mapValues { $0.offsetBy(dx: 500, dy: 100) }
+    let restored = VirtualDisplayArrangement.restoredDesktop(saved: saved, online: shifted)
+    check(restored == saved && VirtualDisplayArrangement.besideDesktop(restored.values) == CGPoint(x: 4480, y: -200),
+          "vd arrangement: restore three monitor origins and place the virtual display beside the rightmost one")
+    let replugged = VirtualDisplayArrangement.restoredDesktop(saved: saved, online: [1: shifted[1]!, 4: shifted[2]!])
+    check(replugged == [1: saved[1]!, 4: shifted[2]!], "vd arrangement: skip unplugged monitors and keep new monitor positions")
 }
