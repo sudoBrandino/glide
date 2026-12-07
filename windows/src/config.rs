@@ -950,6 +950,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Keys this version doesn't know survive every save path: present at open, and added on disk
+    /// by another process between open and update (the merge keeps them). A file that became
+    /// unparseable or a newer version on disk refuses the save and is left byte for byte; a
+    /// read-only store refuses `pin_host` without changing memory, and `forget_host` reports the
+    /// failed save.
+    #[test]
+    fn store_keeps_unknown_keys_and_refuses_unsafe_saves() {
+        let dir = std::env::temp_dir().join(format!("glide-store-extra-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CONFIG_FILE);
+        fs::write(&path, format!(r#"{{"version":{CONFIG_VERSION},"future_flag":{{"a":[1,2]}}}}"#)).unwrap();
+        let (mut st, warn) = Store::open(Some(dir.clone()));
+        assert!(warn.is_empty() && !st.read_only(), "{warn:?}");
+        st.update(|c| c.hud = true);
+        let disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(disk["future_flag"]["a"][1], 2, "unknown key kept on save");
+        assert_eq!(disk["hud"], true);
+
+        // Another process adds a key it knows and we don't, then we save.
+        let mut obj = disk.as_object().unwrap().clone();
+        obj.insert("other_process".into(), Value::from("x"));
+        fs::write(&path, serde_json::to_vec(&obj).unwrap()).unwrap();
+        st.try_update(|c| c.bar_pinned = true).unwrap();
+        let disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((disk["other_process"].as_str(), disk["bar_pinned"].as_bool(), disk["future_flag"]["a"][0].as_i64()),
+                   (Some("x"), Some(true), Some(1)));
+
+        for bad in ["{torn", r#"{"version":99,"hud":false}"#] {
+            fs::write(&path, bad).unwrap();
+            let err = st.try_update(|c| c.hud = !c.hud).unwrap_err();
+            assert!(err.to_string().contains("could not be safely updated"), "{bad}: {err}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad, "left as it was");
+        }
+
+        // Newer version at open: read-only for this process.
+        let (mut ro, _) = Store::open(Some(dir.clone()));
+        assert!(ro.read_only());
+        let before = ro.config.clone();
+        assert!(ro.pin_host("mac:7420", &[7; 32], "Mac").is_err());
+        assert_eq!(ro.config, before, "a refused pin isn't kept in memory");
+        ro.config.pinned_hosts.insert("mac:7420".into(), PinnedHost { key: "07".repeat(32), name: "Mac".into(), paired: "2026-12-01T00:00:00Z".into() });
+        assert!(ro.forget_host("mac:7420").is_err(), "a removal that wasn't saved is reported");
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"version":99,"hud":false}"#);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn config_dir_resolution() {
         let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string());
