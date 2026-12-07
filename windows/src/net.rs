@@ -510,6 +510,14 @@ pub enum ConnectError {
 }
 
 impl ConnectError {
+    /// The attempt got an answer, not a connection failure: the host's AuthResult, or a pairing
+    /// that reached the code prompt and was declined / cancelled / timed out / broke off. Retrying
+    /// the same Mac on another address would not change it (and would spend another of the
+    /// host's failed-attempt slots), so `try_substitutes` doesn't fall through on these.
+    pub fn is_final(&self) -> bool {
+        matches!(self, ConnectError::Rejected(_) | ConnectError::PairingCancelled | ConnectError::PairingFailed(_))
+    }
+
     /// The host doesn't accept this viewer's key (unknown / not paired): retrying without
     /// pairing won't help.
     pub fn is_unknown_viewer(&self) -> bool {
@@ -766,16 +774,19 @@ pub const SUBSTITUTE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Tries the substituted addresses of `candidates` (`tailscale::resolve_dial`: all but the last,
 /// which is the target) unless `*skip_substitute`, running `attempt` (the handshake) on each that
-/// connects within `SUBSTITUTE_TIMEOUT`. Any failure there is not reported: only the target's
-/// own result counts (so only it can report a changed host key). A substitute that connected
-/// but failed before authenticating sets `*skip_substitute`, which the caller keeps for the
-/// session. None = go on with the target.
+/// connects within `SUBSTITUTE_TIMEOUT`. A failure there before the host gave a verdict (transport,
+/// handshake, a different key) is not reported: only the target's own result counts (so only it
+/// can report a changed host key), and the substitute is skipped for the rest of the session
+/// (`*skip_substitute`, which the caller keeps). A verdict that came through the substitute
+/// (`ConnectError::is_final`: an AuthResult, a pairing declined or timed out) is returned as is:
+/// it came from the same Mac, so redialing its fallback address would only prompt again and
+/// spend another of its failed-attempt slots. None = go on with the target.
 pub fn try_substitutes<T>(
     candidates: &[String],
     timeout: Duration,
     skip_substitute: &mut bool,
     attempt: &mut impl FnMut(TcpStream) -> Result<T, ConnectError>,
-) -> Option<T> {
+) -> Option<Result<T, ConnectError>> {
     let (target, substitutes) = candidates.split_last()?;
     if *skip_substitute {
         return None;
@@ -783,7 +794,8 @@ pub fn try_substitutes<T>(
     for cand in substitutes {
         if let Ok(stream) = tcp_connect(cand, timeout.min(SUBSTITUTE_TIMEOUT)) {
             match attempt(stream) {
-                Ok(v) => return Some(v),
+                Ok(v) => return Some(Ok(v)),
+                Err(e) if e.is_final() => return Some(Err(e)),
                 Err(e) => {
                     eprintln!("{cand} (Tailscale for {target}) failed before authenticating ({e}); using {target} from now on");
                     *skip_substitute = true;
@@ -804,8 +816,8 @@ pub fn dial_candidates<T>(
     let Some(target) = candidates.last() else {
         return Err(ConnectError::Resolve("empty target".into()));
     };
-    if let Some(v) = try_substitutes(candidates, timeout, skip_substitute, &mut attempt) {
-        return Ok(v);
+    if let Some(r) = try_substitutes(candidates, timeout, skip_substitute, &mut attempt) {
+        return r;
     }
     attempt(tcp_connect(target, timeout)?)
 }
@@ -959,7 +971,8 @@ impl Connection {
                     Err(ConnectError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
                         ConnectError::PairingFailed("timed out waiting for the codes to be confirmed".into())
                     }
-                    Err(e) => e,
+                    // The prompt was up: whatever broke, it is a pairing that failed (final).
+                    Err(e) => ConnectError::PairingFailed(e.to_string()),
                 });
             }
             let confirm = sealer.seal(&ClientMsg::PairConfirm { matched }.encode());
@@ -968,7 +981,7 @@ impl Connection {
                 cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
                 let _ = stream.shutdown(Shutdown::Both);
                 let _ = watcher.join();
-                wrote?;
+                wrote.map_err(|e| ConnectError::PairingFailed(format!("could not send the confirmation: {e}")))?;
                 return Err(ConnectError::PairingCancelled);
             }
             let (r, op, rd) = watcher.join().expect("pairing watcher");
@@ -983,7 +996,7 @@ impl Connection {
                     let _ = stream.shutdown(Shutdown::Both);
                     return Err(ConnectError::PairingFailed("timed out waiting for the Mac to confirm".into()));
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(ConnectError::PairingFailed(e.to_string())),
             }
             eprintln!("paired with {} ({}, host key {})", prompt.peer, prompt.target, prompt.host_fingerprint);
             hello_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
@@ -1774,11 +1787,42 @@ pub(crate) mod tests {
         assert_eq!(tried, [sub_addr.clone(), target_addr.clone()]);
         assert!(skip);
         let mut tried = Vec::new();
-        let _ = dial_candidates(&[sub_addr, target_addr.clone()], Duration::from_secs(2), &mut skip, |s: TcpStream| {
+        let _ = dial_candidates(&[sub_addr.clone(), target_addr.clone()], Duration::from_secs(2), &mut skip, |s: TcpStream| {
             tried.push(s.peer_addr().unwrap().to_string());
             Ok::<_, ConnectError>(())
         });
         assert_eq!(tried, std::slice::from_ref(&target_addr));
+
+        // The host answered through the substitute (declined / AuthResult / pairing cancelled or
+        // broke off at the prompt): that verdict is final. The fallback address (the same Mac) is
+        // not dialed (no second prompt, no second failed attempt), and the substitute is kept.
+        for verdict in [
+            ConnectError::Rejected(crate::protocol::AUTH_DECLINED),
+            ConnectError::Rejected(crate::protocol::AUTH_UNKNOWN_VIEWER),
+            ConnectError::PairingCancelled,
+            ConnectError::PairingFailed("timed out waiting for the Mac to confirm".into()),
+        ] {
+            let mut skip = false;
+            let mut tried = Vec::new();
+            let mut verdict = Some(verdict);
+            let r = dial_candidates(&[sub_addr.clone(), target_addr.clone()], Duration::from_secs(2), &mut skip, |s: TcpStream| {
+                tried.push(s.peer_addr().unwrap().to_string());
+                Err::<(), _>(verdict.take().unwrap())
+            });
+            assert!(r.as_ref().is_err_and(ConnectError::is_final), "{r:?}");
+            assert_eq!(tried, std::slice::from_ref(&sub_addr));
+            assert!(!skip);
+        }
+        // Pre-verdict failures (transport, handshake, preamble refusals) still fall through.
+        for e in [
+            ConnectError::ClosedBeforeHandshake,
+            ConnectError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "t")),
+            ConnectError::Refused { status: 3, version: 2 },
+            ConnectError::HostPairingClosed,
+            ConnectError::Protocol("host closed the connection after the handshake".into()),
+        ] {
+            assert!(!e.is_final(), "{e:?}");
+        }
 
         // Only the target reports its own error.
         let r = dial_candidates(&[target_addr], Duration::from_secs(2), &mut false, |_| {

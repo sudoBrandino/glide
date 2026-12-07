@@ -133,6 +133,10 @@ final class Session: @unchecked Sendable {
     }
     /// Ended without ever streaming (handshake/auth failed): the dialer backs off.
     var failedAuth: Bool { !authed }
+    /// The attempt got a verdict, not just a broken connection: an AuthResult went out (rejected,
+    /// busy, declined, timed out, pairing stopped) or pairing reached the code prompt. The dialer
+    /// doesn't retry a Tailscale substitute's fallback address after one (DialPolicy.tryNextCandidate).
+    private(set) var answered = false
     /// The host dialed this connection (Server.dial). Set before `start()`. Outbound sessions stay
     /// out of the inbound rate limiter: the dialer has its own backoff, and charging the PC's
     /// address for our own failed dials would refuse the PC when it dials in (PROTOCOL.md §2.5).
@@ -282,6 +286,7 @@ final class Session: @unchecked Sendable {
             phase = .awaitHello
         case .pair:
             phase = .pairing
+            answered = true
             onPairing?(self)
             let code = GlideHandshake.sasCode(handshakeHash: acc.handshakeHash, viewerNonce: acc.info.nonce, hostNonce: acc.hostNonce)
             log("session \(id): pairing with “\(name)” (\(fp)) at \(address)")
@@ -374,6 +379,7 @@ final class Session: @unchecked Sendable {
         let run = { [self] in
             guard phase != .rejected, !ended else { return }
             phase = .rejected
+            answered = true
             channel.send(HostMessage.authResult(.busy).encoded) { [weak self] _ in
                 self?.channel.queue.async { self?.end() }
             }
@@ -389,6 +395,7 @@ final class Session: @unchecked Sendable {
             pc.finished(sessionId: id, result: "failed \(code)")
         }
         if charge { chargeFailure() }
+        answered = true
         phase = .rejected  // ignore whatever else arrives (e.g. a pipelined ClientHello) until flushed
         channel.send(HostMessage.authResult(code).encoded) { [weak self] _ in
             self?.channel.queue.async { self?.end() }

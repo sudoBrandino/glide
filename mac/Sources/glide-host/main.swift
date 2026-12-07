@@ -588,9 +588,10 @@ final class Server: @unchecked Sendable {
 
     /// Dials `candidates[index]` (Tailscale.resolveDial: maybe the PC's Tailscale IPv4, then the
     /// configured address, always last). A substitute that doesn't connect within 4 s, fails, or
-    /// whose session ends before authenticating hands over to the configured address without
-    /// counting as a failed handshake (only the configured address's key matters); a failure
-    /// before authenticating also stops substituting until the target changes.
+    /// whose session ends before any verdict hands over to the configured address without
+    /// counting as a failed handshake (only the configured address's key matters); such a failure
+    /// also stops substituting until the target changes. A verdict over the substitute (AuthResult,
+    /// pairing declined or timed out) is final for this attempt (DialPolicy.tryNextCandidate).
     private func dialCandidate(_ candidates: [ViewerTarget], index: Int, canonical: (host: String, port: UInt16), generation: Int) {
         lock.lock()
         let wanted = generation == dialGeneration && lanAllowed
@@ -663,7 +664,10 @@ final class Server: @unchecked Sendable {
                 // Hand the live connection to a Session (it re-installs its own state handler).
                 self.adopt(conn, queue: queue, outbound: true, onEnd: { [weak self] s in
                     guard let self else { return }
-                    if isSubstitute && s.failedAuth {
+                    // Only a failure before any verdict falls through; a declined/timed-out pairing
+                    // or an AuthResult is final (the fallback is the same PC: a second prompt and
+                    // another of its failed-attempt slots). The path below clears dialInFlightGen.
+                    if DialPolicy.tryNextCandidate(isSubstitute: isSubstitute, authenticated: !s.failedAuth, answered: s.answered) {
                         self.lock.lock(); self.skipTailscaleSubstitute = true; self.lock.unlock()
                         next("ended before authenticating")
                         return
