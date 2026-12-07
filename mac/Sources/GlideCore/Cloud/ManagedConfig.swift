@@ -51,6 +51,14 @@ public struct ManagedConfig: Equatable, Sendable {
     public var disableLANMode: Bool
     /// Why a value present in the domain was ignored (shown in logs and Settings).
     public var problems: [String]
+    /// A configuration profile sets a CloudURL that can't be used: this Mac is meant to be
+    /// managed, but its org's settings can't be known, so LAN mode stays off (§6.7, fail closed).
+    public var cloudURLInvalid = false
+
+    /// A configuration profile names a Glide Cloud (valid or not).
+    public var isManagedByPolicy: Bool { cloudURL != nil || cloudURLInvalid }
+    /// LAN mode is off whatever any org says: DisableLANMode, or an invalid CloudURL.
+    public var lanForcedOff: Bool { disableLANMode || cloudURLInvalid }
 
     public init(cloudURL: URL? = nil, enrollmentToken: String? = nil, deviceName: String? = nil, tags: [String] = [],
                 disableLANMode: Bool = false, problems: [String] = []) {
@@ -79,10 +87,11 @@ public struct ManagedConfig: Equatable, Sendable {
             if let s = raw as? String, !s.trimmingCharacters(in: .whitespaces).isEmpty {
                 switch parseCloudURL(s) {
                 case let .success(u): c.cloudURL = u
-                case let .failure(why): c.problems.append("CloudURL ignored: \(why)")
+                case let .failure(why): c.problems.append("CloudURL ignored: \(why)"); c.cloudURLInvalid = true
                 }
             } else {
                 c.problems.append("CloudURL ignored: not a string")
+                c.cloudURLInvalid = true
             }
         }
         if let raw = managed(keys.enrollmentToken) {

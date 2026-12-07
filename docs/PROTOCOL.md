@@ -174,7 +174,7 @@ AuthResult codes — the host closes the connection after any nonzero code:
 | 2 | pair request, but the host's pairing window is closed | "Not paired yet — Pair New Viewer…" |
 | 3 | pairing declined (on the Mac, or a typed code didn't match) | "declined on the Mac" |
 | 4 | pairing timed out (nobody confirmed on the Mac within 60 s) | "timed out" |
-| 5 | busy: another device was already pairing; the host stopped both pairings (see §2.4) | "another device tried to pair at the same time — open pairing again" |
+| 5 | busy: another device was already pairing, so the host stopped both pairings (§2.4); or the host runs a session this viewer may not replace (a Glide Cloud session, docs/ENTERPRISE.md §6.7) | "busy with another pairing or session — if you were pairing, open pairing again" |
 
 Reference bytes: `AuthResult{1}` = `08 01`, `PairConfirm{1}` = `0a 01`, `PairReveal` = `09` ‖ 32 bytes.
 
@@ -212,6 +212,8 @@ Rules:
    in this process (it forgot us): then pairing runs again, still requiring the pinned host key.
 3. Host, after msg3: pair request → pairing (§2.4) if the window is open (else 2, or 5 if busy).
    No pair request → paired key: continue (`ClientHello` → `ServerHello`); unknown key: AuthResult 1.
+   A paired viewer is answered 5 instead while a session it may not replace runs (a managed
+   session; ordinary LAN sessions are replaced as before).
 4. Paired viewers pipeline `ClientHello` right after msg3. `ServerHello` (as before) means
    accepted; there is no AuthResult 0 on this path.
 

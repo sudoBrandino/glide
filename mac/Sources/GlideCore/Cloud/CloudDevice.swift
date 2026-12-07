@@ -34,6 +34,10 @@ public final class CloudDevice: @unchecked Sendable {
         /// Problems in the managed configuration.
         public var configProblems: [String] = []
         public var disableLANMode = false
+        /// `GET /v1/device` answered a non-revocation 401 `refusedAfter` times in a row (§6.2):
+        /// the cloud doesn't accept this device's token. Retrying continues; cleared by the next
+        /// hub connection or device answer.
+        public var credentialsRefused = false
 
         public var isEnrolled: Bool { if case .enrolled = state { return true }; return false }
         /// Managed by an org (enrolled, or enrolling from a configuration profile).
@@ -44,7 +48,8 @@ public final class CloudDevice: @unchecked Sendable {
             switch state {
             case .unmanaged: return "Not managed"
             case .enrolling: return "Enrolling with Glide Cloud…"
-            case let .enrolled(connected): return "Managed by \(orgName ?? "your organization")" + (connected ? "" : " (offline)")
+            case let .enrolled(connected):
+                return "Managed by \(orgName ?? "your organization")" + (connected ? "" : credentialsRefused ? " (credentials refused, retrying)" : " (offline)")
             case let .failed(why, _): return "Glide Cloud: \(why)"
             case let .revoked(why): return "Removed from \(orgName ?? "the organization")" + (why.isEmpty ? "" : " (\(why))")
             }
@@ -86,7 +91,7 @@ public final class CloudDevice: @unchecked Sendable {
         self.transport = transport
         self.wsFactory = wsFactory
         audit = AuditReporter(send: { _ in throw CloudError.invalid("not enrolled") })
-        status = Status(policy: ManagedPolicy(settings: nil, disableLANMode: config.disableLANMode, appVersion: appVersion))
+        status = Status(policy: ManagedPolicy(settings: nil, config: config, appVersion: appVersion))
         status.cloudURL = config.cloudURL
         status.configProblems = config.problems
         status.disableLANMode = config.disableLANMode
@@ -107,28 +112,45 @@ public final class CloudDevice: @unchecked Sendable {
         queue.async { [self] in
             guard !started else { return }
             started = true
-            guard let url = config.cloudURL else {
-                setState(.unmanaged)
-                return
+            begin()
+        }
+    }
+
+    /// Reads the stored enrollment and connects, or enrolls. On `queue`.
+    private func begin() {
+        guard let url = config.cloudURL else {
+            setState(.unmanaged)
+            return
+        }
+        let stored: Enrollment?
+        do { stored = try store.load() } catch EnrollmentStore.Failure.damaged(let why) {
+            // Not an enrollment any more: enroll again (LAN mode stays off meanwhile, §6.7).
+            log("cloud: the enrollment is damaged (\(why)); enrolling again")
+            store.wipe()
+            stored = nil
+        } catch {
+            // Can't read it now: never re-enroll over it (its token may still be good); keep
+            // the last known policy (LAN off when unknown) and try again later.
+            let delay = enrollBackoff.next()
+            log("cloud: \(error); retrying in \(Int(delay)) s")
+            setState(.failed("can't read the stored enrollment", final: false))
+            queue.asyncAfter(deadline: .now() + delay) { [self] in
+                if started, case .failed(_, false) = status.state { begin() }
             }
-            let stored: Enrollment?
-            do { stored = try store.load() } catch {
-                log("cloud: \(error)")
-                stored = nil
-            }
-            if let e = stored, e.isFor(url) {
-                apply(enrollment: e, state: .enrolled(connected: false))
-                connect(e)
-            } else if stored == nil, let r = store.loadRevoked(), r.isFor(url) {
-                // Revoked for this cloud: keep its last settings; no enrollment until the managed
-                // CloudURL changes (the key is refused anyway, §5.1).
-                log("cloud: this device was removed from the organization at \(url.absoluteString); its last settings still apply")
-                apply(revoked: r)
-                onStatus(status)
-            } else {
-                if stored != nil { log("cloud: the stored enrollment is for another cloud (\(stored!.cloudURL)); enrolling with \(url.absoluteString)") }
-                enroll()
-            }
+            return
+        }
+        if let e = stored, e.isFor(url) {
+            apply(enrollment: e, state: .enrolled(connected: false))
+            connect(e)
+        } else if stored == nil, let r = store.loadRevoked(), r.isFor(url) {
+            // Revoked for this cloud: keep its last settings; no enrollment until the managed
+            // CloudURL changes (the key is refused anyway, §5.1).
+            log("cloud: this device was removed from the organization at \(url.absoluteString); its last settings still apply")
+            apply(revoked: r)
+            onStatus(status)
+        } else {
+            if stored != nil { log("cloud: the stored enrollment is for another cloud (\(stored!.cloudURL)); enrolling with \(url.absoluteString)") }
+            enroll()
         }
     }
 
@@ -143,6 +165,13 @@ public final class CloudDevice: @unchecked Sendable {
     /// Sends a hub frame (host: `session_answer`, `session_state`).
     public func send(_ f: HubClientFrame) { queue.async { [self] in hub?.send(f) } }
 
+    /// `send`, telling whether the frame reached a connected hub (`completion` on any queue).
+    public func send(_ f: HubClientFrame, completion: @escaping (Bool) -> Void) {
+        queue.async { [self] in
+            if let hub { hub.send(f, completion: completion) } else { completion(false) }
+        }
+    }
+
     /// The current enrollment as stored (viewer: user token fields).
     public func enrollment() -> Enrollment? { try? store.load() }
 
@@ -153,8 +182,47 @@ public final class CloudDevice: @unchecked Sendable {
         }
     }
 
-    /// The device token stopped working on a call (401 from a device endpoint): same as `revoked`.
-    public func tokenRejected() { queue.async { [self] in revoked("unauthorized") } }
+    /// A device call failed with `e`: `401 device_revoked` revokes; any other 401 is checked with
+    /// `GET /v1/device` first (§6.2), and is otherwise transient.
+    public func deviceCallFailed(_ e: CloudError) {
+        if e.isRevocation { queue.async { [self] in revoked("device_revoked") } }
+        else if e.isUnauthorized { confirmRevocation() }
+    }
+
+    /// Confirmed non-revocation 401s in a row before the status says "credentials refused".
+    public static let refusedAfter = 3
+    private var refusedCount = 0  // on `queue`
+
+    /// Asks `GET /v1/device`: revoked only on `401 device_revoked`. Any other 401 counts towards
+    /// "credentials refused"; an answer resets the count.
+    public func confirmRevocation() {
+        queue.async { [self] in
+            guard let c = client else { return }
+            Task {
+                do {
+                    _ = try await c.device()
+                    queue.async { [self] in if client === c { setRefused(false) } }
+                } catch let e as CloudError where e.isRevocation {
+                    queue.async { [self] in if client === c { revoked("device_revoked") } }
+                } catch let e as CloudError where e.isUnauthorized {
+                    log("cloud: GET /v1/device answered 401 (not a revocation)")
+                    queue.async { [self] in if client === c { setRefused(true) } }
+                } catch {
+                    log("cloud: GET /v1/device failed: \(error)")
+                }
+            }
+        }
+    }
+
+    /// On `queue`. `true`: one more confirmed non-revocation 401; `false`: the cloud answered.
+    private func setRefused(_ refused: Bool) {
+        refusedCount = refused ? refusedCount + 1 : 0
+        let now = refusedCount >= Self.refusedAfter
+        guard now != status.credentialsRefused else { return }
+        status.credentialsRefused = now
+        if now { log("cloud: Glide Cloud keeps refusing this device's token (401, not a revocation); still retrying") }
+        onStatus(status)
+    }
 
     // MARK: Enrollment
 
@@ -181,10 +249,28 @@ public final class CloudDevice: @unchecked Sendable {
         }
     }
 
+    /// An enrollment answer worth saving: a valid device id and a `gd_` token (a buggy answer
+    /// saved as is would end in a 401 loop, §6.7).
+    public static func plausible(_ r: EnrollResponse) -> Bool {
+        CloudID.isValid(r.deviceId) && r.deviceToken.hasPrefix("gd_") && r.deviceToken.count > 3 && r.deviceToken.count <= 512
+            && r.deviceToken.unicodeScalars.allSatisfy { $0.isASCII && $0.value > 0x20 && $0.value < 0x7F }
+    }
+
     private func enrolled(_ r: EnrollResponse, url: URL, name: String) {
         guard started else { return }
+        guard Self.plausible(r) else {
+            enrollFailed(.decoding("the enrollment answer has no usable device id or token"))
+            return
+        }
+        // Over nothing known: keys left out keep LAN mode off (§6.7). A wrong type: no settings
+        // until the hub's `hello` (LAN stays off meanwhile).
+        let settings: OrgSettings?
+        do { settings = try r.settings.applied(to: nil) } catch {
+            log("cloud: enrollment settings ignored: \(error)")
+            settings = nil
+        }
         var e = Enrollment(cloudURL: url.absoluteString, orgId: r.org.id, deviceId: r.deviceId, deviceToken: r.deviceToken,
-                           enrolledAt: CloudTime.format(Date()), orgName: r.org.name, orgSlug: r.org.slug, deviceName: name, settings: r.settings)
+                           enrolledAt: CloudTime.format(Date()), orgName: r.org.name, orgSlug: r.org.slug, deviceName: name, settings: settings)
         // Keep a viewer's sign-in across a re-enrollment with the same key? No: a new device token
         // means a new binding, and the user token is bound to the old one (§5.2).
         e.userToken = nil
@@ -233,16 +319,22 @@ public final class CloudDevice: @unchecked Sendable {
 
     private func hubEvent(_ ev: HubEvent) {
         switch ev {
-        case let .connected(_, settings):
-            setSettings(settings)
+        case let .connected(_, u):
+            setRefused(false)
+            // Keys the hello leaves out keep their current value (§6.7).
+            do { setSettings(try u.applied(to: status.settings)) } catch { log("cloud: hello settings ignored: \(error)") }
             setState(.enrolled(connected: true))
             refreshDevice()
             heartbeatIfDue()
-        case let .settings(s):
-            setSettings(s)
+        case let .settings(u):
+            // Keys the frame leaves out keep their current value (§6.4).
+            do { setSettings(try u.applied(to: status.settings)) } catch { log("cloud: settings frame ignored: \(error)") }
             onHubEvent(ev)
         case let .revoked(reason):
             revoked(reason)
+        case .unauthorized:
+            log("cloud: the hub answered 401; checking whether this device was revoked")
+            confirmRevocation()
         case let .disconnected(retryIn, why):
             if status.isEnrolled { setState(.enrolled(connected: false)) }
             log("cloud: hub disconnected (\(why)); reconnecting in \(Int(retryIn.rounded())) s")
@@ -271,19 +363,14 @@ public final class CloudDevice: @unchecked Sendable {
             store.wipe()
         }
         status.deviceId = nil
-        setState(.revoked(reason == "unauthorized" ? "its token is no longer valid" : reason))
+        setState(.revoked(reason == "device_revoked" ? "removed by an administrator" : reason))
         onRevoked(reason)
     }
 
-    /// Counts settings updates (hub frames, device refreshes), so a refresh answered after a
-    /// newer hub update doesn't put older settings back. On `queue`.
-    private var settingsSeq = 0
-
     private func setSettings(_ s: OrgSettings) {
-        settingsSeq &+= 1
         guard s != status.settings else { return }
         status.settings = s
-        status.policy = ManagedPolicy(settings: s, disableLANMode: config.disableLANMode, appVersion: appVersion)
+        status.policy = ManagedPolicy(settings: s, config: config, appVersion: appVersion)
         audit.includeFileNames = status.policy.auditFileNames
         do { try store.update { $0.settings = s } } catch { log("cloud: \(error)") }
         log("cloud: org settings: LAN mode \(s.lanMode ? "on" : "off"), local pairing \(s.allowLocalPairing ? "allowed" : "off"), minimum version \(s.minAppVersion ?? "none")")
@@ -291,14 +378,14 @@ public final class CloudDevice: @unchecked Sendable {
     }
 
     /// `GET /v1/device` on each hub connection (§6.7): name, tags and org name (they can change in
-    /// the console), and the settings. A `401` means the device was revoked.
+    /// the console). Its settings are not applied: the hub's `hello` and `settings` frames are the
+    /// source. `401 device_revoked` means the device was revoked.
     private func refreshDevice() {
         guard let c = client else { return }
-        let seq = settingsSeq  // on `queue`
         Task {
             let d: DeviceInfo
-            do { d = try await c.device() } catch let e as CloudError where e.isUnauthorized {
-                queue.async { [self] in if client === c { revoked("unauthorized") } }
+            do { d = try await c.device() } catch let e as CloudError where e.isRevocation {
+                queue.async { [self] in if client === c { revoked("device_revoked") } }
                 return
             } catch {
                 log("cloud: GET /v1/device failed: \(error)")
@@ -312,8 +399,6 @@ public final class CloudDevice: @unchecked Sendable {
                 status.tags = d.tags
                 let st = status
                 _ = try? store.update { $0.orgName = st.orgName; $0.orgSlug = st.orgSlug; $0.deviceName = st.deviceName; $0.tags = st.tags }
-                // Settings that arrived from the hub while this request ran are newer: keep them.
-                if settingsSeq == seq { setSettings(d.settings) }
                 onStatus(status)
             }
         }
@@ -347,7 +432,7 @@ public final class CloudDevice: @unchecked Sendable {
         status.deviceId = e.deviceId
         status.enrolledAt = e.enrolledAt
         status.settings = e.settings
-        status.policy = ManagedPolicy(settings: e.settings, disableLANMode: config.disableLANMode, appVersion: appVersion)
+        status.policy = ManagedPolicy(settings: e.settings, config: config, appVersion: appVersion)
         audit.includeFileNames = status.policy.auditFileNames
         status.state = state
     }
@@ -356,7 +441,7 @@ public final class CloudDevice: @unchecked Sendable {
         status.orgName = r.orgName
         status.deviceId = nil
         status.settings = r.settings
-        status.policy = ManagedPolicy(settings: r.settings, disableLANMode: config.disableLANMode, appVersion: appVersion)
+        status.policy = ManagedPolicy(settings: r.settings, config: config, appVersion: appVersion)
         status.state = .revoked("removed by an administrator")
     }
 

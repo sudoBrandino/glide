@@ -56,7 +56,11 @@ pub fn iso8601(t: SystemTime) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem / 60) % 60, rem % 60)
 }
 
-/// Display name for a viewer: control characters removed, trimmed, at most 40 characters.
+/// Display name for a viewer: the cloud display rules (`cloud::api::clean_display`: control,
+/// bidirectional, format and invisible characters removed, whitespace collapsed; the Mac uses
+/// `CloudText` for the same), trimmed, at most 40 characters
+/// (`truncate_display`). The name comes from an
+/// unauthenticated peer and is shown in the pairing prompt, host.json and the tray.
 pub fn display_name(raw: &str) -> String {
     let clean = crate::cloud::api::clean_display(raw);
     crate::cloud::api::truncate_display(if clean.is_empty() { "unnamed viewer" } else { &clean }, 40)
@@ -460,6 +464,10 @@ mod tests {
     fn display_names() {
         assert_eq!(display_name("  MacBook\u{7}  "), "MacBook");
         assert_eq!(display_name("\n"), "unnamed viewer");
+        // Bidi overrides and isolates can't reorder the prompt or the fingerprint.
+        assert_eq!(display_name("Ada\u{202E}cod.exe"), "Adacod.exe");
+        assert_eq!(display_name("\u{2066}Mac\u{2069}\u{200B} Book"), "Mac Book");
+        assert_eq!(display_name("\u{3164}\u{2800}"), "unnamed viewer", "visually blank");
         // Bidi overrides, isolates and zero-width characters can't disguise the name.
         assert_eq!(display_name("Mac\u{202E}koob\u{200B}\u{2066}\u{FEFF}"), "Mackoob");
         assert_eq!(display_name("\u{200F}\u{061C}"), "unnamed viewer");

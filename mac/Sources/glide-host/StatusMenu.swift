@@ -711,6 +711,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         guard !Instance.installing.isSet else { NSSound.beep(); return }
         log("menu: restart (launchd relaunches the host)")
         restoreDisplaysBeforeExit(reason: "restart")
+        ManagedHost.shared.prepareToExit()
         exit(0)
     }
 
@@ -718,6 +719,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         guard !Instance.installing.isSet else { NSSound.beep(); log("menu: quit ignored while installing"); return }
         restoreDisplaysBeforeExit(reason: "quit")
         log("menu: quit")
+        ManagedHost.shared.prepareToExit()
         exit(0)
     }
 
@@ -725,6 +727,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         guard !Instance.installing.isSet else { NSSound.beep(); return }
         guard let label = launchdLabel else { quit(); return }
         restoreDisplaysBeforeExit(reason: "quit until next login")
+        ManagedHost.shared.prepareToExit()
         log("menu: quit until next login (launchctl bootout gui/\(getuid())/\(label))")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")

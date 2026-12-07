@@ -85,11 +85,26 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Copies `s` into a fixed UTF-16 field, cut on a character boundary (never half a surrogate
+/// pair) with "…" when it doesn't fit.
 fn wcopy(dst: &mut [u16], s: &str) {
     let n = dst.len() - 1;
+    let all: Vec<u16> = s.encode_utf16().collect();
     let mut i = 0;
-    for c in s.encode_utf16().take(n) {
-        dst[i] = c;
+    if all.len() <= n {
+        dst[..all.len()].copy_from_slice(&all);
+        i = all.len();
+    } else {
+        let mut buf = [0u16; 2];
+        for c in s.chars() {
+            let u = c.encode_utf16(&mut buf);
+            if i + u.len() > n - 1 {
+                break;
+            }
+            dst[i..i + u.len()].copy_from_slice(u);
+            i += u.len();
+        }
+        dst[i] = 0x2026;
         i += 1;
     }
     dst[i] = 0;

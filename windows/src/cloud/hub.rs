@@ -1,7 +1,10 @@
 //! Hub client (docs/ENTERPRISE.md §6.4): one WebSocket to `GET /v1/hub` per enrolled device,
 //! reconnecting with backoff (1 s → 60 s, ±20 %). Pings are answered here; every other frame goes
-//! to a `HubHandler`. A `revoked` frame or a 401 on the upgrade ends the loop with
-//! `HubExit::Revoked`: the caller deletes the enrollment and ends sessions.
+//! to a `HubHandler`. A `revoked` frame, or a 401 on the upgrade that `GET /v1/device` confirms
+//! with `401 device_revoked`, ends the loop with `HubExit::Revoked`: the caller deletes the
+//! enrollment and ends sessions. A bare 401 is retried with backoff like any other failure;
+//! after `REFUSED_AFTER` in a row that `GET /v1/device` also answers with a non-revocation 401,
+//! the handler is told the credentials are refused (it shows so, and the loop keeps retrying).
 
 use super::api::{DeviceFrame, ServerFrame};
 use super::backoff::Backoff;
@@ -15,18 +18,26 @@ use std::time::{Duration, Instant};
 /// A connection that stayed up this long resets the backoff even without `hello`.
 const STABLE: Duration = Duration::from_secs(30);
 
+/// Confirmed non-revocation 401s in a row before the UI says "credentials refused" (§6.2).
+pub const REFUSED_AFTER: u32 = 3;
+
 pub trait HubHandler: Send + Sync {
     /// Any frame except `ping` (answered by the hub loop) and `revoked` (ends the loop).
     fn frame(&self, f: ServerFrame, link: &HubLink);
     fn connected(&self) {}
     fn disconnected(&self, _why: &str) {}
+    /// `REFUSED_AFTER` (or more) upgrades in a row answered 401, each confirmed by a `GET
+    /// /v1/device` 401 that isn't `device_revoked`: the cloud doesn't accept this device's token.
+    /// Cleared by the next `connected`.
+    fn credentials_refused(&self) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubExit {
     /// `stop` was set.
     Stopped,
-    /// `revoked` frame (its reason), or 401 on the upgrade ("unauthorized").
+    /// `revoked` frame (its reason), or a 401 on the upgrade confirmed as a revocation
+    /// ("device_revoked").
     Revoked(String),
 }
 
@@ -63,14 +74,28 @@ impl HubLink {
 /// should stop instead (tests pass a recording no-op).
 pub fn run(client: &CloudClient, handler: &dyn HubHandler, link: &HubLink, stop: &AtomicBool, sleep: &dyn Fn(Duration) -> bool) -> HubExit {
     let mut backoff = Backoff::default();
+    let mut refused = 0u32;
     loop {
         if stop.load(Ordering::SeqCst) {
             return HubExit::Stopped;
         }
         let ws = match client.hub() {
             Ok(ws) => ws,
-            Err(WsConnectError::Status(401)) => return HubExit::Revoked("unauthorized".into()),
             Err(e) => {
+                if e == WsConnectError::Status(401) {
+                    // The upgrade carries no error body: ask the device API whether this is a revocation.
+                    match client.device() {
+                        Err(d) if d.is_revocation() => return HubExit::Revoked("device_revoked".into()),
+                        Err(d) if d.is_unauthorized() => {
+                            refused += 1;
+                            if refused >= REFUSED_AFTER {
+                                handler.credentials_refused();
+                            }
+                        }
+                        // Not confirmed (the device API answered, or failed otherwise).
+                        _ => refused = 0,
+                    }
+                }
                 handler.disconnected(&e.to_string());
                 if !sleep(backoff.next_delay()) {
                     return HubExit::Stopped;
@@ -78,6 +103,7 @@ pub fn run(client: &CloudClient, handler: &dyn HubHandler, link: &HubLink, stop:
                 continue;
             }
         };
+        refused = 0;
         link.set(Some(ws.clone()));
         if stop.load(Ordering::SeqCst) {
             ws.close(1000, "");
@@ -106,7 +132,7 @@ pub fn run(client: &CloudClient, handler: &dyn HubHandler, link: &HubLink, stop:
                     Err(e) => match super::api::undecodable_offer_session_id(&t) {
                         // An offer that doesn't decode is still answered: declined (§6.7).
                         Some(session_id) => {
-                            crate::host::log(&format!("cloud hub: declining offer {session_id}: it doesn't decode ({e})"));
+                            crate::host::log(&format!("cloud hub: declining offer {}: it doesn't decode ({e})", super::host::loggable(&session_id)));
                             let _ = link.send(&DeviceFrame::SessionAnswer { session_id, accept: false, reason: Some(super::api::decline::POLICY.into()) });
                         }
                         None => crate::host::log(&format!("cloud hub: ignoring a frame that doesn't parse ({e})")),
@@ -158,6 +184,9 @@ mod tests {
         }
         fn disconnected(&self, why: &str) {
             self.events.lock().unwrap().push(format!("disconnected: {why}"));
+        }
+        fn credentials_refused(&self) {
+            self.events.lock().unwrap().push("refused".into());
         }
     }
 
@@ -216,24 +245,72 @@ mod tests {
     }
 
     #[test]
-    fn unauthorized_upgrade_means_revoked_and_backoff_grows() {
+    fn confirmed_revocation_ends_the_hub_and_backoff_grows() {
         let http = Arc::new(FakeHttp::default());
         for _ in 0..3 {
             http.sockets.lock().unwrap().push_back(Err(WsConnectError::Status(503)));
         }
         http.sockets.lock().unwrap().push_back(Err(WsConnectError::Status(401)));
+        http.on("GET /v1/device", 401, r#"{"error":{"code":"device_revoked","message":"This device was revoked."}}"#);
         let delays = Mutex::new(Vec::new());
         let client = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
         let exit = run(&client, &Rec::default(), &HubLink::default(), &AtomicBool::new(false), &|d| {
             delays.lock().unwrap().push(d);
             true
         });
-        assert_eq!(exit, HubExit::Revoked("unauthorized".into()));
+        assert_eq!(exit, HubExit::Revoked("device_revoked".into()));
         let secs: Vec<f64> = delays.lock().unwrap().iter().map(|d| d.as_secs_f64()).collect();
         assert_eq!(secs.len(), 3);
         for (s, base) in secs.iter().zip([1.0, 2.0, 4.0]) {
             assert!(*s >= base * 0.8 && *s <= base * 1.2, "{secs:?}");
         }
+    }
+
+    /// A bare 401 (a proxy or gateway, or another error code) never revokes: it is retried.
+    #[test]
+    fn bare_401_on_the_upgrade_is_retried() {
+        for body in ["", "<html>401 Authorization Required</html>", r#"{"error":{"code":"unauthorized","message":"x"}}"#] {
+            let http = Arc::new(FakeHttp::default());
+            for _ in 0..3 {
+                http.sockets.lock().unwrap().push_back(Err(WsConnectError::Status(401)));
+            }
+            http.on("GET /v1/device", 401, body);
+            let client = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
+            let n = Mutex::new(0);
+            let rec = Rec::default();
+            let exit = run(&client, &rec, &HubLink::default(), &AtomicBool::new(false), &|_| {
+                let mut n = n.lock().unwrap();
+                *n += 1;
+                *n < 3
+            });
+            assert_eq!(exit, HubExit::Stopped, "{body}");
+            assert_eq!(*n.lock().unwrap(), 3, "retried with backoff: {body}");
+            // The third confirmed non-revocation 401 in a row: "credentials refused" (§6.2).
+            let ev = rec.events.lock().unwrap();
+            assert_eq!(ev.iter().filter(|e| *e == "refused").count(), 1, "{body}: {ev:?}");
+        }
+    }
+
+    /// The count is of 401s in a row: a connection or an unconfirmed 401 starts it again.
+    #[test]
+    fn refused_needs_three_in_a_row() {
+        let http = Arc::new(FakeHttp::default());
+        let (client_end, server) = pair();
+        server.close(1001, "x");
+        let ws: Arc<dyn WebSocket> = client_end.clone();
+        for r in [Err(WsConnectError::Status(401)), Err(WsConnectError::Status(401)), Ok(ws), Err(WsConnectError::Status(401)), Err(WsConnectError::Status(401))] {
+            http.sockets.lock().unwrap().push_back(r);
+        }
+        http.on("GET /v1/device", 401, "");
+        let client = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
+        let n = Mutex::new(0);
+        let rec = Rec::default();
+        run(&client, &rec, &HubLink::default(), &AtomicBool::new(false), &|_| {
+            let mut n = n.lock().unwrap();
+            *n += 1;
+            *n < 5
+        });
+        assert!(!rec.events.lock().unwrap().iter().any(|e| e == "refused"), "{:?}", rec.events.lock().unwrap());
     }
 
     #[test]

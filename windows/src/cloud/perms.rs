@@ -58,12 +58,13 @@ impl Permissions {
     }
 
     /// Codec caps the viewer advertises in ClientHello for this session (features the session
-    /// doesn't allow at all are not negotiated).
+    /// doesn't allow at all are not negotiated). Clipboard privacy (bit 16) goes with clipboard
+    /// (bit 8): it means nothing without it.
     pub fn filter_caps(self, caps: u32) -> u32 {
         let p = self.effective();
         let mut c = caps;
         if p.clipboard == Direction::Off {
-            c &= !CAP_CLIPBOARD;
+            c &= !(CAP_CLIPBOARD | CAP_CLIPBOARD_PRIVACY);
         }
         if p.files == Direction::Off {
             c &= !CAP_FILES;
@@ -96,6 +97,8 @@ impl Permissions {
                     p.clipboard.to_viewer()
                 }
             }
+            // Capabilities go host → viewer only: a viewer sending them is tampering.
+            MSG_CLIPBOARD_CAPS | MSG_FILE_CAPS if viewer => false,
             MSG_CLIPBOARD_CAPS if !viewer => p.clipboard != Direction::Off,
             MSG_AUDIO_CONFIG | MSG_AUDIO_FRAME if !viewer => p.audio,
             MSG_FILE_CAPS if !viewer => p.files != Direction::Off,
@@ -170,6 +173,12 @@ mod tests {
         let pref = ClientMsg::SetDisplayPreference { mode: DISPLAY_PREF_RETINA }.encode();
         assert!(!view.allows(Flow::FromViewer, &pref));
         assert!(full.allows(Flow::FromViewer, &pref));
+        // Capabilities only ever come from the host.
+        for ty in [crate::protocol::MSG_CLIPBOARD_CAPS, crate::protocol::MSG_FILE_CAPS] {
+            let m = [ty, 3, 0, 0, 0, 0, 0, 0, 1];
+            assert!(!full.allows(Flow::FromViewer, &m), "{ty:#x}");
+            assert!(full.allows(Flow::FromHost, &m), "{ty:#x}");
+        }
     }
 
     #[test]
@@ -236,6 +245,9 @@ mod tests {
         assert_eq!(Permissions::default().filter_caps(all), CAP_HEVC_420 | CAP_DISPLAYS);
         // View only with to_viewer clipboard keeps the clipboard cap (host → viewer still allowed).
         assert_eq!(p(false, Direction::ToHost, Direction::Both, true).filter_caps(all), all & !CAP_CLIPBOARD);
+        let priv_ = all | CAP_CLIPBOARD_PRIVACY;
+        assert_eq!(p(false, Direction::ToHost, Direction::Both, true).filter_caps(priv_), all & !CAP_CLIPBOARD, "privacy goes with clipboard");
+        assert_eq!(p(true, Direction::Both, Direction::Both, true).filter_caps(priv_), priv_, "kept with clipboard");
         assert_eq!(
             p(false, Direction::Both, Direction::ToHost, true).describe(),
             "view only; clipboard from this computer only; file transfer off; sound on"

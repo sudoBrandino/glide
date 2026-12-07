@@ -33,7 +33,7 @@ final class ManagedHost: @unchecked Sendable {
 
     /// The policy now (cached org settings + DisableLANMode before the cloud answers).
     var policy: ManagedPolicy {
-        device?.status.policy ?? ManagedPolicy(settings: nil, disableLANMode: config.disableLANMode, appVersion: GlideVersion.version)
+        device?.status.policy ?? ManagedPolicy(settings: nil, config: config, appVersion: GlideVersion.version)
     }
 
     var audit: AuditReporter? { device?.status.isEnrolled == true ? device?.audit : nil }
@@ -44,6 +44,7 @@ final class ManagedHost: @unchecked Sendable {
         config = ManagedConfig.read()
         for p in config.problems { log("cloud: managed settings: \(p)") }
         if config.disableLANMode { log("cloud: DisableLANMode is set: LAN connections are off on this Mac") }
+        if config.cloudURLInvalid { log("cloud: the managed CloudURL is invalid: LAN connections stay off on this Mac") }
         guard config.cloudURL != nil else {
             publish(nil)
             return
@@ -79,16 +80,18 @@ final class ManagedHost: @unchecked Sendable {
             m.enrolled = s.isEnrolled
             if case let .enrolled(c) = s.state { m.connected = c }
             m.lanAllowed = p.lanAllowed
-            m.lanOffReason = ManagedPolicy.lanOffReason(settings: s.settings, disableLANMode: s.disableLANMode, orgName: s.orgName)
+            m.lanOffReason = ManagedPolicy.lanOffReason(settings: s.settings, config: config, orgName: s.orgName)
             m.pairingAllowed = p.localPairingAllowed
             m.updateRequired = p.updateRequired
             m.minAppVersion = p.minAppVersion
             m.problems = s.configProblems
             return m
-        } ?? (config.disableLANMode ? {
-            var m = HostStatus.Managed(summary: "LAN mode turned off by this Mac's managed settings")
+        } ?? (config.lanForcedOff ? {
+            var m = HostStatus.Managed(summary: config.cloudURLInvalid ? "Glide Cloud: the managed CloudURL is invalid"
+                                                                       : "LAN mode turned off by this Mac's managed settings")
             m.lanAllowed = false
-            m.lanOffReason = ManagedPolicy.lanOffReason(settings: nil, disableLANMode: true, orgName: nil)
+            m.lanOffReason = ManagedPolicy.lanOffReason(settings: nil, config: config, orgName: nil)
+            m.problems = config.problems
             m.pairingAllowed = false
             return m
         }() : nil)
@@ -117,10 +120,10 @@ final class ManagedHost: @unchecked Sendable {
         case let .offer(o): handleOffer(o)
         case let .invalidOffer(sid, why):
             // A security field is missing (§6.7): refuse without prompting.
-            log("cloud: session offer \(sid) is missing a required field (\(why)); declining (policy)")
+            log("cloud: session offer \(CloudText.loggable(sid)) is missing a required field (\(CloudText.loggable(why))); declining (policy)")
             device?.send(.sessionAnswer(sessionId: sid, accept: false, reason: "policy"))
         case let .cancel(id, reason):
-            log("cloud: session \(id) cancelled (\(reason.isEmpty ? "no reason" : reason))")
+            log("cloud: session \(CloudText.loggable(id)) cancelled (\(reason.isEmpty ? "no reason" : CloudText.loggable(reason)))")
             grants.revoke(id)
             if prompt?.offer.sessionId == id { prompt?.dismiss(); prompt = nil; HostStatus.shared.update { $0.pendingApproval = nil } }
             if let r = relays[id] { r.session?.end(); finish(id, detail: "cancelled: \(reason)") }
@@ -138,7 +141,7 @@ final class ManagedHost: @unchecked Sendable {
     private func handleOffer(_ o: SessionOffer) {
         guard let d = device, let url = d.status.cloudURL, let server else { return }
         let decision = OfferDecision.decide(o, cloudURL: url, busy: isBusy, paused: server.isPaused, updateRequired: policy.updateRequired)
-        log("cloud: session offer \(o.sessionId) from \(o.user.logLabel) on “\(CloudText.name(o.viewer.name, fallback: "unnamed viewer"))” (\(o.permissions.summary), approval \(o.approval.rawValue)) -> \(decision)")
+        log("cloud: session offer \(CloudText.loggable(o.sessionId)) from \(o.user.logLabel) on “\(CloudText.name(o.viewer.name, fallback: "unnamed viewer"))” (\(o.permissions.summary), approval \(o.approval.rawValue)) -> \(decision)")
         switch decision {
         case .accept: accept(o)
         case let .decline(reason): answer(o, accept: false, reason: reason)
@@ -151,9 +154,10 @@ final class ManagedHost: @unchecked Sendable {
                 guard let self, self.prompt === p else { return }
                 self.prompt = nil
                 HostStatus.shared.update { $0.pendingApproval = nil }
-                log("cloud: session \(o.sessionId) \(accepted ? "accepted" : "declined") by the person at this Mac\(reason == "timeout" ? " (no answer in 50 s)" : "")")
+                log("cloud: session \(CloudText.loggable(o.sessionId)) \(accepted ? "accepted" : "declined") by the person at this Mac\(reason == "timeout" ? " (no answer in 50 s)" : "")")
                 // The grant's lifetime starts now, at acceptance (accept() → SessionGrant).
-                switch OfferDecision.afterPrompt(accepted: accepted, reason: reason, expiresAt: o.expiresAt, busy: self.isBusy) {
+                switch OfferDecision.afterPrompt(accepted: accepted, reason: reason, expiresAt: o.expiresAt, busy: self.isBusy,
+                                                 paused: self.server?.isPaused ?? true, updateRequired: self.policy.updateRequired) {
                 case .accept: self.accept(o)
                 case let .decline(why): self.answer(o, accept: false, reason: why)
                 case .prompt: self.answer(o, accept: false, reason: "declined")
@@ -174,8 +178,37 @@ final class ManagedHost: @unchecked Sendable {
             answer(o, accept: false, reason: "policy")
             return
         }
+        // The session slot is held for this session from now until it ends: a LAN viewer can't
+        // take it meanwhile, and a running LAN session means busy (ENTERPRISE.md §6.7).
+        guard server.sessions.reserveManaged() else {
+            answer(o, accept: false, reason: "busy")
+            return
+        }
         grants.add(g)
-        answer(o, accept: true, reason: nil)
+        // The relay opens only once the accept reached the hub. If it can't be sent (the hub is
+        // down), the session is withdrawn: nobody would come, and the slot would stay held.
+        let sid = o.sessionId
+        d.send(.sessionAnswer(sessionId: sid, accept: true, reason: nil)) { ok in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let server = self.server else { return }
+                if !ok {
+                    log("cloud: session \(sid): the accept couldn't be sent (hub not connected); withdrawn")
+                    self.grants.revoke(sid)
+                    server.sessions.releaseManaged()
+                } else if !self.grants.isLive(sid) || server.isPaused {
+                    // Cancelled, revoked or paused while the accept was being sent.
+                    log("cloud: session \(sid): cancelled or paused before the relay opened")
+                    self.grants.revoke(sid)
+                    server.sessions.releaseManaged()
+                    if server.isPaused { self.device?.send(.sessionState(sessionId: sid, state: "ended", detail: "ended by the host user")) }
+                } else {
+                    self.openRelay(o, url: url, server: server)
+                }
+            }
+        }
+    }
+
+    private func openRelay(_ o: SessionOffer, url: URL, server: Server) {
         let bridge = RelayBridge(socket: URLSessionWebSocket(request: URLRequest(url: url, timeoutInterval: 30)))
         let r = Relay(offer: o, bridge: bridge)
         relays[o.sessionId] = r
@@ -221,7 +254,7 @@ final class ManagedHost: @unchecked Sendable {
 
     private func relayClosed(_ sid: String, _ why: String, failed: Bool) {
         guard let r = relays[sid] else { return }
-        log("cloud: session \(sid): relay closed (\(why))")
+        log("cloud: session \(sid): relay closed (\(CloudText.loggable(why)))")
         if failed { audit?.error(code: "relay_failed", message: why, sessionId: sid) }
         r.session?.end()
         finish(sid, detail: why)
@@ -233,6 +266,8 @@ final class ManagedHost: @unchecked Sendable {
         guard let r = relays[sid], !r.finished else { return }
         r.finished = true
         relays[sid] = nil
+        r.bridge.close(detail ?? "finished")
+        server?.sessions.releaseManaged()
         device?.send(.sessionState(sessionId: sid, state: "ended", detail: detail))
     }
 
@@ -247,6 +282,46 @@ final class ManagedHost: @unchecked Sendable {
         s.end()
     }
 
+    /// Pause while a managed session is still opening its relay or waiting for the viewer (no
+    /// Session to end yet): ended as by the person at this Mac, and the slot is released.
+    func pausedByHostUser() {
+        for (sid, r) in relays where !r.finished && r.session == nil {
+            r.endedByHostUser = true
+            audit?.localEnd(sessionId: sid, byHostUser: true)
+            if let c = device?.client { Task { try? await c.endSession(sid, as: .device) } }
+            log("cloud: session \(sid) ended by pausing before the viewer connected")
+            finish(sid, detail: "ended by the host user")
+        }
+    }
+
+    private var exiting = false
+
+    /// Quitting (menu Quit / Restart): ends managed sessions at the cloud (the person at this Mac
+    /// ended them) and sends queued audit events, waiting at most `timeout` in all. Runs once
+    /// (quit paths may call it twice).
+    func prepareToExit(timeout: TimeInterval = 2) {
+        guard !exiting else { return }
+        exiting = true
+        let deadline = DispatchTime.now() + timeout
+        prompt?.dismiss(); prompt = nil
+        let group = DispatchGroup()
+        for (sid, r) in relays where !r.finished {
+            if let s = r.session {
+                r.endedByHostUser = true
+                audit?.localEnd(sessionId: sid, byHostUser: true)
+                s.end()
+            }
+            if let c = device?.client {
+                group.enter()
+                Task { try? await c.endSession(sid, as: .device); group.leave() }
+            }
+            finish(sid, detail: "ended by the host user")
+        }
+        _ = group.wait(timeout: deadline)
+        let left = Double(deadline.uptimeNanoseconds &- min(deadline.uptimeNanoseconds, DispatchTime.now().uptimeNanoseconds)) / 1e9
+        if let a = audit, !a.drain(timeout: left) { log("cloud: quitting with \(a.queuedCount) audit event(s) not sent") }
+    }
+
     private func revoked() {
         log("cloud: removed from the organization; ending managed sessions")
         grants.revokeAll()
@@ -257,6 +332,7 @@ final class ManagedHost: @unchecked Sendable {
             r.session?.end()
             relays[sid] = nil
         }
+        server?.sessions.releaseManaged()
         for s in server?.sessions.all ?? [] where s.relaySessionId != nil { s.end() }
     }
 }

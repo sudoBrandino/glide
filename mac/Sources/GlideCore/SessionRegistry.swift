@@ -2,6 +2,11 @@ import Foundation
 
 /// Tracks the active session and connections still authenticating. A new connection never affects
 /// the active session until it authenticates (so an unauthenticated peer can't kick the viewer).
+///
+/// A managed (Glide Cloud) session is never replaced and never replaces (ENTERPRISE.md §6.7
+/// "busy"): the host reserves the slot when it accepts the offer (`reserveManaged`, refused while
+/// any session is active), and until `releaseManaged` a LAN viewer that authenticates is refused
+/// instead of replacing anything.
 public final class SessionRegistry<S: AnyObject>: @unchecked Sendable {
     public let maxPending: Int
     public let maxPendingPerSource: Int
@@ -9,6 +14,10 @@ public final class SessionRegistry<S: AnyObject>: @unchecked Sendable {
     private var pending: [(s: S, source: String, protected: Bool)] = []
     public var current: S? { lock.lock(); defer { lock.unlock() }; return _current }
     private var _current: S?
+    /// `_current` is a managed session.
+    private var currentManaged = false
+    /// A managed session was accepted and owns the slot until `releaseManaged`.
+    private var reserved = false
 
     public init(maxPending: Int = 4, maxPendingPerSource: Int = 2) {
         self.maxPending = maxPending
@@ -51,23 +60,50 @@ public final class SessionRegistry<S: AnyObject>: @unchecked Sendable {
     }
 
     /// `s` authenticated: it becomes the active session. Returns the session it replaces (the
-    /// caller ends it), or nil. Ignored (returns nil, no change) if `s` isn't pending.
+    /// caller ends it), or nil. Ignored (returns nil, no change) if `s` isn't pending. A LAN
+    /// session (`managed: false`) replaces a LAN session but is refused (`refused`, not promoted;
+    /// the caller ends it) while a managed session is active or reserved; a managed session is
+    /// refused while any session is active.
     @discardableResult
-    public func authenticated(_ s: S) -> (promoted: Bool, replaced: S?) {
+    public func authenticated(_ s: S, managed: Bool = false) -> (promoted: Bool, replaced: S?, refused: Bool) {
         lock.lock(); defer { lock.unlock() }
-        guard let i = pending.firstIndex(where: { $0.s === s }) else { return (false, nil) }
+        guard let i = pending.firstIndex(where: { $0.s === s }) else { return (false, nil, false) }
+        if managed ? (_current != nil && _current !== s) : managedBusyLocked {
+            pending.remove(at: i)
+            return (false, nil, true)
+        }
         pending.remove(at: i)
         let old = _current
         _current = s
-        return (true, old === s ? nil : old)
+        currentManaged = managed
+        return (true, old === s ? nil : old, false)
     }
+
+    /// The host accepted a managed session: reserve the slot. False while a session is active or
+    /// another managed session holds the reservation.
+    public func reserveManaged() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard _current == nil, !reserved else { return false }
+        reserved = true
+        return true
+    }
+
+    /// The managed session is over (or never started).
+    public func releaseManaged() {
+        lock.lock(); reserved = false; lock.unlock()
+    }
+
+    /// A managed session is active or reserved: LAN viewers are answered busy.
+    public var managedBusy: Bool { lock.lock(); defer { lock.unlock() }; return managedBusyLocked }
+
+    private var managedBusyLocked: Bool { reserved || (_current != nil && currentManaged) }
 
     /// `s` ended (pending or active). Returns true if it was the active session.
     @discardableResult
     public func ended(_ s: S) -> Bool {
         lock.lock(); defer { lock.unlock() }
         pending.removeAll { $0.s === s }
-        if _current === s { _current = nil; return true }
+        if _current === s { _current = nil; currentManaged = false; return true }
         return false
     }
 

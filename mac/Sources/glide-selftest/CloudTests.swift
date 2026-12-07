@@ -226,11 +226,12 @@ func cloudWireTests() throws {
     }
     """#
     let st = try dec.decode(OrgSettings.self, from: Data(setJSON.utf8))
-    check(st == OrgSettings() && roundTrip(st), "wire: org settings (§7 example) = defaults")
+    check(st == OrgSettings(lanMode: true, allowLocalPairing: true) && roundTrip(st), "wire: org settings (§7 example)")
     let stEnc = String(decoding: try JSONEncoder.cloud.encode(st), as: UTF8.self)
     check(stEnc.contains(#""min_app_version":null"#) && stEnc.contains(#""lan_mode":true"#), "wire: settings encode with snake_case and explicit null")
     let partial = try dec.decode(OrgSettings.self, from: Data(#"{"lan_mode":false,"min_app_version":"0.5.0","new_field":[1]}"#.utf8))
-    check(!partial.lanMode && partial.allowLocalPairing && partial.minAppVersion == "0.5.0", "wire: partial settings take §7 defaults")
+    check(!partial.lanMode && !partial.allowLocalPairing && partial.ownerAccess && partial.minAppVersion == "0.5.0",
+          "wire: partial settings take §7 defaults, LAN keys off")
     check((try? dec.decode(OrgSettings.self, from: Data(#"{"lan_mode":"no"}"#.utf8))) == nil, "wire: a settings value of the wrong type is rejected")
 
     // §6.2 bodies (field names from the table).
@@ -243,7 +244,7 @@ func cloudWireTests() throws {
     check(enrollResp.deviceId == "dev_01" && enrollResp.org.name == "Example Corp" && enrollResp.deviceToken.hasPrefix("gd_") && roundTrip(enrollResp),
           "wire: enroll 201 response")
     let dev = try dec.decode(DeviceInfo.self, from: Data(#"{"device_id":"dev_01","kind":"viewer","name":"MacBook","tags":["a"],"org":{"id":"org_1","slug":"ex","name":"Ex"},"settings":{"lan_mode":false}}"#.utf8))
-    check(dev.kind == .viewer && dev.tags == ["a"] && !dev.settings.lanMode, "wire: GET /v1/device")
+    check(dev.kind == .viewer && dev.tags == ["a"], "wire: GET /v1/device")
     check(String(decoding: try JSONEncoder.cloud.encode(HeartbeatRequest(appVersion: "0.3.1", osVersion: "15.1.0")), as: UTF8.self)
           == #"{"app_version":"0.3.1","os_version":"15.1.0"}"#, "wire: heartbeat body")
     let audit = AuditBatch(events: [AuditEvent(type: "session.clipboard", ts: "2026-11-25T10:00:00Z", sessionId: "ses_1",
@@ -277,12 +278,22 @@ func cloudWireTests() throws {
     guard case let .sessionOffer(o) = try HubServerFrame.decode(offerJSON) else { check(false, "hub: session_offer"); return }
     check(o.sessionId == "ses_01" && o.viewer.publicKey == key && o.user.email == "ada@example.com" && o.approval == .required && o.permissions == .full,
           "hub: session_offer decodes")
-    check(try HubServerFrame.decode(#"{"type":"hello","device_id":"dev_1","settings":\#(setJSON),"server_time":"2026-11-25T10:00:00Z"}"#)
-          == .hello(deviceId: "dev_1", settings: OrgSettings(), serverTime: "2026-11-25T10:00:00Z"), "hub: hello")
+    if case let .hello(id, u, t) = try HubServerFrame.decode(#"{"type":"hello","device_id":"dev_1","settings":\#(setJSON),"server_time":"2026-11-25T10:00:00Z"}"#) {
+        check(try id == "dev_1" && t == "2026-11-25T10:00:00Z" && u.applied(to: nil) == OrgSettings(lanMode: true, allowLocalPairing: true), "hub: hello")
+    } else { check(false, "hub: hello") }
     check(try HubServerFrame.decode(#"{"type":"session_cancel","session_id":"ses_01","reason":"timeout"}"#) == .sessionCancel(sessionId: "ses_01", reason: "timeout"), "hub: session_cancel")
-    check(try HubServerFrame.decode(#"{"type":"settings","settings":{"lan_mode":false}}"#) == .settings(OrgSettings(lanMode: false)), "hub: settings")
+    if case let .settings(u) = try HubServerFrame.decode(#"{"type":"settings","settings":{"lan_mode":false}}"#) {
+        check(try u.applied(to: nil) == OrgSettings(lanMode: false), "hub: settings")
+        // A partial frame keeps the keys it leaves out (never the permissive defaults).
+        let partial = try OrgSettingsUpdate(["allow_local_pairing": .bool(false)]).applied(to: OrgSettings(lanMode: false, minAppVersion: "0.4.0"))
+        check(partial == OrgSettings(lanMode: false, allowLocalPairing: false, minAppVersion: "0.4.0"), "hub: a partial settings frame doesn't turn LAN back on")
+        check((try? OrgSettingsUpdate(["lan_mode": .string("yes")]).applied(to: nil)) == nil, "hub: a settings key of the wrong type -> frame ignored")
+    } else { check(false, "hub: settings") }
+    if case let .ping(t) = try HubServerFrame.decode(#"{"type":"ping","t":9007199254740993}"#) {
+        check(t.map { HubClientFrame.pong(t: $0).json.contains("9007199254740993") } == true, "hub: ping.t echoed exactly (integers above 2^53)")
+    } else { check(false, "hub: ping") }
     check(try HubServerFrame.decode(#"{"type":"revoked","reason":"device revoked"}"#) == .revoked(reason: "device revoked"), "hub: revoked")
-    check(try HubServerFrame.decode(#"{"type":"ping","t":1732550400123}"#) == .ping(t: .number(1732550400123)), "hub: ping")
+    check(try HubServerFrame.decode(#"{"type":"ping","t":1732550400123}"#) == .ping(t: .integer(1732550400123)), "hub: ping")
     check(try HubServerFrame.decode(#"{"type":"future_thing","x":1}"#) == .unknown("future_thing"), "hub: unknown frame type tolerated")
     check(HubClientFrame.sessionAnswer(sessionId: "ses_01", accept: true, reason: nil).json == #"{"accept":true,"session_id":"ses_01","type":"session_answer"}"#
           && HubClientFrame.sessionAnswer(sessionId: "ses_01", accept: false, reason: "declined").json == #"{"accept":false,"reason":"declined","session_id":"ses_01","type":"session_answer"}"#,
@@ -303,20 +314,37 @@ func cloudWireTests() throws {
 // MARK: Policy (§7) and offers (§6.4)
 
 func cloudPolicyTests() {
-    let on = ManagedPolicy(settings: OrgSettings(), disableLANMode: false, appVersion: "0.3.1")
+    let on = ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: true), disableLANMode: false, appVersion: "0.3.1")
     check(on.lanAllowed && on.localPairingAllowed && !on.updateRequired, "policy: defaults allow LAN and pairing")
     let noLAN = ManagedPolicy(settings: OrgSettings(lanMode: false), disableLANMode: false, appVersion: "0.3.1")
     check(!noLAN.lanAllowed && !noLAN.localPairingAllowed, "policy: lan_mode false stops LAN (and so pairing)")
-    let noPair = ManagedPolicy(settings: OrgSettings(allowLocalPairing: false), disableLANMode: false, appVersion: "0.3.1")
+    let noPair = ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: false), disableLANMode: false, appVersion: "0.3.1")
     check(noPair.lanAllowed && !noPair.localPairingAllowed, "policy: allow_local_pairing false blocks only the pairing window")
-    check(!ManagedPolicy(settings: OrgSettings(), disableLANMode: true, appVersion: "0.3.1").lanAllowed
+    check(!ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: true), disableLANMode: true, appVersion: "0.3.1").lanAllowed
           && !ManagedPolicy(settings: nil, disableLANMode: true, appVersion: "0.3.1").lanAllowed,
           "policy: local DisableLANMode is stricter than the org, also unenrolled")
     check(ManagedPolicy(settings: nil, disableLANMode: false, appVersion: "0.3.1").lanAllowed, "policy: unmanaged = LAN as before")
+    // Fail closed (§6.7): a configuration profile names a cloud, its org's settings are unknown.
+    check(!ManagedPolicy(settings: nil, disableLANMode: false, appVersion: "0.3.1", managed: true).lanAllowed
+          && !ManagedPolicy(settings: nil, disableLANMode: false, appVersion: "0.3.1", managed: true).localPairingAllowed,
+          "policy: managed, settings unknown (no or deleted enrollment) -> LAN and pairing off")
+    let badURL = ManagedConfig.read(DictionarySource(["CloudURL": "ftp://g.example.com", "EnrollmentToken": "enr_x"]))
+    check(badURL.cloudURL == nil && badURL.cloudURLInvalid && badURL.lanForcedOff && badURL.isManagedByPolicy && !badURL.disableLANMode
+          && !ManagedPolicy(settings: nil, config: badURL, appVersion: "0.3.1").lanAllowed
+          && !ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: true), config: badURL, appVersion: "0.3.1").lanAllowed,
+          "policy: an invalid CloudURL keeps LAN off")
+    check(ManagedPolicy.lanOffReason(settings: nil, config: badURL, orgName: nil)?.contains("CloudURL") == true
+          && ManagedPolicy.lanOffReason(settings: nil, disableLANMode: false, orgName: "Example", managed: true)?.contains("Example") == true,
+          "policy: LAN-off reasons for an invalid CloudURL and unknown settings")
+    let userURL = ManagedConfig.read(DictionarySource(["CloudURL": "nope"], forced: []))
+    check(!userURL.cloudURLInvalid && !userURL.lanForcedOff, "policy: a CloudURL in ordinary preferences (not a profile) doesn't manage this Mac")
     check(ManagedPolicy(settings: OrgSettings(minAppVersion: "0.4.0"), disableLANMode: false, appVersion: "0.3.1").updateRequired
           && !ManagedPolicy(settings: OrgSettings(minAppVersion: "0.3.1"), disableLANMode: false, appVersion: "0.3.1").updateRequired
           && !ManagedPolicy(settings: OrgSettings(minAppVersion: "0.3"), disableLANMode: false, appVersion: "0.3.1").updateRequired,
           "policy: min_app_version")
+    check(AppVersion.isBelow("0.4.0", minimum: "latest") && AppVersion.isBelow("0.4.0", minimum: "1.x") && !AppVersion.isBelow("0.4.0", minimum: "V0.4.0")
+          && AppVersion.isBelow("0.4.0", minimum: "V0.4.1") && !AppVersion.isBelow("0.4.0", minimum: " ") && AppVersion.components("1..2") == nil,
+          "policy: an unreadable min_app_version can't be met (like Windows); V prefix and empty minimum accepted")
     check(AppVersion.compare("0.10.0", "0.9.9") == 1 && AppVersion.compare("1.0", "1.0.0") == 0 && AppVersion.compare("v0.3.1-beta", "0.3.2") == -1,
           "policy: version comparison is numeric")
     check(ManagedPolicy.lanOffReason(settings: OrgSettings(lanMode: false), disableLANMode: false, orgName: "Example") == "turned off by Example",
@@ -398,16 +426,36 @@ func permissionTests() {
           "permissions: viewer sends no input when view only")
     check(!ManagedPermissions.viewerMaySend(.clipboard(clip), toViewer) && ManagedPermissions.viewerMaySend(.clipboard(clip), toHost)
           && !ManagedPermissions.viewerMaySend(.file(offer), toViewer) && !ManagedPermissions.viewerMaySend(.audioEnable(true), toHost)
-          && !ManagedPermissions.viewerMaySend(.audioEnable(false), toHost) && ManagedPermissions.viewerMaySend(.audioEnable(false), .full),
-          "permissions: viewer send directions (no AudioEnable at all without audio, §6.7)")
+          && ManagedPermissions.viewerMaySend(.audioEnable(false), toHost) && ManagedPermissions.viewerMaySend(.audioEnable(false), .full),
+          "permissions: viewer send directions (AudioEnable(true) needs audio; turning it off is always fine, like Windows)")
     check(!ManagedPermissions.viewerAccepts(.clipboard(clip), toHost) && ManagedPermissions.viewerAccepts(.clipboard(clip), toViewer)
           && !ManagedPermissions.viewerAccepts(.audioFrame(seq: 1, captureTimeUs: 0, pcm: Data()), toHost)
-          && !ManagedPermissions.viewerAccepts(.file(offer), toHost) && ManagedPermissions.viewerAccepts(.pong(clientTimeUs: 1, hostTimeUs: 2), .none),
+          && !ManagedPermissions.viewerAccepts(.file(.offer(id: 0x8000_0001, totalBytes: 1, files: [])), toHost)
+          && ManagedPermissions.viewerAccepts(.pong(clientTimeUs: 1, hostTimeUs: 2), .none),
           "permissions: viewer receive directions")
+    // Transfer ids decide (same rule as Windows): every message of a forbidden transfer is refused
+    // either way; declines and cancels always go; view only applies before FileCaps.
+    let viewOnlyToHost = CloudPermissions(control: false, clipboard: .toHost, files: .toHost, audio: false)
+    check(!ManagedPermissions.viewerAccepts(.file(.caps(flags: 3, maxTotalBytes: 1, maxFiles: 1)), viewOnlyToHost)
+          && ManagedPermissions.viewerAccepts(.file(.caps(flags: 3, maxTotalBytes: 1, maxFiles: 1)), toHost)
+          && !ManagedPermissions.hostAccepts(.file(.caps(flags: 3, maxTotalBytes: 1, maxFiles: 1)), .full)
+          && !ManagedPermissions.viewerAccepts(.clipboardCaps(formats: 1, maxBytes: 1), viewOnlyToHost),
+          "permissions: view only applies before caps (FileCaps / ClipboardCaps refused when nothing is left)")
+    check(!ManagedPermissions.viewerAccepts(.file(.ack(id: 1, bytes: 1)), toViewer) && ManagedPermissions.viewerAccepts(.file(.ack(id: 1, bytes: 1)), toHost)
+          && ManagedPermissions.viewerAccepts(.file(.answer(id: 1, status: 3, detail: "")), toViewer)
+          && !ManagedPermissions.viewerAccepts(.file(.answer(id: 1, status: 0, detail: "")), toViewer)
+          && !ManagedPermissions.hostAccepts(.file(.chunk(id: 0x8000_0002, index: 0, offset: 0, data: Data())), toHost),
+          "permissions: file messages judged by the transfer id's host bit; declines always go")
+    check(ManagedPermissions.hostMaySend(.audioConfig(.off), toHost) && !ManagedPermissions.hostMaySend(.audioFrame(seq: 1, captureTimeUs: 0, pcm: Data()), toHost)
+          && !ManagedPermissions.hostMaySend(.clipboard(clip), toHost) && ManagedPermissions.hostMaySend(.clipboard(clip), toViewer),
+          "permissions: the host filters what it sends")
     let caps: CodecCaps = [.hevc420, .h264, .clipboard, .files, .audioPCM]
     check(ManagedPermissions.viewerCaps(caps, .none) == [.hevc420, .h264] && ManagedPermissions.viewerCaps(caps, .full) == caps
           && ManagedPermissions.viewerCaps(caps, CloudPermissions(control: false, clipboard: .toHost, files: .toViewer, audio: false)) == [.hevc420, .h264, .files],
           "permissions: viewer drops caps it may not use")
+    let privCaps: CodecCaps = [.hevc420, .clipboard, .clipboardPrivacy]
+    check(ManagedPermissions.viewerCaps(privCaps, .none) == [.hevc420] && ManagedPermissions.viewerCaps(privCaps, .full) == privCaps,
+          "permissions: clipboard privacy goes with clipboard")
     check(CloudPermissions.full.summary == "Full control · clipboard both ways · files both ways · audio" && CloudPermissions.none.summary == "View only",
           "permissions: summary text")
 }
@@ -448,6 +496,16 @@ func grantTests() {
     check(s.claim(sessionId: "ses_1", viewerKey: key, now: now) == nil && s.isLive("ses_2", now: now), "grants: bound to their own session")
     s.revoke("ses_2")
     check(!s.isLive("ses_2", now: now), "grants: revoked (session cancelled)")
+    // Monotonic expiry: moving the wall clock back doesn't extend a grant; at most 16 kept.
+    var up: TimeInterval = 1000
+    let m = GrantStore(uptime: { up })
+    m.add(grant(exp: 10), now: now)
+    up += 9
+    check(m.isLive("ses_1"), "grants: alive before the monotonic deadline")
+    up += 2
+    check(!m.isLive("ses_1"), "grants: expire on the monotonic clock (whatever the wall clock says)")
+    for i in 0..<20 { up += 0.001; m.add(grant("ses_\(i)"), now: now) }
+    check(m.count == GrantStore.maxGrants && !m.isLive("ses_0") && m.isLive("ses_19"), "grants: at most 16, oldest dropped")
 
     let j = #"{"session_id":"ses_9","viewer":{"device_id":"dev_v","name":"V\u0007","public_key":"\#(String(repeating: "07", count: 32))"},"user":{"id":"u","email":"e@x.com","name":"E"},"permissions":{"control":false},"approval":"none","relay_url":"wss://x/v1/relay/ses_9","ticket":"t","expires_at":"2099-01-01T00:00:00Z"}"#
     let o = try! JSONDecoder().decode(SessionOffer.self, from: Data(j.utf8))
@@ -508,6 +566,14 @@ func enrollmentStoreTests() throws {
     check(try viewer.load()?.validUserToken() == "gu_tok", "enrollment: viewer keeps its user token")
     e.userTokenExpires = CloudTime.format(Date().addingTimeInterval(-5))
     check(e.validUserToken() == nil, "enrollment: an expired user token is not used")
+    e.userTokenExpires = "soon"
+    check(e.validUserToken() == nil, "enrollment: a user token whose expiry can't be read is not used")
+    e.userTokenExpires = nil
+    check(e.validUserToken() == nil, "enrollment: a user token without an expiry is not used")
+    check(!CloudDevice.plausible(EnrollResponse(deviceId: "dev_1", deviceToken: "", org: .unknown))
+          && !CloudDevice.plausible(EnrollResponse(deviceId: "../x", deviceToken: "gd_tok", org: .unknown))
+          && CloudDevice.plausible(EnrollResponse(deviceId: "dev_1", deviceToken: "gd_tok", org: .unknown)),
+          "enroll: the answer is checked before it is saved")
     chmod(host.url.path, 0o644)
     _ = try host.load()
     let tightened = ((try FileManager.default.attributesOfItem(atPath: host.url.path))[.posixPermissions] as? NSNumber)?.intValue
@@ -582,7 +648,7 @@ func hubClientTests() {
     check(waitUntil { lock.withLock { sockets.count == 1 && sockets[0].started } }, "hub: connects on start")
     let s0 = lock.withLock { sockets[0] }
     s0.pushText(#"{"type":"hello","device_id":"dev_1","settings":{"lan_mode":false},"server_time":"2026-11-25T10:00:00Z"}"#)
-    check(waitUntil { lock.withLock { events.contains(.connected(deviceId: "dev_1", settings: OrgSettings(lanMode: false))) } }, "hub: hello -> connected with settings")
+    check(waitUntil { lock.withLock { events.contains(.connected(deviceId: "dev_1", settings: OrgSettingsUpdate(["lan_mode": .bool(false)]))) } }, "hub: hello -> connected with settings")
     s0.pushText(#"{"type":"ping","t":12345}"#)
     check(waitUntil { s0.sentTexts.contains(#"{"t":12345,"type":"pong"}"#) }, "hub: ping answered with pong (same t)")
     s0.pushText(#"{"type":"session_cancel","session_id":"ses_1","reason":"timeout"}"#)
@@ -590,9 +656,17 @@ func hubClientTests() {
     s0.pushText("not json")
     hub.send(.sessionAnswer(sessionId: "ses_1", accept: false, reason: "busy"))
     check(waitUntil { s0.sentTexts.contains(#"{"accept":false,"reason":"busy","session_id":"ses_1","type":"session_answer"}"#) }, "hub: malformed frame ignored; answers sent")
+    let sentOK = CheckBox(false)
+    hub.send(.sessionAnswer(sessionId: "ses_2", accept: true, reason: nil)) { ok in lock.withLock { sentOK.v = ok } }
+    check(waitUntil { lock.withLock { sentOK.v } }, "hub: a checked send reports a frame written to the hub")
     // Disconnect -> backoff 1 s, then 2 s while the reconnects fail.
     s0.fail(code: 1006)
     check(waitUntil { lock.withLock { delays == [1.0] } }, "hub: reconnect after 1 s")
+    let downSent = CheckBox<Bool?>(nil)
+    hub.send(.sessionAnswer(sessionId: "ses_3", accept: true, reason: nil)) { ok in lock.withLock { downSent.v = ok } }
+    check(waitUntil { lock.withLock { downSent.v == false } }, "hub: a checked send while disconnected reports false (the accept is withdrawn)")
+    // Grants expire on a clock that keeps counting while the Mac sleeps.
+    check(GrantStore.continuousSeconds() + 0.5 >= ProcessInfo.processInfo.systemUptime, "grants: continuous clock includes sleep (>= uptime)")
     lock.withLock { let w = pendingWork.removeFirst(); w() }
     check(waitUntil { lock.withLock { sockets.count == 2 } }, "hub: reconnected")
     lock.withLock { sockets[1] }.fail(status: 502)
@@ -607,9 +681,9 @@ func hubClientTests() {
     lock.withLock { let w = pendingWork.removeFirst(); w() }
     check(waitUntil { lock.withLock { sockets.count == 4 } }, "hub: reconnect 3")
     lock.withLock { sockets[3] }.fail(status: 401)
-    check(waitUntil { lock.withLock { events.last == .revoked(reason: "unauthorized") } }, "hub: 401 on the upgrade = revoked")
-    usleep(50_000)
-    check(lock.withLock { delays.count == 3 && sockets.count == 4 }, "hub: no reconnect after 401")
+    check(waitUntil { lock.withLock { events.contains(.unauthorized) && !events.contains { if case .revoked = $0 { return true }; return false } } },
+          "hub: 401 on the upgrade = unauthorized (to be confirmed), not revoked")
+    check(waitUntil { lock.withLock { delays.count == 4 } }, "hub: a bare 401 is retried with backoff")
 
     // A revoked frame stops the client too.
     var ev2: [HubEvent] = []
@@ -650,6 +724,19 @@ func auditTests() {
     check(evs[0].detail == .object(["direction": .string("to_host"), "kind": .string("text"), "bytes": .int(42)]), "audit: clipboard detail (never contents)")
     check(evs[1].detail["names"] == nil && evs[1].detail["count"] == .int(2), "audit: audit_file_names false -> counts and sizes only")
     check(evs[2].detail == .object(["by": .string("host_user")]), "audit: session.local_end by host_user")
+
+    // Quitting: drain sends every batch, bounded.
+    var batches = 0
+    let d = AuditReporter(delay: 60) { _ in lock.withLock { batches += 1 } }
+    for i in 0..<250 { d.clipboard(sessionId: "ses_1", toHost: true, image: false, bytes: i) }
+    check(d.drain(timeout: 5) && d.queuedCount == 0 && lock.withLock { batches } == 3, "audit: drain on quit sends all 3 batches")
+    let failing = AuditReporter(delay: 60) { _ in throw CloudError.transport("offline") }
+    failing.localEnd(sessionId: "ses_1", byHostUser: true)
+    check(!failing.drain(timeout: 5) && failing.queuedCount == 1, "audit: drain gives up after a failed attempt (no spin)")
+    let hanging = AuditReporter(delay: 60) { _ in try await Task.sleep(nanoseconds: 5_000_000_000) }
+    hanging.localEnd(sessionId: "ses_1", byHostUser: true)
+    let t0 = Date()
+    check(!hanging.drain(timeout: 0.3) && Date().timeIntervalSince(t0) < 2, "audit: drain is bounded by its timeout")
 }
 
 // MARK: Relay bridge (§6.5–6.6)
@@ -769,7 +856,7 @@ func cloudDeviceTests() throws {
             lock.withLock { enrollBodies.append(String(decoding: r.httpBody ?? Data(), as: UTF8.self)) }
             return (201, #"{"device_id":"dev_h1","device_token":"gd_tok","org":{"id":"org_1","slug":"ex","name":"Example"},"settings":{"lan_mode":true}}"#)
         case ("GET", "/v1/device"):
-            return (200, #"{"device_id":"dev_h1","kind":"host","name":"Front Desk","tags":[],"org":{"id":"org_1","slug":"ex","name":"Example Corp"},"settings":{"lan_mode":false,"allow_local_pairing":false}}"#)
+            return (200, #"{"device_id":"dev_h1","kind":"host","name":"Front Desk","tags":[],"org":{"id":"org_1","slug":"ex","name":"Example Corp"},"settings":{"lan_mode":true,"allow_local_pairing":true}}"#)
         case ("POST", "/v1/device/heartbeat"): return (204, "")
         default: return (404, "")
         }
@@ -783,7 +870,7 @@ func cloudDeviceTests() throws {
     var offers: [SessionOffer] = []
     dev.onRevoked = { r in lock.withLock { revokedReason = r } }
     dev.onHubEvent = { e in if case let .offer(o) = e { lock.withLock { offers.append(o) } } }
-    check(dev.status.policy.lanAllowed && dev.status.state == .unmanaged, "device: nothing known before start")
+    check(!dev.status.policy.lanAllowed && dev.status.state == .unmanaged, "device: nothing known before start (managed: LAN off until the org's settings arrive)")
     dev.start()
     check(waitUntil { lock.withLock { socks.count == 1 } }, "device: enrolls, then connects to the hub")
     let body = lock.withLock { enrollBodies.first } ?? ""
@@ -793,10 +880,10 @@ func cloudDeviceTests() throws {
     check((try? store.load())?.deviceToken == "gd_tok", "device: enrollment stored")
     let hubReq = lock.withLock { socks[0].request }
     check(hubReq?.value(forHTTPHeaderField: "Authorization") == "Bearer gd_tok", "device: hub upgrade with the new device token")
-    lock.withLock { socks[0] }.pushText(#"{"type":"hello","device_id":"dev_h1","settings":{"lan_mode":true}}"#)
+    lock.withLock { socks[0] }.pushText(#"{"type":"hello","device_id":"dev_h1","settings":{"lan_mode":false,"allow_local_pairing":true}}"#)
     check(waitUntil { dev.queue.sync { dev.status.state == .enrolled(connected: true) } }, "device: hub hello -> enrolled, connected")
     check(waitUntil { dev.queue.sync { dev.status.orgName == "Example Corp" && !dev.status.policy.lanAllowed && !dev.status.policy.localPairingAllowed } },
-          "device: GET /v1/device refreshes names and settings (lan_mode false applies)")
+          "device: GET /v1/device refreshes names; the hello's lan_mode false applies (the device answer's settings aren't read)")
     check(waitUntil { (try? store.load())?.settings?.lanMode == false }, "device: org settings cached in the enrollment")
     // The cached settings apply at the next launch before any network.
     let relaunch = CloudDevice(kind: .host, publicKey: key, store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
@@ -819,3 +906,5 @@ func cloudDeviceTests() throws {
     unmanaged.start()
     check(waitUntil { unmanaged.queue.sync { unmanaged.status.state == .unmanaged } } && unmanaged.status.policy.lanAllowed, "device: no CloudURL = unmanaged")
 }
+
+final class CheckBox<T>: @unchecked Sendable { var v: T; init(_ v: T) { self.v = v } }

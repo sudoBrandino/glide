@@ -125,6 +125,16 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
     );
     let service = Service::start(cfg, |n| {
         let Some(ctx) = CTX.get() else { return };
+        // Audited now, for the session the transfer belongs to (not whichever runs when the UI
+        // thread gets to the notice).
+        match &n {
+            Notice::Received { files, bytes, items, .. } => {
+                let names: Vec<String> = items.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+                super::managed::audit(|q, sid| q.files(sid, false, *files, *bytes, &names));
+            }
+            Notice::Sent { files, bytes, names } => super::managed::audit(|q, sid| q.files(sid, true, *files, *bytes, names)),
+            _ => {}
+        }
         ctx.notices.lock().unwrap().push_back(n);
         unsafe {
             let _ = PostMessageW(Some(HWND(ctx.hwnd.load(Ordering::Relaxed) as *mut _)), WM_APP_FILES, WPARAM(0), LPARAM(0));
@@ -363,8 +373,6 @@ pub fn take_notices() -> Vec<Shown> {
         .into_iter()
         .filter_map(|n| match n {
             Notice::Received { files, bytes, dir, items } => {
-                let names: Vec<String> = items.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
-                super::managed::audit(|q, sid| q.files(sid, false, files, bytes, &names));
                 let where_ = dir.display().to_string();
                 *c.last_received.lock().unwrap() = Some((dir, items));
                 Some(Shown {
@@ -372,9 +380,7 @@ pub fn take_notices() -> Vec<Shown> {
                     balloon: Some((format!("Received {} from the Mac", count_files(files)), format!("Saved to {where_}. Click to show in Explorer."))),
                 })
             }
-            Notice::Sent { files, bytes, names } => {
-                // The names travel with their own transfer (several can be queued).
-                super::managed::audit(|q, sid| q.files(sid, true, files, bytes, &names));
+            Notice::Sent { files, bytes, .. } => {
                 Some(Shown { toast: format!("Sent {} ({}) to the Mac", count_files(files), human_bytes(bytes)), balloon: None })
             }
             Notice::Started { .. } => None, // the progress line takes over

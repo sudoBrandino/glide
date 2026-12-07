@@ -3715,12 +3715,8 @@ fn run_managed(
     };
     let hello = match hello_for(&connector.hello, shared) {
         ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name } => {
-            // Clipboard privacy (bit 16) means nothing without clipboard (bit 8); filter_caps
-            // (cloud code) only clears bit 8, so drop bit 16 with it here.
-            let mut codec_caps = permissions.filter_caps(codec_caps);
-            if codec_caps & crate::protocol::CAP_CLIPBOARD == 0 {
-                codec_caps &= !crate::protocol::CAP_CLIPBOARD_PRIVACY;
-            }
+            // Clipboard privacy (bit 16) is dropped with clipboard (bit 8) in filter_caps.
+            let codec_caps = permissions.filter_caps(codec_caps);
             ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name }
         }
         other => other,

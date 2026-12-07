@@ -86,6 +86,8 @@ final class Session: @unchecked Sendable {
     /// LAN mode is on (org policy). A LAN connection is refused while it is off (backstop to the
     /// server's admission check).
     var lanAllowed: () -> Bool = { true }
+    /// A managed session is active or reserved: a LAN viewer is answered busy (ENTERPRISE.md §6.7).
+    var managedBusy: () -> Bool = { false }
     /// The live grants (ManagedHost's store).
     var grants = GrantStore()
     /// Client audit events of a managed session (§9).
@@ -273,6 +275,9 @@ final class Session: @unchecked Sendable {
             clientName = g.user.label
             log("session \(id): managed session \(g.sessionId): \(g.user.logLabel) on “\(g.viewerName)” (\(fp)); \(g.permissions.summary)")
             phase = .awaitHello
+        case .paired where managedBusy():
+            log("session \(id): “\(name)” (\(fp)) answered busy: a managed session is running")
+            refuseBusy()
         case .paired:
             phase = .awaitHello
         case .pair:
@@ -360,6 +365,22 @@ final class Session: @unchecked Sendable {
         }
     }
 
+    /// A paired LAN viewer while a managed session is active or reserved: AuthResult busy, closed
+    /// once flushed, not charged to the rate limiter (it did nothing wrong). Also usable from
+    /// `onAuthenticated` (the session then never starts streaming).
+    /// Kept separate from `reject(.busy, charge: false)`: it must also work after `.streaming`
+    /// (from `onAuthenticated`) and never release the pairing window.
+    func refuseBusy() {
+        let run = { [self] in
+            guard phase != .rejected, !ended else { return }
+            phase = .rejected
+            channel.send(HostMessage.authResult(.busy).encoded) { [weak self] _ in
+                self?.channel.queue.async { self?.end() }
+            }
+        }
+        if DispatchQueue.getSpecific(key: Session.queueKey) == id { run() } else { channel.queue.async(execute: run) }
+    }
+
     /// Sends AuthResult(code), closes once it is flushed, and counts the failure (`charge`).
     private func reject(_ code: AuthCode, charge: Bool = true) {
         let pc = PairingController.shared
@@ -425,7 +446,12 @@ final class Session: @unchecked Sendable {
         onEnd?(self)
     }
 
-    func send(_ m: HostMessage) { channel.send(m.encoded) }
+    /// Everything permission-bound (clipboard, files, audio) goes through here: a managed session's
+    /// grant filters what this host sends (ENTERPRISE.md §6.3), whatever the features decided.
+    func send(_ m: HostMessage) {
+        if let p = permissions, !ManagedPermissions.hostMaySend(m, p) { return }
+        channel.send(m.encoded)
+    }
 
     /// Menu "Send Files to Viewer…". False if this viewer can't take files.
     func sendFiles(_ urls: [URL]) -> Bool {
@@ -439,7 +465,9 @@ final class Session: @unchecked Sendable {
     // MARK: Messages
 
     private func handle(_ d: Data) {
-        guard !ended else { return }
+        // Refused (busy, paused) or over: nothing more from this viewer is acted on, even after
+        // authentication (a refusal from onAuthenticated comes after `authed = true`).
+        if ended || phase == .rejected { return }
         let msg: ClientMessage
         do { msg = try ClientMessage.decode(d) } catch {
             log("session \(id): bad message: \(error)")
@@ -480,7 +508,7 @@ final class Session: @unchecked Sendable {
                 return
             }
             onAuthenticated?(self)
-            if ended { return }  // rejected by the server (e.g. paused)
+            if ended || phase == .rejected { return }  // rejected by the server (paused, busy)
             HostStatus.shared.sessionAuthed(id: id, name: name, endpoint: channel.connection.endpoint, viewW: viewW, viewH: viewH)
             if let g = grant { HostStatus.shared.managedSession(id: id, grant: g) }
             Power.wakeDisplay()
@@ -514,7 +542,10 @@ final class Session: @unchecked Sendable {
                 fc.receive = fc.receive && filesRecv
                 let f = SessionFiles(sessionId: id, viewerName: name, config: fc,
                                      capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive), allowSend: filesSend,
-                                     send: { m, onSent in ch.send(HostMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } }) },
+                                     send: { m, onSent in
+                                         if let p = perms, !ManagedPermissions.hostMaySend(.file(m), p) { onSent?(); return }
+                                         ch.send(HostMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } })
+                                     },
                                      backlog: { ch.bytesInFlight })
                 if let g = grant, let audit {
                     f.onAudit = { sent, count, bytes, names in audit.files(sent: sent, sessionId: g.sessionId, count: count, bytes: bytes, names: names) }

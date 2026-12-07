@@ -41,9 +41,44 @@ const FORMAT_CHARS: &[(u32, u32)] = &[
 ];
 
 /// Other invisible characters that can disguise text: the line and paragraph separators
-/// (`Zl`/`Zp`, U+2028/2029), the whole tag block (U+E0000–E007F), and variation selectors
-/// (U+FE00–FE0F, U+E0100–E01EF, and the Mongolian free variation selectors U+180B–180F).
-const INVISIBLE_CHARS: &[(u32, u32)] = &[(0x180B, 0x180F), (0x2028, 0x2029), (0xFE00, 0xFE0F), (0xE0000, 0xE007F), (0xE0100, 0xE01EF)];
+/// (`Zl`/`Zp`, U+2028/2029), the whole tag block (U+E0000–E007F), variation selectors
+/// (U+FE00–FE0F, U+E0100–E01EF, and the Mongolian free variation selectors U+180B–180F), and
+/// letters that render blank (combining grapheme joiner U+034F, Hangul fillers U+115F/1160,
+/// U+3164, U+FFA0, braille blank U+2800, object replacement U+FFFC), so a visually empty name
+/// still falls back to a placeholder. Same set as `CloudText.swift`.
+const INVISIBLE_CHARS: &[(u32, u32)] = &[
+    (0x034F, 0x034F),
+    (0x115F, 0x1160),
+    (0x180B, 0x180F),
+    (0x2028, 0x2029),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFFA0, 0xFFA0),
+    (0xFFFC, 0xFFFC),
+    (0xE0000, 0xE007F),
+    (0xE0100, 0xE01EF),
+];
+
+/// Combining marks kept after one base character (the Mac's `CloudText.maxMarks`): the length
+/// caps count characters, so a stack of marks ("zalgo") would make a short name very tall.
+pub const MAX_MARKS: usize = 4;
+
+/// The combining-mark blocks (diacritical marks and their extensions, Cyrillic, Hebrew and
+/// Arabic marks, marks for symbols, half marks): what stacked-mark text uses.
+const COMBINING_MARKS: &[(u32, u32)] = &[
+    (0x0300, 0x036F),
+    (0x0483, 0x0489),
+    (0x0591, 0x05BD),
+    (0x05BF, 0x05C7),
+    (0x0610, 0x061A),
+    (0x064B, 0x065F),
+    (0x06D6, 0x06ED),
+    (0x1AB0, 0x1AFF),
+    (0x1DC0, 0x1DFF),
+    (0x20D0, 0x20FF),
+    (0xFE20, 0xFE2F),
+];
 
 fn in_ranges(c: char, ranges: &[(u32, u32)]) -> bool {
     let c = c as u32;
@@ -58,11 +93,21 @@ pub fn unsafe_display_char(c: char) -> bool {
 }
 
 /// `s` without the characters of `unsafe_display_char`, with each run of whitespace collapsed to
-/// one space, trimmed. Every display string from the cloud goes through this.
+/// one space, trimmed, and at most `MAX_MARKS` combining marks after each character. Every
+/// display string from the cloud goes through this.
 pub fn clean_display(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = false;
+    let mut marks = 0;
     for c in s.chars().filter(|&c| !unsafe_display_char(c)) {
+        if in_ranges(c, COMBINING_MARKS) {
+            marks += 1;
+            if marks > MAX_MARKS {
+                continue;
+            }
+        } else {
+            marks = 0;
+        }
         if c.is_whitespace() {
             space = !out.is_empty();
         } else {
@@ -120,9 +165,29 @@ fn de_display<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(d)?.map(|s| clean_display(&s)).unwrap_or_default())
 }
 
-/// serde: a list of display strings (tags), cleaned; `null` reads as empty.
+/// Org, device and host names and tags are capped at this many characters (like the Mac).
+pub const NAME_MAX: usize = 64;
+
+/// serde: a name (org, device, host, viewer), cleaned and capped at `NAME_MAX`.
+fn de_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(truncate_display(&de_display(d)?, NAME_MAX))
+}
+
+/// serde: an error message from the cloud, cleaned and capped at 200 (like the Mac).
+fn de_message<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(truncate_display(&de_display(d)?, 200))
+}
+
+/// serde: a list of display strings (tags), cleaned, each capped at `NAME_MAX`, at most 32;
+/// `null` reads as empty.
 fn de_display_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default().iter().map(|s| clean_display(s)).filter(|s| !s.is_empty()).collect())
+    Ok(Option::<Vec<String>>::deserialize(d)?
+        .unwrap_or_default()
+        .iter()
+        .map(|s| truncate_display(&clean_display(s), NAME_MAX))
+        .filter(|s| !s.is_empty())
+        .take(32)
+        .collect())
 }
 
 // ------------------------------------------------------------------ errors
@@ -137,13 +202,15 @@ pub struct ErrorEnvelope {
 #[serde(default)]
 pub struct ErrorBody {
     pub code: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_message")]
     pub message: String,
 }
 
 // ------------------------------------------------------------------ settings (§7)
 
-/// Effective org settings for a device.
+/// Effective org settings for a device. A key the cloud leaves out takes its §7 default, except
+/// `lan_mode` and `allow_local_pairing`: those stay off until the org says otherwise (fail closed,
+/// docs/ENTERPRISE.md §6.7). `Default` is that base, used only when nothing is known yet.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
@@ -160,8 +227,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            lan_mode: true,
-            allow_local_pairing: true,
+            lan_mode: false,
+            allow_local_pairing: false,
             owner_access: true,
             user_session_hours: 12,
             session_max_minutes: 480,
@@ -169,6 +236,27 @@ impl Default for Settings {
             audit_retention_days: 365,
             min_app_version: None,
         }
+    }
+}
+
+/// Settings as the cloud sends them (`hello`, a hub `settings` frame, the `/v1/enroll` answer):
+/// the keys it carries replace the current ones; a key it leaves out keeps its current value
+/// (never the permissive §7 default: a partial or empty object must not turn LAN mode back on).
+/// With nothing known yet, `Settings::default()` is the base (LAN mode and LAN pairing off).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(transparent)]
+pub struct SettingsUpdate(pub serde_json::Map<String, serde_json::Value>);
+
+impl SettingsUpdate {
+    /// The update over `base`; an error when a key has the wrong type (the frame is ignored).
+    pub fn apply(&self, base: Option<&Settings>) -> Result<Settings, serde_json::Error> {
+        let mut v = serde_json::to_value(base.cloned().unwrap_or_default())?;
+        if let serde_json::Value::Object(m) = &mut v {
+            for (k, x) in &self.0 {
+                m.insert(k.clone(), x.clone());
+            }
+        }
+        serde_json::from_value(v)
     }
 }
 
@@ -230,9 +318,9 @@ pub struct Permissions {
 #[serde(default)]
 pub struct Org {
     pub id: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub slug: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub name: String,
 }
 
@@ -254,13 +342,19 @@ impl User {
     /// `LABEL_PART_MAX` characters (the name at its end, the email in its local part, so the
     /// domain shown is always the real one: `truncate_email`).
     pub fn label(&self) -> String {
-        let (n, e) = (truncate_display(&clean_display(&self.name), LABEL_PART_MAX), truncate_email(&clean_display(&self.email), LABEL_PART_MAX));
+        let (n, e) = self.parts(LABEL_PART_MAX, LABEL_PART_MAX);
         match (n.is_empty(), e.is_empty()) {
             (false, false) if n != e => format!("{n} ({e})"),
             (false, _) => n,
             (true, false) => e,
             (true, true) => "an organization user".into(),
         }
+    }
+
+    /// The cleaned name and email, capped at `name_max` / `email_max` characters (the email
+    /// keeps its whole domain, `truncate_email`). Either may be empty.
+    pub fn parts(&self, name_max: usize, email_max: usize) -> (String, String) {
+        (truncate_display(&clean_display(&self.name), name_max), truncate_email(&clean_display(&self.email), email_max))
     }
 
     /// For local log files: the name and the user id, never the email address (the cloud's audit
@@ -297,28 +391,29 @@ pub struct EnrollRequest {
     pub tags: Option<Vec<String>>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct EnrollResponse {
     pub device_id: String,
     pub device_token: String,
     #[serde(default)]
     pub org: Org,
+    /// Applied over what is known (nothing, for a first enrollment): see `SettingsUpdate`.
     #[serde(default)]
-    pub settings: Settings,
+    pub settings: SettingsUpdate,
 }
 
-/// `GET /v1/device`.
+/// `GET /v1/device`. Its `settings` are not read: the hub's `hello` and `settings` frames are the
+/// source (§6.7), so an answer racing a newer frame can't roll the settings back.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct DeviceInfo {
     pub device_id: String,
     pub kind: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub name: String,
     #[serde(deserialize_with = "de_display_list")]
     pub tags: Vec<String>,
     pub org: Org,
-    pub settings: Settings,
 }
 
 /// `POST /v1/device/heartbeat`.
@@ -404,7 +499,7 @@ pub struct MeResponse {
 #[serde(default)]
 pub struct HostEntry {
     pub id: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub name: String,
     pub platform: String,
     #[serde(deserialize_with = "de_display_list")]
@@ -434,7 +529,7 @@ pub struct SessionRequest {
 #[serde(default)]
 pub struct SessionHost {
     pub id: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub name: String,
     #[serde(deserialize_with = "de_string")]
     pub public_key: String,
@@ -483,7 +578,7 @@ fn de_or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(d: D)
 #[serde(default)]
 pub struct OfferViewer {
     pub device_id: String,
-    #[serde(deserialize_with = "de_display")]
+    #[serde(deserialize_with = "de_name")]
     pub name: String,
     #[serde(deserialize_with = "de_string")]
     pub public_key: String,
@@ -543,8 +638,9 @@ pub enum ServerFrame {
     Hello {
         #[serde(default)]
         device_id: String,
+        /// Applied over the current settings, like a `settings` frame.
         #[serde(default)]
-        settings: Settings,
+        settings: SettingsUpdate,
         #[serde(default)]
         server_time: String,
     },
@@ -555,7 +651,7 @@ pub enum ServerFrame {
         reason: String,
     },
     Settings {
-        settings: Settings,
+        settings: SettingsUpdate,
     },
     Revoked {
         #[serde(default, deserialize_with = "de_display")]
@@ -693,9 +789,10 @@ mod tests {
   "audit_retention_days": 365,
   "min_app_version": null
 }"#);
-        assert_eq!(s, Settings::default());
-        let s: Settings = serde_json::from_str(r#"{"lan_mode":false,"min_app_version":"0.4.0","extra":1}"#).unwrap();
-        assert!(!s.lan_mode && s.allow_local_pairing);
+        assert_eq!(s, Settings { lan_mode: true, allow_local_pairing: true, ..Settings::default() });
+        let s: Settings = serde_json::from_str(r#"{"lan_mode":true,"min_app_version":"0.4.0","extra":1}"#).unwrap();
+        assert!(s.lan_mode && !s.allow_local_pairing, "a key left out: LAN pairing stays off");
+        assert_eq!((s.owner_access, s.user_session_hours), (true, 12), "other keys: the §7 defaults");
         assert_eq!(s.min_app_version.as_deref(), Some("0.4.0"));
     }
 
@@ -717,7 +814,29 @@ mod tests {
             json!({"enrollment_token":"enr_tok","kind":"host","public_key":"ab".repeat(32),"name":"GAMING-PC","platform":"windows","os_version":"10.0.26100","app_version":"0.3.1"})
         );
         let r: EnrollResponse = rt(r#"{"device_id":"dev_01","device_token":"gd_x","org":{"id":"org_1","slug":"acme","name":"Acme"},"settings":{"lan_mode":false}}"#);
-        assert_eq!((r.org.slug.as_str(), r.settings.lan_mode, r.settings.user_session_hours), ("acme", false, 12));
+        let st = r.settings.apply(None).unwrap();
+        assert_eq!((r.org.slug.as_str(), st.lan_mode, st.user_session_hours), ("acme", false, 12));
+    }
+
+    #[test]
+    fn missing_settings_fail_closed() {
+        // No `settings`, or an empty object, with nothing known: LAN mode and pairing stay off.
+        let r: EnrollResponse = rt(r#"{"device_id":"dev_01","device_token":"gd_x"}"#);
+        let st = r.settings.apply(None).unwrap();
+        assert!(!st.lan_mode && !st.allow_local_pairing);
+        let f: ServerFrame = serde_json::from_str(r#"{"type":"hello","device_id":"dev_1"}"#).unwrap();
+        let ServerFrame::Hello { settings: u, .. } = f else { panic!() };
+        let st = u.apply(None).unwrap();
+        assert!(!st.lan_mode && !st.allow_local_pairing);
+        // A partial hello over known settings: only the keys it carries change.
+        let cur = Settings { lan_mode: true, allow_local_pairing: true, min_app_version: Some("0.4.0".into()), ..Settings::default() };
+        let f: ServerFrame = serde_json::from_str(r#"{"type":"hello","settings":{"allow_local_pairing":false}}"#).unwrap();
+        let ServerFrame::Hello { settings: u, .. } = f else { panic!() };
+        let st = u.apply(Some(&cur)).unwrap();
+        assert!(st.lan_mode && !st.allow_local_pairing);
+        assert_eq!(st.min_app_version.as_deref(), Some("0.4.0"));
+        // A hello without settings keeps what is known.
+        assert_eq!(SettingsUpdate::default().apply(Some(&cur)).unwrap(), cur);
     }
 
     #[test]
@@ -754,7 +873,7 @@ mod tests {
     #[test]
     fn hub_frames() {
         let f: ServerFrame = serde_json::from_str(r#"{"type":"hello","device_id":"dev_1","settings":{"lan_mode":false},"server_time":"2026-11-25T10:00:00Z"}"#).unwrap();
-        assert!(matches!(f, ServerFrame::Hello { ref settings, .. } if !settings.lan_mode));
+        assert!(matches!(f, ServerFrame::Hello { ref settings, .. } if !settings.apply(None).unwrap().lan_mode));
         let f: ServerFrame = serde_json::from_str(
             r#"{"type":"session_offer","session_id":"ses_1","viewer":{"device_id":"dev_v","name":"PC","public_key":"aa"},"user":{"id":"usr_1","email":"a@example.com","name":"A"},"permissions":{"control":true,"clipboard":"both","files":"both","audio":true},"approval":"required","relay_url":"wss://c/v1/relay/ses_1","ticket":"t.s","expires_at":"2026-11-25T10:02:00Z"}"#,
         )
@@ -769,7 +888,19 @@ mod tests {
         let f: ServerFrame = serde_json::from_str(r#"{"type":"session_cancel","session_id":"ses_1","reason":"timeout"}"#).unwrap();
         assert_eq!(f, ServerFrame::SessionCancel { session_id: "ses_1".into(), reason: "timeout".into() });
         let f: ServerFrame = serde_json::from_str(r#"{"type":"settings","settings":{"allow_local_pairing":false}}"#).unwrap();
-        assert!(matches!(f, ServerFrame::Settings { ref settings } if !settings.allow_local_pairing));
+        match f {
+            ServerFrame::Settings { settings: u } => {
+                let s = u.apply(None).unwrap();
+                assert!(!s.allow_local_pairing && !s.lan_mode, "nothing known: LAN mode stays off (§6.7)");
+                // A partial frame keeps the keys it leaves out (never the permissive defaults).
+                let cur = Settings { lan_mode: false, min_app_version: Some("0.4.0".into()), ..Settings::default() };
+                let s = u.apply(Some(&cur)).unwrap();
+                assert!(!s.lan_mode && !s.allow_local_pairing && s.min_app_version.as_deref() == Some("0.4.0"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let f: ServerFrame = serde_json::from_str(r#"{"type":"settings","settings":{"lan_mode":"yes"}}"#).unwrap();
+        assert!(matches!(f, ServerFrame::Settings { settings: ref u } if u.apply(None).is_err()), "wrong type: frame ignored");
         let f: ServerFrame = serde_json::from_str(r#"{"type":"revoked","reason":"admin"}"#).unwrap();
         assert_eq!(f, ServerFrame::Revoked { reason: "admin".into() });
         let f: ServerFrame = serde_json::from_str(r#"{"type":"ping","t":1732530000000}"#).unwrap();
@@ -855,6 +986,9 @@ mod tests {
         assert_eq!(clean_display("a\u{2066}b\u{2067}c\u{2068}d\u{2069}e\u{200E}f\u{200F}g\u{061C}h"), "abcdefgh");
         assert_eq!(clean_display("x\u{0}\u{7}\n\r\t\u{1b}[31my\u{7f}\u{85}\u{9b}z"), "x[31myz");
         assert_eq!(clean_display("Zoë 日本 😀"), "Zoë 日本 😀", "ordinary text is kept");
+        let zalgo = format!("a{}b\u{0301}c", "\u{0301}\u{0489}\u{1DC0}".repeat(5));
+        assert_eq!(clean_display(&zalgo), format!("a{}b\u{0301}c", "\u{0301}\u{0489}\u{1DC0}\u{0301}"), "at most 4 marks per character");
+        assert_eq!(clean_display("e\u{0301}\u{0301}\u{0301}\u{0301}"), "e\u{0301}\u{0301}\u{0301}\u{0301}");
         for c in ['\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{200E}', '\u{200F}', '\u{0}', '\u{1f}', '\u{80}', '\u{9f}'] {
             assert!(unsafe_display_char(c), "{:04x}", c as u32);
         }
@@ -866,9 +1000,14 @@ mod tests {
         ] {
             assert!(unsafe_display_char(c), "{:04x}", c as u32);
         }
-        for c in ['a', ' ', 'é', '日', '😀', '\u{2065}', '\u{FE10}', '\u{E0080}', '\u{E01F0}', '\u{2027}', '\u{202F}', '\u{FFFC}'] {
+        for c in ['a', ' ', 'é', '日', '😀', '\u{2065}', '\u{FE10}', '\u{E0080}', '\u{E01F0}', '\u{2027}', '\u{202F}', '\u{FFFD}'] {
             assert!(!unsafe_display_char(c), "{:04x}", c as u32);
         }
+        // Letters that render blank: a visually empty name falls back to a placeholder.
+        for c in ['\u{34F}', '\u{115F}', '\u{1160}', '\u{2800}', '\u{3164}', '\u{FFA0}', '\u{FFFC}'] {
+            assert!(unsafe_display_char(c), "{:04x}", c as u32);
+        }
+        assert_eq!(clean_display("\u{3164}\u{2800}\u{FFA0}"), "");
         assert_eq!(clean_display("pay\u{200B}pal\u{FEFF}.com\u{AD}"), "paypal.com");
         assert_eq!(clean_display("ad\u{E0061}\u{E0064}min\u{FE0F}\u{E0100}"), "admin", "tags and variation selectors");
         assert_eq!(clean_display("Ada\u{2028}\u{2029}Lovelace"), "AdaLovelace", "separators are removed");
@@ -926,5 +1065,18 @@ mod tests {
         assert_eq!(e.error.message, "bad[0m");
         let f: ServerFrame = serde_json::from_str("{\"type\":\"revoked\",\"reason\":\"gone\\u202e\"}").unwrap();
         assert_eq!(f, ServerFrame::Revoked { reason: "gone".into() });
+    }
+
+    #[test]
+    fn names_tags_and_messages_are_capped_like_the_mac() {
+        let long = "n".repeat(100);
+        let tags: Vec<String> = (0..40).map(|i| format!("t{i}")).collect();
+        let h: HostEntry = serde_json::from_value(json!({"id":"dev_h","name": long, "tags": tags})).unwrap();
+        assert_eq!(h.name.chars().count(), NAME_MAX);
+        assert_eq!(h.tags.len(), 32);
+        let e: ErrorEnvelope = serde_json::from_value(json!({"error":{"code":"x","message":"m".repeat(300)}})).unwrap();
+        assert_eq!(e.error.message.chars().count(), 200);
+        let o: Org = serde_json::from_value(json!({"id":"org_1","name": long})).unwrap();
+        assert_eq!(o.name.chars().count(), NAME_MAX);
     }
 }

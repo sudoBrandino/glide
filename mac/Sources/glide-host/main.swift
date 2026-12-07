@@ -150,8 +150,15 @@ if args.contains("--version") || args.contains("-V") { print(GlideVersion.banner
 if args.contains("--tailscale-status") {
     // LAN mode off (DisableLANMode, or the org's cached settings) turns Tailscale off too.
     let mc = ManagedConfig.read()
-    let cached = mc.cloudURL == nil ? nil : (try? EnrollmentStore.file(for: .host, in: HostConfig.dir).load())??.settings
-    if ManagedPolicy(settings: cached, disableLANMode: mc.disableLANMode, appVersion: GlideVersion.version).lanAllowed {
+    // Only settings recorded for this CloudURL count (like CloudDevice): an enrollment or a
+    // revocation record from another cloud leaves them unknown (LAN off, fail closed).
+    let cached: OrgSettings? = mc.cloudURL.flatMap { url in
+        let store = EnrollmentStore.file(for: .host, in: HostConfig.dir)
+        if let e = (try? store.load()) ?? nil, e.isFor(url) { return e.settings }
+        if let r = store.loadRevoked(), r.isFor(url) { return r.settings }
+        return nil
+    }
+    if ManagedPolicy(settings: cached, config: mc, appVersion: GlideVersion.version).lanAllowed {
         print(Tailscale.formatStatusReport(probe: Tailscale.probe(allowUserPaths: true), preferOS: .windows), terminator: "")
     } else {
         print("LAN connections are turned off by policy, and Tailscale connections with them.")
@@ -828,6 +835,7 @@ final class Server: @unchecked Sendable {
             return
         }
         s.lanAllowed = { [weak self] in self?.isLANAllowed ?? false }
+        s.managedBusy = { [weak self] in self?.sessions.managedBusy ?? false }
         // A paused host still answers the handshake preamble (status 2) so the viewer can say why.
         s.isPaused = { [weak self] in
             guard let self else { return true }
@@ -865,8 +873,15 @@ final class Server: @unchecked Sendable {
             if !LANGate.admits(relaySessionId: s.relaySessionId, lanAllowed: self.isLANAllowed) {
                 log("server: LAN mode is off; closing LAN session \(s.id)"); s.end(); return
             }
-            // Only now may the new viewer replace the active one.
-            let r = self.sessions.authenticated(s)
+            // Only now may the new viewer replace the active one, and never across managed and LAN
+            // sessions (ENTERPRISE.md §6.7): a managed session is never replaced by a LAN viewer,
+            // and never replaces a LAN session.
+            let r = self.sessions.authenticated(s, managed: s.relaySessionId != nil)
+            if r.refused {
+                log("server: session \(s.id) refused: busy with \(s.relaySessionId == nil ? "a managed" : "another") session")
+                if s.relaySessionId == nil { s.refuseBusy() } else { s.end() }
+                return
+            }
             if let old = r.replaced { log("server: session \(s.id) replaces session \(old.id)"); old.end() }
             onAuth?(s)
         }
@@ -907,7 +922,20 @@ final class Server: @unchecked Sendable {
         lock.unlock()
         HostStatus.shared.update { $0.paused = p; if p { $0.dialDetail = nil } }
         log("server: \(p ? "paused" : "resumed")")
-        if p { sessions.all.forEach { $0.end() } }
+        if p {
+            // A managed session still opening its relay (no Session yet) ends too, and frees the slot.
+            if Thread.isMainThread { ManagedHost.shared.pausedByHostUser() } else { DispatchQueue.main.async { ManagedHost.shared.pausedByHostUser() } }
+            // A managed session ended by pausing is ended by the person at this Mac: reported to
+            // the cloud and audited like menu → End Session (ENTERPRISE.md §9).
+            for s in sessions.all {
+                if s.relaySessionId != nil {
+                    let end = { ManagedHost.shared.endByHostUser(s) }
+                    if Thread.isMainThread { end() } else { DispatchQueue.main.async(execute: end) }
+                } else {
+                    s.end()
+                }
+            }
+        }
         if needDial, let t = target { dial(host: t.host, port: t.port) }
     }
 
@@ -1132,6 +1160,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
         unlink(PairingController.socketPath)
         if !hostTestMode { restoreDisplaysBeforeExit(reason: "application quit") }
+        // Cmd-Q, logout, shutdown: end a managed session at the cloud and send queued audit
+        // events (at most 2 s), like menu Quit.
+        if !hostTestMode { ManagedHost.shared.prepareToExit() }
         return .terminateNow
     }
 }

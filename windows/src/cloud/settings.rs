@@ -2,21 +2,26 @@
 
 use super::api::Settings;
 
-/// The app may listen on and dial its LAN port. A local `DisableLANMode` only makes this stricter.
-/// `settings` None = not enrolled (or no settings known yet): LAN mode as usual.
+/// A managed device (a `CloudURL` is configured) may listen on and dial its LAN port. A local
+/// `DisableLANMode` only makes this stricter. `settings` None = the org's settings aren't known
+/// (not enrolled yet, the enrollment file is missing or unreadable, revoked before any settings
+/// arrived): LAN mode stays off until they are (fail closed, docs/ENTERPRISE.md §6.7). An
+/// unmanaged device never asks.
 pub fn lan_allowed(settings: Option<&Settings>, local_disable: bool) -> bool {
-    !local_disable && settings.is_none_or(|s| s.lan_mode)
+    !local_disable && settings.is_some_and(|s| s.lan_mode)
 }
 
 /// The LAN pairing window may be opened (host) / a new LAN host may be paired (viewer).
 pub fn local_pairing_allowed(settings: Option<&Settings>, local_disable: bool) -> bool {
-    lan_allowed(settings, local_disable) && settings.is_none_or(|s| s.allow_local_pairing)
+    lan_allowed(settings, local_disable) && settings.is_some_and(|s| s.allow_local_pairing)
 }
 
 /// Dotted numeric version → components ("0.3.1" → [0, 3, 1]); a pre-release or build suffix
 /// after '-' or '+' is ignored. None if a component isn't a number.
 pub fn parse_version(v: &str) -> Option<Vec<u64>> {
-    let core = v.trim().trim_start_matches('v').split(['-', '+']).next()?;
+    let v = v.trim();
+    let v = v.strip_prefix(['v', 'V']).unwrap_or(v);
+    let core = v.split(['-', '+']).next()?;
     if core.is_empty() {
         return None;
     }
@@ -54,7 +59,8 @@ mod tests {
 
     #[test]
     fn lan_and_pairing() {
-        assert!(lan_allowed(None, false));
+        assert!(!lan_allowed(None, false), "managed, settings unknown: fail closed");
+        assert!(!local_pairing_allowed(None, false));
         assert!(!lan_allowed(None, true));
         assert!(lan_allowed(Some(&s(true, true)), false));
         assert!(!lan_allowed(Some(&s(false, true)), false));
@@ -77,6 +83,9 @@ mod tests {
         assert!(!version_ok("0.3.1", Some("1")));
         assert!(!version_ok("0.3.1", Some("latest")), "unparsable minimum: refuse");
         assert_eq!(parse_version("v1.2.3+abc"), Some(vec![1, 2, 3]));
+        assert_eq!(parse_version("V1.0"), Some(vec![1, 0]));
+        assert!(version_ok("0.3.1", Some("V0.3")));
+        assert!(!version_ok("0.3.1", Some("1.x")), "a part that isn't a number: refuse");
         assert_eq!(parse_version("1..2"), None);
         assert!(update_required("9.0").contains("9.0"));
     }

@@ -3,15 +3,19 @@ import Foundation
 /// What the hub tells the app (docs/ENTERPRISE.md §6.4).
 public enum HubEvent: Equatable, Sendable {
     /// `hello`: connected; the current org settings.
-    case connected(deviceId: String, settings: OrgSettings)
+    case connected(deviceId: String, settings: OrgSettingsUpdate)
     case offer(SessionOffer)
     /// An offer missing a security field (§6.7) whose `session_id` is known: decline with `policy`.
     case invalidOffer(sessionId: String, why: String)
     case cancel(sessionId: String, reason: String)
-    case settings(OrgSettings)
-    /// A `revoked` frame, or `401` on the upgrade: the device is no longer enrolled. The client has
-    /// stopped; the app wipes the enrollment and ends its managed sessions.
+    /// Merged over the current settings by the app (`OrgSettingsUpdate.applied(to:)`).
+    case settings(OrgSettingsUpdate)
+    /// A `revoked` frame: the device is no longer enrolled. The client has stopped; the app wipes
+    /// the enrollment and ends its managed sessions.
     case revoked(reason: String)
+    /// `401` on the upgrade: maybe revoked. The client keeps reconnecting with backoff; the app
+    /// asks `GET /v1/device`, and only `401 device_revoked` there revokes (§6.2).
+    case unauthorized
     /// The socket closed or failed; the client reconnects after `retryIn` seconds.
     case disconnected(retryIn: TimeInterval, why: String)
 }
@@ -61,6 +65,15 @@ public final class HubClient: @unchecked Sendable {
     }
 
     /// Sends a frame on the current connection (dropped while disconnected).
+    /// Sends `f`; `completion(true)` once it was written to a connected hub socket, false when
+    /// the hub is down or the write failed (on the hub's queue).
+    public func send(_ f: HubClientFrame, completion: @escaping (Bool) -> Void) {
+        queue.async { [self] in
+            guard let s = socket, !stopped else { completion(false); return }
+            s.send(.text(f.json)) { err in completion(err == nil) }
+        }
+    }
+
     public func send(_ f: HubClientFrame) {
         queue.async { [self] in
             socket?.send(.text(f.json)) { _ in }
@@ -105,11 +118,7 @@ public final class HubClient: @unchecked Sendable {
                     if case let .text(t) = m { self.handle(t, s) }
                     if id == self.connectionId, !self.stopped { self.receive(id: id, s) }
                 case let .failure(e):
-                    if s.upgradeStatus == 401 {
-                        self.stopOnQueue(code: RelayCloseCode.normal)
-                        self.onEvent(.revoked(reason: "unauthorized"))
-                        return
-                    }
+                    if s.upgradeStatus == 401 { self.onEvent(.unauthorized) }
                     let why = s.upgradeStatus.map { "HTTP \($0)" } ?? s.closeCode.map { "closed (\($0))" } ?? (e as NSError).localizedDescription
                     self.reconnectLater(id: id, why: why)
                 }

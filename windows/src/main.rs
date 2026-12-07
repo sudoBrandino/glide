@@ -260,17 +260,17 @@ fn start_managed_mode(cfg_dir: Option<&std::path::Path>, identity: &glide::ident
             store::Store::new(dir, enroll::Kind::Viewer.file(), store::platform_seal()).forget_revoked();
         }
     };
-    let m = match managed::load() {
-        Ok(Some(m)) => m,
-        Ok(None) => return forget_revoked(),
-        Err(e) => {
-            eprintln!("warning: managed configuration ignored: {e}");
-            return;
-        }
-    };
-    glide::win::managed::set_local_lan_off(m.disable_lan_mode);
+    let Some(m) = managed::load() else { return forget_revoked() };
+    // Fail closed (§6.7): with a CloudURL that can't be used, the org's settings are unknown.
+    let no_cloud_service = m.has_cloud() && (cfg_dir.is_none() || glide::cloud::platform_http().is_none());
+    glide::win::managed::set_local_lan_off(m.lan_forced_off() || no_cloud_service);
     if m.disable_lan_mode {
         eprintln!("LAN connections are turned off by policy (DisableLANMode)");
+    }
+    if let Some(e) = &m.cloud_url_error {
+        // Not unmanaged: a broken CloudURL must not turn LAN mode back on.
+        eprintln!("warning: managed CloudURL ignored ({e}); LAN connections stay off until it is fixed");
+        return;
     }
     if !m.has_cloud() {
         return forget_revoked();
@@ -294,14 +294,10 @@ fn start_managed_mode(cfg_dir: Option<&std::path::Path>, identity: &glide::ident
 /// cached org settings (no cloud connection here). (LAN allowed, pairing a new host allowed).
 fn bench_policy(cfg_dir: Option<&std::path::Path>) -> (bool, bool) {
     use glide::cloud::{enroll, managed, settings, store};
-    let m = match managed::load() {
-        Ok(Some(m)) => m,
-        Ok(None) => return (true, true),
-        Err(e) => {
-            eprintln!("warning: managed configuration ignored: {e}");
-            return (true, true);
-        }
-    };
+    let Some(m) = managed::load() else { return (true, true) };
+    if m.lan_forced_off() {
+        return (false, false);
+    }
     let cached = if m.has_cloud() {
         cfg_dir.and_then(|dir| {
             store::Store::new(dir, enroll::Kind::Viewer.file(), store::platform_seal())
@@ -606,10 +602,10 @@ fn main() -> ExitCode {
                 connect_label,
                 store,
             };
-            return match glide::win::app::run(
-                Connector { target, identity, pin_target, pin_fallback, hello, prefer_tailscale },
-                opts,
-            ) {
+            let r = glide::win::app::run(Connector { target, identity, pin_target, pin_fallback, hello, prefer_tailscale }, opts);
+            // Audit events from the last seconds must reach the organization's cloud.
+            glide::win::managed::shutdown(std::time::Duration::from_secs(2));
+            return match r {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");

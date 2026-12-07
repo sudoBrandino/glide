@@ -254,10 +254,10 @@ impl Lan {
 /// cached at the last enrollment: for CLI listings before the host runs.
 fn cli_lan_allowed(dir: &std::path::Path) -> bool {
     use glide::cloud::{enroll, managed, settings, store};
-    let m = match managed::load() {
-        Ok(Some(m)) => m,
-        Ok(None) | Err(_) => return true,
-    };
+    let Some(m) = managed::load() else { return true };
+    if m.lan_forced_off() {
+        return false;
+    }
     let cached = m.has_cloud().then(|| {
         store::Store::new(dir, enroll::Kind::Host.file(), store::platform_seal())
             .load()
@@ -497,21 +497,22 @@ fn main() -> ExitCode {
     };
     let explicit_bind = bind.is_some() && !tailscale_only;
     // Managed mode (Glide Cloud, docs/ENTERPRISE.md): the organization's policy, if any.
-    let (managed, policy_read) = match glide::cloud::managed::load() {
-        Ok(m) => (m, true),
-        Err(e) => {
-            log(&format!("managed configuration ignored: {e}"));
-            (None, false)
-        }
-    };
-    if policy_read && !managed.as_ref().is_some_and(|m| m.has_cloud()) {
+    let managed = glide::cloud::managed::load();
+    if let Some(e) = managed.as_ref().and_then(|m| m.cloud_url_error.as_ref()) {
+        // Still managed: a broken CloudURL must not turn LAN mode back on (fail closed, §6.7).
+        log(&format!("managed CloudURL ignored ({e}); LAN connections stay off until it is fixed"));
+    } else if !managed.as_ref().is_some_and(|m| m.has_cloud()) {
         // No CloudURL (any more): a revocation record from an earlier one stops applying (§6.7).
         use glide::cloud::{enroll, store};
         store::Store::new(&dir, enroll::Kind::Host.file(), store::platform_seal()).forget_revoked();
     }
     if managed.as_ref().is_some_and(|m| m.disable_lan_mode) {
-        ctx.set_policy(false, false);
         log("LAN connections are turned off by policy (DisableLANMode)");
+    }
+    // A managed host starts with LAN mode off: the org's cached settings (applied when the agent
+    // starts) or the hub's turn it on if the org allows it. Unknown settings keep it off.
+    if managed.is_some() {
+        ctx.set_policy(false, false);
     }
     // Only now that the policy is known: nothing about Tailscale is probed while LAN mode is off.
     let ts_probe = if (prefer_tailscale || tailscale_only) && ctx.lan_allowed() {
@@ -524,7 +525,7 @@ fn main() -> ExitCode {
         log("TEST MODE: no screen capture and no input injection");
     }
 
-    let slot = Arc::new(SessionSlot::default());
+    let slot: Arc<SessionSlot> = ctx.slot.clone();
     #[cfg(windows)]
     let opts = Arc::new(glide::host::win::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
@@ -533,11 +534,21 @@ fn main() -> ExitCode {
         let (slot, test_mode, host_name) = (slot.clone(), args.test_mode, host_name.clone());
         #[cfg(windows)]
         let opts = opts.clone();
-        Arc::new(move |a: Authed, authorized: Box<dyn Fn() -> bool + Send>| {
+        Arc::new(move |mut a: Authed, authorized: Box<dyn Fn() -> bool + Send>| {
             let id = a.conn_id;
-            let stop = slot.enter(id, Duration::from_secs(10));
-            // Leaves the slot even if the session panics (else busy() stays true and managed
-            // offers are declined), and ends the watcher.
+            // A managed session takes the slot its agent reserved; a LAN session replaces a LAN
+            // session but is refused while a managed one holds or reserved the slot.
+            let stop = if a.grant.is_some() { slot.enter_managed(id) } else { slot.enter(id, Duration::from_secs(10)) };
+            let Some(stop) = stop else {
+                log(&format!("session {id}: refused (busy with a managed session)"));
+                // Where ServerHello would come: AuthResult 5 (busy).
+                let rec = a.sealer.seal(&glide::protocol::HostMsg::AuthResult { code: glide::protocol::AUTH_BUSY }.encode());
+                let _ = std::io::Write::write_all(&mut &a.stream, &rec);
+                glide::host::auth::close_gracefully(&a.stream);
+                return;
+            };
+            // Only once the slot is ours: leaves it even if the session panics (else busy() stays
+            // true and managed offers are declined), and ends the watcher.
             let _lease = SlotLease { slot: slot.clone(), id, done: Arc::new(AtomicBool::new(false)) };
             watch_authorization(id, authorized, stop.clone(), _lease.done.clone());
             if test_mode {
@@ -593,6 +604,14 @@ fn main() -> ExitCode {
                     let slot = slot.clone();
                     move || slot.busy()
                 }),
+                reserve: Box::new({
+                    let slot = slot.clone();
+                    move || slot.reserve_managed()
+                }),
+                release: Box::new({
+                    let slot = slot.clone();
+                    move || slot.release_managed()
+                }),
                 run_session: Box::new({
                     let (ctx, run_session) = (ctx.clone(), run_session.clone());
                     // A handshake failure is logged and reported as client.error by the agent.
@@ -620,7 +639,7 @@ fn main() -> ExitCode {
             Some(chost::start(m, st, http, facts, ctx.grants.clone(), ui, hooks))
         }
         (Some(_), None) => {
-            log("managed mode needs Windows (WinHTTP); running unmanaged");
+            log("managed mode needs Windows (WinHTTP); LAN connections stay off (the organization's settings are unknown)");
             None
         }
         _ => None,
@@ -704,11 +723,11 @@ fn main() -> ExitCode {
             quit: Box::new(move || {
                 log("quitting");
                 if let Some(c) = &k4 {
-                    c.end_session();
-                    c.stop();
+                    // Ends the managed session and sends queued audit events (bounded).
+                    c.shutdown(Duration::from_secs(2));
                 }
                 slot2.stop_current();
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(300));
                 std::process::exit(0);
             }),
         });
@@ -767,8 +786,7 @@ fn main() -> ExitCode {
             },
             "quit" | "exit" => {
                 if let Some(c) = &cloud {
-                    c.end_session();
-                    c.stop();
+                    c.shutdown(Duration::from_secs(2));
                 }
                 slot.stop_current();
                 std::thread::sleep(Duration::from_millis(300));

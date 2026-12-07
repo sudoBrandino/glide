@@ -47,6 +47,7 @@ func cloudReviewTests() throws {
     endSessionTests()
     try revocationTests()
     try deviceRefreshTests()
+    enrollmentFileFailureTests()
 }
 
 // MARK: Display strings (Windows parity)
@@ -74,6 +75,13 @@ func cloudTextTests() {
     check(u.label.hasPrefix(String(repeating: "N", count: 63) + "… (") && u.label.hasSuffix("…@evil.example)") && !u.label.unicodeScalars.contains("\u{202E}"),
           "text: user label = name (≤ 64) and email (≤ 64, domain kept), cleaned")
     check(PairedViewer.displayName("PC\u{202E}gpj.exe\u{200B}") == "PCgpj.exe", "text: paired viewer names use the same rules")
+    check(CloudText.name("\u{3164}\u{115F}\u{2800}\u{FFA0}\u{034F}\u{FFFC}", fallback: "unnamed") == "unnamed",
+          "text: invisible letters (Hangul fillers, braille blank, CGJ, U+FFFC) removed, like Windows")
+    check(CloudText.strip("e" + String(repeating: "\u{0301}", count: 40)).unicodeScalars.count == 1 + CloudText.maxMarks,
+          "text: at most 4 combining marks per character")
+    check(!CloudID.isValid("ses-1") && CloudID.isValid("ses_1A"), "ids: [A-Za-z0-9_] only, like Windows")
+    let env = try? JSONDecoder().decode(CloudErrorEnvelope.self, from: Data(#"{"error":{"code":"x","message":"\#(String(repeating: "m", count: 300))\u202E"}}"#.utf8))
+    check(env.map { $0.error.message.count == 200 && !$0.error.message.unicodeScalars.contains("\u{202E}") } == true, "text: cloud error messages cleaned, at most 200")
 }
 
 // MARK: 1. Managed configuration source (§6.7)
@@ -135,8 +143,8 @@ func originTests() {
 
 func tolerantDecodingTests() throws {
     let key = String(repeating: "07", count: 32)
-    check(try HubServerFrame.decode(#"{"type":"hello"}"#) == .hello(deviceId: "", settings: OrgSettings(), serverTime: nil),
-          "decode: hello without device_id or settings -> defaults")
+    check(try HubServerFrame.decode(#"{"type":"hello"}"#) == .hello(deviceId: "", settings: OrgSettingsUpdate(), serverTime: nil),
+          "decode: hello without device_id or settings -> defaults, settings unchanged")
     let bare = #"{"type":"session_offer","session_id":"ses_1","viewer":{"public_key":"\#(key)"},"relay_url":"wss://g.example.com/v1/relay/ses_1","ticket":"t"}"#
     if case let .sessionOffer(o) = try HubServerFrame.decode(bare) {
         check(o.user.label == "an organization user" && o.approval == .required && o.permissions == .none && o.viewer.name.isEmpty,
@@ -154,10 +162,23 @@ func tolerantDecodingTests() throws {
     else { check(false, "decode: offer without session_id") }
     let dec = JSONDecoder()
     let er = try dec.decode(EnrollResponse.self, from: Data(#"{"device_id":"dev_1","device_token":"gd_x"}"#.utf8))
-    check(er.settings == OrgSettings() && er.org.id.isEmpty, "decode: enrollment without settings or org -> defaults")
+    check(er.settings == OrgSettingsUpdate() && er.org.id.isEmpty, "decode: enrollment without settings or org -> defaults")
+    // Missing or partial settings with nothing known: LAN mode and LAN pairing stay off (§6.7).
+    let fresh = try er.settings.applied(to: nil)
+    check(!fresh.lanMode && !fresh.allowLocalPairing && fresh.ownerAccess && fresh.userSessionHours == 12
+          && !ManagedPolicy(settings: fresh, disableLANMode: false, appVersion: "1", managed: true).lanAllowed,
+          "decode: enrollment without settings -> LAN off, other keys the §7 defaults")
+    let partialEnroll = try dec.decode(EnrollResponse.self, from: Data(#"{"device_id":"dev_1","device_token":"gd_x","settings":{"lan_mode":true}}"#.utf8))
+    check(try partialEnroll.settings.applied(to: nil) == OrgSettings(lanMode: true), "decode: enrollment with only lan_mode -> pairing stays off")
+    if case let .hello(_, u, _) = try HubServerFrame.decode(#"{"type":"hello","settings":{"owner_access":false}}"#) {
+        let known = OrgSettings(lanMode: true, allowLocalPairing: true)
+        check(try u.applied(to: nil) == OrgSettings(ownerAccess: false) && (try u.applied(to: known)) == OrgSettings(lanMode: true, allowLocalPairing: true, ownerAccess: false)
+              && (try OrgSettingsUpdate().applied(to: OrgSettings(minAppVersion: "9"))) == OrgSettings(minAppVersion: "9"),
+              "decode: a partial or empty hello merges over the known settings (LAN off when nothing is known)")
+    } else { check(false, "decode: partial hello") }
     check((try? dec.decode(EnrollResponse.self, from: Data(#"{"device_id":"dev_1","org":{"id":"o"}}"#.utf8))) == nil, "decode: enrollment without device_token rejected")
     let di = try dec.decode(DeviceInfo.self, from: Data(#"{"settings":{"lan_mode":false}}"#.utf8))
-    check(!di.settings.lanMode && di.name.isEmpty && di.tags.isEmpty, "decode: GET /v1/device with only settings")
+    check(di.name.isEmpty && di.tags.isEmpty, "decode: GET /v1/device with only settings (not read: the hub's are the source)")
     let sr = try dec.decode(SessionResponse.self, from: Data(#"{"session_id":"ses_1","relay_url":"wss://g.example.com/v1/relay/ses_1","ticket":"t","host":{"public_key":"\#(key)"}}"#.utf8))
     check(RelayPin(sr)?.hostName == "the computer" && sr.permissions == .none, "decode: session without host.name/permissions -> defaults")
     check((try? dec.decode(SessionResponse.self, from: Data(#"{"session_id":"ses_1","relay_url":"wss://g.example.com/v1/relay/ses_1","host":{"public_key":"\#(key)"}}"#.utf8))) == nil,
@@ -207,6 +228,9 @@ func offerReviewTests() {
     check(OfferDecision.afterPrompt(accepted: false, reason: "declined", expiresAt: nil, busy: false) == .decline("declined")
           && OfferDecision.afterPrompt(accepted: false, reason: "timeout", expiresAt: nil, busy: false) == .decline("timeout"),
           "prompt: Decline -> declined, no answer in 50 s -> timeout")
+    check(OfferDecision.afterPrompt(accepted: true, reason: "", expiresAt: nil, busy: false, paused: true, now: now) == .decline("declined")
+          && OfferDecision.afterPrompt(accepted: true, reason: "", expiresAt: nil, busy: false, updateRequired: true, now: now) == .decline("policy"),
+          "prompt: paused or the org minimum raised while asking -> declined / policy")
 }
 
 func grantLifetimeTests() {
@@ -334,8 +358,8 @@ func auditDropTests() {
 // MARK: 11. Viewer LAN gate
 
 func viewerLANGateTests() {
-    let on = ManagedPolicy(settings: OrgSettings(), disableLANMode: false, appVersion: "1")
-    let noPair = ManagedPolicy(settings: OrgSettings(allowLocalPairing: false), disableLANMode: false, appVersion: "1")
+    let on = ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: true), disableLANMode: false, appVersion: "1")
+    let noPair = ManagedPolicy(settings: OrgSettings(lanMode: true, allowLocalPairing: false), disableLANMode: false, appVersion: "1")
     let noLAN = ManagedPolicy(settings: OrgSettings(lanMode: false), disableLANMode: false, appVersion: "1")
     check(ViewerLANGate.mayPair(managedSession: false, policy: on) && !ViewerLANGate.mayPair(managedSession: false, policy: noPair)
           && !ViewerLANGate.mayPair(managedSession: false, policy: noLAN) && !ViewerLANGate.mayPair(managedSession: true, policy: on),
@@ -409,12 +433,14 @@ func approvalTextTests() {
     }
     let full = ApprovalText.body(offer(control: true), orgName: "Example\u{202E} Corp")
     let view = ApprovalText.body(offer(control: false), orgName: nil)
-    check(full.contains("asked to see and control this Mac") && view.contains("asked to see this Mac (view only)") && !view.contains("control this Mac"),
+    check(full.contains("asked to see and control this Mac") && view.contains("asked to see this Mac (view only)") && !view.contains("control this Mac")
+          && ApprovalText.title(offer(control: false)).contains("see this Mac (view only)"),
           "prompt: \"see and control\" or \"see (view only)\" by permissions.control")
     let all = full + view + ApprovalText.title(offer(control: true))
     check(!all.unicodeScalars.contains { $0 != "\n" && CloudText.isRemoved($0) } && full.contains("“Helpdesk”") && full.contains("Example Corp's")
-          && ApprovalText.title(offer(control: true)) == "Allow Ada L (ada@example.com) to connect to this Mac?",
-          "prompt: user, viewer and org names are cleaned")
+          && full.contains("Name: Ada L\nEmail: ada@example.com\nFrom: “Helpdesk”")
+          && ApprovalText.title(offer(control: true)) == "Someone from your organization asks to see and control this Mac. Allow?",
+          "prompt: user, viewer and org names are cleaned; name and email on their own labelled lines")
     check(view.contains("your organization's Glide Cloud"), "prompt: no org name -> your organization")
 }
 
@@ -470,7 +496,8 @@ func revocationTests() throws {
     // CloudURL changes: the record no longer applies; the device enrolls with the new cloud.
     let other = ManagedConfig.read(DictionarySource(["CloudURL": "https://other.example.com", "EnrollmentToken": "enr_y"]))
     let moved = CloudDevice(kind: .viewer, publicKey: key, store: store, config: other, transport: t, wsFactory: { _ in FakeSocket() })
-    check(moved.status.policy.lanAllowed, "revoke: another CloudURL -> the old record no longer applies")
+    check(moved.status.settings == nil && moved.status.state != .revoked("removed by an administrator") && !moved.status.policy.lanAllowed,
+          "revoke: another CloudURL -> the old record no longer applies (the new org's settings are unknown: LAN off)")
     moved.start()
     check(waitUntil { t.count("POST", "/v1/enroll") == before + 1 }, "revoke: another CloudURL enrolls again")
     moved.stop()
@@ -482,18 +509,54 @@ func revocationTests() throws {
 
 // MARK: 13. GET /v1/device on each hub connection
 
+/// A damaged enrollment file is replaced by a new enrollment; one that can't be read right now
+/// is never enrolled over (its token may still be good). Either way LAN stays off (§6.7).
+func enrollmentFileFailureTests() {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-enrfile-\(getpid())-\(UInt32.random(in: 0...UInt32.max))")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let t = ScriptTransport { r in
+        r.url?.path == "/v1/enroll" ? (201, #"{"device_id":"dev_e1","device_token":"gd_tok","org":{"id":"org_1","name":"Example"},"settings":{}}"#) : (404, "")
+    }
+    let cfg = ManagedConfig.read(DictionarySource(["CloudURL": "https://g.example.com", "EnrollmentToken": "enr_x"]))
+    let store = EnrollmentStore.file(for: .host, in: dir)
+    let file = dir.appendingPathComponent("cloud-host.json")
+    // Damaged: enrolled again.
+    try? Data("{not json".utf8).write(to: file)
+    do { _ = try store.load(); check(false, "store: undecodable file = damaged") } catch EnrollmentStore.Failure.damaged {
+        check(true, "store: undecodable file = damaged")
+    } catch { check(false, "store: undecodable file = damaged (\(error))") }
+    let d1 = CloudDevice(kind: .host, publicKey: Data(repeating: 3, count: 32), store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
+    check(!d1.status.policy.lanAllowed, "enrollment file: damaged -> LAN off from launch")
+    d1.start()
+    check(waitUntil { t.count("POST", "/v1/enroll") == 1 } && waitUntil { (try? store.load())??.deviceId == "dev_e1" },
+          "enrollment file: damaged -> enrolled again")
+    d1.stop()
+    // Unreadable (no permission): retried later, never enrolled over.
+    guard getuid() != 0 else { return }  // root reads anything
+    chmod(file.path, 0o000)
+    defer { chmod(file.path, 0o600) }
+    let d2 = CloudDevice(kind: .host, publicKey: Data(repeating: 3, count: 32), store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
+    d2.start()
+    check(waitUntil { d2.queue.sync { if case .failed(_, false) = d2.status.state { return true }; return false } }
+          && t.count("POST", "/v1/enroll") == 1 && d2.queue.sync { !d2.status.policy.lanAllowed },
+          "enrollment file: unreadable -> not enrolled over, retried, LAN off")
+    d2.stop()
+}
+
 func deviceRefreshTests() throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-refresh-\(getpid())-\(UInt32.random(in: 0...UInt32.max))")
     defer { try? FileManager.default.removeItem(at: dir) }
     let lock = NSLock()
     var gets = 0
     var unauthorized = false
+    var revokedCode = "unauthorized"
     let t = ScriptTransport { r in
         switch (r.httpMethod ?? "", r.url?.path ?? "") {
         case ("POST", "/v1/enroll"): return (201, #"{"device_id":"dev_h1","device_token":"gd_tok","org":{"id":"org_1","name":"Example"},"settings":{}}"#)
         case ("GET", "/v1/device"):
             return lock.withLock {
-                if unauthorized { return (401, #"{"error":{"code":"unauthorized","message":""}}"#) }
+                if unauthorized { return (401, #"{"error":{"code":"\#(revokedCode)","message":""}}"#) }
                 gets += 1
                 return (200, #"{"device_id":"dev_h1","name":"Desk \#(gets)","tags":["t\#(gets)","‮owner"],"org":{"id":"org_1","name":"Example Corp \#(gets)"},"settings":{"lan_mode":false}}"#)
             }
@@ -517,13 +580,32 @@ func deviceRefreshTests() throws {
     lock.withLock { socks[1] }.pushText(#"{"type":"hello","device_id":"dev_h1","settings":{"lan_mode":false}}"#)
     check(waitUntil { dev.queue.sync { dev.status.tags.first == "t2" && dev.status.orgName == "Example Corp 2" } } && lock.withLock { gets } == 2,
           "refresh: …and again on each hub connection")
-    // A 401 on GET /v1/device: revoked, last settings kept.
+    // A bare 401 on GET /v1/device (a proxy, a cloud bug): not a revocation.
     lock.withLock { unauthorized = true }
     lock.withLock { socks[1] }.fail(code: 1006)
     _ = waitUntil(4) { lock.withLock { socks.count == 3 } }
     lock.withLock { socks.last }?.pushText(#"{"type":"hello","device_id":"dev_h1","settings":{"lan_mode":false}}"#)
+    usleep(300_000)
+    check(dev.queue.sync { dev.status.isEnrolled } && (try? store.load()) != nil, "refresh: a bare 401 on GET /v1/device keeps the enrollment")
+    // Confirmed non-revocation 401s in a row: "credentials refused" after the third (§6.2).
+    for _ in 0..<(CloudDevice.refusedAfter - 1) { dev.confirmRevocation() }
+    usleep(300_000)
+    check(dev.queue.sync { !dev.status.credentialsRefused }, "refused: not before \(CloudDevice.refusedAfter) confirmed 401s")
+    dev.confirmRevocation()
+    check(waitUntil(4) { dev.queue.sync { dev.status.credentialsRefused && dev.status.isEnrolled } },
+          "refused: \(CloudDevice.refusedAfter) confirmed non-revocation 401s -> credentials refused, still enrolled")
+    var offline = dev.queue.sync { dev.status }
+    offline.state = .enrolled(connected: false)
+    check(offline.summary.hasSuffix("(credentials refused, retrying)"), "refused: shown in the summary")
+    lock.withLock { unauthorized = false }
+    dev.confirmRevocation()
+    check(waitUntil(4) { dev.queue.sync { !dev.status.credentialsRefused } }, "refused: cleared when the cloud answers")
+    lock.withLock { unauthorized = true }
+    // 401 device_revoked: revoked, last settings kept.
+    lock.withLock { revokedCode = "device_revoked" }
+    dev.deviceCallFailed(.http(status: 401, code: "unauthorized", message: ""))  // confirmed with GET /v1/device
     check(waitUntil(4) { dev.queue.sync { if case .revoked = dev.status.state { return true }; return false } }
           && dev.queue.sync { !dev.status.policy.lanAllowed } && store.loadRevoked()?.settings?.lanMode == false,
-          "refresh: 401 on GET /v1/device = revoked, last settings kept")
+          "refresh: 401 device_revoked on GET /v1/device = revoked, last settings kept")
     dev.stop()
 }

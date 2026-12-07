@@ -49,7 +49,8 @@ public struct Enrollment: Codable, Equatable, Sendable {
     /// The user token, if present and not expired (with a minute of margin).
     public func validUserToken(now: Date = Date()) -> String? {
         guard let t = userToken, !t.isEmpty else { return nil }
-        if let exp = CloudTime.parse(userTokenExpires), exp.timeIntervalSince(now) < 60 { return nil }
+        // An expiry that is missing or can't be read is not trusted (like Windows).
+        guard let exp = CloudTime.parse(userTokenExpires), exp.timeIntervalSince(now) >= 60 else { return nil }
         return t
     }
 }
@@ -89,10 +90,13 @@ public struct EnrollmentStore: Sendable {
     }
 
     public enum Failure: Error, CustomStringConvertible {
-        case unreadable(String), unwritable(String)
+        /// `unreadable`: the file is there but can't be read now (permissions, I/O): retried, never
+        /// replaced. `damaged`: read, but not an enrollment: a new enrollment replaces it.
+        case unreadable(String), damaged(String), unwritable(String)
         public var description: String {
             switch self {
             case let .unreadable(s): return "can't read the enrollment: \(s)"
+            case let .damaged(s): return "the enrollment is damaged: \(s)"
             case let .unwritable(s): return "can't save the enrollment: \(s)"
             }
         }
@@ -106,7 +110,7 @@ public struct EnrollmentStore: Sendable {
         guard let data = try readData() else { return nil }
         if (try? JSONDecoder().decode(RevokedProbe.self, from: data))?.revoked == true { return nil }
         do { return try JSONDecoder().decode(Enrollment.self, from: data) } catch {
-            throw Failure.unreadable("\(url.path) is not a valid enrollment (\(error))")
+            throw Failure.damaged("\(url.path) is not a valid enrollment (\(error))")
         }
     }
 

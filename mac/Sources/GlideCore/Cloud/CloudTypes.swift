@@ -77,6 +77,9 @@ public enum ApprovalMode: String, Codable, Equatable, Sendable {
 
 // MARK: Org settings (§7)
 
+/// Effective org settings. A key the cloud leaves out takes its §7 default, except `lan_mode` and
+/// `allow_local_pairing`: those stay off until the org says otherwise (fail closed, §6.7).
+/// `OrgSettings()` is that base, used only when nothing is known yet.
 public struct OrgSettings: Codable, Equatable, Sendable {
     public var lanMode: Bool
     public var allowLocalPairing: Bool
@@ -87,7 +90,7 @@ public struct OrgSettings: Codable, Equatable, Sendable {
     public var auditRetentionDays: Int
     public var minAppVersion: String?
 
-    public init(lanMode: Bool = true, allowLocalPairing: Bool = true, ownerAccess: Bool = true, userSessionHours: Int = 12,
+    public init(lanMode: Bool = false, allowLocalPairing: Bool = false, ownerAccess: Bool = true, userSessionHours: Int = 12,
                 sessionMaxMinutes: Int = 480, auditFileNames: Bool = true, auditRetentionDays: Int = 365, minAppVersion: String? = nil) {
         self.lanMode = lanMode; self.allowLocalPairing = allowLocalPairing; self.ownerAccess = ownerAccess
         self.userSessionHours = userSessionHours; self.sessionMaxMinutes = sessionMaxMinutes; self.auditFileNames = auditFileNames
@@ -100,7 +103,7 @@ public struct OrgSettings: Codable, Equatable, Sendable {
         case auditFileNames = "audit_file_names", auditRetentionDays = "audit_retention_days", minAppVersion = "min_app_version"
     }
 
-    /// Missing keys take the §7 defaults; a key of the wrong type throws (the frame is ignored).
+    /// Missing keys take the `OrgSettings()` base; a key of the wrong type throws (the frame is ignored).
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = OrgSettings()
@@ -124,6 +127,28 @@ public struct OrgSettings: Codable, Equatable, Sendable {
         try c.encode(auditFileNames, forKey: .auditFileNames)
         try c.encode(auditRetentionDays, forKey: .auditRetentionDays)
         try c.encode(minAppVersion, forKey: .minAppVersion)  // explicit null, like the spec's example
+    }
+}
+
+/// Settings as the cloud sends them (`hello`, a hub `settings` frame, the `/v1/enroll` answer):
+/// the keys it carries replace the current ones; a key it leaves out keeps its current value
+/// (never the permissive §7 default: a partial or empty object must not turn LAN mode back on).
+/// With nothing known yet, `OrgSettings()` is the base (LAN mode and LAN pairing off).
+public struct OrgSettingsUpdate: Codable, Equatable, Sendable {
+    public var fields: [String: JSONValue]
+    public init(_ fields: [String: JSONValue] = [:]) { self.fields = fields }
+    public init(from decoder: Decoder) throws { fields = try decoder.singleValueContainer().decode([String: JSONValue].self) }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(fields)
+    }
+
+    /// The update over `base`; throws when a key has the wrong type (the frame is ignored).
+    public func applied(to base: OrgSettings?) throws -> OrgSettings {
+        let data = try JSONEncoder().encode(base ?? OrgSettings())
+        guard case var .object(o) = try JSONDecoder().decode(JSONValue.self, from: data) else { throw CloudError.decoding("settings") }
+        for (k, v) in fields { o[k] = v }
+        return try JSONDecoder().decode(OrgSettings.self, from: JSONEncoder().encode(JSONValue.object(o)))
     }
 }
 
@@ -222,30 +247,31 @@ public struct EnrollResponse: Codable, Equatable, Sendable {
     public var deviceId: String
     public var deviceToken: String
     public var org: OrgRef
-    public var settings: OrgSettings
+    /// Applied over nothing known (a first enrollment): see `OrgSettingsUpdate`.
+    public var settings: OrgSettingsUpdate
     enum CodingKeys: String, CodingKey { case deviceId = "device_id", deviceToken = "device_token", org, settings }
-    public init(deviceId: String, deviceToken: String, org: OrgRef, settings: OrgSettings) {
+    public init(deviceId: String, deviceToken: String, org: OrgRef, settings: OrgSettingsUpdate = OrgSettingsUpdate()) {
         self.deviceId = deviceId; self.deviceToken = deviceToken; self.org = org; self.settings = settings
     }
-    /// The credentials are required; `org` and `settings` default (§6.7).
+    /// The credentials are required; `org` defaults, missing `settings` change nothing (§6.7).
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         deviceId = try c.decode(String.self, forKey: .deviceId)
         deviceToken = try c.decode(String.self, forKey: .deviceToken)
         org = (try? c.decodeIfPresent(OrgRef.self, forKey: .org)) ?? .unknown
-        settings = try c.decodeIfPresent(OrgSettings.self, forKey: .settings) ?? OrgSettings()
+        settings = (try? c.decodeIfPresent(OrgSettingsUpdate.self, forKey: .settings)) ?? OrgSettingsUpdate()
     }
 }
 
-/// `GET /v1/device`.
+/// `GET /v1/device`. Its `settings` are not read: the hub's `hello` and `settings` frames are the
+/// source (§6.7), so an answer racing a newer frame can't roll the settings back.
 public struct DeviceInfo: Codable, Equatable, Sendable {
     public var deviceId: String
     public var kind: DeviceKind?
     public var name: String
     public var tags: [String]
     public var org: OrgRef
-    public var settings: OrgSettings
-    enum CodingKeys: String, CodingKey { case deviceId = "device_id", kind, name, tags, org, settings }
+    enum CodingKeys: String, CodingKey { case deviceId = "device_id", kind, name, tags, org }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         deviceId = (try? c.decodeIfPresent(String.self, forKey: .deviceId)) ?? ""
@@ -253,7 +279,6 @@ public struct DeviceInfo: Codable, Equatable, Sendable {
         name = CloudText.clean((try? c.decodeIfPresent(String.self, forKey: .name)) ?? "")
         tags = ((try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []).map { CloudText.clean($0) }.filter { !$0.isEmpty }
         org = (try? c.decodeIfPresent(OrgRef.self, forKey: .org)) ?? .unknown
-        settings = try c.decodeIfPresent(OrgSettings.self, forKey: .settings) ?? OrgSettings()
     }
 }
 
@@ -299,7 +324,8 @@ public struct DeviceAuthStart: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         deviceCode = try c.decode(String.self, forKey: .deviceCode)
-        userCode = try c.decode(String.self, forKey: .userCode)
+        // Shown to the user to compare with the browser: cleaned and short.
+        userCode = CloudText.clean(try c.decode(String.self, forKey: .userCode), max: 16)
         verificationURI = try c.decode(String.self, forKey: .verificationURI)
         verificationURIComplete = try c.decodeIfPresent(String.self, forKey: .verificationURIComplete) ?? verificationURI
         interval = try c.decodeIfPresent(Int.self, forKey: .interval) ?? 5
@@ -344,7 +370,7 @@ public struct CloudHost: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         // Display fields are cleaned here, so every list and menu shows safe text (§6.7).
-        name = CloudText.name((try? c.decodeIfPresent(String.self, forKey: .name)) ?? "", fallback: id)
+        name = CloudText.name((try? c.decodeIfPresent(String.self, forKey: .name)) ?? "", fallback: CloudID.isValid(id) ? id : "unnamed computer")
         platform = (try? c.decodeIfPresent(String.self, forKey: .platform)) ?? ""
         tags = ((try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []).map { CloudText.clean($0) }.filter { !$0.isEmpty }
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
@@ -414,8 +440,9 @@ public struct CloudErrorEnvelope: Codable, Equatable, Sendable {
         enum CodingKeys: String, CodingKey { case code, message }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            code = try c.decodeIfPresent(String.self, forKey: .code) ?? "unknown"
-            message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+            code = CloudText.clean(try c.decodeIfPresent(String.self, forKey: .code) ?? "unknown")
+            // Shown in host lists, sign-in and session failure text (§6.7).
+            message = CloudText.clean(try c.decodeIfPresent(String.self, forKey: .message) ?? "", max: 200)
         }
     }
     public var error: Body
@@ -464,13 +491,14 @@ public struct SessionOffer: Codable, Equatable, Sendable {
 
 /// Server → device hub frames.
 public enum HubServerFrame: Equatable, Sendable {
-    case hello(deviceId: String, settings: OrgSettings, serverTime: String?)
+    /// `settings` apply over the current ones, like a `settings` frame.
+    case hello(deviceId: String, settings: OrgSettingsUpdate, serverTime: String?)
     case sessionOffer(SessionOffer)
     /// A `session_offer` missing a security field (§6.7): declined with `policy` when its
     /// `session_id` is known.
     case invalidOffer(sessionId: String?, why: String)
     case sessionCancel(sessionId: String, reason: String)
-    case settings(OrgSettings)
+    case settings(OrgSettingsUpdate)
     case revoked(reason: String)
     case ping(t: JSONValue?)
     /// A type this client doesn't know (ignored).
@@ -481,10 +509,10 @@ public enum HubServerFrame: Equatable, Sendable {
         let device_id: String?
         let server_time: String?
     }
-    private struct HelloSettings: Decodable { let settings: OrgSettings? }
+    private struct HelloSettings: Decodable { let settings: OrgSettingsUpdate? }
     private struct SessionIdProbe: Decodable { let session_id: String? }
     private struct Cancel: Decodable { let session_id: String; let reason: String? }
-    private struct Settings: Decodable { let settings: OrgSettings }
+    private struct Settings: Decodable { let settings: OrgSettingsUpdate }
     private struct Revoked: Decodable { let reason: String? }
     private struct Ping: Decodable { let t: JSONValue? }
 
@@ -494,9 +522,9 @@ public enum HubServerFrame: Equatable, Sendable {
         let type = try dec.decode(Head.self, from: d).type
         switch type {
         case "hello":
-            // Display fields default; missing settings are the §7 defaults.
+            // Display fields default; missing settings change nothing (§6.7).
             let h = (try? dec.decode(Hello.self, from: d))
-            let st = try dec.decode(HelloSettings.self, from: d).settings ?? OrgSettings()
+            let st = try dec.decode(HelloSettings.self, from: d).settings ?? OrgSettingsUpdate()
             return .hello(deviceId: h?.device_id ?? "", settings: st, serverTime: h?.server_time)
         case "session_offer":
             do { return .sessionOffer(try dec.decode(SessionOffer.self, from: d)) } catch {
@@ -585,6 +613,7 @@ public enum CloudID {
     public static func isValid(_ s: String, prefix: String? = nil) -> Bool {
         guard !s.isEmpty, s.count <= 64 else { return false }
         if let prefix, !s.hasPrefix(prefix) { return false }
-        return s.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "_" || $0 == "-" }
+        // `[A-Za-z0-9_]`, the same set as Windows (`-` is never in a Glide ID).
+        return s.unicodeScalars.allSatisfy { ($0.isASCII && CharacterSet.alphanumerics.contains($0)) || $0 == "_" }
     }
 }
