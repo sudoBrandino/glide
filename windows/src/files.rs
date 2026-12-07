@@ -478,9 +478,9 @@ pub fn inert_dir_name(name: &str) -> String {
     }
 }
 
-/// Renames folder `from` to `to`, failing (AlreadyExists) instead of replacing anything.
+/// Renames file or folder `from` to `to`, failing (AlreadyExists) instead of replacing anything.
 #[cfg(windows)]
-fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
     let (f, t) = (verbatim(from)?, verbatim(to)?);
@@ -492,9 +492,9 @@ fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
-/// Renames folder `from` to `to` unless `to` exists (tests and bench builds only: not atomic).
+/// Renames `from` to `to` unless `to` exists (tests and bench builds only: not atomic).
 #[cfg(not(windows))]
-fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     if fs::symlink_metadata(to).is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }

@@ -418,16 +418,16 @@ fn unseal(blob: &[u8]) -> Result<Vec<u8>, String> {
 pub fn load_or_create_identity(dir: &Path) -> Result<(Identity, bool), String> {
     let path = identity_path(dir);
     let load = |blob: Vec<u8>| -> Result<Identity, String> {
-        let raw = unseal(&blob).map_err(|e| format!("cannot read {}: {e} (delete it to make this PC a new, unpaired host)", path.display()))?;
-        let b: [u8; 32] = raw.try_into().map_err(|_| format!("{}: wrong key length", path.display()))?;
-        Ok(Identity::from_bytes(b))
+        let blob = zeroize::Zeroizing::new(blob);
+        let raw = zeroize::Zeroizing::new(unseal(&blob).map_err(|e| format!("cannot read {}: {e} (delete it to make this PC a new, unpaired host)", path.display()))?);
+        Identity::from_slice(&raw).ok_or_else(|| format!("{}: wrong key length", path.display()))
     };
     match std::fs::read(&path) {
         Ok(blob) => Ok((load(blob)?, false)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let id = Identity::generate();
-            let blob = seal(&id.secret().to_bytes())?;
+            let blob = zeroize::Zeroizing::new(seal(&zeroize::Zeroizing::new(id.secret().to_bytes()))?);
             if crate::identity::publish(&path, &blob)? {
                 return Ok((id, true));
             }

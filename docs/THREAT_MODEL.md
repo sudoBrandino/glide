@@ -72,6 +72,11 @@ security step.** Decline any pairing prompt you didn't start.
 - **A stolen key.** Copying `host-key` or the viewer's `identity.dpapi` (with the user's DPAPI
   secrets) allows impersonation. Unpair (Mac: *Paired Viewers ▸ Remove…*; viewer: *Forget host*)
   and re-pair to rotate.
+- **Key material in memory.** The Rust clients wipe private keys, DH results, chaining keys and
+  session keys when they are dropped (`zeroize`). The Mac's Swift code keeps keys in `Data`
+  and CryptoKit types, which it can't reliably wipe: copies may linger in freed memory until
+  reused. Reading them needs code running as the user (or root), which is already a
+  compromised endpoint.
 - **The person at the viewer.** A paired viewer is trusted to control the Mac. There is no
   per-session approval and no restricted (view-only) mode in LAN mode; managed mode has both
   ([below](#managed-mode-glide-cloud)).

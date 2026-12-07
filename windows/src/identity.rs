@@ -10,13 +10,15 @@ use crate::noise::public_key;
 use crate::crypto::os_rng;
 use std::path::{Path, PathBuf};
 use x25519_dalek::StaticSecret;
+use zeroize::Zeroizing;
 
 pub const IDENTITY_FILE_DPAPI: &str = "identity.dpapi";
 pub const IDENTITY_FILE_PLAIN: &str = "identity.key";
 
+/// The private key is wiped from memory when the last copy is dropped.
 #[derive(Clone)]
 pub struct Identity {
-    secret: [u8; 32],
+    secret: Zeroizing<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Identity {
@@ -27,13 +29,23 @@ impl std::fmt::Debug for Identity {
 
 impl Identity {
     pub fn generate() -> Identity {
-        Identity { secret: StaticSecret::random_from_rng(&mut os_rng()).to_bytes() }
+        Identity::from_bytes(StaticSecret::random_from_rng(&mut os_rng()).to_bytes())
     }
+    /// Takes `b` by value; the caller's copy is its own to wipe (`from_slice` does it for you).
     pub fn from_bytes(b: [u8; 32]) -> Identity {
-        Identity { secret: b }
+        Identity { secret: Zeroizing::new(b) }
+    }
+    /// From an unsealed key (exactly 32 bytes), copying it straight into wiped storage.
+    pub fn from_slice(raw: &[u8]) -> Option<Identity> {
+        let mut secret = Zeroizing::new([0u8; 32]);
+        if raw.len() != 32 {
+            return None;
+        }
+        secret.copy_from_slice(raw);
+        Some(Identity { secret })
     }
     pub fn secret(&self) -> StaticSecret {
-        StaticSecret::from(self.secret)
+        StaticSecret::from(*self.secret)
     }
     pub fn public(&self) -> [u8; 32] {
         public_key(&self.secret())
@@ -76,6 +88,13 @@ fn unseal(blob: &[u8]) -> Result<Vec<u8>, String> {
 /// Publish only a fully written private file. If two processes start together the loser
 /// reads the winner's key. Never reuse a stale temporary file.
 pub(crate) fn publish(path: &Path, blob: &[u8]) -> Result<bool, String> {
+    publish_with(path, blob, |from, to| std::fs::hard_link(from, to))
+}
+
+/// `publish`, linking with `link`. A volume without hard links (exFAT, FAT32, some network
+/// shares) falls back to a rename that never replaces (`MoveFileExW` without
+/// `MOVEFILE_REPLACE_EXISTING` on Windows).
+fn publish_with(path: &Path, blob: &[u8], link: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<bool, String> {
     use std::io::Write;
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
@@ -92,7 +111,12 @@ pub(crate) fn publish(path: &Path, blob: &[u8]) -> Result<bool, String> {
         f.write_all(blob)?;
         f.sync_all()?;
         drop(f);
-        std::fs::hard_link(&tmp, path)
+        match link(&tmp, path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                crate::files::rename_dir_noreplace(&tmp, path).map_err(|e2| if e2.kind() == std::io::ErrorKind::AlreadyExists { e2 } else { e })
+            }
+            r => r,
+        }
     })();
     let _ = std::fs::remove_file(&tmp);
     match result {
@@ -116,16 +140,16 @@ pub fn load_or_create(dir: Option<&Path>) -> Result<(Identity, Loaded), String> 
     let Some(dir) = dir else { return Ok((Identity::generate(), Loaded::Ephemeral)) };
     let path = identity_path(dir);
     let load = |blob: Vec<u8>| -> Result<Identity, String> {
-        let raw = unseal(&blob).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let b: [u8; 32] = raw.try_into().map_err(|_| format!("{}: wrong key length", path.display()))?;
-        Ok(Identity::from_bytes(b))
+        let blob = Zeroizing::new(blob);
+        let raw = Zeroizing::new(unseal(&blob).map_err(|e| format!("cannot read {}: {e}", path.display()))?);
+        Identity::from_slice(&raw).ok_or_else(|| format!("{}: wrong key length", path.display()))
     };
     match std::fs::read(&path) {
         Ok(blob) => Ok((load(blob)?, Loaded::Existing)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let id = Identity::generate();
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            if publish(&path, &seal(&id.secret)?)? {
+            if publish(&path, &Zeroizing::new(seal(&id.secret)?))? {
                 return Ok((id, Loaded::Created));
             }
             // Another process published first: use its key. Read once only: a name that exists
@@ -172,6 +196,20 @@ mod tests {
         let path = dir.join("key");
         assert!(publish(&path, b"first").unwrap());
         assert!(!publish(&path, b"second").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temp files removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_without_hard_links_still_never_replaces() {
+        let dir = std::env::temp_dir().join(format!("glide-id-nolink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key");
+        let no_links = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+        assert!(publish_with(&path, b"first", no_links).unwrap());
+        assert!(!publish_with(&path, b"second", no_links).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), b"first");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temp files removed");
         let _ = std::fs::remove_dir_all(&dir);
