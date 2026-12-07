@@ -126,6 +126,9 @@ final class PairingController: NSObject, @unchecked Sendable {
 
     private let lock = NSLock()
     private var pending: PendingPairing?
+    /// The session pairing right now and how to stop it: closing the window stops it at once,
+    /// even after the Mac user already answered (then there is no prompt left to withdraw).
+    private var holder: (sessionId: Int, label: String, stop: () -> Void)?
     private var alert: NSAlert?
     /// Escape → Cancel while the alert is key (the Cancel button already has Return).
     private var keyMonitor: Any?
@@ -154,12 +157,34 @@ final class PairingController: NSObject, @unchecked Sendable {
 
     func cancelWindow(source: String) {
         window.close()
+        stopHolder()
         // A pairing still waiting for its confirmation ends with the window.
         lock.lock(); let p = pending; lock.unlock()
         if let p { answer(false, via: "pairing window cancelled", sessionId: p.sessionId) }
         HostStatus.shared.update { $0.pairingUntil = nil }
         log("pairing: window closed (\(source))")
         broadcast("done closed")
+    }
+
+    /// A second device asked to pair while one was pairing (the window already closed itself in
+    /// `claim`). Stops the pairing in progress (AuthResult 2, not charged) and withdraws the prompt.
+    func pairingContested(by name: String, address: String, fingerprint: String) {
+        lock.lock(); let other = holder?.label ?? "another device"; lock.unlock()
+        let asker = "“\(name)” (\(fingerprint)) at \(address)"
+        cancelWindow(source: "\(asker) asked to pair while \(other) was pairing")
+        // Name both: two legitimate devices asking at once (the user's second PC) look the same
+        // as an attack, and the user can tell which one is theirs.
+        HostStatus.shared.note("Two devices tried to pair at once, so pairing stopped: \(other) and \(asker). If you started only one, someone else tried too; if both are yours, pair them one at a time. Use Pair New Viewer… to try again.", warning: true)
+    }
+
+    /// Session `sessionId` started pairing; `stop` ends it if the window closes first.
+    func holding(sessionId: Int, label: String, stop: @escaping () -> Void) {
+        lock.lock(); holder = (sessionId, label, stop); lock.unlock()
+    }
+
+    private func stopHolder() {
+        lock.lock(); let h = holder; holder = nil; lock.unlock()
+        h?.stop()
     }
 
     private func windowExpired() {
@@ -210,6 +235,7 @@ final class PairingController: NSObject, @unchecked Sendable {
         lock.lock()
         let was = pending?.sessionId == sessionId
         if was { pending = nil }
+        if holder?.sessionId == sessionId { holder = nil }
         lock.unlock()
         HostStatus.shared.update { $0.pairingWith = nil }
         if was { DispatchQueue.main.async { self.closeAlert() } }
@@ -237,8 +263,10 @@ final class PairingController: NSObject, @unchecked Sendable {
     static func makeAlert(name: String, fingerprint: String, address: String, code: UInt32) -> NSAlert {
         let a = NSAlert()
         a.alertStyle = .warning
-        a.messageText = "Pair “\(name)” with this Mac?"
-        a.informativeText = "Only continue if the PC shows exactly the same code. Confirm on the PC as well.\n\nViewer key: \(fingerprint)\nFrom: \(address)\n\nIf the PC shows a different code or none at all, click Cancel: another device on the network may be trying to pair, or intercepting the connection."
+        // The viewer chose its own name: it goes in a field of its own, never in the title or the
+        // instructions, so it can't pose as an instruction (THREAT_MODEL.md).
+        a.messageText = "A PC at \(address) asks to control this Mac"
+        a.informativeText = "If you started pairing on that PC, continue only if it shows exactly the same code. Confirm on the PC as well.\n\nPC name: \(name)\nViewer key: \(fingerprint)\n\nIf the PC shows a different code or none at all, click Cancel: another device on the network may be trying to pair, or intercepting the connection."
         let label = NSTextField(labelWithString: GlideHandshake.sasText(code))
         label.font = .monospacedDigitSystemFont(ofSize: 36, weight: .semibold)
         label.alignment = .center

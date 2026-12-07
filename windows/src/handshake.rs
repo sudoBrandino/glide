@@ -237,10 +237,10 @@ pub struct Established {
 }
 
 impl Established {
-    pub fn send_key(&self) -> [u8; 32] {
+    pub fn send_key(&self) -> &[u8; 32] {
         self.send.key().unwrap()
     }
-    pub fn recv_key(&self) -> [u8; 32] {
+    pub fn recv_key(&self) -> &[u8; 32] {
         self.recv.key().unwrap()
     }
 }
@@ -441,10 +441,10 @@ mod tests {
         let n_h = b32(&g("host_nonce"));
         assert_eq!(info.commitment, commitment(&n_h));
 
-        let mut c2s = Sealer::new(&ve.send_key());
-        let mut s2c = Sealer::new(&he.send_key());
-        let mut c2s_open = Opener::new(&he.recv_key());
-        let mut s2c_open = Opener::new(&ve.recv_key());
+        let mut c2s = Sealer::new(ve.send_key());
+        let mut s2c = Sealer::new(he.send_key());
+        let mut c2s_open = Opener::new(he.recv_key());
+        let mut s2c_open = Opener::new(ve.recv_key());
         let mut recs = vec![];
         let mut rec = |dir: &str, pt: Vec<u8>| -> Vec<u8> {
             let r = if dir == "c2s" { c2s.seal(&pt) } else { s2c.seal(&pt) };
@@ -483,8 +483,8 @@ mod tests {
         set("msg3_payload", json!(hex(&vinfo.encode())));
         set("msg3", json!(hex(&msg3)));
         set("handshake_hash", json!(hex(&ve.handshake_hash)));
-        set("c2s_key", json!(hex(&ve.send_key())));
-        set("s2c_key", json!(hex(&ve.recv_key())));
+        set("c2s_key", json!(hex(ve.send_key())));
+        set("s2c_key", json!(hex(ve.recv_key())));
         set("commitment", json!(hex(&commitment(&n_h))));
         set("sas", json!(sas_text(sas_code(&ve.handshake_hash, &n_v, &n_h))));
         set("records", json!(recs));

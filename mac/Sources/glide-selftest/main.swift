@@ -106,6 +106,17 @@ func registryChecks() {
     let r2 = SessionRegistry<S>(maxPending: 8, maxPendingPerSource: 2)
     r2.admit(x1, source: "x"); r2.admit(x2, source: "x")
     check(r2.admit(x3, source: "x") === x1 && r2.pendingCount == 2, "registry: per-source cap evicts that source's oldest")
+    // A pairing (protected) is never evicted; nothing evictable means the newcomer is refused.
+    let r3 = SessionRegistry<S>(maxPending: 2, maxPendingPerSource: 2)
+    let p1 = S(20), p2 = S(21), p3 = S(22), p4 = S(23), relay = S(24)
+    r3.admit(p1, source: "a"); r3.protect(p1); r3.admit(p2, source: "b")
+    check(r3.admit(p3, source: "c") === p2, "registry: full -> evicts the oldest unprotected, not the pairing")
+    r3.protect(p3)
+    check(r3.admit(p4, source: "d") === p4 && r3.pendingCount == 2, "registry: only protected pending -> newcomer refused")
+    r3.ended(p3)
+    check(r3.admit(p4, source: "d", mayEvict: false) == nil, "registry: a rate-limited peer is admitted while there is room")
+    check(r3.admit(S(25), source: "e", mayEvict: false) != nil && r3.pendingCount == 2, "registry: a rate-limited peer never evicts")
+    check(r3.admit(relay, source: "relay", protected: true) === p4 && r3.pendingCount == 2, "registry: a relay session evicts the oldest unprotected and is protected itself")
     r.ended(b)  // evicted / wrong password / auth timeout
     check(r.current === a && r.pendingCount == 2, "registry: failed auth leaves active session alone")
     let rc = r.authenticated(c)
@@ -188,6 +199,18 @@ func clipboardTests() throws {
     check(g.changed(marker: 11) && g.shouldSend(hash: h1, marker: 11), "guard: new local content after apply sent")
     g.didApply(hash: h1, marker: 12)             // peer sends back what we sent: applied, never re-sent
     check(!g.changed(marker: 12) && !g.shouldSend(hash: h1, marker: 12), "guard: ping-pong stops")
+    check(g.changed(marker: 13) && !g.changed(marker: 13), "guard: marker consumed")
+    g.recheck()
+    check(g.changed(marker: 13), "guard: recheck reads the same marker again (empty read may be a copy in progress)")
+    g.didApply(hash: h2, marker: 14)
+    g.recheck()
+    check(!g.changed(marker: 14), "guard: recheck never echoes our own write")
+    // Privacy-aware hashes: concealed, ordinary and clear snapshots never collide.
+    let plain = ClipboardData(text: "two"), hidden = ClipboardData(text: "two", privacy: .concealed), clear = ClipboardData(privacy: .clear)
+    let hashes = Set([plain, hidden, clear].compactMap(ClipboardEchoGuard.hash))
+    check(hashes.count == 3, "hash distinguishes concealed, ordinary and clear")
+    check(PasteboardContent.concealed(.text("two")).hash == ClipboardEchoGuard.hash(hidden)
+          && PasteboardContent.clear.hash == ClipboardEchoGuard.hash(clear), "pasteboard and wire hashes agree")
 }
 
 /// NSPasteboard read/write rules on a private named pasteboard (never the user's general one).
@@ -203,7 +226,8 @@ func pasteboardTests() {
     guard case let .success((prepared, tiff0)) = ClipboardPasteboard.prepare(remote) else { return check(false, "prepare text") }
     check(prepared == remote && tiff0 == nil, "prepare text")
     let m1 = ClipboardPasteboard.write(prepared, tiff: nil, to: pb)
-    g.didApply(hash: ClipboardEchoGuard.hash(prepared), marker: m1)
+    check(m1 != nil, "text written")
+    g.didApply(hash: ClipboardEchoGuard.hash(prepared), marker: m1 ?? -1)
     check(!g.changed(marker: pb.changeCount), "own pasteboard write not echoed")
     let back = ClipboardPasteboard.read(pb)
     check(back == .text("a\nb ✓") && back?.hash == ClipboardEchoGuard.hash(remote), "text read back, same hash")
@@ -280,9 +304,11 @@ func pasteboardTests() {
     if case .skipped? = ClipboardPasteboard.read(pb) { check(true, "transient content skipped") } else { check(false, "transient content skipped") }
     pb.clearContents(); pb.setString("hunter2", forType: .string); pb.setString("", forType: ClipboardPasteboard.concealedType)
     if case .skipped? = ClipboardPasteboard.read(pb) { check(true, "concealed content skipped by default") } else { check(false, "concealed content skipped by default") }
-    check(ClipboardPasteboard.read(pb, syncConcealed: true) == .text("hunter2"), "concealed content sent when syncConcealed")
+    ClipboardPasteboard.write(ClipboardData(text: "marked", privacy: .concealed), tiff: nil, to: pb)
+    check(pb.types?.contains(ClipboardPasteboard.concealedType) == true && pb.string(forType: .string) == "marked", "remote secret published with concealment")
+    check(ClipboardPasteboard.read(pb, syncConcealed: true) == .concealed(.text("marked")), "concealed content sent when syncConcealed")
     pb.clearContents()
-    check(ClipboardPasteboard.read(pb) == nil, "empty pasteboard -> nothing")
+    check(ClipboardPasteboard.read(pb) == .clear, "empty pasteboard -> explicit clear")
 
     // Untrusted PNG: signature + IHDR checked before decoding.
     func pngHeader(_ w: UInt32, _ h: UInt32) -> Data {

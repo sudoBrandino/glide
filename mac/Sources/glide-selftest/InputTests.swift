@@ -11,6 +11,36 @@ struct InputVectors: Decodable {
 }
 
 func inputTests(vectorsDir: URL) throws {
+    let v = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: vectorsDir.appendingPathComponent("clipboard-privacy-vectors.json")))
+    let hello = ClientMessage.hello(version: 2, caps: [.clipboard, .clipboardPrivacy, CodecCaps(rawValue: 2 << 14)],
+                                    viewW: 1, viewH: 1, mode: .fast, maxFps: 60, name: "")
+    check(hello.encoded.hex == v["helloISO"], "privacy and ISO ClientHello vector")
+    for (kind, expected) in [(0, nil), (1, UInt32(40)), (2, UInt32(41)), (3, UInt32(42))] {
+        check(CodecCaps(rawValue: UInt32(kind) << 14).viewerKeyboardType == expected, "keyboard geometry \(kind)")
+    }
+    let caps = HostMessage.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG | ClipboardData.capsPrivacy, maxBytes: UInt32(ClipboardData.maxBytes))
+    check(caps.encoded.hex == v["caps"], "clipboard privacy capabilities vector")
+    for (name, item) in [("concealed", ClipboardData(seq: 1, text: "hi", privacy: .concealed)),
+                         ("clear", ClipboardData(seq: 2, privacy: .clear))] {
+        let raw = Data(hex: v[name]!)!
+        check(ClientMessage.clipboard(item).encoded == raw && HostMessage.clipboard(item).encoded == raw, "privacy vector encode " + name)
+        if case .clipboard(let c)? = try? ClientMessage.decode(raw), case .clipboard(let h)? = try? HostMessage.decode(raw) {
+            check(c == item && h == item, "privacy vector decode " + name)
+        } else { check(false, "privacy vector decode " + name) }
+    }
+    // A malformed privacy item makes the whole message malformed (§5 step 4): never applied.
+    for (name, hex) in [
+        ("wrong length", "50010000000103020000000101"),
+        ("empty value", "5001000000010300000000"),
+        ("value 0", "500100000001030100000000"),
+        ("value 3", "500100000001030100000003"),
+        ("duplicate", "500100000002030100000001030100000001"),
+        ("clear next to text", "50010000000201020000006869030100000002"),
+        ("concealed then clear", "500100000002030100000001030100000002"),
+    ] {
+        let raw = Data(hex: hex)!
+        check((try? ClientMessage.decode(raw)) == nil && (try? HostMessage.decode(raw)) == nil, "privacy: malformed rejected: " + name)
+    }
     try inputWireTests(vectorsDir: vectorsDir)
     wireLimitTests()
     pointerMappingTests()

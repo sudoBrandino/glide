@@ -103,7 +103,7 @@ func transcriptTests(_ path: String) throws {
               && vinfo.flags == UInt8(sess["viewer_flags"] as! Int), "\(tag): host reads the viewer's key, name, nonce, flags")
         let he = host.finish()
         check(he.handshakeHash.hex == s("handshake_hash"), "\(tag): handshake hash")
-        check(he.recvKeyData.hex == s("c2s_key") && he.sendKeyData.hex == s("s2c_key"), "\(tag): transport keys (host)")
+        check(he.recvKey.withUnsafeBytes { Data($0) }.hex == s("c2s_key") && he.sendKey.withUnsafeBytes { Data($0) }.hex == s("s2c_key"), "\(tag): transport keys (host)")
 
         // Viewer engine (glide-probe) produces the viewer's bytes.
         let viewer = GlideHandshake.Viewer(identity: vs, name: s("viewer_name"), ephemeral: try key(s("viewer_ephemeral")), nonce: Data(hex: s("viewer_nonce"))!)
@@ -114,7 +114,7 @@ func transcriptTests(_ path: String) throws {
         let f3 = viewer.writeMsg3(flags: UInt8(sess["viewer_flags"] as! Int))
         check(f3 == GlideHandshake.frame(msg3) && flights[2].prefix(f3.count) == f3, "\(tag): viewer writes msg3 byte for byte")
         let ve = viewer.finish()
-        check(ve.sendKeyData == he.recvKeyData && ve.recvKeyData == he.sendKeyData && ve.handshakeHash == he.handshakeHash, "\(tag): both sides agree")
+        check(ve.sendKey.withUnsafeBytes { Data($0) } == he.recvKey.withUnsafeBytes { Data($0) } && ve.recvKey.withUnsafeBytes { Data($0) } == he.sendKey.withUnsafeBytes { Data($0) } && ve.handshakeHash == he.handshakeHash, "\(tag): both sides agree")
         let sas = GlideHandshake.sasCode(handshakeHash: he.handshakeHash, viewerNonce: vinfo.nonce, hostNonce: host.nonce)
         check(GlideHandshake.sasText(sas) == s("sas") && GlideHandshake.commitment(host.nonce).hex == s("commitment"), "\(tag): SAS \(s("sas")) + commitment")
 
@@ -170,7 +170,11 @@ func wireUnitTests() throws {
     catch GlideHandshake.HandshakeError.status(_, let st) { check(st == 1, "no common version → status 1") }
     let long = GlideHandshake.ViewerInfo(flags: 1, nonce: Data(count: 32), name: String(repeating: "é", count: 200))
     let back = try GlideHandshake.ViewerInfo.decode(long.encoded)
-    check(back.name.utf8.count <= 255 && back.name.allSatisfy { $0 == "é" }, "viewer name truncated to 255 bytes on a character boundary")
+    check(back.name.utf8.count == 254 && back.name.allSatisfy { $0 == "é" }, "viewer name truncated to 255 bytes on a character boundary")
+    // Truncation is per Unicode scalar (as in Rust and glide_noise.py), not per grapheme: a
+    // combining mark may be cut off its base letter, and the byte count still matches.
+    let combining = GlideHandshake.ViewerInfo(flags: 0, nonce: Data(count: 32), name: "ab" + String(repeating: "e\u{301}", count: 90))
+    check(combining.encoded.count == 1 + 32 + 2 + 255, "viewer name truncated per scalar (255 bytes)")
     check(GlideHandshake.sasText(7) == "000 007" && GlideHandshake.sasText(123_456) == "123 456", "SAS formatting")
     check(HostMessage.authResult(.unknownViewer).encoded.hex == "0801" && ClientMessage.pairConfirm(true).encoded.hex == "0a01", "AuthResult / PairConfirm bytes")
 }
@@ -193,13 +197,49 @@ func pairingLogicTests() {
     check(w.claim(1, now: t0) == .closed, "window: closed by default")
     w.open(now: t0)
     check(w.isOpen(now: t0.addingTimeInterval(119)) && !w.isOpen(now: t0.addingTimeInterval(121)), "window: 2 minutes")
-    check(w.claim(1, now: t0) == .granted && w.claim(2, now: t0) == .busy, "window: one pairing at a time")
+    check(w.claim(1, now: t0) == .granted && w.holds(1), "window: claim holds the slot")
     w.release(1, paired: false)
-    check(w.isOpen(now: t0) && w.claim(2, now: t0) == .granted, "window: failed pairing leaves it open")
+    check(w.isOpen(now: t0) && !w.holds(1) && w.claim(2, now: t0) == .granted, "window: failed pairing leaves it open")
     w.release(2, paired: true)
     check(!w.isOpen(now: t0) && w.claim(3, now: t0) == .closed, "window: success closes it")
     w.open(now: t0)
     check(w.claim(4, now: t0.addingTimeInterval(130)) == .closed, "window: expired")
+    check(w.claim(1, now: t0) == .granted && w.claim(2, now: t0) == .busy, "window: one pairing at a time")
+    check(!w.isOpen(now: t0) && !w.holds(1) && w.claim(2, now: t0) == .closed, "window: a second device stops both pairings and closes the window")
+    w.release(1, paired: false)
+    w.open(now: t0, duration: 1)
+    check(w.claim(5, now: t0) == .granted && w.holds(5) && !w.isOpen(now: t0.addingTimeInterval(2)), "window: expiry doesn't stop a started pairing")
+    w.close()
+    check(!w.holds(5), "window: closing stops a started pairing (even after the Mac user confirmed)")
+    w.release(5, paired: false)
+    w.open(now: t0)
+    for id in 10..<(10 + PairingWindow.failuresPerWindow) {
+        _ = w.claim(id, now: t0); w.release(id, paired: false)
+    }
+    check(!w.isOpen(now: t0), "window: closes after \(PairingWindow.failuresPerWindow) failed pairings")
+    w.open(now: t0)
+    check(w.isOpen(now: t0), "window: re-opening resets the failure budget")
+    // A stopped pairing's session may still be connected: it must not contest the next opening.
+    let w2 = PairingWindow()
+    w2.open(now: t0)
+    _ = w2.claim(1, now: t0)
+    w2.close()
+    w2.open(now: t0)
+    check(w2.claim(2, now: t0) == .granted && w2.holds(2) && w2.isOpen(now: t0), "window: a stale holder is not a rival (open, claim, close, open, claim)")
+    w2.release(1, paired: false)
+    check(w2.holds(2), "window: a stale release has no effect")
+    _ = w2.claim(3, now: t0)  // contested: closes
+    w2.open(now: t0)
+    check(w2.claim(4, now: t0) == .granted, "window: after contention the next opening is free")
+    for id in [1, 2, 3] { w2.release(id, paired: false) }
+    check(w2.isOpen(now: t0) && w2.holds(4), "window: stale releases don't spend the new opening's budget")
+    // Re-opening an open (or expired) window keeps a pairing in progress.
+    w2.open(now: t0.addingTimeInterval(5))
+    check(w2.holds(4) && w2.claim(5, now: t0.addingTimeInterval(6)) == .busy, "window: re-opening doesn't stop the pairing in progress")
+    w2.open(now: t0, duration: 1)
+    _ = w2.claim(7, now: t0)
+    w2.open(now: t0.addingTimeInterval(2))
+    check(w2.holds(7), "window: re-opening after expiry keeps the pairing")
 
     let b = HandshakeBackoff()
     check(b.blocked("192.168.10.9", now: t0) == nil, "backoff: clean")
@@ -208,8 +248,29 @@ func pairingLogicTests() {
     check(b.blocked("::ffff:192.168.10.9", now: t0.addingTimeInterval(59)) != nil, "backoff: v4-mapped shares the bucket")
     check(b.blocked("192.168.10.10", now: t0) == nil, "backoff: per IPv4 address")
     b.failed("2001:db8:1:2::1", now: t0)
-    check(b.blocked("2001:db8:1:2:ffff::9", now: t0) != nil && b.blocked("2001:db8:1:3::1", now: t0) == nil, "backoff: IPv6 per /64")
-    check(HandshakeBackoff.key("fe80::1%en0") == "fe80::/64", "backoff: zone stripped")
+    check(b.blocked("2001:db8:1:2::1", now: t0) != nil && b.blocked("2001:db8:1:2:ffff::9", now: t0) == nil,
+          "backoff: IPv6 per address (a neighbour in the same /64 is not blocked)")
+    for i in 2..<HandshakeBackoff.prefixDistinctFailures { b.failed("2001:db8:1:2::\(String(i, radix: 16))", now: t0) }
+    check(b.blocked("2001:db8:1:2::abcd", now: t0) == nil, "backoff: /64 not blocked below the distinct-address threshold")
+    b.failed("2001:db8:1:2::99", now: t0)
+    check(b.blocked("2001:db8:1:2::abcd", now: t0) != nil && b.blocked("2001:db8:1:3::1", now: t0) == nil, "backoff: rotating inside a /64 blocks the /64")
+    b.succeeded("2001:db8:1:2::abcd", now: t0)
+    check(b.blocked("2001:db8:1:2::1", now: t0) != nil && b.blocked("2001:db8:1:2::abce", now: t0) != nil,
+          "backoff: a neighbour's success clears neither the attacker nor the /64 block")
+    check(b.blocked("2001:db8:1:2::abcd", now: t0) == nil, "backoff: a recently authenticated address is exempt from the /64 tier")
+    check(b.blocked("2001:db8:1:2::abce", now: t0.addingTimeInterval(60)) == nil, "backoff: the /64 block expires")
+    b.failed("2001:db8:1:2::1234", now: t0.addingTimeInterval(61))
+    check(b.blocked("2001:db8:1:2::abce", now: t0.addingTimeInterval(61)) != nil, "backoff: rotating after the block expired re-trips it at once")
+    b.reset()
+    for i in 0..<HandshakeBackoff.prefixDistinctFailures { b.failed("2001:db8:1:2::5:\(i)", now: t0.addingTimeInterval(61)) }
+    check(b.blocked("2001:db8:1:2::abcd", now: t0.addingTimeInterval(61)) == nil && b.blocked("2001:db8:1:2::abce", now: t0.addingTimeInterval(61)) != nil,
+          "backoff: the exemption survives reset (pairing window opened)")
+    check(b.blocked("2001:db8:1:2::abcd", now: t0.addingTimeInterval(HandshakeBackoff.trustedFor + 1)) == nil, "backoff: exemption expiry")
+    for i in 1...(2 * HandshakeBackoff.prefixDistinctFailures) { b.failed("fe80::\(String(i, radix: 16))%en0", now: t0) }
+    check(b.blocked("fe80::abcd%en0", now: t0) == nil && b.blocked("fe80::1%en0", now: t0) != nil, "backoff: link-local is limited per address only")
+    b.reset()
+    check(HandshakeBackoff.key("fe80::1%en0") == "fe80::1" && HandshakeBackoff.key("2001:db8::1") == "2001:db8::/64" && HandshakeBackoff.addressKey("[fe80::1%en0]") == "fe80::1"
+          && HandshakeBackoff.addressKey("::ffff:10.0.0.9") == "10.0.0.9", "backoff: zone stripped, v4-mapped as IPv4")
     b.succeeded("192.168.10.9")
     check(b.blocked("192.168.10.9", now: t0) == nil, "backoff: success clears")
     b.reset()

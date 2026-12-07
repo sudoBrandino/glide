@@ -72,6 +72,8 @@ final class Session: @unchecked Sendable {
     private var pendingSwitch: (reason: DisplayChangeReason, requested: UInt32)?
     private var lastDisplayList: Data?
     var onEnd: ((Session) -> Void)?
+    /// Called (on the session queue) when the viewer starts pairing.
+    var onPairing: ((Session) -> Void)?
     /// Called (on the session queue) once a paired viewer sent a valid ClientHello, before
     /// streaming starts. Until then the session must not affect any other session.
     var onAuthenticated: ((Session) -> Void)?
@@ -275,9 +277,11 @@ final class Session: @unchecked Sendable {
             phase = .awaitHello
         case .pair:
             phase = .pairing
+            onPairing?(self)
             let code = GlideHandshake.sasCode(handshakeHash: acc.handshakeHash, viewerNonce: acc.info.nonce, hostNonce: acc.hostNonce)
             log("session \(id): pairing with “\(name)” (\(fp)) at \(address)")
             armDeadline(PairingWindow.confirmTimeout, what: "pairing confirmation")
+            pc.holding(sessionId: id, label: "“\(name)” (\(fp)) at \(address)") { [weak self] in self?.channel.queue.async { self?.pairingStopped() } }
             send(.pairReveal(nonce: acc.hostNonce))
             pc.ask(PendingPairing(sessionId: id, viewerName: name, viewerFingerprint: fp, address: address, code: code) { [weak self] ok in
                 self?.channel.queue.async { self?.vote.local = ok; self?.evaluateVote() }
@@ -292,8 +296,10 @@ final class Session: @unchecked Sendable {
             HostStatus.shared.note("“\(name)” (\(address)) asked to pair — use Pair New Viewer…", warning: true)
             reject(.pairingClosed)
         case .reject(.busy):
-            securityLog("session \(id): viewer “\(name)” asked to pair while another pairing is in progress")
-            reject(.busy)
+            // Not charged: the second of two devices is as likely the real viewer as the attacker.
+            securityLog("session \(id): viewer “\(name)” (\(fp)) at \(address) asked to pair while another device was pairing; pairing stopped for both (possible attack)")
+            pc.pairingContested(by: name, address: address, fingerprint: fp)
+            reject(.busy, charge: false)
         case let .reject(code):
             securityLog("session \(id): rejected unknown viewer “\(name)” (\(fp)) from \(address)")
             HostStatus.shared.note("Rejected unknown viewer “\(name)” (\(address))", warning: true)
@@ -307,9 +313,24 @@ final class Session: @unchecked Sendable {
         audit?.error(code: code, message: message, sessionId: sid)
     }
 
+    /// The pairing window closed (cancelled, or another device asked to pair) while this session
+    /// was pairing: stop now with AuthResult 2, not charged (§2.4), whatever the votes so far.
+    private func pairingStopped() {
+        guard phase == .pairing, !ended, !PairingController.shared.window.holds(id) else { return }
+        securityLog("session \(id): pairing with “\(clientName)” stopped (pairing window closed, or another device asked to pair); not paired")
+        reject(.pairingClosed, charge: false)
+    }
+
     private func evaluateVote() {
         guard phase == .pairing, !ended, let acc = accepted else { return }
         let pc = PairingController.shared
+        if vote.outcome != .pending, !pc.window.holds(id) {
+            // The window was closed or another device asked to pair since this pairing began,
+            // possibly after the Mac user already confirmed: never pin the key then.
+            securityLog("session \(id): pairing with “\(clientName)” stopped (pairing window closed, or another device asked to pair); not paired")
+            reject(.pairingClosed, charge: false)
+            return
+        }
         switch vote.outcome {
         case .pending: return
         case .paired:
@@ -339,14 +360,14 @@ final class Session: @unchecked Sendable {
         }
     }
 
-    /// Sends AuthResult(code), closes once it is flushed, and counts the failure.
-    private func reject(_ code: AuthCode) {
+    /// Sends AuthResult(code), closes once it is flushed, and counts the failure (`charge`).
+    private func reject(_ code: AuthCode, charge: Bool = true) {
         let pc = PairingController.shared
         if phase == .pairing {
             pc.window.release(id, paired: false)
             pc.finished(sessionId: id, result: "failed \(code)")
         }
-        chargeFailure()
+        if charge { chargeFailure() }
         phase = .rejected  // ignore whatever else arrives (e.g. a pipelined ClientHello) until flushed
         channel.send(HostMessage.authResult(code).encoded) { [weak self] _ in
             self?.channel.queue.async { self?.end() }
@@ -468,6 +489,7 @@ final class Session: @unchecked Sendable {
             // display bounds and refreshes them from this observer.
             if displayObserver == nil { watchDisplayChanges() }
             log("session \(id): '\(logName)' (\(GlideHandshake.fingerprint(viewerKey ?? Data()))) authenticated from \(peer) (proto v\(version), view \(vw)x\(vh)\(viewW != Int(vw) || viewH != Int(vh) ? " -> \(viewW)x\(viewH)" : ""), caps \(caps.rawValue), mode \(mode), fps \(maxFps))")
+            inputQueue.async { self.injector.setViewerKeyboardType(caps.viewerKeyboardType) }
             displaysEnabled = caps.contains(.displays)
             // Managed sessions: the grant's permissions narrow what is offered and accepted (§6.3).
             let perms = permissions
@@ -478,7 +500,7 @@ final class Session: @unchecked Sendable {
             } else if caps.contains(.clipboard) && !clipSend && !clipRecv {
                 log("session \(id): clipboard sync not allowed for this managed session")
             } else if caps.contains(.clipboard) {
-                let c = ClipboardSync(sessionId: id, syncConcealed: settings.clipboardSyncConcealed, allowSend: clipSend, allowReceive: clipRecv) { [weak self] c in self?.send(.clipboard(c)) }
+                let c = ClipboardSync(sessionId: id, privacyNegotiated: caps.contains(.clipboardPrivacy), syncConcealed: settings.clipboardSyncConcealed, allowSend: clipSend, allowReceive: clipRecv) { [weak self] c in self?.send(.clipboard(c)) }
                 if let g = grant, let audit {
                     c.onTransfer = { toHost, image, bytes in audit.clipboard(sessionId: g.sessionId, toHost: toHost, image: image, bytes: bytes) }
                 }
@@ -647,7 +669,7 @@ final class Session: @unchecked Sendable {
                 if let sharpCfg { self.send(.sharpLayerConfig(sharpCfg)) }
                 if let clip = self.clipboard {
                     // Only to viewers with caps bit 8 (PROTOCOL.md §5), and only after ServerHello.
-                    self.send(.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG, maxBytes: UInt32(ClipboardData.maxBytes)))
+                    self.send(.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG | (clip.privacyNegotiated ? ClipboardData.capsPrivacy : 0), maxBytes: UInt32(ClipboardData.maxBytes)))
                     clip.start()
                 }
                 // Only to viewers with caps bit 11 (PROTOCOL.md §6), after ServerHello.

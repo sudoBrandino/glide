@@ -22,6 +22,7 @@ name = "glide-host"
 path = "src/bin/glide-host.rs"
 
 [dependencies]
+zeroize = "1.9"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }  # 0.10 zeroized keys unconditionally; keep that
 hkdf = "0.13.0"

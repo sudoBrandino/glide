@@ -16,6 +16,13 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let hevc420 = CodecCaps(rawValue: 1 << 0)
     public static let hevc444 = CodecCaps(rawValue: 1 << 1)
     public static let h264 = CodecCaps(rawValue: 1 << 2)
+    /// ClientHello bits 14–15: 0 unknown, 1 ANSI, 2 ISO, 3 JIS.
+    public var viewerKeyboardType: UInt32? {
+        let layout = (rawValue >> 14) & 3
+        return layout == 0 ? nil : 39 + layout
+    }
+    /// Clipboard privacy metadata: concealed items and guarded clears (PROTOCOL.md §5, step 4).
+    public static let clipboardPrivacy = CodecCaps(rawValue: 1 << 16)
     /// Bits 0-7: video codecs. Bits 8+: non-video features.
     public static let codecMask = CodecCaps(rawValue: 0xFF)
     /// Clipboard sync (PROTOCOL.md §5).
@@ -171,6 +178,9 @@ public struct ClipboardData: Equatable, Sendable {
     /// `ClipboardCaps.formats` bits.
     public static let capsText: UInt32 = 1 << 0
     public static let capsPNG: UInt32 = 1 << 1
+    public static let capsPrivacy: UInt32 = 1 << 2
+    public enum Privacy: UInt8, Sendable { case ordinary = 0, concealed = 1, clear = 2 }
+    public var privacy: Privacy
     /// Max total item payload (CLIPBOARD_MAX).
     public static let maxBytes = 16 * 1024 * 1024
 
@@ -180,7 +190,8 @@ public struct ClipboardData: Equatable, Sendable {
     /// A complete PNG file.
     public var png: Data?
 
-    public init(seq: UInt32 = 0, text: String? = nil, png: Data? = nil) {
+    public init(seq: UInt32 = 0, text: String? = nil, png: Data? = nil, privacy: Privacy = .ordinary) {
+        self.privacy = privacy
         self.seq = seq; self.text = text; self.png = png
     }
 
@@ -190,14 +201,15 @@ public struct ClipboardData: Equatable, Sendable {
 
     /// Exact wire byte length of this ClipboardData payload (without the 1-byte message type).
     var encodedSize: Int {
-        5 + (text.map { 5 + $0.utf8.count } ?? 0) + (png.map { 5 + $0.count } ?? 0)
+        5 + (privacy == .ordinary ? 0 : 6) + (text.map { 5 + $0.utf8.count } ?? 0) + (png.map { 5 + $0.count } ?? 0)
     }
 
     func write(_ w: inout ByteWriter) {
         w.u32(seq)
-        w.u8(UInt8((text != nil ? 1 : 0) + (png != nil ? 1 : 0)))
+        w.u8(UInt8((text != nil ? 1 : 0) + (png != nil ? 1 : 0) + (privacy == .ordinary ? 0 : 1)))
         if let text { w.u8(Self.formatText); w.u32(UInt32(text.utf8.count)); w.utf8(text) }
         if let png { w.u8(Self.formatPNG); w.u32(UInt32(png.count)); w.bytes(png) }
+        if privacy != .ordinary { w.u8(3); w.u32(1); w.u8(privacy.rawValue) }
     }
 
     static func read(_ r: inout ByteReader) throws -> ClipboardData {
@@ -207,6 +219,11 @@ public struct ClipboardData: Equatable, Sendable {
             let fmt = try r.u8(), len = Int(try r.u32())
             let b = try r.bytes(len)
             switch fmt {
+            case 3:
+                guard c.privacy == .ordinary, b.count == 1, let value = b.first,
+                      let privacy = Privacy(rawValue: value), privacy != .ordinary,
+                      privacy != .clear || n == 1 else { throw WireError.malformed("clipboard privacy") }
+                c.privacy = privacy
             case formatText where c.text == nil: c.text = String(decoding: b, as: UTF8.self)
             case formatPNG where c.png == nil: c.png = b
             default: break  // unknown format or duplicate: skip

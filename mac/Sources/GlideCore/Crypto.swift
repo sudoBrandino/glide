@@ -148,12 +148,8 @@ public enum GlideHandshake {
         public var name: String
         public init(flags: UInt8, nonce: Data, name: String) { self.flags = flags; self.nonce = nonce; self.name = name }
         public var encoded: Data {
-            var n = Data(name.utf8)
-            if n.count > maxName {
-                var s = name
-                while s.utf8.count > maxName { s.removeLast() }
-                n = Data(s.utf8)
-            }
+            var n = Data(name.utf8.prefix(maxName))
+            while !n.isEmpty && String(data: n, encoding: .utf8) == nil { n.removeLast() }
             var w = ByteWriter(); w.u8(flags); w.bytes(nonce); w.u16(UInt16(n.count)); w.bytes(n)
             return w.data
         }
@@ -172,15 +168,13 @@ public enum GlideHandshake {
     public struct Established {
         public let sendKey: SymmetricKey
         public let recvKey: SymmetricKey
-        public let sendKeyData: Data
-        public let recvKeyData: Data
         public let handshakeHash: Data
         public let remoteStatic: Data
     }
 
     static func establish(_ hs: Noise.HandshakeXX) -> Established {
         let (s, r) = hs.split()
-        return Established(sendKey: SymmetricKey(data: s.key!), recvKey: SymmetricKey(data: r.key!), sendKeyData: s.key!, recvKeyData: r.key!,
+        return Established(sendKey: SymmetricKey(data: s.key!), recvKey: SymmetricKey(data: r.key!),
                            handshakeHash: hs.handshakeHash, remoteStatic: hs.rs!)
     }
 

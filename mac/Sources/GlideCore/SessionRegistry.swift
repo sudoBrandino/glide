@@ -6,7 +6,7 @@ public final class SessionRegistry<S: AnyObject>: @unchecked Sendable {
     public let maxPending: Int
     public let maxPendingPerSource: Int
     private let lock = NSLock()
-    private var pending: [(s: S, source: String)] = []
+    private var pending: [(s: S, source: String, protected: Bool)] = []
     public var current: S? { lock.lock(); defer { lock.unlock() }; return _current }
     private var _current: S?
 
@@ -17,22 +17,37 @@ public final class SessionRegistry<S: AnyObject>: @unchecked Sendable {
 
     public var pendingCount: Int { lock.lock(); defer { lock.unlock() }; return pending.count }
 
-    /// Registers a new, unauthenticated connection from `source` (peer IP). Never refuses: when a
-    /// limit is hit it evicts the oldest pending connection — from the same source if that source is
-    /// at its per-source limit, otherwise the oldest overall — so a peer holding junk connections
-    /// can't lock out a legitimate login. Returns the evicted session (the caller ends it), if any.
+    /// Registers a new, unauthenticated connection from `source` (a rate-limit bucket: the peer's
+    /// IPv4 address or IPv6 /64, so rotating addresses doesn't buy more slots). When a limit is hit
+    /// it evicts the oldest *unprotected* pending connection — from the same source if that source
+    /// is at its per-source limit, otherwise the oldest overall — so a peer holding junk
+    /// connections can't lock out a legitimate login. Protected connections (a pairing in progress,
+    /// see `protect`, and `protected` ones such as outbound or relay sessions) are never evicted.
+    /// A connection that may not evict (`mayEvict` false: its source is rate-limited) or that finds
+    /// nothing evictable is refused instead.
+    ///
+    /// Returns the session the caller must end: the evicted one, `s` itself when refused, or nil.
     @discardableResult
-    public func admit(_ s: S, source: String) -> S? {
+    public func admit(_ s: S, source: String, mayEvict: Bool = true, protected: Bool = false) -> S? {
         lock.lock(); defer { lock.unlock() }
+        let sourceFull = pending.filter({ $0.source == source }).count >= maxPendingPerSource
+        let full = pending.count >= maxPending
         var evicted: S?
-        if pending.filter({ $0.source == source }).count >= maxPendingPerSource,
-           let i = pending.firstIndex(where: { $0.source == source }) {
+        if sourceFull || full {
+            let victim = sourceFull ? pending.firstIndex { $0.source == source && !$0.protected }
+                                    : pending.firstIndex { !$0.protected }
+            guard mayEvict || protected, let i = victim else { return s }
             evicted = pending.remove(at: i).s
-        } else if pending.count >= maxPending {
-            evicted = pending.removeFirst().s
         }
-        pending.append((s, source))
+        pending.append((s, source, protected))
         return evicted
+    }
+
+    /// `s` started pairing: it can no longer be evicted (a pairing waits up to a minute for both
+    /// users, so it would otherwise always be the oldest pending connection).
+    public func protect(_ s: S) {
+        lock.lock(); defer { lock.unlock() }
+        if let i = pending.firstIndex(where: { $0.s === s }) { pending[i].protected = true }
     }
 
     /// `s` authenticated: it becomes the active session. Returns the session it replaces (the
