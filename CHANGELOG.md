@@ -16,6 +16,14 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
+Tailscale-first connections, managed mode for organizations (preview), installers for IT
+deployment, and a security and reliability pass on both platforms. Protocol version 2
+(unchanged): the additions (keyboard geometry, clipboard privacy) are negotiated with capability
+bits, so 0.4.0 viewers and hosts still pair and connect. macOS asks for Screen Recording and
+Accessibility once more because the Mac bundle id changed (see Changed).
+
 ### Added
 
 - **Tailscale-first connections (optional).** When Tailscale is installed and signed in, the Mac
@@ -23,8 +31,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
   computers from your tailnet in the Connections window (online/offline, direct or relayed), and
   `--tailscale` prints them. Connecting to a peer by its tailnet name tries its Tailscale IP
   first, with the address you gave as fallback. Hosts can listen on Tailscale only
-  (`--tailscale-only`). Pairing and key pinning are unchanged, LAN mode off also turns this off,
-  and without Tailscale nothing changes. See `docs/TAILSCALE.md`.
+  (`--tailscale-only`); while Tailscale isn't running nothing listens: `glide-host.exe` logs why
+  and tries again every minute instead of exiting, and Glide Host on the Mac shows the reason in
+  its menu and starts listening once Tailscale is up. Pairing and key pinning are unchanged, LAN
+  mode off also turns this off, and without Tailscale nothing changes. See `docs/TAILSCALE.md`.
 - **Managed mode for organizations (preview).** The Mac and Windows host and viewer can enroll with
   Glide Cloud: people sign in through their organization's identity provider, see the hosts they
   may reach, and connect through the cloud relay without opening ports. Encryption stays end to end
@@ -39,6 +49,19 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - **Managed configuration**: Group Policy templates (`Glide.admx`/`.adml`) for Windows and Intune,
   and MDM profiles for macOS (privacy permissions, managed preferences, login items) with a script
   that fills in your signed build's code requirement. See `packaging/mdm/README.md`.
+- **Keyboard geometry (ISO and JIS keyboards).** The Windows viewer tells the Mac host whether its
+  keyboard layout is ANSI, ISO or JIS (from the active layout: US, common European layouts,
+  Japanese). The Mac host uses it for the session's keyboard type and swaps the ISO key next to
+  Left Shift with the key left of 1, so those keys type what their caps say.
+  `GLIDE_KEYBOARD_TYPE` on the Mac still overrides it.
+- **Mac host:** `glide-host --set-listen on|off` saves whether Glide Host listens (host.json
+  `"listen"`), and `--login-item` gains `unregister` (removes only the app's own login item);
+  `status` also prints the app's login-item state.
+- **Mac host log rotation:** `~/Library/Logs/glide-host.log` is rotated at 10 MiB, keeping one
+  archive (`glide-host.log.1`).
+- **Windows viewer log file:** when the viewer is started from Explorer or at sign-in (no
+  console), its messages go to `%LOCALAPPDATA%\Glide\viewer.log`, timestamped and rotated to
+  `viewer.log.1` past 2 MiB. Launches from a terminal still print to the terminal.
 
 ### Changed
 
@@ -48,39 +71,108 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - **Windows viewer installed per machine** (by the MSI, or with a Glide machine policy present): the
   setup window no longer offers to install into `%LOCALAPPDATA%`, and leaves start at sign-in and
   the firewall to the installer. `install.ps1` steps aside when the MSI installed Glide.
-- **Release signing**: tag releases are signed with an Apple Developer ID (notarized) and with
-  Azure Artifact Signing on Windows, and fail if those credentials are missing. Until they are set
-  up, a maintainer can release with the explicit `GLIDE_ALLOW_UNSIGNED` override: the Mac apps
-  then keep the self-signed "Glide Release Signing" certificate, the Windows files are unsigned,
-  and the release notes open with a notice saying so. Maintainers: see `docs/RELEASING.md`.
+- **The MSI takes over start at sign-in.** Installing the MSI over a per-user install removes the
+  per-user start-at-sign-in entry and shortcuts, so Glide no longer starts twice, and a per-user
+  copy started at sign-in exits when the MSI copy is installed. An MSI installed without "Start at
+  sign-in" (the default) keeps a start-at-sign-in entry you set up earlier, now pointed at the
+  installed viewer, and Settings still turns it on or off.
+- **Busy answer (AuthResult 5) also covers managed sessions.** A paired viewer that connects while
+  the host runs a Glide Cloud session is told the host is busy instead of replacing that session.
+  Ordinary LAN sessions are still replaced as before.
+- **Pairing when two devices ask at once.** If a second device asks to pair while a pairing runs,
+  the host stops both and closes the window, naming both devices (name, address, key
+  fingerprint), because one of them may be an impostor; open the window again and pair one device
+  at a time. Closing the window (*Stop Pairing*, a cancelled `glide-host --pair`, policy) stops a
+  pairing in progress, even one both users already confirmed; re-opening a window that is open
+  keeps it. After 3 failed pairings the window closes.
+- **Windows viewer networking:** the viewer listens on IPv4 and IPv6 (dual-stack), so a Mac that
+  dials the PC over IPv6 reaches it, and it tries every address a name resolves to instead of
+  only the first, so a stale IPv6 or VPN address no longer makes every dial fail.
+- **Config files:** the Mac host and viewer update their config files under a file lock (two
+  processes can't overwrite each other's change), write them atomically with mode 0600, and keep
+  keys this version doesn't know. The Windows viewer never saves defaults over a config file it
+  couldn't read (it opens it read-only and says so), keeps a copy of a damaged file
+  (`config.json.bad.*`) before repairing it, and keeps unknown keys.
+- **Mac host login item:** `--login-item off` also removes the LaunchAgent `install.sh` set up and
+  works on managed Macs. The in-app installer swaps the new copy in with a single rename and
+  moves an earlier release's LaunchAgent to the new bundle id.
+- **Faster paths, less work per frame.** Mac host: fewer copies on the capture, encode and send
+  path. Mac viewer: decoding runs off the network queue with a bounded backlog. Windows host:
+  event-driven encoder, paced frames, asynchronous sending, and cursor positions coalesced.
+  Windows transport: records are encrypted in place with fewer copies. Windows viewer: less GPU
+  and decoder work per frame, fewer idle wake-ups, and per-frame latency timing only while the
+  stats HUD or latency test is on (so the Mac menu bar's `glass ~N ms` figure shows only then).
 - **MSI build validation (maintainers):** `build-msi.ps1` runs the Windows Installer ICE checks in
   advisory mode by default (errors are printed, the build continues); `-StrictIce` makes ICE
   errors fail the build. The release workflow still runs it advisory: add `-StrictIce` there once
   one release run shows ICE validation works on the runner.
-- **Windows viewer: latency timing only while it's shown.** The viewer asks the host for per-frame
-  timing only while the stats HUD or the latency test is on (before, always), which halves the
-  records the host sends during normal use. The Mac menu bar's `glass ~N ms` latency figure is
-  therefore shown only while the viewer's HUD is on. The viewer also does less GPU and decoder
-  work per frame and wakes up less when idle.
-- **Windows host refuses to run as administrator (behaviour change).** `glide-host.exe` started
-  with "Run as administrator" (UAC on) now shows a message and exits, because paired Macs could
-  then control administrator windows. **A scheduled task set to "Run with highest privileges", or
-  any other elevated launch, stops starting the host after this update:** change the task to run
-  without highest privileges, or add `--allow-elevated` to accept the risk. With UAC off nothing
-  changes.
 - **Windows viewer: updated cryptography libraries** (x25519-dalek 3, chacha20poly1305 0.11, hkdf 0.13,
   sha2 0.11). The algorithms, key sizes, nonce layout and wire format are unchanged, so viewers and
   hosts of any version still pair and connect with each other; known-answer tests pin this.
 
 ### Fixed
 
-- **Windows MSI without "Start at sign-in"** (the default) keeps a start-at-sign-in entry you set
-  up with an earlier per-user install, now pointed at the installed viewer, and Settings still
-  lets you turn it on or off.
+- **Mac host:** quitting restores the display arrangement and display modes Glide Host changed
+  for a session.
+- **Mac viewer:** recovers its video after a decoder failure (it waits for the next keyframe
+  instead of showing broken frames), and sends the modifiers you hold when its window gets focus.
 - **Windows viewer** recovers from a graphics driver reset (it froze before), retries a video
-  decoder that failed to start, no longer captures the keyboard in a view-only managed session,
-  no longer repeats a held hotkey's action, and no longer leaves a key stuck down on the Mac after
-  Shift+keypad keys with Num Lock off or AltGr while the keyboard hook was off.
+  decoder that failed to start, sizes its first window for the monitor's DPI, drops a connection
+  after 15 s of silence instead of hanging on it, no longer captures the keyboard in a view-only
+  managed session, no longer repeats a held hotkey's action, and no longer leaves a key stuck down
+  on the Mac after Shift+keypad keys with Num Lock off or AltGr while the keyboard hook was off.
+- **Windows host:** an unpaired viewer's input stops within a second, a session that crashes no
+  longer leaves the host busy, key releases Windows refused at the end of a session are retried,
+  and a stalled hardware encoder is flushed before it is given up on.
+- **File transfer:** "Done" is shown only once the files are on disk, and a transfer that stops
+  part way leaves each unfinished folder named `<name> (incomplete)` instead of passing for the
+  complete one.
+- **Audio:** the jitter buffer plays out quiet tails and drains excess delay faster; the Windows
+  audio output no longer races mute and format changes.
+
+### Security
+
+- **Release signing and supply chain:** tag releases must be signed with an Apple Developer ID
+  (notarized) and with Azure Artifact Signing on Windows, and fail if those credentials are
+  missing, unless a maintainer sets the explicit `GLIDE_ALLOW_UNSIGNED` override (the Mac apps then
+  keep the self-signed "Glide Release Signing" certificate, the Windows files are unsigned, and
+  the release notes open with a notice saying so). Signing runs only in the protected `release`
+  environment. A daily and per-change `cargo audit` workflow checks the Windows dependencies, the
+  Python vector tools install from hash-pinned requirements, and the Homebrew tap refuses to move
+  to an older version except for a deliberate rollback. Maintainers: see `docs/RELEASING.md`.
+- **Windows host refuses to run as administrator (behaviour change).** `glide-host.exe` started
+  with "Run as administrator" (UAC on) now shows a message and exits, because paired Macs could
+  then control administrator windows. **A scheduled task set to "Run with highest privileges", or
+  any other elevated launch, stops starting the host after this update:** change the task to run
+  without highest privileges, or add `--allow-elevated` to accept the risk. With UAC off nothing
+  changes.
+- **Clipboard privacy (behaviour change).** Password-manager (concealed) items synced with
+  `syncConcealed` on now arrive marked concealed (kept out of clipboard history and cloud
+  clipboard on Windows, `org.nspasteboard.ConcealedType` on the Mac), and emptying the clipboard
+  on one side clears the other only if it still holds what Glide put there. **Concealed items no
+  longer sync with a 0.4.0 peer, even with `syncConcealed` on,** because it can't keep them out of
+  clipboard history; update both sides.
+- **Pre-authentication limits:** connections that haven't finished the handshake are capped in
+  total and per IPv4 address or IPv6 /64 (the Windows host also gives the first handshake message
+  2 s); a rate-limited peer can't push anyone out, and a pairing in progress, dialed and relay
+  sessions are never evicted. Pre-authentication log lines are budgeted per address.
+- **Rate limiting per address:** failed attempts back off per address (1 s doubling to 60 s), so
+  one device on a home network no longer locks out the others on the same IPv6 /64. A whole /64
+  is blocked once 8 of its addresses fail within 10 minutes, except link-local addresses and ones
+  that completed a session in the last 24 hours; the Windows viewer tracks a pinned Mac on its
+  exact address only.
+- **Managed devices fail closed:** a device given a Cloud URL keeps LAN mode off while it doesn't
+  know its org's settings (before enrolling, while its enrollment can't be read, after it was
+  damaged or revoked without settings) and when the Cloud URL is invalid. Only the cloud's
+  `device_revoked` answer revokes a device; other refusals keep its credentials and retry, and
+  after 3 in a row it shows "credentials refused" instead of "offline".
+- **Received file names made inert on Windows:** file types Explorer acts on just by listing or
+  previewing them (`.url`, `.lnk`, `.pif`, `.scf`, `.library-ms`, `.search-ms`, `.theme`,
+  `.deskthemepack`, `.msstyles`, `desktop.ini`, `.{CLSID}` and others) are saved with `.txt`
+  appended, so a remote icon path can't leak your Windows credentials.
+- **Key material:** the Windows viewer and host wipe Noise session keys, DH results and identity
+  keys from memory when done with them, and publish new key files without ever replacing one a
+  concurrent start wrote (also on FAT/exFAT and network shares).
 
 ## [0.4.0] - 2026-11-18
 
@@ -149,17 +241,14 @@ from 0.3.x carry over.
   tray. Starting it yourself still connects right away. Existing sign-in entries switch over by
   themselves the next time the viewer starts. To connect at sign-in as before, turn on
   **Connect to the Mac right away when Glide starts at sign-in** in Settings → General.
+- **Downloads:** the Windows zip now also holds `glide-host.exe`, and Glide Host for the Mac now
+  also holds `glide-viewer` (Homebrew links it as `glide-viewer`). `install.ps1` installs and
+  updates both Windows programs together.
 
 ### Fixed
 
 - **Mac host:** a PC address given as a bare IPv6 address (`fe80::1`, no brackets) was dialed as
   host `fe80`, port 1. It is now dialed on port 7420; use `[fe80::1]:PORT` for another port.
-
-### Changed
-
-- **Downloads:** the Windows zip now also holds `glide-host.exe`, and Glide Host for the Mac now
-  also holds `glide-viewer` (Homebrew links it as `glide-viewer`). `install.ps1` installs and
-  updates both Windows programs together.
 
 ## [0.3.1] - 2026-11-15
 
@@ -455,7 +544,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/sudoBrandino/glide/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sudoBrandino/glide/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/sudoBrandino/glide/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/sudoBrandino/glide/compare/v0.2.0...v0.3.0
