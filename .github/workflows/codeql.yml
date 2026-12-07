@@ -1,0 +1,109 @@
+name: CodeQL
+
+# Advanced setup replacing GitHub's default setup so superseded PR runs cancel and
+# non-Swift PRs skip the ~21 min macOS Swift analysis. Every push to main and the
+# weekly schedule still analyze all four languages (actions, python, rust, swift).
+# Third-party actions are pinned to commit SHAs; Dependabot keeps them current.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "41 5 * * 2"
+  workflow_dispatch:
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # Decide whether Swift CodeQL needs to run on this PR. Fails open: every non-PR
+  # event, any git error, or any change touching mac/ or this workflow runs Swift.
+  changes:
+    name: CodeQL scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      swift: ${{ steps.scope.outputs.swift }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check Swift changes
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          swift=true
+          if [ "$EVENT" = pull_request ] && [ -n "$BASE_SHA" ]; then
+            if files="$(git diff --name-only "$BASE_SHA...HEAD")"; then
+              if ! grep -Eq '^(mac/|\.github/workflows/codeql\.yml$)' <<< "$files"; then
+                swift=false
+              fi
+            else
+              echo "::warning::couldn't determine changed files; running Swift CodeQL"
+            fi
+          fi
+          echo "swift=$swift"
+          echo "swift=$swift" >> "$GITHUB_OUTPUT"
+
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, python, rust]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  analyze-swift:
+    name: Analyze (swift)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.swift != 'false' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: swift
+          build-mode: manual
+      - name: Build Swift targets
+        working-directory: mac
+        run: |
+          if ! swift build; then
+            echo "::warning::default build system failed; retrying with --build-system native"
+            swift build --build-system native
+          fi
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: "/language:swift"

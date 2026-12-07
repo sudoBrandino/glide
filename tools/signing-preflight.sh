@@ -7,12 +7,12 @@
 # Input (environment), set by the workflow from `secrets.*` presence (never the values):
 #   HAS_DEVELOPER_ID, HAS_INSTALLER_ID, HAS_NOTARY_KEY, HAS_SELF_SIGN, HAS_AZURE_SIGNING  true|false
 #   GLIDE_ALLOW_UNSIGNED   repository variable: "", mac, windows or mac,windows (docs/RELEASING.md)
-#   GITHUB_REF, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY   from Actions
+#   GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY   from Actions
 # Output: mac=… and windows=… in $GITHUB_OUTPUT: production, override or dry-run.
 set -euo pipefail
 
 out="${GITHUB_OUTPUT:-/dev/stdout}"
-if [[ "${GITHUB_REF:-}" != refs/tags/v* ]]; then
+if [[ "${GITHUB_EVENT_NAME:-}" != push || "${GITHUB_REF:-}" != refs/tags/v* ]]; then
   echo "::warning::Dry run: macOS and Windows artifacts are not production signed or notarized."
   { echo "mac=dry-run"; echo "windows=dry-run"; } >> "$out"
   exit 0

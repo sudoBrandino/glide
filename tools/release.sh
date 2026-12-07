@@ -397,6 +397,7 @@ cmd_notes() {
   mkdir -p "$OUT"
   local notes="$OUT/RELEASE_NOTES.md" body z desc
   local notarized="${GLIDE_MAC_NOTARIZED:-0}" signed="${GLIDE_WINDOWS_SIGNED:-0}" mac_how
+  local pkgs_notarized="${GLIDE_MAC_PKGS_NOTARIZED:-$notarized}"
   case "${GLIDE_MAC_SIGNATURE:-ad-hoc}" in
     developer-id) mac_how="signed with a Developer ID" ;;
     self-signed) mac_how="signed with the project's self-signed certificate (\"Glide Release Signing\")" ;;
@@ -408,13 +409,16 @@ cmd_notes() {
   [[ -n "${body//[[:space:]]/}" ]] || die "CHANGELOG.md has no '## [$VERSION]' section"
   {
     # A tag release gets here only under the GLIDE_ALLOW_UNSIGNED override (docs/RELEASING.md).
-    if [[ $notarized != 1 || $signed != 1 ]]; then
+    if [[ $notarized != 1 || $pkgs_notarized != 1 || $signed != 1 ]]; then
       echo "> [!WARNING]"
       echo "> **Unsigned/self-signed build.**"
       if [[ $notarized != 1 ]]; then
         echo "> The macOS downloads are $mac_how"
         echo "> and not notarized by Apple: Gatekeeper blocks the first launch until you allow it, and"
         echo "> MDM profiles can't target them by team ID."
+      elif [[ $pkgs_notarized != 1 ]]; then
+        echo "> The macOS installer packages (\`.pkg\`) are unsigned and not notarized by Apple:"
+        echo "> Gatekeeper warns before installing them; wait for a signed installer for MDM deployment."
       fi
       if [[ $signed != 1 ]]; then
         echo "> The Windows exes and the MSI are not code-signed: SmartScreen warns before they run and"
@@ -439,9 +443,9 @@ cmd_notes() {
       case "$(basename "$z")" in
         Glide-Host-*.dmg) echo "| \`$(basename "$z")\` | **Mac host, start here:** open it, drag Glide Host to Applications, open it; its setup window does the rest. $desc |" ;;
         Glide-Host-*.zip) echo "| \`$(basename "$z")\` | Mac host as a zip (install script, Homebrew), $desc$([[ $notarized == 1 ]] || echo ". Not notarized") |" ;;
-        Glide-Host-*.pkg) echo "| \`$(basename "$z")\` | Mac host installer for all users, for MDM (Jamf, Intune, Kandji): [deployment guide]($blob/docs/DEPLOYMENT.md). $desc |" ;;
+        Glide-Host-*.pkg) echo "| \`$(basename "$z")\` | Mac host installer for all users, for MDM (Jamf, Intune, Kandji): [deployment guide]($blob/docs/DEPLOYMENT.md). $desc$([[ $pkgs_notarized == 1 ]] || echo ". Unsigned, not notarized") |" ;;
         Glide-Viewer-*.zip) echo "| \`$(basename "$z")\` | Mac viewer for a Windows host (preview, [docs]($blob/docs/WINDOWS_HOST.md)), $desc |" ;;
-        Glide-Viewer-*.pkg) echo "| \`$(basename "$z")\` | Mac viewer installer, for MDM, $desc |" ;;
+        Glide-Viewer-*.pkg) echo "| \`$(basename "$z")\` | Mac viewer installer, for MDM, $desc$([[ $pkgs_notarized == 1 ]] || echo ". Unsigned, not notarized") |" ;;
       esac
     done
     echo "| \`$VIEWER_ZIP\` | Windows viewer \`glide-client.exe\`, and \`glide-host.exe\` to control this PC from a Mac (preview). Windows 10/11 x64 |"
