@@ -223,15 +223,18 @@ The host's **pairing window** opens for **2 minutes** from the menu (*Pair New V
 - **Contention.** A second pair request while a pairing runs gets AuthResult 5, and the window
   closes. The pairing in progress stops too: AuthResult 2, and the key is never pinned, even if
   both users already confirmed. One of two devices pairing at once may be an impostor that
-  raced the real viewer, and the host can't tell which, so it warns the user, who opens the
-  window again.
+  raced the real viewer, and the host can't tell which, so it warns the user, naming both
+  devices (name, address, key fingerprint), and the user opens the window again. Two of the
+  user's own unpaired viewers asking at once look the same: pair them one at a time.
 - **Closing.** Closing the window (*Stop Pairing*, `glide-host --pair` cancelled, policy) stops
-  a pairing in progress the same way. Expiry doesn't: a pairing that started before the window
-  ran out may finish within its 60 s.
+  a pairing in progress the same way, right away, even after the host user already confirmed.
+  Expiry doesn't: a pairing that started before the window ran out may finish within its 60 s.
+  Re-opening a window that is open (or just expired) doesn't stop it either. Once a pairing was
+  stopped, its connection no longer counts as pairing: it can't contest the next opening.
 - **Failure budget.** After 3 failed pairings (declined on either side, timed out, viewer
   left), the window closes.
-- **Charging** (§2.5). AuthResult 5 and a pairing the host stopped are not charged to the rate
-  limiter; the budget above limits retries instead.
+- **Charging** (§2.5). AuthResult 5 and a pairing the host stopped (closed, contested, or turned
+  off by policy) are not charged to the rate limiter; the budget above limits retries instead.
 
 ```
 viewer                                   host

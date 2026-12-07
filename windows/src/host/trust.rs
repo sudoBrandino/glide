@@ -292,10 +292,13 @@ pub struct PairingWindow {
 struct WindowState {
     until: Option<Instant>,
     holder: Option<u64>,
-    /// Bumped whenever the window opens or closes. A pairing whose claim is from an older
-    /// generation no longer holds the slot: it was cancelled, contested or superseded.
+    /// Bumped whenever the window closes (cancelled, contested, paired or out of tries). A
+    /// pairing whose claim is from an older generation no longer holds the slot. Re-opening an
+    /// open window doesn't bump it, so a pairing in progress carries on.
     generation: u64,
     holder_generation: u64,
+    /// Who holds the slot (name, address, fingerprint), for the contention warning.
+    holder_label: String,
     /// Failed pairings since the window was opened.
     failures: u32,
 }
@@ -311,7 +314,6 @@ impl PairingWindow {
     pub fn open(&self, now: Instant, duration: Duration) {
         let mut g = self.inner.lock().unwrap();
         g.until = Some(now + duration);
-        g.generation += 1;
         g.failures = 0;
     }
     /// Closes the window. A pairing in progress stops at its next check (`holds`).
@@ -330,21 +332,30 @@ impl PairingWindow {
     /// one may be an impostor that raced the real viewer), so both stop and the user opens
     /// pairing again.
     pub fn claim(&self, id: u64, now: Instant) -> Claim {
+        self.claim_as(id, "", now).0
+    }
+    /// `claim`, remembering `label` (who is asking) for the holder. On `Busy` also returns the
+    /// label of the device that was pairing, so the warning can name both: two legitimate
+    /// devices asking at once (the user's second PC) look the same as an attack.
+    pub fn claim_as(&self, id: u64, label: &str, now: Instant) -> (Claim, Option<String>) {
         let mut g = self.inner.lock().unwrap();
         match g.until {
             Some(u) if now < u => {}
-            _ => return Claim::Closed,
+            _ => return (Claim::Closed, None),
         }
-        if g.holder.is_some_and(|h| h != id) {
+        // A holder from an earlier opening (closed since) is gone, not a rival.
+        let current = g.holder.filter(|_| g.holder_generation == g.generation);
+        if current.is_some_and(|h| h != id) {
             g.shut();
-            return Claim::Busy;
+            return (Claim::Busy, Some(g.holder_label.clone()));
         }
         g.holder = Some(id);
         g.holder_generation = g.generation;
-        Claim::Granted
+        g.holder_label = label.to_string();
+        (Claim::Granted, None)
     }
     /// Connection `id` still holds the slot of the opening it claimed: the window wasn't
-    /// closed, re-opened or contested since. Expiry alone doesn't stop a pairing that started.
+    /// closed or contested since. Expiry alone doesn't stop a pairing that started.
     pub fn holds(&self, id: u64) -> bool {
         let g = self.inner.lock().unwrap();
         g.holder == Some(id) && g.holder_generation == g.generation
@@ -358,6 +369,9 @@ impl PairingWindow {
             return false;
         }
         g.holder = None;
+        if g.holder_generation != g.generation {
+            return false; // stopped already; not a failure of the current opening
+        }
         if paired {
             g.shut();
             return false;
@@ -603,6 +617,63 @@ mod tests {
         assert_eq!(w.claim(3, t0 + Duration::from_secs(2)), Claim::Closed);
         w.close();
         assert_eq!(w.remaining(t0), None);
+    }
+
+    #[test]
+    fn a_stopped_pairing_does_not_contest_the_next_opening() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        // Opened, claimed, cancelled while the first device is still connected: the next
+        // opening belongs to whoever asks next, and the stale holder can't fail it.
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(1, t0), Claim::Granted);
+        w.close();
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(2, t0), Claim::Granted, "a stale holder is not a rival");
+        assert!(w.is_open(t0) && w.holds(2) && !w.holds(1));
+        assert!(!w.release(1, false), "stale release: no effect");
+        assert!(w.holds(2));
+        // The same after contention closed the window.
+        w.release(2, false);
+        assert_eq!(w.claim(3, t0), Claim::Granted);
+        assert_eq!(w.claim(4, t0), Claim::Busy);
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(5, t0), Claim::Granted);
+        w.release(3, false);
+        w.release(4, false);
+        assert!(w.holds(5) && w.is_open(t0));
+        // Stale releases never count against the new opening's failure budget.
+        for id in [1, 2, 3] {
+            assert!(!w.release(id, false));
+        }
+        assert!(w.is_open(t0));
+    }
+
+    #[test]
+    fn contention_names_the_device_that_was_pairing() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim_as(1, "“Laptop” at 10.0.0.5", t0), (Claim::Granted, None));
+        assert_eq!(w.claim_as(2, "“Desk” at 10.0.0.6", t0), (Claim::Busy, Some("“Laptop” at 10.0.0.5".into())));
+    }
+
+    #[test]
+    fn reopening_an_open_window_keeps_the_pairing_in_progress() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim(1, t0), Claim::Granted);
+        w.open(t0 + Duration::from_secs(5), PAIRING_WINDOW); // "Pair New Mac…" again, or --pair twice
+        assert!(w.holds(1), "re-opening doesn't stop it");
+        assert_eq!(w.claim(2, t0 + Duration::from_secs(6)), Claim::Busy, "still contested by a second device");
+        // Re-opening after the window expired, while the first pairing still confirms.
+        w.open(t0, Duration::from_secs(1));
+        assert_eq!(w.claim(7, t0), Claim::Granted);
+        w.open(t0 + Duration::from_secs(2), PAIRING_WINDOW);
+        assert!(w.holds(7));
+        assert!(!w.release(7, true));
+        assert!(!w.is_open(t0 + Duration::from_secs(3)), "success closes it");
     }
 
     #[test]

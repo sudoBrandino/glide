@@ -102,8 +102,9 @@ public final class PairingWindow: @unchecked Sendable {
     private let lock = NSLock()
     private var until: Date?
     private var holder: Int?
-    /// Bumped whenever the window opens or closes: a claim from an older generation no longer
-    /// holds the slot (cancelled, contested or superseded).
+    /// Bumped whenever the window closes (cancelled, contested, paired or out of tries): a claim
+    /// from an older generation no longer holds the slot. Re-opening an open window doesn't bump
+    /// it, so a pairing in progress carries on.
     private var generation = 0
     private var holderGeneration = 0
     private var failures = 0
@@ -111,7 +112,7 @@ public final class PairingWindow: @unchecked Sendable {
     public init() {}
 
     public func open(now: Date = Date(), duration: TimeInterval = defaultDuration) {
-        lock.lock(); until = now.addingTimeInterval(duration); generation += 1; failures = 0; lock.unlock()
+        lock.lock(); until = now.addingTimeInterval(duration); failures = 0; lock.unlock()
     }
 
     /// Closes the window; a pairing in progress stops at its next check (`holds`).
@@ -140,14 +141,15 @@ public final class PairingWindow: @unchecked Sendable {
     public func claim(_ id: Int, now: Date = Date()) -> Claim {
         lock.lock(); defer { lock.unlock() }
         guard let u = until, now < u else { return .closed }
-        if let h = holder, h != id { shut(); return .busy }
+        // A holder from an earlier opening (closed since) is gone, not a rival.
+        if let h = holder, holderGeneration == generation, h != id { shut(); return .busy }
         holder = id
         holderGeneration = generation
         return .granted
     }
 
     /// Session `id` still holds the slot of the opening it claimed: the window wasn't closed,
-    /// re-opened or contested since. Expiry alone doesn't stop a pairing that started.
+    /// or contested since. Expiry alone doesn't stop a pairing that started.
     public func holds(_ id: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
         return holder == id && holderGeneration == generation
@@ -160,6 +162,7 @@ public final class PairingWindow: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard holder == id else { return }
         holder = nil
+        guard holderGeneration == generation else { return }  // stopped already: not a failure now
         if paired { shut(); return }
         failures += 1
         if failures >= Self.failuresPerWindow && until != nil { shut() }

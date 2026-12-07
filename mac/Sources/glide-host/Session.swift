@@ -281,6 +281,7 @@ final class Session: @unchecked Sendable {
             let code = GlideHandshake.sasCode(handshakeHash: acc.handshakeHash, viewerNonce: acc.info.nonce, hostNonce: acc.hostNonce)
             log("session \(id): pairing with “\(name)” (\(fp)) at \(address)")
             armDeadline(PairingWindow.confirmTimeout, what: "pairing confirmation")
+            pc.holding(sessionId: id, label: "“\(name)” (\(fp)) at \(address)") { [weak self] in self?.channel.queue.async { self?.pairingStopped() } }
             send(.pairReveal(nonce: acc.hostNonce))
             pc.ask(PendingPairing(sessionId: id, viewerName: name, viewerFingerprint: fp, address: address, code: code) { [weak self] ok in
                 self?.channel.queue.async { self?.vote.local = ok; self?.evaluateVote() }
@@ -297,7 +298,7 @@ final class Session: @unchecked Sendable {
         case .reject(.busy):
             // Not charged: the second of two devices is as likely the real viewer as the attacker.
             securityLog("session \(id): viewer “\(name)” (\(fp)) at \(address) asked to pair while another device was pairing; pairing stopped for both (possible attack)")
-            pc.pairingContested(by: name, address: address)
+            pc.pairingContested(by: name, address: address, fingerprint: fp)
             reject(.busy, charge: false)
         case let .reject(code):
             securityLog("session \(id): rejected unknown viewer “\(name)” (\(fp)) from \(address)")
@@ -310,6 +311,14 @@ final class Session: @unchecked Sendable {
     private func reportManagedError(_ code: String, _ message: String) {
         guard let sid = relaySessionId else { return }
         audit?.error(code: code, message: message, sessionId: sid)
+    }
+
+    /// The pairing window closed (cancelled, or another device asked to pair) while this session
+    /// was pairing: stop now with AuthResult 2, not charged (§2.4), whatever the votes so far.
+    private func pairingStopped() {
+        guard phase == .pairing, !ended, !PairingController.shared.window.holds(id) else { return }
+        securityLog("session \(id): pairing with “\(clientName)” stopped (pairing window closed, or another device asked to pair); not paired")
+        reject(.pairingClosed, charge: false)
     }
 
     private func evaluateVote() {

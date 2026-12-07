@@ -789,10 +789,17 @@ final class Server: @unchecked Sendable {
         let s = Session(id: id, connection: conn, settings: settings, queue: queue)
         s.outbound = outbound
         configure?(s)
+        // A session refused before it starts never fires `onEnd`: run the caller's cleanup (a relay
+        // bridge's) here instead, so nothing waits for a session that never ran.
+        let refuse = { [weak self] in
+            conn.cancel()
+            extra?(s)
+            self?.resumeDialerIfWaitingForSession()
+        }
         // LAN mode is enforced at admission (ENTERPRISE.md §7): a LAN connection accepted by the
         // listener just before it stopped is refused here.
         guard LANGate.admits(relaySessionId: s.relaySessionId, lanAllowed: isLANAllowed) else {
-            conn.cancel()
+            refuse()
             return
         }
         s.lanAllowed = { [weak self] in self?.isLANAllowed ?? false }
@@ -807,7 +814,7 @@ final class Server: @unchecked Sendable {
         // Tailscale-only mode: refuse non-Tailscale inbound LAN connections before handshake.
         if s.relaySessionId == nil && !outbound && settings.tailscaleBindOnly && !Tailscale.isTailscalePeerIP(source) {
             PeerLog.line(source, "server: refused non-Tailscale connection from \(source) (tailscale-only mode)")
-            conn.cancel()
+            refuse()
             return
         }
         // Rate limits are per address bucket; a rate-limited peer still gets its status-3 answer
@@ -817,7 +824,7 @@ final class Server: @unchecked Sendable {
         if let drop = sessions.admit(s, source: HandshakeBackoff.key(source), mayEvict: !rateLimited, protected: !inbound) {
             if drop === s {
                 PeerLog.line(source, "server: too many unauthenticated connections; refusing connection \(id)")
-                conn.cancel()
+                refuse()
                 return
             }
             PeerLog.line(source, "server: too many unauthenticated connections; dropping pending session \(drop.id)")

@@ -219,6 +219,27 @@ func pairingLogicTests() {
     check(!w.isOpen(now: t0), "window: closes after \(PairingWindow.failuresPerWindow) failed pairings")
     w.open(now: t0)
     check(w.isOpen(now: t0), "window: re-opening resets the failure budget")
+    // A stopped pairing's session may still be connected: it must not contest the next opening.
+    let w2 = PairingWindow()
+    w2.open(now: t0)
+    _ = w2.claim(1, now: t0)
+    w2.close()
+    w2.open(now: t0)
+    check(w2.claim(2, now: t0) == .granted && w2.holds(2) && w2.isOpen(now: t0), "window: a stale holder is not a rival (open, claim, close, open, claim)")
+    w2.release(1, paired: false)
+    check(w2.holds(2), "window: a stale release has no effect")
+    _ = w2.claim(3, now: t0)  // contested: closes
+    w2.open(now: t0)
+    check(w2.claim(4, now: t0) == .granted, "window: after contention the next opening is free")
+    for id in [1, 2, 3] { w2.release(id, paired: false) }
+    check(w2.isOpen(now: t0) && w2.holds(4), "window: stale releases don't spend the new opening's budget")
+    // Re-opening an open (or expired) window keeps a pairing in progress.
+    w2.open(now: t0.addingTimeInterval(5))
+    check(w2.holds(4) && w2.claim(5, now: t0.addingTimeInterval(6)) == .busy, "window: re-opening doesn't stop the pairing in progress")
+    w2.open(now: t0, duration: 1)
+    _ = w2.claim(7, now: t0)
+    w2.open(now: t0.addingTimeInterval(2))
+    check(w2.holds(7), "window: re-opening after expiry keeps the pairing")
 
     let b = HandshakeBackoff()
     check(b.blocked("192.168.10.9", now: t0) == nil, "backoff: clean")

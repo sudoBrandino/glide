@@ -395,8 +395,8 @@ impl Backoff {
 ///   window, or over the global budget) are dropped right after accept(), before any handshake
 ///   byte is sent or read; `refused` gets a line saying so (the GUI's status line).
 /// - A peer that doesn't complete the handshake within `deadline` is cut off (and backed off).
-/// - A failed handshake that `classify` counts starts/extends that IP's (IPv6: /64's) backoff; a
-///   successful one clears it.
+/// - A failed handshake that `classify` counts starts/extends that address's backoff (and counts
+///   towards its IPv6 /64 tier, unless pinned); a successful one clears the address's record.
 /// - While nothing is pinned (empty allowlist), and for roaming peers, a global failure budget
 ///   applies too.
 ///
