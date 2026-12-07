@@ -64,7 +64,12 @@ tray icon (*Set up…*), and `--setup` opens it.
   Firewall** (UAC shield): one elevated PowerShell step that removes inbound Block rules for the exe
   (Windows adds one when someone cancels its own prompt) and adds an inbound Allow rule "Glide Viewer"
   for TCP 7420 on Private and Domain networks. The dialog checks the rules (and warns when the network
-  is set to Public) without elevation.
+  is set to Public) without elevation. When Windows put the Tailscale adapter in the Public profile
+  (common), these rules don't apply on it. `install.ps1` detects that and offers a second rule ("Glide
+  Viewer (Tailscale)", "Glide Host (Tailscale)") for Public networks, limited to the Tailscale adapter
+  and to tailnet addresses (100.64.0.0/10, fd7a:115c:a1e0::/48). The other way is to set that network
+  to Private (`Set-NetConnectionProfile -InterfaceAlias Tailscale -NetworkCategory Private`, as
+  administrator; `../docs/TAILSCALE.md`).
 - **This PC's address**: to type into the Mac's setup window when only Mac → PC connections work.
 - **Start Glide when I sign in (opens without connecting)**: the `HKCU\…\Run` value "Glide Viewer",
   `"<exe>" --startup` (an install.ps1 Startup shortcut is replaced, since it may carry old
