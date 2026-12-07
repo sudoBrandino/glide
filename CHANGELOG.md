@@ -129,6 +129,20 @@ Accessibility once more because the Mac bundle id changed (see Changed).
   complete one.
 - **Audio:** the jitter buffer plays out quiet tails and drains excess delay faster; the Windows
   audio output no longer races mute and format changes.
+- **Mac host:** stopping it with SIGTERM (launchd, `install.sh`, the pkg, Homebrew), the
+  installer's quit or a relaunch now ends managed sessions and sends queued audit events, like
+  menu Quit; tailscale-only mode no longer briefly shows "Tailscale is not running" when LAN mode
+  is turned back on.
+- **Pairing:** cancelling a pairing that came in over Tailscale no longer causes a second prompt
+  on the fallback address or uses up a rate-limit attempt; a viewer retrying a pairing after a
+  network drop takes over its own stale attempt instead of triggering the "two devices tried to
+  pair" warning; on the Mac, a pairing stopped by organization policy no longer counts against the
+  viewer's rate limit.
+- **Windows host:** `--tailscale-only` follows a changed Tailscale address and stops listening
+  when Tailscale stops; a persistent accept error no longer floods the log.
+- **`install.ps1`:** if Windows put the Tailscale adapter on a Public network, it explains why
+  Glide is unreachable there and offers a firewall rule limited to that adapter and tailnet
+  addresses.
 
 ### Security
 
@@ -158,9 +172,9 @@ Accessibility once more because the Mac bundle id changed (see Changed).
   sessions are never evicted. Pre-authentication log lines are budgeted per address.
 - **Rate limiting per address:** failed attempts back off per address (1 s doubling to 60 s), so
   one device on a home network no longer locks out the others on the same IPv6 /64. A whole /64
-  is blocked once 8 of its addresses fail within 10 minutes, except link-local addresses and ones
-  that completed a session in the last 24 hours; the Windows viewer tracks a pinned Mac on its
-  exact address only.
+  is blocked once 8 of its addresses fail within 10 minutes, except link-local and Tailscale IPv6
+  addresses and ones that completed a session in the last 24 hours; the Windows viewer tracks a
+  pinned Mac on its exact address only.
 - **Managed devices fail closed:** a device given a Cloud URL keeps LAN mode off while it doesn't
   know its org's settings (before enrolling, while its enrollment can't be read, after it was
   damaged or revoked without settings) and when the Cloud URL is invalid. Only the cloud's
