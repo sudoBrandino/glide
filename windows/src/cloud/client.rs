@@ -257,6 +257,30 @@ pub mod fake {
         pub ws_urls: Mutex<Vec<(String, Vec<(String, String)>)>>,
         /// Requests to these routes take this long (a slow or dead network).
         pub delays: Mutex<HashMap<String, std::time::Duration>>,
+        /// Requests to these routes wait until the test opens the gate (see `hold`).
+        pub gates: Mutex<HashMap<String, Arc<Gate>>>,
+        /// "METHOD /path" of every request that got its answer, in completion order.
+        pub completed: Mutex<Vec<String>>,
+    }
+
+    /// Holds requests until `release` (a deterministic "slow network": no timing in the test).
+    #[derive(Default)]
+    pub struct Gate {
+        open: Mutex<bool>,
+        cv: std::sync::Condvar,
+    }
+
+    impl Gate {
+        pub fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+        fn wait(&self) {
+            let mut g = self.open.lock().unwrap();
+            while !*g {
+                g = self.cv.wait(g).unwrap();
+            }
+        }
     }
 
     impl FakeHttp {
@@ -265,6 +289,15 @@ pub mod fake {
         }
         pub fn slow(&self, key: &str, d: std::time::Duration) {
             self.delays.lock().unwrap().insert(key.into(), d);
+        }
+        /// From now on, requests to `key` wait until the returned gate is released.
+        pub fn hold(&self, key: &str) -> Arc<Gate> {
+            let g = Arc::new(Gate::default());
+            self.gates.lock().unwrap().insert(key.into(), g.clone());
+            g
+        }
+        pub fn completed(&self, key: &str) -> usize {
+            self.completed.lock().unwrap().iter().filter(|k| *k == key).count()
         }
         pub fn count(&self, key: &str) -> usize {
             self.requests.lock().unwrap().iter().filter(|r| format!("{} {}", r.method, path_of(&r.url)) == key).count()
@@ -283,6 +316,11 @@ pub mod fake {
             if let Some(d) = delay {
                 std::thread::sleep(d);
             }
+            let gate = self.gates.lock().unwrap().get(&key).cloned();
+            if let Some(g) = gate {
+                g.wait();
+            }
+            self.completed.lock().unwrap().push(key.clone());
             let mut routes = self.routes.lock().unwrap();
             let q = routes.get_mut(&key).ok_or_else(|| format!("no route for {key}"))?;
             // The last response repeats.

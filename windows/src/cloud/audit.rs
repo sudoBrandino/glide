@@ -285,24 +285,33 @@ mod tests {
         let c = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
         let q = Arc::new(AuditQueue::default());
         http.on("POST /v1/audit", 202, "");
-        http.slow("POST /v1/audit", Duration::from_millis(400));
+        let gate = http.hold("POST /v1/audit");
         q.local_end("ses_1", true);
         let (q2, c2) = (q.clone(), c.clone());
         let periodic = std::thread::spawn(move || q2.flush(&c2).unwrap());
         while http.count("POST /v1/audit") == 0 {
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert!(q.is_empty(), "taken: nothing queued, one batch in flight");
-        let t = Instant::now();
-        assert!(q.flush_bounded(&c, Duration::from_secs(2)), "sent before the deadline");
-        assert!(t.elapsed() >= Duration::from_millis(300), "waited for the POST: {:?}", t.elapsed());
+        // The POST is held at the gate: the bounded flush must wait for it, not report "sent"
+        // because the queue looks empty.
+        let (q3, c3) = (q.clone(), c.clone());
+        let waiter = std::thread::spawn(move || q3.flush_bounded(&c3, Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished(), "returned while the batch was still in flight");
+        gate.release();
+        assert!(waiter.join().unwrap(), "true once the batch in flight was sent");
+        assert_eq!(http.completed("POST /v1/audit"), 1);
         assert_eq!(periodic.join().unwrap(), 1);
-        // A POST slower than the bound: false at the deadline, not after the POST.
-        http.slow("POST /v1/audit", Duration::from_secs(3));
+        // A POST that doesn't answer within the bound (held until released): false at the
+        // deadline; only the bound can end this wait.
+        let gate = http.hold("POST /v1/audit");
         q.local_end("ses_2", true);
         let t = Instant::now();
         assert!(!q.flush_bounded(&c, Duration::from_millis(200)));
-        assert!(t.elapsed() < Duration::from_millis(800), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        assert_eq!(http.completed("POST /v1/audit"), 1, "returned before the second POST answered");
+        gate.release();
     }
 
     /// The network is down: false as soon as the send failed, the events stay queued.
@@ -313,8 +322,8 @@ mod tests {
         let q = Arc::new(AuditQueue::default());
         q.local_end("ses_1", true);
         let t = Instant::now();
-        assert!(!q.flush_bounded(&c, Duration::from_secs(5)));
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(!q.flush_bounded(&c, Duration::from_secs(30)));
+        assert!(t.elapsed() < Duration::from_secs(15), "as soon as the send failed, not at the bound: {:?}", t.elapsed());
         assert_eq!(q.len(), 1, "kept for later");
     }
 

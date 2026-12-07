@@ -2250,6 +2250,16 @@ mod tests {
         }
     }
 
+    /// Polls `cond` until it holds, failing after a generous deadline (cleanup runs on the
+    /// engine's threads, after the notice that triggered it).
+    fn eventually(what: &str, cond: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !cond() {
+            assert!(Instant::now() < end, "timed out waiting for: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn pseudo_random(n: usize, seed: u32) -> Vec<u8> {
         let mut x = seed;
         (0..n)
@@ -2312,9 +2322,8 @@ mod tests {
         wait_for(&arx, |n| matches!(n, Notice::Started { incoming: true, .. }));
         assert!(a.cancel_all());
         wait_for(&brx, |n| matches!(n, Notice::Failed(m) if m.contains("stopped by the host") || m.contains("cancelled")));
-        std::thread::sleep(Duration::from_millis(200));
+        eventually("partial file removed", || walk_names(&a_dir).iter().all(|n| !n.ends_with(".part")));
         assert!(!a_dir.join("huge.bin").exists());
-        assert!(walk_names(&a_dir).iter().all(|n| !n.ends_with(".part")), "{:?}", walk_names(&a_dir));
         assert!(!a.busy());
         fs::remove_dir_all(&base).unwrap();
     }
@@ -2331,8 +2340,7 @@ mod tests {
         a.disconnected();
         b.disconnected();
         wait_for(&arx, |n| matches!(n, Notice::Failed(_)));
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(walk_names(&a_dir).is_empty(), "{:?}", walk_names(&a_dir));
+        eventually("receiver folder emptied", || walk_names(&a_dir).is_empty());
         fs::remove_dir_all(&base).unwrap();
     }
 

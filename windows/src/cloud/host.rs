@@ -1337,8 +1337,10 @@ pub(crate) mod tests {
         let t = Instant::now();
         cloud.shutdown(Duration::from_secs(2));
         let took = t.elapsed();
-        assert!(took < Duration::from_millis(2600), "bounded: {took:?}");
-        assert!(took >= Duration::from_millis(300), "waited for the audit POST in flight: {took:?}");
+        // The end call takes 20 s: only the 2 s bound (plus scheduling) can have ended this.
+        assert!(took < Duration::from_secs(12), "bounded: {took:?}");
+        assert!(f.http.completed("POST /v1/audit") >= 1, "waited for the audit POST in flight to be answered");
+        assert_eq!(f.http.completed("POST /v1/sessions/ses_q/end"), 0, "…but not for the slow end call");
         let sent = f.http.requests.lock().unwrap().iter().filter(|r| r.url.ends_with("/v1/audit")).any(|r| {
             r.body.as_ref().is_some_and(|b| String::from_utf8_lossy(b).contains("session.local_end"))
         });

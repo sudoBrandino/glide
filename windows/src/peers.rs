@@ -963,8 +963,10 @@ mod accept_tests {
         assert!(t0.elapsed() >= Duration::from_millis(150) && t0.elapsed() < Duration::from_secs(3));
         let mut cfg = HostCfg::new(host.clone());
         cfg.paired = vec![viewer.public()];
-        let h = dial(addr, cfg);
-        std::thread::sleep(Duration::from_millis(100)); // the connect completes into the backlog
+        // Connected here, before the accept: once connect() returns, the loopback connection is in
+        // the listener's backlog (no sleep, no dependence on when a dialer thread runs).
+        let s = TcpStream::connect(addr).unwrap();
+        let h = std::thread::spawn(move || serve(s, &cfg));
         let r = accept_admitted_within(&l, &a, &hello(), &abort, &none, &mut b, Duration::from_secs(5), Some(Duration::ZERO), &|_| {});
         let (conn, _) = r.unwrap().unwrap();
         assert_eq!(conn.host_key, host.public());
