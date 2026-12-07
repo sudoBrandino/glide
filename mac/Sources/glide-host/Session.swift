@@ -133,6 +133,10 @@ final class Session: @unchecked Sendable {
     }
     /// Ended without ever streaming (handshake/auth failed): the dialer backs off.
     var failedAuth: Bool { !authed }
+    /// The attempt got a verdict, not just a broken connection: an AuthResult went out (rejected,
+    /// busy, declined, timed out, pairing stopped) or pairing reached the code prompt. The dialer
+    /// doesn't retry a Tailscale substitute's fallback address after one (DialPolicy.tryNextCandidate).
+    private(set) var answered = false
     /// The host dialed this connection (Server.dial). Set before `start()`. Outbound sessions stay
     /// out of the inbound rate limiter: the dialer has its own backoff, and charging the PC's
     /// address for our own failed dials would refuse the PC when it dials in (PROTOCOL.md §2.5).
@@ -266,8 +270,13 @@ final class Session: @unchecked Sendable {
         channel.maxRecordBytes = SecureChannel.preAuthMaxRecord
         channel.startReceiving()
         let pc = PairingController.shared
+        var replacing: Int?
         let decision = HostAuth.decide(viewerKey: acc.viewerKey, pairRequest: acc.info.pairRequest, relaySessionId: relaySessionId, grants: grants,
-                                       isPaired: { TrustStore.shared.isPaired($0) }, claimPairing: { pc.window.claim(id) })
+                                       isPaired: { TrustStore.shared.isPaired($0) }, claimPairing: {
+            let claim = pc.window.claim(id, key: acc.viewerKey)
+            if case let .replaced(old) = claim { replacing = old }
+            return claim
+        })
         switch decision {
         case let .granted(g):
             // Managed: the cloud named this key for this session. Nothing is pinned (§6.3).
@@ -282,6 +291,13 @@ final class Session: @unchecked Sendable {
             phase = .awaitHello
         case .pair:
             phase = .pairing
+            answered = true
+            if let old = replacing {
+                // The same viewer retried (e.g. after a network drop): end its earlier attempt
+                // quietly (AuthResult 2, not charged), with no contention warning.
+                log("session \(id): “\(name)” (\(fp)) asked to pair again; its earlier attempt (session \(old)) ends")
+                pc.replaced(sessionId: old)
+            }
             onPairing?(self)
             let code = GlideHandshake.sasCode(handshakeHash: acc.handshakeHash, viewerNonce: acc.info.nonce, hostNonce: acc.hostNonce)
             log("session \(id): pairing with “\(name)” (\(fp)) at \(address)")
@@ -291,6 +307,9 @@ final class Session: @unchecked Sendable {
             pc.ask(PendingPairing(sessionId: id, viewerName: name, viewerFingerprint: fp, address: address, code: code) { [weak self] ok in
                 self?.channel.queue.async { self?.vote.local = ok; self?.evaluateVote() }
             })
+            // The slot may have gone between the claim and `holding` (a retry of the same viewer
+            // took it, or the window closed): then nothing would stop this pairing, so stop now.
+            if !pc.window.holds(id) { pairingStopped() }
         case let .reject(code) where relaySessionId != nil:
             securityLog("session \(id): managed session \(relaySessionId ?? ""): viewer “\(name)” (\(fp)) is not the one the cloud granted (\(code)); closing")
             reportManagedError("handshake_failed", "the viewer's key is not the one the cloud granted (\(code))")
@@ -321,8 +340,13 @@ final class Session: @unchecked Sendable {
     /// The pairing window closed (cancelled, or another device asked to pair) while this session
     /// was pairing: stop now with AuthResult 2, not charged (§2.4), whatever the votes so far.
     private func pairingStopped() {
-        guard phase == .pairing, !ended, !PairingController.shared.window.holds(id) else { return }
-        securityLog("session \(id): pairing with “\(clientName)” stopped (pairing window closed, or another device asked to pair); not paired")
+        let window = PairingController.shared.window
+        guard phase == .pairing, !ended, !window.holds(id) else { return }
+        if window.wasReplaced(id) {
+            log("session \(id): “\(clientName)” connected again to pair; this earlier attempt ends")
+        } else {
+            securityLog("session \(id): pairing with “\(clientName)” stopped (pairing window closed, or another device asked to pair); not paired")
+        }
         reject(.pairingClosed, charge: false)
     }
 
@@ -332,6 +356,7 @@ final class Session: @unchecked Sendable {
         if vote.outcome != .pending, !pc.window.holds(id) {
             // The window was closed or another device asked to pair since this pairing began,
             // possibly after the Mac user already confirmed: never pin the key then.
+            if pc.window.wasReplaced(id) { pairingStopped(); return }
             securityLog("session \(id): pairing with “\(clientName)” stopped (pairing window closed, or another device asked to pair); not paired")
             reject(.pairingClosed, charge: false)
             return
@@ -342,7 +367,7 @@ final class Session: @unchecked Sendable {
             // The organization may have turned pairing off while both sides were confirming.
             guard pc.pairingAllowed() else {
                 securityLog("session \(id): pairing with “\(clientName)” turned off by the organization; not paired")
-                reject(.pairingClosed)
+                reject(.pairingClosed, charge: false)  // a policy stop, not the viewer's fault (§2.4)
                 return
             }
             TrustStore.shared.add(name: clientName, key: acc.viewerKey)
@@ -374,6 +399,7 @@ final class Session: @unchecked Sendable {
         let run = { [self] in
             guard phase != .rejected, !ended else { return }
             phase = .rejected
+            answered = true
             channel.send(HostMessage.authResult(.busy).encoded) { [weak self] _ in
                 self?.channel.queue.async { self?.end() }
             }
@@ -389,6 +415,7 @@ final class Session: @unchecked Sendable {
             pc.finished(sessionId: id, result: "failed \(code)")
         }
         if charge { chargeFailure() }
+        answered = true
         phase = .rejected  // ignore whatever else arrives (e.g. a pipelined ClientHello) until flushed
         channel.send(HostMessage.authResult(code).encoded) { [weak self] _ in
             self?.channel.queue.async { self?.end() }

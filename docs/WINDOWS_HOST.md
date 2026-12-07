@@ -97,6 +97,8 @@ Turn off **Map Mac modifier keys to PC keys** in Settings (`"remapModifiers": fa
 
 ## Using the Mac viewer
 
+The Mac viewer is `glide-viewer` inside `Glide Host.app` (Homebrew links it), or **Glide
+Viewer.app** on its own (`Glide-Viewer-<version>-macos-arm64.zip`, or the `.pkg` for MDM).
 `glide-viewer` with no arguments opens the **Connections** window and never connects on its own.
 `glide-viewer NAME|HOST[:PORT]` connects straight away (`--pair`, `--no-remap`, `--fullscreen`),
 and `glide-viewer --forget HOST[:PORT]` unpairs from the command line.
@@ -157,6 +159,8 @@ Accessibility permission, and in full screen.
   [Keyboard mapping](#keyboard-mapping).
 - **Open sessions in full screen** (`startFullScreen`, off by default). `--fullscreen` forces it
   for one run.
+- **Prefer Tailscale when connecting** (`preferTailscale`, on by default): see
+  [TAILSCALE.md](TAILSCALE.md). `--tailscale` / `--no-tailscale` override it for one run.
 - **Session shortcuts:** the list above, for reference.
 - **This Mac's viewer key:** the fingerprint the PC shows in its pairing dialog, with a **Copy**
   button, and a button that shows `viewer.json` in Finder.
@@ -188,7 +192,8 @@ Accessibility permission, and in full screen.
   ],
   "pinnedHosts": { "192.168.1.20:7421": { "key": "…", "name": "GAMING-PC", "paired": "2026-11-15T22:00:00Z" } },
   "remapModifiers": true,
-  "startFullScreen": false
+  "startFullScreen": false,
+  "preferTailscale": true
 }
 ```
 

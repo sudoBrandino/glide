@@ -12,20 +12,53 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | Job | Runner | Produces |
 |---|---|---|
 | `check` | Ubuntu | tag = `VERSION`, tag on `main`, changelog entry, test vectors |
-| `mac` | macOS | `Glide-Host-X.Y.Z-macos-arm64.{zip,dmg,pkg}`, `Glide-Viewer-X.Y.Z-macos-arm64.{zip,pkg}`: apps signed with the Developer ID Application certificate (hardened runtime, secure timestamp), pkgs signed with the Developer ID Installer certificate, apps, DMG and pkgs notarized and stapled |
 | `windows-build` | Ubuntu | `glide-client.exe`, `glide-host.exe` (cargo test, MinGW cross-build) |
-| `windows` | Windows | both exes signed with Azure Artifact Signing, `Glide-Viewer-X.Y.Z-windows-x64.zip`, `Glide-X.Y.Z-windows-x64.msi` (signed) |
+| `mac` | macOS, `release` environment | `Glide-Host-X.Y.Z-macos-arm64.{zip,dmg,pkg}`, `Glide-Viewer-X.Y.Z-macos-arm64.{zip,pkg}`: apps signed with the Developer ID Application certificate (hardened runtime, secure timestamp), pkgs signed with the Developer ID Installer certificate, apps, DMG and pkgs notarized and stapled |
+| `windows` | Windows, `release` environment | both exes signed with Azure Artifact Signing, `Glide-Viewer-X.Y.Z-windows-x64.zip`, `Glide-X.Y.Z-windows-x64.msi` (signed) |
 | `publish` | Ubuntu | `SHA256SUMS`, the Homebrew cask, release notes, build provenance attestation, a **draft** GitHub Release |
 
-Every signing step is skipped when its secrets are missing, so the same workflow builds a working
-release without any of them: the Mac apps are then signed ad hoc (or with the self-signed
-fallback certificate, below), the pkgs and the Windows files are unsigned, and the release notes
-say so. Secrets are only handed to tag pushes; manual runs and pull requests that touch the release
-tooling always build unsigned, so a branch's scripts never run with a signing key. Within a job a
-secret is visible only to the step that uses it (the certificate imports, the notarization steps,
-the signing action's inputs); the other steps see a true/false flag. The build steps can still use
-the imported certificates through the temporary keychain, since they sign the apps, but never see a
-`.p12` password, the API key or the Azure client secret.
+**Each tag release waits for the maintainer's approval.** `mac` and `windows` run in the protected
+`release` environment, which holds the signing secrets. Both wait for `check` and `windows-build`,
+so they reach the environment together and the run pauses once, with *Review deployments* listing
+both jobs to approve together. Nothing is signed before that, and nothing outside those two jobs
+can read the signing secrets.
+
+Tag builds fail if any Developer ID Application, Developer ID Installer, Apple notarization, or
+Azure signing credential is missing. The first step of both signing jobs
+(`tools/signing-preflight.sh`, run right after the approval, because only a job inside the
+environment can see its secrets) checks every group for both platforms, names any missing one and
+stops before anything is built, signed or notarized: a missing Azure group stops the `mac` job
+too. The only way past it is the deliberate
+[`GLIDE_ALLOW_UNSIGNED` override](#releasing-without-production-signing).
+
+Pull requests that touch the release tooling and manual runs are dry runs: `mac-dry-run` and
+`windows-dry-run` run the same steps with no environment (so they never wait for approval or meet
+the tag-only deployment policy), emit warnings and build unsigned artifacts. They are separate
+jobs, sharing the steps through YAML anchors, because GitHub doesn't document what an empty
+`environment:` name does. Imported certificates are available to build steps through a temporary
+keychain.
+
+### GitHub settings
+
+Configured:
+
+- [x] **Tag ruleset:** only repository admins can create, update or delete `refs/tags/v*`.
+- [x] **`release` environment** (Settings → Environments → `release`): required reviewer, the
+  maintainer; deployment branches and tags limited to tags matching `v*`. The production signing
+  secrets live there, not in the repository secrets (see [Secrets](#secrets)), so a workflow
+  changed on a branch can't read them, and a tag run can't use them without the approval.
+
+Still open (maintainer decisions):
+
+- [ ] Protect `main` with a ruleset requiring reviewed changes and appropriate status checks.
+- [ ] Protect the Homebrew tap token in a separate environment for the tap update job, and limit
+  its token to contents access on the tap repository. Configure environment rules compatible with
+  published release events and intended manual runs.
+- [ ] Require full commit SHA pins for Actions in repository or organization Actions settings, and
+  enable Dependabot alerts. Review and update the pinned gitleaks and WiX versions periodically.
+
+These settings live in GitHub, not in this repository. Job permissions and pinned actions reduce
+exposure but do not replace protected environments or tag and branch rules.
 
 `tools/release.sh` runs the same steps locally (`tools/release.sh --help`), and
 `tools/notarize.sh` notarizes and staples with the same API key.
@@ -51,9 +84,12 @@ name keeps it.
 
 ## Secrets
 
-Add them under the repository's **Settings → Secrets and variables → Actions → Repository
-secrets** (or an environment's secrets if you add a protected environment to the jobs). Each
-platform's group is independent: set all of a group or none of it.
+Add them as **environment secrets** of `release`: **Settings → Environments → release →
+Environment secrets** (`gh secret set NAME --env release`), not as repository secrets. That
+includes `MACOS_SELF_SIGN_P12` and its password; move them from the repository secrets if they are
+still there (a job in the environment sees both, and the environment's copy wins). Only
+`HOMEBREW_TAP_TOKEN` stays a repository secret. For tag releases, all production groups are
+required.
 
 ### macOS: Developer ID signing and notarization
 
@@ -67,15 +103,53 @@ platform's group is independent: set all of a group or none of it.
 | `APPLE_API_KEY_ID` | the key's Key ID (10 characters) | `notarytool --key-id` |
 | `APPLE_API_ISSUER` | the Issuer ID shown above the keys list (a UUID) | `notarytool --issuer` |
 
-Optional, only used when `MACOS_CERT_P12` is absent:
+Used only under the `mac` [override](#releasing-without-production-signing), when there is no
+Developer ID Application certificate:
 
 | Secret | What |
 |---|---|
 | `MACOS_SELF_SIGN_P12`, `MACOS_SELF_SIGN_P12_PASSWORD` | the project's self-signed "Glide Release Signing" certificate. It gives every release the same designated requirement, so macOS keeps the privacy grants across updates, but Gatekeeper still blocks the first launch and MDMs can't target it reliably. Superseded by the Developer ID; keep it only until that is in place |
 
-Notarization runs only with a Developer ID (Apple rejects anything else) and the pkgs are only
-notarized when they are signed. Without the Installer certificate the pkgs are still built,
-unsigned; MDMs such as Intune and Jamf need a signed pkg.
+Production tag releases require both Developer ID identities and notarization. Dry runs are unsigned.
+
+## Releasing without production signing
+
+Until the Developer ID and Azure accounts exist, a tag release can only go out under an explicit
+override: the **repository variable** (not a secret, and not an environment variable, so the
+signing jobs read it on every run) `GLIDE_ALLOW_UNSIGNED`, under **Settings → Secrets and
+variables → Actions → Variables**. The first release, 0.5.0, is expected to use
+`GLIDE_ALLOW_UNSIGNED=windows`: Developer ID signed and notarized on the Mac once the Apple
+enrollment completes, unsigned on Windows until Azure Artifact Signing is set up.
+
+| Value | Effect on a tag release with that platform's secrets missing |
+|---|---|
+| `mac` | Mac apps signed with the self-signed "Glide Release Signing" certificate (or with the Developer ID Application certificate, if only the Installer or notarization group is missing), not notarized; pkgs unsigned unless the Installer group is set. Without a Developer ID it **requires** `MACOS_SELF_SIGN_P12`: an ad hoc signature would reset every user's Screen Recording and Accessibility grants on each update |
+| `windows` | exes and MSI unsigned |
+| `mac,windows` | both |
+
+The override changes nothing for a platform whose secrets are complete (the run warns that the
+variable is stale), and an unknown value fails the preflight. Every run that uses it logs an
+`UNSIGNED RELEASE` warning in the preflight and in the platform's job, records the signing mode
+in the run summary, and the release notes open with an **Unsigned/self-signed build** notice
+saying what is unsigned. The build provenance attestation and `SHA256SUMS` are produced either way.
+
+Risks, which is why it is opt-in per platform rather than a silent fallback:
+
+- Users get Gatekeeper's "cannot be opened" (Mac) and SmartScreen's "unknown publisher" (Windows)
+  warnings, and learn to click through them, which is the habit an impostor build relies on.
+- Nothing ties the binaries to the project except the attestation and checksums, and few users
+  check them. A leaked self-signed key lets anyone sign builds macOS treats as the same app (it
+  keeps the privacy grants); rotate it if it leaks.
+- MDM: PPPC profiles can't name a team ID, and `spctl` rejects the pkgs, so organizations can't
+  deploy the release as documented in [DEPLOYMENT.md](DEPLOYMENT.md).
+- It is a repository-wide switch: a forgotten value lets a later release ship unsigned if a secret
+  expires or is deleted. Delete the variable right after the release (`gh variable delete
+  GLIDE_ALLOW_UNSIGNED`), and remove each platform from it as soon as its secrets are in place.
+
+```sh
+gh variable set GLIDE_ALLOW_UNSIGNED --body windows       # before pushing the tag
+gh variable delete GLIDE_ALLOW_UNSIGNED                   # after the draft release is built
+```
 
 ### Windows: Azure Artifact Signing
 
@@ -182,9 +256,9 @@ place:
 `MACOS_SELF_SIGN_P12` and `MACOS_SELF_SIGN_P12_PASSWORD` keep their names and meaning.
 
 ```sh
-gh secret set MACOS_CERT_P12 < <(base64 -i DeveloperIDApplication.p12)
-gh secret set APPLE_API_KEY_P8 < AuthKey_XXXXXXXXXX.p8
-gh secret delete MACOS_SIGN_P12   # and the other old names
+gh secret set MACOS_CERT_P12 --env release < <(base64 -i DeveloperIDApplication.p12)
+gh secret set APPLE_API_KEY_P8 --env release < AuthKey_XXXXXXXXXX.p8
+gh secret delete MACOS_SIGN_P12   # and the other old names (repository secrets)
 ```
 
 **The bundle id changed too.** From the next release the apps are `dev.brandino.glide.host` and
@@ -194,7 +268,8 @@ and Accessibility once more, because the grants belong to the old identifier.
 
 ## Checking a release
 
-Before publishing the draft:
+Before publishing the draft (for a release made under the override, expect the unsigned results
+its notice lists, and check that the notice is there):
 
 ```sh
 shasum -a 256 -c SHA256SUMS

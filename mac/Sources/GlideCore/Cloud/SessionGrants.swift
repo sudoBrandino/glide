@@ -132,7 +132,7 @@ public enum HostAuth {
         }
         if pairRequest {
             switch claimPairing() {
-            case .granted: return .pair
+            case .granted, .replaced: return .pair
             case .closed: return .reject(.pairingClosed)
             case .busy: return .reject(.busy)
             }

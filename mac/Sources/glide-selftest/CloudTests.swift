@@ -534,6 +534,7 @@ func grantTests() {
           == .reject(.unknownViewer), "auth: exactly one Noise session per grant")
     check(HostAuth.decide(viewerKey: key, pairRequest: true, relaySessionId: nil, grants: store, isPaired: { _ in false }, claimPairing: { .closed }, now: now) == .reject(.pairingClosed)
           && HostAuth.decide(viewerKey: key, pairRequest: true, relaySessionId: nil, grants: store, isPaired: { _ in false }, claimPairing: { .granted }, now: now) == .pair
+          && HostAuth.decide(viewerKey: key, pairRequest: true, relaySessionId: nil, grants: store, isPaired: { _ in false }, claimPairing: { .replaced(7) }, now: now) == .pair
           && HostAuth.decide(viewerKey: key, pairRequest: false, relaySessionId: nil, grants: store, isPaired: { _ in true }, claimPairing: { .closed }, now: now) == .paired,
           "auth: LAN rules unchanged (paired key, pairing window)")
     // Nothing about a grant reaches host.json: the paired list is untouched by the whole flow.

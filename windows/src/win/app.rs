@@ -3870,8 +3870,10 @@ fn both_round(
     }
     let res = crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, prefer_tailscale);
     let mut handshake = |s| Connection::from_stream(s, auth, hello);
-    if let Some(conn) = crate::net::try_substitutes(&res.candidates, BOTH_DIAL_TIMEOUT, skip_substitute, &mut handshake) {
-        return Attempt::Connected { conn, inbound: false };
+    match crate::net::try_substitutes(&res.candidates, BOTH_DIAL_TIMEOUT, skip_substitute, &mut handshake) {
+        Some(Ok(conn)) => return Attempt::Connected { conn, inbound: false },
+        Some(Err(e)) => return Attempt::DialFailed(e),
+        None => {}
     }
     let target = res.candidates.last().map(String::as_str).unwrap_or(addr);
     let no_answer = match crate::net::tcp_connect(target, BOTH_DIAL_TIMEOUT) {

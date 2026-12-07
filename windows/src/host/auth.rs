@@ -528,7 +528,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         }
     } else if info.pair_request() {
         let who = format!("“{name}” ({fp}) at {peer}");
-        match ctx.window.claim_as(id, &who, Instant::now()) {
+        match ctx.window.claim_as(id, Some(&vkey), &who, Instant::now()) {
             (Claim::Closed, _) => {
                 log_event(ctx, peer, &format!("conn {id}: viewer “{name}” ({fp}) at {peer} asked to pair, but pairing isn't open (glide-host --pair)"));
                 return Err(reject(&mut sealer, AUTH_PAIRING_CLOSED));
@@ -546,6 +546,10 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
                 return Err(reject(&mut sealer, AUTH_BUSY));
             }
             (Claim::Granted, _) => {}
+            (Claim::Replaced, _) => {
+                // The same viewer key (it retried after a network drop): not a second device.
+                log_event(ctx, peer, &format!("conn {id}: {who} asked to pair again; its earlier attempt ends"));
+            }
         }
         // Frees the pairing slot on every exit from here on (errors, `?`, panics).
         let mut slot = PairingSlotGuard { window: &ctx.window, id, paired: false };
@@ -569,7 +573,11 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         }
         // Cancelled or contested after both users said yes, but before we pinned the key.
         if !ctx.window.holds(id) {
-            super::log(&format!("conn {id}: pairing with “{name}” stopped (window closed, or another device asked to pair); not paired"));
+            if ctx.window.was_replaced(id) {
+                log_event(ctx, peer, &format!("conn {id}: “{name}” connected again to pair; this earlier attempt ends"));
+            } else {
+                super::log(&format!("conn {id}: pairing with “{name}” stopped (window closed, or another device asked to pair); not paired"));
+            }
             let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
             return Err(Failure::PairingStopped);
         }
@@ -674,7 +682,11 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
         }
         // The window was closed ("Stop pairing", tray, console) or another device asked to pair.
         if !ctx.window.holds(id) {
-            super::log(&format!("conn {id}: pairing stopped (window closed, or another device asked to pair)"));
+            if ctx.window.was_replaced(id) {
+                super::log(&format!("conn {id}: the same viewer connected again to pair; this earlier attempt ends"));
+            } else {
+                super::log(&format!("conn {id}: pairing stopped (window closed, or another device asked to pair)"));
+            }
             let _ = send(s, sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
             break Err(Failure::PairingStopped);
         }
@@ -782,17 +794,63 @@ fn log_event(ctx: &HostCtx, peer: IpAddr, line: &str) {
 /// time, `MAX_PREAUTH_PER_ADDRESS` per address); each authenticated viewer goes to `on_authed` on
 /// its connection's thread. A rate-limited address is answered status 3 without taking a slot.
 pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Authed) + Send + Sync>) -> std::io::Result<()> {
+    serve_until(listener, ctx, on_authed, None)
+}
+
+/// How often a `serve_until` listener with a stop flag looks at it while no connection comes.
+pub const LISTENER_POLL: Duration = Duration::from_millis(200);
+
+/// `serve`, until `stop` is set (then it returns and the listener closes). With a stop flag the
+/// listener polls (non-blocking accept, every `LISTENER_POLL`): a listener bound to an address
+/// that went away (a Tailscale IP that changed) can't be woken by connecting to it, and on Windows
+/// closing a socket from another thread doesn't wake a blocked accept() either.
+pub fn serve_until(
+    listener: TcpListener,
+    ctx: Arc<HostCtx>,
+    on_authed: Arc<dyn Fn(Authed) + Send + Sync>,
+    stop: Option<Arc<AtomicBool>>,
+) -> std::io::Result<()> {
     let slots = Arc::new(Mutex::new(Slots::default()));
     let refusing = Arc::new(AtomicUsize::new(0));
+    let mut errors = AcceptErrors::default();
+    let stopped = || stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst));
+    if stop.is_some() {
+        listener.set_nonblocking(true)?;
+    }
     loop {
+        if stopped() {
+            return Ok(());
+        }
         let (stream, addr) = match listener.accept() {
-            Ok(x) => x,
+            Ok(x) => {
+                errors.ok();
+                // An accepted socket inherits the listener's non-blocking mode on Windows. If it
+                // can't be made blocking, drop that one connection, not the listener.
+                if stop.is_some() {
+                    if let Err(e) = x.0.set_nonblocking(false) {
+                        super::log(&format!("{}: cannot use the connection ({e}); closing it", x.1));
+                        continue;
+                    }
+                }
+                x
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(LISTENER_POLL);
+                continue;
+            }
             Err(e) => {
-                super::log(&format!("accept failed: {e}"));
-                thread::sleep(Duration::from_millis(100));
+                let (line, pause) = errors.failed(&e.to_string(), Instant::now());
+                if let Some(line) = line {
+                    super::log(&line);
+                }
+                thread::sleep(pause);
                 continue;
             }
         };
+        if stopped() {
+            drop(stream);
+            return Ok(());
+        }
         if !ctx.lan_allowed() {
             // LAN mode turned off (managed mode): stop listening. The caller woke us up.
             drop(stream);
@@ -849,10 +907,86 @@ pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Aut
     }
 }
 
+/// A listener whose accept() keeps failing (out of handles, a network stack in trouble): log the
+/// first error, then at most one line per `LOG_EVERY` with how many were not logged, and pause
+/// longer after each consecutive failure (100 ms doubling to 2 s) instead of spinning.
+#[derive(Default)]
+struct AcceptErrors {
+    consecutive: u32,
+    last_logged: Option<Instant>,
+    unlogged: u32,
+}
+
+impl AcceptErrors {
+    const LOG_EVERY: Duration = Duration::from_secs(30);
+
+    fn ok(&mut self) {
+        self.consecutive = 0;
+    }
+
+    /// The line to log now (if any) and how long to pause before the next accept.
+    fn failed(&mut self, err: &str, now: Instant) -> (Option<String>, Duration) {
+        self.consecutive = self.consecutive.saturating_add(1);
+        let pause = Duration::from_millis(100 << self.consecutive.saturating_sub(1).min(5)).min(Duration::from_secs(2));
+        let due = self.last_logged.is_none_or(|t| now.duration_since(t) >= Self::LOG_EVERY);
+        if !due {
+            self.unlogged += 1;
+            return (None, pause);
+        }
+        self.last_logged = Some(now);
+        let more = std::mem::take(&mut self.unlogged);
+        let line = if more > 0 { format!("accept failed: {err} ({more} more since the last report)") } else { format!("accept failed: {err}") };
+        (Some(line), pause)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::trust::HostConfig;
+
+    #[test]
+    fn a_polling_listener_stops_on_its_flag_without_a_connection() {
+        // Nothing ever connects (as when its address went away): the stop flag alone ends it.
+        let (c, _) = ctx(Some(true));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let h = thread::spawn(move || serve_until(l, c, Arc::new(|_| {}), Some(s2)));
+        thread::sleep(LISTENER_POLL);
+        stop.store(true, Ordering::SeqCst);
+        let t = Instant::now();
+        while !h.is_finished() && t.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(h.is_finished(), "serve_until didn't return");
+        assert!(h.join().unwrap().is_ok());
+        // The listener was closed: its port is free again.
+        assert!(TcpListener::bind(addr).is_ok());
+    }
+
+    #[test]
+    fn accept_errors_are_rate_limited_and_back_off() {
+        let mut e = AcceptErrors::default();
+        let t0 = Instant::now();
+        let (line, pause) = e.failed("boom", t0);
+        assert_eq!(line.as_deref(), Some("accept failed: boom"));
+        assert_eq!(pause, Duration::from_millis(100));
+        // A persistent error: no more lines for 30 s, and the pause grows to 2 s.
+        let mut pauses = Vec::new();
+        for i in 1..100u64 {
+            let (line, pause) = e.failed("boom", t0 + Duration::from_millis(100 * i));
+            assert!(line.is_none());
+            pauses.push(pause.as_millis());
+        }
+        assert_eq!(pauses[..6], [200, 400, 800, 1600, 2000, 2000]);
+        let (line, _) = e.failed("boom", t0 + AcceptErrors::LOG_EVERY);
+        assert_eq!(line.as_deref(), Some("accept failed: boom (99 more since the last report)"));
+        // A successful accept resets the pause (not the log budget).
+        e.ok();
+        assert_eq!(e.failed("boom", t0 + AcceptErrors::LOG_EVERY + Duration::from_secs(1)), (None, Duration::from_millis(100)));
+    }
     use crate::net::tests::{auth as viewer_auth, hello, TestUi};
     use crate::net::{ConnectError, Connection};
 
@@ -1046,6 +1180,38 @@ mod tests {
         assert!(!ctx.trust.is_paired(&first.public()));
         assert!(!ctx.window.is_open(Instant::now()));
         assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
+    }
+
+    /// The same viewer asks to pair again while its earlier connection still holds the slot (it
+    /// retried after a silent network drop): the new connection takes over; the stale one ends
+    /// with AuthResult 2, uncharged; the window stays open, with no contention warning.
+    #[test]
+    fn the_same_viewer_retrying_replaces_its_stale_pairing() {
+        let (ctx, script) = ctx(None); // the PC user never answers
+        ctx.open_pairing(Duration::from_secs(120));
+        let viewer = Identity::generate();
+        let wait_asked = |n: usize| {
+            let t = Instant::now();
+            while script.asked.lock().unwrap().len() < n {
+                assert!(t.elapsed() < Duration::from_secs(5), "pairing {n} never reached the prompt");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let (c1, v1) = (ctx.clone(), viewer.clone());
+        let stale = thread::spawn(move || run(&c1, &viewer_auth(&v1, None, TestUi::new(true))));
+        wait_asked(1);
+        let (c2, v2) = (ctx.clone(), viewer.clone());
+        let retry = thread::spawn(move || run(&c2, &viewer_auth(&v2, None, TestUi::new(true))));
+        let (r, out) = stale.join().unwrap();
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_PAIRING_CLOSED))), "{:?}", r.err());
+        assert_eq!(out.err(), Some(Failure::PairingStopped));
+        wait_asked(2);
+        assert!(ctx.window.is_open(Instant::now()), "not contention: the window stays open");
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
+        // A different device would still contest the retry.
+        assert_eq!(raw_pair_attempt(&ctx, Identity::generate()), Some(AUTH_BUSY));
+        let (r, _) = retry.join().unwrap();
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_PAIRING_CLOSED))), "{:?}", r.err());
     }
 
     /// "Stop Pairing" while both users are still deciding: the viewer gets AuthResult 2 and is
@@ -1283,7 +1449,10 @@ mod tests {
             ctx.backoff.lock().unwrap().failed(local, Instant::now()); // blocked for 32 s
         }
         // Silent connections from the blocked address, all held open: each is answered status 3
-        // at once (it doesn't wait for the first flight) and none holds a handshake slot.
+        // at once (it doesn't wait for the first flight; past MAX_REFUSING it is just closed) and
+        // none holds a handshake slot. Each one's answer or close is awaited before the block
+        // ends: one still unaccepted then would be served unblocked and take one of the
+        // address's slots.
         let mut held = vec![];
         for i in 0..MAX_PREAUTH_CONNECTIONS + 4 {
             let mut c = TcpStream::connect(addr).unwrap();
@@ -1294,6 +1463,15 @@ mod tests {
                 let t = Instant::now();
                 assert_eq!(preamble_within(&mut c, Duration::from_secs(10)), Some(host_preamble(VERSION, ST_RATE_LIMITED)), "conn {i}");
                 assert!(t.elapsed() < FIRST_FLIGHT_TIMEOUT, "conn {i}: answered promptly ({:?})", t.elapsed());
+            } else {
+                c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut b = [0u8; crate::handshake::HOST_PREAMBLE_LEN];
+                let r = c.read(&mut b);
+                let timed_out = matches!(&r, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+                assert!(!timed_out, "conn {i}: neither answered nor closed");
+                if let Ok(n) = r {
+                    assert!(n == 0 || b[..n] == host_preamble(VERSION, ST_RATE_LIMITED)[..n], "conn {i}: only status 3 or a close");
+                }
             }
             held.push(c);
         }
@@ -1357,6 +1535,14 @@ mod tests {
             held.push(PreauthSlot::take(&slots, *ip).unwrap());
         }
         assert!(PreauthSlot::take(&slots, v6[4]).is_err(), "one /64");
+        // Tailscale IPv6 (fd7a:115c:a1e0::/48): every tailnet node is in one /64, so slots are per
+        // address there (one busy node can't take its peers' slots).
+        let ts: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        for _ in 0..MAX_PREAUTH_PER_ADDRESS {
+            held.push(PreauthSlot::take(&slots, ts).unwrap());
+        }
+        assert!(PreauthSlot::take(&slots, ts).is_err());
+        held.push(PreauthSlot::take(&slots, "fd7a:115c:a1e0::2".parse().unwrap()).expect("another tailnet node"));
         // Fill the rest from distinct addresses.
         let mut i = 2u8;
         while held.len() < MAX_PREAUTH_CONNECTIONS {

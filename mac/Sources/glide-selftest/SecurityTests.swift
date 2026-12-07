@@ -205,6 +205,21 @@ func pairingLogicTests() {
     w.open(now: t0)
     check(w.claim(4, now: t0.addingTimeInterval(130)) == .closed, "window: expired")
     check(w.claim(1, now: t0) == .granted && w.claim(2, now: t0) == .busy, "window: one pairing at a time")
+    let wk = PairingWindow()
+    wk.open(now: t0)
+    let pk1 = Data(repeating: 1, count: 32), pk2 = Data(repeating: 2, count: 32)
+    check(wk.claim(1, key: pk1, now: t0) == .granted && wk.claim(2, key: pk1, now: t0) == .replaced(1)
+          && wk.holds(2) && !wk.holds(1) && wk.wasReplaced(1) && wk.isOpen(now: t0),
+          "window: the same viewer key retrying replaces its stale claim (no contention)")
+    check(wk.claim(4, key: pk1, now: t0) == .replaced(2) && wk.wasReplaced(1) && wk.wasReplaced(2), "window: every replaced session is remembered, not just the last")
+    for _ in 0..<PairingWindow.failuresPerWindow { wk.release(1, paired: false) }
+    check(wk.holds(4) && wk.isOpen(now: t0), "window: the replaced session's release is not a failed pairing")
+    check(wk.claim(3, key: pk2, now: t0) == .busy && !wk.isOpen(now: t0) && !wk.holds(4), "window: another key still contests")
+    wk.open(now: t0)
+    _ = wk.claim(10, key: pk1, now: t0)
+    let reps = (11..<(11 + PairingWindow.failuresPerWindow)).map { wk.claim($0, key: pk1, now: t0) }
+    check(reps.allSatisfy { if case .replaced = $0 { return true } else { return false } } && wk.claim(99, key: pk1, now: t0) == .busy && !wk.isOpen(now: t0),
+          "window: replacements are capped per opening (one key can't re-raise the prompt forever)")
     check(!w.isOpen(now: t0) && !w.holds(1) && w.claim(2, now: t0) == .closed, "window: a second device stops both pairings and closes the window")
     w.release(1, paired: false)
     w.open(now: t0, duration: 1)
@@ -269,6 +284,11 @@ func pairingLogicTests() {
     for i in 1...(2 * HandshakeBackoff.prefixDistinctFailures) { b.failed("fe80::\(String(i, radix: 16))%en0", now: t0) }
     check(b.blocked("fe80::abcd%en0", now: t0) == nil && b.blocked("fe80::1%en0", now: t0) != nil, "backoff: link-local is limited per address only")
     b.reset()
+    for i in 1...(2 * HandshakeBackoff.prefixDistinctFailures) { b.failed("fd7a:115c:a1e0::\(String(i, radix: 16))", now: t0) }
+    check(b.blocked("fd7a:115c:a1e0::abcd", now: t0) == nil && b.blocked("fd7a:115c:a1e0::1", now: t0) != nil,
+          "backoff: Tailscale IPv6 (fd7a:115c:a1e0::/48) is limited per address only")
+    check(HandshakeBackoff.key("fd7a:115c:a1e0::1234") == "fd7a:115c:a1e0::1234" && HandshakeBackoff.key("fd7a:115c:a1e1::1") == "fd7a:115c:a1e1::/64",
+          "backoff key: Tailscale IPv6 per address (slots too); outside the /48 a normal /64")
     check(HandshakeBackoff.key("fe80::1%en0") == "fe80::1" && HandshakeBackoff.key("2001:db8::1") == "2001:db8::/64" && HandshakeBackoff.addressKey("[fe80::1%en0]") == "fe80::1"
           && HandshakeBackoff.addressKey("::ffff:10.0.0.9") == "10.0.0.9", "backoff: zone stripped, v4-mapped as IPv4")
     b.succeeded("192.168.10.9")

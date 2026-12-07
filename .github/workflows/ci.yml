@@ -18,6 +18,13 @@ on:
       - '!**/*.md'
       - 'CHANGELOG.md'
   workflow_dispatch:
+    inputs:
+      fuzz_seed:
+        description: "Optional decimal fuzz seed for reproduction"
+        required: false
+        type: string
+  schedule:
+    - cron: "23 4 * * 1"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -28,12 +35,15 @@ permissions:
   contents: read
 
 env:
+  GLIDE_FUZZ_SEED: ${{ inputs.fuzz_seed }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 
 jobs:
   # Reference crypto vectors: the Python generator must reproduce the committed file exactly.
   vectors:
+    permissions:
+      contents: read
     name: Test vectors (Python reference)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -44,7 +54,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install cryptography
+      - run: |
+          python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
       - name: Version consistency (VERSION, Cargo.toml, Version.swift) and changelog entry
         run: tools/release.sh check
       - name: Regenerate and compare
@@ -63,8 +74,8 @@ jobs:
       - name: Installers and packaging (shellcheck, parse the PowerShell, well-formed XML)
         run: |
           shellcheck -x -s bash install.sh tools/install-host.sh tools/test-install.sh \
-            tools/release.sh tools/build-env.sh tools/mac-sign.sh tools/make-host-app.sh \
-            tools/make-viewer-app.sh tools/notarize.sh tools/fill-mdm-profiles.sh \
+            tools/release.sh tools/signing-preflight.sh tools/version.sh tools/build-env.sh tools/mac-sign.sh \
+            tools/make-host-app.sh tools/make-viewer-app.sh tools/notarize.sh tools/fill-mdm-profiles.sh \
             packaging/macos/uninstall.sh packaging/macos/scripts/host/postinstall
           # shellcheck disable=SC2016  # the PowerShell is single-quoted on purpose
           for PS_FILE in install.ps1 packaging/windows/build-msi.ps1; do
@@ -81,6 +92,8 @@ jobs:
 
   # Swift host: release build + protocol self-test against docs/test-vectors.json.
   mac:
+    permissions:
+      contents: read
     name: Mac host (Swift build + selftest)
     runs-on: macos-latest
     timeout-minutes: 30
@@ -113,6 +126,8 @@ jobs:
         run: |
           BIN="$(swift build -c release --show-bin-path 2>/dev/null || echo .build/release)"
           [ -x "$BIN/glide-selftest" ] || BIN=.build/release
+          export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
+          echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
           "$BIN/glide-selftest" ../docs/test-vectors.json
       - name: Unit tests (GlideHostTests)
         working-directory: mac
@@ -142,6 +157,8 @@ jobs:
 
   # Rust viewer: platform-independent unit tests on Linux, plus the MinGW cross-build of the exe.
   rust:
+    permissions:
+      contents: read
     name: Viewer (cargo test + Windows cross-build)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -164,7 +181,10 @@ jobs:
           workspaces: windows
       - name: cargo test
         # Includes the seeded fuzz tests (src/fuzz_tests.rs); GLIDE_FUZZ_SEED reproduces a failure.
-        run: cargo test --locked
+        run: |
+          export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
+          echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
+          cargo test --locked
       - name: cargo clippy (Linux, and the Windows target for src/win)
         # Lint levels are in Cargo.toml [lints]. `cargo fmt --check` isn't enforced yet: the tree
         # predates rustfmt and CONTRIBUTING asks to format only touched code.
@@ -200,6 +220,8 @@ jobs:
   # Native Windows build (MSVC) + tests, and a smoke run of --probe (no GPU decoder on the runner,
   # so only check that it runs and exits cleanly; the decode verdict is informational).
   windows:
+    permissions:
+      contents: read
     name: Viewer (native Windows build + probe smoke)
     runs-on: windows-latest
     timeout-minutes: 30
@@ -218,7 +240,10 @@ jobs:
         with:
           workspaces: windows
       - name: cargo test
-        run: cargo test --locked
+        run: |
+          export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
+          echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
+          cargo test --locked
       - name: Build (release, MSVC)
         run: cargo build --locked --release
       - name: Probe smoke test

@@ -13,7 +13,9 @@ of §2 as "legacy, removed".
   Glide's original pairing is a Mac host and a Windows viewer; a Windows host and a Mac viewer speak
   the same protocol ([WINDOWS_HOST.md](WINDOWS_HOST.md)). Where this document says "Mac" or "PC" it
   describes the original pairing; the rules apply to the role.
-- Default TCP port: **7420**. Both sides set `TCP_NODELAY`.
+- Default TCP port: **7420** (the Windows host listens on **7421** by default, so it doesn't
+  collide with a Windows viewer on the same PC; [WINDOWS_HOST.md](WINDOWS_HOST.md)). Both sides set
+  `TCP_NODELAY`.
 - `‖` = concatenation. `SHA-256` as in FIPS 180-4.
 
 ## 0. Connection direction
@@ -27,7 +29,8 @@ listen and dial at the same time, and whichever direction the network allows con
   refusing it, see §2.5). Its dialer stays idle while a viewer that dialed in is connected, and
   while it has no paired viewer and the pairing window is closed (opening the window dials at
   once).
-  `"listen": false` (or `--no-listen`) with a viewer address turns listening off.
+  `"listen": false` (or `--no-listen`) with a viewer address turns listening off. (The Windows
+  host only listens, on 7421; it doesn't dial yet.)
 - The **viewer** given the host's address (command line or config `host`) dials it and also
   listens (config `accept_incoming`, default on; `--no-listen` = dial only). Without an address
   (`--listen [PORT]`, or no `host` in the config) it only listens.
@@ -228,6 +231,11 @@ The host's **pairing window** opens for **2 minutes** from the menu (*Pair New V
   raced the real viewer, and the host can't tell which, so it warns the user, naming both
   devices (name, address, key fingerprint), and the user opens the window again. Two of the
   user's own unpaired viewers asking at once look the same: pair them one at a time.
+  The same viewer key asking again is not a second device (the key is proven by the handshake):
+  a viewer retrying after its network dropped silently would otherwise contest its own stale
+  connection. The new connection takes the slot and gets a fresh prompt; the stale one ends
+  with AuthResult 2, is not charged, doesn't count as a failed pairing, and no warning is shown.
+  An opening allows 3 such replacements; the next one counts as contention.
 - **Closing.** Closing the window (*Stop Pairing*, `glide-host --pair` cancelled, policy) stops
   a pairing in progress the same way, right away, even after the host user already confirmed.
   Expiry doesn't: a pairing that started before the window ran out may finish within its 60 s.
@@ -292,8 +300,9 @@ doubling to 60 s. An IPv6 /64 is refused as a whole, for 60 s, once 8 different 
 it failed within 10 minutes (a peer rotating addresses inside its prefix); while those are
 remembered, every further failure in the /64 refuses it again. Below that threshold IPv6
 is limited per address, because every device on a home LAN shares one /64. The /64 rule
-skips link-local addresses (all of fe80::/64; they are limited per address, and so are their
-pending-session slots) and any address that completed a session within the last 24 hours. A
+skips link-local addresses (all of fe80::/64) and Tailscale IPv6 addresses (fd7a:115c:a1e0::/48,
+where every node of every tailnet shares one /64): they are limited per address, and so are their
+pending-session slots. It also skips any address that completed a session within the last 24 hours. A
 successful session clears only its own address (never a neighbour's record or the /64 block).
 Residual: a device whose first session is still ahead (or that changed its temporary address)
 can be refused while someone rotating through its /64 keeps the /64 blocked; pairing it, or
@@ -303,7 +312,8 @@ exact address only: the /64 rule neither refuses it nor counts its failures, so 
 in its /64 can't lock it out. Opening the pairing window clears all of it (the viewer being paired may
 have been refused a moment ago).
 
-Unauthenticated connections are capped in total and per IPv4 address / IPv6 /64. A
+Unauthenticated connections are capped in total and per IPv4 address / IPv6 /64 (per address
+for link-local and Tailscale IPv6). A
 rate-limited address is answered status 3 without taking a slot that would push anyone else
 out. A pairing in progress and connections the host dialed (or bridged from the relay) are never
 evicted to make room. When the host dials out, its redial interval backs off the same way (2 s → 60 s)
@@ -324,7 +334,10 @@ several entries keep the strict allowlist. Refusals show in the viewer's status 
 Rejections are logged (before authentication through a per-address limiter: routine connection
 lines and security events such as unknown viewers or pair requests have separate budgets, with a
 summary of what was suppressed); the host's menu shows the last one ("Rejected unknown viewer “X” (ip)",
-with a repeat count). No dialog appears for them.
+with a repeat count). No dialog appears for them. After authentication the Mac host still bounds
+the log lines a viewer's routine messages cause (`ViewSize`, `SetMode`, mute and timing toggles
+and the like): at most 20
+per session per minute, then one summary of what was suppressed.
 
 ### 2.6 Version detection
 
@@ -398,8 +411,10 @@ of `Scroll`. The host drops malformed input and keeps the session open. Finite m
 coordinates outside 0..1 are clamped to the display.
 
 The Mac host clamps nonzero `SetMode` requests to 1000–250000 kbps and 10–240 fps, subject to
-the host's configured frame-rate cap. A zero bitrate selects automatic bitrate, and zero fps
-keeps the current limit subject to the host cap. `ViewSize` carries the dimensions separately.
+the host's configured frame-rate cap. The Windows host clamps them to 1000–200000 kbps and
+10–144 fps (and `ClientHello.max_fps` to 10–144, 0 = 60). A zero bitrate selects automatic
+bitrate, and zero fps keeps the current limit subject to the host cap. `ViewSize` carries the
+dimensions separately.
 
 ### Host → Client
 
@@ -505,9 +520,10 @@ Rules:
 
 Viewer playback (non-normative, what `windows/` does): WASAPI shared-mode, event-driven render
 keeping ~16 ms queued in the device (one 10 ms engine period + slack); a jitter buffer that primes to a **30 ms** target, holds that level
-by tiny resampling (≤ ±0.2 %) only when it drifts out of a ±8 ms dead band (bit-exact output
-otherwise), raises the target by 10 ms per underrun (max 120 ms, decaying back after 20 s
-without one), and drops audio outright if it ever holds more than target + 60 ms.
+by resampling only when it drifts out of a ±8 ms dead band (bit-exact output otherwise): ±0.2 %
+just outside the band, rising to ±1.5 % at 40 ms or more off. It raises the target by 10 ms per
+underrun (max 120 ms, decaying back 5 ms per 20 s without one), and drops audio outright if it
+ever holds more than target + 60 ms.
 
 Reference encodings (both implementations test these):
 
@@ -803,7 +819,10 @@ KeyExtra ConsumerKey {0xcd play, down}    19 01 cd00 01
   `tools/mock_host.py --display-vectors`; CI regenerates and compares it.
 - `docs/file-transfer-vectors.json` (§6) and `docs/input-vectors.json` (§3.6): message encodings
   (and, for files, name-sanitizer cases) generated by `tools/mock_host.py --file-vectors` /
-  `--input-vectors`; CI regenerates the input vectors and runs `mock_host.py --selftest`.
+  `--input-vectors`; CI regenerates and compares both and runs `mock_host.py --selftest`.
+- `docs/clipboard-privacy-vectors.json` (§5 step 4): a ClientHello with the clipboard-privacy
+  bits, `ClipboardCaps` with the privacy bit, a concealed text item and a clear; fixed bytes,
+  checked by `glide-selftest` and `cargo test`.
 
 Swift replays both transcripts as host and as viewer byte for byte; Rust replays the Python one;
 `tools/gen_vectors.py --check docs/test-vectors-rust.json` replays the Rust one in Python.

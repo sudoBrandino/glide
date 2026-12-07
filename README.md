@@ -58,9 +58,11 @@ NVIDIA-GPU Windows PC). It works well there and has had little testing elsewhere
   segments is enough.
 - The wire protocol is at version 2 and may still change in incompatible ways. Both sides detect a
   version mismatch and say so.
-- Releases are on the [Releases page](https://github.com/sudoBrandino/glide/releases): a Mac app
-  signed ad hoc (not notarized) and an unsigned viewer exe. See [`docs/INSTALL.md`](docs/INSTALL.md)
-  to install them, or build both yourself as described below.
+- Releases are on the [Releases page](https://github.com/sudoBrandino/glide/releases). Production
+  releases have a notarized, Developer ID-signed Mac app and code-signed Windows files; until the
+  project's signing accounts are in place, a release may instead be self-signed (Mac) and unsigned
+  (Windows), and says so at the top of its notes. See [`docs/INSTALL.md`](docs/INSTALL.md) to
+  install them, or build both yourself as described below.
 
 See the feature table below and [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is planned.
 
@@ -266,6 +268,10 @@ only takes effect after the host restarts. The LaunchAgent restarts it on its ow
 | `listen` | `false`: don't listen while `connect` is set, so nothing on the Mac accepts connections (default `true`) |
 | `clipboard` | `{"enabled": true, "syncConcealed": false}`. `enabled: false` turns clipboard sync off; `syncConcealed: true` also syncs password-manager (concealed) pasteboard items to the viewer |
 | `audio` | `{"enabled": true}`. `false` doesn't send the Mac's sound (like `GLIDE_NO_AUDIO=1`) |
+| `display` | Display mode for sessions (see *Display mode* below) |
+| `virtualDisplay` | Virtual display settings (on by default; see *Virtual display* below) |
+| `files` | File transfer: `enabled`, `receive`, `downloadDir` (see *File transfer* below) |
+| `tailscale` | `{"preferTailscale": true, "bindOnly": false}`. `preferTailscale` lists and dials Tailscale addresses first; `bindOnly: true` accepts connections only on this Mac's Tailscale addresses (`--tailscale-only`; see docs/TAILSCALE.md) |
 
 Every key is optional, and **Settings…** in the menu bar (⌘,) edits all of them except the v1
 leftovers. Display, virtual display and the login item apply at once; clipboard, audio and file
@@ -283,6 +289,9 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
 
 - `--port N` (default 7420)
 - `--connect HOST[:PORT]`
+- `--no-listen`: don't listen (only with `--connect`); `--set-listen on|off` saves it as `listen`
+- `--tailscale-only`: listen only on this Mac's Tailscale addresses; `--no-tailscale` ignores Tailscale
+- `--login-item on|off|unregister|status`: start the app at login, like the setup window's button
 - `--fps N` (default 60)
 - `--bitrate-kbps N` (0 means automatic)
 - `--max-width PX` (default 3840)

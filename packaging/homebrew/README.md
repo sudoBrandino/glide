@@ -17,8 +17,11 @@ The cask lives in a separate tap repository, `sudoBrandino/homebrew-glide`, as
    to the draft release.
 2. When the release is published, `.github/workflows/homebrew-tap.yml` copies that file into the
    tap. It needs the repository secret `HOMEBREW_TAP_TOKEN`: a fine-grained token with
-   **Contents: read and write** on `sudoBrandino/homebrew-glide` only. Without the secret, copy the
-   file by hand.
+   **Contents: read and write** on `sudoBrandino/homebrew-glide` only. Without the secret the job
+   fails (the release itself is unaffected): add the secret, then run the workflow by hand with
+   the release's tag. Prereleases never update the tap.
+3. The workflow refuses to move the tap to an older version than it holds. For a deliberate
+   rollback, run it by hand with that release's tag and **allow_downgrade** ticked.
 
 ## Setting up the tap (once)
 
@@ -40,7 +43,7 @@ cask.
 - Installs `Glide Host.app` to `/Applications` and links `glide-setup` and `glide-host` into
   Homebrew's `bin`.
 - Removes the quarantine flag (needed for releases built without the project's Developer ID,
-  which are signed ad hoc and not notarized; harmless for notarized ones).
+  which are self-signed or ad hoc and not notarized; harmless for notarized ones).
 - Leaves the LaunchAgent to `glide-setup`: cask steps run in Homebrew's sandbox (with a
   temporary `$HOME`), where they can't install or start a per-user agent.
 - `uninstall launchctl` stops the host and removes the agent (under the current bundle id,

@@ -131,8 +131,7 @@ enum Instance {
         if launchdLabel == nil {
             spawnDetached("/bin/sh", ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n \"$0\"", bundlePath])
         }
-        restoreDisplaysBeforeExit(reason: reason)
-        exit(0)
+        shutdown(reason: reason)
     }
 
     static func spawnDetached(_ tool: String, _ args: [String]) {
@@ -354,7 +353,7 @@ enum Instance {
     /// version at login).
     static func installAndRelaunch(to dest: URL, stopRunning: Bool, runningPath: String?) -> String {
         installing.set(true)
-        defer { installing.set(false) }
+        defer { installing.set(false); HostShutdown.runDeferredSignal() }
         let plan = HostInstance.installPlan(destination: dest.path, bundlePath: bundlePath, otherHostRunning: stopRunning)
         log("install: \(bundlePath) → \(dest.path) (\(plan))")
         let agents = scriptAgents()
@@ -543,11 +542,10 @@ enum Instance {
             log("install: done; opening \(dest.path)")
             spawnDetached("/bin/sh", ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n \"$0\"", dest.path])
         }
+        // Before removing this process's own LaunchAgent: booting it out SIGTERMs us, and that
+        // signal is deferred while installing, so the displays must be back first.
+        if isHost { HostShutdown.prepare(reason: "moved to \(dest.path)") }  // on the main thread
         removeAgents(thenRemove)
-        if isHost {
-            let stop = { unlink(PairingController.socketPath); restoreDisplaysBeforeExit(reason: "moved to \(dest.path)") }
-            if Thread.isMainThread { stop() } else { DispatchQueue.main.sync(execute: stop) }
-        }
         exit(0)
     }
 

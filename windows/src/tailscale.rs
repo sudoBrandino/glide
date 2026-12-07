@@ -1255,7 +1255,7 @@ mod tests {
         // Review M4: system locations only unless user paths are allowed.
         let win_env = |k: &str| match k {
             "ProgramFiles" => Some(r"C:\Program Files".into()),
-            "LOCALAPPDATA" => Some(r"C:\Users\u\AppData\Local".into()),
+            "LOCALAPPDATA" => Some(r"C:\Users\me\AppData\Local".into()),
             "PATH" => Some(r"C:\Windows\System32;C:\Tools".into()),
             "GLIDE_TAILSCALE_CLI" => Some(r"D:\bin\tailscale.exe".into()),
             _ => None,
@@ -1263,7 +1263,7 @@ mod tests {
         assert_eq!(candidate_cli_paths(win_env, true, false), [PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe")]);
         let user = candidate_cli_paths(win_env, true, true);
         assert_eq!(user[0], PathBuf::from(r"D:\bin\tailscale.exe"));
-        assert!(user.contains(&PathBuf::from(r"C:\Users\u\AppData\Local\Tailscale\tailscale.exe")));
+        assert!(user.contains(&PathBuf::from(r"C:\Users\me\AppData\Local\Tailscale\tailscale.exe")));
         assert!(user.contains(&PathBuf::from(r"C:\Tools\tailscale.exe")));
         assert_eq!(find_cli_with(win_env, true, false, |p| p == Path::new(r"C:\Tools\tailscale.exe")), None);
         assert_eq!(
