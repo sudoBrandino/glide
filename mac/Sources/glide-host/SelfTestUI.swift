@@ -117,6 +117,11 @@ func runSelfTestUI(outDir: String?) -> Never {
     check(confirmButton.keyEquivalent.isEmpty, "pairing alert: no key equivalent on confirm")
     check(!confirmButton.isEnabled, "pairing alert: confirm disabled until armed (\(PairingController.confirmDelay) s after showing)")
     check(alert.window.initialFirstResponder === cancelButton, "pairing alert: focus starts on Cancel")
+    if let d = ProcessInfo.processInfo.environment["GLIDE_HOST_CONFIG_DIR"], !d.isEmpty {
+        // A test instance must never append to (or rotate) the installed host's log.
+        check(HostLog.standardURL.deletingLastPathComponent().standardizedFileURL == URL(fileURLWithPath: d, isDirectory: true).standardizedFileURL,
+              "log: $GLIDE_HOST_CONFIG_DIR set -> the standard log is in that folder, not ~/Library/Logs")
+    }
     print("log file: \(StatusMenu.logURL().path)")
     print(failures == 0 ? "UI SELFTEST PASSED" : "\(failures) UI FAILURE(S)")
     exit(failures == 0 ? 0 : 1)

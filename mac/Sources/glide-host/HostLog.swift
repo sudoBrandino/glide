@@ -16,11 +16,21 @@ final class HostLog: @unchecked Sendable {
         timestamp.timeZone = .current
     }
 
+    /// The standard log file: ~/Library/Logs/glide-host.log, or glide-host.log in
+    /// $GLIDE_HOST_CONFIG_DIR when that is set, so a test or second instance with its own config
+    /// folder never appends to (or rotates) the installed host's log.
+    static var standardURL: URL {
+        if let d = ProcessInfo.processInfo.environment["GLIDE_HOST_CONFIG_DIR"], !d.isEmpty {
+            return URL(fileURLWithPath: d, isDirectory: true).appendingPathComponent("glide-host.log")
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/glide-host.log")
+    }
+
     /// Only the primary host manages the standard log. Terminal output and custom redirects stay
     /// in the hands of the caller.
     func manageStandardLog() {
         lock.withLock {
-            let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/glide-host.log")
+            let url = Self.standardURL
             var path = stat(), stream = stat()
             guard lstat(url.path, &path) == 0, fstat(STDERR_FILENO, &stream) == 0,
                   Self.sameFile(path, stream), (path.st_mode & S_IFMT) == S_IFREG else { return }

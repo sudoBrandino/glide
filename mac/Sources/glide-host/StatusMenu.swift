@@ -667,7 +667,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         NSWorkspace.shared.open(Self.logURL())
     }
 
-    /// The file stderr is redirected to (the LaunchAgent's log), else ~/Library/Logs/glide-host.log.
+    /// The file stderr is redirected to (the LaunchAgent's log), else the standard log
+    /// (~/Library/Logs/glide-host.log, or the one in $GLIDE_HOST_CONFIG_DIR).
     static func logURL() -> URL {
         var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         if fcntl(STDERR_FILENO, F_GETPATH, &buf) != -1 {
@@ -675,7 +676,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             var st = stat()
             if stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG { return URL(fileURLWithPath: path) }
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/glide-host.log")
+        return HostLog.standardURL
     }
 
     @objc private func togglePairing() {

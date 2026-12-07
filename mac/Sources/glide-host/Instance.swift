@@ -109,13 +109,16 @@ enum Instance {
 
     // MARK: Log
 
-    /// Opened from Finder or as a login item, stderr is /dev/null: log to the usual file instead.
+    /// Opened from Finder or as a login item, stderr is /dev/null: log to the usual file instead
+    /// (HostLog.standardURL: in $GLIDE_HOST_CONFIG_DIR when set). A GLIDE_HOST_TEST_MODE=1
+    /// instance never logs to a file.
     static func redirectLogIfNeeded() {
+        guard ProcessInfo.processInfo.environment["GLIDE_HOST_TEST_MODE"] != "1" else { return }
         var st = stat(), null = stat()
         guard fstat(2, &st) == 0, stat("/dev/null", &null) == 0, st.st_rdev == null.st_rdev, (st.st_mode & S_IFMT) == S_IFCHR else { return }
-        let logs = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs", isDirectory: true)
-        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
-        let fd = open(logs.appendingPathComponent("glide-host.log").path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        let file = HostLog.standardURL
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fd = open(file.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
         if fd >= 0 { dup2(fd, 2); dup2(fd, 1); close(fd) }
     }
 
