@@ -1329,6 +1329,20 @@ mod tests {
         assert!(honest_viewer_eventually_gets_msg2(addr, &ctx));
     }
 
+    /// Link-local IPv6 shares fe80::/64 across the whole LAN, so its handshake slots are per
+    /// address, not per /64: one device holding its four slots doesn't shut out a neighbour.
+    #[test]
+    fn preauth_slots_link_local_per_address() {
+        let slots = Arc::new(Mutex::new(Slots::default()));
+        let a: IpAddr = "fe80::1".parse().unwrap();
+        let held: Vec<PreauthSlot> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| PreauthSlot::take(&slots, a).unwrap()).collect();
+        assert!(PreauthSlot::take(&slots, a).is_err());
+        let neighbour = PreauthSlot::take(&slots, "fe80::2".parse().unwrap());
+        assert!(neighbour.is_ok(), "a neighbour on the link still gets a slot");
+        drop((held, neighbour));
+        assert_eq!(slots.lock().unwrap().total, 0);
+    }
+
     #[test]
     fn preauth_slots_total_and_per_address() {
         let slots = Arc::new(Mutex::new(Slots::default()));
