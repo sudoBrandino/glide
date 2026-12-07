@@ -784,12 +784,19 @@ fn log_event(ctx: &HostCtx, peer: IpAddr, line: &str) {
 pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Authed) + Send + Sync>) -> std::io::Result<()> {
     let slots = Arc::new(Mutex::new(Slots::default()));
     let refusing = Arc::new(AtomicUsize::new(0));
+    let mut errors = AcceptErrors::default();
     loop {
         let (stream, addr) = match listener.accept() {
-            Ok(x) => x,
+            Ok(x) => {
+                errors.ok();
+                x
+            }
             Err(e) => {
-                super::log(&format!("accept failed: {e}"));
-                thread::sleep(Duration::from_millis(100));
+                let (line, pause) = errors.failed(&e.to_string(), Instant::now());
+                if let Some(line) = line {
+                    super::log(&line);
+                }
+                thread::sleep(pause);
                 continue;
             }
         };
@@ -849,10 +856,65 @@ pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Aut
     }
 }
 
+/// A listener whose accept() keeps failing (out of handles, a network stack in trouble): log the
+/// first error, then at most one line per `LOG_EVERY` with how many were not logged, and pause
+/// longer after each consecutive failure (100 ms doubling to 2 s) instead of spinning.
+#[derive(Default)]
+struct AcceptErrors {
+    consecutive: u32,
+    last_logged: Option<Instant>,
+    unlogged: u32,
+}
+
+impl AcceptErrors {
+    const LOG_EVERY: Duration = Duration::from_secs(30);
+
+    fn ok(&mut self) {
+        self.consecutive = 0;
+    }
+
+    /// The line to log now (if any) and how long to pause before the next accept.
+    fn failed(&mut self, err: &str, now: Instant) -> (Option<String>, Duration) {
+        self.consecutive = self.consecutive.saturating_add(1);
+        let pause = Duration::from_millis(100 << self.consecutive.saturating_sub(1).min(5)).min(Duration::from_secs(2));
+        let due = self.last_logged.is_none_or(|t| now.duration_since(t) >= Self::LOG_EVERY);
+        if !due {
+            self.unlogged += 1;
+            return (None, pause);
+        }
+        self.last_logged = Some(now);
+        let more = std::mem::take(&mut self.unlogged);
+        let line = if more > 0 { format!("accept failed: {err} ({more} more since the last report)") } else { format!("accept failed: {err}") };
+        (Some(line), pause)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::trust::HostConfig;
+
+    #[test]
+    fn accept_errors_are_rate_limited_and_back_off() {
+        let mut e = AcceptErrors::default();
+        let t0 = Instant::now();
+        let (line, pause) = e.failed("boom", t0);
+        assert_eq!(line.as_deref(), Some("accept failed: boom"));
+        assert_eq!(pause, Duration::from_millis(100));
+        // A persistent error: no more lines for 30 s, and the pause grows to 2 s.
+        let mut pauses = Vec::new();
+        for i in 1..100u64 {
+            let (line, pause) = e.failed("boom", t0 + Duration::from_millis(100 * i));
+            assert!(line.is_none());
+            pauses.push(pause.as_millis());
+        }
+        assert_eq!(pauses[..6], [200, 400, 800, 1600, 2000, 2000]);
+        let (line, _) = e.failed("boom", t0 + AcceptErrors::LOG_EVERY);
+        assert_eq!(line.as_deref(), Some("accept failed: boom (99 more since the last report)"));
+        // A successful accept resets the pause (not the log budget).
+        e.ok();
+        assert_eq!(e.failed("boom", t0 + AcceptErrors::LOG_EVERY + Duration::from_secs(1)), (None, Duration::from_millis(100)));
+    }
     use crate::net::tests::{auth as viewer_auth, hello, TestUi};
     use crate::net::{ConnectError, Connection};
 
