@@ -35,6 +35,13 @@ protocol (see [`windows/README.md`](windows/README.md)).
 
 CI runs all of these on every pull request. Run the ones that cover what you changed.
 
+`tools/check.sh` does that for you: it works out what changed against `origin/main` (commits and
+uncommitted files) and runs the matching gates (version check, shellcheck, the vector checks,
+`cargo clippy` for both targets and `cargo test`), then prints a PASS / FAIL line per gate.
+`--all` runs every gate, `--full` adds the release builds, `glide-selftest` and `swift test`. It
+never runs the installer, `launchctl` or `--selftest-ui`. `tools/pr-map.sh` prints a review map of
+your branch (diffstat by area, sensitive paths touched) to paste into the pull request.
+
 ```sh
 # 1. Host: release build. With only the Command Line Tools installed, the native build system
 #    is required; with Xcode, plain `swift build -c release` also works.
