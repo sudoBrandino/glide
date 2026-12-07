@@ -47,8 +47,21 @@ enum HostShutdown {
         steps.endManaged()
     }
 
+    /// A signal that arrived while installing (main thread only); run once the install is over.
+    static var deferredSignal: String?
+
+    /// The install returned (it failed: a successful one exits): quit now if a signal came
+    /// meanwhile. Safe from any thread; the check runs on the main queue after the signal handler.
+    static func runDeferredSignal() {
+        DispatchQueue.main.async {
+            guard let name = deferredSignal else { return }
+            log("\(name): the install is over; exiting now")
+            shutdown(reason: name)
+        }
+    }
+
     /// Tests only.
-    static func reset() { done = false }
+    static func reset() { done = false; deferredSignal = nil }
 }
 
 /// `HostShutdown.prepare`, then exit.

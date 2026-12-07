@@ -1198,15 +1198,20 @@ if !hostTestMode { managed.start(server: server) }
 // set whose master vanishes is dissolved by macOS, which can leave the monitor in another mode, so
 // the displays are restored first. Handled on the main queue, where the display state lives. A
 // wedged main queue still exits after 10 s (launchd's ExitTimeOut, after which it sends SIGKILL,
-// is 20 s). While this host is installing itself (Instance.finishInstall) the install exits
-// through `shutdown` on its own; the signal only arms the backstop.
+// is 20 s). While this host is installing itself the signal is deferred: a successful install
+// runs the exit steps itself (Instance.finishInstall) and exits; a failed one returns and then
+// runs the deferred shutdown (HostShutdown.runDeferredSignal).
 let exitBackstop = HostShutdown.backstop
 var signalSources: [DispatchSourceSignal] = []
 for (sig, name) in [(SIGINT, "SIGINT"), (SIGTERM, "SIGTERM"), (SIGHUP, "SIGHUP"), (SIGQUIT, "SIGQUIT")] {
     signal(sig, SIG_IGN)
     let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
     src.setEventHandler {
-        if Instance.installing.isSet { log("\(name): installing; exiting once the install is done"); return }
+        if Instance.installing.isSet {
+            log("\(name): installing; exiting once the install is done")
+            HostShutdown.deferredSignal = name  // a failed install returns: HostShutdown.runDeferredSignal
+            return
+        }
         shutdown(reason: name)
     }
     src.resume()
