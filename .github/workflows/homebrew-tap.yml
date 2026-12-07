@@ -6,7 +6,8 @@ name: Homebrew tap
 #
 # Needs the repository secret HOMEBREW_TAP_TOKEN: a fine-grained token with "Contents: read and
 # write" on sudoBrandino/homebrew-glide only. Without it the job fails. Run it by hand
-# (workflow_dispatch) to republish the cask of an existing release.
+# (workflow_dispatch) to republish the cask of an existing release; it refuses to move the tap
+# to an older version unless allow_downgrade is ticked (a deliberate rollback).
 on:
   release:
     types: [published]
@@ -15,10 +16,11 @@ on:
       tag:
         description: "Release tag (vX.Y.Z)"
         required: true
-
-concurrency:
-  group: homebrew-tap-update
-  cancel-in-progress: false
+      allow_downgrade:
+        description: "Allow moving the tap to an older version (deliberate rollback)"
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -34,12 +36,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    # Job-level, so a skipped (prerelease) run never enters the group and can't replace a pending
+    # real update.
+    concurrency:
+      group: homebrew-tap-update
+      cancel-in-progress: false
     steps:
       - name: Push the cask to the tap
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          # Only a manual run can allow a downgrade.
+          ALLOW_DOWNGRADE: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_downgrade }}
         run: |
           if [ -z "$TAP_TOKEN" ]; then
             echo "::error::HOMEBREW_TAP_TOKEN is not set: cannot update $TAP_REPO."
@@ -54,7 +63,7 @@ jobs:
           if gh api "repos/$TAP_REPO/contents/$CASK_PATH" > "$RUNNER_TEMP/cask.json" 2> "$RUNNER_TEMP/cask.err"; then
             sha="$(jq -er .sha "$RUNNER_TEMP/cask.json")"
             python3 - "$RUNNER_TEMP/cask.json" "$TAG" <<'PYCODE'
-          import base64, json, re, sys
+          import base64, json, os, re, sys
           data = json.load(open(sys.argv[1]))
           content = base64.b64decode(data['content']).decode('utf-8')
           match = re.search(r'^  version "([0-9]+\.[0-9]+\.[0-9]+)"$', content, re.M)
@@ -64,12 +73,14 @@ jobs:
           current = tuple(map(int, match.group(1).split('.')))
           requested = tuple(map(int, new.groups()))
           if requested < current:
-              sys.exit(f'::error::Refusing to downgrade tap from {match.group(1)} to {sys.argv[2]}')
+              if os.environ.get('ALLOW_DOWNGRADE') != 'true':
+                  sys.exit(f'::error::Refusing to downgrade tap from {match.group(1)} to {sys.argv[2]} '
+                           '(run the workflow by hand with allow_downgrade for a deliberate rollback)')
+              print(f'::warning::Rolling the tap back from {match.group(1)} to {sys.argv[2]} (allow_downgrade)')
           PYCODE
           else
             if grep -q 'HTTP 404' "$RUNNER_TEMP/cask.err"; then
               sha=""
-              [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Only stable numeric versions can update the tap"; exit 1; }
             else
               cat "$RUNNER_TEMP/cask.err" >&2; exit 1
             fi
