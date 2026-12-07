@@ -37,9 +37,12 @@ public struct ClipboardEchoGuard {
     }
 
     public static func hash(_ c: ClipboardData) -> UInt64? {
-        if let t = c.text { return hash(format: ClipboardData.formatText, Data(t.utf8)) }
-        if let p = c.png { return hash(format: ClipboardData.formatPNG, p) }
-        return nil
+        if c.privacy == .clear { return hash(format: 3, Data()) }
+        let value: UInt64
+        if let t = c.text { value = hash(format: ClipboardData.formatText, Data(t.utf8)) }
+        else if let p = c.png { value = hash(format: ClipboardData.formatPNG, p) }
+        else { return nil }
+        return c.privacy == .concealed ? ~value : value
     }
 
     /// Record the marker as of session start (the current clipboard is not sent).
@@ -68,6 +71,11 @@ public struct ClipboardEchoGuard {
     public func shouldApply(hash: UInt64?, marker: Int) -> Bool {
         !(hash != nil && hash == lastHash && marker == hashMarker)
     }
+
+    public func owns(marker: Int) -> Bool { ownMarker == marker }
+
+    /// Look at the current marker again on the next `changed` call (the last read was not final).
+    public mutating func recheck() { lastMarker = nil }
 
     /// Called after writing received content to the local clipboard; `marker` is the OS change
     /// marker right after the write.

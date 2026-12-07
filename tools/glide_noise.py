@@ -212,7 +212,7 @@ def parse_msg2_payload(p):
 
 
 def pstr(s):
-    b = s.encode()[:255]
+    b = s.encode()[:255].decode("utf-8", errors="ignore").encode()
     return struct.pack("<H", len(b)) + b
 
 

@@ -22,6 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub struct TrayActions {
     /// Opens the pairing window.
     pub pair: Box<dyn Fn() + Send>,
+    /// Closes it ("Stop Pairing"); a pairing in progress stops too.
+    pub stop_pairing: Box<dyn Fn() + Send>,
     /// Seconds left in the pairing window (None = closed).
     pub pairing_left: Box<dyn Fn() -> Option<u64> + Send>,
     /// (name, fingerprint, key hex) of each paired Mac.
@@ -49,6 +51,7 @@ const ID_PAIR: usize = 1;
 const ID_CONFIG: usize = 2;
 const ID_QUIT: usize = 3;
 const ID_END_SESSION: usize = 4;
+const ID_STOP_PAIRING: usize = 5;
 const DEFAULT_TIP: &str = "Glide Host — this PC can be controlled from a paired Mac";
 const ID_UNPAIR_BASE: usize = 100;
 
@@ -189,6 +192,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             match id {
                 ID_END_SESSION => (actions.end_session)(),
                 ID_PAIR => (actions.pair)(),
+                ID_STOP_PAIRING => (actions.stop_pairing)(),
                 ID_CONFIG => {
                     let p = wide(&format!("\"{}\"", actions.config_path.display()));
                     ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(p.as_ptr()), None, SW_SHOWNORMAL);
@@ -299,7 +303,10 @@ unsafe fn show_menu(hwnd: HWND) {
             add(m, ID_PAIR, "Pair New Mac… (turned off by your organization)", MF_GRAYED);
         } else {
             match (st.actions.pairing_left)() {
-                Some(left) => add(m, ID_PAIR, &format!("Pair New Mac… (open, {}:{:02} left)", left / 60, left % 60), MF_ENABLED),
+                Some(left) => {
+                    add(m, ID_PAIR, &format!("Pair New Mac… (open, {}:{:02} left)", left / 60, left % 60), MF_ENABLED);
+                    add(m, ID_STOP_PAIRING, "Stop Pairing", MF_ENABLED);
+                }
                 None => add(m, ID_PAIR, "Pair New Mac…", MF_ENABLED),
             }
         }

@@ -207,8 +207,16 @@ impl HostCtx {
             return false;
         }
         self.window.open(Instant::now(), duration);
-        *self.backoff.lock().unwrap() = Backoff::default();
+        self.backoff.lock().unwrap().reset();
         true
+    }
+
+    /// "Stop pairing" (tray, console `stop`): closes the window; a pairing in progress stops too.
+    pub fn close_pairing(&self) {
+        if self.window.is_open(Instant::now()) {
+            super::log("pairing window closed");
+        }
+        self.window.close();
     }
 
     pub fn local_pairing_allowed(&self) -> bool {
@@ -274,6 +282,9 @@ pub enum Failure {
     ViewerDeclined,
     /// A paired viewer was answered busy (AuthResult 5): a managed session is running.
     Busy,
+    /// The pairing stopped because the window closed or another device asked to pair
+    /// (AuthResult 2, pairing closed, was sent). Not the viewer's fault.
+    PairingStopped,
     /// Handshake error, timeout, protocol violation, disconnect.
     Error(String),
 }
@@ -286,6 +297,7 @@ impl std::fmt::Display for Failure {
             Failure::Rejected(c) => write!(f, "rejected with AuthResult {c}"),
             Failure::ViewerDeclined => write!(f, "pairing declined on the viewer"),
             Failure::Busy => write!(f, "busy with a managed session (AuthResult 5)"),
+            Failure::PairingStopped => write!(f, "pairing stopped (window closed, another device asked to pair, or turned off by policy)"),
             Failure::Error(e) => write!(f, "{e}"),
         }
     }
@@ -293,9 +305,12 @@ impl std::fmt::Display for Failure {
 
 impl Failure {
     /// Counted by the rate limiter (§2.5): everything except our own refusals, a viewer that
-    /// declined a pairing, and a paired viewer turned away because a managed session runs.
+    /// declined a pairing, a pairing we stopped, "busy" because a managed session runs (the viewer
+    /// did nothing wrong), and "busy" from contested pairing (the second of two devices asking to
+    /// pair is as likely the real viewer as the attacker; the window's failure budget and
+    /// contention rule limit retries instead).
     pub fn charged(&self) -> bool {
-        !matches!(self, Failure::Refused(_) | Failure::ViewerDeclined | Failure::Busy)
+        !matches!(self, Failure::Refused(_) | Failure::ViewerDeclined | Failure::Busy | Failure::PairingStopped | Failure::Rejected(AUTH_BUSY))
     }
 }
 
@@ -485,8 +500,8 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     let msg3 = read_frame(s, until).map_err(|e| err(format!("viewer left after msg2 ({e})")))?;
     let (vkey, info) = hs.read_msg3(&msg3).map_err(|e| err(format!("handshake: {e}")))?;
     let est = hs.finish();
-    let mut sealer = Sealer::new(&est.send_key());
-    let mut opener = Opener::new(&est.recv_key());
+    let mut sealer = Sealer::new(est.send_key());
+    let mut opener = Opener::new(est.recv_key());
     let name = display_name(&info.name);
     let fp = fingerprint(&vkey);
     let reject = |sealer: &mut Sealer, code: u8| -> Failure {
@@ -512,16 +527,25 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
             }
         }
     } else if info.pair_request() {
-        match ctx.window.claim(id, Instant::now()) {
-            Claim::Closed => {
+        let who = format!("“{name}” ({fp}) at {peer}");
+        match ctx.window.claim_as(id, &who, Instant::now()) {
+            (Claim::Closed, _) => {
                 log_event(ctx, peer, &format!("conn {id}: viewer “{name}” ({fp}) at {peer} asked to pair, but pairing isn't open (glide-host --pair)"));
                 return Err(reject(&mut sealer, AUTH_PAIRING_CLOSED));
             }
-            Claim::Busy => {
-                log_event(ctx, peer, &format!("conn {id}: viewer “{name}” at {peer} asked to pair while another pairing is in progress"));
+            (Claim::Busy, holder) => {
+                // Always logged (not budgeted): this is the visible sign of a pairing race. Both
+                // devices are named: if both are yours (a second PC), pair them one at a time.
+                let holder = holder.filter(|h| !h.is_empty()).unwrap_or_else(|| "another device".into());
+                super::log(&format!(
+                    "conn {id}: viewer {who} asked to pair while {holder} was pairing; \
+                     pairing stopped for both (possible attack: if you started pairing on only one Mac, \
+                     someone else tried too; if both are yours, pair them one at a time). \
+                     Open pairing again to retry."
+                ));
                 return Err(reject(&mut sealer, AUTH_BUSY));
             }
-            Claim::Granted => {}
+            (Claim::Granted, _) => {}
         }
         // Frees the pairing slot on every exit from here on (errors, `?`, panics).
         let mut slot = PairingSlotGuard { window: &ctx.window, id, paired: false };
@@ -540,7 +564,14 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         // The organization may have turned pairing off while both sides were confirming.
         if !ctx.local_pairing_allowed() {
             super::log(&format!("conn {id}: pairing with “{name}” turned off by your organization; not paired"));
-            return Err(reject(&mut sealer, AUTH_PAIRING_CLOSED));
+            let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
+            return Err(Failure::PairingStopped); // stopped by the host: not charged (§2.4)
+        }
+        // Cancelled or contested after both users said yes, but before we pinned the key.
+        if !ctx.window.holds(id) {
+            super::log(&format!("conn {id}: pairing with “{name}” stopped (window closed, or another device asked to pair); not paired"));
+            let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
+            return Err(Failure::PairingStopped);
         }
         if let Err(e) = ctx.trust.add(&name, &vkey) {
             super::log(&format!("conn {id}: cannot save host.json, so “{name}” is not paired: {e}"));
@@ -639,7 +670,13 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
         if !ctx.local_pairing_allowed() {
             super::log(&format!("conn {id}: pairing turned off by your organization; cancelled"));
             let _ = send(s, sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
-            break Err(Failure::Rejected(AUTH_PAIRING_CLOSED));
+            break Err(Failure::PairingStopped); // stopped by the host: not charged (§2.4)
+        }
+        // The window was closed ("Stop pairing", tray, console) or another device asked to pair.
+        if !ctx.window.holds(id) {
+            super::log(&format!("conn {id}: pairing stopped (window closed, or another device asked to pair)"));
+            let _ = send(s, sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
+            break Err(Failure::PairingStopped);
         }
         let left = until.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left.min(POLICY_POLL)) {
@@ -958,7 +995,7 @@ mod tests {
         v.read_msg2(&m2, ver).unwrap();
         s.write_all(&v.write_msg3(VIEWER_FLAG_PAIR_REQUEST)).unwrap();
         let est = v.finish();
-        let mut o = Opener::new(&est.recv_key());
+        let mut o = Opener::new(est.recv_key());
         let pt = o.read_record(&mut s, &mut Vec::new()).ok()?;
         let _ = h.join();
         match HostMsg::decode(pt).ok()? {
@@ -973,6 +1010,54 @@ mod tests {
         ctx.open_pairing(Duration::from_secs(120));
         assert_eq!(ctx.window.claim(999, Instant::now()), Claim::Granted);
         assert_eq!(raw_pair_attempt(&ctx, Identity::generate()), Some(AUTH_BUSY));
+        // Two devices at once: the window closes and the pairing in progress loses its slot;
+        // the second device isn't charged (it may well be the real viewer).
+        assert!(!ctx.window.is_open(Instant::now()) && !ctx.window.holds(999));
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
+    }
+
+    /// End to end: a second device asks while the first is waiting for the PC user. The second
+    /// gets AuthResult 5, the first AuthResult 2; neither is charged, nothing is pinned.
+    #[test]
+    fn contention_stops_the_first_pairing_with_auth_result_2() {
+        let (ctx, script) = ctx(None); // the PC user never answers
+        ctx.open_pairing(Duration::from_secs(120));
+        let first = Identity::generate();
+        let (c1, f1) = (ctx.clone(), first.clone());
+        let t1 = thread::spawn(move || run(&c1, &viewer_auth(&f1, None, TestUi::new(true))));
+        let t = Instant::now();
+        while script.asked.lock().unwrap().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(5), "first pairing never reached the prompt");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(raw_pair_attempt(&ctx, Identity::generate()), Some(AUTH_BUSY));
+        let (r, out) = t1.join().unwrap();
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_PAIRING_CLOSED))), "{:?}", r.err());
+        assert_eq!(out.err(), Some(Failure::PairingStopped));
+        assert!(!ctx.trust.is_paired(&first.public()));
+        assert!(!ctx.window.is_open(Instant::now()));
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
+    }
+
+    /// "Stop Pairing" while both users are still deciding: the viewer gets AuthResult 2 and is
+    /// not charged, nothing is pinned, the dialog closes.
+    #[test]
+    fn closing_the_window_stops_a_pairing_in_progress() {
+        let (ctx, script) = ctx(None); // the PC user never answers
+        ctx.open_pairing(Duration::from_secs(120));
+        let c2 = ctx.clone();
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            c2.close_pairing();
+        });
+        let viewer = Identity::generate();
+        let (r, out) = run(&ctx, &viewer_auth(&viewer, None, TestUi::new(true)));
+        closer.join().unwrap();
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_PAIRING_CLOSED))), "{:?}", r.err());
+        assert_eq!(out.err(), Some(Failure::PairingStopped));
+        assert!(!ctx.trust.is_paired(&viewer.public()));
+        assert_eq!(script.asked.lock().unwrap().len(), 1);
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
     }
 
     #[test]
@@ -1269,7 +1354,8 @@ mod tests {
         let (r, out) = run(&ctx, &viewer_auth(&viewer, None, TestUi::new(true)));
         t.join().unwrap();
         assert!(r.is_err());
-        assert_eq!(out.err(), Some(Failure::Rejected(AUTH_PAIRING_CLOSED)));
+        assert_eq!(out.err(), Some(Failure::PairingStopped), "a host-stopped pairing isn't charged");
+        assert!(!Failure::PairingStopped.charged());
         assert!(!ctx.trust.is_paired(&viewer.public()), "no trust after the org turned pairing off");
     }
 
@@ -1358,8 +1444,8 @@ mod tests {
             let (_, info) = h.read_msg3(&f3[2..2 + n]).unwrap();
             assert_eq!(info.name, g("viewer_name"));
             let est = h.finish();
-            assert_eq!(hex(&est.send_key()), g("s2c_key"));
-            let mut sealer = Sealer::new(&est.send_key());
+            assert_eq!(hex(est.send_key()), g("s2c_key"));
+            let mut sealer = Sealer::new(est.send_key());
             // Host records in order: what our encoders produce for the decoded plaintexts.
             for r in s["records"].as_array().unwrap().iter().filter(|r| r["dir"] == "s2c") {
                 let pt = unhex(r["plaintext"].as_str().unwrap());

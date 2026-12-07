@@ -235,7 +235,7 @@ public enum ManagedPermissions {
     public static func viewerCaps(_ caps: CodecCaps, _ p: CloudPermissions) -> CodecCaps {
         var c = caps
         func usable(_ d: DataDirection) -> Bool { d.toViewerAllowed || (p.control && d.toHostAllowed) }
-        if !usable(p.clipboard) { c.remove(.clipboard) }
+        if !usable(p.clipboard) { c.remove(.clipboard); c.remove(.clipboardPrivacy) }  // privacy means nothing without clipboard
         if !usable(p.files) { c.remove(.files) }
         if !p.audio { c.remove(.audioPCM); c.remove(.audioOpus) }
         return c

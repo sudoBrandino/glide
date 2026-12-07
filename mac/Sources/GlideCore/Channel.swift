@@ -37,6 +37,8 @@ public final class SecureChannel: @unchecked Sendable {
         tcp.noDelay = true
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 10
+        tcp.keepaliveInterval = 5
+        tcp.keepaliveCount = 3
         let p = NWParameters(tls: nil, tcp: tcp)
         p.serviceClass = .interactiveVideo
         return p

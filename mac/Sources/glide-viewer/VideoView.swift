@@ -57,6 +57,7 @@ final class VideoView: NSView {
     private var cachedFormatKey: FormatKey?
     private var cachedFormat: CMVideoFormatDescription?
     private var streamHasFrame = false
+    private var lastFrame: CVPixelBuffer?
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -68,6 +69,8 @@ final class VideoView: NSView {
         super.init(frame: frame)
         wantsLayer = true
         layerContentsRedrawPolicy = .never
+        NotificationCenter.default.addObserver(self, selector: #selector(layerFailed), name: .AVSampleBufferDisplayLayerFailedToDecode, object: sampleLayer)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(restoreFrame), name: NSWorkspace.didWakeNotification, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -107,7 +110,13 @@ final class VideoView: NSView {
         // flush a frame that was just shown.
         formatLock.lock()
         defer { formatLock.unlock() }
-        guard let fd = formatDescription(for: pb) else { return }
+        lastFrame = pb
+        enqueue(pb)
+    }
+
+    private func enqueue(_ pb: CVPixelBuffer) {
+        if sampleLayer.status == .failed { sampleLayer.flush() }
+        guard sampleLayer.isReadyForMoreMediaData, let fd = formatDescription(for: pb) else { return }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
         var sb: CMSampleBuffer?
         guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pb, formatDescription: fd, sampleTiming: &timing, sampleBufferOut: &sb) == noErr,
@@ -118,10 +127,29 @@ final class VideoView: NSView {
             let yes: CFBoolean = kCFBooleanTrue
             CFDictionarySetValue(dict, Unmanaged.passUnretained(key).toOpaque(), Unmanaged.passUnretained(yes).toOpaque())
         }
-        let l = sampleLayer
-        if l.status == .failed { l.flush() }
-        l.enqueue(sb)
+        sampleLayer.enqueue(sb)
         streamHasFrame = true
+    }
+
+    @objc private func layerFailed() {
+        print("viewer video layer failed: \(String(describing: sampleLayer.error))")
+        DispatchQueue.main.async { [weak self] in self?.restoreFrame() }
+    }
+
+    @objc func restoreFrame() {
+        formatLock.withLock {
+            guard let frame = lastFrame else { return }
+            sampleLayer.flush()
+            enqueue(frame)
+        }
+    }
+
+    func endStream() {
+        formatLock.withLock {
+            lastFrame = nil
+            streamHasFrame = false
+            sampleLayer.flushAndRemoveImage()
+        }
     }
 
     /// Drops a stale picture on `ServerHello` only if the new stream hasn't already displayed frame 1.

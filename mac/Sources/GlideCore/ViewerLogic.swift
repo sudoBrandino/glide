@@ -198,7 +198,7 @@ public enum ViewerStatusText {
         case .pairingClosed: return pairingClosed(host: host)
         case .declined: return "Pairing was declined on the PC."
         case .timeout: return "Pairing timed out (nobody confirmed the code on the PC)."
-        case .busy: return "\(host) is busy with another session or pairing; try again."
+        case .busy: return "\(host) is busy: another device asked to pair at the same time (so \(host) stopped pairing), or another session is running. If you were pairing, choose Pair New Mac… on the PC again; if that wasn't you, someone else may be trying to pair."
         }
     }
 

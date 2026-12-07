@@ -14,6 +14,18 @@ final class VideoDecoder: @unchecked Sendable {
     private var format: CMVideoFormatDescription?
     private var codec: Codec = .hevc
     private var invalidated = false
+    // A VT callback can fail while later frames are in flight. Retire all their output
+    // immediately, then rebuild on the decode queue at the next random-access frame.
+    private let outputLock = NSLock()
+    private var outputEpoch = 0
+    private var sessionEpoch: Int?
+    private var awaitingKeyframe = true
+
+    private func retireOutput(_ epoch: Int? = nil) {
+        outputLock.withLock {
+            if epoch == nil || epoch == outputEpoch { outputEpoch &+= 1 }
+        }
+    }
 
     /// A decoded frame (called on a VideoToolbox output thread).
     var onFrame: ((CVPixelBuffer) -> Void)?
@@ -61,6 +73,8 @@ final class VideoDecoder: @unchecked Sendable {
 
     private func resetOnQueue(codec: Codec) {
         guard !invalidated else { return }
+        retireOutput()
+        awaitingKeyframe = true
         if let s = session {
             VTDecompressionSessionWaitForAsynchronousFrames(s)
             VTDecompressionSessionInvalidate(s)
@@ -78,20 +92,27 @@ final class VideoDecoder: @unchecked Sendable {
             var paramRanges: [Range<Int>] = []
             var sliceRanges: [Range<Int>] = []
             var totalAvccBytes = 0
+            var keyframe = false
 
             AnnexB.forEachNAL(in: base, count: raw.count) { range in
                 let h = base[range.lowerBound]
                 let t = isHEVC ? Int((h >> 1) & 0x3F) : Int(h & 0x1F)
                 let isParam = isHEVC ? (t == 32 || t == 33 || t == 34) : (t == 7 || t == 8)
-                let isAUD = isHEVC ? (t == 35) : (t == 9)
+                let isSlice = isHEVC ? t < 32 : (1...5).contains(t)
                 if isParam {
                     paramRanges.append(range)
-                } else if !isAUD {
+                } else if isSlice {
+                    if isHEVC ? (16...23).contains(t) : t == 5 { keyframe = true }
                     sliceRanges.append(range)
                     totalAvccBytes += 4 + range.count
                 }
             }
 
+            let epoch = outputLock.withLock { outputEpoch }
+            if session != nil && sessionEpoch != epoch {
+                resetOnQueue(codec: codec)
+            }
+            guard !awaitingKeyframe || keyframe else { onError?("awaiting keyframe"); return }
             if !paramRanges.isEmpty {
                 updateFormat(base: base, paramRanges: paramRanges)
             }
@@ -120,12 +141,18 @@ final class VideoDecoder: @unchecked Sendable {
                                            sampleTimingEntryCount: 0, sampleTimingArray: nil,
                                            sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sb)
             guard st == noErr, let sb else { onError?("CMSampleBuffer \(st)"); return }
+            awaitingKeyframe = false
+            guard let frameEpoch = sessionEpoch else { return }
             let handler = onFrame, errHandler = onError
             st = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sb, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil) { status, _, img, _, _ in
-                guard status == noErr, let img else { errHandler?("decode status \(status)"); return }
-                handler?(img)
+                guard status == noErr, let img else {
+                    self.retireOutput(frameEpoch)
+                    errHandler?("decode status \(status)")
+                    return
+                }
+                self.outputLock.withLock { if self.outputEpoch == frameEpoch { handler?(img) } }
             }
-            if st != noErr { onError?("decode submit \(st)") }
+            if st != noErr { retireOutput(frameEpoch); onError?("decode submit \(st)") }
         }
     }
 
@@ -141,6 +168,10 @@ final class VideoDecoder: @unchecked Sendable {
         guard st == noErr, let fd else { onError?("bad parameter sets (\(st))"); return }
         if let old = format, session != nil, CMFormatDescriptionEqual(fd, otherFormatDescription: old) { return }
         if let s = session {
+            if VTDecompressionSessionCanAcceptFormatDescription(s, formatDescription: fd) {
+                format = fd
+                return
+            }
             VTDecompressionSessionWaitForAsynchronousFrames(s)
             VTDecompressionSessionInvalidate(s)
         }
@@ -159,5 +190,6 @@ final class VideoDecoder: @unchecked Sendable {
         guard cst == noErr, let s else { onError?("VTDecompressionSessionCreate \(cst)"); return }
         VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         session = s
+        sessionEpoch = outputLock.withLock { outputEpoch }
     }
 }

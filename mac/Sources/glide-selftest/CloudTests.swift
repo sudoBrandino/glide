@@ -453,6 +453,9 @@ func permissionTests() {
     check(ManagedPermissions.viewerCaps(caps, .none) == [.hevc420, .h264] && ManagedPermissions.viewerCaps(caps, .full) == caps
           && ManagedPermissions.viewerCaps(caps, CloudPermissions(control: false, clipboard: .toHost, files: .toViewer, audio: false)) == [.hevc420, .h264, .files],
           "permissions: viewer drops caps it may not use")
+    let privCaps: CodecCaps = [.hevc420, .clipboard, .clipboardPrivacy]
+    check(ManagedPermissions.viewerCaps(privCaps, .none) == [.hevc420] && ManagedPermissions.viewerCaps(privCaps, .full) == privCaps,
+          "permissions: clipboard privacy goes with clipboard")
     check(CloudPermissions.full.summary == "Full control · clipboard both ways · files both ways · audio" && CloudPermissions.none.summary == "View only",
           "permissions: summary text")
 }

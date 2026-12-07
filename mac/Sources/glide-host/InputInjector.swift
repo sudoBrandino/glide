@@ -28,7 +28,7 @@ final class InputInjector {
     private var scrollTimer: DispatchSourceTimer?
     /// GLIDE_KEYBOARD_TYPE=ansi|iso|jis: present injected keys as that keyboard type instead of
     /// the Mac's current one (decides the ISO key swap, see HIDKeymap).
-    private let iso: Bool?
+    private var iso: Bool?
 
     init() {
         source?.localEventsSuppressionInterval = 0
@@ -43,6 +43,12 @@ final class InputInjector {
         let env = ProcessInfo.processInfo.environment
         if let v = env["GLIDE_SCROLL_LINES"].flatMap(Double.init), v > 0, v <= 50 { scroller.linesPerNotch = v }
         if let v = env["GLIDE_SCROLL_PIXELS"].flatMap(Double.init), v > 0, v <= 1000 { scroller.pixelsPerNotch = v }
+    }
+
+    func setViewerKeyboardType(_ type: UInt32?) {
+        guard iso == nil, let type else { return } // explicit host override takes precedence
+        source?.keyboardType = type
+        iso = type == 41
     }
 
     func setDisplay(_ id: CGDirectDisplayID) {
@@ -198,7 +204,23 @@ final class InputInjector {
 
     private func recomputeFlags() {
         var f: CGEventFlags = capsOn ? .maskAlphaShift : []
-        for k in heldKeys { if let m = HIDKeymap.modifier(forMacKeyCode: k), m != .capsLock { f.insert(flag(for: m)) } }
+        for k in heldKeys {
+            guard let m = HIDKeymap.modifier(forMacKeyCode: k), m != .capsLock else { continue }
+            f.insert(flag(for: m))
+            let side: Int32
+            switch Int(k) {
+            case kVK_Shift: side = NX_DEVICELSHIFTKEYMASK
+            case kVK_RightShift: side = NX_DEVICERSHIFTKEYMASK
+            case kVK_Control: side = NX_DEVICELCTLKEYMASK
+            case kVK_RightControl: side = NX_DEVICERCTLKEYMASK
+            case kVK_Option: side = NX_DEVICELALTKEYMASK
+            case kVK_RightOption: side = NX_DEVICERALTKEYMASK
+            case kVK_Command: side = NX_DEVICELCMDKEYMASK
+            case kVK_RightCommand: side = NX_DEVICERCMDKEYMASK
+            default: continue
+            }
+            f.insert(CGEventFlags(rawValue: UInt64(side)))
+        }
         flags = f
     }
 

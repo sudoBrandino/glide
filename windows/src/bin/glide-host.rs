@@ -3,7 +3,7 @@
 //! Usage: glide-host [--port N] [--bind ADDR] [--pair] [--name NAME] [--bitrate KBPS] [--test-mode]
 //!        glide-host --paired | --unpair NAME|KEY | --identity | --version
 //! Listens on TCP 7421. Tray menu: Pair New Mac…, Paired Macs, Quit. Console commands while
-//! running: `pair`, `paired`, `unpair NAME|KEY`, `quit`; while a
+//! running: `pair`, `stop` (close the pairing window), `paired`, `unpair NAME|KEY`, `quit`; while a
 //! pairing is waiting, type the 6-digit code shown on the Mac (or `no`) if no dialog appeared.
 
 use glide::host::auth::{serve, Authed, HostCtx, LocalConfirm, PairRequest};
@@ -39,8 +39,8 @@ Lets a Mac running Glide Viewer see and control this PC.
 
 Files: %APPDATA%\\Glide\\host.json (paired viewers, port), %APPDATA%\\Glide\\host-identity.dpapi
 (this PC's key, DPAPI-protected). GLIDE_CONFIG_DIR overrides the folder.
-Tray icon: Pair New Mac…, Paired Macs ▸ Remove…, Open config file, Quit.
-Console commands while running: pair, paired, unpair NAME|KEY, quit.";
+Tray icon: Pair New Mac…, Stop Pairing (while open), Paired Macs ▸ Remove…, Open config file, Quit.
+Console commands while running: pair, stop, paired, unpair NAME|KEY, quit.";
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -685,7 +685,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     {
         use glide::host::win::tray::{start, TrayActions};
-        let (c1, c2, c3, c4, c5, c6, slot2) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), slot.clone());
+        let (c1, c2, c3, c4, c5, c6, c7, slot2) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), slot.clone());
         let (k1, k2, k3, k4) = (cloud.clone(), cloud.clone(), cloud.clone(), cloud.clone());
         let ts_tray_addr: Option<String> = ts_probe.status().and_then(|st| {
             let pref = st.self_preferred_address()?;
@@ -703,6 +703,7 @@ fn main() -> ExitCode {
                     log("pairing window open for 2 minutes (Pair New Mac…): connect from the Mac now");
                 }
             }),
+            stop_pairing: Box::new(move || c7.close_pairing()),
             pairing_allowed: Box::new(move || c5.local_pairing_allowed()),
             tailscale_address: Box::new(move || if c6.lan_allowed() { ts_tray_addr.clone() } else { None }),
             cloud_status: Box::new(move || k1.as_ref().map(|c| c.status())),
@@ -746,6 +747,7 @@ fn main() -> ExitCode {
                     log("pairing window open for 2 minutes: connect from the Mac now");
                 }
             }
+            "stop" => ctx.close_pairing(),
             "end" => match cloud.as_ref().and_then(|c| c.active()) {
                 Some(_) => cloud.as_ref().unwrap().end_session(),
                 None => eprintln!("no managed session is running"),

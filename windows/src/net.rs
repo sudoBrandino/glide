@@ -548,7 +548,9 @@ impl ConnectError {
             ),
             ConnectError::Rejected(AUTH_DECLINED) => "Pairing was declined on the Mac".into(),
             ConnectError::Rejected(AUTH_TIMEOUT) => "Pairing timed out (nobody confirmed the code on the Mac)".into(),
-            ConnectError::Rejected(AUTH_BUSY) => format!("{host} is busy with another session or pairing; try again"),
+            ConnectError::Rejected(AUTH_BUSY) => format!(
+                "{host} is busy: another device asked to pair at the same time (so {host} stopped pairing), or another session is running. If you were pairing, choose Pair New Viewer… on the Mac again; if that wasn't you, someone else may be trying to pair"
+            ),
             ConnectError::Rejected(c) => format!("{host} rejected this viewer (code {c})"),
             ConnectError::PairingCancelled => "Pairing cancelled on this PC".into(),
             ConnectError::PairingFailed(s) => format!("Pairing failed: {s}"),
@@ -895,8 +897,8 @@ impl Connection {
         let mut out = hs.write_msg3(if pairing { VIEWER_FLAG_PAIR_REQUEST } else { 0 });
         let n_v = hs.nonce();
         let est = hs.finish();
-        let mut sealer = Sealer::new(&est.send_key());
-        let mut opener = Opener::new(&est.recv_key());
+        let mut sealer = Sealer::new(est.send_key());
+        let mut opener = Opener::new(est.recv_key());
         if !pairing {
             out.extend(sealer.seal(&hello.encode()));
         }

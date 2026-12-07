@@ -3715,7 +3715,9 @@ fn run_managed(
     };
     let hello = match hello_for(&connector.hello, shared) {
         ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name } => {
-            ClientMsg::ClientHello { version, codec_caps: permissions.filter_caps(codec_caps), view_w, view_h, mode, max_fps, client_name }
+            // Clipboard privacy (bit 16) is dropped with clipboard (bit 8) in filter_caps.
+            let codec_caps = permissions.filter_caps(codec_caps);
+            ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name }
         }
         other => other,
     };
@@ -3904,6 +3906,19 @@ fn hello_name(hello: &ClientMsg) -> String {
     }
 }
 
+/// The active layout of the viewer window is a proxy for physical geometry. Leave
+/// unrecognized layouts unspecified so the host can use its own keyboard settings.
+fn keyboard_caps(hwnd: HWND) -> u32 {
+    let lang = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(hwnd, None)).0 as usize as u16 };
+    match lang {
+        0x0411 => protocol::CAP_KEYBOARD_JIS, // Japanese
+        0x0409 => protocol::CAP_KEYBOARD_ANSI, // US
+        0x0809 | 0x1809 | 0x0407 | 0x0807 | 0x0c07 | 0x040c | 0x080c | 0x100c |
+        0x0406 | 0x040b | 0x0410 | 0x0414 | 0x0416 | 0x0816 | 0x040a | 0x0c0a | 0x041d => protocol::CAP_KEYBOARD_ISO,
+        _ => 0,
+    }
+}
+
 /// ClientHello with the current monitor's view size / refresh (the window may have moved).
 fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
     match template {
@@ -3911,10 +3926,10 @@ fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
             let (w, h, fps) = *shared.view.lock().unwrap();
             *shared.sent_view.lock().unwrap() = (w, h);
             // Clipboard sync is advertised only while the user switch is on (menu → Clipboard sync).
-            let codec_caps = if clipboard::is_active() { *codec_caps } else { *codec_caps & !protocol::CAP_CLIPBOARD };
+            let codec_caps = if clipboard::is_active() && *codec_caps & protocol::CAP_CLIPBOARD != 0 { *codec_caps | protocol::CAP_CLIPBOARD_PRIVACY } else { *codec_caps & !protocol::CAP_CLIPBOARD };
             ClientMsg::ClientHello {
                 version: *version,
-                codec_caps,
+                codec_caps: codec_caps | keyboard_caps(HWND(shared.hwnd.load(Ordering::Relaxed) as *mut _)),
                 view_w: w,
                 view_h: h,
                 // The mode may have been changed with Ctrl+Alt+Shift+M since startup.
@@ -4107,7 +4122,8 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
                 crate::viewer_log!("display: {t} (id {display_id}, reason {reason}, requested {requested})");
                 let _ = tx.send(RenderCmd::Toast(t));
             }
-            NetEvent::Msg(HostMsg::Clipboard(c)) => clipboard::incoming(c),
+            NetEvent::Msg(HostMsg::Clipboard(c)) => clipboard::incoming(c, protocol::ClipboardPrivacy::Ordinary),
+            NetEvent::Msg(HostMsg::ClipboardWithPrivacy(c, privacy)) => clipboard::incoming(c, privacy),
             NetEvent::Msg(HostMsg::File(m)) => files::incoming(m),
             NetEvent::Msg(_) => {}
             NetEvent::Closed(reason) => {

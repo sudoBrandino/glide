@@ -118,6 +118,26 @@ func fileTests(vectorsDir: URL) throws {
     check(q, "incoming: files and folders carry com.apple.quarantine")
     check(inc.saved.map(\.lastPathComponent) == ["a (2).txt", "Photos (2)"], "incoming: saved top-level items")
     check(!listAll(root).contains { $0.hasSuffix(".part") }, "incoming: no temp files left")
+    // Cut off mid-folder: the new folder is renamed "(incomplete)", never replacing anything;
+    // a finished transfer keeps its names even if aborted afterwards.
+    let rootCut = tempDir("incomplete")
+    defer { try? FileManager.default.removeItem(at: rootCut) }
+    try FileManager.default.createDirectory(at: rootCut.appendingPathComponent("Docs (incomplete)"), withIntermediateDirectories: false)
+    let cut = [e("Fine/x", 1), e("Docs/a", 1), e("Docs/b", 1)]
+    let incCut = try FileIncoming(id: 5, root: rootCut, entries: cut, rel: try FileOffers.validate(id: 5, total: 3, files: cut, limits: FileLimits(), fromHost: false).get())
+    for (i, d) in ["x", "a"].enumerated() {
+        try incCut.chunk(index: UInt32(i), offset: 0, data: Data(d.utf8))
+        try incCut.end(index: UInt32(i), sha256: Data(SHA256.hash(data: Data(d.utf8))))
+    }
+    try incCut.chunk(index: 2, offset: 0, data: Data("b".utf8))
+    incCut.abort()
+    let moved = rootCut.appendingPathComponent("Docs (incomplete) (2)")
+    check(!FileManager.default.fileExists(atPath: rootCut.appendingPathComponent("Docs").path)
+          && (try? Data(contentsOf: moved.appendingPathComponent("a"))) == Data("a".utf8)
+          && incCut.saved.map(\.lastPathComponent) == ["Fine", "Docs (incomplete) (2)"], "incoming: an interrupted folder is renamed '(incomplete)', a finished sibling isn't \(incCut.saved.map(\.lastPathComponent))")
+    inc.abort()
+    check(FileManager.default.fileExists(atPath: root.appendingPathComponent("Photos (2)").path), "incoming: a finished transfer keeps its folder name")
+
     // Bad SHA-256: nothing left behind.
     let root2 = tempDir("bad")
     defer { try? FileManager.default.removeItem(at: root2) }
