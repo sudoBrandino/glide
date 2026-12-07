@@ -128,15 +128,22 @@ impl HostConfig {
         }
     }
 
-    /// Atomic write (temp file + rename).
+    /// Atomic write: a new, uniquely named temp file in the same folder (owner-only on Unix),
+    /// synced, then renamed over `path` (retried while another process briefly has the file
+    /// open on Windows). The temp file is removed on any failure; `path` is either the old file
+    /// or the complete new one.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+        let tmp = write_new_private(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        let result = retry_sharing(|| std::fs::rename(&tmp, path));
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        Ok(())
     }
 
     pub fn is_paired(&self, key: &[u8; 32]) -> bool {
@@ -158,6 +165,51 @@ impl HostConfig {
         self.paired_viewers.retain(|v| !hit(v));
         removed
     }
+}
+
+/// Writes and syncs `bytes` to a new file next to `path` with a unique name (never shared with
+/// another writer, never an existing file), owner read/write only on Unix. Removed on failure.
+fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = path.with_extension(format!("json.tmp.{time}.{}.{id}", std::process::id()));
+        let mut opts = std::fs::File::options();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = match opts.open(&name) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            r => r?,
+        };
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&name);
+            return Err(e);
+        }
+        return Ok(name);
+    }
+}
+
+/// Retries `op` a few times on a sharing violation or access denial (an antivirus scanner or
+/// backup tool briefly holding host.json open on Windows).
+fn retry_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 0..5 {
+        match op() {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) => {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            r => return r,
+        }
+    }
+    op()
 }
 
 /// The paired-viewer list, re-read from host.json on every query so `glide-host --unpair` from
@@ -853,6 +905,33 @@ mod tests {
         assert_eq!(w.claim(101, t0), Claim::Granted);
         assert!(!w.release(101, false));
         assert!(w.is_open(t0));
+    }
+
+    #[test]
+    fn save_is_atomic_private_and_leaves_no_temp_files() {
+        let dir = tmpdir("save");
+        let path = dir.join("host.json");
+        let mut c = HostConfig::default();
+        c.add("Mac", &[3; 32], SystemTime::now());
+        c.save(&path).unwrap();
+        c.add("Mac 2", &[4; 32], SystemTime::now());
+        c.save(&path).unwrap();
+        let back: HostConfig = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.paired_viewers.len(), 2);
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["host.json".to_string()], "no temp files left behind");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // A rename that can't happen (the target is a non-empty folder) fails and cleans up.
+        let blocked = dir.join("blocked.json");
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        assert!(c.save(&blocked).is_err());
+        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp.")).collect();
+        assert!(left.is_empty(), "temp file removed after a failed rename: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

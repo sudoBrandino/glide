@@ -424,11 +424,17 @@ fn apply_pending(hwnd: HWND) {
             ok &= set_global(CF_DIB, dib);
         }
     }
-    // Read while we still hold the clipboard, so no other app's write can be taken for ours.
-    // To verify on a real PC: if CloseClipboard itself bumps the sequence number, this marker is
-    // one behind and guarded clears (`owns`) never apply; then read it after closing instead.
-    let marker = unsafe { GetClipboardSequenceNumber() } as u64;
+    // The marker is read after CloseClipboard (closing a clipboard that was written bumps the
+    // sequence number; a marker read before it would never match, so a later guarded clear
+    // (`owns`) of a synced secret would never apply). Read first, then check we are still the
+    // owner: another app that wrote meanwhile would have emptied the clipboard and taken
+    // ownership, and its write must not be taken for ours; then the pre-close marker is kept,
+    // which matches nothing.
+    let inside = unsafe { GetClipboardSequenceNumber() } as u64;
     unsafe { let _ = CloseClipboard(); }
+    let after = unsafe { GetClipboardSequenceNumber() } as u64;
+    let still_ours = unsafe { GetClipboardOwner() }.ok() == Some(hwnd);
+    let marker = if still_ours { after } else { inside };
     UI.with(|u| u.borrow_mut().guard.did_apply(p.hash, marker));
     let what = match (&p.text_utf16, &p.png) {
         (Some(t), _) => format!("text, {} UTF-16 units", t.len().saturating_sub(1)),
@@ -602,6 +608,7 @@ pub fn selftest() -> Result<(), String> {
         check(TEST_UPDATES.load(Ordering::Relaxed) > before, "WM_CLIPBOARDUPDATE delivered for our write");
         let marker = GetClipboardSequenceNumber() as u64;
         check(!UI.with(|u| u.borrow_mut().guard.changed(marker)), "own write suppressed by sequence number");
+        check(UI.with(|u| u.borrow().guard.owns(marker)), "own write: the post-close marker is ours (a guarded clear applies)");
         check(GetClipboardOwner().ok().map(|o| o.0) == Some(hwnd.0), "own write: clipboard owner is the viewer window");
         let (clip, raw) = read_back(hwnd, CF_UNICODETEXT)?;
         let raw16: Vec<u16> = raw.unwrap_or_default().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();

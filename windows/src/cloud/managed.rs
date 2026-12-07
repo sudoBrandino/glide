@@ -292,7 +292,11 @@ pub mod registry {
             unsafe {
                 let mut size = 0u32;
                 let mut ty = REG_VALUE_TYPE(0);
-                let flags = RRF_RT_ANY;
+                // RRF_NOEXPAND on both calls: without it RegGetValueW expands a REG_EXPAND_SZ from
+                // this process's environment variables and reports it as REG_SZ, so a policy
+                // string like `%CLOUD%` would be filled in from the (user-controlled) environment.
+                // Not expanded, it stays REG_EXPAND_SZ and `ty != want` refuses it.
+                let flags = RRF_RT_ANY | RRF_NOEXPAND;
                 if RegGetValueW(self.root, PCWSTR(key.as_ptr()), PCWSTR(val.as_ptr()), flags, Some(&mut ty as *mut _), None, Some(&mut size as *mut _)) != windows::Win32::Foundation::ERROR_SUCCESS {
                     return None;
                 }
