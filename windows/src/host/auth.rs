@@ -203,7 +203,7 @@ impl HostCtx {
             return false;
         }
         self.window.open(Instant::now(), duration);
-        *self.backoff.lock().unwrap() = Backoff::default();
+        self.backoff.lock().unwrap().reset();
         true
     }
 

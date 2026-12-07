@@ -278,11 +278,22 @@ pub const PREFIX_DISTINCT_FAILURES: usize = 8;
 /// /64 tripped, each further failure from it re-blocks it, so rotating addresses never buys a
 /// fresh set of attempts (about one per `BACKOFF_MAX`, like a single address).
 pub const PREFIX_MEMORY: Duration = Duration::from_secs(600);
+/// An address that authenticated within this long is exempt from the /64 tier: neighbours
+/// rotating through its /64 can't lock out a device that just worked.
+pub const TRUSTED_FOR: Duration = Duration::from_secs(24 * 3600);
 
-/// Prefix bucket for an address: IPv4 per address, IPv6 per /64, IPv4-mapped IPv6 as its IPv4.
-/// Used for the /64 tier of `Backoff` and for per-source handshake slots.
+/// IPv6 link-local (fe80::/10): every device on every link shares fe80::/64, so the /64 tier
+/// would let any device on the LAN lock out every other; such addresses are limited per address.
+fn link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80)
+}
+
+/// Prefix bucket for an address: IPv4 per address, IPv6 per /64, IPv4-mapped IPv6 as its IPv4,
+/// IPv6 link-local per address (every device on the link shares fe80::/64). Used for the /64
+/// tier of `Backoff` and for per-source handshake slots.
 pub fn backoff_key(ip: IpAddr) -> IpAddr {
     match canonical(ip) {
+        a if link_local(a) => a,
         IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
         v4 => v4,
     }
@@ -290,21 +301,35 @@ pub fn backoff_key(ip: IpAddr) -> IpAddr {
 
 /// Exponential backoff after failed handshakes, per address (IPv4-mapped IPv6 as its IPv4),
 /// plus an IPv6 /64 tier that trips when `PREFIX_DISTINCT_FAILURES` addresses in it fail, plus
-/// a global failure budget that applies while no host is pinned. A pinned peer
-/// (`is_pinned_address`, the `*_in(…, exact = true)` calls) uses only its exact address: the /64
-/// tier neither blocks it nor counts its failures, so neighbours in its /64 can't lock it out.
+/// a global failure budget that applies while no host is pinned. The /64 tier neither blocks nor
+/// counts the failures of: a pinned peer (`is_pinned_address`, the `*_in(…, exact = true)`
+/// calls), an address that authenticated within `TRUSTED_FOR`, or a link-local address. So
+/// neighbours in a device's /64 can't lock out the pinned Mac or one that recently worked.
 #[derive(Debug, Default)]
 pub struct Backoff {
     /// address → (consecutive failures, blocked until)
     state: HashMap<IpAddr, (u32, Instant)>,
     /// IPv6 /64 → (its addresses that failed recently, with the last failure; blocked until)
     prefixes: HashMap<IpAddr, (HashMap<IpAddr, Instant>, Option<Instant>)>,
+    /// Address → its last successful session (kept by `reset`).
+    trusted: HashMap<IpAddr, Instant>,
     /// Times of recent failed handshakes (any peer), for the global budget.
     recent: std::collections::VecDeque<Instant>,
     global_until: Option<Instant>,
 }
 
 impl Backoff {
+    /// Does the /64 tier apply to `ip` (canonical)?
+    fn prefix_tier(&self, ip: IpAddr, exact: bool, now: Instant) -> bool {
+        ip.is_ipv6() && !exact && !link_local(ip) && !self.trusted.get(&ip).is_some_and(|t| now.saturating_duration_since(*t) < TRUSTED_FOR)
+    }
+
+    /// Opening the pairing window: forget every failure (the viewer being paired may have been
+    /// refused a moment ago), but not which addresses recently worked.
+    pub fn reset(&mut self) {
+        *self = Backoff { trusted: std::mem::take(&mut self.trusted), ..Backoff::default() };
+    }
+
     /// Some(remaining) if connections from `ip` must be dropped right now.
     pub fn blocked(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
         self.blocked_in(ip, false, now)
@@ -314,7 +339,7 @@ impl Backoff {
     pub fn blocked_in(&self, ip: IpAddr, exact: bool, now: Instant) -> Option<Duration> {
         let ip = canonical(ip);
         let own = self.state.get(&ip).map(|&(_, until)| until);
-        let prefix = if ip.is_ipv6() && !exact { self.prefixes.get(&backoff_key(ip)).and_then(|p| p.1) } else { None };
+        let prefix = if self.prefix_tier(ip, exact, now) { self.prefixes.get(&backoff_key(ip)).and_then(|p| p.1) } else { None };
         let until = own.into_iter().chain(prefix).max()?;
         (now < until).then(|| until - now)
     }
@@ -343,7 +368,7 @@ impl Backoff {
         e.0 = e.0.saturating_add(weight.max(1));
         let d = BACKOFF_START.saturating_mul(1u32 << (e.0 - 1).min(16)).min(BACKOFF_MAX);
         e.1 = now + d;
-        if ip.is_ipv6() && !exact {
+        if self.prefix_tier(ip, exact, now) {
             let (addrs, until) = self.prefixes.entry(backoff_key(ip)).or_default();
             addrs.insert(ip, now);
             addrs.retain(|_, t| now.duration_since(*t) <= PREFIX_MEMORY);
@@ -380,9 +405,14 @@ impl Backoff {
     }
 
     /// `succeeded`. Records are per address either way; `exact` is accepted for symmetry with
-    /// `blocked_in` / `failed_in`.
+    /// `blocked_in` / `failed_in`. The address is exempt from the /64 tier for `TRUSTED_FOR`.
     pub fn succeeded_in(&mut self, ip: IpAddr, _exact: bool) {
         let ip = canonical(ip);
+        let now = Instant::now();
+        self.trusted.insert(ip, now);
+        if self.trusted.len() > 1024 {
+            self.trusted.retain(|_, t| now.saturating_duration_since(*t) < TRUSTED_FOR);
+        }
         self.state.remove(&ip);
         if let Some((addrs, _)) = self.prefixes.get_mut(&backoff_key(ip)) {
             addrs.remove(&ip);
@@ -618,19 +648,36 @@ mod tests {
         b.failed(ip("2001:db8:1:2::99"), t0);
         assert!(b.blocked(ip("2001:db8:1:2::abcd"), t0).is_some(), "rotation blocks the /64");
         assert!(b.blocked(ip("2001:db8:1:3::1"), t0).is_none(), "other /64");
-        // A neighbour's success clears only its own record, never the attacker's or the /64 block.
+        // A neighbour's success clears only its own record, never the attacker's or the /64 block,
+        // and exempts that neighbour from the /64 tier (it just worked).
         b.succeeded(ip("2001:db8:1:2::abcd"));
         assert!(b.blocked(ip("2001:db8:1:2::1"), t0).is_some());
-        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t0).is_some(), "the /64 block stays");
-        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t0 + BACKOFF_MAX).is_none(), "and expires");
+        assert!(b.blocked(ip("2001:db8:1:2::abce"), t0).is_some(), "the /64 block stays");
+        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t0).is_none(), "a recently authenticated address is exempt");
+        assert!(b.blocked(ip("2001:db8:1:2::abce"), t0 + BACKOFF_MAX).is_none(), "and expires");
         // After a trip, one more new address re-blocks the /64 at once: no fresh set of attempts.
         let t1 = t0 + BACKOFF_MAX + Duration::from_secs(1);
         b.failed(ip("2001:db8:1:2::1234"), t1);
-        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t1).is_some(), "rotation after the block expired re-trips it");
-        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t1 + PREFIX_MEMORY + BACKOFF_MAX).is_none());
+        assert!(b.blocked(ip("2001:db8:1:2::abce"), t1).is_some(), "rotation after the block expired re-trips it");
+        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t1).is_none(), "still exempt");
+        assert!(b.blocked(ip("2001:db8:1:2::abce"), t1 + PREFIX_MEMORY + BACKOFF_MAX).is_none());
+        // The exemption lasts TRUSTED_FOR, and survives `reset` (opening the pairing window).
+        b.reset();
+        for i in 0..PREFIX_DISTINCT_FAILURES as u32 {
+            b.failed(ip(&format!("2001:db8:1:2::5:{i:x}")), t1);
+        }
+        assert!(b.blocked(ip("2001:db8:1:2::abcd"), t1).is_none() && b.blocked(ip("2001:db8:1:2::abce"), t1).is_some());
+        assert!(b.blocked(ip("2001:db8:1:2::abcd"), Instant::now() + TRUSTED_FOR + Duration::from_secs(1)).is_none(), "the /64 block is over by then too");
+        // Link-local addresses (all in fe80::/64) are limited per address only.
+        for i in 0..2 * PREFIX_DISTINCT_FAILURES as u32 {
+            b.failed(ip(&format!("fe80::{:x}", i + 1)), t1);
+        }
+        assert!(b.blocked(ip("fe80::abcd"), t1).is_none(), "no /64 tier for link-local");
+        assert!(b.blocked(ip("fe80::1"), t1).is_some());
         assert_eq!(backoff_key(ip("::ffff:10.0.0.9")), ip("10.0.0.9"));
         assert_eq!(backoff_key(ip("10.0.0.9")), ip("10.0.0.9"), "IPv4 stays per address");
         assert_eq!(backoff_key(ip("2001:db8:1:2::77")), ip("2001:db8:1:2::"));
+        assert_eq!(backoff_key(ip("fe80::1:2")), ip("fe80::1:2"), "link-local per address");
         b.failed(ip("10.0.0.9"), t0);
         assert!(b.blocked(ip("10.0.0.10"), t0).is_none());
     }

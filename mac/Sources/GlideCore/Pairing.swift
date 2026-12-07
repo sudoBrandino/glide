@@ -172,9 +172,10 @@ public final class PairingWindow: @unchecked Sendable {
 /// Host-side rate limiting of failed handshakes / rejected viewers (mirrors `peers::Backoff`):
 /// 1 s doubling to 60 s per address (IPv4-mapped IPv6 as its IPv4). An IPv6 /64 is blocked as a
 /// whole only once `prefixDistinctFailures` of its addresses failed within 10 min (a peer rotating
-/// inside its prefix): every device on a home LAN, and every link-local address, shares one /64.
-/// A blocked address gets HostPreamble status 3 before any DH. Opening the pairing window
-/// clears it.
+/// inside its prefix): every device on a home LAN shares one /64. The /64 tier skips link-local
+/// addresses (all of fe80::/64; limited per address) and addresses that authenticated within
+/// `trustedFor`, so neighbours can't lock out a device that recently worked. A blocked address
+/// gets HostPreamble status 3 before any DH. Opening the pairing window clears the failures.
 public final class HandshakeBackoff: @unchecked Sendable {
     public static let start: TimeInterval = 1
     public static let max: TimeInterval = 60
@@ -182,18 +183,23 @@ public final class HandshakeBackoff: @unchecked Sendable {
     /// How long a /64 remembers its failed addresses (longer than `max`: once it tripped, each
     /// further failure re-blocks it, so rotating never buys a fresh set of attempts).
     public static let prefixMemory: TimeInterval = 600
+    /// An address that authenticated within this long is exempt from the /64 tier.
+    public static let trustedFor: TimeInterval = 24 * 3600
     private let lock = NSLock()
     /// Exact address → consecutive failures and block end.
     private var state: [String: (failures: Int, until: Date)] = [:]
     /// IPv6 /64 → its recently failed addresses (last failure) and the /64's block end.
     private var prefixes: [String: (addresses: [String: Date], until: Date?)] = [:]
+    /// Exact address → its last successful session (kept by `reset`).
+    private var trusted: [String: Date] = [:]
 
     public init() {}
 
     /// Exact key: the address in canonical form, IPv4-mapped IPv6 as IPv4, zone stripped.
     public static func addressKey(_ address: String) -> String { canonical(address, prefixOnly: false) }
 
-    /// Prefix key: IPv4 address, IPv6 /64 prefix, IPv4-mapped IPv6 as IPv4. Strips a zone.
+    /// Prefix key: IPv4 address, IPv6 /64 prefix, IPv4-mapped IPv6 as IPv4, IPv6 link-local as
+    /// the address itself (every device on the link shares fe80::/64). Strips a zone.
     public static func key(_ address: String) -> String { canonical(address, prefixOnly: true) }
 
     private static func canonical(_ address: String, prefixOnly: Bool) -> String {
@@ -206,6 +212,8 @@ public final class HandshakeBackoff: @unchecked Sendable {
             if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff {
                 return "\(b[12]).\(b[13]).\(b[14]).\(b[15])"
             }
+            let linkLocal = b[0] == 0xfe && b[1] & 0xc0 == 0x80
+            let prefixOnly = prefixOnly && !linkLocal
             if prefixOnly { for i in 8..<16 { b[i] = 0 } }
             var masked = in6_addr()
             withUnsafeMutableBytes(of: &masked) { $0.copyBytes(from: b) }
@@ -220,7 +228,7 @@ public final class HandshakeBackoff: @unchecked Sendable {
     public func blocked(_ address: String, now: Date = Date()) -> TimeInterval? {
         lock.lock(); defer { lock.unlock() }
         let k = Self.addressKey(address), p = Self.key(address)
-        let until = [state[k]?.until, k == p ? nil : prefixes[p]?.until].compactMap { $0 }.max()
+        let until = [state[k]?.until, prefixTier(k, p, now) ? prefixes[p]?.until : nil].compactMap { $0 }.max()
         guard let until, now < until else { return nil }
         return until.timeIntervalSince(now)
     }
@@ -233,7 +241,7 @@ public final class HandshakeBackoff: @unchecked Sendable {
         let n = (state[k]?.failures ?? 0) + 1
         let d = Swift.min(Self.start * pow(2, Double(Swift.min(n - 1, 16))), Self.max)
         state[k] = (n, now.addingTimeInterval(d))
-        if k != p {
+        if prefixTier(k, p, now) {
             var entry = prefixes[p] ?? (addresses: [:], until: nil)
             entry.addresses[k] = now
             entry.addresses = entry.addresses.filter { now.timeIntervalSince($0.value) <= Self.prefixMemory }
@@ -249,12 +257,23 @@ public final class HandshakeBackoff: @unchecked Sendable {
         return d
     }
 
-    /// Clears that address's record only: not its /64's block, and not other addresses'
-    /// records (an attacker on the same LAN stays limited).
-    public func succeeded(_ address: String) {
-        let k = Self.addressKey(address), p = Self.key(address)
-        lock.lock(); state[k] = nil; prefixes[p]?.addresses[k] = nil; lock.unlock()
+    /// Does the /64 tier apply (lock held)? Not to IPv4 or link-local (k == p), nor to an address
+    /// that authenticated recently.
+    private func prefixTier(_ k: String, _ p: String, _ now: Date) -> Bool {
+        k != p && !(trusted[k].map { now.timeIntervalSince($0) < Self.trustedFor } ?? false)
     }
 
+    /// Clears that address's record only: not its /64's block, and not other addresses'
+    /// records (an attacker on the same LAN stays limited). The address is then exempt from the
+    /// /64 tier for `trustedFor`.
+    public func succeeded(_ address: String, now: Date = Date()) {
+        let k = Self.addressKey(address), p = Self.key(address)
+        lock.lock(); defer { lock.unlock() }
+        state[k] = nil; prefixes[p]?.addresses[k] = nil
+        trusted[k] = now
+        if trusted.count > 1024 { trusted = trusted.filter { now.timeIntervalSince($0.value) < Self.trustedFor } }
+    }
+
+    /// Opening the pairing window: forget every failure, not which addresses recently worked.
     public func reset() { lock.lock(); state = [:]; prefixes = [:]; lock.unlock() }
 }

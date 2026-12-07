@@ -254,13 +254,22 @@ func pairingLogicTests() {
     check(b.blocked("2001:db8:1:2::abcd", now: t0) == nil, "backoff: /64 not blocked below the distinct-address threshold")
     b.failed("2001:db8:1:2::99", now: t0)
     check(b.blocked("2001:db8:1:2::abcd", now: t0) != nil && b.blocked("2001:db8:1:3::1", now: t0) == nil, "backoff: rotating inside a /64 blocks the /64")
-    b.succeeded("2001:db8:1:2::abcd")
-    check(b.blocked("2001:db8:1:2::1", now: t0) != nil && b.blocked("2001:db8:1:2::abcd", now: t0) != nil,
+    b.succeeded("2001:db8:1:2::abcd", now: t0)
+    check(b.blocked("2001:db8:1:2::1", now: t0) != nil && b.blocked("2001:db8:1:2::abce", now: t0) != nil,
           "backoff: a neighbour's success clears neither the attacker nor the /64 block")
-    check(b.blocked("2001:db8:1:2::abcd", now: t0.addingTimeInterval(60)) == nil, "backoff: the /64 block expires")
+    check(b.blocked("2001:db8:1:2::abcd", now: t0) == nil, "backoff: a recently authenticated address is exempt from the /64 tier")
+    check(b.blocked("2001:db8:1:2::abce", now: t0.addingTimeInterval(60)) == nil, "backoff: the /64 block expires")
     b.failed("2001:db8:1:2::1234", now: t0.addingTimeInterval(61))
-    check(b.blocked("2001:db8:1:2::abcd", now: t0.addingTimeInterval(61)) != nil, "backoff: rotating after the block expired re-trips it at once")
-    check(HandshakeBackoff.key("fe80::1%en0") == "fe80::/64" && HandshakeBackoff.addressKey("[fe80::1%en0]") == "fe80::1"
+    check(b.blocked("2001:db8:1:2::abce", now: t0.addingTimeInterval(61)) != nil, "backoff: rotating after the block expired re-trips it at once")
+    b.reset()
+    for i in 0..<HandshakeBackoff.prefixDistinctFailures { b.failed("2001:db8:1:2::5:\(i)", now: t0.addingTimeInterval(61)) }
+    check(b.blocked("2001:db8:1:2::abcd", now: t0.addingTimeInterval(61)) == nil && b.blocked("2001:db8:1:2::abce", now: t0.addingTimeInterval(61)) != nil,
+          "backoff: the exemption survives reset (pairing window opened)")
+    check(b.blocked("2001:db8:1:2::abcd", now: t0.addingTimeInterval(HandshakeBackoff.trustedFor + 1)) == nil, "backoff: exemption expiry")
+    for i in 1...(2 * HandshakeBackoff.prefixDistinctFailures) { b.failed("fe80::\(String(i, radix: 16))%en0", now: t0) }
+    check(b.blocked("fe80::abcd%en0", now: t0) == nil && b.blocked("fe80::1%en0", now: t0) != nil, "backoff: link-local is limited per address only")
+    b.reset()
+    check(HandshakeBackoff.key("fe80::1%en0") == "fe80::1" && HandshakeBackoff.key("2001:db8::1") == "2001:db8::/64" && HandshakeBackoff.addressKey("[fe80::1%en0]") == "fe80::1"
           && HandshakeBackoff.addressKey("::ffff:10.0.0.9") == "10.0.0.9", "backoff: zone stripped, v4-mapped as IPv4")
     b.succeeded("192.168.10.9")
     check(b.blocked("192.168.10.9", now: t0) == nil, "backoff: success clears")

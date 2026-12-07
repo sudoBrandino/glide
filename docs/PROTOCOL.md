@@ -289,9 +289,13 @@ the host stopped, §2.4). The address is then refused with HostPreamble status 3
 doubling to 60 s. An IPv6 /64 is refused as a whole, for 60 s, once 8 different addresses in
 it failed within 10 minutes (a peer rotating addresses inside its prefix); while those are
 remembered, every further failure in the /64 refuses it again. Below that threshold IPv6
-is limited per address, because every device on a home LAN, and every link-local address,
-shares one /64. A successful session clears only its own address (never a neighbour's record
-or the /64 block). The Windows viewer's listen mode limits the hosts that dial it the same
+is limited per address, because every device on a home LAN shares one /64. The /64 rule
+skips link-local addresses (all of fe80::/64; they are limited per address, and so are their
+pending-session slots) and any address that completed a session within the last 24 hours. A
+successful session clears only its own address (never a neighbour's record or the /64 block).
+Residual: a device whose first session is still ahead (or that changed its temporary address)
+can be refused while someone rotating through its /64 keeps the /64 blocked; pairing it, or
+an allow-listed address on the Windows viewer, avoids that. The Windows viewer's listen mode limits the hosts that dial it the same
 way, except that a host named by a single-address `allowed_peers` entry is limited on its
 exact address only: the /64 rule neither refuses it nor counts its failures, so other devices
 in its /64 can't lock it out. Opening the pairing window clears all of it (the viewer being paired may
