@@ -143,7 +143,11 @@ final class ClipboardSync: @unchecked Sendable {
                     guard echo.shouldApply(hash: hash, marker: pb.changeCount) else {
                         return log("<- viewer: \(data.summary) already on the pasteboard, kept as is")
                     }
-                    echo.didApply(hash: hash, marker: ClipboardPasteboard.write(data, tiff: tiff, to: pb))
+                    // Only content we wrote is ours: a failed write must not claim the pasteboard.
+                    guard let marker = ClipboardPasteboard.write(data, tiff: tiff, to: pb) else {
+                        return log("<- viewer: \(data.summary) not applied (can't mark it concealed)")
+                    }
+                    echo.didApply(hash: hash, marker: marker)
                     log("<- viewer: \(data.summary)")
                     onTransfer?(true, data.png != nil && data.text == nil, data.payloadBytes)
                 }

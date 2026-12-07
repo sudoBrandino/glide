@@ -393,11 +393,20 @@ fn apply_pending(hwnd: HWND) {
         eprintln!("clipboard <- host: same content as the local clipboard (seq {}), kept as is", p.seq);
         return;
     }
+    // A concealed item needs every exclusion format: if one failed to register, leave the
+    // clipboard as it is instead of emptying it for nothing.
+    if p.privacy == ClipboardPrivacy::Concealed && c.privacy_formats.iter().any(|&(_, fmt)| fmt == 0) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        eprintln!("clipboard <- host: concealed item (seq {}) not applied: a privacy clipboard format isn't registered", p.seq);
+        return;
+    }
     let mut ok = unsafe { EmptyClipboard() }.is_ok();
     unsafe {
         // Install the history/cloud exclusions while locked, before publishing any secret.
         if p.privacy == ClipboardPrivacy::Concealed && ok {
-            ok = c.privacy_formats.iter().all(|&(_, fmt)| fmt != 0 && set_global(fmt, &0u32.to_le_bytes()));
+            ok = c.privacy_formats.iter().all(|&(_, fmt)| set_global(fmt, &0u32.to_le_bytes()));
         }
         if !ok {
             let _ = CloseClipboard();
@@ -415,6 +424,9 @@ fn apply_pending(hwnd: HWND) {
             ok &= set_global(CF_DIB, dib);
         }
     }
+    // Read while we still hold the clipboard, so no other app's write can be taken for ours.
+    // To verify on a real PC: if CloseClipboard itself bumps the sequence number, this marker is
+    // one behind and guarded clears (`owns`) never apply; then read it after closing instead.
     let marker = unsafe { GetClipboardSequenceNumber() } as u64;
     unsafe { let _ = CloseClipboard(); }
     UI.with(|u| u.borrow_mut().guard.did_apply(p.hash, marker));

@@ -226,7 +226,8 @@ func pasteboardTests() {
     guard case let .success((prepared, tiff0)) = ClipboardPasteboard.prepare(remote) else { return check(false, "prepare text") }
     check(prepared == remote && tiff0 == nil, "prepare text")
     let m1 = ClipboardPasteboard.write(prepared, tiff: nil, to: pb)
-    g.didApply(hash: ClipboardEchoGuard.hash(prepared), marker: m1)
+    check(m1 != nil, "text written")
+    g.didApply(hash: ClipboardEchoGuard.hash(prepared), marker: m1 ?? -1)
     check(!g.changed(marker: pb.changeCount), "own pasteboard write not echoed")
     let back = ClipboardPasteboard.read(pb)
     check(back == .text("a\nb ✓") && back?.hash == ClipboardEchoGuard.hash(remote), "text read back, same hash")

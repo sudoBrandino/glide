@@ -28,6 +28,19 @@ func inputTests(vectorsDir: URL) throws {
             check(c == item && h == item, "privacy vector decode " + name)
         } else { check(false, "privacy vector decode " + name) }
     }
+    // A malformed privacy item makes the whole message malformed (§5 step 4): never applied.
+    for (name, hex) in [
+        ("wrong length", "50010000000103020000000101"),
+        ("empty value", "5001000000010300000000"),
+        ("value 0", "500100000001030100000000"),
+        ("value 3", "500100000001030100000003"),
+        ("duplicate", "500100000002030100000001030100000001"),
+        ("clear next to text", "50010000000201020000006869030100000002"),
+        ("concealed then clear", "500100000002030100000001030100000002"),
+    ] {
+        let raw = Data(hex: hex)!
+        check((try? ClientMessage.decode(raw)) == nil && (try? HostMessage.decode(raw)) == nil, "privacy: malformed rejected: " + name)
+    }
     try inputWireTests(vectorsDir: vectorsDir)
     wireLimitTests()
     pointerMappingTests()

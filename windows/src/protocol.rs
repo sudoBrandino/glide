@@ -1408,6 +1408,29 @@ mod tests {
         }
     }
 
+    /// A malformed privacy item makes the whole message malformed (§5 step 4): never applied.
+    #[test]
+    fn malformed_clipboard_privacy_is_rejected() {
+        for (name, hex) in [
+            ("wrong length", "50010000000103020000000101"),
+            ("empty value", "5001000000010300000000"),
+            ("value 0", "500100000001030100000000"),
+            ("value 3", "500100000001030100000003"),
+            ("duplicate", "500100000002030100000001030100000001"),
+            ("clear next to text", "50010000000201020000006869030100000002"),
+            ("concealed then clear", "500100000002030100000001030100000002"),
+        ] {
+            let raw = crate::util::unhex(hex);
+            assert!(ClientMsg::decode(&raw).is_err(), "client: {name}");
+            assert!(HostMsg::decode(raw.clone()).is_err(), "host: {name}");
+        }
+        // Control: the well-formed shapes decode.
+        for hex in ["500100000001030100000001", "500200000001030100000002"] {
+            let raw = crate::util::unhex(hex);
+            assert!(ClientMsg::decode(&raw).is_ok() && HostMsg::decode(raw.clone()).is_ok(), "{hex}");
+        }
+    }
+
     /// docs/input-vectors.json (§3.6; also checked by glide-selftest and mock_host.py --selftest).
     #[test]
     fn input_messages_match_reference_bytes() {

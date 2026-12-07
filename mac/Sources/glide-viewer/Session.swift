@@ -56,6 +56,13 @@ final class StreamGate: @unchecked Sendable {
 
     var isStreaming: Bool { lock.lock(); defer { lock.unlock() }; return streaming }
 
+    /// When the last Pong arrived (system uptime), stamped on the network queue: the ping timer
+    /// measures liveness from here, so a busy main thread (menu tracking, a modal sheet) that
+    /// handles the Pong late doesn't make a live connection look dead.
+    private var pongAt = 0.0
+    func pongReceived() { lock.withLock { pongAt = ProcessInfo.processInfo.systemUptime } }
+    var lastPongAt: Double { lock.withLock { pongAt } }
+
     func close() {
         lock.lock()
         helloSent = false
@@ -536,6 +543,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             guard gate.isStreaming else { return }
             decoder.reset(codec: cfg.codec)
         case .authResult, .pairReveal: break
+        case .pong:
+            guard gate.isStreaming else { return }
+            gate.pongReceived()
         default:
             guard gate.isStreaming else { return }
         }
@@ -687,7 +697,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         pingTimer?.invalidate()
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self, self.phase == .streaming else { return }
-            if ProcessInfo.processInfo.systemUptime - self.lastPong > 6 {
+            if ProcessInfo.processInfo.systemUptime - Swift.max(self.lastPong, self.gate.lastPongAt) > 6 {
                 self.failed(self.generation, "Connection to \(self.label) timed out", retryAfter: nil)
                 return
             }

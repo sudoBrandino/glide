@@ -149,11 +149,13 @@ public enum ClipboardPasteboard {
         return .success((c, rep.tiffRepresentation))
     }
 
-    /// Replace the pasteboard's contents. Returns the changeCount after the write (the echo marker).
+    /// Replace the pasteboard's contents. Returns the changeCount after the write (the echo
+    /// marker), or nil if nothing was written (a concealed item that can't carry its marker is
+    /// never written unmarked; the pasteboard is left as it was).
     @discardableResult
-    public static func write(_ c: ClipboardData, tiff: Data?, to pb: NSPasteboard) -> Int {
+    public static func write(_ c: ClipboardData, tiff: Data?, to pb: NSPasteboard) -> Int? {
         let item = NSPasteboardItem()
-        if c.privacy == .concealed, !item.setData(Data(), forType: concealedType) { return pb.changeCount }
+        if c.privacy == .concealed, !item.setData(Data(), forType: concealedType) { return nil }
         if let t = c.text { item.setString(t, forType: .string) }
         if let png = c.png {
             item.setData(png, forType: .png)
