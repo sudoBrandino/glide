@@ -1097,7 +1097,12 @@ let statusMenu = StatusMenu(actions: .init(disconnect: {
                                            openPairing: { pairing.openWindow(source: "menu") },
                                            cancelPairing: { pairing.cancelWindow(source: "menu") },
                                            removeViewer: { v in
-                                               let gone = TrustStore.shared.remove(matching: v.key)
+                                               let gone: [PairedViewer]
+                                               do { gone = try TrustStore.shared.remove(matching: v.key) } catch {
+                                                   log("pairing: removing “\(v.name)” via menu not saved: \(error)")
+                                                   HostStatus.shared.note(HostConfig.notSavedText(error, what: "the removal of “\(v.name)”"), warning: true)
+                                                   return
+                                               }
                                                for g in gone { log("pairing: removed viewer “\(g.name)” (\(g.fingerprint)) via menu") }
                                                server.endSessions(of: gone.compactMap(\.keyData))
                                            },
@@ -1134,7 +1139,12 @@ func showSettings() {
         openPairing: { pairing.openWindow(source: "settings window") },
         cancelPairing: { pairing.cancelWindow(source: "settings window") },
         removeViewer: { v in
-            let gone = TrustStore.shared.remove(matching: v.key)
+            let gone: [PairedViewer]
+            do { gone = try TrustStore.shared.remove(matching: v.key) } catch {
+                log("pairing: removing “\(v.name)” via settings window not saved: \(error)")
+                HostStatus.shared.note(HostConfig.notSavedText(error, what: "the removal of “\(v.name)”"), warning: true)
+                return
+            }
             for g in gone { log("pairing: removed viewer “\(g.name)” (\(g.fingerprint)) via settings window") }
             server.endSessions(of: gone.compactMap(\.keyData))
         },

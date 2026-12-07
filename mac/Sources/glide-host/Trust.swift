@@ -65,34 +65,52 @@ final class TrustStore: @unchecked Sendable {
 
     func name(of key: Data) -> String? { lock.lock(); defer { lock.unlock() }; return viewers.first { $0.keyData == key }?.name }
 
-    func add(name: String, key: Data) {
+    /// Pins `key`. host.json is written first: on failure this throws and nothing changes (in
+    /// memory or on disk), so a pairing is never reported as done unless it survives a restart.
+    func add(name: String, key: Data) throws {
         let now = Date()
         lock.lock()
+        // Apply the change to the file as read now (not a snapshot), still under the lock, so
+        // changes reach host.json in the order they were made and no other writer's change (a
+        // display setting, an unpair from the CLI) is overwritten.
+        do {
+            try HostConfig.update { $0.pairedViewers = PairedViewers.adding($0.pairedViewers ?? [], name: name, key: key, at: now) }
+        } catch {
+            lock.unlock()
+            throw error
+        }
         viewers = PairedViewers.adding(viewers, name: name, key: key, at: now)
         let v = viewers
-        // Apply the same change to the file as read now (not this snapshot), still under the lock,
-        // so changes reach host.json in the order they were made and no other writer's change
-        // (a display setting, an unpair from the CLI) is overwritten.
-        HostConfig.modify { $0.pairedViewers = PairedViewers.adding($0.pairedViewers ?? [], name: name, key: key, at: now) }
         lock.unlock()
         HostStatus.shared.update { $0.pairedViewers = v }
     }
 
-    /// Removes by full key hex, key prefix (≥ 8 hex chars), fingerprint prefix, or exact name.
-    /// Returns the removed entries.
-    @discardableResult
-    func remove(matching q: String) -> [PairedViewer] {
+    /// The viewers `q` names: full key hex, key prefix (≥ 8 hex chars), fingerprint prefix, or
+    /// exact name. Case-insensitive for keys and fingerprints.
+    static func matching(_ list: [PairedViewer], _ q: String) -> [PairedViewer] {
         let needle = q.lowercased().replacingOccurrences(of: " ", with: "")
+        return list.filter { v in
+            v.name == q || (needle.count >= 8 && (v.key.lowercased().hasPrefix(needle) || v.fingerprint.lowercased().replacingOccurrences(of: " ", with: "").hasPrefix(needle)))
+        }
+    }
+
+    /// Removes the viewers `q` names (`matching`) and returns them. host.json is written first:
+    /// on failure this throws and the viewers stay paired (in memory and on disk).
+    @discardableResult
+    func remove(matching q: String) throws -> [PairedViewer] {
         lock.lock()
-        let gone = viewers.filter { v in
-            v.name == q || (needle.count >= 8 && (v.key.lowercased().hasPrefix(needle) || v.fingerprint.replacingOccurrences(of: " ", with: "").hasPrefix(needle)))
+        let gone = Self.matching(viewers, q)
+        if !gone.isEmpty {
+            let keys = Set(gone.map { $0.key.lowercased() })
+            do {
+                try HostConfig.update { c in c.pairedViewers = (c.pairedViewers ?? []).filter { !keys.contains($0.key.lowercased()) } }
+            } catch {
+                lock.unlock()
+                throw error
+            }
         }
         viewers.removeAll { v in gone.contains(v) }
         let v = viewers
-        if !gone.isEmpty {
-            let keys = Set(gone.map { $0.key.lowercased() })
-            HostConfig.modify { c in c.pairedViewers = (c.pairedViewers ?? []).filter { !keys.contains($0.key.lowercased()) } }
-        }
         lock.unlock()
         if !gone.isEmpty { HostStatus.shared.update { $0.pairedViewers = v } }
         return gone
@@ -129,9 +147,9 @@ final class PairingController: NSObject, @unchecked Sendable {
     /// The session pairing right now and how to stop it: closing the window stops it at once,
     /// even after the Mac user already answered (then there is no prompt left to withdraw).
     private var holder: (sessionId: Int, label: String, stop: () -> Void)?
-    /// Sessions replaced by a retry of the same viewer (`replaced`): their end is not broadcast.
-    private var replacedSessions = Set<Int>()
+    /// Main queue only: the alert on screen and the session it asks about.
     private var alert: NSAlert?
+    private var alertSessionId: Int?
     /// Escape → Cancel while the alert is key (the Cancel button already has Return).
     private var keyMonitor: Any?
     private var expiry: DispatchWorkItem?
@@ -182,15 +200,16 @@ final class PairingController: NSObject, @unchecked Sendable {
     /// A newer connection of the same viewer took session `sessionId`'s pairing slot
     /// (`PairingWindow.Claim.replaced`): withdraw its prompt and stop it (AuthResult 2, not
     /// charged). Its end is not reported to `--pair` watchers: the retry is about to prompt.
+    /// (Which sessions were replaced is `window.wasReplaced`: one record, set atomically by the
+    /// claim that replaced it, so no path here can see a half-applied replacement.)
     func replaced(sessionId: Int) {
         lock.lock()
         let wasPending = pending?.sessionId == sessionId
         if wasPending { pending = nil }
         let h = holder?.sessionId == sessionId ? holder : nil
         if h != nil { holder = nil }
-        replacedSessions.insert(sessionId)
         lock.unlock()
-        if wasPending { DispatchQueue.main.async { self.closeAlert() } }
+        if wasPending { DispatchQueue.main.async { self.closeAlert(sessionId: sessionId) } }
         h?.stop()
     }
 
@@ -199,7 +218,7 @@ final class PairingController: NSObject, @unchecked Sendable {
     /// the slot); that session stops itself (Session re-checks `window.holds`).
     func holding(sessionId: Int, label: String, stop: @escaping () -> Void) {
         lock.lock(); defer { lock.unlock() }
-        guard !replacedSessions.contains(sessionId) else { return }
+        guard !window.wasReplaced(sessionId) else { return }
         holder = (sessionId, label, stop)
     }
 
@@ -222,13 +241,19 @@ final class PairingController: NSObject, @unchecked Sendable {
     func ask(_ p: PendingPairing) {
         lock.lock()
         // A replaced session must not take the retry's prompt (see `holding`).
-        guard !replacedSessions.contains(p.sessionId) else { lock.unlock(); return }
+        guard !window.wasReplaced(p.sessionId) else { lock.unlock(); return }
         pending = p
         lock.unlock()
         HostStatus.shared.update { $0.pairingWith = p.viewerName }
         broadcast("code \(String(format: "%06u", p.code)) \(p.viewerFingerprint.replacingOccurrences(of: " ", with: "")) \(p.viewerName)")
         guard showAlerts else { return }
-        DispatchQueue.main.async { self.showAlert(p) }
+        DispatchQueue.main.async {
+            // Still the pending pairing? A retry (or an answer, or the session ending) may have
+            // come in between: an older session's queued alert must not replace the retry's.
+            self.lock.lock(); let current = self.pending?.sessionId == p.sessionId; self.lock.unlock()
+            guard current else { return }
+            self.showAlert(p)
+        }
     }
 
     /// Answer the pending pairing for `sessionId` (if still pending). Returns false if none.
@@ -239,7 +264,7 @@ final class PairingController: NSObject, @unchecked Sendable {
         pending = nil
         lock.unlock()
         log("pairing: Mac user \(ok ? "confirmed" : "declined") the code for “\(p.viewerName)” (\(via))")
-        DispatchQueue.main.async { self.closeAlert() }
+        DispatchQueue.main.async { self.closeAlert(sessionId: p.sessionId) }
         p.answer(ok)
         return true
     }
@@ -261,9 +286,9 @@ final class PairingController: NSObject, @unchecked Sendable {
         let was = pending?.sessionId == sessionId
         if was { pending = nil }
         if holder?.sessionId == sessionId { holder = nil }
-        let quiet = replacedSessions.remove(sessionId) != nil
+        let quiet = window.wasReplaced(sessionId)
         lock.unlock()
-        if was { DispatchQueue.main.async { self.closeAlert() } }
+        if was { DispatchQueue.main.async { self.closeAlert(sessionId: sessionId) } }
         if quiet { return }  // replaced by a retry of the same viewer: that one reports
         HostStatus.shared.update { $0.pairingWith = nil }
         broadcast("done \(result)")
@@ -309,7 +334,7 @@ final class PairingController: NSObject, @unchecked Sendable {
     }
 
     private func showAlert(_ p: PendingPairing) {
-        closeAlert()
+        closeAlert(sessionId: nil)
         let a = Self.makeAlert(name: p.viewerName, fingerprint: p.viewerFingerprint, address: p.address, code: p.code)
         let cancel = a.buttons[Self.cancelIndex], confirm = a.buttons[Self.confirmIndex]
         cancel.target = self; cancel.action = #selector(cancelClicked); cancel.tag = p.sessionId
@@ -323,6 +348,7 @@ final class PairingController: NSObject, @unchecked Sendable {
         // Shown, not focused: no NSApp.activate, no makeKey. The user clicks it to answer.
         w.orderFrontRegardless()
         alert = a
+        alertSessionId = p.sessionId
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak w] e in
             guard let w, e.window === w, e.keyCode == 53 /* Escape */ else { return e }
             self?.answer(false, via: "menu-bar alert (Escape)", sessionId: p.sessionId)
@@ -334,10 +360,14 @@ final class PairingController: NSObject, @unchecked Sendable {
         }
     }
 
-    private func closeAlert() {
+    /// Closes the alert if it asks about `sessionId` (nil: whichever is shown). Main queue. A
+    /// session that ended or was answered never closes a newer session's alert.
+    private func closeAlert(sessionId: Int?) {
+        guard alert != nil, sessionId == nil || sessionId == alertSessionId else { return }
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
         alert?.window.orderOut(nil)
         alert = nil
+        alertSessionId = nil
     }
 
     @objc private func matchClicked(_ b: NSButton) { answer(true, via: "menu-bar alert", sessionId: b.tag) }
@@ -383,7 +413,12 @@ final class PairingController: NSObject, @unchecked Sendable {
             for v in TrustStore.shared.list { c.send("viewer \(v.key) \(v.paired) \(v.name)") }
             c.send("end")
         case "unpair":
-            let gone = TrustStore.shared.remove(matching: parts.count > 1 ? parts[1] : "")
+            let gone: [PairedViewer]
+            do { gone = try TrustStore.shared.remove(matching: parts.count > 1 ? parts[1] : "") } catch {
+                log("pairing: unpair via CLI not saved: \(error)")
+                c.send("error \(HostConfig.notSavedText(error, what: "the change"))")
+                return
+            }
             if gone.isEmpty { c.send("error no paired viewer matches") }
             else {
                 for v in gone { log("pairing: removed viewer “\(v.name)” (\(v.fingerprint)) via CLI") }

@@ -370,8 +370,24 @@ final class Session: @unchecked Sendable {
                 reject(.pairingClosed, charge: false)  // a policy stop, not the viewer's fault (§2.4)
                 return
             }
-            TrustStore.shared.add(name: clientName, key: acc.viewerKey)
-            pc.window.release(id, paired: true)
+            // Take the slot and close the window in one step before pinning: a cancel, a rival or
+            // a retry arriving now finds the window closed instead of racing the pin.
+            guard pc.window.commit(id) else {
+                if pc.window.wasReplaced(id) { pairingStopped(); return }
+                securityLog("session \(id): pairing with “\(clientName)” stopped (pairing window closed, or another device asked to pair); not paired")
+                reject(.pairingClosed, charge: false)
+                return
+            }
+            do {
+                try TrustStore.shared.add(name: clientName, key: acc.viewerKey)
+            } catch {
+                // Not saved = not paired: the viewer would be unknown after a restart. Declined,
+                // not charged (the viewer did nothing wrong); the window stays closed.
+                log("session \(id): pairing with “\(clientName)” not saved: \(error); not paired")
+                HostStatus.shared.note(HostConfig.notSavedText(error, what: "the pairing with “\(clientName)”"), warning: true)
+                reject(.declined, charge: false, result: "failed couldn't save host.json: \(error)")
+                return
+            }
             pc.finished(sessionId: id, result: "paired \(clientName)")
             HostStatus.shared.update { $0.pairingUntil = nil }
             HostStatus.shared.note("Paired “\(clientName)”", warning: false)
@@ -408,11 +424,11 @@ final class Session: @unchecked Sendable {
     }
 
     /// Sends AuthResult(code), closes once it is flushed, and counts the failure (`charge`).
-    private func reject(_ code: AuthCode, charge: Bool = true) {
+    private func reject(_ code: AuthCode, charge: Bool = true, result: String? = nil) {
         let pc = PairingController.shared
         if phase == .pairing {
             pc.window.release(id, paired: false)
-            pc.finished(sessionId: id, result: "failed \(code)")
+            pc.finished(sessionId: id, result: result ?? "failed \(code)")
         }
         if charge { chargeFailure() }
         answered = true

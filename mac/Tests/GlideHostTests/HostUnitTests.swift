@@ -1,6 +1,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import GlideCore
 import Testing
 @testable import glide_host
 
@@ -224,5 +225,39 @@ import Testing
             HostShutdown.prepare(reason: "SIGINT")
             #expect(rec.calls == ["backstop", "socket"])
         }
+    }
+}
+
+// MARK: Trust store persistence (Trust.swift)
+
+@Suite(.serialized) struct TrustStorePersistenceTests {
+    init() {
+        setenv("GLIDE_HOST_CONFIG_DIR", FileManager.default.temporaryDirectory.appendingPathComponent("glide-host-tests-\(getpid())").path, 1)
+        try? FileManager.default.createDirectory(at: HostConfig.dir, withIntermediateDirectories: true)
+    }
+
+    /// A pairing or an unpair that can't be written to host.json changes nothing in memory
+    /// either: the host never reports "paired"/"removed" for a change a restart would undo.
+    @Test func failedSaveChangesNothing() throws {
+        let url = HostConfig.url
+        let saved = try? Data(contentsOf: url)
+        defer {
+            if let saved { try? saved.write(to: url) } else { try? FileManager.default.removeItem(at: url) }
+        }
+        let key = Data(repeating: 7, count: 32)
+        let store = TrustStore()
+        let kept = PairedViewer(name: "kept", key: Data(repeating: 9, count: 32), paired: Date())
+        store.load(HostConfig(pairedViewers: [kept]))
+        try Data("{ not json".utf8).write(to: url)  // unreadable: every save refuses
+        #expect(throws: (any Error).self) { try store.add(name: "new", key: key) }
+        #expect(!store.isPaired(key), "a failed save doesn't pair")
+        #expect(throws: (any Error).self) { try store.remove(matching: "kept") }
+        #expect(store.list == [kept], "a failed save doesn't unpair")
+        try FileManager.default.removeItem(at: url)
+        try store.add(name: "new", key: key)
+        #expect(store.isPaired(key))
+        #expect(HostConfig.load().pairedViewers?.contains { $0.keyData == key } == true, "saved")
+        #expect(try store.remove(matching: key.hex.uppercased().prefix(12).description).count == 1, "key prefixes match case-insensitively")
+        #expect(!store.isPaired(key) && HostConfig.load().pairedViewers?.contains { $0.keyData == key } == false)
     }
 }
