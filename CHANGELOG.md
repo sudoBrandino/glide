@@ -130,8 +130,8 @@ Accessibility once more because the Mac bundle id changed (see Changed).
 - **Audio:** the jitter buffer plays out quiet tails and drains excess delay faster; the Windows
   audio output no longer races mute and format changes.
 - **Mac host:** stopping it with SIGTERM (launchd, `install.sh`, the pkg, Homebrew), the
-  installer's quit or a relaunch now ends managed sessions and sends queued audit events, like
-  menu Quit; tailscale-only mode no longer briefly shows "Tailscale is not running" when LAN mode
+  installer's quit, a relaunch or moving itself to Applications now ends managed sessions, sends
+  queued audit events and restores displays, like menu Quit; tailscale-only mode no longer briefly shows "Tailscale is not running" when LAN mode
   is turned back on.
 - **Pairing:** cancelling a pairing that came in over Tailscale no longer causes a second prompt
   on the fallback address or uses up a rate-limit attempt; a viewer retrying a pairing after a
