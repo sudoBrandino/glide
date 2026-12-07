@@ -165,6 +165,13 @@ final class Session: @unchecked Sendable {
         }
     }
 
+    /// Routine connection lines (failed, closed, ended): before authentication they go through
+    /// the per-address peer budget (`PeerLog.line`), not the security-event budget, so a peer
+    /// opening and dropping connections can't crowd out real security events.
+    private func connectionLog(_ line: String) {
+        if authed { log(line) } else { PeerLog.line(address, line) }
+    }
+
     /// Security-relevant lines before authentication: never crowded out by connection noise.
     private func securityLog(_ line: String) {
         if authed { log(line) } else { PeerLog.event(address, line) }
@@ -176,7 +183,7 @@ final class Session: @unchecked Sendable {
             switch st {
             case .ready:
                 self.runHandshake()
-            case .failed(let e): log("session \(self.id): connection failed: \(e)"); self.end()
+            case .failed(let e): self.connectionLog("session \(self.id): connection failed: \(e)"); self.end()
             case .cancelled: self.end()
             default: break
             }
@@ -187,12 +194,12 @@ final class Session: @unchecked Sendable {
         channel.onClose = { [weak self] err in
             guard let self, !self.ended else { return }
             if let err, !self.authed {
-                log("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
+                self.connectionLog("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
                 if self.phase == .handshake || self.phase == .awaitHello { self.chargeFailure() }
             } else if let err {
                 log("session \(self.id): closed: \(err)")
             } else {
-                log("session \(self.id): peer disconnected")
+                self.connectionLog("session \(self.id): peer disconnected")
             }
             self.end()
         }
@@ -477,7 +484,7 @@ final class Session: @unchecked Sendable {
         }
         clip?.stop()
         f?.stop()
-        HostStatus.shared.fileProgress = nil
+        HostStatus.shared.clearFileProgress(sessionId: id)
         inputQueue.async { self.injector.releaseAll() }
         // Final: also cancels a capture start still in progress, and any later one (captureLoop).
         if let p { Task { await p.shutdown() } }
@@ -485,7 +492,7 @@ final class Session: @unchecked Sendable {
         if authed, let summary = sessionLog.flush(now: ProcessInfo.processInfo.systemUptime, force: true) {
             log("session \(id): " + summary)
         }
-        log("session \(id): ended")
+        connectionLog("session \(id): ended")
         onEnd?(self)
     }
 
@@ -594,7 +601,7 @@ final class Session: @unchecked Sendable {
                     f.onAudit = { sent, count, bytes, names in audit.files(sent: sent, sessionId: g.sessionId, count: count, bytes: bytes, names: names) }
                 }
                 files = f
-                HostStatus.shared.fileProgress = { f.engine.progress }
+                HostStatus.shared.setFileProgress(sessionId: id) { f.engine.progress }
                 HostStatus.shared.files(id: id, filesSend)
             }
             // Size the virtual display for this viewer (pixels and refresh rate; max_fps is the viewer

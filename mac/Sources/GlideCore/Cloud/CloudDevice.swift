@@ -60,8 +60,19 @@ public final class CloudDevice: @unchecked Sendable {
     public let queue = DispatchQueue(label: "glide.cloud.device")
     public let store: EnrollmentStore
     public let audit: AuditReporter
-    public private(set) var status: Status
-    public private(set) var client: CloudClient?
+    /// `status` and `client` are written on `queue` but read from any thread (the host's
+    /// policy and audit lookups, the UI): every access goes through `stateLock`.
+    private let stateLock = NSLock()
+    private var statusValue: Status
+    private var clientValue: CloudClient?
+    public private(set) var status: Status {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return statusValue }
+        set { stateLock.lock(); statusValue = newValue; stateLock.unlock() }
+    }
+    public private(set) var client: CloudClient? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return clientValue }
+        set { stateLock.lock(); clientValue = newValue; stateLock.unlock() }
+    }
 
     public var onStatus: (Status) -> Void = { _ in }
     /// Hub events other than `connected`, `settings` and `revoked` (handled here first).
@@ -91,10 +102,11 @@ public final class CloudDevice: @unchecked Sendable {
         self.transport = transport
         self.wsFactory = wsFactory
         audit = AuditReporter(send: { _ in throw CloudError.invalid("not enrolled") })
-        status = Status(policy: ManagedPolicy(settings: nil, config: config, appVersion: appVersion))
-        status.cloudURL = config.cloudURL
-        status.configProblems = config.problems
-        status.disableLANMode = config.disableLANMode
+        var initial = Status(policy: ManagedPolicy(settings: nil, config: config, appVersion: appVersion))
+        initial.cloudURL = config.cloudURL
+        initial.configProblems = config.problems
+        initial.disableLANMode = config.disableLANMode
+        statusValue = initial
         // The cached settings apply right away (before any network), so `lan_mode: false` holds
         // from launch.
         if let url = config.cloudURL {
@@ -103,7 +115,7 @@ public final class CloudDevice: @unchecked Sendable {
         }
         audit.log = { [weak self] m in self?.log(m) }
         audit.send = { [weak self] b in
-            guard let c = self?.queue.sync(execute: { self?.client }) else { throw CloudError.invalid("not enrolled") }
+            guard let c = self?.client else { throw CloudError.invalid("not enrolled") }
             try await c.audit(b)
         }
     }
