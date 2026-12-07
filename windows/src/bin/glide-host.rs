@@ -6,7 +6,7 @@
 //! running: `pair`, `stop` (close the pairing window), `paired`, `unpair NAME|KEY`, `quit`; while a
 //! pairing is waiting, type the 6-digit code shown on the Mac (or `no`) if no dialog appeared.
 
-use glide::host::auth::{serve, Authed, HostCtx, LocalConfirm, PairRequest};
+use glide::host::auth::{serve_until, Authed, HostCtx, LocalConfirm, PairRequest};
 use glide::host::stream::{run_test_session, SessionSlot};
 use glide::host::trust::{config_dir, load_or_create_identity, HostConfig, TrustStore, CONFIG_FILE, PAIRING_WINDOW};
 use glide::host::{log, DEFAULT_PORT};
@@ -142,6 +142,10 @@ impl LocalConfirm for ConsoleConfirm {
     }
 }
 
+fn join_addrs(a: &[std::net::SocketAddr]) -> String {
+    a.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+}
+
 fn on_off(b: bool) -> &'static str {
     if b {
         "on"
@@ -161,10 +165,44 @@ struct Lan {
     explicit_bind: bool,
     /// The last reason listening could not start (logged once, not every retry).
     last_err: Mutex<Option<String>>,
-    /// Local addresses of the running listeners (empty = not listening).
-    bound: Mutex<Vec<std::net::SocketAddr>>,
+    /// The running listeners (empty = not listening).
+    bound: Mutex<Vec<Listening>>,
     ctx: Arc<HostCtx>,
     on_authed: Arc<dyn Fn(Authed) + Send + Sync>,
+}
+
+/// One running listener: its local address, and the flag that stops its `serve_until` thread.
+struct Listening {
+    addr: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+/// What the minute re-check does with a tailscale-only host that is listening.
+#[derive(Debug, PartialEq)]
+enum TailscaleCheck {
+    /// Still this PC's Tailscale address.
+    Keep,
+    /// The Tailscale address changed: stop the old listener and listen on the new one.
+    Rebind,
+    /// Tailscale stopped (or has no address): stop listening (fail closed), and say why.
+    Stop(String),
+}
+
+/// `bound`: what the listeners are bound to; `want`: `tailscale::host_bind_addrs` now.
+fn tailscale_check(bound: &[std::net::SocketAddr], want: Result<Vec<String>, String>) -> TailscaleCheck {
+    let want = match want {
+        Ok(w) => w,
+        Err(e) => return TailscaleCheck::Stop(e),
+    };
+    let mut want: Vec<std::net::SocketAddr> = want.iter().filter_map(|a| a.parse().ok()).collect();
+    let mut have = bound.to_vec();
+    want.sort();
+    have.sort();
+    if want == have {
+        TailscaleCheck::Keep
+    } else {
+        TailscaleCheck::Rebind
+    }
 }
 
 impl Lan {
@@ -172,14 +210,18 @@ impl Lan {
     /// listens on, or why nothing is listening (never Ok with nothing bound). The lock is held
     /// throughout, so concurrent calls can't both bind.
     fn start(&self) -> Result<Vec<String>, String> {
-        let mut bound = self.bound.lock().unwrap();
-        if !bound.is_empty() {
-            return Ok(Vec::new());
-        }
         let addrs = match self.tailscale_only {
             Some(port) => glide::tailscale::host_bind_addrs(&glide::tailscale::probe(), port)?,
             None => self.addrs.clone(),
         };
+        self.start_on(addrs)
+    }
+
+    fn start_on(&self, addrs: Vec<String>) -> Result<Vec<String>, String> {
+        let mut bound = self.bound.lock().unwrap();
+        if !bound.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut listeners = Vec::new();
         let mut names = Vec::new();
         for a in &addrs {
@@ -197,12 +239,16 @@ impl Lan {
             return Err(format!("not listening: could not bind {}", addrs.join(", ")));
         }
         for l in listeners {
-            if let Ok(a) = l.local_addr() {
-                bound.push(a);
+            let stop = Arc::new(AtomicBool::new(false));
+            if let Ok(addr) = l.local_addr() {
+                bound.push(Listening { addr, stop: stop.clone() });
             }
+            // A tailscale-only listener polls its stop flag: its address can vanish, and then
+            // nothing could wake a blocked accept() (`serve_until`).
+            let poll = self.tailscale_only.is_some().then_some(stop.clone());
             let (ctx, on_authed) = (self.ctx.clone(), self.on_authed.clone());
             std::thread::spawn(move || {
-                if let Err(e) = serve(l, ctx, on_authed) {
+                if let Err(e) = serve_until(l, ctx, on_authed, poll) {
                     log(&format!("listener stopped: {e}"));
                 }
             });
@@ -210,10 +256,22 @@ impl Lan {
         Ok(names)
     }
 
-    /// Stops listening: `serve` returns at its next accept once LAN mode is off, so wake it.
+    /// What the listeners are bound to now (empty = not listening).
+    fn listening(&self) -> Vec<std::net::SocketAddr> {
+        self.bound.lock().unwrap().iter().map(|l| l.addr).collect()
+    }
+
+    /// Stops listening. Each `serve_until` returns at its next accept once its stop flag is set:
+    /// a polling (tailscale-only) listener sees it within `LISTENER_POLL`; a blocking one is woken
+    /// by connecting to it.
     fn stop(&self) {
         let bound: Vec<_> = self.bound.lock().unwrap().drain(..).collect();
-        for mut a in bound {
+        for l in bound {
+            l.stop.store(true, Ordering::SeqCst);
+            if self.tailscale_only.is_some() {
+                continue;
+            }
+            let mut a = l.addr;
             if a.ip().is_unspecified() {
                 a.set_ip(if a.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
             }
@@ -221,9 +279,37 @@ impl Lan {
         }
     }
 
+    /// Tailscale-only and listening: follow this PC's Tailscale address (it can change, e.g.
+    /// after the node is re-added to the tailnet), and stop listening when Tailscale stops.
+    fn recheck_tailscale(&self) {
+        let Some(port) = self.tailscale_only else { return };
+        let have = self.listening();
+        if have.is_empty() {
+            return;
+        }
+        let want = glide::tailscale::host_bind_addrs(&glide::tailscale::probe(), port);
+        match tailscale_check(&have, want.clone()) {
+            TailscaleCheck::Keep => {}
+            TailscaleCheck::Rebind => {
+                let want = want.unwrap_or_default();
+                log(&format!("this PC's Tailscale address changed: listening on {} instead of {}", want.join(", "), join_addrs(&have)));
+                self.stop();
+                if let Err(e) = self.start_on(want) {
+                    self.note_err(format!("{e}; retrying every minute"));
+                }
+            }
+            TailscaleCheck::Stop(e) => {
+                self.stop();
+                log(&format!("stopped listening on {}", join_addrs(&have)));
+                self.note_err(format!("{e}; retrying every minute"));
+            }
+        }
+    }
+
     /// Listen exactly while LAN mode is allowed.
     fn sync(&self) {
         if self.ctx.lan_allowed() {
+            self.recheck_tailscale();
             match self.start() {
                 Ok(n) if !n.is_empty() => {
                     *self.last_err.lock().unwrap() = None;
@@ -672,7 +758,8 @@ fn main() -> ExitCode {
         log(&format!("glide-host {} “{host_name}” (key {fp}): LAN connections are off; managed sessions only", env!("CARGO_PKG_VERSION")));
     }
     if tailscale_only {
-        // Tailscale may start (or come back) after Glide Host: keep trying to listen on it.
+        // Tailscale may start (or come back) after Glide Host: keep trying to listen on it, and
+        // follow its address when it changes (Lan::recheck_tailscale).
         let lan = lan.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(60));
@@ -825,6 +912,20 @@ mod tests {
         assert!(p(&["--port", "x"]).is_err());
         assert!(p(&["--bogus"]).is_err());
         assert_eq!(p(&["--help"]), Err(String::new()));
+    }
+
+    #[test]
+    fn tailscale_only_follows_the_address() {
+        let a = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let v4 = [a("100.64.1.2:7421")];
+        assert_eq!(tailscale_check(&v4, Ok(vec!["100.64.1.2:7421".into()])), TailscaleCheck::Keep);
+        // The tailnet gave this PC a new address: rebind (the old listener is stopped first).
+        assert_eq!(tailscale_check(&v4, Ok(vec!["100.64.9.9:7421".into()])), TailscaleCheck::Rebind);
+        assert_eq!(tailscale_check(&v4, Ok(vec!["[fd7a:115c:a1e0::1]:7421".into()])), TailscaleCheck::Rebind);
+        let v6 = [a("[fd7a:115c:a1e0::1]:7421")];
+        assert_eq!(tailscale_check(&v6, Ok(vec!["[fd7a:115c:a1e0::1]:7421".into()])), TailscaleCheck::Keep);
+        // Tailscale stopped: fail closed.
+        assert_eq!(tailscale_check(&v4, Err("Tailscale is stopped".into())), TailscaleCheck::Stop("Tailscale is stopped".into()));
     }
 
     #[test]

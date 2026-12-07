@@ -101,6 +101,6 @@ Tailscale establishes a direct encrypted WireGuard peer-to-peer path whenever NA
 ## Troubleshooting
 
 - **Tailscale not detected:** Verify `tailscale status --json` works in a terminal. The apps only use Tailscale from its standard install location (see the table above); a Homebrew or other install is seen by `--tailscale` listings but not by the apps in release builds.
-- **`--tailscale-only` host not listening:** Tailscale must be running and signed in (fail-closed by design). `glide-host.exe` logs the reason and tries again every minute; Glide Host on the Mac shows the reason in its menu and starts listening once Tailscale is up.
+- **`--tailscale-only` host not listening:** Tailscale must be running and signed in (fail-closed by design). `glide-host.exe` logs the reason and tries again every minute (the same check follows a changed Tailscale address, and stops listening when Tailscale stops); Glide Host on the Mac shows the reason in its menu and starts listening once Tailscale is up.
 - **Connecting shows `relay (…)` instead of `direct`:** Check `tailscale ping <peer>` and ensure UDP port 41641 (or UPnP/NAT-PMP) is permitted between networks for direct WireGuard paths.
 - **Windows Firewall:** If the Mac host reverse-dials the Windows viewer over Tailscale, make sure Windows Firewall allows `glide-client.exe` on port 7420 (or `glide-host.exe` on port 7421) on the Tailscale network profile.

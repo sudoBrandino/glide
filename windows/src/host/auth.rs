@@ -782,14 +782,45 @@ fn log_event(ctx: &HostCtx, peer: IpAddr, line: &str) {
 /// time, `MAX_PREAUTH_PER_ADDRESS` per address); each authenticated viewer goes to `on_authed` on
 /// its connection's thread. A rate-limited address is answered status 3 without taking a slot.
 pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Authed) + Send + Sync>) -> std::io::Result<()> {
+    serve_until(listener, ctx, on_authed, None)
+}
+
+/// How often a `serve_until` listener with a stop flag looks at it while no connection comes.
+pub const LISTENER_POLL: Duration = Duration::from_millis(200);
+
+/// `serve`, until `stop` is set (then it returns and the listener closes). With a stop flag the
+/// listener polls (non-blocking accept, every `LISTENER_POLL`): a listener bound to an address
+/// that went away (a Tailscale IP that changed) can't be woken by connecting to it, and on Windows
+/// closing a socket from another thread doesn't wake a blocked accept() either.
+pub fn serve_until(
+    listener: TcpListener,
+    ctx: Arc<HostCtx>,
+    on_authed: Arc<dyn Fn(Authed) + Send + Sync>,
+    stop: Option<Arc<AtomicBool>>,
+) -> std::io::Result<()> {
     let slots = Arc::new(Mutex::new(Slots::default()));
     let refusing = Arc::new(AtomicUsize::new(0));
     let mut errors = AcceptErrors::default();
+    let stopped = || stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst));
+    if stop.is_some() {
+        listener.set_nonblocking(true)?;
+    }
     loop {
+        if stopped() {
+            return Ok(());
+        }
         let (stream, addr) = match listener.accept() {
             Ok(x) => {
                 errors.ok();
+                // An accepted socket inherits the listener's non-blocking mode on Windows.
+                if stop.is_some() {
+                    x.0.set_nonblocking(false)?;
+                }
                 x
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(LISTENER_POLL);
+                continue;
             }
             Err(e) => {
                 let (line, pause) = errors.failed(&e.to_string(), Instant::now());
@@ -800,6 +831,10 @@ pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Aut
                 continue;
             }
         };
+        if stopped() {
+            drop(stream);
+            return Ok(());
+        }
         if !ctx.lan_allowed() {
             // LAN mode turned off (managed mode): stop listening. The caller woke us up.
             drop(stream);
@@ -893,6 +928,27 @@ impl AcceptErrors {
 mod tests {
     use super::*;
     use crate::host::trust::HostConfig;
+
+    #[test]
+    fn a_polling_listener_stops_on_its_flag_without_a_connection() {
+        // Nothing ever connects (as when its address went away): the stop flag alone ends it.
+        let (c, _) = ctx(Some(true));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let h = thread::spawn(move || serve_until(l, c, Arc::new(|_| {}), Some(s2)));
+        thread::sleep(LISTENER_POLL);
+        stop.store(true, Ordering::SeqCst);
+        let t = Instant::now();
+        while !h.is_finished() && t.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(h.is_finished(), "serve_until didn't return");
+        assert!(h.join().unwrap().is_ok());
+        // The listener was closed: its port is free again.
+        assert!(TcpListener::bind(addr).is_ok());
+    }
 
     #[test]
     fn accept_errors_are_rate_limited_and_back_off() {
