@@ -1849,6 +1849,62 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Junction-folder names at every depth (not just the top two), lowercase CLSIDs, near-misses
+    /// that must keep their names, `.pif` inside a folder, and a junction top folder's
+    /// "(incomplete)" name both while it fills and after an abort: it never appears under its
+    /// active name.
+    #[test]
+    fn inert_names_hold_at_every_depth_and_while_incomplete() {
+        let j = "{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        let lower = "{20d04fe0-3aea-1069-a2d8-08002b30309d}";
+        assert_eq!(inert_dir_name(&format!("x.{lower}")), format!("x.{lower}_"), "CLSIDs are case-insensitive");
+        assert_eq!(inert_name(&format!("x.{lower}")), format!("x.{lower}.txt"));
+        for near in ["x.{20D04FE0-3AEA-1069-A2D8-08002B30309}", "x.{20D04FE0-3AEA-1069-A2D8-08002B30309DD}",
+                     "x.{20D04FE0X3AEA-1069-A2D8-08002B30309D}", "x.{20D04FE0-3AEA-1069-A2D8-08002B30309G}",
+                     "x.20D04FE0-3AEA-1069-A2D8-08002B30309D}", &format!("x{j}")] {
+            assert_eq!(inert_dir_name(near), near, "{near}");
+            assert_eq!(inert_name(near), near, "{near}");
+        }
+        let root = tmpdir("inert-deep");
+        let files = vec![entry(&format!("T.{j}/a/S.{lower}/U.{j}/f.pif"), 1), entry(&format!("T.{j}/b/old.Pif"), 1), entry(&format!("T.{j}/z"), 1)];
+        let rel = validate_offer(1, 3, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"a").unwrap();
+        let top_live = root.join(format!("T.{j}_ (incomplete)"));
+        assert_eq!(inc.end(0, &sha(b"a")).unwrap(),
+                   top_live.join("a").join(format!("S.{lower}_")).join(format!("U.{j}_")).join("f.pif.txt"));
+        inc.chunk(1, 0, b"b").unwrap();
+        assert_eq!(inc.end(1, &sha(b"b")).unwrap(), top_live.join("b").join("old.Pif.txt"));
+        inc.chunk(2, 0, b"c").unwrap();
+        inc.abort(); // cut off during the last file
+        assert_eq!(inc.saved, vec![top_live.clone()]);
+        assert!(top_live.join("b").join("old.Pif.txt").is_file());
+        for n in walk_names(&root) {
+            assert!(!n.rsplit_once('.').is_some_and(|(_, e)| clsid_extension(e)) && !n.to_ascii_lowercase().ends_with(".pif"), "an active name was left on disk: {n}");
+        }
+        drop(inc);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A renamed inert file still never replaces anything: "a.url" arriving next to an existing
+    /// "a.url.txt" is saved under a numbered name, and the existing file is untouched.
+    #[test]
+    fn inert_names_never_overwrite() {
+        let root = tmpdir("inert-collide");
+        fs::write(root.join("a.url.txt"), b"mine").unwrap();
+        let files = vec![entry("a.url", 1)];
+        let rel = validate_offer(1, 1, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"x").unwrap();
+        let saved = inc.end(0, &sha(b"x")).unwrap();
+        assert_ne!(saved, root.join("a.url.txt"));
+        assert!(saved.file_name().unwrap().to_string_lossy().ends_with(".txt"), "{saved:?} stays inert");
+        assert!(!saved.to_string_lossy().to_ascii_lowercase().ends_with(".url"));
+        assert_eq!(fs::read(root.join("a.url.txt")).unwrap(), b"mine");
+        drop(inc);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn folders_are_incomplete_until_their_last_file() {
         let root = tmpdir("incomplete-live");
