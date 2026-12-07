@@ -438,7 +438,7 @@ final class Server: @unchecked Sendable {
     func refreshTailscale() {
         tailscaleQueue.async { [self] in
             let probe: TailscaleProbe? = isLANAllowed ? Tailscale.probe() : nil
-            setTailscaleStatus(probe?.status)
+            setTailscaleStatus(probe?.status, probed: probe != nil)
             let line: String?
             switch probe {
             case let .running(st)?:
@@ -454,16 +454,19 @@ final class Server: @unchecked Sendable {
         }
     }
 
-    func setTailscaleStatus(_ st: TailscaleStatus?) {
+    /// `probed`: `st` is the answer of a probe (false: cleared because LAN mode is off). A cleared
+    /// status leaves the listener alone and makes tailscale-only listening wait for the next real
+    /// probe, so LAN mode coming back doesn't briefly report "Tailscale is not running".
+    func setTailscaleStatus(_ st: TailscaleStatus?, probed: Bool) {
         lock.lock()
         tailscaleStatus = st
-        tailscaleProbed = true
+        tailscaleProbed = probed
         let bindOnly = settingsValue.tailscaleBindOnly
         let manage = bindOnly && wantsListen && lanAllowed
         let want = Self.bindIP(st), have = listenerBindIP, listening = listener != nil
         lock.unlock()
         HostStatus.shared.update { $0.tailscale = st; $0.tailscaleOnly = bindOnly }
-        guard manage, !listening || want != have else { return }
+        guard probed, manage, !listening || want != have else { return }
         if listening {
             log(want == nil ? "server: Tailscale is gone; not listening (tailscale-only)" : "server: Tailscale address changed to \(want!)")
             stopListening()
@@ -975,7 +978,7 @@ final class Server: @unchecked Sendable {
             dialTarget = nil
             lock.unlock()
             HostStatus.shared.update { $0.dialTarget = nil; $0.dialDetail = nil; $0.listenPort = nil }
-            setTailscaleStatus(nil)
+            setTailscaleStatus(nil, probed: false)
             if PairingController.shared.window.isOpen() { PairingController.shared.cancelWindow(source: "LAN mode turned off") }
             for s in sessions.all where s.relaySessionId == nil {
                 log("server: ending LAN session \(s.id) (LAN mode turned off)")
