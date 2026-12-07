@@ -519,8 +519,8 @@ tested on real hardware: rotated monitors, every vendor's encoder MFT.
 Organizations deploy both programs with Group Policy or Intune and point them at their Glide Cloud
 tenant (`../docs/ENTERPRISE.md`). The policy is read at start from `HKLM\SOFTWARE\Policies\Glide`, then
 `HKCU\SOFTWARE\Policies\Glide`: `CloudURL` (REG_SZ, an origin `https://host[:port]` with no path, query
-or fragment; plain `http://` only to a loopback IP address; anything else is a configuration error and
-the program runs unmanaged), `EnrollmentToken` (REG_SZ), `DeviceName` (REG_SZ), `Tags` (REG_MULTI_SZ), `DisableLANMode`
+or fragment; plain `http://` only to a loopback IP address; anything else is a configuration error: the
+program doesn't enroll and keeps LAN mode off, so a typo can't turn LAN mode back on), `EnrollmentToken` (REG_SZ), `DeviceName` (REG_SZ), `Tags` (REG_MULTI_SZ), `DisableLANMode`
 (REG_DWORD). The enrollment values come as one set from the first key that has a `CloudURL` (machine
 policy wins, nothing is mixed between the two); `DisableLANMode` applies if either key sets it.
 
