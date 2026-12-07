@@ -319,6 +319,10 @@ struct WindowState {
     replacements: u32,
     /// Failed pairings since the window was opened.
     failures: u32,
+    /// Granted claims so far (never reset): each claim gets the next number, so a newer pairing
+    /// (a retry replacing an older one) always has a larger `claim_seq`.
+    claims: u64,
+    holder_seq: u64,
 }
 
 impl WindowState {
@@ -379,11 +383,34 @@ impl PairingWindow {
             g.replaced.push_back(h);
             claim = Claim::Replaced;
         }
+        g.claims += 1;
         g.holder = Some(id);
+        g.holder_seq = g.claims;
         g.holder_generation = g.generation;
         g.holder_label = label.to_string();
         g.holder_key = key.copied();
         (claim, None)
+    }
+    /// The claim number of connection `id`'s pairing (larger = newer), if it still holds the slot.
+    /// Lets the confirmation prompt tell a newer pairing from a delayed older one.
+    pub fn claim_seq(&self, id: u64) -> Option<u64> {
+        let g = self.inner.lock().unwrap();
+        (g.holder == Some(id) && g.holder_generation == g.generation).then_some(g.holder_seq)
+    }
+    /// Connection `id` is about to pin its viewer key: atomically checks that it still holds the
+    /// slot of the opening it claimed (as `holds`) and, if so, gives up the slot and closes the
+    /// window, under one lock. A cancel, a rival or a retry arriving afterwards finds the window
+    /// closed instead of racing the pin. False = the slot was lost; pin nothing. The window stays
+    /// closed even if saving the key then fails (the user opens pairing again).
+    pub fn commit(&self, id: u64) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.holder != Some(id) || g.holder_generation != g.generation {
+            return false;
+        }
+        g.holder = None;
+        g.holder_key = None;
+        g.shut();
+        true
     }
     /// Connection `id` lost the slot to a newer connection of the same viewer (`Claim::Replaced`).
     pub fn was_replaced(&self, id: u64) -> bool {
@@ -725,6 +752,70 @@ mod tests {
         }
         assert_eq!(w.claim_as(99, Some(&[1; 32]), "“Laptop”", t0).0, Claim::Busy);
         assert!(!w.is_open(t0));
+    }
+
+    #[test]
+    fn commit_checks_and_closes_in_one_step() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        let k1 = [1u8; 32];
+        assert_eq!(w.claim_as(1, Some(&k1), "a", t0).0, Claim::Granted);
+        assert!(!w.commit(2), "a non-holder can't commit");
+        assert!(w.commit(1) && !w.is_open(t0) && !w.holds(1), "the holder commits; the window closes");
+        assert!(!w.commit(1), "only once");
+        assert_eq!(w.claim_as(2, Some(&k1), "a", t0).0, Claim::Closed, "a retry after the commit finds the window closed");
+        assert_eq!(w.claim_as(3, Some(&[2; 32]), "b", t0).0, Claim::Closed, "so does a rival");
+        // A failed save after the commit: the slot guard's release doesn't re-open anything.
+        assert!(!w.release(1, false));
+        assert!(!w.is_open(t0));
+        // Cancelled, replaced or contested pairings can't commit.
+        w.open(t0, PAIRING_WINDOW);
+        w.claim_as(5, Some(&k1), "a", t0);
+        w.close();
+        assert!(!w.commit(5));
+        w.open(t0, PAIRING_WINDOW);
+        w.claim_as(6, Some(&k1), "a", t0);
+        assert_eq!(w.claim_as(7, Some(&k1), "a", t0).0, Claim::Replaced);
+        assert!(!w.commit(6) && w.commit(7));
+        w.open(t0, PAIRING_WINDOW);
+        w.claim_as(8, Some(&k1), "a", t0);
+        assert_eq!(w.claim_as(9, Some(&[2; 32]), "b", t0).0, Claim::Busy);
+        assert!(!w.commit(8) && !w.commit(9));
+    }
+
+    #[test]
+    fn commit_racing_close_is_atomic() {
+        for _ in 0..200 {
+            let w = std::sync::Arc::new(PairingWindow::default());
+            let t0 = Instant::now();
+            w.open(t0, PAIRING_WINDOW);
+            w.claim_as(1, Some(&[1; 32]), "a", t0);
+            let w2 = w.clone();
+            let closer = std::thread::spawn(move || w2.close());
+            let committed = w.commit(1);
+            closer.join().unwrap();
+            assert!(!(committed && w.holds(1)));
+            assert!(!w.commit(1) && !w.is_open(t0));
+        }
+    }
+
+    #[test]
+    fn claim_seq_orders_retries() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        w.claim_as(1, Some(&[1; 32]), "a", t0);
+        let s1 = w.claim_seq(1).unwrap();
+        w.claim_as(2, Some(&[1; 32]), "a", t0);
+        let s2 = w.claim_seq(2).unwrap();
+        assert!(s2 > s1, "a retry has a larger claim number");
+        assert_eq!(w.claim_seq(1), None, "the replaced claim no longer holds");
+        w.close();
+        assert_eq!(w.claim_seq(2), None);
+        w.open(t0, PAIRING_WINDOW);
+        w.claim_as(3, None, "c", t0);
+        assert!(w.claim_seq(3).unwrap() > s2, "never reset by re-opening");
     }
 
     #[test]
