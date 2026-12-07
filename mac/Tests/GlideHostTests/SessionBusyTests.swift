@@ -63,6 +63,8 @@ import Testing
         var received: [HostMessage] = []
         var undecodable = 0
         var closed = false
+        /// The connection failed (reset) rather than closing cleanly; see `onlyAuthResult`.
+        var reset = false
     }
 
     /// Connects as `identity`, pinned to the host key (no pairing request); right after the
@@ -93,7 +95,11 @@ import Testing
                         done.signal()
                     }
                 }
-            case .failed, .cancelled: done.signal()
+            // The host closing with our pipelined messages unread can reset the connection: it
+            // may then fail before the channel's onClose runs. That is still the host closing
+            // (our own cancel comes only after the wait below).
+            case .failed: run.with { $0.closed = true; $0.reset = true }; done.signal()
+            case .cancelled: done.signal()
             default: break
             }
         }
@@ -115,7 +121,12 @@ import Testing
                                                                         paired: Date(timeIntervalSince1970: 1_700_000_000))]))
     }
 
+    /// Exactly AuthResult(code), or nothing at all when the connection was reset. The Mac host
+    /// closes right after a refusal is flushed (no half-close and drain, unlike the Windows
+    /// host's close_gracefully), so our pipelined messages arriving after that make it send a
+    /// reset, and on loopback the reset can beat our read of the AuthResult. Never anything else.
     static func onlyAuthResult(_ r: ViewerRun, _ code: AuthCode) -> Bool {
+        if r.received.isEmpty, r.undecodable == 0, r.reset { return true }
         guard r.received.count == 1, r.undecodable == 0, case let .authResult(c) = r.received[0] else { return false }
         return c == code
     }
