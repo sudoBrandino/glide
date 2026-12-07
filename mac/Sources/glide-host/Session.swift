@@ -307,6 +307,9 @@ final class Session: @unchecked Sendable {
             pc.ask(PendingPairing(sessionId: id, viewerName: name, viewerFingerprint: fp, address: address, code: code) { [weak self] ok in
                 self?.channel.queue.async { self?.vote.local = ok; self?.evaluateVote() }
             })
+            // The slot may have gone between the claim and `holding` (a retry of the same viewer
+            // took it, or the window closed): then nothing would stop this pairing, so stop now.
+            if !pc.window.holds(id) { pairingStopped() }
         case let .reject(code) where relaySessionId != nil:
             securityLog("session \(id): managed session \(relaySessionId ?? ""): viewer “\(name)” (\(fp)) is not the one the cloud granted (\(code)); closing")
             reportManagedError("handshake_failed", "the viewer's key is not the one the cloud granted (\(code))")
