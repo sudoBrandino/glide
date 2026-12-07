@@ -128,8 +128,7 @@ enum Instance {
         if launchdLabel == nil {
             spawnDetached("/bin/sh", ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n \"$0\"", bundlePath])
         }
-        restoreDisplaysBeforeExit(reason: reason)
-        exit(0)
+        shutdown(reason: reason)
     }
 
     static func spawnDetached(_ tool: String, _ args: [String]) {
@@ -541,10 +540,7 @@ enum Instance {
             spawnDetached("/bin/sh", ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n \"$0\"", dest.path])
         }
         removeAgents(thenRemove)
-        if isHost {
-            let stop = { unlink(PairingController.socketPath); restoreDisplaysBeforeExit(reason: "moved to \(dest.path)") }
-            if Thread.isMainThread { stop() } else { DispatchQueue.main.sync(execute: stop) }
-        }
+        if isHost { shutdown(reason: "moved to \(dest.path)") }  // on the main thread (HostShutdown.prepare)
         exit(0)
     }
 

@@ -335,6 +335,7 @@ guard args.isEmpty else { print("unknown arguments: \(args)"); usage() }
 /// alerts; an authenticated viewer gets a ServerHello and nothing else.
 let hostTestMode = ProcessInfo.processInfo.environment["GLIDE_HOST_TEST_MODE"] == "1"
 if hostTestMode { log("TEST MODE: protocol only (no capture, no display changes, no UI)") }
+HostShutdown.testMode = hostTestMode
 
 // One host per user (Instance.swift). Only for the app bundle: a bare binary from `swift build`
 // or a test instance with its own config folder keeps the old behaviour.
@@ -1146,9 +1147,7 @@ func showSettings() {
 pairing.instanceCommand = { line in
     Instance.handle(line, showSetup: showSetup, quit: { reason in
         log("instance: \(reason)")
-        unlink(PairingController.socketPath)
-        restoreDisplaysBeforeExit(reason: reason)
-        exit(0)
+        shutdown(reason: reason)
     })
 }
 /// Reopening the running app (Finder, Dock, `open`) shows the setup window.
@@ -1162,11 +1161,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// and the new copy not yet in place.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
-        unlink(PairingController.socketPath)
-        if !hostTestMode { restoreDisplaysBeforeExit(reason: "application quit") }
-        // Cmd-Q, logout, shutdown: end a managed session at the cloud and send queued audit
-        // events (at most 2 s), like menu Quit.
-        if !hostTestMode { ManagedHost.shared.prepareToExit() }
+        // Cmd-Q, logout, shutdown: the same steps as every exit (Shutdown.swift); AppKit exits.
+        HostShutdown.prepare(reason: "application quit")
         return .terminateNow
     }
 }
@@ -1194,21 +1190,21 @@ if !hostTestMode { DispatchQueue.main.async { Instance.reviveLoginItemIfNeeded()
 if let target = config.launchDialTarget(cli: cliConnect) { server.setDialTarget(target) }
 else if let saved = config.connect { log("dialer: not dialing \(saved) at launch (connectAtLaunch is off); menu bar → Connect to PC, or Settings → Connection, dials it") }
 if !hostTestMode { managed.start(server: server) }
-// Graceful signals (including SIGTERM from launchd): give the Mac its display arrangement back,
-// remove the virtual display and restore the monitor's own mode before exiting (a mirror set whose
-// master vanishes is dissolved by macOS, which can leave the monitor in another mode). Handled on
-// the main queue, where the display state lives; the restore waits up to 1.5 s for the monitor to
-// settle after the mirror ends. A wedged main queue still exits after 10 s (launchd's ExitTimeOut,
-// after which it sends SIGKILL, is 20 s).
-let exitBackstop: TimeInterval = 10
+// Graceful signals (SIGTERM from launchd, install.sh, the pkg, Homebrew): the usual exit steps
+// (Shutdown.swift: control socket, displays back, managed sessions ended and audit sent). A mirror
+// set whose master vanishes is dissolved by macOS, which can leave the monitor in another mode, so
+// the displays are restored first. Handled on the main queue, where the display state lives. A
+// wedged main queue still exits after 10 s (launchd's ExitTimeOut, after which it sends SIGKILL,
+// is 20 s). While this host is installing itself (Instance.finishInstall) the install exits
+// through `shutdown` on its own; the signal only arms the backstop.
+let exitBackstop = HostShutdown.backstop
 var signalSources: [DispatchSourceSignal] = []
 for (sig, name) in [(SIGINT, "SIGINT"), (SIGTERM, "SIGTERM"), (SIGHUP, "SIGHUP"), (SIGQUIT, "SIGQUIT")] {
     signal(sig, SIG_IGN)
     let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
     src.setEventHandler {
-        unlink(PairingController.socketPath)
-        if !hostTestMode { restoreDisplaysBeforeExit(reason: name) }
-        exit(0)
+        if Instance.installing.isSet { log("\(name): installing; exiting once the install is done"); return }
+        shutdown(reason: name)
     }
     src.resume()
     signalSources.append(src)
