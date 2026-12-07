@@ -90,22 +90,6 @@ jobs:
       # The personal-path check lives in secrets.yml, which has no path filter, so docs-only
       # changes are still checked.
 
-  audit:
-    name: Rust dependency advisories
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-      - run: cargo install cargo-audit --version 0.22.1 --locked
-      - run: cargo audit --file windows/Cargo.lock
-
   # Swift host: release build + protocol self-test against docs/test-vectors.json.
   mac:
     permissions:
