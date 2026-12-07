@@ -303,14 +303,44 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         else { $Config | Add-Member -NotePropertyName $Name -NotePropertyValue $Value }
     }
 
+    # The viewer's lock: config.lock next to config.json, locked (whole file, exclusive) while a
+    # viewer reads or writes config.json (windows/src/config.rs, lock_config). Waits up to 10 s.
+    function Lock-ViewerConfig {
+        $path = Join-Path $ConfigDir 'config.lock'
+        $deadline = (Get-Date).AddSeconds(10)
+        while ($true) {
+            $fs = $null
+            try {
+                $fs = [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+                $fs.Lock(0, [long]::MaxValue)
+                return $fs
+            } catch [IO.IOException] {
+                if ($fs) { $fs.Dispose() }
+                if ((Get-Date) -gt $deadline) { throw }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    }
+
     # UTF-8 without a byte order mark (the viewer's JSON parser rejects one), written to a temp
-    # file and renamed over the old one.
+    # file and renamed over the old one, holding the viewer's lock (a running viewer then never
+    # reads a file mid-replace or renames its own save over this one at the same moment). The
+    # lock is not held while the questions are asked, so the viewer stays usable meanwhile.
     function Save-ViewerConfig($Config) {
         [void][IO.Directory]::CreateDirectory($ConfigDir)
         $json = ConvertTo-Json -InputObject $Config -Depth 32
-        $tmpFile = "$ConfigFile.tmp"
-        [IO.File]::WriteAllText($tmpFile, $json + "`n", (New-Object Text.UTF8Encoding $false))
-        Move-Item -LiteralPath $tmpFile -Destination $ConfigFile -Force
+        $lock = $null
+        try { $lock = Lock-ViewerConfig } catch { Warn "could not lock config.lock ($($_.Exception.Message)); saving config.json anyway" }
+        try {
+            $tmpFile = "$ConfigFile.tmp"
+            [IO.File]::WriteAllText($tmpFile, $json + "`n", (New-Object Text.UTF8Encoding $false))
+            Move-Item -LiteralPath $tmpFile -Destination $ConfigFile -Force
+        } finally {
+            if ($lock) {
+                try { $lock.Unlock(0, [long]::MaxValue) } catch { }
+                $lock.Dispose()
+            }
+        }
     }
 
     # Inbound firewall rules for glide-client.exe and glide-host.exe, at any path, from every
