@@ -58,9 +58,11 @@ NVIDIA-GPU Windows PC). It works well there and has had little testing elsewhere
   segments is enough.
 - The wire protocol is at version 2 and may still change in incompatible ways. Both sides detect a
   version mismatch and say so.
-- Releases are on the [Releases page](https://github.com/sudoBrandino/glide/releases): a Mac app
-  signed ad hoc (not notarized) and an unsigned viewer exe. See [`docs/INSTALL.md`](docs/INSTALL.md)
-  to install them, or build both yourself as described below.
+- Releases are on the [Releases page](https://github.com/sudoBrandino/glide/releases). Production
+  releases have a notarized, Developer ID-signed Mac app and code-signed Windows files; until the
+  project's signing accounts are in place, a release may instead be self-signed (Mac) and unsigned
+  (Windows), and says so at the top of its notes. See [`docs/INSTALL.md`](docs/INSTALL.md) to
+  install them, or build both yourself as described below.
 
 See the feature table below and [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is planned.
 
