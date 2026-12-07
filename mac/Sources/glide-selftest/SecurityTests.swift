@@ -269,6 +269,11 @@ func pairingLogicTests() {
     for i in 1...(2 * HandshakeBackoff.prefixDistinctFailures) { b.failed("fe80::\(String(i, radix: 16))%en0", now: t0) }
     check(b.blocked("fe80::abcd%en0", now: t0) == nil && b.blocked("fe80::1%en0", now: t0) != nil, "backoff: link-local is limited per address only")
     b.reset()
+    for i in 1...(2 * HandshakeBackoff.prefixDistinctFailures) { b.failed("fd7a:115c:a1e0::\(String(i, radix: 16))", now: t0) }
+    check(b.blocked("fd7a:115c:a1e0::abcd", now: t0) == nil && b.blocked("fd7a:115c:a1e0::1", now: t0) != nil,
+          "backoff: Tailscale IPv6 (fd7a:115c:a1e0::/48) is limited per address only")
+    check(HandshakeBackoff.key("fd7a:115c:a1e0::1234") == "fd7a:115c:a1e0::1234" && HandshakeBackoff.key("fd7a:115c:a1e1::1") == "fd7a:115c:a1e1::/64",
+          "backoff key: Tailscale IPv6 per address (slots too); outside the /48 a normal /64")
     check(HandshakeBackoff.key("fe80::1%en0") == "fe80::1" && HandshakeBackoff.key("2001:db8::1") == "2001:db8::/64" && HandshakeBackoff.addressKey("[fe80::1%en0]") == "fe80::1"
           && HandshakeBackoff.addressKey("::ffff:10.0.0.9") == "10.0.0.9", "backoff: zone stripped, v4-mapped as IPv4")
     b.succeeded("192.168.10.9")

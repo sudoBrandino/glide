@@ -295,8 +295,9 @@ doubling to 60 s. An IPv6 /64 is refused as a whole, for 60 s, once 8 different 
 it failed within 10 minutes (a peer rotating addresses inside its prefix); while those are
 remembered, every further failure in the /64 refuses it again. Below that threshold IPv6
 is limited per address, because every device on a home LAN shares one /64. The /64 rule
-skips link-local addresses (all of fe80::/64; they are limited per address, and so are their
-pending-session slots) and any address that completed a session within the last 24 hours. A
+skips link-local addresses (all of fe80::/64) and Tailscale IPv6 addresses (fd7a:115c:a1e0::/48,
+where every node of every tailnet shares one /64): they are limited per address, and so are their
+pending-session slots. It also skips any address that completed a session within the last 24 hours. A
 successful session clears only its own address (never a neighbour's record or the /64 block).
 Residual: a device whose first session is still ahead (or that changed its temporary address)
 can be refused while someone rotating through its /64 keeps the /64 blocked; pairing it, or
@@ -306,7 +307,8 @@ exact address only: the /64 rule neither refuses it nor counts its failures, so 
 in its /64 can't lock it out. Opening the pairing window clears all of it (the viewer being paired may
 have been refused a moment ago).
 
-Unauthenticated connections are capped in total and per IPv4 address / IPv6 /64. A
+Unauthenticated connections are capped in total and per IPv4 address / IPv6 /64 (per address
+for link-local and Tailscale IPv6). A
 rate-limited address is answered status 3 without taking a slot that would push anyone else
 out. A pairing in progress and connections the host dialed (or bridged from the relay) are never
 evicted to make room. When the host dials out, its redial interval backs off the same way (2 s → 60 s)

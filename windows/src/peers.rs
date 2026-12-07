@@ -282,18 +282,20 @@ pub const PREFIX_MEMORY: Duration = Duration::from_secs(600);
 /// rotating through its /64 can't lock out a device that just worked.
 pub const TRUSTED_FOR: Duration = Duration::from_secs(24 * 3600);
 
-/// IPv6 link-local (fe80::/10): every device on every link shares fe80::/64, so the /64 tier
-/// would let any device on the LAN lock out every other; such addresses are limited per address.
-fn link_local(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80)
+/// IPv6 addresses limited per address only, never by /64:
+/// - link-local (fe80::/10): every device on every link shares fe80::/64, so the /64 tier would
+///   let any device on the LAN lock out every other;
+/// - Tailscale (fd7a:115c:a1e0::/48): every node of every tailnet shares one /64 there.
+fn per_address_v6(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 || v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0])
 }
 
 /// Prefix bucket for an address: IPv4 per address, IPv6 per /64, IPv4-mapped IPv6 as its IPv4,
-/// IPv6 link-local per address (every device on the link shares fe80::/64). Used for the /64
-/// tier of `Backoff` and for per-source handshake slots.
+/// IPv6 link-local and Tailscale per address (`per_address_v6`). Used for the /64 tier of
+/// `Backoff` and for per-source handshake slots.
 pub fn backoff_key(ip: IpAddr) -> IpAddr {
     match canonical(ip) {
-        a if link_local(a) => a,
+        a if per_address_v6(a) => a,
         IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
         v4 => v4,
     }
@@ -303,7 +305,8 @@ pub fn backoff_key(ip: IpAddr) -> IpAddr {
 /// plus an IPv6 /64 tier that trips when `PREFIX_DISTINCT_FAILURES` addresses in it fail, plus
 /// a global failure budget that applies while no host is pinned. The /64 tier neither blocks nor
 /// counts the failures of: a pinned peer (`is_pinned_address`, the `*_in(…, exact = true)`
-/// calls), an address that authenticated within `TRUSTED_FOR`, or a link-local address. So
+/// calls), an address that authenticated within `TRUSTED_FOR`, or a link-local or Tailscale
+/// IPv6 address (`per_address_v6`). So
 /// neighbours in a device's /64 can't lock out the pinned Mac or one that recently worked.
 #[derive(Debug, Default)]
 pub struct Backoff {
@@ -321,7 +324,7 @@ pub struct Backoff {
 impl Backoff {
     /// Does the /64 tier apply to `ip` (canonical)?
     fn prefix_tier(&self, ip: IpAddr, exact: bool, now: Instant) -> bool {
-        ip.is_ipv6() && !exact && !link_local(ip) && !self.trusted.get(&ip).is_some_and(|t| now.saturating_duration_since(*t) < TRUSTED_FOR)
+        ip.is_ipv6() && !exact && !per_address_v6(ip) && !self.trusted.get(&ip).is_some_and(|t| now.saturating_duration_since(*t) < TRUSTED_FOR)
     }
 
     /// Opening the pairing window: forget every failure (the viewer being paired may have been
@@ -678,6 +681,14 @@ mod tests {
         assert_eq!(backoff_key(ip("10.0.0.9")), ip("10.0.0.9"), "IPv4 stays per address");
         assert_eq!(backoff_key(ip("2001:db8:1:2::77")), ip("2001:db8:1:2::"));
         assert_eq!(backoff_key(ip("fe80::1:2")), ip("fe80::1:2"), "link-local per address");
+        // Tailscale IPv6 (fd7a:115c:a1e0::/48): every tailnet node shares one /64 there.
+        assert_eq!(backoff_key(ip("fd7a:115c:a1e0::1234:5678")), ip("fd7a:115c:a1e0::1234:5678"), "Tailscale per address");
+        assert_eq!(backoff_key(ip("fd7a:115c:a1e1::1")), ip("fd7a:115c:a1e1::"), "outside the /48: a normal /64");
+        for i in 0..2 * PREFIX_DISTINCT_FAILURES as u32 {
+            b.failed(ip(&format!("fd7a:115c:a1e0::{:x}", i + 1)), t1);
+        }
+        assert!(b.blocked(ip("fd7a:115c:a1e0::abcd"), t1).is_none(), "no /64 tier for Tailscale IPv6");
+        assert!(b.blocked(ip("fd7a:115c:a1e0::1"), t1).is_some());
         b.failed(ip("10.0.0.9"), t0);
         assert!(b.blocked(ip("10.0.0.10"), t0).is_none());
     }

@@ -173,7 +173,8 @@ public final class PairingWindow: @unchecked Sendable {
 /// 1 s doubling to 60 s per address (IPv4-mapped IPv6 as its IPv4). An IPv6 /64 is blocked as a
 /// whole only once `prefixDistinctFailures` of its addresses failed within 10 min (a peer rotating
 /// inside its prefix): every device on a home LAN shares one /64. The /64 tier skips link-local
-/// addresses (all of fe80::/64; limited per address) and addresses that authenticated within
+/// addresses (all of fe80::/64) and Tailscale IPv6 (fd7a:115c:a1e0::/48, every tailnet node in one
+/// /64), both limited per address, and addresses that authenticated within
 /// `trustedFor`, so neighbours can't lock out a device that recently worked. A blocked address
 /// gets HostPreamble status 3 before any DH. Opening the pairing window clears the failures.
 public final class HandshakeBackoff: @unchecked Sendable {
@@ -198,8 +199,9 @@ public final class HandshakeBackoff: @unchecked Sendable {
     /// Exact key: the address in canonical form, IPv4-mapped IPv6 as IPv4, zone stripped.
     public static func addressKey(_ address: String) -> String { canonical(address, prefixOnly: false) }
 
-    /// Prefix key: IPv4 address, IPv6 /64 prefix, IPv4-mapped IPv6 as IPv4, IPv6 link-local as
-    /// the address itself (every device on the link shares fe80::/64). Strips a zone.
+    /// Prefix key: IPv4 address, IPv6 /64 prefix, IPv4-mapped IPv6 as IPv4, IPv6 link-local and
+    /// Tailscale (fd7a:115c:a1e0::/48) as the address itself (every device on the link, or every
+    /// node of a tailnet, shares one /64 there). Strips a zone.
     public static func key(_ address: String) -> String { canonical(address, prefixOnly: true) }
 
     private static func canonical(_ address: String, prefixOnly: Bool) -> String {
@@ -213,7 +215,8 @@ public final class HandshakeBackoff: @unchecked Sendable {
                 return "\(b[12]).\(b[13]).\(b[14]).\(b[15])"
             }
             let linkLocal = b[0] == 0xfe && b[1] & 0xc0 == 0x80
-            let prefixOnly = prefixOnly && !linkLocal
+            let tailscale = b[0..<6].elementsEqual([0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0])
+            let prefixOnly = prefixOnly && !linkLocal && !tailscale
             if prefixOnly { for i in 8..<16 { b[i] = 0 } }
             var masked = in6_addr()
             withUnsafeMutableBytes(of: &masked) { $0.copyBytes(from: b) }
@@ -257,7 +260,7 @@ public final class HandshakeBackoff: @unchecked Sendable {
         return d
     }
 
-    /// Does the /64 tier apply (lock held)? Not to IPv4 or link-local (k == p), nor to an address
+    /// Does the /64 tier apply (lock held)? Not to IPv4, link-local or Tailscale IPv6 (k == p), nor to an address
     /// that authenticated recently.
     private func prefixTier(_ k: String, _ p: String, _ now: Date) -> Bool {
         k != p && !(trusted[k].map { now.timeIntervalSince($0) < Self.trustedFor } ?? false)

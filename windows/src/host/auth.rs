@@ -1426,6 +1426,14 @@ mod tests {
             held.push(PreauthSlot::take(&slots, *ip).unwrap());
         }
         assert!(PreauthSlot::take(&slots, v6[4]).is_err(), "one /64");
+        // Tailscale IPv6 (fd7a:115c:a1e0::/48): every tailnet node is in one /64, so slots are per
+        // address there (one busy node can't take its peers' slots).
+        let ts: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        for _ in 0..MAX_PREAUTH_PER_ADDRESS {
+            held.push(PreauthSlot::take(&slots, ts).unwrap());
+        }
+        assert!(PreauthSlot::take(&slots, ts).is_err());
+        held.push(PreauthSlot::take(&slots, "fd7a:115c:a1e0::2".parse().unwrap()).expect("another tailnet node"));
         // Fill the rest from distinct addresses.
         let mut i = 2u8;
         while held.len() < MAX_PREAUTH_CONNECTIONS {
