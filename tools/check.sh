@@ -142,6 +142,16 @@ swift_unit_tests() {   # as ci.yml: with Command Line Tools only, spell out the 
 
 need() { command -v "$1" >/dev/null 2>&1; }
 
+# cargo on PATH, or ~/.cargo/bin / default rustup toolchain (as tools/release.sh).
+if ! need cargo; then
+  [ -x "${HOME:-}/.cargo/bin/cargo" ] && PATH="$HOME/.cargo/bin:$PATH"
+  if ! need cargo && need rustup; then
+    c="$(rustup which cargo 2>/dev/null || true)"
+    [ -n "$c" ] && PATH="$(dirname "$c"):$PATH"
+  fi
+  export PATH
+fi
+
 gate "release.sh check" release_check
 
 if [ "$shell" = false ]; then skip shellcheck "no shell scripts changed"
