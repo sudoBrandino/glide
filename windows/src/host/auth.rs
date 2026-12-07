@@ -1010,6 +1010,15 @@ mod tests {
         }
     }
 
+    /// Waits (generously) until the pairing prompt is up: the pairing is then pending for sure.
+    fn until_prompted(s: &Script) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while s.asked.lock().unwrap().is_empty() {
+            assert!(Instant::now() < end, "the pairing never reached the prompt");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn ctx(answer: Option<bool>) -> (Arc<HostCtx>, Arc<Script>) {
         let s = Arc::new(Script { answer, delay: Duration::from_millis(50), asked: Mutex::new(vec![]) });
         let c = HostCtx::new(Identity::generate(), TrustStore::new(None, HostConfig::default()), s.clone());
@@ -1211,9 +1220,9 @@ mod tests {
     fn closing_the_window_stops_a_pairing_in_progress() {
         let (ctx, script) = ctx(None); // the PC user never answers
         ctx.open_pairing(Duration::from_secs(120));
-        let c2 = ctx.clone();
+        let (c2, s2) = (ctx.clone(), script.clone());
         let closer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
+            until_prompted(&s2);
             c2.close_pairing();
         });
         let viewer = Identity::generate();
@@ -1376,18 +1385,24 @@ mod tests {
         *ctx.backoff.lock().unwrap() = Backoff::default();
         // An honest viewer still gets msg2 (a leaked slot would close it at once: "too many handshakes").
         let viewer = Identity::generate();
-        let ok = (0..50).any(|_| {
+        // A slot is given back just after its close: retry (refused attempts take no slot) until a
+        // generous deadline.
+        let end = Instant::now() + Duration::from_secs(30);
+        let ok = loop {
+            *ctx.backoff.lock().unwrap() = Backoff::default();
             let mut c = TcpStream::connect(addr).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let mut v = crate::handshake::ViewerHandshake::new(viewer.secret(), "t", None, None);
-            c.write_all(&v.first_flight()).unwrap();
+            let _ = c.write_all(&v.first_flight());
             let mut b = [0u8; crate::handshake::HOST_PREAMBLE_LEN];
-            let got = c.read_exact(&mut b).is_ok() && b == crate::handshake::host_preamble(VERSION, ST_OK);
-            if !got {
-                thread::sleep(Duration::from_millis(20)); // a slot can be given back just after the close
+            if c.read_exact(&mut b).is_ok() && b == crate::handshake::host_preamble(VERSION, ST_OK) {
+                break true;
             }
-            got
-        });
+            if Instant::now() >= end {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         assert!(ok, "listener blocked after low-order handshakes");
     }
 
@@ -1403,7 +1418,23 @@ mod tests {
         let mut c = TcpStream::connect(addr).unwrap();
         let mut v = crate::handshake::ViewerHandshake::new(viewer.secret(), "t", None, None);
         c.write_all(&v.first_flight()).unwrap();
-        preamble_within(&mut c, Duration::from_secs(3)) == Some(crate::handshake::host_preamble(VERSION, ST_OK))
+        preamble_within(&mut c, Duration::from_secs(10)) == Some(crate::handshake::host_preamble(VERSION, ST_OK))
+    }
+
+    /// Like `honest_viewer_gets_msg2`, retried (with the backoff forgotten) until slots given back
+    /// on another thread are free again, within a generous deadline.
+    fn honest_viewer_eventually_gets_msg2(addr: std::net::SocketAddr, ctx: &HostCtx) -> bool {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            *ctx.backoff.lock().unwrap() = Backoff::default();
+            if honest_viewer_gets_msg2(addr) {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -1426,9 +1457,12 @@ mod tests {
         for i in 0..MAX_PREAUTH_CONNECTIONS + 4 {
             let mut c = TcpStream::connect(addr).unwrap();
             if i < 8 {
+                // Status 3 at all proves it didn't take a slot (a slot waits for the first flight,
+                // which never comes, and then closes without a preamble); "promptly" = well before
+                // that first-flight deadline.
                 let t = Instant::now();
-                assert_eq!(preamble_within(&mut c, Duration::from_secs(2)), Some(host_preamble(VERSION, ST_RATE_LIMITED)), "conn {i}");
-                assert!(t.elapsed() < Duration::from_secs(1), "conn {i}: answered promptly");
+                assert_eq!(preamble_within(&mut c, Duration::from_secs(10)), Some(host_preamble(VERSION, ST_RATE_LIMITED)), "conn {i}");
+                assert!(t.elapsed() < FIRST_FLIGHT_TIMEOUT, "conn {i}: answered promptly ({:?})", t.elapsed());
             } else {
                 c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut b = [0u8; crate::handshake::HOST_PREAMBLE_LEN];
@@ -1454,22 +1488,37 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let c2 = ctx.clone();
         thread::spawn(move || serve(l, c2, Arc::new(|_| {})));
+        // The accept loop takes slots in connection order, on its own thread: by the time it gets
+        // to the fifth connection the four before it hold their slots (no sleep needed).
         let held: Vec<TcpStream> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| TcpStream::connect(addr).unwrap()).collect();
-        thread::sleep(Duration::from_millis(200)); // all four accepted
-        // The fifth silent connection is closed at once, not after the deadline.
+        // The fifth is refused a slot: closed without a HostPreamble even though it sends a valid
+        // first flight (with a slot it would get the preamble and msg2). No timing involved.
         let mut c = TcpStream::connect(addr).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let t = Instant::now();
-        let mut b = [0u8; 1];
-        let r = c.read(&mut b);
-        assert!(matches!(r, Ok(0)) || matches!(&r, Err(e) if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::TimedOut), "{r:?}");
-        assert!(t.elapsed() < Duration::from_millis(900));
+        let viewer = Identity::generate();
+        let mut v = crate::handshake::ViewerHandshake::new(viewer.secret(), "t", None, None);
+        let _ = c.write_all(&v.first_flight()); // may already be closed
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut got = vec![];
+        let r = c.read_to_end(&mut got);
+        assert!(got.is_empty(), "the fifth connection got {} bytes: it held a slot", got.len());
+        assert!(r.is_ok() || r.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::TimedOut), "{r:?}");
         drop(held);
-        // Their slots come back after the first-flight deadline (silent peers aren't charged
-        // until then; forget the charge so the next attempt isn't refused).
-        thread::sleep(FIRST_FLIGHT_TIMEOUT + Duration::from_millis(300));
-        *ctx.backoff.lock().unwrap() = Backoff::default();
-        assert!(honest_viewer_gets_msg2(addr));
+        // Their slots come back once those connections end.
+        assert!(honest_viewer_eventually_gets_msg2(addr, &ctx));
+    }
+
+    /// Link-local IPv6 shares fe80::/64 across the whole LAN, so its handshake slots are per
+    /// address, not per /64: one device holding its four slots doesn't shut out a neighbour.
+    #[test]
+    fn preauth_slots_link_local_per_address() {
+        let slots = Arc::new(Mutex::new(Slots::default()));
+        let a: IpAddr = "fe80::1".parse().unwrap();
+        let held: Vec<PreauthSlot> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| PreauthSlot::take(&slots, a).unwrap()).collect();
+        assert!(PreauthSlot::take(&slots, a).is_err());
+        let neighbour = PreauthSlot::take(&slots, "fe80::2".parse().unwrap());
+        assert!(neighbour.is_ok(), "a neighbour on the link still gets a slot");
+        drop((held, neighbour));
+        assert_eq!(slots.lock().unwrap().total, 0);
     }
 
     #[test]
@@ -1529,11 +1578,11 @@ mod tests {
 
     #[test]
     fn org_turning_pairing_off_cancels_a_pending_pairing() {
-        let (ctx, _) = ctx(None); // the PC user never answers
+        let (ctx, script) = ctx(None); // the PC user never answers
         ctx.open_pairing(Duration::from_secs(120));
-        let c2 = ctx.clone();
+        let (c2, s2) = (ctx.clone(), script.clone());
         let t = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
+            until_prompted(&s2);
             c2.set_policy(true, false);
         });
         let viewer = Identity::generate();

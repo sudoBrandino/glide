@@ -693,6 +693,57 @@ mod tests {
         assert!(b.blocked(ip("10.0.0.10"), t0).is_none());
     }
 
+    /// Edges of the /64 tier not covered above: pinned (`exact`) failures never count toward it,
+    /// however many distinct addresses fail; `blocked_in(exact)` ignores a tripped /64 but not the
+    /// address's own record; distinct failures spread wider than `PREFIX_MEMORY` never add up;
+    /// IPv4-mapped and plain IPv4 share one record; a success removes the address from its /64's
+    /// count (so it takes a fresh distinct address to trip it).
+    #[test]
+    fn prefix_tier_edges() {
+        let t0 = Instant::now();
+        let mut b = Backoff::default();
+        for i in 0..2 * PREFIX_DISTINCT_FAILURES as u32 {
+            b.failed_in(ip(&format!("2001:db8:7::{:x}", i + 1)), true, t0, 1);
+        }
+        assert!(b.blocked(ip("2001:db8:7::abcd"), t0).is_none(), "exact failures never trip the /64");
+        assert!(b.blocked(ip("2001:db8:7::1"), t0).is_some(), "but each address is backed off");
+
+        let mut b = Backoff::default();
+        for i in 0..PREFIX_DISTINCT_FAILURES as u32 {
+            b.failed(ip(&format!("2001:db8:8::{:x}", i + 1)), t0);
+        }
+        let pinned = ip("2001:db8:8::4:4");
+        assert!(b.blocked(pinned, t0).is_some() && b.blocked_in(pinned, true, t0).is_none(), "exact skips a tripped /64");
+        assert!(b.blocked_in(ip("2001:db8:8::1"), true, t0).is_some(), "but never the address's own record");
+
+        let mut b = Backoff::default();
+        let step = PREFIX_MEMORY + Duration::from_secs(1);
+        for i in 0..2 * PREFIX_DISTINCT_FAILURES as u32 {
+            let t = t0 + step * i;
+            b.failed(ip(&format!("2001:db8:9::{:x}", i + 1)), t);
+            assert!(b.blocked(ip("2001:db8:9::abcd"), t).is_none(), "failures {step:?} apart never add up ({i})");
+        }
+
+        let mut b = Backoff::default();
+        b.failed(ip("::ffff:192.0.2.7"), t0);
+        assert_eq!(b.failed(ip("192.0.2.7"), t0), BACKOFF_START * 2, "one record for both spellings");
+        assert!(b.blocked(ip("::ffff:192.0.2.7"), t0).is_some());
+        b.succeeded(ip("::ffff:192.0.2.7"));
+        assert!(b.blocked(ip("192.0.2.7"), t0).is_none());
+
+        let mut b = Backoff::default();
+        for i in 0..PREFIX_DISTINCT_FAILURES as u32 - 1 {
+            b.failed(ip(&format!("2001:db8:a::{:x}", i + 1)), t0);
+        }
+        b.succeeded(ip("2001:db8:a::1"));
+        b.failed(ip("2001:db8:a::2"), t0); // already counted
+        assert!(b.blocked(ip("2001:db8:a::abcd"), t0).is_none(), "{} distinct, one of them since succeeded", PREFIX_DISTINCT_FAILURES - 1);
+        b.failed(ip("2001:db8:a::99"), t0);
+        assert!(b.blocked(ip("2001:db8:a::abcd"), t0).is_none(), "the succeeded address no longer counts");
+        b.failed(ip("2001:db8:a::98"), t0);
+        assert!(b.blocked(ip("2001:db8:a::abcd"), t0).is_some());
+    }
+
     #[test]
     fn global_budget() {
         let mut b = Backoff::default();
@@ -974,8 +1025,10 @@ mod accept_tests {
         assert!(t0.elapsed() >= Duration::from_millis(150) && t0.elapsed() < Duration::from_secs(3));
         let mut cfg = HostCfg::new(host.clone());
         cfg.paired = vec![viewer.public()];
-        let h = dial(addr, cfg);
-        std::thread::sleep(Duration::from_millis(100)); // the connect completes into the backlog
+        // Connected here, before the accept: once connect() returns, the loopback connection is in
+        // the listener's backlog (no sleep, no dependence on when a dialer thread runs).
+        let s = TcpStream::connect(addr).unwrap();
+        let h = std::thread::spawn(move || serve(s, &cfg));
         let r = accept_admitted_within(&l, &a, &hello(), &abort, &none, &mut b, Duration::from_secs(5), Some(Duration::ZERO), &|_| {});
         let (conn, _) = r.unwrap().unwrap();
         assert_eq!(conn.host_key, host.public());

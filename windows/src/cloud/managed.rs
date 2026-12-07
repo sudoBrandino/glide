@@ -16,6 +16,12 @@ pub trait PolicySource {
     fn string(&self, name: &str) -> Option<String>;
     fn multi_string(&self, name: &str) -> Option<Vec<String>>;
     fn dword(&self, name: &str) -> Option<u32>;
+    /// The value exists, whatever its type or content: it may be empty, of the wrong type, too
+    /// large or unreadable. A `CloudURL` that exists but isn't a usable string still means the
+    /// device is meant to be managed (fail closed, ENTERPRISE.md §6.7; as the Mac).
+    fn exists(&self, name: &str) -> bool {
+        self.string(name).is_some() || self.multi_string(name).is_some() || self.dword(name).is_some()
+    }
 }
 
 /// In-memory policy scope (tests, and non-Windows builds that inject a configuration).
@@ -185,7 +191,9 @@ fn non_empty(s: Option<String>) -> Option<String> {
 /// and LAN mode off (`lan_forced_off`), so a typo in the policy can't turn LAN mode back on.
 pub fn read(scopes: &[&dyn PolicySource]) -> Option<ManagedConfig> {
     let disable_lan_mode = scopes.iter().any(|s| s.dword("DisableLANMode").is_some_and(|v| v != 0));
-    let Some(at) = scopes.iter().position(|s| non_empty(s.string("CloudURL")).is_some()) else {
+    // A CloudURL that exists but is empty, of the wrong type or unreadable counts: it is an
+    // invalid CloudURL (LAN off), never "not managed".
+    let Some(at) = scopes.iter().position(|s| s.exists("CloudURL")) else {
         return disable_lan_mode.then(|| ManagedConfig { disable_lan_mode, ..Default::default() });
     };
     let src = &scopes[at];
@@ -194,7 +202,8 @@ pub fn read(scopes: &[&dyn PolicySource]) -> Option<ManagedConfig> {
     if scopes[..at].iter().any(|s| non_empty(s.string("EnrollmentToken")).is_some() || non_empty(s.string("DeviceName")).is_some() || s.multi_string("Tags").is_some()) {
         crate::host::log("cloud: managed settings: enrollment values in the machine policy are ignored because it has no CloudURL; the user policy's set is used");
     }
-    let cloud_url = match normalize_cloud_url(&non_empty(src.string("CloudURL")).unwrap_or_default()) {
+    let raw = non_empty(src.string("CloudURL")).ok_or_else(|| "CloudURL is set but empty, not a string (REG_SZ) or unreadable".to_string());
+    let cloud_url = match raw.and_then(|s| normalize_cloud_url(&s)) {
         Ok(u) => u,
         Err(e) => return Some(ManagedConfig { disable_lan_mode, cloud_url_error: Some(e), ..Default::default() }),
     };
@@ -307,6 +316,13 @@ pub mod registry {
     }
 
     impl PolicySource for RegSource {
+        fn exists(&self, name: &str) -> bool {
+            // Any type; a value that can't be read (access denied, ...) counts as present.
+            let key: Vec<u16> = self.key.encode_utf16().chain(Some(0)).collect();
+            let val: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            let r = unsafe { RegGetValueW(self.root, PCWSTR(key.as_ptr()), PCWSTR(val.as_ptr()), RRF_RT_ANY, None, None, None) };
+            r != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND && r != windows::Win32::Foundation::ERROR_PATH_NOT_FOUND
+        }
         fn string(&self, name: &str) -> Option<String> {
             let w = utf16(&self.raw(name, REG_SZ)?);
             let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
@@ -431,6 +447,65 @@ mod tests {
         // A user-scope DisableLANMode still applies next to a broken machine CloudURL.
         let c = read(&[&MapSource::default().with("CloudURL", "nope"), &MapSource::default().with_dword("DisableLANMode", 1)]).unwrap();
         assert!(c.disable_lan_mode);
+    }
+
+    /// LAN allowed for a managed configuration and the org settings cached for its cloud, as the
+    /// host and viewer compose them (`cli_lan_allowed`, `start_managed_mode`).
+    fn lan(m: Option<&ManagedConfig>, cached: Option<&crate::cloud::api::Settings>) -> bool {
+        match m {
+            None => true,
+            Some(m) if m.lan_forced_off() => false,
+            Some(m) => crate::cloud::settings::lan_allowed(if m.has_cloud() { cached } else { None }, m.disable_lan_mode),
+        }
+    }
+
+    /// Fail-closed matrix (ENTERPRISE.md §6.7, §11.2): every way a CloudURL can be present but
+    /// unusable keeps LAN off, even next to org settings that allow LAN; only a configuration
+    /// without any CloudURL (or a token alone, which §11.2 ignores) is unmanaged.
+    #[test]
+    fn fail_closed_matrix() {
+        let org_on: crate::cloud::api::Settings = serde_json::from_str(r#"{"lan_mode":true,"allow_local_pairing":true}"#).unwrap();
+        let read1 = |m: MapSource| read(&[&m, &MapSource::default()]);
+        // Unmanaged: nothing, unknown keys, a token / name / tags without a CloudURL, DisableLANMode 0.
+        for m in [
+            MapSource::default(),
+            MapSource::default().with("Bogus", "x").with_dword("AlsoUnknown", 1),
+            MapSource::default().with("EnrollmentToken", "enr_x").with("DeviceName", "d").with_multi("Tags", &["t"]),
+            MapSource::default().with_dword("DisableLANMode", 0),
+        ] {
+            let c = read1(m.clone());
+            assert_eq!(c, None, "{m:?}");
+            assert!(lan(c.as_ref(), None), "{m:?}: unmanaged -> LAN as before");
+        }
+        // Present but unusable CloudURL: empty, blank, wrong type (DWORD, MULTI_SZ), not an origin.
+        let mut wrong_dword = MapSource::default().with("EnrollmentToken", "enr_x");
+        wrong_dword.dwords.insert("CloudURL".into(), 1);
+        for m in [
+            MapSource::default().with("CloudURL", ""),
+            MapSource::default().with("CloudURL", "   ").with("EnrollmentToken", "enr_x"),
+            wrong_dword,
+            MapSource::default().with_multi("CloudURL", &["https://c.example.com"]),
+            MapSource::default().with("CloudURL", "c.example.com"),
+            MapSource::default().with("CloudURL", "https://c.example.com/path"),
+        ] {
+            let c = read1(m.clone()).unwrap_or_else(|| panic!("{m:?}: a present CloudURL must not mean unmanaged"));
+            assert!(c.cloud_url_error.is_some() && !c.has_cloud() && c.lan_forced_off(), "{m:?}: {c:?}");
+            assert!(c.enrollment_token.is_none(), "{m:?}: nothing from a broken set is used");
+            assert!(!lan(Some(&c), Some(&org_on)), "{m:?}: LAN off even if the org allows it");
+        }
+        // Partial: a CloudURL without a token (can't enroll): managed, LAN off until the org's
+        // settings are known; then the cached settings decide.
+        let c = read1(MapSource::default().with("CloudURL", "https://c.example.com")).unwrap();
+        assert!(c.has_cloud() && c.enrollment_token.is_none() && !c.lan_forced_off());
+        assert!(!lan(Some(&c), None), "settings unknown -> LAN off");
+        assert!(lan(Some(&c), Some(&org_on)), "the org's cached settings allow LAN");
+        // A broken machine CloudURL is not skipped in favour of the user's valid one.
+        let c = read(&[&MapSource::default().with("CloudURL", ""), &MapSource::default().with("CloudURL", "https://user.example.com").with("EnrollmentToken", "enr_u")])
+            .unwrap();
+        assert!(c.cloud_url_error.is_some() && !c.has_cloud() && !lan(Some(&c), Some(&org_on)), "{c:?}");
+        // DisableLANMode is a REG_DWORD: any non-zero value turns LAN off, also with a valid cloud.
+        let c = read1(MapSource::default().with("CloudURL", "https://c.example.com").with("EnrollmentToken", "enr_x").with_dword("DisableLANMode", 7)).unwrap();
+        assert!(!lan(Some(&c), Some(&org_on)));
     }
 
     #[test]

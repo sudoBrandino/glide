@@ -128,7 +128,7 @@ import Testing
         guard let enc = try? VideoEncoder(.init(width: 256, height: 256, codec: .hevc, chroma: .yuv420, fps: 30, bitrate: 1_000_000)) else { return }
         let calls = Calls()
         enc.encode(Self.pixelBuffer(256, 256), pts: CMTime(value: 1, timescale: 30)) { r, _, _ in calls.add(r) }
-        for _ in 0..<200 where calls.snapshot.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0..<1500 where calls.snapshot.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }  // up to 15 s on a loaded machine
         try await Task.sleep(nanoseconds: 50_000_000)  // a second call would land by now
         enc.invalidate()
         #expect(calls.snapshot.count == 1)
@@ -175,6 +175,19 @@ import Testing
     @Test func connectBackoffStaysFastThenCaps() {
         let delays = (1...10).map { Server.connectBackoffDelay(failures: $0) }
         #expect(delays == [2, 2, 2, 4, 6, 8, 10, 10, 10, 10])
+    }
+}
+
+// MARK: Log isolation
+
+@Suite struct HostLogLocationTests {
+    /// With $GLIDE_HOST_CONFIG_DIR set (tests, a second instance) the standard log lives in that
+    /// folder: never the installed host's ~/Library/Logs/glide-host.log.
+    @Test func configDirKeepsTheLogOutOfLibraryLogs() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-host-tests-\(getpid())").path
+        setenv("GLIDE_HOST_CONFIG_DIR", dir, 1)  // the same value SessionBusyTests uses
+        #expect(HostLog.standardURL.path == URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent("glide-host.log").path)
+        #expect(!HostLog.standardURL.path.contains("/Library/Logs/"))
     }
 }
 

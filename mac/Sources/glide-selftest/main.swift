@@ -596,6 +596,7 @@ do { try sessionLifecycleTests() } catch { failures += 1; print("  FAIL session 
 do { try viewerTests() } catch { failures += 1; print("  FAIL mac viewer threw \(error)") }
 do { try tailscaleTests() } catch { failures += 1; print("  FAIL tailscale threw \(error)") }
 do { try cloudTests() } catch { failures += 1; print("  FAIL glide cloud threw \(error)") }
+do { try coverageTests() } catch { failures += 1; print("  FAIL coverage threw \(error)") }
 fuzzTests(vectorsDir: URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json").deletingLastPathComponent())
 print(failures == 0 ? "ALL TESTS PASSED" : "\(failures) FAILURE(S)")
 exit(failures == 0 ? 0 : 1)

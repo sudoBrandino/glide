@@ -1193,6 +1193,51 @@ mod tests {
         assert_eq!(resolve_dial("studio-mac", 7420, None, true).candidates, ["studio-mac:7420"]);
     }
 
+    /// Parity with the Mac selftest (`tailscaleResolutionCoverageTests`): an IPv6 Tailscale target
+    /// still dials the peer's IPv4 first and keeps the bracketed target last; an IPv6-only peer, a
+    /// tailnet that isn't running, or one with no self node dial only the target.
+    #[test]
+    fn resolution_edges_match_the_mac() {
+        let st = parse_status_json(SAMPLE_STATUS).unwrap();
+        let dial = |s: &Status, h: &str| resolve_dial(h, 7420, Some(s), true).candidates;
+        assert_eq!(dial(&st, "[fd7a:115c:a1e0::10]:7420"), ["100.64.0.10:7420", "[fd7a:115c:a1e0::10]:7420"]);
+        assert_eq!(dial(&st, "fd7a:115c:a1e0::10"), ["100.64.0.10:7420", "[fd7a:115c:a1e0::10]:7420"], "unbracketed, default port");
+        assert_eq!(dial(&st, "STUDIO-MAC"), ["100.64.0.10:7420", "STUDIO-MAC:7420"], "names are case-insensitive; the target keeps its spelling");
+
+        let mut v6only = st.clone();
+        v6only.peers.iter_mut().find(|p| p.id == "nMac1").unwrap().tailscale_ips = vec!["fd7a:115c:a1e0::10".into()];
+        let r = resolve_dial("studio-mac", 7420, Some(&v6only), true);
+        assert_eq!((r.candidates, r.uses_tailscale_first), (vec!["studio-mac:7420".to_string()], false), "no IPv4 to put first");
+
+        for state in [BackendState::Stopped, BackendState::NeedsLogin, BackendState::Starting] {
+            let mut s = st.clone();
+            s.backend_state = state.clone();
+            assert_eq!(dial(&s, "studio-mac"), ["studio-mac:7420"], "{state:?}");
+        }
+        let mut no_self = st.clone();
+        no_self.self_node = None;
+        assert_eq!(dial(&no_self, "studio-mac"), ["studio-mac:7420"], "no self node: not running");
+    }
+
+    /// `--tailscale-only` bind address: IPv6 when the PC has no Tailscale IPv4, and fails closed
+    /// with a reason for every state that leaves nothing to bind.
+    #[test]
+    fn tailscale_only_bind_edges() {
+        let st = parse_status_json(SAMPLE_STATUS).unwrap();
+        let mut v6 = st.clone();
+        v6.self_node.as_mut().unwrap().tailscale_ips = vec!["fd7a:115c:a1e0::20".into()];
+        assert_eq!(host_bind_addrs(&Probe::Running(Box::new(v6)), 7421).unwrap(), ["[fd7a:115c:a1e0::20]:7421"]);
+        let mut none = st.clone();
+        none.self_node.as_mut().unwrap().tailscale_ips.clear();
+        assert!(host_bind_addrs(&Probe::Running(Box::new(none)), 7421).unwrap_err().contains("no local IP"));
+        let mut no_self = st.clone();
+        no_self.self_node = None;
+        assert!(host_bind_addrs(&Probe::Running(Box::new(no_self)), 7421).unwrap_err().contains("no local node"));
+        let stopped = host_bind_addrs(&Probe::NotRunning { state: BackendState::Stopped, detail: None }, 7421).unwrap_err();
+        assert!(stopped.ends_with("Tailscale is Stopped"), "{stopped}");
+        assert!(host_bind_addrs(&Probe::NotInstalled, 7421).unwrap_err().contains("not installed"));
+    }
+
     #[test]
     fn interprets_cli_output_like_swift() {
         assert!(matches!(interpret(0, "garbage", ""), Probe::NotRunning { state: BackendState::NoState, .. }));

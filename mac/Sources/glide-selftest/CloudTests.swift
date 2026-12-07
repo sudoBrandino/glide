@@ -6,8 +6,10 @@ import Network
 // permissions, backoff, grants, the enrollment file, the relay bridge over a fake socket, the hub
 // client, audit batching and the enroll → hub → revoke flow with fake transports.
 
-/// Polls `cond` for up to `timeout` seconds.
-func waitUntil(_ timeout: TimeInterval = 3, _ cond: () -> Bool) -> Bool {
+/// Polls `cond` for up to `timeout` seconds. The cap is generous on purpose: a passing wait
+/// returns as soon as `cond` holds, and a loaded machine (CI, parallel builds) must not turn a
+/// slow-but-correct path into a failure (or an index-out-of-range after `_ = waitUntil`).
+func waitUntil(_ timeout: TimeInterval = 15, _ cond: () -> Bool) -> Bool {
     let end = Date().addingTimeInterval(timeout)
     while Date() < end { if cond() { return true }; usleep(5_000) }
     return cond()
@@ -756,13 +758,13 @@ func bridgeTests() {
     }) { r in
         lock.withLock { switch r { case let .success(p): pair = (p.dialed, p.accepted); case let .failure(e): pairError = e } }
     }
-    check(waitUntil(5) { lock.withLock { pair != nil || pairError != nil } } && lock.withLock { calls == 2 && pair != nil },
+    check(waitUntil(15) { lock.withLock { pair != nil || pairError != nil } } && lock.withLock { calls == 2 && pair != nil },
           "bridge: a failed peer-port check closes both and retries (\(lock.withLock { calls }) checks)")
     var allLost: Error?
     LoopbackPair.make(sessionQueue: sq, bridgeQueue: DispatchQueue(label: "test.bridge2"), peerCheck: { _, _ in false }) { r in
         if case let .failure(e) = r { lock.withLock { allLost = e } }
     }
-    check(waitUntil(5) { lock.withLock { allLost != nil } } && "\(lock.withLock { allLost! })".contains("another local process"),
+    check(waitUntil(15) { lock.withLock { allLost != nil } } && "\(lock.withLock { allLost! })".contains("another local process"),
           "bridge: gives up after 3 lost races")
     if let p = lock.withLock({ pair }) { p.0.cancel(); p.1.cancel() }
 
@@ -782,12 +784,12 @@ func bridgeTests() {
     sock.pushText(#"{"type":"peer_joined"}"#)
     // The viewer may write the moment the relay says joined: frames before the loopback is ready are kept.
     sock.push(.success(.binary(Data("early".utf8))))
-    check(waitUntil(5) { lock.withLock { session != nil } }, "bridge: peer_joined -> loopback connection handed to the session code")
+    check(waitUntil(15) { lock.withLock { session != nil } }, "bridge: peer_joined -> loopback connection handed to the session code")
     guard let conn = lock.withLock({ session }) else { return }
     check(conn.state == .ready, "bridge: the handed connection is connected")
     let payload = Data((0..<600_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
     conn.send(content: payload, completion: .contentProcessed { _ in })
-    check(waitUntil(5) { sock.sentBinary.count == payload.count } && sock.sentBinary == payload, "bridge: socket -> relay binary frames, in order")
+    check(waitUntil(15) { sock.sentBinary.count == payload.count } && sock.sentBinary == payload, "bridge: socket -> relay binary frames, in order")
     let maxFrame = sock.sent.map { if case let .binary(d) = $0 { return d.count } else { return 0 } }.max() ?? 0
     check(maxFrame <= RelayBridge.readMax, "bridge: frames ≤ 256 KiB reads (largest \(maxFrame))")
     var got = Data()
@@ -799,11 +801,11 @@ func bridgeTests() {
     }
     readMore()
     sock.push(.success(.binary(Data(" and later".utf8))))
-    check(waitUntil(5) { lock.withLock { got == Data("early and later".utf8) } }, "bridge: relay binary -> socket, in order (early frame kept)")
+    check(waitUntil(15) { lock.withLock { got == Data("early and later".utf8) } }, "bridge: relay binary -> socket, in order (early frame kept)")
     check(bridge.bytesToRelay == UInt64(payload.count) && bridge.bytesFromRelay == 15, "bridge: byte counts")
     sock.pushText(#"{"type":"peer_left"}"#)
-    check(waitUntil(5) { lock.withLock { closedWhy != nil } } && sock.closed == 1000, "bridge: peer_left closes the relay socket (1000)")
-    check(waitUntil(5) { conn.state == .cancelled || { if case .failed = conn.state { return true }; return false }() }, "bridge: …and the session's socket")
+    check(waitUntil(15) { lock.withLock { closedWhy != nil } } && sock.closed == 1000, "bridge: peer_left closes the relay socket (1000)")
+    check(waitUntil(15) { conn.state == .cancelled || { if case .failed = conn.state { return true }; return false }() }, "bridge: …and the session's socket")
 
     // Binary before peer_joined is a protocol violation; oversized frames too.
     let s2 = FakeSocket()
@@ -820,7 +822,7 @@ func bridgeTests() {
     b3.start(sessionQueue: sq) { _ in }
     s3.pushText(#"{"type":"peer_joined"}"#)
     s3.push(.success(.binary(Data(count: RelayBridge.frameMax + 1))))
-    check(waitUntil(5) { lock.withLock { why3 == "relay frame too large" } }, "bridge: frames over 1 MiB refused")
+    check(waitUntil(15) { lock.withLock { why3 == "relay frame too large" } }, "bridge: frames over 1 MiB refused")
 
     // The session closing its end closes the relay socket.
     let s4 = FakeSocket()
@@ -830,9 +832,9 @@ func bridgeTests() {
     b4.onClosed = { w in lock.withLock { why4 = w } }
     b4.start(sessionQueue: sq) { c in lock.withLock { c4 = c } }
     s4.pushText(#"{"type":"peer_joined"}"#)
-    _ = waitUntil(5) { lock.withLock { c4 != nil } }
+    _ = waitUntil(15) { lock.withLock { c4 != nil } }
     lock.withLock { c4 }?.cancel()
-    check(waitUntil(5) { lock.withLock { why4 != nil } } && s4.closed == 1000, "bridge: the session closing closes the relay socket")
+    check(waitUntil(15) { lock.withLock { why4 != nil } } && s4.closed == 1000, "bridge: the session closing closes the relay socket")
     // The relay closing with a code is reported in words.
     let s5 = FakeSocket()
     let b5 = RelayBridge(socket: s5)
