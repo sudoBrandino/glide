@@ -120,7 +120,7 @@ final class ManagedHost: @unchecked Sendable {
         case let .offer(o): handleOffer(o)
         case let .invalidOffer(sid, why):
             // A security field is missing (§6.7): refuse without prompting.
-            log("cloud: session offer \(sid) is missing a required field (\(CloudText.loggable(why))); declining (policy)")
+            log("cloud: session offer \(CloudText.loggable(sid)) is missing a required field (\(CloudText.loggable(why))); declining (policy)")
             device?.send(.sessionAnswer(sessionId: sid, accept: false, reason: "policy"))
         case let .cancel(id, reason):
             log("cloud: session \(CloudText.loggable(id)) cancelled (\(reason.isEmpty ? "no reason" : CloudText.loggable(reason)))")
@@ -154,7 +154,7 @@ final class ManagedHost: @unchecked Sendable {
                 guard let self, self.prompt === p else { return }
                 self.prompt = nil
                 HostStatus.shared.update { $0.pendingApproval = nil }
-                log("cloud: session \(o.sessionId) \(accepted ? "accepted" : "declined") by the person at this Mac\(reason == "timeout" ? " (no answer in 50 s)" : "")")
+                log("cloud: session \(CloudText.loggable(o.sessionId)) \(accepted ? "accepted" : "declined") by the person at this Mac\(reason == "timeout" ? " (no answer in 50 s)" : "")")
                 // The grant's lifetime starts now, at acceptance (accept() → SessionGrant).
                 switch OfferDecision.afterPrompt(accepted: accepted, reason: reason, expiresAt: o.expiresAt, busy: self.isBusy,
                                                  paused: self.server?.isPaused ?? true, updateRequired: self.policy.updateRequired) {
@@ -185,7 +185,30 @@ final class ManagedHost: @unchecked Sendable {
             return
         }
         grants.add(g)
-        answer(o, accept: true, reason: nil)
+        // The relay opens only once the accept reached the hub. If it can't be sent (the hub is
+        // down), the session is withdrawn: nobody would come, and the slot would stay held.
+        let sid = o.sessionId
+        d.send(.sessionAnswer(sessionId: sid, accept: true, reason: nil)) { ok in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let server = self.server else { return }
+                if !ok {
+                    log("cloud: session \(sid): the accept couldn't be sent (hub not connected); withdrawn")
+                    self.grants.revoke(sid)
+                    server.sessions.releaseManaged()
+                } else if !self.grants.isLive(sid) || server.isPaused {
+                    // Cancelled, revoked or paused while the accept was being sent.
+                    log("cloud: session \(sid): cancelled or paused before the relay opened")
+                    self.grants.revoke(sid)
+                    server.sessions.releaseManaged()
+                    if server.isPaused { self.device?.send(.sessionState(sessionId: sid, state: "ended", detail: "ended by the host user")) }
+                } else {
+                    self.openRelay(o, url: url, server: server)
+                }
+            }
+        }
+    }
+
+    private func openRelay(_ o: SessionOffer, url: URL, server: Server) {
         let bridge = RelayBridge(socket: URLSessionWebSocket(request: URLRequest(url: url, timeoutInterval: 30)))
         let r = Relay(offer: o, bridge: bridge)
         relays[o.sessionId] = r
@@ -259,9 +282,26 @@ final class ManagedHost: @unchecked Sendable {
         s.end()
     }
 
+    /// Pause while a managed session is still opening its relay or waiting for the viewer (no
+    /// Session to end yet): ended as by the person at this Mac, and the slot is released.
+    func pausedByHostUser() {
+        for (sid, r) in relays where !r.finished && r.session == nil {
+            r.endedByHostUser = true
+            audit?.localEnd(sessionId: sid, byHostUser: true)
+            if let c = device?.client { Task { try? await c.endSession(sid, as: .device) } }
+            log("cloud: session \(sid) ended by pausing before the viewer connected")
+            finish(sid, detail: "ended by the host user")
+        }
+    }
+
+    private var exiting = false
+
     /// Quitting (menu Quit / Restart): ends managed sessions at the cloud (the person at this Mac
-    /// ended them) and sends queued audit events, waiting at most `timeout` in all.
+    /// ended them) and sends queued audit events, waiting at most `timeout` in all. Runs once
+    /// (quit paths may call it twice).
     func prepareToExit(timeout: TimeInterval = 2) {
+        guard !exiting else { return }
+        exiting = true
         let deadline = DispatchTime.now() + timeout
         prompt?.dismiss(); prompt = nil
         let group = DispatchGroup()
@@ -278,7 +318,7 @@ final class ManagedHost: @unchecked Sendable {
             finish(sid, detail: "ended by the host user")
         }
         _ = group.wait(timeout: deadline)
-        let left = max(0.2, Double(deadline.uptimeNanoseconds &- min(deadline.uptimeNanoseconds, DispatchTime.now().uptimeNanoseconds)) / 1e9)
+        let left = Double(deadline.uptimeNanoseconds &- min(deadline.uptimeNanoseconds, DispatchTime.now().uptimeNanoseconds)) / 1e9
         if let a = audit, !a.drain(timeout: left) { log("cloud: quitting with \(a.queuedCount) audit event(s) not sent") }
     }
 

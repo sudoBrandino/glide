@@ -65,6 +65,15 @@ public final class HubClient: @unchecked Sendable {
     }
 
     /// Sends a frame on the current connection (dropped while disconnected).
+    /// Sends `f`; `completion(true)` once it was written to a connected hub socket, false when
+    /// the hub is down or the write failed (on the hub's queue).
+    public func send(_ f: HubClientFrame, completion: @escaping (Bool) -> Void) {
+        queue.async { [self] in
+            guard let s = socket, !stopped else { completion(false); return }
+            s.send(.text(f.json)) { err in completion(err == nil) }
+        }
+    }
+
     public func send(_ f: HubClientFrame) {
         queue.async { [self] in
             socket?.send(.text(f.json)) { _ in }

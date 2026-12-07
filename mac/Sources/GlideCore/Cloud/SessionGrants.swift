@@ -38,7 +38,12 @@ public final class GrantStore: @unchecked Sendable {
     private var grants: [String: Entry] = [:]
     private let uptime: () -> TimeInterval
 
-    public init(uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) { self.uptime = uptime }
+    /// The default clock keeps counting while the Mac sleeps (`systemUptime` stops), so a grant
+    /// can't outlive its 120 s by a sleep in between.
+    public init(uptime: @escaping () -> TimeInterval = GrantStore.continuousSeconds) { self.uptime = uptime }
+
+    /// Monotonic seconds, including time asleep.
+    public static func continuousSeconds() -> TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
 
     public func add(_ g: SessionGrant, now: Date = Date()) {
         lock.lock(); defer { lock.unlock() }

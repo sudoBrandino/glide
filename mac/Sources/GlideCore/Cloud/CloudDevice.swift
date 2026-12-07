@@ -165,6 +165,13 @@ public final class CloudDevice: @unchecked Sendable {
     /// Sends a hub frame (host: `session_answer`, `session_state`).
     public func send(_ f: HubClientFrame) { queue.async { [self] in hub?.send(f) } }
 
+    /// `send`, telling whether the frame reached a connected hub (`completion` on any queue).
+    public func send(_ f: HubClientFrame, completion: @escaping (Bool) -> Void) {
+        queue.async { [self] in
+            if let hub { hub.send(f, completion: completion) } else { completion(false) }
+        }
+    }
+
     /// The current enrollment as stored (viewer: user token fields).
     public func enrollment() -> Enrollment? { try? store.load() }
 

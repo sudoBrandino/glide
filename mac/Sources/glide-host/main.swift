@@ -150,7 +150,14 @@ if args.contains("--version") || args.contains("-V") { print(GlideVersion.banner
 if args.contains("--tailscale-status") {
     // LAN mode off (DisableLANMode, or the org's cached settings) turns Tailscale off too.
     let mc = ManagedConfig.read()
-    let cached = mc.cloudURL == nil ? nil : (try? EnrollmentStore.file(for: .host, in: HostConfig.dir).load())??.settings
+    // Only settings recorded for this CloudURL count (like CloudDevice): an enrollment or a
+    // revocation record from another cloud leaves them unknown (LAN off, fail closed).
+    let cached: OrgSettings? = mc.cloudURL.flatMap { url in
+        let store = EnrollmentStore.file(for: .host, in: HostConfig.dir)
+        if let e = (try? store.load()) ?? nil, e.isFor(url) { return e.settings }
+        if let r = store.loadRevoked(), r.isFor(url) { return r.settings }
+        return nil
+    }
     if ManagedPolicy(settings: cached, config: mc, appVersion: GlideVersion.version).lanAllowed {
         print(Tailscale.formatStatusReport(probe: Tailscale.probe(allowUserPaths: true), preferOS: .windows), terminator: "")
     } else {
@@ -899,6 +906,8 @@ final class Server: @unchecked Sendable {
         HostStatus.shared.update { $0.paused = p; if p { $0.dialDetail = nil } }
         log("server: \(p ? "paused" : "resumed")")
         if p {
+            // A managed session still opening its relay (no Session yet) ends too, and frees the slot.
+            if Thread.isMainThread { ManagedHost.shared.pausedByHostUser() } else { DispatchQueue.main.async { ManagedHost.shared.pausedByHostUser() } }
             // A managed session ended by pausing is ended by the person at this Mac: reported to
             // the cloud and audited like menu → End Session (ENTERPRISE.md §9).
             for s in sessions.all {

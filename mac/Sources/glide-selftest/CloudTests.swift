@@ -653,9 +653,17 @@ func hubClientTests() {
     s0.pushText("not json")
     hub.send(.sessionAnswer(sessionId: "ses_1", accept: false, reason: "busy"))
     check(waitUntil { s0.sentTexts.contains(#"{"accept":false,"reason":"busy","session_id":"ses_1","type":"session_answer"}"#) }, "hub: malformed frame ignored; answers sent")
+    let sentOK = CheckBox(false)
+    hub.send(.sessionAnswer(sessionId: "ses_2", accept: true, reason: nil)) { ok in lock.withLock { sentOK.v = ok } }
+    check(waitUntil { lock.withLock { sentOK.v } }, "hub: a checked send reports a frame written to the hub")
     // Disconnect -> backoff 1 s, then 2 s while the reconnects fail.
     s0.fail(code: 1006)
     check(waitUntil { lock.withLock { delays == [1.0] } }, "hub: reconnect after 1 s")
+    let downSent = CheckBox<Bool?>(nil)
+    hub.send(.sessionAnswer(sessionId: "ses_3", accept: true, reason: nil)) { ok in lock.withLock { downSent.v = ok } }
+    check(waitUntil { lock.withLock { downSent.v == false } }, "hub: a checked send while disconnected reports false (the accept is withdrawn)")
+    // Grants expire on a clock that keeps counting while the Mac sleeps.
+    check(GrantStore.continuousSeconds() + 0.5 >= ProcessInfo.processInfo.systemUptime, "grants: continuous clock includes sleep (>= uptime)")
     lock.withLock { let w = pendingWork.removeFirst(); w() }
     check(waitUntil { lock.withLock { sockets.count == 2 } }, "hub: reconnected")
     lock.withLock { sockets[1] }.fail(status: 502)
@@ -895,3 +903,5 @@ func cloudDeviceTests() throws {
     unmanaged.start()
     check(waitUntil { unmanaged.queue.sync { unmanaged.status.state == .unmanaged } } && unmanaged.status.policy.lanAllowed, "device: no CloudURL = unmanaged")
 }
+
+final class CheckBox<T>: @unchecked Sendable { var v: T; init(_ v: T) { self.v = v } }

@@ -174,7 +174,7 @@ AuthResult codes — the host closes the connection after any nonzero code:
 | 2 | pair request, but the host's pairing window is closed | "Not paired yet — Pair New Viewer…" |
 | 3 | pairing declined (on the Mac, or a typed code didn't match) | "declined on the Mac" |
 | 4 | pairing timed out (nobody confirmed on the Mac within 60 s) | "timed out" |
-| 5 | busy: another pairing is in progress | "busy, try again" |
+| 5 | busy: another pairing is in progress, or the host is busy with a session it may not replace (a Glide Cloud session holds it, docs/ENTERPRISE.md §6.7) | "busy with another session or pairing, try again" |
 
 Reference bytes: `AuthResult{1}` = `08 01`, `PairConfirm{1}` = `0a 01`, `PairReveal` = `09` ‖ 32 bytes.
 
@@ -211,6 +211,8 @@ Rules:
 2. Viewer pair request bit = no pin for this target, **or** the host answered AuthResult 1 earlier
    in this process (it forgot us): then pairing runs again, still requiring the pinned host key.
 3. Host, after msg3: pair request → pairing (§2.4) if the window is open (else 2, or 5 if busy).
+   A known viewer is answered 5 instead of 0 while a session it may not replace runs (a managed
+   session; ordinary LAN sessions are replaced as before).
    No pair request → paired key: continue (`ClientHello` → `ServerHello`); unknown key: AuthResult 1.
 4. Paired viewers pipeline `ClientHello` right after msg3. `ServerHello` (as before) means
    accepted; there is no AuthResult 0 on this path.
@@ -267,7 +269,9 @@ NNNNNN`); a typed code is compared by the host, so a mismatch declines (AuthResu
 ### 2.5 Rate limiting
 
 The host counts failed attempts per IPv4 address / IPv6 /64 (IPv4-mapped IPv6 as IPv4):
-handshake errors, timeouts, AuthResult 1–5, a viewer hanging up after msg2. The address is then
+handshake errors, timeouts, AuthResult 1–4, AuthResult 5 for a pairing already in progress, a
+viewer hanging up after msg2. AuthResult 5 because the host is busy with a session is not
+charged (the viewer did nothing wrong). The address is then
 refused with HostPreamble status 3 for 1 s, doubling to 60 s; a successful session clears it,
 and opening the pairing window clears all of it (the viewer being paired may have been refused a
 moment ago). When the host dials out, its redial interval backs off the same way (2 s → 60 s)

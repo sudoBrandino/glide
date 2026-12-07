@@ -198,7 +198,7 @@ public enum ViewerStatusText {
         case .pairingClosed: return pairingClosed(host: host)
         case .declined: return "Pairing was declined on the PC."
         case .timeout: return "Pairing timed out (nobody confirmed the code on the PC)."
-        case .busy: return "\(host) is busy pairing another viewer; try again."
+        case .busy: return "\(host) is busy with another session or pairing; try again."
         }
     }
 

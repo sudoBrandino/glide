@@ -358,7 +358,13 @@ So that the Mac and Windows apps behave the same and fail safe:
   slot. A LAN viewer that authenticates meanwhile is answered AuthResult busy (not counted as a
   failed attempt); a managed session never replaces a LAN session and is never replaced by one
   (it is declined `busy` if a LAN session holds the slot). A `session_cancel` closes the relay
-  even while it is still opening or waiting for the viewer.
+  even while it is still opening or waiting for the viewer. A cancel that arrives before the
+  host has started on the offer (its prompt or its accept) is remembered, and the offer is then
+  dropped without an answer. On Windows the relay WebSocket connect itself (TCP, TLS, upgrade:
+  at most 10 s each) can't be interrupted: a cancel during it takes effect when it returns, the
+  socket is then closed and nothing is reported. If the host can't send its accept (the hub is
+  down) it withdraws: no relay is opened and the slot is released; pausing while the relay waits
+  for the viewer ends the session as ended by the local user and releases the slot too.
 - **Prompts and labels.** Every display string from the cloud or a peer has controls, bidi
   marks and overrides, format characters, tag characters, variation selectors and invisible
   letters (Hangul fillers, braille blank, U+034F, U+FFFC) removed. Names are capped at 64
