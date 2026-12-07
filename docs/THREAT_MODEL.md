@@ -98,8 +98,10 @@ security step.** Decline any pairing prompt you didn't start.
 ## Trust in the network
 
 Glide is built for a **trusted LAN**. The cryptography doesn't depend on the network, but the
-exposure does: the host listens on TCP 7420 on all interfaces, and its pre-auth defences limit
-load rather than prevent it. Don't forward the port to the internet. To reach a Mac remotely,
+exposure does: the host listens on all interfaces (TCP 7420 on the Mac, 7421 for the Windows
+host), and its pre-auth defences limit load rather than prevent it. On Tailscale, `--tailscale-only`
+(host.json `tailscale.bindOnly` on the Mac, `tailscaleOnly` on Windows) binds the host to its
+Tailscale address only and listens on nothing while Tailscale is down ([TAILSCALE.md](TAILSCALE.md)). Don't forward the port to the internet. To reach a Mac remotely,
 use a VPN (WireGuard, Tailscale and so on) and treat it as part of the LAN.
 
 ## Dial-out mode (host → viewer)
@@ -151,7 +153,7 @@ Noise, not TLS, is what protects session contents.
 | Org admin (console `owner` / `admin`) | Write policies, enroll and revoke devices, change org settings, so grant any org user (themselves included) a session to any org host | By design: the admin decides access. Every grant is audited before it is delivered; a policy with `approval: "required"` makes the person at the host accept each session (Decline is the default, 50 s timeout); the host shows a persistent "NAME (email) is connected" indicator and can end the session. A local `DisableLANMode` can only make a device stricter |
 | Glide Cloud operator (runs the service, holds `OPERATOR_TOKEN` and the database) | Everything an org admin can, in any org; read and change the database, including the audit log; issue a new setup link | Same as for an admin: approval prompts and the connected indicator are enforced by the apps, not the cloud. It holds no device private keys, so it can't impersonate an enrolled device to another device or read sessions. The audit log is only as trustworthy as the operator: an organization that needs more should keep `approval: "required"` and export the log regularly |
 | The relay (a Durable Object per session, or anyone who can observe or alter its traffic) | See, delay, drop, reorder or alter the bytes of a session | Records are authenticated end to end (ChaCha20-Poly1305, Noise XX keys): changes and reordering are detected and end the session. A relay acting as a peer fails the handshake: it holds neither granted key. See *What leaks to the relay* |
-| Holder of a stolen device token (`gd_…`, stored next to the device key with the same protection: 0600 file, Keychain or DPAPI) | Act as that device toward the cloud: connect its hub, receive its session offers (user names and emails, permissions), report audit events, read org settings | Can't complete a session without the device's private key: peers check the granted key. A viewer token alone can't request sessions: that needs a user token (`gu_…`) bound to that device, obtained only by an SSO sign-in. Revoking the device in the console closes its hub and relay sessions at once; tokens are stored hashed in the cloud |
+| Holder of a stolen device token (`gd_…`, stored next to the device key with the same protection: a 0600 file on the Mac, DPAPI on Windows) | Act as that device toward the cloud: connect its hub, receive its session offers (user names and emails, permissions), report audit events, read org settings | Can't complete a session without the device's private key: peers check the granted key. A viewer token alone can't request sessions: that needs a user token (`gu_…`) bound to that device, obtained only by an SSO sign-in. Revoking the device in the console closes its hub and relay sessions at once; tokens are stored hashed in the cloud |
 | Another organization | Use the same Glide Cloud | Every row carries `org_id` and every query is scoped by it; grants and relay tickets name the session's devices |
 
 ### What leaks to the relay

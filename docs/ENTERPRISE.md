@@ -78,7 +78,7 @@ connect to which host, one session at a time:
 - It **cannot** read session contents, impersonate an enrolled device to another device (it holds
   no private keys), or reach a device that isn't connected to its hub.
 - A stolen device token lets the thief act as that device toward the cloud. It is stored next to
-  the static key with the same protection (0600 file, Keychain or DPAPI). Revoking a device in the
+  the static key with the same protection (a 0600 file on the Mac, DPAPI on Windows; §11.3). Revoking a device in the
   console closes its hub and any relay session at once.
 
 ### 3.3 Transport security
@@ -547,8 +547,8 @@ The first scope that has a `CloudURL` is used as a set (`CloudURL`, `EnrollmentT
 
 - Mac host: `~/Library/Application Support/Glide/cloud-host.json` (0600, folder 0700).
 - Mac viewer: same folder, `cloud-viewer.json`.
-- Windows: `cloud-host.dpapi` / `cloud-viewer.dpapi` next to the app's `config.json` (DPAPI,
-  current user).
+- Windows: `cloud-host.dpapi` / `cloud-viewer.dpapi` in `%APPDATA%\Glide`, next to the host's
+  `host.json` and the viewer's `config.json` (DPAPI, current user).
 
 Content: `{"cloud_url", "org_id", "device_id", "device_token", "enrolled_at"}`; the viewer also
 keeps `user_token` and `user_token_expires` there so a restart within the token lifetime doesn't
