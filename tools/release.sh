@@ -146,9 +146,16 @@ cmd_host() {
       fi
     fi
     say "host: selftest"
-    if ! "$selftest" "$ROOT/docs/test-vectors.json" | tail -1; then
-      rm -rf "$stage"
-      return 1
+    local log; log="$(mktemp)"
+    if "$selftest" "$ROOT/docs/test-vectors.json" > "$log" 2>&1; then
+      grep -m1 '^GLIDE_FUZZ_SEED=' "$log" || true
+      tail -1 "$log"
+      rm -f "$log"
+    else
+      # All of it: the FAIL lines and the fuzz seed that reproduces them.
+      cat "$log" >&2
+      rm -rf "$stage" "$log"
+      die "glide-selftest failed (output above)"
     fi
   fi
   local app="$stage/Glide Host.app" bin arch_name
