@@ -28,19 +28,28 @@ enum HostShutdown {
         restoreDisplays: { restoreDisplaysBeforeExit(reason: $0) },
         endManaged: { ManagedHost.shared.prepareToExit() })
 
-    /// Main thread only. Tests swap these (never the real socket / displays / cloud).
-    static var steps = real
+    private static let lock = NSLock()
+    private static var stepsValue = real
+    private static var backstopArmed = false
+    /// Tests swap these (never the real socket / displays / cloud); the installer role (no
+    /// socket, displays or cloud of its own) keeps only the backstop.
+    static var steps: Steps {
+        get { lock.lock(); defer { lock.unlock() }; return stepsValue }
+        set { lock.lock(); stepsValue = newValue; lock.unlock() }
+    }
     /// GLIDE_HOST_TEST_MODE: protocol only, so no display changes and no cloud (set at launch).
     static var testMode = false
     private static var done = false
 
     /// Runs the exit steps on the main thread, once (later calls return at once). For
     /// `applicationShouldTerminate`, which lets AppKit exit; everything else calls `shutdown`.
+    /// The backstop is armed first, from the calling thread: a caller off the main thread whose
+    /// `main.sync` never runs (a wedged main queue) still exits.
     static func prepare(reason: String) {
+        armBackstopOnce()
         guard Thread.isMainThread else { DispatchQueue.main.sync { prepare(reason: reason) }; return }
         guard !done else { return }
         done = true
-        steps.armBackstop()
         steps.unlinkSocket()
         guard !testMode else { return }
         steps.restoreDisplays(reason)
@@ -60,8 +69,51 @@ enum HostShutdown {
         }
     }
 
+    /// Arms the backstop once per process, from any thread.
+    private static func armBackstopOnce() {
+        lock.lock(); let first = !backstopArmed; backstopArmed = true; let arm = stepsValue.armBackstop; lock.unlock()
+        if first { arm() }
+    }
+
+    /// Graceful signals (SIGTERM from launchd, install.sh, the pkg, Homebrew; SIGINT, SIGHUP,
+    /// SIGQUIT): the usual exit steps, handled on the main queue (where the display state lives),
+    /// plus a backstop on a global queue so a wedged main queue still exits after `backstop`
+    /// (launchd's ExitTimeOut, after which it sends SIGKILL, is 20 s). While this process is
+    /// installing, the signal is deferred (and the backstop not armed): a successful install
+    /// exits by itself, a failed one returns and then runs the deferred shutdown
+    /// (`runDeferredSignal`). Main thread; once.
+    static func installSignalHandlers() {
+        guard signalSources.isEmpty else { return }
+        for (sig, name) in [(SIGINT, "SIGINT"), (SIGTERM, "SIGTERM"), (SIGHUP, "SIGHUP"), (SIGQUIT, "SIGQUIT")] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler {
+                if Instance.installing.isSet {
+                    log("\(name): installing; exiting once the install is done")
+                    deferredSignal = name  // a failed install returns: runDeferredSignal
+                    return
+                }
+                shutdown(reason: name)
+            }
+            src.resume()
+            signalSources.append(src)
+            // Not while installing: an install can take longer than the backstop.
+            let backstopSource = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+            backstopSource.setEventHandler {
+                guard !Instance.installing.isSet else { return }
+                DispatchQueue.global().asyncAfter(deadline: .now() + backstop) {
+                    guard !Instance.installing.isSet else { return }
+                    _exit(0)
+                }
+            }
+            backstopSource.resume()
+            signalSources.append(backstopSource)
+        }
+    }
+    private static var signalSources: [DispatchSourceSignal] = []
+
     /// Tests only.
-    static func reset() { done = false; deferredSignal = nil }
+    static func reset() { done = false; deferredSignal = nil; lock.lock(); backstopArmed = false; lock.unlock() }
 }
 
 /// `HostShutdown.prepare`, then exit.
