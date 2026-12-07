@@ -529,8 +529,9 @@ policy wins, nothing is mixed between the two); `DisableLANMode` applies if eith
   `host.json` (DPAPI, current user), with the last org settings, so `lan_mode: false` applies from launch.
   `401 invalid_enrollment_token` and `409 device_revoked` stop it; anything else is retried (5 s doubling to
   10 min, ±20 %).
-- **Revocation.** A `revoked` hub frame, or a 401 for the device token (hub, `GET /v1/device`), deletes the
-  credentials but keeps `{cloud_url, revoked: true, settings}` in the file: the last org settings (e.g.
+- **Revocation.** A `revoked` hub frame, or `401 device_revoked` for the device token (a 401 on the hub
+  upgrade is confirmed with `GET /v1/device` first; any other 401 is retried, never a revocation, and after
+  3 in a row the program shows "credentials refused"), deletes the credentials but keeps `{cloud_url, revoked: true, settings}` in the file: the last org settings (e.g.
   `lan_mode: false`) keep applying, across restarts, and the program doesn't enroll again until the
   `CloudURL` changes; removing the `CloudURL` deletes the record.
 - **Transport.** WinHTTP: the system proxy (automatic proxy / PAC), the Windows certificate store (an
