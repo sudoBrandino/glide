@@ -13,7 +13,7 @@
       <string id="Cat_Glide_Help">Connects the Glide viewer (glide-client.exe) and the Windows host (glide-host.exe) to your organization's Glide Cloud. Computer policies apply to everyone on the PC and take precedence over User policies.</string>
 
       <string id="CloudURL">Glide Cloud URL</string>
-      <string id="CloudURL_Help">The address of your organization's Glide Cloud, for example https://glide.example.com (https only).
+      <string id="CloudURL_Help">The address of your organization's Glide Cloud, for example https://glide.example.com: https only, and only the origin (an optional port, but no path, query or fragment). Any other value is a configuration error: Glide then keeps LAN mode off and doesn't enroll.
 
 With this policy and an enrollment token, Glide enrolls the device in your organization when it starts, and sessions go through Glide Cloud: users sign in with your identity provider, and access follows your organization's policies.
 

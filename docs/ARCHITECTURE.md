@@ -29,12 +29,16 @@ capture ─► diff ─► encode ─► record layer ─► TCP ─► record l
 | Both | `GlideCore/Cloud/` | Managed mode ([ENTERPRISE.md](ENTERPRISE.md)), UI-free and checked by `glide-selftest`: `ManagedConfig` (preference domain `dev.brandino.glide`), `CloudTypes` (API bodies, hub and relay frames, settings, permissions), `CloudClient` (URLSession API, device authorization polling), `CloudWebSocket` + `HubClient` (hub with jittered 1–60 s backoff, `revoked`/401), `EnrollmentStore` (`cloud-host.json` / `cloud-viewer.json`, 0600), `RelayBridge` (relay socket + loopback pair with the peer-port check), `SessionGrants` (in-memory single-use grants, the host's auth decision, the viewer's `relay:` pin), `CloudPolicy` (org settings, LAN gate, permission enforcement, offer decisions), `AuditReporter`, and `CloudDevice` (enrollment → hub → cached settings → revocation). |
 | Host | `glide-host/CloudHost.swift` | Managed host: offers and the approval prompt, grants, relay bridges adopted as dialed connections, `session_state`, org policy applied to the listener, dialer and pairing window. Permissions are enforced in `Session.swift`, `ClipboardSync.swift` and `HostFiles.swift`. |
 | Viewer (Mac) | `glide-viewer/CloudViewer.swift` | Managed viewer: sign-in window (device authorization grant), the organization's hosts in the Connections window, `CloudConnector` (session request, relay, in-memory host-key pin) used by `Session.swift`. |
+| Both | `GlideCore/Tailscale.swift`, `windows/src/tailscale.rs` | Tailscale detection (`tailscale status --json` from a trusted path), peer lists, Tailscale-first dial candidates, `--tailscale-only` binding ([TAILSCALE.md](TAILSCALE.md)). |
+| Viewer (Mac) | `mac/Sources/glide-viewer` | The Mac viewer for a Windows host ([WINDOWS_HOST.md](WINDOWS_HOST.md)): Connections window, session, VideoToolbox decode, key capture and session shortcuts. |
 | Viewer | `windows/src/{protocol,crypto,net}.rs` | Codec, crypto and TCP transport. These are platform independent and unit-tested on Linux, macOS and Windows. |
 | Viewer | `windows/src/{hid,annexb,bench}.rs` | Scancode → HID table, Annex-B splitter, the headless benchmark. |
 | Viewer | `windows/src/input.rs` | Key routing (hotkeys, forwarding, keys left to Windows), keypad navigation, media keys, scroll source and direction, relative-motion messages. |
 | Viewer | `windows/src/files.rs`, `win/files.rs` | File transfer: platform-independent service + Win32 drag & drop / notifications. |
 | Viewer | `windows/src/displays.rs` | Mac display picker logic (§3.5): identity matching, cycling, remembered display, toasts. |
 | Viewer | `windows/src/win/*` | Windows only: D3D11 device, Media Foundation decoders, renderer, window and input, cursor, `--probe`. |
+| Both (Windows) | `windows/src/cloud/` | Managed mode for the Windows viewer and host: managed config from the registry, WinHTTP API and WebSocket transport, enrollment (DPAPI), hub, relay bridge, grants, permissions, audit, sign-in. |
+| Host (Windows) | `windows/src/host/`, `src/bin/glide-host.rs` | `glide-host.exe` ([WINDOWS_HOST.md](WINDOWS_HOST.md)): trust store and pairing window, host side of the handshake with pre-auth limits, DXGI capture, Media Foundation encode, SendInput. |
 
 ## Host video pipeline
 
@@ -92,8 +96,9 @@ Before sending, the rects go through `VideoPipeline.takeRects`:
 
 `Encoder.swift` wraps VideoToolbox compression sessions:
 
-- **Base layer:** HEVC 4:2:0 with low-latency rate control by default, no B-frames, and parameter
-  sets in-band with every keyframe. H.264 is used when the viewer lacks HEVC. In sharp mode the base
+- **Base layer:** HEVC 4:2:0 with normal rate control by default (low-latency rate control is
+  opt-in with `GLIDE_LL=1`; [LATENCY.md](LATENCY.md)), no B-frames, and parameter sets in-band
+  with every keyframe. H.264 is used when the viewer lacks HEVC. In sharp mode the base
   layer is HEVC 4:4:4.
 - **Bitrate:** automatic by default, about 0.2 bits per pixel per frame (0.25 for 4:4:4), capped
   at 250 Mbps. `--bitrate-kbps` and `SetMode` override it.
@@ -181,7 +186,8 @@ identically:
   queued inbound connection first, else dials for 1.5 s, else waits 2 s for the Mac to dial in.
   Whichever direction the network allows connects.
 - Either way, the connection is handed to a new `Session`, and there is only one active session.
-  On `feat/host-ux`, a connection must authenticate before it can replace the active session.
+  A connection must authenticate before it can replace the active session, and a managed (Glide
+  Cloud) session is never replaced: a LAN viewer is answered AuthResult 5 (busy) meanwhile.
 
 ## Viewer
 

@@ -13,7 +13,8 @@ Glide has two parts:
 
 To control a Windows PC from a Mac instead (preview), the same two downloads carry the other
 side: `glide-host.exe` is in the Windows zip and `glide-viewer` is inside `Glide Host.app`
-(Homebrew links it). See [WINDOWS_HOST.md](WINDOWS_HOST.md).
+(Homebrew links it). `Glide-Viewer-<version>-macos-arm64.zip` has the Mac viewer on its own, as
+**Glide Viewer.app**, for a Mac that only controls PCs. See [WINDOWS_HOST.md](WINDOWS_HOST.md).
 
 The host and the viewer must be the same release, or at least speak the same protocol version.
 `glide-host --version` and `glide-client.exe --version` print both.
@@ -387,7 +388,7 @@ display sits beside the monitor instead of being mirrored).
 
 The virtual display uses macOS's `CGVirtualDisplay`, an undocumented API that a macOS update may
 change; if it's unavailable, Glide logs why and streams the monitor. To check it on your Mac
-before connecting (creates a test display for about 20 s; windows may move meanwhile):
+before connecting (creates temporary test displays for about 30 s; windows may move meanwhile):
 
 ```sh
 ~/Applications/Glide\ Host.app/Contents/MacOS/glide-host --virtual-display-selftest
@@ -444,8 +445,9 @@ setup window, delete its folder and its Start menu shortcut, and optionally dele
 
 ## 7. Troubleshooting
 
-Look at the logs first: on the Mac, menu bar → **Open Log** (`~/Library/Logs/glide-host.log`); on
-the PC, run `glide-client.exe` from a terminal to see its messages.
+Look at the logs first: on the Mac, menu bar → **Open Log** (`~/Library/Logs/glide-host.log`; the
+host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on the PC, run
+`glide-client.exe` from a terminal to see its messages.
 
 | Symptom | What to do |
 |---|---|
