@@ -129,6 +129,8 @@ final class PairingController: NSObject, @unchecked Sendable {
     /// The session pairing right now and how to stop it: closing the window stops it at once,
     /// even after the Mac user already answered (then there is no prompt left to withdraw).
     private var holder: (sessionId: Int, label: String, stop: () -> Void)?
+    /// Sessions replaced by a retry of the same viewer (`replaced`): their end is not broadcast.
+    private var replacedSessions = Set<Int>()
     private var alert: NSAlert?
     /// Escape → Cancel while the alert is key (the Cancel button already has Return).
     private var keyMonitor: Any?
@@ -175,6 +177,21 @@ final class PairingController: NSObject, @unchecked Sendable {
         // Name both: two legitimate devices asking at once (the user's second PC) look the same
         // as an attack, and the user can tell which one is theirs.
         HostStatus.shared.note("Two devices tried to pair at once, so pairing stopped: \(other) and \(asker). If you started only one, someone else tried too; if both are yours, pair them one at a time. Use Pair New Viewer… to try again.", warning: true)
+    }
+
+    /// A newer connection of the same viewer took session `sessionId`'s pairing slot
+    /// (`PairingWindow.Claim.replaced`): withdraw its prompt and stop it (AuthResult 2, not
+    /// charged). Its end is not reported to `--pair` watchers: the retry is about to prompt.
+    func replaced(sessionId: Int) {
+        lock.lock()
+        let wasPending = pending?.sessionId == sessionId
+        if wasPending { pending = nil }
+        let h = holder?.sessionId == sessionId ? holder : nil
+        if h != nil { holder = nil }
+        replacedSessions.insert(sessionId)
+        lock.unlock()
+        if wasPending { DispatchQueue.main.async { self.closeAlert() } }
+        h?.stop()
     }
 
     /// Session `sessionId` started pairing; `stop` ends it if the window closes first.
@@ -236,7 +253,9 @@ final class PairingController: NSObject, @unchecked Sendable {
         let was = pending?.sessionId == sessionId
         if was { pending = nil }
         if holder?.sessionId == sessionId { holder = nil }
+        let quiet = replacedSessions.remove(sessionId) != nil
         lock.unlock()
+        if quiet { return }  // replaced by a retry of the same viewer: that one reports
         HostStatus.shared.update { $0.pairingWith = nil }
         if was { DispatchQueue.main.async { self.closeAlert() } }
         broadcast("done \(result)")

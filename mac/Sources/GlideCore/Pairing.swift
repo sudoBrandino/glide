@@ -93,7 +93,10 @@ public final class PairingWindow: @unchecked Sendable {
     /// How long one pairing may wait for both confirmations.
     public static let confirmTimeout: TimeInterval = 60
 
-    public enum Claim: Equatable { case granted, closed, busy }
+    /// `replaced(id)`: granted, taking the slot from session `id`, an earlier connection of the
+    /// same viewer key (it retried after its network dropped). That one is stopped quietly: it
+    /// isn't a rival, isn't charged and doesn't count as a failed pairing (§2.4).
+    public enum Claim: Equatable { case granted, replaced(Int), closed, busy }
 
     /// Failed pairings one opening allows; then the window closes (a peer that keeps asking
     /// can't re-raise the prompt for the whole two minutes).
@@ -107,6 +110,10 @@ public final class PairingWindow: @unchecked Sendable {
     /// it, so a pairing in progress carries on.
     private var generation = 0
     private var holderGeneration = 0
+    /// The holder's viewer key: the same key asking again replaces it.
+    private var holderKey: Data?
+    /// The last session replaced that way (`wasReplaced`).
+    private var replaced: Int?
     private var failures = 0
 
     public init() {}
@@ -134,18 +141,31 @@ public final class PairingWindow: @unchecked Sendable {
 
     public var busyWith: Int? { lock.lock(); defer { lock.unlock() }; return holder }
 
-    /// A viewer asked to pair on session `id`. A second device asking while another one is
-    /// pairing gets `.busy` and the window closes: two devices at once may be an attack (the
-    /// first may be an impostor that raced the real viewer), so both stop and the user opens
-    /// pairing again.
-    public func claim(_ id: Int, now: Date = Date()) -> Claim {
+    /// A viewer asked to pair on session `id` with viewer key `key` (proven by the handshake). A
+    /// second device asking while another one is pairing gets `.busy` and the window closes: two
+    /// devices at once may be an attack (the first may be an impostor that raced the real
+    /// viewer), so both stop and the user opens pairing again. The holder's own key asking again
+    /// is not a second device: it takes over (`.replaced`).
+    public func claim(_ id: Int, key: Data? = nil, now: Date = Date()) -> Claim {
         lock.lock(); defer { lock.unlock() }
         guard let u = until, now < u else { return .closed }
+        var result = Claim.granted
         // A holder from an earlier opening (closed since) is gone, not a rival.
-        if let h = holder, holderGeneration == generation, h != id { shut(); return .busy }
+        if let h = holder, holderGeneration == generation, h != id {
+            guard let key, key == holderKey else { shut(); return .busy }
+            replaced = h
+            result = .replaced(h)
+        }
         holder = id
         holderGeneration = generation
-        return .granted
+        holderKey = key
+        return result
+    }
+
+    /// Session `id` lost the slot to a newer connection of the same viewer (`.replaced`).
+    public func wasReplaced(_ id: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return replaced == id
     }
 
     /// Session `id` still holds the slot of the opening it claimed: the window wasn't closed,

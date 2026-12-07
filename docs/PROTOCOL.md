@@ -231,6 +231,10 @@ The host's **pairing window** opens for **2 minutes** from the menu (*Pair New V
   raced the real viewer, and the host can't tell which, so it warns the user, naming both
   devices (name, address, key fingerprint), and the user opens the window again. Two of the
   user's own unpaired viewers asking at once look the same: pair them one at a time.
+  The same viewer key asking again is not a second device (the key is proven by the handshake):
+  a viewer retrying after its network dropped silently would otherwise contest its own stale
+  connection. The new connection takes the slot and gets a fresh prompt; the stale one ends
+  with AuthResult 2, is not charged, doesn't count as a failed pairing, and no warning is shown.
 - **Closing.** Closing the window (*Stop Pairing*, `glide-host --pair` cancelled, policy) stops
   a pairing in progress the same way, right away, even after the host user already confirmed.
   Expiry doesn't: a pairing that started before the window ran out may finish within its 60 s.

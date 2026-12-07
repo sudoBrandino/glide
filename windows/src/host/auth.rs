@@ -528,7 +528,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         }
     } else if info.pair_request() {
         let who = format!("“{name}” ({fp}) at {peer}");
-        match ctx.window.claim_as(id, &who, Instant::now()) {
+        match ctx.window.claim_as(id, Some(&vkey), &who, Instant::now()) {
             (Claim::Closed, _) => {
                 log_event(ctx, peer, &format!("conn {id}: viewer “{name}” ({fp}) at {peer} asked to pair, but pairing isn't open (glide-host --pair)"));
                 return Err(reject(&mut sealer, AUTH_PAIRING_CLOSED));
@@ -546,6 +546,10 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
                 return Err(reject(&mut sealer, AUTH_BUSY));
             }
             (Claim::Granted, _) => {}
+            (Claim::Replaced, _) => {
+                // The same viewer key (it retried after a network drop): not a second device.
+                log_event(ctx, peer, &format!("conn {id}: {who} asked to pair again; its earlier attempt ends"));
+            }
         }
         // Frees the pairing slot on every exit from here on (errors, `?`, panics).
         let mut slot = PairingSlotGuard { window: &ctx.window, id, paired: false };
@@ -569,7 +573,11 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         }
         // Cancelled or contested after both users said yes, but before we pinned the key.
         if !ctx.window.holds(id) {
-            super::log(&format!("conn {id}: pairing with “{name}” stopped (window closed, or another device asked to pair); not paired"));
+            if ctx.window.was_replaced(id) {
+                log_event(ctx, peer, &format!("conn {id}: “{name}” connected again to pair; this earlier attempt ends"));
+            } else {
+                super::log(&format!("conn {id}: pairing with “{name}” stopped (window closed, or another device asked to pair); not paired"));
+            }
             let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
             return Err(Failure::PairingStopped);
         }
@@ -674,7 +682,11 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
         }
         // The window was closed ("Stop pairing", tray, console) or another device asked to pair.
         if !ctx.window.holds(id) {
-            super::log(&format!("conn {id}: pairing stopped (window closed, or another device asked to pair)"));
+            if ctx.window.was_replaced(id) {
+                super::log(&format!("conn {id}: the same viewer connected again to pair; this earlier attempt ends"));
+            } else {
+                super::log(&format!("conn {id}: pairing stopped (window closed, or another device asked to pair)"));
+            }
             let _ = send(s, sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
             break Err(Failure::PairingStopped);
         }
@@ -1155,6 +1167,38 @@ mod tests {
         assert!(!ctx.trust.is_paired(&first.public()));
         assert!(!ctx.window.is_open(Instant::now()));
         assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
+    }
+
+    /// The same viewer asks to pair again while its earlier connection still holds the slot (it
+    /// retried after a silent network drop): the new connection takes over; the stale one ends
+    /// with AuthResult 2, uncharged; the window stays open, with no contention warning.
+    #[test]
+    fn the_same_viewer_retrying_replaces_its_stale_pairing() {
+        let (ctx, script) = ctx(None); // the PC user never answers
+        ctx.open_pairing(Duration::from_secs(120));
+        let viewer = Identity::generate();
+        let wait_asked = |n: usize| {
+            let t = Instant::now();
+            while script.asked.lock().unwrap().len() < n {
+                assert!(t.elapsed() < Duration::from_secs(5), "pairing {n} never reached the prompt");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let (c1, v1) = (ctx.clone(), viewer.clone());
+        let stale = thread::spawn(move || run(&c1, &viewer_auth(&v1, None, TestUi::new(true))));
+        wait_asked(1);
+        let (c2, v2) = (ctx.clone(), viewer.clone());
+        let retry = thread::spawn(move || run(&c2, &viewer_auth(&v2, None, TestUi::new(true))));
+        let (r, out) = stale.join().unwrap();
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_PAIRING_CLOSED))), "{:?}", r.err());
+        assert_eq!(out.err(), Some(Failure::PairingStopped));
+        wait_asked(2);
+        assert!(ctx.window.is_open(Instant::now()), "not contention: the window stays open");
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
+        // A different device would still contest the retry.
+        assert_eq!(raw_pair_attempt(&ctx, Identity::generate()), Some(AUTH_BUSY));
+        let (r, _) = retry.join().unwrap();
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_PAIRING_CLOSED))), "{:?}", r.err());
     }
 
     /// "Stop Pairing" while both users are still deciding: the viewer gets AuthResult 2 and is

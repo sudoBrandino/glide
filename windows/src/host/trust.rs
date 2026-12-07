@@ -282,6 +282,10 @@ impl PairingVote {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Claim {
     Granted,
+    /// Granted, taking the slot from an earlier connection of the same viewer key (it retried
+    /// after its network dropped). The earlier one stops quietly at its next `holds` check; it
+    /// isn't a rival, isn't charged and doesn't count as a failed pairing.
+    Replaced,
     Closed,
     Busy,
 }
@@ -303,6 +307,10 @@ struct WindowState {
     holder_generation: u64,
     /// Who holds the slot (name, address, fingerprint), for the contention warning.
     holder_label: String,
+    /// The holder's viewer key: the same key asking again replaces it (`Claim::Replaced`).
+    holder_key: Option<[u8; 32]>,
+    /// The last connection replaced that way (`was_replaced`).
+    replaced: Option<u64>,
     /// Failed pairings since the window was opened.
     failures: u32,
 }
@@ -336,12 +344,14 @@ impl PairingWindow {
     /// one may be an impostor that raced the real viewer), so both stop and the user opens
     /// pairing again.
     pub fn claim(&self, id: u64, now: Instant) -> Claim {
-        self.claim_as(id, "", now).0
+        self.claim_as(id, None, "", now).0
     }
-    /// `claim`, remembering `label` (who is asking) for the holder. On `Busy` also returns the
-    /// label of the device that was pairing, so the warning can name both: two legitimate
-    /// devices asking at once (the user's second PC) look the same as an attack.
-    pub fn claim_as(&self, id: u64, label: &str, now: Instant) -> (Claim, Option<String>) {
+    /// `claim`, remembering `label` (who is asking) and `key` (its viewer key, proven by the
+    /// handshake) for the holder. On `Busy` also returns the label of the device that was
+    /// pairing, so the warning can name both: two legitimate devices asking at once (the user's
+    /// second PC) look the same as an attack. The holder's own key asking again is not a second
+    /// device: it replaces the holder (`Claim::Replaced`, §2.4).
+    pub fn claim_as(&self, id: u64, key: Option<&[u8; 32]>, label: &str, now: Instant) -> (Claim, Option<String>) {
         let mut g = self.inner.lock().unwrap();
         match g.until {
             Some(u) if now < u => {}
@@ -349,14 +359,24 @@ impl PairingWindow {
         }
         // A holder from an earlier opening (closed since) is gone, not a rival.
         let current = g.holder.filter(|_| g.holder_generation == g.generation);
-        if current.is_some_and(|h| h != id) {
-            g.shut();
-            return (Claim::Busy, Some(g.holder_label.clone()));
+        let mut claim = Claim::Granted;
+        if let Some(h) = current.filter(|h| *h != id) {
+            if key.is_none() || g.holder_key.as_ref() != key {
+                g.shut();
+                return (Claim::Busy, Some(g.holder_label.clone()));
+            }
+            g.replaced = Some(h);
+            claim = Claim::Replaced;
         }
         g.holder = Some(id);
         g.holder_generation = g.generation;
         g.holder_label = label.to_string();
-        (Claim::Granted, None)
+        g.holder_key = key.copied();
+        (claim, None)
+    }
+    /// Connection `id` lost the slot to a newer connection of the same viewer (`Claim::Replaced`).
+    pub fn was_replaced(&self, id: u64) -> bool {
+        self.inner.lock().unwrap().replaced == Some(id)
     }
     /// Connection `id` still holds the slot of the opening it claimed: the window wasn't
     /// closed or contested since. Expiry alone doesn't stop a pairing that started.
@@ -662,8 +682,28 @@ mod tests {
         let w = PairingWindow::default();
         let t0 = Instant::now();
         w.open(t0, PAIRING_WINDOW);
-        assert_eq!(w.claim_as(1, "“Laptop” at 10.0.0.5", t0), (Claim::Granted, None));
-        assert_eq!(w.claim_as(2, "“Desk” at 10.0.0.6", t0), (Claim::Busy, Some("“Laptop” at 10.0.0.5".into())));
+        assert_eq!(w.claim_as(1, Some(&[1; 32]), "“Laptop” at 10.0.0.5", t0), (Claim::Granted, None));
+        assert_eq!(w.claim_as(2, Some(&[2; 32]), "“Desk” at 10.0.0.6", t0), (Claim::Busy, Some("“Laptop” at 10.0.0.5".into())));
+    }
+
+    #[test]
+    fn the_same_key_replaces_its_own_stale_claim() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim_as(1, Some(&[1; 32]), "“Laptop”", t0).0, Claim::Granted);
+        // The same viewer key on a new connection (a retry after a network drop): not a rival.
+        assert_eq!(w.claim_as(2, Some(&[1; 32]), "“Laptop”", t0).0, Claim::Replaced);
+        assert!(w.holds(2) && !w.holds(1) && w.was_replaced(1) && !w.was_replaced(2));
+        assert!(w.is_open(t0), "no contention");
+        // The stale connection's release is not a failed pairing of this opening.
+        for _ in 0..MAX_FAILED_PAIRINGS {
+            assert!(!w.release(1, false));
+        }
+        assert!(w.holds(2) && w.is_open(t0));
+        // Another key (or none) still contests.
+        assert_eq!(w.claim_as(3, None, "?", t0).0, Claim::Busy);
+        assert!(!w.is_open(t0) && !w.holds(2));
     }
 
     #[test]
