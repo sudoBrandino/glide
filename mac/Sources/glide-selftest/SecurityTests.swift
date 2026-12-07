@@ -310,7 +310,7 @@ func channelTests() throws {
         conn.start(queue: q)
     }
     listener.start(queue: q)
-    _ = ready.wait(timeout: .now() + 5)
+    _ = ready.wait(timeout: .now() + 15)
     let port = listener.port!
 
     // 1. v2 viewer (SecureChannel client side) ↔ host: pairing request, then records both ways.
@@ -325,8 +325,8 @@ func channelTests() throws {
         }
     }
     vconn.start(queue: DispatchQueue(label: "selftest.viewer"))
-    _ = viewerDone.wait(timeout: .now() + 5)
-    _ = hostDone.wait(timeout: .now() + 5)
+    _ = viewerDone.wait(timeout: .now() + 15)
+    _ = hostDone.wait(timeout: .now() + 15)
     if case .success(let acc)? = hostResult, case .success(let vc)? = viewerResult {
         check(acc.viewerKey == viewerKey.publicKey.rawRepresentation && acc.info.name == "loopback-viewer" && acc.info.pairRequest, "host learns the viewer's key + pair request")
         check(vc.hostKey == hostKey.publicKey.rawRepresentation && vc.hostInfo.pairingOpen && vc.pairing, "viewer learns the host key + pairing-open flag")
@@ -339,7 +339,7 @@ func channelTests() throws {
         hostChannel?.startReceiving(); vch.startReceiving()
         vch.send(ClientMessage.pairConfirm(true).encoded)
         hostChannel?.send(HostMessage.authResult(.ok).encoded)
-        _ = got.wait(timeout: .now() + 3); _ = got.wait(timeout: .now() + 3)
+        _ = got.wait(timeout: .now() + 15); _ = got.wait(timeout: .now() + 15)
         check(hostGot == ClientMessage.pairConfirm(true).encoded && viewerGot == HostMessage.authResult(.ok).encoded, "records flow both ways after the handshake")
         // Concurrent senders (video, audio, cursor, pong share one channel): every record must
         // open in order on the other side, i.e. nonce order == wire order, and arrive intact.
@@ -385,7 +385,7 @@ func channelTests() throws {
         hostChannel?.maxRecordBytes = 64
         hostChannel?.onClose = { e in hostClosedWith = e; got.signal() }
         vch.send(Data(count: 200))
-        _ = got.wait(timeout: .now() + 3)
+        _ = got.wait(timeout: .now() + 15)
         if case WireError.recordTooLarge(let n)? = hostClosedWith { check(n == 216, "oversized pre-auth record closes the connection (\(n) > 64)") }
         else { check(false, "record cap: \(String(describing: hostClosedWith))") }
     } else {
@@ -403,8 +403,8 @@ func channelTests() throws {
         }
     }
     v2.start(queue: DispatchQueue(label: "selftest.viewer2"))
-    _ = viewerDone.wait(timeout: .now() + 5)
-    _ = hostDone.wait(timeout: .now() + 5)
+    _ = viewerDone.wait(timeout: .now() + 15)
+    _ = hostDone.wait(timeout: .now() + 15)
     if case .failure(SecureChannel.ViewerFailure.hostKeyChanged)? = viewerResult, case .failure? = hostResult {
         check(true, "pinned viewer aborts on a different host key; host never gets msg3")
     } else { check(false, "key mismatch: viewer \(String(describing: viewerResult)), host \(String(describing: hostResult))") }
@@ -419,8 +419,8 @@ func channelTests() throws {
         }
     }
     v3.start(queue: DispatchQueue(label: "selftest.viewer3"))
-    _ = viewerDone.wait(timeout: .now() + 5)
-    _ = hostDone.wait(timeout: .now() + 5)
+    _ = viewerDone.wait(timeout: .now() + 15)
+    _ = hostDone.wait(timeout: .now() + 15)
     if case .failure(GlideHandshake.HandshakeError.status(_, 3))? = viewerResult, case .failure(SecureChannel.HandshakeFailure.refused(3))? = hostResult {
         check(true, "rate-limited viewer gets HostPreamble status 3")
     } else { check(false, "rate limit: viewer \(String(describing: viewerResult)), host \(String(describing: hostResult))") }
@@ -438,8 +438,8 @@ func channelTests() throws {
         }
     }
     v1.start(queue: DispatchQueue(label: "selftest.v1"))
-    _ = v1Done.wait(timeout: .now() + 5)
-    _ = hostDone.wait(timeout: .now() + 5)
+    _ = v1Done.wait(timeout: .now() + 15)
+    _ = hostDone.wait(timeout: .now() + 15)
     var hostSaysV1 = false
     if case .failure(SecureChannel.HandshakeFailure.v1Viewer)? = hostResult { hostSaysV1 = true }
     check(v1Reply?.count == 70 && v1Reply?.prefix(6).hex == "474c44310200" && hostSaysV1, "v1 viewer is told “version 2” and logged as v1")

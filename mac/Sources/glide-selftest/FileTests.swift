@@ -301,8 +301,8 @@ func engineLoopback() throws {
     _ = waitFor("partial file") { listAll(hostDl).contains { $0.hasSuffix(".part") } }
     host.cancelAll()
     check(waitFor("viewer failed") { viewerEvents.contains(where: isFailed) }, "engine: receiver cancel reaches the sender")
-    usleep(200_000)
-    check(!FileManager.default.fileExists(atPath: hostDl.appendingPathComponent("huge.bin").path) && !listAll(hostDl).contains { $0.hasSuffix(".part") },
+    check(waitFor("partial file removed") { !listAll(hostDl).contains { $0.hasSuffix(".part") } }
+          && !FileManager.default.fileExists(atPath: hostDl.appendingPathComponent("huge.bin").path),
           "engine: cancelled transfer leaves no partial file")
     check(!host.busy && !viewer.busy, "engine: idle after cancel")
     host.stop(); viewer.stop()

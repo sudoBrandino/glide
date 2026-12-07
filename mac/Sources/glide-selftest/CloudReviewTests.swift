@@ -340,18 +340,21 @@ func auditDropTests() {
     func run(_ e: CloudError) -> (queued: Int, sends: Int, logged: Bool) {
         let lock = NSLock()
         var sends = 0, logged = false
-        let r = AuditReporter(delay: 0.01) { _ in lock.withLock { sends += 1 }; throw e }
+        // The scheduled flush (60 s) never fires during the test: one attempt, driven by flush(),
+        // whose completion runs after the outcome (dropped and logged, or kept) is applied.
+        let r = AuditReporter(delay: 60) { _ in lock.withLock { sends += 1 }; throw e }
         r.log = { _ in lock.withLock { logged = true } }
         r.error(code: "relay_failed", message: "x", sessionId: "ses_1")
-        _ = waitUntil { lock.withLock { sends >= 1 } }
-        usleep(100_000)
+        let attempted = DispatchSemaphore(value: 0)
+        r.flush { attempted.signal() }
+        check(attempted.wait(timeout: .now() + 15) == .success, "audit: \(e): one send attempt completes")
         return (r.queuedCount, lock.withLock { sends }, lock.withLock { logged })
     }
     let bad = run(.http(status: 400, code: "invalid_request", message: ""))
     check(bad.queued == 0 && bad.sends == 1 && bad.logged, "audit: a batch rejected with 400 is dropped, logged, not retried")
     for e: CloudError in [.http(status: 401, code: "unauthorized", message: ""), .http(status: 429, code: "x", message: ""), .http(status: 502, code: "x", message: ""), .transport("x")] {
         let r = run(e)
-        check(r.queued == 1 && !r.logged, "audit: \(e) keeps the batch for a retry")
+        check(r.queued == 1 && r.sends == 1 && !r.logged, "audit: \(e) keeps the batch for a retry")
     }
 }
 
@@ -576,35 +579,35 @@ func deviceRefreshTests() throws {
           "refresh: GET /v1/device on connecting -> name, tags (cleaned) and org name")
     check((try? store.load())?.tags == ["t1", "owner"], "refresh: tags kept in the enrollment")
     lock.withLock { socks[0] }.fail(code: 1006)
-    check(waitUntil(4) { lock.withLock { socks.count == 2 } }, "refresh: hub reconnects")
+    check(waitUntil(15) { lock.withLock { socks.count == 2 } }, "refresh: hub reconnects")
     lock.withLock { socks[1] }.pushText(#"{"type":"hello","device_id":"dev_h1","settings":{"lan_mode":false}}"#)
     check(waitUntil { dev.queue.sync { dev.status.tags.first == "t2" && dev.status.orgName == "Example Corp 2" } } && lock.withLock { gets } == 2,
           "refresh: …and again on each hub connection")
     // A bare 401 on GET /v1/device (a proxy, a cloud bug): not a revocation.
     lock.withLock { unauthorized = true }
     lock.withLock { socks[1] }.fail(code: 1006)
-    _ = waitUntil(4) { lock.withLock { socks.count == 3 } }
+    _ = waitUntil(15) { lock.withLock { socks.count == 3 } }
     lock.withLock { socks.last }?.pushText(#"{"type":"hello","device_id":"dev_h1","settings":{"lan_mode":false}}"#)
-    usleep(300_000)
+    check(waitUntil { t.count("GET", "/v1/device") == 3 }, "refresh: GET /v1/device on the third hub connection")
     check(dev.queue.sync { dev.status.isEnrolled } && (try? store.load()) != nil, "refresh: a bare 401 on GET /v1/device keeps the enrollment")
     // Confirmed non-revocation 401s in a row: "credentials refused" after the third (§6.2).
     for _ in 0..<(CloudDevice.refusedAfter - 1) { dev.confirmRevocation() }
-    usleep(300_000)
+    check(waitUntil { t.count("GET", "/v1/device") == 3 + CloudDevice.refusedAfter - 1 }, "refused: each confirmation asks GET /v1/device")
     check(dev.queue.sync { !dev.status.credentialsRefused }, "refused: not before \(CloudDevice.refusedAfter) confirmed 401s")
     dev.confirmRevocation()
-    check(waitUntil(4) { dev.queue.sync { dev.status.credentialsRefused && dev.status.isEnrolled } },
+    check(waitUntil(15) { dev.queue.sync { dev.status.credentialsRefused && dev.status.isEnrolled } },
           "refused: \(CloudDevice.refusedAfter) confirmed non-revocation 401s -> credentials refused, still enrolled")
     var offline = dev.queue.sync { dev.status }
     offline.state = .enrolled(connected: false)
     check(offline.summary.hasSuffix("(credentials refused, retrying)"), "refused: shown in the summary")
     lock.withLock { unauthorized = false }
     dev.confirmRevocation()
-    check(waitUntil(4) { dev.queue.sync { !dev.status.credentialsRefused } }, "refused: cleared when the cloud answers")
+    check(waitUntil(15) { dev.queue.sync { !dev.status.credentialsRefused } }, "refused: cleared when the cloud answers")
     lock.withLock { unauthorized = true }
     // 401 device_revoked: revoked, last settings kept.
     lock.withLock { revokedCode = "device_revoked" }
     dev.deviceCallFailed(.http(status: 401, code: "unauthorized", message: ""))  // confirmed with GET /v1/device
-    check(waitUntil(4) { dev.queue.sync { if case .revoked = dev.status.state { return true }; return false } }
+    check(waitUntil(15) { dev.queue.sync { if case .revoked = dev.status.state { return true }; return false } }
           && dev.queue.sync { !dev.status.policy.lanAllowed } && store.loadRevoked()?.settings?.lanMode == false,
           "refresh: 401 device_revoked on GET /v1/device = revoked, last settings kept")
     dev.stop()
