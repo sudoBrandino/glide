@@ -177,3 +177,39 @@ import Testing
         #expect(delays == [2, 2, 2, 4, 6, 8, 10, 10, 10, 10])
     }
 }
+
+// MARK: Exit steps (Shutdown.swift)
+
+@Suite(.serialized) @MainActor struct ShutdownTests {
+    /// Records the steps instead of touching the real control socket, displays or cloud.
+    final class Recorder { var calls: [String] = [] }
+
+    func withRecorder(testMode: Bool, _ body: (Recorder) -> Void) {
+        let rec = Recorder()
+        let saved = (HostShutdown.steps, HostShutdown.testMode)
+        HostShutdown.steps = .init(armBackstop: { rec.calls.append("backstop") },
+                                   unlinkSocket: { rec.calls.append("socket") },
+                                   restoreDisplays: { rec.calls.append("displays \($0)") },
+                                   endManaged: { rec.calls.append("managed") })
+        HostShutdown.testMode = testMode
+        HostShutdown.reset()
+        defer { (HostShutdown.steps, HostShutdown.testMode) = saved; HostShutdown.reset() }
+        body(rec)
+    }
+
+    @Test func everyExitRunsTheSameStepsOnceInOrder() {
+        withRecorder(testMode: false) { rec in
+            HostShutdown.prepare(reason: "SIGTERM")
+            // A second exit path (e.g. Quit until next login, then launchd's SIGTERM) adds nothing.
+            HostShutdown.prepare(reason: "quit")
+            #expect(rec.calls == ["backstop", "socket", "displays SIGTERM", "managed"])
+        }
+    }
+
+    @Test func testModeOnlyRemovesTheSocket() {
+        withRecorder(testMode: true) { rec in
+            HostShutdown.prepare(reason: "SIGINT")
+            #expect(rec.calls == ["backstop", "socket"])
+        }
+    }
+}

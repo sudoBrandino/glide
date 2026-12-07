@@ -303,14 +303,44 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         else { $Config | Add-Member -NotePropertyName $Name -NotePropertyValue $Value }
     }
 
+    # The viewer's lock: config.lock next to config.json, locked (whole file, exclusive) while a
+    # viewer reads or writes config.json (windows/src/config.rs, lock_config). Waits up to 10 s.
+    function Lock-ViewerConfig {
+        $path = Join-Path $ConfigDir 'config.lock'
+        $deadline = (Get-Date).AddSeconds(10)
+        while ($true) {
+            $fs = $null
+            try {
+                $fs = [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+                $fs.Lock(0, [long]::MaxValue)
+                return $fs
+            } catch [IO.IOException] {
+                if ($fs) { $fs.Dispose() }
+                if ((Get-Date) -gt $deadline) { throw }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    }
+
     # UTF-8 without a byte order mark (the viewer's JSON parser rejects one), written to a temp
-    # file and renamed over the old one.
+    # file and renamed over the old one, holding the viewer's lock (a running viewer then never
+    # reads a file mid-replace or renames its own save over this one at the same moment). The
+    # lock is not held while the questions are asked, so the viewer stays usable meanwhile.
     function Save-ViewerConfig($Config) {
         [void][IO.Directory]::CreateDirectory($ConfigDir)
         $json = ConvertTo-Json -InputObject $Config -Depth 32
-        $tmpFile = "$ConfigFile.tmp"
-        [IO.File]::WriteAllText($tmpFile, $json + "`n", (New-Object Text.UTF8Encoding $false))
-        Move-Item -LiteralPath $tmpFile -Destination $ConfigFile -Force
+        $lock = $null
+        try { $lock = Lock-ViewerConfig } catch { Warn "could not lock config.lock ($($_.Exception.Message)); saving config.json anyway" }
+        try {
+            $tmpFile = "$ConfigFile.tmp"
+            [IO.File]::WriteAllText($tmpFile, $json + "`n", (New-Object Text.UTF8Encoding $false))
+            Move-Item -LiteralPath $tmpFile -Destination $ConfigFile -Force
+        } finally {
+            if ($lock) {
+                try { $lock.Unlock(0, [long]::MaxValue) } catch { }
+                $lock.Dispose()
+            }
+        }
     }
 
     # Inbound firewall rules for glide-client.exe and glide-host.exe, at any path, from every
@@ -366,6 +396,25 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         $profiles = @($profiles | Select-Object -Unique)
         if ($profiles.Count -eq 0) { $profiles = @('Private') }
         return $profiles
+    }
+
+    # The Tailscale adapter's name when Windows put its network in the Public profile (it often
+    # does: the tailnet is an "Unidentified network"); else $null. Rules for Private and Domain
+    # networks don't apply there, so a Mac connecting over Tailscale would be refused.
+    function Get-PublicTailscaleAlias {
+        try {
+            foreach ($a in @(Get-NetAdapter -ErrorAction Stop | Where-Object { $_.InterfaceDescription -like 'Tailscale*' })) {
+                $p = Get-NetConnectionProfile -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($p -and "$($p.NetworkCategory)" -eq 'Public') { return $a.Name }
+            }
+        } catch { }
+        return $null
+    }
+
+    # Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
+    $TailnetRanges = @('100.64.0.0/10', 'fd7a:115c:a1e0::/48')
+    function Test-TailnetAddress([string]$Address) {
+        return $Address -match '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.' -or $Address -match '^fd7a:115c:a1e0:'
     }
 
     # Folder of a per-machine MSI install (packaging/windows/wix/Glide.wxs writes
@@ -468,15 +517,25 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     # Rules are matched by program, never by display name alone, and only the local store
     # (PersistentStore) is changed: rules from Group Policy stay as the organization set them.
     # The remote address is not limited by default, so Tailscale peers (100.64.0.0/10) can connect.
+    # Public networks stay closed, with one exception: when the Tailscale adapter is in the Public
+    # profile, it offers a second rule ("<rule> (Tailscale)") for Public networks that only applies
+    # on that adapter and only to tailnet addresses (docs/TAILSCALE.md).
     function Set-FirewallRules([object[]]$Items) {
         $rules = Get-GlideRules
         $needed = Get-NeededProfiles
+        $tsAlias = Get-PublicTailscaleAlias
         try {
-            if (@(Get-NetConnectionProfile -ErrorAction Stop | Where-Object { "$($_.NetworkCategory)" -eq 'Public' }).Count -gt 0) {
+            $public = @(Get-NetConnectionProfile -ErrorAction Stop | Where-Object { "$($_.NetworkCategory)" -eq 'Public' -and $_.InterfaceAlias -ne $tsAlias })
+            if ($public.Count -gt 0) {
                 Warn 'This network is set to Public in Windows. Rules for Private networks do not apply there:'
                 Warn 'set it to Private (Settings -> Network) if the Mac should connect to this PC.'
             }
         } catch { }
+        if ($tsAlias) {
+            Warn "Windows put the Tailscale adapter ($tsAlias) in the Public network profile, so rules for Private"
+            Warn 'networks do not apply to it: a Mac connecting over Tailscale would be refused.'
+        }
+        $todoTs = @()
         $todo = @()
         $stale = 0
         foreach ($item in $Items) {
@@ -502,10 +561,18 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             } else {
                 $todo += $item
             }
+            # Any rule that already allows Public networks (perhaps the user's own) covers Tailscale.
+            if ($tsAlias -and @($allowing | Where-Object { $_.Profile -eq 'Any' -or (($_.Profile -split ',\s*') -contains 'Public') }).Count -eq 0) {
+                $todoTs += $item
+            }
         }
-        if ($todo.Count -eq 0 -and $stale -eq 0) { return }
+        if ($todo.Count -eq 0 -and $todoTs.Count -eq 0 -and $stale -eq 0) { return }
         if (-not $Interactive) {
             Info 'No firewall rules added (-Yes). Windows asks on the first connection from the Mac.'
+            if ($todoTs.Count -gt 0) {
+                Info "For Tailscale: run this script without -Yes to add a rule for the Tailscale adapter only, or set"
+                Info "that network to Private (Set-NetConnectionProfile -InterfaceAlias $(Quote $tsAlias) -NetworkCategory Private, as administrator)."
+            }
             return
         }
         Info 'Windows Firewall has to let the Mac in. Changing it needs administrator rights (Windows asks).'
@@ -514,29 +581,52 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         $what = @($todo | ForEach-Object { "$($_.Label) (TCP $($_.Port))" }) -join ' and '
         $parts = @()
         if ($todo.Count -gt 0) { $parts += "Allow $what on Private and Domain networks" }
+        if ($todoTs.Count -gt 0) {
+            $whatTs = @($todoTs | ForEach-Object { "$($_.Label) (TCP $($_.Port))" }) -join ' and '
+            $parts += "allow $whatTs on the Tailscale adapter from tailnet addresses ($($TailnetRanges -join ', '))"
+        }
         if ($stale -gt 0) { $parts += "remove $stale old rule(s) for Glide in other folders" }
         $question = $parts -join ', and '
         if ($todo.Count -eq 0) { $question = $question.Substring(0, 1).ToUpper() + $question.Substring(1) }
+        if ($todoTs.Count -gt 0) { Info "The Tailscale rule applies only on the $tsAlias adapter (Public profile) and only to tailnet addresses." }
         if (-not (Confirm "${question}?" $true)) {
             Info 'No firewall rules. Windows asks on the first connection from the Mac instead.'
             return
         }
         $remoteList = @()
-        if ($todo.Count -gt 0) {
+        if ($todo.Count -gt 0 -or $todoTs.Count -gt 0) {
             $remote = Ask "Only allow the Mac's IP address? (Enter for any address)" ''
             $remoteList = @($remote -split '[,\s]+' | Where-Object { $_ })
+        }
+        # The Tailscale rule: tailnet addresses only (those of the Mac's addresses given, if any).
+        $tsRemote = $TailnetRanges
+        if ($remoteList.Count -gt 0) {
+            $tsRemote = @($remoteList | Where-Object { Test-TailnetAddress $_ })
+            if ($todoTs.Count -gt 0 -and $tsRemote.Count -eq 0) {
+                Info 'None of those addresses is a Tailscale address: no rule for the Tailscale adapter.'
+                $todoTs = @()
+            }
         }
         # All programs in the same elevated step, so Windows asks once.
         $cmd = ''
         foreach ($item in $Items) {
             $add = $todo -contains $item
+            $addTs = $todoTs -contains $item
+            $tsRule = "$($item.Rule) (Tailscale)"
             # Every program: rules for a copy in another folder go. A program getting a new rule
             # also loses its Block rules and its previous rule of the same name.
-            $replaced = if ($add) { " -or `$_.Action -eq 'Block' -or `$_.DisplayName -eq $(Quote $item.Rule)" } else { '' }
+            $replaced = ''
+            if ($add -or $addTs) { $replaced += " -or `$_.Action -eq 'Block'" }
+            if ($add) { $replaced += " -or `$_.DisplayName -eq $(Quote $item.Rule)" }
+            if ($addTs) { $replaced += " -or `$_.DisplayName -eq $(Quote $tsRule)" }
             $cmd += "`$p = $(Quote $item.Exe); `$n = $(Quote ('*\' + [IO.Path]::GetFileName($item.Exe))); " +
                 "foreach (`$f in @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Where-Object { `$_.Program -like `$n })) { " +
                 "`$same = [string]::Equals([Environment]::ExpandEnvironmentVariables(`$f.Program), `$p, [StringComparison]::OrdinalIgnoreCase); " +
                 "`$f | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { `$_.Direction -eq 'Inbound' -and (-not `$same$replaced) } | Remove-NetFirewallRule -ErrorAction Continue }; "
+            if ($addTs) {
+                $cmd += "New-NetFirewallRule -PolicyStore PersistentStore -DisplayName $(Quote $tsRule) -Direction Inbound -Program `$p -Protocol TCP -LocalPort $($item.Port) -Action Allow -Profile Public -InterfaceAlias $(Quote $tsAlias)" +
+                    ' -RemoteAddress @(' + (($tsRemote | ForEach-Object { Quote $_ }) -join ', ') + ') | Out-Null; '
+            }
             if (-not $add) { continue }
             $cmd += "New-NetFirewallRule -PolicyStore PersistentStore -DisplayName $(Quote $item.Rule) -Direction Inbound -Program `$p -Protocol TCP -LocalPort $($item.Port) -Action Allow -Profile Private,Domain"
             if ($remoteList.Count -gt 0) { $cmd += ' -RemoteAddress @(' + (($remoteList | ForEach-Object { Quote $_ }) -join ', ') + ')' }
@@ -546,6 +636,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             $code = Invoke-Elevated $cmd
             if ($code -eq 0) {
                 if ($todo.Count -gt 0) { Ok "added the firewall rules: $(($todo | ForEach-Object { $_.Rule }) -join ', ')" }
+                if ($todoTs.Count -gt 0) { Ok "added the firewall rules for the Tailscale adapter: $(($todoTs | ForEach-Object { "$($_.Rule) (Tailscale)" }) -join ', ')" }
                 if ($stale -gt 0) { Ok "removed $stale old firewall rule(s)" }
             } else { Warn "the firewall command failed (exit $code)" }
         } catch {

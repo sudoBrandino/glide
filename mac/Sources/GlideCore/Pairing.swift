@@ -93,7 +93,10 @@ public final class PairingWindow: @unchecked Sendable {
     /// How long one pairing may wait for both confirmations.
     public static let confirmTimeout: TimeInterval = 60
 
-    public enum Claim: Equatable { case granted, closed, busy }
+    /// `replaced(id)`: granted, taking the slot from session `id`, an earlier connection of the
+    /// same viewer key (it retried after its network dropped). That one is stopped quietly: it
+    /// isn't a rival, isn't charged and doesn't count as a failed pairing (§2.4).
+    public enum Claim: Equatable { case granted, replaced(Int), closed, busy }
 
     /// Failed pairings one opening allows; then the window closes (a peer that keeps asking
     /// can't re-raise the prompt for the whole two minutes).
@@ -107,12 +110,19 @@ public final class PairingWindow: @unchecked Sendable {
     /// it, so a pairing in progress carries on.
     private var generation = 0
     private var holderGeneration = 0
+    /// The holder's viewer key: the same key asking again replaces it.
+    private var holderKey: Data?
+    /// The last session replaced that way (`wasReplaced`).
+    private var replaced: Int?
+    /// Replacements since the window was opened: at most `failuresPerWindow`, so one key can't
+    /// re-raise the prompt without limit (a replacement isn't a failed pairing).
+    private var replacements = 0
     private var failures = 0
 
     public init() {}
 
     public func open(now: Date = Date(), duration: TimeInterval = defaultDuration) {
-        lock.lock(); until = now.addingTimeInterval(duration); failures = 0; lock.unlock()
+        lock.lock(); until = now.addingTimeInterval(duration); failures = 0; replacements = 0; lock.unlock()
     }
 
     /// Closes the window; a pairing in progress stops at its next check (`holds`).
@@ -134,18 +144,32 @@ public final class PairingWindow: @unchecked Sendable {
 
     public var busyWith: Int? { lock.lock(); defer { lock.unlock() }; return holder }
 
-    /// A viewer asked to pair on session `id`. A second device asking while another one is
-    /// pairing gets `.busy` and the window closes: two devices at once may be an attack (the
-    /// first may be an impostor that raced the real viewer), so both stop and the user opens
-    /// pairing again.
-    public func claim(_ id: Int, now: Date = Date()) -> Claim {
+    /// A viewer asked to pair on session `id` with viewer key `key` (proven by the handshake). A
+    /// second device asking while another one is pairing gets `.busy` and the window closes: two
+    /// devices at once may be an attack (the first may be an impostor that raced the real
+    /// viewer), so both stop and the user opens pairing again. The holder's own key asking again
+    /// is not a second device: it takes over (`.replaced`).
+    public func claim(_ id: Int, key: Data? = nil, now: Date = Date()) -> Claim {
         lock.lock(); defer { lock.unlock() }
         guard let u = until, now < u else { return .closed }
+        var result = Claim.granted
         // A holder from an earlier opening (closed since) is gone, not a rival.
-        if let h = holder, holderGeneration == generation, h != id { shut(); return .busy }
+        if let h = holder, holderGeneration == generation, h != id {
+            guard let key, key == holderKey, replacements < Self.failuresPerWindow else { shut(); return .busy }
+            replacements += 1
+            replaced = h
+            result = .replaced(h)
+        }
         holder = id
         holderGeneration = generation
-        return .granted
+        holderKey = key
+        return result
+    }
+
+    /// Session `id` lost the slot to a newer connection of the same viewer (`.replaced`).
+    public func wasReplaced(_ id: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return replaced == id
     }
 
     /// Session `id` still holds the slot of the opening it claimed: the window wasn't closed,
@@ -173,7 +197,8 @@ public final class PairingWindow: @unchecked Sendable {
 /// 1 s doubling to 60 s per address (IPv4-mapped IPv6 as its IPv4). An IPv6 /64 is blocked as a
 /// whole only once `prefixDistinctFailures` of its addresses failed within 10 min (a peer rotating
 /// inside its prefix): every device on a home LAN shares one /64. The /64 tier skips link-local
-/// addresses (all of fe80::/64; limited per address) and addresses that authenticated within
+/// addresses (all of fe80::/64) and Tailscale IPv6 (fd7a:115c:a1e0::/48, every tailnet node in one
+/// /64), both limited per address, and addresses that authenticated within
 /// `trustedFor`, so neighbours can't lock out a device that recently worked. A blocked address
 /// gets HostPreamble status 3 before any DH. Opening the pairing window clears the failures.
 public final class HandshakeBackoff: @unchecked Sendable {
@@ -198,8 +223,9 @@ public final class HandshakeBackoff: @unchecked Sendable {
     /// Exact key: the address in canonical form, IPv4-mapped IPv6 as IPv4, zone stripped.
     public static func addressKey(_ address: String) -> String { canonical(address, prefixOnly: false) }
 
-    /// Prefix key: IPv4 address, IPv6 /64 prefix, IPv4-mapped IPv6 as IPv4, IPv6 link-local as
-    /// the address itself (every device on the link shares fe80::/64). Strips a zone.
+    /// Prefix key: IPv4 address, IPv6 /64 prefix, IPv4-mapped IPv6 as IPv4, IPv6 link-local and
+    /// Tailscale (fd7a:115c:a1e0::/48) as the address itself (every device on the link, or every
+    /// node of a tailnet, shares one /64 there). Strips a zone.
     public static func key(_ address: String) -> String { canonical(address, prefixOnly: true) }
 
     private static func canonical(_ address: String, prefixOnly: Bool) -> String {
@@ -213,7 +239,8 @@ public final class HandshakeBackoff: @unchecked Sendable {
                 return "\(b[12]).\(b[13]).\(b[14]).\(b[15])"
             }
             let linkLocal = b[0] == 0xfe && b[1] & 0xc0 == 0x80
-            let prefixOnly = prefixOnly && !linkLocal
+            let tailscale = b[0..<6].elementsEqual([0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0])
+            let prefixOnly = prefixOnly && !linkLocal && !tailscale
             if prefixOnly { for i in 8..<16 { b[i] = 0 } }
             var masked = in6_addr()
             withUnsafeMutableBytes(of: &masked) { $0.copyBytes(from: b) }
@@ -257,7 +284,7 @@ public final class HandshakeBackoff: @unchecked Sendable {
         return d
     }
 
-    /// Does the /64 tier apply (lock held)? Not to IPv4 or link-local (k == p), nor to an address
+    /// Does the /64 tier apply (lock held)? Not to IPv4, link-local or Tailscale IPv6 (k == p), nor to an address
     /// that authenticated recently.
     private func prefixTier(_ k: String, _ p: String, _ now: Date) -> Bool {
         k != p && !(trusted[k].map { now.timeIntervalSince($0) < Self.trustedFor } ?? false)

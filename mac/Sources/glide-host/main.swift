@@ -335,6 +335,7 @@ guard args.isEmpty else { print("unknown arguments: \(args)"); usage() }
 /// alerts; an authenticated viewer gets a ServerHello and nothing else.
 let hostTestMode = ProcessInfo.processInfo.environment["GLIDE_HOST_TEST_MODE"] == "1"
 if hostTestMode { log("TEST MODE: protocol only (no capture, no display changes, no UI)") }
+HostShutdown.testMode = hostTestMode
 
 // One host per user (Instance.swift). Only for the app bundle: a bare binary from `swift build`
 // or a test instance with its own config folder keeps the old behaviour.
@@ -437,7 +438,7 @@ final class Server: @unchecked Sendable {
     func refreshTailscale() {
         tailscaleQueue.async { [self] in
             let probe: TailscaleProbe? = isLANAllowed ? Tailscale.probe() : nil
-            setTailscaleStatus(probe?.status)
+            setTailscaleStatus(probe?.status, probed: probe != nil)
             let line: String?
             switch probe {
             case let .running(st)?:
@@ -453,16 +454,19 @@ final class Server: @unchecked Sendable {
         }
     }
 
-    func setTailscaleStatus(_ st: TailscaleStatus?) {
+    /// `probed`: `st` is the answer of a probe (false: cleared because LAN mode is off). A cleared
+    /// status leaves the listener alone and makes tailscale-only listening wait for the next real
+    /// probe, so LAN mode coming back doesn't briefly report "Tailscale is not running".
+    func setTailscaleStatus(_ st: TailscaleStatus?, probed: Bool) {
         lock.lock()
         tailscaleStatus = st
-        tailscaleProbed = true
+        tailscaleProbed = probed
         let bindOnly = settingsValue.tailscaleBindOnly
         let manage = bindOnly && wantsListen && lanAllowed
         let want = Self.bindIP(st), have = listenerBindIP, listening = listener != nil
         lock.unlock()
         HostStatus.shared.update { $0.tailscale = st; $0.tailscaleOnly = bindOnly }
-        guard manage, !listening || want != have else { return }
+        guard probed, manage, !listening || want != have else { return }
         if listening {
             log(want == nil ? "server: Tailscale is gone; not listening (tailscale-only)" : "server: Tailscale address changed to \(want!)")
             stopListening()
@@ -588,9 +592,10 @@ final class Server: @unchecked Sendable {
 
     /// Dials `candidates[index]` (Tailscale.resolveDial: maybe the PC's Tailscale IPv4, then the
     /// configured address, always last). A substitute that doesn't connect within 4 s, fails, or
-    /// whose session ends before authenticating hands over to the configured address without
-    /// counting as a failed handshake (only the configured address's key matters); a failure
-    /// before authenticating also stops substituting until the target changes.
+    /// whose session ends before any verdict hands over to the configured address without
+    /// counting as a failed handshake (only the configured address's key matters); such a failure
+    /// also stops substituting until the target changes. A verdict over the substitute (AuthResult,
+    /// pairing declined or timed out) is final for this attempt (DialPolicy.tryNextCandidate).
     private func dialCandidate(_ candidates: [ViewerTarget], index: Int, canonical: (host: String, port: UInt16), generation: Int) {
         lock.lock()
         let wanted = generation == dialGeneration && lanAllowed
@@ -663,7 +668,10 @@ final class Server: @unchecked Sendable {
                 // Hand the live connection to a Session (it re-installs its own state handler).
                 self.adopt(conn, queue: queue, outbound: true, onEnd: { [weak self] s in
                     guard let self else { return }
-                    if isSubstitute && s.failedAuth {
+                    // Only a failure before any verdict falls through; a declined/timed-out pairing
+                    // or an AuthResult is final (the fallback is the same PC: a second prompt and
+                    // another of its failed-attempt slots). The path below clears dialInFlightGen.
+                    if DialPolicy.tryNextCandidate(isSubstitute: isSubstitute, authenticated: !s.failedAuth, answered: s.answered) {
                         self.lock.lock(); self.skipTailscaleSubstitute = true; self.lock.unlock()
                         next("ended before authenticating")
                         return
@@ -970,7 +978,7 @@ final class Server: @unchecked Sendable {
             dialTarget = nil
             lock.unlock()
             HostStatus.shared.update { $0.dialTarget = nil; $0.dialDetail = nil; $0.listenPort = nil }
-            setTailscaleStatus(nil)
+            setTailscaleStatus(nil, probed: false)
             if PairingController.shared.window.isOpen() { PairingController.shared.cancelWindow(source: "LAN mode turned off") }
             for s in sessions.all where s.relaySessionId == nil {
                 log("server: ending LAN session \(s.id) (LAN mode turned off)")
@@ -1142,9 +1150,7 @@ func showSettings() {
 pairing.instanceCommand = { line in
     Instance.handle(line, showSetup: showSetup, quit: { reason in
         log("instance: \(reason)")
-        unlink(PairingController.socketPath)
-        restoreDisplaysBeforeExit(reason: reason)
-        exit(0)
+        shutdown(reason: reason)
     })
 }
 /// Reopening the running app (Finder, Dock, `open`) shows the setup window.
@@ -1158,11 +1164,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// and the new copy not yet in place.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
-        unlink(PairingController.socketPath)
-        if !hostTestMode { restoreDisplaysBeforeExit(reason: "application quit") }
-        // Cmd-Q, logout, shutdown: end a managed session at the cloud and send queued audit
-        // events (at most 2 s), like menu Quit.
-        if !hostTestMode { ManagedHost.shared.prepareToExit() }
+        // Cmd-Q, logout, shutdown: the same steps as every exit (Shutdown.swift); AppKit exits.
+        HostShutdown.prepare(reason: "application quit")
         return .terminateNow
     }
 }
@@ -1190,21 +1193,21 @@ if !hostTestMode { DispatchQueue.main.async { Instance.reviveLoginItemIfNeeded()
 if let target = config.launchDialTarget(cli: cliConnect) { server.setDialTarget(target) }
 else if let saved = config.connect { log("dialer: not dialing \(saved) at launch (connectAtLaunch is off); menu bar → Connect to PC, or Settings → Connection, dials it") }
 if !hostTestMode { managed.start(server: server) }
-// Graceful signals (including SIGTERM from launchd): give the Mac its display arrangement back,
-// remove the virtual display and restore the monitor's own mode before exiting (a mirror set whose
-// master vanishes is dissolved by macOS, which can leave the monitor in another mode). Handled on
-// the main queue, where the display state lives; the restore waits up to 1.5 s for the monitor to
-// settle after the mirror ends. A wedged main queue still exits after 10 s (launchd's ExitTimeOut,
-// after which it sends SIGKILL, is 20 s).
-let exitBackstop: TimeInterval = 10
+// Graceful signals (SIGTERM from launchd, install.sh, the pkg, Homebrew): the usual exit steps
+// (Shutdown.swift: control socket, displays back, managed sessions ended and audit sent). A mirror
+// set whose master vanishes is dissolved by macOS, which can leave the monitor in another mode, so
+// the displays are restored first. Handled on the main queue, where the display state lives. A
+// wedged main queue still exits after 10 s (launchd's ExitTimeOut, after which it sends SIGKILL,
+// is 20 s). While this host is installing itself (Instance.finishInstall) the install exits
+// through `shutdown` on its own; the signal only arms the backstop.
+let exitBackstop = HostShutdown.backstop
 var signalSources: [DispatchSourceSignal] = []
 for (sig, name) in [(SIGINT, "SIGINT"), (SIGTERM, "SIGTERM"), (SIGHUP, "SIGHUP"), (SIGQUIT, "SIGQUIT")] {
     signal(sig, SIG_IGN)
     let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
     src.setEventHandler {
-        unlink(PairingController.socketPath)
-        if !hostTestMode { restoreDisplaysBeforeExit(reason: name) }
-        exit(0)
+        if Instance.installing.isSet { log("\(name): installing; exiting once the install is done"); return }
+        shutdown(reason: name)
     }
     src.resume()
     signalSources.append(src)

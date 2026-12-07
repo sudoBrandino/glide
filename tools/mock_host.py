@@ -17,6 +17,10 @@
   Clipboard it receives (--clip-save DIR keeps received PNGs). --clip-text/--clip-png push a
   clipboard to the client (--clip-every N repeats it); --clip-bounce sends each received
   clipboard straight back once, to check that the viewer does not echo it again (no ping-pong).
+  Clipboard privacy (§5 step 4): with client caps bit 16 the ClipboardCaps carry format bit 2, received
+  concealed items and clears are logged (malformed privacy metadata is rejected), --clip-concealed
+  marks pushed content concealed and --clip-clear pushes a clear; the selftest checks
+  docs/clipboard-privacy-vectors.json.
 - --selftest checks the clipboard codec against the PROTOCOL.md §5 reference bytes and the file-transfer
   codec/name sanitizer against docs/file-transfer-vectors.json (§6), and exits.
 - File transfer (§6, client caps bit 11): sends FileCaps, saves files from the viewer into --file-recv
@@ -51,7 +55,7 @@ Usage:
       [--pair SECONDS] [--pair-confirm yes|no|ask] [--key-file F] [--paired-file F] [--v1-host]
       [--hevc streams/hevc420_1440p.h265] [--hevc444 streams/hevc444_1440p.h265]
       [--h264 streams/h264_1440p.h264] [--switch-every SECONDS] [--quiet-input]
-      [--clip-text TEXT | --clip-png FILE] [--clip-every SECONDS] [--clip-bounce] [--clip-save DIR]
+      [--clip-text TEXT | --clip-png FILE | --clip-clear] [--clip-concealed] [--clip-every SECONDS] [--clip-bounce] [--clip-save DIR]
       [--no-audio] [--audio-freq HZ] [--audio-right-freq HZ] [--audio-db DBFS] [--audio-burst FRAMES]
       [--audio-drift-ppm PPM] [--audio-jitter-ms MS] [--audio-pattern ON_MS:OFF_MS]
       [--latency-pattern [--pattern-size 1280x720] [--pattern-cell 8]]
@@ -204,28 +208,35 @@ class Stream:
 # ---------------------------------------------------------------- clipboard (§5)
 
 CAP_CLIPBOARD = 1 << 8
-CLIP_TEXT, CLIP_PNG = 1, 2
+CAP_CLIPBOARD_PRIVACY = 1 << 16
+CLIP_TEXT, CLIP_PNG, CLIP_PRIVACY = 1, 2, 3
+PRIVACY_CONCEALED, PRIVACY_CLEAR = 1, 2
 CLIPBOARD_MAX = 16 << 20
 
 
-def clip_encode(seq, text=None, png=None):
+def clip_encode(seq, text=None, png=None, privacy=None):
+    """privacy: None, PRIVACY_CONCEALED (with content) or PRIVACY_CLEAR (alone), §5."""
     items = []
     if text is not None:
         items.append((CLIP_TEXT, text.encode()))
     if png is not None:
         items.append((CLIP_PNG, png))
+    if privacy is not None:
+        items.append((CLIP_PRIVACY, bytes([privacy])))
     out = bytes([0x50]) + struct.pack("<IB", seq, len(items))
     for fmt, b in items:
         out += struct.pack("<BI", fmt, len(b)) + b
     return out
 
 
-def clip_decode(m):
-    """Clipboard message (type byte included) -> (seq, text|None, png|None). Raises on truncation."""
+def clip_decode_full(m, privacy_negotiated=True):
+    """Clipboard message -> (seq, text|None, png|None, privacy|None). Raises on truncation and on
+    malformed privacy metadata (§5: wrong length or value, a second format-3 item, a clear next to
+    other items): such a message is never applied. Without negotiation format 3 is just unknown."""
     if m[0] != 0x50 or len(m) < 6:
         raise ValueError("not a Clipboard message")
     seq, n = struct.unpack("<IB", m[1:6])
-    p, text, png = 6, None, None
+    p, text, png, privacy, privacy_items = 6, None, None, None, 0
     for _ in range(n):
         if p + 5 > len(m):
             raise ValueError("truncated item header")
@@ -239,7 +250,21 @@ def clip_decode(m):
             text = b.decode("utf-8", "replace")
         elif fmt == CLIP_PNG and png is None:
             png = b
-    return seq, text, png
+        elif fmt == CLIP_PRIVACY and privacy_negotiated:
+            privacy_items += 1
+            if ln != 1 or b[0] not in (PRIVACY_CONCEALED, PRIVACY_CLEAR):
+                raise ValueError("malformed privacy metadata")
+            privacy = b[0]
+    if privacy_items > 1:
+        raise ValueError("more than one privacy item")
+    if privacy == PRIVACY_CLEAR and n != 1:
+        raise ValueError("a clear must be the only item")
+    return seq, text, png, privacy
+
+
+def clip_decode(m):
+    """Clipboard message (type byte included) -> (seq, text|None, png|None). Raises on truncation."""
+    return clip_decode_full(m, privacy_negotiated=False)[:3]
 
 
 def clip_caps(formats=3, max_bytes=CLIPBOARD_MAX):
@@ -410,6 +435,20 @@ def selftest():
     check(clip_decode(raw) == (2, "ok", None), "unknown format skipped, duplicate ignored")
     trunc = all(_raises(lambda n=n: clip_decode(both[:n])) for n in range(1, len(both)))
     check(trunc, "truncation rejected")
+    pv = json.load(open(os.path.join(HERE, "../docs/clipboard-privacy-vectors.json")))
+    check(clip_caps(7).hex() == pv["caps"], "ClipboardCaps with the privacy bit (clipboard-privacy-vectors.json)")
+    check(clip_encode(1, text="hi", privacy=PRIVACY_CONCEALED).hex() == pv["concealed"], "concealed text item (vectors)")
+    check(clip_encode(2, privacy=PRIVACY_CLEAR).hex() == pv["clear"], "clear (vectors)")
+    check(clip_decode_full(bytes.fromhex(pv["concealed"])) == (1, "hi", None, PRIVACY_CONCEALED)
+          and clip_decode_full(bytes.fromhex(pv["clear"])) == (2, None, None, PRIVACY_CLEAR), "privacy decode")
+    hello_caps = struct.unpack("<I", bytes.fromhex(pv["helloISO"])[3:7])[0]
+    check(bool(hello_caps & CAP_CLIPBOARD and hello_caps & CAP_CLIPBOARD_PRIVACY), "vector ClientHello sets bits 8 and 16")
+    bad = [bytes([0x50, 3, 0, 0, 0, 1, 3, 2, 0, 0, 0, 1, 1]),                                   # length 2
+           bytes([0x50, 3, 0, 0, 0, 1, 3, 1, 0, 0, 0, 9]),                                      # value 9
+           clip_encode(3, text="x", privacy=PRIVACY_CLEAR),                                    # clear + content
+           bytes.fromhex(pv["concealed"])[:1] + bytes([1, 0, 0, 0, 3]) + bytes.fromhex(pv["concealed"])[6:] + bytes([3, 1, 0, 0, 0, 1])]  # two privacy items
+    check(all(_raises(lambda b=b: clip_decode_full(b)) for b in bad), "malformed privacy metadata rejected")
+    check(clip_decode(bytes.fromhex(pv["concealed"])) == (1, "hi", None), "without negotiation format 3 is skipped")
     file_selftest(check)
     display_selftest(check)
     input_selftest(check)
@@ -1086,6 +1125,7 @@ class Session:
         self.switch_to = None
         self.stats = {"frames": 0, "bytes": 0, "audio_frames": 0}
         self.clip_seq = 0
+        self.clip_privacy = False
         self.clipboard = False
         self.audio_enabled = True
         self.audio_need_config = True
@@ -1261,9 +1301,10 @@ class Session:
                     f"{os.path.basename(sharp.path)} ({len(self.sharp_idrs)} IDRs), period {self.args.hybrid_period} frames")
             if caps & CAP_CLIPBOARD:
                 self.clipboard = True
-                self.send_msg(clip_caps())
-                log(f"{self.addr}: clipboard sync negotiated (sent ClipboardCaps)")
-                if self.args.clip_text is not None or self.args.clip_png:
+                self.clip_privacy = bool(caps & CAP_CLIPBOARD_PRIVACY)
+                self.send_msg(clip_caps(7 if self.clip_privacy else 3))
+                log(f"{self.addr}: clipboard sync negotiated (sent ClipboardCaps{', privacy' if self.clip_privacy else ''})")
+                if self.args.clip_text is not None or self.args.clip_png or self.args.clip_clear:
                     threading.Thread(target=self.clip_push_loop, daemon=True).start()
             if caps & CAP_FILES and not self.args.no_files:
                 self.files = True
@@ -1402,11 +1443,16 @@ class Session:
         finally:
             enc.close()
 
-    def send_clip(self, text=None, png=None):
+    def send_clip(self, text=None, png=None, privacy=None):
+        if privacy is not None and not self.clip_privacy:
+            # §5: a private item is skipped for a peer without the privacy bit; no clear either.
+            log(f"{self.addr}: not sending a {'clear' if privacy == PRIVACY_CLEAR else 'concealed item'}: the client didn't negotiate clipboard privacy (bit 16)")
+            return
         self.clip_seq += 1
-        self.send_msg(clip_encode(self.clip_seq, text=text, png=png))
+        self.send_msg(clip_encode(self.clip_seq, text=text, png=png, privacy=privacy))
         what = (f"text {len(text.encode())} bytes {text[:60]!r}" if text is not None else "") + \
-               (f" png {len(png)} bytes" if png is not None else "")
+               (f" png {len(png)} bytes" if png is not None else "") + \
+               {None: "", PRIVACY_CONCEALED: " (concealed)", PRIVACY_CLEAR: "clear"}[privacy]
         log(f"{self.addr}: Clipboard -> client seq {self.clip_seq}: {what.strip()}")
 
     def clip_push_loop(self):
@@ -1419,7 +1465,10 @@ class Session:
             if text is not None and self.args.clip_every:
                 text = f"{text} #{n}"  # distinct content each time (identical content is not re-sent)
             try:
-                self.send_clip(text=text, png=png)
+                if self.args.clip_clear:
+                    self.send_clip(privacy=PRIVACY_CLEAR)
+                else:
+                    self.send_clip(text=text, png=png, privacy=PRIVACY_CONCEALED if self.args.clip_concealed else None)
             except OSError:
                 return
             if not self.args.clip_every:
@@ -1428,7 +1477,7 @@ class Session:
 
     def on_clipboard(self, m):
         try:
-            seq, text, png = clip_decode(m)
+            seq, text, png, privacy = clip_decode_full(m, privacy_negotiated=self.clip_privacy)
         except ValueError as e:
             log(f"{self.addr}: bad Clipboard message: {e}")
             return
@@ -1444,9 +1493,13 @@ class Session:
                 path = os.path.join(self.args.clip_save, f"clip-{seq}.png")
                 open(path, "wb").write(png)
                 parts.append(f"saved {path}")
+        if privacy == PRIVACY_CONCEALED:
+            parts.append("concealed")
+        elif privacy == PRIVACY_CLEAR:
+            parts.append("clear")
         log(f"{self.addr}: Clipboard <- client seq {seq}: {', '.join(parts) or 'empty'}")
         if self.args.clip_bounce:
-            self.send_clip(text=text, png=png)
+            self.send_clip(text=text, png=png, privacy=privacy)
 
     # ------------------------------------------------------------ file transfer (§6)
 
@@ -1950,6 +2003,8 @@ def main():
     ap.add_argument("--clip-png", help="PNG file to push to the client ~2 s after connect")
     ap.add_argument("--clip-every", type=float, default=0, help="repeat the clipboard push every N s (text gets a counter)")
     ap.add_argument("--clip-bounce", action="store_true", help="send every received clipboard back once (echo test)")
+    ap.add_argument("--clip-concealed", action="store_true", help="mark pushed clipboard content concealed (needs client caps bit 16)")
+    ap.add_argument("--clip-clear", action="store_true", help="push a clipboard clear instead of content (needs client caps bit 16)")
     ap.add_argument("--clip-save", metavar="DIR", help="save received clipboard PNGs here")
     ap.add_argument("--selftest", action="store_true",
                     help="check the clipboard/latency/file/display/input codecs (PROTOCOL.md §5/§3.4/§6/§3.5/§3.6, docs/*-vectors.json) and exit")
