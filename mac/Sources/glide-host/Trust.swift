@@ -94,25 +94,35 @@ final class TrustStore: @unchecked Sendable {
         }
     }
 
-    /// Removes the viewers `q` names (`matching`) and returns them. host.json is written first:
-    /// on failure this throws and the viewers stay paired (in memory and on disk).
+    /// An unpair whose host.json write failed. Revocation fails closed: `removed` were still
+    /// taken out of memory (they can't connect until the host restarts, and the caller ends
+    /// their sessions), but the change isn't on disk, so it is reported as an error, never "removed".
+    struct NotSaved: Error, CustomStringConvertible {
+        let removed: [PairedViewer]
+        let underlying: Error
+        var description: String { "\(underlying)" }
+    }
+
+    /// Removes the viewers `q` names (`matching`) and returns them. host.json is written first;
+    /// if that fails this throws `NotSaved` (the viewers are still removed from memory).
     @discardableResult
     func remove(matching q: String) throws -> [PairedViewer] {
         lock.lock()
         let gone = Self.matching(viewers, q)
+        var failure: Error?
         if !gone.isEmpty {
             let keys = Set(gone.map { $0.key.lowercased() })
             do {
                 try HostConfig.update { c in c.pairedViewers = (c.pairedViewers ?? []).filter { !keys.contains($0.key.lowercased()) } }
             } catch {
-                lock.unlock()
-                throw error
+                failure = error
             }
         }
         viewers.removeAll { v in gone.contains(v) }
         let v = viewers
         lock.unlock()
         if !gone.isEmpty { HostStatus.shared.update { $0.pairedViewers = v } }
+        if let failure { throw NotSaved(removed: gone, underlying: failure) }
         return gone
     }
 }
@@ -415,8 +425,10 @@ final class PairingController: NSObject, @unchecked Sendable {
         case "unpair":
             let gone: [PairedViewer]
             do { gone = try TrustStore.shared.remove(matching: parts.count > 1 ? parts[1] : "") } catch {
-                log("pairing: unpair via CLI not saved: \(error)")
-                c.send("error \(HostConfig.notSavedText(error, what: "the change"))")
+                let removed = (error as? TrustStore.NotSaved)?.removed ?? []
+                log("pairing: unpair via CLI not saved: \(error); \(removed.count) viewer(s) refused until the host restarts")
+                if !removed.isEmpty { DispatchQueue.main.async { self.onRemove?(removed) } }
+                c.send("error couldn't save host.json (\(error)): the viewer is disconnected and refused until Glide Host restarts, then paired again. Fix the file or move it away, then unpair again.")
                 return
             }
             if gone.isEmpty { c.send("error no paired viewer matches") }

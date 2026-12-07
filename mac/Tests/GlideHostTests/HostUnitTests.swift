@@ -236,8 +236,10 @@ import Testing
         try? FileManager.default.createDirectory(at: HostConfig.dir, withIntermediateDirectories: true)
     }
 
-    /// A pairing or an unpair that can't be written to host.json changes nothing in memory
-    /// either: the host never reports "paired"/"removed" for a change a restart would undo.
+    /// A pairing that can't be written to host.json changes nothing in memory either, and an
+    /// unpair that can't be written still revokes in memory but is reported as an error: the
+    /// host never reports "paired"/"removed" for a change a restart would undo, and never
+    /// leaves a revoked viewer able to connect.
     @Test func failedSaveChangesNothing() throws {
         let url = HostConfig.url
         let saved = try? Data(contentsOf: url)
@@ -251,8 +253,13 @@ import Testing
         try Data("{ not json".utf8).write(to: url)  // unreadable: every save refuses
         #expect(throws: (any Error).self) { try store.add(name: "new", key: key) }
         #expect(!store.isPaired(key), "a failed save doesn't pair")
-        #expect(throws: (any Error).self) { try store.remove(matching: "kept") }
-        #expect(store.list == [kept], "a failed save doesn't unpair")
+        do {
+            try store.remove(matching: "kept")
+            Issue.record("a failed unpair save must throw")
+        } catch let e as TrustStore.NotSaved {
+            #expect(e.removed == [kept])
+        }
+        #expect(store.list.isEmpty, "a failed unpair save still revokes in memory (fails closed)")
         try FileManager.default.removeItem(at: url)
         try store.add(name: "new", key: key)
         #expect(store.isPaired(key))

@@ -1099,8 +1099,11 @@ let statusMenu = StatusMenu(actions: .init(disconnect: {
                                            removeViewer: { v in
                                                let gone: [PairedViewer]
                                                do { gone = try TrustStore.shared.remove(matching: v.key) } catch {
-                                                   log("pairing: removing “\(v.name)” via menu not saved: \(error)")
-                                                   HostStatus.shared.note(HostConfig.notSavedText(error, what: "the removal of “\(v.name)”"), warning: true)
+                                                   // Fails closed: removed from memory and disconnected anyway; only the file is stale.
+                                                   let removed = (error as? TrustStore.NotSaved)?.removed ?? []
+                                                   log("pairing: removing “\(v.name)” via menu not saved: \(error); refused until the host restarts")
+                                                   HostStatus.shared.note("Couldn't save the removal of “\(v.name)”: \(error). It is disconnected and refused until Glide Host restarts, then paired again. Fix the file or move it away, then remove it again.", warning: true)
+                                                   server.endSessions(of: removed.compactMap(\.keyData))
                                                    return
                                                }
                                                for g in gone { log("pairing: removed viewer “\(g.name)” (\(g.fingerprint)) via menu") }
@@ -1141,8 +1144,11 @@ func showSettings() {
         removeViewer: { v in
             let gone: [PairedViewer]
             do { gone = try TrustStore.shared.remove(matching: v.key) } catch {
-                log("pairing: removing “\(v.name)” via settings window not saved: \(error)")
-                HostStatus.shared.note(HostConfig.notSavedText(error, what: "the removal of “\(v.name)”"), warning: true)
+                // Fails closed: removed from memory and disconnected anyway; only the file is stale.
+                let removed = (error as? TrustStore.NotSaved)?.removed ?? []
+                log("pairing: removing “\(v.name)” via settings window not saved: \(error); refused until the host restarts")
+                HostStatus.shared.note("Couldn't save the removal of “\(v.name)”: \(error). It is disconnected and refused until Glide Host restarts, then paired again. Fix the file or move it away, then remove it again.", warning: true)
+                server.endSessions(of: removed.compactMap(\.keyData))
                 return
             }
             for g in gone { log("pairing: removed viewer “\(g.name)” (\(g.fingerprint)) via settings window") }
