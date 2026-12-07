@@ -347,7 +347,7 @@ final class Session: @unchecked Sendable {
             // The organization may have turned pairing off while both sides were confirming.
             guard pc.pairingAllowed() else {
                 securityLog("session \(id): pairing with “\(clientName)” turned off by the organization; not paired")
-                reject(.pairingClosed)
+                reject(.pairingClosed, charge: false)  // a policy stop, not the viewer's fault (§2.4)
                 return
             }
             TrustStore.shared.add(name: clientName, key: acc.viewerKey)
