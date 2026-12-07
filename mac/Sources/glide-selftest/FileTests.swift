@@ -118,6 +118,7 @@ func fileTests(vectorsDir: URL) throws {
     check(q, "incoming: files and folders carry com.apple.quarantine")
     check(inc.saved.map(\.lastPathComponent) == ["a (2).txt", "Photos (2)"], "incoming: saved top-level items")
     check(!listAll(root).contains { $0.hasSuffix(".part") }, "incoming: no temp files left")
+    check(!listAll(root).contains { $0.hasPrefix(FileIncoming.stagingName) }, "incoming: the staging folder is removed once empty")
     // Cut off mid-folder: the new folder is renamed "(incomplete)", never replacing anything;
     // a finished transfer keeps its names even if aborted afterwards.
     let rootCut = tempDir("incomplete")
@@ -150,7 +151,9 @@ func fileTests(vectorsDir: URL) throws {
     // Temp names: random part, retried on EEXIST; a temp file that isn't ours is never removed.
     let root4 = tempDir("tmpname")
     defer { try? FileManager.default.removeItem(at: root4) }
-    let theirs = root4.appendingPathComponent(String(format: ".glide-%08x-0-%016llx.part", 4, UInt64(0)))
+    let staging4 = root4.appendingPathComponent(FileIncoming.stagingName)
+    try FileManager.default.createDirectory(at: staging4, withIntermediateDirectories: true)
+    let theirs = staging4.appendingPathComponent(String(format: ".glide-%08x-0-%016llx.part", 4, UInt64(0)))
     try Data("theirs".utf8).write(to: theirs)
     let inc4 = try FileIncoming(id: 4, root: root4, entries: [e("f.txt", 2)], rel: [["f.txt"]])
     inc4.tempToken = { 0 }
@@ -164,23 +167,44 @@ func fileTests(vectorsDir: URL) throws {
     check((try? Data(contentsOf: root4.appendingPathComponent("f.txt"))) == Data("hi".utf8) && (try? Data(contentsOf: theirs)) == Data("theirs".utf8)
           && tokens.isEmpty, "temp name: EEXIST retried with new random bits, saved")
     check(Quarantine.read(root4.appendingPathComponent("f.txt").path)?.hasPrefix("0081;") == true, "incoming: file quarantined through its descriptor before the rename")
-    // Stale temp files from a dead transfer are swept when receiving starts.
+    // Stale temp files from a dead transfer are swept when receiving starts: only in the
+    // receiver's own staging folder, never in the download folder itself.
     let root5 = tempDir("sweep")
     defer { try? FileManager.default.removeItem(at: root5) }
     let old = Date().addingTimeInterval(-7200)
-    let stale = root5.appendingPathComponent(".glide-00000009-0-00000000000000ab.part"), fresh = root5.appendingPathComponent(".glide-0000000a-0-00000000000000ab.part")
-    let legacy = root5.appendingPathComponent(".glide-0000000c-12.part"), notOurs = root5.appendingPathComponent(".glide-my-notes.part")
-    let other = root5.appendingPathComponent("keep.part"), link = root5.appendingPathComponent(".glide-0000000b-0-00000000000000ab.part")
+    let staging5 = root5.appendingPathComponent(FileIncoming.stagingName)
+    try FileManager.default.createDirectory(at: staging5, withIntermediateDirectories: true)
+    let stale = staging5.appendingPathComponent(".glide-00000009-0-00000000000000ab.part"), fresh = staging5.appendingPathComponent(".glide-0000000a-0-00000000000000ab.part")
+    let legacy = staging5.appendingPathComponent(".glide-0000000c-12.part"), notOurs = staging5.appendingPathComponent(".glide-my-notes.part")
+    let other = staging5.appendingPathComponent("keep.part"), link = staging5.appendingPathComponent(".glide-0000000b-0-00000000000000ab.part")
     let target = root5.appendingPathComponent("target.txt")
-    for u in [stale, fresh, legacy, notOurs, other, target] { try Data("x".utf8).write(to: u) }
+    // A received (or the user's) file that merely has a temp-file name, with an old preserved
+    // modification time, in the download folder itself: never touched.
+    let received = root5.appendingPathComponent(".glide-0000000d-0-00000000000000ab.part")
+    for u in [stale, fresh, legacy, notOurs, other, target, received] { try Data("x".utf8).write(to: u) }
     try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
-    for u in [stale, legacy, notOurs, other, target] { try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: u.path) }
+    for u in [stale, legacy, notOurs, other, target, received] { try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: u.path) }
     var ltv = [timeval(tv_sec: Int(old.timeIntervalSince1970), tv_usec: 0), timeval(tv_sec: Int(old.timeIntervalSince1970), tv_usec: 0)]
     _ = lutimes(link.path, &ltv)
     _ = try FileIncoming(id: 5, root: root5, entries: [e("g", 0)], rel: [["g"]])
-    let left = Set((try? FileManager.default.contentsOfDirectory(atPath: root5.path)) ?? [])
-    check(left == [fresh.lastPathComponent, notOurs.lastPathComponent, other.lastPathComponent, link.lastPathComponent, target.lastPathComponent],
+    let left = Set((try? FileManager.default.contentsOfDirectory(atPath: staging5.path)) ?? [])
+    check(left == [fresh.lastPathComponent, notOurs.lastPathComponent, other.lastPathComponent, link.lastPathComponent],
           "sweep: only our stale regular temp files go, legacy names too (fresh, other names, symlinks stay) \(left.sorted())")
+    check(FileManager.default.fileExists(atPath: received.path) && FileManager.default.fileExists(atPath: target.path),
+          "sweep: nothing outside the staging folder is touched (a received .glide-*.part with an old mtime stays)")
+    // An empty staging folder is removed by the sweep; a symlink in its place is never followed.
+    for u in [fresh, notOurs, other, link] { try FileManager.default.removeItem(at: u) }
+    _ = try FileIncoming(id: 6, root: root5, entries: [e("g", 0)], rel: [["g"]])
+    check(!FileManager.default.fileExists(atPath: staging5.path), "sweep: an empty staging folder is removed")
+    let elsewhere = tempDir("sweep-elsewhere")
+    defer { try? FileManager.default.removeItem(at: elsewhere) }
+    let victim = elsewhere.appendingPathComponent(".glide-0000000e-0-00000000000000ab.part")
+    try Data("x".utf8).write(to: victim)
+    try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: victim.path)
+    try FileManager.default.createSymbolicLink(atPath: staging5.path, withDestinationPath: elsewhere.path)
+    _ = try FileIncoming(id: 7, root: root5, entries: [e("g", 0)], rel: [["g"]])
+    check(FileManager.default.fileExists(atPath: victim.path), "sweep: a symlinked staging folder is not followed")
+    try FileManager.default.removeItem(at: staging5)
 
     // A symlinked download folder (the user's choice) works, top-level files and folders.
     let realDl = tempDir("realdl"), linkDl = tempDir("linkdl").appendingPathComponent("Downloads")
@@ -342,6 +366,21 @@ func engineLoopback() throws {
     check(waitFor("over-ack stall") { h4Events.contains { if case let .failed(t) = $0 { return t.contains("stopped acknowledging") }; return false } },
           "engine: an over-acknowledgement doesn't hide a stalled receiver")
     h4.stop(); v4.stop()
+
+    // A sender flooding offers faster than they are answered: at most `maxPendingOffers` wait,
+    // the rest are dropped (never queued up), like the Windows receiver.
+    let h5 = FileTransferEngine(config: .init(downloadDir: base.appendingPathComponent("h5"), hostRole: true))
+    let answers = NSLock()
+    var answered = 0
+    h5.send = { m, _ in if case .answer = m { answers.lock(); answered += 1; answers.unlock() } }
+    let gate = DispatchSemaphore(value: 0)
+    h5.queue.async { gate.wait() }  // the queue is busy: offers pile up
+    for i in 1 ... 6 { h5.handle(.offer(id: UInt32(i), totalBytes: 1, files: [FileEntry(path: "f\(i)", size: 1, mtimeMs: 0)])) }
+    gate.signal()
+    h5.queue.sync {}
+    answers.lock(); let n5 = answered; answers.unlock()
+    check(n5 == FileTransferEngine.maxPendingOffers, "engine: offers beyond \(FileTransferEngine.maxPendingOffers) waiting are dropped (answered \(n5))")
+    h5.stop()
 
     // A pause on our side (video backlog) longer than the stall timeout, nothing unacknowledged:
     // not a stall.
