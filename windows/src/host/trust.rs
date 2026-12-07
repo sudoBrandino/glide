@@ -279,6 +279,9 @@ impl PairingVote {
     }
 }
 
+/// Replaced connections remembered by `PairingWindow::was_replaced` (more than one opening's cap).
+const REPLACED_KEPT: usize = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Claim {
     Granted,
@@ -309,8 +312,8 @@ struct WindowState {
     holder_label: String,
     /// The holder's viewer key: the same key asking again replaces it (`Claim::Replaced`).
     holder_key: Option<[u8; 32]>,
-    /// The last connection replaced that way (`was_replaced`).
-    replaced: Option<u64>,
+    /// The most recent connections replaced that way (`was_replaced`; the last `REPLACED_KEPT`).
+    replaced: std::collections::VecDeque<u64>,
     /// Replacements since the window was opened: at most `MAX_FAILED_PAIRINGS`, so one key
     /// can't re-raise the prompt without limit (each replacement isn't a failed pairing).
     replacements: u32,
@@ -370,7 +373,10 @@ impl PairingWindow {
                 return (Claim::Busy, Some(g.holder_label.clone()));
             }
             g.replacements += 1;
-            g.replaced = Some(h);
+            if g.replaced.len() >= REPLACED_KEPT {
+                g.replaced.pop_front();
+            }
+            g.replaced.push_back(h);
             claim = Claim::Replaced;
         }
         g.holder = Some(id);
@@ -381,7 +387,7 @@ impl PairingWindow {
     }
     /// Connection `id` lost the slot to a newer connection of the same viewer (`Claim::Replaced`).
     pub fn was_replaced(&self, id: u64) -> bool {
-        self.inner.lock().unwrap().replaced == Some(id)
+        self.inner.lock().unwrap().replaced.contains(&id)
     }
     /// Connection `id` still holds the slot of the opening it claimed: the window wasn't
     /// closed or contested since. Expiry alone doesn't stop a pairing that started.
@@ -700,15 +706,17 @@ mod tests {
         // The same viewer key on a new connection (a retry after a network drop): not a rival.
         assert_eq!(w.claim_as(2, Some(&[1; 32]), "“Laptop”", t0).0, Claim::Replaced);
         assert!(w.holds(2) && !w.holds(1) && w.was_replaced(1) && !w.was_replaced(2));
+        assert_eq!(w.claim_as(5, Some(&[1; 32]), "“Laptop”", t0).0, Claim::Replaced);
+        assert!(w.was_replaced(1) && w.was_replaced(2), "every replaced connection is remembered, not just the last");
         assert!(w.is_open(t0), "no contention");
         // The stale connection's release is not a failed pairing of this opening.
         for _ in 0..MAX_FAILED_PAIRINGS {
             assert!(!w.release(1, false));
         }
-        assert!(w.holds(2) && w.is_open(t0));
+        assert!(w.holds(5) && w.is_open(t0));
         // Another key (or none) still contests.
         assert_eq!(w.claim_as(3, None, "?", t0).0, Claim::Busy);
-        assert!(!w.is_open(t0) && !w.holds(2));
+        assert!(!w.is_open(t0) && !w.holds(5));
         // Replacements are capped per opening (else one key could re-raise the prompt forever).
         w.open(t0, PAIRING_WINDOW);
         assert_eq!(w.claim_as(10, Some(&[1; 32]), "“Laptop”", t0).0, Claim::Granted);

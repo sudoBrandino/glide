@@ -413,8 +413,20 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
 
     # Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
     $TailnetRanges = @('100.64.0.0/10', 'fd7a:115c:a1e0::/48')
+    # One address (no CIDR, no range) in 100.64.0.0/10 or fd7a:115c:a1e0::/48.
     function Test-TailnetAddress([string]$Address) {
-        return $Address -match '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.' -or $Address -match '^fd7a:115c:a1e0:'
+        $ip = $null
+        if ($Address -match '^\d{1,3}(\.\d{1,3}){3}$') {
+            if (-not [Net.IPAddress]::TryParse($Address, [ref]$ip)) { return $false }
+            $b = $ip.GetAddressBytes()
+            return $b[0] -eq 100 -and ($b[1] -band 0xC0) -eq 64
+        }
+        if ($Address -match '^[0-9A-Fa-f:]+$' -and $Address.Contains(':')) {
+            if (-not [Net.IPAddress]::TryParse($Address, [ref]$ip)) { return $false }
+            $b = $ip.GetAddressBytes()
+            return $b.Length -eq 16 -and $b[0] -eq 0xfd -and $b[1] -eq 0x7a -and $b[2] -eq 0x11 -and $b[3] -eq 0x5c -and $b[4] -eq 0xa1 -and $b[5] -eq 0xe0
+        }
+        return $false
     }
 
     # Folder of a per-machine MSI install (packaging/windows/wix/Glide.wxs writes
