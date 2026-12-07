@@ -440,20 +440,41 @@ fn rename_noreplace(_file: &File, from: &Path, to: &Path) -> io::Result<()> {
 /// path the file names, possibly `\\attacker\share`, which can leak the user's NTLM hash). The
 /// Windows receiver saves them with `.txt` appended, so they are inert until the user renames them.
 const EXPLORER_ACTIVE_EXTENSIONS: &[&str] = &[
-    "url", "lnk", "scf", "library-ms", "searchconnector-ms", "search-ms", "settingcontent-ms", "website", "appref-ms",
+    // `pif` is a shortcut too (the `.lnk` handler; CVE-2010-2568).
+    "url", "lnk", "pif", "scf", "library-ms", "searchconnector-ms", "search-ms", "settingcontent-ms", "website", "appref-ms",
     // Theme files: Explorer's preview loads their wallpaper/cursor paths (CVE-2023-38146 class).
     "theme", "themepack", "deskthemepack", "msstyles",
 ];
 
-/// `name` as the Windows receiver saves it: `desktop.ini` and `EXPLORER_ACTIVE_EXTENSIONS` get
-/// `.txt` appended. Not part of `sanitize_component`, which both platforms share byte for byte.
+/// A `.{CLSID}` extension (`name.{20D04FE0-3AEA-1069-A2D8-08002B30309D}`): Explorer opens such a
+/// folder as that shell object (a junction point), and hides the extension of such a file.
+fn clsid_extension(ext: &str) -> bool {
+    let b = ext.as_bytes();
+    b.len() == 38
+        && b[0] == b'{'
+        && b[37] == b'}'
+        && b[1..37].iter().enumerate().all(|(i, &c)| if [8, 13, 18, 23].contains(&i) { c == b'-' } else { c.is_ascii_hexdigit() })
+}
+
+/// `name` as the Windows receiver saves a file: `desktop.ini`, `EXPLORER_ACTIVE_EXTENSIONS` and
+/// `.{CLSID}` extensions get `.txt` appended. Not part of `sanitize_component`, which both
+/// platforms share byte for byte.
 pub fn inert_name(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     let ext = lower.rsplit_once('.').map(|(_, e)| e);
-    if lower == "desktop.ini" || ext.is_some_and(|e| EXPLORER_ACTIVE_EXTENSIONS.contains(&e)) {
+    if lower == "desktop.ini" || ext.is_some_and(|e| EXPLORER_ACTIVE_EXTENSIONS.contains(&e) || clsid_extension(e)) {
         format!("{name}.txt")
     } else {
         name.to_string()
+    }
+}
+
+/// `name` as the Windows receiver saves a folder: a `.{CLSID}` extension gets `_` appended, so
+/// the folder is a plain folder, not a shell junction.
+pub fn inert_dir_name(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, e)) if clsid_extension(e) => format!("{name}_"),
+        _ => name.to_string(),
     }
 }
 
@@ -560,14 +581,19 @@ struct Current {
 
 /// One incoming transfer, written under `root`. Files are written to a hidden temp file in their
 /// final folder, verified (size + SHA-256), marked, then renamed into place without
-/// overwriting. Each top-level folder of the offer becomes a new folder ("Photos (2)" if
-/// "Photos" exists), so nothing is ever merged into an existing folder.
+/// overwriting. Each top-level folder of the offer becomes a new folder, so nothing is ever
+/// merged into an existing folder. It is created as "Photos (incomplete)" and renamed to
+/// "Photos" ("Photos (2)" if taken) once its last file arrived: a transfer cut off at any point,
+/// or a rename that fails (a scanner holding a handle), leaves it marked incomplete.
 pub struct Incoming {
     pub id: u32,
     root: PathBuf,
     entries: Vec<FileEntry>,
     rel: Vec<Vec<String>>,
+    /// Top-level folder (as offered) → its folder on disk, while it is still incomplete.
     tops: HashMap<String, String>,
+    /// Top-level folder → index of its last file.
+    top_last: HashMap<String, usize>,
     cur: Option<Current>,
     next: u32,
     received: u64,
@@ -611,12 +637,14 @@ impl Incoming {
     pub fn new(id: u32, root: &Path, entries: Vec<FileEntry>, rel: Vec<Vec<String>>, mark: MarkFn) -> io::Result<Incoming> {
         fs::create_dir_all(root)?;
         let total = entries.iter().map(|e| e.size).sum();
+        let top_last = rel.iter().enumerate().filter(|(_, r)| r.len() > 1).map(|(i, r)| (r[0].clone(), i)).collect();
         Ok(Incoming {
             id,
             root: root.to_path_buf(),
             entries,
             rel,
             tops: HashMap::new(),
+            top_last,
             cur: None,
             next: 0,
             received: 0,
@@ -651,8 +679,9 @@ impl Incoming {
         let top = &comps[0];
         if !self.tops.contains_key(top) {
             let mut n = 1;
+            let incomplete = format!("{} (incomplete)", inert_dir_name(top));
             let made = loop {
-                let cand = with_suffix(top, n, true);
+                let cand = with_suffix(&incomplete, n, true);
                 let p = self.root.join(&cand);
                 if fs::symlink_metadata(&p).is_err() {
                     match fs::create_dir(&p) {
@@ -675,7 +704,7 @@ impl Incoming {
         }
         let mut d = self.root.join(&self.tops[top]);
         for c in &comps[1..comps.len() - 1] {
-            d.push(c);
+            d.push(inert_dir_name(c));
             match fs::create_dir(&d) {
                 Ok(()) => {
                     if let Err(e) = (self.mark)(&d, true) {
@@ -765,11 +794,23 @@ impl Incoming {
             finalize(&file, &tmp, &dir, &name).map(|p| (p, (!big).then_some(file))).map_err(|err| io_fail("cannot save file", &err))
         })();
         match res {
-            Ok((p, small)) => {
+            Ok((p, mut small)) => {
                 if self.rel[index as usize].len() == 1 {
                     self.saved.push(p.clone());
                 }
                 self.next += 1;
+                let rel = &self.rel[index as usize];
+                let p = if rel.len() > 1 && self.top_last.get(&rel[0]) == Some(&(index as usize)) {
+                    let top = rel[0].clone();
+                    // Its last file: close the folder's open handles, then give it its real name.
+                    if let Some(f) = small.take() {
+                        self.unsynced.push(f);
+                    }
+                    self.flush_saved_now()?;
+                    self.complete_top(&top, p)
+                } else {
+                    p
+                };
                 // The verified temp file + no-replace rename keep partial files out of the
                 // destination; the flush makes saved files durable before the peer is told
                 // `Done`, a pass for many small files instead of a blocking flush per file.
@@ -787,13 +828,61 @@ impl Incoming {
         }
     }
 
+    fn flush_saved_now(&mut self) -> Result<(), Fail> {
+        self.unsynced_since = None;
+        sync_files(std::mem::take(&mut self.unsynced)).map_err(|err| saved_flush_fail(&err))
+    }
+
+    /// Every file of top-level folder `top` arrived: rename "<top> (incomplete)" to "<top>" (or
+    /// "<top> (2)" …), retrying briefly if something (a scanner) holds a handle inside. If it still
+    /// fails the folder keeps its "(incomplete)" name: safe, if pessimistic. Returns `file` (a
+    /// path inside it) moved along.
+    fn complete_top(&mut self, top: &str, file: PathBuf) -> PathBuf {
+        let Some(made) = self.tops.remove(top) else { return file };
+        let from = self.root.join(&made);
+        let mut delay = Duration::from_millis(50);
+        let renamed = loop {
+            let r = (1..=9999).find_map(|n| {
+                let to = self.root.join(with_suffix(&inert_dir_name(top), n, true));
+                if fs::symlink_metadata(&to).is_ok() {
+                    return None;
+                }
+                match rename_dir_noreplace(&from, &to) {
+                    Ok(()) => Some(Ok(to)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
+                }
+            });
+            match r {
+                Some(Err(_)) if delay <= Duration::from_millis(400) => {
+                    std::thread::sleep(delay);
+                    delay *= 2;
+                }
+                other => break other,
+            }
+        };
+        match renamed {
+            Some(Ok(to)) => {
+                if let Some(s) = self.saved.iter_mut().find(|s| **s == from) {
+                    *s = to.clone();
+                }
+                file.strip_prefix(&from).map(|rest| to.join(rest)).unwrap_or(file)
+            }
+            Some(Err(e)) => {
+                eprintln!("files: {} is complete but keeps its \"(incomplete)\" name: {e}", from.display());
+                file
+            }
+            None => file,
+        }
+    }
+
     pub fn all_done(&self) -> bool {
         self.next as usize == self.entries.len()
     }
 
-    /// Stop: delete the partial file (completed files stay, flushed to disk). Folders this
-    /// transfer created are renamed "<name> (incomplete)" unless every file arrived, so a cut-off
-    /// folder doesn't pass for a complete one under its real name.
+    /// Stop: delete the partial file (completed files stay, flushed to disk). Folders whose
+    /// files didn't all arrive keep their "(incomplete)" name, so a cut-off folder never passes
+    /// for a complete one; finished folders already have their real names.
     pub fn abort(&mut self) {
         if let Some(c) = self.cur.take() {
             drop(c.file);
@@ -801,29 +890,6 @@ impl Incoming {
         }
         if let Err((_, why)) = self.flush_saved(true) {
             eprintln!("files: {why}");
-        }
-        if self.all_done() {
-            return;
-        }
-        for made in std::mem::take(&mut self.tops).into_values() {
-            let from = self.root.join(&made);
-            let renamed = (1..=9999).find_map(|n| {
-                let to = self.root.join(with_suffix(&format!("{made} (incomplete)"), n, true));
-                match rename_dir_noreplace(&from, &to) {
-                    Ok(()) => Some(Ok(to)),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
-                    Err(e) => Some(Err(e)),
-                }
-            });
-            match renamed {
-                Some(Ok(to)) => {
-                    if let Some(s) = self.saved.iter_mut().find(|s| **s == from) {
-                        *s = to;
-                    }
-                }
-                Some(Err(e)) => eprintln!("files: cannot mark {} as incomplete: {e}", from.display()),
-                None => eprintln!("files: cannot mark {} as incomplete: no free name", from.display()),
-            }
         }
     }
 }
@@ -1761,17 +1827,47 @@ mod tests {
                               ("url", "url"), ("a.lnk.zip", "a.lnk.zip"), (".url", ".url.txt"), ("Dark.theme", "Dark.theme.txt"),
                               ("x.themepack", "x.themepack.txt"), ("x.deskthemepack", "x.deskthemepack.txt"), ("x.msstyles", "x.msstyles.txt"),
                               ("s.search-ms", "s.search-ms.txt"), ("s.SettingContent-ms", "s.SettingContent-ms.txt"), ("w.website", "w.website.txt"),
-                              ("a.appref-ms", "a.appref-ms.txt")] {
+                              ("a.appref-ms", "a.appref-ms.txt"), ("old.PIF", "old.PIF.txt"),
+                              ("r.txt.{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "r.txt.{20D04FE0-3AEA-1069-A2D8-08002B30309D}.txt"),
+                              ("x.{not-a-clsid}", "x.{not-a-clsid}")] {
             assert_eq!(inert_name(sent), saved, "{sent}");
         }
+        assert_eq!(inert_dir_name("Games.{ED7BA470-8E54-465E-825C-99712043E01C}"), "Games.{ED7BA470-8E54-465E-825C-99712043E01C}_");
+        assert_eq!(inert_dir_name("Photos.2024"), "Photos.2024");
         let root = tmpdir("inert");
-        let files = vec![entry("share.url", 2), entry("Pics/desktop.ini", 1)];
-        let rel = validate_offer(1, 3, &files, &Limits::default(), false).unwrap();
+        let j = "{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        let files = vec![entry("share.url", 2), entry("Pics/desktop.ini", 1), entry(&format!("T.{j}/S.{j}/f"), 1)];
+        let rel = validate_offer(1, 4, &files, &Limits::default(), false).unwrap();
         let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
         inc.chunk(0, 0, b"ab").unwrap();
         assert_eq!(inc.end(0, &sha(b"ab")).unwrap(), root.join("share.url.txt"));
         inc.chunk(1, 0, b"c").unwrap();
         assert_eq!(inc.end(1, &sha(b"c")).unwrap(), root.join("Pics").join("desktop.ini.txt"));
+        inc.chunk(2, 0, b"d").unwrap();
+        assert_eq!(inc.end(2, &sha(b"d")).unwrap(), root.join(format!("T.{j}_")).join(format!("S.{j}_")).join("f"), "no junction folders");
+        drop(inc);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folders_are_incomplete_until_their_last_file() {
+        let root = tmpdir("incomplete-live");
+        fs::create_dir(root.join("Done")).unwrap();
+        let files = vec![entry("Done/a", 1), entry("Done/sub/b", 1), entry("Cut/c", 1), entry("Cut/d", 1)];
+        let rel = validate_offer(1, 4, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"a").unwrap();
+        inc.end(0, &sha(b"a")).unwrap();
+        assert!(root.join("Done (incomplete)").join("a").exists(), "named incomplete while it fills");
+        inc.chunk(1, 0, b"b").unwrap();
+        assert_eq!(inc.end(1, &sha(b"b")).unwrap(), root.join("Done (2)").join("sub").join("b"), "real name (never merged) once complete");
+        assert!(!root.join("Done (incomplete)").exists());
+        inc.chunk(2, 0, b"c").unwrap();
+        inc.end(2, &sha(b"c")).unwrap();
+        inc.abort(); // cut off before file 3
+        assert!(root.join("Done (2)").is_dir(), "a finished sibling keeps its real name");
+        assert!(root.join("Cut (incomplete)").join("c").exists() && !root.join("Cut").exists());
+        assert_eq!(inc.saved, vec![root.join("Done (2)"), root.join("Cut (incomplete)")]);
         drop(inc);
         let _ = fs::remove_dir_all(&root);
     }

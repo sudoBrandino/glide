@@ -1047,14 +1047,19 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
   `[ZoneTransfer] ZoneId=3` (SmartScreen, Office Protected View). On file systems without
   streams (FAT/exFAT) the mark is skipped and logged.
 - Windows saves file types that Explorer acts on just by listing, selecting or previewing them
-  (`.url`, `.lnk`, `.scf`, `.library-ms`, `.searchConnector-ms`, `.search-ms`,
+  (`.url`, `.lnk`, `.pif`, `.scf`, `.library-ms`, `.searchConnector-ms`, `.search-ms`,
   `.settingcontent-ms`, `.website`, `.appref-ms`, `.theme`, `.themepack`, `.deskthemepack`, `.msstyles`,
-  `desktop.ini`) with `.txt` appended, so a
-  remote icon path can't leak credentials. This happens after sanitizing (step 2 above stays
+  `desktop.ini`, and any `.{CLSID}` extension) with `.txt` appended, and folders with a
+  `.{CLSID}` extension (shell junctions) with `_` appended, so a remote icon path can't leak
+  credentials. This happens after sanitizing (step 2 above stays
   identical on both platforms).
 - A transfer that stops before every file arrived (cancel, error, disconnect) deletes only the
-  partial file. Each top-level folder it created is renamed `<name> (incomplete)` (with ` (2)`…
-  if taken, never replacing), so what arrived stays but can't pass for the complete folder.
+  partial file. Each top-level folder whose files didn't all arrive ends up named
+  `<name> (incomplete)` (with ` (2)`… if taken, never replacing), so what arrived stays but
+  can't pass for the complete folder; finished folders keep their names. The Windows receiver
+  creates each folder under the `(incomplete)` name and renames it once its last file arrived
+  (if that rename fails, e.g. a scanner holds a file open, it stays marked incomplete); the Mac
+  renames unfinished folders when the transfer stops.
 - Senders refuse symlinks (and Windows junctions) and special files (FIFOs, devices, sockets)
   and never follow links inside folders; they skip `.DS_Store`. Both sides enforce size/count
   limits before sending/accepting (default 8 GiB, 10 000 files).

@@ -51,6 +51,8 @@ public final class FileIncoming {
     let entries: [FileEntry]
     let rel: [[String]]
     var tops: [String: String] = [:]
+    /// Top-level folder → index of its last file (a folder whose files all arrived is complete).
+    let topLast: [String: Int]
     var fd: Int32 = -1
     /// The open temp file's folder (O_DIRECTORY | O_NOFOLLOW) and name in it. `tmp` is set only
     /// once the file was created by us, so cleanup never removes anyone else's file.
@@ -77,6 +79,9 @@ public final class FileIncoming {
     public init(id: UInt32, root: URL, entries: [FileEntry], rel: [[String]], mark: ((String) -> Void)? = nil) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         self.id = id; self.root = root; self.entries = entries; self.rel = rel; self.mark = mark
+        var last: [String: Int] = [:]
+        for (i, r) in rel.enumerated() where r.count > 1 { last[r[0]] = i }
+        topLast = last
         total = entries.reduce(0) { $0 + $1.size }
         Self.sweepStaleTemps(in: root)
     }
@@ -274,26 +279,26 @@ public final class FileIncoming {
         _ = fsync(rfd)
     }
 
-    /// Stop: delete the partial file (completed files stay).
-    /// Stop: remove the partial file (completed files stay). Folders this transfer created are
-    /// renamed "<name> (incomplete)" unless every file arrived, so a cut-off folder doesn't pass
-    /// for a complete one under its real name. Never replaces anything.
+    /// Stop: remove the partial file (completed files stay). Folders this transfer created whose
+    /// files didn't all arrive are renamed "<name> (incomplete)", so a cut-off folder doesn't pass
+    /// for a complete one under its real name; finished folders keep theirs. Never replaces anything.
     public func abort() {
         closeFiles()
         guard !allDone else { return }
-        for made in tops.values {
+        for (top, made) in tops where (topLast[top] ?? Int.max) >= Int(next) {
             let from = root.appendingPathComponent(made).path
-            var done = false
+            var err: Int32 = 0
             for n in 1...9999 {
                 let to = root.appendingPathComponent(FileNames.withSuffix("\(made) (incomplete)", n, isDir: true))
                 if renamex_np(from, to.path, UInt32(RENAME_EXCL)) == 0 {
                     if let i = saved.firstIndex(where: { $0.path == from }) { saved[i] = URL(fileURLWithPath: to.path, isDirectory: true) }
-                    done = true
+                    err = 0
                     break
                 }
-                if errno != EEXIST { break }
+                err = errno
+                if err != EEXIST { break }
             }
-            if !done { NSLog("glide: cannot mark %@ as incomplete: %s", from, strerror(errno)) }
+            if err != 0 { NSLog("glide: cannot mark %@ as incomplete: %s", from, strerror(err)) }
         }
         tops = [:]
     }
