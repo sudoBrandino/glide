@@ -60,6 +60,26 @@ const INVISIBLE_CHARS: &[(u32, u32)] = &[
     (0xE0100, 0xE01EF),
 ];
 
+/// Combining marks kept after one base character (the Mac's `CloudText.maxMarks`): the length
+/// caps count characters, so a stack of marks ("zalgo") would make a short name very tall.
+pub const MAX_MARKS: usize = 4;
+
+/// The combining-mark blocks (diacritical marks and their extensions, Cyrillic, Hebrew and
+/// Arabic marks, marks for symbols, half marks): what stacked-mark text uses.
+const COMBINING_MARKS: &[(u32, u32)] = &[
+    (0x0300, 0x036F),
+    (0x0483, 0x0489),
+    (0x0591, 0x05BD),
+    (0x05BF, 0x05C7),
+    (0x0610, 0x061A),
+    (0x064B, 0x065F),
+    (0x06D6, 0x06ED),
+    (0x1AB0, 0x1AFF),
+    (0x1DC0, 0x1DFF),
+    (0x20D0, 0x20FF),
+    (0xFE20, 0xFE2F),
+];
+
 fn in_ranges(c: char, ranges: &[(u32, u32)]) -> bool {
     let c = c as u32;
     ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
@@ -73,11 +93,21 @@ pub fn unsafe_display_char(c: char) -> bool {
 }
 
 /// `s` without the characters of `unsafe_display_char`, with each run of whitespace collapsed to
-/// one space, trimmed. Every display string from the cloud goes through this.
+/// one space, trimmed, and at most `MAX_MARKS` combining marks after each character. Every
+/// display string from the cloud goes through this.
 pub fn clean_display(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = false;
+    let mut marks = 0;
     for c in s.chars().filter(|&c| !unsafe_display_char(c)) {
+        if in_ranges(c, COMBINING_MARKS) {
+            marks += 1;
+            if marks > MAX_MARKS {
+                continue;
+            }
+        } else {
+            marks = 0;
+        }
         if c.is_whitespace() {
             space = !out.is_empty();
         } else {
@@ -956,6 +986,9 @@ mod tests {
         assert_eq!(clean_display("a\u{2066}b\u{2067}c\u{2068}d\u{2069}e\u{200E}f\u{200F}g\u{061C}h"), "abcdefgh");
         assert_eq!(clean_display("x\u{0}\u{7}\n\r\t\u{1b}[31my\u{7f}\u{85}\u{9b}z"), "x[31myz");
         assert_eq!(clean_display("Zoë 日本 😀"), "Zoë 日本 😀", "ordinary text is kept");
+        let zalgo = format!("a{}b\u{0301}c", "\u{0301}\u{0489}\u{1DC0}".repeat(5));
+        assert_eq!(clean_display(&zalgo), format!("a{}b\u{0301}c", "\u{0301}\u{0489}\u{1DC0}\u{0301}"), "at most 4 marks per character");
+        assert_eq!(clean_display("e\u{0301}\u{0301}\u{0301}\u{0301}"), "e\u{0301}\u{0301}\u{0301}\u{0301}");
         for c in ['\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{200E}', '\u{200F}', '\u{0}', '\u{1f}', '\u{80}', '\u{9f}'] {
             assert!(unsafe_display_char(c), "{:04x}", c as u32);
         }

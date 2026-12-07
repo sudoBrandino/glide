@@ -362,7 +362,7 @@ So that the Mac and Windows apps behave the same and fail safe:
 - **Prompts and labels.** Every display string from the cloud or a peer has controls, bidi
   marks and overrides, format characters, tag characters, variation selectors and invisible
   letters (Hangul fillers, braille blank, U+034F, U+FFFC) removed. Names are capped at 64
-  characters (the Mac also keeps at most 4 combining marks per character), tags at 64 and 32 of
+  characters with at most 4 combining marks per character, tags at 64 and 32 of
   them, cloud error messages at 200 and device codes at 16; an email is shortened in its local
   part, never its domain. The approval prompt says "see and control" or "see (view only)"
   according to `permissions.control`. Local logs never contain email addresses; ids and reasons

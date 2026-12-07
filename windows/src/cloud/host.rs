@@ -17,7 +17,7 @@ use super::settings::{app_version, version_ok};
 use super::store::Store;
 use super::transport::{Http, WebSocket};
 use crate::host::log;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -26,6 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The approval prompt declines by itself after this long (§6.4).
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(50);
+/// Recently cancelled session ids remembered (an early `session_cancel`, L2).
+const CANCELLED_KEPT: usize = 64;
 /// Heartbeat once on the first hub connect, then this often (the hub itself shows presence).
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub const AUDIT_FLUSH_EVERY: Duration = Duration::from_secs(10);
@@ -194,7 +196,7 @@ impl HostCloud {
     /// End session (tray).
     pub fn end_session(&self) {
         if let Some(a) = self.agent.get() {
-            a.end_active_locally();
+            let _ = a.end_active_locally();
         }
     }
     pub fn stop(&self) {
@@ -212,12 +214,18 @@ impl HostCloud {
     pub fn shutdown(&self, wait: Duration) {
         let deadline = Instant::now() + wait;
         if let Some(a) = self.agent.get().cloned() {
-            a.end_active_locally();
+            // `POST /sessions/{id}/end` runs on its own thread, alongside the audit flush.
+            let ended = a.end_active_locally();
             while a.active().is_some() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(20));
             }
             if !a.audit.flush_bounded(&a.client, deadline.saturating_duration_since(Instant::now())) {
                 log(&format!("cloud: quitting with {} audit events not sent", a.audit.len()));
+            }
+            if let Some(rx) = ended {
+                if rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {
+                    log("cloud: quitting before the cloud confirmed the session's end");
+                }
             }
         }
         self.stop();
@@ -287,6 +295,7 @@ pub fn start(managed: ManagedConfig, store: Store, http: Arc<dyn Http>, facts: D
                 hooks,
                 audit,
                 pending: Mutex::new(HashMap::new()),
+                cancelled: Mutex::new(VecDeque::new()),
                 active: Mutex::new(None),
                 connecting: Mutex::new(None),
                 accepting: AtomicBool::new(false),
@@ -321,6 +330,11 @@ pub struct HostAgent {
     pub audit: Arc<AuditQueue>,
     /// Offers waiting for the person's answer, by session id.
     pending: Mutex<HashMap<String, Prompt>>,
+    /// Session ids a `session_cancel` named recently (at most `CANCELLED_KEPT`), written under
+    /// the `pending` lock. Offers run on their own thread and cancels on the hub thread: a cancel
+    /// that arrives before the offer registered its prompt or set `connecting` is found here
+    /// instead of being lost.
+    cancelled: Mutex<VecDeque<String>>,
     active: Mutex<Option<Arc<ActiveSession>>>,
     /// An accepted session between the answer and `active`: opening the relay and waiting for
     /// the viewer to join (up to `bridge::JOIN_WAIT`). `session_cancel`, revocation and stop
@@ -376,7 +390,7 @@ struct Connecting {
 }
 
 /// A session id or reason from the cloud, safe to log (no control characters, bounded).
-fn loggable(s: &str) -> String {
+pub(crate) fn loggable(s: &str) -> String {
     super::api::truncate_display(&super::api::clean_display(s), 80)
 }
 
@@ -508,7 +522,7 @@ impl HostAgent {
     fn answer(&self, session_id: &str, accept: bool, reason: Option<&str>) -> bool {
         let r = self.link.send(&DeviceFrame::SessionAnswer { session_id: session_id.into(), accept, reason: reason.map(str::to_string) });
         if let Err(e) = &r {
-            log(&format!("cloud: couldn't answer the offer for {session_id}: {e}"));
+            log(&format!("cloud: couldn't answer the offer for {}: {e}", loggable(session_id)));
         }
         r.is_ok()
     }
@@ -517,6 +531,12 @@ impl HostAgent {
     pub fn handle_offer(&self, o: SessionOffer) {
         if o.session_id.trim().is_empty() {
             log("cloud: ignoring an offer without a session_id (it can't be answered)");
+            return;
+        }
+        // Everything below logs the id as is: it must be a plain cloud id first.
+        if !o.session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || o.session_id.len() > 64 {
+            log(&format!("cloud: declining {}: not a session id", loggable(&o.session_id)));
+            self.answer(&o.session_id, false, Some(decline::POLICY));
             return;
         }
         // Never the email address in the local log (`User::log_label`).
@@ -530,12 +550,6 @@ impl HostAgent {
         if !version_ok(app_version(), settings.min_app_version.as_deref()) {
             log(&format!("cloud: declining {}: this app is older than the org's minimum {:?}", o.session_id, settings.min_app_version));
             self.ui.notice(&super::settings::update_required(settings.min_app_version.as_deref().unwrap_or("")));
-            self.answer(&o.session_id, false, Some(decline::POLICY));
-            return;
-        }
-        // Everything below logs the id: it must be a plain cloud id first.
-        if !o.session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || o.session_id.len() > 64 {
-            log(&format!("cloud: declining {}: not a session id", loggable(&o.session_id)));
             self.answer(&o.session_id, false, Some(decline::POLICY));
             return;
         }
@@ -563,7 +577,14 @@ impl HostAgent {
         let _accepting = ResetOnDrop(&self.accepting);
         if o.approval_required() {
             let prompt = Prompt::new();
-            self.pending.lock().unwrap().insert(o.session_id.clone(), prompt.clone());
+            {
+                let mut p = self.pending.lock().unwrap();
+                if self.was_cancelled(&o.session_id) {
+                    log(&format!("cloud: {} was cancelled before its prompt opened", o.session_id));
+                    return; // nobody waits for an answer
+                }
+                p.insert(o.session_id.clone(), prompt.clone());
+            }
             {
                 let prompt = prompt.clone();
                 thread::spawn(move || {
@@ -628,6 +649,11 @@ impl HostAgent {
         let cancelled = Arc::new(AtomicBool::new(false));
         *self.connecting.lock().unwrap() = Some(Connecting { session_id: sid.clone(), ws: None, cancelled: cancelled.clone() });
         let _connecting = ClearConnecting(&self.connecting);
+        // A cancel that came before `connecting` was set (after it, `cancel` aborts it).
+        if self.was_cancelled(&sid) {
+            log(&format!("cloud: {sid} was cancelled before it was accepted"));
+            return;
+        }
         self.grants.insert(grant.clone(), now);
         if !self.answer(&sid, true, None) {
             self.grants.cancel(&sid);
@@ -677,6 +703,9 @@ impl HostAgent {
             authenticated: AtomicBool::new(false),
         });
         *self.active.lock().unwrap() = Some(active.clone());
+        // Cleared however this returns, a panic in the session included: a stale `active` would
+        // decline every later offer `busy` and keep "End session" pointing at a dead session.
+        let _clear = ClearActive(&self.active, &active);
         // A cancel that came in while the bridge was opening (before `active` was set).
         if cancelled.load(Ordering::SeqCst) {
             active.end();
@@ -718,9 +747,22 @@ impl HostAgent {
         }
     }
 
+    fn was_cancelled(&self, session_id: &str) -> bool {
+        self.cancelled.lock().unwrap().iter().any(|s| s == session_id)
+    }
+
     fn cancel(&self, session_id: &str, reason: &str) {
         log(&format!("cloud: session {} cancelled ({})", loggable(session_id), loggable(reason)));
-        if let Some(p) = self.pending.lock().unwrap().remove(session_id) {
+        let prompt = {
+            let mut p = self.pending.lock().unwrap();
+            let mut c = self.cancelled.lock().unwrap();
+            if c.len() >= CANCELLED_KEPT {
+                c.pop_front();
+            }
+            c.push_back(session_id.chars().take(64).collect());
+            p.remove(session_id)
+        };
+        if let Some(p) = prompt {
             p.decide(PROMPT_CANCELLED);
         }
         self.grants.cancel(session_id);
@@ -731,14 +773,23 @@ impl HostAgent {
     }
 
     /// End session from the tray: audited as ended by the host user.
-    pub fn end_active_locally(&self) {
-        let Some(a) = self.active() else { return };
+    /// Ends the managed session as ended by the host user. The `end` call to the cloud (up to
+    /// the HTTP timeout on a dead network) runs on its own thread; the receiver hears when it
+    /// finished, so a caller (quitting) can wait for it with its own deadline.
+    pub fn end_active_locally(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        let a = self.active()?;
         log(&format!("cloud: ending session {} here", a.session_id));
         self.audit.local_end(&a.session_id, true);
         a.end();
-        if let Err(e) = self.client.end_session(&a.session_id, false) {
-            log(&format!("cloud: end session: {e}"));
-        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (c, sid) = (self.client.clone(), a.session_id.clone());
+        thread::spawn(move || {
+            if let Err(e) = c.end_session(&sid, false) {
+                log(&format!("cloud: end session: {e}"));
+            }
+            let _ = tx.send(());
+        });
+        Some(rx)
     }
 
     /// `revoked` frame or a confirmed `401 device_revoked`: delete the enrollment, end everything.
@@ -760,6 +811,17 @@ impl HostAgent {
         }
         self.stop.stop();
         self.ui.notice("This PC was removed from your organization's Glide Cloud.");
+    }
+}
+
+struct ClearActive<'a>(&'a Mutex<Option<Arc<ActiveSession>>>, &'a Arc<ActiveSession>);
+impl Drop for ClearActive<'_> {
+    fn drop(&mut self) {
+        self.1.end();
+        let mut a = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if a.as_ref().is_some_and(|x| Arc::ptr_eq(x, self.1)) {
+            *a = None;
+        }
     }
 }
 
@@ -837,6 +899,12 @@ pub(crate) mod tests {
         reserved_in_session: Arc<AtomicBool>,
     }
 
+    impl Fixture {
+        fn audit_empty(&self) -> bool {
+            self.agent.audit.is_empty()
+        }
+    }
+
     fn fixture(answer: Option<Approval>, busy: bool) -> Fixture {
         fixture_with(answer, busy, Duration::ZERO)
     }
@@ -875,6 +943,9 @@ pub(crate) mod tests {
                     *e2.lock().unwrap() = g2.expires_of(&a.session_id);
                     ris.store(r3.load(Ordering::SeqCst), Ordering::SeqCst);
                     s2.lock().unwrap().push(a.session_id.clone());
+                    if a.session_id.starts_with("ses_panic") {
+                        panic!("a bug in the session");
+                    }
                     a.authenticated();
                     let _ = stream.write_all(b"host-bytes");
                     let mut b = [0u8; 4];
@@ -889,6 +960,7 @@ pub(crate) mod tests {
             },
             audit: Arc::new(AuditQueue::default()),
             pending: Mutex::new(HashMap::new()),
+            cancelled: Mutex::new(VecDeque::new()),
             active: Mutex::new(None),
             connecting: Mutex::new(None),
             accepting: AtomicBool::new(false),
@@ -1201,6 +1273,78 @@ pub(crate) mod tests {
         f.http.on("GET /v1/device", 401, r#"{"error":{"code":"device_revoked","message":"x"}}"#);
         f.agent.refresh_device();
         assert!(!f.agent.link.is_connected());
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    fn relay_with_viewer(f: &Fixture) {
+        let (relay_client, relay_server) = pair();
+        f.http.sockets.lock().unwrap().push_back(Ok(relay_client));
+        relay_server.send(WsMsg::Text(r#"{"type":"peer_joined"}"#.into())).unwrap();
+        std::mem::forget(relay_server); // kept open: the viewer never answers
+    }
+
+    /// A `session_cancel` that the hub thread handled before the offer's thread got going: the
+    /// offer is dropped without an answer, whether it would prompt or accept straight away (L2).
+    #[test]
+    fn an_early_cancel_is_not_lost() {
+        for approval in ["required", "none"] {
+            let f = fixture(Some(Approval::Accept), false);
+            let sid = format!("ses_early_{}", approval);
+            f.agent.cancel(&sid, "viewer_cancelled");
+            f.agent.handle_offer(offer(&sid, approval));
+            assert!(answers(&f.hub_server).is_empty(), "{approval}: nothing answered");
+            assert!(f.sessions.lock().unwrap().is_empty() && f.agent.grants.is_empty() && f.http.ws_urls.lock().unwrap().is_empty(), "{approval}: no relay");
+            assert!(f.agent.pending.lock().unwrap().is_empty() && !f.reserved.load(Ordering::SeqCst));
+            // Another session's offer still works.
+            f.agent.handle_offer(offer("ses_fresh", "required"));
+            assert_eq!(answers(&f.hub_server)[0]["session_id"], "ses_fresh");
+            let _ = std::fs::remove_dir_all(&f.dir);
+        }
+    }
+
+    /// A panic in the session still clears `active` and releases the slot (L3).
+    #[test]
+    fn a_panicking_session_clears_active() {
+        let f = fixture(None, false);
+        relay_with_viewer(&f);
+        let agent = f.agent.clone();
+        let r = thread::spawn(move || agent.handle_offer(offer("ses_panic", "none"))).join();
+        assert!(r.is_err(), "the session panicked");
+        assert!(f.agent.active().is_none(), "active cleared");
+        assert!(!f.reserved.load(Ordering::SeqCst), "slot released");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// Quitting with a session running and a dead `end` call: at most the bound, and the
+    /// `session.local_end` the session's own flush took is still sent (M2).
+    #[test]
+    fn shutdown_is_bounded_with_a_slow_end_call() {
+        let f = fixture(None, false);
+        relay_with_viewer(&f);
+        f.http.on("POST /v1/sessions/ses_q/end", 204, "");
+        f.http.slow("POST /v1/sessions/ses_q/end", Duration::from_secs(20));
+        f.http.on("POST /v1/audit", 202, "");
+        f.http.slow("POST /v1/audit", Duration::from_millis(400));
+        let agent = f.agent.clone();
+        let session = thread::spawn(move || agent.handle_offer(offer("ses_q", "none")));
+        let t = Instant::now();
+        while f.agent.active().is_none_or(|a| !a.live()) && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(f.agent.active().is_some(), "the session runs");
+        let cloud = HostCloud { agent: OnceLock::new(), status: f.agent.status.clone(), grants: f.agent.grants.clone(), stop: f.agent.stop.clone() };
+        let _ = cloud.agent.set(f.agent.clone());
+        let t = Instant::now();
+        cloud.shutdown(Duration::from_secs(2));
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(2600), "bounded: {took:?}");
+        assert!(took >= Duration::from_millis(300), "waited for the audit POST in flight: {took:?}");
+        let sent = f.http.requests.lock().unwrap().iter().filter(|r| r.url.ends_with("/v1/audit")).any(|r| {
+            r.body.as_ref().is_some_and(|b| String::from_utf8_lossy(b).contains("session.local_end"))
+        });
+        assert!(sent, "session.local_end reached the cloud");
+        assert!(f.audit_empty());
+        session.join().unwrap();
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 

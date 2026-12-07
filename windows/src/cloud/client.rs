@@ -255,11 +255,16 @@ pub mod fake {
         pub requests: Mutex<Vec<Request>>,
         pub sockets: Mutex<VecDeque<Result<Arc<dyn WebSocket>, WsConnectError>>>,
         pub ws_urls: Mutex<Vec<(String, Vec<(String, String)>)>>,
+        /// Requests to these routes take this long (a slow or dead network).
+        pub delays: Mutex<HashMap<String, std::time::Duration>>,
     }
 
     impl FakeHttp {
         pub fn on(&self, key: &str, status: u16, body: &str) {
             self.routes.lock().unwrap().entry(key.into()).or_default().push_back(Response { status, body: body.as_bytes().to_vec() });
+        }
+        pub fn slow(&self, key: &str, d: std::time::Duration) {
+            self.delays.lock().unwrap().insert(key.into(), d);
         }
         pub fn count(&self, key: &str) -> usize {
             self.requests.lock().unwrap().iter().filter(|r| format!("{} {}", r.method, path_of(&r.url)) == key).count()
@@ -274,6 +279,10 @@ pub mod fake {
         fn request(&self, req: &Request) -> Result<Response, String> {
             self.requests.lock().unwrap().push(req.clone());
             let key = format!("{} {}", req.method, path_of(&req.url));
+            let delay = self.delays.lock().unwrap().get(&key).copied();
+            if let Some(d) = delay {
+                std::thread::sleep(d);
+            }
             let mut routes = self.routes.lock().unwrap();
             let q = routes.get_mut(&key).ok_or_else(|| format!("no route for {key}"))?;
             // The last response repeats.

@@ -132,7 +132,7 @@ pub fn run(client: &CloudClient, handler: &dyn HubHandler, link: &HubLink, stop:
                     Err(e) => match super::api::undecodable_offer_session_id(&t) {
                         // An offer that doesn't decode is still answered: declined (§6.7).
                         Some(session_id) => {
-                            crate::host::log(&format!("cloud hub: declining offer {session_id}: it doesn't decode ({e})"));
+                            crate::host::log(&format!("cloud hub: declining offer {}: it doesn't decode ({e})", super::host::loggable(&session_id)));
                             let _ = link.send(&DeviceFrame::SessionAnswer { session_id, accept: false, reason: Some(super::api::decline::POLICY.into()) });
                         }
                         None => crate::host::log(&format!("cloud hub: ignoring a frame that doesn't parse ({e})")),
