@@ -194,6 +194,27 @@ struct Lan {
     bound: Mutex<Vec<Listening>>,
     ctx: Arc<HostCtx>,
     on_authed: Arc<dyn Fn(Authed) + Send + Sync>,
+    /// The port the Mac connects to (for the Tailscale address shown in the tray).
+    port: u16,
+    /// Tailscale is used at all (preferTailscale or tailscale-only): show its address.
+    show_tailscale: bool,
+    /// This PC's Tailscale address for the tray ("host:port (ipv4)"), kept current by every
+    /// Tailscale probe (`note_probe`); None while LAN mode is off or Tailscale isn't running.
+    ts_addr: Mutex<Option<String>>,
+}
+
+/// This PC's Tailscale address as the tray shows it: the preferred address (MagicDNS name or IP)
+/// and port, IPv6 bracketed, plus the IPv4 address when that differs.
+fn tray_tailscale_addr(probe: &glide::tailscale::Probe, port: u16) -> Option<String> {
+    let st = probe.status()?;
+    let pref = st.self_preferred_address()?;
+    let mut s = glide::tailscale::format_host_port(pref, port);
+    if let Some(ip) = st.self_node.as_ref().and_then(|n| n.ipv4()) {
+        if !ip.eq_ignore_ascii_case(pref) {
+            s.push_str(&format!(" ({ip})"));
+        }
+    }
+    Some(s)
 }
 
 /// One running listener: its local address, and the flag that stops its `serve_until` thread.
@@ -236,7 +257,11 @@ impl Lan {
     /// throughout, so concurrent calls can't both bind.
     fn start(&self) -> Result<Vec<String>, String> {
         let addrs = match self.tailscale_only {
-            Some(port) => glide::tailscale::host_bind_addrs(&glide::tailscale::probe(), port)?,
+            Some(port) => {
+                let probe = glide::tailscale::probe();
+                self.note_probe(&probe);
+                glide::tailscale::host_bind_addrs(&probe, port)?
+            }
             None => self.addrs.clone(),
         };
         self.start_on(addrs)
@@ -246,6 +271,12 @@ impl Lan {
         let mut bound = self.bound.lock().unwrap();
         if !bound.is_empty() {
             return Ok(Vec::new());
+        }
+        // Checked again under `bound`: LAN mode may have been turned off since the caller looked
+        // (the settings hook turns the policy off first, then calls `sync`, which needs this
+        // lock to stop): never bind after that.
+        if !self.ctx.lan_allowed() {
+            return Err("LAN connections are turned off by your organization; not listening".into());
         }
         let mut listeners = Vec::new();
         let mut names = Vec::new();
@@ -306,15 +337,19 @@ impl Lan {
 
     /// Tailscale-only and listening: follow this PC's Tailscale address (it can change, e.g.
     /// after the node is re-added to the tailnet), and stop listening when Tailscale stops.
-    fn recheck_tailscale(&self) {
-        let Some(port) = self.tailscale_only else { return };
+    /// True when it acted (rebound, or stopped): the caller then doesn't try `start` again
+    /// right away (it would probe once more and repeat the same failure).
+    fn recheck_tailscale(&self) -> bool {
+        let Some(port) = self.tailscale_only else { return false };
         let have = self.listening();
         if have.is_empty() {
-            return;
+            return false;
         }
-        let want = glide::tailscale::host_bind_addrs(&glide::tailscale::probe(), port);
+        let probe = glide::tailscale::probe();
+        self.note_probe(&probe);
+        let want = glide::tailscale::host_bind_addrs(&probe, port);
         match tailscale_check(&have, want.clone()) {
-            TailscaleCheck::Keep => {}
+            TailscaleCheck::Keep => false,
             TailscaleCheck::Rebind => {
                 let want = want.unwrap_or_default();
                 log(&format!("this PC's Tailscale address changed: listening on {} instead of {}", want.join(", "), join_addrs(&have)));
@@ -322,23 +357,56 @@ impl Lan {
                 if let Err(e) = self.start_on(want) {
                     self.note_err(format!("{e}; retrying every minute"));
                 }
+                true
             }
             TailscaleCheck::Stop(e) => {
                 self.stop();
                 log(&format!("stopped listening on {}", join_addrs(&have)));
                 self.note_err(format!("{e}; retrying every minute"));
+                true
             }
+        }
+    }
+
+    /// Remembers what a Tailscale probe found, for the tray.
+    fn note_probe(&self, probe: &glide::tailscale::Probe) {
+        *self.ts_addr.lock().unwrap() = tray_tailscale_addr(probe, self.port);
+    }
+
+    /// Probes Tailscale again for the tray (not while LAN mode is off: nothing about Tailscale
+    /// is probed then).
+    fn refresh_tailscale(&self) {
+        if self.show_tailscale && self.ctx.lan_allowed() {
+            self.note_probe(&glide::tailscale::probe());
+        } else {
+            *self.ts_addr.lock().unwrap() = None;
+        }
+    }
+
+    /// This PC's Tailscale address for the tray (None while LAN mode is off).
+    #[cfg_attr(not(windows), allow(dead_code))] // the tray is Windows-only
+    fn tailscale_address(&self) -> Option<String> {
+        if self.ctx.lan_allowed() {
+            self.ts_addr.lock().unwrap().clone()
+        } else {
+            None
         }
     }
 
     /// Listen exactly while LAN mode is allowed.
     fn sync(&self) {
         if self.ctx.lan_allowed() {
-            self.recheck_tailscale();
+            if self.recheck_tailscale() {
+                return;
+            }
             match self.start() {
                 Ok(n) if !n.is_empty() => {
                     *self.last_err.lock().unwrap() = None;
                     log(&format!("LAN connections are on: listening on {}", n.join(", ")));
+                    // Just turned on: the tray's Tailscale address (tailscale-only probed it in `start`).
+                    if self.tailscale_only.is_none() {
+                        self.refresh_tailscale();
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => self.note_err(e),
@@ -346,6 +414,7 @@ impl Lan {
         } else {
             let was = !self.bound.lock().unwrap().is_empty();
             self.stop();
+            *self.ts_addr.lock().unwrap() = None;
             if was {
                 log("LAN connections are off: stopped listening");
             }
@@ -625,12 +694,6 @@ fn main() -> ExitCode {
     if managed.is_some() {
         ctx.set_policy(false, false);
     }
-    // Only now that the policy is known: nothing about Tailscale is probed while LAN mode is off.
-    let ts_probe = if (prefer_tailscale || tailscale_only) && ctx.lan_allowed() {
-        glide::tailscale::probe()
-    } else {
-        glide::tailscale::Probe::NotInstalled
-    };
     log(&format!("config: {}", cfg_path.display()));
     if args.test_mode {
         log("TEST MODE: no screen capture and no input injection");
@@ -677,7 +740,16 @@ fn main() -> ExitCode {
     };
     let on_authed: Arc<dyn Fn(Authed) + Send + Sync> = {
         let (ctx, run_session) = (ctx.clone(), run_session.clone());
-        Arc::new(move |a: Authed| {
+        Arc::new(move |mut a: Authed| {
+            // LAN mode may have been turned off while this handshake was in flight: refuse it
+            // where ServerHello would come (AuthResult 5, busy; not charged).
+            if !ctx.lan_allowed() {
+                log(&format!("conn {}: LAN connections were turned off during the handshake; refused", a.conn_id));
+                let rec = a.sealer.seal(&glide::protocol::HostMsg::AuthResult { code: glide::protocol::AUTH_BUSY }.encode());
+                let _ = std::io::Write::write_all(&mut &a.stream, &rec);
+                glide::host::auth::close_gracefully(&a.stream);
+                return;
+            }
             let (ctx2, key) = (ctx.clone(), a.viewer_key);
             run_session(a, Box::new(move || ctx2.trust.is_paired(&key) && ctx2.lan_allowed()));
         })
@@ -690,6 +762,9 @@ fn main() -> ExitCode {
         bound: Mutex::new(Vec::new()),
         ctx: ctx.clone(),
         on_authed: on_authed.clone(),
+        port,
+        show_tailscale: prefer_tailscale || tailscale_only,
+        ts_addr: Mutex::new(None),
     });
 
     // Managed mode: enroll, hub, approval prompts, relayed sessions.
@@ -756,6 +831,15 @@ fn main() -> ExitCode {
         _ => None,
     };
 
+    // Only now that the policy is known (the managed agent applied the organization's cached
+    // settings in `chost::start`): nothing about Tailscale is probed while LAN mode is off.
+    let ts_probe = if (prefer_tailscale || tailscale_only) && ctx.lan_allowed() {
+        glide::tailscale::probe()
+    } else {
+        glide::tailscale::Probe::NotInstalled
+    };
+    lan.note_probe(&ts_probe);
+
     if ctx.lan_allowed() {
         match lan.start() {
             Ok(bound) => {
@@ -787,11 +871,19 @@ fn main() -> ExitCode {
     }
     if tailscale_only {
         // Tailscale may start (or come back) after Glide Host: keep trying to listen on it, and
-        // follow its address when it changes (Lan::recheck_tailscale).
+        // follow its address when it changes (Lan::recheck_tailscale). Each probe also updates
+        // the tray's Tailscale address.
         let lan = lan.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(60));
             lan.sync();
+        });
+    } else if prefer_tailscale {
+        // The tray's Tailscale address follows Tailscale starting, stopping or changing address.
+        let lan = lan.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(60));
+            lan.refresh_tailscale();
         });
     }
     if args.pair && ctx.open_pairing(PAIRING_WINDOW) {
@@ -800,18 +892,9 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     {
         use glide::host::win::tray::{start, TrayActions};
-        let (c1, c2, c3, c4, c5, c6, c7, slot2) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), slot.clone());
+        let (c1, c2, c3, c4, c5, c7, slot2) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), slot.clone());
         let (k1, k2, k3, k4) = (cloud.clone(), cloud.clone(), cloud.clone(), cloud.clone());
-        let ts_tray_addr: Option<String> = ts_probe.status().and_then(|st| {
-            let pref = st.self_preferred_address()?;
-            let mut s = format!("{pref}:{port}");
-            if let Some(ip) = st.self_node.as_ref().and_then(|n| n.ipv4()) {
-                if !ip.eq_ignore_ascii_case(pref) {
-                    s.push_str(&format!(" ({ip})"));
-                }
-            }
-            Some(s)
-        });
+        let lan_tray = lan.clone();
         start(TrayActions {
             pair: Box::new(move || {
                 if c1.open_pairing(PAIRING_WINDOW) {
@@ -820,7 +903,7 @@ fn main() -> ExitCode {
             }),
             stop_pairing: Box::new(move || c7.close_pairing()),
             pairing_allowed: Box::new(move || c5.local_pairing_allowed()),
-            tailscale_address: Box::new(move || if c6.lan_allowed() { ts_tray_addr.clone() } else { None }),
+            tailscale_address: Box::new(move || lan_tray.tailscale_address()),
             cloud_status: Box::new(move || k1.as_ref().map(|c| c.status())),
             cloud_session: Box::new(move || k2.as_ref().and_then(|c| c.active()).map(|a| a.label())),
             end_session: Box::new(move || {

@@ -485,6 +485,12 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         write_all(s, &host_preamble(VERSION, ST_RATE_LIMITED))?;
         return Err(Failure::Refused(ST_RATE_LIMITED));
     }
+    // LAN mode turned off (managed mode) after this connection was accepted: answer "paused"
+    // before any DH, like a host that isn't taking connections (not charged).
+    if relay.is_none() && !ctx.lan_allowed() {
+        write_all(s, &host_preamble(VERSION, ST_PAUSED))?;
+        return Err(Failure::Refused(ST_PAUSED));
+    }
     let mut hs = match HostHandshake::read_first(ctx.identity.secret(), &pre, &msg1, None, None) {
         Ok(h) => h,
         Err(HsError::Status { status, .. }) => {
@@ -598,6 +604,12 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_OK })?;
         paired_now = true;
         hello_until = Instant::now() + ctx.preauth_timeout;
+    } else if !ctx.lan_allowed() {
+        // LAN mode turned off during the handshake: a paired (or unknown) viewer is told busy,
+        // not charged; it is never streamed to.
+        super::log(&format!("conn {id}: “{name}” ({fp}) from {peer}: LAN connections were turned off during the handshake; refused"));
+        let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_BUSY });
+        return Err(Failure::Busy);
     } else if !ctx.trust.is_paired(&vkey) {
         log_event(ctx, peer, &format!("conn {id}: rejected unknown viewer “{name}” ({fp}) from {peer}"));
         return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
@@ -1798,6 +1810,23 @@ mod tests {
         let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
         assert!(r.is_err());
         assert_eq!(out.err(), Some(Failure::Refused(ST_RATE_LIMITED)));
+    }
+
+    /// LAN mode turned off after the listener accepted a connection: the handshake is answered
+    /// "paused" before any DH, never authenticated, and not charged.
+    #[test]
+    fn lan_off_refuses_in_flight_lan_handshakes() {
+        let (ctx, _) = ctx(Some(true));
+        let lan = Identity::generate();
+        ctx.trust.add("lan", &lan.public()).unwrap();
+        ctx.set_policy(false, false);
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(r.is_err());
+        assert_eq!(out.err(), Some(Failure::Refused(ST_PAUSED)));
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none(), "not charged");
+        ctx.set_policy(true, true);
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(r.is_ok() && out.is_ok());
     }
 
     /// While a managed session holds or reserved the session slot, a paired LAN viewer is
