@@ -1418,7 +1418,10 @@ mod tests {
             ctx.backoff.lock().unwrap().failed(local, Instant::now()); // blocked for 32 s
         }
         // Silent connections from the blocked address, all held open: each is answered status 3
-        // at once (it doesn't wait for the first flight) and none holds a handshake slot.
+        // at once (it doesn't wait for the first flight; past MAX_REFUSING it is just closed) and
+        // none holds a handshake slot. Each one's answer or close is awaited before the block
+        // ends: one still unaccepted then would be served unblocked and take one of the
+        // address's slots.
         let mut held = vec![];
         for i in 0..MAX_PREAUTH_CONNECTIONS + 4 {
             let mut c = TcpStream::connect(addr).unwrap();
@@ -1426,6 +1429,15 @@ mod tests {
                 let t = Instant::now();
                 assert_eq!(preamble_within(&mut c, Duration::from_secs(2)), Some(host_preamble(VERSION, ST_RATE_LIMITED)), "conn {i}");
                 assert!(t.elapsed() < Duration::from_secs(1), "conn {i}: answered promptly");
+            } else {
+                c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut b = [0u8; crate::handshake::HOST_PREAMBLE_LEN];
+                let r = c.read(&mut b);
+                let timed_out = matches!(&r, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+                assert!(!timed_out, "conn {i}: neither answered nor closed");
+                if let Ok(n) = r {
+                    assert!(n == 0 || b[..n] == host_preamble(VERSION, ST_RATE_LIMITED)[..n], "conn {i}: only status 3 or a close");
+                }
             }
             held.push(c);
         }
