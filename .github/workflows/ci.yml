@@ -74,8 +74,8 @@ jobs:
       - name: Installers and packaging (shellcheck, parse the PowerShell, well-formed XML)
         run: |
           shellcheck -x -s bash install.sh tools/install-host.sh tools/test-install.sh \
-            tools/release.sh tools/version.sh tools/build-env.sh tools/mac-sign.sh tools/make-host-app.sh \
-            tools/make-viewer-app.sh tools/notarize.sh tools/fill-mdm-profiles.sh \
+            tools/release.sh tools/signing-preflight.sh tools/version.sh tools/build-env.sh tools/mac-sign.sh \
+            tools/make-host-app.sh tools/make-viewer-app.sh tools/notarize.sh tools/fill-mdm-profiles.sh \
             packaging/macos/uninstall.sh packaging/macos/scripts/host/postinstall
           # shellcheck disable=SC2016  # the PowerShell is single-quoted on purpose
           for PS_FILE in install.ps1 packaging/windows/build-msi.ps1; do

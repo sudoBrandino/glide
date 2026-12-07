@@ -105,18 +105,20 @@ To cut a release (maintainers):
    `SHA256SUMS` to `dist/release/X.Y.Z/`. It runs the host selftest and `cargo test` first, and
    reads `.dev/build.env` like the other packaging scripts. Leave `GLIDE_BUNDLE_ID` at its default
    for a public build.
-3. Check signing. A tag release needs every Developer ID, notarization and Azure signing secret;
-   the workflow's preflight fails first and names any missing group. Until they exist, a release
-   can ship self-signed (Mac) or unsigned (Windows) only by setting the repository variable
-   `GLIDE_ALLOW_UNSIGNED` (`mac`, `windows` or `mac,windows`) before tagging; read the risks in
+3. Check signing. A tag release needs every Developer ID, notarization and Azure signing secret
+   in the protected `release` environment; the workflow's preflight fails first and names any
+   missing group. Until they exist, a release can ship self-signed (Mac) or unsigned (Windows)
+   only by setting the repository variable `GLIDE_ALLOW_UNSIGNED` (`mac`, `windows` or
+   `mac,windows`) before tagging; read the risks in
    [`docs/RELEASING.md`](docs/RELEASING.md#releasing-without-production-signing) first, and
    delete the variable once the draft is built.
-4. Tag the merge commit and push the tag:
+4. Tag the merge commit and push the tag (only repository admins can push `v*` tags):
    `git tag -a vX.Y.Z -m "Glide X.Y.Z" && git push origin vX.Y.Z`. The
-   [release workflow](.github/workflows/release.yml) checks signing, that the tag matches
-   `VERSION` and is on `main`, builds and tests both artifacts, and creates a **draft** GitHub
-   Release with the notes from `CHANGELOG.md` (opening with an "Unsigned/self-signed build"
-   notice under the override).
+   [release workflow](.github/workflows/release.yml) checks that the tag matches `VERSION` and
+   is on `main` and runs the tests, then **waits for your approval** of the `release`
+   environment (Actions → the run → *Review deployments*). After that it checks signing, builds,
+   signs and tests both artifacts, and creates a **draft** GitHub Release with the notes from
+   `CHANGELOG.md` (opening with an "Unsigned/self-signed build" notice under the override).
 5. Download the draft's files, check them (see [`docs/INSTALL.md`](docs/INSTALL.md) and
    [`docs/RELEASING.md`](docs/RELEASING.md#checking-a-release)), and publish the draft on the
    Releases page. Publishing updates the Homebrew tap (stable versions only).
