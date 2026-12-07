@@ -734,10 +734,13 @@ fn main() -> ExitCode {
     if ctx.lan_allowed() {
         match lan.start() {
             Ok(bound) => {
+                // Empty = already listening: the managed agent's first settings (lan.sync) got
+                // there first. Name what is actually bound then.
+                let bound = if bound.is_empty() { join_addrs(&lan.listening()) } else { bound.join(", ") };
                 log(&format!(
                     "glide-host {} “{host_name}” listening on {}{} (key {fp})",
                     env!("CARGO_PKG_VERSION"),
-                    bound.join(", "),
+                    bound,
                     if tailscale_only { " [tailscale-only]" } else { "" }
                 ));
                 let lan_ip = if tailscale_only { None } else { glide::setup::local_ipv4_toward(None) };
