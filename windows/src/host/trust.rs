@@ -311,6 +311,9 @@ struct WindowState {
     holder_key: Option<[u8; 32]>,
     /// The last connection replaced that way (`was_replaced`).
     replaced: Option<u64>,
+    /// Replacements since the window was opened: at most `MAX_FAILED_PAIRINGS`, so one key
+    /// can't re-raise the prompt without limit (each replacement isn't a failed pairing).
+    replacements: u32,
     /// Failed pairings since the window was opened.
     failures: u32,
 }
@@ -327,6 +330,7 @@ impl PairingWindow {
         let mut g = self.inner.lock().unwrap();
         g.until = Some(now + duration);
         g.failures = 0;
+        g.replacements = 0;
     }
     /// Closes the window. A pairing in progress stops at its next check (`holds`).
     pub fn close(&self) {
@@ -361,10 +365,11 @@ impl PairingWindow {
         let current = g.holder.filter(|_| g.holder_generation == g.generation);
         let mut claim = Claim::Granted;
         if let Some(h) = current.filter(|h| *h != id) {
-            if key.is_none() || g.holder_key.as_ref() != key {
+            if key.is_none() || g.holder_key.as_ref() != key || g.replacements >= MAX_FAILED_PAIRINGS {
                 g.shut();
                 return (Claim::Busy, Some(g.holder_label.clone()));
             }
+            g.replacements += 1;
             g.replaced = Some(h);
             claim = Claim::Replaced;
         }
@@ -704,6 +709,14 @@ mod tests {
         // Another key (or none) still contests.
         assert_eq!(w.claim_as(3, None, "?", t0).0, Claim::Busy);
         assert!(!w.is_open(t0) && !w.holds(2));
+        // Replacements are capped per opening (else one key could re-raise the prompt forever).
+        w.open(t0, PAIRING_WINDOW);
+        assert_eq!(w.claim_as(10, Some(&[1; 32]), "“Laptop”", t0).0, Claim::Granted);
+        for id in 11..11 + MAX_FAILED_PAIRINGS as u64 {
+            assert_eq!(w.claim_as(id, Some(&[1; 32]), "“Laptop”", t0).0, Claim::Replaced);
+        }
+        assert_eq!(w.claim_as(99, Some(&[1; 32]), "“Laptop”", t0).0, Claim::Busy);
+        assert!(!w.is_open(t0));
     }
 
     #[test]

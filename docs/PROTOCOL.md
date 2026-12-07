@@ -235,6 +235,7 @@ The host's **pairing window** opens for **2 minutes** from the menu (*Pair New V
   a viewer retrying after its network dropped silently would otherwise contest its own stale
   connection. The new connection takes the slot and gets a fresh prompt; the stale one ends
   with AuthResult 2, is not charged, doesn't count as a failed pairing, and no warning is shown.
+  An opening allows 3 such replacements; the next one counts as contention.
 - **Closing.** Closing the window (*Stop Pairing*, `glide-host --pair` cancelled, policy) stops
   a pairing in progress the same way, right away, even after the host user already confirmed.
   Expiry doesn't: a pairing that started before the window ran out may finish within its 60 s.

@@ -214,6 +214,11 @@ func pairingLogicTests() {
     for _ in 0..<PairingWindow.failuresPerWindow { wk.release(1, paired: false) }
     check(wk.holds(2) && wk.isOpen(now: t0), "window: the replaced session's release is not a failed pairing")
     check(wk.claim(3, key: pk2, now: t0) == .busy && !wk.isOpen(now: t0) && !wk.holds(2), "window: another key still contests")
+    wk.open(now: t0)
+    _ = wk.claim(10, key: pk1, now: t0)
+    let reps = (11..<(11 + PairingWindow.failuresPerWindow)).map { wk.claim($0, key: pk1, now: t0) }
+    check(reps.allSatisfy { if case .replaced = $0 { return true } else { return false } } && wk.claim(99, key: pk1, now: t0) == .busy && !wk.isOpen(now: t0),
+          "window: replacements are capped per opening (one key can't re-raise the prompt forever)")
     check(!w.isOpen(now: t0) && !w.holds(1) && w.claim(2, now: t0) == .closed, "window: a second device stops both pairings and closes the window")
     w.release(1, paired: false)
     w.open(now: t0, duration: 1)

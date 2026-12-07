@@ -114,12 +114,15 @@ public final class PairingWindow: @unchecked Sendable {
     private var holderKey: Data?
     /// The last session replaced that way (`wasReplaced`).
     private var replaced: Int?
+    /// Replacements since the window was opened: at most `failuresPerWindow`, so one key can't
+    /// re-raise the prompt without limit (a replacement isn't a failed pairing).
+    private var replacements = 0
     private var failures = 0
 
     public init() {}
 
     public func open(now: Date = Date(), duration: TimeInterval = defaultDuration) {
-        lock.lock(); until = now.addingTimeInterval(duration); failures = 0; lock.unlock()
+        lock.lock(); until = now.addingTimeInterval(duration); failures = 0; replacements = 0; lock.unlock()
     }
 
     /// Closes the window; a pairing in progress stops at its next check (`holds`).
@@ -152,7 +155,8 @@ public final class PairingWindow: @unchecked Sendable {
         var result = Claim.granted
         // A holder from an earlier opening (closed since) is gone, not a rival.
         if let h = holder, holderGeneration == generation, h != id {
-            guard let key, key == holderKey else { shut(); return .busy }
+            guard let key, key == holderKey, replacements < Self.failuresPerWindow else { shut(); return .busy }
+            replacements += 1
             replaced = h
             result = .replaced(h)
         }
