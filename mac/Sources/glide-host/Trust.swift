@@ -195,8 +195,12 @@ final class PairingController: NSObject, @unchecked Sendable {
     }
 
     /// Session `sessionId` started pairing; `stop` ends it if the window closes first.
+    /// Ignored for a session a retry already replaced (it can get here after the retry claimed
+    /// the slot); that session stops itself (Session re-checks `window.holds`).
     func holding(sessionId: Int, label: String, stop: @escaping () -> Void) {
-        lock.lock(); holder = (sessionId, label, stop); lock.unlock()
+        lock.lock(); defer { lock.unlock() }
+        guard !replacedSessions.contains(sessionId) else { return }
+        holder = (sessionId, label, stop)
     }
 
     private func stopHolder() {
@@ -216,7 +220,11 @@ final class PairingController: NSObject, @unchecked Sendable {
     /// A viewer is waiting: ask the Mac user (alert + CLI watchers). `answer` gets the first
     /// answer; `dismiss` cancels if the session ends first.
     func ask(_ p: PendingPairing) {
-        lock.lock(); pending = p; lock.unlock()
+        lock.lock()
+        // A replaced session must not take the retry's prompt (see `holding`).
+        guard !replacedSessions.contains(p.sessionId) else { lock.unlock(); return }
+        pending = p
+        lock.unlock()
         HostStatus.shared.update { $0.pairingWith = p.viewerName }
         broadcast("code \(String(format: "%06u", p.code)) \(p.viewerFingerprint.replacingOccurrences(of: " ", with: "")) \(p.viewerName)")
         guard showAlerts else { return }
@@ -255,9 +263,9 @@ final class PairingController: NSObject, @unchecked Sendable {
         if holder?.sessionId == sessionId { holder = nil }
         let quiet = replacedSessions.remove(sessionId) != nil
         lock.unlock()
+        if was { DispatchQueue.main.async { self.closeAlert() } }
         if quiet { return }  // replaced by a retry of the same viewer: that one reports
         HostStatus.shared.update { $0.pairingWith = nil }
-        if was { DispatchQueue.main.async { self.closeAlert() } }
         broadcast("done \(result)")
         if !window.isOpen() { HostStatus.shared.update { $0.pairingUntil = nil } }
     }

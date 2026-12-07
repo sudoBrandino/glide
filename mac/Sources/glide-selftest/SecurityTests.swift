@@ -211,9 +211,10 @@ func pairingLogicTests() {
     check(wk.claim(1, key: pk1, now: t0) == .granted && wk.claim(2, key: pk1, now: t0) == .replaced(1)
           && wk.holds(2) && !wk.holds(1) && wk.wasReplaced(1) && wk.isOpen(now: t0),
           "window: the same viewer key retrying replaces its stale claim (no contention)")
+    check(wk.claim(4, key: pk1, now: t0) == .replaced(2) && wk.wasReplaced(1) && wk.wasReplaced(2), "window: every replaced session is remembered, not just the last")
     for _ in 0..<PairingWindow.failuresPerWindow { wk.release(1, paired: false) }
-    check(wk.holds(2) && wk.isOpen(now: t0), "window: the replaced session's release is not a failed pairing")
-    check(wk.claim(3, key: pk2, now: t0) == .busy && !wk.isOpen(now: t0) && !wk.holds(2), "window: another key still contests")
+    check(wk.holds(4) && wk.isOpen(now: t0), "window: the replaced session's release is not a failed pairing")
+    check(wk.claim(3, key: pk2, now: t0) == .busy && !wk.isOpen(now: t0) && !wk.holds(4), "window: another key still contests")
     wk.open(now: t0)
     _ = wk.claim(10, key: pk1, now: t0)
     let reps = (11..<(11 + PairingWindow.failuresPerWindow)).map { wk.claim($0, key: pk1, now: t0) }

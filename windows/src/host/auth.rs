@@ -824,9 +824,13 @@ pub fn serve_until(
         let (stream, addr) = match listener.accept() {
             Ok(x) => {
                 errors.ok();
-                // An accepted socket inherits the listener's non-blocking mode on Windows.
+                // An accepted socket inherits the listener's non-blocking mode on Windows. If it
+                // can't be made blocking, drop that one connection, not the listener.
                 if stop.is_some() {
-                    x.0.set_nonblocking(false)?;
+                    if let Err(e) = x.0.set_nonblocking(false) {
+                        super::log(&format!("{}: cannot use the connection ({e}); closing it", x.1));
+                        continue;
+                    }
                 }
                 x
             }

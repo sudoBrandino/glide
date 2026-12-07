@@ -112,8 +112,8 @@ public final class PairingWindow: @unchecked Sendable {
     private var holderGeneration = 0
     /// The holder's viewer key: the same key asking again replaces it.
     private var holderKey: Data?
-    /// The last session replaced that way (`wasReplaced`).
-    private var replaced: Int?
+    /// The most recent sessions replaced that way (`wasReplaced`; the last 8).
+    private var replaced: [Int] = []
     /// Replacements since the window was opened: at most `failuresPerWindow`, so one key can't
     /// re-raise the prompt without limit (a replacement isn't a failed pairing).
     private var replacements = 0
@@ -157,7 +157,7 @@ public final class PairingWindow: @unchecked Sendable {
         if let h = holder, holderGeneration == generation, h != id {
             guard let key, key == holderKey, replacements < Self.failuresPerWindow else { shut(); return .busy }
             replacements += 1
-            replaced = h
+            replaced = Array((replaced + [h]).suffix(8))
             result = .replaced(h)
         }
         holder = id
@@ -169,7 +169,7 @@ public final class PairingWindow: @unchecked Sendable {
     /// Session `id` lost the slot to a newer connection of the same viewer (`.replaced`).
     public func wasReplaced(_ id: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return replaced == id
+        return replaced.contains(id)
     }
 
     /// Session `id` still holds the slot of the opening it claimed: the window wasn't closed,
