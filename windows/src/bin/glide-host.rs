@@ -96,14 +96,16 @@ fn parse(argv: &[String]) -> Result<Args, String> {
 /// Pairing confirmation on the console: the user types the code the Mac shows (or "no").
 #[derive(Default)]
 struct ConsoleConfirm {
-    pending: Mutex<Option<(String, mpsc::Sender<bool>)>>,
+    /// The waiting pairing: (its `confirm` call's token, code, answer channel).
+    pending: Mutex<Option<(u64, String, mpsc::Sender<bool>)>>,
+    next_token: std::sync::atomic::AtomicU64,
 }
 
 impl ConsoleConfirm {
     /// A console line while a pairing waits. Returns true if it was consumed as the answer.
     fn answer(&self, line: &str) -> bool {
         let mut g = self.pending.lock().unwrap();
-        let Some((code, tx)) = g.as_ref() else { return false };
+        let Some((_, code, tx)) = g.as_ref() else { return false };
         let typed: String = line.chars().filter(|c| c.is_ascii_digit()).collect();
         let want: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
         let ok = if line.trim().eq_ignore_ascii_case("no") {
@@ -125,7 +127,8 @@ impl ConsoleConfirm {
 impl LocalConfirm for ConsoleConfirm {
     fn confirm(&self, req: &PairRequest, cancel: Arc<AtomicBool>) -> bool {
         let (tx, rx) = mpsc::channel();
-        *self.pending.lock().unwrap() = Some((req.code.clone(), tx));
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        *self.pending.lock().unwrap() = Some((token, req.code.clone(), tx));
         eprintln!(
             "\nPairing request from “{}” at {}\n  Mac key: {}\n  This PC: {}\nType the 6-digit code the Mac shows to allow it, or `no`:",
             req.viewer_name, req.peer, req.viewer_fingerprint, req.host_fingerprint
@@ -137,7 +140,12 @@ impl LocalConfirm for ConsoleConfirm {
                 Err(_) => break false,
             }
         };
-        *self.pending.lock().unwrap() = None;
+        // Only our own entry: a newer pairing (the same viewer retrying, which stops this one
+        // moments later) may have registered since, and its prompt must stay.
+        let mut g = self.pending.lock().unwrap();
+        if g.as_ref().is_some_and(|(t, _, _)| *t == token) {
+            *g = None;
+        }
         r
     }
 }
@@ -929,6 +937,26 @@ mod tests {
         assert_eq!(tailscale_check(&v6, Ok(vec!["[fd7a:115c:a1e0::1]:7421".into()])), TailscaleCheck::Keep);
         // Tailscale stopped: fail closed.
         assert_eq!(tailscale_check(&v4, Err("Tailscale is stopped".into())), TailscaleCheck::Stop("Tailscale is stopped".into()));
+    }
+
+    #[test]
+    fn console_retry_keeps_its_prompt() {
+        // Stale pairing S is waiting; the same viewer retries (R) and S is cancelled ~250 ms later
+        // (it notices it was replaced): S must not clear R's prompt.
+        let c = Arc::new(ConsoleConfirm::default());
+        let req = |code: &str| PairRequest { code: code.into(), viewer_name: "Mac".into(), viewer_fingerprint: "f".into(), host_fingerprint: "h".into(), peer: "p".into() };
+        let cancel_s = Arc::new(AtomicBool::new(false));
+        let (c1, cs) = (c.clone(), cancel_s.clone());
+        let s = std::thread::spawn(move || c1.confirm(&req("111 111"), cs));
+        std::thread::sleep(Duration::from_millis(100));
+        let c2 = c.clone();
+        let r = std::thread::spawn(move || c2.confirm(&req("222 222"), Arc::new(AtomicBool::new(false))));
+        std::thread::sleep(Duration::from_millis(50));
+        cancel_s.store(true, Ordering::SeqCst);
+        assert!(!s.join().unwrap());
+        assert!(c.answer("222222"), "the retry's console prompt was wiped by the stale one");
+        assert!(r.join().unwrap());
+        assert!(c.pending.lock().unwrap().is_none());
     }
 
     #[test]
