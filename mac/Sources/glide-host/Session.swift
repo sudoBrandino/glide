@@ -193,13 +193,15 @@ final class Session: @unchecked Sendable {
         armDeadline(Session.authTimeout * (channel.connection.state == .ready ? 2 : 1), what: "handshake")
         channel.onClose = { [weak self] err in
             guard let self, !self.ended else { return }
-            if let err, !self.authed {
-                self.connectionLog("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
-                if self.phase == .handshake || self.phase == .awaitHello { self.chargeFailure() }
-            } else if let err {
-                log("session \(self.id): closed: \(err)")
-            } else {
-                self.connectionLog("session \(self.id): peer disconnected")
+            if self.phase != .rejected {
+                if let err, !self.authed {
+                    self.connectionLog("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
+                    if self.phase == .handshake || self.phase == .awaitHello { self.chargeFailure() }
+                } else if let err {
+                    log("session \(self.id): closed: \(err)")
+                } else {
+                    self.connectionLog("session \(self.id): peer disconnected")
+                }
             }
             self.end()
         }
@@ -423,14 +425,15 @@ final class Session: @unchecked Sendable {
             guard phase != .rejected, !ended else { return }
             phase = .rejected
             answered = true
-            channel.send(HostMessage.authResult(.busy).encoded) { [weak self] _ in
-                self?.channel.queue.async { self?.end() }
+            channel.sendFinal(HostMessage.authResult(.busy).encoded) { [weak self] in
+                self?.end()
             }
         }
         if DispatchQueue.getSpecific(key: Session.queueKey) == id { run() } else { channel.queue.async(execute: run) }
     }
 
-    /// Sends AuthResult(code), closes once it is flushed, and counts the failure (`charge`).
+    /// Sends AuthResult(code), half-closes and drains briefly so the viewer reads it before the
+    /// socket closes, and counts the failure (`charge`).
     private func reject(_ code: AuthCode, charge: Bool = true, result: String? = nil) {
         let pc = PairingController.shared
         if phase == .pairing {
@@ -439,9 +442,9 @@ final class Session: @unchecked Sendable {
         }
         if charge { chargeFailure() }
         answered = true
-        phase = .rejected  // ignore whatever else arrives (e.g. a pipelined ClientHello) until flushed
-        channel.send(HostMessage.authResult(code).encoded) { [weak self] _ in
-            self?.channel.queue.async { self?.end() }
+        phase = .rejected  // ignore whatever else arrives (e.g. a pipelined ClientHello) until closed
+        channel.sendFinal(HostMessage.authResult(code).encoded) { [weak self] in
+            self?.end()
         }
     }
 

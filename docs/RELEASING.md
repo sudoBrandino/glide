@@ -47,15 +47,17 @@ Configured:
   maintainer; deployment branches and tags limited to tags matching `v*`. The production signing
   secrets live there, not in the repository secrets (see [Secrets](#secrets)), so a workflow
   changed on a branch can't read them, and a tag run can't use them without the approval.
+- [x] **`main` protection ruleset:** requires the aggregate `CI OK` check and blocks deletion and
+  force-pushes.
+- [x] **Full commit SHA pins & Dependabot alerts:** Actions require full commit SHA pins in
+  repository Actions settings, and Dependabot alerts are enabled. Review and update the pinned
+  gitleaks and WiX versions periodically.
 
 Still open (maintainer decisions):
 
-- [ ] Protect `main` with a ruleset requiring reviewed changes and appropriate status checks.
 - [ ] Protect the Homebrew tap token in a separate environment for the tap update job, and limit
   its token to contents access on the tap repository. Configure environment rules compatible with
   published release events and intended manual runs.
-- [ ] Require full commit SHA pins for Actions in repository or organization Actions settings, and
-  enable Dependabot alerts. Review and update the pinned gitleaks and WiX versions periodically.
 
 These settings live in GitHub, not in this repository. Job permissions and pinned actions reduce
 exposure but do not replace protected environments or tag and branch rules.

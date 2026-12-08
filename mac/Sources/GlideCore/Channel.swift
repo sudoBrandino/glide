@@ -15,6 +15,9 @@ public final class SecureChannel: @unchecked Sendable {
     private var inFlight = 0
     private let inFlightLock = NSLock()
     private var closed = false
+    private var finishing = false
+    private var receiving = false
+    private var onFinish: (() -> Void)?
 
     public var onMessage: ((Data) -> Void)?
     /// Largest record body accepted. The host keeps this small until the viewer is authenticated
@@ -225,7 +228,7 @@ public final class SecureChannel: @unchecked Sendable {
     /// Encrypts and sends one message. Thread-safe; ordering is preserved.
     public func send(_ plaintext: Data, completion: ((Error?) -> Void)? = nil) {
         sendLock.lock()
-        guard let c = sendCipher, !closed else { sendLock.unlock(); completion?(WireError.closed); return }
+        guard let c = sendCipher, !closed, !finishing else { sendLock.unlock(); completion?(WireError.closed); return }
         let (header, body) = c.sealParts(plaintext)
         let total = header.count + body.count
         inFlightLock.lock(); inFlight += total; inFlightLock.unlock()
@@ -240,20 +243,77 @@ public final class SecureChannel: @unchecked Sendable {
         sendLock.unlock()
     }
 
+    private static let drainCap = 64 * 1024
+
+    /// Sends one final record, half-closes the write side (TCP FIN), and drains unread peer data
+    /// briefly so closing doesn't turn into a TCP reset that discards the reply before the peer
+    /// reads it (matching the Windows host's `close_gracefully`). Calls `onDone` on `queue` once
+    /// the peer closes, sending fails, the drain limit is hit, or `drainTimeout` elapses.
+    public func sendFinal(_ plaintext: Data, drainTimeout: TimeInterval = 0.5, onDone: @escaping () -> Void) {
+        sendLock.lock()
+        guard let c = sendCipher, !closed, !finishing else {
+            sendLock.unlock()
+            queue.async(execute: onDone)
+            return
+        }
+        finishing = true
+        onFinish = onDone
+        let (header, body) = c.sealParts(plaintext)
+        let total = header.count + body.count
+        inFlightLock.lock(); inFlight += total; inFlightLock.unlock()
+        connection.batch {
+            connection.send(content: header, completion: .contentProcessed { _ in })
+            connection.send(content: body, contentContext: .finalMessage, isComplete: true,
+                            completion: .contentProcessed { [weak self] err in
+                guard let self else { return }
+                self.inFlightLock.lock(); self.inFlight -= total; self.inFlightLock.unlock()
+                self.queue.async { [weak self] in
+                    guard let self, !self.isClosed else { return }
+                    if let err { self.close(err); return }
+                    if !self.receiving { self.drainRaw(remaining: Self.drainCap) }
+                    self.queue.asyncAfter(deadline: .now() + drainTimeout) { [weak self] in
+                        guard let self, !self.isClosed else { return }
+                        self.close()
+                    }
+                }
+            })
+        }
+        sendLock.unlock()
+    }
+
     private var isClosed: Bool { sendLock.lock(); defer { sendLock.unlock() }; return closed }
+    private var isFinishing: Bool { sendLock.lock(); defer { sendLock.unlock() }; return finishing }
 
     /// Starts the receive loop. Each decrypted plaintext is delivered to `onMessage`.
-    public func startReceiving() { readRecord() }
+    public func startReceiving() {
+        receiving = true
+        readRecord()
+    }
+
+    private func drainRaw(remaining: Int) {
+        guard !isClosed else { return }
+        guard remaining > 0 else { close(); return }
+        let chunk = min(remaining, 4096)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: chunk) { [weak self] data, _, isComplete, error in
+            guard let self, !self.isClosed else { return }
+            if let error { self.close(error); return }
+            if isComplete { self.close(); return }
+            self.drainRaw(remaining: remaining - max(data?.count ?? 0, 1))
+        }
+    }
 
     private func readRecord() {
+        if isFinishing { drainRaw(remaining: Self.drainCap); return }
         readExactly(4) { [self] res in
             guard case .success(let hdr) = res else { if case .failure(let e) = res { close(e) }; return }
+            if isFinishing { drainRaw(remaining: Self.drainCap); return }
             let len = hdr.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
             guard len >= 17, len <= maxRecordBytes else { close(WireError.recordTooLarge(len)); return }
             readExactly(len) { [self] res in
                 switch res {
                 case .failure(let e): close(e)
                 case .success(let body):
+                    if isFinishing { drainRaw(remaining: Self.drainCap); return }
                     do {
                         guard let rc = recvCipher else { throw WireError.closed }
                         let pt = try rc.open(body)
@@ -269,9 +329,12 @@ public final class SecureChannel: @unchecked Sendable {
         sendLock.lock()
         let was = closed
         closed = true
+        let finish = onFinish
+        onFinish = nil
         sendLock.unlock()
         guard !was else { return }
         connection.cancel()
         onClose?(error)
+        if let finish { queue.async(execute: finish) }
     }
 }

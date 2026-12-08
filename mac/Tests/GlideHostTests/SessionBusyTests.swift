@@ -121,13 +121,9 @@ import Testing
                                                                         paired: Date(timeIntervalSince1970: 1_700_000_000))]))
     }
 
-    /// Exactly AuthResult(code), or nothing at all when the connection was reset. The Mac host
-    /// closes right after a refusal is flushed (no half-close and drain, unlike the Windows
-    /// host's close_gracefully), so our pipelined messages arriving after that make it send a
-    /// reset, and on loopback the reset can beat our read of the AuthResult. Never anything else.
+    /// Exactly AuthResult(code) and nothing else (no TCP reset swallowing the reply).
     static func onlyAuthResult(_ r: ViewerRun, _ code: AuthCode) -> Bool {
-        if r.received.isEmpty, r.undecodable == 0, r.reset { return true }
-        guard r.received.count == 1, r.undecodable == 0, case let .authResult(c) = r.received[0] else { return false }
+        guard !r.reset, r.received.count == 1, r.undecodable == 0, case let .authResult(c) = r.received[0] else { return false }
         return c == code
     }
 
