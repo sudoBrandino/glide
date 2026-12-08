@@ -33,6 +33,7 @@ pub fn detach_if_own_console() {
         let mut pids = [0u32; 4];
         if GetConsoleProcessList(&mut pids) == 1 {
             let _ = FreeConsole();
+            crate::viewer_log::reassert();
         }
     }
 }

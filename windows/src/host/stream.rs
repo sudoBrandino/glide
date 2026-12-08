@@ -93,7 +93,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::Ping { client_time_us } => Action::Pong { client_time_us },
         ClientMsg::ClientHello { .. } => Action::Ignore("ClientHello (again)"),
         ClientMsg::PairConfirm { .. } => Action::Ignore("PairConfirm after auth"),
-        ClientMsg::Clipboard(_) => Action::Ignore("Clipboard (not negotiated)"),
+        ClientMsg::Clipboard(_) | ClientMsg::ClipboardWithPrivacy(..) => Action::Ignore("Clipboard (not negotiated)"),
         ClientMsg::AudioEnable { .. } => Action::Ignore("AudioEnable"),
         ClientMsg::File(_) => Action::Ignore("file transfer (not negotiated)"),
         ClientMsg::LatencyEnable { .. } => Action::Ignore("LatencyEnable"),
@@ -178,9 +178,15 @@ impl RecordReader {
     }
 }
 
-/// One streaming session at a time: a newly authenticated viewer replaces the current one
-/// (like the Mac host). `enter` stops the previous session and waits until it has released
-/// capture and input.
+/// One streaming session at a time: a newly authenticated LAN viewer replaces the current LAN
+/// session (like the Mac host). `enter` stops the previous session and waits until it has
+/// released capture and input.
+///
+/// A managed (Glide Cloud) session is never replaced and never replaces: the cloud agent
+/// reserves the slot when the person at the PC accepts (`reserve_managed`, refused while any
+/// session holds it), keeps it through the relay wait and the session (`enter_managed`), and
+/// releases it at the end (`release_managed`). Meanwhile LAN viewers are refused (`enter` gives
+/// `None`, `managed_busy` is true), so "busy" means the same thing on both paths.
 #[derive(Default)]
 pub struct SessionSlot {
     state: Mutex<SlotState>,
@@ -190,17 +196,32 @@ pub struct SessionSlot {
 #[derive(Default)]
 struct SlotState {
     current: Option<(u64, Arc<AtomicBool>)>,
+    /// `current` is a managed session.
+    holder_managed: bool,
+    /// A managed session was accepted and owns the slot until `release_managed`.
+    reserved: bool,
+}
+
+impl SlotState {
+    fn managed_busy(&self) -> bool {
+        self.reserved || (self.current.is_some() && self.holder_managed)
+    }
 }
 
 impl SessionSlot {
-    /// Takes the slot for session `id`; returns its stop flag. Stops whoever holds the slot and
-    /// waits (at most `wait` in all) until it called `leave`. Replacements are serialized: when
-    /// several wait at once, each one that finds another (newer) holder stops that one too, so
-    /// after a timeout the slot is only ever taken from a session whose stop flag is set.
-    pub fn enter(&self, id: u64, wait: Duration) -> Arc<AtomicBool> {
+    /// Takes the slot for LAN session `id`; returns its stop flag, or `None` while a managed
+    /// session holds or has reserved the slot. Stops a LAN session holding the slot and waits
+    /// (at most `wait` in all) until it called `leave`. Replacements are serialized: when several
+    /// wait at once, each one that finds another (newer) holder stops that one too, so after a
+    /// timeout the slot is only ever taken from a session whose stop flag is set.
+    pub fn enter(&self, id: u64, wait: Duration) -> Option<Arc<AtomicBool>> {
         let deadline = std::time::Instant::now() + wait;
         let mut g = self.state.lock().unwrap();
-        while let Some((old, stop)) = g.current.clone() {
+        loop {
+            if g.managed_busy() {
+                return None;
+            }
+            let Some((old, stop)) = g.current.clone() else { break };
             if !stop.swap(true, Ordering::SeqCst) {
                 super::log(&format!("session {id} replaces session {old}"));
             }
@@ -213,18 +234,55 @@ impl SessionSlot {
         }
         let stop = Arc::new(AtomicBool::new(false));
         g.current = Some((id, stop.clone()));
-        stop
+        g.holder_managed = false;
+        Some(stop)
     }
 
-    /// A session holds the slot.
+    /// The cloud agent accepted a managed session: reserve the slot for it. False (nothing
+    /// changes) while any session holds the slot or another managed session has it reserved.
+    pub fn reserve_managed(&self) -> bool {
+        let mut g = self.state.lock().unwrap();
+        if g.current.is_some() || g.reserved {
+            return false;
+        }
+        g.reserved = true;
+        true
+    }
+
+    /// The managed session is over (or never started): LAN viewers may connect again.
+    pub fn release_managed(&self) {
+        self.state.lock().unwrap().reserved = false;
+    }
+
+    /// Takes the reserved slot for managed session `id`. `None` if the slot isn't free (it only
+    /// is after `reserve_managed`, which LAN sessions respect).
+    pub fn enter_managed(&self, id: u64) -> Option<Arc<AtomicBool>> {
+        let mut g = self.state.lock().unwrap();
+        if g.current.is_some() {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        g.current = Some((id, stop.clone()));
+        g.holder_managed = true;
+        Some(stop)
+    }
+
+    /// A session holds the slot, or a managed session has reserved it.
     pub fn busy(&self) -> bool {
-        self.state.lock().unwrap().current.is_some()
+        let g = self.state.lock().unwrap();
+        g.current.is_some() || g.reserved
+    }
+
+    /// A managed session holds or has reserved the slot: LAN viewers are refused (busy).
+    pub fn managed_busy(&self) -> bool {
+        self.state.lock().unwrap().managed_busy()
     }
 
     pub fn leave(&self, id: u64) {
         let mut g = self.state.lock().unwrap();
         if g.current.as_ref().is_some_and(|(c, _)| *c == id) {
             g.current = None;
+            g.holder_managed = false;
             self.freed.notify_all();
         }
     }
@@ -371,7 +429,7 @@ mod tests {
     #[test]
     fn slot_replaces_previous_session() {
         let slot = Arc::new(SessionSlot::default());
-        let s1 = slot.enter(1, Duration::from_secs(5));
+        let s1 = slot.enter(1, Duration::from_secs(5)).unwrap();
         let slot2 = slot.clone();
         let s1c = s1.clone();
         let h = std::thread::spawn(move || {
@@ -382,7 +440,7 @@ mod tests {
             slot2.leave(1);
         });
         let t = Instant::now();
-        let s2 = slot.enter(2, Duration::from_secs(5));
+        let s2 = slot.enter(2, Duration::from_secs(5)).unwrap();
         assert!(s1.load(Ordering::SeqCst));
         assert!(!s2.load(Ordering::SeqCst));
         assert!(t.elapsed() >= Duration::from_millis(40));
@@ -391,8 +449,59 @@ mod tests {
         slot.stop_current();
         assert!(s2.load(Ordering::SeqCst));
         slot.leave(2);
-        let s3 = slot.enter(3, Duration::from_millis(10));
+        let s3 = slot.enter(3, Duration::from_millis(10)).unwrap();
         assert!(!s3.load(Ordering::SeqCst));
+    }
+
+    /// A managed session is never replaced and never replaces (docs/ENTERPRISE.md §6.7 "busy").
+    #[test]
+    fn managed_sessions_and_lan_sessions_never_replace_each_other() {
+        let slot = SessionSlot::default();
+        // A LAN session holds the slot: the managed session can't reserve it.
+        let lan = slot.enter(1, Duration::from_millis(10)).unwrap();
+        assert!(slot.busy() && !slot.managed_busy());
+        assert!(!slot.reserve_managed());
+        assert!(slot.enter_managed(2).is_none());
+        assert!(!lan.load(Ordering::SeqCst), "the LAN session keeps running");
+        slot.leave(1);
+        // Reserved (accepted, waiting for the relay): LAN viewers are refused, nothing stops.
+        assert!(slot.reserve_managed());
+        assert!(!slot.reserve_managed(), "one managed session at a time");
+        assert!(slot.busy() && slot.managed_busy());
+        assert!(slot.enter(3, Duration::from_millis(10)).is_none());
+        let m = slot.enter_managed(4).unwrap();
+        // Running: still refused, and the managed session isn't stopped by a LAN login.
+        assert!(slot.enter(5, Duration::from_millis(10)).is_none());
+        assert!(!m.load(Ordering::SeqCst));
+        assert!(slot.busy() && slot.managed_busy());
+        // Over: the slot is free again for LAN viewers.
+        slot.leave(4);
+        assert!(slot.managed_busy(), "until the agent releases the reservation");
+        slot.release_managed();
+        assert!(!slot.busy() && !slot.managed_busy());
+        assert!(slot.enter(6, Duration::from_millis(10)).is_some());
+    }
+
+    /// A LAN viewer waiting to replace a LAN session doesn't take the slot from a managed
+    /// session that reserved it once the old session left.
+    #[test]
+    fn waiting_lan_viewer_yields_to_a_reservation() {
+        let slot = Arc::new(SessionSlot::default());
+        let s1 = slot.enter(1, Duration::from_secs(1)).unwrap();
+        let (slot2, s1c) = (slot.clone(), s1.clone());
+        let h = std::thread::spawn(move || {
+            while !s1c.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Session 1 leaves and, before the waiting viewer wakes, the cloud reserves.
+            let mut g = slot2.state.lock().unwrap();
+            g.current = None;
+            g.reserved = true;
+            slot2.freed.notify_all();
+        });
+        assert!(slot.enter(2, Duration::from_secs(2)).is_none());
+        h.join().unwrap();
+        assert!(slot.managed_busy());
     }
 
     /// Two sessions replace the current one at the same time: the slot ends with exactly one
@@ -410,7 +519,7 @@ mod tests {
                 slot.leave(id);
             })
         };
-        let s1 = slot.enter(1, Duration::from_secs(1));
+        let s1 = slot.enter(1, Duration::from_secs(1)).unwrap();
         let mut threads = vec![run(slot.clone(), 1, s1)];
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let entering: Vec<_> = [2u64, 3]
@@ -419,7 +528,7 @@ mod tests {
                 let (slot, barrier) = (slot.clone(), barrier.clone());
                 std::thread::spawn(move || {
                     barrier.wait();
-                    (id, slot.enter(id, Duration::from_millis(600)))
+                    (id, slot.enter(id, Duration::from_millis(600)).unwrap())
                 })
             })
             .collect();

@@ -64,8 +64,8 @@ func runEncodeBench(seconds: Double) -> Never {
         for i in 0..<n {
             let pb = frame(scrollY: scroll ? i * 6 : 0, caret: scroll ? nil : i)
             let pts = syntheticPts ? CMTime(value: CMTimeValue(i), timescale: CMTimeScale(fps)) : CMTime(value: CMTimeValue(hostTimeMicros()), timescale: 1_000_000)
-            enc.encode(pb, pts: pts) { data, _, _, ms in
-                if i > 0 { r.ms.append(ms); r.bytes += data.count }  // skip the first (IDR)
+            enc.encode(pb, pts: pts) { result, _, ms in
+                if i > 0, let data = result.data { r.ms.append(ms); r.bytes += data.count }  // skip the first (IDR)
                 sem.signal()
             }
             sem.wait()  // one frame in flight, like the host
@@ -112,7 +112,7 @@ func runEncodeBench(seconds: Double) -> Never {
         CVPixelBufferCreate(nil, 256, 256, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &tpb)
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "warm"))
         timer.schedule(deadline: .now(), repeating: 1.0 / Double(warm))
-        timer.setEventHandler { tiny.encode(tpb!, pts: CMTime(value: CMTimeValue(hostTimeMicros()), timescale: 1_000_000)) { _, _, _, _ in } }
+        timer.setEventHandler { tiny.encode(tpb!, pts: CMTime(value: CMTimeValue(hostTimeMicros()), timescale: 1_000_000)) { _, _, _ in } }
         timer.resume()
         Thread.sleep(forTimeInterval: 0.3)
         let r = run(lowLatency: false, scroll: false, pace: 2)

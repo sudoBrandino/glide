@@ -3,8 +3,8 @@
 //! (4 zero bytes || u64 LE counter) and empty AAD are exactly Noise's transport CipherState.
 //! Platform independent; verified against docs/test-vectors*.json.
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use std::fmt;
 use std::io::Read;
 
@@ -62,17 +62,26 @@ impl Sealer {
     pub fn counter(&self) -> u64 {
         self.counter
     }
-    /// Returns the full record: `u32 len || ciphertext+tag`.
-    pub fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
+    /// Encrypts `plaintext` into `out` as `u32 len || ciphertext || tag`, reusing `out`'s buffer.
+    pub fn seal_into(&mut self, plaintext: &[u8], out: &mut Vec<u8>) {
+        let body_len = plaintext.len() + TAG_LEN;
+        out.clear();
+        out.reserve(4 + body_len);
+        out.extend_from_slice(&(body_len as u32).to_le_bytes());
+        out.extend_from_slice(plaintext);
         let nonce = nonce_for(self.counter);
         self.counter += 1;
-        let ct = self
+        let tag = self
             .cipher
-            .encrypt(&Nonce::from(nonce), Payload { msg: plaintext, aad: b"" })
+            .encrypt_inout_detached(&Nonce::from(nonce), b"", (&mut out[4..]).into())
             .expect("chacha20poly1305 encrypt cannot fail");
-        let mut out = Vec::with_capacity(4 + ct.len());
-        out.extend_from_slice(&(ct.len() as u32).to_le_bytes());
-        out.extend_from_slice(&ct);
+        out.extend_from_slice(&tag);
+    }
+
+    /// Returns the full record: `u32 len || ciphertext+tag`.
+    pub fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + plaintext.len() + TAG_LEN);
+        self.seal_into(plaintext, &mut out);
         out
     }
 }
@@ -90,18 +99,51 @@ impl Opener {
     pub fn counter(&self) -> u64 {
         self.counter
     }
+    /// Decrypt one record body (`ciphertext || tag`, without the length prefix) in place,
+    /// truncating the trailing tag so `buf` holds only the plaintext.
+    pub fn open_in_place(&mut self, buf: &mut Vec<u8>) -> Result<(), CryptoError> {
+        if buf.len() < MIN_RECORD || buf.len() > MAX_RECORD {
+            return Err(CryptoError::BadRecordLength(buf.len()));
+        }
+        let ct_len = buf.len() - TAG_LEN;
+        let (ct, tag_slice) = buf.split_at_mut(ct_len);
+        let tag: [u8; TAG_LEN] = (*tag_slice).try_into().unwrap();
+        let nonce = nonce_for(self.counter);
+        self.cipher
+            .decrypt_inout_detached(&Nonce::from(nonce), b"", ct.into(), &Tag::from(tag))
+            .map_err(|_| CryptoError::DecryptFailed)?;
+        buf.truncate(ct_len);
+        self.counter += 1;
+        Ok(())
+    }
+
     /// Decrypt one record body (ciphertext+tag, without the length prefix).
     pub fn open(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         if ciphertext.len() < MIN_RECORD || ciphertext.len() > MAX_RECORD {
-            return Err(CryptoError::BadRecordLength(ciphertext.len()));
+            return Err(CryptoError::BadRecordLength(ciphertext.len())); // before copying
         }
-        let nonce = nonce_for(self.counter);
-        let pt = self
-            .cipher
-            .decrypt(&Nonce::from(nonce), Payload { msg: ciphertext, aad: b"" })
-            .map_err(|_| CryptoError::DecryptFailed)?;
-        self.counter += 1;
-        Ok(pt)
+        let mut buf = ciphertext.to_vec();
+        self.open_in_place(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Read one length-prefixed record from `r` and decrypt it in place into `buf`.
+    pub fn read_record_into<R: Read>(&mut self, r: &mut R, buf: &mut Vec<u8>) -> Result<(), CryptoError> {
+        self.read_record_max_into(r, buf, MAX_RECORD)
+    }
+
+    /// Like `read_record_into`, rejecting a record body (ciphertext + tag) longer than `max`
+    /// before reading it (pre-auth phases only expect small records).
+    pub fn read_record_max_into<R: Read>(&mut self, r: &mut R, buf: &mut Vec<u8>, max: usize) -> Result<(), CryptoError> {
+        let mut len = [0u8; 4];
+        r.read_exact(&mut len)?;
+        let n = u32::from_le_bytes(len) as usize;
+        if !(MIN_RECORD..=max.min(MAX_RECORD)).contains(&n) {
+            return Err(CryptoError::BadRecordLength(n));
+        }
+        buf.resize(n, 0);
+        r.read_exact(buf)?;
+        self.open_in_place(buf)
     }
 
     /// Read one length-prefixed record from `r` and decrypt it.
@@ -112,15 +154,8 @@ impl Opener {
     /// Like `read_record`, rejecting a record body (ciphertext + tag) longer than `max` before
     /// reading it (pre-auth phases only expect small records).
     pub fn read_record_max<R: Read>(&mut self, r: &mut R, buf: &mut Vec<u8>, max: usize) -> Result<Vec<u8>, CryptoError> {
-        let mut len = [0u8; 4];
-        r.read_exact(&mut len)?;
-        let n = u32::from_le_bytes(len) as usize;
-        if !(MIN_RECORD..=max.min(MAX_RECORD)).contains(&n) {
-            return Err(CryptoError::BadRecordLength(n));
-        }
-        buf.resize(n, 0);
-        r.read_exact(buf)?;
-        self.open(buf)
+        self.read_record_max_into(r, buf, max)?;
+        Ok(buf.clone())
     }
 }
 
@@ -197,5 +232,31 @@ mod tests {
             o.counter = counter;
             assert_eq!(o.open(&rec[4..]).unwrap(), pt);
         }
+    }
+
+    #[test]
+    fn in_place_seal_and_open_reuse_buffers() {
+        let key: [u8; 32] = std::array::from_fn(|i| (i * 7) as u8);
+        let mut s = Sealer::new(&key);
+        let mut o = Opener::new(&key);
+        let mut wire = Vec::with_capacity(1024);
+        let wire_ptr = wire.as_ptr();
+        let mut plain = Vec::with_capacity(1024);
+        let plain_ptr = plain.as_ptr();
+        for msg in [b"a".as_slice(), b"hello world", &[0x5Au8; 512]] {
+            s.seal_into(msg, &mut wire);
+            assert_eq!(wire.as_ptr(), wire_ptr, "seal_into should reuse capacity");
+            let mut cur = Cursor::new(wire.as_slice());
+            o.read_record_into(&mut cur, &mut plain).unwrap();
+            assert_eq!(plain.as_ptr(), plain_ptr, "read_record_into should reuse capacity");
+            assert_eq!(plain.as_slice(), msg);
+        }
+        // Tampered in-place buffer fails and leaves counter untouched.
+        s.seal_into(b"tamper test", &mut wire);
+        let mut body = wire[4..].to_vec();
+        body[0] ^= 0x80;
+        let before = o.counter();
+        assert!(matches!(o.open_in_place(&mut body), Err(CryptoError::DecryptFailed)));
+        assert_eq!(o.counter(), before);
     }
 }

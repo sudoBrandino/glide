@@ -1,6 +1,9 @@
 //! D3D11 flip-model renderer. Decoded YUV layers (NV12/P010/AYUV/Y410/Y416) are converted
 //! (BT.709 limited range) into a video-sized RGB canvas — whole frame or scissored update
 //! rects — and the canvas is drawn aspect-fit into a waitable swap chain (max latency 1).
+//! A full frame shown undimmed skips the canvas: `present_frame` converts it straight into the
+//! back buffer, and the render thread applies it to the canvas only if something later needs
+//! the canvas (dirty rects on top, dimming, latency-test readback).
 //! Text (status line, stats HUD, hotkey toasts) is rasterized with GDI into small premultiplied
 //! BGRA textures only when it changes, and alpha-blended 1:1 on top at present time.
 
@@ -35,7 +38,11 @@ float4 ps_main(VO i) : SV_Target {
     float y, u, v;
     if (mode == 0) {          // NV12 / P010: Y plane + interleaved CbCr plane
         y = t0.Sample(smp, i.uv).r;
-        float2 c = t1.Sample(smp, i.uv).rg;
+        // 4:2:0 chroma is left-sited (co-sited with even luma columns, as both hosts write it):
+        // chroma for this luma pixel sits half a luma pixel right of the chroma texel grid.
+        uint lw, lh;
+        t0.GetDimensions(lw, lh);
+        float2 c = t1.Sample(smp, i.uv + float2(0.5 / lw, 0.0)).rg;
         u = c.x; v = c.y;
     } else if (mode == 1) {   // AYUV viewed as RGBA: R=V G=U B=Y A=A
         float4 p = t0.Sample(smp, i.uv);
@@ -64,6 +71,10 @@ float4 ps_overlay(VO i) : SV_Target {
     return t0.Sample(smp, i.uv) * dim;
 }
 "#;
+
+fn no_render_target() -> windows::core::Error {
+    windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "no render target (back buffer lost)")
+}
 
 fn compile(entry: &str, target: &str) -> Result<Vec<u8>> {
     unsafe {
@@ -115,9 +126,11 @@ pub struct Renderer {
     blend: ID3D11BlendState,
     sampler: ID3D11SamplerState,
     raster: ID3D11RasterizerState,
-    /// Canvas (§3.1): video-sized RGB10A2 texture that decoded layers are converted into
-    /// and that every present draws from.
+    /// Canvas (§3.1): video-sized RGB10A2 texture created lazily when dirty-rect composition,
+    /// dimming, or latency-test canvas readback needs it. Full-frame un-dimmed streams bypass
+    /// the canvas via `present_frame()` and render YUV directly into the back buffer.
     canvas: Option<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView, u32, u32)>,
+    canvas_dim: Option<(u32, u32)>,
     cb: ID3D11Buffer,
     cb_state: (u32, f32),
     /// Centered status text (e.g. "Waiting for host…").
@@ -180,7 +193,7 @@ impl Renderer {
                 Some(Err(e)) if e.code() != DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => return Err(e),
                 other => {
                     if let Some(Err(e)) = other {
-                        eprintln!("warning: no swap chain ({e}); rendering offscreen (headless session?)");
+                        crate::viewer_log!("warning: no swap chain ({e}); rendering offscreen (headless session?)");
                     }
                     (None, HANDLE::default())
                 }
@@ -258,6 +271,7 @@ impl Renderer {
                 sampler: sampler.unwrap(),
                 raster: raster.unwrap(),
                 canvas: None,
+                canvas_dim: None,
                 cb: cb.unwrap(),
                 cb_state: (0, 1.0),
                 overlay: None,
@@ -312,7 +326,11 @@ impl Renderer {
             self.context.OMSetRenderTargets(None, None);
             self.context.Flush();
             if let Some(s) = &self.swap {
-                s.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, self.flags)?;
+                if let Err(e) = s.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, self.flags) {
+                    // The old buffers are still there: keep drawing into them at the old size.
+                    let _ = self.create_rtv();
+                    return Err(e);
+                }
             }
         }
         self.size = (w, h);
@@ -328,9 +346,19 @@ impl Renderer {
         }
     }
 
-    /// (Re)create the canvas at video size, cleared to black.
+    /// Reset the canvas for a new video size. The backing RGB10A2 texture is allocated lazily on
+    /// the first `apply()` so full-frame direct presents don't allocate or touch it unnecessarily.
     pub fn reset_canvas(&mut self, w: u32, h: u32) -> Result<()> {
-        let (w, h) = (w.max(2), h.max(2));
+        self.canvas_dim = Some((w.max(2), h.max(2)));
+        self.canvas = None;
+        Ok(())
+    }
+
+    fn ensure_canvas(&mut self, clear: bool) -> Result<()> {
+        if self.canvas.is_some() {
+            return Ok(());
+        }
+        let Some((w, h)) = self.canvas_dim else { return Ok(()) };
         unsafe {
             let d = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -351,19 +379,25 @@ impl Renderer {
             let mut srv = None;
             self.device.CreateShaderResourceView(&t, None, Some(&mut srv))?;
             let rtv = rtv.unwrap();
-            self.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            if clear {
+                self.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
             self.canvas = Some((t, rtv, srv.unwrap(), w, h));
         }
         Ok(())
     }
 
     pub fn canvas_size(&self) -> Option<(u32, u32)> {
-        self.canvas.as_ref().map(|c| (c.3, c.4))
+        self.canvas_dim
     }
 
     /// Convert a decoded YUV frame into the canvas. `rects` = None → whole frame;
     /// Some → only those (already clamped) rectangles, in canvas pixels.
     pub fn apply(&mut self, f: &FrameTex, rects: Option<&[(u32, u32, u32, u32)]>) {
+        if let Err(e) = self.ensure_canvas(rects.is_some()) {
+            crate::viewer_log!("canvas create failed: {e}");
+            return;
+        }
         let Some((_, rtv, _, cw, ch)) = self.canvas.clone() else { return };
         unsafe {
             self.set_cb(f.fmt.shader_mode(), self.cb_state.1);
@@ -585,18 +619,92 @@ impl Renderer {
         }
     }
 
+    /// Draw HUD, toast, status and connection-bar panels on top of `rtv` and present.
+    unsafe fn finish_present(&mut self, rtv: &ID3D11RenderTargetView) -> Result<u64> {
+        let (bw, bh) = (self.size.0 as i32, self.size.1 as i32);
+        if let Some(p) = self.hud.clone() {
+            let m = (p.h as i32 / 12).clamp(8, 24);
+            self.draw_panel(rtv, &p, m, m, 1.0);
+        }
+        if let Some((p, a)) = self.toast.clone() {
+            if a > 0.0 {
+                let y = (bh - p.h as i32 - bh / 10).max(0);
+                self.draw_panel(rtv, &p, (bw - p.w as i32) / 2, y, a);
+            }
+        }
+        if let Some(p) = self.overlay.clone() {
+            self.draw_panel(rtv, &p, (bw - p.w as i32) / 2, (bh - p.h as i32) / 2, 1.0);
+        }
+        if let Some((p, off)) = self.bar.clone() {
+            self.draw_panel(rtv, &p, (bw - p.w as i32) / 2, -off, 1.0);
+        }
+        let t = crate::util::now_us();
+        match &self.swap {
+            Some(s) => {
+                let flags = if self.tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
+                s.Present(0, flags).ok().map(|_| t)
+            }
+            None => {
+                self.context.Flush();
+                Ok(t)
+            }
+        }
+    }
+
+    /// Direct single-pass present: convert a decoded full-frame YUV texture straight into the
+    /// back buffer (letterboxed to `rect`), draw any panels on top, and present without touching
+    /// the intermediate RGB10A2 canvas.
+    pub fn present_frame(&mut self, f: &FrameTex, rect: (i32, i32, i32, i32)) -> Result<u64> {
+        unsafe {
+            let Some(rtv) = self.rtv.clone() else { return Err(no_render_target()) };
+            let (bw, bh) = (self.size.0 as i32, self.size.1 as i32);
+            if rect != (0, 0, bw, bh) {
+                self.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            self.set_cb(f.fmt.shader_mode(), self.cb_state.1);
+            let ctx = &self.context;
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: rect.0 as f32,
+                TopLeftY: rect.1 as f32,
+                Width: rect.2 as f32,
+                Height: rect.3 as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.RSSetState(&self.raster);
+            ctx.RSSetScissorRects(Some(&[RECT { left: rect.0, top: rect.1, right: rect.0 + rect.2, bottom: rect.1 + rect.3 }]));
+            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.IASetInputLayout(None);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetShaderResources(0, Some(&[Some(f.srv0.clone()), f.srv1.clone()]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            self.finish_present(&rtv)
+        }
+    }
+
     /// Draw the canvas letterboxed into `rect` (x, y, w, h in back-buffer pixels), multiplied
     /// by `dim`, then the HUD, toast and status panels if set, and present. Returns the
     /// `util::now_us()` time right before the `Present` call (latency instrumentation).
     pub fn present(&mut self, rect: (i32, i32, i32, i32), dim: f32) -> Result<u64> {
         unsafe {
-            let Some(rtv) = self.rtv.clone() else { return Ok(crate::util::now_us()) };
-            let bg = if self.canvas.is_some() { 0.0 } else { 0.06 };
-            self.context.ClearRenderTargetView(&rtv, &[bg, bg, bg * 1.1, 1.0]);
-            let mode = self.cb_state.0;
-            self.set_cb(mode, dim);
-            let ctx = &self.context;
+            let Some(rtv) = self.rtv.clone() else { return Err(no_render_target()) };
+            let (bw, bh) = (self.size.0 as i32, self.size.1 as i32);
+            // When the canvas fills the entire back buffer 1:1, ps_copy overwrites every pixel.
+            if !(self.canvas.is_some() && rect == (0, 0, bw, bh)) {
+                // Black once a stream is configured (its canvas may not be allocated yet).
+                let bg = if self.canvas_dim.is_some() { 0.0 } else { 0.06 };
+                self.context.ClearRenderTargetView(&rtv, &[bg, bg, bg * 1.1, 1.0]);
+            }
             if let Some((_, _, srv, _, _)) = self.canvas.clone() {
+                let mode = self.cb_state.0;
+                self.set_cb(mode, dim);
+                let ctx = &self.context;
                 ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
                 let vp = D3D11_VIEWPORT {
                     TopLeftX: rect.0 as f32,
@@ -619,36 +727,7 @@ impl Renderer {
                 ctx.Draw(3, 0);
                 ctx.PSSetShaderResources(0, Some(&[None]));
             }
-            let (bw, bh) = (self.size.0 as i32, self.size.1 as i32);
-            if let Some(p) = self.hud.clone() {
-                let m = (p.h as i32 / 12).clamp(8, 24);
-                self.draw_panel(&rtv, &p, m, m, 1.0);
-            }
-            if let Some((p, a)) = self.toast.clone() {
-                if a > 0.0 {
-                    let y = (bh - p.h as i32 - bh / 10).max(0);
-                    self.draw_panel(&rtv, &p, (bw - p.w as i32) / 2, y, a);
-                }
-            }
-            if let Some(p) = self.overlay.clone() {
-                self.draw_panel(&rtv, &p, (bw - p.w as i32) / 2, (bh - p.h as i32) / 2, 1.0);
-            }
-            if let Some((p, off)) = self.bar.clone() {
-                self.draw_panel(&rtv, &p, (bw - p.w as i32) / 2, -off, 1.0);
-            }
-            self.set_cb(mode, dim);
-            let ctx = &self.context;
-            let t = crate::util::now_us();
-            match &self.swap {
-                Some(s) => {
-                    let flags = if self.tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
-                    s.Present(0, flags).ok().map(|_| t)
-                }
-                None => {
-                    ctx.Flush();
-                    Ok(t)
-                }
-            }
+            self.finish_present(&rtv)
         }
     }
 }

@@ -33,4 +33,14 @@ public enum DialPolicy {
         guard failures > 1 else { return interval }
         return min(interval * pow(2, Double(min(failures - 1, 5))), maxDelay)
     }
+
+    /// After a dialed session to a Tailscale substitute (`Tailscale.resolveDial`) ends: hand over
+    /// to the next candidate (the configured address) only when it failed before any verdict
+    /// (transport, handshake, the viewer didn't like our key). A session that authenticated, or
+    /// that got an answer (an AuthResult was sent, or pairing reached the code prompt and was
+    /// declined / timed out / stopped), is final: the next candidate is the same PC, so dialing it
+    /// would prompt again and spend another of the PC's failed-attempt slots.
+    public static func tryNextCandidate(isSubstitute: Bool, authenticated: Bool, answered: Bool) -> Bool {
+        isSubstitute && !authenticated && !answered
+    }
 }

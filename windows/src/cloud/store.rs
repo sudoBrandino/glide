@@ -75,6 +75,23 @@ impl Enrollment {
     }
 }
 
+/// Why the enrollment file couldn't be loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadError {
+    /// The file exists but can't be read now: retry.
+    Unreadable(String),
+    /// The file can't be decrypted or parsed: it will never load.
+    Damaged(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Unreadable(e) | LoadError::Damaged(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 /// Encrypts the file at rest (DPAPI on Windows; identity in tests).
 pub trait Seal: Send + Sync {
     fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String>;
@@ -137,13 +154,20 @@ impl Store {
 
     /// Ok(None) = not enrolled. Err = the file exists but can't be read (kept, not replaced).
     pub fn load(&self) -> Result<Option<Enrollment>, String> {
+        self.load_checked().map_err(|e| e.to_string())
+    }
+
+    /// `load`, telling a file that can't be read right now (sharing violation, antivirus,
+    /// permissions: try again later) from one that will never decode (DPAPI can't open it, or
+    /// the JSON is damaged: enroll again).
+    pub fn load_checked(&self) -> Result<Option<Enrollment>, LoadError> {
         let blob = match std::fs::read(&self.path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("cannot read {}: {e}", self.path.display())),
+            Err(e) => return Err(LoadError::Unreadable(format!("cannot read {}: {e}", self.path.display()))),
         };
-        let plain = self.seal.open(&blob).map_err(|e| format!("cannot decrypt {}: {e}", self.path.display()))?;
-        let e: Enrollment = serde_json::from_slice(&plain).map_err(|e| format!("{} is damaged: {e}", self.path.display()))?;
+        let plain = self.seal.open(&blob).map_err(|e| LoadError::Damaged(format!("cannot decrypt {}: {e}", self.path.display())))?;
+        let e: Enrollment = serde_json::from_slice(&plain).map_err(|e| LoadError::Damaged(format!("{} is damaged: {e}", self.path.display())))?;
         Ok(Some(e))
     }
 
@@ -286,6 +310,7 @@ mod tests {
         // A file that doesn't decode is an error, not "not enrolled".
         std::fs::write(&s.path, b"\x00garbage").unwrap();
         assert!(s.load().is_err());
+        assert!(matches!(s.load_checked(), Err(LoadError::Damaged(_))));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -29,6 +29,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let actions: Actions
     private var refreshTimer: Timer?
     private var menuOpen = false
+    private var lastIconPhase: HostStatus.Phase?
+    private var lastToolTip: String?
     /// launchd label when run as the LaunchAgent (KeepAlive relaunches us on exit).
     let launchdLabel: String?
 
@@ -45,6 +47,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let noteItem = NSMenuItem()
     /// "Managed by Example Corp" (Glide Cloud, ENTERPRISE.md).
     private let managedItem = NSMenuItem()
+    /// This Mac's Tailscale MagicDNS / IP (clickable to copy; hidden when Tailscale isn't running).
+    private let tailscaleItem = NSMenuItem(title: "", action: #selector(copyTailscaleAddress), keyEquivalent: "")
+    private var tailscaleCopyValue: String?
     // Actions
     private let disconnectItem = NSMenuItem(title: "Disconnect Viewer", action: #selector(disconnect), keyEquivalent: "")
     private let pauseItem = NSMenuItem(title: "Pause", action: #selector(togglePause), keyEquivalent: "")
@@ -113,6 +118,10 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             i.isEnabled = false
             menu.addItem(i)
         }
+        tailscaleItem.target = self
+        tailscaleItem.isHidden = true
+        tailscaleItem.toolTip = "Click to copy this Mac's Tailscale address"
+        menu.addItem(tailscaleItem)
         menu.addItem(.separator())
         for i in [disconnectItem, pauseItem, dialItem] { i.target = self; menu.addItem(i) }
         menu.addItem(.separator())
@@ -228,17 +237,31 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     // MARK: Refresh
 
-    func refresh() {
+    func refresh(force: Bool = false) {
         let s = HostStatus.shared.snapshot
         let phase = s.phase
-        statusItem?.button?.image = Self.icon(for: phase)
-        statusItem?.button?.toolTip = "Glide Host — \(Self.phaseTitle(phase))"
+        if phase != lastIconPhase {
+            lastIconPhase = phase
+            statusItem?.button?.image = Self.icon(for: phase)
+        }
+        let tip: String
+        if let u = s.viewer?.cloudUser {
+            // Managed session: a persistent indicator of who is connected (ENTERPRISE.md §3.2).
+            tip = "Glide Host — \(u.label) is connected"
+        } else {
+            tip = "Glide Host — \(Self.phaseTitle(phase))"
+        }
+        if tip != lastToolTip {
+            lastToolTip = tip
+            statusItem?.button?.toolTip = tip
+        }
+        // Defer full menu rebuild, TCC checks, ActiveDisplay.displays(), and host.json reads
+        // until the menu is actually open (menuWillOpen).
+        guard menuOpen || force else { return }
 
         headerItem.title = "Glide Host — \(Self.phaseTitle(phase))"
         if let u = s.viewer?.cloudUser {
-            // Managed session: a persistent indicator of who is connected (ENTERPRISE.md §3.2).
             headerItem.title = "\(u.label) is connected"
-            statusItem?.button?.toolTip = "Glide Host — \(u.label) is connected"
         } else if let who = s.pendingApproval {
             headerItem.title = "\(who) is asking to connect…"
         }
@@ -275,9 +298,22 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         else if let e = s.serverError { detail = e }
         else if s.paused { detail = "Not accepting or dialing connections" }
         else if s.viewer == nil, let t = s.dialTarget { detail = "Dialing \(t)" + (s.dialDetail.map { " — \($0)" } ?? "") }
-        else if s.viewer == nil, let p = s.listenPort { detail = "Listening on port \(p)" }
+        else if s.viewer == nil, let p = s.listenPort { detail = s.tailscaleOnly ? "Listening on Tailscale port \(p)" : "Listening on port \(p)" }
         detailItem.title = detail ?? ""
         detailItem.isHidden = detail == nil
+
+        let lanAllowedForTS = s.managed?.lanAllowed ?? true
+        if lanAllowedForTS, let ts = s.tailscale, ts.isRunning, let addr = ts.selfPreferredAddress {
+            let ipNote = (ts.selfNode?.ipv4 != nil && ts.selfNode?.ipv4 != addr) ? " (\(ts.selfNode!.ipv4!))" : ""
+            let prefix = s.tailscaleOnly ? "Tailscale (only)" : "Tailscale"
+            tailscaleItem.title = "\(prefix): \(addr)\(ipNote)"
+            tailscaleItem.isHidden = false
+            tailscaleItem.isEnabled = true
+            tailscaleCopyValue = addr
+        } else {
+            tailscaleItem.isHidden = true
+            tailscaleCopyValue = nil
+        }
 
         var warnings: [String] = []
         if !CGPreflightScreenCaptureAccess() { warnings.append("Screen Recording") }
@@ -441,7 +477,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private func refreshFiles(_ s: HostStatus.Snapshot) {
         sendFilesItem.isEnabled = s.viewer?.files == true
         sendFilesItem.toolTip = s.viewer == nil ? "No viewer connected" : (s.viewer?.files == true ? nil : "This viewer doesn't support file transfer")
-        let progress = HostStatus.shared.fileProgress?() ?? []
+        let progress = HostStatus.shared.fileProgress
         fileProgressItem.title = progress.map { p in
             let pct = p.total == 0 ? 100 : Int(min(100, p.done * 100 / p.total))
             return "\(p.incoming ? "Receiving" : "Sending") \(FileOffers.fileText(p.files)) — \(pct)% of \(FileOffers.byteText(p.total))"
@@ -532,6 +568,13 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     // MARK: Actions
 
     @objc private func disconnect() { log("menu: disconnect viewer"); actions.disconnect() }
+
+    @objc private func copyTailscaleAddress() {
+        guard let addr = tailscaleCopyValue else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(addr, forType: .string)
+        log("menu: copied Tailscale address \(addr)")
+    }
 
     /// NSOpenPanel (files and folders, multi-select) -> the connected viewer's Downloads\\Glide.
     @objc private func sendFiles() {
@@ -624,7 +667,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         NSWorkspace.shared.open(Self.logURL())
     }
 
-    /// The file stderr is redirected to (the LaunchAgent's log), else ~/Library/Logs/glide-host.log.
+    /// The file stderr is redirected to (the LaunchAgent's log), else the standard log
+    /// (~/Library/Logs/glide-host.log, or the one in $GLIDE_HOST_CONFIG_DIR).
     static func logURL() -> URL {
         var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         if fcntl(STDERR_FILENO, F_GETPATH, &buf) != -1 {
@@ -632,7 +676,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             var st = stat()
             if stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG { return URL(fileURLWithPath: path) }
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/glide-host.log")
+        return HostLog.standardURL
     }
 
     @objc private func togglePairing() {
@@ -665,20 +709,21 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     }
 
     @objc private func restart() {
+        guard !Instance.installing.isSet else { NSSound.beep(); return }
         log("menu: restart (launchd relaunches the host)")
-        restoreDisplaysBeforeExit(reason: "restart")
-        exit(0)
+        shutdown(reason: "restart")
     }
 
     @objc private func quit() {
-        restoreDisplaysBeforeExit(reason: "quit")
+        guard !Instance.installing.isSet else { NSSound.beep(); log("menu: quit ignored while installing"); return }
         log("menu: quit")
-        exit(0)
+        shutdown(reason: "quit")
     }
 
     @objc private func quitUntilLogin() {
+        guard !Instance.installing.isSet else { NSSound.beep(); return }
         guard let label = launchdLabel else { quit(); return }
-        restoreDisplaysBeforeExit(reason: "quit until next login")
+        HostShutdown.prepare(reason: "quit until next login")
         log("menu: quit until next login (launchctl bootout gui/\(getuid())/\(label))")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")

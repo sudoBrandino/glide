@@ -120,7 +120,7 @@ func runVirtualDisplaySelfTest(viewer: String?, hz: Double?, skipCountdown: Bool
     worker.standardInput = toWorker
     worker.standardOutput = fromWorker
     do { try worker.run() } catch { check(false, "start the worker: \(error)"); exit(1) }
-    signal(SIGINT) { _ in exit(130) }  // the worker gets SIGINT from the terminal too and exits
+    signal(SIGINT) { _ in _exit(130) }  // the worker gets SIGINT from the terminal too and exits
     let lines = LineReader(fromWorker.fileHandleForReading)
     func next() { spin(0.3); toWorker.fileHandleForWriting.write(Data("next\n".utf8)) }
     var created: [CGDirectDisplayID] = []
@@ -141,7 +141,7 @@ func runVirtualDisplaySelfTest(viewer: String?, hz: Double?, skipCountdown: Bool
             check(ok, String(rest.dropFirst(ok ? 3 : 5)))
         case "CREATED":  // CREATED id role
             let a = rest.split(separator: " ")
-            if let id = UInt32(a[0]) {
+            if let first = a.first, let id = UInt32(first) {
                 created.append(id)
                 if a.count > 1, a[1] == "standin" {
                     standIn = id
@@ -272,6 +272,7 @@ func runVirtualDisplaySelfTestWorker(viewer: String?, hz: Double?) -> Never {
     func info(_ m: DisplayModeInfo?) -> String { m.map { "\($0.width),\($0.height),\($0.pixelWidth),\($0.pixelHeight)" } ?? "-" }
 
     let parts = (viewer ?? "3840x2160").lowercased().split(separator: "x").compactMap { Int($0) }
+    guard parts.count == 2, parts[0] >= 640, parts[1] >= 480 else { say("CHECK fail --viewer wants WxH"); exit(2) }
     let (vw, vh) = (parts[0], parts[1])
     let rate = min(max(hz ?? 60, 24), 240)
     func plan(_ p: DisplayModePreference, _ w: Int, _ h: Int) -> VirtualDisplayPlan? {
@@ -355,7 +356,7 @@ func runVirtualDisplaySelfTestWorker(viewer: String?, hz: Double?) -> Never {
     say("SECTION ScreenCaptureKit (in the creating process, as the host captures)")
     if CGPreflightScreenCaptureAccess() {
         var listed: Bool?
-        Task {
+        Task { @MainActor in
             let c = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             listed = c?.displays.contains(where: { $0.displayID == id }) ?? false
         }

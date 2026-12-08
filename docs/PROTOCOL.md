@@ -13,7 +13,9 @@ of §2 as "legacy, removed".
   Glide's original pairing is a Mac host and a Windows viewer; a Windows host and a Mac viewer speak
   the same protocol ([WINDOWS_HOST.md](WINDOWS_HOST.md)). Where this document says "Mac" or "PC" it
   describes the original pairing; the rules apply to the role.
-- Default TCP port: **7420**. Both sides set `TCP_NODELAY`.
+- Default TCP port: **7420** (the Windows host listens on **7421** by default, so it doesn't
+  collide with a Windows viewer on the same PC; [WINDOWS_HOST.md](WINDOWS_HOST.md)). Both sides set
+  `TCP_NODELAY`.
 - `‖` = concatenation. `SHA-256` as in FIPS 180-4.
 
 ## 0. Connection direction
@@ -27,7 +29,8 @@ listen and dial at the same time, and whichever direction the network allows con
   refusing it, see §2.5). Its dialer stays idle while a viewer that dialed in is connected, and
   while it has no paired viewer and the pairing window is closed (opening the window dials at
   once).
-  `"listen": false` (or `--no-listen`) with a viewer address turns listening off.
+  `"listen": false` (or `--no-listen`) with a viewer address turns listening off. (The Windows
+  host only listens, on 7421; it doesn't dial yet.)
 - The **viewer** given the host's address (command line or config `host`) dials it and also
   listens (config `accept_incoming`, default on; `--no-listen` = dial only). Without an address
   (`--listen [PORT]`, or no `host` in the config) it only listens.
@@ -58,7 +61,7 @@ arithmetic that CryptoKit doesn't expose. Static keys + pinning + a one-time SAS
 X25519/ChaCha20-Poly1305/SHA-256/HMAC, available on both platforms.
 
 Implementations: Swift `mac/Sources/GlideCore/{Noise,Crypto,Channel}.swift`, Rust
-`windows/src/{noise,handshake,net}.rs`, Python reference `tools/glide_noise.py`. All three are
+`windows/src/{noise,handshake,net}.rs` (viewer) and `windows/src/host/auth.rs` (host), Python reference `tools/glide_noise.py`. All three are
 hand-written from the Noise spec and checked against the official vectors (§4).
 
 ### 1.2 Wire sequence
@@ -174,7 +177,7 @@ AuthResult codes — the host closes the connection after any nonzero code:
 | 2 | pair request, but the host's pairing window is closed | "Not paired yet — Pair New Viewer…" |
 | 3 | pairing declined (on the Mac, or a typed code didn't match) | "declined on the Mac" |
 | 4 | pairing timed out (nobody confirmed on the Mac within 60 s) | "timed out" |
-| 5 | busy: another pairing is in progress | "busy, try again" |
+| 5 | busy: another device was already pairing, so the host stopped both pairings (§2.4); or the host runs a session this viewer may not replace (a Glide Cloud session, docs/ENTERPRISE.md §6.7) | "busy with another pairing or session — if you were pairing, open pairing again" |
 
 Reference bytes: `AuthResult{1}` = `08 01`, `PairConfirm{1}` = `0a 01`, `PairReveal` = `09` ‖ 32 bytes.
 
@@ -212,6 +215,8 @@ Rules:
    in this process (it forgot us): then pairing runs again, still requiring the pinned host key.
 3. Host, after msg3: pair request → pairing (§2.4) if the window is open (else 2, or 5 if busy).
    No pair request → paired key: continue (`ClientHello` → `ServerHello`); unknown key: AuthResult 1.
+   A paired viewer is answered 5 instead while a session it may not replace runs (a managed
+   session; ordinary LAN sessions are replaced as before).
 4. Paired viewers pipeline `ClientHello` right after msg3. `ServerHello` (as before) means
    accepted; there is no AuthResult 0 on this path.
 
@@ -219,6 +224,27 @@ Rules:
 
 The host's **pairing window** opens for **2 minutes** from the menu (*Pair New Viewer…*) or
 `glide-host --pair`; one successful pairing closes it; only one pairing runs at a time.
+
+- **Contention.** A second pair request while a pairing runs gets AuthResult 5, and the window
+  closes. The pairing in progress stops too: AuthResult 2, and the key is never pinned, even if
+  both users already confirmed. One of two devices pairing at once may be an impostor that
+  raced the real viewer, and the host can't tell which, so it warns the user, naming both
+  devices (name, address, key fingerprint), and the user opens the window again. Two of the
+  user's own unpaired viewers asking at once look the same: pair them one at a time.
+  The same viewer key asking again is not a second device (the key is proven by the handshake):
+  a viewer retrying after its network dropped silently would otherwise contest its own stale
+  connection. The new connection takes the slot and gets a fresh prompt; the stale one ends
+  with AuthResult 2, is not charged, doesn't count as a failed pairing, and no warning is shown.
+  An opening allows 3 such replacements; the next one counts as contention.
+- **Closing.** Closing the window (*Stop Pairing*, `glide-host --pair` cancelled, policy) stops
+  a pairing in progress the same way, right away, even after the host user already confirmed.
+  Expiry doesn't: a pairing that started before the window ran out may finish within its 60 s.
+  Re-opening a window that is open (or just expired) doesn't stop it either. Once a pairing was
+  stopped, its connection no longer counts as pairing: it can't contest the next opening.
+- **Failure budget.** After 3 failed pairings (declined on either side, timed out, viewer
+  left), the window closes.
+- **Charging** (§2.5). AuthResult 5 and a pairing the host stopped (closed, contested, or turned
+  off by policy) are not charged to the rate limiter; the budget above limits retries instead.
 
 ```
 viewer                                   host
@@ -262,15 +288,35 @@ NNNNNN`); a typed code is compared by the host, so a mismatch declines (AuthResu
 - The host enters the pairing state only after an authenticated msg3 with the pair request bit
   **and** an open window; it waits at most **60 s** for both confirmations (then AuthResult 4).
   Records from an unauthenticated (not yet streaming) peer are capped at 64 KiB.
-- Cancelling the window on the Mac declines a pairing in progress.
+- Closing the window on either host stops a pairing in progress, even one both users already
+  confirmed (see Contention/Closing above).
 
 ### 2.5 Rate limiting
 
-The host counts failed attempts per IPv4 address / IPv6 /64 (IPv4-mapped IPv6 as IPv4):
-handshake errors, timeouts, AuthResult 1–5, a viewer hanging up after msg2. The address is then
-refused with HostPreamble status 3 for 1 s, doubling to 60 s; a successful session clears it,
-and opening the pairing window clears all of it (the viewer being paired may have been refused a
-moment ago). When the host dials out, its redial interval backs off the same way (2 s → 60 s)
+The host counts failed attempts per address (IPv4-mapped IPv6 as IPv4): handshake errors,
+timeouts, AuthResult 1–4, a viewer hanging up after msg2 (not AuthResult 5, and not a pairing
+the host stopped, §2.4). The address is then refused with HostPreamble status 3 for 1 s,
+doubling to 60 s. An IPv6 /64 is refused as a whole, for 60 s, once 8 different addresses in
+it failed within 10 minutes (a peer rotating addresses inside its prefix); while those are
+remembered, every further failure in the /64 refuses it again. Below that threshold IPv6
+is limited per address, because every device on a home LAN shares one /64. The /64 rule
+skips link-local addresses (all of fe80::/64) and Tailscale IPv6 addresses (fd7a:115c:a1e0::/48,
+where every node of every tailnet shares one /64): they are limited per address, and so are their
+pending-session slots. It also skips any address that completed a session within the last 24 hours. A
+successful session clears only its own address (never a neighbour's record or the /64 block).
+Residual: a device whose first session is still ahead (or that changed its temporary address)
+can be refused while someone rotating through its /64 keeps the /64 blocked; pairing it, or
+an allow-listed address on the Windows viewer, avoids that. The Windows viewer's listen mode limits the hosts that dial it the same
+way, except that a host named by a single-address `allowed_peers` entry is limited on its
+exact address only: the /64 rule neither refuses it nor counts its failures, so other devices
+in its /64 can't lock it out. Opening the pairing window clears all of it (the viewer being paired may
+have been refused a moment ago).
+
+Unauthenticated connections are capped in total and per IPv4 address / IPv6 /64 (per address
+for link-local and Tailscale IPv6). A
+rate-limited address is answered status 3 without taking a slot that would push anyone else
+out. A pairing in progress and connections the host dialed (or bridged from the relay) are never
+evicted to make room. When the host dials out, its redial interval backs off the same way (2 s → 60 s)
 while the viewer keeps refusing it, and opening the pairing window redials immediately.
 Sessions the host dialed are never charged to the inbound limiter (its own failed dials must not
 refuse the viewer when it dials in).
@@ -288,7 +334,10 @@ several entries keep the strict allowlist. Refusals show in the viewer's status 
 Rejections are logged (before authentication through a per-address limiter: routine connection
 lines and security events such as unknown viewers or pair requests have separate budgets, with a
 summary of what was suppressed); the host's menu shows the last one ("Rejected unknown viewer “X” (ip)",
-with a repeat count). No dialog appears for them.
+with a repeat count). No dialog appears for them. After authentication the Mac host still bounds
+the log lines a viewer's routine messages cause (`ViewSize`, `SetMode`, mute and timing toggles
+and the like): at most 20
+per session per minute, then one summary of what was suppressed.
 
 ### 2.6 Version detection
 
@@ -339,7 +388,8 @@ in place (unused) so a rollback to v1 binaries still works.
 `codec_caps` bits (despite the name, a general capability mask): bits 0–7 are video codecs —
 `0` HEVC 4:2:0, `1` HEVC 4:4:4, `2` H.264 4:2:0; bits 8+ are non-video features — `8` clipboard
 sync (§5), `9` audio PCM, `10` audio Opus (reserved) (§3.2), `11` file transfer (§6), `12` input
-extensions (§3.6), `13` display selection (§3.5). Hosts ignore bits they don't know;
+extensions (§3.6), `13` display selection (§3.5), `14–15` viewer keyboard geometry (a 2-bit
+field, §3.6), `16` clipboard privacy (§5). Hosts ignore bits they don't know;
 codec selection looks at bits 0–7 only.
 `mode`: `0` fast (4:2:0 only), `1` sharp (4:4:4 every frame), `2` **hybrid** (4:2:0 while the screen
 changes + a 4:4:4 refinement layer once it settles; see §3.1). Hybrid requires `codec_caps` bit 1;
@@ -354,10 +404,17 @@ own units, e.g. points), clamped inside the display. Viewers send the center of 
 the pointer within the drawn video rectangle, `(px + 0.5) / rect_width` (likewise for `y`),
 clamped to 0..1 when the pointer is over a letterbox bar.
 
-Input values are untrusted: a `MouseMove` or `MouseWheel` with a NaN or infinite `f32`, a
-`MouseMove` coordinate outside ±1000 or a `MouseWheel` delta outside ±10000 notches is malformed,
-and the host drops the message (it logs it; the session continues). Finite coordinates outside
-0..1 are clamped to the display.
+Input values are untrusted. A `MouseMove` or `MouseWheel` with a NaN or infinite `f32`,
+a `MouseMove` coordinate outside ±1000, or a `MouseWheel` delta outside ±10000 notches
+is malformed. The Mac host applies the same finite-value and ±10000 checks to both axes
+of `Scroll`. The host drops malformed input and keeps the session open. Finite mouse
+coordinates outside 0..1 are clamped to the display.
+
+The Mac host clamps nonzero `SetMode` requests to 1000–250000 kbps and 10–240 fps, subject to
+the host's configured frame-rate cap. The Windows host clamps them to 1000–200000 kbps and
+10–144 fps (and `ClientHello.max_fps` to 10–144, 0 = 60). A zero bitrate selects automatic
+bitrate, and zero fps keeps the current limit subject to the host cap. `ViewSize` carries the
+dimensions separately.
 
 ### Host → Client
 
@@ -411,9 +468,13 @@ presents. Two independent decoders feed it:
 - **Sharp layer** (`flags` bit2 = 1): always a standalone keyframe (IDR, HEVC 4:4:4, format per
   `SharpLayerConfig`). Decode it with a separate decoder and copy the **whole** frame into the canvas.
 
-The host only sends a sharp frame when nothing changed since its capture, and it never sends a
-sharp frame whose capture is older than the newest base frame already sent; so "apply in arrival
-order" is always correct.
+The host requests a sharp frame (an on-demand screenshot) only once the screen has been still and
+every base frame captured before the request has been sent; the sharp frame's `capture_time_us`
+is the request time. Base frames captured after the request may arrive before the sharp frame
+(its capture and encode take a while), so the sharp frame can briefly overwrite newer content;
+the host then sends a base-layer patch (rects, or a full update) re-applying everything that
+changed since the request. Applying frames in arrival order is therefore always correct: the
+canvas ends up matching the host once the patch arrives.
 
 Rects are clamped to the frame, already padded by the host for codec bleed; the viewer applies
 them as-is. Hosts MUST align rect edges to multiples of 16 encoded pixels (so 4:2:0 chroma never
@@ -459,9 +520,10 @@ Rules:
 
 Viewer playback (non-normative, what `windows/` does): WASAPI shared-mode, event-driven render
 keeping ~16 ms queued in the device (one 10 ms engine period + slack); a jitter buffer that primes to a **30 ms** target, holds that level
-by tiny resampling (≤ ±0.2 %) only when it drifts out of a ±8 ms dead band (bit-exact output
-otherwise), raises the target by 10 ms per underrun (max 120 ms, decaying back after 20 s
-without one), and drops audio outright if it ever holds more than target + 60 ms.
+by resampling only when it drifts out of a ±8 ms dead band (bit-exact output otherwise): ±0.2 %
+just outside the band, rising to ±1.5 % at 40 ms or more off. It raises the target by 10 ms per
+underrun (max 120 ms, decaying back 5 ms per 20 s without one), and drops audio outright if it
+ever holds more than target + 60 ms.
 
 Reference encodings (both implementations test these):
 
@@ -515,8 +577,10 @@ informational: a peer that doesn't implement it loses nothing but numbers.
 | C→H | `0x82` | LatencyReport | `u16 samples`, `u8 flags`, then eight `u32` µs: `host`, `network`, `queue`, `decode`, `render`, `scanout`, `total`, `ground_truth` |
 
 Rules:
-- A viewer that wants timing sends `LatencyEnable(1)` once after `ServerHello` (it is not
-  gated by a caps bit; a v1.2 host ignores the unknown message). The host then follows **every**
+- A viewer that wants timing sends `LatencyEnable(1)` after `ServerHello`, and `LatencyEnable(0)`
+  when it no longer does (it is not gated by a caps bit; a v1.2 host ignores the unknown message).
+  The Windows viewer enables timing only while its HUD or latency test is on, and toggles it
+  during the session as they change. While enabled, the host follows **every**
   `VideoFrame` (base and sharp layer, refresh frames included) with a `FrameTiming` carrying
   the same `frame_id`, sent once the network stack has accepted the whole `VideoFrame` record
   (so it usually arrives right after the frame, possibly after later frames — match by id).
@@ -531,7 +595,9 @@ Rules:
   `docs/LATENCY.md`); `0xFFFFFFFF` = not measured. `flags` bit0: `total` ends at scan-out
   (else at the `Present()` call); bit1: `ground_truth` is valid (latency test mode). Viewers send
   it at most every 2 s and only after receiving at least one `FrameTiming` (proof that the host
-  implements §3.4). The host only logs/displays it.
+  implements §3.4). The host uses the breakdown for its log and display. A viewer that stops
+  timing sends one report with all eight timing fields set to `0xFFFFFFFF` to clear the last
+  breakdown. The Mac host also clears it on `LatencyEnable(0)` and when the session ends.
 
 Reference encodings (Rust, Swift `glide-selftest` and `mock_host.py --selftest` check these):
 
@@ -651,6 +717,13 @@ Optional input messages for native-feeling control: scrolling that keeps its sou
 or wheel), relative pointer motion for games and 3D apps, lock-key sync and media keys. They are
 negotiated, so old peers on either side lose nothing:
 
+- Bits 14–15 of `ClientHello.codec_caps` are a 2-bit field (`(codec_caps >> 14) & 3`) with the
+  viewer's physical keyboard geometry: `0` unspecified, `1` ANSI, `2` ISO, `3` JIS. It is
+  independent of bit 12 and needs no answer. Older hosts ignore these bits, and older viewers
+  send `0`. The Mac host uses it for the session's injected keyboard type and the ISO key swap
+  (HID `0x35` ↔ `0x64`). `0` keeps the host's own keyboard type, and the host override
+  `GLIDE_KEYBOARD_TYPE` always wins. The Windows viewer derives it from the active keyboard
+  layout: US → ANSI, Japanese → JIS, common European layouts → ISO, anything else `0`.
 - The viewer sets `codec_caps` bit **12** in `ClientHello` when it implements this section.
 - A host that implements it answers such a viewer with **`InputCaps` (`0x44`)** once, after
   `ServerHello` (next to `ClipboardCaps` / `FileCaps`). It never sends `InputCaps` to a viewer
@@ -746,7 +819,10 @@ KeyExtra ConsumerKey {0xcd play, down}    19 01 cd00 01
   `tools/mock_host.py --display-vectors`; CI regenerates and compares it.
 - `docs/file-transfer-vectors.json` (§6) and `docs/input-vectors.json` (§3.6): message encodings
   (and, for files, name-sanitizer cases) generated by `tools/mock_host.py --file-vectors` /
-  `--input-vectors`; CI regenerates the input vectors and runs `mock_host.py --selftest`.
+  `--input-vectors`; CI regenerates and compares both and runs `mock_host.py --selftest`.
+- `docs/clipboard-privacy-vectors.json` (§5 step 4): a ClientHello with the clipboard-privacy
+  bits, `ClipboardCaps` with the privacy bit, a concealed text item and a clear; fixed bytes,
+  checked by `glide-selftest` and `cargo test`.
 
 Swift replays both transcripts as host and as viewer byte for byte; Rust replays the Python one;
 `tools/gen_vectors.py --check docs/test-vectors-rust.json` replays the Rust one in Python.
@@ -767,6 +843,13 @@ push either side's current clipboard to the other).
    there. The host never sends `0x50`/`0x51` to a client without bit 8 (v1.0 viewers parse
    `0x50` with the old reserved `str` layout and would drop the connection).
 
+4. A viewer supporting concealed items and clears sets bit 16 alongside bit 8. A supporting
+   host answers it with bit 2 of `ClipboardCaps.formats`, and never sets that bit for a viewer
+   without bit 16. Neither peer sends format-3 items unless both bits were exchanged. A new
+   sender skips marked (private) items when talking to an older peer, even when local secret
+   sync is enabled, because the older receiver can't keep them out of clipboard history. Older
+   senders supply no privacy information, and their items are applied as ordinary content.
+
 ### `0x50` Clipboard (both directions)
 
 | size | field |
@@ -781,6 +864,18 @@ Item formats (each at most once; a receiver uses the first and skips duplicates)
 |----|----|
 | `1` | text: UTF-8, **LF** line endings, no NUL terminator |
 | `2` | image: a complete PNG file |
+| `3` | privacy metadata (only once negotiated, see step 4 above), exactly one byte. `1` marks all content concealed. `2` is a clear: the receiver empties its clipboard only if the clipboard still holds what this session last wrote there (its OS change marker is unchanged); otherwise the clear is ignored. A clear must be the only item. A format-3 item with a length other than 1, a value other than 1 or 2, a second format-3 item, or a clear next to other items makes the whole message malformed: it is never applied. New values need a new capability bit. |
+
+A negotiated sender emits a clear when its system clipboard becomes empty (no formats at all).
+A clipboard with only unsupported formats, private content that isn't sent, and a read failure
+do not mean clear. macOS confirms an empty pasteboard on the next poll before sending a clear,
+because another app's copy empties the pasteboard and then fills it at the same change count. Privacy metadata is excluded from the content byte limit.
+A concealed receiver publishes its privacy markers along with the content. macOS uses
+`org.nspasteboard.ConcealedType`. Windows installs the monitor exclusion plus DWORD zero for
+history and cloud upload while holding the clipboard lock, before adding text or image data.
+Content hashes distinguish concealed, ordinary, and clear snapshots. Reference encodings (a
+ClientHello with bits 8, 15 and 16, `ClipboardCaps` with the privacy bit, a concealed text item
+and a clear) are in `docs/clipboard-privacy-vectors.json`; Swift and Rust both test them.
 
 All items of one message describe the same clipboard content (alternative representations); the
 receiver replaces its whole clipboard with them. Unknown formats are skipped (forward compatible).
@@ -797,8 +892,8 @@ its limit.
   of the cells there; it is not sent). Otherwise, if it holds an image, send it as PNG.
 - Line endings on the wire are LF. Windows converts CRLF → LF when sending and LF → CRLF when
   applying. macOS sends text as-is apart from CRLF → LF.
-- macOS skips pasteboards marked `org.nspasteboard.TransientType` or
-  `org.nspasteboard.AutoGeneratedType`, and by default `org.nspasteboard.ConcealedType`
+- macOS skips auto-generated pasteboards and treats `org.nspasteboard.TransientType` and
+  `org.nspasteboard.ConcealedType` as private
   (password managers; nspasteboard.org conventions).
 - Windows by default skips content carrying a privacy marker (registered formats):
   `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or
@@ -927,9 +1022,11 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
 2. After an accept, S sends the files in offer order. For each file: `FileChunk`s with
    contiguous offsets starting at 0 (each 1..262144 bytes, summing to the file's size), then
    `FileEnd` with the SHA-256 — also for empty files (no chunks).
-3. R writes each file to a hidden temp file (`.glide-<id>-<index>.part`) in its final folder.
-   On `FileEnd` it checks the size and SHA-256; only then it applies `mtime`, marks the file as
-   downloaded (§6.6) and renames it into place (§6.3). A chunk for the wrong file, a gap, an
+3. R writes each file to a temp file (`.glide-<id>-<index>-<random>.part`) in its own hidden
+   staging folder, `.glide-staging` in the download folder (removed again once empty; leftovers
+   of a crash are swept only from there, never from the download folder itself). On `FileEnd`
+   it checks the size and SHA-256; only then it applies `mtime`, marks the file as downloaded
+   (§6.6) and renames it into its final folder (§6.3). A chunk for the wrong file, a gap, an
    overlap, data beyond the declared size, or a mismatch at `FileEnd` → R sends `FileCancel`
    (reason 9 or 8) and deletes the temp file. Files already completed stay.
 4. **Flow control.** R sends `FileAck` after writing each chunk (and after each `FileEnd`). S keeps
@@ -976,6 +1073,20 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
   first open; Windows writes the Mark-of-the-Web stream `<file>:Zone.Identifier` with
   `[ZoneTransfer] ZoneId=3` (SmartScreen, Office Protected View). On file systems without
   streams (FAT/exFAT) the mark is skipped and logged.
+- Windows saves file types that Explorer acts on just by listing, selecting or previewing them
+  (`.url`, `.lnk`, `.pif`, `.scf`, `.library-ms`, `.searchConnector-ms`, `.search-ms`,
+  `.settingcontent-ms`, `.website`, `.appref-ms`, `.theme`, `.themepack`, `.deskthemepack`, `.msstyles`,
+  `desktop.ini`, and any `.{CLSID}` extension) with `.txt` appended, and folders with a
+  `.{CLSID}` extension (shell junctions) with `_` appended, so a remote icon path can't leak
+  credentials. This happens after sanitizing (step 2 above stays
+  identical on both platforms).
+- A transfer that stops before every file arrived (cancel, error, disconnect) deletes only the
+  partial file. Each top-level folder whose files didn't all arrive ends up named
+  `<name> (incomplete)` (with ` (2)`… if taken, never replacing), so what arrived stays but
+  can't pass for the complete folder; finished folders keep their names. The Windows receiver
+  creates each folder under the `(incomplete)` name and renames it once its last file arrived
+  (if that rename fails, e.g. a scanner holds a file open, it stays marked incomplete); the Mac
+  renames unfinished folders when the transfer stops.
 - Senders refuse symlinks (and Windows junctions) and special files (FIFOs, devices, sockets)
   and never follow links inside folders; they skip `.DS_Store`. Both sides enforce size/count
   limits before sending/accepting (default 8 GiB, 10 000 files).

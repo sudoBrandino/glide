@@ -15,6 +15,7 @@ final class ClipboardSync: @unchecked Sendable {
     private let work = DispatchQueue(label: "glide.clipboard", qos: .utility)
     /// Also send pasteboard content marked org.nspasteboard.ConcealedType (host.json
     /// `clipboard.syncConcealed`, default false).
+    let privacyNegotiated: Bool
     private let syncConcealed: Bool
     /// Managed session permissions (ENTERPRISE.md §6.3): Mac -> viewer and viewer -> Mac.
     private let allowSend: Bool
@@ -26,11 +27,16 @@ final class ClipboardSync: @unchecked Sendable {
     private var echo = ClipboardEchoGuard()
     private var timer: Timer?
     private var seq: UInt32 = 0
+    /// changeCount at which the pasteboard was last read as empty. Another app's copy clears the
+    /// pasteboard and then writes it without a new changeCount, so a single empty read may be a
+    /// copy in progress: it counts as a clear only if the next poll still finds it empty.
+    private var emptyMarker: Int?
     private var stopped = false
 
-    init(sessionId: Int, syncConcealed: Bool = false, allowSend: Bool = true, allowReceive: Bool = true, send: @escaping (ClipboardData) -> Void) {
+    init(sessionId: Int, privacyNegotiated: Bool, syncConcealed: Bool = false, allowSend: Bool = true, allowReceive: Bool = true, send: @escaping (ClipboardData) -> Void) {
         self.sessionId = sessionId
-        self.syncConcealed = syncConcealed
+        self.privacyNegotiated = privacyNegotiated
+        self.syncConcealed = syncConcealed && privacyNegotiated
         self.allowSend = allowSend
         self.allowReceive = allowReceive
         self.sendMessage = send
@@ -87,22 +93,30 @@ final class ClipboardSync: @unchecked Sendable {
         if Date().timeIntervalSince(t0) > 0.5 {
             log(String(format: "reading the pasteboard took %.1f s (privacy alert or huge content?)", Date().timeIntervalSince(t0)))
         }
-        guard let content else { return }
+        guard let content, pb.changeCount == marker else { return }
+        if case .clear = content {
+            guard emptyMarker == marker else { emptyMarker = marker; echo.recheck(); return }
+            guard privacyNegotiated else { return }
+        }
         if case let .skipped(why) = content { return log(why) }
         guard let hash = content.hash, echo.shouldSend(hash: hash, marker: marker) else { return }
         let seq = nextSeq()
-        let finish = { [weak self] in
-            guard let self else { return }
-            switch content.message(seq: seq, maxBytes: ClipboardData.maxBytes) {
+        let deliver: (Result<ClipboardData, ClipboardRefusal>) -> Void = { [weak self] result in
+            guard let self, !self.stopped, pb.changeCount == marker else { return }
+            switch result {
             case let .success(c):
-                if self.stopped { return }
                 self.log("-> viewer: \(c.summary)")
                 self.sendMessage(c)
                 self.onTransfer?(false, c.png != nil && c.text == nil, c.payloadBytes)
             case let .failure(r): self.log(r.reason)
             }
         }
-        if content.needsConversion { work.async(execute: finish) } else { finish() }
+        if content.needsConversion {
+            work.async {
+                let result = content.message(seq: seq, maxBytes: ClipboardData.maxBytes)
+                DispatchQueue.main.async { deliver(result) }
+            }
+        } else { deliver(content.message(seq: seq, maxBytes: ClipboardData.maxBytes)) }
     }
 
     private func nextSeq() -> UInt32 {
@@ -116,6 +130,7 @@ final class ClipboardSync: @unchecked Sendable {
     /// Apply a clipboard received from the viewer. Callable from any thread.
     func apply(_ c: ClipboardData) {
         guard allowReceive else { return log("<- viewer: dropped (this session doesn't allow the viewer's clipboard)") }
+        guard c.privacy == .ordinary || privacyNegotiated else { return }
         work.async { [self] in
             switch ClipboardPasteboard.prepare(c) {
             case let .failure(r): log("\(r.reason) (seq \(c.seq))")
@@ -123,13 +138,18 @@ final class ClipboardSync: @unchecked Sendable {
                 DispatchQueue.main.async { [self] in
                     guard !stopped else { return }
                     let pb = NSPasteboard.general
+                    if data.privacy == .clear && !echo.owns(marker: pb.changeCount) { return }
                     let hash = ClipboardEchoGuard.hash(data)
                     guard echo.shouldApply(hash: hash, marker: pb.changeCount) else {
                         return log("<- viewer: \(data.summary) already on the pasteboard, kept as is")
                     }
-                    echo.didApply(hash: hash, marker: ClipboardPasteboard.write(data, tiff: tiff, to: pb))
+                    // Only content we wrote is ours: a failed write must not claim the pasteboard.
+                    guard let marker = ClipboardPasteboard.write(data, tiff: tiff, to: pb) else {
+                        return log("<- viewer: \(data.summary) not applied (can't mark it concealed)")
+                    }
+                    echo.didApply(hash: hash, marker: marker)
                     log("<- viewer: \(data.summary)")
-                    onTransfer?(true, c.png != nil && c.text == nil, c.payloadBytes)
+                    onTransfer?(true, data.png != nil && data.text == nil, data.payloadBytes)
                 }
             }
         }

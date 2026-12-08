@@ -14,6 +14,7 @@ let package = Package(
         // Objective-C shim for the private CGVirtualDisplay classes (runtime lookup, no private
         // symbols linked; docs/VIRTUAL_DISPLAY.md). Builds with the Command Line Tools.
         .target(name: "CGlideVirtualDisplay",
+                cSettings: [.unsafeFlags(["-fobjc-arc-exceptions"])],
                 linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
         .executableTarget(name: "glide-host", dependencies: ["GlideCore", "CGlideVirtualDisplay"]),
         .executableTarget(name: "glide-probe", dependencies: ["GlideCore"]),
@@ -21,6 +22,8 @@ let package = Package(
         .executableTarget(name: "glide-viewer", dependencies: ["GlideCore"],
                           linkerSettings: [.linkedFramework("AVFoundation"), .linkedFramework("VideoToolbox"), .linkedFramework("Carbon")]),
         .executableTarget(name: "glide-selftest", dependencies: ["GlideCore"]),
+        // Unit tests for glide-host internals (TileDiff, Annex-B packing, cursor hashing, dial backoff).
+        .testTarget(name: "GlideHostTests", dependencies: ["glide-host"]),
     ],
     swiftLanguageModes: [.v5]
 )

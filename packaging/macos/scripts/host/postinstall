@@ -48,6 +48,10 @@ gui_uids() {
 
 home_of() { dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null | awk 'NR == 1 { print $2 }'; }
 
+# Deletes files in a user's home as that user, never as root: a user who replaced a folder on the
+# way (~/Library/LaunchAgents) with a symlink can then only delete what they could delete anyway.
+rm_as() { local user="$1"; shift; sudo -n -u "$user" /bin/rm -f -- "$@" </dev/null; }
+
 loaded() { launchctl print "gui/$1/$2" >/dev/null 2>&1; }
 
 bootout_wait() { # bootout_wait UID LABEL: bootout is asynchronous
@@ -85,8 +89,11 @@ main() {
     for f in "$home/Library/LaunchAgents/"*.glide.host.plist; do
       [[ -e "$f" ]] || continue
       launchctl bootout "gui/$uid/$(basename "$f" .plist)" 2>/dev/null || true
-      rm -f "$f"
-      log "removed $f (the system-wide LaunchAgent replaces it)"
+      if rm_as "$user" "$f"; then
+        log "removed $f (the system-wide LaunchAgent replaces it)"
+      else
+        log "could not remove $f"
+      fi
     done
   done < <(dscl . -list /Users UniqueID 2>/dev/null)
 
@@ -99,7 +106,7 @@ main() {
 
   # 2. Each logged-in user: stop older jobs and the app's login item, then start the host under
   #    the system-wide agent.
-  local uids="" status=""
+  local uids="" status="" out=""
   uids="$(gui_uids)"
   if [[ -z "$uids" ]]; then
     log "nobody is logged in: Glide Host starts at the next login"
@@ -109,10 +116,15 @@ main() {
     user="$(id -un "$uid" 2>/dev/null)" || continue
     for l in $LEGACY_LABELS; do bootout_wait "$uid" "$l"; done
     # The setup window's Start at Login (SMAppService) registers a job with this same label.
+    # This build reports it as app-login-item= even next to the system-wide agent (the first line
+    # then says managed), and `unregister` removes only it.
     status="$(with_timeout 15 launchctl asuser "$uid" sudo -u "$user" "$BIN" --login-item status 2>/dev/null)"
-    if grep -qE 'login-item=(on|needsApproval)' <<<"$status"; then
-      with_timeout 15 launchctl asuser "$uid" sudo -u "$user" "$BIN" --login-item off >/dev/null 2>&1 \
-        && log "turned off the app's own login item for $user"
+    if grep -qxE 'app-login-item=(enabled|requiresApproval)' <<<"$status"; then
+      if out="$(with_timeout 15 launchctl asuser "$uid" sudo -u "$user" "$BIN" --login-item unregister 2>&1)"; then
+        log "turned off the app's own login item for $user"
+      else
+        log "could not turn off the app's own login item for $user: $(head -n 1 <<<"$out")"
+      fi
     fi
     bootout_wait "$uid" "$LABEL"
     if launchctl bootstrap "gui/$uid" "$AGENT" 2>/dev/null || loaded "$uid" "$LABEL"; then

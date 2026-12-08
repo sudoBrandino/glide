@@ -9,7 +9,7 @@ use crate::cloud::grants::{Grant, GrantStore};
 use crate::crypto::{CryptoError, Opener, Sealer};
 use crate::handshake::*;
 use crate::identity::Identity;
-use crate::peers::{canonical, Backoff};
+use crate::peers::{backoff_key, canonical, Backoff};
 use crate::protocol::{ClientMsg, HostMsg, AUTH_BUSY, AUTH_DECLINED, AUTH_OK, AUTH_PAIRING_CLOSED, AUTH_TIMEOUT, AUTH_UNKNOWN_VIEWER};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
@@ -25,6 +25,14 @@ pub const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PREAUTH_MAX_RECORD: usize = 64 * 1024;
 /// Most handshakes in progress at once; more connections are closed right after accept().
 pub const MAX_PREAUTH_CONNECTIONS: usize = 16;
+/// Most of those from one address (IPv4) or /64 (IPv6), so one peer can't hold them all.
+pub const MAX_PREAUTH_PER_ADDRESS: usize = 4;
+/// Deadline for the ClientPreamble and msg1 (about 100 bytes): a silent connection gives its slot
+/// back after this, not after the whole `PREAUTH_TIMEOUT`.
+pub const FIRST_FLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most rate-limited connections being answered (status 3, then a graceful close) at once; more
+/// are closed without an answer.
+const MAX_REFUSING: usize = 16;
 
 /// What the PC user is asked while pairing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +44,9 @@ pub struct PairRequest {
     pub host_fingerprint: String,
     /// The address the connection came from.
     pub peer: String,
+    /// The pairing's claim number (`PairingWindow::claim_seq`): larger = newer. A prompt for a
+    /// newer pairing is never replaced by a delayed older one.
+    pub seq: u64,
 }
 
 /// Asks the PC user to compare the pairing code (dialog on Windows).
@@ -43,6 +54,104 @@ pub trait LocalConfirm: Send + Sync {
     /// Show `req` and block until the user answers (true = the codes match). Must return
     /// (false) soon after `cancel` becomes true: the viewer declined, left or the time ran out.
     fn confirm(&self, req: &PairRequest, cancel: Arc<AtomicBool>) -> bool;
+}
+
+/// Bounds the log lines peers can cause before they authenticate (anyone who reaches the port can
+/// open connections). Within each `window`, an address may log `per_key` lines and all addresses
+/// together `total`; later lines are counted, and the next line after the window ends is preceded
+/// by one summary ("N more … suppressed: A from x, B from y"). Suppressed counts are kept for the
+/// first `max_tracked` addresses, the rest are lumped together. Mirrors the Mac's LogCoalescer.
+pub struct LogBudget {
+    window: Duration,
+    per_key: u32,
+    total: u32,
+    max_tracked: usize,
+    max_listed: usize,
+    /// What the summary line counts ("log lines about unauthenticated connections").
+    subject: &'static str,
+    start: Option<Instant>,
+    logged: std::collections::HashMap<IpAddr, u32>,
+    logged_total: u32,
+    suppressed: std::collections::HashMap<IpAddr, u32>,
+    suppressed_other: u32,
+}
+
+impl Default for LogBudget {
+    fn default() -> LogBudget {
+        LogBudget::new(Duration::from_secs(60), 6, 30)
+    }
+}
+
+impl LogBudget {
+    pub fn new(window: Duration, per_key: u32, total: u32) -> LogBudget {
+        LogBudget {
+            window,
+            per_key,
+            total,
+            max_tracked: 64,
+            max_listed: 4,
+            subject: "log lines about unauthenticated connections",
+            start: None,
+            logged: Default::default(),
+            logged_total: 0,
+            suppressed: Default::default(),
+            suppressed_other: 0,
+        }
+    }
+
+    /// The same budget with another subject in its summary line.
+    pub fn with_subject(mut self, subject: &'static str) -> LogBudget {
+        self.subject = subject;
+        self
+    }
+
+    /// Whether a line about `peer` may be logged at `now`, and a summary of the previous window to
+    /// log first.
+    pub fn admit(&mut self, peer: IpAddr, now: Instant) -> (bool, Option<String>) {
+        let summary = self.flush(now);
+        self.start.get_or_insert(now);
+        // Only admitted lines create an entry, so `logged` holds at most `total` addresses.
+        let n = self.logged.get(&peer).copied().unwrap_or(0);
+        if n < self.per_key && self.logged_total < self.total {
+            self.logged.insert(peer, n + 1);
+            self.logged_total += 1;
+            return (true, summary);
+        }
+        if self.suppressed.contains_key(&peer) || self.suppressed.len() < self.max_tracked {
+            *self.suppressed.entry(peer).or_insert(0) += 1;
+        } else {
+            self.suppressed_other += 1;
+        }
+        (false, summary)
+    }
+
+    /// The summary of a window that is over (and starts afresh), if it suppressed anything.
+    pub fn flush(&mut self, now: Instant) -> Option<String> {
+        if !self.start.is_some_and(|s| now.saturating_duration_since(s) >= self.window) {
+            return None;
+        }
+        let mut ranked: Vec<(IpAddr, u32)> = self.suppressed.drain().collect();
+        let other = std::mem::take(&mut self.suppressed_other);
+        self.start = None;
+        self.logged.clear();
+        self.logged_total = 0;
+        let count = ranked.iter().map(|r| r.1).sum::<u32>() + other;
+        if count == 0 {
+            return None;
+        }
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut parts: Vec<String> = ranked.iter().take(self.max_listed).map(|(ip, n)| format!("{n} from {ip}")).collect();
+        let rest = ranked.iter().skip(self.max_listed).map(|r| r.1).sum::<u32>() + other;
+        if rest > 0 {
+            parts.push(format!("{rest} from other addresses"));
+        }
+        Some(format!(
+            "{count} more {} suppressed ({} s window): {}",
+            self.subject,
+            self.window.as_secs(),
+            parts.join(", ")
+        ))
+    }
 }
 
 /// Shared host state for all connections.
@@ -58,10 +167,18 @@ pub struct HostCtx {
     /// Managed mode: viewer keys the cloud granted for one session each (docs/ENTERPRISE.md §6.3).
     /// In memory only; never written to host.json.
     pub grants: Arc<GrantStore>,
+    /// The one streaming session (LAN or managed). A managed session that holds or reserved it
+    /// makes LAN logins answer busy (docs/ENTERPRISE.md §6.7).
+    pub slot: Arc<super::stream::SessionSlot>,
     /// Org setting `allow_local_pairing` (and LAN mode): false = the pairing window can't open.
     local_pairing: AtomicBool,
     /// Org setting `lan_mode` / `DisableLANMode`: false = LAN connections are refused.
     lan: AtomicBool,
+    /// Failed pre-auth connections are logged within this budget.
+    pub log_budget: Mutex<LogBudget>,
+    /// Security events before authentication (unknown viewers, pair requests), within their own
+    /// budget so routine noise can't hide them (PROTOCOL.md §2.5).
+    pub event_budget: Mutex<LogBudget>,
 }
 
 impl HostCtx {
@@ -76,8 +193,11 @@ impl HostCtx {
             confirm_timeout: CONFIRM_TIMEOUT,
             next_id: AtomicU64::new(1),
             grants: Arc::new(GrantStore::default()),
+            slot: Arc::new(super::stream::SessionSlot::default()),
             local_pairing: AtomicBool::new(true),
             lan: AtomicBool::new(true),
+            log_budget: Mutex::new(LogBudget::default()),
+            event_budget: Mutex::new(LogBudget::default().with_subject("unknown-viewer and pairing-request log lines")),
         }
     }
 
@@ -90,8 +210,16 @@ impl HostCtx {
             return false;
         }
         self.window.open(Instant::now(), duration);
-        *self.backoff.lock().unwrap() = Backoff::default();
+        self.backoff.lock().unwrap().reset();
         true
+    }
+
+    /// "Stop pairing" (tray, console `stop`): closes the window; a pairing in progress stops too.
+    pub fn close_pairing(&self) {
+        if self.window.is_open(Instant::now()) {
+            super::log("pairing window closed");
+        }
+        self.window.close();
     }
 
     pub fn local_pairing_allowed(&self) -> bool {
@@ -155,6 +283,11 @@ pub enum Failure {
     Rejected(u8),
     /// The viewer's user declined the pairing.
     ViewerDeclined,
+    /// A paired viewer was answered busy (AuthResult 5): a managed session is running.
+    Busy,
+    /// The pairing stopped because the window closed or another device asked to pair
+    /// (AuthResult 2, pairing closed, was sent). Not the viewer's fault.
+    PairingStopped,
     /// Handshake error, timeout, protocol violation, disconnect.
     Error(String),
 }
@@ -166,16 +299,21 @@ impl std::fmt::Display for Failure {
             Failure::Refused(s) => write!(f, "refused with HostPreamble status {s}"),
             Failure::Rejected(c) => write!(f, "rejected with AuthResult {c}"),
             Failure::ViewerDeclined => write!(f, "pairing declined on the viewer"),
+            Failure::Busy => write!(f, "busy with a managed session (AuthResult 5)"),
+            Failure::PairingStopped => write!(f, "pairing stopped (window closed, another device asked to pair, or turned off by policy)"),
             Failure::Error(e) => write!(f, "{e}"),
         }
     }
 }
 
 impl Failure {
-    /// Counted by the rate limiter (§2.5): everything except our own refusals and a viewer
-    /// that declined a pairing.
+    /// Counted by the rate limiter (§2.5): everything except our own refusals, a viewer that
+    /// declined a pairing, a pairing we stopped, "busy" because a managed session runs (the viewer
+    /// did nothing wrong), and "busy" from contested pairing (the second of two devices asking to
+    /// pair is as likely the real viewer as the attacker; the window's failure budget and
+    /// contention rule limit retries instead).
     pub fn charged(&self) -> bool {
-        !matches!(self, Failure::Refused(_) | Failure::ViewerDeclined)
+        !matches!(self, Failure::Refused(_) | Failure::ViewerDeclined | Failure::Busy | Failure::PairingStopped | Failure::Rejected(AUTH_BUSY))
     }
 }
 
@@ -268,16 +406,22 @@ pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, 
     match r {
         Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant)) => {
             ctx.backoff.lock().unwrap().succeeded(peer);
+            if let Some(s) = ctx.log_budget.lock().unwrap().flush(Instant::now()) {
+                super::log(&s);
+            }
             let _ = stream.set_read_timeout(None);
             Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant })
         }
         Err(f) => {
-            if f.charged() {
-                let d = ctx.backoff.lock().unwrap().failed(peer, Instant::now());
-                super::log(&format!("conn {id}: {peer}: {f} (next attempt from it refused for {} s)", d.as_secs()));
+            let now = Instant::now();
+            let line = if f.charged() {
+                let d = ctx.backoff.lock().unwrap().failed(peer, now);
+                format!("conn {id}: {peer}: {f} (next attempt from it refused for {} s)", d.as_secs())
             } else {
-                super::log(&format!("conn {id}: {peer}: {f}"));
-            }
+                format!("conn {id}: {peer}: {f}")
+            };
+            // Any peer can cause these: bounded per address (and in total) per minute.
+            log_preauth(ctx, peer, &line);
             close_gracefully(&stream);
             Err(f)
         }
@@ -310,13 +454,20 @@ pub fn accept_relay(stream: TcpStream, session_id: &str, ctx: &HostCtx) -> Resul
 type Accepted = (Sealer, Opener, [u8; 32], String, Hello, bool, Option<Grant>);
 
 fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Option<&str>) -> Result<Accepted, Failure> {
-    let until = Instant::now() + ctx.preauth_timeout;
-    let blocked = || ctx.backoff.lock().unwrap().blocked(peer, Instant::now());
+    let start = Instant::now();
+    let until = start + ctx.preauth_timeout;
+    // A LAN viewer sends its first flight at once. Relay sessions get the whole deadline (the
+    // bridge may be up before the viewer is).
+    let first = if relay.is_some() { until } else { start + ctx.preauth_timeout.min(FIRST_FLIGHT_TIMEOUT) };
+    // The inbound rate limiter is for LAN peers only. A relay connection arrives from 127.0.0.1
+    // through the host's own bridge: LAN failures from 127.0.0.1 (any local process) must never
+    // refuse a managed session, which is admitted by its single-use grant instead.
+    let blocked = || if relay.is_some() { None } else { ctx.backoff.lock().unwrap().blocked(peer, Instant::now()) };
     let mut pre = [0u8; CLIENT_PREAMBLE_LEN];
-    read_exact(s, until, &mut pre[..4])?;
+    read_exact(s, first, &mut pre[..4])?;
     if &pre[..4] == MAGIC_V1 {
         let mut rest = [0u8; V1_CLIENT_HS_LEN - 4];
-        read_exact(s, until, &mut rest)?;
+        read_exact(s, first, &mut rest)?;
         if blocked().is_some() {
             return Err(Failure::Refused(ST_RATE_LIMITED));
         }
@@ -326,13 +477,19 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     if &pre[..4] != MAGIC_V2 {
         return Err(err("not a Glide viewer (bad magic)"));
     }
-    read_exact(s, until, &mut pre[4..])?;
-    let msg1 = read_frame(s, until)?;
+    read_exact(s, first, &mut pre[4..])?;
+    let msg1 = read_frame(s, first)?;
     // Admission, before any DH.
-    if let Some(left) = blocked() {
-        super::log(&format!("conn {id}: {peer} is rate-limited ({} s left); refusing", left.as_secs_f32().ceil()));
+    if blocked().is_some() {
+        // Logged by `accept`, within the log budget.
         write_all(s, &host_preamble(VERSION, ST_RATE_LIMITED))?;
         return Err(Failure::Refused(ST_RATE_LIMITED));
+    }
+    // LAN mode turned off (managed mode) after this connection was accepted: answer "paused"
+    // before any DH, like a host that isn't taking connections (not charged).
+    if relay.is_none() && !ctx.lan_allowed() {
+        write_all(s, &host_preamble(VERSION, ST_PAUSED))?;
+        return Err(Failure::Refused(ST_PAUSED));
     }
     let mut hs = match HostHandshake::read_first(ctx.identity.secret(), &pre, &msg1, None, None) {
         Ok(h) => h,
@@ -345,13 +502,15 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     let n_h = hs.nonce;
     // A relay connection never pairs: its msg2 says the window is closed.
     let open = relay.is_none() && ctx.local_pairing_allowed() && ctx.window.is_open(Instant::now());
-    write_all(s, &hs.write_msg2(if open { HOST_FLAG_PAIRING_OPEN } else { 0 }))?;
+    // A low-order ephemeral key in msg1 fails the `ee` DH here: a charged handshake error.
+    let msg2 = hs.write_msg2(if open { HOST_FLAG_PAIRING_OPEN } else { 0 }).map_err(|e| err(format!("handshake: {e}")))?;
+    write_all(s, &msg2)?;
     // EOF here = the viewer has another key pinned for this address (or its pairing gate said no).
     let msg3 = read_frame(s, until).map_err(|e| err(format!("viewer left after msg2 ({e})")))?;
     let (vkey, info) = hs.read_msg3(&msg3).map_err(|e| err(format!("handshake: {e}")))?;
     let est = hs.finish();
-    let mut sealer = Sealer::new(&est.send_key());
-    let mut opener = Opener::new(&est.recv_key());
+    let mut sealer = Sealer::new(est.send_key());
+    let mut opener = Opener::new(est.recv_key());
     let name = display_name(&info.name);
     let fp = fingerprint(&vkey);
     let reject = |sealer: &mut Sealer, code: u8| -> Failure {
@@ -363,7 +522,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     let mut grant = None;
     if let Some(sid) = relay {
         if info.pair_request() {
-            super::log(&format!("conn {id}: managed session {sid}: viewer “{name}” ({fp}) asked to pair; refused"));
+            log_event(ctx, peer, &format!("conn {id}: managed session {sid}: viewer “{name}” ({fp}) asked to pair; refused"));
             return Err(reject(&mut sealer, AUTH_PAIRING_CLOSED));
         }
         match ctx.grants.take(sid, &vkey, Instant::now()) {
@@ -372,39 +531,68 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
                 grant = Some(g);
             }
             Err(e) => {
-                super::log(&format!("conn {id}: managed session {sid}: rejected viewer “{name}” ({fp}): {e}"));
+                log_event(ctx, peer, &format!("conn {id}: managed session {sid}: rejected viewer “{name}” ({fp}): {e}"));
                 return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
             }
         }
     } else if info.pair_request() {
-        match ctx.window.claim(id, Instant::now()) {
-            Claim::Closed => {
-                super::log(&format!("conn {id}: viewer “{name}” ({fp}) at {peer} asked to pair, but pairing isn't open (glide-host --pair)"));
+        let who = format!("“{name}” ({fp}) at {peer}");
+        match ctx.window.claim_as(id, Some(&vkey), &who, Instant::now()) {
+            (Claim::Closed, _) => {
+                log_event(ctx, peer, &format!("conn {id}: viewer “{name}” ({fp}) at {peer} asked to pair, but pairing isn't open (glide-host --pair)"));
                 return Err(reject(&mut sealer, AUTH_PAIRING_CLOSED));
             }
-            Claim::Busy => {
-                super::log(&format!("conn {id}: viewer “{name}” asked to pair while another pairing is in progress"));
+            (Claim::Busy, holder) => {
+                // Always logged (not budgeted): this is the visible sign of a pairing race. Both
+                // devices are named: if both are yours (a second PC), pair them one at a time.
+                let holder = holder.filter(|h| !h.is_empty()).unwrap_or_else(|| "another device".into());
+                super::log(&format!(
+                    "conn {id}: viewer {who} asked to pair while {holder} was pairing; \
+                     pairing stopped for both (possible attack: if you started pairing on only one Mac, \
+                     someone else tried too; if both are yours, pair them one at a time). \
+                     Open pairing again to retry."
+                ));
                 return Err(reject(&mut sealer, AUTH_BUSY));
             }
-            Claim::Granted => {}
+            (Claim::Granted, _) => {}
+            (Claim::Replaced, _) => {
+                // The same viewer key (it retried after a network drop): not a second device.
+                log_event(ctx, peer, &format!("conn {id}: {who} asked to pair again; its earlier attempt ends"));
+            }
         }
         // Frees the pairing slot on every exit from here on (errors, `?`, panics).
         let mut slot = PairingSlotGuard { window: &ctx.window, id, paired: false };
         let code = sas_text(sas_code(&est.handshake_hash, &info.nonce, &n_h));
-        super::log(&format!("conn {id}: pairing with “{name}” ({fp}) at {peer}; code {code}"));
+        // Not the code: the console asks the user to type it, so it must not be shown just above.
+        super::log(&format!("conn {id}: pairing with “{name}” ({fp}) at {peer}; compare the code on both screens"));
         let req = PairRequest {
             code,
             viewer_name: name.clone(),
             viewer_fingerprint: fp.clone(),
             host_fingerprint: ctx.identity.fingerprint(),
             peer: peer.to_string(),
+            // 0 if the slot is already gone (a retry took it): this pairing stops at once anyway.
+            seq: ctx.window.claim_seq(id).unwrap_or(0),
         };
         // The slot guard releases the claim if this (or anything below) fails.
         opener = pairing(s, ctx, id, req, &mut sealer, opener, n_h)?;
         // The organization may have turned pairing off while both sides were confirming.
         if !ctx.local_pairing_allowed() {
             super::log(&format!("conn {id}: pairing with “{name}” turned off by your organization; not paired"));
-            return Err(reject(&mut sealer, AUTH_PAIRING_CLOSED));
+            let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
+            return Err(Failure::PairingStopped); // stopped by the host: not charged (§2.4)
+        }
+        // Cancelled or contested after both users said yes, but before we pinned the key.
+        // `commit` takes the slot and closes the window in one step, so nothing can race in
+        // between the check and the pin; if saving then fails, the window stays closed.
+        if !ctx.window.commit(id) {
+            if ctx.window.was_replaced(id) {
+                log_event(ctx, peer, &format!("conn {id}: “{name}” connected again to pair; this earlier attempt ends"));
+            } else {
+                super::log(&format!("conn {id}: pairing with “{name}” stopped (window closed, or another device asked to pair); not paired"));
+            }
+            let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
+            return Err(Failure::PairingStopped);
         }
         if let Err(e) = ctx.trust.add(&name, &vkey) {
             super::log(&format!("conn {id}: cannot save host.json, so “{name}” is not paired: {e}"));
@@ -416,9 +604,20 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_OK })?;
         paired_now = true;
         hello_until = Instant::now() + ctx.preauth_timeout;
+    } else if !ctx.lan_allowed() {
+        // LAN mode turned off during the handshake: a paired (or unknown) viewer is told busy,
+        // not charged; it is never streamed to.
+        super::log(&format!("conn {id}: “{name}” ({fp}) from {peer}: LAN connections were turned off during the handshake; refused"));
+        let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_BUSY });
+        return Err(Failure::Busy);
     } else if !ctx.trust.is_paired(&vkey) {
-        super::log(&format!("conn {id}: rejected unknown viewer “{name}” ({fp}) from {peer}"));
+        log_event(ctx, peer, &format!("conn {id}: rejected unknown viewer “{name}” ({fp}) from {peer}"));
         return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
+    } else if ctx.slot.managed_busy() {
+        // A managed session was accepted here: it is never replaced by a LAN viewer.
+        super::log(&format!("conn {id}: “{name}” ({fp}) from {peer} answered busy: a managed session is running"));
+        let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_BUSY });
+        return Err(Failure::Busy);
     }
     let pt = read_record(s, &mut opener, hello_until).map_err(|e| err(format!("waiting for ClientHello: {e}")))?;
     match ClientMsg::decode(&pt) {
@@ -440,7 +639,9 @@ struct PairingSlotGuard<'a> {
 
 impl Drop for PairingSlotGuard<'_> {
     fn drop(&mut self) {
-        self.window.release(self.id, self.paired);
+        if self.window.release(self.id, self.paired) {
+            super::log(&format!("pairing: {} failed or declined pairings; pairing closed until Pair New Mac… opens it again", super::trust::MAX_FAILED_PAIRINGS));
+        }
     }
 }
 
@@ -496,7 +697,17 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
         if !ctx.local_pairing_allowed() {
             super::log(&format!("conn {id}: pairing turned off by your organization; cancelled"));
             let _ = send(s, sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
-            break Err(Failure::Rejected(AUTH_PAIRING_CLOSED));
+            break Err(Failure::PairingStopped); // stopped by the host: not charged (§2.4)
+        }
+        // The window was closed ("Stop pairing", tray, console) or another device asked to pair.
+        if !ctx.window.holds(id) {
+            if ctx.window.was_replaced(id) {
+                super::log(&format!("conn {id}: the same viewer connected again to pair; this earlier attempt ends"));
+            } else {
+                super::log(&format!("conn {id}: pairing stopped (window closed, or another device asked to pair)"));
+            }
+            let _ = send(s, sealer, &HostMsg::AuthResult { code: AUTH_PAIRING_CLOSED });
+            break Err(Failure::PairingStopped);
         }
         let left = until.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left.min(POLICY_POLL)) {
@@ -522,35 +733,180 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
     result.and_then(|()| opener.ok_or_else(|| err("internal: no opener")))
 }
 
+/// Handshakes in progress, in total and per `backoff_key`.
+#[derive(Default)]
+struct Slots {
+    total: usize,
+    per_key: std::collections::HashMap<IpAddr, usize>,
+}
+
+/// One of the `MAX_PREAUTH_CONNECTIONS` handshake slots (at most `MAX_PREAUTH_PER_ADDRESS` per
+/// address); given back when dropped (also on unwind).
+struct PreauthSlot {
+    slots: Arc<Mutex<Slots>>,
+    key: IpAddr,
+}
+
+impl PreauthSlot {
+    fn take(slots: &Arc<Mutex<Slots>>, peer: IpAddr) -> Result<PreauthSlot, &'static str> {
+        let key = backoff_key(peer);
+        let mut g = slots.lock().unwrap_or_else(|e| e.into_inner());
+        if g.total >= MAX_PREAUTH_CONNECTIONS {
+            return Err("too many handshakes in progress");
+        }
+        let n = g.per_key.entry(key).or_insert(0);
+        if *n >= MAX_PREAUTH_PER_ADDRESS {
+            return Err("too many handshakes from this address");
+        }
+        *n += 1;
+        g.total += 1;
+        Ok(PreauthSlot { slots: slots.clone(), key })
+    }
+}
+
+impl Drop for PreauthSlot {
+    fn drop(&mut self) {
+        let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        g.total -= 1;
+        if let Some(n) = g.per_key.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                g.per_key.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Gives a refusal thread back to `MAX_REFUSING` when dropped.
+struct RefusingGuard(Arc<AtomicUsize>);
+
+impl Drop for RefusingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Logs a line about an unauthenticated peer within the routine-connection budget.
+fn log_preauth(ctx: &HostCtx, peer: IpAddr, line: &str) {
+    let (log_it, summary) = ctx.log_budget.lock().unwrap().admit(peer, Instant::now());
+    if let Some(s) = summary {
+        super::log(&s);
+    }
+    if log_it {
+        super::log(line);
+    }
+}
+
+/// Logs a security event before authentication (unknown viewer, pair request) within its own
+/// budget (§2.5).
+fn log_event(ctx: &HostCtx, peer: IpAddr, line: &str) {
+    let (log_it, summary) = ctx.event_budget.lock().unwrap().admit(peer, Instant::now());
+    if let Some(s) = summary {
+        super::log(&s);
+    }
+    if log_it {
+        super::log(line);
+    }
+}
+
 /// Accept loop: one thread per connection (at most `MAX_PREAUTH_CONNECTIONS` handshakes at a
-/// time); each authenticated viewer goes to `on_authed` on its connection's thread.
+/// time, `MAX_PREAUTH_PER_ADDRESS` per address); each authenticated viewer goes to `on_authed` on
+/// its connection's thread. A rate-limited address is answered status 3 without taking a slot.
 pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Authed) + Send + Sync>) -> std::io::Result<()> {
-    let active = Arc::new(AtomicUsize::new(0));
+    serve_until(listener, ctx, on_authed, None)
+}
+
+/// How often a `serve_until` listener with a stop flag looks at it while no connection comes.
+pub const LISTENER_POLL: Duration = Duration::from_millis(200);
+
+/// `serve`, until `stop` is set (then it returns and the listener closes). With a stop flag the
+/// listener polls (non-blocking accept, every `LISTENER_POLL`): a listener bound to an address
+/// that went away (a Tailscale IP that changed) can't be woken by connecting to it, and on Windows
+/// closing a socket from another thread doesn't wake a blocked accept() either.
+pub fn serve_until(
+    listener: TcpListener,
+    ctx: Arc<HostCtx>,
+    on_authed: Arc<dyn Fn(Authed) + Send + Sync>,
+    stop: Option<Arc<AtomicBool>>,
+) -> std::io::Result<()> {
+    let slots = Arc::new(Mutex::new(Slots::default()));
+    let refusing = Arc::new(AtomicUsize::new(0));
+    let mut errors = AcceptErrors::default();
+    let stopped = || stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst));
+    if stop.is_some() {
+        listener.set_nonblocking(true)?;
+    }
     loop {
+        if stopped() {
+            return Ok(());
+        }
         let (stream, addr) = match listener.accept() {
-            Ok(x) => x,
+            Ok(x) => {
+                errors.ok();
+                // An accepted socket inherits the listener's non-blocking mode on Windows. If it
+                // can't be made blocking, drop that one connection, not the listener.
+                if stop.is_some() {
+                    if let Err(e) = x.0.set_nonblocking(false) {
+                        super::log(&format!("{}: cannot use the connection ({e}); closing it", x.1));
+                        continue;
+                    }
+                }
+                x
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(LISTENER_POLL);
+                continue;
+            }
             Err(e) => {
-                super::log(&format!("accept failed: {e}"));
-                thread::sleep(Duration::from_millis(100));
+                let (line, pause) = errors.failed(&e.to_string(), Instant::now());
+                if let Some(line) = line {
+                    super::log(&line);
+                }
+                thread::sleep(pause);
                 continue;
             }
         };
+        if stopped() {
+            drop(stream);
+            return Ok(());
+        }
         if !ctx.lan_allowed() {
             // LAN mode turned off (managed mode): stop listening. The caller woke us up.
             drop(stream);
             super::log("LAN connections are turned off by your organization; not listening");
             return Ok(());
         }
-        if active.load(Ordering::SeqCst) >= MAX_PREAUTH_CONNECTIONS {
-            super::log(&format!("{}: too many handshakes in progress; closing", addr.ip()));
-            drop(stream);
+        let peer = canonical(addr.ip());
+        if let Some(d) = ctx.backoff.lock().unwrap().blocked(peer, Instant::now()) {
+            // Before any slot: a rate-limited address must not hold handshakes open (§2.5).
+            log_preauth(&ctx, peer, &format!("{peer}: rate-limited for {} more s; refused", d.as_secs_f32().ceil() as u64));
+            if refusing.fetch_add(1, Ordering::SeqCst) < MAX_REFUSING {
+                let guard = RefusingGuard(refusing.clone());
+                thread::spawn(move || {
+                    let _guard = guard;
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    let _ = (&stream).write_all(&host_preamble(VERSION, ST_RATE_LIMITED));
+                    close_gracefully(&stream);
+                });
+            } else {
+                refusing.fetch_sub(1, Ordering::SeqCst);
+                drop(stream);
+            }
             continue;
         }
-        active.fetch_add(1, Ordering::SeqCst);
-        let (ctx, on_authed, active) = (ctx.clone(), on_authed.clone(), active.clone());
+        let slot = match PreauthSlot::take(&slots, peer) {
+            Ok(s) => s,
+            Err(why) => {
+                log_preauth(&ctx, peer, &format!("{peer}: {why}; closing"));
+                drop(stream);
+                continue;
+            }
+        };
+        let (ctx, on_authed) = (ctx.clone(), on_authed.clone());
         thread::spawn(move || {
-            let r = accept(stream, addr.ip(), &ctx);
-            active.fetch_sub(1, Ordering::SeqCst);
+            let r = accept(stream, peer, &ctx);
+            // Released on every exit, a panic included (else 16 bad peers would block the listener).
+            drop(slot);
             if let Ok(a) = r {
                 super::log(&format!(
                     "conn {}: “{}” ({}) authenticated from {} (caps {:#x}, view {}x{}, mode {}, fps {})",
@@ -570,10 +926,86 @@ pub fn serve(listener: TcpListener, ctx: Arc<HostCtx>, on_authed: Arc<dyn Fn(Aut
     }
 }
 
+/// A listener whose accept() keeps failing (out of handles, a network stack in trouble): log the
+/// first error, then at most one line per `LOG_EVERY` with how many were not logged, and pause
+/// longer after each consecutive failure (100 ms doubling to 2 s) instead of spinning.
+#[derive(Default)]
+struct AcceptErrors {
+    consecutive: u32,
+    last_logged: Option<Instant>,
+    unlogged: u32,
+}
+
+impl AcceptErrors {
+    const LOG_EVERY: Duration = Duration::from_secs(30);
+
+    fn ok(&mut self) {
+        self.consecutive = 0;
+    }
+
+    /// The line to log now (if any) and how long to pause before the next accept.
+    fn failed(&mut self, err: &str, now: Instant) -> (Option<String>, Duration) {
+        self.consecutive = self.consecutive.saturating_add(1);
+        let pause = Duration::from_millis(100 << self.consecutive.saturating_sub(1).min(5)).min(Duration::from_secs(2));
+        let due = self.last_logged.is_none_or(|t| now.duration_since(t) >= Self::LOG_EVERY);
+        if !due {
+            self.unlogged += 1;
+            return (None, pause);
+        }
+        self.last_logged = Some(now);
+        let more = std::mem::take(&mut self.unlogged);
+        let line = if more > 0 { format!("accept failed: {err} ({more} more since the last report)") } else { format!("accept failed: {err}") };
+        (Some(line), pause)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::trust::HostConfig;
+
+    #[test]
+    fn a_polling_listener_stops_on_its_flag_without_a_connection() {
+        // Nothing ever connects (as when its address went away): the stop flag alone ends it.
+        let (c, _) = ctx(Some(true));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let h = thread::spawn(move || serve_until(l, c, Arc::new(|_| {}), Some(s2)));
+        thread::sleep(LISTENER_POLL);
+        stop.store(true, Ordering::SeqCst);
+        let t = Instant::now();
+        while !h.is_finished() && t.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(h.is_finished(), "serve_until didn't return");
+        assert!(h.join().unwrap().is_ok());
+        // The listener was closed: its port is free again.
+        assert!(TcpListener::bind(addr).is_ok());
+    }
+
+    #[test]
+    fn accept_errors_are_rate_limited_and_back_off() {
+        let mut e = AcceptErrors::default();
+        let t0 = Instant::now();
+        let (line, pause) = e.failed("boom", t0);
+        assert_eq!(line.as_deref(), Some("accept failed: boom"));
+        assert_eq!(pause, Duration::from_millis(100));
+        // A persistent error: no more lines for 30 s, and the pause grows to 2 s.
+        let mut pauses = Vec::new();
+        for i in 1..100u64 {
+            let (line, pause) = e.failed("boom", t0 + Duration::from_millis(100 * i));
+            assert!(line.is_none());
+            pauses.push(pause.as_millis());
+        }
+        assert_eq!(pauses[..6], [200, 400, 800, 1600, 2000, 2000]);
+        let (line, _) = e.failed("boom", t0 + AcceptErrors::LOG_EVERY);
+        assert_eq!(line.as_deref(), Some("accept failed: boom (99 more since the last report)"));
+        // A successful accept resets the pause (not the log budget).
+        e.ok();
+        assert_eq!(e.failed("boom", t0 + AcceptErrors::LOG_EVERY + Duration::from_secs(1)), (None, Duration::from_millis(100)));
+    }
     use crate::net::tests::{auth as viewer_auth, hello, TestUi};
     use crate::net::{ConnectError, Connection};
 
@@ -594,6 +1026,15 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
             self.answer.unwrap()
+        }
+    }
+
+    /// Waits (generously) until the pairing prompt is up: the pairing is then pending for sure.
+    fn until_prompted(s: &Script) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while s.asked.lock().unwrap().is_empty() {
+            assert!(Instant::now() < end, "the pairing never reached the prompt");
+            thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -716,7 +1157,7 @@ mod tests {
         v.read_msg2(&m2, ver).unwrap();
         s.write_all(&v.write_msg3(VIEWER_FLAG_PAIR_REQUEST)).unwrap();
         let est = v.finish();
-        let mut o = Opener::new(&est.recv_key());
+        let mut o = Opener::new(est.recv_key());
         let pt = o.read_record(&mut s, &mut Vec::new()).ok()?;
         let _ = h.join();
         match HostMsg::decode(pt).ok()? {
@@ -731,6 +1172,86 @@ mod tests {
         ctx.open_pairing(Duration::from_secs(120));
         assert_eq!(ctx.window.claim(999, Instant::now()), Claim::Granted);
         assert_eq!(raw_pair_attempt(&ctx, Identity::generate()), Some(AUTH_BUSY));
+        // Two devices at once: the window closes and the pairing in progress loses its slot;
+        // the second device isn't charged (it may well be the real viewer).
+        assert!(!ctx.window.is_open(Instant::now()) && !ctx.window.holds(999));
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
+    }
+
+    /// End to end: a second device asks while the first is waiting for the PC user. The second
+    /// gets AuthResult 5, the first AuthResult 2; neither is charged, nothing is pinned.
+    #[test]
+    fn contention_stops_the_first_pairing_with_auth_result_2() {
+        let (ctx, script) = ctx(None); // the PC user never answers
+        ctx.open_pairing(Duration::from_secs(120));
+        let first = Identity::generate();
+        let (c1, f1) = (ctx.clone(), first.clone());
+        let t1 = thread::spawn(move || run(&c1, &viewer_auth(&f1, None, TestUi::new(true))));
+        let t = Instant::now();
+        while script.asked.lock().unwrap().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(5), "first pairing never reached the prompt");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(raw_pair_attempt(&ctx, Identity::generate()), Some(AUTH_BUSY));
+        let (r, out) = t1.join().unwrap();
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_PAIRING_CLOSED))), "{:?}", r.err());
+        assert_eq!(out.err(), Some(Failure::PairingStopped));
+        assert!(!ctx.trust.is_paired(&first.public()));
+        assert!(!ctx.window.is_open(Instant::now()));
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
+    }
+
+    /// The same viewer asks to pair again while its earlier connection still holds the slot (it
+    /// retried after a silent network drop): the new connection takes over; the stale one ends
+    /// with AuthResult 2, uncharged; the window stays open, with no contention warning.
+    #[test]
+    fn the_same_viewer_retrying_replaces_its_stale_pairing() {
+        let (ctx, script) = ctx(None); // the PC user never answers
+        ctx.open_pairing(Duration::from_secs(120));
+        let viewer = Identity::generate();
+        let wait_asked = |n: usize| {
+            let t = Instant::now();
+            while script.asked.lock().unwrap().len() < n {
+                assert!(t.elapsed() < Duration::from_secs(5), "pairing {n} never reached the prompt");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let (c1, v1) = (ctx.clone(), viewer.clone());
+        let stale = thread::spawn(move || run(&c1, &viewer_auth(&v1, None, TestUi::new(true))));
+        wait_asked(1);
+        let (c2, v2) = (ctx.clone(), viewer.clone());
+        let retry = thread::spawn(move || run(&c2, &viewer_auth(&v2, None, TestUi::new(true))));
+        let (r, out) = stale.join().unwrap();
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_PAIRING_CLOSED))), "{:?}", r.err());
+        assert_eq!(out.err(), Some(Failure::PairingStopped));
+        wait_asked(2);
+        assert!(ctx.window.is_open(Instant::now()), "not contention: the window stays open");
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
+        // A different device would still contest the retry.
+        assert_eq!(raw_pair_attempt(&ctx, Identity::generate()), Some(AUTH_BUSY));
+        let (r, _) = retry.join().unwrap();
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_PAIRING_CLOSED))), "{:?}", r.err());
+    }
+
+    /// "Stop Pairing" while both users are still deciding: the viewer gets AuthResult 2 and is
+    /// not charged, nothing is pinned, the dialog closes.
+    #[test]
+    fn closing_the_window_stops_a_pairing_in_progress() {
+        let (ctx, script) = ctx(None); // the PC user never answers
+        ctx.open_pairing(Duration::from_secs(120));
+        let (c2, s2) = (ctx.clone(), script.clone());
+        let closer = thread::spawn(move || {
+            until_prompted(&s2);
+            c2.close_pairing();
+        });
+        let viewer = Identity::generate();
+        let (r, out) = run(&ctx, &viewer_auth(&viewer, None, TestUi::new(true)));
+        closer.join().unwrap();
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_PAIRING_CLOSED))), "{:?}", r.err());
+        assert_eq!(out.err(), Some(Failure::PairingStopped));
+        assert!(!ctx.trust.is_paired(&viewer.public()));
+        assert_eq!(script.asked.lock().unwrap().len(), 1);
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
     }
 
     #[test]
@@ -746,8 +1267,9 @@ mod tests {
         assert!(ctx.window.is_open(Instant::now()), "a failed pairing leaves the window open");
     }
 
-    /// host.json can't be saved: the viewer is told no, and the pairing slot is freed (the next
-    /// pairing attempt is not answered with AUTH_BUSY).
+    /// host.json can't be saved: the viewer is told no, the pairing slot is freed and the window
+    /// stays closed (the commit closed it before the save); re-opening it lets the next attempt
+    /// reach the PC prompt again, not AUTH_BUSY.
     #[test]
     fn save_failure_frees_the_pairing_slot() {
         let blocker = std::env::temp_dir().join(format!("glide-host-savefail-{}-{:?}", std::process::id(), thread::current().id()));
@@ -760,6 +1282,9 @@ mod tests {
         let (r, out) = run(&ctx, &viewer_auth(&viewer, None, TestUi::new(true)));
         assert!(r.is_err());
         assert_eq!(out.err(), Some(Failure::Rejected(AUTH_DECLINED)));
+        assert!(!ctx.window.is_open(Instant::now()), "the commit closed the window; a failed save doesn't re-open it");
+        assert_eq!(ctx.window.claim(12345, Instant::now()), Claim::Closed);
+        ctx.open_pairing(Duration::from_secs(120));
         assert_eq!(ctx.window.claim(12345, Instant::now()), Claim::Granted, "the pairing slot stayed held");
         ctx.window.release(12345, false);
         // A second attempt (past the failure backoff) reaches the PC prompt again, not AUTH_BUSY.
@@ -795,19 +1320,300 @@ mod tests {
     }
 
     #[test]
-    fn org_turning_pairing_off_cancels_a_pending_pairing() {
-        let (ctx, _) = ctx(None); // the PC user never answers
-        ctx.open_pairing(Duration::from_secs(120));
+    fn preauth_log_budget() {
+        let t0 = Instant::now();
+        let (a, b) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
+        let mut lb = LogBudget::new(Duration::from_secs(60), 3, 5);
+        let logged = (0..10).filter(|_| lb.admit(a, t0).0).count();
+        assert_eq!(logged, 3, "per address");
+        assert_eq!((0..10).filter(|_| lb.admit(b, t0).0).count(), 2, "total");
+        assert_eq!(lb.flush(t0 + Duration::from_secs(59)), None, "window not over");
+        // The next line after the window carries the summary, and a fresh budget.
+        let (ok, summary) = lb.admit(b, t0 + Duration::from_secs(60));
+        assert!(ok);
+        assert_eq!(summary.as_deref(), Some("15 more log lines about unauthenticated connections suppressed (60 s window): 8 from 10.0.0.2, 7 from 10.0.0.1"));
+        assert_eq!(lb.flush(t0 + Duration::from_secs(200)), None, "nothing suppressed: no summary");
+        // Tracking is bounded; the rest is lumped together.
+        let mut lb = LogBudget::new(Duration::from_secs(60), 0, 0);
+        for i in 0..100u8 {
+            lb.admit(IpAddr::from([10, 1, 0, i]), t0);
+        }
+        assert!(lb.logged.is_empty(), "refused lines don't create entries");
+        let s = lb.flush(t0 + Duration::from_secs(60)).unwrap();
+        assert!(s.starts_with("100 more") && s.ends_with("96 from other addresses"), "{s}");
+        // With the total spent, new addresses don't grow the per-address map.
+        let mut lb = LogBudget::new(Duration::from_secs(60), 6, 2);
+        for i in 0..1000u16 {
+            lb.admit(IpAddr::from([0xfd00, 0, 0, 0, 0, 0, 0, i]), t0);
+        }
+        assert_eq!(lb.logged.len(), 2);
+        assert!(lb.suppressed.len() <= 64);
+        // The security-event budget is separate and says what it counted.
+        let (ctx, _) = ctx(Some(true));
+        let p = IpAddr::from([10, 2, 0, 1]);
+        for _ in 0..40 {
+            ctx.log_budget.lock().unwrap().admit(p, t0);
+        }
+        let mut ev = ctx.event_budget.lock().unwrap();
+        assert!(ev.admit(p, t0).0, "routine lines don't spend the event budget");
+        for _ in 0..10 {
+            ev.admit(p, t0);
+        }
+        let s = ev.flush(t0 + Duration::from_secs(60)).unwrap();
+        assert!(s.starts_with("5 more unknown-viewer and pairing-request log lines suppressed"), "{s}");
+    }
+
+    /// Sends ClientPreamble + msg1 with ephemeral `e` and reads until the host closes.
+    fn low_order_attempt(addr: std::net::SocketAddr, e: &[u8; 32]) -> Vec<u8> {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(&[crate::handshake::client_preamble().to_vec(), crate::handshake::frame(e)].concat()).unwrap();
+        let mut got = Vec::new();
+        let _ = c.read_to_end(&mut got);
+        got
+    }
+
+    #[test]
+    fn low_order_ephemeral_is_a_charged_error() {
+        for (i, e) in crate::handshake::low_order_points().iter().enumerate() {
+            let (ctx, _) = ctx(Some(true));
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let c2 = ctx.clone();
+            let h = thread::spawn(move || {
+                let (s, peer) = l.accept().unwrap();
+                accept(s, peer.ip(), &c2).err()
+            });
+            assert!(low_order_attempt(addr, e).is_empty(), "point {i}: no msg2");
+            let f = h.join().expect("accept must not panic").expect("must fail");
+            assert!(matches!(&f, Failure::Error(m) if m.contains("invalid public key")), "point {i}: {f}");
+            assert!(f.charged());
+            assert!(ctx.backoff.lock().unwrap().blocked(IpAddr::from([127, 0, 0, 1]), Instant::now()).is_some(), "point {i}: charged");
+        }
+    }
+
+    #[test]
+    fn low_order_ephemerals_never_use_up_the_preauth_slots() {
+        let (ctx, _) = ctx(Some(true));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
         let c2 = ctx.clone();
+        thread::spawn(move || serve(l, c2, Arc::new(|_| {})));
+        let points = crate::handshake::low_order_points();
+        for i in 0..MAX_PREAUTH_CONNECTIONS + 4 {
+            // Forget the charge so every attempt reaches the DH (the rate limiter isn't under test).
+            *ctx.backoff.lock().unwrap() = Backoff::default();
+            low_order_attempt(addr, &points[i % points.len()]);
+        }
+        *ctx.backoff.lock().unwrap() = Backoff::default();
+        // An honest viewer still gets msg2 (a leaked slot would close it at once: "too many handshakes").
+        let viewer = Identity::generate();
+        // A slot is given back just after its close: retry (refused attempts take no slot) until a
+        // generous deadline.
+        let end = Instant::now() + Duration::from_secs(30);
+        let ok = loop {
+            *ctx.backoff.lock().unwrap() = Backoff::default();
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut v = crate::handshake::ViewerHandshake::new(viewer.secret(), "t", None, None);
+            let _ = c.write_all(&v.first_flight());
+            let mut b = [0u8; crate::handshake::HOST_PREAMBLE_LEN];
+            if c.read_exact(&mut b).is_ok() && b == crate::handshake::host_preamble(VERSION, ST_OK) {
+                break true;
+            }
+            if Instant::now() >= end {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(ok, "listener blocked after low-order handshakes");
+    }
+
+    /// Opens a connection to `addr` and reads the HostPreamble it gets within `wait`, if any.
+    fn preamble_within(c: &mut TcpStream, wait: Duration) -> Option<[u8; crate::handshake::HOST_PREAMBLE_LEN]> {
+        c.set_read_timeout(Some(wait)).unwrap();
+        let mut b = [0u8; crate::handshake::HOST_PREAMBLE_LEN];
+        c.read_exact(&mut b).ok().map(|_| b)
+    }
+
+    fn honest_viewer_gets_msg2(addr: std::net::SocketAddr) -> bool {
+        let viewer = Identity::generate();
+        let mut c = TcpStream::connect(addr).unwrap();
+        let mut v = crate::handshake::ViewerHandshake::new(viewer.secret(), "t", None, None);
+        c.write_all(&v.first_flight()).unwrap();
+        preamble_within(&mut c, Duration::from_secs(10)) == Some(crate::handshake::host_preamble(VERSION, ST_OK))
+    }
+
+    /// Like `honest_viewer_gets_msg2`, retried (with the backoff forgotten) until slots given back
+    /// on another thread are free again, within a generous deadline.
+    fn honest_viewer_eventually_gets_msg2(addr: std::net::SocketAddr, ctx: &HostCtx) -> bool {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            *ctx.backoff.lock().unwrap() = Backoff::default();
+            if honest_viewer_gets_msg2(addr) {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn rate_limited_address_is_refused_without_taking_slots() {
+        let (ctx, _) = ctx(Some(true));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let c2 = ctx.clone();
+        thread::spawn(move || serve(l, c2, Arc::new(|_| {})));
+        let local = IpAddr::from([127, 0, 0, 1]);
+        for _ in 0..6 {
+            ctx.backoff.lock().unwrap().failed(local, Instant::now()); // blocked for 32 s
+        }
+        // Silent connections from the blocked address, all held open: each is answered status 3
+        // at once (it doesn't wait for the first flight; past MAX_REFUSING it is just closed) and
+        // none holds a handshake slot. Each one's answer or close is awaited before the block
+        // ends: one still unaccepted then would be served unblocked and take one of the
+        // address's slots.
+        let mut held = vec![];
+        for i in 0..MAX_PREAUTH_CONNECTIONS + 4 {
+            let mut c = TcpStream::connect(addr).unwrap();
+            if i < 8 {
+                // Status 3 at all proves it didn't take a slot (a slot waits for the first flight,
+                // which never comes, and then closes without a preamble); "promptly" = well before
+                // that first-flight deadline.
+                let t = Instant::now();
+                assert_eq!(preamble_within(&mut c, Duration::from_secs(10)), Some(host_preamble(VERSION, ST_RATE_LIMITED)), "conn {i}");
+                assert!(t.elapsed() < FIRST_FLIGHT_TIMEOUT, "conn {i}: answered promptly ({:?})", t.elapsed());
+            } else {
+                c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut b = [0u8; crate::handshake::HOST_PREAMBLE_LEN];
+                let r = c.read(&mut b);
+                let timed_out = matches!(&r, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+                assert!(!timed_out, "conn {i}: neither answered nor closed");
+                if let Ok(n) = r {
+                    assert!(n == 0 || b[..n] == host_preamble(VERSION, ST_RATE_LIMITED)[..n], "conn {i}: only status 3 or a close");
+                }
+            }
+            held.push(c);
+        }
+        // The block ends: the next viewer from that address gets msg2 while all of those are open.
+        *ctx.backoff.lock().unwrap() = Backoff::default();
+        assert!(honest_viewer_gets_msg2(addr), "blocked connections must not hold slots");
+        drop(held);
+    }
+
+    #[test]
+    fn one_address_holds_at_most_four_slots() {
+        let (ctx, _) = ctx(Some(true));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let c2 = ctx.clone();
+        thread::spawn(move || serve(l, c2, Arc::new(|_| {})));
+        // The accept loop takes slots in connection order, on its own thread: by the time it gets
+        // to the fifth connection the four before it hold their slots (no sleep needed).
+        let held: Vec<TcpStream> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        // The fifth is refused a slot: closed without a HostPreamble even though it sends a valid
+        // first flight (with a slot it would get the preamble and msg2). No timing involved.
+        let mut c = TcpStream::connect(addr).unwrap();
+        let viewer = Identity::generate();
+        let mut v = crate::handshake::ViewerHandshake::new(viewer.secret(), "t", None, None);
+        let _ = c.write_all(&v.first_flight()); // may already be closed
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut got = vec![];
+        let r = c.read_to_end(&mut got);
+        assert!(got.is_empty(), "the fifth connection got {} bytes: it held a slot", got.len());
+        assert!(r.is_ok() || r.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::TimedOut), "{r:?}");
+        drop(held);
+        // Their slots come back once those connections end.
+        assert!(honest_viewer_eventually_gets_msg2(addr, &ctx));
+    }
+
+    /// Link-local IPv6 shares fe80::/64 across the whole LAN, so its handshake slots are per
+    /// address, not per /64: one device holding its four slots doesn't shut out a neighbour.
+    #[test]
+    fn preauth_slots_link_local_per_address() {
+        let slots = Arc::new(Mutex::new(Slots::default()));
+        let a: IpAddr = "fe80::1".parse().unwrap();
+        let held: Vec<PreauthSlot> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| PreauthSlot::take(&slots, a).unwrap()).collect();
+        assert!(PreauthSlot::take(&slots, a).is_err());
+        let neighbour = PreauthSlot::take(&slots, "fe80::2".parse().unwrap());
+        assert!(neighbour.is_ok(), "a neighbour on the link still gets a slot");
+        drop((held, neighbour));
+        assert_eq!(slots.lock().unwrap().total, 0);
+    }
+
+    #[test]
+    fn preauth_slots_total_and_per_address() {
+        let slots = Arc::new(Mutex::new(Slots::default()));
+        let a = IpAddr::from([10, 0, 0, 1]);
+        let mut held: Vec<PreauthSlot> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| PreauthSlot::take(&slots, a).unwrap()).collect();
+        assert_eq!(PreauthSlot::take(&slots, a).err(), Some("too many handshakes from this address"));
+        // IPv4-mapped is the same address; an IPv6 /64 is one address.
+        let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        assert!(PreauthSlot::take(&slots, mapped).is_err());
+        let v6: Vec<IpAddr> = ["2001:db8::1", "2001:db8::2:3", "2001:db8::ffff", "2001:db8::4", "2001:db8::5"].iter().map(|s| s.parse().unwrap()).collect();
+        for ip in &v6[..4] {
+            held.push(PreauthSlot::take(&slots, *ip).unwrap());
+        }
+        assert!(PreauthSlot::take(&slots, v6[4]).is_err(), "one /64");
+        // Tailscale IPv6 (fd7a:115c:a1e0::/48): every tailnet node is in one /64, so slots are per
+        // address there (one busy node can't take its peers' slots).
+        let ts: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        for _ in 0..MAX_PREAUTH_PER_ADDRESS {
+            held.push(PreauthSlot::take(&slots, ts).unwrap());
+        }
+        assert!(PreauthSlot::take(&slots, ts).is_err());
+        held.push(PreauthSlot::take(&slots, "fd7a:115c:a1e0::2".parse().unwrap()).expect("another tailnet node"));
+        // Fill the rest from distinct addresses.
+        let mut i = 2u8;
+        while held.len() < MAX_PREAUTH_CONNECTIONS {
+            held.push(PreauthSlot::take(&slots, IpAddr::from([10, 0, 0, i])).unwrap());
+            i += 1;
+        }
+        assert_eq!(PreauthSlot::take(&slots, IpAddr::from([10, 0, 1, 1])).err(), Some("too many handshakes in progress"));
+        held.pop();
+        assert!(PreauthSlot::take(&slots, IpAddr::from([10, 0, 1, 1])).is_ok());
+        held.clear();
+        let g = slots.lock().unwrap();
+        assert_eq!(g.total, 0);
+        assert!(g.per_key.is_empty(), "no entries left behind");
+    }
+
+    #[test]
+    fn silent_peer_gives_its_slot_back_after_the_first_flight_deadline() {
+        let (ctx, _) = ctx(Some(true));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let c2 = ctx.clone();
+        let h = thread::spawn(move || {
+            let (s, p) = l.accept().unwrap();
+            accept(s, p.ip(), &c2).err().unwrap()
+        });
+        let _c = TcpStream::connect(addr).unwrap();
+        let t = Instant::now();
+        let f = h.join().unwrap();
+        assert!(matches!(f, Failure::Error(_)), "{f:?}");
+        let e = t.elapsed();
+        assert!(e >= FIRST_FLIGHT_TIMEOUT - Duration::from_millis(100) && e < PREAUTH_TIMEOUT - Duration::from_millis(500), "{e:?}");
+    }
+
+    #[test]
+    fn org_turning_pairing_off_cancels_a_pending_pairing() {
+        let (ctx, script) = ctx(None); // the PC user never answers
+        ctx.open_pairing(Duration::from_secs(120));
+        let (c2, s2) = (ctx.clone(), script.clone());
         let t = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
+            until_prompted(&s2);
             c2.set_policy(true, false);
         });
         let viewer = Identity::generate();
         let (r, out) = run(&ctx, &viewer_auth(&viewer, None, TestUi::new(true)));
         t.join().unwrap();
         assert!(r.is_err());
-        assert_eq!(out.err(), Some(Failure::Rejected(AUTH_PAIRING_CLOSED)));
+        assert_eq!(out.err(), Some(Failure::PairingStopped), "a host-stopped pairing isn't charged");
+        assert!(!Failure::PairingStopped.charged());
         assert!(!ctx.trust.is_paired(&viewer.public()), "no trust after the org turned pairing off");
     }
 
@@ -889,15 +1695,15 @@ mod tests {
                 Some(n_h),
             )
             .unwrap();
-            let f2 = h.write_msg2(s["host_flags"].as_u64().unwrap() as u8);
+            let f2 = h.write_msg2(s["host_flags"].as_u64().unwrap() as u8).unwrap();
             assert_eq!(hex(&f2), flights[1]["bytes"].as_str().unwrap());
             let f3 = unhex(flights[2]["bytes"].as_str().unwrap());
             let n = u16::from_le_bytes([f3[0], f3[1]]) as usize;
             let (_, info) = h.read_msg3(&f3[2..2 + n]).unwrap();
             assert_eq!(info.name, g("viewer_name"));
             let est = h.finish();
-            assert_eq!(hex(&est.send_key()), g("s2c_key"));
-            let mut sealer = Sealer::new(&est.send_key());
+            assert_eq!(hex(est.send_key()), g("s2c_key"));
+            let mut sealer = Sealer::new(est.send_key());
             // Host records in order: what our encoders produce for the decoded plaintexts.
             for r in s["records"].as_array().unwrap().iter().filter(|r| r["dir"] == "s2c") {
                 let pt = unhex(r["plaintext"].as_str().unwrap());
@@ -977,6 +1783,67 @@ mod tests {
         assert_eq!(out.err(), Some(Failure::Rejected(AUTH_UNKNOWN_VIEWER)));
         // Relay failures are not charged to the inbound rate limiter.
         assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none());
+    }
+
+    /// Relay sessions have their own admission (the single-use grant): LAN failures charged to
+    /// 127.0.0.1 by any local process never refuse a managed session, and the relay never
+    /// clears or adds to the LAN limiter.
+    #[test]
+    fn relay_sessions_ignore_the_lan_rate_limiter() {
+        let (ctx, _) = ctx(Some(true));
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..5 {
+            ctx.backoff.lock().unwrap().failed(local, Instant::now());
+        }
+        assert!(ctx.backoff.lock().unwrap().blocked(local, Instant::now()).is_some());
+        let viewer = Identity::generate();
+        ctx.grants.insert(grant_for("ses_rl", viewer.public()), Instant::now());
+        let mut a = viewer_auth(&viewer, Some(ctx.identity.public()), TestUi::new(true));
+        a.target = crate::cloud::relay_target("ses_rl");
+        let (r, out) = run_relay(&ctx, "ses_rl", &a);
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert!(out.unwrap().is_some(), "admitted by grant despite the LAN backoff on 127.0.0.1");
+        // The LAN limiter is untouched: a LAN viewer from 127.0.0.1 is still refused.
+        assert!(ctx.backoff.lock().unwrap().blocked(local, Instant::now()).is_some());
+        let lan = Identity::generate();
+        ctx.trust.add("lan", &lan.public()).unwrap();
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(r.is_err());
+        assert_eq!(out.err(), Some(Failure::Refused(ST_RATE_LIMITED)));
+    }
+
+    /// LAN mode turned off after the listener accepted a connection: the handshake is answered
+    /// "paused" before any DH, never authenticated, and not charged.
+    #[test]
+    fn lan_off_refuses_in_flight_lan_handshakes() {
+        let (ctx, _) = ctx(Some(true));
+        let lan = Identity::generate();
+        ctx.trust.add("lan", &lan.public()).unwrap();
+        ctx.set_policy(false, false);
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(r.is_err());
+        assert_eq!(out.err(), Some(Failure::Refused(ST_PAUSED)));
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none(), "not charged");
+        ctx.set_policy(true, true);
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(r.is_ok() && out.is_ok());
+    }
+
+    /// While a managed session holds or reserved the session slot, a paired LAN viewer is
+    /// answered busy (AuthResult 5) and not charged; afterwards it gets in again.
+    #[test]
+    fn lan_viewer_is_busy_while_a_managed_session_runs() {
+        let (ctx, _) = ctx(Some(true));
+        let lan = Identity::generate();
+        ctx.trust.add("lan", &lan.public()).unwrap();
+        assert!(ctx.slot.reserve_managed());
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(matches!(r, Err(ConnectError::Rejected(AUTH_BUSY))), "{:?}", r.err());
+        assert_eq!(out.err(), Some(Failure::Busy));
+        assert!(ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_none(), "not charged");
+        ctx.slot.release_managed();
+        let (r, out) = run(&ctx, &viewer_auth(&lan, Some(ctx.identity.public()), TestUi::new(true)));
+        assert!(r.is_ok() && out.is_ok());
     }
 
     #[test]

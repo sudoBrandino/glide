@@ -1,0 +1,123 @@
+import Foundation
+
+/// The one way out of a running host. Every exit path runs the same steps, once: menu Quit and
+/// Restart, Cmd-Q / logout / shutdown (`applicationShouldTerminate`), SIGTERM / SIGINT / SIGHUP /
+/// SIGQUIT (launchd, install.sh, the pkg and Homebrew stop the host with SIGTERM), the instance
+/// `quit` / `handoff` commands, relaunching, and finishing an install that moved this host:
+/// 1. remove the control socket (a new copy can start right away),
+/// 2. give the displays back (virtual display removed, monitor modes restored; waits up to 1.5 s
+///    for the monitor to settle), unless in test mode,
+/// 3. end managed sessions at the cloud and send queued audit events (at most 2 s), unless in
+///    test mode.
+/// A wedged step still exits: `backstop` after the first call, `_exit` (launchd's ExitTimeOut,
+/// after which it sends SIGKILL, is 20 s). Callers that refuse to quit while an install is in
+/// progress (menu, Cmd-Q, signals) check `Instance.installing` before calling.
+enum HostShutdown {
+    static let backstop: TimeInterval = 10
+
+    struct Steps {
+        var armBackstop: () -> Void
+        var unlinkSocket: () -> Void
+        var restoreDisplays: (String) -> Void
+        var endManaged: () -> Void
+    }
+
+    static let real = Steps(
+        armBackstop: { DispatchQueue.global().asyncAfter(deadline: .now() + backstop) { _exit(0) } },
+        unlinkSocket: { unlink(PairingController.socketPath) },
+        restoreDisplays: { restoreDisplaysBeforeExit(reason: $0) },
+        endManaged: { ManagedHost.shared.prepareToExit() })
+
+    private static let lock = NSLock()
+    private static var stepsValue = real
+    private static var backstopArmed = false
+    /// Tests swap these (never the real socket / displays / cloud); the installer role (no
+    /// socket, displays or cloud of its own) keeps only the backstop.
+    static var steps: Steps {
+        get { lock.lock(); defer { lock.unlock() }; return stepsValue }
+        set { lock.lock(); stepsValue = newValue; lock.unlock() }
+    }
+    /// GLIDE_HOST_TEST_MODE: protocol only, so no display changes and no cloud (set at launch).
+    static var testMode = false
+    private static var done = false
+
+    /// Runs the exit steps on the main thread, once (later calls return at once). For
+    /// `applicationShouldTerminate`, which lets AppKit exit; everything else calls `shutdown`.
+    /// The backstop is armed first, from the calling thread: a caller off the main thread whose
+    /// `main.sync` never runs (a wedged main queue) still exits.
+    static func prepare(reason: String) {
+        armBackstopOnce()
+        guard Thread.isMainThread else { DispatchQueue.main.sync { prepare(reason: reason) }; return }
+        guard !done else { return }
+        done = true
+        steps.unlinkSocket()
+        guard !testMode else { return }
+        steps.restoreDisplays(reason)
+        steps.endManaged()
+    }
+
+    /// A signal that arrived while installing (main thread only); run once the install is over.
+    static var deferredSignal: String?
+
+    /// The install returned (it failed: a successful one exits): quit now if a signal came
+    /// meanwhile. Safe from any thread; the check runs on the main queue after the signal handler.
+    static func runDeferredSignal() {
+        DispatchQueue.main.async {
+            guard let name = deferredSignal else { return }
+            log("\(name): the install is over; exiting now")
+            shutdown(reason: name)
+        }
+    }
+
+    /// Arms the backstop once per process, from any thread.
+    private static func armBackstopOnce() {
+        lock.lock(); let first = !backstopArmed; backstopArmed = true; let arm = stepsValue.armBackstop; lock.unlock()
+        if first { arm() }
+    }
+
+    /// Graceful signals (SIGTERM from launchd, install.sh, the pkg, Homebrew; SIGINT, SIGHUP,
+    /// SIGQUIT): the usual exit steps, handled on the main queue (where the display state lives),
+    /// plus a backstop on a global queue so a wedged main queue still exits after `backstop`
+    /// (launchd's ExitTimeOut, after which it sends SIGKILL, is 20 s). While this process is
+    /// installing, the signal is deferred (and the backstop not armed): a successful install
+    /// exits by itself, a failed one returns and then runs the deferred shutdown
+    /// (`runDeferredSignal`). Main thread; once.
+    static func installSignalHandlers() {
+        guard signalSources.isEmpty else { return }
+        for (sig, name) in [(SIGINT, "SIGINT"), (SIGTERM, "SIGTERM"), (SIGHUP, "SIGHUP"), (SIGQUIT, "SIGQUIT")] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler {
+                if Instance.installing.isSet {
+                    log("\(name): installing; exiting once the install is done")
+                    deferredSignal = name  // a failed install returns: runDeferredSignal
+                    return
+                }
+                shutdown(reason: name)
+            }
+            src.resume()
+            signalSources.append(src)
+            // Not while installing: an install can take longer than the backstop.
+            let backstopSource = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+            backstopSource.setEventHandler {
+                guard !Instance.installing.isSet else { return }
+                DispatchQueue.global().asyncAfter(deadline: .now() + backstop) {
+                    guard !Instance.installing.isSet else { return }
+                    _exit(0)
+                }
+            }
+            backstopSource.resume()
+            signalSources.append(backstopSource)
+        }
+    }
+    private static var signalSources: [DispatchSourceSignal] = []
+
+    /// Tests only.
+    static func reset() { done = false; deferredSignal = nil; lock.lock(); backstopArmed = false; lock.unlock() }
+}
+
+/// `HostShutdown.prepare`, then exit.
+func shutdown(reason: String, code: Int32 = 0) -> Never {
+    HostShutdown.prepare(reason: reason)
+    exit(code)
+}

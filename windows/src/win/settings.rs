@@ -123,7 +123,7 @@ pub fn show(hwnd: HWND) {
         }
     }
     if r == -1 {
-        eprintln!("settings window unavailable: {}", windows::core::Error::from_thread());
+        crate::viewer_log!("settings window unavailable: {}", windows::core::Error::from_thread());
         return;
     }
     let restart = ctx.restart.into_inner();
@@ -142,13 +142,13 @@ pub fn show(hwnd: HWND) {
                     let _ = DestroyWindow(hwnd);
                 },
                 Err(e) => {
-                    eprintln!("settings: restart: {e}");
+                    crate::viewer_log!("settings: restart: {e}");
                     let t = wide(&e);
                     unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), TITLE, MB_OK | MB_ICONWARNING) };
                 }
             }
         } else {
-            eprintln!("settings: restart later for {}", logic::join_words(&restart));
+            crate::viewer_log!("settings: restart later for {}", logic::join_words(&restart));
         }
     }
 }
@@ -372,8 +372,8 @@ unsafe fn sync(h: HWND, ctx: &Ctx) {
     let v = &d.values;
     enable(h, IDC_CONNECT_AT_SIGNIN, v.autostart);
     enable(h, IDC_SIGNIN_NOTE, v.autostart);
-    // A per-machine (MSI) install manages sign-in start itself.
-    enable(h, IDC_AUTOSTART, !super::setup::deployed());
+    // The MSI's Autostart feature manages sign-in start itself; otherwise it's the user's choice.
+    enable(h, IDC_AUTOSTART, super::setup::autostart_user_managed());
     set_text(h, IDC_MODE_HELP, &logic::mode_help(v.mode, ctx.has444));
     let saved_displays = ctx.saved.borrow().remembered_displays;
     enable(h, IDC_FORGET_DISPLAYS, v.remembered_displays > 0);
@@ -512,11 +512,16 @@ unsafe fn do_unpair(h: HWND, ctx: &Ctx) {
 
 /// IFileOpenDialog in folder mode. None = cancelled or failed (the failure is logged).
 unsafe fn pick_folder(h: HWND, start: &str) -> Option<String> {
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::*;
+    // The UI thread is already an STA (OleInitialize in app::run): S_FALSE, balanced below.
+    // RPC_E_CHANGED_MODE would mean an MTA thread, where the shell dialog doesn't belong.
+    let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    if com.is_err() {
+        crate::viewer_log!("settings: folder picker needs a single-threaded apartment ({com:?})");
+        return None;
+    }
     let run = || -> windows::core::Result<Option<String>> {
-        // The UI thread is (or becomes) an STA; S_FALSE / RPC_E_CHANGED_MODE are fine here.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dlg.SetOptions(dlg.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
         dlg.SetTitle(w!("Save received files in"))?;
@@ -535,8 +540,10 @@ unsafe fn pick_folder(h: HWND, start: &str) -> Option<String> {
         CoTaskMemFree(Some(p.0 as *const _));
         Ok(Some(s).filter(|s| !s.is_empty()))
     };
-    run().unwrap_or_else(|e| {
-        eprintln!("settings: folder picker failed: {e}");
+    let picked = run();
+    CoUninitialize();
+    picked.unwrap_or_else(|e| {
+        crate::viewer_log!("settings: folder picker failed: {e}");
         None
     })
 }
@@ -605,7 +612,7 @@ unsafe fn commit(h: HWND, ctx: &Ctx) -> bool {
     let mut note = String::new();
     if let Some(on) = ch.autostart {
         if let Err(e) = super::setup::set_autostart(on, &super::setup::current_exe()) {
-            eprintln!("settings: start at sign-in: {e}");
+            crate::viewer_log!("settings: start at sign-in: {e}");
             after.autostart = before.autostart;
             note = format!(" Start at sign-in wasn't changed: {e}.");
             ch = logic::diff(&before, &after, &ctx.running);
@@ -616,7 +623,7 @@ unsafe fn commit(h: HWND, ctx: &Ctx) -> bool {
     // pairings as saved, or the moved one would drop out of the list until Settings reopens.
     after.paired = super::app::store_snapshot().config.pinned_hosts.keys().cloned().collect();
     super::app::apply_live_settings(ctx.owner, &ch.live);
-    eprintln!("settings: saved (live {:?}, restart {:?})", ch.live, ch.restart);
+    crate::viewer_log!("settings: saved (live {:?}, restart {:?})", ch.live, ch.restart);
     {
         let mut r = ctx.restart.borrow_mut();
         for w in &ch.restart {
@@ -641,11 +648,7 @@ unsafe fn set_icons(h: HWND, ctx: &Ctx) {
     let dpi = GetDpiForWindow(h).max(96);
     let big = GetSystemMetricsForDpi(SM_CXICON, dpi);
     let small = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
-    if let (Some(ib), Some(is)) = (super::prompt::app_icon(big), super::prompt::app_icon(small)) {
-        SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ib.0 as isize)));
-        SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(is.0 as isize)));
-        ctx.icons.borrow_mut().extend([ib, is]);
-    }
+    super::prompt::dialog_icons(h, big, small, &ctx.icons);
 }
 
 /// `GLIDE_SETTINGS_DUMP`: print the draft, capture every page, close.
@@ -657,8 +660,8 @@ unsafe fn dump(h: HWND, ctx: &Ctx, path: &str) {
         let _ = UpdateWindow(h);
         let file = format!("{stem}-{}.bmp", p + 1);
         match super::prompt::dump_window(h, &file) {
-            Ok((w, hh)) => eprintln!("settings: dumped {w}x{hh} page “{}” to {file}", Page::ALL[p].title()),
-            Err(e) => eprintln!("settings: dump failed: {e}"),
+            Ok((w, hh)) => crate::viewer_log!("settings: dumped {w}x{hh} page “{}” to {file}", Page::ALL[p].title()),
+            Err(e) => crate::viewer_log!("settings: dump failed: {e}"),
         }
     }
     let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0));

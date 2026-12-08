@@ -13,7 +13,8 @@ Glide has two parts:
 
 To control a Windows PC from a Mac instead (preview), the same two downloads carry the other
 side: `glide-host.exe` is in the Windows zip and `glide-viewer` is inside `Glide Host.app`
-(Homebrew links it). See [WINDOWS_HOST.md](WINDOWS_HOST.md).
+(Homebrew links it). `Glide-Viewer-<version>-macos-arm64.zip` has the Mac viewer on its own, as
+**Glide Viewer.app**, for a Mac that only controls PCs. See [WINDOWS_HOST.md](WINDOWS_HOST.md).
 
 The host and the viewer must be the same release, or at least speak the same protocol version.
 `glide-host --version` and `glide-client.exe --version` print both.
@@ -36,6 +37,10 @@ Developer ID are signed ad hoc or with the project's own certificate, as describ
   may start the connection: the Mac and the viewer both listen *and* dial the other once they
   know its address, so one allowed direction is enough (for example a Mac on a separate network
   segment that may reach the PC, but not the other way round).
+- **Using Tailscale?** If Tailscale is installed and signed in on both machines, Glide detects it
+  automatically, shows your Tailscale MagicDNS name and IP first, lists your peers in the
+  Connections window, and falls back to LAN when Tailscale isn't running. See
+  [`TAILSCALE.md`](TAILSCALE.md).
 - The PC needs a GPU that decodes HEVC in hardware, plus the "HEVC Video Extensions" from the
   Microsoft Store.
   Hybrid and sharp mode need HEVC 4:4:4 decoding, which recent NVIDIA and Intel GPUs have. On
@@ -272,8 +277,10 @@ Unblock-File "$env:LOCALAPPDATA\Glide\glide-client.exe"
 **Firewall.** Besides dialing the Mac, the viewer *listens* on TCP port 7420 so the Mac can
 connect to it, unless **Let the Mac connect to this PC** is off in its setup window
 (`"accept_incoming": false`, or `--no-listen`). Without the Mac's address it only listens. The
-setup window's **Allow in Windows Firewall** (and `install.ps1`) adds a rule for Private networks;
-otherwise Windows Defender Firewall asks the first time. Allow it on **Private** networks only.
+setup window's **Allow in Windows Firewall** adds a rule for the viewer program on Private and
+Domain networks; `install.ps1` adds the same "Glide Viewer" rule for the listen port and, when it
+installs `glide-host.exe`, a "Glide Host" rule for TCP 7421 (or host.json `"port"`). Otherwise
+Windows Defender Firewall asks the first time. Allow it on **Private** networks only.
 For a tighter rule that admits only your Mac (run in an elevated PowerShell, with your path and
 the Mac's address):
 
@@ -381,7 +388,7 @@ display sits beside the monitor instead of being mirrored).
 
 The virtual display uses macOS's `CGVirtualDisplay`, an undocumented API that a macOS update may
 change; if it's unavailable, Glide logs why and streams the monitor. To check it on your Mac
-before connecting (creates a test display for about 20 s; windows may move meanwhile):
+before connecting (creates temporary test displays for about 30 s; windows may move meanwhile):
 
 ```sh
 ~/Applications/Glide\ Host.app/Contents/MacOS/glide-host --virtual-display-selftest
@@ -438,8 +445,9 @@ setup window, delete its folder and its Start menu shortcut, and optionally dele
 
 ## 7. Troubleshooting
 
-Look at the logs first: on the Mac, menu bar → **Open Log** (`~/Library/Logs/glide-host.log`); on
-the PC, run `glide-client.exe` from a terminal to see its messages.
+Look at the logs first: on the Mac, menu bar → **Open Log** (`~/Library/Logs/glide-host.log`; the
+host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on the PC, run
+`glide-client.exe` from a terminal to see its messages.
 
 | Symptom | What to do |
 |---|---|

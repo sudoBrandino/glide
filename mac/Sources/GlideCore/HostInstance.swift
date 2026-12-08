@@ -103,6 +103,35 @@ public enum HostInstance {
         return samePath(program, (installedApp as NSString).appendingPathComponent("Contents/MacOS/glide-host"))
     }
 
+    /// `bundlePath` is in /Applications or `home`/Applications, directly or in a folder inside it.
+    public static func isInApplications(_ bundlePath: String, home: String) -> Bool {
+        let p = (bundlePath as NSString).standardizingPath
+        return ["/Applications", (home as NSString).appendingPathComponent("Applications")].contains { root in
+            p.hasPrefix(root + "/") && p.count > root.count + 1
+        }
+    }
+
+    /// Bundle ids (= launchd labels) of earlier releases (install.sh's LEGACY_LABELS).
+    public static let legacyBundleIDs = ["io.github.sudobrandino.glide.host"]
+
+    /// An install script LaunchAgent of an earlier release that starts the installed copy: it is
+    /// moved to this app's label (same plist, new label) instead of only being removed, so the
+    /// host keeps starting at login after the bundle id changed. Not when this app already has its
+    /// own LaunchAgent for that copy (`keepsAgent`).
+    public static func migratesAgent(label: String, program: String?, bundleID: String, installedApp: String, alreadyKept: Bool) -> Bool {
+        guard !alreadyKept, label != bundleID, legacyBundleIDs.contains(label), let program else { return false }
+        return samePath(program, (installedApp as NSString).appendingPathComponent("Contents/MacOS/glide-host"))
+    }
+
+    /// The plist a loaded job came from: `launchctl print`'s first `path = …` line.
+    public static func launchctlPath(_ output: String) -> String? {
+        for line in output.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("path = ") { return String(t.dropFirst("path = ".count)) }
+        }
+        return nil
+    }
+
     // MARK: Taking over
 
     /// What the installer sees on the control socket while the old host goes away.

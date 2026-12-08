@@ -106,6 +106,17 @@ func registryChecks() {
     let r2 = SessionRegistry<S>(maxPending: 8, maxPendingPerSource: 2)
     r2.admit(x1, source: "x"); r2.admit(x2, source: "x")
     check(r2.admit(x3, source: "x") === x1 && r2.pendingCount == 2, "registry: per-source cap evicts that source's oldest")
+    // A pairing (protected) is never evicted; nothing evictable means the newcomer is refused.
+    let r3 = SessionRegistry<S>(maxPending: 2, maxPendingPerSource: 2)
+    let p1 = S(20), p2 = S(21), p3 = S(22), p4 = S(23), relay = S(24)
+    r3.admit(p1, source: "a"); r3.protect(p1); r3.admit(p2, source: "b")
+    check(r3.admit(p3, source: "c") === p2, "registry: full -> evicts the oldest unprotected, not the pairing")
+    r3.protect(p3)
+    check(r3.admit(p4, source: "d") === p4 && r3.pendingCount == 2, "registry: only protected pending -> newcomer refused")
+    r3.ended(p3)
+    check(r3.admit(p4, source: "d", mayEvict: false) == nil, "registry: a rate-limited peer is admitted while there is room")
+    check(r3.admit(S(25), source: "e", mayEvict: false) != nil && r3.pendingCount == 2, "registry: a rate-limited peer never evicts")
+    check(r3.admit(relay, source: "relay", protected: true) === p4 && r3.pendingCount == 2, "registry: a relay session evicts the oldest unprotected and is protected itself")
     r.ended(b)  // evicted / wrong password / auth timeout
     check(r.current === a && r.pendingCount == 2, "registry: failed auth leaves active session alone")
     let rc = r.authenticated(c)
@@ -113,6 +124,31 @@ func registryChecks() {
     check(!r.ended(a) && r.current === c, "registry: replaced session ending doesn't clear current")
     check(!r.authenticated(e).promoted, "registry: never-admitted session can't be promoted")
     check(r.ended(c) && r.current == nil, "registry: active session ending clears current")
+
+    // Managed sessions (ENTERPRISE.md §6.7 "busy"): never replaced, never replacing.
+    let m = SessionRegistry<S>(maxPending: 8, maxPendingPerSource: 8)
+    let lan1 = S(20), lan2 = S(21), mrelay = S(22), lan3 = S(23), mrelay2 = S(24)
+    m.admit(lan1, source: "a"); m.authenticated(lan1)
+    check(!m.reserveManaged() && !m.managedBusy, "registry: no managed reservation while a LAN session runs")
+    m.admit(mrelay2, source: "relay")
+    let rr = m.authenticated(mrelay2, managed: true)
+    check(rr.refused && !rr.promoted && m.current === lan1, "registry: a managed session never replaces a LAN session")
+    m.ended(lan1)
+    check(m.reserveManaged() && m.managedBusy && !m.reserveManaged(), "registry: one managed reservation")
+    m.admit(lan2, source: "b")
+    let rl = m.authenticated(lan2)
+    check(rl.refused && !rl.promoted && m.current == nil, "registry: a LAN viewer is refused while a managed session is reserved")
+    m.admit(mrelay, source: "relay")
+    check(m.authenticated(mrelay, managed: true).promoted && m.current === mrelay, "registry: the managed session takes the reserved slot")
+    m.admit(lan3, source: "c")
+    let rl3 = m.authenticated(lan3)
+    check(rl3.refused && rl3.replaced == nil && m.current === mrelay, "registry: a LAN viewer never replaces a managed session")
+    m.ended(mrelay)
+    check(m.managedBusy, "registry: still reserved until released")
+    m.releaseManaged()
+    check(!m.managedBusy, "registry: released")
+    m.admit(lan3, source: "c")
+    check(m.authenticated(lan3).promoted, "registry: LAN viewers get in again")
 }
 
 /// Clipboard sync (PROTOCOL.md §5): wire format, line endings, echo suppression.
@@ -188,6 +224,18 @@ func clipboardTests() throws {
     check(g.changed(marker: 11) && g.shouldSend(hash: h1, marker: 11), "guard: new local content after apply sent")
     g.didApply(hash: h1, marker: 12)             // peer sends back what we sent: applied, never re-sent
     check(!g.changed(marker: 12) && !g.shouldSend(hash: h1, marker: 12), "guard: ping-pong stops")
+    check(g.changed(marker: 13) && !g.changed(marker: 13), "guard: marker consumed")
+    g.recheck()
+    check(g.changed(marker: 13), "guard: recheck reads the same marker again (empty read may be a copy in progress)")
+    g.didApply(hash: h2, marker: 14)
+    g.recheck()
+    check(!g.changed(marker: 14), "guard: recheck never echoes our own write")
+    // Privacy-aware hashes: concealed, ordinary and clear snapshots never collide.
+    let plain = ClipboardData(text: "two"), hidden = ClipboardData(text: "two", privacy: .concealed), clear = ClipboardData(privacy: .clear)
+    let hashes = Set([plain, hidden, clear].compactMap(ClipboardEchoGuard.hash))
+    check(hashes.count == 3, "hash distinguishes concealed, ordinary and clear")
+    check(PasteboardContent.concealed(.text("two")).hash == ClipboardEchoGuard.hash(hidden)
+          && PasteboardContent.clear.hash == ClipboardEchoGuard.hash(clear), "pasteboard and wire hashes agree")
 }
 
 /// NSPasteboard read/write rules on a private named pasteboard (never the user's general one).
@@ -203,7 +251,8 @@ func pasteboardTests() {
     guard case let .success((prepared, tiff0)) = ClipboardPasteboard.prepare(remote) else { return check(false, "prepare text") }
     check(prepared == remote && tiff0 == nil, "prepare text")
     let m1 = ClipboardPasteboard.write(prepared, tiff: nil, to: pb)
-    g.didApply(hash: ClipboardEchoGuard.hash(prepared), marker: m1)
+    check(m1 != nil, "text written")
+    g.didApply(hash: ClipboardEchoGuard.hash(prepared), marker: m1 ?? -1)
     check(!g.changed(marker: pb.changeCount), "own pasteboard write not echoed")
     let back = ClipboardPasteboard.read(pb)
     check(back == .text("a\nb ✓") && back?.hash == ClipboardEchoGuard.hash(remote), "text read back, same hash")
@@ -218,6 +267,39 @@ func pasteboardTests() {
     if case let .success(c) = ext!.message(seq: 2, maxBytes: ClipboardData.maxBytes) { check(c.text == "x\ny" && c.seq == 2, "text message") }
     else { check(false, "text message") }
     check((try? ext!.message(seq: 3, maxBytes: 2).get()) == nil, "oversized text refused (no truncation)")
+
+    // The pasteboard changes while it is read (types checked, then a password copied before the
+    // text is fetched): nothing is returned, so a concealed copy never slips through.
+    let racePB = NSPasteboard(name: NSPasteboard.Name("glide.selftest.race.\(getpid())"))
+    defer { racePB.releaseGlobally() }
+    final class RacingProvider: NSObject, NSPasteboardItemDataProvider {
+        let target: NSPasteboard
+        var fired = false
+        init(_ t: NSPasteboard) { target = t }
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            // Empty text: reading falls through to the image types, which by then are the new copy.
+            item.setString("", forType: type)
+            guard !fired else { return }
+            fired = true
+            // A password manager copies a (concealed) secret image right now.
+            target.clearContents()
+            target.declareTypes([.png, ClipboardPasteboard.concealedType], owner: nil)
+            target.setData(Data([0x89, 0x50, 0x4E, 0x47, 1, 2, 3]), forType: .png)
+            target.setData(Data(), forType: ClipboardPasteboard.concealedType)
+        }
+    }
+    let racer = RacingProvider(racePB)
+    racePB.clearContents()
+    let lazyItem = NSPasteboardItem()
+    lazyItem.setDataProvider(racer, forTypes: [.string])
+    racePB.writeObjects([lazyItem])
+    let raced = ClipboardPasteboard.read(racePB)
+    if racer.fired {
+        check(raced == nil, "pasteboard changed mid-read -> nothing returned (got \(String(describing: raced)))")
+        check({ if case .skipped? = ClipboardPasteboard.read(racePB) { return true }; return false }(), "…and the next read sees the concealed copy and skips it")
+    } else {
+        check(false, "pasteboard race: lazy provider never ran")
+    }
 
     // Received image: PNG kept byte-for-byte + TIFF rendered; reading prefers the PNG.
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 3, bitsPerSample: 8, samplesPerPixel: 4,
@@ -247,9 +329,11 @@ func pasteboardTests() {
     if case .skipped? = ClipboardPasteboard.read(pb) { check(true, "transient content skipped") } else { check(false, "transient content skipped") }
     pb.clearContents(); pb.setString("hunter2", forType: .string); pb.setString("", forType: ClipboardPasteboard.concealedType)
     if case .skipped? = ClipboardPasteboard.read(pb) { check(true, "concealed content skipped by default") } else { check(false, "concealed content skipped by default") }
-    check(ClipboardPasteboard.read(pb, syncConcealed: true) == .text("hunter2"), "concealed content sent when syncConcealed")
+    ClipboardPasteboard.write(ClipboardData(text: "marked", privacy: .concealed), tiff: nil, to: pb)
+    check(pb.types?.contains(ClipboardPasteboard.concealedType) == true && pb.string(forType: .string) == "marked", "remote secret published with concealment")
+    check(ClipboardPasteboard.read(pb, syncConcealed: true) == .concealed(.text("marked")), "concealed content sent when syncConcealed")
     pb.clearContents()
-    check(ClipboardPasteboard.read(pb) == nil, "empty pasteboard -> nothing")
+    check(ClipboardPasteboard.read(pb) == .clear, "empty pasteboard -> explicit clear")
 
     // Untrusted PNG: signature + IHDR checked before decoding.
     func pngHeader(_ w: UInt32, _ h: UInt32) -> Data {
@@ -442,6 +526,7 @@ func trackerChecks() {
 }
 
 if CommandLine.arguments.dropFirst().first == "--file-host" { runFileHost(Array(CommandLine.arguments.dropFirst(2))) }
+if CommandLine.arguments.dropFirst().first == "--config-lock-worker" { runConfigLockWorker(Array(CommandLine.arguments.dropFirst(2))) }
 /// PROTOCOL.md §3.4 reference bytes and the docs/LATENCY.md block code (the Rust viewer and
 /// tools/mock_host.py --selftest check the same vectors).
 func latencyTests() throws {
@@ -456,7 +541,15 @@ func latencyTests() throws {
         check(r.samples == 120 && r.totalUs == 21600 && r.groundTruthUs == timingUnknown, "LatencyReport decode")
         check(ClientMessage.latencyReport(r).encoded.hex == lrHex, "LatencyReport re-encode")
         check(r.summary.hasSuffix("total(glass) 21.6"), "LatencyReport summary: \(r.summary)")
+        check(r.hasTimingData, "LatencyReport with a partial breakdown has timing data")
     } else { check(false, "LatencyReport decode") }
+    let clear = Data([0x82, 0xff, 0xff, 0xff]) + Data(repeating: 0xff, count: 32)
+    if case let .latencyReport(report) = try ClientMessage.decode(clear) {
+        check(!report.hasTimingData, "LatencyReport with all timings unknown clears the prior report")
+        var groundTruthOnly = report
+        groundTruthOnly.groundTruthUs = 1_000
+        check(groundTruthOnly.hasTimingData, "ground-truth-only LatencyReport is retained")
+    } else { check(false, "LatencyReport clear sentinel decode") }
     check(BlockCode.crc8(Array("123456789".utf8)) == 0xF4, "CRC-8/SMBUS check value")
     let bits = BlockCode.bits(value: 0x1234_5678, kind: 1, counter: 5).map { $0 ? "1" : "0" }.joined()
     check(bits == "10110010000100100011010001010110011110000001010100111111", "block code reference bits")
@@ -501,7 +594,9 @@ do { try configFileTests() } catch { failures += 1; print("  FAIL config file th
 do { try hostSettingsTests() } catch { failures += 1; print("  FAIL host settings threw \(error)") }
 do { try sessionLifecycleTests() } catch { failures += 1; print("  FAIL session lifecycle threw \(error)") }
 do { try viewerTests() } catch { failures += 1; print("  FAIL mac viewer threw \(error)") }
+do { try tailscaleTests() } catch { failures += 1; print("  FAIL tailscale threw \(error)") }
 do { try cloudTests() } catch { failures += 1; print("  FAIL glide cloud threw \(error)") }
+do { try coverageTests() } catch { failures += 1; print("  FAIL coverage threw \(error)") }
 fuzzTests(vectorsDir: URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json").deletingLastPathComponent())
 print(failures == 0 ? "ALL TESTS PASSED" : "\(failures) FAILURE(S)")
 exit(failures == 0 ? 0 : 1)

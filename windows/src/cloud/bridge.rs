@@ -12,13 +12,14 @@
 //! even creates the socket pair. Noise authenticates the peer whatever happens on the loopback hop.
 
 use super::api::{close, RelayControl};
+use crate::util::StopFlag;
 use super::transport::{WebSocket, WsMsg, MAX_MESSAGE};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Largest socket read, sent as one binary frame.
 pub const READ_MAX: usize = 256 << 10;
@@ -28,6 +29,12 @@ pub const FRAME_MAX: usize = MAX_MESSAGE;
 pub const JOIN_WAIT: Duration = Duration::from_secs(70);
 /// Loopback pairing attempts before giving up.
 const PAIR_ATTEMPTS: u32 = 5;
+/// How often the socket → relay pump rechecks `closed` while the app sends nothing. Linux and
+/// macOS wake a read blocked on the pump socket when the bridge shuts it down; Windows doesn't: the
+/// read stays blocked until the app closes its end, or until the shut-down socket's FIN_WAIT_2
+/// timer resets it (120 s by default). Without this, `join` with the app end still open hangs that
+/// long on Windows.
+const UP_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeError {
@@ -85,19 +92,12 @@ pub fn loopback_pair_with(bind: &dyn Fn() -> io::Result<TcpListener>, connect: &
 /// Waits for `peer_joined`. `on_waiting` runs when the relay says the other side is absent.
 pub fn wait_peer_joined(ws: &Arc<dyn WebSocket>, on_waiting: &dyn Fn()) -> Result<(), BridgeError> {
     // recv() blocks; a watchdog closes the socket when the wait is over.
-    let done = Arc::new(AtomicBool::new(false));
+    let done = StopFlag::new();
     let timed_out = Arc::new(AtomicBool::new(false));
     {
         let (ws, done, timed_out) = (ws.clone(), done.clone(), timed_out.clone());
         thread::spawn(move || {
-            let end = Instant::now() + JOIN_WAIT;
-            while Instant::now() < end {
-                if done.load(Ordering::SeqCst) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            if !done.load(Ordering::SeqCst) {
+            if done.sleep(JOIN_WAIT) && !done.is_stopped() {
                 timed_out.store(true, Ordering::SeqCst);
                 ws.close(close::NORMAL, "peer did not join");
             }
@@ -119,7 +119,7 @@ pub fn wait_peer_joined(ws: &Arc<dyn WebSocket>, on_waiting: &dyn Fn()) -> Resul
             Err(e) => break Err(BridgeError::Io(e.to_string())),
         }
     };
-    done.store(true, Ordering::SeqCst);
+    done.stop();
     match r {
         Err(_) if timed_out.load(Ordering::SeqCst) => Err(BridgeError::PeerDidNotJoin),
         r => r,
@@ -143,27 +143,36 @@ fn close_both(ws: &Arc<dyn WebSocket>, sock: &TcpStream, closed: &AtomicBool, co
     }
 }
 
+/// Socket → relay: reads of up to `READ_MAX`, one binary frame each, until the app closes its end,
+/// the relay refuses a frame, or the bridge is closed. `sock` must have a read timeout (`UP_POLL`)
+/// so a close is noticed on platforms where shutting the socket down doesn't wake the read.
+fn pump_up(mut sock: TcpStream, ws: &dyn WebSocket, closed: &AtomicBool) {
+    let mut buf = vec![0u8; READ_MAX];
+    while !closed.load(Ordering::SeqCst) {
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if ws.send_binary(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            // A timeout is the poll tick (WouldBlock on Unix, TimedOut on Windows).
+            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Err(_) => break,
+        }
+    }
+}
+
 impl Bridge {
     /// Step 2: pump between `ws` (the other side has joined) and `pump` (our loopback end).
     pub fn start(ws: Arc<dyn WebSocket>, pump: TcpStream) -> io::Result<Bridge> {
         let closed = Arc::new(AtomicBool::new(false));
         let reason: Arc<Mutex<Option<(u16, String)>>> = Arc::new(Mutex::new(None));
         let up = {
-            let (ws, closed, mut sock, closer) = (ws.clone(), closed.clone(), pump.try_clone()?, pump.try_clone()?);
+            let (ws, closed, sock, closer) = (ws.clone(), closed.clone(), pump.try_clone()?, pump.try_clone()?);
+            sock.set_read_timeout(Some(UP_POLL))?;
             thread::Builder::new().name("glide-relay-up".into()).spawn(move || {
-                let mut buf = vec![0u8; READ_MAX];
-                loop {
-                    match sock.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if ws.send(WsMsg::Binary(buf[..n].to_vec())).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
-                    }
-                }
+                pump_up(sock, &*ws, &closed);
                 close_both(&ws, &closer, &closed, close::NORMAL, "");
             })?
         };
@@ -252,6 +261,7 @@ mod tests {
     use super::*;
     use crate::cloud::transport::fake::{pair, FakeWs};
     use std::cell::Cell;
+    use std::time::Instant;
 
     fn relay_text(ws: &FakeWs, ty: &str) {
         ws.send(WsMsg::Text(format!(r#"{{"type":"{ty}"}}"#))).unwrap();
@@ -373,6 +383,63 @@ mod tests {
         assert!(client.sent.lock().unwrap().iter().all(|m| !matches!(m, WsMsg::Binary(b) if b.len() > READ_MAX)));
         bridge.close();
         bridge.join();
+        let _ = relay;
+    }
+
+    /// Waits up to `limit` for `t` to finish.
+    fn finishes_within(t: &JoinHandle<()>, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while !t.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        t.is_finished()
+    }
+
+    #[test]
+    fn the_up_pump_notices_a_close_without_being_woken() {
+        // Windows doesn't wake a read blocked on a socket that is shut down (it stays blocked for
+        // the 120 s FIN_WAIT_2 timeout). Set `closed` without touching the socket at all: the
+        // poll tick alone must end the pump, on every platform.
+        let (mut app, pump) = loopback_pair().unwrap();
+        pump.set_read_timeout(Some(UP_POLL)).unwrap();
+        let (client, _relay) = pair();
+        let closed = Arc::new(AtomicBool::new(false));
+        let t = {
+            let (ws, closed) = (client.clone(), closed.clone());
+            thread::spawn(move || pump_up(pump, &*ws, &closed))
+        };
+        // Idle poll ticks don't end the pump, and data still flows after them.
+        thread::sleep(UP_POLL * 3);
+        assert!(!t.is_finished());
+        app.write_all(b"after idle ticks").unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while binaries(&client) != b"after idle ticks" && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(binaries(&client), b"after idle ticks");
+        assert!(!t.is_finished());
+        closed.store(true, Ordering::SeqCst);
+        assert!(finishes_within(&t, Duration::from_secs(5)), "the pump ignored the close");
+        drop(app);
+    }
+
+    #[test]
+    fn close_with_the_app_end_still_open_joins_promptly() {
+        // The app end is held open (the session code hasn't dropped its stream yet, as on the
+        // host's cancelled-before-start path): join must not wait for the app to close it.
+        let (client, relay) = pair();
+        relay_text(&relay, "peer_joined");
+        let (mut app, bridge) = open(client.clone(), &|| {}).unwrap();
+        bridge.close();
+        let started = Instant::now();
+        bridge.join();
+        assert!(started.elapsed() < Duration::from_secs(5), "join took {:?}", started.elapsed());
+        assert!(bridge.is_closed());
+        assert_eq!(*client.closed.lock().unwrap(), Some(close::NORMAL));
+        // The app sees the close.
+        let mut b = [0u8; 1];
+        app.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(matches!(app.read(&mut b), Ok(0) | Err(_)));
         let _ = relay;
     }
 }

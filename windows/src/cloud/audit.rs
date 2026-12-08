@@ -8,7 +8,8 @@ use super::client::{CloudClient, CloudError};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 pub const BATCH_EVENTS: usize = 100;
 pub const BATCH_BYTES: usize = 256 << 10;
@@ -17,15 +18,25 @@ pub const QUEUE_MAX: usize = 1000;
 /// File names reported per event.
 const MAX_NAMES: usize = 50;
 
+#[derive(Default)]
+struct Queue {
+    events: VecDeque<AuditEvent>,
+    /// Batches taken but not yet sent or put back, plus flush threads `flush_bounded` started
+    /// that haven't finished: while nonzero, "the queue is empty" doesn't mean "all sent".
+    in_flight: usize,
+}
+
 pub struct AuditQueue {
-    q: Mutex<VecDeque<AuditEvent>>,
+    q: Mutex<Queue>,
+    /// Notified whenever `in_flight` drops.
+    settled: Condvar,
     /// The org's `audit_file_names`.
     file_names: AtomicBool,
 }
 
 impl Default for AuditQueue {
     fn default() -> Self {
-        AuditQueue { q: Mutex::new(VecDeque::new()), file_names: AtomicBool::new(true) }
+        AuditQueue { q: Mutex::new(Queue::default()), settled: Condvar::new(), file_names: AtomicBool::new(true) }
     }
 }
 
@@ -42,8 +53,12 @@ impl AuditQueue {
         self.file_names.store(on, Ordering::SeqCst);
     }
 
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.q.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub fn push(&self, e: AuditEvent) {
-        let mut q = self.q.lock().unwrap();
+        let q = &mut self.lock().events;
         if q.len() >= QUEUE_MAX {
             q.pop_front();
         }
@@ -51,7 +66,7 @@ impl AuditQueue {
     }
 
     pub fn len(&self) -> usize {
-        self.q.lock().unwrap().len()
+        self.lock().events.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -84,7 +99,10 @@ impl AuditQueue {
 
     /// Takes the next batch (≤ `BATCH_EVENTS`, ≤ `BATCH_BYTES` serialized).
     pub fn take_batch(&self) -> Vec<AuditEvent> {
-        let mut q = self.q.lock().unwrap();
+        Self::batch_from(&mut self.lock().events)
+    }
+
+    fn batch_from(q: &mut VecDeque<AuditEvent>) -> Vec<AuditEvent> {
         let mut out = Vec::new();
         let mut size = 16; // {"events":[]}
         while let Some(e) = q.front() {
@@ -102,14 +120,59 @@ impl AuditQueue {
         out
     }
 
-    /// Puts a batch that couldn't be sent back in front.
-    fn requeue(&self, batch: Vec<AuditEvent>) {
-        let mut q = self.q.lock().unwrap();
-        for e in batch.into_iter().rev() {
-            if q.len() >= QUEUE_MAX {
+    /// The next batch, counted in flight in the same step (so a waiter never sees it neither
+    /// queued nor in flight).
+    fn take_in_flight(&self) -> Vec<AuditEvent> {
+        let mut q = self.lock();
+        let b = Self::batch_from(&mut q.events);
+        if !b.is_empty() {
+            q.in_flight += 1;
+        }
+        b
+    }
+
+    /// A taken batch is done: sent or dropped (`back` empty) or put back in front.
+    fn settle(&self, back: Vec<AuditEvent>) {
+        let mut q = self.lock();
+        for e in back.into_iter().rev() {
+            if q.events.len() >= QUEUE_MAX {
                 break;
             }
-            q.push_front(e);
+            q.events.push_front(e);
+        }
+        q.in_flight -= 1;
+        drop(q);
+        self.settled.notify_all();
+    }
+
+    /// Quitting: send what is queued (on another thread) and wait, at most `wait`, until nothing
+    /// is queued or in flight: also a batch the periodic flusher took just before (a
+    /// `session.local_end` in an unfinished POST would otherwise be cut off by the exit). True
+    /// when everything was sent in time; false once it can't be (the network is down: no
+    /// sender left and events still queued) or the time is up.
+    pub fn flush_bounded(self: &Arc<Self>, client: &CloudClient, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        let mut q = self.lock();
+        if !q.events.is_empty() {
+            q.in_flight += 1; // this flush thread, until it ends
+            let (me, c) = (self.clone(), client.clone());
+            std::thread::spawn(move || {
+                let _ = me.flush(&c);
+                let mut q = me.lock();
+                q.in_flight -= 1;
+                drop(q);
+                me.settled.notify_all();
+            });
+        }
+        loop {
+            if q.in_flight == 0 {
+                return q.events.is_empty();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            q = self.settled.wait_timeout(q, left).unwrap_or_else(|p| p.into_inner()).0;
         }
     }
 
@@ -118,20 +181,30 @@ impl AuditQueue {
     pub fn flush(&self, client: &CloudClient) -> Result<usize, CloudError> {
         let mut sent = 0;
         loop {
-            let batch = self.take_batch();
+            let batch = self.take_in_flight();
             if batch.is_empty() {
                 return Ok(sent);
             }
             let n = batch.len();
-            match client.audit(&AuditBatch { events: batch.clone() }) {
-                Ok(()) => sent += n,
+            // Settled even if the send panics, so a waiter isn't held until its deadline.
+            struct Guard<'a>(&'a AuditQueue, Option<Vec<AuditEvent>>);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    self.0.settle(self.1.take().unwrap_or_default());
+                }
+            }
+            let mut g = Guard(self, Some(batch));
+            let body = AuditBatch { events: g.1.clone().unwrap_or_default() };
+            match client.audit(&body) {
+                Ok(()) => {
+                    g.1 = None;
+                    sent += n;
+                }
                 Err(e @ CloudError::Api { status, .. }) if (400..500).contains(&status) && status != 401 && status != 429 => {
+                    g.1 = None;
                     crate::host::log(&format!("cloud audit: dropped {n} events the cloud refused: {e}"));
                 }
-                Err(e) => {
-                    self.requeue(batch);
-                    return Err(e);
-                }
+                Err(e) => return Err(e), // the guard puts the batch back
             }
         }
     }
@@ -142,6 +215,7 @@ mod tests {
     use super::*;
     use crate::cloud::client::fake::FakeHttp;
     use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn event_shapes() {
@@ -189,6 +263,68 @@ mod tests {
             q.local_end("s", true);
         }
         assert_eq!(q.len(), QUEUE_MAX);
+    }
+
+    #[test]
+    fn flush_bounded_sends_or_gives_up_in_time() {
+        let http = Arc::new(FakeHttp::default());
+        let c = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
+        let q = Arc::new(AuditQueue::default());
+        assert!(q.flush_bounded(&c, Duration::from_millis(10)), "nothing queued");
+        q.local_end("ses_1", true);
+        http.on("POST /v1/audit", 202, "");
+        assert!(q.flush_bounded(&c, Duration::from_secs(5)));
+        assert!(q.is_empty());
+        assert_eq!(http.count("POST /v1/audit"), 1);
+    }
+
+    /// A batch the periodic flusher took (the queue looks empty) is waited for, within the bound.
+    #[test]
+    fn flush_bounded_waits_for_a_batch_in_flight() {
+        let http = Arc::new(FakeHttp::default());
+        let c = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
+        let q = Arc::new(AuditQueue::default());
+        http.on("POST /v1/audit", 202, "");
+        let gate = http.hold("POST /v1/audit");
+        q.local_end("ses_1", true);
+        let (q2, c2) = (q.clone(), c.clone());
+        let periodic = std::thread::spawn(move || q2.flush(&c2).unwrap());
+        while http.count("POST /v1/audit") == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(q.is_empty(), "taken: nothing queued, one batch in flight");
+        // The POST is held at the gate: the bounded flush must wait for it, not report "sent"
+        // because the queue looks empty.
+        let (q3, c3) = (q.clone(), c.clone());
+        let waiter = std::thread::spawn(move || q3.flush_bounded(&c3, Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished(), "returned while the batch was still in flight");
+        gate.release();
+        assert!(waiter.join().unwrap(), "true once the batch in flight was sent");
+        assert_eq!(http.completed("POST /v1/audit"), 1);
+        assert_eq!(periodic.join().unwrap(), 1);
+        // A POST that doesn't answer within the bound (held until released): false at the
+        // deadline; only the bound can end this wait.
+        let gate = http.hold("POST /v1/audit");
+        q.local_end("ses_2", true);
+        let t = Instant::now();
+        assert!(!q.flush_bounded(&c, Duration::from_millis(200)));
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        assert_eq!(http.completed("POST /v1/audit"), 1, "returned before the second POST answered");
+        gate.release();
+    }
+
+    /// The network is down: false as soon as the send failed, the events stay queued.
+    #[test]
+    fn flush_bounded_gives_up_when_the_send_fails() {
+        let http = Arc::new(FakeHttp::default()); // no route: a transport error
+        let c = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
+        let q = Arc::new(AuditQueue::default());
+        q.local_end("ses_1", true);
+        let t = Instant::now();
+        assert!(!q.flush_bounded(&c, Duration::from_secs(30)));
+        assert!(t.elapsed() < Duration::from_secs(15), "as soon as the send failed, not at the bound: {:?}", t.elapsed());
+        assert_eq!(q.len(), 1, "kept for later");
     }
 
     #[test]

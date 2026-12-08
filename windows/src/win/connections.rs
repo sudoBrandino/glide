@@ -45,6 +45,8 @@ const IDC_CN_ORG: i32 = 1308;
 const IDC_CN_VIEWONLY: i32 = 1309;
 /// The organization's host list arrived (background refresh).
 const WM_CN_ORG: u32 = WM_APP + 2;
+/// Discovered Tailscale peers arrived (background refresh).
+const WM_CN_TS: u32 = WM_APP + 3;
 
 const IDD_CONN_EDIT: u16 = 105;
 const IDC_CE_NAME: i32 = 1400;
@@ -96,6 +98,10 @@ pub(super) fn restart(hwnd: HWND) {
     }
 }
 
+fn unpair_not_saved(e: &std::io::Error) -> String {
+    format!("The pairing was forgotten for now, but Glide couldn't save that, so it comes back the next time Glide starts.\n\n{e}")
+}
+
 fn error_box(owner: Option<HWND>, text: &str) {
     let t: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -113,6 +119,7 @@ pub fn manage(hwnd: HWND) {
         restart: Cell::new(false),
         connect: RefCell::new(None),
         connect_org: RefCell::new(None),
+        ts_status: RefCell::new(None),
         icons: RefCell::new(Vec::new()),
     };
     let r = unsafe {
@@ -125,7 +132,7 @@ pub fn manage(hwnd: HWND) {
         }
     }
     if r == -1 {
-        eprintln!("connections window unavailable: {}", windows::core::Error::from_thread());
+        crate::viewer_log!("connections window unavailable: {}", windows::core::Error::from_thread());
         return;
     }
     if let Some((host, view_only)) = ctx.connect_org.borrow_mut().take() {
@@ -171,12 +178,31 @@ struct Ctx {
     connect: RefCell<Option<String>>,
     /// Connect to an organization host (managed mode) after the window closes; true = view only.
     connect_org: RefCell<Option<(crate::cloud::api::HostEntry, bool)>>,
+    /// Latest Tailscale status (discovered in the background).
+    ts_status: RefCell<Option<crate::tailscale::Status>>,
     icons: RefCell<Vec<HICON>>,
 }
 
 /// An organization host's row (managed mode).
 fn is_org(r: &Row) -> bool {
     r.id.starts_with(crate::cloud::viewer::ROW_PREFIX)
+}
+
+/// A discovered Tailscale peer's row.
+fn is_ts(r: &Row) -> bool {
+    r.id.starts_with(crate::tailscale::TS_ROW_PREFIX)
+}
+
+/// Probe local Tailscale status in the background, then refresh the list (WM_CN_TS).
+fn refresh_tailscale(h: HWND) {
+    if !super::managed::lan_allowed() {
+        return;
+    }
+    let hh = h.0 as isize;
+    std::thread::spawn(move || {
+        let st = crate::tailscale::probe().status().cloned();
+        post_box(hh, WM_CN_TS, st);
+    });
 }
 
 /// Fetch the organization's hosts in the background, then refresh the list (WM_CN_ORG).
@@ -188,7 +214,7 @@ fn refresh_org_hosts(h: HWND) {
     let hh = h.0 as isize;
     std::thread::spawn(move || {
         if let Err(e) = a.refresh_hosts() {
-            eprintln!("organization hosts: {e}");
+            crate::viewer_log!("organization hosts: {e}");
         }
         unsafe {
             let _ = PostMessageW(Some(HWND(hh as *mut _)), WM_CN_ORG, WPARAM(0), LPARAM(0));
@@ -281,14 +307,9 @@ fn confirm(owner: HWND, text: &str) -> bool {
     unsafe { MessageBoxW(Some(owner), PCWSTR(t.as_ptr()), TITLE, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES }
 }
 
-/// Post `v` to a window, or drop it if the window is gone.
-fn post_box<T>(h: isize, msg: u32, v: T) {
-    let p = Box::into_raw(Box::new(v));
-    unsafe {
-        if PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(0), LPARAM(p as isize)).is_err() {
-            drop(Box::from_raw(p));
-        }
-    }
+/// Hand `v` to a window's UI thread (see `uimsg`), or drop it if the window is gone.
+fn post_box<T: Send + 'static>(h: isize, msg: u32, v: T) {
+    super::uimsg::post(h, msg, v);
 }
 
 /// "Last used 2 hours ago" / "Never used".
@@ -364,6 +385,11 @@ unsafe fn refresh(h: HWND, ctx: &Ctx, prefer: Option<String>) {
     if let Some(a) = super::managed::agent().filter(|a| a.signed_in().is_some()) {
         rows.extend(crate::cloud::viewer::host_rows(&a.hosts(), &a.org_name(), &filter, SystemTime::now()));
     }
+    if super::managed::lan_allowed() {
+        if let Some(ts) = ctx.ts_status.borrow().as_ref() {
+            rows.extend(crate::tailscale::peer_rows(ts, &c, &filter, true, SystemTime::now()));
+        }
+    }
     *ctx.rows.borrow_mut() = rows.clone();
     let lv = list(h);
     ctx.refreshing.set(true);
@@ -438,8 +464,9 @@ unsafe fn refresh(h: HWND, ctx: &Ctx, prefer: Option<String>) {
 unsafe fn update_selection(h: HWND, ctx: &Ctx) {
     let sel = selected(h, ctx);
     let org_sel = sel.as_ref().is_some_and(is_org);
-    let any = sel.is_some() && !org_sel;
-    enable(h, IDOK.0, sel.as_ref().is_some_and(|r| if is_org(r) { r.supported } else { can_connect(r) }));
+    let ts_sel = sel.as_ref().is_some_and(is_ts);
+    let any = sel.is_some() && !org_sel && !ts_sel;
+    enable(h, IDOK.0, sel.as_ref().is_some_and(|r| if is_org(r) || is_ts(r) { r.supported } else { can_connect(r) }));
     enable(h, IDC_CN_VIEWONLY, sel.as_ref().is_some_and(|r| is_org(r) && r.supported));
     enable(h, IDC_CN_EDIT, any);
     enable(h, IDC_CN_DUPLICATE, any);
@@ -458,8 +485,15 @@ unsafe fn update_selection(h: HWND, ctx: &Ctx) {
             }
             parts.join(" · ")
         }
-        _ if total == 0 && org_line.is_some() => format!("{}. Sign in to see your organization's computers.", org_line.clone().unwrap_or_default()),
-        _ if total == 0 => "No saved connections yet. Click Add… to add your Mac.".to_string(),
+        Some(r) if is_ts(r) => {
+            let mut parts = vec![r.name.clone(), r.address.clone(), r.status.clone()];
+            if r.supported {
+                parts.push("Click Connect to connect over Tailscale".into());
+            }
+            parts.join(" · ")
+        }
+        _ if total == 0 && shown == 0 && org_line.is_some() => format!("{}. Sign in to see your organization's computers.", org_line.clone().unwrap_or_default()),
+        _ if total == 0 && shown == 0 => "No saved connections yet. Click Add… to add your Mac.".to_string(),
         _ if shown == 0 => format!("No connection matches “{}”.", get_text(h, IDC_CN_SEARCH).trim()),
         None => format!("{total} saved connection{}. Select one to connect to it, edit or remove it.", if total == 1 { "" } else { "s" }),
         Some(r) => {
@@ -492,6 +526,31 @@ unsafe fn do_connect(h: HWND, ctx: &Ctx, view_only: bool) {
         if let Some(host) = host.filter(|x| x.online) {
             *ctx.connect_org.borrow_mut() = Some((host, view_only));
             let _ = EndDialog(h, IDOK.0 as isize);
+        }
+        return;
+    }
+    if is_ts(&r) {
+        if view_only || !r.supported || !super::managed::lan_allowed() {
+            return;
+        }
+        let peer_id = &r.id[crate::tailscale::TS_ROW_PREFIX.len()..];
+        let target = {
+            let st_ref = ctx.ts_status.borrow();
+            st_ref.as_ref().and_then(|st| {
+                let peer = st.peers.iter().find(|p| p.id == peer_id)?;
+                let pref = peer.preferred_address(st.magic_dns_enabled)?.to_string();
+                Some((peer.display_name().to_string(), pref))
+            })
+        };
+        let Some((display_name, address)) = target else { return };
+        let mut saved: Result<String, String> = Err(String::new());
+        super::app::update_store(|c| saved = crate::tailscale::find_or_save_peer(c, &display_name, &address));
+        match saved {
+            Ok(id) => {
+                *ctx.connect.borrow_mut() = Some(id);
+                let _ = EndDialog(h, IDOK.0 as isize);
+            }
+            Err(e) => error_box(Some(h), &e),
         }
         return;
     }
@@ -578,6 +637,31 @@ unsafe fn do_unpair(h: HWND, ctx: &Ctx) {
     if !r.paired {
         return;
     }
+    if is_ts(&r) {
+        let peer_id = &r.id[crate::tailscale::TS_ROW_PREFIX.len()..];
+        let pin_key = {
+            let st_ref = ctx.ts_status.borrow();
+            st_ref.as_ref().and_then(|st| {
+                let peer = st.peers.iter().find(|p| p.id == peer_id)?;
+                let pref = peer.preferred_address(st.magic_dns_enabled)?;
+                Some(crate::net::parse_addr(pref).to_ascii_lowercase())
+            })
+        };
+        let Some(key) = pin_key else { return };
+        let text = format!("Forget the pairing with “{}”?\n\nThe next time Glide connects to it, both screens show a code to confirm.", r.name);
+        if !confirm(h, &text) {
+            return;
+        }
+        let mut removed = false;
+        if let Err(e) = super::app::try_update_store(|c| removed = c.pinned_hosts.remove(&key).is_some()) {
+            error_box(Some(h), &unpair_not_saved(&e));
+        }
+        if removed && key == super::app::running_pin_target() {
+            ctx.restart.set(true);
+        }
+        refresh(h, ctx, Some(r.id));
+        return;
+    }
     let mut text = format!("Forget the pairing with “{}”?\n\nThe next time Glide connects to it, both screens show a code to confirm.", r.name);
     if r.active {
         text.push_str("\n\nIt is the current connection: Glide reconnects when you close this window.");
@@ -586,7 +670,9 @@ unsafe fn do_unpair(h: HWND, ctx: &Ctx) {
         return;
     }
     let mut any = false;
-    super::app::update_store(|c| any = logic::unpair(c, &r.id));
+    if let Err(e) = super::app::try_update_store(|c| any = logic::unpair(c, &r.id)) {
+        error_box(Some(h), &unpair_not_saved(&e));
+    }
     if any && r.active {
         // The running session holds the old pin; a fresh viewer pairs cleanly.
         ctx.restart.set(true);
@@ -598,11 +684,7 @@ unsafe fn set_icons(h: HWND, ctx: &Ctx) {
     let dpi = GetDpiForWindow(h).max(96);
     let big = GetSystemMetricsForDpi(SM_CXICON, dpi);
     let small = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
-    if let (Some(ib), Some(is)) = (super::prompt::app_icon(big), super::prompt::app_icon(small)) {
-        SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ib.0 as isize)));
-        SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(is.0 as isize)));
-        ctx.icons.borrow_mut().extend([ib, is]);
-    }
+    super::prompt::dialog_icons(h, big, small, &ctx.icons);
 }
 
 unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
@@ -618,6 +700,7 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             setup_list(h);
             refresh(h, ctx, None);
             refresh_org_hosts(h);
+            refresh_tailscale(h);
             let _ = SetForegroundWindow(h);
             if crate::util::test_hook("GLIDE_CONNS_DUMP").is_some() {
                 SetTimer(Some(h), HOOK_TIMER, 500, None);
@@ -634,12 +717,21 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             1
         }
+        WM_CN_TS => {
+            let Some(st) = super::uimsg::take::<Option<crate::tailscale::Status>>(h, WM_CN_TS) else { return 1 };
+            if let Some(ctx) = ctx_of::<Ctx>(h) {
+                let keep = selected(h, ctx).map(|r| r.id);
+                *ctx.ts_status.borrow_mut() = st;
+                refresh(h, ctx, keep);
+            }
+            1
+        }
         WM_TIMER if wp.0 == HOOK_TIMER => {
             let _ = KillTimer(Some(h), HOOK_TIMER);
             if let Some(p) = crate::util::test_hook("GLIDE_CONNS_DUMP") {
                 match super::prompt::dump_window(h, &p) {
-                    Ok((w, hh)) => eprintln!("connections: dumped {w}x{hh} window to {p}"),
-                    Err(e) => eprintln!("connections: dump failed: {e}"),
+                    Ok((w, hh)) => crate::viewer_log!("connections: dumped {w}x{hh} window to {p}"),
+                    Err(e) => crate::viewer_log!("connections: dump failed: {e}"),
                 }
                 let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0));
             }
@@ -751,7 +843,7 @@ unsafe fn edit_dialog(owner: HWND, editing: Option<String>) -> Option<(String, b
     let hinst = GetModuleHandleW(None).ok()?;
     let r = DialogBoxParamW(Some(HINSTANCE(hinst.0)), PCWSTR(IDD_CONN_EDIT as usize as *const u16), Some(owner), Some(edit_proc), LPARAM(&ctx as *const EditCtx as isize));
     if r == -1 {
-        eprintln!("connection form unavailable: {}", windows::core::Error::from_thread());
+        crate::viewer_log!("connection form unavailable: {}", windows::core::Error::from_thread());
         return None;
     }
     ctx.outcome.into_inner()
@@ -839,7 +931,7 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             send(item(h, IDC_CE_NAME), EM_LIMITTEXT, logic::MAX_NAME, 0);
             send(item(h, IDC_CE_GROUP), CB_LIMITTEXT, logic::MAX_NAME, 0);
             cue(h, IDC_CE_NAME, "Studio Mac", false);
-            cue(h, IDC_CE_ADDR, "192.168.1.20 or mac.local — leave empty to wait for the Mac", false);
+            cue(h, IDC_CE_ADDR, "mac.tailnet.ts.net, 100.x.y.z, 192.168.1.20 or mac.local — leave empty to wait", false);
             let combo = item(h, IDC_CE_GROUP);
             for g in &ctx.groups {
                 let t = wide(g);
@@ -860,12 +952,16 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             send(item(h, IDC_CE_NAME), EM_SETSEL, 0, -1);
             0
         }
+        WM_DESTROY => {
+            super::uimsg::discard(h);
+            0
+        }
         WM_CE_TESTED => {
-            let (gen, r, addr) = *Box::from_raw(lp.0 as *mut (u64, Result<String, String>, String));
+            let Some((gen, r, addr)) = super::uimsg::take::<(u64, Result<String, String>, String)>(h, WM_CE_TESTED) else { return 1 };
             if let Some(ctx) = ctx_of::<EditCtx>(h) {
-                enable(h, IDC_CE_TEST, true);
                 let current = crate::setup::normalize_address(&get_text(h, IDC_CE_ADDR)).ok();
                 if gen == ctx.test_gen.get() && current.as_deref() == Some(addr.as_str()) {
+                    enable(h, IDC_CE_TEST, true);
                     set_text(h, IDC_CE_TEST_RESULT, &r.unwrap_or_else(|e| e));
                 }
             }
@@ -888,7 +984,8 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             match id {
                 IDC_CE_TEST => start_test(h, ctx),
                 IDC_CE_ADDR if code == EN_CHANGE => {
-                    // A result for the old text no longer applies.
+                    ctx.test_gen.set(ctx.test_gen.get().wrapping_add(1));
+                    enable(h, IDC_CE_TEST, true);
                     set_text(h, IDC_CE_TEST_RESULT, "");
                     sync_accept(h);
                 }

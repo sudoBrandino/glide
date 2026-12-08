@@ -40,6 +40,7 @@ at rest and motion stays fast.
 - End-to-end encrypted with a Noise XX handshake and pinned keys. There are no passwords and no
   accounts; a viewer is paired once with a code confirmed on both screens.
 - Either side can open the connection, which helps with one-way firewalls.
+- **Tailscale-first support** (optional, zero hard dependency): automatic Tailscale MagicDNS/IP detection, peer discovery in the Connections window and `--tailscale` CLI, optional `--tailscale-only` host binding, and seamless LAN fallback. See [`docs/TAILSCALE.md`](docs/TAILSCALE.md).
 - A menu-bar host app with a LaunchAgent, and a viewer with a tray icon, HUD and hotkeys.
 - Per-stage latency instrumentation and a glass-to-glass latency test.
 
@@ -57,9 +58,11 @@ NVIDIA-GPU Windows PC). It works well there and has had little testing elsewhere
   segments is enough.
 - The wire protocol is at version 2 and may still change in incompatible ways. Both sides detect a
   version mismatch and say so.
-- Releases are on the [Releases page](https://github.com/sudoBrandino/glide/releases): a Mac app
-  signed ad hoc (not notarized) and an unsigned viewer exe. See [`docs/INSTALL.md`](docs/INSTALL.md)
-  to install them, or build both yourself as described below.
+- Releases are on the [Releases page](https://github.com/sudoBrandino/glide/releases). Production
+  releases have a notarized, Developer ID-signed Mac app and code-signed Windows files; until the
+  project's signing accounts are in place, a release may instead be self-signed (Mac) and unsigned
+  (Windows), and says so at the top of its notes. See [`docs/INSTALL.md`](docs/INSTALL.md) to
+  install them, or build both yourself as described below.
 
 See the feature table below and [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is planned.
 
@@ -74,6 +77,7 @@ See the feature table below and [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | What's done and what's next |
 | [`docs/LATENCY.md`](docs/LATENCY.md) | Latency breakdown, glass-to-glass test, tuning results |
 | [`docs/WINDOWS_HOST.md`](docs/WINDOWS_HOST.md) | The reverse direction: controlling a Windows PC from a Mac (preview) |
+| [`docs/TAILSCALE.md`](docs/TAILSCALE.md) | Tailscale-native setup: MagicDNS, peer discovery, `--tailscale`, `--tailscale-only`, LAN fallback |
 | [`docs/VIRTUAL_DISPLAY.md`](docs/VIRTUAL_DISPLAY.md) | The virtual display Glide streams by default: behavior, measured macOS findings, opt-out, self-test |
 | [`windows/README.md`](windows/README.md) | Viewer reference: all flags, env vars, headless modes |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to build, test and send changes |
@@ -239,7 +243,8 @@ tools/make-host-app.sh && tools/install-host.sh
   `--no-start` installs without starting the app; `--uninstall` removes the app and the agent but
   keeps the config. For the guided setup (permissions, connection, pairing), run
   `./install.sh --app "dist/Glide Host.app"`.
-- The log is written to `~/Library/Logs/glide-host.log`.
+- The host rotates `~/Library/Logs/glide-host.log` at 10 MiB and keeps one archive (`.log.1`).
+  If you set a custom launchd `StandardErrorPath`, manage rotation for that file separately.
 
 **Permissions.** The host needs **Screen Recording** to capture and **Accessibility** to inject
 input. Grant both to *Glide Host*, not to Terminal:
@@ -263,6 +268,10 @@ only takes effect after the host restarts. The LaunchAgent restarts it on its ow
 | `listen` | `false`: don't listen while `connect` is set, so nothing on the Mac accepts connections (default `true`) |
 | `clipboard` | `{"enabled": true, "syncConcealed": false}`. `enabled: false` turns clipboard sync off; `syncConcealed: true` also syncs password-manager (concealed) pasteboard items to the viewer |
 | `audio` | `{"enabled": true}`. `false` doesn't send the Mac's sound (like `GLIDE_NO_AUDIO=1`) |
+| `display` | Display mode for sessions (see *Display mode* below) |
+| `virtualDisplay` | Virtual display settings (on by default; see *Virtual display* below) |
+| `files` | File transfer: `enabled`, `receive`, `downloadDir` (see *File transfer* below) |
+| `tailscale` | `{"preferTailscale": true, "bindOnly": false}`. `preferTailscale` lists and dials Tailscale addresses first; `bindOnly: true` accepts connections only on this Mac's Tailscale addresses (`--tailscale-only`; see docs/TAILSCALE.md) |
 
 Every key is optional, and **Settings…** in the menu bar (⌘,) edits all of them except the v1
 leftovers. Display, virtual display and the login item apply at once; clipboard, audio and file
@@ -280,6 +289,9 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
 
 - `--port N` (default 7420)
 - `--connect HOST[:PORT]`
+- `--no-listen`: don't listen (only with `--connect`); `--set-listen on|off` saves it as `listen`
+- `--tailscale-only`: listen only on this Mac's Tailscale addresses; `--no-tailscale` ignores Tailscale
+- `--login-item on|off|unregister|status`: start the app at login, like the setup window's button
 - `--fps N` (default 60)
 - `--bitrate-kbps N` (0 means automatic)
 - `--max-width PX` (default 3840)

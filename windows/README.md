@@ -10,7 +10,7 @@ The wire protocol is defined in `../docs/PROTOCOL.md`.
 |---|---|
 | `src/protocol.rs`, `src/crypto.rs` | Message codec and the ChaCha20-Poly1305 record layer. Works on any OS. |
 | `src/noise.rs`, `src/handshake.rs`, `src/identity.rs` | Security v2: Noise XX (checked against the official vectors in `../docs/noise-vectors.json`), the Glide preambles/payloads/pairing commitment/SAS (against `../docs/test-vectors.json` and the Rust-generated `../docs/test-vectors-rust.json`), and the viewer's key (`identity.dpapi`). |
-| `src/net.rs` | TCP (NODELAY), shared encrypted writer, receive thread, 1 Hz ping, RTT and clock offset. Includes `--listen` reverse mode. |
+| `src/net.rs` | TCP (NODELAY), shared encrypted writer, receive thread, 2 Hz ping, RTT and clock offset. Includes `--listen` reverse mode. |
 | `src/audio.rs` | Audio jitter buffer (priming, drift-correcting resample, underrun/overflow handling). Platform independent, unit-tested. |
 | `src/hid.rs` | Set-1 scancode → USB HID usage table, plus the Ctrl↔Cmd / Win↔Control remap. Unit-tested. |
 | `src/config.rs`, `src/hotkeys.rs`, `src/hud.rs` | Config file (load/save/migration, CLI-vs-config precedence, per-monitor window placement), hotkey table, stats-HUD text. Pure Rust, unit-tested. |
@@ -20,6 +20,7 @@ The wire protocol is defined in `../docs/PROTOCOL.md`.
 | `src/settings.rs` | The Settings window's model, platform independent: settings read from the config, validation of the typed fields, which changes apply at once and which need a restart, writing only the changed fields back. Unit-tested. |
 | `src/cloud/` | Managed mode (Glide Cloud, `../docs/ENTERPRISE.md`): policy, API types, WinHTTP transport, enrollment, hub, relay bridge, session grants, permissions, audit, sign-in. See *Managed mode* below. |
 | `src/setup.rs` | Setup logic, platform independent: install folder, "offer to install?", Mac address check and port test, this PC's address, the firewall PowerShell (check + elevated allow). |
+| `src/tailscale.rs` | Tailscale detection, peer discovery, Tailscale-first dial resolution, `--tailscale-only` binding, and Connections-window peer rows (zero hard dependency). Unit-tested. |
 | `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (pairing dialog), `settings` (Settings window), `setup` (setup dialog, self-install, firewall, start at sign-in), `placement` (monitors), `tray`. |
 | `src/host/`, `src/bin/glide-host.rs` | **glide-host.exe**, the Windows host (a Mac controls this PC, see below). Platform independent and unit-tested: `trust` (host.json, pairing window, host key), `auth` (host side of the handshake, pairing, rate limiting; tested end to end against the viewer's `net::Connection`), `stream` (validated viewer messages), `input` (HID → scancode, wheel, absolute mouse), `video` (sizes, codec, bitrate, Annex-B, cursor bitmaps). Windows only, `src/host/win/`: `capture` (DXGI Desktop Duplication), `convert` (D3D11 video processor, BGRA → NV12), `encoder` (Media Foundation H.264/HEVC MFT), `inject` (SendInput), `cursor`, `confirm` (pairing dialog), `tray`, `session`. |
 | `res/`, `build.rs` | Icon, manifest (themed controls, PerMonitorV2), pairing dialog and version info, linked into the exe: MinGW `windres` for the GNU target, `rc.exe` (via `embed-resource`) for MSVC. Regenerate the icon with `../tools/make_icon.py`. |
@@ -46,6 +47,8 @@ glide-client.exe --listen [PORT] [same options]
 glide-client.exe --setup                       (open the setup dialog)
 glide-client.exe --connection NAME [same options]                   (use a saved connection; it becomes the default)
 glide-client.exe --list-connections                                 (print the saved connections)
+glide-client.exe --tailscale [host[:port]]                          (list discovered Tailscale Mac peers, or force Tailscale-first for host)
+glide-client.exe --no-tailscale <host[:port]>                       (disable Tailscale-first resolution for this run)
 glide-client.exe --forget-host [host[:port] | --listen [PORT]]   (unpair, then exit)
 glide-client.exe --identity                                         (print this viewer's key fingerprint)
 ```
@@ -61,7 +64,12 @@ tray icon (*Set up…*), and `--setup` opens it.
   Firewall** (UAC shield): one elevated PowerShell step that removes inbound Block rules for the exe
   (Windows adds one when someone cancels its own prompt) and adds an inbound Allow rule "Glide Viewer"
   for TCP 7420 on Private and Domain networks. The dialog checks the rules (and warns when the network
-  is set to Public) without elevation.
+  is set to Public) without elevation. When Windows put the Tailscale adapter in the Public profile
+  (common), these rules don't apply on it. `install.ps1` detects that and offers a second rule ("Glide
+  Viewer (Tailscale)", "Glide Host (Tailscale)") for Public networks, limited to the Tailscale adapter
+  and to tailnet addresses (100.64.0.0/10, fd7a:115c:a1e0::/48). The other way is to set that network
+  to Private (`Set-NetConnectionProfile -InterfaceAlias Tailscale -NetworkCategory Private`, as
+  administrator; `../docs/TAILSCALE.md`).
 - **This PC's address**: to type into the Mac's setup window when only Mac → PC connections work.
 - **Start Glide when I sign in (opens without connecting)**: the `HKCU\…\Run` value "Glide Viewer",
   `"<exe>" --startup` (an install.ps1 Startup shortcut is replaced, since it may carry old
@@ -228,7 +236,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   - **Allowlist:** if `allowed_peers` is non-empty, connections from any other IP are closed right after `accept()`, before a single handshake byte is sent or read. Entries are IPs or CIDRs, for example `"192.168.1.50"` or `"192.168.1.0/24"`. Refused connections are shown in the status line, not only in the log.
   - **Trust on first use:** if `allowed_peers` is empty, the IP of the first peer that completes an authenticated session is pinned there (logged, and shown in the "Connected" toast). Tray → *Forget host (unpair)…* clears it together with the pinned key.
   - **The Mac's address changes (DHCP):** while `allowed_peers` holds the single plain address that trust on first use wrote and a host key is pinned, a connection from another address still gets a handshake, but it must present the pinned host key before the viewer sends anything about itself (a different key is refused before msg3, and a new key can't pair this way). It is treated like an unpinned peer (global budget) and backs off harder (4 s, 32 s, then 60 s). When it authenticates, the pin moves to the new address ("the Mac's address changed to …" in the toast). To refuse every other address before the handshake regardless, write the entry as a CIDR (`"192.168.1.50/32"`) or list several entries.
-  - **Backoff:** a failed handshake blocks the peer for 1 s, doubling on each further failure up to 60 s. Connections from a blocked peer are dropped without a handshake, and a successful session resets it. Peers are tracked per IPv4 address and per IPv6 /64, so a peer can't escape by rotating addresses within its /64. Not counted as failures: the host's "unknown viewer", "pairing window closed" and "busy" answers, the viewer not asking to pair because a pairing window is closed, and a connection closed before the host sent anything (one the Mac gave up on while it waited in the listen backlog). So opening *Pair New Viewer…* on the Mac is never answered by a blocked redial.
+  - **Backoff:** a failed handshake blocks the peer for 1 s, doubling on each further failure up to 60 s. Connections from a blocked peer are dropped without a handshake, and a successful session resets it. Peers are tracked per address; a whole IPv6 /64 is blocked for 60 s once 8 of its addresses fail within 10 minutes, so a peer can't escape by rotating addresses within its /64. A host named by a single-address `allowed_peers` entry (the pinned Mac) is tracked on its exact address only, so other devices in its /64 can never block it; nor can they block a host that completed a session in the last 24 hours, and link-local (fe80::) addresses are tracked per address only. Not counted as failures: the host's "unknown viewer", "pairing window closed" and "busy" answers, the viewer not asking to pair because a pairing window is closed, and a connection closed before the host sent anything (one the Mac gave up on while it waited in the listen backlog). So opening *Pair New Viewer…* on the Mac is never answered by a blocked redial.
   - **Global budget (unpinned only):** while nothing is pinned, more than 10 failed handshakes from all peers within 60 s refuse every unpinned peer for 60 s. Pinned or allowlisted hosts are never affected.
   - **Pre-auth timeout:** a peer that hasn't completed the handshake after 5 s is disconnected.
 
@@ -325,7 +333,7 @@ is created on first run and rewritten when settings change. Most of it is in the
     - Toggles: Mute audio, Clipboard sync, Stats overlay, Fullscreen, Release keyboard, Pin connection bar.
     - Input ▸ Ctrl as Command (Win as Control), Natural scrolling, Relative mouse (games, 3D). The first two are saved
       (`ctrl_as_cmd`, `natural_scrolling`).
-    - Actions: Refresh picture, Reconnect, Disconnect/Connect, Send files… (disabled until file transfer lands), Settings… (the Settings window).
+    - Actions: Refresh picture, Reconnect, Disconnect/Connect, Send files to the Mac… / Send folder to the Mac… (enabled while the host accepts files), Settings… (the Settings window).
   - **Clipboard sync** can be switched at runtime and is saved as `"clipboard"`. Off means the clipboard listener is removed and nothing is sent or applied; the next ClientHello also stops advertising clipboard support. Turning it on during a session that started with it off reconnects once, to negotiate it.
   - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
 - **Stats HUD** (off by default): a small translucent panel in the top-left corner. It shows:
@@ -344,9 +352,9 @@ is created on first run and rewritten when settings change. Most of it is in the
     muted. Mute is saved in the config (`audio_muted`), so it persists across reconnects and restarts. Config `"audio": false` is the same as `--no-audio`.
     (The audio branch's Ctrl+F11 was dropped to keep all viewer hotkeys on Ctrl+Alt+Shift; Cmd+F11 now reaches the Mac.)
   - Uncompressed 48 kHz stereo PCM (1.5 Mbit/s), WASAPI shared mode, event-driven, on an MMCSS "Pro Audio" thread.
-    A jitter buffer primes to 30 ms and holds it against clock drift with a tiny (≤0.2 %) resample only when it
-    leaves a ±8 ms band; underruns raise the target 10 ms (max 120 ms, decays back); more than target + 60 ms
-    is dropped, so latency stays bounded.
+    A jitter buffer primes to 30 ms and holds it against clock drift by resampling only when it leaves a ±8 ms
+    band (±0.2 % just outside it, up to ±1.5 % at 40 ms or more off); underruns raise the target 10 ms (max
+    120 ms, decays back); more than target + 60 ms is dropped, so latency stays bounded.
   - Switching the Windows default output device moves playback within ~1 s; a device error reopens it.
   - The stats HUD (Ctrl+Alt+Shift+H) shows `audio N ms` (estimated host capture → speaker, from the ping clock sync), underruns, or "muted".
   - Tuning (environment): `GLIDE_AUDIO_TARGET_MS` (jitter target, default 30), `GLIDE_AUDIO_FILL_MS` (audio kept
@@ -364,8 +372,8 @@ is created on first run and rewritten when settings change. Most of it is in the
     images are checked (PNG signature, IHDR ≤ 64 Mpx) before decoding.
   - Content that password managers mark private (`ExcludeClipboardContentFromMonitorProcessing`,
     `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory`/`CanUploadToCloudClipboard` = 0)
-    is not sent unless `--clipboard-sync-secrets` (or `GLIDE_CLIPBOARD_SYNC_SECRETS=1`) is given.
-    This moves to `%APPDATA%\Glide\config.json` once that lands.
+    is not sent unless `--clipboard-sync-secrets`, `GLIDE_CLIPBOARD_SYNC_SECRETS=1` or config
+    `"clipboard_sync_secrets": true` (Settings → Clipboard) is set.
   - Echo suppression: our own writes are recognized by `GetClipboardSequenceNumber()` / clipboard
     owner, plus a content hash, so nothing ping-pongs.
 
@@ -452,20 +460,25 @@ Ping/Pong. Not yet: hybrid/sharp 4:4:4, audio, clipboard, file transfer, display
 (none of them is advertised), dial-out (the host only listens).
 
 ```
-glide-host.exe [--port N] [--bind ADDR] [--pair] [--name NAME] [--bitrate KBPS] [--test-mode]
-glide-host.exe --paired | --unpair NAME|KEY | --identity | --version
+glide-host.exe [--port N] [--bind ADDR | --tailscale-only] [--no-tailscale] [--pair] [--name NAME]
+               [--bitrate KBPS] [--test-mode] [--allow-elevated]
+glide-host.exe --paired | --unpair NAME|KEY | --identity | --tailscale-status | --version
 ```
 
 | flag | |
 |---|---|
 | `--port N` | TCP port (default **7421**, so it doesn't collide with the viewer's 7420; host.json `"port"`) |
 | `--bind ADDR` | listen address (default `0.0.0.0` and `[::]`; host.json `"bind"`) |
+| `--tailscale-only` | listen only on this PC's Tailscale IPv4 (else IPv6); nothing listens while Tailscale isn't running (host.json `"tailscaleOnly"`; not with `--bind`; `../docs/TAILSCALE.md`) |
+| `--no-tailscale` | don't show the Tailscale address first for this run (host.json `"preferTailscale": false` turns it off for good) |
+| `--tailscale-status` | print this PC's Tailscale status and the Mac peers it sees, then exit |
 | `--pair` | open the pairing window for 2 minutes at start |
 | `--name NAME` | name shown on the Mac (default the computer name; host.json `"name"`) |
 | `--bitrate KBPS` | fixed bitrate (default automatic: about 0.13 bit/pixel/frame, ≈ 29 Mbps H.264 at 1440p60, 6–80 Mbps) |
 | `--test-mode` | handshake + ServerHello + Pong only: no capture, no input (diagnostics; also runs on Linux/macOS) |
-| `--paired` / `--unpair NAME\|KEY` | list / remove paired Macs and exit (a running host ends that Mac's session within 2 s) |
+| `--paired` / `--unpair NAME\|KEY` | list / remove paired Macs and exit (a running host ends that Mac's session within about a second) |
 | `--identity` | print this PC's key fingerprint and exit |
+| `--allow-elevated` | start even when run as administrator (refused otherwise: paired Macs could control elevated windows) |
 
 **Pairing.** Open the pairing window (tray icon → *Pair New Mac…*, type `pair` in the console, or start with
 `--pair`), then connect from the Mac. The PC shows the 6-digit code, both key fingerprints and the Mac's address
@@ -475,12 +488,16 @@ the code the Mac shows, or `no`. One successful pairing closes the window.
 
 **While running.** Tray icon: *Pair New Mac…*, *Paired Macs* ▸ *Remove…*, *Open config file*, *Quit Glide
 Host* (managed: the organization, the running session and *End session*, see *Managed mode*). Console commands:
-`pair`, `paired`, `unpair NAME|KEY`, `status`, `end`, `quit`. Logs go to the console (stderr). One
-session at a time; a newly authenticated Mac replaces the current one. Failed handshakes and rejected viewers
-back off per address (1 s doubling to 60 s, HostPreamble status 3); opening the pairing window clears that.
+`pair`, `paired`, `unpair NAME|KEY`, `status`, `tailscale` (or `peers`), `end`, `quit`. Logs go to the console
+(stderr). One session at a time; a newly authenticated Mac replaces the current one, except a managed (Glide
+Cloud) session, during which a LAN Mac is answered AuthResult 5 (busy). Before authentication: at most 16
+handshakes at once and 4 per address (IPv4) or /64 (IPv6), 2 s for the first flight and 5 s in total, records
+up to 64 KiB. Failed handshakes and rejected viewers back off per address (1 s doubling to 60 s, HostPreamble
+status 3; a whole IPv6 /64 once 8 of its addresses fail within 10 minutes, PROTOCOL.md §2.5); opening the
+pairing window clears that.
 
-**Files.** `%APPDATA%\Glide\host.json` (`pairedViewers` `[{name, key, paired}]`, `port`, `bind`, `name`; other
-keys are kept) and `%APPDATA%\Glide\host-identity.dpapi` (this PC's X25519 key, DPAPI current user; an
+**Files.** `%APPDATA%\Glide\host.json` (`pairedViewers` `[{name, key, paired}]`, `port`, `bind`, `name`,
+`preferTailscale`, `tailscaleOnly`; other keys are kept) and `%APPDATA%\Glide\host-identity.dpapi` (this PC's X25519 key, DPAPI current user; an
 unreadable file is an error, never replaced: delete it to make the PC a new, unpaired host). `GLIDE_CONFIG_DIR`
 uses another folder.
 
@@ -489,7 +506,8 @@ own BGRA copy → D3D11 video processor scales to the encoded size (width ≤ mi
 aspect kept, even) and converts to NV12 BT.709 limited → Media Foundation encoder MFT (hardware first, on the
 capture GPU; the Microsoft software MFT as fallback), low-latency, no B-frames, CBR, keyframes on demand, Annex-B
 with parameter sets in-band. Frames go out only when the screen changes (or on a keyframe request / new
-configuration), at most the viewer's `max_fps`, one at a time. `VideoConfig.scale` is the monitor's DPI scale.
+configuration), at most the viewer's `max_fps` (10–144; 0 = 60), one at a time. `SetMode` changes the bitrate
+(1–200 Mbps, 0 = automatic) and the frame rate (10–144) on the fly; the mode itself stays fast. `VideoConfig.scale` is the monitor's DPI scale.
 Input uses SendInput (scancodes; absolute mouse over the captured monitor; X buttons; wheel in 1/120 notches).
 The cursor is polled at ~120 Hz and sent as shape (cached per cursor handle) + position. The process is
 per-monitor-DPI aware.
@@ -497,7 +515,8 @@ per-monitor-DPI aware.
 **Limits.** A normal user process can't see or control the **secure desktop**: UAC prompts, the lock screen and
 the sign-in screen. While one is up the stream pauses (capture fails with an access error) and input is ignored;
 glide-host logs it, retries every 0.5 s and resumes on its own. Input into windows of elevated programs is also
-blocked unless glide-host runs elevated. Windows Firewall must allow inbound TCP 7421 (Private network). Not yet
+blocked: glide-host refuses to start elevated (it shows a message and exits) unless `--allow-elevated` is given,
+since paired Macs could then control administrator windows; with UAC off it starts as before. Windows Firewall must allow inbound TCP 7421 (Private network). Not yet
 tested on real hardware: rotated monitors, every vendor's encoder MFT.
 
 ## Managed mode (Glide Cloud)
@@ -505,8 +524,8 @@ tested on real hardware: rotated monitors, every vendor's encoder MFT.
 Organizations deploy both programs with Group Policy or Intune and point them at their Glide Cloud
 tenant (`../docs/ENTERPRISE.md`). The policy is read at start from `HKLM\SOFTWARE\Policies\Glide`, then
 `HKCU\SOFTWARE\Policies\Glide`: `CloudURL` (REG_SZ, an origin `https://host[:port]` with no path, query
-or fragment; plain `http://` only to a loopback IP address; anything else is a configuration error and
-the program runs unmanaged), `EnrollmentToken` (REG_SZ), `DeviceName` (REG_SZ), `Tags` (REG_MULTI_SZ), `DisableLANMode`
+or fragment; plain `http://` only to a loopback IP address; anything else is a configuration error: the
+program doesn't enroll and keeps LAN mode off, so a typo can't turn LAN mode back on), `EnrollmentToken` (REG_SZ), `DeviceName` (REG_SZ), `Tags` (REG_MULTI_SZ), `DisableLANMode`
 (REG_DWORD). The enrollment values come as one set from the first key that has a `CloudURL` (machine
 policy wins, nothing is mixed between the two); `DisableLANMode` applies if either key sets it.
 
@@ -515,8 +534,9 @@ policy wins, nothing is mixed between the two); `DisableLANMode` applies if eith
   `host.json` (DPAPI, current user), with the last org settings, so `lan_mode: false` applies from launch.
   `401 invalid_enrollment_token` and `409 device_revoked` stop it; anything else is retried (5 s doubling to
   10 min, ±20 %).
-- **Revocation.** A `revoked` hub frame, or a 401 for the device token (hub, `GET /v1/device`), deletes the
-  credentials but keeps `{cloud_url, revoked: true, settings}` in the file: the last org settings (e.g.
+- **Revocation.** A `revoked` hub frame, or `401 device_revoked` for the device token (a 401 on the hub
+  upgrade is confirmed with `GET /v1/device` first; any other 401 is retried, never a revocation, and after
+  3 in a row the program shows "credentials refused"), deletes the credentials but keeps `{cloud_url, revoked: true, settings}` in the file: the last org settings (e.g.
   `lan_mode: false`) keep applying, across restarts, and the program doesn't enroll again until the
   `CloudURL` changes; removing the `CloudURL` deletes the record.
 - **Transport.** WinHTTP: the system proxy (automatic proxy / PAC), the Windows certificate store (an

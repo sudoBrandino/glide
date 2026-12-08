@@ -37,6 +37,8 @@ public final class SecureChannel: @unchecked Sendable {
         tcp.noDelay = true
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 10
+        tcp.keepaliveInterval = 5
+        tcp.keepaliveCount = 3
         let p = NWParameters(tls: nil, tcp: tcp)
         p.serviceClass = .interactiveVideo
         return p
@@ -53,9 +55,10 @@ public final class SecureChannel: @unchecked Sendable {
     }
 
     private func writeRaw(_ d: Data, _ done: ((Error?) -> Void)? = nil) {
-        inFlightLock.lock(); inFlight += d.count; inFlightLock.unlock()
+        let count = d.count
+        inFlightLock.lock(); inFlight += count; inFlightLock.unlock()
         connection.send(content: d, completion: .contentProcessed { [weak self] err in
-            if let self { self.inFlightLock.lock(); self.inFlight -= d.count; self.inFlightLock.unlock() }
+            if let self { self.inFlightLock.lock(); self.inFlight -= count; self.inFlightLock.unlock() }
             done?(err)
         })
     }
@@ -223,11 +226,21 @@ public final class SecureChannel: @unchecked Sendable {
     public func send(_ plaintext: Data, completion: ((Error?) -> Void)? = nil) {
         sendLock.lock()
         guard let c = sendCipher, !closed else { sendLock.unlock(); completion?(WireError.closed); return }
-        let rec = c.seal(plaintext)
-        // connection.send preserves call order; keep it under the lock so counter order == wire order.
-        writeRaw(rec, completion)
+        let (header, body) = c.sealParts(plaintext)
+        let total = header.count + body.count
+        inFlightLock.lock(); inFlight += total; inFlightLock.unlock()
+        // connection.batch + send preserve call order; keep under sendLock so counter order == wire order.
+        connection.batch {
+            connection.send(content: header, completion: .contentProcessed { _ in })
+            connection.send(content: body, completion: .contentProcessed { [weak self] err in
+                if let self { self.inFlightLock.lock(); self.inFlight -= total; self.inFlightLock.unlock() }
+                completion?(err)
+            })
+        }
         sendLock.unlock()
     }
+
+    private var isClosed: Bool { sendLock.lock(); defer { sendLock.unlock() }; return closed }
 
     /// Starts the receive loop. Each decrypted plaintext is delivered to `onMessage`.
     public func startReceiving() { readRecord() }
@@ -235,8 +248,7 @@ public final class SecureChannel: @unchecked Sendable {
     private func readRecord() {
         readExactly(4) { [self] res in
             guard case .success(let hdr) = res else { if case .failure(let e) = res { close(e) }; return }
-            var r = ByteReader(hdr)
-            let len = Int((try? r.u32()) ?? 0)
+            let len = hdr.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
             guard len >= 17, len <= maxRecordBytes else { close(WireError.recordTooLarge(len)); return }
             readExactly(len) { [self] res in
                 switch res {
@@ -246,7 +258,7 @@ public final class SecureChannel: @unchecked Sendable {
                         guard let rc = recvCipher else { throw WireError.closed }
                         let pt = try rc.open(body)
                         onMessage?(pt)
-                        if !closed { readRecord() }
+                        if !isClosed { readRecord() }
                     } catch { close(error) }
                 }
             }

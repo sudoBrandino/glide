@@ -2,22 +2,23 @@ name: CI
 
 # Third-party actions are pinned to commit SHAs; Dependabot keeps them current
 # (.github/dependabot.yml).
-# Markdown-only changes skip CI, except CHANGELOG.md, which the version check
-# reads. If a required status check is ever added for this workflow, drop the
-# path filter or those PRs will wait forever.
+# On pull requests the `changes` job skips the jobs a change can't affect
+# (tools/pr-map.sh --areas): Windows-only changes skip the Mac job, Mac-only
+# changes skip the viewer jobs, and Markdown-only changes (except CHANGELOG.md,
+# which the version check reads) skip both. `vectors` always runs. The workflow
+# itself always runs, so `CI OK` can be the one required status check.
 on:
   push:
     branches: [main]
-    paths:
-      - '**'
-      - '!**/*.md'
-      - 'CHANGELOG.md'
   pull_request:
-    paths:
-      - '**'
-      - '!**/*.md'
-      - 'CHANGELOG.md'
   workflow_dispatch:
+    inputs:
+      fuzz_seed:
+        description: "Optional decimal fuzz seed for reproduction"
+        required: false
+        type: string
+  schedule:
+    - cron: "23 4 * * 1"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -28,12 +29,56 @@ permissions:
   contents: read
 
 env:
+  GLIDE_FUZZ_SEED: ${{ inputs.fuzz_seed }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Which jobs this change needs. Fails open: anything but a pull request, and any git or script
+  # error, runs everything; only an explicit `false` skips a job. Also writes the review map
+  # (tools/pr-map.sh) to the run's summary page.
+  changes:
+    permissions:
+      contents: read
+    name: Changed areas
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mac: ${{ steps.areas.outputs.mac }}
+      rust: ${{ steps.areas.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide
+        id: areas
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mac=true rust=true
+          if [ "$EVENT" = pull_request ] && [ -n "$BASE_SHA" ]; then
+            if files="$(git diff --name-only "$BASE_SHA...HEAD")" \
+               && out="$(printf '%s\n' "$files" | tools/pr-map.sh --areas)"; then
+              case "$out" in *mac=false*) mac=false ;; esac
+              case "$out" in *rust=false*) rust=false ;; esac
+            else
+              echo "::warning::couldn't work out the changed files; running every job"
+            fi
+          fi
+          echo "mac=$mac rust=$rust"
+          { echo "mac=$mac"; echo "rust=$rust"; } >> "$GITHUB_OUTPUT"
+      - name: Review map
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: tools/pr-map.sh "$BASE_SHA" >> "$GITHUB_STEP_SUMMARY" || echo "::warning::tools/pr-map.sh failed"
+
   # Reference crypto vectors: the Python generator must reproduce the committed file exactly.
   vectors:
+    permissions:
+      contents: read
     name: Test vectors (Python reference)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -44,7 +89,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install cryptography
+      - run: |
+          python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
       - name: Version consistency (VERSION, Cargo.toml, Version.swift) and changelog entry
         run: tools/release.sh check
       - name: Regenerate and compare
@@ -63,9 +109,9 @@ jobs:
       - name: Installers and packaging (shellcheck, parse the PowerShell, well-formed XML)
         run: |
           shellcheck -x -s bash install.sh tools/install-host.sh tools/test-install.sh \
-            tools/release.sh tools/build-env.sh tools/mac-sign.sh tools/make-host-app.sh \
-            tools/make-viewer-app.sh tools/notarize.sh tools/fill-mdm-profiles.sh \
-            packaging/macos/uninstall.sh packaging/macos/scripts/host/postinstall
+            tools/release.sh tools/signing-preflight.sh tools/version.sh tools/build-env.sh tools/mac-sign.sh \
+            tools/make-host-app.sh tools/make-viewer-app.sh tools/notarize.sh tools/fill-mdm-profiles.sh \
+            tools/check.sh tools/pr-map.sh packaging/macos/uninstall.sh packaging/macos/scripts/host/postinstall
           # shellcheck disable=SC2016  # the PowerShell is single-quoted on purpose
           for PS_FILE in install.ps1 packaging/windows/build-msi.ps1; do
             PS_FILE="$PS_FILE" pwsh -NoProfile -Command '$e = $null; [void][Management.Automation.Language.Parser]::ParseFile("$PWD/$env:PS_FILE", [ref]$null, [ref]$e); if ($e) { $e | ForEach-Object { "{0}: {1}" -f $_.Extent.StartLineNumber, $_.Message }; exit 1 }'
@@ -81,7 +127,11 @@ jobs:
 
   # Swift host: release build + protocol self-test against docs/test-vectors.json.
   mac:
+    permissions:
+      contents: read
     name: Mac host (Swift build + selftest)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' }}
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -93,12 +143,6 @@ jobs:
           sw_vers
           xcode-select -p
           swift --version
-      - name: Cache SwiftPM build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: mac/.build
-          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mac/Package.swift', 'mac/Sources/**') }}
-          restore-keys: swiftpm-${{ runner.os }}-${{ runner.arch }}-
       - name: Build (release)
         working-directory: mac
         # The default build backend is used when it works; fall back to the native backend
@@ -113,7 +157,22 @@ jobs:
         run: |
           BIN="$(swift build -c release --show-bin-path 2>/dev/null || echo .build/release)"
           [ -x "$BIN/glide-selftest" ] || BIN=.build/release
+          export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
+          echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
           "$BIN/glide-selftest" ../docs/test-vectors.json
+      - name: Unit tests (GlideHostTests)
+        working-directory: mac
+        # With Xcode, plain `swift test` finds swift-testing. The native-backend fallback needs the
+        # Testing framework's location spelled out (Command Line Tools-only setups).
+        run: |
+          if ! swift test; then
+            echo "::warning::default build system failed; retrying with --build-system native"
+            DEV="$(xcode-select -p)"
+            F="$DEV/Library/Developer/Frameworks"; [ -d "$F" ] || F="$DEV/Platforms/MacOSX.platform/Developer/Library/Frameworks"
+            L="$DEV/Library/Developer/usr/lib"; [ -d "$L" ] || L="$DEV/Platforms/MacOSX.platform/Developer/usr/lib"
+            swift test --build-system native -Xswiftc -F -Xswiftc "$F" -Xlinker -F -Xlinker "$F" \
+              -Xlinker -rpath -Xlinker "$F" -Xlinker -rpath -Xlinker "$L"
+          fi
       - name: Installer (install.sh in a throwaway home; loads no LaunchAgent)
         run: |
           BIN="$(cd mac && swift build -c release --show-bin-path 2>/dev/null || echo .build/release)"
@@ -129,7 +188,11 @@ jobs:
 
   # Rust viewer: platform-independent unit tests on Linux, plus the MinGW cross-build of the exe.
   rust:
+    permissions:
+      contents: read
     name: Viewer (cargo test + Windows cross-build)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -151,7 +214,10 @@ jobs:
           workspaces: windows
       - name: cargo test
         # Includes the seeded fuzz tests (src/fuzz_tests.rs); GLIDE_FUZZ_SEED reproduces a failure.
-        run: cargo test --locked
+        run: |
+          export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
+          echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
+          cargo test --locked
       - name: cargo clippy (Linux, and the Windows target for src/win)
         # Lint levels are in Cargo.toml [lints]. `cargo fmt --check` isn't enforced yet: the tree
         # predates rustfmt and CONTRIBUTING asks to format only touched code.
@@ -187,7 +253,11 @@ jobs:
   # Native Windows build (MSVC) + tests, and a smoke run of --probe (no GPU decoder on the runner,
   # so only check that it runs and exits cleanly; the decode verdict is informational).
   windows:
+    permissions:
+      contents: read
     name: Viewer (native Windows build + probe smoke)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -205,7 +275,10 @@ jobs:
         with:
           workspaces: windows
       - name: cargo test
-        run: cargo test --locked
+        run: |
+          export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
+          echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
+          cargo test --locked
       - name: Build (release, MSVC)
         run: cargo build --locked --release
       - name: Probe smoke test
@@ -220,3 +293,29 @@ jobs:
           # 101 = Rust panic; negative = NTSTATUS crash (0xC0000005 access violation etc.)
           if ($p.ExitCode -eq 101 -or $p.ExitCode -lt 0) { Write-Error "--probe crashed"; exit 1 }
           Get-Content probe.json -Raw | ConvertFrom-Json | Out-Null
+
+  # The one status check to require in branch protection: passes when every job passed or was
+  # skipped as not needed (a skipped job reports nothing, so it can't be required itself).
+  ci-ok:
+    permissions: {}
+    name: CI OK
+    if: always()
+    needs: [changes, vectors, mac, rust, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed or was skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          seen=0 bad=0
+          while read -r job result; do
+            seen=$((seen + 1))
+            echo "$job: $result"
+            case "$result" in
+              success|skipped) ;;
+              *) echo "::error::job $job ended $result"; bad=1 ;;
+            esac
+          done < <(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<<"$NEEDS")
+          [ "$seen" -gt 0 ] || { echo "::error::no job results"; exit 1; }
+          exit "$bad"

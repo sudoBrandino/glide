@@ -66,6 +66,12 @@ public enum MacKeymap {
     }
 
     public static let capsLockKeyCode: UInt16 = 0x39
+    /// The modifier keys `modifierIsDown` tracks: left/right Shift, Control, Option, Command.
+    public static let modifierKeyCodes: [UInt16] = [0x38, 0x3C, 0x3B, 0x3E, 0x3A, 0x3D, 0x37, 0x36]
+
+    /// The modifier keys physically down, per key (`isDown`: e.g. `CGEventSource.keyState`).
+    /// Not from flags: `NSEvent.modifierFlags` has no left/right bits, so both sides would look down.
+    public static func modifiersDown(_ isDown: (UInt16) -> Bool) -> [UInt16] { modifierKeyCodes.filter(isDown) }
 
     // Device-dependent modifier bits (IOKit NX_DEVICE*KEYMASK), present in NSEvent.modifierFlags
     // and CGEventFlags raw values, plus the device-independent masks.
@@ -192,7 +198,7 @@ public enum ViewerStatusText {
         case .pairingClosed: return pairingClosed(host: host)
         case .declined: return "Pairing was declined on the PC."
         case .timeout: return "Pairing timed out (nobody confirmed the code on the PC)."
-        case .busy: return "\(host) is busy pairing another viewer; try again."
+        case .busy: return "\(host) is busy: another device asked to pair at the same time (so \(host) stopped pairing), or another session is running. If you were pairing, choose Pair New Mac… on the PC again; if that wasn't you, someone else may be trying to pair."
         }
     }
 

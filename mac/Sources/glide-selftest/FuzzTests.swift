@@ -110,7 +110,14 @@ func componentIsSafe(_ c: String) -> Bool {
 func fuzzTests(vectorsDir docs: URL) {
     print("fuzz (seeded mutation of the vectors):")
     let env = ProcessInfo.processInfo.environment
-    fuzzSeed = env["GLIDE_FUZZ_SEED"].flatMap { UInt64($0) } ?? 0x6C69_6465_2D66_757A  // "lide-fuz"
+    // Blank counts as unset (as in the Rust harness; workflow_dispatch passes an empty input).
+    if let override = env["GLIDE_FUZZ_SEED"]?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+        guard let seed = UInt64(override) else { fatalError("invalid GLIDE_FUZZ_SEED") }
+        fuzzSeed = seed
+    } else {
+        fuzzSeed = UInt64.random(in: UInt64.min...UInt64.max)
+    }
+    print("GLIDE_FUZZ_SEED=\(fuzzSeed)")
     let iters = env["GLIDE_FUZZ_ITERS"].flatMap { Int($0) } ?? 4000
     var rng = FuzzRNG(state: fuzzSeed)
     installCrashReporter()
@@ -155,6 +162,7 @@ func fuzzTests(vectorsDir docs: URL) {
     ]
     let client: [ClientMessage] = [
         .mouseMove(x: 0.25, y: 0.75), .mouseButton(button: 0, down: true), .mouseWheel(dx: 0, dy: 1),
+        .scroll(precise: true, dx: 1.25, dy: -0.5),
         .key(usage: 4, down: true), .releaseAll, .viewSize(w: 3840, h: 2160), .requestKeyframe,
         .setMode(mode: .hybrid, bitrateKbps: 0, maxFps: 60), .ping(clientTimeUs: 5), .audioEnable(false),
         .latencyEnable(flags: 1), .setDisplayPreference(mode: 3),
@@ -177,7 +185,7 @@ func fuzzTests(vectorsDir docs: URL) {
             if (try? ClientMessage.decode(c.encoded)) == nil { reencodeOK = false; print("    client re-encode failed: \(m.hex)") }
             switch c {
             case let .mouseMove(x, y): if !x.isFinite || !y.isFinite { reencodeOK = false }
-            case let .mouseWheel(dx, dy):
+            case let .mouseWheel(dx, dy), let .scroll(_, dx, dy):
                 if !dx.isFinite || !dy.isFinite || abs(dx) > ClientMessage.maxWheelNotches || abs(dy) > ClientMessage.maxWheelNotches { reencodeOK = false }
             case let .file(.offer(id, total, files)):
                 if case let .success(rel) = FileOffers.validate(id: id, total: total, files: files, limits: limits, fromHost: false) {

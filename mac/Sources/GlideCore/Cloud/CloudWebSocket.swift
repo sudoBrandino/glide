@@ -28,11 +28,17 @@ public typealias CloudWebSocketFactory = (URLRequest) -> CloudWebSocket
 public final class URLSessionWebSocket: CloudWebSocket, @unchecked Sendable {
     public static let maxMessage = (1 << 20) + 1024
     private let task: URLSessionWebSocketTask
+    private let lock = NSLock()
+    private var closed = false
 
     public init(request: URLRequest, session: URLSession = URLSessionTransport.shared.session) {
         task = session.webSocketTask(with: request)
         task.maximumMessageSize = Self.maxMessage
     }
+
+    /// The session keeps a running task alive; dropping the last reference must close it (a
+    /// relay or hub socket nobody closed would otherwise stay open, with its ticket or token).
+    deinit { close(code: 1001) }
 
     public static let factory: CloudWebSocketFactory = { URLSessionWebSocket(request: $0) }
 
@@ -57,6 +63,7 @@ public final class URLSessionWebSocket: CloudWebSocket, @unchecked Sendable {
     }
 
     public func close(code: Int) {
+        guard lock.withLock({ () -> Bool in defer { closed = true }; return !closed }) else { return }
         task.cancel(with: URLSessionWebSocketTask.CloseCode(rawValue: code) ?? .normalClosure, reason: nil)
     }
 

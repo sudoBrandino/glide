@@ -85,6 +85,10 @@ final class HostStatus: @unchecked Sendable {
         var managed: Managed?
         /// A managed session waiting for the approval prompt's answer (the user's label).
         var pendingApproval: String?
+        /// Local Tailscale status when running (nil when not installed / stopped).
+        var tailscale: TailscaleStatus?
+        /// Host listener is bound to Tailscale only (`--tailscale-only` / `tailscale.bindOnly`).
+        var tailscaleOnly = false
 
         var phase: Phase {
             if paused { return .paused }
@@ -106,8 +110,24 @@ final class HostStatus: @unchecked Sendable {
     private var notifyScheduled = false
     /// Called on the main queue (coalesced) after any change.
     var onChange: (() -> Void)?
-    /// Live file-transfer progress of the active session (set by Session).
-    var fileProgress: (() -> [FileTransferEngine.Progress])?
+    /// Live file-transfer progress of the active session and the session it belongs to (set by
+    /// Session; under `lock`: written on session queues, read on the main queue).
+    private var fileProgressSource: (sessionId: Int, progress: () -> [FileTransferEngine.Progress])?
+
+    /// The active session's file-transfer progress (empty when none).
+    var fileProgress: [FileTransferEngine.Progress] {
+        lock.lock(); let src = fileProgressSource; lock.unlock()
+        return src?.progress() ?? []
+    }
+
+    func setFileProgress(sessionId: Int, _ progress: @escaping () -> [FileTransferEngine.Progress]) {
+        lock.lock(); fileProgressSource = (sessionId, progress); lock.unlock()
+    }
+
+    /// Session `sessionId` ended: forget its progress source, unless a newer session's replaced it.
+    func clearFileProgress(sessionId: Int) {
+        lock.lock(); if fileProgressSource?.sessionId == sessionId { fileProgressSource = nil }; lock.unlock()
+    }
 
     var snapshot: Snapshot { lock.lock(); defer { lock.unlock() }; return s }
 
@@ -162,5 +182,5 @@ final class HostStatus: @unchecked Sendable {
     func stats(id: Int, fps: Double, mbps: Double, encodeMs: Double, captureMs: Double? = nil) {
         updateViewer(id) { $0.fps = fps; $0.mbps = mbps; $0.encodeMs = encodeMs; $0.captureMs = captureMs; $0.statsAt = Date() }
     }
-    func viewerLatency(id: Int, _ r: LatencyReport) { updateViewer(id) { $0.latency = r } }
+    func viewerLatency(id: Int, _ r: LatencyReport?) { updateViewer(id) { $0.latency = r } }
 }

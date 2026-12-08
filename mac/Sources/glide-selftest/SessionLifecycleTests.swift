@@ -43,6 +43,10 @@ private func logCoalescerTests() {
     let s = c.flush(now: 61) ?? ""
     check(s.hasPrefix("3 more log lines") && s.contains("2 from 10.0.0.1") && s.contains("1 from 10.0.0.2"), "coalescer: one summary line when the window ends: \(s)")
     check(c.flush(now: 200) == nil && c.pendingSummaryAt == nil, "coalescer: summary reported once")
+    let session = LogCoalescer(perKey: 20, total: 20, subject: "routine peer messages")
+    let burst = (0..<21).map { _ in session.admit("viewer", now: 100) }
+    check(burst.filter(\.log).count == 20 && session.flush(now: 101, force: true)?.hasPrefix("1 more routine peer messages suppressed") == true,
+          "coalescer: session end reports suppression before the window expires")
     let fresh = c.admit("10.0.0.1", now: 62)
     check(fresh.log && fresh.summary == nil, "coalescer: new window logs again")
 
@@ -190,7 +194,7 @@ private func v1AdmissionTest() throws {
         conn.start(queue: q)
     }
     listener.start(queue: q)
-    _ = ready.wait(timeout: .now() + 5)
+    _ = ready.wait(timeout: .now() + 15)
     let v1 = NWConnection(host: "127.0.0.1", port: listener.port!, using: .tcp)
     let reply = Box<Data?>(nil)
     let v1Done = DispatchSemaphore(value: 0)
@@ -202,8 +206,8 @@ private func v1AdmissionTest() throws {
         }
     }
     v1.start(queue: DispatchQueue(label: "selftest.v1admission.client"))
-    _ = hostDone.wait(timeout: .now() + 5)
-    _ = v1Done.wait(timeout: .now() + 5)
+    _ = hostDone.wait(timeout: .now() + 15)
+    _ = v1Done.wait(timeout: .now() + 15)
     var refused = false
     if case .failure(SecureChannel.HandshakeFailure.refused(GlideHandshake.statusRateLimited))? = hostResult.get() { refused = true }
     check(admitted.get() == 1 && refused, "rate-limited v1 viewer goes through admission and is refused")

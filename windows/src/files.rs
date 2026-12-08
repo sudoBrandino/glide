@@ -321,41 +321,307 @@ pub fn mark_downloaded(path: &Path, is_dir: bool) -> io::Result<()> {
 
 pub type MarkFn = fn(&Path, bool) -> io::Result<()>;
 
-/// Rename that fails (AlreadyExists) instead of replacing an existing file.
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+/// Received data is written to `<PART_PREFIX><id>-<index>-<random><PART_SUFFIX>` in the
+/// receiver's own staging folder `<download folder>/<STAGING_DIR>`, then renamed into its final
+/// folder (same volume). Only the receiver writes there, so cleaning up can never remove a
+/// received or a user's file, whatever its name. The folder is removed again once empty.
+const STAGING_DIR: &str = ".glide-staging";
+const PART_PREFIX: &str = ".glide-";
+const PART_SUFFIX: &str = ".part";
+/// Temp files untouched this long are leftovers of a crashed transfer (`Incoming::new` removes them).
+const STALE_PART_AGE: Duration = Duration::from_secs(10 * 60);
+
+fn part_options() -> fs::OpenOptions {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
     #[cfg(windows)]
     {
-        use windows::core::PCWSTR;
-        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
-        let w = |p: &Path| -> Vec<u16> {
-            use std::os::windows::ffi::OsStrExt;
-            p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-        };
-        let (f, t) = (w(from), w(to));
-        // No MOVEFILE_REPLACE_EXISTING: fails with ERROR_ALREADY_EXISTS if `to` exists.
-        unsafe { MoveFileExW(PCWSTR(f.as_ptr()), PCWSTR(t.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|_| io::Error::last_os_error())
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE, FILE_SHARE_READ};
+        // Nobody else can write, rename or delete it between verification and the rename, which
+        // goes through this handle (DELETE access).
+        o.access_mode(FILE_GENERIC_WRITE.0 | DELETE.0).share_mode(FILE_SHARE_READ.0);
     }
-    #[cfg(not(windows))]
-    {
-        fs::hard_link(from, to)?;
-        fs::remove_file(from)
+    o
+}
+
+/// `root`'s staging folder, created if needed. Must be a real folder (not a link or junction).
+fn ensure_staging(root: &Path) -> io::Result<PathBuf> {
+    let d = root.join(STAGING_DIR);
+    match fs::create_dir(&d) {
+        Ok(()) => {
+            #[cfg(windows)]
+            hide(&d);
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let m = fs::symlink_metadata(&d)?;
+    if m.file_type().is_symlink() || !m.is_dir() {
+        return Err(io::Error::other(format!("{} is not a folder", d.display())));
+    }
+    Ok(d)
+}
+
+/// Removes `root`'s staging folder if it is empty (it stays while anything is in it).
+fn remove_staging_if_empty(root: &Path) {
+    let _ = fs::remove_dir(root.join(STAGING_DIR));
+}
+
+#[cfg(windows)]
+fn hide(p: &Path) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+    if let Ok(w) = verbatim(p) {
+        let w = [w, vec![0]].concat();
+        let _ = unsafe { SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_ATTRIBUTE_HIDDEN) };
     }
 }
 
-/// Moves `tmp` to `dir/name`, or `dir/name (2)` … if taken. Never replaces anything.
-fn finalize(tmp: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+/// Creates the temp file for file `index` of transfer `id` in `root`'s staging folder. The
+/// random part keeps a leftover from a crashed session (transfer ids restart every session) from
+/// blocking it.
+fn create_part_staged(root: &Path, id: u32, index: u32) -> io::Result<(PathBuf, File)> {
+    // Twice: another transfer's cleanup may remove the (empty) folder in between.
+    match create_part(&ensure_staging(root)?, id, index) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create_part(&ensure_staging(root)?, id, index),
+        r => r,
+    }
+}
+
+fn create_part(dir: &Path, id: u32, index: u32) -> io::Result<(PathBuf, File)> {
+    for _ in 0..8 {
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).map_err(|e| io::Error::other(format!("OS RNG unavailable: {e}")))?;
+        let tmp = dir.join(format!("{PART_PREFIX}{id:08x}-{index}-{:016x}{PART_SUFFIX}", u64::from_le_bytes(r)));
+        match part_options().open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temp file name"))
+}
+
+/// A temp file name this code generates: `.glide-<8 hex>-<index>-<16 hex>.part`, or the older
+/// `.glide-<8 hex>-<index>.part`. Anything else (e.g. a received file named `.glide-x.part`) is not.
+fn is_part_name(name: &str) -> bool {
+    let Some(mid) = name.strip_prefix(PART_PREFIX).and_then(|n| n.strip_suffix(PART_SUFFIX)) else { return false };
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let fields: Vec<&str> = mid.split('-').collect();
+    let index_ok = |s: &str| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit());
+    match fields[..] {
+        [id, index] => hex(id, 8) && index_ok(index),
+        [id, index, rand] => hex(id, 8) && index_ok(index) && hex(rand, 16),
+        _ => false,
+    }
+}
+
+/// Removes temp files (not links or folders) older than `age` from `root`'s staging folder only:
+/// what a crash left behind. Nothing in `root` itself is ever touched. Then removes the staging
+/// folder if that left it empty.
+fn sweep_stale_parts(root: &Path, age: Duration) {
+    let dir = root.join(STAGING_DIR);
+    // Not a real folder (a link or junction someone put there): not ours, never followed.
+    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+        return;
+    }
+    sweep_parts_in(&dir, age);
+    remove_staging_if_empty(root);
+}
+
+fn sweep_parts_in(dir: &Path, age: Duration) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let now = SystemTime::now();
+    for e in rd.flatten() {
+        let name = e.file_name();
+        if !name.to_str().is_some_and(is_part_name) {
+            continue;
+        }
+        // DirEntry::metadata doesn't follow links.
+        let stale = e.metadata().is_ok_and(|m| m.is_file() && m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|d| d >= age));
+        if stale && fs::remove_file(e.path()).is_ok() {
+            eprintln!("files: removed stale {}", e.path().display());
+        }
+    }
+}
+
+/// `\\?\` form of `p` (absolute), so Win32 calls taking it aren't limited to MAX_PATH.
+#[cfg(windows)]
+fn verbatim(p: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let abs: Vec<u16> = std::path::absolute(p)?.as_os_str().encode_wide().collect();
+    let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    Ok(if abs.starts_with(&w(r"\\?\")) || abs.starts_with(&w(r"\\.\")) {
+        abs
+    } else if abs.starts_with(&w(r"\\")) {
+        [w(r"\\?\UNC\"), abs[2..].to_vec()].concat()
+    } else {
+        [w(r"\\?\"), abs].concat()
+    })
+}
+
+/// Renames the open temp file to `to`, failing (AlreadyExists) instead of replacing anything.
+#[cfg(windows)]
+fn rename_noreplace(file: &File, _from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO};
+    let name = verbatim(to)?;
+    let head = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let size = head + (name.len() + 1) * 2;
+    let mut buf = vec![0u64; size.div_ceil(8)]; // 8-aligned, zeroed: ReplaceIfExists = FALSE, no root
+    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `buf` holds the header plus the name and its terminator; the handle is open with
+    // DELETE access (part_options).
+    unsafe {
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(), name.len());
+        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, info.cast(), size as u32)
+    }
+    .map_err(|e| {
+        // A Win32 error as HRESULT (0x8007xxxx) → the plain code, so ERROR_ALREADY_EXISTS maps to
+        // ErrorKind::AlreadyExists.
+        let hr = e.code().0 as u32;
+        io::Error::from_raw_os_error((if hr & 0xFFFF_0000 == 0x8007_0000 { hr & 0xFFFF } else { hr }) as i32)
+    })
+}
+
+/// Renames the temp file to `to`, failing (AlreadyExists) instead of replacing anything.
+#[cfg(not(windows))]
+fn rename_noreplace(_file: &File, from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
+}
+
+/// File types Explorer acts on just by listing or selecting them (icons or targets fetched from a
+/// path the file names, possibly `\\attacker\share`, which can leak the user's NTLM hash). The
+/// Windows receiver saves them with `.txt` appended, so they are inert until the user renames them.
+const EXPLORER_ACTIVE_EXTENSIONS: &[&str] = &[
+    // `pif` is a shortcut too (the `.lnk` handler; CVE-2010-2568).
+    "url", "lnk", "pif", "scf", "library-ms", "searchconnector-ms", "search-ms", "settingcontent-ms", "website", "appref-ms",
+    // Theme files: Explorer's preview loads their wallpaper/cursor paths (CVE-2023-38146 class).
+    "theme", "themepack", "deskthemepack", "msstyles",
+];
+
+/// A `.{CLSID}` extension (`name.{20D04FE0-3AEA-1069-A2D8-08002B30309D}`): Explorer opens such a
+/// folder as that shell object (a junction point), and hides the extension of such a file.
+fn clsid_extension(ext: &str) -> bool {
+    let b = ext.as_bytes();
+    b.len() == 38
+        && b[0] == b'{'
+        && b[37] == b'}'
+        && b[1..37].iter().enumerate().all(|(i, &c)| if [8, 13, 18, 23].contains(&i) { c == b'-' } else { c.is_ascii_hexdigit() })
+}
+
+/// `name` as the Windows receiver saves a file: `desktop.ini`, `EXPLORER_ACTIVE_EXTENSIONS` and
+/// `.{CLSID}` extensions get `.txt` appended. Not part of `sanitize_component`, which both
+/// platforms share byte for byte.
+pub fn inert_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e);
+    if lower == "desktop.ini" || ext.is_some_and(|e| EXPLORER_ACTIVE_EXTENSIONS.contains(&e) || clsid_extension(e)) {
+        format!("{name}.txt")
+    } else {
+        name.to_string()
+    }
+}
+
+/// `name` as the Windows receiver saves a folder: a `.{CLSID}` extension gets `_` appended, so
+/// the folder is a plain folder, not a shell junction.
+pub fn inert_dir_name(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, e)) if clsid_extension(e) => format!("{name}_"),
+        _ => name.to_string(),
+    }
+}
+
+/// Renames file or folder `from` to `to`, failing (AlreadyExists) instead of replacing anything.
+#[cfg(windows)]
+pub(crate) fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    let (f, t) = (verbatim(from)?, verbatim(to)?);
+    let (f, t) = ([f, vec![0]].concat(), [t, vec![0]].concat());
+    // SAFETY: both are NUL-terminated wide strings that outlive the call. No REPLACE_EXISTING.
+    unsafe { MoveFileExW(PCWSTR(f.as_ptr()), PCWSTR(t.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|e| {
+        let hr = e.code().0 as u32;
+        io::Error::from_raw_os_error((if hr & 0xFFFF_0000 == 0x8007_0000 { hr & 0xFFFF } else { hr }) as i32)
+    })
+}
+
+/// Renames `from` to `to` unless `to` exists (tests and bench builds only: not atomic).
+#[cfg(not(windows))]
+pub(crate) fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
+}
+
+/// Moves `tmp` (open as `file`) to `dir/name`, or `dir/name (2)` … if taken. Never replaces anything.
+fn finalize(file: &File, tmp: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
     for n in 1..=9999 {
         let cand = dir.join(with_suffix(name, n, false));
         if fs::symlink_metadata(&cand).is_ok() {
             continue;
         }
-        match rename_noreplace(tmp, &cand) {
+        match rename_noreplace(file, tmp, &cand) {
             Ok(()) => return Ok(cand),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free file name"))
+}
+
+/// Free bytes (for this user) on the volume holding `dir` or its nearest existing parent;
+/// None if unknown.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut p = dir;
+        while !p.is_dir() {
+            p = p.parent()?;
+        }
+        let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+        if w.last() != Some(&(b'\\' as u16)) {
+            w.push(b'\\' as u16); // required for UNC roots
+        }
+        w.push(0);
+        let mut free = 0u64;
+        unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None) }.ok()?;
+        Some(free)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Headroom beyond the offer's bytes: file system overhead (≥ one cluster per file) plus a margin.
+fn space_needed(total: u64, files: usize) -> u64 {
+    total.saturating_add(64 << 20).saturating_add(files as u64 * 4096)
+}
+
+/// Before accepting an offer: remove crash leftovers from `dir` (they may be what fills the disk),
+/// then check there is room for it. `free` is `free_space` (injectable for tests).
+fn check_room(dir: &Path, total: u64, files: usize, free: &dyn Fn(&Path) -> Option<u64>) -> Result<(), Fail> {
+    sweep_stale_parts(dir, STALE_PART_AGE);
+    let need = space_needed(total, files);
+    match free(dir) {
+        Some(f) if f < need => Err((status::NO_SPACE, format!("not enough free space ({} needed, {} free)", human_bytes(need), human_bytes(f)))),
+        _ => Ok(()),
+    }
+}
+
+/// A flush of already renamed (visible) files failed.
+fn saved_flush_fail(e: &io::Error) -> Fail {
+    io_fail("files were saved, but writing them to disk failed (they may be incomplete)", e)
 }
 
 fn io_fail(what: &str, e: &io::Error) -> Fail {
@@ -373,14 +639,19 @@ struct Current {
 
 /// One incoming transfer, written under `root`. Files are written to a hidden temp file in their
 /// final folder, verified (size + SHA-256), marked, then renamed into place without
-/// overwriting. Each top-level folder of the offer becomes a new folder ("Photos (2)" if
-/// "Photos" exists), so nothing is ever merged into an existing folder.
+/// overwriting. Each top-level folder of the offer becomes a new folder, so nothing is ever
+/// merged into an existing folder. It is created as "Photos (incomplete)" and renamed to
+/// "Photos" ("Photos (2)" if taken) once its last file arrived: a transfer cut off at any point,
+/// or a rename that fails (a scanner holding a handle), leaves it marked incomplete.
 pub struct Incoming {
     pub id: u32,
     root: PathBuf,
     entries: Vec<FileEntry>,
     rel: Vec<Vec<String>>,
+    /// Top-level folder (as offered) → its folder on disk, while it is still incomplete.
     tops: HashMap<String, String>,
+    /// Top-level folder → index of its last file.
+    top_last: HashMap<String, usize>,
     cur: Option<Current>,
     next: u32,
     received: u64,
@@ -388,24 +659,60 @@ pub struct Incoming {
     /// Top-level items created (files and folders), in order.
     pub saved: Vec<PathBuf>,
     mark: MarkFn,
+    /// Small completed (verified, renamed) files not flushed to disk yet. Their handles stay open
+    /// (which keeps others from changing them), so they are flushed together, and closed, soon:
+    /// see `flush_saved`. Files of `SYNC_NOW_BYTES` or more are flushed before their rename.
+    unsynced: Vec<File>,
+    /// When the oldest of `unsynced` was saved.
+    unsynced_since: Option<Instant>,
+    sync_batch: usize,
+    sync_age: Duration,
+}
+
+/// Files at least this big are flushed (and closed) on their own, before the rename.
+const SYNC_NOW_BYTES: u64 = 1 << 20;
+/// Most small saved files waiting for one flush pass...
+const SYNC_BATCH: usize = 64;
+/// ...and the longest one waits (checked on each chunk and file end).
+const SYNC_MAX_AGE: Duration = Duration::from_secs(2);
+/// Threads flushing a batch (FlushFileBuffers / fsync calls overlap).
+const SYNC_THREADS: usize = 8;
+
+/// Flushes every file to disk (in parallel), returning the first error.
+fn sync_files(files: Vec<File>) -> io::Result<()> {
+    if files.len() <= 1 {
+        return files.iter().try_for_each(File::sync_all);
+    }
+    let per = files.len().div_ceil(SYNC_THREADS);
+    std::thread::scope(|s| {
+        let workers: Vec<_> = files.chunks(per).map(|part| s.spawn(move || part.iter().try_for_each(File::sync_all))).collect();
+        workers.into_iter().map(|w| w.join().unwrap_or_else(|_| Err(io::Error::other("flush thread panicked")))).collect::<io::Result<Vec<()>>>()
+    })?;
+    Ok(())
 }
 
 impl Incoming {
     pub fn new(id: u32, root: &Path, entries: Vec<FileEntry>, rel: Vec<Vec<String>>, mark: MarkFn) -> io::Result<Incoming> {
         fs::create_dir_all(root)?;
         let total = entries.iter().map(|e| e.size).sum();
+        let top_last = rel.iter().enumerate().filter(|(_, r)| r.len() > 1).map(|(i, r)| (r[0].clone(), i)).collect();
         Ok(Incoming {
             id,
             root: root.to_path_buf(),
             entries,
             rel,
             tops: HashMap::new(),
+            top_last,
             cur: None,
             next: 0,
             received: 0,
             total,
             saved: Vec::new(),
             mark,
+            unsynced: Vec::new(),
+            unsynced_since: None,
+            sync_batch: SYNC_BATCH,
+            sync_age: SYNC_MAX_AGE,
         })
     }
 
@@ -430,8 +737,9 @@ impl Incoming {
         let top = &comps[0];
         if !self.tops.contains_key(top) {
             let mut n = 1;
+            let incomplete = format!("{} (incomplete)", inert_dir_name(top));
             let made = loop {
-                let cand = with_suffix(top, n, true);
+                let cand = with_suffix(&incomplete, n, true);
                 let p = self.root.join(&cand);
                 if fs::symlink_metadata(&p).is_err() {
                     match fs::create_dir(&p) {
@@ -454,7 +762,7 @@ impl Incoming {
         }
         let mut d = self.root.join(&self.tops[top]);
         for c in &comps[1..comps.len() - 1] {
-            d.push(c);
+            d.push(inert_dir_name(c));
             match fs::create_dir(&d) {
                 Ok(()) => {
                     if let Err(e) = (self.mark)(&d, true) {
@@ -471,8 +779,7 @@ impl Incoming {
 
     fn open(&mut self, index: u32) -> Result<(), Fail> {
         let dir = self.dir_for(index as usize).map_err(|e| io_fail("cannot create folder", &e))?;
-        let tmp = dir.join(format!(".glide-{:08x}-{index}.part", self.id));
-        let file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| io_fail("cannot create file", &e))?;
+        let (tmp, file) = create_part_staged(&self.root, self.id, index).map_err(|e| io_fail("cannot create file", &e))?;
         self.cur = Some(Current { tmp, dir, file, written: 0, hash: Sha256::new() });
         Ok(())
     }
@@ -499,7 +806,18 @@ impl Incoming {
         cur.hash.update(data);
         cur.written += data.len() as u64;
         self.received += data.len() as u64;
-        Ok(())
+        self.flush_saved(false)
+    }
+
+    /// Flushes the small saved files to disk and closes them: always with `all`, else once there
+    /// are `sync_batch` of them or the oldest waited `sync_age`.
+    fn flush_saved(&mut self, all: bool) -> Result<(), Fail> {
+        let Some(since) = self.unsynced_since else { return Ok(()) };
+        if !(all || self.unsynced.len() >= self.sync_batch || since.elapsed() >= self.sync_age) {
+            return Ok(());
+        }
+        self.unsynced_since = None;
+        sync_files(std::mem::take(&mut self.unsynced)).map_err(|err| saved_flush_fail(&err))
     }
 
     /// File `index` is complete. Returns the saved path; `all_done()` tells if it was the last.
@@ -519,20 +837,53 @@ impl Incoming {
             if let Some(t) = mtime_from_ms(e.mtime_ms) {
                 let _ = file.set_modified(t);
             }
-            file.sync_all().map_err(|err| io_fail("flush failed", &err))?;
-            drop(file);
             if let Err(err) = (self.mark)(&tmp, false) {
                 eprintln!("files: cannot mark {} as downloaded: {err}", tmp.display());
             }
-            let name = self.rel[index as usize].last().unwrap().clone();
-            finalize(&tmp, &dir, &name).map_err(|err| io_fail("cannot save file", &err))
+            // A big file costs one flush either way: do it before the rename (as a failure then
+            // leaves nothing behind) and close it at once.
+            let big = e.size >= SYNC_NOW_BYTES;
+            if big {
+                file.sync_all().map_err(|err| io_fail("flush failed", &err))?;
+            }
+            let name = inert_name(self.rel[index as usize].last().unwrap());
+            // Renamed through the open handle (on Windows nothing else can open it for writing,
+            // renaming or deleting meanwhile).
+            finalize(&file, &tmp, &dir, &name).map(|p| (p, (!big).then_some(file))).map_err(|err| io_fail("cannot save file", &err))
         })();
+        match &res {
+            Ok(_) => remove_staging_if_empty(&self.root),
+            Err(_) => {
+                let _ = fs::remove_file(&tmp);
+                remove_staging_if_empty(&self.root);
+            }
+        }
         match res {
-            Ok(p) => {
+            Ok((p, mut small)) => {
                 if self.rel[index as usize].len() == 1 {
                     self.saved.push(p.clone());
                 }
                 self.next += 1;
+                let rel = &self.rel[index as usize];
+                let p = if rel.len() > 1 && self.top_last.get(&rel[0]) == Some(&(index as usize)) {
+                    let top = rel[0].clone();
+                    // Its last file: close the folder's open handles, then give it its real name.
+                    if let Some(f) = small.take() {
+                        self.unsynced.push(f);
+                    }
+                    self.flush_saved_now()?;
+                    self.complete_top(&top, p)
+                } else {
+                    p
+                };
+                // The verified temp file + no-replace rename keep partial files out of the
+                // destination; the flush makes saved files durable before the peer is told
+                // `Done`, a pass for many small files instead of a blocking flush per file.
+                if let Some(f) = small {
+                    self.unsynced.push(f);
+                    self.unsynced_since.get_or_insert_with(Instant::now);
+                }
+                self.flush_saved(self.all_done())?;
                 Ok(p)
             }
             Err(f) => {
@@ -542,15 +893,69 @@ impl Incoming {
         }
     }
 
+    fn flush_saved_now(&mut self) -> Result<(), Fail> {
+        self.unsynced_since = None;
+        sync_files(std::mem::take(&mut self.unsynced)).map_err(|err| saved_flush_fail(&err))
+    }
+
+    /// Every file of top-level folder `top` arrived: rename "<top> (incomplete)" to "<top>" (or
+    /// "<top> (2)" …), retrying briefly if something (a scanner) holds a handle inside. If it still
+    /// fails the folder keeps its "(incomplete)" name: safe, if pessimistic. Returns `file` (a
+    /// path inside it) moved along.
+    fn complete_top(&mut self, top: &str, file: PathBuf) -> PathBuf {
+        let Some(made) = self.tops.remove(top) else { return file };
+        let from = self.root.join(&made);
+        let mut delay = Duration::from_millis(50);
+        let renamed = loop {
+            let r = (1..=9999).find_map(|n| {
+                let to = self.root.join(with_suffix(&inert_dir_name(top), n, true));
+                if fs::symlink_metadata(&to).is_ok() {
+                    return None;
+                }
+                match rename_dir_noreplace(&from, &to) {
+                    Ok(()) => Some(Ok(to)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
+                }
+            });
+            match r {
+                Some(Err(_)) if delay <= Duration::from_millis(400) => {
+                    std::thread::sleep(delay);
+                    delay *= 2;
+                }
+                other => break other,
+            }
+        };
+        match renamed {
+            Some(Ok(to)) => {
+                if let Some(s) = self.saved.iter_mut().find(|s| **s == from) {
+                    *s = to.clone();
+                }
+                file.strip_prefix(&from).map(|rest| to.join(rest)).unwrap_or(file)
+            }
+            Some(Err(e)) => {
+                eprintln!("files: {} is complete but keeps its \"(incomplete)\" name: {e}", from.display());
+                file
+            }
+            None => file,
+        }
+    }
+
     pub fn all_done(&self) -> bool {
         self.next as usize == self.entries.len()
     }
 
-    /// Stop: delete the partial file (completed files stay).
+    /// Stop: delete the partial file (completed files stay, flushed to disk). Folders whose
+    /// files didn't all arrive keep their "(incomplete)" name, so a cut-off folder never passes
+    /// for a complete one; finished folders already have their real names.
     pub fn abort(&mut self) {
         if let Some(c) = self.cur.take() {
             drop(c.file);
             let _ = fs::remove_file(&c.tmp);
+            remove_staging_if_empty(&self.root);
+        }
+        if let Err((_, why)) = self.flush_saved(true) {
+            eprintln!("files: {why}");
         }
     }
 }
@@ -654,6 +1059,39 @@ pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
     Ok(out)
 }
 
+/// Opens a collected source file for reading without following a link: it may have been replaced
+/// by a symlink (or junction) since `collect`, which must not make the sender stream whatever it
+/// points to. Refuses anything but a regular file.
+fn open_source_nofollow(p: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        // The handle is the reparse point itself, never its target. (Cloud placeholders are not
+        // name surrogates: they open as files and their data reads as usual.)
+        fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(p)?
+    };
+    #[cfg(not(windows))]
+    let file = File::open(p)?;
+    let m = file.metadata()?;
+    // On Windows `is_symlink` covers symlinks, junctions and mount points (name surrogates).
+    if m.file_type().is_symlink() || !m.is_file() {
+        return Err(io::Error::other("not a regular file (a link or folder now)"));
+    }
+    #[cfg(unix)]
+    {
+        // No O_NOFOLLOW without libc: the path must not be a link now, and must still be the
+        // very file the handle has open (a link swapped in before the open, then swapped back,
+        // shows as another inode).
+        use std::os::unix::fs::MetadataExt;
+        let l = fs::symlink_metadata(p)?;
+        if l.file_type().is_symlink() || !l.is_file() || l.dev() != m.dev() || l.ino() != m.ino() {
+            return Err(io::Error::other("replaced by a link while being sent"));
+        }
+    }
+    Ok(file)
+}
+
 /// One outgoing transfer: yields Chunk/End messages in order, hashing as it reads.
 pub struct Outgoing {
     pub id: u32,
@@ -679,13 +1117,21 @@ impl Outgoing {
         FileMsg::Offer { id: self.id, total_bytes: self.total, files: self.files.iter().map(|f| f.entry.clone()).collect() }
     }
 
+    /// Return a `FileMsg::Chunk`'s data buffer so the next `next_msg()` reuses its allocation.
+    pub fn recycle(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > self.buf.capacity() {
+            buf.clear();
+            self.buf = buf;
+        }
+    }
+
     /// The next Chunk or End message; None once every file has been sent.
     pub fn next_msg(&mut self) -> Result<Option<FileMsg>, Fail> {
         let Some(f) = self.files.get(self.idx) else { return Ok(None) };
         let size = f.entry.size;
         let changed = |what: &str| (status::SOURCE_CHANGED, format!("'{}' {what}", f.entry.path));
         if self.cur.is_none() {
-            let file = File::open(&f.abs).map_err(|e| (status::IO, format!("cannot read '{}': {e}", f.entry.path)))?;
+            let file = open_source_nofollow(&f.abs).map_err(|e| (status::IO, format!("cannot read '{}': {e}", f.entry.path)))?;
             if file.metadata().map(|m| m.len()).ok() != Some(size) {
                 return Err(changed("changed size"));
             }
@@ -708,10 +1154,12 @@ impl Outgoing {
                 return Err(changed("got shorter while being sent"));
             }
             hash.update(&self.buf[..got]);
+            self.buf.truncate(got);
+            let data = std::mem::take(&mut self.buf);
             let offset = *pos;
             *pos += got as u64;
             self.sent += got as u64;
-            return Ok(Some(FileMsg::Chunk { id: self.id, index: self.idx as u32, offset, data: self.buf[..got].to_vec() }));
+            return Ok(Some(FileMsg::Chunk { id: self.id, index: self.idx as u32, offset, data }));
         }
         let mut one = [0u8; 1];
         if matches!(file.read(&mut one), Ok(n) if n > 0) {
@@ -1196,11 +1644,11 @@ fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, og: &mut Outgoing) -> Resu
         match og.next_msg() {
             Ok(Some(m)) => {
                 let bulk = matches!(m, FileMsg::Chunk { .. });
-                if bulk {
-                    send(&m, true).map_err(lost)?;
-                } else {
-                    send(&m, false).map_err(lost)?;
+                let r = send(&m, bulk);
+                if let FileMsg::Chunk { data, .. } = m {
+                    og.recycle(data);
                 }
+                r.map_err(lost)?;
             }
             Ok(None) => break,
             Err((s, why)) => {
@@ -1274,6 +1722,11 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                         continue;
                     }
                 };
+                if let Err((s, why)) = check_room(&cfg.download_dir, total, files.len(), &free_space) {
+                    answer(s, why.clone());
+                    (sh.notify)(Notice::Failed(format!("Cannot receive files: {why}")));
+                    continue;
+                }
                 match Incoming::new(id, &cfg.download_dir, files, rel, cfg.mark) {
                     Ok(inc) => {
                         answer(status::OK, String::new());
@@ -1467,6 +1920,140 @@ mod tests {
     }
 
     #[test]
+    fn explorer_active_files_are_saved_inert() {
+        for (sent, saved) in [("a.url", "a.url.txt"), ("Link.LNK", "Link.LNK.txt"), ("x.scf", "x.scf.txt"), ("y.library-ms", "y.library-ms.txt"),
+                              ("z.searchConnector-ms", "z.searchConnector-ms.txt"), ("Desktop.ini", "Desktop.ini.txt"), ("notes.txt", "notes.txt"),
+                              ("url", "url"), ("a.lnk.zip", "a.lnk.zip"), (".url", ".url.txt"), ("Dark.theme", "Dark.theme.txt"),
+                              ("x.themepack", "x.themepack.txt"), ("x.deskthemepack", "x.deskthemepack.txt"), ("x.msstyles", "x.msstyles.txt"),
+                              ("s.search-ms", "s.search-ms.txt"), ("s.SettingContent-ms", "s.SettingContent-ms.txt"), ("w.website", "w.website.txt"),
+                              ("a.appref-ms", "a.appref-ms.txt"), ("old.PIF", "old.PIF.txt"),
+                              ("r.txt.{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "r.txt.{20D04FE0-3AEA-1069-A2D8-08002B30309D}.txt"),
+                              ("x.{not-a-clsid}", "x.{not-a-clsid}")] {
+            assert_eq!(inert_name(sent), saved, "{sent}");
+        }
+        assert_eq!(inert_dir_name("Games.{ED7BA470-8E54-465E-825C-99712043E01C}"), "Games.{ED7BA470-8E54-465E-825C-99712043E01C}_");
+        assert_eq!(inert_dir_name("Photos.2024"), "Photos.2024");
+        let root = tmpdir("inert");
+        let j = "{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        let files = vec![entry("share.url", 2), entry("Pics/desktop.ini", 1), entry(&format!("T.{j}/S.{j}/f"), 1)];
+        let rel = validate_offer(1, 4, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"ab").unwrap();
+        assert_eq!(inc.end(0, &sha(b"ab")).unwrap(), root.join("share.url.txt"));
+        inc.chunk(1, 0, b"c").unwrap();
+        assert_eq!(inc.end(1, &sha(b"c")).unwrap(), root.join("Pics").join("desktop.ini.txt"));
+        inc.chunk(2, 0, b"d").unwrap();
+        assert_eq!(inc.end(2, &sha(b"d")).unwrap(), root.join(format!("T.{j}_")).join(format!("S.{j}_")).join("f"), "no junction folders");
+        drop(inc);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Junction-folder names at every depth (not just the top two), lowercase CLSIDs, near-misses
+    /// that must keep their names, `.pif` inside a folder, and a junction top folder's
+    /// "(incomplete)" name both while it fills and after an abort: it never appears under its
+    /// active name.
+    #[test]
+    fn inert_names_hold_at_every_depth_and_while_incomplete() {
+        let j = "{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        let lower = "{20d04fe0-3aea-1069-a2d8-08002b30309d}";
+        assert_eq!(inert_dir_name(&format!("x.{lower}")), format!("x.{lower}_"), "CLSIDs are case-insensitive");
+        assert_eq!(inert_name(&format!("x.{lower}")), format!("x.{lower}.txt"));
+        for near in ["x.{20D04FE0-3AEA-1069-A2D8-08002B30309}", "x.{20D04FE0-3AEA-1069-A2D8-08002B30309DD}",
+                     "x.{20D04FE0X3AEA-1069-A2D8-08002B30309D}", "x.{20D04FE0-3AEA-1069-A2D8-08002B30309G}",
+                     "x.20D04FE0-3AEA-1069-A2D8-08002B30309D}", &format!("x{j}")] {
+            assert_eq!(inert_dir_name(near), near, "{near}");
+            assert_eq!(inert_name(near), near, "{near}");
+        }
+        let root = tmpdir("inert-deep");
+        let files = vec![entry(&format!("T.{j}/a/S.{lower}/U.{j}/f.pif"), 1), entry(&format!("T.{j}/b/old.Pif"), 1), entry(&format!("T.{j}/z"), 1)];
+        let rel = validate_offer(1, 3, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"a").unwrap();
+        let top_live = root.join(format!("T.{j}_ (incomplete)"));
+        assert_eq!(inc.end(0, &sha(b"a")).unwrap(),
+                   top_live.join("a").join(format!("S.{lower}_")).join(format!("U.{j}_")).join("f.pif.txt"));
+        inc.chunk(1, 0, b"b").unwrap();
+        assert_eq!(inc.end(1, &sha(b"b")).unwrap(), top_live.join("b").join("old.Pif.txt"));
+        inc.chunk(2, 0, b"c").unwrap();
+        inc.abort(); // cut off during the last file
+        assert_eq!(inc.saved, vec![top_live.clone()]);
+        assert!(top_live.join("b").join("old.Pif.txt").is_file());
+        for n in walk_names(&root) {
+            assert!(!n.rsplit_once('.').is_some_and(|(_, e)| clsid_extension(e)) && !n.to_ascii_lowercase().ends_with(".pif"), "an active name was left on disk: {n}");
+        }
+        drop(inc);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A renamed inert file still never replaces anything: "a.url" arriving next to an existing
+    /// "a.url.txt" is saved under a numbered name, and the existing file is untouched.
+    #[test]
+    fn inert_names_never_overwrite() {
+        let root = tmpdir("inert-collide");
+        fs::write(root.join("a.url.txt"), b"mine").unwrap();
+        let files = vec![entry("a.url", 1)];
+        let rel = validate_offer(1, 1, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"x").unwrap();
+        let saved = inc.end(0, &sha(b"x")).unwrap();
+        assert_ne!(saved, root.join("a.url.txt"));
+        assert!(saved.file_name().unwrap().to_string_lossy().ends_with(".txt"), "{saved:?} stays inert");
+        assert!(!saved.to_string_lossy().to_ascii_lowercase().ends_with(".url"));
+        assert_eq!(fs::read(root.join("a.url.txt")).unwrap(), b"mine");
+        drop(inc);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folders_are_incomplete_until_their_last_file() {
+        let root = tmpdir("incomplete-live");
+        fs::create_dir(root.join("Done")).unwrap();
+        let files = vec![entry("Done/a", 1), entry("Done/sub/b", 1), entry("Cut/c", 1), entry("Cut/d", 1)];
+        let rel = validate_offer(1, 4, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"a").unwrap();
+        inc.end(0, &sha(b"a")).unwrap();
+        assert!(root.join("Done (incomplete)").join("a").exists(), "named incomplete while it fills");
+        inc.chunk(1, 0, b"b").unwrap();
+        assert_eq!(inc.end(1, &sha(b"b")).unwrap(), root.join("Done (2)").join("sub").join("b"), "real name (never merged) once complete");
+        assert!(!root.join("Done (incomplete)").exists());
+        inc.chunk(2, 0, b"c").unwrap();
+        inc.end(2, &sha(b"c")).unwrap();
+        inc.abort(); // cut off before file 3
+        assert!(root.join("Done (2)").is_dir(), "a finished sibling keeps its real name");
+        assert!(root.join("Cut (incomplete)").join("c").exists() && !root.join("Cut").exists());
+        assert_eq!(inc.saved, vec![root.join("Done (2)"), root.join("Cut (incomplete)")]);
+        drop(inc);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupted_folders_are_marked_incomplete() {
+        let root = tmpdir("incomplete");
+        fs::create_dir(root.join("Photos (incomplete)")).unwrap();
+        let files = vec![entry("Photos/a", 1), entry("Photos/b", 1), entry("top.txt", 1)];
+        let rel = validate_offer(1, 3, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"a").unwrap();
+        inc.end(0, &sha(b"a")).unwrap();
+        inc.chunk(1, 0, b"b").unwrap();
+        inc.abort(); // cut off during file 1
+        assert!(!root.join("Photos").exists(), "not left under its real name");
+        assert_eq!(fs::read(root.join("Photos (incomplete) (2)").join("a")).unwrap(), b"a", "never replaces, keeps what arrived");
+        assert_eq!(inc.saved, vec![root.join("Photos (incomplete) (2)")]);
+        drop(inc);
+        // A finished transfer keeps its names.
+        let files = vec![entry("Done/a", 1)];
+        let rel = validate_offer(2, 1, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(2, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"a").unwrap();
+        inc.end(0, &sha(b"a")).unwrap();
+        drop(inc);
+        assert!(root.join("Done").join("a").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn incoming_writes_verifies_and_never_overwrites() {
         let root = tmpdir("in");
         fs::write(root.join("a.txt"), b"existing").unwrap();
@@ -1518,6 +2105,248 @@ mod tests {
         v
     }
 
+    fn age(p: &Path, by: Duration) {
+        File::options().write(true).open(p).unwrap().set_modified(SystemTime::now() - by).unwrap();
+    }
+
+    fn part_count(root: &Path) -> usize {
+        walk_names(root).into_iter().filter(|n| is_part_name(n)).count()
+    }
+
+    #[test]
+    fn crash_leftover_temp_file_does_not_block_and_is_swept() {
+        let root = tmpdir("stale");
+        let staging = root.join(STAGING_DIR);
+        fs::create_dir_all(&staging).unwrap();
+        // A crashed session left file 0 of transfer 1 half-written (ids restart every session),
+        // under the current and the old fixed name.
+        fs::write(staging.join(".glide-00000001-0-0123456789abcdef.part"), b"ab").unwrap();
+        fs::write(staging.join(".glide-00000001-0.part"), b"x").unwrap();
+        assert_eq!(part_count(&root), 2);
+        // Same transfer id again: still works.
+        let files = vec![entry("a.txt", 4)];
+        let rel = validate_offer(1, 4, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"abcd").unwrap();
+        assert_eq!(inc.end(0, &sha(b"abcd")).unwrap(), root.join("a.txt"));
+        // Fresh leftovers are kept (could be in use); old ones go. Folders, and files that merely
+        // look similar, are never touched.
+        sweep_stale_parts(&root, STALE_PART_AGE);
+        assert_eq!(part_count(&root), 2);
+        fs::create_dir(staging.join(".glide-0000000a-1.part")).unwrap();
+        let lookalikes = [".glide-x.part", ".glide-00000001-0-0123.part", ".glide-0000000g-0.part", ".glide-00000001-.part", ".glide-00000001-0-0123456789abcdef-1.part"];
+        for n in lookalikes {
+            fs::write(staging.join(n), b"mine").unwrap();
+            age(&staging.join(n), Duration::from_secs(3600));
+        }
+        // A received file (or the user's) in the download folder itself with a temp-file name and
+        // an old preserved modification time: outside the staging folder, never touched.
+        let received = root.join(".glide-00000002-0-0123456789abcdef.part");
+        fs::write(&received, b"a received file").unwrap();
+        age(&received, Duration::from_secs(3600 * 24));
+        sweep_stale_parts(&root, Duration::ZERO);
+        let left = walk_names(&staging);
+        assert_eq!(walk_names(&staging).into_iter().filter(|n| is_part_name(n)).count(), 1, "only the folder is left: {left:?}");
+        for n in lookalikes {
+            assert!(left.iter().any(|l| l == n), "{n} must stay: {left:?}");
+        }
+        assert_eq!(fs::read(&received).unwrap(), b"a received file", "nothing outside the staging folder is removed");
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"abcd");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn staging_folder_is_removed_when_empty_and_never_followed() {
+        let root = tmpdir("staging");
+        let files = vec![entry("a.txt", 2)];
+        let rel = validate_offer(1, 2, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"hi").unwrap();
+        let tmp = inc.cur.as_ref().unwrap().tmp.clone();
+        assert_eq!(tmp.parent(), Some(root.join(STAGING_DIR).as_path()), "written in the staging folder");
+        inc.end(0, &sha(b"hi")).unwrap();
+        assert!(!root.join(STAGING_DIR).exists(), "removed once empty");
+        // An empty staging folder left behind is removed by the sweep.
+        fs::create_dir(root.join(STAGING_DIR)).unwrap();
+        sweep_stale_parts(&root, STALE_PART_AGE);
+        assert!(!root.join(STAGING_DIR).exists());
+        #[cfg(unix)]
+        {
+            // A link in its place is never followed (not swept through, not written through).
+            let elsewhere = tmpdir("staging-elsewhere");
+            let victim = elsewhere.join(".glide-00000003-0-0123456789abcdef.part");
+            fs::write(&victim, b"x").unwrap();
+            age(&victim, Duration::from_secs(3600));
+            std::os::unix::fs::symlink(&elsewhere, root.join(STAGING_DIR)).unwrap();
+            sweep_stale_parts(&root, Duration::ZERO);
+            assert!(victim.exists(), "a symlinked staging folder is not followed");
+            assert!(ensure_staging(&root).is_err(), "nor written through");
+            fs::remove_dir_all(&elsewhere).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sender_refuses_a_source_replaced_by_a_link() {
+        let root = tmpdir("nofollow");
+        fs::write(root.join("a.txt"), b"abc").unwrap();
+        fs::write(root.join("secret"), b"xyz").unwrap();
+        let c = collect(&[root.join("a.txt")], &Limits::default()).unwrap();
+        // Swapped for a link (same size) after it was collected.
+        fs::remove_file(root.join("a.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), root.join("a.txt")).unwrap();
+        let mut out = Outgoing::new(1, c);
+        let e = out.next_msg().unwrap_err();
+        assert_eq!(e.0, status::IO, "{e:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn part_names() {
+        assert!(is_part_name(".glide-80000001-0-0123456789abcdef.part"));
+        assert!(is_part_name(".glide-80000001-9999.part"));
+        for n in [".glide-.part", ".glide-x.part", ".glide-8000001-0.part", ".glide-80000001-a.part", ".glide-80000001-0-0123456789abcde.part", "glide-80000001-0.part", ".glide-80000001-0.part.txt"] {
+            assert!(!is_part_name(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn leftovers_are_swept_before_the_free_space_check() {
+        let root = tmpdir("room");
+        fs::create_dir_all(root.join(STAGING_DIR)).unwrap();
+        let stale = root.join(STAGING_DIR).join(".glide-00000001-0-0123456789abcdef.part");
+        fs::write(&stale, b"a big leftover").unwrap();
+        age(&stale, STALE_PART_AGE + Duration::from_secs(60));
+        let free = |d: &Path| {
+            assert_eq!(part_count(d), 0, "swept before measuring");
+            Some(1 << 30)
+        };
+        assert!(check_room(&root, 100, 1, &free).is_ok());
+        assert_eq!(check_room(&root, 1 << 30, 1, &free).unwrap_err().0, status::NO_SPACE);
+        assert!(check_room(&root, u64::MAX, 1, &|_| None).is_ok(), "unknown free space doesn't block");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn saved_files_are_flushed_soon_and_big_ones_at_once() {
+        let root = tmpdir("sync");
+        let big = SYNC_NOW_BYTES as usize + 3;
+        let mut files: Vec<_> = (0..6).map(|i| entry(&format!("d/f{i}"), 1)).collect();
+        files.push(entry("d/big", big as u64));
+        files.push(entry("d/last", 1));
+        let total = files.iter().map(|f| f.size).sum();
+        let rel = validate_offer(1, total, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.sync_batch = 4;
+        inc.sync_age = Duration::from_secs(3600);
+        let small = |inc: &mut Incoming, i: u32| {
+            inc.chunk(i, 0, b"z").unwrap();
+            inc.end(i, &sha(b"z")).unwrap();
+        };
+        for (i, expect) in [1, 2, 3, 0, 1].into_iter().enumerate() {
+            small(&mut inc, i as u32);
+            assert_eq!(inc.unsynced.len(), expect, "batch of 4, after file {i}");
+        }
+        // The oldest has waited long enough: the next chunk flushes.
+        inc.sync_age = Duration::ZERO;
+        inc.chunk(5, 0, b"z").unwrap();
+        assert!(inc.unsynced.is_empty() && inc.unsynced_since.is_none());
+        inc.end(5, &sha(b"z")).unwrap();
+        assert_eq!(inc.unsynced.len(), 0, "age 0: flushed right away");
+        inc.sync_age = Duration::from_secs(3600);
+        // A big file is flushed and closed by itself, never kept open.
+        let data = vec![7u8; big];
+        for (k, part) in data.chunks(FILE_CHUNK_MAX).enumerate() {
+            inc.chunk(6, (k * FILE_CHUNK_MAX) as u64, part).unwrap();
+        }
+        inc.end(6, &sha(&data)).unwrap();
+        assert!(inc.unsynced.is_empty());
+        // The last file flushes everything.
+        small(&mut inc, 7);
+        assert!(inc.all_done() && inc.unsynced.is_empty());
+        assert_eq!(fs::read_dir(root.join("d")).unwrap().count(), 8);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The real Win32 paths: Mark-of-the-Web on the saved file, the rename through the handle
+    /// on NTFS (never replacing), and a locked temp file while it is written.
+    #[cfg(windows)]
+    #[test]
+    fn windows_receive_marks_renames_and_locks() {
+        let root = tmpdir("win");
+        fs::write(root.join("a.txt"), b"existing").unwrap();
+        let files = vec![entry("a.txt", 3), entry("b.txt", 3)];
+        let rel = validate_offer(1, 6, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, mark_downloaded).unwrap();
+        inc.chunk(0, 0, b"new").unwrap();
+        // While written, others can read the temp file but not write, rename or delete it.
+        let tmp = inc.cur.as_ref().unwrap().tmp.clone();
+        assert!(is_part_name(tmp.file_name().unwrap().to_str().unwrap()));
+        assert!(File::open(&tmp).is_ok(), "readable");
+        assert!(File::options().write(true).open(&tmp).is_err(), "not writable by others");
+        assert!(fs::remove_file(&tmp).is_err(), "not deletable by others");
+        assert!(fs::rename(&tmp, root.join("stolen")).is_err(), "not renamable by others");
+        let p = inc.end(0, &sha(b"new")).unwrap();
+        assert_eq!(p, root.join("a (2).txt"));
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"existing", "never replaced");
+        assert_eq!(fs::read(&p).unwrap(), b"new");
+        assert!(!tmp.exists());
+        let zone = fs::read_to_string(format!("{}:Zone.Identifier", p.display())).expect("Zone.Identifier stream");
+        assert!(zone.contains("ZoneId=3"), "{zone}");
+        inc.chunk(1, 0, b"bbb").unwrap();
+        inc.end(1, &sha(b"bbb")).unwrap();
+        assert!(inc.all_done() && inc.unsynced.is_empty());
+        // All handles closed: the saved files can be changed and deleted.
+        fs::write(&p, b"edited").unwrap();
+        fs::remove_file(root.join("b.txt")).unwrap();
+        assert!(free_space(&root).is_some_and(|f| f > 0));
+        drop(inc);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn free_space_margin() {
+        assert_eq!(space_needed(0, 0), 64 << 20);
+        assert_eq!(space_needed(1000, 2), 1000 + (64 << 20) + 8192);
+        assert_eq!(space_needed(u64::MAX, 10_000), u64::MAX);
+        #[cfg(windows)]
+        {
+            let free = free_space(&std::env::temp_dir().join("glide-does-not-exist/sub")).expect("free space of the temp volume");
+            assert!(free > 0);
+        }
+        #[cfg(not(windows))]
+        assert_eq!(free_space(&std::env::temp_dir()), None);
+    }
+
+    /// Paths past MAX_PATH (260) save like any other (the rename uses the `\\?\` form).
+    #[cfg(windows)]
+    #[test]
+    fn incoming_saves_under_a_long_path() {
+        let mut root = tmpdir("long");
+        let base = root.clone();
+        while root.as_os_str().len() < 300 {
+            root.push("a-rather-long-folder-name-to-pass-max-path");
+        }
+        fs::create_dir_all(&root).unwrap();
+        let files = vec![entry("long file name.txt", 2)];
+        let rel = validate_offer(1, 2, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"ok").unwrap();
+        let p = inc.end(0, &sha(b"ok")).unwrap();
+        assert_eq!(p, root.join("long file name.txt"));
+        assert_eq!(fs::read(&p).unwrap(), b"ok");
+        // Never replaces: the same name again gets " (2)".
+        let files = vec![entry("long file name.txt", 1)];
+        let rel = validate_offer(2, 1, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(2, &root, files, rel, no_mark).unwrap();
+        inc.chunk(0, 0, b"!").unwrap();
+        assert_eq!(inc.end(0, &sha(b"!")).unwrap(), root.join("long file name (2).txt"));
+        assert_eq!(fs::read(&p).unwrap(), b"ok");
+        drop(inc);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn incoming_rejects_bad_hash_and_cleans_up() {
         let root = tmpdir("bad");
@@ -1532,9 +2361,10 @@ mod tests {
         let rel = validate_offer(2, 10, &files, &Limits::default(), false).unwrap();
         let mut inc = Incoming::new(2, &root, files, rel, no_mark).unwrap();
         inc.chunk(0, 0, b"12345").unwrap();
-        assert_eq!(walk_names(&root).len(), 1);
+        assert_eq!(walk_names(&root).len(), 2, "the staging folder and the partial file in it");
+        assert_eq!(part_count(&root.join(STAGING_DIR)), 1);
         drop(inc);
-        assert!(walk_names(&root).is_empty());
+        assert!(walk_names(&root).is_empty(), "partial file and (empty) staging folder removed");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1632,6 +2462,16 @@ mod tests {
         }
     }
 
+    /// Polls `cond` until it holds, failing after a generous deadline (cleanup runs on the
+    /// engine's threads, after the notice that triggered it).
+    fn eventually(what: &str, cond: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !cond() {
+            assert!(Instant::now() < end, "timed out waiting for: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn pseudo_random(n: usize, seed: u32) -> Vec<u8> {
         let mut x = seed;
         (0..n)
@@ -1694,9 +2534,8 @@ mod tests {
         wait_for(&arx, |n| matches!(n, Notice::Started { incoming: true, .. }));
         assert!(a.cancel_all());
         wait_for(&brx, |n| matches!(n, Notice::Failed(m) if m.contains("stopped by the host") || m.contains("cancelled")));
-        std::thread::sleep(Duration::from_millis(200));
+        eventually("partial file removed", || walk_names(&a_dir).iter().all(|n| !n.ends_with(".part")));
         assert!(!a_dir.join("huge.bin").exists());
-        assert!(walk_names(&a_dir).iter().all(|n| !n.ends_with(".part")), "{:?}", walk_names(&a_dir));
         assert!(!a.busy());
         fs::remove_dir_all(&base).unwrap();
     }
@@ -1713,8 +2552,7 @@ mod tests {
         a.disconnected();
         b.disconnected();
         wait_for(&arx, |n| matches!(n, Notice::Failed(_)));
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(walk_names(&a_dir).is_empty(), "{:?}", walk_names(&a_dir));
+        eventually("receiver folder emptied", || walk_names(&a_dir).is_empty());
         fs::remove_dir_all(&base).unwrap();
     }
 

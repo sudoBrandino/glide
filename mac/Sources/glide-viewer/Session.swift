@@ -16,12 +16,8 @@ enum ViewerStore {
     static func update(_ change: (inout ViewerConfig) -> Void) -> Error? {
         do {
             try ViewerPaths.ensureDirectory()
-            // Several glide-viewer processes share viewer.json: hold an exclusive lock on a
-            // sidecar file across the whole read-modify-write so no update (a new pin) is lost.
-            let lockPath = ViewerPaths.config.path + ".lock"
-            let fd = open(lockPath, O_RDWR | O_CREAT, 0o600)
-            if fd >= 0 { _ = flock(fd, LOCK_EX) }
-            defer { if fd >= 0 { _ = flock(fd, LOCK_UN); _ = Darwin.close(fd) } }
+            // Several glide-viewer processes share viewer.json: ConfigFile.update holds a lock
+            // (viewer.json.lock) across the whole read-modify-write, so no update (a new pin) is lost.
             _ = try ConfigFile.update(ViewerPaths.config, defaults: { ViewerConfig() }) { c in change(&c) }
             return nil
         } catch {
@@ -39,6 +35,11 @@ final class StreamGate: @unchecked Sendable {
     private let lock = NSLock()
     private var helloSent = false
     private var streaming = false
+    private var visible = true
+
+    func setVisible(_ value: Bool) { lock.withLock { visible = value } }
+    var acceptsFrames: Bool { lock.withLock { streaming && visible } }
+    func present(_ frame: () -> Void) { lock.withLock { if streaming && visible { frame() } } }
 
     func openHello() { lock.lock(); helloSent = true; lock.unlock() }
 
@@ -50,6 +51,20 @@ final class StreamGate: @unchecked Sendable {
     }
 
     var isStreaming: Bool { lock.lock(); defer { lock.unlock() }; return streaming }
+
+    /// When the last Pong arrived (system uptime), stamped on the network queue: the ping timer
+    /// measures liveness from here, so a busy main thread (menu tracking, a modal sheet) that
+    /// handles the Pong late doesn't make a live connection look dead.
+    private var pongAt = 0.0
+    func pongReceived() { lock.withLock { pongAt = ProcessInfo.processInfo.systemUptime } }
+    var lastPongAt: Double { lock.withLock { pongAt } }
+
+    func close() {
+        lock.lock()
+        helloSent = false
+        streaming = false
+        lock.unlock()
+    }
 }
 
 /// One viewer window connected to one host: connection, handshake and pairing (PROTOCOL.md
@@ -59,6 +74,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     enum Phase: Equatable { case idle, connecting, handshaking, pairing, authenticating, streaming, stopped }
 
     let target: ViewerTarget
+    /// Dial candidates for the next attempt (Tailscale.resolveDial: maybe the peer's Tailscale
+    /// IPv4, then `target`); nil = just `target`.
+    private let candidatesProvider: (() -> [ViewerTarget])?
+    /// This attempt's candidates; `target` is always last.
+    private var dialCandidates: [ViewerTarget] = []
+    /// Which of them this attempt is on.
+    private var candidateIndex = 0
+    /// A substituted Tailscale address failed before authenticating: dial only `target` for the
+    /// rest of this session.
+    private var skipSubstitutes = false
     let connectionID: String?
     /// What the user called it (saved connection name, else the address).
     let label: String
@@ -77,12 +102,17 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     private let net = DispatchQueue(label: "glide.viewer.net", qos: .userInteractive)
     private var channel: SecureChannel?
+    private var decoder: VideoDecoder?
     private var gate = StreamGate()
     private var generation = 0
     private(set) var phase: Phase = .idle
     private var backoff = ReconnectBackoff()
     private var retryWork: DispatchWorkItem?
     private var deadlineWork: DispatchWorkItem?
+    private var closing = false
+    private var lastPong = 0.0
+    private var streamStart = 0.0
+    private var lastAppliedSize: CGSize?
     private var pingTimer: Timer?
     private var hostName = ""
     private var config: VideoConfig?
@@ -108,10 +138,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// It never reconnects on its own: every attempt is a new session request (and approval).
     let cloud: CloudConnector?
 
-    init(target: ViewerTarget, connectionID: String?, label: String, identity: Curve25519.KeyAgreement.PrivateKey,
+    init(target: ViewerTarget, dialCandidates: (() -> [ViewerTarget])? = nil, connectionID: String?, label: String, identity: Curve25519.KeyAgreement.PrivateKey,
          remap: Bool, forcePair: Bool, fullscreen: Bool, cloud: CloudConnector? = nil) {
         self.cloud = cloud
         self.target = target
+        self.candidatesProvider = dialCandidates
         self.connectionID = connectionID
         self.label = label
         self.identity = identity
@@ -224,6 +255,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     // MARK: Connection
 
     private func connect() {
+        guard !closing else { return }
         retryWork?.cancel()
         retryWork = nil
         generation += 1
@@ -239,24 +271,79 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             stop(message: "LAN connections are \(why). Connect through your organization's list instead.")
             return
         }
-        setStatus("Connecting to \(label)…")
-        guard let port = NWEndpoint.Port(rawValue: target.port) else { stop(message: "Bad port \(target.port)"); return }
-        let conn = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: SecureChannel.tcpParameters())
+        var cands = skipSubstitutes ? [] : (candidatesProvider?() ?? [])
+        if cands.last != target { cands.removeAll { $0 == target }; cands.append(target) }
+        dialCandidates = cands
+        connectCandidate(index: 0, gen: gen)
+    }
+
+    /// A pre-auth failure (handshake, wrong key, refusal, close, timeout) while on a Tailscale
+    /// address substituted for `target`: not reported (only `target` itself can show "host key
+    /// changed"); remember it and go on with `target`. Returns false when on `target` already.
+    private func fallBackFromSubstitute(_ gen: Int, _ why: String) -> Bool {
+        guard gen == generation, cloud == nil, phase != .streaming, phase != .stopped,
+              candidateIndex < dialCandidates.count - 1 else { return false }
+        print("\(why) via \(dialCandidates[candidateIndex].display); trying \(target.display)")
+        skipSubstitutes = true
+        let last = dialCandidates.count - 1
+        drop()
+        phase = .connecting
+        connectCandidate(index: last, gen: generation)
+        return true
+    }
+
+    /// Dials `dialCandidates[index]` (Tailscale first when resolved, then the configured address).
+    /// A candidate that fails or doesn't connect within 4 s hands over to the next one; the last
+    /// one fails the attempt as before. Only the current candidate's events count: an abandoned
+    /// one is closed without reporting, so its late `.ready`/close can't touch the next attempt.
+    private func connectCandidate(index: Int, gen: Int) {
+        guard gen == generation, phase == .connecting, index < dialCandidates.count else { return }
+        candidateIndex = index
+        let cand = dialCandidates[index]
+        let viaTS = Tailscale.isTailscaleAddress(cand.host) && cand.host.lowercased() != target.host.lowercased()
+        setStatus(viaTS ? "Connecting to \(label) via Tailscale (\(cand.host))…" : "Connecting to \(label)…")
+        guard let port = NWEndpoint.Port(rawValue: cand.port) else { stop(message: "Bad port \(cand.port)"); return }
+        let conn = NWConnection(host: NWEndpoint.Host(cand.host), port: port, using: SecureChannel.tcpParameters())
         attach(conn, gen: gen)
+        let ch = channel
         let label = self.label
+        let hasFallback = index + 1 < dialCandidates.count
+        let isCurrent: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.generation == gen && self.phase == .connecting && self.channel === ch
+        }
+        let fallbackOrFail: (String) -> Void = { [weak self] msg in
+            guard let self, isCurrent() else { return }
+            if hasFallback {
+                print("\(msg); falling back to \(self.dialCandidates[index + 1].display)")
+                ch?.onClose = nil
+                ch?.close()
+                self.channel = nil
+                self.connectCandidate(index: index + 1, gen: gen)
+            } else {
+                self.failed(gen, msg, retryAfter: nil)
+            }
+        }
         conn.stateUpdateHandler = { [weak self] st in
             switch st {
             case .ready:
-                DispatchQueue.main.async { self?.connected(gen) }
+                DispatchQueue.main.async { if isCurrent() { self?.connected(gen) } }
             case .failed(let e):
-                DispatchQueue.main.async { self?.failed(gen, "Can't connect to \(label) (\(e))", retryAfter: nil) }
+                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e))") }
             case .waiting(let e):
-                DispatchQueue.main.async { self?.failed(gen, "Can't reach \(label) (\(e))", retryAfter: nil) }
+                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e))") }
             default:
                 break
             }
         }
-        arm(gen, seconds: 10, what: "connecting")
+        if hasFallback {
+            deadlineWork?.cancel()
+            let w = DispatchWorkItem { fallbackOrFail("Timed out connecting to \(cand.display)") }
+            deadlineWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
+        } else {
+            arm(gen, seconds: 10, what: "connecting")
+        }
         conn.start(queue: net)
     }
 
@@ -293,11 +380,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let ch = SecureChannel(connection: conn, queue: net)
         ch.maxRecordBytes = SecureChannel.preAuthMaxRecord
         channel = ch
+        self.gate.close()  // frames still in flight from an earlier attempt are dropped
         let gate = StreamGate()
         self.gate = gate
+        gate.setVisible(window.occlusionState.contains(.visible))
+        video.beginStream()
         let decoder = VideoDecoder()
-        decoder.onFrame = { [weak self] pb in
-            DispatchQueue.main.async { if let self, self.generation == gen { self.video.show(pb) } }
+        self.decoder = decoder
+        let videoView = self.video
+        decoder.onFrame = { [weak videoView] pb in
+            gate.present { videoView?.show(pb) }
         }
         decoder.onError = { [weak self] why in
             DispatchQueue.main.async { self?.decodeError(gen, why) }
@@ -317,6 +409,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             guard let self, self.generation == gen else { return }
             switch self.phase {
             case .connecting, .handshaking, .pairing, .authenticating:
+                if self.fallBackFromSubstitute(gen, "Timed out \(what)") { return }
                 self.failed(gen, "Timed out \(what) (\(self.label))", retryAfter: nil)
             default: break
             }
@@ -353,6 +446,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         guard gen == generation, phase == .handshaking, let ch = channel else { return }
         switch res {
         case .failure(let e):
+            if fallBackFromSubstitute(gen, "Handshake failed (\(e))") { return }
             cloud?.reportError("handshake_failed", "\(e)")
             switch e {
             case SecureChannel.ViewerFailure.hostKeyChanged(_, let presented) where cloud != nil:
@@ -406,21 +500,35 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         return (Int((s.frame.width * s.backingScaleFactor).rounded()), Int((s.frame.height * s.backingScaleFactor).rounded()))
     }
 
-    /// Channel callback, on `net`. Video stays on this queue (decoder order = stream order);
-    /// everything else goes to the main thread.
+    /// Channel callback, on `net`. Video frames are handed off asynchronously to `VideoDecoder`'s
+    /// serial decode queue so `net` never blocks; non-video messages go to the main thread.
     private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: VideoDecoder, gate: StreamGate, permissions: CloudPermissions?) {
-        guard let m = try? HostMessage.decode(d) else { return }  // unknown message types are ignored
+        let m: HostMessage
+        do { m = try HostMessage.decode(d) }
+        catch WireError.unknownMessage { return }
+        catch {
+            // A malformed ServerHello would otherwise look like a generic handshake timeout.
+            if d.first == 0x02 {
+                let reason = String(describing: error)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == gen, self.phase == .authenticating else { return }
+                    self.stop(message: "The host sent an invalid stream configuration: \(reason).")
+                }
+            }
+            return
+        }
         // Managed sessions also enforce the permissions on what the host sends (§6.3).
         if let p = permissions, !ManagedPermissions.viewerAccepts(m, p) { return }
         switch m {
         case let .videoFrame(_, _, _, _, sharp, _, data):
             // Fast mode only: no sharp layer, and every base frame is decoded and shown whole.
-            guard gate.isStreaming, !sharp else { return }
+            guard gate.acceptsFrames, !sharp else { return }
             decoder.decode(data)
             return
         case let .serverHello(_, _, cfg):
             // Before ClientHello (during pairing) a ServerHello is a protocol violation: drop the
             // connection rather than configure the stream.
+            guard !gate.isStreaming else { return }
             guard gate.acceptServerHello() else {
                 ch.close()
                 return
@@ -430,8 +538,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .videoConfig(cfg):
             guard gate.isStreaming else { return }
             decoder.reset(codec: cfg.codec)
+        case .authResult, .pairReveal: break
+        case .pong:
+            guard gate.isStreaming else { return }
+            gate.pongReceived()
         default:
-            break
+            guard gate.isStreaming else { return }
         }
         DispatchQueue.main.async { [weak self] in self?.handle(m, gen) }
     }
@@ -450,13 +562,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             deadlineWork?.cancel()
             arm(gen, seconds: 120, what: "waiting for the codes to be confirmed")
             let code = GlideHandshake.sasText(GlideHandshake.sasCode(handshakeHash: vc.handshakeHash, viewerNonce: vc.viewerNonce, hostNonce: nH))
-            print("pairing with \(target.display): code \(code) (host key \(GlideHandshake.fingerprint(vc.hostKey)))")
             askToPair(gen, code: code, hostKey: vc.hostKey, channel: ch)
         case let .authResult(code):
+            guard phase == .authenticating || phase == .pairing else { return }
             dismissPairingAlert()
             if code == .ok, phase == .pairing, pairConfirmed, let vc = pendingPair {
                 let t = target, key = vc.hostKey
-                ViewerStore.update { $0.pin(t, key: key, name: "", at: Date()) }
+                if let error = ViewerStore.update({ $0.pin(t, key: key, name: "", at: Date()) }) {
+                    stop(message: "The host accepted pairing, but Glide could not save its key: \(error.localizedDescription)")
+                    return
+                }
                 print("paired; pinned host key \(GlideHandshake.fingerprint(key)) for \(t.pinKey)")
                 repair = false
                 forcePair = false
@@ -468,6 +583,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 return
             }
             let text = ViewerStatusText.authResult(code, host: label)
+            if code != .ok, fallBackFromSubstitute(gen, text) { return }
             if cloud != nil {
                 cloud?.reportError("handshake_failed", "the host refused the session (\(code))")
                 stop(message: "\(label) refused the managed session (\(code)).")
@@ -487,7 +603,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             guard phase == .authenticating else { return }
             phase = .streaming
             deadlineWork?.cancel()
-            backoff.reset()
+            streamStart = ProcessInfo.processInfo.systemUptime
+            lastPong = streamStart
             hostName = name
             if cloud == nil {
                 let t = target, id = connectionID, key = currentPin()
@@ -498,7 +615,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             }
             print("connected to '\(name)': \(cfg.width)x\(cfg.height) \(cfg.codec)")
             setStatus(nil)
-            video.clear()
+            video.clearIfUnframed()
             video.resetHostCursor()
             cursorShapes.removeAll()
             cursorBytes = 0
@@ -514,18 +631,21 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .videoConfig(cfg):
             applyConfig(cfg)
         case let .pong(c, _):
+            lastPong = ProcessInfo.processInfo.systemUptime
+            if lastPong - streamStart >= 10 { backoff.reset() }
             let now = hostTimeMicros()
             if now >= c { rttText = String(format: "%.1f ms", Double(now - c) / 1000) }
             updateTitle()
         case let .cursorShape(id, w, h, hx, hy, bgra):
             guard w <= 256, h <= 256 else { return }
             let s = HostCursorShape(w: Int(w), h: Int(h), hotX: Int(hx), hotY: Int(hy), bgra: bgra)
+            if let old = cursorShapes.removeValue(forKey: id) { cursorBytes -= old.bgra.count }
             if cursorShapes.count >= 1024 || cursorBytes + bgra.count > 64 << 20 { cursorShapes.removeAll(); cursorBytes = 0 }
             cursorShapes[id] = s
             cursorBytes += bgra.count
             video.setHostCursor(s)
         case let .cursorShapeRef(id):
-            if let s = cursorShapes[id] { video.setHostCursor(s) }
+            if let s = cursorShapes[id] { video.setHostCursor(s) } else { video.resetHostCursor() }
         case let .cursorPos(_, _, visible):
             video.setHostCursorVisible(visible)
         default:
@@ -534,7 +654,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     private func applyConfig(_ cfg: VideoConfig) {
-        let changed = config.map { $0.width != cfg.width || $0.height != cfg.height } ?? true
+        let encodedSize = CGSize(width: Int(cfg.width), height: Int(cfg.height))
+        let changed = lastAppliedSize != encodedSize
+        lastAppliedSize = encodedSize
         config = cfg
         video.videoSize = CGSize(width: CGFloat(cfg.width), height: CGFloat(cfg.height))
         guard changed, cfg.width > 0, cfg.height > 0 else { return }
@@ -571,6 +693,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         pingTimer?.invalidate()
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self, self.phase == .streaming else { return }
+            if ProcessInfo.processInfo.systemUptime - Swift.max(self.lastPong, self.gate.lastPongAt) > 6 {
+                self.failed(self.generation, "Connection to \(self.label) timed out", retryAfter: nil)
+                return
+            }
             self.channel?.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
         }
         RunLoop.main.add(t, forMode: .common)
@@ -602,12 +728,13 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private func closed(_ gen: Int, _ err: Error?) {
         guard gen == generation, phase != .stopped else { return }
         let why = err.map { "\($0)" } ?? "closed"
+        if fallBackFromSubstitute(gen, "Closed (\(why))") { return }
         if cloud != nil {
             stop(message: phase == .streaming ? "The session with \(label) ended." : "\(label) closed the connection (\(why)).")
             return
         }
         switch phase {
-        case .streaming: failed(gen, "Connection to \(label) lost (\(why))", retryAfter: 1)
+        case .streaming: failed(gen, "Connection to \(label) lost (\(why))", retryAfter: nil)
         case .pairing: failed(gen, "Pairing failed: the host closed the connection", retryAfter: nil)
         default: failed(gen, "\(label) closed the connection (\(why))", retryAfter: nil)
         }
@@ -622,6 +749,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         pingTimer = nil
         dismissPairingAlert()
         if phase == .streaming { channel?.send(ClientMessage.releaseAll.encoded) }
+        gate.close()
+        video.endStream()
+        decoder?.invalidate()
+        decoder = nil
         channel?.close()
         channel = nil
         cloud?.close(byUser: false)
@@ -644,6 +775,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     @objc func reconnect(_ sender: Any?) {
+        guard !closing else { return }
         drop()
         backoff.reset()
         phase = .idle
@@ -686,6 +818,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     func close() {
+        closing = true
         cloud?.close(byUser: phase == .streaming)
         drop()
         retryWork?.cancel()
@@ -761,6 +894,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     var capturingKeys: Bool {
         phase == .streaming && window.isKeyWindow && NSApp.isActive && window.attachedSheet == nil && !keyboardReleased && !menuOpen
+            && (cloud?.permissions?.control ?? true)  // view-only managed session: keys stay on this Mac
     }
 
     func sendKey(usage: UInt16, down: Bool) { send(.key(usage: usage, down: down)) }
@@ -811,6 +945,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     fileprivate func windowBecameKey() {
         // Coming back to the session (a click on it, ⌘Tab) ends "keyboard released".
         if keyboardReleased && phase == .streaming { setKeyboardReleased(false) }
+        // Modifiers already held when the window became key (⌘ still down after ⌘Tab, Shift
+        // held while clicking in) produced no event here: send them now.
+        if capturingKeys { keys.modifiersHeld() }
     }
 
     @objc private func screenParametersChanged(_ n: Notification) { sendViewSizeIfChanged() }
@@ -825,6 +962,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     fileprivate func windowClosing() {
+        closing = true
         cloud?.close(byUser: phase == .streaming)
         drop()
         retryWork?.cancel()
@@ -845,5 +983,16 @@ extension ViewerSession: NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) { windowBecameKey() }
     func windowDidEnterFullScreen(_ notification: Notification) { showShortcutHint() }
     func windowDidChangeScreen(_ notification: Notification) { sendViewSizeIfChanged() }
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        let visible = window.occlusionState.contains(.visible)
+        gate.setVisible(visible)
+        if phase == .streaming, let cfg = config {
+            decoder?.reset(codec: cfg.codec)
+            if visible {
+                video.restoreFrame()
+                send(.requestKeyframe)
+            }
+        }
+    }
     func windowWillClose(_ notification: Notification) { windowClosing() }
 }

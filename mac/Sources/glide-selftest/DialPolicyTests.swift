@@ -15,4 +15,11 @@ func dialPolicyTests() {
     check(next(paused: true, paired: 1) == .stop && next(paused: true, paired: 0) == .stop, "dial: paused stops the loop")
     let delays = (0...8).map { Int(DialPolicy.redialDelay(failures: $0)) }
     check(delays == [2, 2, 4, 8, 16, 32, 60, 60, 60], "dial: redial 2 s, doubling from the 2nd failure to 60 s \(delays)")
+    check(DialPolicy.tryNextCandidate(isSubstitute: true, authenticated: false, answered: false),
+          "dial: a Tailscale substitute that failed before any verdict hands over to the configured address")
+    check(!DialPolicy.tryNextCandidate(isSubstitute: true, authenticated: false, answered: true),
+          "dial: a declined / timed-out pairing over a substitute is final (no second prompt on the fallback)")
+    check(!DialPolicy.tryNextCandidate(isSubstitute: true, authenticated: true, answered: true)
+          && !DialPolicy.tryNextCandidate(isSubstitute: false, authenticated: false, answered: false),
+          "dial: an authenticated session, or the configured address itself, never falls through")
 }

@@ -9,6 +9,8 @@ func runSelfTestUI(outDir: String?) -> Never {
     _ = NSApplication.shared
     var failures = 0
     func check(_ ok: Bool, _ what: String) { print("  \(ok ? "ok  " : "FAIL") \(what)"); if !ok { failures += 1 } }
+    do { try logRotationSelfTest(check: check) }
+    catch { check(false, "log rotation: \(error)") }
 
     let dm = DisplayModeController.shared
     dm.loadSettings()
@@ -44,6 +46,14 @@ func runSelfTestUI(outDir: String?) -> Never {
                                    latency: LatencyReport(samples: 100, flags: 1, hostUs: 12_000, networkUs: 1_000, queueUs: 100, decodeUs: 1_500,
                                                           renderUs: 300, scanoutUs: 6_900, totalUs: 27_400, groundTruthUs: timingUnknown),
                                    statsAt: Date())
+    HostStatus.shared.update { $0.viewer = viewer }
+    HostStatus.shared.viewerLatency(id: viewer.sessionId, nil)
+    if let cleared = HostStatus.shared.snapshot.viewer {
+        check(cleared.latency == nil && StatusMenu.latencyTitle(cleared) == "Latency: capture→callback 4.2 · encode 7.9 ms",
+              "clearing viewer latency removes the glass reading and keeps host timings")
+    } else {
+        check(false, "clearing viewer latency keeps the viewer")
+    }
     let paired = [PairedViewer(name: "DESKTOP-TEST", key: Data(repeating: 0xab, count: 32), paired: Date(timeIntervalSince1970: 1_793_970_309))]
     let states: [(String, (inout HostStatus.Snapshot) -> Void, HostStatus.Phase)] = [
         ("idle", { $0 = .init(); $0.listenPort = 7420 }, .idle),
@@ -60,7 +70,7 @@ func runSelfTestUI(outDir: String?) -> Never {
     ]
     for (name, set, phase) in states {
         HostStatus.shared.update(set)
-        menu.refresh()
+        menu.refresh(force: true)
         print("\n[\(name)]")
         print(menu.dump())
         check(HostStatus.shared.snapshot.phase == phase, "\(name): phase \(phase.rawValue)")
@@ -98,7 +108,8 @@ func runSelfTestUI(outDir: String?) -> Never {
     }
     // The pairing alert (built, not shown).
     let alert = PairingController.makeAlert(name: "DESKTOP-NEW", fingerprint: "aaa8 fff7 03b5 0b22", address: "192.168.10.20", code: 973_429)
-    check(alert.messageText == "Pair “DESKTOP-NEW” with this Mac?" && alert.buttons.map(\.title) == ["Cancel", "Codes Match — Pair"], "pairing alert: title + buttons")
+    check(alert.messageText == "A PC at 192.168.10.20 asks to control this Mac" && !alert.messageText.contains("DESKTOP-NEW")
+          && alert.informativeText.contains("PC name: DESKTOP-NEW\n") && alert.buttons.map(\.title) == ["Cancel", "Codes Match — Pair"], "pairing alert: title + buttons")
     check((alert.accessoryView as? NSTextField)?.stringValue == "973 429", "pairing alert: code shown as 973 429")
     alert.layout()
     let cancelButton = alert.buttons[PairingController.cancelIndex], confirmButton = alert.buttons[PairingController.confirmIndex]
@@ -106,7 +117,44 @@ func runSelfTestUI(outDir: String?) -> Never {
     check(confirmButton.keyEquivalent.isEmpty, "pairing alert: no key equivalent on confirm")
     check(!confirmButton.isEnabled, "pairing alert: confirm disabled until armed (\(PairingController.confirmDelay) s after showing)")
     check(alert.window.initialFirstResponder === cancelButton, "pairing alert: focus starts on Cancel")
+    if let d = ProcessInfo.processInfo.environment["GLIDE_HOST_CONFIG_DIR"], !d.isEmpty {
+        // A test instance must never append to (or rotate) the installed host's log.
+        check(HostLog.standardURL.deletingLastPathComponent().standardizedFileURL == URL(fileURLWithPath: d, isDirectory: true).standardizedFileURL,
+              "log: $GLIDE_HOST_CONFIG_DIR set -> the standard log is in that folder, not ~/Library/Logs")
+    }
     print("log file: \(StatusMenu.logURL().path)")
     print(failures == 0 ? "UI SELFTEST PASSED" : "\(failures) UI FAILURE(S)")
     exit(failures == 0 ? 0 : 1)
+}
+
+private func logRotationSelfTest(check: (Bool, String) -> Void) throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("glide-log-selftest-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("glide-host.log")
+    let archive = file.appendingPathExtension("1")
+    let original = Data("original".utf8)
+    try original.write(to: file)
+    let stderr = open(file.path, O_WRONLY | O_APPEND)
+    guard stderr >= 0 else { throw POSIXError(.EIO) }
+    defer { close(stderr) }
+    let stdout = dup(stderr)
+    guard stdout >= 0 else { throw POSIXError(.EIO) }
+    defer { close(stdout) }
+
+    check(!HostLog.rotateIfNeeded(file, maxBytes: original.count + 1, stderr: stderr, stdout: stdout) &&
+          !fm.fileExists(atPath: archive.path), "log rotation leaves a small log in place")
+    check(HostLog.rotateIfNeeded(file, maxBytes: original.count, stderr: stderr, stdout: stdout), "log rotates at the size limit")
+    let archived = try Data(contentsOf: archive)
+    check(archived == original, "rotation preserves the previous log")
+
+    let errorOutput = Data("stderr".utf8), standardOutput = Data("stdout".utf8)
+    try FileHandle(fileDescriptor: stderr).write(contentsOf: errorOutput)
+    try FileHandle(fileDescriptor: stdout).write(contentsOf: standardOutput)
+    let rotated = try Data(contentsOf: file)
+    check(rotated == errorOutput + standardOutput, "both streams write into the new log")
+    check(HostLog.rotateIfNeeded(file, maxBytes: rotated.count, stderr: stderr, stdout: stdout), "log rotates again during the same run")
+    let archivedAgain = try Data(contentsOf: archive)
+    check(archivedAgain == rotated, "repeat rotation keeps only the newest archive")
 }

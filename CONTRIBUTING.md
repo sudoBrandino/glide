@@ -25,7 +25,8 @@ problems privately, as described in [SECURITY.md](SECURITY.md), not in a public 
 - **Viewer:** Rust stable. To cross-compile from macOS or Linux you also need MinGW-w64
   (`brew install mingw-w64`, or `apt install gcc-mingw-w64-x86-64`) and the Rust target
   (`rustup target add x86_64-pc-windows-gnu`).
-- **Vector checks:** Python 3 with `pip install cryptography`.
+- **Vector checks:** Python 3 with the pinned dependencies:
+  `pip install --require-hashes -r tools/requirements.txt`.
 
 You can work on the viewer without a Mac: `tools/mock_host.py` plays the host's side of the
 protocol (see [`windows/README.md`](windows/README.md)).
@@ -33,6 +34,13 @@ protocol (see [`windows/README.md`](windows/README.md)).
 ## Checks to run before a pull request
 
 CI runs all of these on every pull request. Run the ones that cover what you changed.
+
+`tools/check.sh` does that for you: it works out what changed against `origin/main` (commits and
+uncommitted files) and runs the matching gates (version check, shellcheck, the vector checks,
+`cargo clippy` for both targets and `cargo test`), then prints a PASS / FAIL line per gate.
+`--all` runs every gate, `--full` adds the release builds, `glide-selftest` and `swift test`. It
+never runs the installer, `launchctl` or `--selftest-ui`. `tools/pr-map.sh` prints a review map of
+your branch (diffstat by area, sensitive paths touched) to paste into the pull request.
 
 ```sh
 # 1. Host: release build. With only the Command Line Tools installed, the native build system
@@ -104,13 +112,23 @@ To cut a release (maintainers):
    `SHA256SUMS` to `dist/release/X.Y.Z/`. It runs the host selftest and `cargo test` first, and
    reads `.dev/build.env` like the other packaging scripts. Leave `GLIDE_BUNDLE_ID` at its default
    for a public build.
-3. Tag the merge commit and push the tag:
+3. Check signing. A tag release needs every Developer ID, notarization and Azure signing secret
+   in the protected `release` environment; the workflow's preflight fails first and names any
+   missing group. Until they exist, a release can ship self-signed (Mac) or unsigned (Windows)
+   only by setting the repository variable `GLIDE_ALLOW_UNSIGNED` (`mac`, `windows` or
+   `mac,windows`) before tagging; read the risks in
+   [`docs/RELEASING.md`](docs/RELEASING.md#releasing-without-production-signing) first, and
+   delete the variable once the draft is built.
+4. Tag the merge commit and push the tag (only repository admins can push `v*` tags):
    `git tag -a vX.Y.Z -m "Glide X.Y.Z" && git push origin vX.Y.Z`. The
-   [release workflow](.github/workflows/release.yml) checks that the tag matches `VERSION` and is
-   on `main`, builds and tests both artifacts, and creates a **draft** GitHub Release with the
-   notes from `CHANGELOG.md`.
-4. Download the draft's files, check them (see [`docs/INSTALL.md`](docs/INSTALL.md)), and publish
-   the draft on the Releases page.
+   [release workflow](.github/workflows/release.yml) checks that the tag matches `VERSION` and
+   is on `main` and runs the tests, then **waits for your approval** of the `release`
+   environment (Actions → the run → *Review deployments*). After that it checks signing, builds,
+   signs and tests both artifacts, and creates a **draft** GitHub Release with the notes from
+   `CHANGELOG.md` (opening with an "Unsigned/self-signed build" notice under the override).
+5. Download the draft's files, check them (see [`docs/INSTALL.md`](docs/INSTALL.md) and
+   [`docs/RELEASING.md`](docs/RELEASING.md#checking-a-release)), and publish the draft on the
+   Releases page. Publishing updates the Homebrew tap (stable versions only).
 
 Running the workflow by hand (Actions → Release → Run workflow) is a dry run: it builds everything
 and attaches the files to the run, but creates no release.

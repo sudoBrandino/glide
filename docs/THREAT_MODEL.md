@@ -10,9 +10,16 @@ mechanism is specified in [`PROTOCOL.md`](PROTOCOL.md) §1–2; how to report a 
   the logged-in Mac user can do.
 - **What the Mac shows and plays:** screen content and system audio.
 - **Clipboards** on both machines, and **files** sent in either direction.
-- **Identity keys:** the host key (`~/Library/Application Support/Glide/host-key`, mode 0600 in a
-  0700 folder) and the viewer key (`identity.dpapi`, encrypted with DPAPI for the Windows user).
-  Whoever holds one of these keys, plus the other side's pin, can impersonate that machine.
+- **Identity keys.** Whoever holds one of these keys, plus the other side's pin, can impersonate
+  that machine:
+  - Mac host key: `~/Library/Application Support/Glide/host-key`, mode 0600 in a 0700 folder.
+  - Windows viewer key: `identity.dpapi`, encrypted with DPAPI for the Windows user.
+  - Windows host key (PC as host): `%APPDATA%\Glide\host-identity.dpapi`, DPAPI with its own
+    extra entropy.
+  - Mac viewer key (Mac as viewer): `viewer-key`, mode 0600.
+- **Pairing lists:** the Mac host's `host.json` and the Windows host's `host.json`. The
+  Windows file's integrity rests only on the `%APPDATA%` permissions: whoever can write it can
+  add a viewer.
 
 ## Actors
 
@@ -20,7 +27,7 @@ mechanism is specified in [`PROTOCOL.md`](PROTOCOL.md) §1–2; how to report a 
 |---|---|---|
 | Passive observer on the network | See every byte | All traffic after the handshake is encrypted and authenticated (ChaCha20-Poly1305 with Noise XX keys, forward secret). See *What leaks* below |
 | Active attacker on the network (spoofing, ARP poisoning, a rogue Wi-Fi AP) | Read, drop, change or inject traffic; impersonate either side | Mutual authentication against pinned static keys. A man in the middle can't complete a handshake with a paired peer. During pairing it has one chance in 10⁶ per attempt, and every failed attempt shows two different codes (§2.4) |
-| Unpaired peer that can reach the port | Open TCP connections, send anything | Before the handshake: at most 1 KiB per handshake message, a 5 s deadline, a cap on pending sessions, and a per-address backoff (1 s doubling to 60 s). Until authenticated: 64 KiB records. An unknown key is refused unless the user opened the pairing window *and* confirms the code on both screens |
+| Unpaired peer that can reach the port | Open TCP connections, send anything | Before the handshake: at most 1 KiB per handshake message, a 5 s deadline, a cap on pending sessions (total and per address or /64; a pairing in progress, dialed and relay sessions are never evicted, and a rate-limited peer can't push anyone out), and a per-address backoff (1 s doubling to 60 s; a whole IPv6 /64 once 8 of its addresses fail within 10 minutes, except link-local addresses and ones that completed a session in the last 24 hours). Until authenticated: 64 KiB records. An unknown key is refused unless the user opened the pairing window *and* confirms the code on both screens |
 | Paired viewer | Full control of the Mac (by design) | Can't go beyond the protocol: file names are sanitized, files land only in the download folder and never overwrite anything, clipboard and image sizes are capped, malformed messages are dropped |
 | Compromised or malicious host | Send the viewer arbitrary video, cursor images, clipboard content, audio and files | Treated as untrusted input by the viewer: same size caps and name sanitizing, bounded caches; received files get Mark-of-the-Web and are never opened; it can't make the viewer send input it didn't produce. It can still drop files into `Downloads\Glide` without a prompt (`file_receive`, on by default) and keep the viewer busy |
 | Another local user on either machine | Read world-readable files, connect to local sockets | Key files and the host's control socket are owner-only (0600 / 0700, DPAPI on Windows) |
@@ -38,6 +45,21 @@ derived from the handshake (Short Authentication String). From then on:
   recorded handshake gives an attacker nothing to work with.
 
 The pairing commitment (§2.4) stops a man in the middle from grinding keys until both codes match.
+
+Pairing works the same in both directions: Mac host with a Windows viewer, and Windows host
+(`glide-host.exe`) with a Mac viewer. In the reverse direction, the Windows host asks in a
+dialog, or on the console where the user types the code, which the host then compares itself.
+
+**Pairing races.** An attacker on the LAN can see that the window is open (msg2 says so) and can
+ask to pair first. It can't pass the code comparison, but it could keep raising prompts whose
+name mimics the real viewer, hoping the user clicks through. The hosts limit this:
+- When a second device asks while one is pairing, both pairings stop, the window closes, and the
+  host warns that two devices tried at once.
+- A window allows 3 failed pairings, then closes.
+- A pairing never completes after the window was closed, even if both users had confirmed.
+- The viewer name is shown cleaned (control, bidi and format characters removed), in a field of
+  its own, never inside the instruction text.
+The user still has to compare the codes; that comparison is the defence.
 What it can't stop is a user who confirms without comparing the codes. **The comparison is the
 security step.** Decline any pairing prompt you didn't start.
 
@@ -50,6 +72,11 @@ security step.** Decline any pairing prompt you didn't start.
 - **A stolen key.** Copying `host-key` or the viewer's `identity.dpapi` (with the user's DPAPI
   secrets) allows impersonation. Unpair (Mac: *Paired Viewers ▸ Remove…*; viewer: *Forget host*)
   and re-pair to rotate.
+- **Key material in memory.** The Rust clients wipe private keys, DH results, chaining keys and
+  session keys when they are dropped (`zeroize`). The Mac's Swift code keeps keys in `Data`
+  and CryptoKit types, which it can't reliably wipe: copies may linger in freed memory until
+  reused. Reading them needs code running as the user (or root), which is already a
+  compromised endpoint.
 - **The person at the viewer.** A paired viewer is trusted to control the Mac. There is no
   per-session approval and no restricted (view-only) mode in LAN mode; managed mode has both
   ([below](#managed-mode-glide-cloud)).
@@ -71,8 +98,10 @@ security step.** Decline any pairing prompt you didn't start.
 ## Trust in the network
 
 Glide is built for a **trusted LAN**. The cryptography doesn't depend on the network, but the
-exposure does: the host listens on TCP 7420 on all interfaces, and its pre-auth defences limit
-load rather than prevent it. Don't forward the port to the internet. To reach a Mac remotely,
+exposure does: the host listens on all interfaces (TCP 7420 on the Mac, 7421 for the Windows
+host), and its pre-auth defences limit load rather than prevent it. On Tailscale, `--tailscale-only`
+(host.json `tailscale.bindOnly` on the Mac, `tailscaleOnly` on Windows) binds the host to its
+Tailscale address only and listens on nothing while Tailscale is down ([TAILSCALE.md](TAILSCALE.md)). Don't forward the port to the internet. To reach a Mac remotely,
 use a VPN (WireGuard, Tailscale and so on) and treat it as part of the LAN.
 
 ## Dial-out mode (host → viewer)
@@ -124,7 +153,7 @@ Noise, not TLS, is what protects session contents.
 | Org admin (console `owner` / `admin`) | Write policies, enroll and revoke devices, change org settings, so grant any org user (themselves included) a session to any org host | By design: the admin decides access. Every grant is audited before it is delivered; a policy with `approval: "required"` makes the person at the host accept each session (Decline is the default, 50 s timeout); the host shows a persistent "NAME (email) is connected" indicator and can end the session. A local `DisableLANMode` can only make a device stricter |
 | Glide Cloud operator (runs the service, holds `OPERATOR_TOKEN` and the database) | Everything an org admin can, in any org; read and change the database, including the audit log; issue a new setup link | Same as for an admin: approval prompts and the connected indicator are enforced by the apps, not the cloud. It holds no device private keys, so it can't impersonate an enrolled device to another device or read sessions. The audit log is only as trustworthy as the operator: an organization that needs more should keep `approval: "required"` and export the log regularly |
 | The relay (a Durable Object per session, or anyone who can observe or alter its traffic) | See, delay, drop, reorder or alter the bytes of a session | Records are authenticated end to end (ChaCha20-Poly1305, Noise XX keys): changes and reordering are detected and end the session. A relay acting as a peer fails the handshake: it holds neither granted key. See *What leaks to the relay* |
-| Holder of a stolen device token (`gd_…`, stored next to the device key with the same protection: 0600 file, Keychain or DPAPI) | Act as that device toward the cloud: connect its hub, receive its session offers (user names and emails, permissions), report audit events, read org settings | Can't complete a session without the device's private key: peers check the granted key. A viewer token alone can't request sessions: that needs a user token (`gu_…`) bound to that device, obtained only by an SSO sign-in. Revoking the device in the console closes its hub and relay sessions at once; tokens are stored hashed in the cloud |
+| Holder of a stolen device token (`gd_…`, stored next to the device key with the same protection: a 0600 file on the Mac, DPAPI on Windows) | Act as that device toward the cloud: connect its hub, receive its session offers (user names and emails, permissions), report audit events, read org settings | Can't complete a session without the device's private key: peers check the granted key. A viewer token alone can't request sessions: that needs a user token (`gu_…`) bound to that device, obtained only by an SSO sign-in. Revoking the device in the console closes its hub and relay sessions at once; tokens are stored hashed in the cloud |
 | Another organization | Use the same Glide Cloud | Every row carries `org_id` and every query is scoped by it; grants and relay tickets name the session's devices |
 
 ### What leaks to the relay

@@ -31,6 +31,12 @@ final class Session: @unchecked Sendable {
     private var displayAssertion: IOPMAssertionID?
     private var statsTimer: DispatchSourceTimer?
     private var clientName = "?"
+    private lazy var sessionLog = LogCoalescer(perKey: 20, total: 20, subject: "routine peer messages")
+    private var peerLogFlushScheduled = false
+    private var lastViewSize: (Int, Int)?
+    private var modeChangeInProgress: (StreamMode, Int, Int)?
+    private var nextMode: (StreamMode, Int, Int)?
+    private var supportsSharp = false
     /// The viewer asked for FrameTiming messages (PROTOCOL.md §3.4).
     private let timingLock = NSLock()
     private var timingEnabledValue = false
@@ -66,6 +72,8 @@ final class Session: @unchecked Sendable {
     private var pendingSwitch: (reason: DisplayChangeReason, requested: UInt32)?
     private var lastDisplayList: Data?
     var onEnd: ((Session) -> Void)?
+    /// Called (on the session queue) when the viewer starts pairing.
+    var onPairing: ((Session) -> Void)?
     /// Called (on the session queue) once a paired viewer sent a valid ClientHello, before
     /// streaming starts. Until then the session must not affect any other session.
     var onAuthenticated: ((Session) -> Void)?
@@ -78,6 +86,8 @@ final class Session: @unchecked Sendable {
     /// LAN mode is on (org policy). A LAN connection is refused while it is off (backstop to the
     /// server's admission check).
     var lanAllowed: () -> Bool = { true }
+    /// A managed session is active or reserved: a LAN viewer is answered busy (ENTERPRISE.md §6.7).
+    var managedBusy: () -> Bool = { false }
     /// The live grants (ManagedHost's store).
     var grants = GrantStore()
     /// Client audit events of a managed session (§9).
@@ -123,6 +133,10 @@ final class Session: @unchecked Sendable {
     }
     /// Ended without ever streaming (handshake/auth failed): the dialer backs off.
     var failedAuth: Bool { !authed }
+    /// The attempt got a verdict, not just a broken connection: an AuthResult went out (rejected,
+    /// busy, declined, timed out, pairing stopped) or pairing reached the code prompt. The dialer
+    /// doesn't retry a Tailscale substitute's fallback address after one (DialPolicy.tryNextCandidate).
+    private(set) var answered = false
     /// The host dialed this connection (Server.dial). Set before `start()`. Outbound sessions stay
     /// out of the inbound rate limiter: the dialer has its own backoff, and charging the PC's
     /// address for our own failed dials would refuse the PC when it dials in (PROTOCOL.md §2.5).
@@ -130,9 +144,31 @@ final class Session: @unchecked Sendable {
     /// Counts a failed attempt against the peer's address (inbound connections only).
     private func chargeFailure() { if !outbound { PairingController.shared.backoff.failed(address) } }
 
-    /// Logs `line`; before authentication through `PeerLog`, so a peer that keeps connecting can't
-    /// grow the log without bound.
-    private func peerLog(_ line: String) {
+    private func peerLog(_ line: @autoclosure () -> String) {
+        guard authed else { PeerLog.line(address, line()); return }
+        let decision = sessionLog.admit(address, now: ProcessInfo.processInfo.systemUptime)
+        if let summary = decision.summary { log("session \(id): " + summary) }
+        if decision.log { log(line()) } else { schedulePeerLogSummary() }
+    }
+
+    private func schedulePeerLogSummary() {
+        guard !peerLogFlushScheduled, let at = sessionLog.pendingSummaryAt else { return }
+        peerLogFlushScheduled = true
+        let delay = max(0, at - ProcessInfo.processInfo.systemUptime)
+        channel.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.ended else { return }
+            self.peerLogFlushScheduled = false
+            if let summary = self.sessionLog.flush(now: ProcessInfo.processInfo.systemUptime) {
+                log("session \(self.id): " + summary)
+            }
+            self.schedulePeerLogSummary()
+        }
+    }
+
+    /// Routine connection lines (failed, closed, ended): before authentication they go through
+    /// the per-address peer budget (`PeerLog.line`), not the security-event budget, so a peer
+    /// opening and dropping connections can't crowd out real security events.
+    private func connectionLog(_ line: String) {
         if authed { log(line) } else { PeerLog.line(address, line) }
     }
 
@@ -143,11 +179,11 @@ final class Session: @unchecked Sendable {
 
     func start() {
         channel.connection.stateUpdateHandler = { [weak self] st in
-            guard let self else { return }
+            guard let self, !self.ended else { return }
             switch st {
             case .ready:
                 self.runHandshake()
-            case .failed(let e): self.peerLog("session \(self.id): connection failed: \(e)"); self.end()
+            case .failed(let e): self.connectionLog("session \(self.id): connection failed: \(e)"); self.end()
             case .cancelled: self.end()
             default: break
             }
@@ -156,12 +192,14 @@ final class Session: @unchecked Sendable {
         // Outbound (dialed) connections can sit in the viewer's accept backlog for a moment: allow longer.
         armDeadline(Session.authTimeout * (channel.connection.state == .ready ? 2 : 1), what: "handshake")
         channel.onClose = { [weak self] err in
-            guard let self else { return }
+            guard let self, !self.ended else { return }
             if let err, !self.authed {
-                self.peerLog("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
+                self.connectionLog("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
                 if self.phase == .handshake || self.phase == .awaitHello { self.chargeFailure() }
             } else if let err {
                 log("session \(self.id): closed: \(err)")
+            } else {
+                self.connectionLog("session \(self.id): peer disconnected")
             }
             self.end()
         }
@@ -184,7 +222,7 @@ final class Session: @unchecked Sendable {
                 self.reject(.timeout)
                 return
             }
-            self.peerLog("session \(self.id): no \(what) within \(Int(seconds))s from \(self.peer); closing")
+            log("session \(self.id): no \(what) within \(Int(seconds))s from \(self.peer); closing")
             self.chargeFailure()
             self.end()
         }
@@ -239,8 +277,13 @@ final class Session: @unchecked Sendable {
         channel.maxRecordBytes = SecureChannel.preAuthMaxRecord
         channel.startReceiving()
         let pc = PairingController.shared
+        var replacing: Int?
         let decision = HostAuth.decide(viewerKey: acc.viewerKey, pairRequest: acc.info.pairRequest, relaySessionId: relaySessionId, grants: grants,
-                                       isPaired: { TrustStore.shared.isPaired($0) }, claimPairing: { pc.window.claim(id) })
+                                       isPaired: { TrustStore.shared.isPaired($0) }, claimPairing: {
+            let claim = pc.window.claim(id, key: acc.viewerKey)
+            if case let .replaced(old) = claim { replacing = old }
+            return claim
+        })
         switch decision {
         case let .granted(g):
             // Managed: the cloud named this key for this session. Nothing is pinned (§6.3).
@@ -248,17 +291,32 @@ final class Session: @unchecked Sendable {
             clientName = g.user.label
             log("session \(id): managed session \(g.sessionId): \(g.user.logLabel) on “\(g.viewerName)” (\(fp)); \(g.permissions.summary)")
             phase = .awaitHello
+        case .paired where managedBusy():
+            log("session \(id): “\(name)” (\(fp)) answered busy: a managed session is running")
+            refuseBusy()
         case .paired:
             phase = .awaitHello
         case .pair:
             phase = .pairing
+            answered = true
+            if let old = replacing {
+                // The same viewer retried (e.g. after a network drop): end its earlier attempt
+                // quietly (AuthResult 2, not charged), with no contention warning.
+                log("session \(id): “\(name)” (\(fp)) asked to pair again; its earlier attempt (session \(old)) ends")
+                pc.replaced(sessionId: old)
+            }
+            onPairing?(self)
             let code = GlideHandshake.sasCode(handshakeHash: acc.handshakeHash, viewerNonce: acc.info.nonce, hostNonce: acc.hostNonce)
-            log("session \(id): pairing with “\(name)” (\(fp)) at \(address); code \(GlideHandshake.sasText(code))")
+            log("session \(id): pairing with “\(name)” (\(fp)) at \(address)")
             armDeadline(PairingWindow.confirmTimeout, what: "pairing confirmation")
+            pc.holding(sessionId: id, label: "“\(name)” (\(fp)) at \(address)") { [weak self] in self?.channel.queue.async { self?.pairingStopped() } }
             send(.pairReveal(nonce: acc.hostNonce))
             pc.ask(PendingPairing(sessionId: id, viewerName: name, viewerFingerprint: fp, address: address, code: code) { [weak self] ok in
                 self?.channel.queue.async { self?.vote.local = ok; self?.evaluateVote() }
             })
+            // The slot may have gone between the claim and `holding` (a retry of the same viewer
+            // took it, or the window closed): then nothing would stop this pairing, so stop now.
+            if !pc.window.holds(id) { pairingStopped() }
         case let .reject(code) where relaySessionId != nil:
             securityLog("session \(id): managed session \(relaySessionId ?? ""): viewer “\(name)” (\(fp)) is not the one the cloud granted (\(code)); closing")
             reportManagedError("handshake_failed", "the viewer's key is not the one the cloud granted (\(code))")
@@ -269,8 +327,10 @@ final class Session: @unchecked Sendable {
             HostStatus.shared.note("“\(name)” (\(address)) asked to pair — use Pair New Viewer…", warning: true)
             reject(.pairingClosed)
         case .reject(.busy):
-            securityLog("session \(id): viewer “\(name)” asked to pair while another pairing is in progress")
-            reject(.busy)
+            // Not charged: the second of two devices is as likely the real viewer as the attacker.
+            securityLog("session \(id): viewer “\(name)” (\(fp)) at \(address) asked to pair while another device was pairing; pairing stopped for both (possible attack)")
+            pc.pairingContested(by: name, address: address, fingerprint: fp)
+            reject(.busy, charge: false)
         case let .reject(code):
             securityLog("session \(id): rejected unknown viewer “\(name)” (\(fp)) from \(address)")
             HostStatus.shared.note("Rejected unknown viewer “\(name)” (\(address))", warning: true)
@@ -284,20 +344,57 @@ final class Session: @unchecked Sendable {
         audit?.error(code: code, message: message, sessionId: sid)
     }
 
+    /// The pairing window closed (cancelled, or another device asked to pair) while this session
+    /// was pairing: stop now with AuthResult 2, not charged (§2.4), whatever the votes so far.
+    private func pairingStopped() {
+        let window = PairingController.shared.window
+        guard phase == .pairing, !ended, !window.holds(id) else { return }
+        if window.wasReplaced(id) {
+            log("session \(id): “\(clientName)” connected again to pair; this earlier attempt ends")
+        } else {
+            securityLog("session \(id): pairing with “\(clientName)” stopped (pairing window closed, or another device asked to pair); not paired")
+        }
+        reject(.pairingClosed, charge: false)
+    }
+
     private func evaluateVote() {
         guard phase == .pairing, !ended, let acc = accepted else { return }
         let pc = PairingController.shared
+        if vote.outcome != .pending, !pc.window.holds(id) {
+            // The window was closed or another device asked to pair since this pairing began,
+            // possibly after the Mac user already confirmed: never pin the key then.
+            if pc.window.wasReplaced(id) { pairingStopped(); return }
+            securityLog("session \(id): pairing with “\(clientName)” stopped (pairing window closed, or another device asked to pair); not paired")
+            reject(.pairingClosed, charge: false)
+            return
+        }
         switch vote.outcome {
         case .pending: return
         case .paired:
             // The organization may have turned pairing off while both sides were confirming.
             guard pc.pairingAllowed() else {
                 securityLog("session \(id): pairing with “\(clientName)” turned off by the organization; not paired")
-                reject(.pairingClosed)
+                reject(.pairingClosed, charge: false)  // a policy stop, not the viewer's fault (§2.4)
                 return
             }
-            TrustStore.shared.add(name: clientName, key: acc.viewerKey)
-            pc.window.release(id, paired: true)
+            // Take the slot and close the window in one step before pinning: a cancel, a rival or
+            // a retry arriving now finds the window closed instead of racing the pin.
+            guard pc.window.commit(id) else {
+                if pc.window.wasReplaced(id) { pairingStopped(); return }
+                securityLog("session \(id): pairing with “\(clientName)” stopped (pairing window closed, or another device asked to pair); not paired")
+                reject(.pairingClosed, charge: false)
+                return
+            }
+            do {
+                try TrustStore.shared.add(name: clientName, key: acc.viewerKey)
+            } catch {
+                // Not saved = not paired: the viewer would be unknown after a restart. Declined,
+                // not charged (the viewer did nothing wrong); the window stays closed.
+                log("session \(id): pairing with “\(clientName)” not saved: \(error); not paired")
+                HostStatus.shared.note(HostConfig.notSavedText(error, what: "the pairing with “\(clientName)”"), warning: true)
+                reject(.declined, charge: false, result: "failed couldn't save host.json: \(error)")
+                return
+            }
             pc.finished(sessionId: id, result: "paired \(clientName)")
             HostStatus.shared.update { $0.pairingUntil = nil }
             HostStatus.shared.note("Paired “\(clientName)”", warning: false)
@@ -316,14 +413,32 @@ final class Session: @unchecked Sendable {
         }
     }
 
-    /// Sends AuthResult(code), closes once it is flushed, and counts the failure.
-    private func reject(_ code: AuthCode) {
+    /// A paired LAN viewer while a managed session is active or reserved: AuthResult busy, closed
+    /// once flushed, not charged to the rate limiter (it did nothing wrong). Also usable from
+    /// `onAuthenticated` (the session then never starts streaming).
+    /// Kept separate from `reject(.busy, charge: false)`: it must also work after `.streaming`
+    /// (from `onAuthenticated`) and never release the pairing window.
+    func refuseBusy() {
+        let run = { [self] in
+            guard phase != .rejected, !ended else { return }
+            phase = .rejected
+            answered = true
+            channel.send(HostMessage.authResult(.busy).encoded) { [weak self] _ in
+                self?.channel.queue.async { self?.end() }
+            }
+        }
+        if DispatchQueue.getSpecific(key: Session.queueKey) == id { run() } else { channel.queue.async(execute: run) }
+    }
+
+    /// Sends AuthResult(code), closes once it is flushed, and counts the failure (`charge`).
+    private func reject(_ code: AuthCode, charge: Bool = true, result: String? = nil) {
         let pc = PairingController.shared
         if phase == .pairing {
             pc.window.release(id, paired: false)
-            pc.finished(sessionId: id, result: "failed \(code)")
+            pc.finished(sessionId: id, result: result ?? "failed \(code)")
         }
-        chargeFailure()
+        if charge { chargeFailure() }
+        answered = true
         phase = .rejected  // ignore whatever else arrives (e.g. a pipelined ClientHello) until flushed
         channel.send(HostMessage.authResult(code).encoded) { [weak self] _ in
             self?.channel.queue.async { self?.end() }
@@ -354,6 +469,8 @@ final class Session: @unchecked Sendable {
         }
         channel.close()
         statsTimer?.cancel()
+        timingEnabled = false
+        updateViewerLatency(nil)
         Power.release(displayAssertion); displayAssertion = nil
         if let o = displayObserver { NotificationCenter.default.removeObserver(o) }
         if let o = preferenceObserver { NotificationCenter.default.removeObserver(o) }
@@ -367,16 +484,24 @@ final class Session: @unchecked Sendable {
         }
         clip?.stop()
         f?.stop()
-        HostStatus.shared.fileProgress = nil
+        HostStatus.shared.clearFileProgress(sessionId: id)
         inputQueue.async { self.injector.releaseAll() }
         // Final: also cancels a capture start still in progress, and any later one (captureLoop).
         if let p { Task { await p.shutdown() } }
         if authed && !hostTestMode { DisplayModeController.shared.sessionEnded(id: id); HostStatus.shared.sessionEnded(id: id) }
-        peerLog("session \(id): ended")
+        if authed, let summary = sessionLog.flush(now: ProcessInfo.processInfo.systemUptime, force: true) {
+            log("session \(id): " + summary)
+        }
+        connectionLog("session \(id): ended")
         onEnd?(self)
     }
 
-    func send(_ m: HostMessage) { channel.send(m.encoded) }
+    /// Everything permission-bound (clipboard, files, audio) goes through here: a managed session's
+    /// grant filters what this host sends (ENTERPRISE.md §6.3), whatever the features decided.
+    func send(_ m: HostMessage) {
+        if let p = permissions, !ManagedPermissions.hostMaySend(m, p) { return }
+        channel.send(m.encoded)
+    }
 
     /// Menu "Send Files to Viewer…". False if this viewer can't take files.
     func sendFiles(_ urls: [URL]) -> Bool {
@@ -390,8 +515,15 @@ final class Session: @unchecked Sendable {
     // MARK: Messages
 
     private func handle(_ d: Data) {
+        // Refused (busy, paused) or over: nothing more from this viewer is acted on, even after
+        // authentication (a refusal from onAuthenticated comes after `authed = true`).
+        if ended || phase == .rejected { return }
         let msg: ClientMessage
-        do { msg = try ClientMessage.decode(d) } catch { peerLog("session \(id): bad message: \(error)"); if !authed { end() }; return }
+        do { msg = try ClientMessage.decode(d) } catch {
+            log("session \(id): bad message: \(error)")
+            if !authed { end() }
+            return
+        }
         if !authed {
             switch (phase, msg) {
             case (.rejected, _):
@@ -403,7 +535,7 @@ final class Session: @unchecked Sendable {
             case (.awaitHello, .hello):
                 break
             default:
-                peerLog("session \(id): unexpected \(msg) during \(phase); closing")
+                log("session \(id): unexpected message type \(d.first ?? 0) during \(phase); closing")
                 end()
                 return
             }
@@ -412,24 +544,30 @@ final class Session: @unchecked Sendable {
             // to end in a 0x0 capture).
             let view = ViewSizeLimits.clamp(Int(vw), Int(vh))
             let viewW = view?.w ?? 0, viewH = view?.h ?? 0
+            lastViewSize = view.map { ($0.w, $0.h) }
             authed = true
             phase = .streaming
             channel.maxRecordBytes = RecordCipher.maxRecord
             PairingController.shared.backoff.succeeded(address)
             let name = clientName
+            let logName = grant?.user.logLabel ?? name
             if hostTestMode {
                 onAuthenticated?(self)
-                log("session \(id): TEST MODE: '\(name)' (\(GlideHandshake.fingerprint(viewerKey ?? Data()))) authenticated (proto v\(version), caps \(caps.rawValue)); sending ServerHello only")
+                log("session \(id): TEST MODE: '\(logName)' (\(GlideHandshake.fingerprint(viewerKey ?? Data()))) authenticated (proto v\(version), caps \(caps.rawValue)); sending ServerHello only")
                 send(.serverHello(version: GlideHandshake.version, hostName: "glide-host test mode", config: VideoConfig(width: 640, height: 360, codec: .hevc, chroma: .yuv420, scale: 1)))
                 return
             }
             onAuthenticated?(self)
-            if ended { return }  // rejected by the server (e.g. paused)
+            if ended || phase == .rejected { return }  // rejected by the server (paused, busy)
             HostStatus.shared.sessionAuthed(id: id, name: name, endpoint: channel.connection.endpoint, viewW: viewW, viewH: viewH)
             if let g = grant { HostStatus.shared.managedSession(id: id, grant: g) }
             Power.wakeDisplay()
             displayAssertion = Power.preventDisplaySleep()
-            log("session \(id): '\(name)' (\(GlideHandshake.fingerprint(viewerKey ?? Data()))) authenticated from \(peer) (proto v\(version), view \(vw)x\(vh)\(viewW != Int(vw) || viewH != Int(vh) ? " -> \(viewW)x\(viewH)" : ""), caps \(caps.rawValue), mode \(mode), fps \(maxFps))")
+            // From authentication on, not only after the first capture: input injection caches the
+            // display bounds and refreshes them from this observer.
+            if displayObserver == nil { watchDisplayChanges() }
+            log("session \(id): '\(logName)' (\(GlideHandshake.fingerprint(viewerKey ?? Data()))) authenticated from \(peer) (proto v\(version), view \(vw)x\(vh)\(viewW != Int(vw) || viewH != Int(vh) ? " -> \(viewW)x\(viewH)" : ""), caps \(caps.rawValue), mode \(mode), fps \(maxFps))")
+            inputQueue.async { self.injector.setViewerKeyboardType(caps.viewerKeyboardType) }
             displaysEnabled = caps.contains(.displays)
             // Managed sessions: the grant's permissions narrow what is offered and accepted (§6.3).
             let perms = permissions
@@ -440,7 +578,7 @@ final class Session: @unchecked Sendable {
             } else if caps.contains(.clipboard) && !clipSend && !clipRecv {
                 log("session \(id): clipboard sync not allowed for this managed session")
             } else if caps.contains(.clipboard) {
-                let c = ClipboardSync(sessionId: id, syncConcealed: settings.clipboardSyncConcealed, allowSend: clipSend, allowReceive: clipRecv) { [weak self] c in self?.send(.clipboard(c)) }
+                let c = ClipboardSync(sessionId: id, privacyNegotiated: caps.contains(.clipboardPrivacy), syncConcealed: settings.clipboardSyncConcealed, allowSend: clipSend, allowReceive: clipRecv) { [weak self] c in self?.send(.clipboard(c)) }
                 if let g = grant, let audit {
                     c.onTransfer = { toHost, image, bytes in audit.clipboard(sessionId: g.sessionId, toHost: toHost, image: image, bytes: bytes) }
                 }
@@ -454,13 +592,16 @@ final class Session: @unchecked Sendable {
                 fc.receive = fc.receive && filesRecv
                 let f = SessionFiles(sessionId: id, viewerName: name, config: fc,
                                      capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive), allowSend: filesSend,
-                                     send: { m, onSent in ch.send(HostMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } }) },
+                                     send: { m, onSent in
+                                         if let p = perms, !ManagedPermissions.hostMaySend(.file(m), p) { onSent?(); return }
+                                         ch.send(HostMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } })
+                                     },
                                      backlog: { ch.bytesInFlight })
                 if let g = grant, let audit {
                     f.onAudit = { sent, count, bytes, names in audit.files(sent: sent, sessionId: g.sessionId, count: count, bytes: bytes, names: names) }
                 }
                 files = f
-                HostStatus.shared.fileProgress = { f.engine.progress }
+                HostStatus.shared.setFileProgress(sessionId: id) { f.engine.progress }
                 HostStatus.shared.files(id: id, filesSend)
             }
             // Size the virtual display for this viewer (pixels and refresh rate; max_fps is the viewer
@@ -503,17 +644,22 @@ final class Session: @unchecked Sendable {
         case .requestKeyframe: pipeline?.requestKeyframe()
         case let .viewSize(rawW, rawH):
             guard let view = ViewSizeLimits.clamp(Int(rawW), Int(rawH)) else {
-                log("session \(id): ignoring ViewSize \(rawW)x\(rawH)")
+                peerLog("session \(id): ignoring ViewSize \(rawW)x\(rawH)")
                 return
             }
             let vw = view.w, vh = view.h
+            guard lastViewSize.map({ $0 != (vw, vh) }) ?? true else { return }
+            lastViewSize = (vw, vh)
             HostStatus.shared.viewSize(id: id, w: vw, h: vh)
             let rescale: (Bool) -> Void = { [weak self] switched in
                 guard let self, !self.ended, let p = self.pipeline else { return }
                 let target = min(self.settings.maxWidth, vw)
                 if switched { p.setMaxWidth(target); return }
                 guard target != p.options.maxWidth else { return }
-                log("session \(self.id): viewer now \(vw)px wide -> re-capturing at max width \(target)")
+                self.channel.queue.async {
+                    guard !self.ended else { return }
+                    self.peerLog("session \(self.id): viewer now \(vw)px wide -> re-capturing at max width \(target)")
+                }
                 Task {
                     do { try await p.restart(maxWidth: target) }
                     catch { log("session \(self.id): restart failed: \(error)") }
@@ -525,55 +671,86 @@ final class Session: @unchecked Sendable {
             DisplayModeController.shared.viewSizeChanged(id: id, viewW: vw, viewH: vh, then: rescale)
         case let .setMode(mode, br, fps):
             guard let p = pipeline else { return }
-            log("session \(id): setMode \(mode) bitrate=\(br)kbps fps=\(fps)")
-            Task {
-                do { try await p.restart(mode: mode, bitrateKbps: Int(br), fps: Int(fps)) }
-                catch { log("session \(self.id): restart failed: \(error)") }
-            }
+            let currentFps = nextMode?.2 ?? modeChangeInProgress?.2 ?? p.options.fps
+            let limits = SetModeLimits.clamp(bitrateKbps: br, maxFps: fps, hostFps: settings.fps, currentFps: currentFps)
+            nextMode = (supportsSharp ? mode : .fast, limits.bitrateKbps, limits.fps)
+            applyNextMode()
         case let .ping(t): send(.pong(clientTimeUs: t, hostTimeUs: hostTimeMicros()))
         case let .audioEnable(on):
-            log("session \(id): viewer \(on ? "unmuted" : "muted") audio")
+            peerLog("session \(id): viewer \(on ? "unmuted" : "muted") audio")
             audio?.setEnabled(on)
             if audio != nil { HostStatus.shared.audio(id: id, on ? "on" : "muted") }
         case let .clipboard(c): clipboard?.apply(c)
         case let .file(m): files?.handle(m)  // nil unless negotiated in this authenticated session
         case let .latencyEnable(f):
-            timingEnabled = f & 1 != 0
-            log("session \(id): viewer \(timingEnabled ? "enabled" : "disabled") per-frame latency timing")
+            let enabled = f & 1 != 0
+            if !enabled { updateViewerLatency(nil) }
+            if timingEnabled != enabled {
+                timingEnabled = enabled
+                peerLog("session \(id): viewer \(enabled ? "enabled" : "disabled") per-frame latency timing")
+            }
         case let .latencyReport(r):
-            viewerLatency = r
-            HostStatus.shared.viewerLatency(id: id, r)
+            updateViewerLatency(timingEnabled && r.hasTimingData ? r : nil)
         case let .setDisplayPreference(m):
-            guard let p = DisplayModePreference(wire: m) else { log("session \(id): unknown display preference \(m)"); return }
+            guard let p = DisplayModePreference(wire: m) else { peerLog("session \(id): unknown display preference \(m)"); return }
             DisplayModeController.shared.setSessionPreference(id: id, p) { [weak self] _ in self?.sendDisplayInfo() }
         case let .selectDisplay(d): selectDisplay(d, by: .selected)
         case .hello, .pairConfirm: break
         }
     }
 
+    private func updateViewerLatency(_ report: LatencyReport?) {
+        guard viewerLatency != report else { return }
+        viewerLatency = report
+        HostStatus.shared.viewerLatency(id: id, report)
+    }
+
+    /// Run one reconfiguration at a time and keep only the most recent request while it runs.
+    private func applyNextMode() {
+        guard !ended, modeChangeInProgress == nil, let p = pipeline, let (mode, br, fps) = nextMode else { return }
+        nextMode = nil
+        let current = p.options
+        guard (mode, br, fps) != (current.mode, current.bitrateKbps, current.fps) else { return }
+        modeChangeInProgress = (mode, br, fps)
+        peerLog("session \(id): setMode \(mode) bitrate=\(br)kbps fps=\(fps)")
+        Task {
+            do { try await p.restart(mode: mode, bitrateKbps: br, fps: fps) }
+            catch {
+                log("session \(id): restart failed: \(error)")
+                if !(error is VideoPipeline.Stopped) { await captureLoop(p) }
+            }
+            channel.queue.async { [self] in
+                modeChangeInProgress = nil
+                applyNextMode()
+            }
+        }
+    }
+
     /// `viewW`: clamped to `ViewSizeLimits`, 0 = unknown.
     private func startStreaming(caps: CodecCaps, mode: StreamMode, maxFps: UInt8, viewW: Int) {
         let codec: Codec = caps.contains(.hevc420) || caps.intersection(.codecMask).isEmpty ? .hevc : .h264
-        var m = mode
-        if (m == .sharp || m == .hybrid) && !caps.contains(.hevc444) { m = .fast }
+        supportsSharp = caps.contains(.hevc444)
+        let m: StreamMode = supportsSharp ? mode : .fast
         let fps = maxFps > 0 ? min(Int(maxFps), settings.fps) : settings.fps
         // Never send more pixels than the viewer can show 1:1 (e.g. a 5K HiDPI desktop to a 4K monitor).
-        let viewerW = viewW > 0 ? viewW : settings.maxWidth
+        let viewerW = lastViewSize?.0 ?? (viewW > 0 ? viewW : settings.maxWidth)
         let p = VideoPipeline(options: .init(displayID: ActiveDisplay.current(), mode: m, codec: codec, fps: fps, bitrateKbps: settings.bitrateKbps, maxWidth: min(settings.maxWidth, viewerW)))
         pipeline = p
         let maxInFlight = settings.maxInFlightBytes
         p.canSend = { [weak self] in (self?.channel.bytesInFlight ?? 0) < maxInFlight }
         if caps.contains(.audioPCM) { setUpAudio(p, maxInFlight: maxInFlight) }
         var sentHello = false
-        p.onConfig = { [weak self] cfg, sharpCfg in
-            guard let self else { return }
+        // Weak `p`: the pipeline owns these callbacks (a strong capture would keep every pipeline
+        // of the session alive forever).
+        p.onConfig = { [weak self, weak p] cfg, sharpCfg in
+            guard let self, let p else { return }
             if !sentHello {
                 sentHello = true
                 self.send(.serverHello(version: GlideHandshake.version, hostName: Host.current().localizedName ?? "Mac", config: cfg))
                 if let sharpCfg { self.send(.sharpLayerConfig(sharpCfg)) }
                 if let clip = self.clipboard {
                     // Only to viewers with caps bit 8 (PROTOCOL.md §5), and only after ServerHello.
-                    self.send(.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG, maxBytes: UInt32(ClipboardData.maxBytes)))
+                    self.send(.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG | (clip.privacyNegotiated ? ClipboardData.capsPrivacy : 0), maxBytes: UInt32(ClipboardData.maxBytes)))
                     clip.start()
                 }
                 // Only to viewers with caps bit 11 (PROTOCOL.md §6), after ServerHello.
@@ -599,6 +776,17 @@ final class Session: @unchecked Sendable {
             let mode = ActiveDisplay.mode(of: shown)  // also right for Glide's own virtual display
             let native = CGFloat(mode?.pixelWidth ?? Int(cfg.width))
             self.cursor.scale = CGFloat(cfg.scale) * CGFloat(cfg.width) / max(native, 1)
+        }
+        p.onStreamStopped = { [weak self, weak p] error in
+            let text = error.localizedDescription
+            DispatchQueue.main.async {
+                guard let self, let p, !self.ended else { return }
+                let delay = self.nextStreamRestartDelay()
+                HostStatus.shared.captureError(id: self.id, "capture stopped (\(text)), retrying")
+                // A re-capture already due sooner (e.g. the display change that stopped the stream)
+                // covers this one.
+                self.scheduleRecapture(p, after: delay, why: "capture stream stopped (\(text)), retrying in \(delay) s", keepEarlier: true)
+            }
         }
         p.onFrame = { [weak self] f in
             guard let self else { return }
@@ -671,6 +859,7 @@ final class Session: @unchecked Sendable {
                 // end() may have run while capture was starting (a viewer that dropped right away, or
                 // a new session replacing this one): never leave that capture running.
                 if ended { await p.shutdown(); return }
+                DispatchQueue.main.async { [weak self] in self?.lastCaptureStart = Date() }
                 let attempts = attempt
                 channel.queue.async { [self] in  // like end(), so end's teardown can't be undone here
                     guard !ended else { return }
@@ -709,23 +898,48 @@ final class Session: @unchecked Sendable {
             self?.sendDisplayInfo()
             ActiveDisplay.refreshNames()
             self?.sendDisplayList()  // a display came or went, or a mode/arrangement changed (deduplicated)
-            guard let self, let p = self.pipeline, !self.ended else { return }
+            guard let self, !self.ended else { return }
+            self.inputQueue.async { self.injector.refreshDisplayBounds() }
+            guard let p = self.pipeline else { return }
             // Debounce mode-switch churn. The restart re-resolves the display: a selected display that
             // went away falls back to the default, and one that came back is captured again (§3.5).
             self.scheduleRecapture(p, after: 1.0, why: "display configuration changed")
         }
     }
 
-    /// Main queue. Restarts capture after `delay` (replacing a pending restart).
-    private func scheduleRecapture(_ p: VideoPipeline, after delay: TimeInterval, why: String) {
+    /// Main queue. Backoff for re-capturing after ScreenCaptureKit stopped the stream on its own:
+    /// 0.5 s doubling to 30 s while stops keep coming right after each re-capture. A capture that
+    /// ran for `streamStopRecovered` before stopping counts as recovered: back to 0.5 s.
+    private var streamStops = 0
+    /// Main queue. When the last capture (re)start succeeded.
+    private var lastCaptureStart: Date?
+    private static let streamStopRecovered: TimeInterval = 10
+    private func nextStreamRestartDelay() -> TimeInterval {
+        if let started = lastCaptureStart, Date().timeIntervalSince(started) >= Self.streamStopRecovered { streamStops = 0 }
+        streamStops += 1
+        return min(30, 0.5 * pow(2, Double(min(streamStops - 1, 6))))
+    }
+
+    /// Main queue. Restarts capture after `delay`, replacing a pending restart (debounce), or with
+    /// `keepEarlier` leaving a pending restart that is due no later alone.
+    private var displayRestartDue: DispatchTime?
+    private var displayRestartSeq = 0
+    private func scheduleRecapture(_ p: VideoPipeline, after delay: TimeInterval, why: String, keepEarlier: Bool = false) {
+        let due = DispatchTime.now() + delay
+        if keepEarlier, let pending = displayRestartDue, displayRestart?.isCancelled == false, pending <= due { return }
         displayRestart?.cancel()
+        displayRestartSeq += 1
+        let seq = displayRestartSeq
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.ended else { return }
+            guard let self else { return }
+            if self.displayRestartSeq == seq { self.displayRestart = nil; self.displayRestartDue = nil }
+            guard !self.ended else { return }
             log("session \(self.id): \(why) -> re-capturing")
             Task { await p.stop(); await self.captureLoop(p) }
         }
         displayRestart = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        displayRestartDue = due
+        DispatchQueue.main.asyncAfter(deadline: due, execute: work)
     }
 
     // MARK: Multiple displays (PROTOCOL.md §3.5)
@@ -833,9 +1047,14 @@ final class Session: @unchecked Sendable {
     private func startStats() {
         let t = DispatchSource.makeTimerSource(queue: channel.queue)
         t.schedule(deadline: .now() + 5, repeating: 5)
+        var nextLog = DispatchTime.now() + 60
         t.setEventHandler { [weak self] in
             guard let self, let p = self.pipeline else { return }
+            let now = DispatchTime.now()
+            let logStats = now >= nextLog
+            if logStats { nextLog = now + 60 }
             p.queue.async {
+                guard !self.ended else { return }
                 var s = p.stats
                 p.stats.reset()
                 s.encodeMs.sort()
@@ -847,6 +1066,7 @@ final class Session: @unchecked Sendable {
                 func pct(_ a: [Double], _ p: Int) -> Double? { let v = a.sorted(); return v.isEmpty ? nil : v[min(v.count - 1, v.count * p / 100)] }
                 let capMed = pct(s.captureMs, 50), capP95 = pct(s.captureMs, 95), waitMed = pct(s.waitMs, 50)
                 HostStatus.shared.stats(id: self.id, fps: Double(s.encoded) / 5, mbps: Double(s.bytes) * 8 / 5 / 1e6, encodeMs: med, captureMs: capMed)
+                guard logStats else { return }
                 if let capMed, let capP95 {
                     log(String(format: "latency: capture->callback p50 %.1fms p95 %.1fms, callback->encode p50 %.1fms, encode p50 %.1fms p95 %.1fms", capMed, capP95, waitMed ?? 0, med, p95)
                         + (self.viewerLatency.map { "; viewer " + $0.summary } ?? ""))

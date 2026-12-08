@@ -39,7 +39,8 @@ unsafe fn append(menu: HMENU, items: &[Item]) {
                 mii.fType = MFT_SEPARATOR;
             }
             Item::Info(t) => {
-                text = wide(t);
+                // Plain text (host and display names): a '&' is not a mnemonic.
+                text = wide(&t.replace('&', "&&"));
                 mii.fMask = MIIM_STRING | MIIM_STATE;
                 mii.fState = MFS_DISABLED;
                 mii.dwTypeData = windows::core::PWSTR(text.as_mut_ptr());

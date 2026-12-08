@@ -148,12 +148,8 @@ public enum GlideHandshake {
         public var name: String
         public init(flags: UInt8, nonce: Data, name: String) { self.flags = flags; self.nonce = nonce; self.name = name }
         public var encoded: Data {
-            var n = Data(name.utf8)
-            if n.count > maxName {
-                var s = name
-                while s.utf8.count > maxName { s.removeLast() }
-                n = Data(s.utf8)
-            }
+            var n = Data(name.utf8.prefix(maxName))
+            while !n.isEmpty && String(data: n, encoding: .utf8) == nil { n.removeLast() }
             var w = ByteWriter(); w.u8(flags); w.bytes(nonce); w.u16(UInt16(n.count)); w.bytes(n)
             return w.data
         }
@@ -172,15 +168,13 @@ public enum GlideHandshake {
     public struct Established {
         public let sendKey: SymmetricKey
         public let recvKey: SymmetricKey
-        public let sendKeyData: Data
-        public let recvKeyData: Data
         public let handshakeHash: Data
         public let remoteStatic: Data
     }
 
     static func establish(_ hs: Noise.HandshakeXX) -> Established {
         let (s, r) = hs.split()
-        return Established(sendKey: SymmetricKey(data: s.key!), recvKey: SymmetricKey(data: r.key!), sendKeyData: s.key!, recvKeyData: r.key!,
+        return Established(sendKey: SymmetricKey(data: s.key!), recvKey: SymmetricKey(data: r.key!),
                            handshakeHash: hs.handshakeHash, remoteStatic: hs.rs!)
     }
 
@@ -275,18 +269,31 @@ public final class RecordCipher {
     public func seal(_ plaintext: Data) -> Data {
         let box = try! ChaChaPoly.seal(plaintext, using: key, nonce: Noise.nonce(counter))
         counter += 1
-        var w = ByteWriter(capacity: plaintext.count + 20)
-        w.u32(UInt32(box.ciphertext.count + 16))
-        w.bytes(box.ciphertext)
-        w.bytes(box.tag)
-        return w.data
+        let body = box.combined.dropFirst(12)
+        var out = Data(capacity: 4 + body.count)
+        var leLen = UInt32(body.count).littleEndian
+        withUnsafeBytes(of: &leLen) { out.append($0.baseAddress!.assumingMemoryBound(to: UInt8.self), count: 4) }
+        out.append(body)
+        return out
+    }
+
+    /// Encrypts one plaintext into its 4-byte LE length prefix and zero-copy ciphertext+tag slice
+    /// so `SecureChannel.send` can transmit both in one `NWConnection.batch` without copying the body.
+    public func sealParts(_ plaintext: Data) -> (header: Data, body: Data) {
+        let box = try! ChaChaPoly.seal(plaintext, using: key, nonce: Noise.nonce(counter))
+        counter += 1
+        let body = box.combined.dropFirst(12)
+        var leLen = UInt32(body.count).littleEndian
+        let header = withUnsafeBytes(of: &leLen) { Data($0) }
+        return (header, body)
     }
 
     /// `body` is the record body after the length prefix (ciphertext + tag).
     public func open(_ body: Data) throws -> Data {
         guard body.count >= 17 else { throw WireError.truncated }
-        let ct = body.prefix(body.count - 16)
-        let tag = body.suffix(16)
+        let split = body.endIndex - 16
+        let ct = body[body.startIndex ..< split]
+        let tag = body[split ..< body.endIndex]
         do {
             let box = try ChaChaPoly.SealedBox(nonce: Noise.nonce(counter), ciphertext: ct, tag: tag)
             let pt = try ChaChaPoly.open(box, using: key)

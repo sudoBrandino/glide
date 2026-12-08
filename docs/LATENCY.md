@@ -82,11 +82,16 @@ lat p50  enc 10.2  net 1.3  dec 0.2  scan 6.9  glass 21.6 ms
 
 In latency test mode, a second line shows the ground truth.
 
-**Viewer → host.** Every 2 s the viewer sends a `LatencyReport` (0x82) with its p50s:
+**Viewer → host.** The Windows viewer asks for per-frame timing (`LatencyEnable`) only while
+its HUD or the latency test is on, and turns it off again when both are off, so the host doesn't
+send a second record per video frame for nobody. While timing is on, every 2 s it sends a
+`LatencyReport` (0x82) with its p50s; when timing stops it sends one report with every field
+`0xFFFFFFFF` (not measured):
 
-- The host log has a line every 5 s:
+- The host log has a line every 60 s:
   `latency: capture->callback p50 … p95 …, callback->encode …, encode p50 … p95 …; viewer n=… p50 ms: host … net … queue … decode … render … scanout … total(glass) …`.
-- The menu bar has a row: `Latency: capture→callback 4.2 · encode 10.4 · glass ~27 ms`.
+- The menu bar has a row: `Latency: capture→callback 4.2 · encode 10.4 · glass ~27 ms`. The
+  `glass` part is there only while the viewer's HUD or latency test is on.
 
 **`glide-client --bench N`.** The JSON gains a `latency` object:
 

@@ -28,24 +28,39 @@ public struct SessionGrant: Equatable, Sendable {
 }
 
 /// The live grants. Each is claimed at most once, only for its own session, only by its viewer
-/// key and only before it expires; claiming removes it. Thread-safe; times are passed in for tests.
+/// key and only before it expires; claiming removes it. Expiry runs on a monotonic clock (moving
+/// the wall clock doesn't extend a grant); at most `maxGrants` are kept (oldest dropped).
+/// Thread-safe. Tests pass `now` to compare against `expiresAt` directly.
 public final class GrantStore: @unchecked Sendable {
+    public static let maxGrants = 16
+    private struct Entry { var grant: SessionGrant; var addedUp: TimeInterval; var ttl: TimeInterval }
     private let lock = NSLock()
-    private var grants: [String: SessionGrant] = [:]
+    private var grants: [String: Entry] = [:]
+    private let uptime: () -> TimeInterval
 
-    public init() {}
+    /// The default clock keeps counting while the Mac sleeps (`systemUptime` stops), so a grant
+    /// can't outlive its 120 s by a sleep in between.
+    public init(uptime: @escaping () -> TimeInterval = GrantStore.continuousSeconds) { self.uptime = uptime }
 
-    public func add(_ g: SessionGrant) {
-        lock.lock(); grants[g.sessionId] = g; lock.unlock()
+    /// Monotonic seconds, including time asleep.
+    public static func continuousSeconds() -> TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
+
+    public func add(_ g: SessionGrant, now: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        grants[g.sessionId] = nil
+        while grants.count >= Self.maxGrants, let oldest = grants.min(by: { $0.value.addedUp < $1.value.addedUp })?.key {
+            grants[oldest] = nil
+        }
+        grants[g.sessionId] = Entry(grant: g, addedUp: uptime(), ttl: max(0, g.expiresAt.timeIntervalSince(now)))
     }
 
     /// The grant for `sessionId` if `viewerKey` is its key and it hasn't expired, removing it
     /// (single use). A wrong key also removes it: the relay delivered someone else.
-    public func claim(sessionId: String, viewerKey: Data, now: Date = Date()) -> SessionGrant? {
+    public func claim(sessionId: String, viewerKey: Data, now: Date? = nil) -> SessionGrant? {
         lock.lock(); defer { lock.unlock() }
         purge(now)
-        guard let g = grants.removeValue(forKey: sessionId) else { return nil }
-        return g.viewerKey == viewerKey ? g : nil
+        guard let e = grants.removeValue(forKey: sessionId) else { return nil }
+        return e.grant.viewerKey == viewerKey ? e.grant : nil
     }
 
     /// Withdraws a grant (session cancelled, revoked, relay closed before the handshake).
@@ -53,7 +68,7 @@ public final class GrantStore: @unchecked Sendable {
 
     public func revokeAll() { lock.lock(); grants = [:]; lock.unlock() }
 
-    public func isLive(_ sessionId: String, now: Date = Date()) -> Bool {
+    public func isLive(_ sessionId: String, now: Date? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         purge(now)
         return grants[sessionId] != nil
@@ -61,7 +76,13 @@ public final class GrantStore: @unchecked Sendable {
 
     public var count: Int { lock.lock(); defer { lock.unlock() }; return grants.count }
 
-    private func purge(_ now: Date) { grants = grants.filter { $0.value.expiresAt > now } }
+    private func purge(_ now: Date?) {
+        let up = uptime()
+        grants = grants.filter { _, e in
+            if let now { return e.grant.expiresAt > now }
+            return up - e.addedUp < e.ttl
+        }
+    }
 }
 
 /// The viewer's pin for a managed session: the host key the cloud named, for target
@@ -111,7 +132,7 @@ public enum HostAuth {
         }
         if pairRequest {
             switch claimPairing() {
-            case .granted: return .pair
+            case .granted, .replaced: return .pair
             case .closed: return .reject(.pairingClosed)
             case .busy: return .reject(.busy)
             }

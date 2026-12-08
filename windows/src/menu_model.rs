@@ -281,7 +281,7 @@ fn display_picker_items(s: &MenuState) -> Vec<Item> {
     v.push(radio(Cmd::ShowDefaultDisplay, "&Automatic (the Mac's main display)", st.selected == 0, true));
     for (i, d) in st.displays.iter().enumerate().take(255) {
         let accel = if i < 9 { format!("&{}  ", i + 1) } else { String::new() };
-        v.push(radio(Cmd::ShowDisplay(i as u8), &format!("{accel}{}", crate::displays::label(d)), st.selected != 0 && st.streamed == d.id, true));
+        v.push(radio(Cmd::ShowDisplay(i as u8), &format!("{accel}{}", crate::displays::label(d).replace('&', "&&")), st.selected != 0 && st.streamed == d.id, true));
     }
     v.push(Item::Separator);
     v.push(Item::Info("Next / previous: Ctrl+Alt+Shift+→ / ←".into()));

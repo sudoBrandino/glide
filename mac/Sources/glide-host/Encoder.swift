@@ -14,10 +14,30 @@ final class VideoEncoder {
         var bitrate: Int  // bits/s
     }
 
-    typealias Output = (_ annexB: Data, _ keyframe: Bool, _ pts: CMTime, _ encodeMs: Double) -> Void
+    enum Result {
+        /// An access unit (Annex-B, parameter sets prepended on keyframes).
+        case frame(Data, keyframe: Bool)
+        /// Nothing entered the reference chain: VideoToolbox dropped the frame (real-time mode),
+        /// the submit failed (the next frame is forced to a keyframe already), or the session is
+        /// invalidated. The next frame can follow normally.
+        case dropped
+        /// The frame may have been encoded but can't be delivered (encoder error, data not ready,
+        /// malformed output): the encoder's reference chain is now ahead of the viewer, so the
+        /// caller must request a keyframe.
+        case lost
+
+        var data: Data? { if case let .frame(d, _) = self { return d }; return nil }
+    }
+
+    /// Called exactly once per `encode` call, on a VideoToolbox thread (or synchronously from
+    /// `encode` when the frame could not be submitted). Callers that count frames in flight must
+    /// treat every result as completion.
+    typealias Output = (_ result: Result, _ pts: CMTime, _ encodeMs: Double) -> Void
 
     let settings: Settings
     private var session: VTCompressionSession?
+    /// Per-frame failures can repeat at the frame rate: log the first few, then every 100th.
+    private let failLog = RateLimitedLog(first: 5, every: 100)
     private var forceKey = true
 
     init(_ s: Settings) throws {
@@ -78,23 +98,37 @@ final class VideoEncoder {
     var keyframePending: Bool { forceKey }
 
     func encode(_ pb: CVPixelBuffer, pts: CMTime, output: @escaping Output) {
-        guard let session else { return }
+        // VideoToolbox may or may not call the handler when EncodeFrame fails synchronously; the
+        // guard makes the completion exactly-once either way.
+        let once = OnceFlag()
+        let complete: Output = { r, pts, ms in if once.claim() { output(r, pts, ms) } }
+        guard let session else { complete(.dropped, pts, 0); return }
         let props: CFDictionary? = forceKey ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         forceKey = false
         let t0 = CACurrentMediaTimeCompat()
         let codec = settings.codec
+        let failLog = self.failLog
         let st = VTCompressionSessionEncodeFrame(session, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid,
-                                                 frameProperties: props, infoFlagsOut: nil) { status, _, sb in
+                                                 frameProperties: props, infoFlagsOut: nil) { status, flags, sb in
             let ms = (CACurrentMediaTimeCompat() - t0) * 1000
+            if status == noErr && (sb == nil || flags.contains(.frameDropped)) { complete(.dropped, pts, ms); return }
             guard status == noErr, let sb, CMSampleBufferDataIsReady(sb) else {
-                if status != noErr { log("encoder: frame error \(status)") }
+                failLog.log("encoder: frame error \(status)\(status == noErr ? " (data not ready)" : "")")
+                complete(.lost, pts, ms)
                 return
             }
             if let (data, key) = VideoEncoder.annexB(sb, codec: codec) {
-                output(data, key, pts, ms)
+                complete(.frame(data, keyframe: key), pts, ms)
+            } else {
+                failLog.log("encoder: malformed encoder output, dropping the frame")
+                complete(.lost, pts, ms)
             }
         }
-        if st != noErr { log("encoder: EncodeFrame failed \(st)"); forceKey = true }
+        if st != noErr {
+            failLog.log("encoder: EncodeFrame failed \(st)")
+            forceKey = true
+            complete(.dropped, pts, (CACurrentMediaTimeCompat() - t0) * 1000)
+        }
     }
 
     /// Converts a length-prefixed (AVCC/HVCC) sample to Annex-B, prepending parameter sets on keyframes.
@@ -105,9 +139,10 @@ final class VideoEncoder {
            let a = atts.first, let notSync = a[kCMSampleAttachmentKey_NotSync] as? Bool {
             isKey = !notSync
         }
-        let start: [UInt8] = [0, 0, 0, 1]
-        var out = Data()
-        out.reserveCapacity(CMBlockBufferGetDataLength(block) + 256)
+
+        // Collect parameter sets on keyframes so we know the exact output size upfront.
+        var paramSets: [(ptr: UnsafePointer<UInt8>, size: Int)] = []
+        var paramBytes = 0
         if isKey, let fd = CMSampleBufferGetFormatDescription(sb) {
             var count = 0
             var nalHeaderLen: Int32 = 0
@@ -116,49 +151,127 @@ final class VideoEncoder {
             } else {
                 CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalHeaderLen)
             }
+            if count > 0 { paramSets.reserveCapacity(count) }
             for i in 0..<count {
                 var ptr: UnsafePointer<UInt8>?
                 var size = 0
                 let st = codec == .hevc
                     ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, parameterSetIndex: i, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
                     : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: i, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-                if st == noErr, let ptr { out.append(contentsOf: start); out.append(ptr, count: size) }
+                if st == noErr, let ptr {
+                    paramSets.append((ptr, size))
+                    paramBytes += 4 + size
+                }
             }
         }
-        // Walk the 4-byte length-prefixed NAL units.
+
+        @inline(__always)
+        func writeStartCode(_ dst: UnsafeMutablePointer<UInt8>) {
+            dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 1
+        }
+
+        @inline(__always)
+        func writeParamSets(into dst: UnsafeMutablePointer<UInt8>) -> Int {
+            var pos = 0
+            for ps in paramSets {
+                writeStartCode(dst + pos)
+                pos += 4
+                if ps.size > 0 {
+                    memcpy(dst + pos, ps.ptr, ps.size)
+                    pos += ps.size
+                }
+            }
+            return pos
+        }
+
+        // Fast path: contiguous CMBlockBuffer (the normal VideoToolbox case).
+        var atOffset = 0
         var total = 0
         var raw: UnsafeMutablePointer<CChar>?
-        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &total, dataPointerOut: &raw) == noErr, let raw else {
-            // Non-contiguous block buffer: copy out.
-            var tmp = Data(count: CMBlockBufferGetDataLength(block))
-            let ok = tmp.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!) } == noErr
-            guard ok else { return nil }
-            return appendNALs(from: tmp, into: &out, start: start) ? (out, isKey) : nil
-        }
-        let d = Data(bytesNoCopy: raw, count: total, deallocator: .none)
-        return appendNALs(from: d, into: &out, start: start) ? (out, isKey) : nil
-    }
-
-    private static func appendNALs(from d: Data, into out: inout Data, start: [UInt8]) -> Bool {
-        var off = 0
-        let n = d.count
-        return d.withUnsafeBytes { (p: UnsafeRawBufferPointer) -> Bool in
-            while off + 4 <= n {
-                let len = Int(UInt32(p[off]) << 24 | UInt32(p[off + 1]) << 16 | UInt32(p[off + 2]) << 8 | UInt32(p[off + 3]))
+        if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &atOffset, totalLengthOut: &total, dataPointerOut: &raw) == noErr,
+           let raw, atOffset == total {
+            let src = UnsafeRawPointer(raw).assumingMemoryBound(to: UInt8.self)
+            // Pass 1: validate 4-byte length-prefixed NALs and compute exact Annex-B byte length.
+            var off = 0
+            var nalBytes = 0
+            while off + 4 <= total {
+                let len = Int(UInt32(src[off]) << 24 | UInt32(src[off + 1]) << 16 | UInt32(src[off + 2]) << 8 | UInt32(src[off + 3]))
                 off += 4
-                guard len > 0, off + len <= n else { return false }
-                out.append(contentsOf: start)
-                out.append(p.baseAddress!.advanced(by: off).assumingMemoryBound(to: UInt8.self), count: len)
+                guard len > 0, off + len <= total else { return nil }
+                nalBytes += 4 + len
                 off += len
             }
-            return true
+            let exactLen = paramBytes + nalBytes
+            if exactLen == 0 { return (Data(), isKey) }
+            guard let buf = malloc(exactLen) else { return nil }
+            let dst = buf.assumingMemoryBound(to: UInt8.self)
+            var pos = writeParamSets(into: dst)
+            // Pass 2: write Annex-B start codes and copy each NAL directly into the exact buffer.
+            off = 0
+            while off + 4 <= total {
+                let len = Int(UInt32(src[off]) << 24 | UInt32(src[off + 1]) << 16 | UInt32(src[off + 2]) << 8 | UInt32(src[off + 3]))
+                off += 4
+                writeStartCode(dst + pos)
+                pos += 4
+                memcpy(dst + pos, src + off, len)
+                pos += len
+                off += len
+            }
+            return (Data(bytesNoCopy: buf, count: exactLen, deallocator: .free), isKey)
         }
+
+        // Non-contiguous block buffer: copy once directly into the final output buffer and patch
+        // the 4-byte length prefixes to 4-byte Annex-B start codes in place.
+        let blockLen = CMBlockBufferGetDataLength(block)
+        let allocLen = paramBytes + blockLen
+        if allocLen == 0 { return (Data(), isKey) }
+        guard let buf = malloc(allocLen) else { return nil }
+        let dst = buf.assumingMemoryBound(to: UInt8.self)
+        let pos = writeParamSets(into: dst)
+        if blockLen > 0 {
+            guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: blockLen, destination: dst + pos) == noErr else {
+                free(buf)
+                return nil
+            }
+        }
+        let nalBase = dst + pos
+        var off = 0
+        while off + 4 <= blockLen {
+            let len = Int(UInt32(nalBase[off]) << 24 | UInt32(nalBase[off + 1]) << 16 | UInt32(nalBase[off + 2]) << 8 | UInt32(nalBase[off + 3]))
+            guard len > 0, off + 4 + len <= blockLen else {
+                free(buf)
+                return nil
+            }
+            writeStartCode(nalBase + off)
+            off += 4 + len
+        }
+        return (Data(bytesNoCopy: buf, count: pos + off, deallocator: .free), isKey)
     }
 }
 
 @inline(__always) func CACurrentMediaTimeCompat() -> Double { Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9 }
 
-func log(_ s: String) {
-    let ts = String(format: "%.3f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000))
-    FileHandle.standardError.write(Data("[\(ts)] \(s)\n".utf8))
+/// A flag that can be claimed once, from any thread.
+final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    /// True for the first caller only.
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
+    }
+}
+
+/// Logs the first `first` lines, then every `every`-th (with a count), from any thread.
+final class RateLimitedLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    private let first: Int, every: Int
+    init(first: Int, every: Int) { self.first = first; self.every = every }
+    func log(_ line: @autoclosure () -> String) {
+        let n: Int = lock.withLock { count += 1; return count }
+        if n <= first { glide_host.log(line()) } else if n % every == 0 { glide_host.log(line() + " (×\(n) so far)") }
+    }
 }

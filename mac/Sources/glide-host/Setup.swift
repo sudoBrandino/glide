@@ -35,11 +35,15 @@ final class SetupModel: ObservableObject {
     @Published var screenNeedsRestart = false
     @Published var accessibility: Check = .unknown
     @Published var addresses: [(address: String, interface: String)] = Instance.localAddresses()
+    @Published var tailscalePeers: [TailscaleNode] = []
     @Published var pcAddress: String = HostConfig.load().connect ?? ""
     @Published var savedPC: String? = HostConfig.load().connect
     @Published var status = HostStatus.shared.snapshot
     @Published var paired: [PairedViewer] = TrustStore.shared.list
     @Published var busy: String?
+    /// Installing or replacing the app: the window can't be closed and Cancel is off until it ends
+    /// (quitting halfway could leave the old host stopped and the new copy not in place).
+    @Published var installing = false
     @Published var error: String?
     /// host.json exists but can't be read: nothing is saved until it's fixed (HostConfig.update).
     @Published var configProblem: String? = HostConfig.problem
@@ -75,8 +79,13 @@ final class SetupModel: ObservableObject {
         paired = TrustStore.shared.list
         let problem = HostConfig.problem
         if problem != configProblem { configProblem = problem }
-        let a = Instance.localAddresses()
-        if a.map(\.address) != addresses.map(\.address) { addresses = a }
+        // The server's snapshot (probed every 60 s; nil while LAN mode is off, which hides
+        // Tailscale here as everywhere).
+        let ts = status.managed?.lanAllowed == false ? nil : status.tailscale
+        let a = Tailscale.orderedLocalAddresses(tailscale: ts, lan: Instance.localAddresses(), preferTailscale: HostConfig.load().prefersTailscale)
+        if a.map(\.address) != addresses.map(\.address) || a.map(\.interface) != addresses.map(\.interface) { addresses = a }
+        let winPeers = ts?.rankedPeers(os: .windows, includeOffline: false) ?? []
+        if winPeers != tailscalePeers { tailscalePeers = winPeers }
         guard !checking else { return }
         if screenAtLaunch { screen = .ok; screenNeedsRestart = false; return }
         // A fresh process sees a new Screen Recording grant; this one only after a relaunch. The
@@ -99,9 +108,10 @@ final class SetupModel: ObservableObject {
         let dest = Instance.installDestination(existing: installer?.path)
         let stop = installer != nil, running = installer?.path
         busy = stop && Instance.installsInPlace(existing: running) ? "Restarting Glide Host…" : "Installing…"
+        installing = true
         DispatchQueue.global().async {
             let err = Instance.installAndRelaunch(to: dest, stopRunning: stop, runningPath: running)  // returns only on failure
-            DispatchQueue.main.async { self.busy = nil; self.error = err }
+            DispatchQueue.main.async { self.busy = nil; self.installing = false; self.error = err }
         }
     }
 
@@ -245,7 +255,7 @@ struct SetupView: View {
                 Button(m.allDone ? "Done" : "Finish Later") { if m.finish() { close() } }
                     .keyboardShortcut(m.allDone ? .defaultAction : .cancelAction)
             } else {
-                Button("Cancel") { NSApp.terminate(nil) }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { NSApp.terminate(nil) }.keyboardShortcut(.cancelAction).disabled(m.installing)
             }
         }
         .padding(.horizontal, 20).padding(.vertical, 12)
@@ -342,11 +352,22 @@ struct SetupView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("If the network only lets this Mac reach the PC, enter the PC's address too:").foregroundStyle(.secondary)
                     HStack {
-                        TextField("PC address, e.g. 192.168.1.20", text: $m.pcAddress)
+                        TextField("PC address, e.g. gaming-pc.ts.net or 192.168.1.20", text: $m.pcAddress)
                             .textFieldStyle(.roundedBorder).frame(maxWidth: 260)
                             .onSubmit { m.savePC() }
                         Button(m.pcAddress.trimmingCharacters(in: .whitespaces).isEmpty && m.savedPC != nil ? "Remove" : "Save") { m.savePC() }
                             .disabled(m.pcAddress.trimmingCharacters(in: .whitespaces) == (m.savedPC ?? ""))
+                    }
+                    if !m.tailscalePeers.isEmpty {
+                        HStack(spacing: 6) {
+                            Text("Tailscale PCs:").font(.caption).foregroundStyle(.secondary)
+                            ForEach(m.tailscalePeers.prefix(3), id: \.id) { peer in
+                                let addr = peer.preferredAddress(magicDNSEnabled: m.status.tailscale?.magicDNSEnabled ?? true) ?? peer.displayName
+                                Button(peer.displayName) { m.pcAddress = addr }
+                                    .buttonStyle(.bordered).controlSize(.small)
+                                    .help("Use \(addr)")
+                            }
+                        }
                     }
                 }
                 Text(lines.joined(separator: " ")).font(.callout).foregroundStyle(connected ? .green : .secondary)
@@ -423,6 +444,11 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         // Cmd-Tab and keyboard focus.
         AppWindows.opened()
         window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if model.installing || Instance.installing.isSet { NSSound.beep(); return false }
+        return true
     }
 
     func windowWillClose(_ notification: Notification) {

@@ -13,6 +13,7 @@ use super::devauth::{self, SignInError};
 use super::enroll::{self, DeviceFacts, EnrollError};
 use super::grants::parse_key;
 use super::hub::{self, HubExit, HubHandler, HubLink};
+use crate::util::StopFlag;
 use super::managed::ManagedConfig;
 use super::settings::{app_version, version_ok};
 use super::store::{Enrollment, Store};
@@ -51,6 +52,8 @@ struct State {
     revoked: bool,
     /// After revocation: the last org settings, still applied (§6.7).
     revoked_settings: Option<Settings>,
+    /// The hub's upgrade keeps getting a non-revocation 401 (`hub::REFUSED_AFTER` in a row).
+    refused: bool,
 }
 
 pub struct ViewerAgent {
@@ -60,7 +63,7 @@ pub struct ViewerAgent {
     state: Mutex<State>,
     pub audit: Arc<AuditQueue>,
     link: Arc<HubLink>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopFlag>,
     /// Called (from any thread) when status, sign-in, hosts or settings change.
     on_change: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     heartbeat: super::host::Heartbeat,
@@ -90,7 +93,7 @@ impl ViewerAgent {
             state: Mutex::new(State { enrollment, revoked, revoked_settings, ..Default::default() }),
             audit,
             link: Arc::new(HubLink::default()),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: StopFlag::new(),
             on_change: Mutex::new(None),
             heartbeat: Default::default(),
             os_version: Mutex::new(String::new()),
@@ -122,6 +125,14 @@ impl ViewerAgent {
                         Ok(e) => break e,
                         Err(EnrollError::Retry(err)) => {
                             me.set_problem(Some(format!("Can't reach your organization's Glide service yet ({err})")));
+                            if !sleep(backoff.next_delay()) {
+                                return;
+                            }
+                        }
+                        // The enrollment file can't be read or written right now: no org settings
+                        // are known, so LAN mode stays off; try again.
+                        Err(EnrollError::Storage(err)) => {
+                            me.set_problem(Some(err));
                             if !sleep(backoff.next_delay()) {
                                 return;
                             }
@@ -164,7 +175,7 @@ impl ViewerAgent {
                         loop {
                             if me.heartbeat.due() {
                                 if let Err(e) = c.heartbeat(&HeartbeatRequest { app_version: app_version().into(), os_version: os.clone(), name: None }) {
-                                    if e.is_unauthorized() {
+                                    if e.is_revocation() {
                                         me.link.close();
                                     }
                                 }
@@ -179,7 +190,7 @@ impl ViewerAgent {
                 if me.signed_in().is_some() {
                     let _ = me.refresh_hosts();
                 }
-                match hub::run(&device_client, &ViewerHub(me.clone()), &me.link, &me.stop, &sleep) {
+                match hub::run(&device_client, &ViewerHub(me.clone()), &me.link, me.stop.as_atomic(), &sleep) {
                     HubExit::Stopped => {}
                     HubExit::Revoked(reason) => me.revoked(&reason),
                 }
@@ -249,9 +260,9 @@ impl ViewerAgent {
 
     /// The org line for the UI ("Acme — signed in as Ada (ada@example.com)").
     pub fn status_line(&self) -> String {
-        let (problem, revoked, enrolled) = {
+        let (problem, revoked, enrolled, refused) = {
             let st = self.state.lock().unwrap();
-            (st.problem.clone(), st.revoked, st.enrollment.is_some())
+            (st.problem.clone(), st.revoked, st.enrollment.is_some(), st.refused)
         };
         if revoked {
             return "This PC was removed from your organization's Glide Cloud.".into();
@@ -262,6 +273,9 @@ impl ViewerAgent {
         let org = self.org_name();
         if let Some(min) = self.settings().and_then(|s| s.min_app_version).filter(|m| !version_ok(app_version(), Some(m))) {
             return super::settings::update_required(&min);
+        }
+        if refused {
+            return format!("{org} — Glide Cloud refused this PC's credentials; retrying");
         }
         match self.signed_in() {
             Some(u) => format!("{org} — signed in as {}", u.label()),
@@ -276,22 +290,34 @@ impl ViewerAgent {
     /// Step 1 of sign-in (§5.2): the code to show and the page to open.
     pub fn begin_sign_in(&self) -> Result<DeviceStartResponse, String> {
         let c = self.client().ok_or_else(|| self.status_line())?;
-        c.device_start().map_err(|e| e.user_message())
+        c.device_start().map_err(|e| {
+            // A 401 here is about the device token: revoked, or a bare refusal (kept).
+            if e.is_unauthorized() && (e.is_revocation() || self.device_revoked()) {
+                self.revoked("device_revoked");
+                return self.status_line();
+            }
+            e.user_message()
+        })
     }
 
     /// Step 2: poll until approved; stores the user token.
     pub fn finish_sign_in(&self, start: &DeviceStartResponse, cancel: &AtomicBool) -> Result<User, SignInError> {
         let c = self.client().ok_or_else(|| SignInError::Failed("not enrolled".into()))?;
-        let stop = Arc::new(AtomicBool::new(false));
         let t = devauth::poll(&c, start, cancel, &|d| {
             let end = Instant::now() + d;
             while Instant::now() < end {
-                if cancel.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) {
                     return false;
                 }
                 thread::sleep(Duration::from_millis(100));
             }
             true
+        })
+        .inspect_err(|e| {
+            // A final failure may be a revoked device (the Mac treats a 401 here the same way).
+            if matches!(e, SignInError::Failed(_)) && self.device_revoked() {
+                self.revoked("device_revoked");
+            }
         })?;
         if cancel.load(Ordering::SeqCst) {
             // Cancelled while the last poll was in flight: don't sign in after all, and revoke the
@@ -356,18 +382,21 @@ impl ViewerAgent {
     }
 
     /// A user call answered 401: the user token is no longer good (expired or signed out
-    /// elsewhere). If the device token is refused too, the device was revoked.
+    /// elsewhere), unless the device itself was revoked (checked with `GET /v1/device`).
     fn on_user_error(&self, e: &CloudError) {
         if !e.is_unauthorized() {
             return;
         }
+        if e.is_revocation() || self.device_revoked() {
+            return self.revoked("device_revoked");
+        }
         log("cloud: the user token was refused; signing out here");
         self.forget_user();
-        if let Some(c) = self.client() {
-            if c.device().err().is_some_and(|e| e.is_unauthorized()) {
-                self.revoked("device token refused");
-            }
-        }
+    }
+
+    /// `GET /v1/device` answers `401 device_revoked` (only that counts as a revocation, §6.7).
+    fn device_revoked(&self) -> bool {
+        self.client().is_some_and(|c| c.device().is_err_and(|e| e.is_revocation()))
     }
 
     pub fn refresh_hosts(&self) -> Result<Vec<HostEntry>, String> {
@@ -403,7 +432,8 @@ impl ViewerAgent {
         if self.signed_in().is_none() {
             return Err("Sign in to your organization first.".into());
         }
-        let approval = self.hosts().iter().find(|h| h.id == host_id).is_some_and(|h| h.approval == "required");
+        // Anything but "none" (missing included) means the host asks first (§6.7).
+        let approval = self.hosts().iter().find(|h| h.id == host_id).is_some_and(|h| h.approval != "none");
         status(if approval { format!("Waiting for {host_label} to approve…") } else { format!("Connecting to {host_label}…") });
         let r = c.create_session(&SessionRequest { host_id: host_id.into(), view_only: view_only.then_some(true) }).map_err(|e| {
             self.on_user_error(&e);
@@ -474,7 +504,7 @@ impl ViewerAgent {
     }
 
     /// `GET /v1/device` (each hub connection, §6.7): refresh the device name, tags and org name.
-    /// A `401` means the device was revoked.
+    /// A `401 device_revoked` means the device was revoked; a bare `401` is only logged.
     pub fn refresh_device(&self) {
         let (Some(c), Some(mut e)) = (self.client(), self.state.lock().unwrap().enrollment.clone()) else { return };
         match enroll::refresh_device(&self.store, &c, &mut e) {
@@ -484,7 +514,7 @@ impl ViewerAgent {
                 }
                 self.changed();
             }
-            Err(err) if err.is_unauthorized() => self.revoked("GET /v1/device was refused"),
+            Err(err) if err.is_revocation() => self.revoked("device_revoked"),
             Err(err) => log(&format!("cloud: GET /v1/device: {err}")),
         }
     }
@@ -503,7 +533,7 @@ impl ViewerAgent {
         self.changed();
     }
 
-    /// `revoked` frame or 401: delete the credentials, keep `{cloud_url, revoked, settings}` and
+    /// `revoked` frame or a confirmed `401 device_revoked`: delete the credentials, keep `{cloud_url, revoked, settings}` and
     /// keep applying those settings until the managed CloudURL is removed or changes (§6.7).
     fn revoked(&self, reason: &str) {
         log(&format!("cloud: this device was revoked ({reason}); deleting its credentials"));
@@ -519,7 +549,7 @@ impl ViewerAgent {
         if let Err(e) = self.store.mark_revoked(&self.managed.cloud_url, settings, &org) {
             log(&format!("cloud: {e}"));
         }
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.stop();
         self.link.close();
         self.changed();
     }
@@ -529,8 +559,30 @@ impl ViewerAgent {
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.stop();
         self.link.close();
+    }
+
+    /// Quitting: end `active` (a managed session still running) at the cloud as ended by this
+    /// viewer's user, send the queued audit events, then stop; at most `wait` in all.
+    pub fn shutdown(self: &Arc<Self>, active: Option<&str>, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        if let Some(c) = self.client() {
+            if let Some(sid) = active {
+                self.audit.local_end(sid, false);
+                let (me, c2, sid) = (self.clone(), c.clone(), sid.to_string());
+                let (tx, rx) = std::sync::mpsc::channel();
+                thread::spawn(move || {
+                    me.end_session(&c2, &sid);
+                    let _ = tx.send(());
+                });
+                let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+            if !self.audit.flush_bounded(&c, deadline.saturating_duration_since(Instant::now())) {
+                log(&format!("cloud: quitting with {} audit events not sent", self.audit.len()));
+            }
+        }
+        self.stop();
     }
 }
 
@@ -546,7 +598,7 @@ pub fn host_rows(hosts: &[HostEntry], org: &str, filter: &str, now: SystemTime) 
         .filter(|h| f.is_empty() || h.name.to_lowercase().contains(&f) || h.tags.iter().any(|t| t.to_lowercase().contains(&f)) || "organization".contains(&f))
         .map(|h| {
             let mut status = if h.online { "Online".to_string() } else { "Offline".to_string() };
-            if h.approval == "required" {
+            if h.approval != "none" {
                 status.push_str(" · asks for approval");
             }
             if !h.permissions.control {
@@ -581,12 +633,19 @@ struct ViewerHub(Arc<ViewerAgent>);
 impl HubHandler for ViewerHub {
     fn frame(&self, f: ServerFrame, _link: &HubLink) {
         match f {
-            ServerFrame::Hello { settings, .. } | ServerFrame::Settings { settings } => self.0.apply_settings(settings),
+            // Keys a frame leaves out keep their current value (§6.4, §6.7).
+            ServerFrame::Hello { settings: u, .. } | ServerFrame::Settings { settings: u } => match u.apply(self.0.settings().as_ref()) {
+                Ok(s) => self.0.apply_settings(s),
+                Err(e) => log(&format!("cloud: settings ignored: {e}")),
+            },
             _ => {}
         }
     }
     fn connected(&self) {
         log("cloud: hub connected");
+        if std::mem::take(&mut self.0.state.lock().unwrap().refused) {
+            self.0.changed();
+        }
         // Refresh the device name, tags and org name (§6.7), off the hub thread.
         let me = self.0.clone();
         thread::spawn(move || me.refresh_device());
@@ -599,6 +658,11 @@ impl HubHandler for ViewerHub {
     }
     fn disconnected(&self, why: &str) {
         log(&format!("cloud: hub disconnected ({why})"));
+    }
+    fn credentials_refused(&self) {
+        log("cloud: Glide Cloud keeps refusing this device's token (401, not a revocation); still retrying");
+        self.0.state.lock().unwrap().refused = true;
+        self.0.changed();
     }
 }
 
@@ -654,9 +718,17 @@ mod tests {
         let http = Arc::new(FakeHttp::default());
         let (a, dir) = agent(http.clone(), true);
         assert_eq!(a.status_line(), "Acme — signed in as Ada (ada@example.com)");
+        // No org settings known yet: fail closed (§6.7).
+        assert!(!a.lan_allowed() && !a.local_pairing_allowed());
+        a.apply_settings(Settings::default());
+        assert!(!a.lan_allowed() && !a.local_pairing_allowed(), "the base: LAN keys off");
+        a.apply_settings(Settings { lan_mode: true, allow_local_pairing: true, ..Settings::default() });
         assert!(a.lan_allowed() && a.local_pairing_allowed());
         a.apply_settings(Settings { lan_mode: false, ..Settings::default() });
         assert!(!a.lan_allowed() && !a.local_pairing_allowed());
+        ViewerHub(a.clone()).credentials_refused();
+        assert_eq!(a.status_line(), "Acme — Glide Cloud refused this PC's credentials; retrying");
+        a.state.lock().unwrap().refused = false;
         a.apply_settings(Settings { min_app_version: Some("999".into()), ..Settings::default() });
         assert!(a.status_line().starts_with("Update required"));
         assert!(a.connect("dev_h", "Studio", false, &|_| {}).err().unwrap().starts_with("Update required"));
@@ -697,6 +769,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A 401 during sign-in: a bare one is shown and kept; a confirmed revocation revokes.
+    #[test]
+    fn sign_in_401_checks_for_revocation() {
+        let http = Arc::new(FakeHttp::default());
+        let (a, dir) = agent(http.clone(), false);
+        http.on("POST /v1/auth/device/start", 401, "");
+        http.on("GET /v1/device", 401, "");
+        assert!(a.begin_sign_in().is_err());
+        assert!(!a.is_revoked() && a.enrolled());
+        http.routes.lock().unwrap().remove("GET /v1/device");
+        http.on("GET /v1/device", 401, r#"{"error":{"code":"device_revoked","message":"x"}}"#);
+        assert_eq!(a.begin_sign_in().unwrap_err(), "This PC was removed from your organization's Glide Cloud.");
+        assert!(a.is_revoked() && !a.enrolled());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn revoked_device_keeps_the_last_settings() {
         let http = Arc::new(FakeHttp::default());
@@ -704,8 +792,13 @@ mod tests {
         a.apply_settings(Settings { lan_mode: false, ..Settings::default() });
         assert!(!a.lan_allowed());
         http.on("GET /v1/hosts", 401, "");
+        // A bare 401 on the device too: the user is signed out, the device stays enrolled.
         http.on("GET /v1/device", 401, "");
         assert!(a.refresh_hosts().is_err());
+        assert!(!a.is_revoked() && a.enrolled() && a.signed_in().is_none());
+        http.routes.lock().unwrap().remove("GET /v1/device");
+        http.on("GET /v1/device", 401, r#"{"error":{"code":"device_revoked","message":"This device was revoked."}}"#);
+        a.refresh_device();
         assert!(a.is_revoked() && !a.enrolled());
         // LAN mode stays off: revocation doesn't give back what the org turned off.
         assert!(!a.lan_allowed() && !a.local_pairing_allowed());
@@ -725,7 +818,8 @@ mod tests {
         b.stop();
         // Another CloudURL: the record doesn't apply.
         let c = ViewerAgent::new(ManagedConfig { cloud_url: "https://other.example.com".into(), ..m }, a.store.clone(), http);
-        assert!(!c.is_revoked() && c.lan_allowed());
+        assert!(!c.is_revoked());
+        assert!(!c.lan_allowed(), "not enrolled there yet: no settings known, LAN stays off");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -790,9 +884,14 @@ mod tests {
         assert_eq!(a.status_line(), "Acme Europe — not signed in");
         assert!(*changes.lock().unwrap() >= 1);
         assert_eq!(a.store.load().unwrap().unwrap().tags, vec!["it"]);
-        // 401: revoked.
+        // A bare 401 (a proxy, a gateway): logged, nothing deleted.
         http.routes.lock().unwrap().clear();
         http.on("GET /v1/device", 401, "");
+        a.refresh_device();
+        assert!(!a.is_revoked() && a.enrolled());
+        // 401 device_revoked: revoked.
+        http.routes.lock().unwrap().clear();
+        http.on("GET /v1/device", 401, r#"{"error":{"code":"device_revoked","message":"This device was revoked."}}"#);
         a.refresh_device();
         assert!(a.is_revoked() && !a.enrolled());
         let _ = std::fs::remove_dir_all(dir);

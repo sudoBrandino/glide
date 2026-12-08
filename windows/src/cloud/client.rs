@@ -42,6 +42,14 @@ impl CloudError {
         self.status() == Some(401)
     }
 
+    /// The cloud says this device was revoked (§6.7): `401` with the error code
+    /// `device_revoked` in a Glide error envelope. A bare `401` (no envelope, as a proxy or an
+    /// access gateway in front of the service would send, or another code) is not: it is treated
+    /// as transient, so it can never wipe a device's credentials.
+    pub fn is_revocation(&self) -> bool {
+        matches!(self, CloudError::Api { status: 401, code, .. } if code == "device_revoked")
+    }
+
     /// A user-facing sentence.
     pub fn user_message(&self) -> String {
         match self {
@@ -211,10 +219,13 @@ impl CloudClient {
 }
 
 /// `relay_url` names this cloud's relay for `session_id`: same host and port as `cloud_base`,
-/// WSS (WS only when the cloud itself is plain HTTP on loopback), path `/v1/relay/<session_id>`.
-/// Returns it without query.
+/// WSS (WS only when the cloud itself is plain HTTP on loopback), path `/v1/relay/<session_id>`,
+/// no query or fragment (the client appends `?ticket=`; same rule as the Mac). Returns it.
 pub fn check_relay_url(cloud_base: &str, relay_url: &str, session_id: &str) -> Result<String, String> {
     let c = Url::parse(cloud_base)?;
+    if relay_url.contains(['?', '#']) {
+        return Err("relay URL must not have a query or fragment".into());
+    }
     let r = Url::parse(relay_url)?;
     let want_scheme = if c.secure() { "wss" } else { "ws" };
     if r.scheme != want_scheme {
@@ -244,11 +255,49 @@ pub mod fake {
         pub requests: Mutex<Vec<Request>>,
         pub sockets: Mutex<VecDeque<Result<Arc<dyn WebSocket>, WsConnectError>>>,
         pub ws_urls: Mutex<Vec<(String, Vec<(String, String)>)>>,
+        /// Requests to these routes take this long (a slow or dead network).
+        pub delays: Mutex<HashMap<String, std::time::Duration>>,
+        /// Requests to these routes wait until the test opens the gate (see `hold`).
+        pub gates: Mutex<HashMap<String, Arc<Gate>>>,
+        /// "METHOD /path" of every request that got its answer, in completion order.
+        pub completed: Mutex<Vec<String>>,
+    }
+
+    /// Holds requests until `release` (a deterministic "slow network": no timing in the test).
+    #[derive(Default)]
+    pub struct Gate {
+        open: Mutex<bool>,
+        cv: std::sync::Condvar,
+    }
+
+    impl Gate {
+        pub fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+        fn wait(&self) {
+            let mut g = self.open.lock().unwrap();
+            while !*g {
+                g = self.cv.wait(g).unwrap();
+            }
+        }
     }
 
     impl FakeHttp {
         pub fn on(&self, key: &str, status: u16, body: &str) {
             self.routes.lock().unwrap().entry(key.into()).or_default().push_back(Response { status, body: body.as_bytes().to_vec() });
+        }
+        pub fn slow(&self, key: &str, d: std::time::Duration) {
+            self.delays.lock().unwrap().insert(key.into(), d);
+        }
+        /// From now on, requests to `key` wait until the returned gate is released.
+        pub fn hold(&self, key: &str) -> Arc<Gate> {
+            let g = Arc::new(Gate::default());
+            self.gates.lock().unwrap().insert(key.into(), g.clone());
+            g
+        }
+        pub fn completed(&self, key: &str) -> usize {
+            self.completed.lock().unwrap().iter().filter(|k| *k == key).count()
         }
         pub fn count(&self, key: &str) -> usize {
             self.requests.lock().unwrap().iter().filter(|r| format!("{} {}", r.method, path_of(&r.url)) == key).count()
@@ -263,6 +312,15 @@ pub mod fake {
         fn request(&self, req: &Request) -> Result<Response, String> {
             self.requests.lock().unwrap().push(req.clone());
             let key = format!("{} {}", req.method, path_of(&req.url));
+            let delay = self.delays.lock().unwrap().get(&key).copied();
+            if let Some(d) = delay {
+                std::thread::sleep(d);
+            }
+            let gate = self.gates.lock().unwrap().get(&key).cloned();
+            if let Some(g) = gate {
+                g.wait();
+            }
+            self.completed.lock().unwrap().push(key.clone());
             let mut routes = self.routes.lock().unwrap();
             let q = routes.get_mut(&key).ok_or_else(|| format!("no route for {key}"))?;
             // The last response repeats.
@@ -358,6 +416,8 @@ mod tests {
         assert!(ok("ws://glide.example.com/v1/relay/ses_1").is_err());
         assert!(ok("wss://glide.example.com:8443/v1/relay/ses_1").is_err());
         assert!(ok("wss://glide.example.com/v1/relay/ses_2").is_err());
+        assert!(ok("wss://glide.example.com/v1/relay/ses_1?x=1").is_err(), "no query (the Mac's rule)");
+        assert!(ok("wss://glide.example.com/v1/relay/ses_1#f").is_err(), "no fragment");
         assert!(check_relay_url("https://glide.example.com", "wss://glide.example.com/v1/relay/../x", "../x").is_err());
         assert_eq!(check_relay_url("http://127.0.0.1:8787", "ws://127.0.0.1:8787/v1/relay/ses_1", "ses_1"), Ok("ws://127.0.0.1:8787/v1/relay/ses_1".into()));
         let lo = CloudClient::new("http://127.0.0.1:8787", http.clone());

@@ -174,7 +174,9 @@ impl Http for WinHttp {
     }
 
     fn websocket(&self, url: &str, headers: &[(String, String)]) -> Result<Arc<dyn WebSocket>, WsConnectError> {
-        let (conn, req, status) = self.exchange("GET", url, headers, None, Duration::from_secs(30), true).map_err(WsConnectError::Transport)?;
+        // The upgrade is answered at once by a working cloud: short timeouts, so stopping the hub
+        // (quit, revocation) never waits long on a blackholed proxy (each phase ≤ 10 s).
+        let (conn, req, status) = self.exchange("GET", url, headers, None, Duration::from_secs(10), true).map_err(WsConnectError::Transport)?;
         if status != 101 {
             return Err(WsConnectError::Status(status));
         }
@@ -187,7 +189,13 @@ impl Http for WinHttp {
         unsafe {
             let _ = WinHttpSetTimeouts(ws, 15_000, 15_000, 30_000, ms);
         }
-        Ok(Arc::new(WinWs { ws: AtomicUsize::new(ws as usize), _conn: conn, send: Mutex::new(()), recv: Mutex::new(()), closed: AtomicBool::new(false) }))
+        Ok(Arc::new(WinWs {
+            ws: AtomicUsize::new(ws as usize),
+            _conn: conn,
+            send: Mutex::new(()),
+            recv: Mutex::new(vec![0u8; 64 << 10]),
+            closed: AtomicBool::new(false),
+        }))
     }
 }
 
@@ -196,7 +204,8 @@ pub struct WinWs {
     ws: AtomicUsize,
     _conn: Handle,
     send: Mutex<()>,
-    recv: Mutex<()>,
+    /// Reusable 64 KiB receive scratch buffer (also serializes `recv`).
+    recv: Mutex<Vec<u8>>,
     closed: AtomicBool,
 }
 
@@ -207,6 +216,16 @@ impl WinWs {
             h => Ok(h as *const _),
         }
     }
+
+    fn send_raw(&self, ty: WINHTTP_WEB_SOCKET_BUFFER_TYPE, data: &[u8]) -> io::Result<()> {
+        let _g = self.send.lock().unwrap();
+        let h = self.handle()?;
+        let rc = unsafe { WinHttpWebSocketSend(h, ty, if data.is_empty() { None } else { Some(data) }) };
+        if rc != 0 {
+            return Err(ws_err(rc, "WebSocket send"));
+        }
+        Ok(())
+    }
 }
 
 fn ws_err(code: u32, what: &str) -> io::Error {
@@ -215,28 +234,23 @@ fn ws_err(code: u32, what: &str) -> io::Error {
 
 impl WebSocket for WinWs {
     fn send(&self, m: WsMsg) -> io::Result<()> {
-        let _g = self.send.lock().unwrap();
-        let h = self.handle()?;
-        let (ty, data) = match &m {
-            WsMsg::Text(t) => (WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, t.as_bytes()),
-            WsMsg::Binary(b) => (WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, b.as_slice()),
+        match &m {
+            WsMsg::Text(t) => self.send_raw(WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, t.as_bytes()),
+            WsMsg::Binary(b) => self.send_raw(WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, b.as_slice()),
             WsMsg::Close(c, r) => {
-                drop(_g);
                 self.close(*c, r);
-                return Ok(());
+                Ok(())
             }
-        };
-        let rc = unsafe { WinHttpWebSocketSend(h, ty, if data.is_empty() { None } else { Some(data) }) };
-        if rc != 0 {
-            return Err(ws_err(rc, "WebSocket send"));
         }
-        Ok(())
+    }
+
+    fn send_binary(&self, data: &[u8]) -> io::Result<()> {
+        self.send_raw(WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, data)
     }
 
     fn recv(&self) -> io::Result<WsMsg> {
-        let _g = self.recv.lock().unwrap();
+        let mut chunk = self.recv.lock().unwrap();
         let mut msg: Vec<u8> = Vec::new();
-        let mut chunk = vec![0u8; 64 << 10];
         loop {
             let h = match self.handle() {
                 Ok(h) => h,
@@ -278,6 +292,11 @@ impl WebSocket for WinWs {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Hold the send lock if it is free, so no sender is between loading the handle and using
+        // it while it is closed, and the close frame doesn't collide with a send (WinHTTP refuses
+        // that). A send blocked on a stalled network keeps the lock: never wait for it; closing
+        // the handle cancels it.
+        let idle = self.send.try_lock().ok();
         let h = self.ws.swap(0, Ordering::SeqCst);
         if h == 0 {
             return;
@@ -287,9 +306,12 @@ impl WebSocket for WinWs {
         unsafe {
             // Send our close frame without waiting for the answer, then close the handle: a
             // receive blocked on another thread returns with an error (seen as closed).
-            let _ = WinHttpWebSocketShutdown(h as *const _, code, if r.is_empty() { None } else { Some(r.as_ptr() as *const _) }, r.len() as u32);
+            if idle.is_some() {
+                let _ = WinHttpWebSocketShutdown(h as *const _, code, if r.is_empty() { None } else { Some(r.as_ptr() as *const _) }, r.len() as u32);
+            }
             let _ = WinHttpCloseHandle(h as *mut _);
         }
+        drop(idle);
     }
 }
 

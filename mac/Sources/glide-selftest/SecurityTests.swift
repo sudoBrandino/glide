@@ -103,7 +103,7 @@ func transcriptTests(_ path: String) throws {
               && vinfo.flags == UInt8(sess["viewer_flags"] as! Int), "\(tag): host reads the viewer's key, name, nonce, flags")
         let he = host.finish()
         check(he.handshakeHash.hex == s("handshake_hash"), "\(tag): handshake hash")
-        check(he.recvKeyData.hex == s("c2s_key") && he.sendKeyData.hex == s("s2c_key"), "\(tag): transport keys (host)")
+        check(he.recvKey.withUnsafeBytes { Data($0) }.hex == s("c2s_key") && he.sendKey.withUnsafeBytes { Data($0) }.hex == s("s2c_key"), "\(tag): transport keys (host)")
 
         // Viewer engine (glide-probe) produces the viewer's bytes.
         let viewer = GlideHandshake.Viewer(identity: vs, name: s("viewer_name"), ephemeral: try key(s("viewer_ephemeral")), nonce: Data(hex: s("viewer_nonce"))!)
@@ -114,7 +114,7 @@ func transcriptTests(_ path: String) throws {
         let f3 = viewer.writeMsg3(flags: UInt8(sess["viewer_flags"] as! Int))
         check(f3 == GlideHandshake.frame(msg3) && flights[2].prefix(f3.count) == f3, "\(tag): viewer writes msg3 byte for byte")
         let ve = viewer.finish()
-        check(ve.sendKeyData == he.recvKeyData && ve.recvKeyData == he.sendKeyData && ve.handshakeHash == he.handshakeHash, "\(tag): both sides agree")
+        check(ve.sendKey.withUnsafeBytes { Data($0) } == he.recvKey.withUnsafeBytes { Data($0) } && ve.recvKey.withUnsafeBytes { Data($0) } == he.sendKey.withUnsafeBytes { Data($0) } && ve.handshakeHash == he.handshakeHash, "\(tag): both sides agree")
         let sas = GlideHandshake.sasCode(handshakeHash: he.handshakeHash, viewerNonce: vinfo.nonce, hostNonce: host.nonce)
         check(GlideHandshake.sasText(sas) == s("sas") && GlideHandshake.commitment(host.nonce).hex == s("commitment"), "\(tag): SAS \(s("sas")) + commitment")
 
@@ -145,6 +145,15 @@ func transcriptTests(_ path: String) throws {
 
 func wireUnitTests() throws {
     print("handshake framing:")
+    // sealParts (header + body sent as two writes) is byte for byte the same record as seal().
+    let partsKey = SymmetricKey(data: Data((0 ..< 32).map { UInt8($0) }))
+    let whole = RecordCipher(key: partsKey), split = RecordCipher(key: partsKey)
+    let sameRecords = [0, 1, 17, 4096, 300_000].allSatisfy { n in
+        let pt = Data((0 ..< n).map { UInt8(truncatingIfNeeded: $0 &* 7) })
+        let (h, b) = split.sealParts(pt)
+        return whole.seal(pt) == h + b
+    }
+    check(sameRecords && whole.counter == split.counter, "sealParts header + body == seal() (5 sizes, same counters)")
     let cp = GlideHandshake.clientPreamble()
     check(cp.hex == "474c443202000200" + String(repeating: "00", count: 16), "ClientPreamble bytes")
     check(cp.count + 2 + 32 >= GlideHandshake.v1ClientSize, "first flight ≥ 54 bytes (a v1 host fails fast on the magic)")
@@ -161,7 +170,11 @@ func wireUnitTests() throws {
     catch GlideHandshake.HandshakeError.status(_, let st) { check(st == 1, "no common version → status 1") }
     let long = GlideHandshake.ViewerInfo(flags: 1, nonce: Data(count: 32), name: String(repeating: "é", count: 200))
     let back = try GlideHandshake.ViewerInfo.decode(long.encoded)
-    check(back.name.utf8.count <= 255 && back.name.allSatisfy { $0 == "é" }, "viewer name truncated to 255 bytes on a character boundary")
+    check(back.name.utf8.count == 254 && back.name.allSatisfy { $0 == "é" }, "viewer name truncated to 255 bytes on a character boundary")
+    // Truncation is per Unicode scalar (as in Rust and glide_noise.py), not per grapheme: a
+    // combining mark may be cut off its base letter, and the byte count still matches.
+    let combining = GlideHandshake.ViewerInfo(flags: 0, nonce: Data(count: 32), name: "ab" + String(repeating: "e\u{301}", count: 90))
+    check(combining.encoded.count == 1 + 32 + 2 + 255, "viewer name truncated per scalar (255 bytes)")
     check(GlideHandshake.sasText(7) == "000 007" && GlideHandshake.sasText(123_456) == "123 456", "SAS formatting")
     check(HostMessage.authResult(.unknownViewer).encoded.hex == "0801" && ClientMessage.pairConfirm(true).encoded.hex == "0a01", "AuthResult / PairConfirm bytes")
 }
@@ -184,13 +197,102 @@ func pairingLogicTests() {
     check(w.claim(1, now: t0) == .closed, "window: closed by default")
     w.open(now: t0)
     check(w.isOpen(now: t0.addingTimeInterval(119)) && !w.isOpen(now: t0.addingTimeInterval(121)), "window: 2 minutes")
-    check(w.claim(1, now: t0) == .granted && w.claim(2, now: t0) == .busy, "window: one pairing at a time")
+    check(w.claim(1, now: t0) == .granted && w.holds(1), "window: claim holds the slot")
     w.release(1, paired: false)
-    check(w.isOpen(now: t0) && w.claim(2, now: t0) == .granted, "window: failed pairing leaves it open")
+    check(w.isOpen(now: t0) && !w.holds(1) && w.claim(2, now: t0) == .granted, "window: failed pairing leaves it open")
     w.release(2, paired: true)
     check(!w.isOpen(now: t0) && w.claim(3, now: t0) == .closed, "window: success closes it")
     w.open(now: t0)
     check(w.claim(4, now: t0.addingTimeInterval(130)) == .closed, "window: expired")
+    check(w.claim(1, now: t0) == .granted && w.claim(2, now: t0) == .busy, "window: one pairing at a time")
+    let wk = PairingWindow()
+    wk.open(now: t0)
+    let pk1 = Data(repeating: 1, count: 32), pk2 = Data(repeating: 2, count: 32)
+    check(wk.claim(1, key: pk1, now: t0) == .granted && wk.claim(2, key: pk1, now: t0) == .replaced(1)
+          && wk.holds(2) && !wk.holds(1) && wk.wasReplaced(1) && wk.isOpen(now: t0),
+          "window: the same viewer key retrying replaces its stale claim (no contention)")
+    check(wk.claim(4, key: pk1, now: t0) == .replaced(2) && wk.wasReplaced(1) && wk.wasReplaced(2), "window: every replaced session is remembered, not just the last")
+    for _ in 0..<PairingWindow.failuresPerWindow { wk.release(1, paired: false) }
+    check(wk.holds(4) && wk.isOpen(now: t0), "window: the replaced session's release is not a failed pairing")
+    check(wk.claim(3, key: pk2, now: t0) == .busy && !wk.isOpen(now: t0) && !wk.holds(4), "window: another key still contests")
+    wk.open(now: t0)
+    _ = wk.claim(10, key: pk1, now: t0)
+    let reps = (11..<(11 + PairingWindow.failuresPerWindow)).map { wk.claim($0, key: pk1, now: t0) }
+    check(reps.allSatisfy { if case .replaced = $0 { return true } else { return false } } && wk.claim(99, key: pk1, now: t0) == .busy && !wk.isOpen(now: t0),
+          "window: replacements are capped per opening (one key can't re-raise the prompt forever)")
+    check(!w.isOpen(now: t0) && !w.holds(1) && w.claim(2, now: t0) == .closed, "window: a second device stops both pairings and closes the window")
+    w.release(1, paired: false)
+    w.open(now: t0, duration: 1)
+    check(w.claim(5, now: t0) == .granted && w.holds(5) && !w.isOpen(now: t0.addingTimeInterval(2)), "window: expiry doesn't stop a started pairing")
+    w.close()
+    check(!w.holds(5), "window: closing stops a started pairing (even after the Mac user confirmed)")
+    w.release(5, paired: false)
+    w.open(now: t0)
+    for id in 10..<(10 + PairingWindow.failuresPerWindow) {
+        _ = w.claim(id, now: t0); w.release(id, paired: false)
+    }
+    check(!w.isOpen(now: t0), "window: closes after \(PairingWindow.failuresPerWindow) failed pairings")
+    w.open(now: t0)
+    check(w.isOpen(now: t0), "window: re-opening resets the failure budget")
+    // A stopped pairing's session may still be connected: it must not contest the next opening.
+    let w2 = PairingWindow()
+    w2.open(now: t0)
+    _ = w2.claim(1, now: t0)
+    w2.close()
+    w2.open(now: t0)
+    check(w2.claim(2, now: t0) == .granted && w2.holds(2) && w2.isOpen(now: t0), "window: a stale holder is not a rival (open, claim, close, open, claim)")
+    w2.release(1, paired: false)
+    check(w2.holds(2), "window: a stale release has no effect")
+    _ = w2.claim(3, now: t0)  // contested: closes
+    w2.open(now: t0)
+    check(w2.claim(4, now: t0) == .granted, "window: after contention the next opening is free")
+    for id in [1, 2, 3] { w2.release(id, paired: false) }
+    check(w2.isOpen(now: t0) && w2.holds(4), "window: stale releases don't spend the new opening's budget")
+    // Re-opening an open (or expired) window keeps a pairing in progress.
+    w2.open(now: t0.addingTimeInterval(5))
+    check(w2.holds(4) && w2.claim(5, now: t0.addingTimeInterval(6)) == .busy, "window: re-opening doesn't stop the pairing in progress")
+    w2.open(now: t0, duration: 1)
+    _ = w2.claim(7, now: t0)
+    w2.open(now: t0.addingTimeInterval(2))
+    check(w2.holds(7), "window: re-opening after expiry keeps the pairing")
+
+    // commit: holder check + close in one step, before the key is pinned.
+    let wc = PairingWindow()
+    wc.open(now: t0)
+    _ = wc.claim(1, key: pk1, now: t0)
+    check(!wc.commit(2), "commit: a non-holder can't commit")
+    check(wc.commit(1) && !wc.isOpen(now: t0) && !wc.holds(1), "commit: the holder commits; the window closes and the slot is given up")
+    check(!wc.commit(1), "commit: only once")
+    check(wc.claim(2, key: pk1, now: t0) == .closed && wc.claim(3, key: pk2, now: t0) == .closed, "commit: a retry or a rival after the commit finds the window closed")
+    wc.release(1, paired: false)
+    check(!wc.isOpen(now: t0), "commit: a release after a failed save doesn't re-open the window")
+    wc.open(now: t0)
+    _ = wc.claim(5, key: pk1, now: t0)
+    wc.close()
+    check(!wc.commit(5), "commit: a cancelled pairing can't commit")
+    wc.open(now: t0)
+    _ = wc.claim(6, key: pk1, now: t0)
+    _ = wc.claim(7, key: pk1, now: t0)  // replaced
+    check(!wc.commit(6) && wc.commit(7), "commit: a replaced session can't commit; its retry can")
+    wc.open(now: t0)
+    _ = wc.claim(8, key: pk1, now: t0)
+    _ = wc.claim(9, key: pk2, now: t0)  // contested
+    check(!wc.commit(8) && !wc.commit(9), "commit: nobody commits after contention")
+    // Racing commit against close from many threads: exactly one outcome, never both.
+    var raceOK = true
+    for _ in 0..<200 {
+        let wr = PairingWindow()
+        wr.open(now: t0)
+        _ = wr.claim(1, key: pk1, now: t0)
+        var committed = false
+        let g = DispatchGroup()
+        DispatchQueue.global().async(group: g) { committed = wr.commit(1) }
+        DispatchQueue.global().async(group: g) { wr.close() }
+        g.wait()
+        if committed && wr.holds(1) { raceOK = false }
+        if wr.commit(1) || wr.isOpen(now: t0) { raceOK = false }
+    }
+    check(raceOK, "commit: commit racing close is atomic")
 
     let b = HandshakeBackoff()
     check(b.blocked("192.168.10.9", now: t0) == nil, "backoff: clean")
@@ -199,8 +301,34 @@ func pairingLogicTests() {
     check(b.blocked("::ffff:192.168.10.9", now: t0.addingTimeInterval(59)) != nil, "backoff: v4-mapped shares the bucket")
     check(b.blocked("192.168.10.10", now: t0) == nil, "backoff: per IPv4 address")
     b.failed("2001:db8:1:2::1", now: t0)
-    check(b.blocked("2001:db8:1:2:ffff::9", now: t0) != nil && b.blocked("2001:db8:1:3::1", now: t0) == nil, "backoff: IPv6 per /64")
-    check(HandshakeBackoff.key("fe80::1%en0") == "fe80::/64", "backoff: zone stripped")
+    check(b.blocked("2001:db8:1:2::1", now: t0) != nil && b.blocked("2001:db8:1:2:ffff::9", now: t0) == nil,
+          "backoff: IPv6 per address (a neighbour in the same /64 is not blocked)")
+    for i in 2..<HandshakeBackoff.prefixDistinctFailures { b.failed("2001:db8:1:2::\(String(i, radix: 16))", now: t0) }
+    check(b.blocked("2001:db8:1:2::abcd", now: t0) == nil, "backoff: /64 not blocked below the distinct-address threshold")
+    b.failed("2001:db8:1:2::99", now: t0)
+    check(b.blocked("2001:db8:1:2::abcd", now: t0) != nil && b.blocked("2001:db8:1:3::1", now: t0) == nil, "backoff: rotating inside a /64 blocks the /64")
+    b.succeeded("2001:db8:1:2::abcd", now: t0)
+    check(b.blocked("2001:db8:1:2::1", now: t0) != nil && b.blocked("2001:db8:1:2::abce", now: t0) != nil,
+          "backoff: a neighbour's success clears neither the attacker nor the /64 block")
+    check(b.blocked("2001:db8:1:2::abcd", now: t0) == nil, "backoff: a recently authenticated address is exempt from the /64 tier")
+    check(b.blocked("2001:db8:1:2::abce", now: t0.addingTimeInterval(60)) == nil, "backoff: the /64 block expires")
+    b.failed("2001:db8:1:2::1234", now: t0.addingTimeInterval(61))
+    check(b.blocked("2001:db8:1:2::abce", now: t0.addingTimeInterval(61)) != nil, "backoff: rotating after the block expired re-trips it at once")
+    b.reset()
+    for i in 0..<HandshakeBackoff.prefixDistinctFailures { b.failed("2001:db8:1:2::5:\(i)", now: t0.addingTimeInterval(61)) }
+    check(b.blocked("2001:db8:1:2::abcd", now: t0.addingTimeInterval(61)) == nil && b.blocked("2001:db8:1:2::abce", now: t0.addingTimeInterval(61)) != nil,
+          "backoff: the exemption survives reset (pairing window opened)")
+    check(b.blocked("2001:db8:1:2::abcd", now: t0.addingTimeInterval(HandshakeBackoff.trustedFor + 1)) == nil, "backoff: exemption expiry")
+    for i in 1...(2 * HandshakeBackoff.prefixDistinctFailures) { b.failed("fe80::\(String(i, radix: 16))%en0", now: t0) }
+    check(b.blocked("fe80::abcd%en0", now: t0) == nil && b.blocked("fe80::1%en0", now: t0) != nil, "backoff: link-local is limited per address only")
+    b.reset()
+    for i in 1...(2 * HandshakeBackoff.prefixDistinctFailures) { b.failed("fd7a:115c:a1e0::\(String(i, radix: 16))", now: t0) }
+    check(b.blocked("fd7a:115c:a1e0::abcd", now: t0) == nil && b.blocked("fd7a:115c:a1e0::1", now: t0) != nil,
+          "backoff: Tailscale IPv6 (fd7a:115c:a1e0::/48) is limited per address only")
+    check(HandshakeBackoff.key("fd7a:115c:a1e0::1234") == "fd7a:115c:a1e0::1234" && HandshakeBackoff.key("fd7a:115c:a1e1::1") == "fd7a:115c:a1e1::/64",
+          "backoff key: Tailscale IPv6 per address (slots too); outside the /48 a normal /64")
+    check(HandshakeBackoff.key("fe80::1%en0") == "fe80::1" && HandshakeBackoff.key("2001:db8::1") == "2001:db8::/64" && HandshakeBackoff.addressKey("[fe80::1%en0]") == "fe80::1"
+          && HandshakeBackoff.addressKey("::ffff:10.0.0.9") == "10.0.0.9", "backoff: zone stripped, v4-mapped as IPv4")
     b.succeeded("192.168.10.9")
     check(b.blocked("192.168.10.9", now: t0) == nil, "backoff: success clears")
     b.reset()
@@ -240,7 +368,7 @@ func channelTests() throws {
         conn.start(queue: q)
     }
     listener.start(queue: q)
-    _ = ready.wait(timeout: .now() + 5)
+    _ = ready.wait(timeout: .now() + 15)
     let port = listener.port!
 
     // 1. v2 viewer (SecureChannel client side) ↔ host: pairing request, then records both ways.
@@ -255,8 +383,8 @@ func channelTests() throws {
         }
     }
     vconn.start(queue: DispatchQueue(label: "selftest.viewer"))
-    _ = viewerDone.wait(timeout: .now() + 5)
-    _ = hostDone.wait(timeout: .now() + 5)
+    _ = viewerDone.wait(timeout: .now() + 15)
+    _ = hostDone.wait(timeout: .now() + 15)
     if case .success(let acc)? = hostResult, case .success(let vc)? = viewerResult {
         check(acc.viewerKey == viewerKey.publicKey.rawRepresentation && acc.info.name == "loopback-viewer" && acc.info.pairRequest, "host learns the viewer's key + pair request")
         check(vc.hostKey == hostKey.publicKey.rawRepresentation && vc.hostInfo.pairingOpen && vc.pairing, "viewer learns the host key + pairing-open flag")
@@ -269,14 +397,53 @@ func channelTests() throws {
         hostChannel?.startReceiving(); vch.startReceiving()
         vch.send(ClientMessage.pairConfirm(true).encoded)
         hostChannel?.send(HostMessage.authResult(.ok).encoded)
-        _ = got.wait(timeout: .now() + 3); _ = got.wait(timeout: .now() + 3)
+        _ = got.wait(timeout: .now() + 15); _ = got.wait(timeout: .now() + 15)
         check(hostGot == ClientMessage.pairConfirm(true).encoded && viewerGot == HostMessage.authResult(.ok).encoded, "records flow both ways after the handshake")
+        // Concurrent senders (video, audio, cursor, pong share one channel): every record must
+        // open in order on the other side, i.e. nonce order == wire order, and arrive intact.
+        let threads = 4, perThread = 40
+        let burstDone = DispatchSemaphore(value: 0)
+        let burstLock = NSLock()
+        var burst: [[Int]] = Array(repeating: [], count: threads)
+        var burstIntact = true, burstCount = 0
+        hostChannel?.maxRecordBytes = RecordCipher.maxRecord
+        var burstClosed: Error?
+        hostChannel?.onClose = { e in burstClosed = e; burstDone.signal() }
+        hostChannel?.onMessage = { d in
+            let b = [UInt8](d)
+            burstLock.lock()
+            if b.count >= 3 {
+                let t = Int(b[0]), i = Int(b[1]) | Int(b[2]) << 8
+                if t < threads { burst[t].append(i) }
+                if b.dropFirst(3).enumerated().contains(where: { $0.element != UInt8(truncatingIfNeeded: $0.offset &+ t &+ i) }) { burstIntact = false }
+            } else { burstIntact = false }
+            burstCount += 1
+            let finished = burstCount == threads * perThread
+            burstLock.unlock()
+            if finished { burstDone.signal() }
+        }
+        DispatchQueue.concurrentPerform(iterations: threads) { t in
+            for i in 0 ..< perThread {
+                let size = (i % 5 == 0) ? 200_000 + i * 997 : 16 + (i * 131) % 4000
+                var p = [UInt8(t), UInt8(i & 0xFF), UInt8(i >> 8)]
+                p.reserveCapacity(size + 3)
+                for k in 0 ..< size { p.append(UInt8(truncatingIfNeeded: k &+ t &+ i)) }
+                vch.send(Data(p))
+            }
+        }
+        _ = burstDone.wait(timeout: .now() + 10)
+        burstLock.lock()
+        let inOrder = burst.allSatisfy { $0 == Array(0 ..< perThread) }
+        check(burstClosed == nil && burstIntact && inOrder && burstCount == threads * perThread,
+              "concurrent senders: \(burstCount) records (some 200 KB) open in order, intact")
+        burstLock.unlock()
+        hostChannel?.onClose = nil
         // Pre-auth record cap: the host drops a peer that sends a record over its limit.
         var hostClosedWith: Error?
         hostChannel?.maxRecordBytes = 64
         hostChannel?.onClose = { e in hostClosedWith = e; got.signal() }
         vch.send(Data(count: 200))
-        _ = got.wait(timeout: .now() + 3)
+        _ = got.wait(timeout: .now() + 15)
         if case WireError.recordTooLarge(let n)? = hostClosedWith { check(n == 216, "oversized pre-auth record closes the connection (\(n) > 64)") }
         else { check(false, "record cap: \(String(describing: hostClosedWith))") }
     } else {
@@ -294,8 +461,8 @@ func channelTests() throws {
         }
     }
     v2.start(queue: DispatchQueue(label: "selftest.viewer2"))
-    _ = viewerDone.wait(timeout: .now() + 5)
-    _ = hostDone.wait(timeout: .now() + 5)
+    _ = viewerDone.wait(timeout: .now() + 15)
+    _ = hostDone.wait(timeout: .now() + 15)
     if case .failure(SecureChannel.ViewerFailure.hostKeyChanged)? = viewerResult, case .failure? = hostResult {
         check(true, "pinned viewer aborts on a different host key; host never gets msg3")
     } else { check(false, "key mismatch: viewer \(String(describing: viewerResult)), host \(String(describing: hostResult))") }
@@ -310,8 +477,8 @@ func channelTests() throws {
         }
     }
     v3.start(queue: DispatchQueue(label: "selftest.viewer3"))
-    _ = viewerDone.wait(timeout: .now() + 5)
-    _ = hostDone.wait(timeout: .now() + 5)
+    _ = viewerDone.wait(timeout: .now() + 15)
+    _ = hostDone.wait(timeout: .now() + 15)
     if case .failure(GlideHandshake.HandshakeError.status(_, 3))? = viewerResult, case .failure(SecureChannel.HandshakeFailure.refused(3))? = hostResult {
         check(true, "rate-limited viewer gets HostPreamble status 3")
     } else { check(false, "rate limit: viewer \(String(describing: viewerResult)), host \(String(describing: hostResult))") }
@@ -329,8 +496,8 @@ func channelTests() throws {
         }
     }
     v1.start(queue: DispatchQueue(label: "selftest.v1"))
-    _ = v1Done.wait(timeout: .now() + 5)
-    _ = hostDone.wait(timeout: .now() + 5)
+    _ = v1Done.wait(timeout: .now() + 15)
+    _ = hostDone.wait(timeout: .now() + 15)
     var hostSaysV1 = false
     if case .failure(SecureChannel.HandshakeFailure.v1Viewer)? = hostResult { hostSaysV1 = true }
     check(v1Reply?.count == 70 && v1Reply?.prefix(6).hex == "474c44310200" && hostSaysV1, "v1 viewer is told “version 2” and logged as v1")

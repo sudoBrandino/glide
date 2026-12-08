@@ -13,6 +13,10 @@ pub const CAP_HEVC_444: u32 = 1 << 1;
 pub const CAP_H264_420: u32 = 1 << 2;
 /// Bits 8+ are non-video features. Clipboard sync (§5).
 pub const CAP_CLIPBOARD: u32 = 1 << 8;
+/// Clipboard privacy metadata: concealed items and guarded clears (§5, step 4).
+pub const CAP_CLIPBOARD_PRIVACY: u32 = 1 << 16;
+/// `ClipboardCaps.formats` bit: the host accepted `CAP_CLIPBOARD_PRIVACY`.
+pub const CLIP_CAPS_PRIVACY: u32 = 1 << 2;
 /// Viewer plays PCM s16le audio (§3.2).
 pub const CAP_AUDIO_PCM: u32 = 1 << 9;
 /// Reserved: Opus audio.
@@ -23,6 +27,11 @@ pub const CAP_FILES: u32 = 1 << 11;
 pub const CAP_DISPLAYS: u32 = 1 << 13;
 /// Input extensions (§3.6): the viewer understands InputCaps and sends Scroll/MouseDelta/KeyExtra.
 pub const CAP_INPUT_EXT: u32 = 1 << 12;
+
+/// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
+pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
+pub const CAP_KEYBOARD_ISO: u32 = 2 << 14;
+pub const CAP_KEYBOARD_JIS: u32 = 3 << 14;
 
 // Client -> Host message types
 pub const MSG_CLIENT_HELLO: u8 = 0x01;
@@ -256,6 +265,14 @@ pub struct ClipboardData {
     pub png: Option<Vec<u8>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardPrivacy {
+    #[default]
+    Ordinary = 0,
+    Concealed = 1,
+    Clear = 2,
+}
+
 impl ClipboardData {
     pub fn is_empty(&self) -> bool {
         self.text.is_none() && self.png.is_none()
@@ -278,16 +295,20 @@ impl ClipboardData {
         }
         format!("{} (seq {})", parts.join(" + "), self.seq)
     }
-    fn write(&self, w: &mut Writer) {
-        w.u32(self.seq).u8(self.text.is_some() as u8 + self.png.is_some() as u8);
+    fn write(&self, w: &mut Writer, privacy: ClipboardPrivacy) {
+        w.u32(self.seq).u8(self.text.is_some() as u8 + self.png.is_some() as u8 + (privacy != ClipboardPrivacy::Ordinary) as u8);
         if let Some(t) = &self.text {
             w.u8(CLIP_FORMAT_TEXT).u32(t.len() as u32).bytes(t.as_bytes());
         }
         if let Some(p) = &self.png {
             w.u8(CLIP_FORMAT_PNG).u32(p.len() as u32).bytes(p);
         }
+        if privacy != ClipboardPrivacy::Ordinary {
+            w.u8(3).u32(1).u8(privacy as u8);
+        }
     }
-    fn read(r: &mut Reader) -> Result<ClipboardData, DecodeError> {
+    fn read(r: &mut Reader) -> Result<(ClipboardData, ClipboardPrivacy), DecodeError> {
+        let mut privacy = ClipboardPrivacy::Ordinary;
         let mut c = ClipboardData { seq: r.u32()?, ..Default::default() };
         let n = r.u8()?;
         for _ in 0..n {
@@ -295,13 +316,18 @@ impl ClipboardData {
             let len = r.u32()? as usize;
             let b = r.take(len)?;
             match fmt {
+                3 => privacy = match (privacy, b) {
+                    (ClipboardPrivacy::Ordinary, [1]) => ClipboardPrivacy::Concealed,
+                    (ClipboardPrivacy::Ordinary, [2]) if n == 1 => ClipboardPrivacy::Clear,
+                    _ => return Err(DecodeError::BadLength(MSG_CLIPBOARD)),
+                },
                 // Invalid UTF-8 is replaced, not fatal (§5).
                 CLIP_FORMAT_TEXT if c.text.is_none() => c.text = Some(String::from_utf8_lossy(b).into_owned()),
                 CLIP_FORMAT_PNG if c.png.is_none() => c.png = Some(b.to_vec()),
                 _ => {} // unknown format or duplicate: skip
             }
         }
-        Ok(c)
+        Ok((c, privacy))
     }
 }
 
@@ -521,6 +547,7 @@ pub enum ClientMsg {
     SetMode { mode: u8, bitrate_kbps: u32, max_fps: u8 },
     Ping { client_time_us: u64 },
     Clipboard(ClipboardData),
+    ClipboardWithPrivacy(ClipboardData, ClipboardPrivacy),
     /// Start (true) / stop (false, muted) audio.
     AudioEnable { enabled: bool },
     /// Pairing: the user compared the codes (§2.4).
@@ -607,6 +634,7 @@ pub enum HostMsg {
     CursorShape { shape_id: u32, w: u16, h: u16, hot_x: u16, hot_y: u16, bgra: Vec<u8> },
     CursorShapeRef { shape_id: u32 },
     Clipboard(ClipboardData),
+    ClipboardWithPrivacy(ClipboardData, ClipboardPrivacy),
     /// Host accepts clipboard sync (§5): `formats` = CLIP_CAPS_* bits, `max_bytes` payload limit.
     ClipboardCaps { formats: u32, max_bytes: u32 },
     AudioConfig(AudioConfig),
@@ -818,10 +846,11 @@ impl ClientMsg {
             ClientMsg::RequestKeyframe => vec![MSG_REQUEST_KEYFRAME],
             ClientMsg::SetMode { mode, bitrate_kbps, max_fps } => Writer::new(MSG_SET_MODE).u8(*mode).u32(*bitrate_kbps).u8(*max_fps).finish(),
             ClientMsg::Ping { client_time_us } => Writer::new(MSG_PING).u64(*client_time_us).finish(),
-            ClientMsg::Clipboard(c) => {
+            ClientMsg::Clipboard(c) | ClientMsg::ClipboardWithPrivacy(c, _) => {
                 let mut w = Writer::new(MSG_CLIPBOARD);
                 w.buf.reserve(c.payload_len() + 16);
-                c.write(&mut w);
+                let privacy = match self { ClientMsg::ClipboardWithPrivacy(_, p) => *p, _ => ClipboardPrivacy::Ordinary };
+                c.write(&mut w, privacy);
                 w.finish()
             }
             ClientMsg::AudioEnable { enabled } => Writer::new(MSG_AUDIO_ENABLE).u8(*enabled as u8).finish(),
@@ -872,7 +901,10 @@ impl ClientMsg {
             MSG_REQUEST_KEYFRAME => ClientMsg::RequestKeyframe,
             MSG_SET_MODE => ClientMsg::SetMode { mode: r.u8()?, bitrate_kbps: r.u32()?, max_fps: r.u8()? },
             MSG_PING => ClientMsg::Ping { client_time_us: r.u64()? },
-            MSG_CLIPBOARD => ClientMsg::Clipboard(ClipboardData::read(&mut r)?),
+            MSG_CLIPBOARD => match ClipboardData::read(&mut r)? {
+                (c, ClipboardPrivacy::Ordinary) => ClientMsg::Clipboard(c),
+                (c, p) => ClientMsg::ClipboardWithPrivacy(c, p),
+            },
             MSG_AUDIO_ENABLE => ClientMsg::AudioEnable { enabled: r.u8()? != 0 },
             MSG_PAIR_CONFIRM => ClientMsg::PairConfirm { matched: r.u8()? != 0 },
             t if FileMsg::is_file_type(t) => ClientMsg::File(FileMsg::read(t, &mut r)?),
@@ -904,11 +936,12 @@ impl ClientMsg {
 }
 
 impl HostMsg {
-    /// Decode a host->client plaintext (type byte + payload). Takes ownership so
-    /// the (large) video payload can be split off without re-parsing.
-    pub fn decode(mut buf: Vec<u8>) -> Result<HostMsg, DecodeError> {
-        let t = *buf.first().ok_or(DecodeError::Empty)?;
-        let mut r = Reader::new(t, &buf[1..]);
+    /// Decode a host->client plaintext (type byte + payload) from a borrowed slice: the receive
+    /// thread decrypts in place into one reused buffer, so only payload-carrying messages
+    /// (video, audio, file data) copy their payload out, once.
+    pub fn decode_slice(buf: &[u8]) -> Result<HostMsg, DecodeError> {
+        let (&t, body) = buf.split_first().ok_or(DecodeError::Empty)?;
+        let mut r = Reader::new(t, body);
         let msg = match t {
             MSG_AUTH_RESULT => HostMsg::AuthResult { code: r.u8()? },
             MSG_PAIR_REVEAL => {
@@ -941,10 +974,7 @@ impl HostMsg {
                 } else {
                     None
                 };
-                let start = 1 + r.pos();
-                // Reuse the allocation: drop the header (and rect table) in place.
-                buf.drain(..start);
-                return Ok(HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data: buf });
+                HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data: r.rest().to_vec() }
             }
             MSG_CURSOR_POS => HostMsg::CursorPos { x: r.f32()?, y: r.f32()?, visible: r.u8()? != 0 },
             MSG_CURSOR_SHAPE => {
@@ -962,7 +992,10 @@ impl HostMsg {
                 HostMsg::CursorShape { shape_id, w, h, hot_x, hot_y, bgra: rest[..n].to_vec() }
             }
             MSG_CURSOR_SHAPE_REF => HostMsg::CursorShapeRef { shape_id: r.u32()? },
-            MSG_CLIPBOARD => HostMsg::Clipboard(ClipboardData::read(&mut r)?),
+            MSG_CLIPBOARD => match ClipboardData::read(&mut r)? {
+                (c, ClipboardPrivacy::Ordinary) => HostMsg::Clipboard(c),
+                (c, p) => HostMsg::ClipboardWithPrivacy(c, p),
+            },
             MSG_CLIPBOARD_CAPS => HostMsg::ClipboardCaps { formats: r.u32()?, max_bytes: r.u32()? },
             MSG_AUDIO_CONFIG => HostMsg::AudioConfig(AudioConfig {
                 codec: r.u8()?,
@@ -970,18 +1003,7 @@ impl HostMsg {
                 channels: r.u8()?,
                 frame_samples: r.u16()?,
             }),
-            MSG_AUDIO_FRAME => {
-                let seq = r.u32()?;
-                let capture_time_us = r.u64()?;
-                buf.drain(..1 + r.pos());
-                return Ok(HostMsg::AudioFrame { seq, capture_time_us, data: buf });
-            }
-            MSG_FILE_CHUNK => {
-                // Like VideoFrame: keep the allocation, drop the 17-byte header in place.
-                let (id, index, offset) = (r.u32()?, r.u32()?, r.u64()?);
-                buf.drain(..1 + r.pos());
-                return Ok(HostMsg::File(FileMsg::Chunk { id, index, offset, data: buf }));
-            }
+            MSG_AUDIO_FRAME => HostMsg::AudioFrame { seq: r.u32()?, capture_time_us: r.u64()?, data: r.rest().to_vec() },
             t if FileMsg::is_file_type(t) => HostMsg::File(FileMsg::read(t, &mut r)?),
             MSG_FRAME_TIMING => HostMsg::FrameTiming(FrameTiming {
                 frame_id: r.u32()?,
@@ -1008,7 +1030,12 @@ impl HostMsg {
         Ok(msg)
     }
 
-    /// Encode (used by tests and the Rust-side loopback tooling).
+    /// `decode_slice` for an owned plaintext (tests and tooling).
+    pub fn decode(buf: Vec<u8>) -> Result<HostMsg, DecodeError> {
+        Self::decode_slice(&buf)
+    }
+
+    /// Encode (the Windows host, tests and loopback tooling).
     pub fn encode(&self) -> Vec<u8> {
         match self {
             HostMsg::AuthResult { code } => vec![MSG_AUTH_RESULT, *code],
@@ -1036,6 +1063,8 @@ impl HostMsg {
             }
             HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data } => {
                 let mut w = Writer::new(MSG_VIDEO_FRAME);
+                // Sized up front: the frame is copied once, with no growth reallocations.
+                w.buf.reserve(13 + rects.as_ref().map_or(0, |rs| 2 + 8 * rs.len()) + data.len());
                 w.u32(*frame_id).u64(*capture_time_us);
                 match rects {
                     Some(rs) => {
@@ -1052,12 +1081,16 @@ impl HostMsg {
             }
             HostMsg::CursorPos { x, y, visible } => Writer::new(MSG_CURSOR_POS).f32(*x).f32(*y).u8(*visible as u8).finish(),
             HostMsg::CursorShape { shape_id, w, h, hot_x, hot_y, bgra } => {
-                Writer::new(MSG_CURSOR_SHAPE).u32(*shape_id).u16(*w).u16(*h).u16(*hot_x).u16(*hot_y).bytes(bgra).finish()
+                let mut wr = Writer::new(MSG_CURSOR_SHAPE);
+                wr.buf.reserve(12 + bgra.len());
+                wr.u32(*shape_id).u16(*w).u16(*h).u16(*hot_x).u16(*hot_y).bytes(bgra).finish()
             }
             HostMsg::CursorShapeRef { shape_id } => Writer::new(MSG_CURSOR_SHAPE_REF).u32(*shape_id).finish(),
-            HostMsg::Clipboard(c) => {
+            HostMsg::Clipboard(c) | HostMsg::ClipboardWithPrivacy(c, _) => {
                 let mut w = Writer::new(MSG_CLIPBOARD);
-                c.write(&mut w);
+                w.buf.reserve(c.payload_len() + 16);
+                let privacy = match self { HostMsg::ClipboardWithPrivacy(_, p) => *p, _ => ClipboardPrivacy::Ordinary };
+                c.write(&mut w, privacy);
                 w.finish()
             }
             HostMsg::ClipboardCaps { formats, max_bytes } => Writer::new(MSG_CLIPBOARD_CAPS).u32(*formats).u32(*max_bytes).finish(),
@@ -1065,7 +1098,9 @@ impl HostMsg {
                 Writer::new(MSG_AUDIO_CONFIG).u8(c.codec).u32(c.sample_rate).u8(c.channels).u16(c.frame_samples).finish()
             }
             HostMsg::AudioFrame { seq, capture_time_us, data } => {
-                Writer::new(MSG_AUDIO_FRAME).u32(*seq).u64(*capture_time_us).bytes(data).finish()
+                let mut w = Writer::new(MSG_AUDIO_FRAME);
+                w.buf.reserve(12 + data.len());
+                w.u32(*seq).u64(*capture_time_us).bytes(data).finish()
             }
             HostMsg::File(m) => m.encode(),
             HostMsg::FrameTiming(t) => Writer::new(MSG_FRAME_TIMING)
@@ -1351,6 +1386,49 @@ mod tests {
         assert_eq!(crate::util::hex(&caps.encode()), "510300000000000001");
         assert_eq!(HostMsg::decode(caps.encode()).unwrap(), caps);
         assert_eq!(CAP_CLIPBOARD, 0x100);
+    }
+
+    #[test]
+    fn clipboard_privacy_vectors() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../docs/clipboard-privacy-vectors.json")).unwrap();
+        let bytes = |key: &str| crate::util::unhex(v[key].as_str().unwrap());
+        let hello = ClientMsg::ClientHello { version: 2, codec_caps: CAP_KEYBOARD_ISO | CAP_CLIPBOARD_PRIVACY | CAP_CLIPBOARD,
+            view_w: 1, view_h: 1, mode: 0, max_fps: 60, client_name: String::new() };
+        assert_eq!(hello.encode(), bytes("helloISO"));
+        let caps = HostMsg::ClipboardCaps { formats: CLIP_CAPS_TEXT | CLIP_CAPS_PNG | CLIP_CAPS_PRIVACY, max_bytes: CLIPBOARD_MAX_BYTES as u32 };
+        assert_eq!(caps.encode(), bytes("caps"));
+        for (name, seq, text, privacy) in [("concealed", 1, Some("hi".into()), ClipboardPrivacy::Concealed), ("clear", 2, None, ClipboardPrivacy::Clear)] {
+            let data = ClipboardData { seq, text, png: None };
+            let client = ClientMsg::ClipboardWithPrivacy(data.clone(), privacy);
+            let host = HostMsg::ClipboardWithPrivacy(data, privacy);
+            assert_eq!(client.encode(), bytes(name));
+            assert_eq!(host.encode(), bytes(name));
+            assert_eq!(ClientMsg::decode(&host.encode()).unwrap(), client);
+            assert_eq!(HostMsg::decode(client.encode()).unwrap(), host);
+        }
+    }
+
+    /// A malformed privacy item makes the whole message malformed (§5 step 4): never applied.
+    #[test]
+    fn malformed_clipboard_privacy_is_rejected() {
+        for (name, hex) in [
+            ("wrong length", "50010000000103020000000101"),
+            ("empty value", "5001000000010300000000"),
+            ("value 0", "500100000001030100000000"),
+            ("value 3", "500100000001030100000003"),
+            ("duplicate", "500100000002030100000001030100000001"),
+            ("clear next to text", "50010000000201020000006869030100000002"),
+            ("concealed then clear", "500100000002030100000001030100000002"),
+        ] {
+            let raw = crate::util::unhex(hex);
+            assert!(ClientMsg::decode(&raw).is_err(), "client: {name}");
+            assert!(HostMsg::decode(raw.clone()).is_err(), "host: {name}");
+        }
+        // Control: the well-formed shapes decode.
+        for hex in ["500100000001030100000001", "500200000001030100000002"] {
+            let raw = crate::util::unhex(hex);
+            assert!(ClientMsg::decode(&raw).is_ok() && HostMsg::decode(raw.clone()).is_ok(), "{hex}");
+        }
     }
 
     /// docs/input-vectors.json (§3.6; also checked by glide-selftest and mock_host.py --selftest).

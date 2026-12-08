@@ -57,11 +57,15 @@ func runTrustCommand(_ args: inout [String]) -> Never {
             exit(r.hasPrefix("ok") ? 0 : 1)
         }
         var gone: [PairedViewer] = []
-        let needle = q.lowercased().replacingOccurrences(of: " ", with: "")
-        HostConfig.modify { c in
-            let all = c.pairedViewers ?? []
-            gone = all.filter { $0.name == q || (needle.count >= 8 && ($0.key.hasPrefix(needle) || $0.fingerprint.replacingOccurrences(of: " ", with: "").hasPrefix(needle))) }
-            c.pairedViewers = all.filter { !gone.contains($0) }
+        do {
+            try HostConfig.update { c in
+                let all = c.pairedViewers ?? []
+                gone = TrustStore.matching(all, q)
+                c.pairedViewers = all.filter { !gone.contains($0) }
+            }
+        } catch {
+            print(HostConfig.notSavedText(error, what: "the change"))
+            exit(1)
         }
         print(gone.isEmpty ? "no paired viewer matches \(q)" : "removed \(gone.map(\.name).joined(separator: ", ")) (host not running; edited host.json)")
         exit(gone.isEmpty ? 1 : 0)

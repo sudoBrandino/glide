@@ -1,0 +1,60 @@
+name: Rust advisories
+
+# cargo audit over windows/Cargo.lock (RustSec advisories, yanked crates). It runs on pull requests
+# and pushes that change the dependency set, so a lockfile change can't land with a known
+# advisory, and daily and by hand, so a newly published advisory shows up without blocking
+# unrelated pull requests (fix it with a precise `cargo update -p <crate>`).
+#
+# Path-filtered: don't add it as a required status check in branch protection, or pull requests
+# that don't touch the lockfile wait for it forever. The failing run on the lockfile change itself
+# is the gate.
+on:
+  push:
+    branches: [main]
+    paths:
+      - windows/Cargo.lock
+      - windows/Cargo.toml
+      - .github/workflows/audit.yml
+  pull_request:
+    paths:
+      - windows/Cargo.lock
+      - windows/Cargo.toml
+      - .github/workflows/audit.yml
+  schedule:
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# The pinned release binary is verified against its SHA-256 before it runs (as gitleaks in
+# secrets.yml); building it with `cargo install` took over two minutes. Bump both together.
+env:
+  CARGO_AUDIT_VERSION: "0.22.1"
+  CARGO_AUDIT_SHA256: "c32506f338bdcdaef5a17fb9f33abb6ecf9561324cfd34237fd335f9283a1eab"  # x86_64-unknown-linux-musl.tgz
+
+jobs:
+  audit:
+    name: Rust dependency advisories
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit ${{ env.CARGO_AUDIT_VERSION }}
+        run: |
+          d="cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}"
+          curl -fsSLo "$RUNNER_TEMP/$d.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/$d.tgz"
+          echo "${CARGO_AUDIT_SHA256}  $RUNNER_TEMP/$d.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$d.tgz" -C "$RUNNER_TEMP" --strip-components=1 "$d/cargo-audit"
+          "$RUNNER_TEMP/cargo-audit" --version
+      - name: cargo audit
+        run: '"$RUNNER_TEMP/cargo-audit" audit --file windows/Cargo.lock'

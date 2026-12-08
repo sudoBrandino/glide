@@ -56,6 +56,10 @@ pub struct Args {
     /// Started by Windows at sign-in (the Run value): open paused unless config
     /// `connect_at_signin` (see `signin`).
     startup: bool,
+    /// Print discovered Tailscale peers (or prefer Tailscale when combined with a target).
+    tailscale: bool,
+    /// Disable Tailscale-first resolution for this run.
+    no_tailscale: bool,
 }
 
 const USAGE: &str = "usage: glide-client [host[:port] [--no-listen] | --listen [PORT] | --connection NAME] [options...]
@@ -72,6 +76,9 @@ const USAGE: &str = "usage: glide-client [host[:port] [--no-listen] | --listen [
   --connection NAME  use a saved connection (name, id or address; see the Connections window)
                      and make it the default for later launches too
   --list-connections print the saved connections and exit
+  --tailscale        print local Tailscale status and discovered Mac peers, then exit
+                     (with a host: prefer Tailscale for this run)
+  --no-tailscale     don't use Tailscale-first address resolution for this run
   --setup            open the setup dialog (Mac address, firewall, start at sign-in, install)
   --startup          what the sign-in entry passes: open the window without connecting (until
                      Connect) unless config \"connect_at_signin\" is true
@@ -158,6 +165,8 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
             }
             "--connection" => a.connection = Some(it.next().filter(|v| !v.trim().is_empty()).ok_or("--connection needs NAME")?),
             "--list-connections" => a.list_connections = true,
+            "--tailscale" => a.tailscale = true,
+            "--no-tailscale" => a.no_tailscale = true,
             glide::signin::STARTUP_FLAG => a.startup = true,
             "-h" | "--help" | "/?" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -171,6 +180,9 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
     }
     if a.connection.is_some() && (a.host.is_some() || a.listen.is_some()) {
         return Err("--connection picks the target: don't also give a host or --listen".into());
+    }
+    if a.tailscale && a.no_tailscale {
+        return Err("--tailscale and --no-tailscale cannot be combined".into());
     }
     Ok(a)
 }
@@ -248,17 +260,17 @@ fn start_managed_mode(cfg_dir: Option<&std::path::Path>, identity: &glide::ident
             store::Store::new(dir, enroll::Kind::Viewer.file(), store::platform_seal()).forget_revoked();
         }
     };
-    let m = match managed::load() {
-        Ok(Some(m)) => m,
-        Ok(None) => return forget_revoked(),
-        Err(e) => {
-            eprintln!("warning: managed configuration ignored: {e}");
-            return;
-        }
-    };
-    glide::win::managed::set_local_lan_off(m.disable_lan_mode);
+    let Some(m) = managed::load() else { return forget_revoked() };
+    // Fail closed (§6.7): with a CloudURL that can't be used, the org's settings are unknown.
+    let no_cloud_service = m.has_cloud() && (cfg_dir.is_none() || glide::cloud::platform_http().is_none());
+    glide::win::managed::set_local_lan_off(m.lan_forced_off() || no_cloud_service);
     if m.disable_lan_mode {
         eprintln!("LAN connections are turned off by policy (DisableLANMode)");
+    }
+    if let Some(e) = &m.cloud_url_error {
+        // Not unmanaged: a broken CloudURL must not turn LAN mode back on.
+        eprintln!("warning: managed CloudURL ignored ({e}); LAN connections stay off until it is fixed");
+        return;
     }
     if !m.has_cloud() {
         return forget_revoked();
@@ -282,14 +294,10 @@ fn start_managed_mode(cfg_dir: Option<&std::path::Path>, identity: &glide::ident
 /// cached org settings (no cloud connection here). (LAN allowed, pairing a new host allowed).
 fn bench_policy(cfg_dir: Option<&std::path::Path>) -> (bool, bool) {
     use glide::cloud::{enroll, managed, settings, store};
-    let m = match managed::load() {
-        Ok(Some(m)) => m,
-        Ok(None) => return (true, true),
-        Err(e) => {
-            eprintln!("warning: managed configuration ignored: {e}");
-            return (true, true);
-        }
-    };
+    let Some(m) = managed::load() else { return (true, true) };
+    if m.lan_forced_off() {
+        return (false, false);
+    }
     let cached = if m.has_cloud() {
         cfg_dir.and_then(|dir| {
             store::Store::new(dir, enroll::Kind::Viewer.file(), store::platform_seal())
@@ -378,10 +386,23 @@ fn main() -> ExitCode {
         }
     }
 
+    #[cfg(windows)]
+    if args.bench.is_none() && !args.list_connections && !args.forget_host && !args.identity {
+        glide::viewer_log::start();
+        if glide::win::setup::replaced_signin_launch(args.startup) {
+            glide::viewer_log!("skipped sign-in launch because Glide is installed per machine");
+            return ExitCode::SUCCESS;
+        }
+    }
+
     // Persistent settings.
     let (mut store, warnings) = Store::open(config::config_dir());
     for w in &warnings {
-        eprintln!("warning: {w}");
+        glide::viewer_log!("warning: {w}");
+    }
+    #[cfg(windows)]
+    if store.read_only() && args.bench.is_none() && !args.list_connections && !args.forget_host && !args.identity {
+        glide::win::setup::show_config_warning(&warnings.join("\n"));
     }
     let cfg_dir = store.dir.clone();
     for v in glide::util::ignored_test_hooks() {
@@ -400,6 +421,21 @@ fn main() -> ExitCode {
     }
     if args.list_connections {
         print!("{}", connections_text(&store.config));
+        return ExitCode::SUCCESS;
+    }
+    if args.tailscale && args.host.is_none() && args.listen.is_none() && args.connection.is_none() && !args.forget_host && !args.identity {
+        // LAN mode off (DisableLANMode or the org's cached settings) turns Tailscale off too.
+        if !bench_policy(glide::config::config_dir().as_deref()).0 {
+            println!("LAN connections are turned off by policy, and Tailscale connections with them.");
+            return ExitCode::SUCCESS;
+        }
+        let probe = glide::tailscale::probe_for_cli();
+        print!(
+            "{}",
+            glide::tailscale::format_status_report(&probe, Some(&glide::tailscale::Os::MacOS), protocol::DEFAULT_PORT, |k| {
+                store.config.pinned_key(k).is_some()
+            })
+        );
         return ExitCode::SUCCESS;
     }
     // Before resolving the target, which reads the active connection through `host`.
@@ -437,6 +473,9 @@ fn main() -> ExitCode {
             glide::win::setup::Startup::Exit => return ExitCode::SUCCESS,
         }
     }
+    // Tailscale only changes which address is dialed first (tailscale::resolve_dial); the target
+    // and its pin stay what the user gave.
+    let prefer_tailscale = (args.tailscale || store.config.prefer_tailscale) && !args.no_tailscale;
     let target = config::resolve_target(args.host.as_deref(), args.listen, args.no_listen, &store.config);
     let pin_target = config::pin_target(&target);
     // Saved connections carry their own pins; the listen-mode fallback only still applies to a
@@ -444,22 +483,26 @@ fn main() -> ExitCode {
     let pin_fallback = config::pin_fallback(&target).filter(|_| glide::connections::use_pin_fallback(&store.config, &pin_target));
     if args.forget_host {
         match store.forget_host(&pin_target) {
-            Some(p) => eprintln!("forgot host key {} for {pin_target} ({})", p.key, p.name),
-            None => eprintln!("no host key pinned for {pin_target}"),
+            Ok(Some(p)) => eprintln!("forgot host key {} for {pin_target} ({})", p.key, p.name),
+            Ok(None) => eprintln!("no host key pinned for {pin_target}"),
+            Err(e) => {
+                eprintln!("error: could not save config, so the host key for {pin_target} is still pinned: {e}");
+                return ExitCode::from(1);
+            }
         }
         return ExitCode::SUCCESS;
     }
     let identity = match glide::identity::load_or_create(cfg_dir.as_deref()) {
         Ok((id, how)) => {
             match how {
-                glide::identity::Loaded::Created => eprintln!("created this viewer's key ({})", id.fingerprint()),
-                glide::identity::Loaded::Ephemeral => eprintln!("warning: no config folder; using a temporary key (pairing won't be remembered)"),
+                glide::identity::Loaded::Created => glide::viewer_log!("created this viewer's key ({})", id.fingerprint()),
+                glide::identity::Loaded::Ephemeral => glide::viewer_log!("warning: no config folder; using a temporary key (pairing won't be remembered)"),
                 glide::identity::Loaded::Existing => {}
             }
             id
         }
         Err(e) => {
-            eprintln!("error: {e}\n(move the file away to create a new key; the viewer must then be paired again)");
+            glide::viewer_log!("error: {e}\n(move the file away to create a new key; the viewer must then be paired again)");
             return ExitCode::from(1);
         }
     };
@@ -559,7 +602,10 @@ fn main() -> ExitCode {
                 connect_label,
                 store,
             };
-            return match glide::win::app::run(Connector { target, identity, pin_target, pin_fallback, hello }, opts) {
+            let r = glide::win::app::run(Connector { target, identity, pin_target, pin_fallback, hello, prefer_tailscale }, opts);
+            // Audit events from the last seconds must reach the organization's cloud.
+            glide::win::managed::shutdown(std::time::Duration::from_secs(2));
+            return match r {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -604,7 +650,11 @@ fn main() -> ExitCode {
     // One-shot: dial (both mode doesn't wait for the host to dial in here).
     let res = match &target {
         TargetSpec::Listen(port) => Connection::listen(*port, &auth, &hello),
-        TargetSpec::Connect(h) | TargetSpec::Both { host: h, .. } => Connection::connect(h, &auth, &hello),
+        TargetSpec::Connect(h) | TargetSpec::Both { host: h, .. } => {
+            let probe = if prefer_tailscale && lan_ok { glide::tailscale::probe() } else { glide::tailscale::Probe::NotInstalled };
+            let r = glide::tailscale::resolve_dial(h, protocol::DEFAULT_PORT, probe.status(), prefer_tailscale);
+            Connection::connect_candidates(&r.candidates, &auth, &hello)
+        }
     };
     let conn = match res {
         Ok(c) => c,
@@ -621,7 +671,9 @@ fn main() -> ExitCode {
         }
     };
     if conn.paired && pairing_ok {
-        store.pin_host(&pin_target, &conn.host_key, &conn.host_name);
+        if let Err(e) = store.pin_host(&pin_target, &conn.host_key, &conn.host_name) {
+            glide::viewer_log!("warning: could not save the pairing; you may need to pair again next time ({e})");
+        }
     }
     eprintln!(
         "connected to {} ({}x{} {} {}, scale {}), caps={:#05b}, mode={}",
@@ -763,4 +815,14 @@ mod tests {
         assert!(text.contains("* c2   Laptop  —  10.0.0.5:7421  (group Home, not paired)"), "{text}");
     }
 
+    #[test]
+    fn tailscale_flags() {
+        let a = p(&["--tailscale"]).unwrap();
+        assert!(a.tailscale && !a.no_tailscale && a.host.is_none());
+        let b = p(&["--tailscale", "studio-mac"]).unwrap();
+        assert!(b.tailscale && b.host.as_deref() == Some("studio-mac"));
+        let c = p(&["--no-tailscale", "192.168.1.20"]).unwrap();
+        assert!(c.no_tailscale && !c.tailscale && c.host.as_deref() == Some("192.168.1.20"));
+        assert!(p(&["--tailscale", "--no-tailscale"]).is_err());
+    }
 }

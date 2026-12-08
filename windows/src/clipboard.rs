@@ -2,7 +2,7 @@
 //! suppression, DIB <-> PNG conversion, and building/preparing `ClipboardData`. Platform
 //! independent and unit-tested; `win::clipboard` does the actual clipboard I/O.
 
-use crate::protocol::{ClipboardData, CLIPBOARD_MAX_BYTES, CLIP_FORMAT_PNG, CLIP_FORMAT_TEXT};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES, CLIP_FORMAT_PNG, CLIP_FORMAT_TEXT};
 
 // ------------------------------------------------------------------ text
 
@@ -98,6 +98,7 @@ impl EchoGuard {
     pub fn should_apply(&self, hash: Option<u64>, marker: u64) -> bool {
         !(hash.is_some() && hash == self.last_hash && Some(marker) == self.hash_marker)
     }
+    pub fn owns(&self, marker: u64) -> bool { self.own_marker == Some(marker) }
     /// After writing received content locally; `marker` is the OS marker right after the write.
     pub fn did_apply(&mut self, hash: Option<u64>, marker: u64) {
         if hash.is_some() {
@@ -432,6 +433,7 @@ pub fn png_trim(data: &[u8]) -> &[u8] {
 pub enum LocalClip {
     /// Already wire-normalized (LF).
     Text(String),
+    Clear,
     /// Bytes of the registered "PNG" format (trimmed).
     Png(Vec<u8>),
     /// CF_DIB bytes.
@@ -442,6 +444,7 @@ impl LocalClip {
     /// Echo-guard hash (computed before any expensive conversion).
     pub fn hash(&self) -> u64 {
         match self {
+            LocalClip::Clear => content_hash(3, &[]),
             LocalClip::Text(t) => content_hash(CLIP_FORMAT_TEXT, t.as_bytes()),
             LocalClip::Png(p) | LocalClip::Dib(p) => content_hash(CLIP_FORMAT_PNG, p),
         }
@@ -452,6 +455,7 @@ impl LocalClip {
         let max = max_bytes.min(CLIPBOARD_MAX_BYTES);
         let mib = |n: usize| format!("{:.1} MiB", n as f64 / 1_048_576.0);
         match self {
+            LocalClip::Clear => Ok(ClipboardData { seq, ..Default::default() }),
             LocalClip::Text(t) => {
                 if t.len() > max {
                     return Err(format!("text too large ({} > {}), not sent", mib(t.len()), mib(max)));
@@ -479,6 +483,9 @@ impl LocalClip {
 /// Received clipboard converted to what `SetClipboardData` needs (done off the UI thread).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Prepared {
+    pub privacy: ClipboardPrivacy,
+    pub generation: u32,
+    pub applied_bytes: usize,
     pub seq: u32,
     /// NUL-terminated UTF-16, CRLF.
     pub text_utf16: Option<Vec<u16>>,
@@ -491,21 +498,33 @@ pub struct Prepared {
 }
 
 pub fn prepare_incoming(c: &ClipboardData) -> Result<Prepared, String> {
+    prepare_with_privacy(c, ClipboardPrivacy::Ordinary)
+}
+
+pub fn prepare_with_privacy(c: &ClipboardData, privacy: ClipboardPrivacy) -> Result<Prepared, String> {
     if c.payload_len() > CLIPBOARD_MAX_BYTES {
         return Err(format!("ignoring oversized clipboard ({} bytes)", c.payload_len()));
     }
-    let mut p = Prepared { seq: c.seq, hash: data_hash(c), text_utf16: c.text.as_deref().map(wire_to_utf16_crlf), ..Default::default() };
+    let mut p = Prepared { privacy, applied_bytes: c.text.as_ref().map_or(0, String::len), seq: c.seq, hash: data_hash(c), text_utf16: c.text.as_deref().map(wire_to_utf16_crlf), ..Default::default() };
     if let Some(png) = &c.png {
-        match png_refusal(png).map_or_else(|| png_to_rgba(png), Err) {
-            Ok(img) => {
-                p.dib = Some(rgba_to_dib(&img));
+        let dib = match png_refusal(png) {
+            Some(reason) => Err(reason),
+            None if png_dimensions(png).is_some_and(|(w, h)| u64::from(w) * u64::from(h) > 16 << 20) => Ok(None),
+            None => png_to_rgba(png).map(|img| Some(rgba_to_dib(&img))),
+        };
+        match dib {
+            Ok(dib) => {
+                p.dib = dib;
+                p.applied_bytes += png.len();
                 p.png = Some(png.clone());
             }
             Err(e) if p.text_utf16.is_none() => return Err(format!("received image ignored: {e}")),
             Err(_) => {} // keep the text
         }
     }
-    if p.text_utf16.is_none() && p.png.is_none() {
+    if privacy == ClipboardPrivacy::Concealed { p.hash = p.hash.map(|h| !h); }
+    if privacy == ClipboardPrivacy::Clear { p.hash = Some(content_hash(3, &[])); }
+    if privacy != ClipboardPrivacy::Clear && p.text_utf16.is_none() && p.png.is_none() {
         return Err("empty clipboard message ignored".into());
     }
     Ok(p)

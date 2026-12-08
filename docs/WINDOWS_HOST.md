@@ -33,14 +33,24 @@ other can't handle.
 
 - **Secure desktop:** UAC prompts and the lock screen can't be seen or controlled. Capturing them
   needs a service running as SYSTEM; the host logs and retries until the normal desktop returns.
-- **Elevated windows:** Windows blocks input to windows running as administrator unless
-  `glide-host.exe` itself runs elevated.
+- **Elevated windows:** Windows blocks input to windows running as administrator. `glide-host.exe`
+  refuses to start elevated ("Run as administrator", or a scheduled task with "Run with highest
+  privileges"), because paired Macs could then control administrator windows: it shows a message
+  and exits. Pass `--allow-elevated` to accept that. With UAC turned off it starts as before.
 - **Primary display only**, and whole frames are encoded when the screen changes (no dirty-rect
   patches yet).
 - Cursor shapes are scaled to encoded pixels, as the Mac host does.
 
 See [`windows/README.md`](../windows/README.md) for `glide-host.exe` flags, the tray menu and the
 console commands.
+
+## Tailscale
+
+Both `glide-host.exe` and `glide-viewer` have built-in Tailscale support (zero hard dependency):
+`glide-host.exe` displays this PC's Tailscale MagicDNS name and IP first and supports
+`--tailscale-status`, `--tailscale-only`, and `--no-tailscale`, while `glide-viewer` lists
+discovered Windows peers in the Connections window and supports `--tailscale` / `--no-tailscale`
+and connecting by short Tailscale hostname or MagicDNS name. See [`TAILSCALE.md`](TAILSCALE.md).
 
 ## Managed mode
 
@@ -87,6 +97,8 @@ Turn off **Map Mac modifier keys to PC keys** in Settings (`"remapModifiers": fa
 
 ## Using the Mac viewer
 
+The Mac viewer is `glide-viewer` inside `Glide Host.app` (Homebrew links it), or **Glide
+Viewer.app** on its own (`Glide-Viewer-<version>-macos-arm64.zip`, or the `.pkg` for MDM).
 `glide-viewer` with no arguments opens the **Connections** window and never connects on its own.
 `glide-viewer NAME|HOST[:PORT]` connects straight away (`--pair`, `--no-remap`, `--fullscreen`),
 and `glide-viewer --forget HOST[:PORT]` unpairs from the command line.
@@ -147,6 +159,8 @@ Accessibility permission, and in full screen.
   [Keyboard mapping](#keyboard-mapping).
 - **Open sessions in full screen** (`startFullScreen`, off by default). `--fullscreen` forces it
   for one run.
+- **Prefer Tailscale when connecting** (`preferTailscale`, on by default): see
+  [TAILSCALE.md](TAILSCALE.md). `--tailscale` / `--no-tailscale` override it for one run.
 - **Session shortcuts:** the list above, for reference.
 - **This Mac's viewer key:** the fingerprint the PC shows in its pairing dialog, with a **Copy**
   button, and a button that shows `viewer.json` in Finder.
@@ -178,7 +192,8 @@ Accessibility permission, and in full screen.
   ],
   "pinnedHosts": { "192.168.1.20:7421": { "key": "…", "name": "GAMING-PC", "paired": "2026-11-15T22:00:00Z" } },
   "remapModifiers": true,
-  "startFullScreen": false
+  "startFullScreen": false,
+  "preferTailscale": true
 }
 ```
 

@@ -26,13 +26,13 @@ final class ManagedViewer: @unchecked Sendable {
     var orgName: String { status?.orgName ?? "your organization" }
 
     var policy: ManagedPolicy {
-        status?.policy ?? ManagedPolicy(settings: nil, disableLANMode: config.disableLANMode, appVersion: GlideVersion.version)
+        status?.policy ?? ManagedPolicy(settings: nil, config: config, appVersion: GlideVersion.version)
     }
 
     /// Why LAN connections are refused, or nil when they are allowed.
     var lanBlockedReason: String? {
         guard !policy.lanAllowed else { return nil }
-        return ManagedPolicy.lanOffReason(settings: status?.settings, disableLANMode: config.disableLANMode, orgName: status?.orgName) ?? "turned off"
+        return ManagedPolicy.lanOffReason(settings: status?.settings, config: config, orgName: status?.orgName) ?? "turned off"
     }
 
     func prepare(identity: Curve25519.KeyAgreement.PrivateKey) {
@@ -71,7 +71,7 @@ final class ManagedViewer: @unchecked Sendable {
             let start: DeviceAuthStart
             do { start = try await c.deviceAuthStart() } catch {
                 let e = error as? CloudError
-                if e?.isUnauthorized == true { d.tokenRejected() }
+                if let e { d.deviceCallFailed(e) }
                 await MainActor.run { done("Couldn't start signing in: \(e?.description ?? "\(error)")") }
                 return
             }
@@ -91,7 +91,7 @@ final class ManagedViewer: @unchecked Sendable {
                     self.signedIn(t, client: c)
                     done(nil)
                 case let .failure(e):
-                    if e.isUnauthorized { d.tokenRejected() }  // the device token is gone: revoked
+                    d.deviceCallFailed(e)  // revoked only on 401 device_revoked
                     done(isCancelled() ? nil : e.description)
                 }
             }
@@ -130,14 +130,11 @@ final class ManagedViewer: @unchecked Sendable {
         post()
     }
 
-    /// A user call got 401: the user token is gone; if the device token fails too, the device was
-    /// revoked (CloudDevice wipes the enrollment).
+    /// A user call got 401: the user token is gone (signed out here); GET /v1/device tells whether
+    /// the device itself was revoked (401 device_revoked: CloudDevice wipes the enrollment).
     private func userCallUnauthorized() {
         signedOutLocally()
-        guard let d = device, let c = d.client else { return }
-        Task {
-            do { _ = try await c.device() } catch let e as CloudError where e.isUnauthorized { d.tokenRejected() } catch {}
-        }
+        device?.confirmRevocation()
     }
 
     // MARK: Hosts (§6.2)
@@ -185,6 +182,19 @@ final class ManagedViewer: @unchecked Sendable {
     var cloudURL: URL? { status?.cloudURL }
     var audit: AuditReporter? { isEnrolled ? device?.audit : nil }
     var client: CloudClient? { device?.client }
+
+    /// Quitting: ends the running managed session at the cloud (the person at this Mac ended it)
+    /// and sends queued audit events, waiting at most `timeout` in all.
+    func prepareToExit(active: CloudConnector?, timeout: TimeInterval = 2) {
+        let deadline = DispatchTime.now() + timeout
+        if let a = active, a.sessionId != nil {
+            let sem = DispatchSemaphore(value: 0)
+            a.close(byUser: true) { sem.signal() }
+            _ = sem.wait(timeout: deadline)
+        }
+        let left = max(0.2, Double(deadline.uptimeNanoseconds &- min(deadline.uptimeNanoseconds, DispatchTime.now().uptimeNanoseconds)) / 1e9)
+        if let a = audit, !a.drain(timeout: left) { print("cloud: quitting with \(a.queuedCount) audit event(s) not sent") }
+    }
 }
 
 /// One managed session's way in, for ViewerSession: asks the cloud for the session, waits for the
@@ -237,6 +247,11 @@ final class CloudConnector {
     private func started(_ s: SessionResponse, queue: DispatchQueue, status: @escaping (String) -> Void, completion: @escaping (Result<NWConnection, CloudFailure>) -> Void) {
         guard let pin = RelayPin(s), s.host.id == host.id, let cloud = ManagedViewer.shared.cloudURL,
               let url = RelayEndpoint.url(s.relayURL, ticket: s.ticket, sessionId: s.sessionId, cloudURL: cloud) else {
+            // The host may have accepted already: end the session so it doesn't wait for us.
+            if CloudID.isValid(s.sessionId), let c = ManagedViewer.shared.client {
+                let sid = s.sessionId
+                Task { do { try await c.endSession(sid, as: .user) } catch { print("cloud: ending session \(sid): \(error)") } }
+            }
             completion(.failure(CloudFailure("Glide Cloud sent an invalid session (host key or relay address).")))
             return
         }
@@ -290,7 +305,7 @@ final class CloudConnector {
     /// Ends the managed session (window closed, Disconnect, reconnect, failure): whenever this
     /// side closes a session it calls `POST /v1/sessions/{id}/end` (idempotent; a 404 is fine).
     /// `byUser`: the person at this Mac ended it (audit `session.local_end`).
-    func close(byUser: Bool) {
+    func close(byUser: Bool, ended: (() -> Void)? = nil) {
         attempt += 1
         bridge?.close(byUser ? "ended by the viewer" : "closed")
         bridge = nil
@@ -302,11 +317,16 @@ final class CloudConnector {
             if let c = ManagedViewer.shared.client {
                 Task {
                     do { try await c.endSession(sid, as: .user) } catch { print("cloud: ending session \(sid): \(error)") }
+                    ended?()
                 }
+                sessionId = nil
+                pin = nil
+                return
             }
         }
         sessionId = nil
         pin = nil
+        ended?()
     }
 }
 

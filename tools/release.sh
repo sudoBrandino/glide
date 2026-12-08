@@ -28,8 +28,10 @@
 #   GLIDE_SIGN_ID, GLIDE_BUNDLE_ID, GLIDE_VIEWER_BUNDLE_ID, GLIDE_HARDENED_RUNTIME,
 #   GLIDE_SIGN_KEYCHAIN: see tools/mac-sign.sh and tools/build-env.sh (.dev/build.env is read)
 #   GLIDE_INSTALLER_SIGN_ID   "Developer ID Installer: …" identity for the .pkg (default: unsigned)
-#   GLIDE_MAC_NOTARIZED=1, GLIDE_WINDOWS_SIGNED=1   notes: say the downloads are notarized / signed
-#                             (the release workflow sets them; docs/RELEASING.md)
+#   GLIDE_MAC_NOTARIZED=1, GLIDE_WINDOWS_SIGNED=1   notes: say the downloads are notarized / signed;
+#                             without them the notes open with an "unsigned/self-signed build" notice
+#   GLIDE_MAC_SIGNATURE=developer-id|self-signed|ad-hoc   notes: how the Mac apps are signed
+#                             (the release workflow sets all three; docs/RELEASING.md)
 # The version is the VERSION file (tools/version.sh). Nothing is uploaded or tagged.
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -129,14 +131,35 @@ cmd_host() {
   [[ "$(uname -s)" == Darwin ]] || die "the host app can only be built on macOS"
   check_release_identity GLIDE_BUNDLE_ID "$GLIDE_BUNDLE_ID" "$DEFAULT_BUNDLE_ID"
   mkdir -p "$OUT"
-  if [[ "${GLIDE_SKIP_TESTS:-0}" != 1 ]]; then
-    say "host: release build + selftest"
-    (cd "$ROOT/mac" && swift build -c release --build-system native >/dev/null)
-    "$ROOT/mac/.build/release/glide-selftest" "$ROOT/docs/test-vectors.json" | tail -1
-  fi
   local stage; stage="$(mktemp -d)"
   say "host: Glide Host.app (sign id: $GLIDE_SIGN_ID, bundle id: $GLIDE_BUNDLE_ID)"
   GLIDE_APP_OUT="$stage/Glide Host.app" "$ROOT/tools/make-host-app.sh"
+  if [[ "${GLIDE_SKIP_TESTS:-0}" != 1 ]]; then
+    local selftest=""
+    if [[ -z "${GLIDE_HOST_ARCHS:-}" ]]; then
+      selftest="$ROOT/mac/.build/release/glide-selftest"
+    else
+      local host_arch; host_arch="$(uname -m)"
+      if [[ " $GLIDE_HOST_ARCHS " == *" $host_arch "* && -x "$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest" ]]; then
+        selftest="$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest"
+      else
+        (cd "$ROOT/mac" && swift build -c release --build-system native >/dev/null)
+        selftest="$ROOT/mac/.build/release/glide-selftest"
+      fi
+    fi
+    say "host: selftest"
+    local log; log="$(mktemp)"
+    if "$selftest" "$ROOT/docs/test-vectors.json" > "$log" 2>&1; then
+      grep -m1 '^GLIDE_FUZZ_SEED=' "$log" || true
+      tail -1 "$log"
+      rm -f "$log"
+    else
+      # All of it: the FAIL lines and the fuzz seed that reproduces them.
+      cat "$log" >&2
+      rm -rf "$stage" "$log"
+      die "glide-selftest failed (output above)"
+    fi
+  fi
   local app="$stage/Glide Host.app" bin arch_name
   bin="$app/Contents/MacOS/glide-host"
   arch_name="$(arch_name "$bin")"
@@ -373,12 +396,38 @@ EOF
 cmd_notes() {
   mkdir -p "$OUT"
   local notes="$OUT/RELEASE_NOTES.md" body z desc
-  local notarized="${GLIDE_MAC_NOTARIZED:-0}" signed="${GLIDE_WINDOWS_SIGNED:-0}"
+  local notarized="${GLIDE_MAC_NOTARIZED:-0}" signed="${GLIDE_WINDOWS_SIGNED:-0}" mac_how
+  local pkgs_notarized="${GLIDE_MAC_PKGS_NOTARIZED:-$notarized}"
+  case "${GLIDE_MAC_SIGNATURE:-ad-hoc}" in
+    developer-id) mac_how="signed with a Developer ID" ;;
+    self-signed) mac_how="signed with the project's self-signed certificate (\"Glide Release Signing\")" ;;
+    *) mac_how="signed ad hoc" ;;
+  esac
   local blob="https://github.com/sudoBrandino/glide/blob/v$VERSION"
   # Relative links (docs/INSTALL.md) don't resolve on the release page: point them at the tag.
   body="$(changelog_section "$VERSION" | sed -E "s#\]\((docs/|[A-Z]+\.md)#]($blob/\1#g")"
   [[ -n "${body//[[:space:]]/}" ]] || die "CHANGELOG.md has no '## [$VERSION]' section"
   {
+    # A tag release gets here only under the GLIDE_ALLOW_UNSIGNED override (docs/RELEASING.md).
+    if [[ $notarized != 1 || $pkgs_notarized != 1 || $signed != 1 ]]; then
+      echo "> [!WARNING]"
+      echo "> **Unsigned/self-signed build.**"
+      if [[ $notarized != 1 ]]; then
+        echo "> The macOS downloads are $mac_how"
+        echo "> and not notarized by Apple: Gatekeeper blocks the first launch until you allow it, and"
+        echo "> MDM profiles can't target them by team ID."
+      elif [[ $pkgs_notarized != 1 ]]; then
+        echo "> The macOS installer packages (\`.pkg\`) are unsigned and not notarized by Apple:"
+        echo "> Gatekeeper warns before installing them; wait for a signed installer for MDM deployment."
+      fi
+      if [[ $signed != 1 ]]; then
+        echo "> The Windows exes and the MSI are not code-signed: SmartScreen warns before they run and"
+        echo "> the publisher shows as unknown."
+      fi
+      echo "> Check every download against \`SHA256SUMS\` and its build provenance:"
+      echo "> \`gh attestation verify <file> --repo sudoBrandino/glide\`."
+      echo
+    fi
     echo "$body"
     echo
     echo "## Downloads"
@@ -394,9 +443,9 @@ cmd_notes() {
       case "$(basename "$z")" in
         Glide-Host-*.dmg) echo "| \`$(basename "$z")\` | **Mac host, start here:** open it, drag Glide Host to Applications, open it; its setup window does the rest. $desc |" ;;
         Glide-Host-*.zip) echo "| \`$(basename "$z")\` | Mac host as a zip (install script, Homebrew), $desc$([[ $notarized == 1 ]] || echo ". Not notarized") |" ;;
-        Glide-Host-*.pkg) echo "| \`$(basename "$z")\` | Mac host installer for all users, for MDM (Jamf, Intune, Kandji): [deployment guide]($blob/docs/DEPLOYMENT.md). $desc |" ;;
+        Glide-Host-*.pkg) echo "| \`$(basename "$z")\` | Mac host installer for all users, for MDM (Jamf, Intune, Kandji): [deployment guide]($blob/docs/DEPLOYMENT.md). $desc$([[ $pkgs_notarized == 1 ]] || echo ". Unsigned, not notarized") |" ;;
         Glide-Viewer-*.zip) echo "| \`$(basename "$z")\` | Mac viewer for a Windows host (preview, [docs]($blob/docs/WINDOWS_HOST.md)), $desc |" ;;
-        Glide-Viewer-*.pkg) echo "| \`$(basename "$z")\` | Mac viewer installer, for MDM, $desc |" ;;
+        Glide-Viewer-*.pkg) echo "| \`$(basename "$z")\` | Mac viewer installer, for MDM, $desc$([[ $pkgs_notarized == 1 ]] || echo ". Unsigned, not notarized") |" ;;
       esac
     done
     echo "| \`$VIEWER_ZIP\` | Windows viewer \`glide-client.exe\`, and \`glide-host.exe\` to control this PC from a Mac (preview). Windows 10/11 x64 |"
@@ -498,7 +547,7 @@ case "${1:-all}" in
     cmd_check
     rm -rf "$OUT"
     cmd_host
-    cmd_mac_viewer
+    GLIDE_SKIP_BUILD=1 cmd_mac_viewer
     cmd_dmg
     cmd_pkg
     cmd_viewer

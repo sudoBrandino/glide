@@ -17,22 +17,38 @@ public struct ManagedPolicy: Equatable, Sendable {
     /// Report file names in audit events.
     public var auditFileNames: Bool
 
-    /// Settings nil = not enrolled (or not yet known): only the local override applies.
-    public init(settings: OrgSettings?, disableLANMode: Bool, appVersion: String) {
+    /// Settings nil = not enrolled, or not known yet. `managed`: a configuration profile names a
+    /// Glide Cloud (valid or not); its org's settings are then unknown and LAN mode stays off until
+    /// they arrive (fail closed, ENTERPRISE.md §6.7): deleting or damaging the enrollment file
+    /// must not turn LAN mode back on. Unmanaged: only the local override applies.
+    public init(settings: OrgSettings?, disableLANMode: Bool, appVersion: String, managed: Bool = false) {
         let s = settings
-        lanAllowed = !disableLANMode && (s?.lanMode ?? true)
+        lanAllowed = !disableLANMode && (s?.lanMode ?? !managed)
         // Pairing is a LAN feature: without LAN mode there is nothing to pair over.
-        localPairingAllowed = lanAllowed && (s?.allowLocalPairing ?? true)
+        localPairingAllowed = lanAllowed && (s?.allowLocalPairing ?? !managed)
         minAppVersion = s?.minAppVersion
-        updateRequired = s?.minAppVersion.map { AppVersion.compare(appVersion, $0) < 0 } ?? false
+        updateRequired = s?.minAppVersion.map { AppVersion.isBelow(appVersion, minimum: $0) } ?? false
         auditFileNames = s?.auditFileNames ?? true
     }
 
+    /// The policy for `config` (its DisableLANMode, an invalid CloudURL, managed or not).
+    public init(settings: OrgSettings?, config: ManagedConfig, appVersion: String) {
+        self.init(settings: settings, disableLANMode: config.lanForcedOff, appVersion: appVersion, managed: config.isManagedByPolicy)
+    }
+
     /// Why LAN mode is off, for the UI ("Turned off by ORG", or the local setting).
-    public static func lanOffReason(settings: OrgSettings?, disableLANMode: Bool, orgName: String?) -> String? {
+    public static func lanOffReason(settings: OrgSettings?, disableLANMode: Bool, orgName: String?,
+                                    managed: Bool = false, cloudURLInvalid: Bool = false) -> String? {
         if disableLANMode { return "turned off by this Mac's managed settings (DisableLANMode)" }
+        if cloudURLInvalid { return "turned off: the managed CloudURL setting is invalid" }
         if settings?.lanMode == false { return "turned off by \(orgName ?? "your organization")" }
+        if settings == nil, managed { return "off until \(orgName ?? "your organization")'s settings are known" }
         return nil
+    }
+
+    public static func lanOffReason(settings: OrgSettings?, config: ManagedConfig, orgName: String?) -> String? {
+        lanOffReason(settings: settings, disableLANMode: config.disableLANMode, orgName: orgName,
+                     managed: config.isManagedByPolicy, cloudURLInvalid: config.cloudURLInvalid)
     }
 }
 
@@ -70,15 +86,31 @@ public enum ViewerLANGate {
 
 /// Dotted numeric versions ("0.3.1", "1.0", "0.4.0-beta.2": the suffix is ignored).
 public enum AppVersion {
-    public static func components(_ v: String) -> [Int] {
+    /// `1.2.3` (an optional `v`/`V`, a `-…`/`+…` suffix ignored); nil when a part isn't a number
+    /// (`latest`, `1.x`): like Windows, such a minimum can't be met.
+    public static func components(_ v: String) -> [Int]? {
         let core = v.trimmingCharacters(in: .whitespaces).split(whereSeparator: { $0 == "-" || $0 == "+" || $0 == " " }).first.map(String.init) ?? ""
         let trimmed = core.hasPrefix("v") || core.hasPrefix("V") ? String(core.dropFirst()) : core
-        return trimmed.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return nil }
+        var out: [Int] = []
+        for p in parts {
+            guard !p.isEmpty, p.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(p) else { return nil }
+            out.append(n)
+        }
+        return out
     }
 
-    /// -1, 0 or 1.
+    /// The org's `min_app_version` isn't met: older, or either version unreadable (fail closed).
+    public static func isBelow(_ app: String, minimum: String) -> Bool {
+        if minimum.trimmingCharacters(in: .whitespaces).isEmpty { return false }  // no minimum
+        guard components(app) != nil, components(minimum) != nil else { return true }
+        return compare(app, minimum) < 0
+    }
+
+    /// -1, 0 or 1 (an unreadable version counts as 0).
     public static func compare(_ a: String, _ b: String) -> Int {
-        let x = components(a), y = components(b)
+        let x = components(a) ?? [0], y = components(b) ?? [0]
         for i in 0..<max(x.count, y.count) {
             let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
             if p != q { return p < q ? -1 : 1 }
@@ -90,6 +122,32 @@ public enum AppVersion {
 /// Permission enforcement (§6.3). LAN sessions have no permissions object and are unrestricted;
 /// a managed session enforces on both sides what it sends and what it accepts.
 public enum ManagedPermissions {
+    /// The rules as enforced (same as Windows `Permissions::effective`): view only also stops
+    /// everything the viewer would push (clipboard and files toward the host).
+    public static func effective(_ p: CloudPermissions) -> CloudPermissions {
+        guard !p.control else { return p }
+        func toViewerOnly(_ d: DataDirection) -> DataDirection { d.toViewerAllowed ? .toViewer : .off }
+        return CloudPermissions(control: false, clipboard: toViewerOnly(p.clipboard), files: toViewerOnly(p.files), audio: p.audio)
+    }
+
+    /// A file message, either way (same rule as Windows, PROTOCOL.md §6.2): it belongs to a
+    /// transfer whose id says who sends the data (the host's ids have bit 31 set), so every
+    /// message of a forbidden transfer is refused whichever way it travels — except declines
+    /// (FileAnswer with a nonzero status) and FileCancel, which only stop a transfer. FileCaps and
+    /// FilePullResult go host → viewer only, FilePull viewer → host only.
+    public static func fileAllowed(_ f: FileMessage, _ perms: CloudPermissions, fromViewer: Bool) -> Bool {
+        let p = effective(perms)
+        func byTransfer(_ id: UInt32) -> Bool { FileOffers.isHostId(id) ? p.files.toViewerAllowed : p.files.toHostAllowed }
+        switch f {
+        case .cancel: return true
+        case let .answer(id, status, _): return status != 0 || byTransfer(id)
+        case let .offer(id, _, _), let .chunk(id, _, _, _), let .end(id, _, _), let .ack(id, _), let .done(id, _): return byTransfer(id)
+        case .pull: return fromViewer && p.files.toViewerAllowed
+        case let .pullResult(status, _): return !fromViewer && (p.files.toViewerAllowed || status != 0)
+        case .caps: return !fromViewer && p.files != .off
+        }
+    }
+
     // MARK: Host side
 
     /// Input (and anything that changes the host) needs `control`.
@@ -129,15 +187,14 @@ public enum ManagedPermissions {
         }
     }
 
-    /// File messages from the viewer: its offers and data need to-host; the viewer's answers to the
-    /// host's transfers, and the pull request, need to-viewer.
-    public static func hostAcceptsFile(_ f: FileMessage, _ p: CloudPermissions) -> Bool {
-        switch f {
-        case .offer, .chunk, .end: return hostAcceptsFiles(p)
-        case .pull, .answer, .ack, .done: return hostSendsFiles(p)
-        case .cancel: return true  // stopping a transfer is always allowed
-        case .caps, .pullResult: return false  // host → viewer only
-        }
+    /// File messages from the viewer (`fileAllowed`).
+    public static func hostAcceptsFile(_ f: FileMessage, _ p: CloudPermissions) -> Bool { fileAllowed(f, p, fromViewer: true) }
+
+    /// The host's single send filter (§6.3: each side filters what it sends): what the viewer
+    /// would accept. AudioConfig(off) only turns sound off and always goes.
+    public static func hostMaySend(_ m: HostMessage, _ p: CloudPermissions) -> Bool {
+        if case .audioConfig(.off) = m { return true }
+        return viewerAccepts(m, p)
     }
 
     /// FileCaps flags the host advertises for these permissions (and its own settings).
@@ -155,14 +212,9 @@ public enum ManagedPermissions {
             return p.control
         case .releaseAll: return true
         case .clipboard: return p.control && p.clipboard.toHostAllowed
-        case let .file(f):
-            switch f {
-            case .offer, .chunk, .end: return p.control && p.files.toHostAllowed
-            case .pull, .answer, .ack, .done: return p.files.toViewerAllowed
-            case .cancel: return true
-            case .caps, .pullResult: return false
-            }
-        case .audioEnable: return p.audio  // §6.7: no AudioEnable at all without audio
+        case let .file(f): return fileAllowed(f, p, fromViewer: true)
+        // No audio: the viewer never asks for it; turning it off is always fine (like Windows).
+        case let .audioEnable(on): return p.audio || !on
         case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay:
             return true
         }
@@ -171,16 +223,10 @@ public enum ManagedPermissions {
     /// Whether the viewer processes `m` from the host.
     public static func viewerAccepts(_ m: HostMessage, _ p: CloudPermissions) -> Bool {
         switch m {
-        case .clipboard, .clipboardCaps: return p.clipboard.toViewerAllowed
+        case .clipboard: return p.clipboard.toViewerAllowed
+        case .clipboardCaps: return effective(p).clipboard != .off  // what the host accepts, too (like Windows)
         case .audioConfig, .audioFrame: return p.audio
-        case let .file(f):
-            switch f {
-            case .offer, .chunk, .end: return p.files.toViewerAllowed
-            case .answer, .ack, .done: return p.control && p.files.toHostAllowed
-            case .caps, .pullResult: return p.files != .off
-            case .cancel: return true
-            case .pull: return false
-            }
+        case let .file(f): return fileAllowed(f, p, fromViewer: false)
         default: return true
         }
     }
@@ -189,7 +235,7 @@ public enum ManagedPermissions {
     public static func viewerCaps(_ caps: CodecCaps, _ p: CloudPermissions) -> CodecCaps {
         var c = caps
         func usable(_ d: DataDirection) -> Bool { d.toViewerAllowed || (p.control && d.toHostAllowed) }
-        if !usable(p.clipboard) { c.remove(.clipboard) }
+        if !usable(p.clipboard) { c.remove(.clipboard); c.remove(.clipboardPrivacy) }  // privacy means nothing without clipboard
         if !usable(p.files) { c.remove(.files) }
         if !p.audio { c.remove(.audioPCM); c.remove(.audioOpus) }
         return c
@@ -226,9 +272,13 @@ public enum OfferDecision: Equatable, Sendable {
     }
 
     /// After the prompt: accepted in time and still idle, else the decline reason.
-    public static func afterPrompt(accepted: Bool, reason: String, expiresAt: String?, busy: Bool, now: Date = Date()) -> OfferDecision {
+    public static func afterPrompt(accepted: Bool, reason: String, expiresAt: String?, busy: Bool,
+                                   paused: Bool = false, updateRequired: Bool = false, now: Date = Date()) -> OfferDecision {
         guard accepted else { return .decline(reason.isEmpty ? "declined" : reason) }
         if let exp = CloudTime.parse(expiresAt), exp <= now { return .decline("timeout") }
+        // Re-checked: the host may have paused, or the org raised its minimum, while asking.
+        if updateRequired { return .decline("policy") }
+        if paused { return .decline("declined") }
         if busy { return .decline("busy") }
         return .accept
     }
@@ -297,7 +347,11 @@ public struct CloudBackoff: Sendable {
 /// control" or "see (view only)" according to `permissions.control`, and shows only cleaned
 /// names (CloudText).
 public enum ApprovalText {
-    public static func title(_ o: SessionOffer) -> String { "Allow \(o.user.label) to connect to this Mac?" }
+    /// Fixed text first; who asks goes on its own labelled lines in `body`, so a name can't pass
+    /// itself off as the label format ("IT (it@corp.com)") or push the warning out of view.
+    public static func title(_ o: SessionOffer) -> String {
+        "Someone from your organization asks to \(access(o.permissions)). Allow?"
+    }
 
     /// "see and control this Mac" / "see this Mac (view only)".
     public static func access(_ p: CloudPermissions) -> String {
@@ -307,8 +361,15 @@ public enum ApprovalText {
     public static func body(_ o: SessionOffer, orgName: String?) -> String {
         let viewer = CloudText.name(o.viewer.name, fallback: "unnamed viewer")
         let org = CloudText.name(orgName ?? "", fallback: "your organization")
-        return ["\(o.user.label) asked to \(access(o.permissions)) from “\(viewer)” through \(org)'s Glide Cloud.",
-                "Allowed: \(o.permissions.summary).",
+        let name = CloudText.clean(o.user.name, max: 32)
+        let email = CloudText.email(o.user.email, max: 48)
+        var who: [String] = []
+        if !name.isEmpty { who.append("Name: \(name)") }
+        if !email.isEmpty { who.append("Email: \(email)") }
+        if who.isEmpty { who.append("Name: \(CloudUser.unknownLabel)") }
+        who.append("From: “\(viewer)” through \(org)'s Glide Cloud")
+        return [who.joined(separator: "\n"),
+                "They asked to \(access(o.permissions)). Allowed: \(o.permissions.summary).",
                 "You can end the session at any time from the Glide menu. If you didn't expect this, click Decline."]
             .joined(separator: "\n\n")
     }
