@@ -163,8 +163,9 @@ final class PairingController: NSObject, @unchecked Sendable {
     /// Escape → Cancel while the alert is key (the Cancel button already has Return).
     private var keyMonitor: Any?
     private var expiry: DispatchWorkItem?
-    /// `glide-host --pair` clients waiting for events.
-    private var watchers: [ControlClientRef] = []
+    /// `glide-host --pair` clients waiting for events (each client once, however often it sends
+    /// `wait`).
+    private let watchers = ControlWatchers()
 
     // MARK: Window
 
@@ -399,10 +400,7 @@ final class PairingController: NSObject, @unchecked Sendable {
         catch { log("control: not available: \(error)") }
     }
 
-    private func broadcast(_ line: String) {
-        lock.lock(); watchers.removeAll { $0.isClosed }; let w = watchers; lock.unlock()
-        for c in w { c.send(line) }
-    }
+    private func broadcast(_ line: String) { watchers.broadcast(line) }
 
     private func control(_ line: String, _ c: ControlClientRef) {
         let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
@@ -412,7 +410,7 @@ final class PairingController: NSObject, @unchecked Sendable {
             openWindow(source: "glide-host --pair")
             c.send("ok open \(Int(PairingWindow.defaultDuration))")
         case "wait":
-            lock.lock(); watchers.append(c); let p = pending; lock.unlock()
+            lock.lock(); watchers.add(c); let p = pending; lock.unlock()
             if let p { c.send("code \(String(format: "%06u", p.code)) \(p.viewerFingerprint.replacingOccurrences(of: " ", with: "")) \(p.viewerName)") }
         case "code":
             c.send(answer(code: parts.count > 1 ? parts[1] : ""))
