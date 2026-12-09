@@ -98,6 +98,41 @@ final class Session: @unchecked Sendable {
     var permissions: CloudPermissions? { grant?.permissions }
     static let authTimeout: TimeInterval = 5
 
+    /// Post-auth liveness, matching the Windows host (windows/src/net.rs `STREAM_READ_TIMEOUT`,
+    /// `WRITE_TIMEOUT`): an authenticated session ends when nothing arrives from the viewer for
+    /// `readTimeout` (viewers ping every 250 ms–1 s; bytes of a record still arriving count, as a
+    /// big upload holds off the viewer's pings), or its outbound bytes make no progress for
+    /// `sendStallTimeout` (the viewer stopped reading while TCP stays up). Without this a stalled
+    /// viewer would hold the session, and in managed mode the single slot, indefinitely.
+    struct Liveness: Equatable {
+        var readTimeout: TimeInterval = 15
+        var sendStallTimeout: TimeInterval = 5
+        /// How often the watchdog looks.
+        var checkInterval: TimeInterval = 1
+
+        enum Verdict: Equatable {
+            case alive
+            case readTimedOut(TimeInterval)
+            case sendStalled(TimeInterval)
+        }
+
+        /// `sinceLastReceive`: seconds since bytes last arrived from the viewer, mid-record included
+        /// (nil: not receiving yet); `sendStall`: seconds outbound bytes have waited with no
+        /// progress (0: none in flight).
+        func verdict(sinceLastReceive: TimeInterval?, sendStall: TimeInterval) -> Verdict {
+            if let r = sinceLastReceive, r >= readTimeout { return .readTimedOut(r) }
+            if sendStall >= sendStallTimeout { return .sendStalled(sendStall) }
+            return .alive
+        }
+    }
+    /// Set before `start()`; tests shorten it.
+    var liveness = Liveness()
+    private var livenessTimer: DispatchSourceTimer?
+    /// Protocol only, as in GLIDE_HOST_TEST_MODE (no capture, input, display changes or status UI)
+    /// for this session; set before `start()` (unit tests).
+    var protocolOnly = false
+    private var testMode: Bool { hostTestMode || protocolOnly }
+
     /// Auth phase (docs/PROTOCOL.md §2.4).
     private enum Phase { case handshake, pairing, awaitHello, streaming, rejected }
     private var phase = Phase.handshake
@@ -218,7 +253,9 @@ final class Session: @unchecked Sendable {
         deadlineGen += 1
         let gen = deadlineGen
         channel.queue.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            guard let self, gen == self.deadlineGen, !self.authed, !self.ended else { return }
+            // Rejected or refused: the AuthResult is going out and `sendFinal` closes the channel by
+            // its own deadline; the failure (if any) was already charged by reject().
+            guard let self, gen == self.deadlineGen, !self.authed, !self.ended, self.phase != .rejected else { return }
             if self.phase == .pairing {
                 log("session \(self.id): pairing with \(self.peer) timed out")
                 self.reject(.timeout)
@@ -472,6 +509,7 @@ final class Session: @unchecked Sendable {
         }
         channel.close()
         statsTimer?.cancel()
+        livenessTimer?.cancel(); livenessTimer = nil
         timingEnabled = false
         updateViewerLatency(nil)
         Power.release(displayAssertion); displayAssertion = nil
@@ -491,12 +529,34 @@ final class Session: @unchecked Sendable {
         inputQueue.async { self.injector.releaseAll() }
         // Final: also cancels a capture start still in progress, and any later one (captureLoop).
         if let p { Task { await p.shutdown() } }
-        if authed && !hostTestMode { DisplayModeController.shared.sessionEnded(id: id); HostStatus.shared.sessionEnded(id: id) }
+        if authed && !testMode { DisplayModeController.shared.sessionEnded(id: id); HostStatus.shared.sessionEnded(id: id) }
         if authed, let summary = sessionLog.flush(now: ProcessInfo.processInfo.systemUptime, force: true) {
             log("session \(id): " + summary)
         }
         connectionLog("session \(id): ended")
         onEnd?(self)
+    }
+
+    /// Watches an authenticated session for a viewer that went silent or stopped reading (see
+    /// `Liveness`); ends the session (releasing its slot) when it did. Runs on the session queue.
+    private func startLivenessWatchdog() {
+        guard livenessTimer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: channel.queue)
+        let every = max(liveness.checkInterval, 0.01)
+        t.schedule(deadline: .now() + every, repeating: every, leeway: .milliseconds(Int(min(every * 100, 250))))
+        t.setEventHandler { [weak self] in
+            guard let self, !self.ended, self.phase != .rejected else { return }
+            switch self.liveness.verdict(sinceLastReceive: self.channel.secondsSinceLastReceive, sendStall: self.channel.sendStallSeconds) {
+            case .alive: return
+            case let .readTimedOut(s):
+                log("session \(self.id): nothing from “\(self.clientName)” at \(self.peer) for \(Int(s.rounded())) s; closing")
+            case let .sendStalled(s):
+                log("session \(self.id): “\(self.clientName)” at \(self.peer) stopped reading (\(self.channel.bytesInFlight / 1024) KiB unsent for \(Int(s.rounded())) s); closing")
+            }
+            self.end()
+        }
+        livenessTimer = t
+        t.resume()
     }
 
     /// Everything permission-bound (clipboard, files, audio) goes through here: a managed session's
@@ -551,10 +611,11 @@ final class Session: @unchecked Sendable {
             authed = true
             phase = .streaming
             channel.maxRecordBytes = RecordCipher.maxRecord
+            startLivenessWatchdog()
             PairingController.shared.backoff.succeeded(address)
             let name = clientName
             let logName = grant?.user.logLabel ?? name
-            if hostTestMode {
+            if testMode {
                 onAuthenticated?(self)
                 log("session \(id): TEST MODE: '\(logName)' (\(GlideHandshake.fingerprint(viewerKey ?? Data()))) authenticated (proto v\(version), caps \(caps.rawValue)); sending ServerHello only")
                 send(.serverHello(version: GlideHandshake.version, hostName: "glide-host test mode", config: VideoConfig(width: 640, height: 360, codec: .hevc, chroma: .yuv420, scale: 1)))
@@ -624,7 +685,7 @@ final class Session: @unchecked Sendable {
             }
             return
         }
-        if hostTestMode {  // never inject input or capture in test mode
+        if testMode {  // never inject input or capture in test mode
             if case let .ping(t) = msg { send(.pong(clientTimeUs: t, hostTimeUs: hostTimeMicros())) }
             return
         }

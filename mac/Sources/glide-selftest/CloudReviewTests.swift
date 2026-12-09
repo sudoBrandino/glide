@@ -330,6 +330,13 @@ func devicePollTests() {
     if case .failure = r2, n2 == 1 { check(true, "poll: a 404 stops at once") } else { check(false, "poll: 404 stops") }
     let (r3, _, _) = poll([(401, "")])
     if case let .failure(e) = r3, e.isUnauthorized { check(true, "poll: a 401 comes back as is (the device was revoked)") } else { check(false, "poll: 401 as is") }
+    // RFC 8628 codes only on HTTP 400: a 401 carrying expired_token is the HTTP error itself, and a
+    // 503 carrying authorization_pending is retried as a server error (backing off).
+    let (r5, _, n5) = poll([(401, #"{"error":{"code":"expired_token","message":"revoked"}}"#)])
+    if case let .failure(e) = r5, e.isUnauthorized, n5 == 1 { check(true, "poll: a 401 expired_token comes back as the HTTP error") }
+    else { check(false, "poll: 401 expired_token as is (\(r5))") }
+    let (r6, s6, n6) = poll([(503, #"{"error":{"code":"authorization_pending","message":""}}"#), (200, ok)])
+    check((try? r6.get())?.userToken == "gu_x" && n6 == 2 && s6 == [5, 10], "poll: a 503 authorization_pending backs off like any 5xx (\(s6))")
     let (r4, s4, n4) = poll([])
     if case .failure = r4, s4.allSatisfy({ $0 >= 5 }), s4.reduce(0, +) >= 600, n4 < 30 { check(true, "poll: retries stop at expires_in (\(n4) attempts)") }
     else { check(false, "poll: expires_in (\(s4))") }
