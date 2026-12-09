@@ -24,7 +24,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, E_UNEXPECTED, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
@@ -176,18 +176,19 @@ impl Audio {
     }
 
     pub fn on_frame(&self, seq: u32, capture_time_us: u64, data: &[u8]) {
+        let mut st = self.inner.jb.lock().unwrap();
+        if !st.accept {
+            return;
+        }
+        let frame_bytes = st.jb.channels() * size_of::<i16>();
+        let max_frames = (self.inner.params.max_frame_ms * st.jb.rate() as f64 / 1000.0).ceil() as usize;
+        if !data.len().is_multiple_of(frame_bytes) || data.len() / frame_bytes > max_frames {
+            st.jb.stats.malformed += 1;
+            return;
+        }
         thread_local!(static SAMPLES: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) });
         SAMPLES.with_borrow_mut(|samples| {
-            // Convert before taking the lock the render thread needs every period.
             decode_s16le(data, samples);
-            let mut st = self.inner.jb.lock().unwrap();
-            if !st.accept {
-                return;
-            }
-            if !data.len().is_multiple_of(2) {
-                st.jb.stats.malformed += 1;
-                return;
-            }
             st.jb.push_samples(seq, capture_time_us, samples);
         });
     }
@@ -373,6 +374,9 @@ impl Device {
             let event = Event(CreateEventW(None, false, false, None)?);
             client.SetEventHandle(event.0)?;
             let buffer_frames = client.GetBufferSize()?;
+            if buffer_frames == 0 {
+                return Err(windows::core::Error::new(E_UNEXPECTED, "WASAPI returned a zero-frame buffer"));
+            }
             let render: IAudioRenderClient = client.GetService()?;
             let (mut def, mut min) = (0i64, 0i64);
             let _ = client.GetDevicePeriod(Some(&mut def), Some(&mut min));
@@ -482,7 +486,11 @@ fn render_loop(inner: &Inner, e: &IMMDeviceEnumerator, dev: &Device, gen: u64) -
                     Ok(p) => p,
                     Err(err) => return Stop::Error(format!("GetBuffer: {err}")),
                 };
-                std::ptr::copy_nonoverlapping(buf.as_ptr(), p as *mut f32, avail * ch);
+                if p.is_null() {
+                    let _ = dev.render.ReleaseBuffer(0, 0);
+                    return Stop::Error("GetBuffer returned a null audio buffer".into());
+                }
+                std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), p, size_of_val(buf.as_slice()));
                 if let Err(err) = dev.render.ReleaseBuffer(avail as u32, 0) {
                     return Stop::Error(format!("ReleaseBuffer: {err}"));
                 }
@@ -500,7 +508,7 @@ fn render_loop(inner: &Inner, e: &IMMDeviceEnumerator, dev: &Device, gen: u64) -
             if let (true, Some(ts)) = (playing, ts) {
                 let host_to_client = inner.clock.try_lock().ok().and_then(|c| c.as_ref().and_then(|c| c.try_lock().ok().and_then(|c| c.host_to_client_us(ts))));
                 if let Some(cap) = host_to_client {
-                    let e2e = (now_us() as i64 - cap) as f64 / 1000.0 + queued_ms + dev.latency_ms;
+                    let e2e = (i128::from(now_us()) - i128::from(cap)) as f64 / 1000.0 + queued_ms + dev.latency_ms;
                     if (0.0..2000.0).contains(&e2e) {
                         e2e_ema = Some(e2e_ema.map_or(e2e, |v| v + 0.05 * (e2e - v)));
                     }

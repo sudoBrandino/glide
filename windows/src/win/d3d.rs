@@ -1,7 +1,7 @@
 //! D3D11 device creation (video support + multithread protection) and the MF DXGI device manager.
 
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -95,22 +95,29 @@ impl Gpu {
         }
     }
 
-    /// Block until all GPU work submitted so far has completed. False if it didn't within 2 s
-    /// (a hung or removed device): the caller's timing is then meaningless.
+    /// Block until all GPU work submitted so far has completed. Return false on error or timeout.
     pub fn wait_idle(&self, query: &ID3D11Query) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         unsafe {
             self.context.End(query);
-            let mut done = windows::core::BOOL(0);
+            // The generated GetData wrapper collapses S_OK and S_FALSE into Ok(()).
+            let get_data = Interface::vtable(&self.context).GetData;
+            let mut spins = 64;
             loop {
-                let _ = self.context.GetData(query, Some(&mut done as *mut _ as *mut _), 4, 0);
-                if done.as_bool() {
-                    return true;
+                match get_data(self.context.as_raw(), query.as_raw(), std::ptr::null_mut(), 0, 0) {
+                    S_OK => return true,
+                    S_FALSE => {}
+                    _ => return false,
                 }
                 if std::time::Instant::now() >= deadline {
                     return false;
                 }
-                std::hint::spin_loop();
+                if spins > 0 {
+                    spins -= 1;
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
             }
         }
     }

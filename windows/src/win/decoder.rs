@@ -4,10 +4,11 @@
 
 use super::d3d::Gpu;
 use crate::protocol::{Codec, VideoConfig};
+use crate::upload_layout::{locked_scan_len, validate_upload_layout};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use windows::core::{IUnknown, Interface, Result, GUID, PWSTR};
-use windows::Win32::Foundation::E_UNEXPECTED;
+use windows::Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -134,29 +135,51 @@ unsafe fn get_string(a: &IMFAttributes, key: &GUID) -> Option<String> {
     }
 }
 
+#[derive(Default)]
+struct Activations {
+    ptr: *mut Option<IMFActivate>,
+    len: u32,
+}
+
+impl Activations {
+    fn slots(&mut self) -> &mut [Option<IMFActivate>] {
+        if self.ptr.is_null() {
+            &mut []
+        } else {
+            // MFTEnumEx supplies len initialized slots owned by this guard.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len as usize) }
+        }
+    }
+}
+
+impl Drop for Activations {
+    fn drop(&mut self) {
+        for slot in self.slots() {
+            drop(slot.take());
+        }
+        unsafe { CoTaskMemFree(Some(self.ptr.cast())) };
+    }
+}
+
 /// Enumerate video decoder MFTs accepting `subtype`.
 pub fn enum_decoders(subtype: &GUID, flags: MFT_ENUM_FLAG) -> Result<Vec<(MftInfo, IMFActivate)>> {
     super::d3d::mf_startup()?;
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: *subtype };
-        let mut pp: *mut Option<IMFActivate> = std::ptr::null_mut();
-        let mut n = 0u32;
-        MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None, &mut pp, &mut n)?;
+        let mut activations = Activations::default();
+        MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None, &mut activations.ptr, &mut activations.len)?;
         let mut out = Vec::new();
-        if !pp.is_null() {
-            for slot in std::slice::from_raw_parts_mut(pp, n as usize) {
-                if let Some(a) = slot.take() {
-                    let attrs: IMFAttributes = a.cast()?;
-                    let info = MftInfo {
-                        name: get_string(&attrs, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_else(|| "?".into()),
-                        clsid: attrs.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).unwrap_or_default(),
-                        flags: attrs.GetUINT32(&MF_TRANSFORM_FLAGS_Attribute).unwrap_or(0),
-                        hardware_url: get_string(&attrs, &MFT_ENUM_HARDWARE_URL_Attribute),
-                    };
-                    out.push((info, a));
-                }
+        for slot in activations.slots() {
+            if let Some(a) = slot.take() {
+                let attrs: IMFAttributes = a.cast()?;
+                let info = MftInfo {
+                    name: get_string(&attrs, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_else(|| "?".into()),
+                    clsid: attrs.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).unwrap_or_default(),
+                    flags: attrs.GetUINT32(&MF_TRANSFORM_FLAGS_Attribute).unwrap_or(0),
+                    hardware_url: get_string(&attrs, &MFT_ENUM_HARDWARE_URL_Attribute),
+                };
+                out.push((info, a));
             }
-            CoTaskMemFree(Some(pp as *const c_void));
         }
         Ok(out)
     }
@@ -393,7 +416,8 @@ impl Decoder {
     }
 
     unsafe fn make_sample(&mut self, data: &[u8], keyframe: bool) -> Result<IMFSample> {
-        let len = data.len() as u32;
+        let len = u32::try_from(data.len())
+            .map_err(|_| windows::core::Error::new(E_INVALIDARG, "decoder input exceeds Media Foundation's buffer size limit"))?;
         let reuse = self
             .in_sample
             .as_ref()
@@ -429,7 +453,12 @@ impl Decoder {
             (s, buf)
         };
         let mut p: *mut u8 = std::ptr::null_mut();
-        buf.Lock(&mut p, None, None)?;
+        let mut max_len = 0;
+        buf.Lock(&mut p, Some(&mut max_len), None)?;
+        if p.is_null() || max_len < len {
+            let _ = buf.Unlock();
+            return Err(windows::core::Error::new(E_UNEXPECTED, "decoder input buffer is null or too short"));
+        }
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         buf.Unlock()?;
         buf.SetCurrentLength(len)?;
@@ -482,6 +511,9 @@ impl Decoder {
     }
 
     fn ensure_frame(&mut self, fmt: OutFormat, w: u32, h: u32) -> Result<()> {
+        if w < 2 || h < 2 {
+            return Err(windows::core::Error::new(MF_E_INVALIDMEDIATYPE, "decoder output is smaller than 2×2"));
+        }
         let ok = matches!(&self.frame, Some(f) if f.fmt == fmt && f.w == w && f.h == h);
         if !ok {
             self.frame = Some(create_frame_tex(&self.gpu_device, fmt, w, h)?);
@@ -509,10 +541,16 @@ impl Decoder {
         if let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() {
             let mut p: *mut c_void = std::ptr::null_mut();
             dxgi.GetResource(&ID3D11Texture2D::IID, &mut p)?;
+            if p.is_null() {
+                return Err(windows::core::Error::new(E_UNEXPECTED, "decoder returned a null DXGI texture"));
+            }
             let src = ID3D11Texture2D::from_raw(p);
             let idx = dxgi.GetSubresourceIndex()?;
             let mut sd = D3D11_TEXTURE2D_DESC::default();
             src.GetDesc(&mut sd);
+            if sd.Format != fmt.dxgi() {
+                return Err(windows::core::Error::new(MF_E_INVALIDMEDIATYPE, "decoder texture format differs from its negotiated output"));
+            }
             let w = self.display.0.min(sd.Width) & !1;
             let h = self.display.1.min(sd.Height) & !1;
             self.ensure_frame(fmt, w, h)?;
@@ -551,6 +589,9 @@ impl Decoder {
             self.staging = t;
         }
         let staging = self.staging.as_ref().unwrap();
+        let size = (w as usize, h as usize);
+        let bytes_per_px = fmt.bytes_per_px() as usize;
+        let planar = fmt.planar();
         // Source layout: IMF2DBuffer2 gives the pitch and the locked length; else the contiguous
         // 1D view, tightly packed at out_size.
         let (src, pitch, len, locked2d) = if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
@@ -558,54 +599,50 @@ impl Decoder {
             let mut start: *mut u8 = std::ptr::null_mut();
             let (mut pitch, mut blen) = (0i32, 0u32);
             b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut blen)?;
-            // Bytes from scan line 0 to the end of the buffer (scan line 0 isn't always first).
-            let avail = (start as usize + blen as usize).saturating_sub(scan0 as usize);
-            (scan0 as *const u8, pitch as isize, avail, Some(b2))
+            let len = locked_scan_len(start as usize, blen as usize, scan0 as usize);
+            // Refuse bottom-up (negative pitch) layouts.
+            (scan0, usize::try_from(pitch).ok(), len, Some(b2))
         } else {
             let mut p: *mut u8 = std::ptr::null_mut();
-            let mut cur = 0u32;
-            buffer.Lock(&mut p, None, Some(&mut cur))?;
-            (p as *const u8, (ow * fmt.bytes_per_px()) as isize, cur as usize, None)
+            let (mut max, mut cur) = (0u32, 0u32);
+            buffer.Lock(&mut p, Some(&mut max), Some(&mut cur))?;
+            (p, (ow as usize).checked_mul(bytes_per_px), (cur <= max).then_some(cur as usize), None)
         };
-        let row = (w * fmt.bytes_per_px()) as usize;
-        let unlock = || match &locked2d {
-            Some(b2) => b2.Unlock2D(),
-            None => buffer.Unlock(),
-        };
-        // The decoder's buffer must hold every row we copy; bottom-up (negative pitch) layouts
-        // aren't something these decoders produce, so refuse them rather than walk backwards.
-        let Some(pitch) = usize::try_from(pitch).ok().filter(|&p| p >= row) else {
-            let _ = unlock();
-            return Err(windows::core::Error::new(E_UNEXPECTED, format!("decoder output: unusable pitch {pitch} for {row}-byte rows")));
-        };
-        let span = |base: usize, rows: usize| if rows == 0 { 0 } else { base + (rows - 1) * pitch + row };
-        let mut needed = span(0, h as usize);
-        if fmt.planar() {
-            needed = needed.max(span(pitch * oh as usize, (h / 2) as usize));
-        }
-        if needed > len {
-            let _ = unlock();
-            return Err(windows::core::Error::new(E_UNEXPECTED, format!("decoder output: buffer holds {len} bytes, frame needs {needed}")));
-        }
-        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        let map_r = self.gpu_context.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut m));
-        if map_r.is_ok() {
-            let dst = m.pData as *mut u8;
+        let upload = (|| {
+            let invalid_source = || windows::core::Error::new(E_UNEXPECTED, "invalid layout for the locked decoder output");
+            let (pitch, len) = pitch.zip(len).ok_or_else(invalid_source)?;
+            let src_layout = validate_upload_layout(size, oh as usize, bytes_per_px, pitch, len, planar)
+                .filter(|_| !src.is_null())
+                .ok_or_else(invalid_source)?;
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.gpu_context.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut m))?;
+            let dst = m.pData.cast::<u8>();
             let dp = m.RowPitch as usize;
-            for y in 0..h as usize {
-                std::ptr::copy_nonoverlapping(src.add(y * pitch), dst.add(y * dp), row);
-            }
-            if fmt.planar() {
-                let src_uv = src.add(pitch * oh as usize);
-                let dst_uv = dst.add(dp * h as usize);
-                for y in 0..(h / 2) as usize {
-                    std::ptr::copy_nonoverlapping(src_uv.add(y * pitch), dst_uv.add(y * dp), row);
+            // A mapped texture has a row pitch, but D3D11 need not report its byte length.
+            let dst_layout = validate_upload_layout(size, size.1, bytes_per_px, dp, usize::MAX, planar)
+                .filter(|_| !dst.is_null());
+            if let Some(layout) = &dst_layout {
+                let row = src_layout.row_bytes;
+                for y in 0..size.1 {
+                    std::ptr::copy_nonoverlapping(src.add(y * pitch), dst.add(y * dp), row);
+                }
+                if planar {
+                    let src_uv = src.add(src_layout.uv_offset);
+                    let dst_uv = dst.add(layout.uv_offset);
+                    for y in 0..size.1 / 2 {
+                        std::ptr::copy_nonoverlapping(src_uv.add(y * pitch), dst_uv.add(y * dp), row);
+                    }
                 }
             }
             self.gpu_context.Unmap(staging, 0);
-        }
-        unlock()?;
-        map_r?;
+            dst_layout.ok_or_else(|| windows::core::Error::new(E_UNEXPECTED, "invalid layout for the mapped decoder texture"))
+        })();
+        let unlocked = match &locked2d {
+            Some(b2) => b2.Unlock2D(),
+            None => buffer.Unlock(),
+        };
+        upload?;
+        unlocked?;
         self.gpu_context.CopyResource(&self.frame.as_ref().unwrap().tex, staging);
         Ok(())
     }
