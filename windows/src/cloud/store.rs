@@ -10,13 +10,14 @@ use super::api::{Settings, User};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const HOST_FILE: &str = "cloud-host.dpapi";
 pub const VIEWER_FILE: &str = "cloud-viewer.dpapi";
 /// DPAPI extra entropy for enrollment files.
 pub const ENTROPY: &[u8] = b"glide cloud enrollment v1";
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct Enrollment {
     pub cloud_url: String,
@@ -64,6 +65,9 @@ impl Enrollment {
     }
 
     pub fn clear_user(&mut self) {
+        if let Some(t) = self.user_token.as_mut() {
+            t.zeroize();
+        }
         self.user_token = None;
         self.user_token_expires = None;
         self.user = None;
@@ -72,6 +76,42 @@ impl Enrollment {
     /// The device token looks like one (`gd_` + 43 base64url characters, §6.1).
     pub fn plausible(&self) -> bool {
         !self.revoked && !self.device_id.is_empty() && self.device_token.starts_with("gd_") && self.device_token.len() >= 10
+    }
+}
+
+impl std::fmt::Debug for Enrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let device_token = if self.device_token.is_empty() { "<empty>" } else { "<redacted>" };
+        let user_token = match self.user_token.as_deref() {
+            None => None,
+            Some("") => Some("<empty>"),
+            Some(_) => Some("<redacted>"),
+        };
+        f.debug_struct("Enrollment")
+            .field("cloud_url", &self.cloud_url)
+            .field("org_id", &self.org_id)
+            .field("device_id", &self.device_id)
+            .field("device_token", &device_token)
+            .field("enrolled_at", &self.enrolled_at)
+            .field("user_token", &user_token)
+            .field("user_token_expires", &self.user_token_expires)
+            .field("org_name", &self.org_name)
+            .field("user", &self.user)
+            .field("settings", &self.settings)
+            .field("device_name", &self.device_name)
+            .field("tags", &self.tags)
+            .field("revoked", &self.revoked)
+            .finish()
+    }
+}
+
+impl Zeroize for Enrollment {
+    fn zeroize(&mut self) {
+        self.device_token.zeroize();
+        if let Some(t) = self.user_token.as_mut() {
+            t.zeroize();
+        }
+        self.user_token = None;
     }
 }
 
@@ -95,7 +135,7 @@ impl std::fmt::Display for LoadError {
 /// Encrypts the file at rest (DPAPI on Windows; identity in tests).
 pub trait Seal: Send + Sync {
     fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String>;
-    fn open(&self, blob: &[u8]) -> Result<Vec<u8>, String>;
+    fn open(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String>;
 }
 
 /// DPAPI, current user (Windows).
@@ -107,7 +147,7 @@ impl Seal for Dpapi {
     fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
         crate::win::dpapi::protect(plain, ENTROPY, "Glide Cloud enrollment")
     }
-    fn open(&self, blob: &[u8]) -> Result<Vec<u8>, String> {
+    fn open(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
         crate::win::dpapi::unprotect(blob, ENTROPY)
     }
 }
@@ -119,8 +159,8 @@ impl Seal for Plain {
     fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
         Ok(plain.to_vec())
     }
-    fn open(&self, blob: &[u8]) -> Result<Vec<u8>, String> {
-        Ok(blob.to_vec())
+    fn open(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        Ok(Zeroizing::new(blob.to_vec()))
     }
 }
 
@@ -138,8 +178,6 @@ pub fn platform_seal() -> Arc<dyn Seal> {
 
 /// Serializes enrollment saves and deletes within the process (see `Store::save`).
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Makes each save's temporary file name unique.
-static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone)]
 pub struct Store {
@@ -166,7 +204,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(LoadError::Unreadable(format!("cannot read {}: {e}", self.path.display()))),
         };
-        let plain = self.seal.open(&blob).map_err(|e| LoadError::Damaged(format!("cannot decrypt {}: {e}", self.path.display())))?;
+        let plain: Zeroizing<Vec<u8>> = self.seal.open(&blob).map_err(|e| LoadError::Damaged(format!("cannot decrypt {}: {e}", self.path.display())))?;
         let e: Enrollment = serde_json::from_slice(&plain).map_err(|e| LoadError::Damaged(format!("{} is damaged: {e}", self.path.display())))?;
         Ok(Some(e))
     }
@@ -185,7 +223,8 @@ impl Store {
     /// file as it is. Ok(false) when nothing was stored or nothing changed.
     pub fn update(&self, change: impl FnOnce(&mut Enrollment) -> bool) -> Result<bool, String> {
         let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(mut e) = self.load()? else { return Ok(false) };
+        let Some(e) = self.load()? else { return Ok(false) };
+        let mut e = Zeroizing::new(e);
         if !change(&mut e) {
             return Ok(false);
         }
@@ -194,48 +233,55 @@ impl Store {
     }
 
     fn save_locked(&self, e: &Enrollment) -> Result<(), String> {
-        let plain = serde_json::to_vec(e).map_err(|e| e.to_string())?;
+        let plain = Zeroizing::new(serde_json::to_vec(e).map_err(|e| e.to_string())?);
         let blob = self.seal.seal(&plain)?;
+        drop(plain);
         if let Some(d) = self.path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
         }
-        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = self.path.with_extension(format!("{}.{n}.tmp", std::process::id()));
-        if let Err(e) = write_private(&tmp, &blob) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("cannot write {}: {e}", tmp.display()));
-        }
-        std::fs::rename(&tmp, &self.path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("cannot replace {}: {e}", self.path.display())
-        })
+        write_private(&self.path, &blob)
     }
 
     /// Revoked (§6.7): replace the enrollment with `Enrollment::revoked_record`. The credentials
     /// must go even if that record can't be written, so the file is then deleted.
     pub fn mark_revoked(&self, cloud_url: &str, settings: Option<Settings>, org_name: &str) -> Result<(), String> {
-        self.save(&Enrollment::revoked_record(cloud_url, settings, org_name)).or_else(|e| {
-            self.wipe()?;
+        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.save_locked(&Enrollment::revoked_record(cloud_url, settings, org_name)).or_else(|e| {
+            self.wipe_locked()?;
             Err(format!("{e} (the enrollment was deleted instead)"))
         })
     }
 
     /// The revocation record for `cloud_url`, if this device was revoked there.
     pub fn revoked_for(&self, cloud_url: &str) -> Option<Enrollment> {
-        self.load().ok().flatten().filter(|e| e.revoked && e.cloud_url == cloud_url)
+        let e = self.load().ok().flatten()?;
+        if e.revoked && e.cloud_url == cloud_url {
+            Some(e)
+        } else {
+            drop(Zeroizing::new(e));
+            None
+        }
     }
 
     /// The managed CloudURL was removed: a revocation record stops applying, so it is deleted
     /// (a live enrollment is kept). Errors are ignored.
     pub fn forget_revoked(&self) {
-        if self.load().ok().flatten().is_some_and(|e| e.revoked) {
-            let _ = self.wipe();
+        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        if let Ok(Some(e)) = self.load() {
+            let e = Zeroizing::new(e);
+            if e.revoked {
+                let _ = self.wipe_locked();
+            }
         }
     }
 
     /// Delete the enrollment (re-enrolling elsewhere).
     pub fn wipe(&self) -> Result<(), String> {
         let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.wipe_locked()
+    }
+
+    fn wipe_locked(&self) -> Result<(), String> {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -244,18 +290,92 @@ impl Store {
     }
 }
 
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+fn unique_tmp_path(path: &Path) -> std::io::Result<PathBuf> {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|e| std::io::Error::other(format!("CSPRNG failed: {e}")))?;
+    Ok(path.with_extension(format!("{}.tmp", crate::util::hex(&nonce))))
+}
+
+#[cfg(windows)]
+fn is_transient_rename_error(e: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
+}
+
+#[cfg(not(windows))]
+fn is_transient_rename_error(_e: &std::io::Error) -> bool {
+    false
+}
+
+fn retry_rename_with(
+    mut op: impl FnMut() -> std::io::Result<()>,
+    is_transient: impl Fn(&std::io::Error) -> bool,
+    delay: std::time::Duration,
+) -> std::io::Result<()> {
+    const MAX_RETRIES: usize = 5;
+    for _ in 0..MAX_RETRIES {
+        match op() {
+            Err(e) if is_transient(&e) => {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            res => return res,
+        }
+    }
+    op()
+}
+
+fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_private_with(path, data, unique_tmp_path, |from, to| {
+        retry_rename_with(|| std::fs::rename(from, to), is_transient_rename_error, std::time::Duration::from_millis(30))
+    })
+}
+
+fn write_private_with(
+    path: &Path,
+    data: &[u8],
+    mut make_tmp: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-        f.write_all(data)
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, data)
+
+    let (tmp, mut f) = {
+        let mut attempts = 0u32;
+        loop {
+            let candidate = make_tmp(path).map_err(|e| format!("cannot choose temp file for {}: {e}", path.display()))?;
+            match opts.open(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => {
+                    attempts += 1;
+                }
+                Err(e) => return Err(format!("cannot create {}: {e}", candidate.display())),
+            }
+        }
+    };
+
+    let write_res = f.write_all(data).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
     }
+
+    if let Err(e) = rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot replace {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -275,8 +395,8 @@ mod tests {
         fn seal(&self, p: &[u8]) -> Result<Vec<u8>, String> {
             Ok(p.iter().map(|b| b ^ 0x5a).collect())
         }
-        fn open(&self, b: &[u8]) -> Result<Vec<u8>, String> {
-            Ok(b.iter().map(|b| b ^ 0x5a).collect())
+        fn open(&self, b: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+            Ok(Zeroizing::new(b.iter().map(|b| b ^ 0x5a).collect()))
         }
     }
 
@@ -414,5 +534,210 @@ mod tests {
         assert_eq!(e.live_user_token(0), None, "no expiry known: not trusted");
         e.clear_user();
         assert!(e.user_token.is_none());
+    }
+
+    #[test]
+    fn debug_redacts_tokens_and_zeroize_clears_them() {
+        let mut e = Enrollment {
+            cloud_url: "https://c.example.com".into(),
+            org_id: "org_1".into(),
+            device_id: "dev_1".into(),
+            device_token: "gd_super_secret_device_token_0123456789012345".into(),
+            enrolled_at: "2026-11-25T10:00:00Z".into(),
+            user_token: Some("gu_super_secret_user_token_9876543210987654".into()),
+            user_token_expires: Some("2026-11-25T22:00:00Z".into()),
+            org_name: "Acme".into(),
+            ..Default::default()
+        };
+        let compact = format!("{e:?}");
+        let pretty = format!("{e:#?}");
+        for rendered in [&compact, &pretty] {
+            assert!(!rendered.contains("gd_super_secret_device_token"), "device_token leaked: {rendered}");
+            assert!(!rendered.contains("gu_super_secret_user_token"), "user_token leaked: {rendered}");
+            assert!(rendered.contains("<redacted>"), "expected redaction marker: {rendered}");
+            assert!(rendered.contains("org_1") && rendered.contains("dev_1"), "non-secret fields preserved: {rendered}");
+        }
+        e.zeroize();
+        assert!(e.device_token.is_empty());
+        assert!(e.user_token.is_none());
+        let after = format!("{e:?}");
+        assert!(after.contains("<empty>"), "empty token marker expected: {after}");
+    }
+
+    #[test]
+    fn clear_user_wipes_user_token_and_metadata() {
+        let mut e = Enrollment {
+            device_id: "dev_1".into(),
+            device_token: "gd_keep_this_device_token_012345678901234567".into(),
+            user_token: Some("gu_secret_user_token_to_clear".into()),
+            user_token_expires: Some("2026-11-25T22:00:00Z".into()),
+            user: Some(User { id: "u1".into(), email: "ada@example.com".into(), name: "Ada".into(), groups: None }),
+            ..Default::default()
+        };
+        e.clear_user();
+        assert!(e.user_token.is_none());
+        assert!(e.user_token_expires.is_none());
+        assert!(e.user.is_none());
+        assert_eq!(e.device_token, "gd_keep_this_device_token_012345678901234567");
+    }
+
+    #[test]
+    fn forget_revoked_does_not_clobber_concurrent_save() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct HookSeal {
+            armed: AtomicBool,
+            entered: std::sync::Mutex<Option<mpsc::Sender<()>>>,
+        }
+        impl Seal for HookSeal {
+            fn seal(&self, p: &[u8]) -> Result<Vec<u8>, String> {
+                Xor.seal(p)
+            }
+            fn open(&self, b: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    // Hold inside load() long enough for a racing save() to overtake if
+                    // forget_revoked() failed to hold WRITE_LOCK across load + wipe.
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                Xor.open(b)
+            }
+        }
+
+        let dir = temp_dir("forget-race");
+        let (tx, rx) = mpsc::channel();
+        let seal = Arc::new(HookSeal { armed: AtomicBool::new(false), entered: std::sync::Mutex::new(Some(tx)) });
+        let s = Store::new(&dir, HOST_FILE, seal.clone());
+
+        s.mark_revoked("https://c.example.com", None, "Acme").unwrap();
+        let live = Enrollment {
+            cloud_url: "https://c.example.com".into(),
+            org_id: "org_1".into(),
+            device_id: "dev_fresh".into(),
+            device_token: "gd_0123456789012345678901234567890123456789012".into(),
+            ..Default::default()
+        };
+
+        seal.armed.store(true, Ordering::SeqCst);
+        let s1 = s.clone();
+        let t_forget = std::thread::spawn(move || s1.forget_revoked());
+
+        rx.recv_timeout(Duration::from_secs(2)).expect("forget_revoked entered load()");
+        let s2 = s.clone();
+        let live2 = live.clone();
+        let t_save = std::thread::spawn(move || s2.save(&live2).unwrap());
+
+        t_forget.join().unwrap();
+        t_save.join().unwrap();
+        assert_eq!(s.load().unwrap(), Some(live.clone()), "fresh live enrollment must survive concurrent forget_revoked");
+
+        // Additional rapid concurrent stress rounds.
+        for _ in 0..25 {
+            s.mark_revoked("https://c.example.com", None, "Acme").unwrap();
+            let (a, b, live_b) = (s.clone(), s.clone(), live.clone());
+            let tf = std::thread::spawn(move || a.forget_revoked());
+            let ts = std::thread::spawn(move || b.save(&live_b).unwrap());
+            tf.join().unwrap();
+            ts.join().unwrap();
+            // Whether forget_revoked ran before save (file has live) or after save (file still has live),
+            // a live enrollment must always remain stored.
+            assert_eq!(s.load().unwrap(), Some(live.clone()));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_private_unique_temp_files_cleanup_and_retry() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = temp_dir("write-private");
+        let target = dir.join(HOST_FILE);
+
+        // 1. CSPRNG temp names are unique and not predictable `{pid}.{seq}.tmp`.
+        let mut names = HashSet::new();
+        let predictable = target.with_extension(format!("{}.0.tmp", std::process::id()));
+        for _ in 0..16 {
+            let p = unique_tmp_path(&target).unwrap();
+            assert_ne!(p, predictable);
+            assert!(p.extension().is_some_and(|x| x == "tmp"));
+            assert!(names.insert(p), "temp filename collision");
+        }
+
+        // 2. `create_new(true)` never clobbers an existing file on name collision, and retries.
+        let existing = dir.join("colliding.tmp");
+        std::fs::write(&existing, b"keep-me").unwrap();
+        let mut first = true;
+        write_private_with(
+            &target,
+            b"payload",
+            |p| {
+                if first {
+                    first = false;
+                    Ok(existing.clone())
+                } else {
+                    unique_tmp_path(p)
+                }
+            },
+            |from, to| std::fs::rename(from, to),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me", "pre-existing file not clobbered");
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+        let _ = std::fs::remove_file(&existing);
+
+        // 3. Temp file is cleaned up when rename fails.
+        let err = write_private_with(&target, b"new-payload", unique_tmp_path, |_, _| Err(std::io::Error::other("injected rename failure")));
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload", "original file preserved on failed rename");
+        let leftovers = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "tmp")).count();
+        assert_eq!(leftovers, 0, "temp file removed after failed rename");
+
+        // 4. Bounded retry retries transient rename errors and stops on permanent errors or cap.
+        let calls = AtomicUsize::new(0);
+        retry_rename_with(
+            || {
+                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            },
+            |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let perm_calls = AtomicUsize::new(0);
+        let perm_err = retry_rename_with(
+            || {
+                perm_calls.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other("permanent"))
+            },
+            |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+            Duration::ZERO,
+        );
+        assert!(perm_err.is_err());
+        assert_eq!(perm_calls.load(Ordering::SeqCst), 1, "non-transient error is not retried");
+
+        let cap_calls = AtomicUsize::new(0);
+        let cap_err = retry_rename_with(
+            || {
+                cap_calls.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            },
+            |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+            Duration::ZERO,
+        );
+        assert!(cap_err.is_err());
+        assert_eq!(cap_calls.load(Ordering::SeqCst), 6, "bounded to 1 initial attempt + 5 retries");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

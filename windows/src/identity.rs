@@ -69,7 +69,7 @@ fn seal(secret: &[u8; 32]) -> Result<Vec<u8>, String> {
     crate::win::dpapi::protect(secret, crate::win::dpapi::IDENTITY_ENTROPY, "Glide viewer identity")
 }
 #[cfg(windows)]
-fn unseal(blob: &[u8]) -> Result<Vec<u8>, String> {
+fn unseal(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     crate::win::dpapi::unprotect(blob, crate::win::dpapi::IDENTITY_ENTROPY)
 }
 #[cfg(not(windows))]
@@ -77,12 +77,12 @@ fn seal(secret: &[u8; 32]) -> Result<Vec<u8>, String> {
     Ok((crate::util::hex(secret) + "\n").into_bytes())
 }
 #[cfg(not(windows))]
-fn unseal(blob: &[u8]) -> Result<Vec<u8>, String> {
+fn unseal(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     let s = std::str::from_utf8(blob).map_err(|e| e.to_string())?.trim();
     if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("not a 64-hex-digit key".into());
     }
-    Ok(crate::util::unhex(s))
+    Ok(Zeroizing::new(crate::util::unhex(s)))
 }
 
 /// Publish only a fully written private file. If two processes start together the loser
@@ -141,7 +141,7 @@ pub fn load_or_create(dir: Option<&Path>) -> Result<(Identity, Loaded), String> 
     let path = identity_path(dir);
     let load = |blob: Vec<u8>| -> Result<Identity, String> {
         let blob = Zeroizing::new(blob);
-        let raw = Zeroizing::new(unseal(&blob).map_err(|e| format!("cannot read {}: {e}", path.display()))?);
+        let raw = unseal(&blob).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         Identity::from_slice(&raw).ok_or_else(|| format!("{}: wrong key length", path.display()))
     };
     match std::fs::read(&path) {
