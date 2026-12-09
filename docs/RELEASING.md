@@ -119,9 +119,12 @@ Production tag releases require both Developer ID identities and notarization. D
 Until the Developer ID and Azure accounts exist, a tag release can only go out under an explicit
 override: the **repository variable** (not a secret, and not an environment variable, so the
 signing jobs read it on every run) `GLIDE_ALLOW_UNSIGNED`, under **Settings → Secrets and
-variables → Actions → Variables**. The first release, 0.5.0, is expected to use
-`GLIDE_ALLOW_UNSIGNED=windows`: Developer ID signed and notarized on the Mac once the Apple
-enrollment completes, unsigned on Windows until Azure Artifact Signing is set up.
+variables → Actions → Variables**. The first release, 0.5.0, used
+`GLIDE_ALLOW_UNSIGNED=mac,windows`: the Mac apps signed with the self-signed "Glide Release
+Signing" certificate (`MACOS_SELF_SIGN_P12`) and not notarized while the Apple Developer ID
+enrollment is pending, and the Windows files unsigned until Azure Artifact Signing is set up.
+Drop `mac` from the value once the Developer ID secrets are in place, and `windows` once the Azure
+ones are.
 
 | Value | Effect on a tag release with that platform's secrets missing |
 |---|---|
@@ -149,7 +152,7 @@ Risks, which is why it is opt-in per platform rather than a silent fallback:
   GLIDE_ALLOW_UNSIGNED`), and remove each platform from it as soon as its secrets are in place.
 
 ```sh
-gh variable set GLIDE_ALLOW_UNSIGNED --body windows       # before pushing the tag
+gh variable set GLIDE_ALLOW_UNSIGNED --body mac,windows   # before pushing the tag
 gh variable delete GLIDE_ALLOW_UNSIGNED                   # after the draft release is built
 ```
 

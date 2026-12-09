@@ -1,0 +1,8 @@
+name: Glide CodeQL config
+
+# Test-only code that CodeQL's security queries misread as production code.
+# windows/src/fuzz_tests.rs is a #[cfg(test)] module (see windows/src/lib.rs) whose fixed
+# salts and keys make the fuzz cases deterministic; they never reach a release build, but
+# rust/hard-coded-cryptographic-value flags each one.
+paths-ignore:
+  - windows/src/fuzz_tests.rs
