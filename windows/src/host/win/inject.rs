@@ -8,11 +8,12 @@
 //! (rate-limited) and the session continues. A release that wasn't injected stays held and pending
 //! (`input::Held`) and is retried with the next input event and when capture recovers
 //! (`retry_releases`). Releases still pending when the session ends are logged and handed to a
-//! host-level thread that retries them every second for up to 10 minutes (the UAC prompt or lock
-//! screen may still be up); the next session takes over whatever is left. Only after that are
-//! they given up, with a log line naming them.
+//! host-level thread that retries them every second for up to 10 minutes after their session
+//! ended (each release has its own deadline: `input::Leftover`; the UAC prompt or lock screen may
+//! still be up); the next session takes over whatever is left. Only after that are they given up,
+//! with a log line naming them.
 
-use crate::host::input::{describe, hid_to_key, to_absolute, to_pixel, Held, KeyCode, PxRect, Release, WheelAccumulator};
+use crate::host::input::{describe, hid_to_key, to_absolute, to_pixel, Held, KeyCode, Leftover, PxRect, Release, WheelAccumulator};
 use crate::host::log;
 use crate::host::stream::InputEvent;
 use crate::protocol::{MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT};
@@ -40,7 +41,7 @@ pub struct Injector {
 const RETRY_EVERY: Duration = Duration::from_millis(250);
 
 /// Releases still pending when a session ended (see the module doc).
-static LEFTOVER: Mutex<Vec<Release>> = Mutex::new(Vec::new());
+static LEFTOVER: Mutex<Leftover> = Mutex::new(Leftover::new());
 /// The host-level retry thread is running.
 static RETRYING: AtomicBool = AtomicBool::new(false);
 const LEFTOVER_RETRY_EVERY: Duration = Duration::from_secs(1);
@@ -53,7 +54,7 @@ fn release_input(r: Release) -> Option<INPUT> {
     }
 }
 
-fn leftover() -> std::sync::MutexGuard<'static, Vec<Release>> {
+fn leftover() -> std::sync::MutexGuard<'static, Leftover> {
     LEFTOVER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -63,29 +64,32 @@ fn retry_leftover() {
         return;
     }
     let spawned = std::thread::Builder::new().name("glide-input-release".into()).spawn(|| {
-        let until = Instant::now() + LEFTOVER_RETRY_FOR;
         loop {
             std::thread::sleep(LEFTOVER_RETRY_EVERY);
-            let mut l = leftover();
-            if l.is_empty() {
+            // Not holding LEFTOVER across SendInput: sessions starting or ending don't wait on it.
+            // (A session that takes them over meanwhile may repeat a release; an extra up is harmless.)
+            let batch = leftover().pending();
+            if batch.is_empty() {
                 break; // a new session took them over
             }
-            l.retain(|&r| release_input(r).is_some());
-            let inputs: Vec<INPUT> = l.iter().filter_map(|&r| release_input(r)).collect();
-            let n = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
-            let n = n.min(l.len());
-            let done: Vec<Release> = l.drain(..n).collect();
-            if l.is_empty() {
-                log(&format!("input: released {} left over from the last session", describe(&done)));
-                break;
+            let (tried, inputs): (Vec<Release>, Vec<INPUT>) = batch.iter().filter_map(|&r| release_input(r).map(|i| (r, i))).unzip();
+            let n = if inputs.is_empty() { 0 } else { (unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) }) as usize };
+            let injected = &tried[..n.min(tried.len())];
+            // Done: injected, or nothing to inject for it.
+            let done: Vec<Release> = batch.iter().copied().filter(|r| injected.contains(r) || !tried.contains(r)).collect();
+            let mut l = leftover();
+            let expired = l.settle(&done, Instant::now());
+            if !injected.is_empty() {
+                log(&format!("input: released {} left over from an ended session", describe(injected)));
             }
-            if Instant::now() >= until {
+            if !expired.is_empty() {
                 log(&format!(
                     "input: gave up releasing {} after {} min; they may still be held on this PC",
-                    describe(&l),
+                    describe(&expired),
                     LEFTOVER_RETRY_FOR.as_secs() / 60
                 ));
-                l.clear();
+            }
+            if l.is_empty() {
                 break;
             }
         }
@@ -97,7 +101,7 @@ fn retry_leftover() {
     });
     if spawned.is_err() {
         RETRYING.store(false, Ordering::SeqCst);
-        log(&format!("input: can't retry releasing {}; they may still be held on this PC", describe(&leftover())));
+        log(&format!("input: can't retry releasing {}; they may still be held on this PC", describe(&leftover().pending())));
     }
 }
 
@@ -149,7 +153,7 @@ impl Injector {
     pub fn new(output: PxRect) -> Injector {
         // Releases a previous session couldn't inject: this session retries them.
         let mut held = Held::default();
-        let adopted = std::mem::take(&mut *leftover());
+        let adopted = leftover().take();
         if !adopted.is_empty() {
             log(&format!("input: taking over releases left from the last session ({})", describe(&adopted)));
             held.adopt(&adopted);
@@ -276,23 +280,22 @@ impl Injector {
         }
         self.release(&all);
     }
+
+    /// The session is over: releases everything and hands what SendInput still refuses to the
+    /// host-level retry (and forgets it here, so a later call or Drop doesn't hand it over twice).
+    pub fn finish(&mut self) {
+        self.release_all();
+        let p = self.held.take_pending();
+        if !p.is_empty() {
+            log(&format!("input: {} still held on this PC after the session (the secure desktop or an elevated window has the input); retrying in the background", describe(&p)));
+            leftover().add(&p, Instant::now(), LEFTOVER_RETRY_FOR);
+            retry_leftover();
+        }
+    }
 }
 
 impl Drop for Injector {
-    /// Releases everything; what SendInput still refuses goes to the host-level retry.
     fn drop(&mut self) {
-        self.release_all();
-        let p = self.held.pending();
-        if !p.is_empty() {
-            log(&format!("input: {} still held on this PC after the session (the secure desktop or an elevated window has the input); retrying in the background", describe(&p)));
-            let mut l = leftover();
-            for r in p {
-                if !l.contains(&r) {
-                    l.push(r);
-                }
-            }
-            drop(l);
-            retry_leftover();
-        }
+        self.finish();
     }
 }

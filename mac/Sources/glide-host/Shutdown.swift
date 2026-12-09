@@ -4,6 +4,9 @@ import Foundation
 /// Restart, Cmd-Q / logout / shutdown (`applicationShouldTerminate`), SIGTERM / SIGINT / SIGHUP /
 /// SIGQUIT (launchd, install.sh, the pkg and Homebrew stop the host with SIGTERM), the instance
 /// `quit` / `handoff` commands, relaunching, and finishing an install that moved this host:
+/// 0. let go of every key and mouse button sessions hold (at most `inputReleaseTimeout`; from the
+///    calling thread, before the hop to the main thread, so a caller on an input queue can't wait
+///    on itself), so nothing stays pressed on this Mac after the host is gone,
 /// 1. remove the control socket (a new copy can start right away),
 /// 2. give the displays back (virtual display removed, monitor modes restored; waits up to 1.5 s
 ///    for the monitor to settle), unless in test mode,
@@ -14,23 +17,31 @@ import Foundation
 /// progress (menu, Cmd-Q, signals) check `Instance.installing` before calling.
 enum HostShutdown {
     static let backstop: TimeInterval = 10
+    static let inputReleaseTimeout: TimeInterval = 0.5
 
     struct Steps {
         var armBackstop: () -> Void
         var unlinkSocket: () -> Void
         var restoreDisplays: (String) -> Void
         var endManaged: () -> Void
+        var releaseInput: () -> Void = {}
     }
 
     static let real = Steps(
         armBackstop: { DispatchQueue.global().asyncAfter(deadline: .now() + backstop) { _exit(0) } },
         unlinkSocket: { unlink(PairingController.socketPath) },
         restoreDisplays: { restoreDisplaysBeforeExit(reason: $0) },
-        endManaged: { ManagedHost.shared.prepareToExit() })
+        endManaged: { ManagedHost.shared.prepareToExit() },
+        releaseInput: {
+            if !InputInjector.releaseEverywhere(timeout: inputReleaseTimeout) {
+                log("exit: releasing held input timed out after \(inputReleaseTimeout) s")
+            }
+        })
 
     private static let lock = NSLock()
     private static var stepsValue = real
     private static var backstopArmed = false
+    private static var inputReleased = false
     /// Tests swap these (never the real socket / displays / cloud); the installer role (no
     /// socket, displays or cloud of its own) keeps only the backstop.
     static var steps: Steps {
@@ -47,6 +58,7 @@ enum HostShutdown {
     /// `main.sync` never runs (a wedged main queue) still exits.
     static func prepare(reason: String) {
         armBackstopOnce()
+        releaseInputOnce()
         guard Thread.isMainThread else { DispatchQueue.main.sync { prepare(reason: reason) }; return }
         guard !done else { return }
         done = true
@@ -73,6 +85,12 @@ enum HostShutdown {
     private static func armBackstopOnce() {
         lock.lock(); let first = !backstopArmed; backstopArmed = true; let arm = stepsValue.armBackstop; lock.unlock()
         if first { arm() }
+    }
+
+    /// Releases held input once per process, from the calling thread.
+    private static func releaseInputOnce() {
+        lock.lock(); let first = !inputReleased; inputReleased = true; let release = stepsValue.releaseInput; lock.unlock()
+        if first { release() }
     }
 
     /// Graceful signals (SIGTERM from launchd, install.sh, the pkg, Homebrew; SIGINT, SIGHUP,
@@ -113,7 +131,7 @@ enum HostShutdown {
     private static var signalSources: [DispatchSourceSignal] = []
 
     /// Tests only.
-    static func reset() { done = false; deferredSignal = nil; lock.lock(); backstopArmed = false; lock.unlock() }
+    static func reset() { done = false; deferredSignal = nil; lock.lock(); backstopArmed = false; inputReleased = false; lock.unlock() }
 }
 
 /// `HostShutdown.prepare`, then exit.

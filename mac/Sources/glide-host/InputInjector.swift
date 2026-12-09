@@ -29,6 +29,16 @@ final class InputInjector {
     /// GLIDE_KEYBOARD_TYPE=ansi|iso|jis: present injected keys as that keyboard type instead of
     /// the Mac's current one (decides the ISO key swap, see HIDKeymap).
     private var iso: Bool?
+    /// Set by the final `releaseAll` (session ended, host quitting): later input is ignored, so
+    /// nothing can be pressed again after everything was let go.
+    private var closed = false
+
+    /// Every live injector (weak), so shutdown can release what each session holds.
+    private static let liveLock = NSLock()
+    private static let live = NSHashTable<InputInjector>.weakObjects()
+    /// Marks each injector's `queue` with that injector, so `releaseEverywhere` can tell when it
+    /// runs on one (and must release that one inline rather than wait for its own queue).
+    private static let queueKey = DispatchSpecificKey<ObjectIdentifier>()
 
     init() {
         source?.localEventsSuppressionInterval = 0
@@ -43,6 +53,23 @@ final class InputInjector {
         let env = ProcessInfo.processInfo.environment
         if let v = env["GLIDE_SCROLL_LINES"].flatMap(Double.init), v > 0, v <= 50 { scroller.linesPerNotch = v }
         if let v = env["GLIDE_SCROLL_PIXELS"].flatMap(Double.init), v > 0, v <= 1000 { scroller.pixelsPerNotch = v }
+        queue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
+        Self.liveLock.withLock { Self.live.add(self) }
+    }
+
+    /// Host shutdown: runs the final `releaseAll` on every live injector, each on its own queue,
+    /// waiting at most `timeout` in all. Never deadlocks: an injector whose queue is the calling
+    /// one is released inline, and the wait is bounded. Returns false if some didn't finish.
+    static func releaseEverywhere(timeout: TimeInterval) -> Bool {
+        let all = liveLock.withLock { live.allObjects }
+        let current = DispatchQueue.getSpecific(key: queueKey)
+        let group = DispatchGroup()
+        for injector in all {
+            if current == ObjectIdentifier(injector) { injector.releaseAll(final: true); continue }
+            group.enter()
+            injector.queue.async { injector.releaseAll(final: true); group.leave() }
+        }
+        return group.wait(timeout: .now() + timeout) == .success
     }
 
     func setViewerKeyboardType(_ type: UInt32?) {
@@ -87,6 +114,7 @@ final class InputInjector {
     // MARK: Mouse
 
     func mouseMove(x: Float, y: Float) {
+        guard !closed else { return }
         let p = PointerMapping.point(x: x, y: y, in: bounds)
         let from = currentPos
         movePointer(to: p, dx: Double(p.x - from.x), dy: Double(p.y - from.y))
@@ -95,6 +123,7 @@ final class InputInjector {
     /// §3.6 relative motion (pointer-lock mode): the pointer moves by the raw counts (clamped to the
     /// display) while the event's delta carries the full motion, so games keep turning at the edge.
     func mouseDelta(dx: Int16, dy: Int16) {
+        guard !closed else { return }
         let p = PointerMapping.offset(currentPos, dx: CGFloat(dx), dy: CGFloat(dy), in: bounds)
         movePointer(to: p, dx: Double(dx), dy: Double(dy))
     }
@@ -124,6 +153,7 @@ final class InputInjector {
     }
 
     func mouseButton(_ button: UInt8, down: Bool) {
+        guard !closed else { return }
         let cgButton: CGMouseButton
         let type: CGEventType
         switch button {
@@ -150,11 +180,13 @@ final class InputInjector {
 
     /// Legacy MouseWheel (0x12): the source is inferred from the deltas.
     func wheel(dx: Float, dy: Float) {
+        guard !closed else { return }
         scroll(precise: scroller.inferPrecise(dx: dx, dy: dy), dx: dx, dy: dy)
     }
 
     /// §3.6 Scroll.
     func scroll(precise: Bool, dx: Float, dy: Float) {
+        guard !closed else { return }
         for o in scroller.scroll(precise: precise, dx: dx, dy: dy, now: ProcessInfo.processInfo.systemUptime) { postScroll(o) }
         if scroller.inGesture { armScrollTimer() }
     }
@@ -231,6 +263,7 @@ final class InputInjector {
     }
 
     func key(usage: UInt16, down: Bool) {
+        guard !closed else { return }
         if let sys = HIDKeymap.systemKey(forKeyboardUsage: usage) { systemKey(sys, down: down); return }
         guard let code = HIDKeymap.macKeyCode(forUsage: usage, iso: isISO) else { return }
         // A down for a key that's already held is the viewer's autorepeat. The Mac doesn't repeat
@@ -260,6 +293,7 @@ final class InputInjector {
 
     /// §3.6 KeyExtra.
     func keyExtra(_ k: KeyExtra) {
+        guard !closed else { return }
         switch k {
         case let .lockState(l):
             locksFromViewer = true
@@ -288,11 +322,26 @@ final class InputInjector {
         ev?.cgEvent?.post(tap: .cghidEventTap)
     }
 
-    func releaseAll() {
+    /// The order `releaseAll` lets go of held keys: ordinary keys first (their key-ups still carry
+    /// the modifiers they were pressed with), then modifiers; each group by key code.
+    static func releaseOrder(_ keys: Set<UInt16>) -> [UInt16] {
+        keys.sorted { a, b in
+            let (ma, mb) = (HIDKeymap.modifier(forMacKeyCode: a) != nil, HIDKeymap.modifier(forMacKeyCode: b) != nil)
+            return ma != mb ? mb : a < b
+        }
+    }
+
+    /// Lets go of every held button, media key and key (ReleaseAll). `final` (the session ended or
+    /// the host is quitting) also turns injected Caps Lock off, so the Mac isn't left typing
+    /// capitals, and ignores any later input.
+    func releaseAll(final: Bool = false) {
         endScrollGesture()
-        for b in heldButtons { mouseButton(b, down: false) }
-        for k in heldSystemKeys { if let s = HIDKeymap.SystemKey(rawValue: k) { systemKey(s, down: false) } }
-        for k in heldKeys {
+        for b in heldButtons.sorted() { mouseButton(b, down: false) }
+        for k in heldSystemKeys.sorted() { if let s = HIDKeymap.SystemKey(rawValue: k) { systemKey(s, down: false) } }
+        // Before the key-ups, so a held Caps Lock key's flagsChanged doesn't post it on again.
+        let capsOff = final && capsOn
+        if capsOff { capsOn = false }
+        for k in Self.releaseOrder(heldKeys) {
             heldKeys.remove(k)
             recomputeFlags()
             let e = CGEvent(keyboardEventSource: source, virtualKey: k, keyDown: false)
@@ -302,5 +351,7 @@ final class InputInjector {
         }
         heldKeys.removeAll()
         recomputeFlags()
+        if capsOff { postFlagsChanged(0x39) }  // kVK_CapsLock, with Caps Lock clear
+        if final { closed = true }
     }
 }
