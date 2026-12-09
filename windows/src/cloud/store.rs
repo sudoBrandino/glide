@@ -17,6 +17,29 @@ pub const VIEWER_FILE: &str = "cloud-viewer.dpapi";
 /// DPAPI extra entropy for enrollment files.
 pub const ENTROPY: &[u8] = b"glide cloud enrollment v1";
 
+/// Serializes `e` into a buffer allocated once at its exact size and wiped on drop. A plain
+/// `serde_json::to_vec` grows by reallocation, and each freed earlier buffer would keep an
+/// un-zeroized JSON prefix (with the device token) in the heap. A first pass into a counting
+/// writer (which keeps no bytes) gives the length; the output is deterministic, so the second
+/// pass never exceeds it.
+fn serialize_zeroizing<T: Serialize>(e: &T) -> Result<Zeroizing<Vec<u8>>, String> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Count(0);
+    serde_json::to_writer(&mut n, e).map_err(|e| e.to_string())?;
+    let mut out = Zeroizing::new(Vec::with_capacity(n.0));
+    serde_json::to_writer(&mut *out, e).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct Enrollment {
@@ -233,7 +256,7 @@ impl Store {
     }
 
     fn save_locked(&self, e: &Enrollment) -> Result<(), String> {
-        let plain = Zeroizing::new(serde_json::to_vec(e).map_err(|e| e.to_string())?);
+        let plain = serialize_zeroizing(e)?;
         let blob = self.seal.seal(&plain)?;
         drop(plain);
         if let Some(d) = self.path.parent() {
@@ -534,6 +557,19 @@ mod tests {
         assert_eq!(e.live_user_token(0), None, "no expiry known: not trusted");
         e.clear_user();
         assert!(e.user_token.is_none());
+    }
+
+    #[test]
+    fn serialize_zeroizing_is_exact_size_and_matches_to_vec() {
+        let e = Enrollment {
+            cloud_url: "https://c.example.com".into(),
+            device_token: "gd_".to_string() + &"x".repeat(5000),
+            user_token: Some("gu_é\"quoted\"".into()),
+            ..Default::default()
+        };
+        let out = serialize_zeroizing(&e).unwrap();
+        assert_eq!(*out, serde_json::to_vec(&e).unwrap());
+        assert_eq!(out.capacity(), out.len(), "allocated once at the exact size: no reallocation");
     }
 
     #[test]

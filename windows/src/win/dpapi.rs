@@ -18,8 +18,9 @@ fn blob(b: &[u8], label: &str) -> Result<CRYPT_INTEGER_BLOB, String> {
 }
 
 /// Unwind-safe owner of a DPAPI output `CRYPT_INTEGER_BLOB` (`LocalAlloc`-backed).
-/// On drop (including panic unwinds such as OOM during `to_vec()`), volatile-zeroizes the
-/// buffer when non-null and non-empty before releasing it with `LocalFree`.
+/// On drop (including panic unwinds, e.g. a panic between the DPAPI call and the copy), volatile-
+/// zeroizes the buffer when non-null and non-empty before releasing it with `LocalFree`. Allocation
+/// failure in `to_vec()` is not covered: it aborts the process rather than unwinding.
 struct DpapiBlob(CRYPT_INTEGER_BLOB);
 
 impl DpapiBlob {

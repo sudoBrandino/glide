@@ -374,8 +374,17 @@ impl User {
 
 // ------------------------------------------------------------------ device API (§6.2)
 
-/// `POST /v1/enroll` (no bearer).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// What a secret field shows in `Debug` output (never the value; empty is told apart).
+pub(crate) fn redacted(secret: &str) -> &'static str {
+    if secret.is_empty() {
+        "<empty>"
+    } else {
+        "<redacted>"
+    }
+}
+
+/// `POST /v1/enroll` (no bearer). `Debug` redacts the enrollment token.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct EnrollRequest {
     pub enrollment_token: String,
     /// "host" | "viewer"
@@ -391,7 +400,23 @@ pub struct EnrollRequest {
     pub tags: Option<Vec<String>>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+impl std::fmt::Debug for EnrollRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollRequest")
+            .field("enrollment_token", &redacted(&self.enrollment_token))
+            .field("kind", &self.kind)
+            .field("public_key", &self.public_key)
+            .field("name", &self.name)
+            .field("platform", &self.platform)
+            .field("os_version", &self.os_version)
+            .field("app_version", &self.app_version)
+            .field("tags", &self.tags)
+            .finish()
+    }
+}
+
+/// `Debug` redacts the device token.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct EnrollResponse {
     pub device_id: String,
     pub device_token: String,
@@ -400,6 +425,17 @@ pub struct EnrollResponse {
     /// Applied over what is known (nothing, for a first enrollment): see `SettingsUpdate`.
     #[serde(default)]
     pub settings: SettingsUpdate,
+}
+
+impl std::fmt::Debug for EnrollResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollResponse")
+            .field("device_id", &self.device_id)
+            .field("device_token", &redacted(&self.device_token))
+            .field("org", &self.org)
+            .field("settings", &self.settings)
+            .finish()
+    }
 }
 
 /// `GET /v1/device`. Its `settings` are not read: the hub's `hello` and `settings` frames are the
@@ -478,12 +514,23 @@ pub struct DeviceTokenRequest {
     pub device_code: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// `Debug` redacts the user token.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct DeviceTokenResponse {
     pub user_token: String,
     pub expires_in: u64,
     #[serde(default)]
     pub user: User,
+}
+
+impl std::fmt::Debug for DeviceTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceTokenResponse")
+            .field("user_token", &redacted(&self.user_token))
+            .field("expires_in", &self.expires_in)
+            .field("user", &self.user)
+            .finish()
+    }
 }
 
 /// `GET /v1/me`.
@@ -754,6 +801,44 @@ pub mod audit_type {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn debug_redacts_tokens() {
+        const ENROLL: &str = "enroll-secret-9f3a";
+        const DEVICE: &str = "device-secret-77b1";
+        const USER: &str = "user-secret-c2d4";
+        let renders: Vec<String> = vec![
+            {
+                let v = EnrollRequest {
+                    enrollment_token: ENROLL.into(),
+                    kind: "viewer".into(),
+                    public_key: "ab".repeat(32),
+                    name: "pc".into(),
+                    platform: "windows".into(),
+                    os_version: "11".into(),
+                    app_version: "1.0".into(),
+                    tags: Some(vec!["t".into()]),
+                };
+                format!("{v:?}|{v:#?}")
+            },
+            {
+                let v = EnrollResponse { device_id: "dev_1".into(), device_token: DEVICE.into(), org: Org::default(), settings: SettingsUpdate::default() };
+                format!("{v:?}|{v:#?}")
+            },
+            {
+                let v = DeviceTokenResponse { user_token: USER.into(), expires_in: 60, user: User::default() };
+                format!("{v:?}|{v:#?}")
+            },
+        ];
+        for r in &renders {
+            for secret in [ENROLL, DEVICE, USER] {
+                assert!(!r.contains(secret), "{secret} leaked in {r}");
+            }
+            assert!(r.contains("<redacted>"), "expected redaction marker: {r}");
+        }
+        // Non-secret fields stay visible.
+        assert!(renders[0].contains("viewer") && renders[1].contains("dev_1") && renders[2].contains("60"));
+    }
 
     fn rt<T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug>(text: &str) -> T {
         let v: T = serde_json::from_str(text).expect("parses");
