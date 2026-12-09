@@ -204,7 +204,8 @@ import Testing
         HostShutdown.steps = .init(armBackstop: { rec.calls.append("backstop") },
                                    unlinkSocket: { rec.calls.append("socket") },
                                    restoreDisplays: { rec.calls.append("displays \($0)") },
-                                   endManaged: { rec.calls.append("managed") })
+                                   endManaged: { rec.calls.append("managed") },
+                                   releaseInput: { rec.calls.append("input") })
         HostShutdown.testMode = testMode
         HostShutdown.reset()
         defer { (HostShutdown.steps, HostShutdown.testMode) = saved; HostShutdown.reset() }
@@ -216,15 +217,37 @@ import Testing
             HostShutdown.prepare(reason: "SIGTERM")
             // A second exit path (e.g. Quit until next login, then launchd's SIGTERM) adds nothing.
             HostShutdown.prepare(reason: "quit")
-            #expect(rec.calls == ["backstop", "socket", "displays SIGTERM", "managed"])
+            #expect(rec.calls == ["backstop", "input", "socket", "displays SIGTERM", "managed"])
         }
     }
 
     @Test func testModeOnlyRemovesTheSocket() {
         withRecorder(testMode: true) { rec in
             HostShutdown.prepare(reason: "SIGINT")
-            #expect(rec.calls == ["backstop", "socket"])
+            #expect(rec.calls == ["backstop", "input", "socket"])
         }
+    }
+}
+
+// MARK: Releasing held input (InputInjector.swift)
+
+@Suite struct InputReleaseTests {
+    @Test func ordinaryKeysAreReleasedBeforeModifiers() {
+        // a 0x00, Cmd 0x37, Shift 0x38, Caps Lock 0x39, Right Option 0x3D, Return 0x24, F 0x03
+        let held: Set<UInt16> = [0x37, 0x00, 0x39, 0x3D, 0x24, 0x38, 0x03]
+        #expect(InputInjector.releaseOrder(held) == [0x00, 0x03, 0x24, 0x37, 0x38, 0x39, 0x3D])
+        #expect(InputInjector.releaseOrder([]) == [])
+        #expect(InputInjector.releaseOrder([0x3B]) == [0x3B])
+    }
+
+    /// Shutdown called from an input queue releases that injector inline instead of waiting on
+    /// its own queue. A fresh injector holds nothing, so this posts no events.
+    @Test func releaseEverywhereFromAnInputQueueDoesNotDeadlock() {
+        let injector = InputInjector()
+        let start = Date()
+        let finished = injector.queue.sync { InputInjector.releaseEverywhere(timeout: 2) }
+        #expect(finished)
+        #expect(Date().timeIntervalSince(start) < 1.5)
     }
 }
 

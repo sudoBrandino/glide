@@ -36,6 +36,16 @@ changed for them, not how. Delete empty subsections when the release is cut.
   text overlays safely. A resize that loses the render target no longer adds a frame-latency wait
   to each attempt to present a frame.
 
+### Fixed
+
+- Keys and mouse buttons held from a viewer are no longer left pressed on the Mac when the host
+  quits, restarts, updates or hands off to another copy: the host lets go of them (and turns off
+  Caps Lock it turned on) before it exits and when a session ends. Ordinary keys are released
+  before modifiers.
+- Windows host: releases the PC refused while a UAC prompt or the lock screen was up keep being
+  retried for their full 10 minutes when a second session ends during the retry, and are handed to
+  the retry in every case. A capture output reported with no size no longer stops input.
+
 ## [0.5.0] - 2026-12-07
 
 Tailscale-first connections, managed mode for organizations (preview), installers for IT

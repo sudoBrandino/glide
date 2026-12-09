@@ -5,6 +5,7 @@
 
 use crate::hid::{scancode_to_hid, EXT, HID_NUMLOCK, HID_PAUSE, HID_PRINTSCREEN};
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 /// Windows wheel units per notch.
 pub const WHEEL_DELTA: f32 = 120.0;
@@ -147,11 +148,75 @@ impl Held {
             }
         }
     }
+    /// Removes the pending releases (held, but their release refused) and returns them, buttons
+    /// first: another owner (the host-level retry) takes them over.
+    pub fn take_pending(&mut self) -> Vec<Release> {
+        let p = self.pending();
+        for &b in &self.pending_buttons {
+            self.buttons.remove(&b);
+        }
+        for &k in &self.pending_keys {
+            self.keys.remove(&k);
+        }
+        self.pending_buttons.clear();
+        self.pending_keys.clear();
+        p
+    }
     pub fn has_pending(&self) -> bool {
         !self.pending_keys.is_empty() || !self.pending_buttons.is_empty()
     }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
+    }
+}
+
+/// Releases still pending after their session ended, retried by a host-level thread. Each entry
+/// has its own deadline, so releases a later session hands over get their full retry time even
+/// when an earlier session's are about to be given up.
+#[derive(Debug, Default)]
+pub struct Leftover {
+    entries: Vec<(Release, Instant)>,
+}
+
+impl Leftover {
+    pub const fn new() -> Leftover {
+        Leftover { entries: Vec::new() }
+    }
+    /// Hands over `releases`, each retried until `now + keep`; one already queued keeps the later
+    /// deadline.
+    pub fn add(&mut self, releases: &[Release], now: Instant, keep: Duration) {
+        let until = now + keep;
+        for &r in releases {
+            match self.entries.iter_mut().find(|(e, _)| *e == r) {
+                Some((_, t)) => *t = (*t).max(until),
+                None => self.entries.push((r, until)),
+            }
+        }
+    }
+    /// Everything queued, oldest first (to try now).
+    pub fn pending(&self) -> Vec<Release> {
+        self.entries.iter().map(|&(r, _)| r).collect()
+    }
+    /// A new session takes them all over.
+    pub fn take(&mut self) -> Vec<Release> {
+        std::mem::take(&mut self.entries).into_iter().map(|(r, _)| r).collect()
+    }
+    /// After an attempt: forgets `done` (injected, or nothing to inject), then gives up on what is
+    /// past its deadline and returns those.
+    pub fn settle(&mut self, done: &[Release], now: Instant) -> Vec<Release> {
+        self.entries.retain(|(r, _)| !done.contains(r));
+        let mut expired = Vec::new();
+        self.entries.retain(|&(r, t)| {
+            let keep = now < t;
+            if !keep {
+                expired.push(r);
+            }
+            keep
+        });
+        expired
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 
@@ -209,7 +274,8 @@ impl PxRect {
 pub fn to_pixel(x: f32, y: f32, out: PxRect) -> (i32, i32) {
     let px = out.left as f64 + (x.clamp(0.0, 1.0) as f64) * out.width() as f64;
     let py = out.top as f64 + (y.clamp(0.0, 1.0) as f64) * out.height() as f64;
-    ((px.floor() as i32).clamp(out.left, out.right - 1), (py.floor() as i32).clamp(out.top, out.bottom - 1))
+    // max(): an empty (or inverted) rectangle maps everything to its corner instead of panicking.
+    ((px.floor() as i32).clamp(out.left, (out.right - 1).max(out.left)), (py.floor() as i32).clamp(out.top, (out.bottom - 1).max(out.top)))
 }
 
 /// SendInput absolute coordinates (0..=65535 over the virtual desktop, with
@@ -341,6 +407,68 @@ mod tests {
         h.released(Release::Key(0xE1), true);
         assert!(h.is_empty() && !h.has_pending());
         assert_eq!(describe(&[Release::Button(7)]), "button 7");
+    }
+
+    #[test]
+    fn take_pending_hands_over_only_refused_releases() {
+        let mut h = Held::default();
+        h.key(0xE0, true);
+        h.key(0x04, true);
+        h.button(1, true);
+        h.released(Release::Key(0xE0), false);
+        h.released(Release::Button(1), false);
+        assert_eq!(h.take_pending(), vec![Release::Button(1), Release::Key(0xE0)]);
+        assert!(!h.has_pending());
+        assert_eq!(h.all(), vec![Release::Key(0x04)], "keys whose release wasn't tried stay held");
+        assert!(h.take_pending().is_empty());
+    }
+
+    #[test]
+    fn leftover_entries_expire_on_their_own_deadline() {
+        let keep = Duration::from_secs(600);
+        let t0 = Instant::now();
+        let mut l = Leftover::default();
+        l.add(&[Release::Key(0xE0), Release::Button(0)], t0, keep);
+        // A second session ends just before the first one's releases run out.
+        let t1 = t0 + Duration::from_secs(599);
+        l.add(&[Release::Key(0xE1)], t1, keep);
+        assert_eq!(l.pending(), vec![Release::Key(0xE0), Release::Button(0), Release::Key(0xE1)]);
+        assert!(l.settle(&[], t1).is_empty());
+        // The left button got through; the first session's key runs out, the second's doesn't.
+        let expired = l.settle(&[Release::Button(0)], t0 + keep + Duration::from_secs(1));
+        assert_eq!(expired, vec![Release::Key(0xE0)]);
+        assert_eq!(l.pending(), vec![Release::Key(0xE1)]);
+        assert!(l.settle(&[], t1 + keep - Duration::from_millis(1)).is_empty());
+        assert_eq!(l.settle(&[], t1 + keep), vec![Release::Key(0xE1)]);
+        assert!(l.is_empty());
+    }
+
+    #[test]
+    fn leftover_handed_over_again_gets_the_later_deadline() {
+        let keep = Duration::from_secs(600);
+        let t0 = Instant::now();
+        let mut l = Leftover::default();
+        l.add(&[Release::Key(0xE0)], t0, keep);
+        l.add(&[Release::Key(0xE0)], t0 + Duration::from_secs(300), keep);
+        assert_eq!(l.pending(), vec![Release::Key(0xE0)], "no duplicate");
+        assert!(l.settle(&[], t0 + keep).is_empty());
+        // An older deadline never shortens it.
+        l.add(&[Release::Key(0xE0)], t0, keep);
+        assert!(l.settle(&[], t0 + keep + Duration::from_secs(299)).is_empty());
+        assert_eq!(l.settle(&[], t0 + keep + Duration::from_secs(300)), vec![Release::Key(0xE0)]);
+        // A new session takes everything over.
+        l.add(&[Release::Button(0), Release::Key(0x04)], t0, keep);
+        assert_eq!(l.take(), vec![Release::Button(0), Release::Key(0x04)]);
+        assert!(l.is_empty());
+    }
+
+    #[test]
+    fn to_pixel_survives_an_empty_output() {
+        let empty = PxRect { left: 10, top: 20, right: 10, bottom: 20 };
+        assert_eq!(to_pixel(0.5, 0.5, empty), (10, 20));
+        let inverted = PxRect { left: 10, top: 20, right: 5, bottom: 0 };
+        assert_eq!(to_pixel(1.0, 1.0, inverted), (10, 20));
+        assert_eq!(to_pixel(f32::NAN, 0.0, inverted), (10, 20));
     }
 
     #[test]

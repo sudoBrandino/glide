@@ -252,11 +252,12 @@ pub fn run(a: Authed, opts: &SessionOpts, authorized: &dyn Fn() -> bool, stop: A
     v.out.finish();
     let _ = receiver.join();
     let _ = cursor_thread.join();
-    // The receiver is joined, so this is the last reference: the Injector's Drop releases what
-    // the viewer held and hands what SendInput refuses to the host-level retry.
+    // The receiver is joined, so this is normally the last reference: `finish` (also the
+    // Injector's Drop) releases what the viewer held and hands what SendInput refuses to the
+    // host-level retry.
     match Arc::try_unwrap(injector) {
         Ok(m) => drop(m),
-        Err(shared) => shared.lock().unwrap_or_else(|e| e.into_inner()).release_all(),
+        Err(shared) => shared.lock().unwrap_or_else(|e| e.into_inner()).finish(),
     }
     log(&format!("session {id}: ended ({} frames sent)", v.frame_id));
 }
@@ -291,7 +292,7 @@ fn receive(
             }
         };
         match dispatch_permitted(&pt, perms.as_ref()) {
-            Ok(Action::Input(ev)) => injector.lock().unwrap().handle(&ev),
+            Ok(Action::Input(ev)) => injector.lock().unwrap_or_else(|e| e.into_inner()).handle(&ev),
             Ok(Action::Pong { client_time_us }) => {
                 let _ = tx.send_plaintext(&HostMsg::Pong { client_time_us, host_time_us: now_us() }.encode());
             }
@@ -422,7 +423,7 @@ impl Video {
                         p.out.rect.top
                     ));
                     {
-                        let mut inj = injector.lock().unwrap();
+                        let mut inj = injector.lock().unwrap_or_else(|e| e.into_inner());
                         inj.output = p.out.rect;
                         // Back from the secure desktop (or a mode change): input works again.
                         inj.retry_releases();

@@ -526,7 +526,7 @@ final class Session: @unchecked Sendable {
         clip?.stop()
         f?.stop()
         HostStatus.shared.clearFileProgress(sessionId: id)
-        inputQueue.async { self.injector.releaseAll() }
+        inputQueue.async { self.injector.releaseAll(final: true) }
         // Final: also cancels a capture start still in progress, and any later one (captureLoop).
         if let p { Task { await p.shutdown() } }
         if authed && !testMode { DisplayModeController.shared.sessionEnded(id: id); HostStatus.shared.sessionEnded(id: id) }
