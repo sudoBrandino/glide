@@ -34,7 +34,9 @@ use super::hr;
 use crate::host::log;
 use crate::host::video::{extract_parameter_sets, has_parameter_sets, is_keyframe, normalize_annexb, prepare_access_unit_cow};
 use crate::protocol::Codec;
-use std::collections::VecDeque;
+#[path = "encoder_state.rs"]
+mod state;
+use state::{contains_picture, nv12_layout, InFlight, InFlightQueue};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,16 +70,6 @@ pub struct EncodedFrame {
     pub capture_us: u64,
     /// The caller's keyframe-request generation when that input was submitted.
     pub request_gen: u64,
-}
-
-/// An input handed to the encoder whose output hasn't come out yet.
-struct InFlight {
-    pts: i64,
-    capture_us: u64,
-    request_gen: u64,
-    submitted: Instant,
-    /// The previous picture again, submitted only to push earlier inputs out.
-    filler: bool,
 }
 
 /// What the event thread reports.
@@ -301,7 +293,8 @@ pub struct Encoder {
     bad_keyframes: u32,
     /// A keyframe a viewer can start from came out; output before it is dropped.
     started: bool,
-    in_flight: VecDeque<InFlight>,
+    in_flight: InFlightQueue,
+    output_sample: Option<(u32, u32, IMFSample)>,
     /// Async MFTs: when `reserve` started waiting for METransformNeedInput with nothing in flight.
     input_wait: Option<Instant>,
     /// Capture time of the latest real (non-filler) input.
@@ -366,7 +359,7 @@ impl Encoder {
             // Only hardware encoders read the D3D11 textures directly. Software ones get a
             // system-memory copy made in `encode`, so a sample they hold on to never references
             // an NV12 texture the converter is about to overwrite.
-            let d3d = c.hardware;
+            let d3d = c.hardware && is_async;
             if d3d {
                 mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dev.manager.as_raw() as usize)?;
             }
@@ -446,7 +439,8 @@ impl Encoder {
                 inband_params: None,
                 bad_keyframes: 0,
                 started: false,
-                in_flight: VecDeque::new(),
+                in_flight: InFlightQueue::default(),
+                output_sample: None,
                 input_wait: None,
                 last_input_us: 0,
                 last_capture_us: 0,
@@ -525,33 +519,34 @@ impl Encoder {
         }
         let staging = self.staging.as_ref().unwrap();
         self.context.CopyResource(staging, tex);
-        let size = w * h * 3 / 2;
-        let buf = MFCreateMemoryBuffer(size as u32)?;
-        let mut dst: *mut u8 = std::ptr::null_mut();
-        buf.Lock(&mut dst, None, None)?;
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        let r = self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m));
-        if r.is_ok() {
-            let src = m.pData as *const u8;
+        self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+        let result = (|| {
             let pitch = m.RowPitch as usize;
-            for y in 0..h {
-                std::ptr::copy_nonoverlapping(src.add(y * pitch), dst.add(y * w), w);
+            let (rows, size) = nv12_layout(w, h, pitch)
+                .filter(|_| !m.pData.is_null())
+                .ok_or_else(|| windows::core::Error::new(E_FAIL, "invalid mapped NV12 surface"))?;
+            let buf = MFCreateMemoryBuffer(size)?;
+            let mut dst: *mut u8 = std::ptr::null_mut();
+            buf.Lock(&mut dst, None, None)?;
+            if dst.is_null() {
+                let _ = buf.Unlock();
+                return Err(windows::core::Error::new(E_FAIL, "null NV12 destination buffer"));
             }
-            let (suv, duv) = (src.add(pitch * h), dst.add(w * h));
-            for y in 0..h / 2 {
-                std::ptr::copy_nonoverlapping(suv.add(y * pitch), duv.add(y * w), w);
+            for y in 0..rows {
+                std::ptr::copy_nonoverlapping(m.pData.cast::<u8>().add(y * pitch), dst.add(y * w), w);
             }
-            self.context.Unmap(staging, 0);
-        }
-        buf.Unlock()?;
-        r?;
-        buf.SetCurrentLength(size as u32)?;
-        Ok(buf)
+            buf.Unlock()?;
+            buf.SetCurrentLength(size)?;
+            Ok(buf)
+        })();
+        self.context.Unmap(staging, 0);
+        result
     }
 
     /// Inputs handed to the encoder whose output hasn't come out yet.
     pub fn in_flight(&self) -> usize {
-        self.in_flight.len()
+        self.in_flight.pending().count()
     }
 
     /// Waits up to `timeout` until fewer than `max` inputs are in flight (so the caller may
@@ -565,13 +560,18 @@ impl Encoder {
                 return Ok(true); // synchronous: every input is done with when `encode` returns
             }
             let until = Instant::now() + timeout;
-            while self.in_flight.len() >= max || self.need_input == 0 {
+            while self.in_flight.span() >= max || self.need_input == 0 {
+                // Even a filler is a stall if it prevents a new submission. In particular,
+                // a newer output can complete out of order behind that filler.
+                if self.in_flight.pending().next().is_some_and(|f| f.filler && f.submitted.elapsed() >= STALL) {
+                    return Err(windows::core::Error::new(E_FAIL, "encoder stalled on filler input"));
+                }
                 self.check_stall()?;
                 if !self.wait(until)? {
-                    if self.in_flight.len() < max && self.need_input > 0 {
+                    if self.in_flight.span() < max && self.need_input > 0 {
                         break;
                     }
-                    if self.need_input == 0 && self.in_flight.is_empty() {
+                    if self.need_input == 0 && self.in_flight.span() == 0 {
                         // Nothing in flight that could explain the silence.
                         let since = *self.input_wait.get_or_insert_with(Instant::now);
                         if since.elapsed() >= NEED_INPUT_WAIT {
@@ -592,8 +592,8 @@ impl Encoder {
     /// since then; the caller should submit a filler (`encode_filler`) if it has nothing new.
     pub fn flush_due(&self) -> bool {
         self.events.is_some()
-            && self.in_flight.iter().any(|f| !f.filler && f.submitted.elapsed() >= FLUSH_AFTER)
-            && self.in_flight.back().is_some_and(|f| f.submitted.elapsed() >= FLUSH_AFTER)
+            && self.in_flight.pending().any(|f| !f.filler && f.submitted.elapsed() >= FLUSH_AFTER)
+            && self.in_flight.pending().next_back().is_some_and(|f| f.submitted.elapsed() >= FLUSH_AFTER)
     }
 
     /// Encodes one frame (keyframe = force an IDR). `capture_us` and `request_gen` come back
@@ -619,7 +619,7 @@ impl Encoder {
                     if !self.wait(until)? {
                         // Still working on an earlier input: busy, not broken (`check_stall`
                         // decides that).
-                        if self.in_flight.front().is_some_and(|f| f.submitted.elapsed() < STALL) {
+                        if self.in_flight.pending().next().is_some_and(|f| f.submitted.elapsed() < STALL) {
                             return Ok(None);
                         }
                         return Err(windows::core::Error::new(E_FAIL, "encoder stopped asking for input"));
@@ -639,11 +639,11 @@ impl Encoder {
             if self.events.is_some() {
                 self.mft.ProcessInput(0, &sample, 0)?;
                 self.need_input -= 1;
-                self.in_flight.push_back(entry);
+                self.in_flight.push(entry);
                 // Block (woken by the event thread) until this frame's output is out (a filler:
                 // until the inputs before it are).
                 let until = Instant::now() + OUTPUT_WAIT;
-                while self.in_flight.iter().any(|f| if filler { !f.filler } else { f.pts == pts }) {
+                while self.in_flight.pending().any(|f| if filler { !f.filler } else { f.pts == pts }) {
                     if !self.wait(until)? {
                         break;
                     }
@@ -658,12 +658,10 @@ impl Encoder {
                     }
                     Err(e) => return Err(e),
                 }
-                self.in_flight.push_back(entry);
+                self.in_flight.push(entry);
                 while self.output_once()? {}
                 // A buffering software encoder: keep only recent entries for the timestamps.
-                while self.in_flight.len() > 16 {
-                    self.in_flight.pop_front();
-                }
+                self.in_flight.keep_recent(16);
             }
             Ok(Some(std::mem::take(&mut self.pending)))
         }
@@ -683,7 +681,7 @@ impl Encoder {
     fn check_stall(&self) -> Result<()> {
         // Fillers don't count: a filler the encoder keeps back is harmless (the next input
         // pushes it out), and the real input before it is what must come out.
-        match self.in_flight.iter().find(|f| !f.filler) {
+        match self.in_flight.pending().find(|f| !f.filler) {
             Some(f) if self.events.is_some() && f.submitted.elapsed() >= STALL => {
                 Err(windows::core::Error::new(E_FAIL, format!("encoder stalled (no output for {} ms)", STALL.as_millis())))
             }
@@ -728,31 +726,47 @@ impl Encoder {
         Ok(())
     }
 
-    /// The in-flight entry an output sample with time `pts` belongs to. Entries before it were
-    /// dropped by the encoder (their inputs are released too). Without a usable time: the oldest
-    /// (no B-frames, so outputs come in input order).
-    fn take_in_flight(&mut self, pts: Option<i64>) -> Option<InFlight> {
-        if let Some(t) = pts {
-            if let Some(k) = self.in_flight.iter().position(|f| f.pts == t) {
-                self.in_flight.drain(..k);
-                return self.in_flight.pop_front();
+    unsafe fn caller_sample(&mut self, info: &MFT_OUTPUT_STREAM_INFO) -> Result<IMFSample> {
+        let frame_bytes = self.w.checked_mul(self.h).and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| windows::core::Error::new(E_FAIL, "encoder output buffer too large"))?;
+        let size = info.cbSize.max(frame_bytes).max(1 << 20);
+        if let Some((cached_size, alignment, sample)) = &self.output_sample {
+            if *cached_size == size && *alignment == info.cbAlignment {
+                sample.DeleteAllItems()?;
+                sample.SetSampleFlags(0)?;
+                // Submitted times are nonnegative. A transform that omits the timestamp
+                // must never inherit a matching time (or a clean-point flag) from last use.
+                sample.SetSampleTime(-1)?;
+                sample.SetSampleDuration(0)?;
+                sample.GetBufferByIndex(0)?.SetCurrentLength(0)?;
+                return Ok(sample.clone());
             }
         }
-        self.in_flight.pop_front()
+        let sample = MFCreateSample()?;
+        // Stream alignment is in bytes; the allocator takes an alignment mask.
+        sample.AddBuffer(&MFCreateAlignedMemoryBuffer(size, info.cbAlignment.saturating_sub(1))?)?;
+        self.output_sample = Some((size, info.cbAlignment, sample.clone()));
+        Ok(sample)
+    }
+
+    unsafe fn set_changed_output_type(&self) -> Result<()> {
+        let wanted = subtype(self.codec);
+        for index in 0..=u32::MAX {
+            match self.mft.GetOutputAvailableType(0, index) {
+                Ok(t) if t.GetGUID(&MF_MT_SUBTYPE).ok() == Some(wanted) => return self.mft.SetOutputType(0, &t, 0),
+                Ok(_) => {}
+                Err(e) if e.code() == MF_E_NO_MORE_TYPES => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(windows::core::Error::new(MF_E_INVALIDMEDIATYPE, format!("stream change offers no {} output", self.codec.name())))
     }
 
     /// One ProcessOutput call. Ok(true) = got (or handled) output, try again; Ok(false) = needs input.
     unsafe fn output_once(&mut self) -> Result<bool> {
         let info = self.mft.GetOutputStreamInfo(0)?;
         let provides = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32 != 0;
-        let own = if provides {
-            None
-        } else {
-            let s = MFCreateSample()?;
-            let size = info.cbSize.max(self.w * self.h * 2).max(1 << 20);
-            s.AddBuffer(&MFCreateMemoryBuffer(size)?)?;
-            Some(s)
-        };
+        let own = if provides { None } else { Some(self.caller_sample(&info)?) };
         let mut odb = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, pSample: ManuallyDrop::new(own), dwStatus: 0, pEvents: ManuallyDrop::new(None) }];
         let mut status = 0u32;
         let r = self.mft.ProcessOutput(0, &mut odb, &mut status);
@@ -763,8 +777,8 @@ impl Encoder {
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(false),
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                 log(&format!("encoder: {}: output format changed", self.name));
-                let t = self.mft.GetOutputAvailableType(0, 0)?;
-                self.mft.SetOutputType(0, &t, 0)?;
+                self.set_changed_output_type()?;
+                self.output_sample = None;
                 // New parameters: neither cached set applies any more.
                 self.seq_header = None;
                 self.inband_params = None;
@@ -773,14 +787,16 @@ impl Encoder {
             }
             Err(e) => return Err(e),
         }
+        let no_sample = MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE.0 as u32;
+        if odb[0].dwStatus & no_sample == no_sample {
+            return Ok(true);
+        }
         let Some(sample) = sample else { return Ok(true) };
         let pts = sample.GetSampleTime().ok();
         let buf = sample.ConvertToContiguousBuffer()?;
         let mut p: *mut u8 = std::ptr::null_mut();
         let mut len = 0u32;
         buf.Lock(&mut p, None, Some(&mut len))?;
-        // Whatever it holds, this output used up its input.
-        let entry = self.take_in_flight(pts);
         // An empty output (or a buffer that locked without memory): nothing to send, and never a
         // slice from a null pointer.
         if len == 0 || p.is_null() {
@@ -788,11 +804,14 @@ impl Encoder {
             return Ok(true);
         }
         let slice = std::slice::from_raw_parts(p, len as usize);
-        let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 || is_keyframe(slice, self.codec);
-        if key {
+        // A timestamped parameter-set sample can precede the picture with the same PTS.
+        let picture = contains_picture(slice, self.codec);
+        let entry = if picture { self.in_flight.take(pts) } else { None };
+        let key = picture && (sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 || is_keyframe(slice, self.codec));
+        if key || !picture {
             if let Some(ps) = extract_parameter_sets(slice, self.codec) {
                 self.inband_params = Some(ps);
-            } else if self.seq_header.is_none() {
+            } else if key && self.seq_header.is_none() {
                 self.refresh_sequence_header();
             }
         }

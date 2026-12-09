@@ -491,6 +491,15 @@ impl Video {
             p.has_frame = true;
             p.dirty = true;
             p.frame_us = now_us();
+            if p.conv.as_ref().is_some_and(|c| (c.in_w, c.in_h) != (p.dup.tex_w, p.dup.tex_h)) {
+                if p.out.geometry_changed() {
+                    self.drop_pipe(cursor); // refresh desktop coordinates for input, cursor and video size
+                    return;
+                }
+                p.conv = None;
+                self.control.reconfig.store(true, Ordering::SeqCst);
+                return;
+            }
         }
         let keyframe_req = self.control.keyframe_req.load(Ordering::SeqCst);
         let keyframe = keyframe_req > self.keyframe_acked;

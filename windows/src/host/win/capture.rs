@@ -42,6 +42,14 @@ pub struct Output {
 }
 
 impl Output {
+    /// A texture resize can accompany a desktop mode change without ACCESS_LOST.
+    pub fn geometry_changed(&self) -> bool {
+        let Ok(d) = (unsafe { self.output.GetDesc() }) else { return true };
+        let r = d.DesktopCoordinates;
+        let rect = PxRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        rect != self.rect || d.Rotation != self.rotation
+    }
+
     /// The monitor's DPI scale (1.0 = 96 dpi): VideoConfig.scale.
     pub fn dpi_scale(&self) -> f32 {
         unsafe {
@@ -164,6 +172,14 @@ pub struct AcquireResult {
 /// Cap pointer shape buffer allocation (a 1024x1024 32-bpp cursor is 4 MiB).
 const MAX_POINTER_SHAPE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Size the writable slice for this call, releasing outlier allocations after demand drops.
+fn resize_scratch<T: Default + Clone>(buf: &mut Vec<T>, count: usize) {
+    buf.resize(count, T::default());
+    if buf.capacity() > count.saturating_mul(4) {
+        buf.shrink_to_fit();
+    }
+}
+
 /// One Desktop Duplication session.
 pub struct Duplicator {
     dup: IDXGIOutputDuplication,
@@ -243,10 +259,8 @@ impl Duplicator {
         let (mut pointer_shape, mut pointer_pos) = (None, None);
         if unrotated {
             if info.PointerShapeBufferSize > 0 {
-                if let Some(img) = self.read_pointer_shape(info.PointerShapeBufferSize) {
-                    self.pointer_hotspot = (img.hot_x as i32, img.hot_y as i32);
-                    pointer_shape = Some(img);
-                }
+                pointer_shape = self.read_pointer_shape(info.PointerShapeBufferSize);
+                self.pointer_hotspot = pointer_shape.as_ref().map_or((0, 0), |img| (img.hot_x as i32, img.hot_y as i32));
             }
             if info.LastMouseUpdateTime != 0 {
                 // Position is the shape's top-left corner; report the hotspot.
@@ -323,19 +337,18 @@ impl Duplicator {
     unsafe fn changed_regions(&mut self, meta_bytes: u32) -> Option<Vec<(i32, i32, i32, i32)>> {
         let move_sz = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
         let rect_sz = std::mem::size_of::<RECT>();
-        // Both kinds share the metadata buffer, so `meta_bytes` bounds each of them.
-        let cap_moves = (meta_bytes as usize).div_ceil(move_sz).max(1);
-        if self.move_rects.len() < cap_moves {
-            self.move_rects.resize(cap_moves, DXGI_OUTDUPL_MOVE_RECT::default());
-        }
+        // DXGI returns MORE_DATA if either list exceeds the partial-copy budget. In that
+        // case a full copy is cheaper and no larger scratch allocation is needed.
+        let cap_moves = (meta_bytes as usize).div_ceil(move_sz).min(MAX_PARTIAL_REGIONS);
+        resize_scratch(&mut self.move_rects, cap_moves);
         let mut move_bytes = 0u32;
-        self.dup.GetFrameMoveRects((self.move_rects.len() * move_sz) as u32, self.move_rects.as_mut_ptr(), &mut move_bytes).ok()?;
-        let cap_dirty = (meta_bytes as usize).div_ceil(rect_sz).max(1);
-        if self.dirty_rects.len() < cap_dirty {
-            self.dirty_rects.resize(cap_dirty, RECT::default());
-        }
+        let move_capacity = cap_moves.checked_mul(move_sz)?.try_into().ok()?;
+        self.dup.GetFrameMoveRects(move_capacity, self.move_rects.as_mut_ptr(), &mut move_bytes).ok()?;
+        let cap_dirty = (meta_bytes as usize).div_ceil(rect_sz).min(MAX_PARTIAL_REGIONS);
+        resize_scratch(&mut self.dirty_rects, cap_dirty);
         let mut dirty_bytes = 0u32;
-        self.dup.GetFrameDirtyRects((self.dirty_rects.len() * rect_sz) as u32, self.dirty_rects.as_mut_ptr(), &mut dirty_bytes).ok()?;
+        let dirty_capacity = cap_dirty.checked_mul(rect_sz)?.try_into().ok()?;
+        self.dup.GetFrameDirtyRects(dirty_capacity, self.dirty_rects.as_mut_ptr(), &mut dirty_bytes).ok()?;
         let moves = (move_bytes as usize / move_sz).min(self.move_rects.len());
         let dirty = (dirty_bytes as usize / rect_sz).min(self.dirty_rects.len());
         if moves + dirty > MAX_PARTIAL_REGIONS {
@@ -351,22 +364,20 @@ impl Duplicator {
         if want == 0 || want > MAX_POINTER_SHAPE_BYTES {
             return None;
         }
-        if self.pointer_buf.len() < want {
-            self.pointer_buf.resize(want, 0);
-        }
+        resize_scratch(&mut self.pointer_buf, want);
         let mut req_size = 0u32;
         let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
         if let Err(e) = self.dup.GetFramePointerShape(
-            self.pointer_buf.len() as u32,
+            buf_size,
             self.pointer_buf.as_mut_ptr() as *mut c_void,
             &mut req_size,
             &mut shape_info,
         ) {
             if e.code() == DXGI_ERROR_MORE_DATA && req_size > 0 && (req_size as usize) <= MAX_POINTER_SHAPE_BYTES {
-                self.pointer_buf.resize(req_size as usize, 0);
+                resize_scratch(&mut self.pointer_buf, req_size as usize);
                 self.dup
                     .GetFramePointerShape(
-                        self.pointer_buf.len() as u32,
+                        req_size,
                         self.pointer_buf.as_mut_ptr() as *mut c_void,
                         &mut req_size,
                         &mut shape_info,

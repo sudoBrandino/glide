@@ -1,0 +1,69 @@
+//! Bookkeeping shared by the encoder and its platform-independent regression tests.
+
+use crate::{annexb::is_vcl, protocol::Codec};
+use std::collections::VecDeque;
+use std::time::Instant;
+
+pub(super) struct InFlight {
+    pub pts: i64,
+    pub capture_us: u64,
+    pub request_gen: u64,
+    pub submitted: Instant,
+    pub filler: bool,
+}
+
+/// One position per submission since the oldest outstanding input. A completed position
+/// behind that input still counts against the ring limit, so the converter cannot lap it.
+#[derive(Default)]
+pub(super) struct InFlightQueue(VecDeque<Option<InFlight>>);
+
+impl InFlightQueue {
+    pub fn span(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn pending(&self) -> impl DoubleEndedIterator<Item = &InFlight> {
+        self.0.iter().flatten()
+    }
+
+    pub fn push(&mut self, entry: InFlight) {
+        self.0.push_back(Some(entry));
+    }
+
+    pub fn take(&mut self, pts: Option<i64>) -> Option<InFlight> {
+        let pts = pts?;
+        let slot = self.0.iter_mut().find(|s| s.as_ref().is_some_and(|f| f.pts == pts))?;
+        let entry = slot.take();
+        self.trim_completed();
+        entry
+    }
+
+    /// Software inputs own system-memory copies. Only their recent timestamps matter.
+    pub fn keep_recent(&mut self, limit: usize) {
+        self.0.drain(..self.span().saturating_sub(limit));
+        self.trim_completed();
+    }
+
+    fn trim_completed(&mut self) {
+        while self.0.front().is_some_and(Option::is_none) {
+            self.0.pop_front();
+        }
+    }
+}
+
+/// Only a picture can complete an input. Parameter sets may carry the picture's timestamp.
+pub(super) fn contains_picture(data: &[u8], codec: Codec) -> bool {
+    data.windows(4).any(|n| n[..3] == [0, 0, 1] && is_vcl(codec, &n[3..]))
+}
+
+/// Total Y + UV rows and packed MF buffer length, with representable mapped row offsets.
+pub(super) fn nv12_layout(w: usize, h: usize, pitch: usize) -> Option<(usize, u32)> {
+    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) || pitch < w {
+        return None;
+    }
+    let rows = h.checked_add(h / 2)?;
+    if (rows - 1).checked_mul(pitch)?.checked_add(w)? > isize::MAX as usize {
+        return None;
+    }
+    Some((rows, w.checked_mul(rows)?.try_into().ok()?))
+}

@@ -124,6 +124,15 @@ impl Converter {
         unsafe {
             let key = src.as_raw() as usize;
             if self.input.as_ref().map(|(k, _)| *k) != Some(key) {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                src.GetDesc(&mut desc);
+                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                    return Err(windows::core::Error::new(windows::Win32::Foundation::E_NOTIMPL,
+                        format!("SDR conversion requires BGRA8 capture, got DXGI format {}", desc.Format.0)));
+                }
+                if self.venum.CheckVideoProcessorFormat(desc.Format)? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 == 0 {
+                    return Err(windows::core::Error::new(windows::Win32::Foundation::E_NOTIMPL, "video processor can't read BGRA8 capture"));
+                }
                 let id = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                     FourCC: 0,
                     ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
