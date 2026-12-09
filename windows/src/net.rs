@@ -1834,7 +1834,7 @@ pub(crate) mod tests {
     #[test]
     fn tcp_connect_gives_up_on_unresolvable_names_within_the_timeout() {
         let t = Instant::now();
-        assert!(matches!(tcp_connect("no-such-host.invalid:7420", Duration::from_millis(300)), Err(ConnectError::Resolve(_))));
+        assert!(matches!(tcp_connect("no-such-host.invalid.:7420", Duration::from_millis(300)), Err(ConnectError::Resolve(_))));
         assert!(t.elapsed() < Duration::from_secs(3));
     }
 

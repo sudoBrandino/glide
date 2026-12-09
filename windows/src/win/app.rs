@@ -2,7 +2,7 @@
 //! a render thread that owns D3D11 / the MF decoders / the swap chain, and a session thread
 //! that (re)connects or (re)listens, runs one connection at a time (with its own receive
 //! thread from `net`) and survives disconnects. Frames go network → render thread over a
-//! channel and are presented as soon as they decode.
+//! bounded video queue and are presented as soon as they decode.
 //!
 //! UX layer: local hotkeys (`hotkeys`), a stats HUD and toasts drawn by the renderer, persisted
 //! preferences / per-monitor window placement (`config::Store`), the pairing dialog (`prompt`,
@@ -31,6 +31,7 @@ use crate::latency::Tracker;
 use crate::net::{Auth, ClockSync, ConnectError, Connection, NetEvent, PairPrompt, PairingUi, Sender};
 use crate::peers;
 use crate::protocol::{self, ClientMsg, HostMsg, Mode, VideoConfig, FRAME_FLAG_KEYFRAME, FRAME_FLAG_SHARP};
+use crate::render_queue::{DecoderRetry, RenderQueue, RenderReceiver};
 use crate::util::{letterbox, now_us, present_rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -313,7 +314,7 @@ struct UiCtx {
     /// Ctrl → Command, Win → Control (menu → Input toggles it; read by the keyboard hook).
     ctrl_as_cmd: AtomicBool,
     natural_scrolling: AtomicBool,
-    render_tx: Mutex<mpsc::Sender<RenderCmd>>,
+    render_tx: Arc<RenderQueue<RenderCmd>>,
     shared: Arc<Shared>,
     store: Mutex<Store>,
 }
@@ -619,6 +620,10 @@ fn connected() -> bool {
     ui().shared.sender.lock().unwrap().is_some()
 }
 
+fn host_receives_files() -> bool {
+    files::peer_flags().is_some_and(|f| f & protocol::FILE_CAPS_RECEIVE != 0)
+}
+
 fn client_size(hwnd: HWND) -> (u32, u32) {
     let mut rc = RECT::default();
     unsafe {
@@ -812,7 +817,7 @@ fn device_lost(gpu: &Gpu) -> Option<String> {
     unsafe { gpu.device.GetDeviceRemovedReason() }.err().map(|e| e.to_string())
 }
 
-fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Shared>, init: (u32, u32)) {
+fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Shared>, init: (u32, u32)) {
     let hwnd = HWND(hwnd_raw as *mut _);
     let fail = |e: String| {
         crate::viewer_log!("fatal: {e}");
@@ -876,9 +881,8 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         }
     };
     let mut dec: Option<Decoder> = None;
-    // The base decoder couldn't be created (when): retried about once a second (`DEC_RETRY`).
-    let mut dec_failed_at: Option<Instant> = None;
-    const DEC_RETRY: Duration = Duration::from_secs(1);
+    // The base decoder couldn't be created: retried about once a second (see `DecoderRetry`).
+    let mut dec_retry = DecoderRetry::default();
     update_decoder_desc(&dec, &sdec);
     // What the panels show, kept to rebuild them after a device loss.
     let mut status_text: Option<String> = shared.status.lock().unwrap().clone();
@@ -956,21 +960,23 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                 // (a keyframe is requested once the device is back).
                 let until = Instant::now() + delay;
                 while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) {
-                    match rx.recv_timeout(left) {
-                        Ok(RenderCmd::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        Ok(RenderCmd::Config(c)) => {
-                            cfg = c;
-                            sharp_cfg = None;
+                    rx.recv_batch(&mut cmds, Some(left));
+                    for cmd in cmds.drain(..) {
+                        match cmd {
+                            RenderCmd::Quit => return,
+                            RenderCmd::Config(c) => {
+                                cfg = c;
+                                sharp_cfg = None;
+                            }
+                            RenderCmd::SharpConfig(c) => sharp_cfg = Some(c),
+                            RenderCmd::Status(t) => {
+                                dim = if t.is_some() { 0.35 } else { 1.0 };
+                                status_text = t;
+                            }
+                            RenderCmd::Hud(l) => hud_lines = l,
+                            RenderCmd::Bar(t) => bar_text = t,
+                            _ => {}
                         }
-                        Ok(RenderCmd::SharpConfig(c)) => sharp_cfg = Some(c),
-                        Ok(RenderCmd::Status(t)) => {
-                            dim = if t.is_some() { 0.35 } else { 1.0 };
-                            status_text = t;
-                        }
-                        Ok(RenderCmd::Hud(l)) => hud_lines = l,
-                        Ok(RenderCmd::Bar(t)) => bar_text = t,
-                        Ok(_) => {}
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
                     }
                 }
                 let made = Gpu::new().and_then(|g| {
@@ -1002,7 +1008,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
             shared.decoder_desc.lock().unwrap().clear();
             rect_q.clear();
             dec = (cfg.width > 0).then(|| new_decoder(&gpu, &cfg)).flatten();
-            dec_failed_at = (cfg.width > 0 && dec.is_none()).then(Instant::now);
+            dec_retry.record(cfg.width == 0 || dec.is_some(), Instant::now());
             update_decoder_desc(&dec, &sdec);
             need_key = true;
             shared.stats.showing_sharp.store(0, Ordering::Relaxed);
@@ -1027,24 +1033,42 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         } else {
             None
         };
-        let first = if let Some(wait) = wait {
-            match rx.recv_timeout(wait) {
-                Ok(c) => Some(c),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            match rx.recv() {
-                Ok(c) => Some(c),
-                Err(_) => break,
-            }
+        // A base frame was discarded for lack of a decoder: wake for the retry it is owed.
+        let retry_wait = if dec.is_none() && cfg.width > 0 { dec_retry.wake_in(Instant::now()) } else { None };
+        let wait = match (wait, retry_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
-        cmds.clear();
-        if let Some(c) = first {
-            cmds.push(c);
+        let mut desc_dirty = false;
+        if rx.recv_batch(&mut cmds, wait) {
+            // Keep the last good picture. Replace the old decoder and its buffered output now
+            // so the next base keyframe starts a clean reference chain without waiting on
+            // decoder creation, and burst skipping (`plan_batch`) sees a decoder. If creation
+            // fails, `dec_retry` takes over.
+            if direct_src == Some(DirectSrc::Base) {
+                sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
+            }
+            rect_q.clear();
+            if dec.take().is_some() && cfg.width > 0 {
+                dec = new_decoder(&gpu, &cfg);
+                dec_retry.record(dec.is_some(), Instant::now());
+                desc_dirty = true;
+            }
+            need_key = true;
         }
-        while let Ok(c) = rx.try_recv() {
-            cmds.push(c);
+        // The frame discarded inside the retry window may have been the only keyframe (a static
+        // screen sends nothing after it): retry now and ask for a replacement.
+        if dec.is_none() && cfg.width > 0 && lost.is_none() && dec_retry.owed(Instant::now()) {
+            dec = new_decoder(&gpu, &cfg);
+            dec_retry.record(dec.is_some(), Instant::now());
+            if dec.is_some() {
+                crate::viewer_log!("base decoder created on retry; requesting a keyframe");
+                rect_q.clear();
+                shared.decoder_desc.lock().unwrap().clear();
+                desc_dirty = true;
+                need_key = true;
+                rx.request_keyframe();
+            }
         }
         // Burst frame skipping (several frames drained in one batch): frames a later full frame
         // in the same batch repaints entirely skip the canvas work; see `plan_batch`.
@@ -1062,7 +1086,6 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
         }
         let mut redraw = std::mem::take(&mut recovered);
         let mut new_frame = false;
-        let mut desc_dirty = false;
         let mut resize = None;
         // Frames whose canvas/screen updates the next present shows (latency tracking).
         shown.clear();
@@ -1087,7 +1110,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         // `new_decoder` sets it again if this one fails too.
                         shared.decoder_desc.lock().unwrap().clear();
                         dec = new_decoder(&gpu, &cfg);
-                        dec_failed_at = dec.is_none().then(Instant::now);
+                        dec_retry.record(dec.is_some(), Instant::now());
                     }
                     desc_dirty = true;
                     reset_canvas(&mut renderer, &cfg);
@@ -1202,22 +1225,18 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                     }
                     // No base decoder (creation failed): try again about once a second, else
                     // video stays frozen until the next VideoConfig.
-                    if dec.is_none() && cfg.width > 0 && dec_failed_at.is_none_or(|t| t.elapsed() >= DEC_RETRY) {
+                    if dec.is_none() && cfg.width > 0 && dec_retry.due(Instant::now()) {
                         dec = new_decoder(&gpu, &cfg);
+                        dec_retry.record(dec.is_some(), Instant::now());
                         rect_q.clear();
                         if dec.is_some() {
                             crate::viewer_log!("base decoder created on retry");
-                            dec_failed_at = None;
                             shared.decoder_desc.lock().unwrap().clear();
                             desc_dirty = true;
                             need_key = true;
                             if !keyframe {
-                                if let Some(s) = shared.sender.lock().unwrap().clone() {
-                                    let _ = s.send(&ClientMsg::RequestKeyframe);
-                                }
+                                rx.request_keyframe();
                             }
-                        } else {
-                            dec_failed_at = Some(Instant::now());
                         }
                     }
                     if need_key && !keyframe {
@@ -1230,7 +1249,12 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                         // `d.decode_opt()` overwrites `dec.frame`.
                         sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
                     }
-                    let Some(d) = dec.as_mut() else { continue };
+                    let Some(d) = dec.as_mut() else {
+                        if cfg.width > 0 {
+                            dec_retry.dropped_frame();
+                        }
+                        continue;
+                    };
                     need_key = false;
                     let prev_sc = d.stream_changes;
                     let t0 = now_us();
@@ -1313,7 +1337,7 @@ fn render_thread(hwnd_raw: isize, rx: mpsc::Receiver<RenderCmd>, shared: Arc<Sha
                             drop(dec.take());
                             rect_q.clear();
                             dec = new_decoder(&gpu, &cfg);
-                            dec_failed_at = dec.is_none().then(Instant::now);
+                            dec_retry.record(dec.is_some(), Instant::now());
                             desc_dirty = true;
                             need_key = true;
                         }
@@ -2433,7 +2457,7 @@ fn menu_state() -> menu_model::MenuState {
             keyboard_released: s.kb_released,
             bar_pinned: cbar::pinned(),
             files_on: files::enabled(),
-            file_transfer: files::peer_flags().is_some_and(|f| f & protocol::FILE_CAPS_RECEIVE != 0),
+            file_transfer: host_receives_files(),
             file_pull: files::peer_flags().is_some_and(|f| f & protocol::FILE_CAPS_SEND != 0),
             files_busy: files::busy(),
             latency_test: sh.latency_test.load(Ordering::Relaxed),
@@ -2510,7 +2534,7 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
         Cmd::Connections => manage_connections(hwnd),
         Cmd::Settings => super::settings::show(hwnd),
         Cmd::OpenMenu => open_menu(hwnd, menu::Anchor::Cursor),
-        Cmd::SendFiles | Cmd::SendFolder => {
+        Cmd::SendFiles | Cmd::SendFolder if connected() && host_receives_files() => {
             if let Some(t) = files::pick_and_send(hwnd, c == Cmd::SendFolder) {
                 toast(t);
             }
@@ -2860,7 +2884,7 @@ fn audio_hud() -> Option<hud::AudioHud> {
 }
 
 fn render_cmd(c: RenderCmd) {
-    let _ = ui().render_tx.lock().unwrap().send(c);
+    ui().render_tx.send(c);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -2987,9 +3011,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let st = tray::MenuState {
                 audio: ui().shared.audio.as_ref().map(|a| a.muted()),
                 paused: ui().shared.paused.load(Ordering::Relaxed),
+                connected: connected(),
                 hud_on: STATE.with(|s| s.borrow().hud_on),
                 paired,
                 files: files::enabled().then(files::busy),
+                host_receives_files: host_receives_files(),
                 allow_pairing: allow_pairing.filter(|_| super::managed::local_pairing_allowed()),
                 connections,
                 org: super::managed::agent().map(|a| tray::OrgState {
@@ -3001,8 +3027,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             tray::on_notify(hwnd, lparam, &st);
             LRESULT(0)
         }
-        WM_COMMAND if lparam.0 == 0 && tray::is_menu_id((wparam.0 & 0xFFFF) as u16) => {
-            match tray::MenuCmd::from_id((wparam.0 & 0xFFFF) as u16) {
+        WM_COMMAND if lparam.0 == 0 => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            if let Some(c @ (Cmd::SendFiles | Cmd::SendFolder)) = Cmd::from_id(u32::from(id)) {
+                run_menu_cmd(hwnd, c);
+                return LRESULT(0);
+            }
+            match tray::MenuCmd::from_id(id) {
                 Some(tray::MenuCmd::Connect) => set_paused(hwnd, false),
                 Some(tray::MenuCmd::Disconnect) => set_paused(hwnd, true),
                 Some(tray::MenuCmd::Reconnect) => do_action(hwnd, Action::Reconnect),
@@ -3021,8 +3052,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Some(tray::MenuCmd::OrgSignIn) => super::managed::sign_in(hwnd),
                 Some(tray::MenuCmd::OrgSignOut) => super::managed::sign_out(hwnd),
                 None => {
-                    if let Some(id) = tray::connection_for_id((wparam.0 & 0xFFFF) as u16) {
+                    if let Some(id) = tray::connection_for_id(id) {
                         super::connections::switch_to(hwnd, &id);
+                    } else {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
                     }
                 }
             }
@@ -3314,7 +3347,7 @@ fn post(hwnd_raw: isize, m: u32) {
     }
 }
 
-fn set_status(shared: &Shared, tx: &mpsc::Sender<RenderCmd>, hwnd_raw: isize, text: Option<String>) {
+fn set_status(shared: &Shared, tx: &RenderQueue<RenderCmd>, hwnd_raw: isize, text: Option<String>) {
     let changed = {
         let mut st = shared.status.lock().unwrap();
         let c = *st != text;
@@ -3325,7 +3358,7 @@ fn set_status(shared: &Shared, tx: &mpsc::Sender<RenderCmd>, hwnd_raw: isize, te
         if let Some(t) = &text {
             crate::viewer_log!("status: {t}");
         }
-        let _ = tx.send(RenderCmd::Status(text));
+        tx.send(RenderCmd::Status(text));
         post(hwnd_raw, WM_APP_CLOSED); // refresh title
     }
 }
@@ -3377,7 +3410,7 @@ enum Attempt {
     Quit,
 }
 
-fn session_thread(connector: Connector, shared: Arc<Shared>, tx: mpsc::Sender<RenderCmd>, hwnd_raw: isize) {
+fn session_thread(connector: Connector, shared: Arc<Shared>, tx: Arc<RenderQueue<RenderCmd>>, hwnd_raw: isize) {
     let mut listener: Option<std::net::TcpListener> = None;
     // Both mode: why the listener isn't up (shown in the status line); retried every round.
     let mut listen_problem: Option<String> = None;
@@ -3702,7 +3735,7 @@ fn run_managed(
     ms: crate::cloud::viewer::ManagedSession,
     connector: &Connector,
     shared: &Arc<Shared>,
-    tx: &mpsc::Sender<RenderCmd>,
+    tx: &Arc<RenderQueue<RenderCmd>>,
     hwnd_raw: isize,
     pairing: &Arc<GuiPairing>,
 ) -> bool {
@@ -3955,7 +3988,7 @@ fn short_error(e: &str) -> String {
 }
 
 /// Run one authenticated connection until it closes. Returns the close reason, or None on quit.
-fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<RenderCmd>, hwnd_raw: isize) -> Option<String> {
+fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQueue<RenderCmd>>, hwnd_raw: isize) -> Option<String> {
     let cfg = conn.config;
     crate::viewer_log!(
         "connected to {} ({}x{} {} {}, scale {})",
@@ -3982,7 +4015,9 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
         c.visible = true;
     }
     // New configuration: resets the base decoder and canvas (sharp layer follows via SharpLayerConfig).
-    let _ = tx.send(RenderCmd::Config(cfg));
+    // Frames carry this connection's generation: a late callback from the last one is ignored.
+    let generation = tx.reset_keyframe_requests();
+    tx.send(RenderCmd::Config(cfg));
     shared.latency.lock().unwrap().reset();
 
     let (ended_tx, ended_rx) = mpsc::channel::<String>();
@@ -3996,16 +4031,28 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
                     shared.latency.lock().unwrap().on_recv(frame_id, flags, now_us());
                 }
                 shared.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                let _ = tx.send(RenderCmd::Frame {
-                    frame_id,
-                    data,
-                    keyframe: flags & FRAME_FLAG_KEYFRAME != 0,
-                    sharp: flags & FRAME_FLAG_SHARP != 0,
-                    rects,
-                });
+                let bytes = data.capacity() + rects.as_ref().map_or(0, |r| r.capacity() * std::mem::size_of::<protocol::Rect>());
+                let keyframe = flags & FRAME_FLAG_KEYFRAME != 0;
+                let sharp = flags & FRAME_FLAG_SHARP != 0;
+                let frame = RenderCmd::Frame { frame_id, data, keyframe, sharp, rects };
+                let sent = tx.send_frame_at(generation, frame, bytes, keyframe && !sharp, Instant::now());
+                if let Some(n) = sent.overflow {
+                    // Once per episode: later deltas are dropped quietly until a keyframe.
+                    let next = if sent.request_keyframe {
+                        "requesting a keyframe"
+                    } else if keyframe && !sharp {
+                        "resuming at this keyframe"
+                    } else {
+                        "keyframe request deferred (cooldown)"
+                    };
+                    crate::viewer_log!("video queue overflow #{n}: dropped the decode backlog; {next}");
+                }
+                if sent.request_keyframe {
+                    let _ = sender.send(&ClientMsg::RequestKeyframe);
+                }
             }
             NetEvent::Msg(HostMsg::SharpLayerConfig(c)) => {
-                let _ = tx.send(RenderCmd::SharpConfig(c));
+                tx.send(RenderCmd::SharpConfig(c));
             }
             NetEvent::Msg(HostMsg::FrameTiming(ft)) => {
                 if shared.latency_active() {
@@ -4014,7 +4061,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
             }
             NetEvent::Msg(HostMsg::VideoConfig(c)) | NetEvent::Msg(HostMsg::ServerHello { config: c, .. }) => {
                 *shared.config.lock().unwrap() = c;
-                let _ = tx.send(RenderCmd::Config(c));
+                tx.send(RenderCmd::Config(c));
             }
             NetEvent::Msg(HostMsg::CursorShape { shape_id, w, h, hot_x, hot_y, bgra }) => {
                 // Untrusted: hosts send at most 256x256 (PROTOCOL.md §3); keep the cache bounded.
@@ -4127,7 +4174,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
                 }
                 let t = displays::changed_toast(&st, display_id, reason, requested, restoring);
                 crate::viewer_log!("display: {t} (id {display_id}, reason {reason}, requested {requested})");
-                let _ = tx.send(RenderCmd::Toast(t));
+                tx.send(RenderCmd::Toast(t));
             }
             NetEvent::Msg(HostMsg::Clipboard(c)) => clipboard::incoming(c, protocol::ClipboardPrivacy::Ordinary),
             NetEvent::Msg(HostMsg::ClipboardWithPrivacy(c, privacy)) => clipboard::incoming(c, privacy),
@@ -4174,6 +4221,12 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &mpsc::Sender<
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if shared.quit.load(Ordering::Relaxed) {
                     break None;
+                }
+                // A held keyframe request: the renderer's after a decoder rebuild, or an overflow
+                // request held back by the cooldown on a stream that went static.
+                if tx.poll_keyframe_request_at(Instant::now()) {
+                    crate::viewer_log!("video queue: sending the held keyframe request");
+                    let _ = conn.sender.send(&ClientMsg::RequestKeyframe);
                 }
                 // Closed on this side (Reconnect, Disconnect, Forget host) or a write timed out:
                 // don't wait for the receive thread, which on Windows can stay blocked in recv()
@@ -4271,7 +4324,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         input_caps: AtomicU32::new(0),
         session_wake: (Mutex::new(0), Condvar::new()),
     });
-    let (render_tx, render_rx) = mpsc::channel::<RenderCmd>();
+    let (render_tx, render_rx) = RenderQueue::channel();
     let latency_test = opts.latency_test || std::env::var("GLIDE_LATENCY_TEST").is_ok_and(|v| v == "1");
     // The latency test lives in the HUD.
     let hud_on = opts.store.config.hud || latency_test;
@@ -4296,7 +4349,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     let _ = UI.set(UiCtx {
         ctrl_as_cmd: AtomicBool::new(opts.ctrl_as_cmd),
         natural_scrolling: AtomicBool::new(opts.store.config.natural_scrolling),
-        render_tx: Mutex::new(render_tx.clone()),
+        render_tx: render_tx.clone(),
         shared: shared.clone(),
         store: Mutex::new(opts.store),
     });
@@ -4427,7 +4480,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     {
         let tx = render_tx.clone();
         cbar::init(hwnd, opts_bar_pinned, "Glide — not connected", Box::new(move |t| {
-            let _ = tx.send(RenderCmd::Bar(t));
+            tx.send(RenderCmd::Bar(t));
         }));
     }
     check_view(hwnd); // view = the monitor the window actually opened on (before the first hello)
@@ -4520,7 +4573,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     if let Some(s) = shared.sender.lock().unwrap().take() {
         close_connection(s, Some(Duration::from_millis(500)));
     }
-    let _ = render_tx.send(RenderCmd::Quit);
+    render_tx.send(RenderCmd::Quit);
     if let Some(a) = &shared.audio {
         a.shutdown();
     }

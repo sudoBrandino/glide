@@ -258,6 +258,14 @@ fn cmd(cmd: Cmd, label: &str, checked: bool, enabled: bool) -> Item {
     Item::Cmd { cmd, label: label.to_string(), checked, radio: false, enabled }
 }
 
+pub(crate) fn file_send_items(connected: bool, host_receives: bool) -> [Item; 2] {
+    let enabled = connected && host_receives;
+    [
+        cmd(Cmd::SendFiles, "Send &files to the Mac…", false, enabled),
+        cmd(Cmd::SendFolder, "Send f&older to the Mac…", false, enabled),
+    ]
+}
+
 fn radio(cmd: Cmd, label: &str, checked: bool, enabled: bool) -> Item {
     Item::Cmd { cmd, label: label.to_string(), checked, radio: true, enabled }
 }
@@ -350,10 +358,8 @@ pub fn build(s: &MenuState) -> Vec<Item> {
     }
     v.push(Item::Separator);
     if s.files_on {
-        let send = live && s.file_transfer;
+        v.extend(file_send_items(live, s.file_transfer));
         v.extend([
-            cmd(Cmd::SendFiles, "Send &files to the Mac…", false, send),
-            cmd(Cmd::SendFolder, "Send f&older to the Mac…", false, send),
             cmd(Cmd::ReceiveFiles, "Recei&ve files copied on the Mac\tCtrl+Alt+Shift+V", false, live && s.file_pull),
             cmd(Cmd::CancelFiles, "Cancel file trans&fer\tCtrl+Alt+Shift+X", false, s.files_busy),
             cmd(Cmd::OpenReceived, "Open recei&ved files folder", false, true),
@@ -542,6 +548,15 @@ mod tests {
         assert_eq!(state(&m, Cmd::ToggleRelativeMouse), (true, true));
         assert_eq!(state(&m, Cmd::ToggleNaturalScroll), (true, true));
         assert!(to_text(&m).contains("Relative mouse (games, 3D)    Ctrl+Alt+Shift+G"));
+    }
+
+    #[test]
+    fn shared_send_items_require_a_connected_host_that_receives_files() {
+        for (connected, host_receives, enabled) in [(false, false, false), (false, true, false), (true, false, false), (true, true, true)] {
+            let items = file_send_items(connected, host_receives);
+            assert_eq!(state(&items, Cmd::SendFiles), (false, enabled));
+            assert_eq!(state(&items, Cmd::SendFolder), (false, enabled));
+        }
     }
 
     #[test]

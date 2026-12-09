@@ -501,6 +501,7 @@ pub struct HostEntry {
     pub id: String,
     #[serde(deserialize_with = "de_name")]
     pub name: String,
+    #[serde(deserialize_with = "de_string")]
     pub platform: String,
     #[serde(deserialize_with = "de_display_list")]
     pub tags: Vec<String>,
@@ -508,6 +509,7 @@ pub struct HostEntry {
     pub last_seen: Option<String>,
     pub permissions: Permissions,
     /// "none" | "required"
+    #[serde(deserialize_with = "de_string")]
     pub approval: String,
 }
 
@@ -528,6 +530,7 @@ pub struct SessionRequest {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct SessionHost {
+    #[serde(deserialize_with = "de_string")]
     pub id: String,
     #[serde(deserialize_with = "de_name")]
     pub name: String,
@@ -535,9 +538,8 @@ pub struct SessionHost {
     pub public_key: String,
 }
 
-/// The security fields (`session_id`, `relay_url`, `ticket`, `host.public_key`) decode as empty
-/// when missing; `missing_security_field` names the first one that is, and such a response is
-/// rejected (§6.7).
+/// Security fields decode as empty when missing; `missing_security_field` names the first one
+/// that is, and such a response is rejected (§6.7).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct SessionResponse {
@@ -550,19 +552,26 @@ pub struct SessionResponse {
     pub host: SessionHost,
     pub permissions: Permissions,
     pub approval_required: bool,
+    #[serde(deserialize_with = "de_string")]
     pub expires_at: String,
 }
 
 impl SessionResponse {
     pub fn missing_security_field(&self) -> Option<&'static str> {
-        [("session_id", &self.session_id), ("relay_url", &self.relay_url), ("ticket", &self.ticket), ("host.public_key", &self.host.public_key)]
-            .into_iter()
-            .find(|(_, v)| v.trim().is_empty())
-            .map(|(k, _)| k)
+        [
+            ("session_id", &self.session_id),
+            ("relay_url", &self.relay_url),
+            ("ticket", &self.ticket),
+            ("host.public_key", &self.host.public_key),
+            ("host.id", &self.host.id),
+        ]
+        .into_iter()
+        .find(|(_, v)| v.trim().is_empty())
+        .map(|(k, _)| k)
     }
 }
 
-/// serde: a string where `null` reads as empty (then caught as a missing field).
+/// serde: a string where `null` reads as empty, so the caller can handle it like a missing value.
 fn de_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
@@ -636,18 +645,18 @@ pub fn undecodable_offer_session_id(text: &str) -> Option<String> {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
     Hello {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_string")]
         device_id: String,
         /// Applied over the current settings, like a `settings` frame.
         #[serde(default)]
         settings: SettingsUpdate,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_string")]
         server_time: String,
     },
     SessionOffer(Box<SessionOffer>),
     SessionCancel {
         session_id: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_string")]
         reason: String,
     },
     Settings {
@@ -871,6 +880,29 @@ mod tests {
     }
 
     #[test]
+    fn null_session_and_host_metadata() {
+        let session: SessionResponse = rt(r#"{"session_id":"ses_1","relay_url":"wss://c/v1/relay/ses_1","ticket":"t","host":{"id":"dev_h","public_key":"00"},"expires_at":null}"#);
+        assert!(session.expires_at.is_empty());
+        assert_eq!(session.missing_security_field(), None);
+
+        let hosts: HostsResponse = rt(r#"{"hosts":[{"id":"dev_h","platform":null,"approval":null,"last_seen":null}]}"#);
+        let host = &hosts.hosts[0];
+        assert_eq!(host.id, "dev_h");
+        assert!(host.platform.is_empty() && host.approval.is_empty());
+        assert_eq!(host.last_seen, None);
+    }
+
+    #[test]
+    fn null_hub_metadata() {
+        let hello: ServerFrame = serde_json::from_str(r#"{"type":"hello","device_id":null,"settings":{"lan_mode":true},"server_time":null}"#).unwrap();
+        assert!(matches!(hello, ServerFrame::Hello { device_id, settings, server_time }
+            if device_id.is_empty() && settings.apply(None).unwrap().lan_mode && server_time.is_empty()));
+
+        let cancel: ServerFrame = serde_json::from_str(r#"{"type":"session_cancel","session_id":"ses_1","reason":null}"#).unwrap();
+        assert!(matches!(cancel, ServerFrame::SessionCancel { session_id, reason } if session_id == "ses_1" && reason.is_empty()));
+    }
+
+    #[test]
     fn hub_frames() {
         let f: ServerFrame = serde_json::from_str(r#"{"type":"hello","device_id":"dev_1","settings":{"lan_mode":false},"server_time":"2026-11-25T10:00:00Z"}"#).unwrap();
         assert!(matches!(f, ServerFrame::Hello { ref settings, .. } if !settings.apply(None).unwrap().lan_mode));
@@ -973,6 +1005,10 @@ mod tests {
         let s: SessionResponse = serde_json::from_str(r#"{"session_id":"ses_9","relay_url":"wss://c/v1/relay/ses_9","ticket":"tk","host":{"id":"h","name":"S"}}"#).unwrap();
         assert_eq!(s.missing_security_field(), Some("host.public_key"));
         assert_eq!(s.permissions, Permissions::default());
+        let s: SessionResponse = serde_json::from_str(r#"{"session_id":"ses_9","relay_url":"wss://c/v1/relay/ses_9","ticket":"tk","host":{"id":null,"name":"S","public_key":"00"}}"#).unwrap();
+        assert_eq!(s.missing_security_field(), Some("host.id"));
+        let s: SessionResponse = serde_json::from_str(r#"{"session_id":"ses_9","relay_url":"wss://c/v1/relay/ses_9","ticket":"tk","host":{"name":"S","public_key":"00"}}"#).unwrap();
+        assert_eq!(s.missing_security_field(), Some("host.id"));
         let s: SessionResponse = serde_json::from_str(r#"{"session_id":"ses_9"}"#).unwrap();
         assert_eq!(s.missing_security_field(), Some("relay_url"));
         let s: SessionResponse = serde_json::from_str(r#"{}"#).unwrap();

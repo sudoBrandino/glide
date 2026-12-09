@@ -1,6 +1,6 @@
 //! Notification-area (tray) icon: tooltip = window title; left click brings the viewer to
 //! the front; right click opens Connect / Disconnect / Reconnect / Connect to (saved connections) /
-//! Stats / Mute / received files / cancel file transfer / Allow the Mac to pair / Connections /
+//! Stats / Mute / send files or folders / received files / cancel file transfer / Allow the Mac to pair / Connections /
 //! Set up / Settings / Forget host (unpair) / Quit. `notify` shows a notification balloon (file transfer results). Commands arrive at the
 //! viewer window as WM_COMMAND.
 
@@ -42,6 +42,7 @@ pub struct OrgState {
 /// What the menu shows (enabled/checked state).
 pub struct MenuState {
     pub paused: bool,
+    pub connected: bool,
     pub hud_on: bool,
     /// None = audio disabled; Some(muted).
     pub audio: Option<bool>,
@@ -49,6 +50,7 @@ pub struct MenuState {
     pub paired: Option<String>,
     /// None = file transfer off; Some(a transfer is running).
     pub files: Option<bool>,
+    pub host_receives_files: bool,
     /// Listening and not paired: minutes left in the inbound pairing window (0 = closed), which
     /// "Allow the Mac to pair" (re)opens. None = hide the item.
     pub allow_pairing: Option<u64>,
@@ -98,10 +100,6 @@ impl MenuCmd {
     pub fn from_id(id: u16) -> Option<MenuCmd> {
         CMDS.get(id.checked_sub(BASE)? as usize).copied()
     }
-}
-
-pub fn is_menu_id(id: u16) -> bool {
-    MenuCmd::from_id(id).is_some() || connection_for_id(id).is_some()
 }
 
 /// The saved connection id behind a "Connect to" item of the last menu shown.
@@ -273,6 +271,7 @@ fn show_menu(hwnd: HWND, st: &MenuState) {
         }
         if let Some(busy) = st.files {
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+            super::menu::append(m, &crate::menu_model::file_send_items(st.connected, st.host_receives_files));
             item(MenuCmd::OpenDownloads, "Open &received files folder", MF_ENABLED);
             item(MenuCmd::CancelFiles, "Cancel file &transfer\tCtrl+Alt+Shift+X", gray(!busy));
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);

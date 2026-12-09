@@ -29,6 +29,8 @@ pub mod net;
 pub mod noise;
 pub mod peers;
 pub mod protocol;
+#[cfg(any(windows, test))]
+mod render_queue;
 pub mod settings;
 pub mod setup;
 pub mod signin;
