@@ -567,8 +567,8 @@ func controlSocketTests() throws {
 
     server.stop()
     server.stop()
-    check(!FileManager.default.fileExists(atPath: path) && !FileManager.default.fileExists(atPath: server.lockPath),
-          "stop (twice) removes the socket and the lockfile")
+    check(!FileManager.default.fileExists(atPath: path) && FileManager.default.fileExists(atPath: server.lockPath),
+          "stop (twice) removes the socket and keeps the (persistent, advisory) lockfile")
     check((try? ControlClient(path: path)) == nil, "nothing answers after stop")
     let again = ControlServer(path: path) { line, c in if line == "ping" { c.send("pong") } }
     try again.start()
@@ -588,6 +588,214 @@ func controlSocketTests() throws {
     try controlSocketStalledWatcherTest(path)
     try controlSocketWatcherDedupTest(path)
     try controlSocketClientCapTest(path)
+    try controlSocketColdRaceTest(path)
+    try controlSocketLockfileTest(path)
+    try controlSocketReplacedFolderTest()
+    try controlSocketProbeTest(path)
+    controlSocketTimeoutTest()
+    try controlClientCloseDuringSendTest(path)
+    unlink(path + ".lock")
+}
+
+/// Racing starts on a path nobody serves yet (a stale socket file is left there): exactly one
+/// wins each round, and the losers' stale-socket handling never removes the winner's socket.
+private func controlSocketColdRaceTest(_ base: String) throws {
+    let path = base + "-race"
+    defer { unlink(path); unlink(path + ".lock") }
+    var ok = true
+    for round in 0..<5 {
+        unlink(path)
+        let stale = bindRaw(path)
+        close(stale)  // a socket file nobody listens on
+        let racers = (0..<8).map { _ in ControlServer(path: path) { line, c in if line == "ping" { c.send("pong") } } }
+        let wins = Counter()
+        DispatchQueue.concurrentPerform(iterations: racers.count) { i in if (try? racers[i].start()) != nil { wins.bump() } }
+        let c = try? ControlClient(path: path)
+        c?.send("ping")
+        let pong = c.map { readLine($0, within: 3) == "pong" } ?? false
+        c?.close()
+        if wins.value != 1 || !pong { ok = false; check(false, "cold race round \(round): \(wins.value) winners, served: \(pong)") }
+        for r in racers { r.stop() }
+    }
+    check(ok, "8 concurrent cold starts over a stale socket: exactly one wins and serves (5 rounds)")
+}
+
+/// The lockfile is never unlinked: a pre-existing one (even without owner write) is used as it
+/// is and left alone on stop; one we create is 0600 whatever the umask; a symlink is refused.
+private func controlSocketLockfileTest(_ base: String) throws {
+    let path = base + "-lk"
+    let lock = path + ".lock"
+    unlink(path); unlink(lock)
+    defer { unlink(path); unlink(lock) }
+    let content = "operator's file\n"
+    FileManager.default.createFile(atPath: lock, contents: Data(content.utf8), attributes: [.posixPermissions: 0o400])
+    var before = stat()
+    lstat(lock, &before)
+    let s = ControlServer(path: path) { _, _ in }
+    var started = true
+    do { try s.start() } catch { started = false; check(false, "start over a 0400 lockfile: \(error)") }
+    check(started, "a pre-existing lockfile without owner write doesn't block start")
+    let second = ControlServer(path: path) { _, _ in }
+    var inUse = false
+    do { try second.start() } catch ControlError.inUse { inUse = true } catch {}
+    check(inUse, "the pre-existing lockfile still excludes a second server")
+    s.stop()
+    var after = stat()
+    check(lstat(lock, &after) == 0 && after.st_ino == before.st_ino && after.st_mode & 0o777 == 0o400
+          && (try? String(contentsOfFile: lock, encoding: .utf8)) == content,
+          "stop leaves a pre-existing lockfile alone (same inode, mode and contents)")
+    let again = ControlServer(path: path) { _, _ in }
+    started = true
+    do { try again.start() } catch { started = false }
+    check(started, "a restart reuses the leftover lockfile")
+    again.stop()
+
+    unlink(lock)
+    let oldMask = umask(0o277)
+    let u = ControlServer(path: path) { _, _ in }
+    do { try u.start() } catch { check(false, "start under umask 0277: \(error)") }
+    umask(oldMask)
+    var st = stat()
+    check(stat(lock, &st) == 0 && st.st_mode & 0o777 == 0o600, "a lockfile created under umask 0277 is still 0600")
+    u.stop()
+
+    unlink(lock)
+    symlink(NSTemporaryDirectory() + "glide-selftest-\(getpid())-nowhere", lock)
+    let sym = ControlServer(path: path) { _, _ in }
+    var refused = false
+    do { try sym.start() } catch { refused = true }
+    var ls = stat()
+    check(refused && lstat(lock, &ls) == 0 && ls.st_mode & S_IFMT == S_IFLNK && !FileManager.default.fileExists(atPath: path),
+          "a symlinked lockfile is refused and left in place")
+}
+
+/// The runtime folder replaced under a running server: the old server's stop must not remove the
+/// new server's socket or lockfile.
+private func controlSocketReplacedFolderTest() throws {
+    let dir = NSTemporaryDirectory() + "glide-selftest-\(getpid())-dir"
+    let old = dir + ".old"
+    try? FileManager.default.removeItem(atPath: dir)
+    try? FileManager.default.removeItem(atPath: old)
+    defer { try? FileManager.default.removeItem(atPath: dir); try? FileManager.default.removeItem(atPath: old) }
+    let path = dir + "/c.sock"
+    mkdir(dir, 0o700)
+    let first = ControlServer(path: path) { _, _ in }
+    try first.start()
+    rename(dir, old)
+    let second = ControlServer(path: path) { line, c in if line == "ping" { c.send("pong") } }
+    try second.start()
+    first.stop()
+    let c = try? ControlClient(path: path)
+    c?.send("ping")
+    let pong = c.map { readLine($0, within: 3) == "pong" } ?? false
+    c?.close()
+    check(pong && FileManager.default.fileExists(atPath: second.lockPath),
+          "after the folder is replaced, the old server's stop leaves the new server's socket and lockfile")
+    second.stop()
+}
+
+/// Only "nothing there" / "nothing listening" counts as stale. Any other probe error fails
+/// startup and leaves the existing socket alone.
+private func controlSocketProbeTest(_ base: String) throws {
+    let path = base + "-pr"
+    unlink(path); unlink(path + ".lock")
+    defer { unlink(path); unlink(path + ".lock") }
+    check(ControlServer.probe(path) == .stale, "probe: a missing path is stale")
+    close(bindRaw(path))
+    check(ControlServer.probe(path) == .stale, "probe: a socket nobody listens on is stale")
+
+    var st0 = stat(), st1 = stat()
+    lstat(path, &st0)
+    for e in [EMFILE, ENFILE, EACCES] {
+        let s = ControlServer(path: path, probe: { _ in .failed(e) }) { _, _ in }
+        var threw = false
+        do { try s.start() } catch ControlError.sys { threw = true } catch {}
+        check(threw && lstat(path, &st1) == 0 && st1.st_ino == st0.st_ino,
+              "a probe failing with \(String(cString: strerror(e))) fails start and keeps the socket file")
+    }
+    let live = ControlServer(path: path, probe: { _ in .live }) { _, _ in }
+    var inUse = false
+    do { try live.start() } catch ControlError.inUse { inUse = true } catch {}
+    check(inUse && lstat(path, &st1) == 0 && st1.st_ino == st0.st_ino, "a live probe answer refuses start and keeps the socket file")
+
+    // Real: a listening socket we may not connect to (mode 000 → EACCES) must not be unlinked.
+    if geteuid() != 0 {
+        unlink(path)
+        let l = bindRaw(path)
+        listen(l, 4)
+        chmod(path, 0)
+        lstat(path, &st0)
+        check(ControlServer.probe(path) == .failed(EACCES), "probe: a socket we can't connect to is an error, not stale")
+        let s = ControlServer(path: path) { _, _ in }
+        var failed = false
+        do { try s.start() } catch { failed = true }
+        check(failed && lstat(path, &st1) == 0 && st1.st_ino == st0.st_ino, "an EACCES probe fails start without unlinking the live socket")
+        close(l)
+    }
+
+    unlink(path)
+    close(bindRaw(path))
+    let fresh = ControlServer(path: path) { line, c in if line == "ping" { c.send("pong") } }
+    try fresh.start()
+    let c = try ControlClient(path: path)
+    c.send("ping")
+    check(readLine(c, within: 3) == "pong", "a stale socket file is replaced")
+    c.close()
+    fresh.stop()
+}
+
+/// SO_SNDTIMEO: any positive timeout is a nonzero timeval (zero means "block forever"), and a
+/// socket the option can't be set on is reported.
+private func controlSocketTimeoutTest() {
+    let tiny = ControlServer.sendTimeval(1e-7)
+    check(tiny != nil && tiny!.tv_sec == 0 && tiny!.tv_usec >= 1, "a sub-µs send timeout clamps to a nonzero timeval")
+    let t = ControlServer.sendTimeval(2.5)
+    check(t?.tv_sec == 2 && t?.tv_usec == 500_000, "2.5 s → 2 s 500000 µs")
+    check(ControlServer.sendTimeval(0) == nil && ControlServer.sendTimeval(-1) == nil && ControlServer.sendTimeval(.nan) == nil,
+          "zero / negative / NaN mean no timeout")
+    let huge = ControlServer.sendTimeval(.infinity)
+    check(huge != nil && huge!.tv_sec > 0 && huge!.tv_usec >= 0 && huge!.tv_usec < 1_000_000, "an infinite timeout is capped, not overflowed")
+    var sp: [Int32] = [-1, -1]
+    socketpair(AF_UNIX, SOCK_STREAM, 0, &sp)
+    var got = timeval(), len = socklen_t(MemoryLayout<timeval>.size)
+    let set = ControlServer.configureClientSocket(sp[0], sendTimeout: 1e-7)
+    getsockopt(sp[0], SOL_SOCKET, SO_SNDTIMEO, &got, &len)
+    check(set && (got.tv_sec != 0 || got.tv_usec != 0), "a sub-µs timeout is applied as nonzero (\(got.tv_sec) s \(got.tv_usec) µs)")
+    for f in sp { close(f) }
+    var pp: [Int32] = [-1, -1]
+    pipe(&pp)
+    check(!ControlServer.configureClientSocket(pp[0], sendTimeout: 1), "configureClientSocket reports a failed setsockopt")
+    for f in pp { close(f) }
+}
+
+/// `close()` while another thread is blocked mid-`send` (after a partial write): the send fails at
+/// once and its retry can't write into a descriptor number reused after the close.
+private func controlClientCloseDuringSendTest(_ base: String) throws {
+    let path = base + "-cs"
+    let hold = DispatchSemaphore(value: 0)
+    let server = ControlServer(path: path) { line, _ in if line == "hold" { _ = hold.wait(timeout: .now() + 10) } }
+    try server.start()
+    defer { hold.signal(); server.stop(); unlink(path + ".lock") }
+    let c = try ControlClient(path: path)
+    c.send("hold")
+    usleep(100_000)  // the server sits in the handler and stops reading
+    let result = Box<Bool?>(nil)
+    let done = DispatchSemaphore(value: 0)
+    let big = String(repeating: "z", count: 4 << 20)
+    Thread.detachNewThread { result.value = c.send(big); done.signal() }
+    usleep(300_000)  // the write fills the socket buffer and blocks
+    let t0 = Date()
+    c.close()
+    var sp: [Int32] = [-1, -1]
+    socketpair(AF_UNIX, SOCK_STREAM, 0, &sp)  // likely takes the number close() would have freed
+    defer { for f in sp { close(f) } }
+    let finished = done.wait(timeout: .now() + 3) == .success
+    let took = Date().timeIntervalSince(t0)
+    _ = fcntl(sp[1], F_SETFL, fcntl(sp[1], F_GETFL) | O_NONBLOCK)
+    var b = [UInt8](repeating: 0, count: 16)
+    let n = read(sp[1], &b, b.count)
+    check(finished && result.value == false && took < 2, "close() during a blocked send fails it at once (\(String(format: "%.2f", took)) s)")
+    check(n < 0, "a send interrupted by close() never writes into a reused descriptor (\(n) stray bytes)")
 }
 
 /// 150 clients that ask for a long reply (or watch) and hang up without reading: every failed
@@ -630,8 +838,9 @@ private func controlSocketStalledWatcherTest(_ path: String) throws {
     _ = "wait\n".withCString { write(stalled, $0, strlen($0)) }
     defer { close(stalled) }
     let healthy = try ControlClient(path: path)
+    defer { healthy.close() }  // also wakes a reader thread left blocked by a failed check
     healthy.send("wait")
-    check(healthy.readLine() == "ok", "healthy watcher registered")
+    check(readLine(healthy, within: 3) == "ok", "healthy watcher registered")
     check(waitUntil(2) { watchers.count == 2 }, "both watchers registered")
     let got = Counter()
     let readerDone = DispatchSemaphore(value: 0)
@@ -641,13 +850,17 @@ private func controlSocketStalledWatcherTest(_ path: String) throws {
     }
     let payload = String(repeating: "p", count: 512)
     let t0 = Date()
-    for i in 0..<200 { watchers.broadcast("event \(i) \(payload)") }
-    watchers.broadcast("event last")
+    // On its own thread with a deadline, so a regression fails fast instead of hanging CI (the
+    // deferred close of the stalled socket then unblocks the broadcast).
+    let sent = finishes(within: 5) {
+        for i in 0..<200 { watchers.broadcast("event \(i) \(payload)") }
+        watchers.broadcast("event last")
+    }
     let took = Date().timeIntervalSince(t0)
-    check(took < 3, "200 broadcasts past a stalled watcher return in bounded time (\(String(format: "%.2f", took)) s)")
+    check(sent && took < 3, "200 broadcasts past a stalled watcher return in bounded time (\(String(format: "%.2f", took)) s)")
+    guard sent else { return }
     check(readerDone.wait(timeout: .now() + 5) == .success && got.value == 201, "the healthy watcher got all 201 events (\(got.value))")
     check(watchers.count == 1, "the stalled watcher was dropped")
-    healthy.close()
 }
 
 /// `wait` twice from one client: one watcher entry, one line per event.
@@ -705,6 +918,44 @@ private final class Counter: @unchecked Sendable {
     private var n = 0
     func bump() { lock.lock(); n += 1; lock.unlock() }
     var value: Int { lock.lock(); defer { lock.unlock() }; return n }
+}
+
+private final class Box<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var v: T
+    init(_ v: T) { self.v = v }
+    var value: T {
+        get { lock.lock(); defer { lock.unlock() }; return v }
+        set { lock.lock(); v = newValue; lock.unlock() }
+    }
+}
+
+/// Runs `body` on its own thread; false if it didn't finish within `seconds` (it's left running).
+private func finishes(within seconds: TimeInterval, _ body: @escaping () -> Void) -> Bool {
+    let done = DispatchSemaphore(value: 0)
+    Thread.detachNewThread { body(); done.signal() }
+    return done.wait(timeout: .now() + seconds) == .success
+}
+
+/// `c.readLine()` with a deadline: on timeout the client is closed (which wakes the read) and nil
+/// is returned, so a missing reply fails the check instead of hanging the run.
+private func readLine(_ c: ControlClient, within seconds: TimeInterval) -> String? {
+    let line = Box<String?>(nil)
+    if finishes(within: seconds, { line.value = c.readLine() }) { return line.value }
+    c.close()
+    return nil
+}
+
+/// A bound (not listening) Unix socket at `path`; the caller closes it.
+private func bindRaw(_ path: String) -> Int32 {
+    let s = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard s >= 0 else { return -1 }
+    var a = sockaddr_un()
+    a.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    withUnsafeMutableBytes(of: &a.sun_path) { p in for (i, b) in bytes.enumerated() { p[i] = b }; p[bytes.count] = 0 }
+    _ = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+    return s
 }
 
 private func openFDCount() -> Int { (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1 }

@@ -12,15 +12,26 @@ import Foundation
 ///
 /// One server per path: `start()` holds an exclusive `flock` on `<path>.lock` for the server's
 /// lifetime, taken before the stale-socket probe, so two hosts starting at once can't unlink each
-/// other's live socket.
+/// other's live socket. The lockfile is persistent and never unlinked (an advisory lock needs no
+/// cleanup, and unlinking a name can't be made safe against a file someone else put there).
 public final class ControlServer: @unchecked Sendable {
     public typealias Handler = (_ line: String, _ client: ControlClientRef) -> Void
+    /// What a connect to an existing socket path says about it.
+    public enum Probe: Equatable, Sendable {
+        /// Something accepted the connection: a live server (e.g. an older host without a lockfile).
+        case live
+        /// Nothing there (`ENOENT`) or nothing listening (`ECONNREFUSED`): safe to replace.
+        case stale
+        /// Couldn't tell (`EMFILE`, `ENFILE`, `EACCES`, …): never treated as stale.
+        case failed(Int32)
+    }
     /// Concurrent clients served; connections past this are closed unread.
     public static let maxClients = 32
     public let path: String
     public var lockPath: String { path + ".lock" }
     private let handler: Handler
     private let sendTimeout: TimeInterval
+    private let probe: (String) -> Probe
     private let state = State()
 
     /// Shared with the accept thread, which doesn't retain the server (so `deinit` can stop it).
@@ -31,6 +42,8 @@ public final class ControlServer: @unchecked Sendable {
         var wakeWrite: Int32 = -1
         var lockFd: Int32 = -1
         var bound = false
+        var boundDev: dev_t = 0  // the socket node this server bound (stop() unlinks only that)
+        var boundIno: ino_t = 0
         var started = false
         var stopped = false
         var clients = 0
@@ -39,10 +52,13 @@ public final class ControlServer: @unchecked Sendable {
 
     /// `sendTimeout`: how long one reply write may block on a client that stopped reading before
     /// that client is dropped (`SO_SNDTIMEO`), so one stalled `wait` watcher can't wedge a
-    /// broadcast.
-    public init(path: String, sendTimeout: TimeInterval = 2, handler: @escaping Handler) {
+    /// broadcast. `probe` decides whether an existing socket file is stale (a seam for tests).
+    public init(path: String, sendTimeout: TimeInterval = 2,
+                probe: @escaping (String) -> Probe = ControlServer.probe,
+                handler: @escaping Handler) {
         self.path = path
         self.sendTimeout = sendTimeout
+        self.probe = probe
         self.handler = handler
     }
 
@@ -59,10 +75,15 @@ public final class ControlServer: @unchecked Sendable {
         Self.makeParentDirectory(of: path)
         let lk = try Self.acquireLock(lockPath, socketPath: path)
         var ok = false
-        defer { if !ok { Self.releaseLock(lk, lockPath) } }
+        defer { if !ok { Self.releaseLock(lk) } }
         // Holding the lock, a socket that still answers is an older host (no lockfile): leave it.
-        if let c = try? ControlClient(path: path) { c.close(); throw ControlError.inUse(path) }
-        unlink(path)
+        // Only a definite "nothing there / nothing listening" lets us replace the path; any other
+        // probe failure (out of fds, no permission, …) fails startup with the file untouched.
+        switch probe(path) {
+        case .live: throw ControlError.inUse(path)
+        case .failed(let e): throw ControlError.sys("probe \(path)", e)
+        case .stale: unlink(path)
+        }
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
         guard s >= 0 else { throw ControlError.sys("socket", errno) }
         var sOk = false
@@ -76,6 +97,8 @@ public final class ControlServer: @unchecked Sendable {
         // No process-wide umask dance: tighten the node right after bind. Anyone who connects in
         // between is still refused by the getpeereid check.
         guard chmod(path, 0o600) == 0 else { let e = errno; unlink(path); throw ControlError.sys("chmod", e) }
+        var node = stat()
+        guard lstat(path, &node) == 0 else { let e = errno; unlink(path); throw ControlError.sys("lstat", e) }
         guard listen(s, 16) == 0 else { let e = errno; unlink(path); throw ControlError.sys("listen", e) }
         var p: [Int32] = [-1, -1]
         guard pipe(&p) == 0 else { let e = errno; unlink(path); throw ControlError.sys("pipe", e) }
@@ -86,6 +109,8 @@ public final class ControlServer: @unchecked Sendable {
         state.wakeWrite = p[1]
         state.lockFd = lk
         state.bound = true
+        state.boundDev = node.st_dev
+        state.boundIno = node.st_ino
         state.started = true
         ok = true
         sOk = true
@@ -94,16 +119,22 @@ public final class ControlServer: @unchecked Sendable {
     }
 
     /// Stops accepting (idempotent): wakes and ends the accept loop, which closes the listening
-    /// socket; removes the socket file (only if this server bound it) and releases the lockfile.
+    /// socket; removes the socket file (only if it's still the node this server bound, not one a
+    /// newer server put there after the folder was replaced) and releases the lock (the lockfile
+    /// itself stays).
     /// Connected clients keep their threads until they hang up.
     public func stop() {
         state.lock.lock()
         guard state.started, !state.stopped else { state.lock.unlock(); return }
         state.stopped = true
-        if state.bound { unlink(path); state.bound = false }
+        if state.bound {
+            var b = stat()
+            if lstat(path, &b) == 0, b.st_dev == state.boundDev, b.st_ino == state.boundIno { unlink(path) }
+            state.bound = false
+        }
         var b: UInt8 = 1
         _ = write(state.wakeWrite, &b, 1)
-        Self.releaseLock(state.lockFd, lockPath)
+        Self.releaseLock(state.lockFd)
         state.lockFd = -1
         state.lock.unlock()
         // The accept thread never takes anything we hold here, so waiting can't deadlock; bounded
@@ -141,11 +172,12 @@ public final class ControlServer: @unchecked Sendable {
             setCloexec(c)
             // Only same-user peers, and only sockets a write can't SIGPIPE us through.
             guard peerIsSameUser(c), hasNoSigpipe(c) else { Darwin.close(c); continue }
+            // A client we can't put a write timeout on could wedge a broadcast: refuse it.
+            guard configureClientSocket(c, sendTimeout: timeout) else { Darwin.close(c); continue }
             st.lock.lock()
             if st.clients >= maxClients || st.stopped { st.lock.unlock(); Darwin.close(c); continue }
             st.clients += 1
             st.lock.unlock()
-            configureClientSocket(c, sendTimeout: timeout)
             let ref = ControlClientRef(fd: c)
             Thread.detachNewThread {
                 let reader = LineReader(fd: c)
@@ -174,11 +206,38 @@ public final class ControlServer: @unchecked Sendable {
         return getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &v, &len) == 0 && v != 0
     }
 
-    /// Write timeout for a connected socket (SO_NOSIGPIPE is set before connect / on the listener).
-    static func configureClientSocket(_ c: Int32, sendTimeout: TimeInterval) {
-        if sendTimeout > 0 {
-            var tv = timeval(tv_sec: Int(sendTimeout), tv_usec: Int32((sendTimeout - Double(Int(sendTimeout))) * 1_000_000))
-            setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    /// The `SO_SNDTIMEO` value for `seconds`: nil for no timeout (zero, negative or NaN). Any
+    /// positive value is rounded up to whole microseconds, so it's never the zero timeval (which
+    /// the kernel reads as "no timeout"); absurdly large values are capped at ~68 years.
+    public static func sendTimeval(_ seconds: TimeInterval) -> timeval? {
+        guard seconds > 0 else { return nil }
+        let us = Int64(min((seconds * 1_000_000).rounded(.up), Double(Int64(Int32.max) * 1_000_000)))
+        return timeval(tv_sec: Int(us / 1_000_000), tv_usec: Int32(us % 1_000_000))
+    }
+
+    /// Sets the write timeout on a connected socket (SO_NOSIGPIPE is set before connect / on the
+    /// listener). False if it couldn't be set: the caller must not use the socket.
+    public static func configureClientSocket(_ c: Int32, sendTimeout: TimeInterval) -> Bool {
+        guard var tv = sendTimeval(sendTimeout) else { return true }
+        return setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)) == 0
+    }
+
+    /// Connects to `path` once to see whether anything is serving it (see `Probe`).
+    public static func probe(_ path: String) -> Probe {
+        guard var addr = try? address(path) else { return .failed(ENAMETOOLONG) }
+        let s = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard s >= 0 else { return .failed(errno) }
+        defer { Darwin.close(s) }
+        setCloexec(s)
+        guard setNoSigpipe(s) else { return .failed(errno) }
+        while true {
+            let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+            if rc == 0 { return .live }
+            switch errno {
+            case EINTR: continue
+            case ECONNREFUSED, ENOENT: return .stale
+            case let e: return .failed(e)
+            }
         }
     }
 
@@ -193,32 +252,47 @@ public final class ControlServer: @unchecked Sendable {
         }
     }
 
-    /// Opens and exclusively locks `lockPath` (0600) without blocking. Retries when the file it
-    /// locked was unlinked/replaced by a stopping server meanwhile, so two servers can never hold
-    /// locks on different inodes of the same name.
+    /// Opens (creating it 0600 if missing) and exclusively locks `lockPath` without blocking.
+    /// Opened read-only (`flock` doesn't need write access), so a leftover lockfile whose mode
+    /// lost owner-write to a umask still works. A file that was already there is used as it is
+    /// (never chmod'ed or removed); one we create is set to exactly 0600 whatever the umask. Only a
+    /// regular file is accepted (no symlink, FIFO or device). Retries when the file it locked is no
+    /// longer the one at `lockPath` (someone replaced the folder or the file), so two servers can
+    /// never hold locks on different inodes of the same name.
     private static func acquireLock(_ lockPath: String, socketPath: String) throws -> Int32 {
+        let flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
         for _ in 0..<8 {
-            let fd = open(lockPath, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            var created = true
+            var fd = open(lockPath, flags | O_CREAT | O_EXCL, 0o600)
+            if fd < 0, errno == EEXIST {
+                created = false
+                fd = open(lockPath, flags)
+                if fd < 0, errno == ENOENT { continue }  // removed in between: create it
+            }
             guard fd >= 0 else { throw ControlError.sys("open \(lockPath)", errno) }
+            var a = stat()
+            guard fstat(fd, &a) == 0, a.st_mode & S_IFMT == S_IFREG else {
+                Darwin.close(fd)
+                throw ControlError.sys("open \(lockPath) (not a regular file)", EINVAL)
+            }
+            if created, a.st_mode & 0o777 != 0o600 { _ = fchmod(fd, 0o600) }
             if flock(fd, LOCK_EX | LOCK_NB) != 0 {
                 let e = errno
                 Darwin.close(fd)
                 if e == EWOULDBLOCK { throw ControlError.inUse(socketPath) }
                 throw ControlError.sys("flock", e)
             }
-            var a = stat(), b = stat()
-            if fstat(fd, &a) == 0, stat(lockPath, &b) == 0, a.st_dev == b.st_dev, a.st_ino == b.st_ino {
-                return fd
-            }
+            var b = stat()
+            if lstat(lockPath, &b) == 0, a.st_dev == b.st_dev, a.st_ino == b.st_ino { return fd }
             Darwin.close(fd)  // locked a file that's no longer at lockPath: try the new one
         }
         throw ControlError.inUse(socketPath)
     }
 
-    /// Unlinks the lockfile while still holding it, then closes (releasing the lock).
-    private static func releaseLock(_ fd: Int32, _ lockPath: String) {
+    /// Releases the lock. The lockfile stays: unlinking it could remove a file this server never
+    /// created, or (after the folder was replaced) a newer server's lockfile.
+    private static func releaseLock(_ fd: Int32) {
         guard fd >= 0 else { return }
-        unlink(lockPath)
         Darwin.close(fd)
     }
 
@@ -363,10 +437,18 @@ final class LineReader {
 
 /// Client side (the `glide-host --pair` CLI, tests). Reads block (a `wait` legitimately waits
 /// minutes for pairing events); only writes have a timeout.
-public final class ControlClient {
-    private var fd: Int32
+///
+/// The fd is pinned while a `send` or `readLine` uses it: `close()` from another thread shuts the
+/// socket down (waking that call at once) and the last user closes the fd, so a retried partial
+/// write or a read can never land on a reused descriptor number.
+public final class ControlClient: @unchecked Sendable {
+    private var fd: Int32       // -1 once closed; changes only under `lock`
+    private var closed = false  // no new users once set
+    private var users = 0       // sends/reads in flight on `fd`
     private let reader: LineReader
     private let lock = NSLock()
+    /// One line at a time (two concurrent sends must not interleave their bytes).
+    private let writeLock = NSLock()
 
     public init(path: String) throws {
         var addr = try ControlServer.address(path)
@@ -378,7 +460,9 @@ public final class ControlClient {
         guard ControlServer.setNoSigpipe(s) else { let e = errno; Darwin.close(s); throw ControlError.sys("setsockopt SO_NOSIGPIPE", e) }
         let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
         guard rc == 0 else { let e = errno; Darwin.close(s); throw ControlError.sys("connect", e) }
-        ControlServer.configureClientSocket(s, sendTimeout: 5)
+        guard ControlServer.configureClientSocket(s, sendTimeout: 5) else {
+            let e = errno; Darwin.close(s); throw ControlError.sys("setsockopt SO_SNDTIMEO", e)
+        }
         fd = s
         reader = LineReader(fd: s)
     }
@@ -388,22 +472,37 @@ public final class ControlClient {
     /// Sends one line; false if the host is gone (or the connection was closed).
     @discardableResult
     public func send(_ line: String) -> Bool {
-        lock.lock(); let f = fd; lock.unlock()
-        guard f >= 0 else { return false }
+        writeLock.lock(); defer { writeLock.unlock() }
+        guard let f = pin() else { return false }
+        defer { unpin() }
         return writeAll(f, Array((line + "\n").utf8))
     }
 
-    /// Next line from the server; nil when it closed the connection.
+    /// Next line from the server; nil when it closed the connection (or `close()` was called).
     public func readLine() -> String? {
-        lock.lock(); let open = fd >= 0; lock.unlock()
-        return open ? reader.next() : nil
+        guard pin() != nil else { return nil }
+        defer { unpin() }
+        return reader.next()
     }
 
-    /// Idempotent.
+    /// Idempotent; safe while another thread is blocked in `send` / `readLine` (they fail at once).
     public func close() {
         lock.lock(); defer { lock.unlock() }
-        guard fd >= 0 else { return }
-        Darwin.close(fd)
-        fd = -1
+        guard !closed else { return }
+        closed = true
+        if users == 0 { Darwin.close(fd); fd = -1 } else { Darwin.shutdown(fd, SHUT_RDWR) }
+    }
+
+    private func pin() -> Int32? {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed, fd >= 0 else { return nil }
+        users += 1
+        return fd
+    }
+
+    private func unpin() {
+        lock.lock(); defer { lock.unlock() }
+        users -= 1
+        if closed, users == 0, fd >= 0 { Darwin.close(fd); fd = -1 }
     }
 }
