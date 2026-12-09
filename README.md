@@ -53,9 +53,12 @@ NVIDIA-GPU Windows PC). It works well there and has had little testing elsewhere
 - **Preview:** Windows 10/11 x64 as the host with macOS 14+ as the viewer (video, input and
   cursor only so far; not yet tested on real hardware).
 - **Not supported:** any other host or viewer platform, and more than one viewer at a time.
-- **LAN only.** There is no relay or NAT traversal, and the transport is TCP. Either side may
-  start the connection (both listen and dial), so one allowed direction between two network
-  segments is enough.
+- **Networks:** the LAN, a Tailscale tailnet ([`docs/TAILSCALE.md`](docs/TAILSCALE.md)), or, in
+  managed mode, a session relayed through an organization's Glide Cloud service
+  ([`docs/ENTERPRISE.md`](docs/ENTERPRISE.md); Noise stays end to end, so the relay only pumps
+  ciphertext). Outside managed mode there is no relay or NAT traversal yet, and the transport
+  is TCP. Either side may start a direct connection (both listen and dial), so one allowed
+  direction between two network segments is enough.
 - The wire protocol is at version 2 and may still change in incompatible ways. Both sides detect a
   version mismatch and say so.
 - Releases are on the [Releases page](https://github.com/sudoBrandino/glide/releases). Production
@@ -152,7 +155,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the details.
 | Host UX: menu-bar item, automatic display mode, auth-gated session replacement | done |
 | Security v2: Noise XX, key pinning, pairing with a code confirmed on both screens | done (PROTOCOL.md §1–2) |
 | Virtual display matching the viewer (pixels and refresh rate), on by default; your monitor mirrors it during a session | done (needs a live-session check on real hardware) |
-| UDP transport, relay for WAN | planned |
+| UDP transport; self-hosted rendezvous or relay for NAT traversal (managed mode already relays through Glide Cloud) | planned |
 
 ## Performance
 

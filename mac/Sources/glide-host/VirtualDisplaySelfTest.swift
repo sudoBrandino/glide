@@ -51,8 +51,11 @@ func runVirtualDisplaySelfTest(viewer: String?, hz: Double?, skipCountdown: Bool
     // a removed display still "online"). Every wait below spins the run loop.
     _ = NSApplication.shared
     func spin(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
-    var failures = 0
-    func check(_ ok: Bool, _ what: String) { print("  \(ok ? "ok  " : "FAIL") \(what)"); if !ok { failures += 1 } }
+    // A reference box, not a captured `var`: the Swift compiler's dead-code analysis wrongly treats
+    // a local `var` mutated only inside a nested func as constant and warns that the failure branch
+    // of the summary "will never be executed". The class keeps the count observable everywhere.
+    let failures = FailureCounter()
+    func check(_ ok: Bool, _ what: String) { print("  \(ok ? "ok  " : "FAIL") \(what)"); if !ok { failures.record() } }
     let parts = (viewer ?? "3840x2160").lowercased().split(separator: "x").compactMap { Int($0) }
     guard parts.count == 2, parts[0] >= 640, parts[1] >= 480 else { print("--viewer wants WxH, e.g. 3840x2160"); exit(2) }
     let rate = min(max(hz ?? 60, 24), 240)
@@ -218,8 +221,15 @@ func runVirtualDisplaySelfTest(viewer: String?, hz: Double?, skipCountdown: Bool
         print(still.isEmpty ? "  info waking the displays removed them" : "  info still online: \(still.map(String.init).joined(separator: ", ")); they disappear at logout or reboot (please report this)")
     }
     physicalUnchanged("end")
-    print(failures == 0 ? "\nALL VIRTUAL DISPLAY CHECKS PASSED" : "\n\(failures) FAILURE(S) — please paste this output into an issue")
-    exit(failures == 0 ? 0 : 1)
+    let failed = failures.count
+    print(failed == 0 ? "\nALL VIRTUAL DISPLAY CHECKS PASSED" : "\n\(failed) FAILURE(S) — please paste this output into an issue")
+    exit(failed == 0 ? 0 : 1)
+}
+
+/// Counts failed self-test checks (see `runVirtualDisplaySelfTest`). Only the main thread uses it.
+private final class FailureCounter {
+    private(set) var count = 0
+    func record() { count += 1 }
 }
 
 /// Reads lines from a pipe on a background thread; `next(spin:)` keeps the caller's run loop going

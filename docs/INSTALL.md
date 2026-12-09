@@ -137,7 +137,7 @@ steps by hand.
 
 ## 1. Verify the download
 
-Each release has a `SHA256SUMS` file. Download it into the same folder as the zips, then run:
+Each release has a `SHA256SUMS` file. Download it into the same folder as the zips (substituting `<version>` with the release tag you downloaded, such as `0.4.0`), then run:
 
 ```sh
 # Mac (reports "OK" for each file you downloaded)
@@ -146,7 +146,7 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
 
 ```powershell
 # Windows PowerShell: compare the hash with the matching line in SHA256SUMS
-Get-FileHash .\Glide-Viewer-0.2.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Glide-Viewer-<version>-windows-x64.zip -Algorithm SHA256
 ```
 
 Releases built by GitHub Actions also carry a build provenance attestation. If you have the
@@ -165,7 +165,7 @@ allow it, remove the quarantine flag that the browser added:
 
 ```sh
 cd ~/Downloads
-ditto -x -k Glide-Host-0.2.0-macos-arm64.zip .      # or double-click the zip in Finder
+ditto -x -k Glide-Host-<version>-macos-arm64.zip .      # or double-click the zip in Finder
 xattr -dr com.apple.quarantine "Glide Host.app"
 mkdir -p ~/Applications
 mv "Glide Host.app" ~/Applications/
@@ -184,7 +184,7 @@ the rest of the guided setup:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh \
-  | bash -s -- --app ~/Downloads/Glide-Host-0.2.0-macos-arm64.zip
+  | bash -s -- --app ~/Downloads/Glide-Host-<version>-macos-arm64.zip
 ```
 
 From a clone of the repository, `./install.sh --app …` does the same.
@@ -223,7 +223,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/$LABEL.plist
 ```
 
 A Glide icon appears in the menu bar. The log is `~/Library/Logs/glide-host.log`; the first line
-of each start names the version (`starting glide-host 0.2.0 (…), protocol v2`).
+of each start names the version (`starting glide-host <version> (…), protocol v2`).
 
 Run only one host at a time: a second `glide-host` interrupts the first one's screen capture.
 
@@ -260,7 +260,7 @@ PC. Allow it if the PC should be able to connect to the Mac. Only with `"listen"
 
 ## 3. Install the viewer on the PC
 
-1. Unzip `Glide-Viewer-0.2.0-windows-x64.zip` (right-click → **Extract All…**) into a folder
+1. Unzip `Glide-Viewer-<version>-windows-x64.zip` (right-click → **Extract All…**) into a folder
    that will stay put, for example `%LOCALAPPDATA%\Glide`. Firewall rules are tied to the exe's
    path, so don't run it from the Downloads folder or from inside the zip.
 2. Run `glide-client.exe`. It is a single self-contained file; nothing else is installed.

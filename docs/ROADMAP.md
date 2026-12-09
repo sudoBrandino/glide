@@ -98,7 +98,8 @@ Next:
 - [ ] Clipboard: delayed-render virtual files on Windows paste (Explorer Ctrl+V of Mac files); big
   clipboard images could reuse the chunked file path so they don't stall video
 - [ ] File transfer: OLE `IDropTarget` (drop feedback, virtual files from Outlook/zip), resume of
-  interrupted transfers, a "Send files to Mac…" picker in the tray
+  interrupted transfers, and the "Send files/folder to the Mac…" pickers in the tray menu too (they
+  are in the Glide menu already, not yet in the tray)
 - [ ] Audio: Opus (codec 2) for non-LAN links; needs a Windows decoder that builds with MinGW
 
 ## v2 — beyond the LAN
