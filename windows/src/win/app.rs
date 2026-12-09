@@ -31,7 +31,7 @@ use crate::latency::Tracker;
 use crate::net::{Auth, ClockSync, ConnectError, Connection, NetEvent, PairPrompt, PairingUi, Sender};
 use crate::peers;
 use crate::protocol::{self, ClientMsg, HostMsg, Mode, VideoConfig, FRAME_FLAG_KEYFRAME, FRAME_FLAG_SHARP};
-use crate::render_queue::{RenderQueue, RenderReceiver};
+use crate::render_queue::{DecoderRetry, RenderQueue, RenderReceiver};
 use crate::util::{letterbox, now_us, present_rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -881,9 +881,8 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         }
     };
     let mut dec: Option<Decoder> = None;
-    // The base decoder couldn't be created (when): retried about once a second (`DEC_RETRY`).
-    let mut dec_failed_at: Option<Instant> = None;
-    const DEC_RETRY: Duration = Duration::from_secs(1);
+    // The base decoder couldn't be created: retried about once a second (see `DecoderRetry`).
+    let mut dec_retry = DecoderRetry::default();
     update_decoder_desc(&dec, &sdec);
     // What the panels show, kept to rebuild them after a device loss.
     let mut status_text: Option<String> = shared.status.lock().unwrap().clone();
@@ -1009,7 +1008,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             shared.decoder_desc.lock().unwrap().clear();
             rect_q.clear();
             dec = (cfg.width > 0).then(|| new_decoder(&gpu, &cfg)).flatten();
-            dec_failed_at = (cfg.width > 0 && dec.is_none()).then(Instant::now);
+            dec_retry.record(cfg.width == 0 || dec.is_some(), Instant::now());
             update_decoder_desc(&dec, &sdec);
             need_key = true;
             shared.stats.showing_sharp.store(0, Ordering::Relaxed);
@@ -1034,22 +1033,44 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         } else {
             None
         };
+        // A base frame was discarded for lack of a decoder: wake for the retry it is owed.
+        let retry_wait = if dec.is_none() && cfg.width > 0 { dec_retry.wake_in(Instant::now()) } else { None };
+        let wait = match (wait, retry_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let mut desc_dirty = false;
         if rx.recv_batch(&mut cmds, wait) {
             // Keep the last good picture. Replace the old decoder and its buffered output now
             // so the next base keyframe starts a clean reference chain without waiting on
             // decoder creation, and burst skipping (`plan_batch`) sees a decoder. If creation
-            // fails, the per-frame retry takes over after DEC_RETRY.
+            // fails, `dec_retry` takes over.
             if direct_src == Some(DirectSrc::Base) {
                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
             }
             rect_q.clear();
             if dec.take().is_some() && cfg.width > 0 {
                 dec = new_decoder(&gpu, &cfg);
-                dec_failed_at = dec.is_none().then(Instant::now);
+                dec_retry.record(dec.is_some(), Instant::now());
                 desc_dirty = true;
             }
             need_key = true;
+        }
+        // The frame discarded inside the retry window may have been the only keyframe (a static
+        // screen sends nothing after it): retry now and ask for a replacement.
+        if dec.is_none() && cfg.width > 0 && lost.is_none() && dec_retry.owed(Instant::now()) {
+            dec = new_decoder(&gpu, &cfg);
+            dec_retry.record(dec.is_some(), Instant::now());
+            if dec.is_some() {
+                crate::viewer_log!("base decoder created on retry; requesting a keyframe");
+                rect_q.clear();
+                shared.decoder_desc.lock().unwrap().clear();
+                desc_dirty = true;
+                need_key = true;
+                if let Some(s) = shared.sender.lock().unwrap().clone() {
+                    let _ = s.send(&ClientMsg::RequestKeyframe);
+                }
+            }
         }
         // Burst frame skipping (several frames drained in one batch): frames a later full frame
         // in the same batch repaints entirely skip the canvas work; see `plan_batch`.
@@ -1091,7 +1112,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                         // `new_decoder` sets it again if this one fails too.
                         shared.decoder_desc.lock().unwrap().clear();
                         dec = new_decoder(&gpu, &cfg);
-                        dec_failed_at = dec.is_none().then(Instant::now);
+                        dec_retry.record(dec.is_some(), Instant::now());
                     }
                     desc_dirty = true;
                     reset_canvas(&mut renderer, &cfg);
@@ -1206,12 +1227,12 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     }
                     // No base decoder (creation failed): try again about once a second, else
                     // video stays frozen until the next VideoConfig.
-                    if dec.is_none() && cfg.width > 0 && dec_failed_at.is_none_or(|t| t.elapsed() >= DEC_RETRY) {
+                    if dec.is_none() && cfg.width > 0 && dec_retry.due(Instant::now()) {
                         dec = new_decoder(&gpu, &cfg);
+                        dec_retry.record(dec.is_some(), Instant::now());
                         rect_q.clear();
                         if dec.is_some() {
                             crate::viewer_log!("base decoder created on retry");
-                            dec_failed_at = None;
                             shared.decoder_desc.lock().unwrap().clear();
                             desc_dirty = true;
                             need_key = true;
@@ -1220,8 +1241,6 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                                     let _ = s.send(&ClientMsg::RequestKeyframe);
                                 }
                             }
-                        } else {
-                            dec_failed_at = Some(Instant::now());
                         }
                     }
                     if need_key && !keyframe {
@@ -1234,7 +1253,12 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                         // `d.decode_opt()` overwrites `dec.frame`.
                         sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
                     }
-                    let Some(d) = dec.as_mut() else { continue };
+                    let Some(d) = dec.as_mut() else {
+                        if cfg.width > 0 {
+                            dec_retry.dropped_frame();
+                        }
+                        continue;
+                    };
                     need_key = false;
                     let prev_sc = d.stream_changes;
                     let t0 = now_us();
@@ -1317,7 +1341,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                             drop(dec.take());
                             rect_q.clear();
                             dec = new_decoder(&gpu, &cfg);
-                            dec_failed_at = dec.is_none().then(Instant::now);
+                            dec_retry.record(dec.is_some(), Instant::now());
                             desc_dirty = true;
                             need_key = true;
                         }
@@ -3995,7 +4019,8 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
         c.visible = true;
     }
     // New configuration: resets the base decoder and canvas (sharp layer follows via SharpLayerConfig).
-    tx.reset_keyframe_requests();
+    // Frames carry this connection's generation: a late callback from the last one is ignored.
+    let generation = tx.reset_keyframe_requests();
     tx.send(RenderCmd::Config(cfg));
     shared.latency.lock().unwrap().reset();
 
@@ -4014,7 +4039,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                 let keyframe = flags & FRAME_FLAG_KEYFRAME != 0;
                 let sharp = flags & FRAME_FLAG_SHARP != 0;
                 let frame = RenderCmd::Frame { frame_id, data, keyframe, sharp, rects };
-                let sent = tx.send_frame_at(frame, bytes, keyframe && !sharp, Instant::now());
+                let sent = tx.send_frame_at(generation, frame, bytes, keyframe && !sharp, Instant::now());
                 if let Some(n) = sent.overflow {
                     // Once per episode: later deltas are dropped quietly until a keyframe.
                     let next = if sent.request_keyframe {
