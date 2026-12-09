@@ -630,6 +630,20 @@ func cloudClientTests() throws {
        case .failed = DeviceAuthPoll.next(after: .http(status: 400, code: "access_denied", message: ""), interval: 5) {
         check(true, "device auth: expired_token and access_denied stop polling")
     } else { check(false, "device auth: terminal errors") }
+    // RFC 8628 codes count only on HTTP 400 (as the Windows viewer): the same code under another
+    // status is an ordinary error (5xx/429 retried, the rest final), never "keep polling".
+    check(DeviceAuthPoll.next(after: .http(status: 503, code: "authorization_pending", message: ""), interval: 5) == .retry(after: 10)
+          && DeviceAuthPoll.next(after: .http(status: 429, code: "slow_down", message: ""), interval: 5) == .retry(after: 10),
+          "device auth: RFC codes under 5xx/429 are transient retries, not pending/slow_down")
+    var nonRFCStops = true
+    for e: CloudError in [.http(status: 401, code: "authorization_pending", message: ""), .http(status: 403, code: "slow_down", message: ""),
+                          .http(status: 200, code: "authorization_pending", message: ""), .http(status: 404, code: "expired_token", message: "")] {
+        guard case .failed = DeviceAuthPoll.next(after: e, interval: 5) else { nonRFCStops = false; continue }
+    }
+    check(nonRFCStops, "device auth: RFC codes under other statuses stop polling as ordinary errors")
+    check(DeviceAuthPoll.rfcCode(.http(status: 400, code: "slow_down", message: "")) == "slow_down"
+          && DeviceAuthPoll.rfcCode(.http(status: 401, code: "slow_down", message: "")) == nil
+          && DeviceAuthPoll.rfcCode(.transport("x")) == nil, "device auth: rfcCode only for HTTP 400")
     check(URLSessionTransport.configuration().tlsMinimumSupportedProtocolVersion == .TLSv12 && URLSessionTransport.configuration().httpCookieAcceptPolicy == .never,
           "client: TLS 1.2+, no cookies")
 }
@@ -815,6 +829,8 @@ func bridgeTests() {
     b2.start(sessionQueue: sq) { _ in }
     s2.push(.success(.binary(Data([1, 2, 3]))))
     check(waitUntil { lock.withLock { why2?.contains("before peer_joined") == true } }, "bridge: relay data before peer_joined closes the bridge")
+    check(s2.closed == RelayCloseCode.protocolViolation, "bridge: data before peer_joined closes the relay socket with 4002 (got \(s2.closed.map(String.init) ?? "nil"))")
+    check(b2.failed, "bridge: a protocol violation is a failure")
     let s3 = FakeSocket()
     let b3 = RelayBridge(socket: s3)
     var why3: String?
@@ -823,6 +839,7 @@ func bridgeTests() {
     s3.pushText(#"{"type":"peer_joined"}"#)
     s3.push(.success(.binary(Data(count: RelayBridge.frameMax + 1))))
     check(waitUntil(15) { lock.withLock { why3 == "relay frame too large" } }, "bridge: frames over 1 MiB refused")
+    check(s3.closed == RelayCloseCode.protocolViolation, "bridge: an oversized frame closes the relay socket with 4002 (got \(s3.closed.map(String.init) ?? "nil"))")
 
     // The session closing its end closes the relay socket.
     let s4 = FakeSocket()

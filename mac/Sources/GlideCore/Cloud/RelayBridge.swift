@@ -276,7 +276,9 @@ public final class RelayBridge: @unchecked Sendable {
             maybeReceiveFromRelay()
         case let .success(.binary(d)):
             guard joined, d.count <= RelayBridge.frameMax else {
-                shutdown(joined ? "relay frame too large" : "relay protocol violation (data before peer_joined)", code: RelayCloseCode.normal)
+                // Protocol violations close with 4002 (ENTERPRISE.md §6.5), as the Windows bridge
+                // does, so the relay logs them as such.
+                shutdown(joined ? "relay frame too large" : "relay protocol violation (data before peer_joined)", code: RelayCloseCode.protocolViolation)
                 return
             }
             bytesFromRelay += UInt64(d.count)

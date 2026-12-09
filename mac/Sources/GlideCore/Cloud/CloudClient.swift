@@ -262,10 +262,18 @@ public enum DeviceAuthPoll: Equatable {
         }
     }
 
+    /// The RFC 8628 §3.5 error code of a token-poll failure: only an HTTP `400` carries one (as
+    /// the Windows viewer, windows/src/cloud/devauth.rs). The same code under another status (a
+    /// proxy's or a broken server's answer) is an ordinary HTTP error.
+    public static func rfcCode(_ error: CloudError) -> String? {
+        guard case let .http(status, code, _) = error, status == 400 else { return nil }
+        return code
+    }
+
     /// What to do after a poll failed with `error`; `interval` is the current interval and
     /// `failures` the transient failures in a row before this one.
     public static func next(after error: CloudError, interval: TimeInterval, failures: Int = 0) -> DeviceAuthPoll {
-        switch error.code {
+        switch rfcCode(error) {
         case "authorization_pending": return .keepPolling(interval: interval)
         case "slow_down": return .keepPolling(interval: interval + 5)
         case "expired_token": return .failed("The sign-in code expired. Start again.")
@@ -298,7 +306,7 @@ public enum DeviceAuthPoll: Equatable {
                 case let .keepPolling(i): interval = i; wait = i; failures = 0
                 case let .retry(after): wait = after; failures += 1
                 case let .failed(why):
-                    if case .http = e, e.code != "expired_token", e.code != "access_denied" { return .failure(e) }
+                    if case .http = e, rfcCode(e) != "expired_token", rfcCode(e) != "access_denied" { return .failure(e) }
                     return .failure(.invalid(why))
                 }
             } catch {

@@ -30,6 +30,56 @@ public final class SecureChannel: @unchecked Sendable {
     /// Bytes handed to the network stack but not yet confirmed processed.
     public var bytesInFlight: Int { inFlightLock.lock(); defer { inFlightLock.unlock() }; return inFlight }
 
+    /// Monotonic clock for the liveness bookkeeping (uptime, seconds). Injectable for tests.
+    public var clock: () -> TimeInterval = { TimeInterval(DispatchTime.now().uptimeNanoseconds) / 1e9 }
+    /// When the last record arrived from the peer (or `startReceiving` was called); guarded by
+    /// `inFlightLock`.
+    private var lastRecordAt: TimeInterval?
+    /// When outbound bytes last made progress: a send completed, or bytes were queued while none
+    /// were in flight. Guarded by `inFlightLock`.
+    private var lastSendProgressAt: TimeInterval = 0
+
+    /// Seconds since the last record arrived (nil until receiving started).
+    public var secondsSinceLastRecord: TimeInterval? {
+        let now = clock()
+        inFlightLock.lock(); defer { inFlightLock.unlock() }
+        return lastRecordAt.map { max(0, now - $0) }
+    }
+
+    /// Seconds outbound bytes have been waiting with no send progress (0 when nothing is in flight).
+    /// Records are handed to the stack in `sendPiece` pieces, so this measures a stalled link (the
+    /// peer stopped reading), not a slow one.
+    public var sendStallSeconds: TimeInterval {
+        let now = clock()
+        inFlightLock.lock(); defer { inFlightLock.unlock() }
+        return inFlight > 0 ? max(0, now - lastSendProgressAt) : 0
+    }
+
+    /// Largest piece of a record body handed to the stack in one send (see `sendStallSeconds`):
+    /// a link counts as stalled below ~13 KB/s over a 5 s stall timeout.
+    static let sendPiece = 64 * 1024
+
+    private func addInFlight(_ n: Int) {
+        let now = clock()
+        inFlightLock.lock()
+        if inFlight == 0 { lastSendProgressAt = now }
+        inFlight += n
+        inFlightLock.unlock()
+    }
+
+    private func sendProgressed(_ n: Int) {
+        let now = clock()
+        inFlightLock.lock()
+        inFlight -= n
+        lastSendProgressAt = now
+        inFlightLock.unlock()
+    }
+
+    private func noteRecordReceived() {
+        let now = clock()
+        inFlightLock.lock(); lastRecordAt = now; inFlightLock.unlock()
+    }
+
     public init(connection: NWConnection, queue: DispatchQueue) {
         self.connection = connection
         self.queue = queue
@@ -59,9 +109,9 @@ public final class SecureChannel: @unchecked Sendable {
 
     private func writeRaw(_ d: Data, _ done: ((Error?) -> Void)? = nil) {
         let count = d.count
-        inFlightLock.lock(); inFlight += count; inFlightLock.unlock()
+        addInFlight(count)
         connection.send(content: d, completion: .contentProcessed { [weak self] err in
-            if let self { self.inFlightLock.lock(); self.inFlight -= count; self.inFlightLock.unlock() }
+            self?.sendProgressed(count)
             done?(err)
         })
     }
@@ -230,26 +280,53 @@ public final class SecureChannel: @unchecked Sendable {
         sendLock.lock()
         guard let c = sendCipher, !closed, !finishing else { sendLock.unlock(); completion?(WireError.closed); return }
         let (header, body) = c.sealParts(plaintext)
-        let total = header.count + body.count
-        inFlightLock.lock(); inFlight += total; inFlightLock.unlock()
+        addInFlight(header.count + body.count)
         // connection.batch + send preserve call order; keep under sendLock so counter order == wire order.
         connection.batch {
-            connection.send(content: header, completion: .contentProcessed { _ in })
-            connection.send(content: body, completion: .contentProcessed { [weak self] err in
-                if let self { self.inFlightLock.lock(); self.inFlight -= total; self.inFlightLock.unlock() }
-                completion?(err)
-            })
+            sendPieces(header: header, body: body, final: false, completion: completion)
         }
         sendLock.unlock()
     }
 
+    /// Hands one sealed record to the stack: the header, then the body in `sendPiece` pieces, each
+    /// counted out of `inFlight` (and as send progress) once processed. `completion` runs after the
+    /// last piece. `final` marks the last piece as the end of the stream (TCP FIN).
+    private func sendPieces(header: Data, body: Data, final: Bool, completion: ((Error?) -> Void)?) {
+        let headerCount = header.count
+        connection.send(content: header, completion: .contentProcessed { [weak self] _ in self?.sendProgressed(headerCount) })
+        var start = body.startIndex
+        repeat {
+            let end = min(start + Self.sendPiece, body.endIndex)
+            let piece = body[start..<end]
+            let n = piece.count
+            let last = end == body.endIndex
+            let done: NWConnection.SendCompletion = .contentProcessed { [weak self] err in
+                self?.sendProgressed(n)
+                if last { completion?(err) }
+            }
+            if last && final {
+                connection.send(content: piece, contentContext: .finalMessage, isComplete: true, completion: done)
+            } else {
+                connection.send(content: piece, completion: done)
+            }
+            start = end
+        } while start < body.endIndex
+    }
+
     private static let drainCap = 64 * 1024
+
+    /// Default bound on how long `sendFinal`'s record may wait to be handed to the stack (a peer
+    /// that stopped reading with the socket buffer full); matches the Windows host's write timeout.
+    public static let finalSendTimeout: TimeInterval = 5
 
     /// Sends one final record, half-closes the write side (TCP FIN), and drains unread peer data
     /// briefly so closing doesn't turn into a TCP reset that discards the reply before the peer
     /// reads it (matching the Windows host's `close_gracefully`). Calls `onDone` on `queue` once
-    /// the peer closes, sending fails, the drain limit is hit, or `drainTimeout` elapses.
-    public func sendFinal(_ plaintext: Data, drainTimeout: TimeInterval = 0.5, onDone: @escaping () -> Void) {
+    /// the peer closes, sending fails, the drain limit is hit, or `drainTimeout` elapses after the
+    /// record went out. Whatever happens, the channel closes (and `onDone` runs) no later than
+    /// `sendTimeout + drainTimeout` from now: a peer that never reads can't hold it open.
+    public func sendFinal(_ plaintext: Data, drainTimeout: TimeInterval = 0.5, sendTimeout: TimeInterval = SecureChannel.finalSendTimeout,
+                          onDone: @escaping () -> Void) {
         sendLock.lock()
         guard let c = sendCipher, !closed, !finishing else {
             sendLock.unlock()
@@ -258,15 +335,17 @@ public final class SecureChannel: @unchecked Sendable {
         }
         finishing = true
         onFinish = onDone
+        // Absolute deadline: `.contentProcessed` never fires while the peer leaves the socket
+        // buffer full, so the drain timer below might never be armed. close() is idempotent.
+        queue.asyncAfter(deadline: .now() + sendTimeout + drainTimeout) { [weak self] in
+            guard let self, !self.isClosed else { return }
+            self.close()
+        }
         let (header, body) = c.sealParts(plaintext)
-        let total = header.count + body.count
-        inFlightLock.lock(); inFlight += total; inFlightLock.unlock()
+        addInFlight(header.count + body.count)
         connection.batch {
-            connection.send(content: header, completion: .contentProcessed { _ in })
-            connection.send(content: body, contentContext: .finalMessage, isComplete: true,
-                            completion: .contentProcessed { [weak self] err in
+            sendPieces(header: header, body: body, final: true) { [weak self] err in
                 guard let self else { return }
-                self.inFlightLock.lock(); self.inFlight -= total; self.inFlightLock.unlock()
                 self.queue.async { [weak self] in
                     guard let self, !self.isClosed else { return }
                     if let err { self.close(err); return }
@@ -276,7 +355,7 @@ public final class SecureChannel: @unchecked Sendable {
                         self.close()
                     }
                 }
-            })
+            }
         }
         sendLock.unlock()
     }
@@ -287,6 +366,7 @@ public final class SecureChannel: @unchecked Sendable {
     /// Starts the receive loop. Each decrypted plaintext is delivered to `onMessage`.
     public func startReceiving() {
         receiving = true
+        noteRecordReceived()
         readRecord()
     }
 
@@ -317,6 +397,7 @@ public final class SecureChannel: @unchecked Sendable {
                     do {
                         guard let rc = recvCipher else { throw WireError.closed }
                         let pt = try rc.open(body)
+                        noteRecordReceived()
                         onMessage?(pt)
                         if !isClosed { readRecord() }
                     } catch { close(error) }
