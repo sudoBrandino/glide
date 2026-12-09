@@ -38,6 +38,10 @@ pub mod tailscale;
 pub mod util;
 pub mod version;
 pub mod viewer_log;
+#[cfg(any(windows, test))]
+mod scanout;
+#[cfg(any(windows, test))]
+mod yuv;
 
 #[cfg(test)]
 mod fuzz_tests;

@@ -15,7 +15,7 @@ use super::cursor::{create_cursor, destroy_cursor, scale_image, CursorImage};
 use super::d3d::Gpu;
 use super::decoder::Decoder;
 use super::prompt::PairText;
-use super::render::{Readback, Renderer};
+use super::render::{FrameStatsEvent, Readback, Renderer};
 use super::scanout::ScanoutClock;
 use super::{connbar as cbar, menu, placement, prompt, tray};
 use crate::menu_model::{self, Cmd};
@@ -875,6 +875,26 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             }
         }
     };
+    // Sharp-layer decoder creation failed (when, wait before the next try): retried with a
+    // doubling backoff instead of on every sharp frame. Its errors are logged only, so the HUD
+    // keeps the base decoder's line (the base layer still plays).
+    let mut sdec_failed: Option<(Instant, Duration)> = None;
+    const SDEC_RETRY: Duration = Duration::from_secs(1);
+    const SDEC_RETRY_MAX: Duration = Duration::from_secs(30);
+    let new_sharp_decoder = |gpu: &Gpu, c: &VideoConfig, failed: &mut Option<(Instant, Duration)>| -> Option<Decoder> {
+        match Decoder::new(gpu, c) {
+            Ok(d) => {
+                *failed = None;
+                Some(d)
+            }
+            Err(e) => {
+                let wait = failed.map_or(SDEC_RETRY, |(_, w)| (w * 2).min(SDEC_RETRY_MAX));
+                crate::viewer_log!("sharp decoder create failed ({} {}): {e}; retrying in {}s", c.codec.name(), c.chroma_name(), wait.as_secs());
+                *failed = Some((Instant::now(), wait));
+                None
+            }
+        }
+    };
     let reset_canvas = |renderer: &mut Renderer, c: &VideoConfig| {
         if let Err(e) = renderer.reset_canvas(c.width as u32, c.height as u32) {
             crate::viewer_log!("canvas create failed: {e}");
@@ -947,6 +967,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             direct_src = None;
             drop(dec.take());
             drop(sdec.take());
+            sdec_failed = None;
             lt = LatencyTest::default();
             scan = ScanoutClock::new();
             drop(renderer);
@@ -1081,7 +1102,8 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 RenderCmd::Frame { keyframe, rects, .. } => BatchItem::Base { keyframe: *keyframe, full: *keyframe || rects.is_none() },
                 _ => BatchItem::Other,
             }));
-            let can_sharp = sdec.is_some() || sharp_cfg.is_some() || shared.has444;
+            let sdec_waiting = sdec.is_none() && sdec_failed.is_some_and(|(t, w)| t.elapsed() < w);
+            let can_sharp = !sdec_waiting && (sdec.is_some() || sharp_cfg.is_some() || shared.has444);
             plan_batch(&batch_items, need_key, dec.is_some(), can_sharp, &mut frame_plan);
         }
         let mut redraw = std::mem::take(&mut recovered);
@@ -1102,6 +1124,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     drop(dec.take()); // release the old MFT before creating a new one
                     rect_q.clear();
                     drop(sdec.take());
+                    sdec_failed = None;
                     sharp_cfg = None;
                     shared.stats.showing_sharp.store(0, Ordering::Relaxed);
                     if lost.is_none() {
@@ -1157,8 +1180,9 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     }
                     sharp_cfg = Some(c);
                     drop(sdec.take());
+                    sdec_failed = None;
                     if lost.is_none() {
-                        sdec = new_decoder(&gpu, &c);
+                        sdec = new_sharp_decoder(&gpu, &c, &mut sdec_failed);
                     }
                     desc_dirty = true;
                 }
@@ -1171,8 +1195,11 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     // Sharp layer: standalone IDR → whole frame. Independent of the base decoder's
                     // reference chain.
                     if sdec.is_none() {
+                        if sdec_failed.is_some_and(|(t, w)| t.elapsed() < w) {
+                            continue;
+                        }
                         let c = *sharp_cfg.get_or_insert(VideoConfig { codec: protocol::Codec::Hevc, chroma: 1, ..cfg });
-                        sdec = new_decoder(&gpu, &c);
+                        sdec = new_sharp_decoder(&gpu, &c, &mut sdec_failed);
                         desc_dirty = true;
                     }
                     let Some(d) = sdec.as_mut() else { continue };
@@ -1213,7 +1240,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                             }
                             sdec = None;
                             if let Some(c) = sharp_cfg {
-                                sdec = new_decoder(&gpu, &c);
+                                sdec = new_sharp_decoder(&gpu, &c, &mut sdec_failed);
                                 desc_dirty = true;
                             }
                         }
@@ -1416,11 +1443,15 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         }
         // Scan-out times of earlier presents (only while HUD or latency test is active).
         if shared.latency_active() && !renderer.is_offscreen() {
-            if let Some(st) = renderer.frame_stats() {
-                let hz = shared.view.lock().unwrap().2.max(1) as f64;
-                if let Some((pc, t)) = scan.poll(st, hz) {
-                    shared.latency.lock().unwrap().on_scanout(pc, t);
+            match renderer.frame_stats() {
+                Some(FrameStatsEvent::Stats(st)) => {
+                    let hz = shared.view.lock().unwrap().2.max(1) as f64;
+                    if let Some((pc, t)) = scan.poll(st, hz) {
+                        shared.latency.lock().unwrap().on_scanout(pc, t);
+                    }
                 }
+                Some(FrameStatsEvent::Disjoint) => scan.on_disjoint(),
+                None => {}
             }
         }
         if !lt.pending.is_empty() {
