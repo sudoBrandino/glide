@@ -32,18 +32,20 @@ public final class SecureChannel: @unchecked Sendable {
 
     /// Monotonic clock for the liveness bookkeeping (uptime, seconds). Injectable for tests.
     public var clock: () -> TimeInterval = { TimeInterval(DispatchTime.now().uptimeNanoseconds) / 1e9 }
-    /// When the last record arrived from the peer (or `startReceiving` was called); guarded by
-    /// `inFlightLock`.
-    private var lastRecordAt: TimeInterval?
+    /// When bytes of a record last arrived from the peer (or `startReceiving` was called); guarded
+    /// by `inFlightLock`. Every arriving chunk counts, not only whole records: a 16 MiB record on a
+    /// slow link takes longer than the read timeout and the peer can't ping in the middle of it.
+    private var lastReceiveAt: TimeInterval?
     /// When outbound bytes last made progress: a send completed, or bytes were queued while none
     /// were in flight. Guarded by `inFlightLock`.
     private var lastSendProgressAt: TimeInterval = 0
 
-    /// Seconds since the last record arrived (nil until receiving started).
-    public var secondsSinceLastRecord: TimeInterval? {
+    /// Seconds since record bytes last arrived from the peer (nil until `startReceiving`; the
+    /// handshake doesn't count). Matches the Windows host's per-`recv` `SO_RCVTIMEO`.
+    public var secondsSinceLastReceive: TimeInterval? {
         let now = clock()
         inFlightLock.lock(); defer { inFlightLock.unlock() }
-        return lastRecordAt.map { max(0, now - $0) }
+        return lastReceiveAt.map { max(0, now - $0) }
     }
 
     /// Seconds outbound bytes have been waiting with no send progress (0 when nothing is in flight).
@@ -62,7 +64,8 @@ public final class SecureChannel: @unchecked Sendable {
     private func addInFlight(_ n: Int) {
         let now = clock()
         inFlightLock.lock()
-        if inFlight == 0 { lastSendProgressAt = now }
+        // max: `now` is read outside the lock, so a racing thread may already have stored a later one.
+        if inFlight == 0 { lastSendProgressAt = max(lastSendProgressAt, now) }
         inFlight += n
         inFlightLock.unlock()
     }
@@ -71,13 +74,13 @@ public final class SecureChannel: @unchecked Sendable {
         let now = clock()
         inFlightLock.lock()
         inFlight -= n
-        lastSendProgressAt = now
+        lastSendProgressAt = max(lastSendProgressAt, now)
         inFlightLock.unlock()
     }
 
-    private func noteRecordReceived() {
+    private func noteReceiveProgress() {
         let now = clock()
-        inFlightLock.lock(); lastRecordAt = now; inFlightLock.unlock()
+        inFlightLock.lock(); lastReceiveAt = max(lastReceiveAt ?? now, now); inFlightLock.unlock()
     }
 
     public init(connection: NWConnection, queue: DispatchQueue) {
@@ -104,6 +107,36 @@ public final class SecureChannel: @unchecked Sendable {
             if let error { done(.failure(error)); return }
             guard let data, data.count == n else { done(.failure(isComplete ? WireError.closed : WireError.truncated)); return }
             done(.success(data))
+        }
+    }
+
+    /// Accumulator for `readRecordBytes`: a reference, so appending never copies what's there.
+    private final class RecordBuffer {
+        var data: Data
+        init(capacity: Int) { data = Data(capacity: capacity) }
+    }
+
+    /// Like `readExactly`, for post-auth records: takes the bytes as they arrive and counts every
+    /// chunk as receive progress (`secondsSinceLastReceive`), so a large record on a slow link
+    /// isn't mistaken for a silent peer. If `sendFinal` starts mid-record, stops and drains
+    /// instead (`done` is not called).
+    private func readRecordBytes(_ n: Int, into buf: RecordBuffer? = nil, _ done: @escaping (Result<Data, Error>) -> Void) {
+        let have = buf?.data.count ?? 0
+        connection.receive(minimumIncompleteLength: 1, maximumLength: n - have) { [self] data, _, isComplete, error in
+            if let error { done(.failure(error)); return }
+            let got = data?.count ?? 0
+            if got > 0 { noteReceiveProgress() }
+            // All of it in one callback (the common case): no copy.
+            if buf == nil, let data, got == n { done(.success(data)); return }
+            let acc = buf ?? RecordBuffer(capacity: n)
+            if let data, got > 0 { acc.data.append(data) }
+            // Complete even if the stream ended with it: the next read sees the EOF.
+            if acc.data.count == n { done(.success(acc.data)); return }
+            if isComplete { done(.failure(WireError.closed)); return }
+            // minimumIncompleteLength 1: an empty, non-final callback shouldn't happen; don't spin.
+            guard got > 0 else { done(.failure(WireError.truncated)); return }
+            if isFinishing { drainRaw(remaining: Self.drainCap); return }
+            readRecordBytes(n, into: acc, done)
         }
     }
 
@@ -366,7 +399,7 @@ public final class SecureChannel: @unchecked Sendable {
     /// Starts the receive loop. Each decrypted plaintext is delivered to `onMessage`.
     public func startReceiving() {
         receiving = true
-        noteRecordReceived()
+        noteReceiveProgress()
         readRecord()
     }
 
@@ -384,12 +417,12 @@ public final class SecureChannel: @unchecked Sendable {
 
     private func readRecord() {
         if isFinishing { drainRaw(remaining: Self.drainCap); return }
-        readExactly(4) { [self] res in
+        readRecordBytes(4) { [self] res in
             guard case .success(let hdr) = res else { if case .failure(let e) = res { close(e) }; return }
             if isFinishing { drainRaw(remaining: Self.drainCap); return }
             let len = hdr.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
             guard len >= 17, len <= maxRecordBytes else { close(WireError.recordTooLarge(len)); return }
-            readExactly(len) { [self] res in
+            readRecordBytes(len) { [self] res in
                 switch res {
                 case .failure(let e): close(e)
                 case .success(let body):
@@ -397,7 +430,6 @@ public final class SecureChannel: @unchecked Sendable {
                     do {
                         guard let rc = recvCipher else { throw WireError.closed }
                         let pt = try rc.open(body)
-                        noteRecordReceived()
                         onMessage?(pt)
                         if !isClosed { readRecord() }
                     } catch { close(error) }

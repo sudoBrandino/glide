@@ -289,7 +289,7 @@ import Testing
         offset.with { $0 += 30 }
         let stall = pair.host.sendStallSeconds
         #expect(stall >= 30, "no progress for 30 (fake) seconds: \(stall)")
-        #expect(Session.Liveness().verdict(sinceLastRecord: 0, sendStall: stall) == .sendStalled(stall))
+        #expect(Session.Liveness().verdict(sinceLastReceive: 0, sendStall: stall) == .sendStalled(stall))
         // The viewer starts reading: progress resumes and the stall clears.
         pair.viewer.startReceiving()
         var cleared = false
@@ -304,11 +304,11 @@ import Testing
 
     @Test func livenessVerdicts() {
         let l = Session.Liveness(readTimeout: 15, sendStallTimeout: 5, checkInterval: 1)
-        #expect(l.verdict(sinceLastRecord: nil, sendStall: 0) == .alive)
-        #expect(l.verdict(sinceLastRecord: 14.9, sendStall: 4.9) == .alive)
-        #expect(l.verdict(sinceLastRecord: 15, sendStall: 0) == .readTimedOut(15))
-        #expect(l.verdict(sinceLastRecord: 0.5, sendStall: 5) == .sendStalled(5))
-        #expect(l.verdict(sinceLastRecord: 20, sendStall: 9) == .readTimedOut(20), "silence is reported first")
+        #expect(l.verdict(sinceLastReceive: nil, sendStall: 0) == .alive)
+        #expect(l.verdict(sinceLastReceive: 14.9, sendStall: 4.9) == .alive)
+        #expect(l.verdict(sinceLastReceive: 15, sendStall: 0) == .readTimedOut(15))
+        #expect(l.verdict(sinceLastReceive: 0.5, sendStall: 5) == .sendStalled(5))
+        #expect(l.verdict(sinceLastReceive: 20, sendStall: 9) == .readTimedOut(20), "silence is reported first")
         #expect(Session.Liveness() == l, "defaults match the Windows host (15 s read, 5 s write)")
     }
 
@@ -369,5 +369,61 @@ import Testing
         #expect(slot.get == nil, "the slot is released")
         #expect(closed.wait(timeout: .now() + 5) == .success && run.get.closed, "the viewer sees the host close")
         #expect(!run.get.reset, "a clean close, not a reset")
+    }
+
+    /// A large record (a 16 MiB clipboard image, say) on a slow link takes longer than the read
+    /// timeout, and the viewer can't ping in the middle of it: every arriving chunk counts as
+    /// receive progress, as on Windows (`SO_RCVTIMEO` per `recv`). With an injected clock, raw
+    /// bytes of one record trickling in keep the host's receive liveness fresh for well past the
+    /// read timeout; once they stop, a silent peer still times out. A real multi-MiB record also
+    /// still arrives intact through the incremental path.
+    @Test func tricklingLargeRecordKeepsReceiveLivenessFresh() throws {
+        let pair = try ChannelPair()
+        let offset = Locked<TimeInterval>(0)
+        let real = pair.host.clock
+        pair.host.clock = { real() + offset.get }
+        let got = Locked<[Data]>([])
+        let gotOne = DispatchSemaphore(value: 0)
+        let closed = Locked(false)
+        pair.host.onMessage = { d in got.with { $0.append(d) }; gotOne.signal() }
+        pair.host.onClose = { _ in closed.with { $0 = true } }
+        #expect(pair.host.secondsSinceLastReceive == nil, "the handshake doesn't count as receiving")
+        pair.host.startReceiving()
+
+        // Control: a 3 MiB record is reassembled byte for byte.
+        let big = Data((0..<(3 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })
+        pair.viewer.send(big)
+        #expect(gotOne.wait(timeout: .now() + 10) == .success, "the large record arrives")
+        #expect(got.get.first == big, "intact")
+
+        let liveness = Session.Liveness()  // 15 s read timeout
+        func fresh() -> Bool {  // receive progress noted for the last bytes sent
+            for _ in 0..<200 {
+                if let s = pair.host.secondsSinceLastReceive, s < 1 { return true }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            return false
+        }
+        // One 8 MiB record, of which only the header and a trickle of body bytes ever arrive.
+        var header = Data(count: 4)
+        header.withUnsafeMutableBytes { $0.storeBytes(of: UInt32(8 << 20).littleEndian, as: UInt32.self) }
+        pair.viewerConn.send(content: header, completion: .idempotent)
+        #expect(fresh(), "the header counts")
+        let chunk = Data(repeating: 0xA5, count: 4096)
+        for i in 1...6 {  // 60 fake seconds, 4x the read timeout, without a complete record
+            offset.with { $0 += 10 }
+            let before = try #require(pair.host.secondsSinceLastReceive)
+            #expect(before >= 10, "time passed (\(before) s)")
+            pair.viewerConn.send(content: chunk, completion: .idempotent)
+            #expect(fresh(), "chunk \(i) refreshed receive liveness")
+            let since = try #require(pair.host.secondsSinceLastReceive)
+            #expect(liveness.verdict(sinceLastReceive: since, sendStall: 0) == .alive, "alive mid-record after \(i * 10) fake s")
+        }
+        #expect(got.get.count == 1 && !closed.get, "still mid-record: nothing delivered, nothing closed")
+
+        // The peer goes silent mid-record: the read timeout still fires.
+        offset.with { $0 += liveness.readTimeout }
+        let silent = try #require(pair.host.secondsSinceLastReceive)
+        #expect(liveness.verdict(sinceLastReceive: silent, sendStall: 0) == .readTimedOut(silent), "silent for \(silent) s")
     }
 }

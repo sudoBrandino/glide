@@ -100,7 +100,8 @@ final class Session: @unchecked Sendable {
 
     /// Post-auth liveness, matching the Windows host (windows/src/net.rs `STREAM_READ_TIMEOUT`,
     /// `WRITE_TIMEOUT`): an authenticated session ends when nothing arrives from the viewer for
-    /// `readTimeout` (viewers ping every 250 ms–1 s), or its outbound bytes make no progress for
+    /// `readTimeout` (viewers ping every 250 ms–1 s; bytes of a record still arriving count, as a
+    /// big upload holds off the viewer's pings), or its outbound bytes make no progress for
     /// `sendStallTimeout` (the viewer stopped reading while TCP stays up). Without this a stalled
     /// viewer would hold the session, and in managed mode the single slot, indefinitely.
     struct Liveness: Equatable {
@@ -115,10 +116,11 @@ final class Session: @unchecked Sendable {
             case sendStalled(TimeInterval)
         }
 
-        /// `sinceLastRecord`: seconds since the viewer's last record (nil: not receiving yet);
-        /// `sendStall`: seconds outbound bytes have waited with no progress (0: none in flight).
-        func verdict(sinceLastRecord: TimeInterval?, sendStall: TimeInterval) -> Verdict {
-            if let r = sinceLastRecord, r >= readTimeout { return .readTimedOut(r) }
+        /// `sinceLastReceive`: seconds since bytes last arrived from the viewer, mid-record included
+        /// (nil: not receiving yet); `sendStall`: seconds outbound bytes have waited with no
+        /// progress (0: none in flight).
+        func verdict(sinceLastReceive: TimeInterval?, sendStall: TimeInterval) -> Verdict {
+            if let r = sinceLastReceive, r >= readTimeout { return .readTimedOut(r) }
             if sendStall >= sendStallTimeout { return .sendStalled(sendStall) }
             return .alive
         }
@@ -544,7 +546,7 @@ final class Session: @unchecked Sendable {
         t.schedule(deadline: .now() + every, repeating: every, leeway: .milliseconds(Int(min(every * 100, 250))))
         t.setEventHandler { [weak self] in
             guard let self, !self.ended, self.phase != .rejected else { return }
-            switch self.liveness.verdict(sinceLastRecord: self.channel.secondsSinceLastRecord, sendStall: self.channel.sendStallSeconds) {
+            switch self.liveness.verdict(sinceLastReceive: self.channel.secondsSinceLastReceive, sendStall: self.channel.sendStallSeconds) {
             case .alive: return
             case let .readTimedOut(s):
                 log("session \(self.id): nothing from “\(self.clientName)” at \(self.peer) for \(Int(s.rounded())) s; closing")
