@@ -46,6 +46,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
   retried for their full 10 minutes when a second session ends during the retry, and are handed to
   the retry in every case. A capture output reported with no size no longer stops input.
 
+### Fixed
+
+- Windows hosts reuse encoder output buffers during streaming and release oversized cursor
+  buffers when the pointer gets smaller. Capture now handles texture resizes and encoder format
+  changes, and avoids overwriting frames when an encoder returns extra or out-of-order output.
+
 ## [0.5.0] - 2026-12-07
 
 Tailscale-first connections, managed mode for organizations (preview), installers for IT
