@@ -16,6 +16,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Changed
+
+- The Windows host and viewer now use the `windows` 0.101.0 API bindings.
+
 ## [0.5.0] - 2026-12-07
 
 Tailscale-first connections, managed mode for organizations (preview), installers for IT

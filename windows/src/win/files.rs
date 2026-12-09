@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HRESULT, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::*;
@@ -310,8 +310,11 @@ fn pick(hwnd: HWND, folders: bool) -> windows::core::Result<Vec<PathBuf>> {
         dlg.SetTitle(PCWSTR(title.as_ptr()))?;
         dlg.SetOkButtonLabel(w!("Send"))?;
         if let Err(e) = dlg.Show(Some(hwnd)) {
-            // ERROR_CANCELLED
-            return if e.code() == windows::core::HRESULT::from_win32(1223) { Ok(Vec::new()) } else { Err(e) };
+            return if e.code() == HRESULT::from(ERROR_CANCELLED) {
+                Ok(Vec::new())
+            } else {
+                Err(e)
+            };
         }
         let items = dlg.GetResults()?;
         let mut out = Vec::new();
