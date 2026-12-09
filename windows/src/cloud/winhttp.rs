@@ -10,7 +10,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windows::core::PCWSTR;
+use windows::core::{HRESULT, PCWSTR, WIN32_ERROR};
 use windows::Win32::Networking::WinHttp::*;
 
 /// Largest HTTP response body read (API answers are small).
@@ -229,7 +229,8 @@ impl WinWs {
 }
 
 fn ws_err(code: u32, what: &str) -> io::Error {
-    io::Error::other(format!("{what}: {}", windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code))))
+    let error = windows::core::Error::from_hresult(HRESULT::from(WIN32_ERROR(code)));
+    io::Error::other(format!("{what}: {error}"))
 }
 
 impl WebSocket for WinWs {

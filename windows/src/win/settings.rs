@@ -20,7 +20,7 @@
 use crate::settings::{self as logic, Draft, Field, Page, PairedRow, Running, Settings};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{GetSysColorBrush, SetBkMode, SetTextColor, UpdateWindow, COLOR_BTNFACE, HDC, TRANSPARENT};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
@@ -532,8 +532,11 @@ unsafe fn pick_folder(h: HWND, start: &str) -> Option<String> {
             }
         }
         if let Err(e) = dlg.Show(Some(h)) {
-            // ERROR_CANCELLED
-            return if e.code() == windows::core::HRESULT::from_win32(1223) { Ok(None) } else { Err(e) };
+            return if e.code() == HRESULT::from(ERROR_CANCELLED) {
+                Ok(None)
+            } else {
+                Err(e)
+            };
         }
         let p = dlg.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
         let s = p.to_string().unwrap_or_default();
