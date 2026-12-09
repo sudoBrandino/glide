@@ -1067,9 +1067,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 shared.decoder_desc.lock().unwrap().clear();
                 desc_dirty = true;
                 need_key = true;
-                if let Some(s) = shared.sender.lock().unwrap().clone() {
-                    let _ = s.send(&ClientMsg::RequestKeyframe);
-                }
+                rx.request_keyframe();
             }
         }
         // Burst frame skipping (several frames drained in one batch): frames a later full frame
@@ -1237,9 +1235,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                             desc_dirty = true;
                             need_key = true;
                             if !keyframe {
-                                if let Some(s) = shared.sender.lock().unwrap().clone() {
-                                    let _ = s.send(&ClientMsg::RequestKeyframe);
-                                }
+                                rx.request_keyframe();
                             }
                         }
                     }
@@ -4226,10 +4222,10 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                 if shared.quit.load(Ordering::Relaxed) {
                     break None;
                 }
-                // An overflow keyframe request held back by the cooldown, for a stream that
-                // went static before the next frame could carry it.
+                // A held keyframe request: the renderer's after a decoder rebuild, or an overflow
+                // request held back by the cooldown on a stream that went static.
                 if tx.poll_keyframe_request_at(Instant::now()) {
-                    crate::viewer_log!("video queue: sending the deferred keyframe request");
+                    crate::viewer_log!("video queue: sending the held keyframe request");
                     let _ = conn.sender.send(&ClientMsg::RequestKeyframe);
                 }
                 // Closed on this side (Reconnect, Disconnect, Forget host) or a write timed out:

@@ -31,6 +31,8 @@ struct Pending<T> {
     last_keyframe_request: Option<Instant>,
     /// An overflow happened during the cooldown; request a keyframe once it ends.
     keyframe_request_deferred: bool,
+    /// The renderer rebuilt its decoder and needs a keyframe (`RenderReceiver::request_keyframe`).
+    decoder_request: bool,
     overflows: u64,
     /// The current connection (`reset_keyframe_requests`): frames from an earlier one's receive
     /// thread are rejected.
@@ -47,17 +49,24 @@ pub(crate) struct FrameSent {
 }
 
 impl<T> Pending<T> {
-    /// Claims the request slot if a keyframe is still needed and the cooldown has ended.
+    /// Claims the request slot if the renderer asked for a keyframe, or if the queue still
+    /// needs one and the cooldown has ended. One request satisfies both.
     fn take_keyframe_request(&mut self, now: Instant) -> bool {
         let due = self
             .last_keyframe_request
             .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_REQUEST_COOLDOWN);
-        if !self.waiting_for_keyframe || !due {
+        if !self.decoder_request && !(self.waiting_for_keyframe && due) {
             return false;
         }
         self.last_keyframe_request = Some(now);
         self.keyframe_request_deferred = false;
+        self.decoder_request = false;
         true
+    }
+
+    /// A request is held (deferred overflow or renderer) and can be claimed now.
+    fn take_held_keyframe_request(&mut self, now: Instant) -> bool {
+        (self.keyframe_request_deferred || self.decoder_request) && self.take_keyframe_request(now)
     }
 }
 
@@ -80,6 +89,7 @@ impl<T> RenderQueue<T> {
                 closed: false,
                 last_keyframe_request: None,
                 keyframe_request_deferred: false,
+                decoder_request: false,
                 overflows: 0,
                 generation: 0,
             }),
@@ -108,7 +118,7 @@ impl<T> RenderQueue<T> {
             return FrameSent::default();
         }
         if pending.waiting_for_keyframe && !base_keyframe {
-            let request_keyframe = pending.keyframe_request_deferred && pending.take_keyframe_request(now);
+            let request_keyframe = pending.take_held_keyframe_request(now);
             return FrameSent { request_keyframe, overflow: None };
         }
 
@@ -139,11 +149,12 @@ impl<T> RenderQueue<T> {
         FrameSent { request_keyframe, overflow }
     }
 
-    /// True once when a deferred keyframe request is due, for a stream that went quiet while
-    /// it waited out the cooldown. Call periodically.
+    /// True once when a held keyframe request is due: an overflow request that waited out the
+    /// cooldown on a stream that went quiet, or the renderer's (`RenderReceiver::request_keyframe`).
+    /// Call periodically from the connection that owns the sender.
     pub(crate) fn poll_keyframe_request_at(&self, now: Instant) -> bool {
         let mut pending = self.pending.lock().unwrap();
-        !pending.closed && pending.keyframe_request_deferred && pending.take_keyframe_request(now)
+        !pending.closed && pending.take_held_keyframe_request(now)
     }
 
     /// A new connection: its host hasn't seen an earlier request, so the cooldown restarts and
@@ -154,12 +165,25 @@ impl<T> RenderQueue<T> {
         let mut pending = self.pending.lock().unwrap();
         pending.last_keyframe_request = None;
         pending.keyframe_request_deferred = pending.waiting_for_keyframe;
+        // The renderer's request was for the old stream; this one starts with its own keyframe.
+        pending.decoder_request = false;
         pending.generation = pending.generation.wrapping_add(1);
         pending.generation
     }
 }
 
 impl<T> RenderReceiver<T> {
+    /// The renderer needs a keyframe (it rebuilt its decoder). The request is held until the
+    /// connection claims it (`poll_keyframe_request_at`, or a waiting `send_frame_at`), so it
+    /// survives a connection that hasn't published its sender yet, and merges with an overflow
+    /// request instead of asking twice.
+    pub(crate) fn request_keyframe(&self) {
+        let mut pending = self.0.pending.lock().unwrap();
+        if !pending.closed {
+            pending.decoder_request = true;
+        }
+    }
+
     /// Detach one bounded video batch. New arrivals go into the next batch while this one
     /// decodes. A resync applies before every frame in the batch because overflow removed
     /// every queued frame from before the gap.
@@ -492,6 +516,84 @@ mod tests {
         assert!(!retry.owed(deadline + DECODER_RETRY * 5));
         assert_eq!(retry.wake_in(deadline + DECODER_RETRY), None);
         assert!(retry.due(deadline + DECODER_RETRY));
+    }
+
+    /// The renderer's side of a static-screen recovery: the base keyframe it drained at
+    /// `key_at` came while its decoder couldn't be created (failed at `failed_at`), so it was
+    /// discarded; it wakes at the deadline, rebuilds, and asks the queue for a keyframe.
+    fn renderer_recovers(rx: &RenderReceiver<&'static str>, failed_at: Instant, key_at: Instant) -> Instant {
+        let mut retry = DecoderRetry::default();
+        retry.record(false, failed_at);
+        assert!(!retry.due(key_at));
+        retry.dropped_frame();
+        let wake = key_at + retry.wake_in(key_at).unwrap();
+        assert!(retry.owed(wake));
+        retry.record(true, wake);
+        rx.request_keyframe();
+        assert!(!retry.owed(wake + DECODER_RETRY));
+        wake
+    }
+
+    #[test]
+    fn a_decoder_rebuilt_before_the_connection_publishes_its_sender_still_gets_its_keyframe() {
+        let (tx, rx) = RenderQueue::channel();
+        let mut batch = Vec::new();
+        let t0 = epoch();
+        // The receiver runs, but connection startup stalls before it publishes the sender and
+        // starts its poll loop. The first keyframe reaches a renderer without a decoder.
+        let generation = tx.reset_keyframe_requests();
+        let key_at = t0 + Duration::from_millis(200);
+        assert_eq!(tx.send_frame_at(generation, "keyframe", 1, true, key_at), FrameSent::default());
+        assert!(!rx.recv_batch(&mut batch, Some(Duration::ZERO)));
+        assert_eq!(batch, ["keyframe"]);
+        let wake = renderer_recovers(&rx, t0, key_at);
+        assert_eq!(wake, t0 + DECODER_RETRY);
+
+        // Startup finishes later: the request was held, so the first poll sends it, once.
+        let published = t0 + Duration::from_millis(1500);
+        assert!(tx.poll_keyframe_request_at(published));
+        assert!(!tx.poll_keyframe_request_at(published + Duration::from_millis(100)));
+        assert!(!tx.poll_keyframe_request_at(published + KEYFRAME_REQUEST_COOLDOWN * 3));
+    }
+
+    #[test]
+    fn a_decoder_rebuild_and_a_deferred_overflow_request_share_one_keyframe_request() {
+        let (tx, rx) = RenderQueue::channel();
+        let mut batch = Vec::new();
+        let t0 = epoch();
+        let generation = tx.reset_keyframe_requests();
+        // Overflow at 0 ms asks right away; the eager decoder rebuild fails.
+        fill(&tx, generation, t0);
+        assert!(tx.send_frame_at(generation, "overflow", 1, false, t0).request_keyframe);
+        assert!(rx.recv_batch(&mut batch, Some(Duration::ZERO)));
+        // The recovery keyframe at 200 ms reaches the renderer, which discards it (no decoder).
+        let key_at = t0 + Duration::from_millis(200);
+        assert_eq!(tx.send_frame_at(generation, "keyframe", 1, true, key_at), FrameSent::default());
+        assert!(!rx.recv_batch(&mut batch, Some(Duration::ZERO)));
+        assert_eq!(batch, ["keyframe"]);
+        // Overflow again at 400 ms, inside the cooldown: deferred.
+        let again = t0 + Duration::from_millis(400);
+        fill(&tx, generation, again);
+        let second = tx.send_frame_at(generation, "overflow again", 1, false, again);
+        assert_eq!(second, FrameSent { request_keyframe: false, overflow: Some(2) });
+
+        // At 1 s the decoder retry succeeds and asks too: a single request covers both.
+        let wake = renderer_recovers(&rx, t0, key_at);
+        assert_eq!(wake, t0 + KEYFRAME_REQUEST_COOLDOWN);
+        assert!(tx.poll_keyframe_request_at(wake));
+        assert!(!tx.poll_keyframe_request_at(wake + Duration::from_millis(100)));
+        assert!(!tx.send_frame_at(generation, "delta", 1, false, wake + Duration::from_millis(200)).request_keyframe);
+        assert!(!tx.poll_keyframe_request_at(wake + KEYFRAME_REQUEST_COOLDOWN * 3));
+    }
+
+    #[test]
+    fn a_held_decoder_request_ends_with_its_connection() {
+        let (tx, rx) = RenderQueue::<()>::channel();
+        let _ = tx.reset_keyframe_requests();
+        rx.request_keyframe();
+        // A new connection starts with its own keyframe: the old stream's request is dropped.
+        let _ = tx.reset_keyframe_requests();
+        assert!(!tx.poll_keyframe_request_at(epoch()));
     }
 
     #[test]
