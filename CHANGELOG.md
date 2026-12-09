@@ -19,6 +19,16 @@ changed for them, not how. Delete empty subsections when the release is cut.
 ### Changed
 
 - The Windows host and viewer now use the `windows` 0.101.0 API bindings.
+- The Windows tray menu offers Send Files and Send Folder, and both menus enable them only while
+  connected to a host that accepts files.
+
+### Fixed
+
+- The Windows viewer no longer builds up seconds of video lag or memory when decoding falls
+  behind: it drops the stale frames, logs it, and asks the host for a fresh keyframe (at most
+  once a second).
+- Managed (cloud) Windows sessions refuse to connect when the service doesn't confirm which host
+  the session is for, and tolerate empty fields in service responses.
 
 ## [0.5.0] - 2026-12-07
 

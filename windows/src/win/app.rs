@@ -1036,16 +1036,19 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         };
         let mut desc_dirty = false;
         if rx.recv_batch(&mut cmds, wait) {
-            // Keep the last good picture. Release the old decoder and its buffered output
-            // so the next base keyframe starts with a clean reference chain.
+            // Keep the last good picture. Replace the old decoder and its buffered output now
+            // so the next base keyframe starts a clean reference chain without waiting on
+            // decoder creation, and burst skipping (`plan_batch`) sees a decoder. If creation
+            // fails, the per-frame retry takes over after DEC_RETRY.
             if direct_src == Some(DirectSrc::Base) {
                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
             }
-            if dec.take().is_some() {
-                dec_failed_at = None;
+            rect_q.clear();
+            if dec.take().is_some() && cfg.width > 0 {
+                dec = new_decoder(&gpu, &cfg);
+                dec_failed_at = dec.is_none().then(Instant::now);
                 desc_dirty = true;
             }
-            rect_q.clear();
             need_key = true;
         }
         // Burst frame skipping (several frames drained in one batch): frames a later full frame
@@ -3992,6 +3995,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
         c.visible = true;
     }
     // New configuration: resets the base decoder and canvas (sharp layer follows via SharpLayerConfig).
+    tx.reset_keyframe_requests();
     tx.send(RenderCmd::Config(cfg));
     shared.latency.lock().unwrap().reset();
 
@@ -4010,7 +4014,19 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                 let keyframe = flags & FRAME_FLAG_KEYFRAME != 0;
                 let sharp = flags & FRAME_FLAG_SHARP != 0;
                 let frame = RenderCmd::Frame { frame_id, data, keyframe, sharp, rects };
-                if tx.send_frame(frame, bytes, keyframe && !sharp) {
+                let sent = tx.send_frame_at(frame, bytes, keyframe && !sharp, Instant::now());
+                if let Some(n) = sent.overflow {
+                    // Once per episode: later deltas are dropped quietly until a keyframe.
+                    let next = if sent.request_keyframe {
+                        "requesting a keyframe"
+                    } else if keyframe && !sharp {
+                        "resuming at this keyframe"
+                    } else {
+                        "keyframe request deferred (cooldown)"
+                    };
+                    crate::viewer_log!("video queue overflow #{n}: dropped the decode backlog; {next}");
+                }
+                if sent.request_keyframe {
                     let _ = sender.send(&ClientMsg::RequestKeyframe);
                 }
             }
@@ -4184,6 +4200,12 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if shared.quit.load(Ordering::Relaxed) {
                     break None;
+                }
+                // An overflow keyframe request held back by the cooldown, for a stream that
+                // went static before the next frame could carry it.
+                if tx.poll_keyframe_request_at(Instant::now()) {
+                    crate::viewer_log!("video queue: sending the deferred keyframe request");
+                    let _ = conn.sender.send(&ClientMsg::RequestKeyframe);
                 }
                 // Closed on this side (Reconnect, Disconnect, Forget host) or a write timed out:
                 // don't wait for the receive thread, which on Windows can stay blocked in recv()
