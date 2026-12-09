@@ -447,6 +447,10 @@ impl ViewerAgent {
             }
             return Err(format!("Glide Cloud sent an incomplete session answer (no {field})"));
         }
+        if r.host.id != host_id {
+            self.end_session(&c, &r.session_id);
+            return Err("Glide Cloud sent a session for a different host".into());
+        }
         let Some(host_key) = parse_key(&r.host.public_key) else {
             self.end_session(&c, &r.session_id);
             return Err("Glide Cloud sent an invalid host key".into());
@@ -927,7 +931,7 @@ mod tests {
         assert_eq!(http.count("POST /v1/audit"), 0, "nothing to audit");
         // The relay can't be reached: audited as client.error and the session ended.
         http.routes.lock().unwrap().clear();
-        http.on("POST /v1/sessions", 201, &format!(r#"{{"session_id":"ses_r","relay_url":"wss://c.example.com/v1/relay/ses_r","ticket":"t","host":{{"id":"h","name":"S","public_key":"{}"}}}}"#, "00".repeat(32)));
+        http.on("POST /v1/sessions", 201, &format!(r#"{{"session_id":"ses_r","relay_url":"wss://c.example.com/v1/relay/ses_r","ticket":"t","host":{{"id":"dev_h","name":"S","public_key":"{}"}}}}"#, "00".repeat(32)));
         http.on("POST /v1/sessions/ses_r/end", 204, "");
         http.on("POST /v1/audit", 202, "");
         assert!(a.connect("dev_h", "Studio", false, &|_| {}).err().unwrap().starts_with("Can't open the relay"));
@@ -935,6 +939,37 @@ mod tests {
         let audit = http.requests.lock().unwrap().iter().rev().find(|r| r.url.ends_with("/v1/audit")).cloned().unwrap();
         let v: serde_json::Value = serde_json::from_slice(audit.body.as_ref().unwrap()).unwrap();
         assert_eq!((v["events"][0]["type"].as_str(), v["events"][0]["session_id"].as_str()), (Some("client.error"), Some("ses_r")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mismatched_or_missing_session_host_is_ended_before_relay() {
+        let http = Arc::new(FakeHttp::default());
+        let (a, dir) = agent(http.clone(), true);
+        for (index, (host_id, expected)) in [
+            (Some(serde_json::json!("dev_other")), "Glide Cloud sent a session for a different host"),
+            (Some(serde_json::Value::Null), "Glide Cloud sent an incomplete session answer (no host.id)"),
+            (None, "Glide Cloud sent an incomplete session answer (no host.id)"),
+        ].into_iter().enumerate() {
+            let session_id = format!("ses_{index}");
+            let mut answer = serde_json::json!({
+                "session_id": session_id,
+                "relay_url": format!("wss://c.example.com/v1/relay/{session_id}"),
+                "ticket": "t",
+                "host": {"name": "Studio", "public_key": "cd".repeat(32)}
+            });
+            if let Some(host_id) = host_id {
+                answer["host"]["id"] = host_id;
+            }
+            http.routes.lock().unwrap().clear();
+            http.on("POST /v1/sessions", 201, &answer.to_string());
+            let end = format!("POST /v1/sessions/{session_id}/end");
+            http.on(&end, 204, "");
+            let error = a.connect("dev_h", "Studio", false, &|_| {}).err().unwrap();
+            assert_eq!(error, expected);
+            assert_eq!(http.count(&end), 1);
+            assert!(http.ws_urls.lock().unwrap().is_empty());
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -950,7 +985,7 @@ mod tests {
         assert_eq!(e, "The person at that computer declined the request");
         // A relay URL that isn't this cloud's is refused before connecting.
         http.routes.lock().unwrap().clear();
-        http.on("POST /v1/sessions", 201, &format!(r#"{{"session_id":"ses_1","relay_url":"wss://evil.example.com/v1/relay/ses_1","ticket":"t","host":{{"id":"h","name":"S","public_key":"{}"}}}}"#, "00".repeat(32)));
+        http.on("POST /v1/sessions", 201, &format!(r#"{{"session_id":"ses_1","relay_url":"wss://evil.example.com/v1/relay/ses_1","ticket":"t","host":{{"id":"dev_h","name":"S","public_key":"{}"}}}}"#, "00".repeat(32)));
         assert!(a.connect("dev_h", "Studio", false, &|_| {}).is_err());
         assert!(http.ws_urls.lock().unwrap().is_empty());
         assert_eq!(http.count("POST /v1/sessions/ses_1/end"), 1, "a failure after the cloud created the session ends it");

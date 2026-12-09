@@ -29,7 +29,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Append `items` to `menu` (submenus are owned by, and destroyed with, their parent).
-unsafe fn append(menu: HMENU, items: &[Item]) {
+pub(super) unsafe fn append(menu: HMENU, items: &[Item]) {
     for it in items {
         let mut mii = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, ..Default::default() };
         let mut text: Vec<u16>;
