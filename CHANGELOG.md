@@ -30,6 +30,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Managed (cloud) Windows sessions refuse to connect when the service doesn't confirm which host
   the session is for, and tolerate empty fields in service responses.
 
+### Fixed
+
+- The Windows viewer handles invalid video and audio buffers, GPU query failures, and oversized
+  text overlays safely. A resize that loses the render target no longer adds a frame-latency wait
+  to each attempt to present a frame.
+
 ## [0.5.0] - 2026-12-07
 
 Tailscale-first connections, managed mode for organizations (preview), installers for IT

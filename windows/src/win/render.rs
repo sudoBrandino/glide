@@ -9,14 +9,14 @@
 
 use super::d3d::Gpu;
 use super::decoder::FrameTex;
-use windows::core::{Interface, Result, PCSTR, PCWSTR};
+use windows::core::{Interface, Owned, Result, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::Threading::WaitForSingleObjectEx;
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 const SHADER: &str = r#"
 struct VO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -116,7 +116,7 @@ pub struct Renderer {
     /// `offscreen` instead; used for headless smoke tests.
     swap: Option<IDXGISwapChain2>,
     offscreen: Option<ID3D11Texture2D>,
-    waitable: HANDLE,
+    waitable: Owned<HANDLE>,
     rtv: Option<ID3D11RenderTargetView>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -187,7 +187,7 @@ impl Renderer {
                     let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
                     let swap: IDXGISwapChain2 = sc1.cast()?;
                     swap.SetMaximumFrameLatency(1)?;
-                    let waitable = swap.GetFrameLatencyWaitableObject();
+                    let waitable = Owned::new(swap.GetFrameLatencyWaitableObject());
                     (Some(swap), waitable)
                 }
                 Some(Err(e)) if e.code() != DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => return Err(e),
@@ -195,7 +195,7 @@ impl Renderer {
                     if let Some(Err(e)) = other {
                         crate::viewer_log!("warning: no swap chain ({e}); rendering offscreen (headless session?)");
                     }
-                    (None, HANDLE::default())
+                    (None, Owned::default())
                 }
             };
 
@@ -339,9 +339,9 @@ impl Renderer {
 
     /// Wait (bounded) until the swap chain can accept a new frame without queuing.
     pub fn wait_ready(&self, timeout_ms: u32) {
-        if self.swap.is_some() {
+        if self.rtv.is_some() && !self.waitable.is_invalid() {
             unsafe {
-                WaitForSingleObjectEx(self.waitable, timeout_ms, true);
+                WaitForSingleObject(*self.waitable, timeout_ms);
             }
         }
     }
@@ -482,7 +482,7 @@ impl Renderer {
         // Push the rounded top corners (and the extra top padding) above the window edge: only
         // the bottom corners show.
         let off = (px.max(8) as f32 * PanelStyle::BAR.pad_top) as i32;
-        let size = (p.w, p.h - off as u32);
+        let size = (p.w, p.h.saturating_sub(off as u32));
         self.bar = Some((p, off));
         Ok(Some(size))
     }
@@ -496,13 +496,17 @@ impl Renderer {
     /// Rasterize `lines` with GDI (grayscale AA, white on black → coverage), then compose a
     /// premultiplied BGRA rounded panel and upload it as an immutable texture.
     fn make_panel(&self, lines: &[&str], px: i32, st: &PanelStyle) -> Result<Panel> {
-        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, SIZE};
         use windows::Win32::Graphics::Gdi::*;
+        let limit = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+        let too_large = || windows::core::Error::new(E_INVALIDARG, "text panel exceeds the D3D11 texture size limit");
         let px = px.max(8);
+        if px as u32 > limit || lines.len() > limit as usize {
+            return Err(too_large());
+        }
         let wides: Vec<Vec<u16>> = lines.iter().map(|l| l.encode_utf16().collect()).collect();
         unsafe {
-            let hdc = CreateCompatibleDC(None);
-            let font = CreateFontW(
+            let font = Owned::new(CreateFontW(
                 -px,
                 0,
                 0,
@@ -517,55 +521,79 @@ impl Renderer {
                 ANTIALIASED_QUALITY,
                 0,
                 st.face,
-            );
-            let old_font = SelectObject(hdc, font.into());
-            let mut tm = TEXTMETRICW::default();
-            let _ = GetTextMetricsW(hdc, &mut tm);
-            let line_h = tm.tmHeight + (px as f32 * st.line_gap) as i32;
-            let mut text_w = 0;
-            for wl in &wides {
-                let mut sz = SIZE::default();
-                let _ = GetTextExtentPoint32W(hdc, wl, &mut sz);
-                text_w = text_w.max(sz.cx);
+            ));
+            if font.is_invalid() {
+                return Err(windows::core::Error::new(E_FAIL, "CreateFontW failed for the text panel"));
             }
-            let (padx, pady) = ((px as f32 * st.pad.0) as i32, (px as f32 * st.pad.1) as i32);
-            let text_h = line_h * (wides.len() as i32 - 1) + tm.tmHeight;
-            let extra = (px as f32 * st.pad_top) as i32;
-            let (w, h) = ((text_w + 2 * padx).max(1) as u32, (text_h + 2 * pady + extra).max(1) as u32);
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w as i32,
-                    biHeight: -(h as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
-            let result = match bmp {
-                Ok(bmp) => {
-                    let old_bmp = SelectObject(hdc, bmp.into());
-                    let cov = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
-                    cov.fill(0);
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
-                    for (i, wl) in wides.iter().enumerate() {
-                        let _ = TextOutW(hdc, padx, extra + pady + i as i32 * line_h, wl);
-                    }
-                    let _ = GdiFlush();
-                    let data = compose_panel(cov, w, h, (px as f32 * st.radius).min(h as f32 / 2.0), st);
-                    SelectObject(hdc, old_bmp);
-                    let _ = DeleteObject(bmp.into());
-                    self.upload_bgra(&data, w, h)
+            let hdc = CreateCompatibleDC(None);
+            if hdc.is_invalid() {
+                return Err(windows::core::Error::new(E_FAIL, "CreateCompatibleDC failed for the text panel"));
+            }
+            let result = (|| {
+                if SelectObject(hdc, (*font).into()).is_invalid() {
+                    return Err(windows::core::Error::new(E_FAIL, "could not select the text panel font"));
                 }
-                Err(e) => Err(e),
-            };
-            SelectObject(hdc, old_font);
-            let _ = DeleteObject(font.into());
+                let mut tm = TEXTMETRICW::default();
+                if !GetTextMetricsW(hdc, &mut tm).as_bool() || tm.tmHeight <= 0 {
+                    return Err(windows::core::Error::new(E_FAIL, "could not measure the text panel font"));
+                }
+                let line_h = i64::from(tm.tmHeight) + (px as f32 * st.line_gap) as i64;
+                let mut text_w = 0;
+                for wl in &wides {
+                    let mut sz = SIZE::default();
+                    if !wl.is_empty() && !GetTextExtentPoint32W(hdc, wl, &mut sz).as_bool() {
+                        return Err(windows::core::Error::new(E_FAIL, "could not measure the text panel line"));
+                    }
+                    text_w = text_w.max(sz.cx);
+                }
+                let (padx, pady) = ((px as f32 * st.pad.0) as i32, (px as f32 * st.pad.1) as i32);
+                let text_h = line_h * wides.len().saturating_sub(1) as i64 + i64::from(tm.tmHeight);
+                let extra = (px as f32 * st.pad_top) as i32;
+                let w = (i64::from(text_w) + 2 * i64::from(padx)).max(1);
+                let h = (text_h + i64::from(2 * pady + extra)).max(1);
+                if w.max(h) > i64::from(limit) {
+                    return Err(too_large());
+                }
+                let (w, h) = (w as u32, h as u32);
+                let pixels = (w as usize).checked_mul(h as usize).ok_or_else(too_large)?;
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w as i32,
+                        biHeight: -(h as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                let bmp = Owned::new(CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?);
+                if bits.is_null() {
+                    return Err(windows::core::Error::new(E_FAIL, "CreateDIBSection returned null text panel pixels"));
+                }
+                let bits = bits.cast::<u32>();
+                std::ptr::write_bytes(bits, 0, pixels);
+                let old_bmp = SelectObject(hdc, (*bmp).into());
+                if old_bmp.is_invalid() {
+                    return Err(windows::core::Error::new(E_FAIL, "could not select the text panel bitmap"));
+                }
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
+                for (i, wl) in wides.iter().enumerate() {
+                    let y = i64::from(extra + pady) + i as i64 * line_h;
+                    let _ = TextOutW(hdc, padx, y as i32, wl);
+                }
+                let flushed = GdiFlush().as_bool();
+                SelectObject(hdc, old_bmp);
+                if !flushed {
+                    return Err(windows::core::Error::new(E_FAIL, "GdiFlush failed for the text panel"));
+                }
+                let cov = std::slice::from_raw_parts(bits, pixels);
+                let data = compose_panel(cov, w, h, (px as f32 * st.radius).min(h as f32 / 2.0), st);
+                self.upload_bgra(&data, w, h)
+            })();
             let _ = DeleteDC(hdc);
             result
         }
@@ -874,16 +902,6 @@ impl Renderer {
             }
             self.context.Unmap(&st, 0);
             std::fs::write(path, out).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))
-        }
-    }
-}
-
-impl Drop for Renderer {
-    fn drop(&mut self) {
-        if !self.waitable.is_invalid() && !self.waitable.0.is_null() {
-            unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(self.waitable);
-            }
         }
     }
 }

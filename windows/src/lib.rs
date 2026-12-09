@@ -44,5 +44,7 @@ mod fuzz_tests;
 #[cfg(test)]
 pub(crate) mod testhost;
 
+#[cfg(any(windows, test))]
+mod upload_layout;
 #[cfg(windows)]
 pub mod win;
