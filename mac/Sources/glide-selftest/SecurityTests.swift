@@ -508,23 +508,220 @@ func channelTests() throws {
 func controlSocketTests() throws {
     print("control socket:")
     let path = NSTemporaryDirectory() + "glide-selftest-\(getpid()).sock"
+    let fdsBefore = openFDCount()
+    let oldMask = umask(0o022)
     let server = ControlServer(path: path) { line, c in
         if line == "ping" { c.send("pong") } else if line == "multi" { c.send("a"); c.send("b\nc"); c.send("end") }
     }
     try server.start()
+    let maskAfter = umask(oldMask)
+    check(maskAfter == 0o022, "start() leaves the process umask alone")
     var st = stat()
     stat(path, &st)
     check(st.st_mode & 0o777 == 0o600, "socket is 0600")
+    var lst = stat()
+    check(stat(server.lockPath, &lst) == 0 && lst.st_mode & 0o777 == 0o600, "lockfile is held, 0600")
     let c = try ControlClient(path: path)
     c.send("ping")
-    check(c.readLine() == "pong", "request/reply")
+    check(c.readLine() == "pong", "same-user client passes getpeereid; request/reply")
     c.send("multi")
     check([c.readLine(), c.readLine(), c.readLine()] == ["a", "b c", "end"], "multi-line reply, newlines escaped")
     c.close()
+
+    // Peer credentials: a same-user socket passes, anything getpeereid can't vouch for fails.
+    var sp: [Int32] = [-1, -1]
+    socketpair(AF_UNIX, SOCK_STREAM, 0, &sp)
+    var pp: [Int32] = [-1, -1]
+    pipe(&pp)
+    check(ControlServer.peerIsSameUser(sp[0]) && !ControlServer.peerIsSameUser(pp[0]) && !ControlServer.peerIsSameUser(-1),
+          "getpeereid: same-user peer accepted, non-socket / failed lookup refused")
+    for f in sp + pp { close(f) }
+
+    // A second server (even several racing) can't take or unlink the live socket.
+    stat(path, &st)
     let second = ControlServer(path: path) { _, _ in }
-    var refused = false
-    do { try second.start() } catch { refused = true }
-    check(refused, "a second server can't steal a live socket")
+    var inUse = false
+    do { try second.start() } catch ControlError.inUse { inUse = true }
+    var st2 = stat()
+    check(inUse && stat(path, &st2) == 0 && st2.st_ino == st.st_ino, "a second server is refused (lock) and leaves the live socket in place")
+    let racers = (0..<8).map { _ in ControlServer(path: path) { _, _ in } }
+    let wins = Counter()
+    DispatchQueue.concurrentPerform(iterations: racers.count) { i in if (try? racers[i].start()) != nil { wins.bump() } }
+    stat(path, &st2)
+    let c2 = try ControlClient(path: path)
+    c2.send("ping")
+    check(wins.value == 0 && st2.st_ino == st.st_ino && c2.readLine() == "pong", "8 concurrent starts all refused; the first server still serves")
+    c2.close()
+    second.stop()  // never started: a no-op that mustn't unlink anything
+    check(FileManager.default.fileExists(atPath: path), "stop() on a refused server doesn't remove the live socket")
+
+    // ControlClient: close is idempotent and can't close a reused fd number.
+    let dc = try ControlClient(path: path)
+    dc.close()
+    var reuse: [Int32] = [-1, -1]
+    pipe(&reuse)
+    dc.close()
+    check(fcntl(reuse[0], F_GETFD) != -1 && fcntl(reuse[1], F_GETFD) != -1 && !dc.send("ping") && dc.readLine() == nil,
+          "ControlClient double close is safe; send/read after close fail cleanly")
+    close(reuse[0]); close(reuse[1])
+
     server.stop()
-    check(!FileManager.default.fileExists(atPath: path), "stop removes the socket file")
+    server.stop()
+    check(!FileManager.default.fileExists(atPath: path) && !FileManager.default.fileExists(atPath: server.lockPath),
+          "stop (twice) removes the socket and the lockfile")
+    check((try? ControlClient(path: path)) == nil, "nothing answers after stop")
+    let again = ControlServer(path: path) { line, c in if line == "ping" { c.send("pong") } }
+    try again.start()
+    let c3 = try ControlClient(path: path)
+    c3.send("ping")
+    check(c3.readLine() == "pong", "a new server takes the path after stop")
+    c3.close()
+    again.stop()
+    do {
+        let scoped = ControlServer(path: path) { _, _ in }
+        try scoped.start()
+    }
+    check(!FileManager.default.fileExists(atPath: path), "deinit stops the server and removes the socket")
+    check(abs(openFDCount() - fdsBefore) <= 2, "no fds left behind by start/stop (\(fdsBefore) → \(openFDCount()))")
+
+    try controlSocketFDLeakTest(path)
+    try controlSocketStalledWatcherTest(path)
+    try controlSocketWatcherDedupTest(path)
+    try controlSocketClientCapTest(path)
+}
+
+/// 150 clients that ask for a long reply (or watch) and hang up without reading: every failed
+/// write must free the client's fd (it used to leak one per client).
+private func controlSocketFDLeakTest(_ path: String) throws {
+    let watchers = ControlWatchers()
+    let server = ControlServer(path: path) { line, c in
+        if line == "spam" { for _ in 0..<64 { if !c.send(String(repeating: "x", count: 1024)) { break } } }
+        if line == "wait" { watchers.add(c); c.send("ok") }
+    }
+    try server.start()
+    defer { server.stop() }
+    let before = openFDCount()
+    for i in 0..<150 {
+        let fd = rawConnect(path)
+        guard fd >= 0 else { check(false, "connect #\(i)"); return }
+        let msg = i % 2 == 0 ? "spam\n" : "wait\n"
+        _ = msg.withCString { write(fd, $0, strlen($0)) }
+        if i % 2 == 1 { usleep(2_000) }  // let the server register the watcher before the hang-up
+        close(fd)
+        if i % 10 == 9 { for _ in 0..<4 { watchers.broadcast(String(repeating: "e", count: 4096)) } }
+    }
+    for _ in 0..<4 { watchers.broadcast("event") }
+    check(waitUntil(5) { server.activeClients == 0 }, "every dropped client's thread ends (\(server.activeClients) left)")
+    let after = openFDCount()
+    check(after - before <= 4, "150 dropped clients leak no fds (\(before) → \(after))")
+    check(watchers.count == 0, "dropped watchers are pruned")
+}
+
+/// A `wait` watcher that never reads costs one send timeout, then is dropped; a healthy watcher
+/// keeps getting every event.
+private func controlSocketStalledWatcherTest(_ path: String) throws {
+    let watchers = ControlWatchers()
+    let server = ControlServer(path: path, sendTimeout: 0.3) { line, c in
+        if line == "wait" { watchers.add(c); c.send("ok") }
+    }
+    try server.start()
+    defer { server.stop() }
+    let stalled = rawConnect(path, rcvbuf: 1024)
+    _ = "wait\n".withCString { write(stalled, $0, strlen($0)) }
+    defer { close(stalled) }
+    let healthy = try ControlClient(path: path)
+    healthy.send("wait")
+    check(healthy.readLine() == "ok", "healthy watcher registered")
+    check(waitUntil(2) { watchers.count == 2 }, "both watchers registered")
+    let got = Counter()
+    let readerDone = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        while let l = healthy.readLine() { if l.hasPrefix("event ") { got.bump() }; if l == "event last" { break } }
+        readerDone.signal()
+    }
+    let payload = String(repeating: "p", count: 512)
+    let t0 = Date()
+    for i in 0..<200 { watchers.broadcast("event \(i) \(payload)") }
+    watchers.broadcast("event last")
+    let took = Date().timeIntervalSince(t0)
+    check(took < 3, "200 broadcasts past a stalled watcher return in bounded time (\(String(format: "%.2f", took)) s)")
+    check(readerDone.wait(timeout: .now() + 5) == .success && got.value == 201, "the healthy watcher got all 201 events (\(got.value))")
+    check(watchers.count == 1, "the stalled watcher was dropped")
+    healthy.close()
+}
+
+/// `wait` twice from one client: one watcher entry, one line per event.
+private func controlSocketWatcherDedupTest(_ path: String) throws {
+    let watchers = ControlWatchers()
+    let server = ControlServer(path: path) { line, c in
+        if line == "wait" { c.send("watching \(watchers.add(c))") }
+        if line == "ping" { c.send("pong") }
+    }
+    try server.start()
+    defer { server.stop() }
+    let c = try ControlClient(path: path)
+    c.send("wait")
+    c.send("wait")
+    check(c.readLine() == "watching true" && c.readLine() == "watching false" && watchers.count == 1, "a repeated wait doesn't add a second watcher")
+    watchers.broadcast("event 1")
+    c.send("ping")
+    check([c.readLine(), c.readLine()] == ["event 1", "pong"], "one broadcast line per event, not two")
+    c.close()
+}
+
+/// Past `maxClients` connections are closed unread instead of getting a thread each.
+private func controlSocketClientCapTest(_ path: String) throws {
+    let server = ControlServer(path: path) { line, c in if line == "ping" { c.send("pong") } }
+    try server.start()
+    defer { server.stop() }
+    var held: [Int32] = []
+    defer { for f in held { close(f) } }
+    for _ in 0..<ControlServer.maxClients {
+        let n = server.activeClients
+        held.append(rawConnect(path, rcvTimeout: 2))
+        _ = waitUntil(2) { server.activeClients == n + 1 }
+    }
+    check(server.activeClients == ControlServer.maxClients, "\(ControlServer.maxClients) clients served")
+    var refused = 0
+    for _ in 0..<8 {
+        let f = rawConnect(path, rcvTimeout: 2)
+        if f < 0 { refused += 1; continue }  // a full backlog refusing outright is fine too
+        var b: UInt8 = 0
+        if read(f, &b, 1) == 0 { refused += 1 }
+        close(f)
+    }
+    check(refused == 8 && server.activeClients == ControlServer.maxClients, "connections past the cap are closed unread (\(refused)/8)")
+    for f in held { close(f) }
+    held = []
+    check(waitUntil(3) { server.activeClients == 0 }, "slots free up when clients hang up")
+    let c = try ControlClient(path: path)
+    c.send("ping")
+    check(c.readLine() == "pong", "a new client is served after the flood")
+    c.close()
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    func bump() { lock.lock(); n += 1; lock.unlock() }
+    var value: Int { lock.lock(); defer { lock.unlock() }; return n }
+}
+
+private func openFDCount() -> Int { (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1 }
+
+/// A raw client socket (the tests need to shape its buffers and hang up without reading).
+private func rawConnect(_ path: String, rcvbuf: Int32 = 0, rcvTimeout: Int = 0) -> Int32 {
+    let s = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard s >= 0 else { return -1 }
+    var one: Int32 = 1
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    if rcvbuf > 0 { var b = rcvbuf; setsockopt(s, SOL_SOCKET, SO_RCVBUF, &b, socklen_t(MemoryLayout<Int32>.size)) }
+    if rcvTimeout > 0 { var tv = timeval(tv_sec: rcvTimeout, tv_usec: 0); setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)) }
+    var a = sockaddr_un()
+    a.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    withUnsafeMutableBytes(of: &a.sun_path) { p in for (i, b) in bytes.enumerated() { p[i] = b }; p[bytes.count] = 0 }
+    let rc = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+    if rc != 0 { close(s); return -1 }
+    return s
 }
