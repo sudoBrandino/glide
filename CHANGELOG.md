@@ -16,6 +16,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-10
+
+Windows viewer and host reliability fixes, exact colors for 10-bit and 4:4:4 streams, and
+verification codes kept out of Windows logs. Protocol version 2 (unchanged).
+
 ### Changed
 
 - The Windows host and viewer now use the `windows` 0.101.0 API bindings.
@@ -29,15 +34,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
   once a second).
 - Managed (cloud) Windows sessions refuse to connect when the service doesn't confirm which host
   the session is for, and tolerate empty fields in service responses.
-
-### Fixed
-
 - The Windows viewer handles invalid video and audio buffers, GPU query failures, and oversized
   text overlays safely. A resize that loses the render target no longer adds a frame-latency wait
   to each attempt to present a frame.
-
-### Fixed
-
 - Keys and mouse buttons held from a viewer are no longer left pressed on the Mac when the host
   quits, restarts, updates or hands off to another copy: the host lets go of them (and turns off
   Caps Lock it turned on) before it exits and when a session ends. Ordinary keys are released
@@ -45,15 +44,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Windows host: releases the PC refused while a UAC prompt or the lock screen was up keep being
   retried for their full 10 minutes when a second session ends during the retry, and are handed to
   the retry in every case. A capture output reported with no size no longer stops input.
-
-### Fixed
-
 - Windows hosts reuse encoder output buffers during streaming and release oversized cursor
   buffers when the pointer gets smaller. Capture now handles texture resizes and encoder format
   changes, and avoids overwriting frames when an encoder returns extra or out-of-order output.
-
-### Fixed
-
 - The Windows viewer shows exact grays and colors for 10-bit and 4:4:4 streams (P010, Y410,
   Y416) instead of a faint green tint. Present-to-screen latency in the HUD stays accurate after a
   display mode, refresh-rate or monitor change. When the sharp (4:4:4) layer's decoder can't be
@@ -611,7 +604,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/sudoBrandino/glide/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/sudoBrandino/glide/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sudoBrandino/glide/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/sudoBrandino/glide/compare/v0.3.0...v0.3.1
