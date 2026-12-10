@@ -265,7 +265,8 @@ fn message(owner: HWND, text: &str, icon: MESSAGEBOX_STYLE) {
 /// and port (docs/ENTERPRISE.md §6.7); nothing else is ever launched.
 fn open_url(cloud_url: &str, url: &str) {
     if !crate::cloud::managed::browser_url_allowed(cloud_url, url) {
-        eprintln!("managed: not opening {url:?} (not an https URL on {cloud_url})");
+        // Only the origin: a verification URL carries the user code in its path or query.
+        eprintln!("managed: not opening {} (not an https URL on {cloud_url})", crate::cloud::api::redact_url_origin(url));
         return;
     }
     unsafe {

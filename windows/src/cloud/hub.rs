@@ -139,7 +139,7 @@ pub fn run(client: &CloudClient, handler: &dyn HubHandler, link: &HubLink, stop:
                     },
                 },
                 Ok(WsMsg::Binary(_)) => {}
-                Ok(WsMsg::Close(code, reason)) => break format!("closed ({code} {reason})"),
+                Ok(WsMsg::Close(code, reason)) => break format!("closed ({code} {})", super::transport::close_reason(&reason)),
                 Err(e) => break e.to_string(),
             }
         };
@@ -208,7 +208,8 @@ mod tests {
         s(&server1, json!({"type":"brand_new"}));
         s(&server1, json!({"type":"session_offer","session_id":"ses_1","viewer":{"device_id":"v","name":"PC","public_key":"00"},"user":{"id":"u","email":"a@b","name":"A"},"permissions":{},"approval":"none","relay_url":"wss://c/v1/relay/ses_1","ticket":"t","expires_at":""}));
         s(&server1, json!({"type":"session_offer","session_id":"ses_bad","ticket":7}));
-        server1.close(1001, "going away");
+        // The peer picks the close reason: it reaches the disconnect log sanitized.
+        server1.close(1001, "going\u{0}\r\n away\u{202e}");
         s(&server2, json!({"type":"settings","settings":{"allow_local_pairing":false}}));
         s(&server2, json!({"type":"revoked","reason":"device revoked by admin"}));
 
@@ -240,6 +241,7 @@ mod tests {
         let ev = rec.events.lock().unwrap();
         assert!(ev[0].starts_with("disconnected: offline"));
         assert_eq!(ev[1], "connected");
+        assert_eq!(ev[2], "disconnected: closed (1001 going away)");
         // Bearer on the upgrade.
         assert!(http.ws_urls.lock().unwrap()[1].1.contains(&("Authorization".into(), "Bearer gd_x".into())));
     }

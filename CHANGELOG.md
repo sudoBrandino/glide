@@ -63,6 +63,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
   growing delay instead of rebuilding the decoder on every frame. The base picture keeps playing
   meanwhile, and the sharp picture returns on its own once decoding works again.
 
+### Security
+
+- The Windows viewer no longer writes a sign-in verification URL's code to its log when it refuses
+  to open that URL; only the URL's origin is logged. Close reasons sent by the cloud service or
+  relay are stripped of control characters and shortened before they are logged or shown.
+
 ## [0.5.0] - 2026-12-07
 
 Tailscale-first connections, managed mode for organizations (preview), installers for IT
