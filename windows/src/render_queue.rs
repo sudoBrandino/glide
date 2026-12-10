@@ -257,6 +257,57 @@ impl DecoderRetry {
     }
 }
 
+/// First wait after the sharp-layer decoder fails to create; doubles per failure up to
+/// `SHARP_RETRY_MAX`.
+const SHARP_RETRY: Duration = Duration::from_secs(1);
+const SHARP_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Retry pacing for the sharp-layer (4:4:4) decoder: a failed creation backs off (1 s doubling to
+/// 30 s) instead of enumerating decoders on every sharp frame. The host sends a sharp IDR only
+/// once the screen settles, so one discarded during the backoff may be the last for a long time:
+/// the renderer then wakes at the deadline, retries, and requests a keyframe (the host answers
+/// with a base keyframe and re-sends the sharp layer once the screen settles again).
+#[derive(Debug, Default)]
+pub(crate) struct SharpRetry {
+    /// When creation last failed and how long to wait from then; None while healthy.
+    failed: Option<(Instant, Duration)>,
+    /// A sharp frame was discarded for lack of a decoder and no keyframe was asked for since.
+    dropped: bool,
+}
+
+impl SharpRetry {
+    /// Records a creation attempt; returns the wait before the next one after a failure.
+    pub(crate) fn record(&mut self, created: bool, now: Instant) -> Option<Duration> {
+        if created {
+            *self = Self::default();
+            return None;
+        }
+        let wait = self.failed.map_or(SHARP_RETRY, |(_, w)| (w * 2).min(SHARP_RETRY_MAX));
+        self.failed = Some((now, wait));
+        Some(wait)
+    }
+
+    /// Whether creation may be attempted now.
+    pub(crate) fn due(&self, now: Instant) -> bool {
+        self.failed.is_none_or(|(t, w)| now.saturating_duration_since(t) >= w)
+    }
+
+    /// A sharp frame was discarded because there is no sharp decoder.
+    pub(crate) fn dropped_frame(&mut self) {
+        self.dropped = true;
+    }
+
+    /// A discarded sharp frame is owed a retry now: retry and, once created, request a keyframe.
+    pub(crate) fn owed(&self, now: Instant) -> bool {
+        self.dropped && self.due(now)
+    }
+
+    /// How long the renderer may sleep before an owed retry is due; None if none is owed.
+    pub(crate) fn wake_in(&self, now: Instant) -> Option<Duration> {
+        self.dropped.then(|| self.failed.map_or(Duration::ZERO, |(t, w)| (t + w).saturating_duration_since(now)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,6 +567,50 @@ mod tests {
         assert!(!retry.owed(deadline + DECODER_RETRY * 5));
         assert_eq!(retry.wake_in(deadline + DECODER_RETRY), None);
         assert!(retry.due(deadline + DECODER_RETRY));
+    }
+
+    #[test]
+    fn sharp_retry_backs_off_and_never_forgets_a_dropped_sharp_idr() {
+        let t0 = epoch();
+        let mut retry = SharpRetry::default();
+        assert!(retry.due(t0));
+        assert_eq!(retry.wake_in(t0), None);
+
+        // SharpLayerConfig: creation fails. The host's only sharp IDR (still desktop) arrives
+        // inside the cooldown and is discarded; nothing else will arrive.
+        assert_eq!(retry.record(false, t0), Some(SHARP_RETRY));
+        let idr_at = t0 + Duration::from_millis(300);
+        assert!(!retry.due(idr_at));
+        retry.dropped_frame();
+        // The renderer sleeps only until the deadline, then owes a retry.
+        assert_eq!(retry.wake_in(idr_at), Some(Duration::from_millis(700)));
+        assert!(!retry.owed(t0 + Duration::from_millis(999)));
+        let d1 = t0 + SHARP_RETRY;
+        assert!(retry.owed(d1));
+        // Failing again doubles the wait and keeps the debt.
+        assert_eq!(retry.record(false, d1), Some(SHARP_RETRY * 2));
+        assert!(!retry.owed(d1 + SHARP_RETRY));
+        assert_eq!(retry.wake_in(d1 + SHARP_RETRY), Some(SHARP_RETRY));
+        let d2 = d1 + SHARP_RETRY * 2;
+        assert!(retry.owed(d2));
+        // Success (the renderer then requests a keyframe) settles it.
+        assert_eq!(retry.record(true, d2), None);
+        assert!(!retry.owed(d2 + SHARP_RETRY_MAX));
+        assert_eq!(retry.wake_in(d2), None);
+        assert!(retry.due(d2));
+    }
+
+    #[test]
+    fn sharp_retry_wait_is_capped_and_resets_after_success() {
+        let t0 = epoch();
+        let mut retry = SharpRetry::default();
+        let waits: Vec<_> = (0..8).map(|i| retry.record(false, t0 + SHARP_RETRY_MAX * i).unwrap().as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30]);
+        // No sharp frame was discarded: nothing is owed, so the renderer needn't wake.
+        assert_eq!(retry.wake_in(t0), None);
+        assert!(!retry.owed(t0 + SHARP_RETRY_MAX * 9));
+        retry.record(true, t0 + SHARP_RETRY_MAX * 9);
+        assert_eq!(retry.record(false, t0 + SHARP_RETRY_MAX * 10), Some(SHARP_RETRY));
     }
 
     /// The renderer's side of a static-screen recovery: the base keyframe it drained at

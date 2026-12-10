@@ -63,13 +63,23 @@ pub fn yuv_params(f: YuvFormat) -> YuvParams {
 mod tests {
     use super::*;
 
-    const ALL: [YuvFormat; 5] = [YuvFormat::Nv12, YuvFormat::P010, YuvFormat::Ayuv, YuvFormat::Y410, YuvFormat::Y416];
+    /// Hand-computed packed code values from Microsoft's "10-bit and 16-bit YUV Video Formats"
+    /// and "Recommended 8-Bit YUV Formats" references, independent of `YuvFormat::bits`:
+    /// (format, UNORM view maximum, Y black, Y gray (8-bit 126), Y white, Cb/Cr min, neutral, max).
+    /// NV12/AYUV: 8-bit codes in 8-bit channels. Y410: 10-bit codes in 10-bit channels
+    /// (R10G10B10A2). P010: 10-bit codes in the high bits of 16-bit words (code << 6). Y416:
+    /// 16-bit codes (8-bit level << 8).
+    const SAMPLES: [(YuvFormat, f64, [u32; 6]); 5] = [
+        (YuvFormat::Nv12, 255.0, [16, 126, 235, 16, 128, 240]),
+        (YuvFormat::Ayuv, 255.0, [16, 126, 235, 16, 128, 240]),
+        (YuvFormat::Y410, 1023.0, [64, 504, 940, 64, 512, 960]),
+        (YuvFormat::P010, 65535.0, [4096, 32256, 60160, 4096, 32768, 61440]),
+        (YuvFormat::Y416, 65535.0, [4096, 32256, 60160, 4096, 32768, 61440]),
+    ];
 
-    /// The UNORM value the GPU hands the shader for an 8-bit-equivalent level.
-    fn unorm(f: YuvFormat, level8: u32) -> f32 {
-        let (bits, container) = f.bits();
-        let code = (level8 << (bits - 8)) << (container - bits);
-        (f64::from(code) / ((1u64 << container) - 1) as f64) as f32
+    /// What the GPU hands the shader for a stored code through a UNORM view.
+    fn unorm(code: u32, max: f64) -> f32 {
+        (f64::from(code) / max) as f32
     }
 
     /// The shader's math (f32, as on the GPU): limited-range normalize, then BT.709 → RGB.
@@ -82,26 +92,27 @@ mod tests {
 
     #[test]
     fn exact_black_white_and_neutral_chroma() {
-        for f in ALL {
+        for (f, max, [black, _, white, cmin, neutral, cmax]) in SAMPLES {
             let p = yuv_params(f);
-            let n = |level, off, scale| (unorm(f, level) - off) * scale;
-            assert!(n(16, p.y_off, p.y_scale).abs() < 1e-6, "{f:?} black");
-            assert!((n(235, p.y_off, p.y_scale) - 1.0).abs() < 1e-6, "{f:?} white");
-            assert!(n(128, p.c_off, p.c_scale).abs() < 1e-6, "{f:?} neutral chroma");
-            assert!((n(240, p.c_off, p.c_scale) - 0.5).abs() < 1e-6, "{f:?} max chroma");
-            assert!((n(16, p.c_off, p.c_scale) + 0.5).abs() < 1e-6, "{f:?} min chroma");
+            let ny = |code| (unorm(code, max) - p.y_off) * p.y_scale;
+            let nc = |code| (unorm(code, max) - p.c_off) * p.c_scale;
+            assert!(ny(black).abs() < 1e-6, "{f:?} black");
+            assert!((ny(white) - 1.0).abs() < 1e-6, "{f:?} white");
+            assert!(nc(neutral).abs() < 1e-6, "{f:?} neutral chroma");
+            assert!((nc(cmax) - 0.5).abs() < 1e-6, "{f:?} max chroma");
+            assert!((nc(cmin) + 0.5).abs() < 1e-6, "{f:?} min chroma");
         }
     }
 
     #[test]
     fn neutral_grays_have_no_tint() {
-        for f in ALL {
+        for (f, max, [black, gray, white, _, neutral, _]) in SAMPLES {
             let p = yuv_params(f);
-            let c = unorm(f, 128);
-            for (level, want) in [(16, 0.0), (126, 110.0 / 219.0), (235, 1.0)] {
-                let rgb = to_rgb(p, unorm(f, level), c, c);
+            let c = unorm(neutral, max);
+            for (y, want) in [(black, 0.0), (gray, 110.0 / 219.0), (white, 1.0)] {
+                let rgb = to_rgb(p, unorm(y, max), c, c);
                 for ch in rgb {
-                    assert!((ch - want).abs() < 2e-6, "{f:?} Y{level}: {rgb:?}");
+                    assert!((ch - want).abs() < 2e-6, "{f:?} Y code {y}: {rgb:?}");
                 }
             }
         }
@@ -111,14 +122,11 @@ mod tests {
     fn eight_bit_constants_tinted_the_wide_formats() {
         // Regression: the old shader applied 8-bit constants to every format.
         let old = YuvParams { y_off: 16.0 / 255.0, y_scale: 255.0 / 219.0, c_off: 128.0 / 255.0, c_scale: 255.0 / 224.0 };
-        assert_eq!(yuv_params(YuvFormat::Nv12), yuv_params(YuvFormat::Ayuv));
-        assert!((yuv_params(YuvFormat::Nv12).c_off - old.c_off).abs() < 1e-7);
-        for f in [YuvFormat::P010, YuvFormat::Y410, YuvFormat::Y416] {
-            let c = unorm(f, 128);
-            let [r, g, b] = to_rgb(old, unorm(f, 126), c, c);
-            assert!(g - r > 1e-3 && g - b > 1e-3, "{f:?} should have shown the green tint");
+        for (f, max, [_, gray, _, _, neutral, _]) in SAMPLES {
+            let c = unorm(neutral, max);
+            let [r, g, b] = to_rgb(old, unorm(gray, max), c, c);
+            let tinted = g - r > 1e-3 && g - b > 1e-3;
+            assert_eq!(tinted, max > 255.0, "{f:?}: {r} {g} {b}");
         }
-        // P010 (10-bit MSB-aligned) and Y416 share 16-bit containers and identical levels.
-        assert_eq!(yuv_params(YuvFormat::P010), yuv_params(YuvFormat::Y416));
     }
 }
