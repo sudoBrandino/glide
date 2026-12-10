@@ -425,6 +425,19 @@ pub(crate) fn redact_url(url: &str) -> String {
     out
 }
 
+/// Only the origin of `url` for `Debug` output (`scheme://host[:port]`, user information dropped),
+/// with `/<redacted>` standing for any path, query or fragment: for URLs that may carry a secret
+/// anywhere after the origin (a verification URI can put the user code in its path).
+pub(crate) fn redact_url_origin(url: &str) -> String {
+    let Some(start) = url.find("://").map(|i| i + 3) else {
+        return redacted(url).to_string();
+    };
+    let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |i| start + i);
+    let host = url[start..end].rsplit('@').next().unwrap_or("");
+    let rest = if end < url.len() { "/<redacted>" } else { "" };
+    format!("{}{host}{rest}", &url[..start])
+}
+
 /// `POST /v1/enroll` (no bearer). `Debug` redacts the enrollment token.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct EnrollRequest {
@@ -521,8 +534,8 @@ pub struct AuditBatch {
     pub events: Vec<AuditEvent>,
 }
 
-/// `POST /v1/auth/device/start`. `Debug` redacts the device and user codes (also in the query of
-/// `verification_uri_complete`).
+/// `POST /v1/auth/device/start`. `Debug` redacts the device and user codes, and shows only the
+/// origin of `verification_uri_complete` (it embeds the user code, in its query or its path).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct DeviceStartResponse {
     pub device_code: String,
@@ -543,7 +556,7 @@ impl std::fmt::Debug for DeviceStartResponse {
             .field("device_code", &redacted(&self.device_code))
             .field("user_code", &redacted(&self.user_code))
             .field("verification_uri", &redact_url(&self.verification_uri))
-            .field("verification_uri_complete", &self.verification_uri_complete.as_deref().map(redact_url))
+            .field("verification_uri_complete", &self.verification_uri_complete.as_deref().map(redact_url_origin))
             .field("interval", &self.interval)
             .field("expires_in", &self.expires_in)
             .finish()
@@ -940,6 +953,7 @@ mod tests {
             interval: 5,
             expires_in: 600,
         };
+        let start_path = DeviceStartResponse { verification_uri_complete: Some(format!("https://c/auth/device/{USER_CODE}")), ..start.clone() };
         let poll = DeviceTokenRequest { device_code: DEVICE_CODE.into() };
         let session = SessionResponse {
             session_id: "ses_1".into(),
@@ -951,8 +965,9 @@ mod tests {
         let frame = ServerFrame::SessionOffer(Box::new(offer.clone()));
         // (type, compact, pretty, secrets, a non-secret value that must stay visible).
         // Assertion messages name only the type and mode: never a secret or the output.
-        let cases: [(&str, String, String, &[&str], &str); 5] = [
-            ("DeviceStartResponse", format!("{start:?}"), format!("{start:#?}"), &[DEVICE_CODE, USER_CODE], "user_code=<redacted>"),
+        let cases: [(&str, String, String, &[&str], &str); 6] = [
+            ("DeviceStartResponse (code in query)", format!("{start:?}"), format!("{start:#?}"), &[DEVICE_CODE, USER_CODE], "https://c/<redacted>"),
+            ("DeviceStartResponse (code in path)", format!("{start_path:?}"), format!("{start_path:#?}"), &[DEVICE_CODE, USER_CODE], "https://c/<redacted>"),
             ("DeviceTokenRequest", format!("{poll:?}"), format!("{poll:#?}"), &[DEVICE_CODE], "device_code"),
             ("SessionResponse", format!("{session:?}"), format!("{session:#?}"), &[TICKET], "ses_1"),
             ("SessionOffer", format!("{offer:?}"), format!("{offer:#?}"), &[TICKET], "ses_2"),
@@ -978,8 +993,25 @@ mod tests {
             ("https://c/v1/device", "https://c/v1/device"),
             ("/v1/hosts?q=s", "/v1/hosts?q=<redacted>"),
         ];
+        // Compared without printing: a regression must not put a fixture value in panic output.
         for (i, (url, want)) in cases.iter().enumerate() {
-            assert_eq!(&redact_url(url), want, "redact_url case #{i}");
+            assert!(redact_url(url) == *want, "redact_url case #{i}");
+        }
+    }
+
+    #[test]
+    fn redact_url_origin_keeps_only_the_origin() {
+        let cases = [
+            ("https://c/auth/device/WXYZ-K7Q2", "https://c/<redacted>"),
+            ("https://c/auth/device?user_code=WXYZ-K7Q2", "https://c/<redacted>"),
+            ("https://c:8443#WXYZ", "https://c:8443/<redacted>"),
+            ("https://user:pw@c", "https://c"),
+            ("https://c", "https://c"),
+            ("c/WXYZ-K7Q2", "<redacted>"),
+            ("", "<empty>"),
+        ];
+        for (i, (url, want)) in cases.iter().enumerate() {
+            assert!(redact_url_origin(url) == *want, "redact_url_origin case #{i}");
         }
     }
 
