@@ -17,12 +17,9 @@ pub const VIEWER_FILE: &str = "cloud-viewer.dpapi";
 /// DPAPI extra entropy for enrollment files.
 pub const ENTROPY: &[u8] = b"glide cloud enrollment v1";
 
-/// Serializes `e` into a buffer allocated once at its exact size and wiped on drop. A plain
-/// `serde_json::to_vec` grows by reallocation, and each freed earlier buffer would keep an
-/// un-zeroized JSON prefix (with the device token) in the heap. A first pass into a counting
-/// writer (which keeps no bytes) gives the length; the output is deterministic, so the second
-/// pass never exceeds it.
-fn serialize_zeroizing<T: Serialize>(e: &T) -> Result<Zeroizing<Vec<u8>>, String> {
+/// An empty wiped-on-drop buffer with capacity for exactly the JSON of `e`. A first pass into a
+/// counting writer (which keeps no bytes) gives the length.
+fn exact_buffer<T: Serialize>(e: &T) -> Result<Zeroizing<Vec<u8>>, String> {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -35,7 +32,15 @@ fn serialize_zeroizing<T: Serialize>(e: &T) -> Result<Zeroizing<Vec<u8>>, String
     }
     let mut n = Count(0);
     serde_json::to_writer(&mut n, e).map_err(|e| e.to_string())?;
-    let mut out = Zeroizing::new(Vec::with_capacity(n.0));
+    Ok(Zeroizing::new(Vec::with_capacity(n.0)))
+}
+
+/// Serializes `e` into one buffer allocated at its exact size and wiped on drop. A plain
+/// `serde_json::to_vec` grows by reallocation, and each freed earlier buffer would keep an
+/// un-zeroized JSON prefix (with the device token) in the heap. The output is deterministic, so
+/// the second pass never exceeds the counted length and the buffer never reallocates.
+fn serialize_zeroizing<T: Serialize>(e: &T) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut out = exact_buffer(e)?;
     serde_json::to_writer(&mut *out, e).map_err(|e| e.to_string())?;
     Ok(out)
 }
@@ -560,16 +565,24 @@ mod tests {
     }
 
     #[test]
-    fn serialize_zeroizing_is_exact_size_and_matches_to_vec() {
+    fn serialize_zeroizing_never_reallocates() {
         let e = Enrollment {
             cloud_url: "https://c.example.com".into(),
             device_token: "gd_".to_string() + &"x".repeat(5000),
             user_token: Some("gu_é\"quoted\"".into()),
             ..Default::default()
         };
+        // A Vec never shrinks by itself, so an unchanged capacity (and address) after the write
+        // means it never grew, which is what would have left freed copies behind.
+        let mut buf = exact_buffer(&e).unwrap();
+        let (ptr, cap) = (buf.as_ptr(), buf.capacity());
+        serde_json::to_writer(&mut *buf, &e).unwrap();
+        assert_eq!(buf.capacity(), cap, "capacity changed while serializing");
+        assert_eq!(buf.as_ptr(), ptr, "buffer moved while serializing");
+
+        // The helper's output is byte-identical to `to_vec` (without printing either on failure).
         let out = serialize_zeroizing(&e).unwrap();
-        assert_eq!(*out, serde_json::to_vec(&e).unwrap());
-        assert_eq!(out.capacity(), out.len(), "allocated once at the exact size: no reallocation");
+        assert!(*out == serde_json::to_vec(&e).unwrap(), "serialize_zeroizing differs from to_vec");
     }
 
     #[test]

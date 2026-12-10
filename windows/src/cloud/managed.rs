@@ -382,9 +382,11 @@ mod tests {
             device_name: Some("pc".into()),
             ..Default::default()
         };
-        for r in [format!("{m:?}"), format!("{m:#?}")] {
-            assert!(!r.contains("enroll-secret-5e8c"), "token leaked: {r}");
-            assert!(r.contains("<redacted>") && r.contains("glide.example.com"), "{r}");
+        // Assertion messages name only the field and mode, never the token or the output.
+        for (mode, r) in [("{:?}", format!("{m:?}")), ("{:#?}", format!("{m:#?}"))] {
+            assert!(!r.contains("enroll-secret-5e8c"), "ManagedConfig.enrollment_token is not redacted in {mode} output");
+            assert!(r.contains("<redacted>"), "ManagedConfig.enrollment_token has no redaction marker in {mode} output");
+            assert!(r.contains("glide.example.com"), "ManagedConfig {mode} output lost a non-secret field");
         }
         assert!(format!("{:?}", ManagedConfig::default()).contains("enrollment_token: None"));
     }

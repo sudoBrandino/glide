@@ -807,37 +807,32 @@ mod tests {
         const ENROLL: &str = "enroll-secret-9f3a";
         const DEVICE: &str = "device-secret-77b1";
         const USER: &str = "user-secret-c2d4";
-        let renders: Vec<String> = vec![
-            {
-                let v = EnrollRequest {
-                    enrollment_token: ENROLL.into(),
-                    kind: "viewer".into(),
-                    public_key: "ab".repeat(32),
-                    name: "pc".into(),
-                    platform: "windows".into(),
-                    os_version: "11".into(),
-                    app_version: "1.0".into(),
-                    tags: Some(vec!["t".into()]),
-                };
-                format!("{v:?}|{v:#?}")
-            },
-            {
-                let v = EnrollResponse { device_id: "dev_1".into(), device_token: DEVICE.into(), org: Org::default(), settings: SettingsUpdate::default() };
-                format!("{v:?}|{v:#?}")
-            },
-            {
-                let v = DeviceTokenResponse { user_token: USER.into(), expires_in: 60, user: User::default() };
-                format!("{v:?}|{v:#?}")
-            },
+        let req = EnrollRequest {
+            enrollment_token: ENROLL.into(),
+            kind: "viewer".into(),
+            public_key: "ab".repeat(32),
+            name: "pc".into(),
+            platform: "windows".into(),
+            os_version: "11".into(),
+            app_version: "1.0".into(),
+            tags: Some(vec!["t".into()]),
+        };
+        let resp = EnrollResponse { device_id: "dev_1".into(), device_token: DEVICE.into(), org: Org::default(), settings: SettingsUpdate::default() };
+        let tok = DeviceTokenResponse { user_token: USER.into(), expires_in: 60, user: User::default() };
+        // (type, field, secret, compact, pretty, a non-secret value that must stay visible).
+        // Assertion messages name only the type, field and mode: never the secret or the output.
+        let cases = [
+            ("EnrollRequest", "enrollment_token", ENROLL, format!("{req:?}"), format!("{req:#?}"), "viewer"),
+            ("EnrollResponse", "device_token", DEVICE, format!("{resp:?}"), format!("{resp:#?}"), "dev_1"),
+            ("DeviceTokenResponse", "user_token", USER, format!("{tok:?}"), format!("{tok:#?}"), "60"),
         ];
-        for r in &renders {
-            for secret in [ENROLL, DEVICE, USER] {
-                assert!(!r.contains(secret), "{secret} leaked in {r}");
+        for (ty, field, secret, compact, pretty, visible) in &cases {
+            for (mode, r) in [("{:?}", compact), ("{:#?}", pretty)] {
+                assert!(!r.contains(secret), "{ty}.{field} is not redacted in {mode} output");
+                assert!(r.contains("<redacted>"), "{ty}.{field} has no redaction marker in {mode} output");
+                assert!(r.contains(visible), "{ty} {mode} output lost a non-secret field");
             }
-            assert!(r.contains("<redacted>"), "expected redaction marker: {r}");
         }
-        // Non-secret fields stay visible.
-        assert!(renders[0].contains("viewer") && renders[1].contains("dev_1") && renders[2].contains("60"));
     }
 
     fn rt<T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug>(text: &str) -> T {
