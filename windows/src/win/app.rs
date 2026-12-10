@@ -1225,6 +1225,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     match res {
                         Ok(n) => {
                             let t1 = now_us();
+                            sdec_retry.decoded();
                             desc_dirty |= sc_changed;
                             shared.stats.decode_us_total.fetch_add(t1 - t0, Ordering::Relaxed);
                             if n > 0 {
@@ -1249,17 +1250,23 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                                 lost = Some(why);
                                 continue;
                             }
-                            crate::viewer_log!("sharp-layer decode error: {e}; recreating sharp decoder");
                             if direct_src == Some(DirectSrc::Sharp) {
                                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
                             }
+                            // Drop the decoder; the failed IDR is owed a retry and a keyframe
+                            // request. The first failure in a row retries at once (the owed
+                            // retry at the top of the loop, or the next sharp frame); further
+                            // ones back off so a decoder that can't decode isn't rebuilt on
+                            // every sharp frame. The base layer keeps playing meanwhile.
                             sdec = None;
-                            if let Some(c) = sharp_cfg {
-                                sdec = new_sharp_decoder(&gpu, &c, &mut sdec_retry);
-                                if sdec.is_none() {
-                                    sdec_retry.dropped_frame();
-                                }
-                                desc_dirty = true;
+                            desc_dirty = true;
+                            match sdec_retry.decode_failed(Instant::now()) {
+                                None => crate::viewer_log!("sharp-layer decode error: {e}; recreating sharp decoder"),
+                                Some(wait) => crate::viewer_log!(
+                                    "sharp-layer decode error: {e}; {} in a row, retrying in {}s",
+                                    sdec_retry.decode_failures(),
+                                    wait.as_secs()
+                                ),
                             }
                         }
                     }

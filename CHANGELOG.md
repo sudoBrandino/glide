@@ -59,6 +59,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
   display mode, refresh-rate or monitor change. When the sharp (4:4:4) layer's decoder can't be
   created, the viewer retries with a growing delay instead of on every frame, and the HUD keeps
   showing the working base decoder.
+- When the Windows viewer's sharp (4:4:4) decoder keeps failing to decode, it retries with the same
+  growing delay instead of rebuilding the decoder on every frame. The base picture keeps playing
+  meanwhile, and the sharp picture returns on its own once decoding works again.
 
 ## [0.5.0] - 2026-12-07
 
