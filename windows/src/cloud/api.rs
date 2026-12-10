@@ -383,6 +383,61 @@ pub(crate) fn redacted(secret: &str) -> &'static str {
     }
 }
 
+/// `url` for `Debug` output: user information, query values and the fragment become
+/// `<redacted>` (query names stay, so `?ticket=<redacted>` still says what was sent).
+pub(crate) fn redact_url(url: &str) -> String {
+    let (url, fragment) = match url.split_once('#') {
+        Some((u, _)) => (u, "#<redacted>"),
+        None => (url, ""),
+    };
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (url, None),
+    };
+    let mut out = String::with_capacity(url.len() + fragment.len());
+    let authority_start = base.find("://").map_or(0, |i| i + 3);
+    let authority_end = base[authority_start..].find('/').map_or(base.len(), |i| authority_start + i);
+    match base[authority_start..authority_end].rfind('@') {
+        Some(at) => {
+            out.push_str(&base[..authority_start]);
+            out.push_str("<redacted>");
+            out.push_str(&base[authority_start + at..]);
+        }
+        None => out.push_str(base),
+    }
+    if let Some(q) = query {
+        out.push('?');
+        for (i, pair) in q.split('&').enumerate() {
+            if i > 0 {
+                out.push('&');
+            }
+            match pair.split_once('=') {
+                Some((name, value)) => {
+                    out.push_str(name);
+                    out.push('=');
+                    out.push_str(redacted(value));
+                }
+                None => out.push_str(redacted(pair)),
+            }
+        }
+    }
+    out.push_str(fragment);
+    out
+}
+
+/// Only the origin of `url` for `Debug` output (`scheme://host[:port]`, user information dropped),
+/// with `/<redacted>` standing for any path, query or fragment: for URLs that may carry a secret
+/// anywhere after the origin (a verification URI can put the user code in its path).
+pub(crate) fn redact_url_origin(url: &str) -> String {
+    let Some(start) = url.find("://").map(|i| i + 3) else {
+        return redacted(url).to_string();
+    };
+    let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |i| start + i);
+    let host = url[start..end].rsplit('@').next().unwrap_or("");
+    let rest = if end < url.len() { "/<redacted>" } else { "" };
+    format!("{}{host}{rest}", &url[..start])
+}
+
 /// `POST /v1/enroll` (no bearer). `Debug` redacts the enrollment token.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct EnrollRequest {
@@ -479,8 +534,9 @@ pub struct AuditBatch {
     pub events: Vec<AuditEvent>,
 }
 
-/// `POST /v1/auth/device/start`.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// `POST /v1/auth/device/start`. `Debug` redacts the device and user codes, and shows only the
+/// origin of `verification_uri_complete` (it embeds the user code, in its query or its path).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct DeviceStartResponse {
     pub device_code: String,
     pub user_code: String,
@@ -492,6 +548,19 @@ pub struct DeviceStartResponse {
     pub interval: u64,
     #[serde(default = "default_expires")]
     pub expires_in: u64,
+}
+
+impl std::fmt::Debug for DeviceStartResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceStartResponse")
+            .field("device_code", &redacted(&self.device_code))
+            .field("user_code", &redacted(&self.user_code))
+            .field("verification_uri", &redact_url(&self.verification_uri))
+            .field("verification_uri_complete", &self.verification_uri_complete.as_deref().map(redact_url_origin))
+            .field("interval", &self.interval)
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
 }
 
 impl DeviceStartResponse {
@@ -508,10 +577,16 @@ fn default_expires() -> u64 {
     600
 }
 
-/// `POST /v1/auth/device/token`.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// `POST /v1/auth/device/token`. `Debug` redacts the device code.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct DeviceTokenRequest {
     pub device_code: String,
+}
+
+impl std::fmt::Debug for DeviceTokenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceTokenRequest").field("device_code", &redacted(&self.device_code)).finish()
+    }
 }
 
 /// `Debug` redacts the user token.
@@ -586,8 +661,8 @@ pub struct SessionHost {
 }
 
 /// Security fields decode as empty when missing; `missing_security_field` names the first one
-/// that is, and such a response is rejected (§6.7).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+/// that is, and such a response is rejected (§6.7). `Debug` redacts the relay ticket.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct SessionResponse {
     #[serde(deserialize_with = "de_string")]
@@ -601,6 +676,20 @@ pub struct SessionResponse {
     pub approval_required: bool,
     #[serde(deserialize_with = "de_string")]
     pub expires_at: String,
+}
+
+impl std::fmt::Debug for SessionResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionResponse")
+            .field("session_id", &self.session_id)
+            .field("relay_url", &redact_url(&self.relay_url))
+            .field("ticket", &redacted(&self.ticket))
+            .field("host", &self.host)
+            .field("permissions", &self.permissions)
+            .field("approval_required", &self.approval_required)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl SessionResponse {
@@ -642,7 +731,8 @@ pub struct OfferViewer {
 
 /// A `session_offer`. The security fields (`session_id`, `viewer.public_key`, `relay_url`,
 /// `ticket`) decode as empty when missing; the host declines such an offer with `policy` (§6.7).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+/// `Debug` redacts the relay ticket (also inside a `ServerFrame::SessionOffer`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct SessionOffer {
     #[serde(default, deserialize_with = "de_string")]
     pub session_id: String,
@@ -661,6 +751,21 @@ pub struct SessionOffer {
     pub ticket: String,
     #[serde(default, deserialize_with = "de_string")]
     pub expires_at: String,
+}
+
+impl std::fmt::Debug for SessionOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionOffer")
+            .field("session_id", &self.session_id)
+            .field("viewer", &self.viewer)
+            .field("user", &self.user)
+            .field("permissions", &self.permissions)
+            .field("approval", &self.approval)
+            .field("relay_url", &redact_url(&self.relay_url))
+            .field("ticket", &redacted(&self.ticket))
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl SessionOffer {
@@ -832,6 +937,81 @@ mod tests {
                 assert!(r.contains("<redacted>"), "{ty}.{field} has no redaction marker in {mode} output");
                 assert!(r.contains(visible), "{ty} {mode} output lost a non-secret field");
             }
+        }
+    }
+
+    #[test]
+    fn debug_redacts_device_codes_and_tickets() {
+        const DEVICE_CODE: &str = "devcode-secret-4b6e";
+        const USER_CODE: &str = "WXYZ-K7Q2";
+        const TICKET: &str = "relay-ticket-secret-d01f";
+        let start = DeviceStartResponse {
+            device_code: DEVICE_CODE.into(),
+            user_code: USER_CODE.into(),
+            verification_uri: "https://c/auth/device".into(),
+            verification_uri_complete: Some(format!("https://c/auth/device?user_code={USER_CODE}")),
+            interval: 5,
+            expires_in: 600,
+        };
+        let start_path = DeviceStartResponse { verification_uri_complete: Some(format!("https://c/auth/device/{USER_CODE}")), ..start.clone() };
+        let poll = DeviceTokenRequest { device_code: DEVICE_CODE.into() };
+        let session = SessionResponse {
+            session_id: "ses_1".into(),
+            relay_url: "wss://c/v1/relay/ses_1".into(),
+            ticket: TICKET.into(),
+            ..SessionResponse::default()
+        };
+        let offer = SessionOffer { session_id: "ses_2".into(), ticket: TICKET.into(), ..SessionOffer::default() };
+        let frame = ServerFrame::SessionOffer(Box::new(offer.clone()));
+        // (type, compact, pretty, secrets, a non-secret value that must stay visible).
+        // Assertion messages name only the type and mode: never a secret or the output.
+        let cases: [(&str, String, String, &[&str], &str); 6] = [
+            ("DeviceStartResponse (code in query)", format!("{start:?}"), format!("{start:#?}"), &[DEVICE_CODE, USER_CODE], "https://c/<redacted>"),
+            ("DeviceStartResponse (code in path)", format!("{start_path:?}"), format!("{start_path:#?}"), &[DEVICE_CODE, USER_CODE], "https://c/<redacted>"),
+            ("DeviceTokenRequest", format!("{poll:?}"), format!("{poll:#?}"), &[DEVICE_CODE], "device_code"),
+            ("SessionResponse", format!("{session:?}"), format!("{session:#?}"), &[TICKET], "ses_1"),
+            ("SessionOffer", format!("{offer:?}"), format!("{offer:#?}"), &[TICKET], "ses_2"),
+            ("ServerFrame::SessionOffer", format!("{frame:?}"), format!("{frame:#?}"), &[TICKET], "ses_2"),
+        ];
+        for (ty, compact, pretty, secrets, visible) in &cases {
+            for (mode, r) in [("{:?}", compact), ("{:#?}", pretty)] {
+                for (i, secret) in secrets.iter().enumerate() {
+                    assert!(!r.contains(secret), "{ty} leaks secret #{i} in {mode} output");
+                }
+                assert!(r.contains("<redacted>"), "{ty} has no redaction marker in {mode} output");
+                assert!(r.contains(visible), "{ty} {mode} output lost a non-secret field");
+            }
+        }
+    }
+
+    #[test]
+    fn redact_url_keeps_structure() {
+        let cases = [
+            ("https://c/v1/relay/ses_1?ticket=t.k&x=1#frag", "https://c/v1/relay/ses_1?ticket=<redacted>&x=<redacted>#<redacted>"),
+            ("https://user:pw@c:8443/p?flag", "https://<redacted>@c:8443/p?<redacted>"),
+            ("https://c/a?e=", "https://c/a?e=<empty>"),
+            ("https://c/v1/device", "https://c/v1/device"),
+            ("/v1/hosts?q=s", "/v1/hosts?q=<redacted>"),
+        ];
+        // Compared without printing: a regression must not put a fixture value in panic output.
+        for (i, (url, want)) in cases.iter().enumerate() {
+            assert!(redact_url(url) == *want, "redact_url case #{i}");
+        }
+    }
+
+    #[test]
+    fn redact_url_origin_keeps_only_the_origin() {
+        let cases = [
+            ("https://c/auth/device/WXYZ-K7Q2", "https://c/<redacted>"),
+            ("https://c/auth/device?user_code=WXYZ-K7Q2", "https://c/<redacted>"),
+            ("https://c:8443#WXYZ", "https://c:8443/<redacted>"),
+            ("https://user:pw@c", "https://c"),
+            ("https://c", "https://c"),
+            ("c/WXYZ-K7Q2", "<redacted>"),
+            ("", "<empty>"),
+        ];
+        for (i, (url, want)) in cases.iter().enumerate() {
+            assert!(redact_url_origin(url) == *want, "redact_url_origin case #{i}");
         }
     }
 
