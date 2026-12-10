@@ -425,17 +425,29 @@ pub(crate) fn redact_url(url: &str) -> String {
     out
 }
 
-/// Only the origin of `url` for `Debug` output (`scheme://host[:port]`, user information dropped),
-/// with `/<redacted>` standing for any path, query or fragment: for URLs that may carry a secret
-/// anywhere after the origin (a verification URI can put the user code in its path).
+/// Only the origin of `url` for `Debug` output and logs (`scheme://host[:port]`, user information
+/// dropped), with `/<redacted>` standing for any path, query or fragment: for URLs that may carry
+/// a secret anywhere after the origin (a verification URI can put the user code in its path).
+/// Anything that doesn't start with `http(s)://` or `ws(s)://` and a plain host (a relative URL,
+/// one whose only `://` is in its query, or an authority with odd characters) becomes
+/// `<redacted>` as a whole: the text before a stray `://` can itself hold the secret.
 pub(crate) fn redact_url_origin(url: &str) -> String {
-    let Some(start) = url.find("://").map(|i| i + 3) else {
-        return redacted(url).to_string();
+    let scheme_end = match url.find(':') {
+        Some(i) if url[i..].starts_with("://") => i,
+        _ => return redacted(url).to_string(),
     };
-    let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |i| start + i);
+    let scheme = &url[..scheme_end];
+    // A fixed set, not any well-formed scheme: the "scheme" of a malformed URL can be the secret.
+    let scheme_ok = ["https", "http", "wss", "ws"].iter().any(|k| scheme.eq_ignore_ascii_case(k));
+    let start = scheme_end + 3;
+    let end = url[start..].find(['/', '?', '#', '\\']).map_or(url.len(), |i| start + i);
     let host = url[start..end].rsplit('@').next().unwrap_or("");
+    let host_ok = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'));
+    if !scheme_ok || !host_ok {
+        return redacted(url).to_string();
+    }
     let rest = if end < url.len() { "/<redacted>" } else { "" };
-    format!("{}{host}{rest}", &url[..start])
+    format!("{scheme}://{host}{rest}")
 }
 
 /// `POST /v1/enroll` (no bearer). `Debug` redacts the enrollment token.
@@ -535,7 +547,8 @@ pub struct AuditBatch {
 }
 
 /// `POST /v1/auth/device/start`. `Debug` redacts the device and user codes, and shows only the
-/// origin of `verification_uri_complete` (it embeds the user code, in its query or its path).
+/// origin of `verification_uri` and `verification_uri_complete` (either can carry the user code,
+/// in its query or its path).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct DeviceStartResponse {
     pub device_code: String,
@@ -555,7 +568,9 @@ impl std::fmt::Debug for DeviceStartResponse {
         f.debug_struct("DeviceStartResponse")
             .field("device_code", &redacted(&self.device_code))
             .field("user_code", &redacted(&self.user_code))
-            .field("verification_uri", &redact_url(&self.verification_uri))
+            // Origin only, like the complete URI: `browser_uri` falls back to this one, and a
+            // service may put the user code in its path.
+            .field("verification_uri", &redact_url_origin(&self.verification_uri))
             .field("verification_uri_complete", &self.verification_uri_complete.as_deref().map(redact_url_origin))
             .field("interval", &self.interval)
             .field("expires_in", &self.expires_in)
@@ -954,6 +969,8 @@ mod tests {
             expires_in: 600,
         };
         let start_path = DeviceStartResponse { verification_uri_complete: Some(format!("https://c/auth/device/{USER_CODE}")), ..start.clone() };
+        // No complete URI: `browser_uri` opens `verification_uri`, which here carries the code.
+        let start_plain = DeviceStartResponse { verification_uri: format!("https://c/auth/device/{USER_CODE}"), verification_uri_complete: None, ..start.clone() };
         let poll = DeviceTokenRequest { device_code: DEVICE_CODE.into() };
         let session = SessionResponse {
             session_id: "ses_1".into(),
@@ -965,9 +982,10 @@ mod tests {
         let frame = ServerFrame::SessionOffer(Box::new(offer.clone()));
         // (type, compact, pretty, secrets, a non-secret value that must stay visible).
         // Assertion messages name only the type and mode: never a secret or the output.
-        let cases: [(&str, String, String, &[&str], &str); 6] = [
+        let cases: [(&str, String, String, &[&str], &str); 7] = [
             ("DeviceStartResponse (code in query)", format!("{start:?}"), format!("{start:#?}"), &[DEVICE_CODE, USER_CODE], "https://c/<redacted>"),
             ("DeviceStartResponse (code in path)", format!("{start_path:?}"), format!("{start_path:#?}"), &[DEVICE_CODE, USER_CODE], "https://c/<redacted>"),
+            ("DeviceStartResponse (code in verification_uri)", format!("{start_plain:?}"), format!("{start_plain:#?}"), &[DEVICE_CODE, USER_CODE], "https://c/<redacted>"),
             ("DeviceTokenRequest", format!("{poll:?}"), format!("{poll:#?}"), &[DEVICE_CODE], "device_code"),
             ("SessionResponse", format!("{session:?}"), format!("{session:#?}"), &[TICKET], "ses_1"),
             ("SessionOffer", format!("{offer:?}"), format!("{offer:#?}"), &[TICKET], "ses_2"),
@@ -1009,6 +1027,17 @@ mod tests {
             ("https://c", "https://c"),
             ("c/WXYZ-K7Q2", "<redacted>"),
             ("", "<empty>"),
+            // A relative URL whose only `://` is in its query: nothing before it is an origin.
+            ("/auth/device/WXYZ-K7Q2?return=https://c/done", "<redacted>"),
+            ("auth/WXYZ-K7Q2:https://c", "<redacted>"),
+            ("WXYZ-K7Q2://c/x", "<redacted>"),
+            ("HTTPS://c/WXYZ", "HTTPS://c/<redacted>"),
+            // A malformed authority (control characters, a code in the "host") isn't echoed.
+            ("https://c\u{1b}[2J\nfake/x", "<redacted>"),
+            ("https://c WXYZ-K7Q2/x", "<redacted>"),
+            ("https:///WXYZ-K7Q2", "<redacted>"),
+            ("https://c\\WXYZ-K7Q2", "https://c/<redacted>"),
+            ("https://[::1]:8443/WXYZ", "https://[::1]:8443/<redacted>"),
         ];
         for (i, (url, want)) in cases.iter().enumerate() {
             assert!(redact_url_origin(url) == *want, "redact_url_origin case #{i}");
