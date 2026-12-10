@@ -1099,9 +1099,8 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             let c = *sharp_cfg.get_or_insert(VideoConfig { codec: protocol::Codec::Hevc, chroma: 1, ..cfg });
             sdec = new_sharp_decoder(&gpu, &c, &mut sdec_retry);
             if sdec.is_some() {
-                crate::viewer_log!("sharp decoder created on retry; requesting a keyframe");
+                crate::viewer_log!("sharp decoder created on retry");
                 desc_dirty = true;
-                rx.request_keyframe();
             }
         }
         // Burst frame skipping (several frames drained in one batch): frames a later full frame
@@ -1225,7 +1224,8 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     match res {
                         Ok(n) => {
                             let t1 = now_us();
-                            sdec_retry.decoded();
+                            // Resets the backoff only if the decoder produced a frame.
+                            sdec_retry.decode_ok(n);
                             desc_dirty |= sc_changed;
                             shared.stats.decode_us_total.fetch_add(t1 - t0, Ordering::Relaxed);
                             if n > 0 {
@@ -1396,6 +1396,12 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     }
                 }
             }
+        }
+        // A retry replaced the sharp decoder for a discarded IDR and no sharp frame has shown
+        // since: ask for a keyframe, which makes the host re-send the sharp layer.
+        if sdec_retry.take_keyframe_request() {
+            crate::viewer_log!("sharp layer owed a frame; requesting a keyframe");
+            rx.request_keyframe();
         }
         if desc_dirty {
             update_decoder_desc(&dec, &sdec);
