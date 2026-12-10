@@ -257,8 +257,8 @@ impl DecoderRetry {
     }
 }
 
-/// First wait after the sharp-layer decoder fails to create; doubles per failure up to
-/// `SHARP_RETRY_MAX`.
+/// First wait after the sharp-layer decoder fails to create (or keeps failing to decode);
+/// doubles per failure up to `SHARP_RETRY_MAX`.
 const SHARP_RETRY: Duration = Duration::from_secs(1);
 const SHARP_RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -267,24 +267,84 @@ const SHARP_RETRY_MAX: Duration = Duration::from_secs(30);
 /// once the screen settles, so one discarded during the backoff may be the last for a long time:
 /// the renderer then wakes at the deadline, retries, and requests a keyframe (the host answers
 /// with a base keyframe and re-sends the sharp layer once the screen settles again).
+///
+/// Decode failures share the schedule: the first one since the last good sharp frame gets a fresh
+/// decoder right away, and each further one in a row drops the decoder and backs off, so a
+/// decoder that creates fine but can't decode isn't rebuilt on every sharp frame. The failed
+/// frame counts as discarded either way, so it is owed a retry and a keyframe request. Only a
+/// decode that produces a frame resets the doubling while decode failures are outstanding: a
+/// decoder that buffers an IDR (no output) and then errors hasn't shown it works.
 #[derive(Debug, Default)]
 pub(crate) struct SharpRetry {
-    /// When creation last failed and how long to wait from then; None while healthy.
+    /// When the current backoff began and how long it lasts; None while creation may be tried.
     failed: Option<(Instant, Duration)>,
+    /// Length of the last backoff, which the next failure doubles; None while healthy.
+    last_wait: Option<Duration>,
     /// A sharp frame was discarded for lack of a decoder and no keyframe was asked for since.
     dropped: bool,
+    /// Sharp frames that failed to decode in a row since the last good one.
+    decode_failures: u32,
+    /// A retry replaced the decoder for a discarded sharp frame and no sharp frame has been
+    /// shown since: the renderer asks the host for a keyframe (see `take_keyframe_request`).
+    keyframe: bool,
 }
 
 impl SharpRetry {
+    /// Starts the next, doubled backoff at `now` and returns its length.
+    fn back_off(&mut self, now: Instant) -> Duration {
+        let wait = self.last_wait.map_or(SHARP_RETRY, |w| (w * 2).min(SHARP_RETRY_MAX));
+        self.failed = Some((now, wait));
+        self.last_wait = Some(wait);
+        wait
+    }
+
     /// Records a creation attempt; returns the wait before the next one after a failure.
     pub(crate) fn record(&mut self, created: bool, now: Instant) -> Option<Duration> {
-        if created {
-            *self = Self::default();
-            return None;
+        if !created {
+            return Some(self.back_off(now));
         }
-        let wait = self.failed.map_or(SHARP_RETRY, |(_, w)| (w * 2).min(SHARP_RETRY_MAX));
-        self.failed = Some((now, wait));
-        Some(wait)
+        self.failed = None;
+        // The discarded frame isn't coming back by itself: ask for a keyframe unless a sharp
+        // frame is shown first.
+        self.keyframe |= std::mem::take(&mut self.dropped);
+        // A decoder that still has to prove it decodes keeps the doubling.
+        if self.decode_failures == 0 {
+            self.last_wait = None;
+        }
+        None
+    }
+
+    /// A sharp frame decoded without error into `frames` output frames. Only output proves the
+    /// decoder works: then any decode backoff resets, and the shown frame replaces any discarded
+    /// one, so no keyframe is needed. No output (the decoder buffered the IDR) changes nothing.
+    pub(crate) fn decode_ok(&mut self, frames: u32) {
+        if frames > 0 {
+            self.decode_failures = 0;
+            self.last_wait = None;
+            self.keyframe = false;
+        }
+    }
+
+    /// A sharp frame failed to decode and the renderer drops the decoder. The frame counts as
+    /// discarded. Returns None when a fresh decoder may be created right away (the first failure
+    /// in a row), else the backoff before the next attempt.
+    pub(crate) fn decode_failed(&mut self, now: Instant) -> Option<Duration> {
+        self.decode_failures = self.decode_failures.saturating_add(1);
+        // The debt moves back to the retry, which asks for the keyframe once it succeeds.
+        self.dropped = true;
+        self.keyframe = false;
+        (self.decode_failures > 1).then(|| self.back_off(now))
+    }
+
+    /// Sharp frames that failed to decode in a row since the last good one.
+    pub(crate) fn decode_failures(&self) -> u32 {
+        self.decode_failures
+    }
+
+    /// Whether the renderer should ask the host for a keyframe now (clears the request). The
+    /// host answers with a base keyframe and re-sends the sharp layer once the screen settles.
+    pub(crate) fn take_keyframe_request(&mut self) -> bool {
+        std::mem::take(&mut self.keyframe)
     }
 
     /// Whether creation may be attempted now.
@@ -297,7 +357,8 @@ impl SharpRetry {
         self.dropped = true;
     }
 
-    /// A discarded sharp frame is owed a retry now: retry and, once created, request a keyframe.
+    /// A discarded sharp frame is owed a retry now (once created, `take_keyframe_request` says to
+    /// request a keyframe).
     pub(crate) fn owed(&self, now: Instant) -> bool {
         self.dropped && self.due(now)
     }
@@ -595,6 +656,8 @@ mod tests {
         assert!(retry.owed(d2));
         // Success (the renderer then requests a keyframe) settles it.
         assert_eq!(retry.record(true, d2), None);
+        assert!(retry.take_keyframe_request());
+        assert!(!retry.take_keyframe_request());
         assert!(!retry.owed(d2 + SHARP_RETRY_MAX));
         assert_eq!(retry.wake_in(d2), None);
         assert!(retry.due(d2));
@@ -611,6 +674,193 @@ mod tests {
         assert!(!retry.owed(t0 + SHARP_RETRY_MAX * 9));
         retry.record(true, t0 + SHARP_RETRY_MAX * 9);
         assert_eq!(retry.record(false, t0 + SHARP_RETRY_MAX * 10), Some(SHARP_RETRY));
+    }
+
+    #[test]
+    fn sharp_decode_failures_recreate_once_then_back_off() {
+        let t0 = epoch();
+        let mut retry = SharpRetry::default();
+        assert_eq!(retry.record(true, t0), None);
+
+        // First decode failure: a fresh decoder may be created at once, and the failed IDR is
+        // owed a retry plus a keyframe request.
+        assert_eq!(retry.decode_failed(t0), None);
+        assert!(retry.owed(t0));
+        assert_eq!(retry.wake_in(t0), Some(Duration::ZERO));
+        assert_eq!(retry.record(true, t0), None);
+        assert!(!retry.owed(t0));
+
+        // The fresh decoder fails too: back off, keeping the debt until the deadline.
+        assert_eq!(retry.decode_failed(t0), Some(SHARP_RETRY));
+        assert_eq!(retry.decode_failures(), 2);
+        assert!(!retry.due(t0 + Duration::from_millis(999)));
+        assert!(!retry.owed(t0 + Duration::from_millis(999)));
+        assert_eq!(retry.wake_in(t0 + Duration::from_millis(400)), Some(Duration::from_millis(600)));
+        let d1 = t0 + SHARP_RETRY;
+        assert!(retry.owed(d1));
+
+        // Recreating succeeds but doesn't reset the doubling: the decoder hasn't decoded yet.
+        assert_eq!(retry.record(true, d1), None);
+        assert!(!retry.owed(d1));
+        let mut at = d1;
+        let waits: Vec<_> = (0..7)
+            .map(|_| {
+                let w = retry.decode_failed(at).unwrap();
+                at += w;
+                assert!(retry.owed(at));
+                retry.record(true, at);
+                w.as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30, 30]);
+
+        // A decode that shows a frame resets everything: the next failure recreates at once.
+        retry.decode_ok(1);
+        assert_eq!(retry.decode_failures(), 0);
+        assert_eq!(retry.decode_failed(at), None);
+        retry.record(true, at);
+        assert_eq!(retry.decode_failed(at), Some(SHARP_RETRY));
+    }
+
+    #[test]
+    fn sharp_create_and_decode_failures_share_one_schedule() {
+        let t0 = epoch();
+        let mut retry = SharpRetry::default();
+        retry.record(true, t0);
+        assert_eq!(retry.decode_failed(t0), None);
+        // The immediate recreation fails: creation backoff starts and the debt stays.
+        assert_eq!(retry.record(false, t0), Some(SHARP_RETRY));
+        assert!(retry.owed(t0 + SHARP_RETRY));
+        retry.record(true, t0 + SHARP_RETRY);
+        // Still undecoded, so a further decode failure keeps doubling.
+        assert_eq!(retry.decode_failed(t0 + SHARP_RETRY), Some(SHARP_RETRY * 2));
+        let t1 = t0 + SHARP_RETRY * 3;
+        assert_eq!(retry.record(false, t1), Some(SHARP_RETRY * 4));
+        // A decoder that creates and decodes resets it.
+        let t2 = t1 + SHARP_RETRY * 4;
+        retry.record(true, t2);
+        retry.decode_ok(1);
+        assert_eq!(retry.record(false, t2), Some(SHARP_RETRY));
+    }
+
+    /// What a simulated sharp decoder does with the `nth` frame fed to the `instance`th decoder
+    /// created: Some(output frames) or None for an error.
+    type SharpDecoderModel = fn(instance: u32, nth: u32) -> Option<u32>;
+
+    /// The renderer's sharp-layer handling (`win/app.rs`) for a minute, one loop iteration per
+    /// 33 ms. A moving screen sends a sharp IDR every iteration; a static one sends one at the
+    /// start and then only in answer to a keyframe request. Returns (decoders created, keyframe
+    /// requests, sharp frames shown).
+    fn simulate_sharp(model: SharpDecoderModel, moving: bool) -> (u32, u32, u32) {
+        let t0 = epoch();
+        let mut retry = SharpRetry::default();
+        // The live decoder: (instance, frames fed so far).
+        let mut sdec: Option<(u32, u32)> = None;
+        let (mut created, mut keyframes, mut shown) = (0, 0, 0);
+        let mut create = |retry: &mut SharpRetry, t| {
+            retry.record(true, t);
+            created += 1;
+            Some((created - 1, 0))
+        };
+        let mut idr = true;
+        let mut t = t0;
+        while t < t0 + Duration::from_secs(60) {
+            // Top of the loop: an owed retry recreates the decoder.
+            if sdec.is_none() && retry.owed(t) {
+                sdec = create(&mut retry, t);
+            }
+            if moving || std::mem::take(&mut idr) {
+                if sdec.is_none() && retry.due(t) {
+                    sdec = create(&mut retry, t);
+                }
+                match sdec.as_mut() {
+                    Some((instance, nth)) => match model(*instance, *nth) {
+                        Some(n) => {
+                            *nth += 1;
+                            retry.decode_ok(n);
+                            shown += n;
+                        }
+                        None => {
+                            retry.decode_failed(t);
+                            sdec = None;
+                        }
+                    },
+                    None => retry.dropped_frame(),
+                }
+            }
+            // End of the loop: the host answers a keyframe request with a fresh sharp IDR.
+            if retry.take_keyframe_request() {
+                keyframes += 1;
+                idr = true;
+            }
+            t += Duration::from_millis(33);
+        }
+        (created, keyframes, shown)
+    }
+
+    fn never_decodes(_: u32, _: u32) -> Option<u32> {
+        None
+    }
+
+    /// Buffers the first IDR it is fed (no output, no error) and errors on the next.
+    fn buffers_then_errors(_: u32, nth: u32) -> Option<u32> {
+        (nth == 0).then_some(0)
+    }
+
+    #[test]
+    fn persistent_sharp_decode_errors_dont_storm() {
+        // Backoff 1, 2, 4, 8, 16, 30 s: about 8 rebuilds in a minute instead of one per frame
+        // (~1800), or one per two frames for the buffering decoder.
+        for model in [never_decodes as SharpDecoderModel, buffers_then_errors] {
+            let (created, _, shown) = simulate_sharp(model, true);
+            assert!((5..=9).contains(&created), "{created} creations");
+            assert_eq!(shown, 0);
+        }
+    }
+
+    #[test]
+    fn static_screen_keeps_asking_for_the_sharp_layer_at_the_backoff_pace() {
+        // Each failed IDR is owed a keyframe request once its retry succeeds; nothing else
+        // would ever make a static screen's host re-send the sharp layer. (A buffering decoder
+        // is never fed a second frame here, so it never errors.)
+        let (created, keyframes, _) = simulate_sharp(never_decodes, false);
+        assert!((5..=9).contains(&keyframes), "{keyframes} keyframe requests");
+        assert!(keyframes <= created);
+    }
+
+    #[test]
+    fn static_screen_recovers_the_sharp_layer_after_one_bad_decoder() {
+        // The first decoder fails its only IDR; the immediate rebuild asks for a keyframe and
+        // the re-sent IDR shows.
+        let (created, keyframes, shown) = simulate_sharp(|instance, _| (instance > 0).then_some(1), false);
+        assert_eq!((created, keyframes, shown), (2, 1, 1));
+        // On a moving screen the next IDR shows by itself: no keyframe request.
+        let (created, keyframes, shown) = simulate_sharp(|instance, _| (instance > 0).then_some(1), true);
+        assert_eq!((created, keyframes), (2, 0));
+        assert!(shown > 1000);
+    }
+
+    #[test]
+    fn sharp_decode_without_output_doesnt_reset_the_backoff() {
+        let t0 = epoch();
+        let mut retry = SharpRetry::default();
+        retry.record(true, t0);
+        assert_eq!(retry.decode_failed(t0), None);
+        retry.record(true, t0);
+        assert!(retry.take_keyframe_request());
+        // The rebuilt decoder buffers the next IDR, then errors: still the second failure.
+        retry.decode_ok(0);
+        assert_eq!(retry.decode_failures(), 1);
+        assert_eq!(retry.decode_failed(t0), Some(SHARP_RETRY));
+        retry.record(true, t0 + SHARP_RETRY);
+        retry.decode_ok(0);
+        // Buffering keeps the keyframe debt; only a shown frame settles it.
+        assert!(retry.take_keyframe_request());
+        assert_eq!(retry.decode_failed(t0 + SHARP_RETRY), Some(SHARP_RETRY * 2));
+        retry.record(true, t0 + SHARP_RETRY * 3);
+        retry.decode_ok(1);
+        assert!(!retry.take_keyframe_request());
+        assert_eq!(retry.decode_failed(t0 + SHARP_RETRY * 3), None);
     }
 
     /// The renderer's side of a static-screen recovery: the base keyframe it drained at
