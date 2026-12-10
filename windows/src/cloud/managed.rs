@@ -59,8 +59,8 @@ impl PolicySource for MapSource {
     }
 }
 
-/// The effective managed configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// The effective managed configuration. `Debug` redacts the enrollment token.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct ManagedConfig {
     /// Normalized: scheme + host[:port], no trailing slash or path.
     pub cloud_url: String,
@@ -71,6 +71,20 @@ pub struct ManagedConfig {
     /// A `CloudURL` is set but invalid (why). The device is still managed: no cloud can be
     /// reached, so the org settings are unknown and LAN mode stays off (fail closed, §6.7).
     pub cloud_url_error: Option<String>,
+}
+
+impl std::fmt::Debug for ManagedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let token = self.enrollment_token.as_deref().map(super::api::redacted);
+        f.debug_struct("ManagedConfig")
+            .field("cloud_url", &self.cloud_url)
+            .field("enrollment_token", &token)
+            .field("device_name", &self.device_name)
+            .field("tags", &self.tags)
+            .field("disable_lan_mode", &self.disable_lan_mode)
+            .field("cloud_url_error", &self.cloud_url_error)
+            .finish()
+    }
 }
 
 /// Parsed `scheme://host[:port]` of a cloud or relay URL.
@@ -359,6 +373,23 @@ pub fn load() -> Option<ManagedConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_enrollment_token() {
+        let m = ManagedConfig {
+            cloud_url: "https://glide.example.com".into(),
+            enrollment_token: Some("enroll-secret-5e8c".into()),
+            device_name: Some("pc".into()),
+            ..Default::default()
+        };
+        // Assertion messages name only the field and mode, never the token or the output.
+        for (mode, r) in [("{:?}", format!("{m:?}")), ("{:#?}", format!("{m:#?}"))] {
+            assert!(!r.contains("enroll-secret-5e8c"), "ManagedConfig.enrollment_token is not redacted in {mode} output");
+            assert!(r.contains("<redacted>"), "ManagedConfig.enrollment_token has no redaction marker in {mode} output");
+            assert!(r.contains("glide.example.com"), "ManagedConfig {mode} output lost a non-secret field");
+        }
+        assert!(format!("{:?}", ManagedConfig::default()).contains("enrollment_token: None"));
+    }
 
     #[test]
     fn not_managed() {
