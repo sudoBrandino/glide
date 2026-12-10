@@ -87,8 +87,9 @@ impl std::fmt::Debug for ManagedConfig {
     }
 }
 
-/// Parsed `scheme://host[:port]` of a cloud or relay URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Parsed `scheme://host[:port]` of a cloud or relay URL. `Debug` redacts query values (a relay
+/// URL carries `?ticket=`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Url {
     /// "https", "http", "wss" or "ws".
     pub scheme: String,
@@ -97,6 +98,17 @@ pub struct Url {
     pub port: u16,
     /// Path and query, starting with '/' ("/" when empty).
     pub path: String,
+}
+
+impl std::fmt::Debug for Url {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Url")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("path", &super::api::redact_url(&self.path))
+            .finish()
+    }
 }
 
 impl Url {
@@ -573,6 +585,16 @@ mod tests {
         assert!(browser_url_allowed("https://glide.example.com:8443", "https://glide.example.com:8443/auth/device"));
         // A loopback development cloud on plain http: its pages aren't opened (shown only).
         assert!(!browser_url_allowed("http://127.0.0.1:8787", "http://127.0.0.1:8787/auth/device"));
+    }
+
+    #[test]
+    fn url_debug_redacts_query() {
+        const TICKET: &str = "relay-ticket-secret-77e0";
+        let u = Url::parse(&format!("wss://glide.example.com/v1/relay/ses_1?ticket={TICKET}")).unwrap();
+        for (mode, r) in [("{:?}", format!("{u:?}")), ("{:#?}", format!("{u:#?}"))] {
+            assert!(!r.contains(TICKET), "Url.path query is not redacted in {mode} output");
+            assert!(r.contains("/v1/relay/ses_1?ticket=<redacted>"), "Url {mode} output lost the path");
+        }
     }
 
     #[test]
