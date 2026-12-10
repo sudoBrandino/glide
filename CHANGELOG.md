@@ -52,6 +52,14 @@ changed for them, not how. Delete empty subsections when the release is cut.
   buffers when the pointer gets smaller. Capture now handles texture resizes and encoder format
   changes, and avoids overwriting frames when an encoder returns extra or out-of-order output.
 
+### Fixed
+
+- The Windows viewer shows exact grays and colors for 10-bit and 4:4:4 streams (P010, Y410,
+  Y416) instead of a faint green tint. Present-to-screen latency in the HUD stays accurate after a
+  display mode, refresh-rate or monitor change. When the sharp (4:4:4) layer's decoder can't be
+  created, the viewer retries with a growing delay instead of on every frame, and the HUD keeps
+  showing the working base decoder.
+
 ## [0.5.0] - 2026-12-07
 
 Tailscale-first connections, managed mode for organizations (preview), installers for IT

@@ -32,7 +32,8 @@ VO vs_main(uint id : SV_VertexID) {
 Texture2D<float4> t0 : register(t0);
 Texture2D<float4> t1 : register(t1);
 SamplerState smp : register(s0);
-cbuffer Params : register(b0) { uint mode; float dim; uint2 pad; };
+// yuv = (Y offset, Y scale, CbCr offset, CbCr scale) for the format's UNORM samples (crate::yuv).
+cbuffer Params : register(b0) { uint mode; float dim; uint2 pad; float4 yuv; };
 
 float4 ps_main(VO i) : SV_Target {
     float y, u, v;
@@ -51,10 +52,10 @@ float4 ps_main(VO i) : SV_Target {
         float4 p = t0.Sample(smp, i.uv);
         y = p.g; u = p.r; v = p.b;
     }
-    // BT.709 limited range
-    y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-    u = (u - 128.0 / 255.0) * (255.0 / 224.0);
-    v = (v - 128.0 / 255.0) * (255.0 / 224.0);
+    // BT.709 limited range, normalized per format (8-bit, 10-bit, 16-bit/MSB-aligned levels)
+    y = (y - yuv.x) * yuv.y;
+    u = (u - yuv.z) * yuv.w;
+    v = (v - yuv.z) * yuv.w;
     float3 rgb = float3(y + 1.5748 * v,
                         y - 0.187324 * u - 0.468124 * v,
                         y + 1.8556 * u);
@@ -132,7 +133,8 @@ pub struct Renderer {
     canvas: Option<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView, u32, u32)>,
     canvas_dim: Option<(u32, u32)>,
     cb: ID3D11Buffer,
-    cb_state: (u32, f32),
+    /// (shader mode, dim, YUV normalization) last written to `cb`.
+    cb_state: (u32, f32, [f32; 4]),
     /// Centered status text (e.g. "Waiting for host…").
     overlay: Option<Panel>,
     /// Stats HUD, top-left.
@@ -246,12 +248,12 @@ impl Renderer {
             gpu.device.CreateSamplerState(&sd, Some(&mut sampler))?;
 
             let bd = D3D11_BUFFER_DESC {
-                ByteWidth: 16,
+                ByteWidth: 32,
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 ..Default::default()
             };
-            let zero = [0u32, 1.0f32.to_bits(), 0, 0];
+            let zero = [0u32, 1.0f32.to_bits(), 0, 0, 0, 0, 0, 0];
             let init = D3D11_SUBRESOURCE_DATA { pSysMem: zero.as_ptr() as *const _, ..Default::default() };
             let mut cb = None;
             gpu.device.CreateBuffer(&bd, Some(&init), Some(&mut cb))?;
@@ -273,7 +275,7 @@ impl Renderer {
                 canvas: None,
                 canvas_dim: None,
                 cb: cb.unwrap(),
-                cb_state: (0, 1.0),
+                cb_state: (0, 1.0, [0.0; 4]),
                 overlay: None,
                 hud: None,
                 toast: None,
@@ -400,7 +402,7 @@ impl Renderer {
         }
         let Some((_, rtv, _, cw, ch)) = self.canvas.clone() else { return };
         unsafe {
-            self.set_cb(f.fmt.shader_mode(), self.cb_state.1);
+            self.set_fmt(f.fmt);
             let ctx = &self.context;
             ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
             // The decoded frame maps 1:1 onto the canvas.
@@ -439,12 +441,23 @@ impl Renderer {
     }
 
     fn set_cb(&mut self, mode: u32, dim: f32) {
-        if self.cb_state != (mode, dim) {
-            let data = [mode, dim.to_bits(), 0, 0];
+        self.write_cb((mode, dim, self.cb_state.2));
+    }
+
+    /// Select the YUV layout and per-format limited-range constants for `fmt` (keeps `dim`).
+    fn set_fmt(&mut self, fmt: super::decoder::OutFormat) {
+        let yuv = crate::yuv::yuv_params(yuv_format(fmt)).to_array();
+        self.write_cb((fmt.shader_mode(), self.cb_state.1, yuv));
+    }
+
+    fn write_cb(&mut self, st: (u32, f32, [f32; 4])) {
+        if self.cb_state != st {
+            let (mode, dim, [a, b, c, d]) = st;
+            let data = [mode, dim.to_bits(), 0, 0, a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()];
             unsafe {
                 self.context.UpdateSubresource(&self.cb, 0, None, data.as_ptr() as *const _, 0, 0);
             }
-            self.cb_state = (mode, dim);
+            self.cb_state = st;
         }
     }
 
@@ -689,7 +702,7 @@ impl Renderer {
             if rect != (0, 0, bw, bh) {
                 self.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
-            self.set_cb(f.fmt.shader_mode(), self.cb_state.1);
+            self.set_fmt(f.fmt);
             let ctx = &self.context;
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             let vp = D3D11_VIEWPORT {
@@ -760,16 +773,18 @@ impl Renderer {
     }
 }
 
-/// `DXGI_FRAME_STATISTICS` of the swap chain: the most recent present that reached the screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrameStats {
-    /// Present count (as `GetLastPresentCount`) of the last present that was displayed.
-    pub present_count: u32,
-    /// Vblank count at which it was first displayed.
-    pub present_refresh_count: u32,
-    /// Vblank count / QPC time at which the OS last sampled the vblank clock.
-    pub sync_refresh_count: u32,
-    pub sync_qpc: i64,
+pub use crate::scanout::{FrameStats, FrameStatsEvent};
+
+fn yuv_format(f: super::decoder::OutFormat) -> crate::yuv::YuvFormat {
+    use super::decoder::OutFormat;
+    use crate::yuv::YuvFormat;
+    match f {
+        OutFormat::Nv12 => YuvFormat::Nv12,
+        OutFormat::P010 => YuvFormat::P010,
+        OutFormat::Ayuv => YuvFormat::Ayuv,
+        OutFormat::Y410 => YuvFormat::Y410,
+        OutFormat::Y416 => YuvFormat::Y416,
+    }
 }
 
 /// A canvas region copied to a CPU-readable texture (latency test mode). Mapped later, without
@@ -797,18 +812,23 @@ impl Renderer {
         unsafe { s.GetLastPresentCount().ok() }
     }
 
-    /// `IDXGISwapChain::GetFrameStatistics` (None offscreen, or while the OS has no data yet,
-    /// e.g. DXGI_ERROR_FRAME_STATISTICS_DISJOINT after a mode change).
-    pub fn frame_stats(&self) -> Option<FrameStats> {
+    /// `IDXGISwapChain::GetFrameStatistics` (None offscreen, or while the OS has no data yet).
+    /// DXGI_ERROR_FRAME_STATISTICS_DISJOINT (mode change, monitor switch) is reported as
+    /// `FrameStatsEvent::Disjoint` so the scan-out clock can drop its old timing.
+    pub fn frame_stats(&self) -> Option<FrameStatsEvent> {
         let s = self.swap.as_ref()?;
         let mut st = DXGI_FRAME_STATISTICS::default();
-        unsafe { s.GetFrameStatistics(&mut st).ok()? };
-        (st.PresentCount != 0).then_some(FrameStats {
+        match unsafe { s.GetFrameStatistics(&mut st) } {
+            Ok(()) => {}
+            Err(e) if e.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => return Some(FrameStatsEvent::Disjoint),
+            Err(_) => return None,
+        }
+        (st.PresentCount != 0).then_some(FrameStatsEvent::Stats(FrameStats {
             present_count: st.PresentCount,
             present_refresh_count: st.PresentRefreshCount,
             sync_refresh_count: st.SyncRefreshCount,
             sync_qpc: st.SyncQPCTime,
-        })
+        }))
     }
 
     /// Queue a copy of a canvas region (clamped) into a staging texture. Copies run in GPU
