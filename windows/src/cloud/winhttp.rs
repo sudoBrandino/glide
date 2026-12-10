@@ -271,7 +271,7 @@ impl WebSocket for WinWs {
                 let mut reason = [0u8; 123];
                 let mut used = 0u32;
                 let rc = unsafe { WinHttpWebSocketQueryCloseStatus(h, &mut status, Some(reason.as_mut_ptr() as *mut _), reason.len() as u32, &mut used) };
-                let text = if rc == 0 { String::from_utf8_lossy(&reason[..used as usize]).into_owned() } else { String::new() };
+                let text = if rc == 0 { super::transport::close_reason(&String::from_utf8_lossy(&reason[..used.min(123) as usize])) } else { String::new() };
                 self.close(1000, "");
                 return Ok(WsMsg::Close(if rc == 0 { status } else { 1005 }, text));
             }

@@ -77,9 +77,19 @@ impl std::fmt::Debug for WsMsg {
         match self {
             WsMsg::Text(t) => f.debug_struct("Text").field("len", &t.len()).finish(),
             WsMsg::Binary(b) => f.debug_struct("Binary").field("len", &b.len()).finish(),
-            WsMsg::Close(code, reason) => f.debug_tuple("Close").field(code).field(reason).finish(),
+            WsMsg::Close(code, reason) => f.debug_tuple("Close").field(code).field(&close_reason(reason)).finish(),
         }
     }
+}
+
+/// Longest close reason kept, in characters (RFC 6455 allows 123 bytes on the wire).
+pub const MAX_CLOSE_REASON: usize = 80;
+
+/// A peer's close reason made safe to log or show: control, format and invisible characters
+/// removed, whitespace collapsed, at most `MAX_CLOSE_REASON` characters. The peer chooses this
+/// text, so nothing prints it unsanitized.
+pub fn close_reason(raw: &str) -> String {
+    super::api::truncate_display(&super::api::clean_display(raw), MAX_CLOSE_REASON)
 }
 
 /// Largest message a client accepts (relay frames are ≤ 1 MiB, hub frames far smaller).
@@ -248,6 +258,18 @@ mod tests {
             }
         }
         assert!(format!("{:?}", WsMsg::Close(4001, "bad ticket".into())).contains("4001"), "WsMsg::Close keeps its code");
+    }
+
+    #[test]
+    fn close_reasons_are_sanitized_and_bounded() {
+        assert_eq!(close_reason("bad ticket"), "bad ticket");
+        assert_eq!(close_reason("a\u{1b}[2J\r\nb\u{202e}\u{200b}c"), "a[2Jbc");
+        let long = close_reason(&"x".repeat(123));
+        assert_eq!(long.chars().count(), MAX_CLOSE_REASON);
+        assert!(long.ends_with('…'));
+        let shown = format!("{:?}", WsMsg::Close(4001, "fake\nlog line\u{7}".into()));
+        assert!(shown.contains("4001") && shown.contains("fakelog line"), "Debug keeps the code and the cleaned reason");
+        assert!(!shown.contains("\\n") && !shown.contains("\\u{7}"), "Debug drops control characters");
     }
 
     #[test]
