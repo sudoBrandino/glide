@@ -73,7 +73,7 @@ final class VideoView: NSView {
         wantsLayer = true
         layerContentsRedrawPolicy = .never
         NotificationCenter.default.addObserver(self, selector: #selector(layerFailed), name: .AVSampleBufferDisplayLayerFailedToDecode, object: sampleLayer)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(restoreFrame), name: NSWorkspace.didWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -140,6 +140,12 @@ final class VideoView: NSView {
         print("viewer video layer failed: \(String(describing: sampleLayer.error))\(retry ? "" : " (not re-showing the last frame again)")")
         guard retry else { return }
         DispatchQueue.main.async { [weak self] in self?.restoreFrame() }
+    }
+
+    /// After sleep the layer may fail anew: give it a fresh restore budget, then re-show the frame.
+    @objc private func didWake() {
+        formatLock.withLock { restorePolicy.frameShown() }
+        restoreFrame()
     }
 
     @objc func restoreFrame() {

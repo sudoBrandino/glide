@@ -51,10 +51,11 @@ public struct SharpRetryPolicy: Equatable {
     }
 }
 
-/// Output generation of an asynchronous decoder (glide-viewer VideoDecoder): frames decoded under a
-/// retired epoch are dropped. `deliver` checks under the lock and runs the handler outside it, so a
-/// slow consumer (the display layer) never blocks `retire` on the decode queue or VideoToolbox's
-/// threads.
+/// Output generation of an asynchronous decoder (glide-viewer VideoDecoder): once an epoch is
+/// retired, no new delivery for it starts. `deliver` checks under the lock and runs the handler
+/// outside it, so a slow consumer (the display layer) never blocks `retire` on the decode queue or
+/// VideoToolbox's threads; the flip side is that a delivery already past the check when `retire`
+/// runs still finishes (the viewer's StreamGate drops frames once a stream is closed).
 public final class OutputEpoch: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0

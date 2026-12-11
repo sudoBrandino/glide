@@ -49,8 +49,9 @@ final class VideoDecoder: @unchecked Sendable {
     }
 
     func invalidate() {
-        // Right away, not on the decode queue: frames VideoToolbox is still decompressing must not
-        // reach the view after this returns.
+        // Right away, not on the decode queue: the epoch check stops deliveries of frames
+        // VideoToolbox is still decompressing. A callback already past the check may still finish
+        // its delivery (Session's StreamGate drops it once the stream is closed).
         retireOutput()
         decodeQueue.async { [weak self] in
             guard let self, !self.invalidated else { return }

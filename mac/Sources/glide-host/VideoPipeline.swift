@@ -491,10 +491,16 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private func recordChange(us: UInt64, rects: [CGRect]?) {
         if pendingChanges.count >= Self.maxPendingChanges {
             // Changes up to the newest submitted capture belong to encodes in flight; everything
-            // newer becomes one full-frame marker at this capture time.
+            // newer becomes one full-frame marker, stamped with the newest capture it replaces (a
+            // diff finishing now can be older than changes already recorded without one).
             let inFlight = lastSubmittedUs
-            pendingChanges.removeAll { $0.us > inFlight }
-            pendingChanges.append((us, nil))
+            var newest = us
+            pendingChanges.removeAll { c in
+                guard c.us > inFlight else { return false }
+                newest = max(newest, c.us)
+                return true
+            }
+            pendingChanges.append((newest, nil))
         } else {
             pendingChanges.append((us, rects))
         }
@@ -821,6 +827,11 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         rectsDuringSharp = []
         fullDuringSharp = false
         hybridActive = false
+        // The menu shouldn't keep reporting hybrid. Only the live session's pipeline gets here
+        // (callers are gated on `running` and `sessionGen`), and HostStatus has one viewer.
+        if let viewer = HostStatus.shared.snapshot.viewer, let config {
+            HostStatus.shared.video(id: viewer.sessionId, config: config, hybrid: false)
+        }
     }
 
     /// Diagnostic: compares the same pixel in the base (420v from SCK) and sharp (BGRA) buffers.
