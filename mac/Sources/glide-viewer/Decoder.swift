@@ -16,16 +16,11 @@ final class VideoDecoder: @unchecked Sendable {
     private var invalidated = false
     // A VT callback can fail while later frames are in flight. Retire all their output
     // immediately, then rebuild on the decode queue at the next random-access frame.
-    private let outputLock = NSLock()
-    private var outputEpoch = 0
+    private let output = OutputEpoch()
     private var sessionEpoch: Int?
     private var awaitingKeyframe = true
 
-    private func retireOutput(_ epoch: Int? = nil) {
-        outputLock.withLock {
-            if epoch == nil || epoch == outputEpoch { outputEpoch &+= 1 }
-        }
-    }
+    private func retireOutput(_ epoch: Int? = nil) { output.retire(epoch) }
 
     /// A decoded frame (called on a VideoToolbox output thread).
     var onFrame: ((CVPixelBuffer) -> Void)?
@@ -54,6 +49,10 @@ final class VideoDecoder: @unchecked Sendable {
     }
 
     func invalidate() {
+        // Right away, not on the decode queue: the epoch check stops deliveries of frames
+        // VideoToolbox is still decompressing. A callback already past the check may still finish
+        // its delivery (Session's StreamGate drops it once the stream is closed).
+        retireOutput()
         decodeQueue.async { [weak self] in
             guard let self, !self.invalidated else { return }
             self.invalidated = true
@@ -108,13 +107,14 @@ final class VideoDecoder: @unchecked Sendable {
                 }
             }
 
-            let epoch = outputLock.withLock { outputEpoch }
-            if session != nil && sessionEpoch != epoch {
+            if session != nil && sessionEpoch != output.current {
                 resetOnQueue(codec: codec)
             }
             guard !awaitingKeyframe || keyframe else { onError?("awaiting keyframe"); return }
-            if !paramRanges.isEmpty {
-                updateFormat(base: base, paramRanges: paramRanges)
+            if !paramRanges.isEmpty, !updateFormat(base: base, paramRanges: paramRanges) {
+                // The old session must not decode slices meant for the new parameter sets.
+                resetOnQueue(codec: codec)
+                return
             }
             guard !sliceRanges.isEmpty, totalAvccBytes > 0 else { return }
             guard let session, let format else { onError?("frame before parameter sets"); return }
@@ -150,13 +150,16 @@ final class VideoDecoder: @unchecked Sendable {
                     errHandler?("decode status \(status)")
                     return
                 }
-                self.outputLock.withLock { if self.outputEpoch == frameEpoch { handler?(img) } }
+                // Checked under the epoch lock, delivered outside it: the handler enqueues into the
+                // display layer and must not hold up retireOutput on other threads.
+                self.output.deliver(frameEpoch) { handler?(img) }
             }
             if st != noErr { retireOutput(frameEpoch); onError?("decode submit \(st)") }
         }
     }
 
-    private func updateFormat(base: UnsafePointer<UInt8>, paramRanges: [Range<Int>]) {
+    /// False if the parameter sets were bad or no session could be made for them.
+    private func updateFormat(base: UnsafePointer<UInt8>, paramRanges: [Range<Int>]) -> Bool {
         var fd: CMFormatDescription?
         let ptrs = paramRanges.map { base + $0.lowerBound }
         let sizes = paramRanges.map(\.count)
@@ -165,12 +168,12 @@ final class VideoDecoder: @unchecked Sendable {
                                                                   parameterSetSizes: sizes, nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &fd)
             : CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: paramRanges.count, parameterSetPointers: ptrs,
                                                                   parameterSetSizes: sizes, nalUnitHeaderLength: 4, formatDescriptionOut: &fd)
-        guard st == noErr, let fd else { onError?("bad parameter sets (\(st))"); return }
-        if let old = format, session != nil, CMFormatDescriptionEqual(fd, otherFormatDescription: old) { return }
+        guard st == noErr, let fd else { onError?("bad parameter sets (\(st))"); return false }
+        if let old = format, session != nil, CMFormatDescriptionEqual(fd, otherFormatDescription: old) { return true }
         if let s = session {
             if VTDecompressionSessionCanAcceptFormatDescription(s, formatDescription: fd) {
                 format = fd
-                return
+                return true
             }
             VTDecompressionSessionWaitForAsynchronousFrames(s)
             VTDecompressionSessionInvalidate(s)
@@ -187,9 +190,10 @@ final class VideoDecoder: @unchecked Sendable {
         var s: VTDecompressionSession?
         let cst = VTDecompressionSessionCreate(allocator: nil, formatDescription: fd, decoderSpecification: decoderSpec as CFDictionary,
                                                imageBufferAttributes: attrs as CFDictionary, outputCallback: nil, decompressionSessionOut: &s)
-        guard cst == noErr, let s else { onError?("VTDecompressionSessionCreate \(cst)"); return }
+        guard cst == noErr, let s else { onError?("VTDecompressionSessionCreate \(cst)"); return false }
         VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         session = s
-        sessionEpoch = outputLock.withLock { outputEpoch }
+        sessionEpoch = output.current
+        return true
     }
 }

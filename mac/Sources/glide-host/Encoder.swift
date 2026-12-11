@@ -25,8 +25,12 @@ final class VideoEncoder {
         /// malformed output): the encoder's reference chain is now ahead of the viewer, so the
         /// caller must request a keyframe.
         case lost
+        /// The compression session is gone (kVTInvalidSessionErr, e.g. after sleep/wake, or
+        /// a malfunction): every later encode fails too, so rebuild the encoder now.
+        case sessionInvalid
 
         var data: Data? { if case let .frame(d, _) = self { return d }; return nil }
+        var isSessionInvalid: Bool { if case .sessionInvalid = self { return true }; return false }
     }
 
     /// Called exactly once per `encode` call, on a VideoToolbox thread (or synchronously from
@@ -97,6 +101,11 @@ final class VideoEncoder {
     }
     var keyframePending: Bool { forceKey }
 
+    /// Statuses after which the session can't encode again.
+    static func isSessionFatal(_ st: OSStatus) -> Bool {
+        st == kVTInvalidSessionErr || st == kVTVideoEncoderMalfunctionErr || st == kVTSessionMalfunctionErr
+    }
+
     func encode(_ pb: CVPixelBuffer, pts: CMTime, output: @escaping Output) {
         // VideoToolbox may or may not call the handler when EncodeFrame fails synchronously; the
         // guard makes the completion exactly-once either way.
@@ -114,7 +123,7 @@ final class VideoEncoder {
             if status == noErr && (sb == nil || flags.contains(.frameDropped)) { complete(.dropped, pts, ms); return }
             guard status == noErr, let sb, CMSampleBufferDataIsReady(sb) else {
                 failLog.log("encoder: frame error \(status)\(status == noErr ? " (data not ready)" : "")")
-                complete(.lost, pts, ms)
+                complete(VideoEncoder.isSessionFatal(status) ? .sessionInvalid : .lost, pts, ms)
                 return
             }
             if let (data, key) = VideoEncoder.annexB(sb, codec: codec) {
@@ -127,11 +136,13 @@ final class VideoEncoder {
         if st != noErr {
             failLog.log("encoder: EncodeFrame failed \(st)")
             forceKey = true
-            complete(.dropped, pts, (CACurrentMediaTimeCompat() - t0) * 1000)
+            complete(Self.isSessionFatal(st) ? .sessionInvalid : .dropped, pts, (CACurrentMediaTimeCompat() - t0) * 1000)
         }
     }
 
     /// Converts a length-prefixed (AVCC/HVCC) sample to Annex-B, prepending parameter sets on keyframes.
+    /// Nil for malformed output: NAL lengths that aren't 4 bytes, or a keyframe without parameter
+    /// sets (the viewer can't start decoding from it).
     static func annexB(_ sb: CMSampleBuffer, codec: Codec) -> (Data, Bool)? {
         guard let block = CMSampleBufferGetDataBuffer(sb) else { return nil }
         var isKey = true
@@ -143,15 +154,20 @@ final class VideoEncoder {
         // Collect parameter sets on keyframes so we know the exact output size upfront.
         var paramSets: [(ptr: UnsafePointer<UInt8>, size: Int)] = []
         var paramBytes = 0
-        if isKey, let fd = CMSampleBufferGetFormatDescription(sb) {
-            var count = 0
+        var count = 0
+        let fd = CMSampleBufferGetFormatDescription(sb)
+        if let fd {
             var nalHeaderLen: Int32 = 0
-            if codec == .hevc {
-                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalHeaderLen)
-            } else {
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalHeaderLen)
-            }
-            if count > 0 { paramSets.reserveCapacity(count) }
+            let st = codec == .hevc
+                ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalHeaderLen)
+                : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalHeaderLen)
+            // The NAL walk below assumes 4-byte length prefixes. (A failed query leaves `count` 0,
+            // which a keyframe rejects below.)
+            if st == noErr, nalHeaderLen != 4 { return nil }
+        }
+        if isKey {
+            guard let fd, count > 0 else { return nil }
+            paramSets.reserveCapacity(count)
             for i in 0..<count {
                 var ptr: UnsafePointer<UInt8>?
                 var size = 0
@@ -163,6 +179,7 @@ final class VideoEncoder {
                     paramBytes += 4 + size
                 }
             }
+            guard paramSets.count == count else { return nil }
         }
 
         @inline(__always)

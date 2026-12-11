@@ -75,6 +75,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var encoder: VideoEncoder?
     private var sharpEncoder: VideoEncoder?
     private(set) var config: VideoConfig?
+    /// Configs of the current start not yet passed to `onConfig`: announced once capture is running
+    /// (or before its first frame, whichever comes first), never for a start that failed.
+    private var pendingConfig: (base: VideoConfig, sharp: VideoConfig?)?
 
     // Scheduling state (queue-confined)
     /// `us` = SCK presentation time (capture), `cb` = when our capture callback ran.
@@ -97,6 +100,10 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// Consumed by the encoded frame whose capture is at least as new (rects attach at send time,
     /// so the pixel diff runs in parallel with the hardware encode).
     private var pendingChanges: [(us: UInt64, rects: [CGRect]?)] = []
+    /// Past this many pending changes (the network is backed up), newer ones collapse into one
+    /// full-frame marker: the next frame is a full update anyway, and merging thousands of rects
+    /// would cost O(n²).
+    private static let maxPendingChanges = 64
     /// Capture timestamps of pixel diffs currently running on `diffQueue` (FIFO).
     private var inFlightDiffs: [UInt64] = []
     /// Encoded frames waiting for an earlier-or-equal diff on `diffQueue` so rects attach accurately
@@ -127,10 +134,12 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var smallAreaSinceSharp: CGFloat = 0
     private var colorLogged = 0
     private var sharpCaptureUs: UInt64 = 0
+    /// Base-layer changes captured at or after the sharp frame's request, re-sent as a patch after it.
     private var rectsDuringSharp: [CGRect] = []
     private var fullDuringSharp = false
-    /// Recent base-layer changes (capture time, rects or nil = full), for patching after a sharp frame.
-    private var recentChanges: [(us: UInt64, rects: [CGRect]?)] = []
+    private static let maxRectsDuringSharp = 256
+    /// Spacing, encoder rebuilds and give-up after failed sharp frames (GlideCore SharpRetryPolicy).
+    private var sharpRetry = SharpRetryPolicy()
     // While small areas keep changing (spinners, clocks), re-sharpen at most this often: each 4K 4:4:4
     // IDR occupies the encoder ~25-40 ms and delays base frames behind it.
     private let sharpMinIntervalUs: UInt64 = 3_000_000
@@ -301,7 +310,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let sharpCfg: SCStreamConfiguration? = (hybrid && !noSharpStream) ? streamConfig(bgra: true, fps: 5) : nil
 
         try stillWanted()
-        queue.sync {
+        let gen = queue.sync { () -> UInt64 in
             self.sessionGen &+= 1
             self.baseStream = base
             self.sharpFilter = sharpCfg != nil ? filter : nil
@@ -309,6 +318,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.encoder = enc
             self.sharpEncoder = sharpEnc
             self.config = vc
+            self.pendingConfig = (vc, sharpVC)
+            self.sharpRetry = SharpRetryPolicy()
             self.latest = nil
             self.dirty = false
             self.encoding = 0
@@ -317,7 +328,6 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.pendingChanges = []
             self.inFlightDiffs = []
             self.awaitingDiff = []
-            self.recentChanges = []
             self.rectsDuringSharp = []
             self.fullDuringSharp = false
             self.dirtySinceSharp = true
@@ -330,18 +340,19 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.hybridActive = hybrid
             self.ptsFps = fps
             self.running = true
+            return self.sessionGen
         }
-        nonisolated(unsafe) let configs = (vc, sharpVC)  // plain values, handed to the queue once
-        queue.async { self.onConfig?(configs.0, configs.1) }
         do {
             try await base.startCapture()
             try stillWanted()
         } catch {
-            // Stopped meanwhile, or stream failed to start: leave nothing running.
+            // Stopped meanwhile, or stream failed to start: leave nothing running (and announce
+            // nothing: the owner keeps the config it has).
             try? await base.stopCapture()
             queue.sync { teardownQueueState() }
             throw error
         }
+        queue.async { if self.sessionGen == gen { self.announceConfigIfNeeded() } }
         // A stop() from here on waits for this start to return, then stops what it started.
         if wallclockPts { log("capture: encoder PTS = wall clock (GLIDE_PTS=wallclock)") }
         if queueDepth != 5 || nativeInterval { log("capture: SCK queueDepth \(queueDepth), minimumFrameInterval \(nativeInterval ? "native (none)" : "1/\(fps)")") }
@@ -374,9 +385,16 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         pendingChanges = []
         inFlightDiffs = []
         awaitingDiff = []
-        recentChanges = []
+        pendingConfig = nil
         rectsDuringSharp = []
         fullDuringSharp = false
+    }
+
+    /// On `queue`: passes the current start's configs to `onConfig` once, before its first frame.
+    private func announceConfigIfNeeded() {
+        guard let c = pendingConfig else { return }
+        pendingConfig = nil
+        onConfig?(c.base, c.sharp)
     }
 
     /// Sets the max encoded width for the next (re)start without restarting now (used when a display
@@ -471,7 +489,21 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     private func recordChange(us: UInt64, rects: [CGRect]?) {
-        pendingChanges.append((us, rects))
+        if pendingChanges.count >= Self.maxPendingChanges {
+            // Changes up to the newest submitted capture belong to encodes in flight; everything
+            // newer becomes one full-frame marker, stamped with the newest capture it replaces (a
+            // diff finishing now can be older than changes already recorded without one).
+            let inFlight = lastSubmittedUs
+            var newest = us
+            pendingChanges.removeAll { c in
+                guard c.us > inFlight else { return false }
+                newest = max(newest, c.us)
+                return true
+            }
+            pendingChanges.append((newest, nil))
+        } else {
+            pendingChanges.append((us, rects))
+        }
         if let rects {
             if !rects.isEmpty { noteChange(rects: rects, area: rects.reduce(CGFloat(0)) { $0 + $1.width * $1.height }, captureUs: us) }
         } else {
@@ -497,6 +529,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             significantSinceSharp = true
             dirtySinceSharp = true
         }
+        announceConfigIfNeeded()
         onFrame?(Frame(data: item.data, keyframe: item.keyframe, captureUs: item.captureUs, refresh: item.isRefresh, sharp: false, rects: r,
                        callbackUs: item.callbackUs, submitUs: item.submitUs, encodedUs: item.encodedUs))
     }
@@ -516,10 +549,15 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
         dirtySinceSharp = true
         if rects != nil { smallAreaSinceSharp += area }
-        recentChanges.append((captureUs, rects))
-        if recentChanges.count > 64 { recentChanges.removeFirst(recentChanges.count - 64) }
-        if sharpEncoding, captureUs >= sharpCaptureUs {  // same window as handleSharpScreenshot
-            if let rects { rectsDuringSharp.append(contentsOf: rects) } else { fullDuringSharp = true }
+        // `>=`: anything captured at or after the sharp request may postdate the screenshot's
+        // pixels; patching a change the screenshot already shows is harmless.
+        if sharpEncoding, captureUs >= sharpCaptureUs, !fullDuringSharp {
+            if let rects, rectsDuringSharp.count + rects.count <= Self.maxRectsDuringSharp {
+                rectsDuringSharp.append(contentsOf: rects)
+            } else {
+                fullDuringSharp = true
+                rectsDuringSharp = []
+            }
         }
     }
 
@@ -599,14 +637,16 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 self.encoding -= 1
                 guard case let .frame(data, key) = result else {
                     self.encodeFailures += 1
-                    if self.encodeFailures >= Self.maxEncodeFailures {
-                        // The encoder is broken, not hiccuping: stop and let the owner re-capture,
-                        // which rebuilds both encoders (onStreamStopped -> Session, with backoff).
-                        log("capture: \(self.encodeFailures) encodes in a row produced nothing; restarting capture")
+                    if result.isSessionInvalid || self.encodeFailures >= Self.maxEncodeFailures {
+                        // The encoder is broken, not hiccuping (its session is gone, e.g. after
+                        // sleep/wake, or it keeps failing): stop and let the owner re-capture, which
+                        // rebuilds both encoders (onStreamStopped -> Session, with backoff).
+                        let why = result.isSessionInvalid ? "video encoder session invalidated" : "video encoder keeps failing"
+                        log("capture: \(why) (\(self.encodeFailures) failed encodes in a row); restarting capture")
                         self.encodeFailures = 0
                         self.running = false
                         self.cancelIdleTimer()
-                        self.onStreamStopped?(NSError(domain: "Glide", code: 2, userInfo: [NSLocalizedDescriptionKey: "video encoder keeps failing"]))
+                        self.onStreamStopped?(NSError(domain: "Glide", code: 2, userInfo: [NSLocalizedDescriptionKey: why]))
                         return
                     }
                     // Nothing delivered: re-encode the latest buffer (this frame's changes are still
@@ -660,7 +700,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let screenArea = frameSize.width * frameSize.height
         let smallEnough = smallAreaSinceSharp > screenArea * 0.03 && now - lastNewFrameAt >= 1_000_000
         guard significantSinceSharp || smallEnough else { return }
-        guard now - lastSharpAt >= 250_000 else { return }
+        guard now - lastSharpAt >= sharpRetry.intervalUs else { return }
 
         let gen = sessionGen
         let requestUs = now
@@ -694,24 +734,13 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         guard running, sessionGen == gen, let senc = sharpEncoder else { return }
         guard let pb else {
             sharpEncoding = false
-            stats.sharpDropped += 1
-            dirtySinceSharp = true
-            if wasSig { significantSinceSharp = true }
-            smallAreaSinceSharp += prevSmall
             if let error { log("capture: sharp screenshot failed: \(error.localizedDescription)") }
-            scheduleIdleTimerIfNeeded()
+            sharpFailed(encoder: false, wasSig: wasSig, prevSmall: prevSmall)
             return
         }
         if debugRects > 0 { log("debug: sharp screenshot us=\(sUs) lastBase=\(lastBaseCaptureUs)") }
-        sharpCaptureUs = sUs
-        // Base frames captured after the sharp buffer must be re-applied on top of it.
-        rectsDuringSharp = []
-        fullDuringSharp = false
-        // `>=`: anything captured at or after the request may postdate the screenshot's pixels;
-        // patching a change the screenshot already shows is harmless.
-        for c in recentChanges where c.us >= sUs {
-            if let r = c.rects { rectsDuringSharp.append(contentsOf: r) } else { fullDuringSharp = true }
-        }
+        // Base frames captured since the request (`sharpCaptureUs`, set in maybeSendSharp) have been
+        // collecting in rectsDuringSharp / fullDuringSharp (noteChange): they're patched on top.
         // Tag as BT.709 so VideoToolbox converts with the matrix only. SCK tags BGRA as sRGB, which
         // makes VT also convert the transfer curve: dark grays land ~1 code value off the base layer,
         // visible as faint squares where base-layer patches meet sharp pixels.
@@ -734,15 +763,13 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 self.stats.sharpMs.append(ms)
                 // Failed or not an IDR (each sharp frame is standalone): not sent, re-armed.
                 guard case let .frame(data, key) = result, key else {
-                    self.stats.sharpDropped += 1
-                    self.dirtySinceSharp = true
-                    if wasSig { self.significantSinceSharp = true }
-                    self.smallAreaSinceSharp += prevSmall
-                    self.scheduleIdleTimerIfNeeded()
+                    self.sharpFailed(encoder: true, sessionInvalid: result.isSessionInvalid, wasSig: wasSig, prevSmall: prevSmall)
                     return
                 }
+                self.sharpRetry.succeeded()
                 self.stats.sharpSent += 1
                 self.stats.bytes += data.count
+                self.announceConfigIfNeeded()
                 self.onFrame?(Frame(data: data, keyframe: true, captureUs: sUs, refresh: true, sharp: true, rects: nil,
                                     callbackUs: cbUs, submitUs: submitUs, encodedUs: encodedUs))
                 // Patch whatever changed after the sharp capture (it was already sent on the base
@@ -760,6 +787,50 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 }
                 self.scheduleIdleTimerIfNeeded()
             }
+        }
+    }
+
+    /// A sharp attempt failed: re-arm it (spaced out by `sharpRetry`), rebuild the sharp encoder, or
+    /// give up on the sharp layer for this capture. Without these, a dead sharp encoder (its session
+    /// invalidated by sleep/wake) took a full-screen screenshot every 250 ms forever.
+    private func sharpFailed(encoder: Bool, sessionInvalid: Bool = false, wasSig: Bool, prevSmall: CGFloat) {
+        stats.sharpDropped += 1
+        dirtySinceSharp = true
+        if wasSig { significantSinceSharp = true }
+        smallAreaSinceSharp += prevSmall
+        switch sharpRetry.failed(encoder: encoder, sessionInvalid: sessionInvalid) {
+        case .retry:
+            break
+        case .rebuildEncoder:
+            guard let old = sharpEncoder else { break }
+            old.invalidate()
+            if let fresh = try? VideoEncoder(old.settings) {
+                sharpEncoder = fresh
+                log("capture: sharp encoder rebuilt after \(sharpRetry.failures) failed sharp frames\(sessionInvalid ? " (session invalidated)" : "")")
+            } else {
+                disableSharp("the sharp encoder could not be rebuilt")
+            }
+        case .disable:
+            disableSharp("\(sharpRetry.failures) sharp frames in a row failed")
+        }
+        scheduleIdleTimerIfNeeded()
+    }
+
+    /// Falls back to fast mode for the rest of this capture: base layer only (full updates, idle
+    /// refresh), no more sharp screenshots or 4:4:4 encodes. The next capture start tries again.
+    private func disableSharp(_ why: String) {
+        log("capture: \(why); sharp layer off until the next capture start")
+        sharpEncoder?.invalidate()
+        sharpEncoder = nil
+        sharpFilter = nil
+        sharpConfig = nil
+        rectsDuringSharp = []
+        fullDuringSharp = false
+        hybridActive = false
+        // The menu shouldn't keep reporting hybrid. Only the live session's pipeline gets here
+        // (callers are gated on `running` and `sessionGen`), and HostStatus has one viewer.
+        if let viewer = HostStatus.shared.snapshot.viewer, let config {
+            HostStatus.shared.video(id: viewer.sessionId, config: config, hybrid: false)
         }
     }
 
@@ -812,7 +883,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             let sinceSig = now >= lastSignificantAt ? now - lastSignificantAt : 0
             if sinceSig < sharpDelayUs { waitUs = max(waitUs, sharpDelayUs - sinceSig) }
             let sinceSharp = now >= lastSharpAt ? now - lastSharpAt : 0
-            if sinceSharp < 250_000 { waitUs = max(waitUs, 250_000 - sinceSharp) }
+            let interval = sharpRetry.intervalUs
+            if sinceSharp < interval { waitUs = max(waitUs, interval - sinceSharp) }
             if !significantSinceSharp {
                 let sinceNew = now >= lastNewFrameAt ? now - lastNewFrameAt : 0
                 if sinceNew < 1_000_000 { waitUs = max(waitUs, 1_000_000 - sinceNew) }
