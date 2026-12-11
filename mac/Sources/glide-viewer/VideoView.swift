@@ -58,6 +58,9 @@ final class VideoView: NSView {
     private var cachedFormat: CMVideoFormatDescription?
     private var streamHasFrame = false
     private var lastFrame: CVPixelBuffer?
+    /// Caps re-showing `lastFrame` after layer failures (a frame that itself fails would loop).
+    /// Guarded by `formatLock`.
+    private var restorePolicy = LayerRestorePolicy()
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -111,6 +114,7 @@ final class VideoView: NSView {
         formatLock.lock()
         defer { formatLock.unlock() }
         lastFrame = pb
+        restorePolicy.frameShown()
         enqueue(pb)
     }
 
@@ -132,7 +136,9 @@ final class VideoView: NSView {
     }
 
     @objc private func layerFailed() {
-        print("viewer video layer failed: \(String(describing: sampleLayer.error))")
+        let retry = formatLock.withLock { restorePolicy.layerFailed() }
+        print("viewer video layer failed: \(String(describing: sampleLayer.error))\(retry ? "" : " (not re-showing the last frame again)")")
+        guard retry else { return }
         DispatchQueue.main.async { [weak self] in self?.restoreFrame() }
     }
 

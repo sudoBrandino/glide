@@ -16,6 +16,20 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Mac host: after sleep/wake broke the 4:4:4 sharp-layer encoder, the host no longer takes a
+  full-screen screenshot every 250 ms forever. It backs off, rebuilds the encoder, and after
+  repeated failures streams without the sharp layer until capture restarts. A base encoder that
+  stopped working is rebuilt at once instead of after about 20 failed frames.
+- Mac host: a long network stall no longer builds an unbounded list of screen changes (the next
+  frame is sent in full instead), changes during a sharp frame are no longer lost when many
+  frames arrive meanwhile, and the stream's video settings go to the viewer only once capture has
+  actually started.
+- Mac viewer: frames still decoding when a session ends are no longer shown, a bad set of stream
+  parameters no longer leaves the old decoder decoding incompatible frames, and a frame the
+  display layer keeps rejecting is retried a few times instead of forever.
+
 ## [0.5.1] - 2026-12-10
 
 Windows viewer and host reliability fixes, exact colors for 10-bit and 4:4:4 streams, and

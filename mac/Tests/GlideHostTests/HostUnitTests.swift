@@ -58,9 +58,9 @@ import Testing
     }
 
     @Test func trailingBytesIgnored() throws {
-        let r = try #require(VideoEncoder.annexB(Self.sample([Self.avcc(nals) + [0, 0]]), codec: .hevc))
+        let r = try #require(VideoEncoder.annexB(Self.sample([Self.avcc(nals) + [0, 0]], notSync: true), codec: .hevc))
         #expect([UInt8](r.0) == Self.annexB(nals))
-        let r2 = try #require(VideoEncoder.annexB(Self.sample([Self.avcc(nals), [0, 0]]), codec: .hevc))
+        let r2 = try #require(VideoEncoder.annexB(Self.sample([Self.avcc(nals), [0, 0]], notSync: true), codec: .hevc))
         #expect([UInt8](r2.0) == Self.annexB(nals))
     }
 
@@ -72,19 +72,25 @@ import Testing
         #expect(VideoEncoder.annexB(Self.sample([[0, 0, 0, 0, 0x26]]), codec: .hevc) == nil)  // zero-length NAL
     }
 
-    @Test func keyframePrependsParameterSets() throws {
-        // A valid H.264 Baseline SPS/PPS pair (320x240).
-        let sps: [UInt8] = [0x67, 0x42, 0xC0, 0x0D, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xC8, 0xF1, 0x42, 0xA4, 0x80]
-        let pps: [UInt8] = [0x68, 0xCB, 0x83, 0xCB, 0x20]
+    // A valid H.264 Baseline SPS/PPS pair (320x240).
+    static let sps: [UInt8] = [0x67, 0x42, 0xC0, 0x0D, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xC8, 0xF1, 0x42, 0xA4, 0x80]
+    static let pps: [UInt8] = [0x68, 0xCB, 0x83, 0xCB, 0x20]
+
+    static func h264Format(nalHeaderLength: Int32 = 4) -> CMFormatDescription? {
         var fd: CMFormatDescription?
         let st = sps.withUnsafeBufferPointer { s in
             pps.withUnsafeBufferPointer { p in
                 let ptrs = [s.baseAddress!, p.baseAddress!], sizes = [sps.count, pps.count]
                 return CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: 2, parameterSetPointers: ptrs,
-                                                                           parameterSetSizes: sizes, nalUnitHeaderLength: 4, formatDescriptionOut: &fd)
+                                                                           parameterSetSizes: sizes, nalUnitHeaderLength: nalHeaderLength, formatDescriptionOut: &fd)
             }
         }
-        try #require(st == noErr && fd != nil)
+        return st == noErr ? fd : nil
+    }
+
+    @Test func keyframePrependsParameterSets() throws {
+        let sps = Self.sps, pps = Self.pps
+        let fd = try #require(Self.h264Format())
         let idr: [[UInt8]] = [[0x65, 0x88, 0x84, 0x00, 0x33]]
         let key = try #require(VideoEncoder.annexB(Self.sample([Self.avcc(idr)], format: fd, notSync: false), codec: .h264))
         #expect(key.1)
@@ -96,6 +102,28 @@ import Testing
         let bytes = Self.avcc(idr)
         let split = try #require(VideoEncoder.annexB(Self.sample([Array(bytes[0..<3]), Array(bytes[3...])], format: fd, notSync: false), codec: .h264))
         #expect([UInt8](split.0) == Self.annexB([sps, pps] + idr))
+    }
+
+    @Test func keyframeWithoutParameterSetsRejected() {
+        // The viewer can't start decoding from a keyframe without SPS/PPS: malformed, not a keyframe.
+        let idr: [[UInt8]] = [[0x65, 0x88, 0x84, 0x00, 0x33]]
+        #expect(VideoEncoder.annexB(Self.sample([Self.avcc(idr)], notSync: false), codec: .h264) == nil)
+        #expect(VideoEncoder.annexB(Self.sample([Self.avcc(idr)]), codec: .h264) == nil)  // no NotSync attachment = sync
+    }
+
+    @Test func nonFourByteLengthPrefixRejected() throws {
+        let fd = try #require(Self.h264Format(nalHeaderLength: 2))
+        let idr: [[UInt8]] = [[0x65, 0x88, 0x84, 0x00, 0x33]]
+        #expect(VideoEncoder.annexB(Self.sample([Self.avcc(idr)], format: fd, notSync: false), codec: .h264) == nil)
+        #expect(VideoEncoder.annexB(Self.sample([Self.avcc(idr)], format: fd, notSync: true), codec: .h264) == nil)
+    }
+
+    @Test func sessionFatalStatuses() {
+        #expect(VideoEncoder.isSessionFatal(-12903))  // kVTInvalidSessionErr
+        #expect(VideoEncoder.isSessionFatal(-12912))  // kVTVideoEncoderMalfunctionErr
+        #expect(VideoEncoder.isSessionFatal(-17691))  // kVTSessionMalfunctionErr
+        #expect(!VideoEncoder.isSessionFatal(noErr))
+        #expect(!VideoEncoder.isSessionFatal(-12902))  // kVTParameterErr: a per-frame failure
     }
 }
 

@@ -26,7 +26,7 @@ final class VideoEncoder {
         /// caller must request a keyframe.
         case lost
         /// The compression session is gone (kVTInvalidSessionErr, e.g. after sleep/wake, or
-        /// kVTVideoEncoderMalfunctionErr): every later encode fails too, so rebuild the encoder now.
+        /// a malfunction): every later encode fails too, so rebuild the encoder now.
         case sessionInvalid
 
         var data: Data? { if case let .frame(d, _) = self { return d }; return nil }
@@ -103,7 +103,7 @@ final class VideoEncoder {
 
     /// Statuses after which the session can't encode again.
     static func isSessionFatal(_ st: OSStatus) -> Bool {
-        st == kVTInvalidSessionErr || st == kVTVideoEncoderMalfunctionErr
+        st == kVTInvalidSessionErr || st == kVTVideoEncoderMalfunctionErr || st == kVTSessionMalfunctionErr
     }
 
     func encode(_ pb: CVPixelBuffer, pts: CMTime, output: @escaping Output) {
