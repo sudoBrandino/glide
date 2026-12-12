@@ -3,6 +3,7 @@
 //! the window's system menu); keeping it pure makes the contents unit-testable on any OS.
 
 use crate::protocol::{Mode, DISPLAY_PREF_AUTOMATIC, DISPLAY_PREF_CRISP, DISPLAY_PREF_MANUAL, DISPLAY_PREF_RETINA, DISPLAY_PREF_SMOOTH};
+use crate::view_size::StreamResolution;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cmd {
@@ -57,10 +58,14 @@ pub enum Cmd {
     SetUp,
     /// The Connections window (saved Macs: switch, add, edit, remove).
     Connections,
+    /// Stream resolution: match the window, at most 2560 or at most 1920 wide.
+    ResolutionWindow,
+    Resolution2560,
+    Resolution1920,
 }
 
 // New commands go at the end: ids are positions in this list.
-const ALL: [Cmd; 38] = [
+const ALL: [Cmd; 41] = [
     Cmd::ModeFast,
     Cmd::ModeHybrid,
     Cmd::ModeSharp,
@@ -99,6 +104,9 @@ const ALL: [Cmd; 38] = [
     Cmd::ToggleRelativeMouse,
     Cmd::SetUp,
     Cmd::Connections,
+    Cmd::ResolutionWindow,
+    Cmd::Resolution2560,
+    Cmd::Resolution1920,
 ];
 
 /// Menu ids: 0x2000 + 16·index. Low nibble zero and below 0xF000, so the same ids work as
@@ -140,6 +148,14 @@ impl Cmd {
             Cmd::ModeFast => Some(Mode::Fast),
             Cmd::ModeHybrid => Some(Mode::Hybrid),
             Cmd::ModeSharp => Some(Mode::Sharp),
+            _ => None,
+        }
+    }
+    pub fn stream_resolution(self) -> Option<StreamResolution> {
+        match self {
+            Cmd::ResolutionWindow => Some(StreamResolution::Window),
+            Cmd::Resolution2560 => Some(StreamResolution::Max2560),
+            Cmd::Resolution1920 => Some(StreamResolution::Max1920),
             _ => None,
         }
     }
@@ -216,6 +232,7 @@ pub struct MenuState {
     /// Tray "Disconnect" / menu Disconnect: not connecting until Connect.
     pub paused: bool,
     pub mode: Option<Mode>,
+    pub stream_resolution: StreamResolution,
     pub has444: bool,
     /// None = the host never sent DisplayInfo (old host): submenu disabled.
     pub display: Option<DisplayInfo>,
@@ -280,6 +297,15 @@ fn stream_mode_items(s: &MenuState) -> Vec<Item> {
     ]
 }
 
+fn stream_resolution_items(s: &MenuState) -> Vec<Item> {
+    let item = |c: Cmd, label: &str| radio(c, label, c.stream_resolution() == Some(s.stream_resolution), true);
+    vec![
+        item(Cmd::ResolutionWindow, "&Match window"),
+        item(Cmd::Resolution2560, "Up to &2560 wide"),
+        item(Cmd::Resolution1920, "Up to &1920 wide"),
+    ]
+}
+
 /// "Show Mac display" submenu: automatic + one radio item per Mac display (§3.5).
 fn display_picker_items(s: &MenuState) -> Vec<Item> {
     let Some(st) = s.displays.as_ref().filter(|_| s.connected) else {
@@ -335,6 +361,7 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         Item::Info(if live { format!("Connected to {}", s.host_name) } else if s.paused { "Disconnected".into() } else { "Not connected".into() }),
         Item::Separator,
         Item::Sub { label: "Stream &mode".into(), enabled: true, items: stream_mode_items(s) },
+        Item::Sub { label: "&Stream resolution".into(), enabled: true, items: stream_resolution_items(s) },
         Item::Sub { label: "Mac &display".into(), enabled: true, items: display },
         Item::Sub { label: "Show Mac displa&y".into(), enabled: true, items: display_picker_items(s) },
         Item::Sub { label: "Send to &Mac".into(), enabled: live, items: send },
@@ -378,6 +405,7 @@ pub fn system_items(s: &MenuState) -> Vec<Item> {
         Item::Separator,
         cmd(Cmd::OpenMenu, "&Glide menu…\tCtrl+Alt+Shift+Space", false, true),
         Item::Sub { label: "Stream &mode".into(), enabled: true, items: stream_mode_items(s) },
+        Item::Sub { label: "&Stream resolution".into(), enabled: true, items: stream_resolution_items(s) },
         cmd(Cmd::ToggleMute, "M&ute audio\tCtrl+Alt+Shift+A", s.audio_muted == Some(true), s.audio_muted.is_some()),
         cmd(Cmd::ToggleHud, "S&tats overlay\tCtrl+Alt+Shift+H", s.hud, true),
         cmd(Cmd::ToggleFullscreen, "F&ullscreen\tCtrl+Alt+Shift+F", s.fullscreen, true),
@@ -476,6 +504,14 @@ mod tests {
         assert_eq!(state(&m, Cmd::ModeHybrid), (true, true));
         assert_eq!(state(&m, Cmd::ModeFast), (false, true));
         assert_eq!(state(&m, Cmd::DisplayRetina), (true, true));
+        assert_eq!(state(&m, Cmd::ResolutionWindow), (true, true));
+        assert_eq!(state(&m, Cmd::Resolution1920), (false, true));
+        let capped = build(&MenuState { stream_resolution: StreamResolution::Max1920, ..s.clone() });
+        assert_eq!(state(&capped, Cmd::Resolution1920), (true, true));
+        assert_eq!(state(&capped, Cmd::ResolutionWindow), (false, true));
+        assert_eq!(state(&system_items(&s), Cmd::ResolutionWindow), (true, true));
+        assert_eq!(Cmd::Resolution2560.stream_resolution(), Some(StreamResolution::Max2560));
+        assert_eq!(Cmd::ModeFast.stream_resolution(), None);
         assert_eq!(state(&m, Cmd::DisplayAutomatic), (false, true));
         assert_eq!(state(&m, Cmd::ToggleMute), (false, true));
         assert_eq!(state(&m, Cmd::ToggleClipboard), (true, true));

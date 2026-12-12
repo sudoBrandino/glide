@@ -49,6 +49,7 @@ pub mod supervisor;
 pub mod tailscale;
 pub mod util;
 pub mod version;
+pub mod view_size;
 pub mod viewer_log;
 pub mod viewer_main;
 #[cfg(any(windows, test))]

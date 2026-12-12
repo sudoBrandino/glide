@@ -24,6 +24,9 @@ Windows: one app, `Glide.exe`, replaces the separate viewer and host programs.
   computers (saved ones and your Tailscale devices) with Connect, Add, Edit, Remove and Unpair.
   Each connection opens in a window of its own. Starting Glide again brings the open window
   forward instead of starting a second copy.
+- Windows viewer: **Stream resolution** (Glide menu, and Settings → Picture): Match window (the
+  default), Up to 2560 wide or Up to 1920 wide. A cap keeps a Mac from encoding a full 4K stream
+  for a big window, for lower latency; the picture keeps the window's shape.
 - **This computer** (a button in the Glide window, and in the tray menu): one switch, **Allow
   this computer to be controlled**, lets a paired Mac control this PC. While it is on, Glide
   runs the host in the background (restarting it if it stops) and starts at sign-in. The page
@@ -75,6 +78,16 @@ Windows: one app, `Glide.exe`, replaces the separate viewer and host programs.
   when Glide listens in the background. Without a firewall rule, a Windows Security prompt can
   appear as soon as control of this PC starts; choosing Allow needs administrator rights, and
   otherwise Windows blocks Glide until Glide → This computer → **Repair** fixes it.
+- Windows viewer: the Mac is asked for the size of the viewer window, not of the whole monitor it
+  is on. A window on a 4K monitor no longer makes the Mac render and encode a 3840×2160 desktop
+  unless the window is that big (maximized or fullscreen). A new size is sent once a resize has
+  settled, never during the drag, because the Mac rebuilds its virtual display for each one.
+- Windows: **Repair** in This computer always adds Glide's own firewall rules ("Glide" on TCP 7421,
+  and "Glide (reverse connect)" on TCP 7420 when reverse connect is used) for the current
+  `Glide.exe`. Before, it added nothing when a rule from a Windows Firewall prompt already let
+  Glide in; such a rule covers only one network type and changes if a later prompt is answered
+  differently. This computer now offers Repair in that case, and the repair logs every rule it
+  removes, disables and adds, and its result, to `app.log`.
 - Windows: install.ps1 no longer warns that Windows Firewall blocks Glide Host when the only
   Block rule is the UDP one Windows leaves behind after a cancelled prompt; Glide uses TCP only.
 - Windows: the exes' version information (description, product name and version) is stored under

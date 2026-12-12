@@ -18,6 +18,7 @@
 //! closes the window.
 
 use crate::settings::{self as logic, Draft, Field, Page, PairedRow, Running, Settings};
+use crate::view_size::StreamResolution;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use windows::core::{w, HRESULT, PCWSTR, PWSTR};
@@ -47,6 +48,8 @@ const IDC_HUD: i32 = 1604;
 // Picture
 const IDC_MODE: i32 = 1621;
 const IDC_MODE_HELP: i32 = 1622;
+const IDC_RESOLUTION: i32 = 1627;
+const IDC_RESOLUTION_HELP: i32 = 1628;
 const IDC_FORGET_DISPLAYS: i32 = 1624;
 const IDC_DISPLAYS_NOTE: i32 = 1625;
 // Keyboard and mouse
@@ -310,6 +313,7 @@ unsafe fn load(h: HWND, ctx: &Ctx, d: &Draft) {
     check(h, IDC_BAR_PINNED, v.bar_pinned);
     check(h, IDC_HUD, v.hud);
     send(item(h, IDC_MODE), CB_SETCURSEL, mode_index(v.mode), 0);
+    send(item(h, IDC_RESOLUTION), CB_SETCURSEL, StreamResolution::ALL.iter().position(|r| *r == v.stream_resolution).unwrap_or(0), 0);
     check(h, IDC_CTRL_AS_CMD, v.ctrl_as_cmd);
     check(h, IDC_NATURAL, v.natural_scrolling);
     check(h, IDC_AUDIO, v.audio);
@@ -338,6 +342,8 @@ unsafe fn read(h: HWND, ctx: &Ctx) -> Draft {
     v.hud = checked(h, IDC_HUD);
     let sel = send(item(h, IDC_MODE), CB_GETCURSEL, 0, 0);
     v.mode = logic::MODES.get(sel.max(0) as usize).copied().flatten();
+    let sel = send(item(h, IDC_RESOLUTION), CB_GETCURSEL, 0, 0);
+    v.stream_resolution = StreamResolution::ALL.get(sel.max(0) as usize).copied().unwrap_or_default();
     v.ctrl_as_cmd = checked(h, IDC_CTRL_AS_CMD);
     v.natural_scrolling = checked(h, IDC_NATURAL);
     v.audio = checked(h, IDC_AUDIO);
@@ -369,6 +375,7 @@ unsafe fn sync(h: HWND, ctx: &Ctx) {
     // The MSI's Autostart feature manages sign-in start itself; otherwise it's the user's choice.
     enable(h, IDC_AUTOSTART, super::setup::autostart_user_managed());
     set_text(h, IDC_MODE_HELP, &logic::mode_help(v.mode, ctx.has444));
+    set_text(h, IDC_RESOLUTION_HELP, logic::stream_resolution_help(v.stream_resolution));
     let saved_displays = ctx.saved.borrow().remembered_displays;
     enable(h, IDC_FORGET_DISPLAYS, v.remembered_displays > 0);
     set_text(
@@ -685,6 +692,11 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let t = wide(logic::mode_label(m));
                 send(combo, CB_ADDSTRING, 0, t.as_ptr() as isize);
             }
+            let combo = item(h, IDC_RESOLUTION);
+            for r in StreamResolution::ALL {
+                let t = wide(r.label());
+                send(combo, CB_ADDSTRING, 0, t.as_ptr() as isize);
+            }
             cue(h, IDC_DIR, &format!("{} (default)", ctx.default_dir));
             cue(h, IDC_PEERS, "192.168.1.50 or 192.168.1.0/24");
             send(item(h, IDC_PORT), EM_LIMITTEXT, 5, 0);
@@ -753,7 +765,7 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         show_page(h, ctx, sel as usize);
                     }
                 }
-                IDC_MODE if code == CBN_SELCHANGE => sync(h, ctx),
+                IDC_MODE | IDC_RESOLUTION if code == CBN_SELCHANGE => sync(h, ctx),
                 IDC_DIR | IDC_MAX_SIZE | IDC_MAX_FILES | IDC_PORT | IDC_PEERS if code == EN_CHANGE => {
                     if !ctx.loading.get() {
                         // The error was about this field: typing clears it.
@@ -819,6 +831,8 @@ mod tests {
     fn controls_map_to_their_page() {
         assert_eq!(page_of(IDC_AUTOSTART), Some(page_index(Page::General)));
         assert_eq!(page_of(IDC_MODE), Some(page_index(Page::Picture)));
+        assert_eq!(page_of(IDC_RESOLUTION), Some(page_index(Page::Picture)));
+        assert_eq!(page_of(IDC_RESOLUTION_HELP), Some(page_index(Page::Picture)));
         assert_eq!(page_of(IDC_CTRL_AS_CMD), Some(page_index(Page::Input)));
         assert_eq!(page_of(IDC_MUTED), Some(page_index(Page::Audio)));
         assert_eq!(page_of(IDC_SECRETS_WARN), Some(page_index(Page::Clipboard)));

@@ -33,6 +33,7 @@ use crate::peers;
 use crate::protocol::{self, ClientMsg, HostMsg, Mode, VideoConfig, FRAME_FLAG_KEYFRAME, FRAME_FLAG_SHARP};
 use crate::render_queue::{DecoderRetry, RenderQueue, RenderReceiver, SharpRetry};
 use crate::util::{letterbox, now_us, present_rect};
+use crate::view_size;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -226,7 +227,9 @@ struct Shared {
     /// Status text shown in the window while not connected.
     status: Mutex<Option<String>>,
     quit: AtomicBool,
-    /// (w, h, max_fps) of the monitor the window is on (physical pixels). UI-thread owned.
+    /// (w, h, max_fps): the view size to ask the host for (`view_size::request`: the window's
+    /// client area, physical pixels, within Stream resolution) and the window's monitor refresh
+    /// rate. What the next ClientHello carries. UI-thread owned.
     view: Mutex<(u16, u16, u8)>,
     /// Last view size the host was told (ClientHello or ViewSize).
     sent_view: Mutex<(u16, u16)>,
@@ -397,6 +400,8 @@ struct UiState {
     balloon_shows_files: bool,
     last_latency_report: Option<Instant>,
     last_latency_log: Option<Instant>,
+    /// Holds a new view size back until the window has kept it a moment and no resize drag is on.
+    view_debounce: view_size::Debounce,
 }
 
 thread_local! {
@@ -471,6 +476,8 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
                     switch_mode(hwnd, next, false);
                 }
             }
+            // The config is saved already.
+            Live::StreamResolution(r) => set_stream_resolution(hwnd, r, false),
             Live::CtrlAsCmd(on) => {
                 if ui().ctrl_as_cmd.load(Ordering::Relaxed) != on {
                     release_all(hwnd); // held keys were sent with the old mapping
@@ -664,32 +671,77 @@ fn video_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
     present_rect(cw, ch, c.width as u32, c.height as u32)
 }
 
-/// Debounced (~300 ms) check of which monitor the window is on.
+/// Measure the window again soon (coalesces a burst of WM_SIZE / WM_MOVE).
 fn schedule_view_check(hwnd: HWND) {
     unsafe {
-        SetTimer(Some(hwnd), VIEW_TIMER, 300, None);
+        SetTimer(Some(hwnd), VIEW_TIMER, 100, None);
     }
 }
 
-/// Update the view size from the window's monitor; tell the host if it changed.
+/// The view size for the window's client area now, within Stream resolution (None: minimized).
+fn measure_view(hwnd: HWND) -> Option<(u16, u16)> {
+    let (cw, ch) = client_size(hwnd);
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return None;
+    }
+    let res = ui().store.lock().unwrap().config.stream_resolution();
+    view_size::request(cw, ch, res)
+}
+
+/// Update the view size from the window's client area and tell the host once it has settled
+/// (`view_size::Debounce`): the host rebuilds its virtual display for every new size.
 fn check_view(hwnd: HWND) {
+    check_view_as(hwnd, false);
+}
+
+/// `check_view`; `now`: send a changed size at once (Stream resolution was changed, not the window).
+fn check_view_as(hwnd: HWND, now: bool) {
     let sh = &ui().shared;
-    let Some(m) = (unsafe { super::monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) }) else { return };
-    let (w, h) = sh.view_override.unwrap_or((m.w, m.h));
-    *sh.view.lock().unwrap() = (w, h, m.fps);
+    let fps = unsafe { super::monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) }.map_or(60, |m| m.fps);
+    let measured = sh.view_override.or_else(|| measure_view(hwnd));
+    let t = Instant::now();
+    let poll = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.view_debounce.observe(measured, t);
+        let latest = s.view_debounce.latest();
+        if let Some((w, h)) = latest {
+            *sh.view.lock().unwrap() = (w, h, fps);
+        } else {
+            sh.view.lock().unwrap().2 = fps;
+        }
+        let sent = *sh.sent_view.lock().unwrap();
+        match s.view_debounce.poll((sent != (0, 0)).then_some(sent), t) {
+            view_size::Poll::Wait(_) if now => latest.map_or(view_size::Poll::Idle, view_size::Poll::Send),
+            p => p,
+        }
+    });
     if sh.view_override.is_none() && connected() {
-        let changed = {
-            let mut sent = sh.sent_view.lock().unwrap();
-            let c = *sent != (w, h);
-            *sent = (w, h);
-            c
-        };
-        if changed {
-            crate::viewer_log!("view size -> {w}x{h} (monitor changed); sending ViewSize");
-            send(ClientMsg::ViewSize { view_w: w, view_h: h });
+        match poll {
+            view_size::Poll::Send((w, h)) => {
+                *sh.sent_view.lock().unwrap() = (w, h);
+                let (cw, ch) = client_size(hwnd);
+                let res = ui().store.lock().unwrap().config.stream_resolution();
+                crate::viewer_log!("view size -> {w}x{h} (window {cw}x{ch}, {}); sending ViewSize", res.label());
+                send(ClientMsg::ViewSize { view_w: w, view_h: h });
+            }
+            view_size::Poll::Wait(d) => unsafe {
+                SetTimer(Some(hwnd), VIEW_TIMER, d.as_millis().clamp(10, 1000) as u32, None);
+            },
+            view_size::Poll::Idle => {}
         }
     }
     update_title(hwnd);
+}
+
+/// Stream resolution (menu or Settings): remembered in the config, sent to the host at once.
+fn set_stream_resolution(hwnd: HWND, r: view_size::StreamResolution, persist: bool) {
+    if persist {
+        ui().store.lock().unwrap().update(|c| c.set_stream_resolution(r));
+    }
+    check_view_as(hwnd, true);
+    if persist {
+        toast(format!("Stream resolution: {}{}", r.label(), if connected() { "" } else { " — applies when connected" }));
+    }
 }
 
 // ------------------------------------------------------------------ render thread
@@ -2536,6 +2588,7 @@ fn menu_state() -> menu_model::MenuState {
             connected: connected(),
             paused: sh.paused.load(Ordering::Relaxed),
             mode: Some(current_mode()),
+            stream_resolution: ui().store.lock().unwrap().config.stream_resolution(),
             has444: sh.has444,
             display: *sh.display_info.lock().unwrap(),
             audio_muted: sh.audio.as_ref().map(|a| a.muted()),
@@ -2582,6 +2635,12 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
     if let Some(m) = c.mode() {
         if m != current_mode() {
             set_mode(hwnd, m);
+        }
+        return;
+    }
+    if let Some(r) = c.stream_resolution() {
+        if r != ui().store.lock().unwrap().config.stream_resolution() {
+            set_stream_resolution(hwnd, r, true);
         }
         return;
     }
@@ -3017,7 +3076,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_ENTERSIZEMOVE => {
+            // A resize drag: no ViewSize until it ends (the host rebuilds its display each time).
+            STATE.with(|s| s.borrow_mut().view_debounce.set_dragging(true));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOVE | WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => {
+            if msg == WM_EXITSIZEMOVE {
+                STATE.with(|s| s.borrow_mut().view_debounce.set_dragging(false));
+            }
             if msg != WM_MOVE {
                 // The shell can reposition windows during dock/undock or an RDP switch.
                 STATE.with(|s| s.borrow_mut().placement_hold = msg == WM_DISPLAYCHANGE);
@@ -4113,7 +4180,7 @@ pub fn incoming_hello(template: &ClientMsg, clipboard: bool) -> ClientMsg {
     }
 }
 
-/// ClientHello with the current monitor's view size / refresh (the window may have moved).
+/// ClientHello with the current view size and monitor refresh (the window may have changed).
 fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
     match template {
         ClientMsg::ClientHello { version, codec_caps, client_name, .. } => {
@@ -4640,7 +4707,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             tx.send(RenderCmd::Bar(t));
         }));
     }
-    check_view(hwnd); // view = the monitor the window actually opened on (before the first hello)
+    check_view(hwnd); // the monitor's refresh rate and the window's size (again once it is shown)
     clipboard::set_active(hwnd, opts_clipboard);
     clipboard::init(hwnd);
     if let Some(m) = files::init(hwnd, &ui().store.lock().unwrap().config.clone()) {
@@ -4680,6 +4747,13 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             .map_err(|e| e.to_string())?
     };
 
+    // Shown before the session starts: the first ClientHello asks for the size of the window as
+    // it opens (maximized or fullscreen included), not of the hidden one.
+    unsafe {
+        let _ = ShowWindow(hwnd, show);
+    }
+    check_view(hwnd);
+
     // --- session thread (connect/listen, reconnect forever)
     {
         let shared = shared.clone();
@@ -4691,7 +4765,6 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     }
 
     unsafe {
-        let _ = ShowWindow(hwnd, show);
         let _ = UpdateWindow(hwnd);
         SetTimer(Some(hwnd), TITLE_TIMER, 500, None);
         if STATE.with(|s| !s.borrow().test_actions.is_empty()) {

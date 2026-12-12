@@ -519,8 +519,10 @@ the Mac.
 - **"Screen recording NOT granted" or no input.** Run `--request-permissions` from the app
   bundle, as shown above, and restart the agent. Grants belong to the signing identity, so
   rebuilding with a different identity loses them.
-- **Blurry picture.** Glide never upscales: it captures at most the viewer monitor's physical
-  width and tells the host whenever that changes (`ViewSize`). Pick the Mac display mode so the
+- **Blurry picture.** Glide never upscales on the Mac: it captures at most the viewer window's
+  physical width and tells the host whenever that changes (`ViewSize`). The Windows viewer's
+  **Stream resolution** setting (Match window, Up to 2560 wide, Up to 1920 wide) trades
+  sharpness on big monitors for lower latency. Pick the Mac display mode so the
   captured size equals the viewer monitor:
   - **1440p monitor:** native 2560×1440 at 1x ("crisp") is the sharpest. "Looks like 2560×1440"
     HiDPI renders at 5120×2880 and gets downscaled, which is smoother but softer.

@@ -198,7 +198,7 @@ remembered displays and Reset to defaults).
 | Page | Settings (config key) |
 |---|---|
 | General | Open Glide when I sign in (`open_at_signin`; see *Start at sign-in*), pin the connection bar (`bar_pinned`), stats overlay (`hud`) |
-| Picture | Stream mode: Automatic, Hybrid, Fast or Sharp (`mode`; Automatic = `null`), with a line about each and a note when this PC can't decode HEVC 4:4:4; Forget remembered displays (`last_display`) |
+| Picture | Stream mode: Automatic, Hybrid, Fast or Sharp (`mode`; Automatic = `null`), with a line about each and a note when this PC can't decode HEVC 4:4:4; Stream resolution: Match window, Up to 2560 wide or Up to 1920 wide (`stream_resolution`: absent, `"2560"` or `"1920"`); Forget remembered displays (`last_display`) |
 | Keyboard & mouse | Ctrl acts as Command (`ctrl_as_cmd`), natural scrolling (`natural_scrolling`) |
 | Audio | Play the Mac's sound (`audio`), muted (`audio_muted`) |
 | Clipboard | Share the clipboard (`clipboard`), also share items marked private (`clipboard_sync_secrets`, with a warning that turns red while it is on) |
@@ -323,10 +323,14 @@ is created on first run and rewritten when settings change. Most of it is in the
   - A new connection resets the decoders and canvas through the normal VideoConfig/SharpLayerConfig flow.
   - Fullscreen is kept across reconnects.
   - Only closing the window exits.
-- **View size:** ClientHello reports the physical size of the monitor the window opens on (the one under
-  the cursor). With NVIDIA DSR this is the DSR desktop size, for example 3072x1728.
-  - When the window moves to another monitor, or on a display or DPI change, the viewer sends
-    `ViewSize` (0x15), debounced by 300 ms. The host then re-captures at that size.
+- **View size:** ClientHello reports the window's client area in physical pixels, as the window
+  opens (`src/view_size.rs`). A maximized or fullscreen window asks for about its monitor's size; with
+  NVIDIA DSR that is the DSR desktop size, for example 3072x1728.
+  - Stream resolution (menu or Settings → Picture) can cap the width at 2560 or 1920; the aspect
+    ratio follows the window. Requests stay within 640x360 to 7680x4320 and are even.
+  - When the window's size changes (resize, maximize, fullscreen, another monitor, a display or DPI
+    change), the viewer sends `ViewSize` (0x15) once the size has been stable for 400 ms, never
+    during a resize drag: the Mac host rebuilds its virtual display for each one.
   - The title bar shows `view WxH`.
   - Video that matches the window, or fits within about 6% of it, is drawn 1:1 and centered, never resampled.
   - `GLIDE_VIEW=WxH` pins the reported size.
@@ -388,6 +392,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   - **Opening the menu:** click the tab and the native Glide menu opens below it. Ctrl+Alt+Shift+Space opens the same menu at the pointer. Menus use dark mode when Windows apps are in dark mode.
   - **Menu items:**
     - Stream mode ▸ Fast / Hybrid / Sharp.
+    - Stream resolution ▸ Match window / Up to 2560 wide / Up to 1920 wide.
     - Mac display ▸ Automatic / Crisp / Retina / Smooth / Don't change, plus a "Now: 1920×1080 Retina" line. This uses `SetDisplayPreference` / `DisplayInfo` (PROTOCOL.md §3.3), applies for the current session, and is disabled for hosts that don't send `DisplayInfo`.
     - Send to Mac ▸ Spotlight (Cmd+Space), Mission Control (Ctrl+Up), App switcher (Cmd+Tab), Force Quit (Cmd+Opt+Esc), Lock screen (Ctrl+Cmd+Q), Screenshot (Cmd+Shift+5).
     - Toggles: Mute audio, Clipboard sync, Stats overlay, Fullscreen, Release keyboard, Pin connection bar.
@@ -395,7 +400,7 @@ is created on first run and rewritten when settings change. Most of it is in the
       (`ctrl_as_cmd`, `natural_scrolling`).
     - Actions: Refresh picture, Reconnect, Disconnect/Connect, Send files to the Mac… / Send folder to the Mac… (enabled while the host accepts files), Settings… (the Settings window).
   - **Clipboard sync** can be switched at runtime and is saved as `"clipboard"`. Off means the clipboard listener is removed and nothing is sent or applied; the next ClientHello also stops advertising clipboard support. Turning it on during a session that started with it off reconnects once, to negotiate it.
-  - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
+  - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Stream resolution ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
 - **Stats HUD** (off by default): a small translucent panel in the top-left corner. It shows:
   - host name;
   - fps, decode ms and RTT;

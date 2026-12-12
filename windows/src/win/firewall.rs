@@ -213,57 +213,87 @@ pub fn app_check(exe: &Path, port: u16, reverse: Option<u16>) -> Result<logic::A
         host: logic::host_check(&s.rules, &path, port, s.public, s.blocks_all),
         reverse: reverse.map(|r| logic::host_check(&s.rules, &path, r, s.public, s.blocks_all)),
         old: logic::old_rules(&s.rules, &path).len(),
+        own: logic::has_own_rule(&s.rules, &path, port, logic::APP_RULE)
+            && reverse.is_none_or(|r| logic::has_own_rule(&s.rules, &path, r, logic::REVERSE_RULE)),
     })
 }
 
-/// Glide.exe's elevated repair: removes the old programs' rules in its folder, then makes the
-/// narrow changes of `firewall::host_repair` for `port` (rule "Glide") and, when given, `reverse`
-/// (rule "Glide (reverse connect)").
+/// Glide.exe's elevated repair (`firewall::app_repair`): removes the old programs' rules in its
+/// folder, disables Windows prompt blocks, and makes sure Glide's own rules are there: "Glide" for
+/// `port` and, when given, "Glide (reverse connect)" for `reverse`. Every change, and the result,
+/// goes to the log.
 fn app_repair(exe: &Path, port: u16, reverse: Option<u16>) -> i32 {
     let _com = Com::init();
     let s = match snapshot_with(exe, logic::APP_RULE, &old_programs(exe)) {
         Ok(s) => s,
         Err(e) => {
             crate::viewer_log!("firewall repair: {e}");
+            crate::viewer_log!("Windows Firewall repair: FAILED (can't read the rules)");
             return EXIT_FAILED;
         }
     };
     let path = exe.to_string_lossy();
-    let mut code = EXIT_OK;
+    let plan = logic::app_repair(&s.rules, &path, port, reverse, s.blocks_all);
+    crate::viewer_log!(
+        "firewall repair for {path}: TCP {port}{}; {} matching rule(s){}",
+        reverse.map(|r| format!(" and {r} (reverse connect)")).unwrap_or_default(),
+        s.rules.len(),
+        if s.blocks_all { "; Windows Firewall blocks all incoming connections" } else { "" }
+    );
+    for r in &s.rules {
+        crate::viewer_log!("firewall repair: found {}", logic::describe_rule(r));
+    }
+    let mut failed = 0;
     unsafe {
-        let Ok(list) = s.policy.Rules() else { return EXIT_FAILED };
+        let list = match s.policy.Rules() {
+            Ok(l) => l,
+            Err(e) => {
+                crate::viewer_log!("firewall repair: {e}");
+                crate::viewer_log!("Windows Firewall repair: FAILED (can't change the rules)");
+                return EXIT_FAILED;
+            }
+        };
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
-        for (n, i) in logic::old_rules(&s.rules, &path).into_iter().enumerate() {
+        for (n, &i) in plan.remove.iter().enumerate() {
+            let what = logic::describe_rule(&s.rules[i]);
             // INetFwRules removes by name, and names repeat: give the rule a unique one first.
             let unique = BSTR::from(format!("Glide removal {}-{stamp}-{n}", std::process::id()));
-            if let Err(e) = s.com[i].SetName(&unique).and_then(|_| list.Remove(&unique)) {
-                crate::viewer_log!("firewall repair: can't remove “{}”: {e}", s.rules[i].name);
-                code = EXIT_FAILED;
-            }
-        }
-        if s.blocks_all {
-            return EXIT_REFUSED;
-        }
-        for (p, name) in std::iter::once((port, logic::APP_RULE)).chain(reverse.map(|r| (r, logic::REVERSE_RULE))) {
-            let HostRepair::Apply { add_allow, disable } = logic::host_repair(&s.rules, &path, p) else {
-                code = EXIT_REFUSED;
-                continue;
-            };
-            for i in disable {
-                if let Err(e) = s.com[i].SetEnabled(VARIANT_FALSE) {
-                    crate::viewer_log!("firewall repair: can't disable “{}”: {e}", s.rules[i].name);
-                    code = EXIT_FAILED;
+            match s.com[i].SetName(&unique).and_then(|_| list.Remove(&unique)) {
+                Ok(()) => crate::viewer_log!("firewall repair: removed {what}"),
+                Err(e) => {
+                    crate::viewer_log!("firewall repair: can't remove {what}: {e}");
+                    failed += 1;
                 }
             }
-            if add_allow {
-                if let Err(e) = new_allow_rule(name, exe, Some(p)).and_then(|r| list.Add(&r)) {
-                    crate::viewer_log!("firewall repair: can't add the {name} rule: {e}");
-                    code = EXIT_FAILED;
+        }
+        for &i in &plan.disable {
+            let what = logic::describe_rule(&s.rules[i]);
+            match s.com[i].SetEnabled(VARIANT_FALSE) {
+                Ok(()) => crate::viewer_log!("firewall repair: disabled {what}"),
+                Err(e) => {
+                    crate::viewer_log!("firewall repair: can't disable {what}: {e}");
+                    failed += 1;
+                }
+            }
+        }
+        for &(name, p) in &plan.add {
+            match new_allow_rule(name, exe, Some(p)).and_then(|r| list.Add(&r)) {
+                Ok(()) => crate::viewer_log!("firewall repair: added “{name}” (Allow TCP {p}, Private+Domain) for {path}"),
+                Err(e) => {
+                    crate::viewer_log!("firewall repair: can't add “{name}” (TCP {p}): {e}");
+                    failed += 1;
                 }
             }
         }
     }
-    code
+    crate::viewer_log!("{}", logic::repair_result(&plan, failed));
+    if failed > 0 {
+        EXIT_FAILED
+    } else if plan.refused {
+        EXIT_REFUSED
+    } else {
+        EXIT_OK
+    }
 }
 
 fn new_allow_rule(name: &str, exe: &Path, port: Option<u16>) -> windows::core::Result<INetFwRule> {
