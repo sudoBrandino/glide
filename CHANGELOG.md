@@ -16,6 +16,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-12
+
+Mac host fixes: Tailscale is detected when Glide Host starts at login, and the sharp (4:4:4)
+layer recovers on its own after repeated failures. Protocol version 2 (unchanged).
+
 ### Fixed
 
 - Mac host: with the standalone Tailscale app, Glide Host started at login now detects
@@ -647,7 +652,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/sudoBrandino/glide/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/sudoBrandino/glide/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/sudoBrandino/glide/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/sudoBrandino/glide/compare/v0.4.0...v0.5.0
