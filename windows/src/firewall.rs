@@ -330,6 +330,36 @@ impl AppCheck {
     }
 }
 
+/// What the app says about Windows Firewall without being asked (a notification and a line in This
+/// computer): after it starts while "Allow this computer to be controlled" is on (the first start
+/// after an update from 0.7 included) or reverse connect is used, and when the switch is turned
+/// on. None: nothing to say (the Mac can get in, as far as the firewall goes).
+///
+/// `allow`: the switch; the host agent's `port` matters only while it is on. `reverse`: the
+/// viewer's listen port while reverse connect is used (`check.reverse` was checked for it).
+pub fn app_alert(check: AppCheck, allow: bool, port: u16, reverse: Option<u16>) -> Option<String> {
+    let host = allow && !check.host.rules.ok();
+    let reverse = check.reverse.filter(|r| !r.rules.ok()).and(reverse);
+    let mut ports: Vec<String> = Vec::new();
+    if host {
+        ports.push(format!("TCP {port}"));
+    }
+    if let Some(r) = reverse {
+        ports.push(format!("TCP {r} (reverse connect)"));
+    }
+    if ports.is_empty() {
+        return None;
+    }
+    let fix = if check.host.blocks_all {
+        "Windows Firewall blocks all incoming connections on this network: turn that off in Windows Security → Firewall & network protection."
+    } else if check.can_repair() {
+        "Open Glide → This computer and choose Repair."
+    } else {
+        "A custom or managed firewall rule blocks it: ask your administrator."
+    };
+    Some(format!("Windows Firewall doesn't let your Mac reach Glide on {}. {fix}", ports.join(" and ")))
+}
+
 /// The viewer's check: enabled inbound local rules for `exe`. Allow rules count when they apply on
 /// a Private or Domain network and admit TCP `port`; every Block rule counts (Block wins).
 pub fn viewer_check(rules: &[Rule], exe: &str, port: u16, public: bool) -> FirewallStatus {
@@ -413,6 +443,36 @@ mod tests {
         let blocked = HostCheck { blocks_all: true, ..missing };
         assert!(!AppCheck { host: blocked, reverse: None, old: 1 }.can_repair());
         assert!(!c.summary(7420).contains("Glide Host"));
+    }
+
+    #[test]
+    fn app_alerts() {
+        let ok = HostCheck { rules: FirewallStatus { allow: 1, block: 0, public: false }, custom: false, blocks_all: false };
+        let missing = HostCheck { rules: FirewallStatus { allow: 0, block: 0, public: false }, ..ok };
+        let prompt_block = HostCheck { rules: FirewallStatus { allow: 1, block: 1, public: false }, ..ok };
+        let custom = HostCheck { custom: true, ..prompt_block };
+        // An update from 0.7: the old "Glide Host" rule names glide-host.exe, Glide.exe has none.
+        let upgraded = AppCheck { host: missing, reverse: None, old: 1 };
+        let text = app_alert(upgraded, true, 7421, None).unwrap();
+        assert!(text.contains("TCP 7421") && text.contains("This computer") && text.contains("Repair"), "{text}");
+        // The switch off: the agent's port doesn't matter.
+        assert_eq!(app_alert(upgraded, false, 7421, None), None);
+        // Allowed: nothing to say (leftover old rules are This computer's business).
+        assert_eq!(app_alert(AppCheck { host: ok, reverse: None, old: 2 }, true, 7421, None), None);
+        // A Windows prompt block is repaired; a custom one isn't.
+        assert!(app_alert(AppCheck { host: prompt_block, reverse: None, old: 0 }, true, 7421, None).unwrap().contains("Repair"));
+        assert!(app_alert(AppCheck { host: custom, reverse: None, old: 0 }, true, 7421, None).unwrap().contains("administrator"));
+        let all = HostCheck { blocks_all: true, ..missing };
+        assert!(app_alert(AppCheck { host: all, reverse: None, old: 0 }, true, 7421, None).unwrap().contains("blocks all incoming"));
+        // Reverse connect counts whether the switch is on or not.
+        let rev = AppCheck { host: missing, reverse: Some(missing), old: 0 };
+        let text = app_alert(rev, false, 7421, Some(7420)).unwrap();
+        assert!(text.contains("TCP 7420") && !text.contains("7421"), "{text}");
+        let text = app_alert(rev, true, 7421, Some(7420)).unwrap();
+        assert!(text.contains("TCP 7421 and TCP 7420"), "{text}");
+        assert_eq!(app_alert(AppCheck { host: ok, reverse: Some(ok), old: 0 }, true, 7421, Some(7420)), None);
+        // Short enough for a notification (Windows cuts its text at 255 characters).
+        assert!(app_alert(AppCheck { host: all, reverse: Some(missing), old: 0 }, true, 65535, Some(65534)).unwrap().chars().count() < 256);
     }
 
     fn line(rules: &[Rule]) -> String {

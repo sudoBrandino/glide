@@ -40,12 +40,13 @@ const SIGNIN: i32 = 1810;
 const SIGNIN_NOTE: i32 = 1811;
 const TIMER: usize = 1;
 
-type Checked = (Option<Option<i32>>, Option<AppCheck>, u16);
+/// The repair's exit code, the check, the agent's port and reverse connect's (when used).
+type Checked = (Option<Option<i32>>, Option<AppCheck>, u16, Option<u16>);
 
 struct Dialog {
     exe: PathBuf,
     /// The repair's exit code (None: no repair, or it didn't finish), the check after it, and the
-    /// reverse-connect port it checked.
+    /// ports it checked.
     pending: RefCell<Option<mpsc::Receiver<Checked>>>,
     repairable: Cell<bool>,
     window: Cell<HWND>,
@@ -148,6 +149,10 @@ fn status_text(v: &app::View) -> String {
     } else if let Some(n) = &v.agent_note {
         lines.push(n.clone());
     }
+    // The details (and Repair) are in the Windows Firewall part below; the status has little room.
+    if v.firewall.is_some() {
+        lines.push("Windows Firewall keeps your Mac out: see Windows Firewall below.".into());
+    }
     if v.forced {
         lines.push("Your organization sets whether this computer can be controlled.".into());
     }
@@ -218,7 +223,7 @@ impl Dialog {
         std::thread::spawn(move || {
             let repaired = proc.map(fw::Elevated::wait);
             let result = fw::app_check(&exe, port, reverse).ok();
-            let _ = tx.send((repaired, result, reverse.unwrap_or(crate::protocol::DEFAULT_PORT)));
+            let _ = tx.send((repaired, result, port, reverse));
         });
     }
 
@@ -259,10 +264,15 @@ impl Dialog {
         let result = self.pending.borrow().as_ref().and_then(|rx| match rx.try_recv() {
             Ok(value) => Some(value),
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some((None, None, crate::protocol::DEFAULT_PORT)),
+            Err(mpsc::TryRecvError::Disconnected) => Some((None, None, 0, None)),
         });
-        if let Some((repaired, result, reverse_port)) = result {
+        if let Some((repaired, result, port, reverse)) = result {
             self.pending.take();
+            // The app's note (status line, tray) follows what this window found.
+            if let Some(r) = result {
+                app::note_firewall(r, port, reverse, false);
+            }
+            let reverse_port = reverse.unwrap_or(crate::protocol::DEFAULT_PORT);
             let refused = repaired == Some(Some(EXIT_REFUSED));
             self.repairable.set(!refused && result.is_some_and(AppCheck::can_repair));
             let text = match result {

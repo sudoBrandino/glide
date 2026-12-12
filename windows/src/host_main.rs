@@ -743,9 +743,19 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         println!("glide-host {} (protocol v{})", env!("CARGO_PKG_VERSION"), crate::protocol::PROTOCOL_VERSION);
         return ExitCode::SUCCESS;
     }
+    // Running as the agent (not a one-shot command such as --paired): from here on, everything
+    // goes to host.log when stderr would be lost (started by the app, which has no console for
+    // it), so a failure below says why in the log. The app treats these failures' exit codes
+    // (`ipc::AGENT_*`) as permanent and doesn't restart the agent for them.
+    let agent = !(args.tailscale_status || args.firewall_status || args.paired || args.unpair.is_some() || args.identity);
+    #[cfg(windows)]
+    if agent {
+        crate::viewer_log::start_as(HOST_LOG, &format!("glide-host {} (protocol v{})", env!("CARGO_PKG_VERSION"), crate::protocol::PROTOCOL_VERSION));
+    }
+    let config_error = if agent { ExitCode::from(crate::ipc::AGENT_CONFIG_ERROR) } else { ExitCode::FAILURE };
     let Some(dir) = config_dir() else {
         eprintln!("glide-host: no configuration folder (%APPDATA% not set; set GLIDE_CONFIG_DIR)");
-        return ExitCode::FAILURE;
+        return config_error;
     };
     if args.tailscale_status {
         if !cli_lan_allowed(&dir) {
@@ -767,7 +777,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             eprintln!("glide-host: {e} (fix or delete the file)");
-            return ExitCode::FAILURE;
+            return config_error;
         }
     };
     if args.paired {
@@ -798,7 +808,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     if run_as_administrator() {
         if !args.allow_elevated {
             eprintln!("glide-host: {ELEVATED_REFUSAL}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(crate::ipc::AGENT_ELEVATED);
         }
         log("warning: running as administrator (--allow-elevated): paired Macs can control elevated windows");
     }
@@ -816,7 +826,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         }
         Err(e) => {
             eprintln!("glide-host: {e}");
-            return ExitCode::FAILURE;
+            return config_error;
         }
     };
     if args.identity {
@@ -830,10 +840,6 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         Ok(m) => m,
         Err(code) => return code,
     };
-    // Started by the app there is no console: log to %LOCALAPPDATA%\Glide\host.log. From a
-    // terminal, log there.
-    #[cfg(windows)]
-    crate::viewer_log::start_as(HOST_LOG, &format!("glide-host {} (protocol v{})", env!("CARGO_PKG_VERSION"), crate::protocol::PROTOCOL_VERSION));
     let console_input = console_input();
     #[cfg(windows)]
     crate::win::console::ignore_ctrl_c();

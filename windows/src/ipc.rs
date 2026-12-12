@@ -304,10 +304,24 @@ pub fn agent_mutex_name(sid: &str) -> Option<String> {
     pipe_name(sid).map(|_| format!(r"Local\Glide-Agent-{sid}"))
 }
 
+/// A pipe client talks to a server (same user, checked separately) only when the server's
+/// integrity level (its mandatory label's RID: 0x1000 low, 0x2000 medium, 0x3000 high) is at
+/// least the client's: a low-integrity process of the same user may have created the pipe before
+/// the app started, and must not receive the agent's pairing prompts.
+pub fn server_trusted(server_level: u32, client_level: u32) -> bool {
+    server_level >= client_level
+}
+
 /// The agent's exit code when another agent already runs for this user.
 pub const AGENT_ALREADY_RUNNING: u8 = 3;
 /// The host agent's exit code when the AllowControl policy turns control of this PC off.
 pub const AGENT_POLICY_OFF: u8 = 4;
+/// The host agent's exit code when it runs as administrator (without `--allow-elevated`): the app
+/// was started elevated. Starting it again won't help.
+pub const AGENT_ELEVATED: u8 = 5;
+/// The host agent's exit code when its settings (host.json) or this PC's key can't be read, or
+/// there is no settings folder. Starting it again won't help until the file is fixed.
+pub const AGENT_CONFIG_ERROR: u8 = 6;
 
 #[cfg(test)]
 mod tests {
@@ -315,6 +329,19 @@ mod tests {
 
     fn hello(role: Role, id: Option<&str>) -> Msg {
         Msg::Hello { v: VERSION, role, pid: 42, id: id.map(Into::into), version: "0.8.0".into() }
+    }
+
+    #[test]
+    fn server_integrity() {
+        const LOW: u32 = 0x1000;
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        assert!(server_trusted(MEDIUM, MEDIUM));
+        assert!(server_trusted(HIGH, MEDIUM), "an elevated app may serve a normal agent");
+        assert!(!server_trusted(LOW, MEDIUM), "a low-integrity squatter is refused");
+        assert!(!server_trusted(MEDIUM, HIGH));
+        assert!(server_trusted(LOW, LOW));
+        assert!(!server_trusted(MEDIUM + 0x100, MEDIUM + 0x101));
     }
 
     #[test]

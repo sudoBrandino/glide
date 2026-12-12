@@ -20,6 +20,8 @@
                Cloud); only with HOSTAUTOSTART=1 or ADDLOCAL=HostAutostart
   Upgrading from 0.7 removes its two components, shortcuts ("Glide Viewer", "Glide Host"), Run
   values and firewall rules (glide-client.exe 7420, glide-host.exe 7421) with the old product.
+  0.7 always had the 7420 rule (its Installer\FirewallViewer marker), so such an upgrade gets
+  REVERSECONNECT=1 unless the property is passed.
 
   Public properties (msiexec /i Glide-X.Y.Z-windows-x64.msi CLOUDURL=… ENROLLMENTTOKEN=… /qn):
     CLOUDURL         → CloudURL (REG_SZ)         Glide Cloud URL, e.g. https://glide.example.com
@@ -118,6 +120,11 @@
     <Property Id="SAVED_REVERSECONNECT" Secure="yes">
       <RegistrySearch Id="FindReverseConnect" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="ReverseConnect" Type="raw" />
     </Property>
+    <!-- 0.7 wrote FirewallViewer=1 with its 7420 rule for glide-client.exe (every install with
+         firewall rules), never ReverseConnect: an upgrade from 0.7 keeps the 7420 rule. -->
+    <Property Id="SAVED_FIREWALLVIEWER" Secure="yes">
+      <RegistrySearch Id="FindFirewallViewer" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="FirewallViewer" Type="raw" />
+    </Property>
     <Property Id="SAVED_AUTOSTART" Secure="yes">
       <RegistrySearch Id="FindAutostart" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="Autostart" Type="raw" />
     </Property>
@@ -136,6 +143,8 @@
                  Condition="NOT ALLOWCONTROL AND SAVED_ALLOWCONTROL = &quot;#0&quot; AND MSIWROTE_ALLOWCONTROL = &quot;#1&quot;" />
     <SetProperty Id="REVERSECONNECT" Value="1" After="AppSearch" Sequence="both"
                  Condition="NOT REVERSECONNECT AND SAVED_REVERSECONNECT = &quot;#1&quot;" />
+    <SetProperty Id="REVERSECONNECT" Action="SetReverseConnectFrom07" Value="1" After="AppSearch" Sequence="both"
+                 Condition="NOT REVERSECONNECT AND SAVED_FIREWALLVIEWER = &quot;#1&quot;" />
     <SetProperty Id="AUTOSTART" Value="1" After="AppSearch" Sequence="both"
                  Condition="NOT AUTOSTART AND SAVED_AUTOSTART = &quot;#1&quot;" />
     <Property Id="SAVED_HOSTAUTOSTART" Secure="yes">

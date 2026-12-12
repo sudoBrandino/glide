@@ -7,6 +7,13 @@
 //!   `FILE_FLAG_FIRST_PIPE_INSTANCE`, so nobody else can own the name while the app runs.
 //! - Both ends check that the other process runs as the same user (its token's SID), so a pipe
 //!   squatted by another user before the app started is never talked to.
+//! - A client also checks the server's integrity level: at least its own. A low-integrity process
+//!   of the same user (a sandboxed browser or document viewer) could create the pipe while the app
+//!   isn't running (the pipe namespace lets it, and a mandatory label on our pipe can't stop a
+//!   name being taken first), and the agent, which reconnects every second, would then take
+//!   pairing prompts from it. The other way round needs nothing extra: the pipe has no explicit
+//!   label, so Windows gives it the default medium no-write-up label, and a low-integrity client
+//!   can't open it for writing.
 //! - Overlapped I/O: one thread reads while others write on the same handle (synchronous pipe
 //!   handles serialize their I/O). A write that a peer doesn't drain within
 //!   [`WRITE_TIMEOUT_MS`] drops that peer.
@@ -17,7 +24,10 @@ use std::sync::{Arc, Mutex};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-use windows::Win32::Security::{GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
@@ -33,16 +43,65 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// One `GetTokenInformation` class, in a buffer aligned for the structure it holds.
+unsafe fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS, what: &str) -> Result<Vec<u64>, String> {
+    let mut len = 0u32;
+    let _ = GetTokenInformation(token, class, None, 0, &mut len);
+    if len == 0 {
+        return Err(format!("can't read the token's {what}"));
+    }
+    // u64 elements: the structures need pointer alignment.
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    GetTokenInformation(token, class, Some(buf.as_mut_ptr().cast()), len, &mut len).map_err(|e| format!("token {what}: {e}"))?;
+    Ok(buf)
+}
+
+/// The integrity level of a token: its mandatory label's RID (`0x1000` low, `0x2000` medium,
+/// `0x3000` high).
+unsafe fn token_integrity(token: HANDLE) -> Result<u32, String> {
+    let buf = token_info(token, TokenIntegrityLevel, "integrity level")?;
+    let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+    let sid = label.Label.Sid;
+    let count = GetSidSubAuthorityCount(sid);
+    if count.is_null() || *count == 0 {
+        return Err("the token's integrity label is empty".into());
+    }
+    let rid = GetSidSubAuthority(sid, u32::from(*count) - 1);
+    if rid.is_null() {
+        return Err("the token's integrity label is unreadable".into());
+    }
+    Ok(*rid)
+}
+
+/// Runs `f` on the token of process `pid`.
+fn with_process_token<T>(pid: u32, f: impl FnOnce(HANDLE) -> Result<T, String>) -> Result<T, String> {
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|e| format!("process {pid}: {e}"))?;
+        let mut tok = HANDLE::default();
+        let r = OpenProcessToken(p, TOKEN_QUERY, &mut tok).map_err(|e| format!("process {pid} token: {e}")).and_then(|_| {
+            let r = f(tok);
+            let _ = CloseHandle(tok);
+            r
+        });
+        let _ = CloseHandle(p);
+        r
+    }
+}
+
+/// The integrity level ([`token_integrity`]) this process runs at.
+fn current_integrity() -> Result<u32, String> {
+    unsafe {
+        let mut tok = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).map_err(|e| format!("process token: {e}"))?;
+        let r = token_integrity(tok);
+        let _ = CloseHandle(tok);
+        r
+    }
+}
+
 /// The SID string of the user a token belongs to.
 unsafe fn token_sid(token: HANDLE) -> Result<String, String> {
-    let mut len = 0u32;
-    let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-    if len == 0 {
-        return Err("can't read the token's user".into());
-    }
-    // u64 elements: TOKEN_USER needs pointer alignment.
-    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-    GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len).map_err(|e| format!("token user: {e}"))?;
+    let buf = token_info(token, TokenUser, "user")?;
     let user = &*(buf.as_ptr() as *const TOKEN_USER);
     let mut s = PWSTR::null();
     ConvertSidToStringSidW(user.User.Sid, &mut s).map_err(|e| format!("SID: {e}"))?;
@@ -64,17 +123,12 @@ pub fn current_user_sid() -> Result<String, String> {
 
 /// The SID string of the user process `pid` runs as.
 pub fn process_user_sid(pid: u32) -> Result<String, String> {
-    unsafe {
-        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|e| format!("process {pid}: {e}"))?;
-        let mut tok = HANDLE::default();
-        let r = OpenProcessToken(p, TOKEN_QUERY, &mut tok).map_err(|e| format!("process {pid} token: {e}")).and_then(|_| {
-            let r = token_sid(tok);
-            let _ = CloseHandle(tok);
-            r
-        });
-        let _ = CloseHandle(p);
-        r
-    }
+    with_process_token(pid, |t| unsafe { token_sid(t) })
+}
+
+/// The user (SID string) and integrity level of process `pid`.
+fn process_identity(pid: u32) -> Result<(String, u32), String> {
+    with_process_token(pid, |t| unsafe { Ok((token_sid(t)?, token_integrity(t)?)) })
 }
 
 /// This user's pipe name.
@@ -219,11 +273,13 @@ impl Drop for Conn {
 }
 
 /// Connects to the app's pipe (waiting up to `wait_ms` while all instances are busy). Fails when
-/// no app runs, or when the pipe's server isn't this user's.
+/// no app runs, or when the pipe's server isn't this user's, or runs at a lower integrity level
+/// than this process (see the module notes).
 pub fn connect(wait_ms: u32) -> Result<Arc<Conn>, String> {
     let name = pipe_name()?;
     let w = wide(&name);
     let me = current_user_sid()?;
+    let my_level = current_integrity()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(wait_ms));
     loop {
         let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
@@ -231,12 +287,20 @@ pub fn connect(wait_ms: u32) -> Result<Arc<Conn>, String> {
         match r {
             Ok(h) => {
                 let mut pid = 0u32;
-                let owner = unsafe { GetNamedPipeServerProcessId(h, &mut pid) }.map_err(|e| e.message()).and_then(|_| process_user_sid(pid));
-                if owner.as_deref() != Ok(me.as_str()) {
+                let owner = unsafe { GetNamedPipeServerProcessId(h, &mut pid) }.map_err(|e| e.message()).and_then(|_| process_identity(pid));
+                let refused = match &owner {
+                    Ok((sid, _)) if *sid != me => Some(format!("process {pid} runs as another user")),
+                    Ok((_, level)) if !ipc::server_trusted(*level, my_level) => {
+                        Some(format!("process {pid} runs at a lower integrity level ({level:#x} < {my_level:#x})"))
+                    }
+                    Ok(_) => None,
+                    Err(e) => Some(e.clone()),
+                };
+                if let Some(why) = refused {
                     unsafe {
                         let _ = CloseHandle(h);
                     }
-                    return Err(format!("{name} is not served by this user's Glide ({})", owner.err().unwrap_or_default()));
+                    return Err(format!("{name} is not served by this user's Glide: {why}"));
                 }
                 return Ok(Arc::new(Conn { h, peer_pid: pid, write: Mutex::new(()), closed: AtomicBool::new(false) }));
             }

@@ -47,18 +47,51 @@ pub enum Exit {
     /// Another agent already runs for this user (`ipc::AGENT_ALREADY_RUNNING`): an agent from
     /// before the app restarted. It reconnects to the app on its own; check again later.
     AlreadyRunning,
+    /// It can't run as things are (policy, elevated, unreadable settings): don't restart until
+    /// the user turns the switch off and on again (or quits and starts Glide again).
+    Permanent(Permanent),
     /// Crashed or failed: restart after the back-off.
     Failed,
 }
 
+/// Why an agent can't run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Permanent {
+    /// `ipc::AGENT_POLICY_OFF`.
+    Policy,
+    /// `ipc::AGENT_ELEVATED`.
+    Elevated,
+    /// `ipc::AGENT_CONFIG_ERROR`.
+    Config,
+}
+
+impl Permanent {
+    /// For This computer's status and the tray notification.
+    pub fn message(self) -> &'static str {
+        match self {
+            Permanent::Policy => "Your organization turned off control of this PC.",
+            Permanent::Elevated => {
+                "Glide runs as administrator, so it doesn't let your Macs control this PC (they could control administrator windows). Quit Glide and open it again as a normal user."
+            }
+            Permanent::Config => {
+                "Glide couldn't read its host settings (host.json) or this PC's key: details in host.log. Fix or delete the file, then turn this switch off and on."
+            }
+        }
+    }
+}
+
 /// Classifies an agent's exit code. `asked`: the app had sent it `quit`.
 pub fn classify(code: Option<i32>, asked: bool) -> Exit {
+    use crate::ipc::{AGENT_ALREADY_RUNNING, AGENT_CONFIG_ERROR, AGENT_ELEVATED, AGENT_POLICY_OFF};
     if asked {
-        Exit::Asked
-    } else if code == Some(i32::from(crate::ipc::AGENT_ALREADY_RUNNING)) {
-        Exit::AlreadyRunning
-    } else {
-        Exit::Failed
+        return Exit::Asked;
+    }
+    match code.and_then(|c| u8::try_from(c).ok()) {
+        Some(AGENT_ALREADY_RUNNING) => Exit::AlreadyRunning,
+        Some(AGENT_POLICY_OFF) => Exit::Permanent(Permanent::Policy),
+        Some(AGENT_ELEVATED) => Exit::Permanent(Permanent::Elevated),
+        Some(AGENT_CONFIG_ERROR) => Exit::Permanent(Permanent::Config),
+        _ => Exit::Failed,
     }
 }
 
@@ -75,7 +108,8 @@ pub enum Want {
 
 /// `on`: the switch (after policy). `running`: an agent process the app started is alive.
 /// `connected`: an agent (ours or one from before the app restarted) is connected to the pipe.
-/// `waiting`: a back-off delay is still running.
+/// `waiting`: a back-off delay is still running, or the last agent exited with a
+/// [`Permanent`] reason.
 pub fn want(on: bool, running: bool, connected: bool, waiting: bool) -> Want {
     match (on, running || connected) {
         (true, false) if !waiting => Want::Start,
@@ -119,6 +153,28 @@ mod tests {
         assert_eq!(classify(Some(1), false), Exit::Failed);
         assert_eq!(classify(Some(0), false), Exit::Failed, "an agent never exits by itself while wanted");
         assert_eq!(classify(None, false), Exit::Failed);
+        assert_eq!(classify(Some(-1), false), Exit::Failed);
+        assert_eq!(classify(Some(0x0300), false), Exit::Failed, "not truncated to 0 or 3");
+    }
+
+    #[test]
+    fn permanent_exits_are_not_retried() {
+        use crate::ipc::{AGENT_CONFIG_ERROR, AGENT_ELEVATED, AGENT_POLICY_OFF};
+        assert_eq!(classify(Some(i32::from(AGENT_POLICY_OFF)), false), Exit::Permanent(Permanent::Policy));
+        assert_eq!(classify(Some(i32::from(AGENT_ELEVATED)), false), Exit::Permanent(Permanent::Elevated));
+        assert_eq!(classify(Some(i32::from(AGENT_CONFIG_ERROR)), false), Exit::Permanent(Permanent::Config));
+        // Asked to stop wins: the exit code of an agent told to quit doesn't matter.
+        assert_eq!(classify(Some(i32::from(AGENT_ELEVATED)), true), Exit::Asked);
+        for p in [Permanent::Policy, Permanent::Elevated, Permanent::Config] {
+            assert!(!p.message().is_empty());
+        }
+        assert!(Permanent::Config.message().contains("host.log"));
+        // Distinct codes, none of them the generic failure (1) or a usage error (2).
+        let codes = [crate::ipc::AGENT_ALREADY_RUNNING, AGENT_POLICY_OFF, AGENT_ELEVATED, AGENT_CONFIG_ERROR];
+        for (i, a) in codes.iter().enumerate() {
+            assert!(*a > 2);
+            assert!(!codes[i + 1..].contains(a));
+        }
     }
 
     #[test]

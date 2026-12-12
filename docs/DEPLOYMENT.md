@@ -122,7 +122,9 @@ inbound Windows Firewall rules for LAN connections, scoped to `Glide.exe`, Domai
 profiles: **Glide** on TCP 7421 (a Mac controls this PC), and with `REVERSECONNECT=1` **Glide
 (reverse connect)** on TCP 7420. Managed sessions don't need them (they are outbound only).
 Upgrading from 0.7 removes its shortcuts, sign-in entries and firewall rules
-(`glide-client.exe` 7420, `glide-host.exe` 7421) with the old version.
+(`glide-client.exe` 7420, `glide-host.exe` 7421) with the old version. Because 0.7 always added
+the 7420 rule, that upgrade adds **Glide (reverse connect)** too, unless you pass
+`REVERSECONNECT=0`.
 
 ```bat
 msiexec /i Glide-<version>-windows-x64.msi CLOUDURL=https://glide.example.com ENROLLMENTTOKEN=<token> HOSTAUTOSTART=1 /qn /l*v "%TEMP%\glide-msi.log"

@@ -643,7 +643,21 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         $stale += $old.Count
         if ($todo.Count -eq 0 -and $todoTs.Count -eq 0 -and $stale -eq 0) { return }
         if (-not $Interactive) {
-            Info 'No firewall rules added (-Yes). Windows asks on the first connection from the Mac.'
+            # Unattended, nothing is changed, but a missing rule is said plainly: Windows doesn't
+            # ask for a program that listens in the background (an update from 0.7 leaves the old
+            # "Glide Host" rule naming glide-host.exe, and Glide.exe then has none for its port).
+            foreach ($item in $todo) {
+                Warn "Windows Firewall has no rule letting the Mac reach $($item.Label) on TCP $($item.Port): the Mac can't connect to this PC there (-Yes adds no rules)."
+            }
+            if ($todo.Count -gt 0) {
+                Warn 'To fix it, open Glide -> This computer -> Repair (Windows asks for administrator approval), or run in an administrator PowerShell:'
+                foreach ($item in $todo) {
+                    Warn "  New-NetFirewallRule -DisplayName $(Quote $item.Rule) -Direction Inbound -Program $(Quote $item.Exe) -Protocol TCP -LocalPort $($item.Port) -Action Allow -Profile Private,Domain"
+                }
+                Warn 'Or run this script again without -Yes.'
+            } elseif ($stale -gt 0) {
+                Info 'Old firewall rules for Glide stay (-Yes). This computer -> Repair in Glide removes them.'
+            }
             if ($todoTs.Count -gt 0) {
                 Info "For Tailscale: run this script without -Yes to add a rule for the Tailscale adapter only, or set"
                 Info "that network to Private (Set-NetConnectionProfile -InterfaceAlias $(Quote $tsAlias) -NetworkCategory Private, as administrator)."

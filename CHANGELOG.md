@@ -29,11 +29,13 @@ Windows: one app, `Glide.exe`, replaces the separate viewer and host programs.
   runs the host in the background (restarting it if it stops) and starts at sign-in. The page
   also shows the host's status and paired Macs (with Remove), **Pair New Mac** with a countdown,
   and a Windows Firewall check with **Repair** (one administrator prompt). The switch is off on
-  a new install.
+  a new install. When Glide starts with the switch on, or the switch is turned on, it checks
+  Windows Firewall and shows a notification if your Mac can't get in.
 - Pairing requests from a Mac now appear in Glide's own prompt, wherever the host runs.
 - Group Policy and MSI: `AllowControl` (ADMX "Allow this computer to be controlled", MSI
   `ALLOWCONTROL=1|0`) turns the switch on or off for every user and greys it out. MSI
-  `REVERSECONNECT=1` adds the firewall rule for reverse connect (TCP 7420).
+  `REVERSECONNECT=1` adds the firewall rule for reverse connect (TCP 7420); an upgrade from the
+  0.7 MSI, which always had that rule, keeps it.
 
 ### Changed
 
@@ -44,7 +46,8 @@ Windows: one app, `Glide.exe`, replaces the separate viewer and host programs.
   "Glide Host" and "Glide Host - Pair New Mac" Start menu entries with one **Glide** entry.
 - Windows Firewall: one rule, **Glide**, for `Glide.exe` on TCP 7421. The 7420 rule is added
   only for computers that use reverse connect, where the Mac connects to this PC. The firewall
-  repair removes 0.7's rules for the programs in Glide's folder.
+  repair removes 0.7's rules for the programs in Glide's folder. `install.ps1 -Yes` adds no
+  rules; it now warns when `Glide.exe` has none and says how to add one.
 - Reverse connect (the Mac connects to this PC) is now off for computers you add; computers you
   already saved keep their setting. `install.ps1 -Reverse` turns it on.
 - The Windows download is now `Glide-<version>-windows-x64.zip` (it was

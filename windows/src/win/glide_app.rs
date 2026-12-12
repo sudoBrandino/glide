@@ -22,7 +22,7 @@
 use crate::app_args::{self, Activation, AppLaunch};
 use crate::app_migrate::{self as migrate, Found};
 use crate::ipc::{self, AgentStatus, Msg, Role};
-use crate::supervisor::{self, Backoff, Exit, Want};
+use crate::supervisor::{self, Backoff, Exit, Permanent, Want};
 use crate::viewer_log;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +46,9 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_ACTIVATION: u32 = WM_APP + 2;
 /// Something changed (agent status, sessions): update the tray, maybe exit.
 const WM_REFRESH: u32 = WM_APP + 3;
+/// Boxed (title, text) (`uimsg`): a warning notification from the tray icon. A click on it opens
+/// This computer.
+const WM_WARN: u32 = WM_APP + 4;
 
 const RELOAD_TIMER: usize = 1;
 
@@ -100,6 +103,12 @@ struct State {
     next_start: Option<Instant>,
     /// Why the agent isn't running (shown in This computer).
     agent_note: Option<String>,
+    /// The last agent exited for a reason starting it again won't fix: no restart until the
+    /// switch is turned off and on (or the policy changes).
+    blocked: Option<Permanent>,
+    /// What Windows Firewall keeps out (`crate::firewall::app_alert`), from the app's own check
+    /// or This computer's; None when nothing (or not checked).
+    firewall: Option<String>,
     sessions: Vec<Session>,
     launching: HashMap<String, Instant>,
     /// Open prompts' cancel flags, by seq.
@@ -418,6 +427,8 @@ pub struct View {
     pub status: Option<AgentStatus>,
     /// Why the agent isn't running ("Starting…", the back-off).
     pub agent_note: Option<String>,
+    /// Windows Firewall keeps the Mac out (`crate::firewall::app_alert`).
+    pub firewall: Option<String>,
 }
 
 pub fn view() -> View {
@@ -429,6 +440,8 @@ pub fn view() -> View {
     });
     let agent_note = if !st.allow || status.is_some() {
         None
+    } else if let Some(p) = st.blocked {
+        Some(p.message().to_string())
     } else if let Some(t) = st.next_start.filter(|t| *t > Instant::now()) {
         Some(format!(
             "{} Glide tries again in {} s (details in host.log).",
@@ -438,7 +451,15 @@ pub fn view() -> View {
     } else {
         Some("Starting…".into())
     };
-    View { allow: st.allow, forced: st.forced, open_at_signin: st.open_at_signin, machine_run: st.machine_run, status, agent_note }
+    View {
+        allow: st.allow,
+        forced: st.forced,
+        open_at_signin: st.open_at_signin,
+        machine_run: st.machine_run,
+        status,
+        agent_note,
+        firewall: st.firewall.clone(),
+    }
 }
 
 /// The switch. Saved in host.json; starts or stops the agent; updates the sign-in entry.
@@ -456,13 +477,19 @@ pub fn set_allow(on: bool) -> Result<(), String> {
         }
         st.allow = on;
         st.next_start = None;
+        st.blocked = None;
         st.backoff.reset();
         if !on {
             st.pending_pair = false;
+            // What it said was about the agent's port (This computer checks again when opened).
+            st.firewall = None;
         }
     }
     crate::viewer_log!("Allow this computer to be controlled: {}", if on { "on" } else { "off" });
     sync_signin();
+    if on {
+        check_firewall();
+    }
     post(WM_REFRESH);
     Ok(())
 }
@@ -522,7 +549,15 @@ fn reload_settings() {
     };
     if changed {
         crate::viewer_log!("AllowControl policy changed: {policy:?}");
+        let on = {
+            let mut st = state();
+            st.blocked = None;
+            st.allow
+        };
         sync_signin();
+        if on {
+            check_firewall();
+        }
     }
 }
 
@@ -558,6 +593,55 @@ pub fn firewall_ports() -> (u16, Option<u16>) {
         .unwrap_or(crate::host::DEFAULT_PORT);
     let c = config_store().config;
     (port, crate::connections::uses_reverse_connect(&c).then_some(c.listen_port))
+}
+
+/// Checks Windows Firewall in the background, without being asked: at start and when the switch
+/// turns on, while it is on or reverse connect is used. If the Mac can't get in (an update from
+/// 0.7 leaves the old "Glide Host" rule naming glide-host.exe, for one), a notification says so
+/// and This computer shows it, without waiting for the user to open that window.
+fn check_firewall() {
+    if !super::managed::lan_allowed() {
+        state().firewall = None;
+        return;
+    }
+    let (port, reverse) = firewall_ports();
+    if !state().allow && reverse.is_none() {
+        state().firewall = None;
+        post(WM_REFRESH);
+        return;
+    }
+    let exe = app().exe.clone();
+    let spawned = std::thread::Builder::new().name("glide-firewall-check".into()).spawn(move || match super::firewall::app_check(&exe, port, reverse) {
+        Ok(check) => note_firewall(check, port, reverse, true),
+        Err(e) => crate::viewer_log!("firewall check: {e}"),
+    });
+    if let Err(e) = spawned {
+        crate::viewer_log!("firewall check: {e}");
+    }
+}
+
+/// A firewall check's result (the app's own, `notify`, or This computer's): kept for This
+/// computer and the tray; a problem found by the app's own check also shows a notification.
+pub fn note_firewall(check: crate::firewall::AppCheck, port: u16, reverse: Option<u16>, notify: bool) {
+    let alert = {
+        let mut st = state();
+        let alert = crate::firewall::app_alert(check, st.allow, port, reverse);
+        st.firewall = alert.clone();
+        alert
+    };
+    if let Some(text) = alert.filter(|_| notify) {
+        crate::viewer_log!("firewall: {text}");
+        warn("Your Mac can't connect to this PC", &text);
+    }
+    post(WM_REFRESH);
+}
+
+/// A warning notification from the tray icon (any thread).
+fn warn(title: &str, text: &str) {
+    let h = app().hwnd.load(Ordering::SeqCst);
+    if h == 0 || !super::uimsg::post(h, WM_WARN, (title.to_string(), text.to_string())) {
+        crate::viewer_log!("notification dropped: no window");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -798,6 +882,17 @@ fn supervise() {
                         crate::viewer_log!("a host agent already runs; waiting for it to connect");
                         st.next_start = Some(now + Duration::from_secs(5));
                     }
+                    Exit::Permanent(p) => {
+                        crate::viewer_log!("host agent exited ({status}): {} Not restarting it (details in host.log).", p.message());
+                        st.blocked = Some(p);
+                        st.agent_note = Some(p.message().into());
+                        if p != Permanent::Policy {
+                            drop(st);
+                            warn("Your Macs can't control this PC", p.message());
+                            post(WM_REFRESH);
+                            continue;
+                        }
+                    }
                     Exit::Failed => {
                         let delay = st.backoff.after_exit(ran);
                         crate::viewer_log!("host agent exited ({status}) after {} s; restarting in {} s", ran.as_secs(), delay.as_secs());
@@ -810,7 +905,7 @@ fn supervise() {
                 continue;
             }
         }
-        let waiting = st.next_start.is_some_and(|t| now < t);
+        let waiting = st.next_start.is_some_and(|t| now < t) || st.blocked.is_some();
         match supervisor::want(st.allow, st.agent.is_some(), st.agent_conn.is_some(), waiting) {
             Want::Start => start_agent(&mut st),
             Want::Stop => {
@@ -896,6 +991,7 @@ fn run_ui(first: Activation) -> ExitCode {
         TRAY.with(|t| *t.borrow_mut() = Some(tray));
         update_tray();
         SetTimer(Some(hwnd), RELOAD_TIMER, 5000, None);
+        check_firewall();
         activate(first);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -980,6 +1076,8 @@ fn update_tray() {
     let v = view();
     let tip = match (&v.status, v.allow) {
         (_, false) => "Glide".to_string(),
+        (None, true) if state().blocked.is_some() => "Glide — this computer can't be controlled".to_string(),
+        (_, true) if v.firewall.is_some() => "Glide — Windows Firewall keeps your Mac out".to_string(),
         (Some(s), true) if s.cloud_session.is_some() => format!("Glide — {}", s.cloud_session.clone().unwrap_or_default()),
         (Some(s), true) if s.pairing_left.is_some() => "Glide — pairing is open".to_string(),
         (Some(_), true) => "Glide — this computer can be controlled".to_string(),
@@ -1098,6 +1196,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     show_main();
                     exit_if_idle();
                 }
+                // The notifications are all about This computer (firewall, the agent can't run).
+                windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK => {
+                    show_this_computer(None, false);
+                    exit_if_idle();
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -1105,6 +1208,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_ACTIVATION => {
             if let Some(a) = super::uimsg::take::<Activation>(hwnd, WM_ACTIVATION) {
                 on_activation(a);
+            }
+            LRESULT(0)
+        }
+        WM_WARN => {
+            if let Some((title, text)) = super::uimsg::take::<(String, String)>(hwnd, WM_WARN) {
+                TRAY.with(|t| {
+                    if let Some(t) = t.borrow().as_ref() {
+                        t.warn(&title, &text);
+                    }
+                });
             }
             LRESULT(0)
         }
