@@ -25,6 +25,13 @@ name: Release
 #                                                     without a Developer ID under the mac override
 #   Windows AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT,
 #           AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE      Azure Artifact Signing
+#   or      SIGNPATH_API_TOKEN (secret) with the repository variables SIGNPATH_ORGANIZATION_ID,
+#           SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG (and optionally
+#           SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG, SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG)
+#                                                     SignPath (SignPath Foundation certificate,
+#                                                     docs/CODE_SIGNING.md); used instead of Azure
+#                                                     when both are set. Nothing changes until
+#                                                     all four are set.
 #
 # Third-party actions are pinned to commit SHAs, as in ci.yml. No caches: release builds start
 # clean so nothing a pull-request build wrote can reach a release.
@@ -140,6 +147,7 @@ jobs:
       HAS_NOTARY_KEY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_P8 != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER != '' }}
       HAS_SELF_SIGN: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SELF_SIGN_P12 != '' }}
       HAS_AZURE_SIGNING: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_CERT_PROFILE != '' }}
+      HAS_SIGNPATH_SIGNING: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
       GLIDE_ALLOW_UNSIGNED: ${{ vars.GLIDE_ALLOW_UNSIGNED }}
     steps: &mac-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -342,6 +350,9 @@ jobs:
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      # For SignPath, which fetches the unsigned exes from this artifact (built here, from source).
+      exes-artifact-id: ${{ steps.exes.outputs.artifact-id }}
     env:
       GLIDE_RELEASE_OUT: ${{ github.workspace }}/out
     steps:
@@ -360,6 +371,7 @@ jobs:
           echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
           tools/release.sh viewer-build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: exes
         with:
           name: windows-exes
           path: out/windows/*.exe
@@ -372,6 +384,7 @@ jobs:
     environment: release
     permissions: &windows-permissions
       contents: read
+      actions: read        # SignPath reads this run's artifacts and job details
     name: Windows (sign, zip, MSI)
     needs: windows-build
     runs-on: windows-latest
@@ -396,8 +409,23 @@ jobs:
           path: out/windows
       - name: Build commit (as the exes record it)
         run: echo "GLIDE_BUILD_COMMIT=${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
+      # SignPath (docs/CODE_SIGNING.md): the exes as uploaded by windows-build, signed after the
+      # maintainer approves the request in SignPath; the signed files replace out/windows/*.exe.
+      - name: Sign the exes (SignPath)
+        if: env.HAS_SIGNPATH_SIGNING == 'true'
+        uses: SignPath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN || '' }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ needs.windows-build.outputs.exes-artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600   # waits for the manual approval
+          output-artifact-directory: out/windows
       - name: Sign the exes (Azure Artifact Signing)
-        if: env.HAS_AZURE_SIGNING == 'true'
+        if: env.HAS_AZURE_SIGNING == 'true' && env.HAS_SIGNPATH_SIGNING != 'true'
         uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           azure-tenant-id: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.AZURE_TENANT_ID || '' }}
@@ -422,8 +450,30 @@ jobs:
       - name: Build the MSI
         shell: pwsh
         run: packaging/windows/build-msi.ps1
+      - name: Upload the MSI for SignPath
+        id: msi-unsigned
+        if: env.HAS_SIGNPATH_SIGNING == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-msi-unsigned
+          path: out/Glide-*-windows-x64.msi
+          if-no-files-found: error
+          retention-days: 3
+      - name: Sign the MSI (SignPath)
+        if: env.HAS_SIGNPATH_SIGNING == 'true'
+        uses: SignPath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN || '' }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.msi-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: out
       - name: Sign the MSI (Azure Artifact Signing)
-        if: env.HAS_AZURE_SIGNING == 'true'
+        if: env.HAS_AZURE_SIGNING == 'true' && env.HAS_SIGNPATH_SIGNING != 'true'
         uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           azure-tenant-id: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.AZURE_TENANT_ID || '' }}
@@ -451,7 +501,7 @@ jobs:
             "{0}: {1} {2}" -f $f.Name, $s.Status, $s.SignerCertificate.Subject
             if ($s.Status -ne 'Valid') { $all = $false }
           }
-          if ($env:HAS_AZURE_SIGNING -eq 'true' -and -not $all) { Write-Error "signing was configured but a file is not validly signed"; exit 1 }
+          if (($env:HAS_AZURE_SIGNING -eq 'true' -or $env:HAS_SIGNPATH_SIGNING -eq 'true') -and -not $all) { Write-Error "signing was configured but a file is not validly signed"; exit 1 }
           "signed=$(if ($all) { '1' } else { '0' })" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
