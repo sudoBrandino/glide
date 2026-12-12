@@ -16,6 +16,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-12
+
 One app on each computer: `Glide.app` on the Mac and `Glide.exe` on Windows replace the separate
 viewer and host programs.
 
@@ -852,7 +854,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/sudoBrandino/glide/compare/v0.7.2...v0.8.0
 [0.7.2]: https://github.com/sudoBrandino/glide/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/sudoBrandino/glide/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/sudoBrandino/glide/compare/v0.6.1...v0.7.0
