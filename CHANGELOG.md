@@ -16,6 +16,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-12
+
+Windows fixes for controlling a PC from a Mac and for opening the viewer. Protocol version 2 is
+unchanged.
+
 ### Changed
 
 - Opening the Windows viewer from the Start menu or a shortcut no longer connects to the Mac by
@@ -684,7 +689,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/sudoBrandino/glide/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/sudoBrandino/glide/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/sudoBrandino/glide/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/sudoBrandino/glide/compare/v0.5.1...v0.6.0
