@@ -16,6 +16,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-12
+
+Windows: no console windows and no PowerShell. Protocol version 2 is unchanged.
+
 ### Added
 
 - `glide-host.exe --firewall-status` and `glide-client.exe --firewall-status` print what the setup
@@ -713,7 +717,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/sudoBrandino/glide/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/sudoBrandino/glide/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/sudoBrandino/glide/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/sudoBrandino/glide/compare/v0.6.0...v0.6.1
