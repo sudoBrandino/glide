@@ -17,12 +17,13 @@ if [[ -f "$_glide_env_file" ]]; then
 fi
 unset _glide_env_file _glide_keep
 
-# Bundle identifier of Glide Host.app. It is also the LaunchAgent label and the code-signing
+# Bundle identifier of Glide.app (Glide Host.app up to 0.7). It is also the LaunchAgent label and the code-signing
 # identifier, so macOS privacy grants (Screen Recording, Accessibility) and MDM profiles (PPPC,
 # managed login items: packaging/mdm/) are tied to it. Releases up to 0.4.x used
 # io.github.sudobrandino.glide.host; install.sh and the .pkg migrate that label.
 GLIDE_BUNDLE_ID="${GLIDE_BUNDLE_ID:-dev.brandino.glide.host}"
-# Bundle identifier of Glide Viewer.app (tools/make-viewer-app.sh).
+# Bundle identifier of the retired Glide Viewer.app (up to 0.7; Glide.app replaces it): the
+# uninstallers and install.sh remove it by this id.
 GLIDE_VIEWER_BUNDLE_ID="${GLIDE_VIEWER_BUNDLE_ID:-dev.brandino.glide.viewer}"
 # Code-signing identity ("security find-identity -v -p codesigning"). "-" = ad hoc: it works, but
 # macOS may ask for the privacy grants again after each rebuild.

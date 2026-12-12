@@ -1,13 +1,15 @@
 #!/bin/bash
 # Removes Glide from a Mac for all users: the uninstaller for the .pkg (MDM) installs, also fine
-# after install.sh, Homebrew or the .dmg. Shipped inside the host app as
+# after install.sh, Homebrew or the .dmg. Shipped inside the app as
 # Contents/Resources/glide-uninstall; MDM admins can run this file as a policy script.
 #
-#   sudo "/Applications/Glide Host.app/Contents/Resources/glide-uninstall" [--purge] [--keep-viewer]
+#   sudo "/Applications/Glide.app/Contents/Resources/glide-uninstall" [--purge] [--keep-viewer]
 #
-# Stops Glide Host in every GUI session, removes /Library/LaunchAgents/*.glide.host.plist and every
-# user's ~/Library/LaunchAgents/*.glide.host.plist, deletes Glide Host.app and Glide Viewer.app
-# from /Applications (--keep-viewer keeps the viewer) and forgets the package receipts.
+# Stops Glide in every GUI session, removes /Library/LaunchAgents/*.glide.host.plist and every
+# user's ~/Library/LaunchAgents/*.glide.host.plist, deletes Glide.app (and Glide Host.app and
+# Glide Viewer.app of earlier releases) from /Applications and forgets the package receipts.
+# --keep-viewer: only stop this Mac from being controlled, and keep Glide.app for controlling
+# other computers (and an old Glide Viewer.app).
 # --purge also deletes every user's Glide settings, keys, pairings, cloud enrollment and log, and
 # resets the Screen Recording and Accessibility grants. Configuration profiles (PPPC, managed
 # preferences, login items) are removed through the MDM, not here.
@@ -17,6 +19,7 @@ LABELS="dev.brandino.glide.host io.github.sudobrandino.glide.host"
 BUNDLE_IDS="$LABELS dev.brandino.glide.viewer"
 RECEIPTS="dev.brandino.glide.host.pkg dev.brandino.glide.viewer.pkg"
 APPS_DIR="/Applications"
+APP_NAMES=("Glide.app" "Glide Host.app")
 
 say() { echo "glide-uninstall: $*"; }
 
@@ -47,7 +50,7 @@ uninstall_cask() {
       continue
     fi
     for link in glide-setup glide-host glide-viewer; do
-      [[ -L "$prefix/bin/$link" && "$(readlink "$prefix/bin/$link")" == *"/Glide Host.app/"* ]] || continue
+      [[ -L "$prefix/bin/$link" && "$(readlink "$prefix/bin/$link")" == *"/Glide"*".app/"* ]] || continue
       rm_as "$owner" "$prefix/bin/$link" && say "removed $prefix/bin/$link"
     done
     say "Homebrew still lists glide-host: as $owner, run  brew uninstall --cask --force glide-host"
@@ -66,7 +69,7 @@ main() {
   done
   [[ "$(id -u)" == 0 ]] || { echo "run this with sudo (it changes every user's setup)" >&2; exit 1; }
 
-  local uid="" l="" user="" home="" f="" id=""
+  local uid="" l="" user="" home="" f="" id="" app=""
   # The system-wide agent goes first: while it exists, hosts before 0.5 refuse to turn their
   # login item off (below). Its job is stopped with the others.
   for f in /Library/LaunchAgents/*.glide.host.plist; do
@@ -77,10 +80,14 @@ main() {
   # the app's login item share the label).
   for uid in $(gui_uids); do
     user="$(id -un "$uid" 2>/dev/null)" || continue
-    if [[ -x "$APPS_DIR/Glide Host.app/Contents/MacOS/glide-host" ]]; then
-      launchctl asuser "$uid" sudo -u "$user" "$APPS_DIR/Glide Host.app/Contents/MacOS/glide-host" \
+    for app in "${APP_NAMES[@]}"; do
+      [[ -x "$APPS_DIR/$app/Contents/MacOS/glide-host" ]] || continue
+      launchctl asuser "$uid" sudo -u "$user" "$APPS_DIR/$app/Contents/MacOS/glide-host" \
         --login-item off >/dev/null 2>&1 && say "turned off the login item for $user"
-    fi
+      # --keep-viewer: Glide stays for controlling other computers; this Mac isn't controlled.
+      [[ $keep_viewer == 1 && "$app" == Glide.app ]] && launchctl asuser "$uid" sudo -u "$user" \
+        "$APPS_DIR/$app/Contents/MacOS/glide-host" --allow-control off >/dev/null 2>&1
+    done
     for l in $LABELS; do launchctl bootout "gui/$uid/$l" 2>/dev/null && say "stopped $l for $user"; done
   done
 
@@ -101,7 +108,12 @@ main() {
     fi
   done < <(dscl . -list /Users UniqueID 2>/dev/null)
 
-  uninstall_cask
+  if [[ $keep_viewer != 1 ]]; then
+    uninstall_cask
+    if [[ -e "$APPS_DIR/Glide.app" ]]; then
+      rm -rf "$APPS_DIR/Glide.app" && say "removed $APPS_DIR/Glide.app"
+    fi
+  fi
   if [[ -e "$APPS_DIR/Glide Host.app" ]]; then
     rm -rf "$APPS_DIR/Glide Host.app" && say "removed $APPS_DIR/Glide Host.app"
   fi

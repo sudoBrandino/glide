@@ -4,7 +4,7 @@
 #
 #   tools/notarize.sh FILE...
 #
-#   *.zip   a zip of one app (Glide Host.app or Glide Viewer.app, from tools/release.sh): submitted
+#   *.zip   a zip of one app (Glide.app, from tools/release.sh): submitted
 #           as is, then the app is stapled and the zip rebuilt around the stapled app
 #   *.dmg   a DMG signed with a Developer ID Application identity: submitted, then stapled
 #   *.pkg   a pkg signed with a Developer ID Installer identity: submitted, then stapled

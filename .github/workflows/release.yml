@@ -53,7 +53,6 @@ on:
       - tools/build-env.sh
       - tools/mac-sign.sh
       - tools/make-host-app.sh
-      - tools/make-viewer-app.sh
       - tools/notarize.sh
       - install.sh
       - install.ps1
@@ -130,7 +129,7 @@ jobs:
     environment: release
     permissions: &mac-permissions
       contents: read
-    name: Mac (Glide Host.app, Glide Viewer.app, DMG, pkgs)
+    name: Mac (Glide.app, DMG, pkg)
     needs: [check, windows-build]
     runs-on: macos-latest
     timeout-minutes: 90
@@ -254,16 +253,14 @@ jobs:
           security find-identity -p codesigning "$GLIDE_SIGN_KEYCHAIN"
           echo "GLIDE_SIGN_ID=Glide Release Signing" >> "$GITHUB_ENV"
 
-      - name: Build, test and zip Glide Host.app
+      - name: Build, test and zip Glide.app
         run: |
           export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
           echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
           tools/release.sh host
-      - name: Build and zip Glide Viewer.app
-        run: tools/release.sh mac-viewer
       # Apple requires a Developer ID, the hardened runtime and a secure timestamp
       # (GLIDE_HARDENED_RUNTIME=1, set with the Developer ID above).
-      - name: Notarize and staple the apps
+      - name: Notarize and staple the app
         id: notarize
         if: env.GLIDE_HARDENED_RUNTIME == '1' && env.HAS_NOTARY_KEY == 'true'
         env:
@@ -271,10 +268,9 @@ jobs:
           APPLE_API_KEY_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_ID || '' }}
           APPLE_API_ISSUER: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_ISSUER || '' }}
         run: |
-          tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-Host-*-macos-*.zip \
-                            "$GLIDE_RELEASE_OUT"/Glide-Viewer-*-macos-*.zip
+          tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.zip
           echo "notarized=1" >> "$GITHUB_OUTPUT"
-      - name: DMG (from the final, possibly stapled, host app)
+      - name: DMG (from the final, possibly stapled, app)
         run: tools/release.sh dmg
       - name: Notarize and staple the DMG
         if: env.GLIDE_HARDENED_RUNTIME == '1' && env.HAS_NOTARY_KEY == 'true'
@@ -282,8 +278,8 @@ jobs:
           APPLE_API_KEY_P8: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_P8 || '' }}
           APPLE_API_KEY_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_ID || '' }}
           APPLE_API_ISSUER: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_ISSUER || '' }}
-        run: tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-Host-*-macos-*.dmg
-      - name: Installer packages (from the final apps; signed with the Installer identity if any)
+        run: tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.dmg
+      - name: Installer package (from the final app; signed with the Installer identity if any)
         run: tools/release.sh pkg
       - name: Notarize and staple the pkgs
         id: notarize-pkgs

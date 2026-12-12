@@ -2,8 +2,11 @@
 # SHA256SUMS and writes glide-host.rb; the tap (sudoBrandino/homebrew-glide) serves that file as
 # Casks/glide-host.rb. See packaging/homebrew/README.md.
 #
-# Lifecycle: `glide-setup` (install.sh inside the app) installs and starts the LaunchAgent; the
-# cask's steps run in Homebrew's sandbox, which can't. `uninstall launchctl` stops the host and
+# The token stays glide-host (it was the host app's cask) so `brew upgrade` moves existing installs
+# from Glide Host.app to Glide.app, the one Mac app since 0.8 (docs/design/ONE_APP.md).
+#
+# Lifecycle: `glide-setup` (install.sh inside the app) installs and starts the LaunchAgent and turns
+# on "Allow this computer to be controlled"; the cask's steps run in Homebrew's sandbox, which can't. `uninstall launchctl` stops the host and
 # removes the agent on uninstall and also on upgrade (Homebrew skips only `signal` on upgrades).
 # `glide-setup` after an upgrade restarts the host (and, for ad-hoc-signed builds, which need
 # their Screen Recording and Accessibility grants again, asks for them). The caveat says so.
@@ -11,9 +14,9 @@ cask "glide-host" do
   version "@VERSION@"
   sha256 "@SHA256@"
 
-  url "https://github.com/sudoBrandino/glide/releases/download/v#{version}/Glide-Host-#{version}-macos-@ARCH@.zip"
-  name "Glide Host"
-  desc "Host for the Glide low-latency remote desktop"
+  url "https://github.com/sudoBrandino/glide/releases/download/v#{version}/Glide-#{version}-macos-@ARCH@.zip"
+  name "Glide"
+  desc "Low-latency remote desktop: control other computers, or let them control this Mac"
   homepage "https://github.com/sudoBrandino/glide"
 
   livecheck do
@@ -24,16 +27,16 @@ cask "glide-host" do
   @ARCH_DEPENDS@
   depends_on macos: :sonoma
 
-  app "Glide Host.app"
-  binary "#{appdir}/Glide Host.app/Contents/Resources/glide-setup"
-  binary "#{appdir}/Glide Host.app/Contents/MacOS/glide-host"
-  binary "#{appdir}/Glide Host.app/Contents/MacOS/glide-viewer"
+  app "Glide.app"
+  binary "#{appdir}/Glide.app/Contents/Resources/glide-setup"
+  binary "#{appdir}/Glide.app/Contents/MacOS/glide-host"
+  binary "#{appdir}/Glide.app/Contents/MacOS/glide-viewer"
 
   # Releases built without the project's Developer ID are signed ad hoc and not notarized, so
   # Gatekeeper refuses to start them while they carry Homebrew's quarantine flag. Harmless for a
   # notarized app.
   postflight_steps do
-    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Glide Host.app"], must_succeed: false
+    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Glide.app"], must_succeed: false
   end
 
   # The current bundle id and the one releases up to 0.4.x used (an upgrade from those moves the
@@ -49,12 +52,14 @@ cask "glide-host" do
   ]
 
   caveats <<~EOS
-    Run this now, and again after every upgrade:
-      glide-setup
-    It starts Glide Host at login and walks you through Screen Recording and
-    Accessibility, the connection and pairing.
+    Glide.app replaces Glide Host.app and Glide Viewer.app. Open Glide to
+    control other computers (`glide-viewer HOST` from a terminal).
 
-    To control a Windows PC from this Mac instead (preview), run glide-host.exe
-    on the PC and `glide-viewer` here. See docs/WINDOWS_HOST.md.
+    To let other computers control this Mac, run this now, and again after
+    every upgrade:
+      glide-setup
+    It turns on "Allow this computer to be controlled", starts Glide at login
+    and walks you through Screen Recording and Accessibility, the connection
+    and pairing.
   EOS
 end

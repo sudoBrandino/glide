@@ -1,11 +1,14 @@
 # Homebrew cask
 
-Testers can install the Mac host with Homebrew:
+Testers can install Glide.app, the one Mac app (docs/design/ONE_APP.md), with Homebrew:
 
 ```sh
 brew install --cask sudobrandino/glide/glide-host
-glide-setup        # start at login, permissions, connection, pairing
+glide-setup        # to let this Mac be controlled: the switch, start at login, permissions, pairing
 ```
+
+The token is still `glide-host`, the host app's cask before 0.8, so `brew upgrade` moves existing
+installs from `Glide Host.app` to `Glide.app`.
 
 The cask lives in a separate tap repository, `sudoBrandino/homebrew-glide`, as
 `Casks/glide-host.rb`. This folder holds its template, `glide-host.rb.in`.
@@ -13,7 +16,7 @@ The cask lives in a separate tap repository, `sudoBrandino/homebrew-glide`, as
 ## How a release reaches the tap
 
 1. `tools/release.sh cask` (run by the release workflow after `sums`) fills the template with the
-   version and the SHA-256 of the host zip, and writes `glide-host.rb`. The workflow attaches it
+   version and the SHA-256 of the Mac zip (`Glide-<ver>-macos-<arch>.zip`), and writes `glide-host.rb`. The workflow attaches it
    to the draft release.
 2. When the release is published, `.github/workflows/homebrew-tap.yml` copies that file into the
    tap. It needs the repository secret `HOMEBREW_TAP_TOKEN`: a fine-grained token with
@@ -40,8 +43,11 @@ cask.
 
 ## What the cask does
 
-- Installs `Glide Host.app` to `/Applications` and links `glide-setup` and `glide-host` into
-  Homebrew's `bin`.
+- Installs `Glide.app` to `/Applications` and links `glide-setup`, `glide-host` and `glide-viewer`
+  into Homebrew's `bin` (the last two are links to the app's one binary, which reads the name it
+  was started under). An upgrade from 0.7 removes `Glide Host.app` (the old version's artifact).
+  If `glide-setup` isn't run again, Glide.app points install.sh's old LaunchAgent at itself the
+  first time it is opened with "Allow this computer to be controlled" on.
 - Removes the quarantine flag (needed for releases built without the project's Developer ID,
   which are self-signed or ad hoc and not notarized; harmless for notarized ones).
 - Leaves the LaunchAgent to `glide-setup`: cask steps run in Homebrew's sandbox (with a

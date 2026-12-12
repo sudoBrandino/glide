@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Managed preferences for Glide (domain dev.brandino.glide, docs/ENTERPRISE.md §11.1): both
-  Glide Host and Glide Viewer read them (CFPreferences sees /Library/Managed Preferences).
+  Managed preferences for Glide (domain dev.brandino.glide, docs/ENTERPRISE.md §11.1): Glide.app
+  (Glide Host.app and Glide Viewer.app up to 0.7) reads them (CFPreferences sees /Library/Managed Preferences).
   TEMPLATE: set CloudURL and EnrollmentToken (tools/fill-mdm-profiles.sh does it with its cloud URL
   and token options, and gives the payloads fresh PayloadUUIDs). Empty values count as unset:
     CloudURL         your Glide Cloud, https only
