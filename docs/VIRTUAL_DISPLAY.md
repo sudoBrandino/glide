@@ -98,8 +98,8 @@ Sleep: a session keeps the displays awake (as before). When idle, the displays s
 | `refreshRate` | unset | Panel refresh rate in Hz (24–240). Unset: the viewer's monitor refresh rate (ClientHello `max_fps`, which the Windows viewer fills from its monitor), else 120 Hz. If macOS refuses the rate, Glide uses 60 Hz. |
 | `width`, `height` | unset | Fixed panel size in pixels instead of the viewer's size. |
 
-Glide's capture rate is still capped by `--fps` / `GLIDE_FPS` (default 60). The panel refresh
-cuts the compositor wait either way; set `GLIDE_FPS=120` (or more) to also send more frames.
+Glide's capture rate is capped by `--fps` / `GLIDE_FPS` (default 120) and by the viewer's
+refresh rate. The panel refresh cuts the compositor wait either way.
 
 HiDPI or 1x follows the **Display Mode** policy (`"display"` in host.json, the menu, or the
 viewer's per-session choice): Crisp gives a 1x panel at the viewer's size, Retina a HiDPI panel

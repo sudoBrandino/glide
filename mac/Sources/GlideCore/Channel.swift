@@ -29,6 +29,14 @@ public final class SecureChannel: @unchecked Sendable {
 
     /// Bytes handed to the network stack but not yet confirmed processed.
     public var bytesInFlight: Int { inFlightLock.lock(); defer { inFlightLock.unlock() }; return inFlight }
+    private var processedTotal = 0
+    /// Every byte the network stack has processed (taken into the socket) so far.
+    public var bytesProcessedTotal: Int { inFlightLock.lock(); defer { inFlightLock.unlock() }; return processedTotal }
+    /// Bytes in the kernel's send buffer the peer hasn't acknowledged yet (TCP metadata; 0 before
+    /// the connection is established). With `bytesInFlight`, the whole outbound backlog.
+    public var socketUnackedBytes: Int {
+        (connection.metadata(definition: NWProtocolTCP.definition) as? NWProtocolTCP.Metadata).map { Int($0.availableSendBuffer) } ?? 0
+    }
 
     /// Monotonic clock for the liveness bookkeeping (uptime, seconds). Injectable for tests.
     public var clock: () -> TimeInterval = { TimeInterval(DispatchTime.now().uptimeNanoseconds) / 1e9 }
@@ -74,6 +82,7 @@ public final class SecureChannel: @unchecked Sendable {
         let now = clock()
         inFlightLock.lock()
         inFlight -= n
+        processedTotal += n
         lastSendProgressAt = max(lastSendProgressAt, now)
         inFlightLock.unlock()
     }

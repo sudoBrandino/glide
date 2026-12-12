@@ -27,6 +27,13 @@ final class Session: @unchecked Sendable {
     private var audioOff = false
     private let cursor = CursorMonitor()
     private var frameId: UInt32 = 0
+    /// Encoded video not yet on the wire (GlideCore VideoSendQueue): frames wait here, unsealed,
+    /// while the link is backed up, so stale ones can still be dropped. Recursive: a channel that
+    /// is already closed completes a send synchronously, inside `drainVideo`.
+    private let videoLock = NSRecursiveLock()
+    private var videoQueue = VideoSendQueue<VideoPipeline.Frame>()
+    /// The socket's share of the backlog (`videoLock`).
+    private var linkBacklog = LinkBacklog()
     private var authed = false
     private var displayAssertion: IOPMAssertionID?
     private var statsTimer: DispatchSourceTimer?
@@ -705,7 +712,13 @@ final class Session: @unchecked Sendable {
         case let .scroll(precise, dx, dy): inputQueue.async { self.injector.scroll(precise: precise, dx: dx, dy: dy) }
         case let .mouseDelta(dx, dy): Power.wakeDisplay(); inputQueue.async { self.injector.mouseDelta(dx: dx, dy: dy) }
         case let .keyExtra(k): Power.wakeDisplay(); inputQueue.async { self.injector.keyExtra(k) }
-        case .requestKeyframe: pipeline?.requestKeyframe()
+        case .requestKeyframe:
+            // A base keyframe still on its way (queued here or being taken by the network stack)
+            // answers this request; the pipeline checks the ones it is encoding.
+            pipeline?.requestKeyframe(alreadyCovered: { [weak self] in
+                guard let self else { return false }
+                return self.videoLock.withLock { self.videoQueue.keyframeUnsent }
+            })
         case let .viewSize(rawW, rawH):
             guard let view = ViewSizeLimits.clamp(Int(rawW), Int(rawH)) else {
                 peerLog("session \(id): ignoring ViewSize \(rawW)x\(rawH)")
@@ -801,13 +814,39 @@ final class Session: @unchecked Sendable {
         let p = VideoPipeline(options: .init(displayID: ActiveDisplay.current(), mode: m, codec: codec, fps: fps, bitrateKbps: settings.bitrateKbps, maxWidth: min(settings.maxWidth, viewerW)))
         pipeline = p
         let maxInFlight = settings.maxInFlightBytes
-        p.canSend = { [weak self] in (self?.channel.bytesInFlight ?? 0) < maxInFlight }
+        videoLock.withLock { videoQueue = VideoSendQueue(maxChannelBytes: maxInFlight) }
+        p.canSend = { [weak self] in
+            guard let self else { return false }
+            // Everything on its way counts: frames waiting here, records the network stack hasn't
+            // taken (`bytesInFlight`), and bytes in the socket the viewer hasn't acknowledged.
+            let inFlight = self.channel.bytesInFlight, processed = self.channel.bytesProcessedTotal
+            let unacked = self.channel.socketUnackedBytes
+            let now = hostTimeMicros()
+            return self.videoLock.withLock {
+                self.linkBacklog.sample(nowUs: now, processedTotal: processed, unacked: unacked)
+                return self.videoQueue.canEncode(nowUs: now, channelBytesInFlight: inFlight)
+                    && !self.linkBacklog.backedUp(pending: unacked + inFlight + self.videoQueue.queuedBytes)
+            }
+        }
+        p.onAdaptiveCap = { [weak self, weak p] cap in
+            guard let self, let p else { return }
+            Task {
+                do { try await p.restart(adaptiveCap: cap) } catch {
+                    log("session \(self.id): restart failed: \(error)")
+                    if !(error is VideoPipeline.Stopped) { await self.captureLoop(p) }
+                }
+            }
+        }
         if caps.contains(.audioPCM) { setUpAudio(p, maxInFlight: maxInFlight) }
         var sentHello = false
         // Weak `p`: the pipeline owns these callbacks (a strong capture would keep every pipeline
         // of the session alive forever).
         p.onConfig = { [weak self, weak p] cfg, sharpCfg in
             guard let self, let p else { return }
+            // A new capture: queued frames belong to the old one (and its config), and the new
+            // one starts with a keyframe. Dropped before the new config goes out.
+            let stale = self.videoLock.withLock { self.videoQueue.dropAll() }
+            if stale > 0 { log("session \(self.id): capture restarted; dropped \(stale) queued video frame(s) instead of sending them") }
             if !sentHello {
                 sentHello = true
                 self.send(.serverHello(version: GlideHandshake.version, hostName: Host.current().localizedName ?? "Mac", config: cfg))
@@ -854,20 +893,9 @@ final class Session: @unchecked Sendable {
         }
         p.onFrame = { [weak self] f in
             guard let self else { return }
-            self.frameId &+= 1
-            let msg = HostMessage.videoFrame(frameId: self.frameId, captureTimeUs: f.captureUs, keyframe: f.keyframe, refresh: f.refresh, sharp: f.sharp, rects: f.rects, data: f.data)
-            guard self.timingEnabled else { self.send(msg); return }
-            // §3.4: once the network stack has taken the whole record, tell the viewer when each
-            // stage of this frame happened on the host.
-            let id = self.frameId
-            let flags: UInt8 = (f.keyframe ? 1 : 0) | (f.refresh ? 2 : 0) | (f.sharp ? 4 : 0) | (f.rects != nil ? 8 : 0)
-            let enqueued = hostTimeMicros()
-            self.channel.send(msg.encoded) { [weak self] err in
-                guard err == nil, let self else { return }
-                let sent = hostTimeMicros(), c = f.captureUs
-                self.send(.frameTiming(FrameTiming(frameId: id, captureUs: c, flags: flags, callback: FrameTiming.delta(f.callbackUs, from: c),
-                                                   submit: FrameTiming.delta(f.submitUs, from: c), encoded: FrameTiming.delta(f.encodedUs, from: c),
-                                                   enqueued: FrameTiming.delta(enqueued, from: c), sent: FrameTiming.delta(sent, from: c))))
+            self.videoLock.withLock {
+                self.videoQueue.push(f, bytes: f.data.count, baseKeyframe: f.keyframe && !f.sharp)
+                self.drainVideo()
             }
         }
         cursor.onShape = { [weak self] shape, isNew in
@@ -878,6 +906,42 @@ final class Session: @unchecked Sendable {
             }
         }
         Task { await self.captureLoop(p) }
+    }
+
+    /// Hands queued video frames to the channel while it keeps up (`VideoSendQueue.next`). Called
+    /// with `videoLock` held, when a frame is queued and when the network stack took one.
+    private func drainVideo() {
+        while let (f, token) = videoQueue.next(nowUs: hostTimeMicros()) {
+            sendVideoFrame(f) { [weak self] in
+                guard let self else { return }
+                self.videoLock.withLock {
+                    self.videoQueue.processed(token)
+                    self.drainVideo()
+                }
+            }
+        }
+    }
+
+    /// With `videoLock` held, so frame ids and wire order follow the queue.
+    private func sendVideoFrame(_ f: VideoPipeline.Frame, processed: @escaping () -> Void) {
+        self.frameId &+= 1
+        let msg = HostMessage.videoFrame(frameId: self.frameId, captureTimeUs: f.captureUs, keyframe: f.keyframe, refresh: f.refresh, sharp: f.sharp, rects: f.rects, data: f.data)
+        // As `send(_:)`: a managed session's permissions decide what the host may send.
+        if let p = permissions, !ManagedPermissions.hostMaySend(msg, p) { processed(); return }
+        guard self.timingEnabled else { self.channel.send(msg.encoded) { _ in processed() }; return }
+        // §3.4: once the network stack has taken the whole record, tell the viewer when each
+        // stage of this frame happened on the host.
+        let id = self.frameId
+        let flags: UInt8 = (f.keyframe ? 1 : 0) | (f.refresh ? 2 : 0) | (f.sharp ? 4 : 0) | (f.rects != nil ? 8 : 0)
+        let enqueued = hostTimeMicros()
+        self.channel.send(msg.encoded) { [weak self] err in
+            processed()
+            guard err == nil, let self else { return }
+            let sent = hostTimeMicros(), c = f.captureUs
+            self.send(.frameTiming(FrameTiming(frameId: id, captureUs: c, flags: flags, callback: FrameTiming.delta(f.callbackUs, from: c),
+                                               submit: FrameTiming.delta(f.submitUs, from: c), encoded: FrameTiming.delta(f.encodedUs, from: c),
+                                               enqueued: FrameTiming.delta(enqueued, from: c), sent: FrameTiming.delta(sent, from: c))))
+        }
     }
 
     /// System audio for viewers that advertise it (§3.2). host.json `audio.enabled: false` or
@@ -967,7 +1031,7 @@ final class Session: @unchecked Sendable {
             guard let p = self.pipeline else { return }
             // Debounce mode-switch churn. The restart re-resolves the display: a selected display that
             // went away falls back to the default, and one that came back is captured again (§3.5).
-            self.scheduleRecapture(p, after: 1.0, why: "display configuration changed")
+            self.scheduleRecapture(p, after: 1.0, why: "display configuration changed", onlyIfTargetChanged: true)
         }
     }
 
@@ -988,7 +1052,11 @@ final class Session: @unchecked Sendable {
     /// `keepEarlier` leaving a pending restart that is due no later alone.
     private var displayRestartDue: DispatchTime?
     private var displayRestartSeq = 0
-    private func scheduleRecapture(_ p: VideoPipeline, after delay: TimeInterval, why: String, keepEarlier: Bool = false) {
+    /// `onlyIfTargetChanged`: skip the re-capture if the running capture still captures what a new
+    /// one would (`CaptureTarget`): a monitor leaving a mirror set, or another display's mode or
+    /// arrangement changing, used to cost a re-capture and a full keyframe each, several in a row
+    /// (`GLIDE_RECAPTURE_ALWAYS=1` restores that).
+    private func scheduleRecapture(_ p: VideoPipeline, after delay: TimeInterval, why: String, keepEarlier: Bool = false, onlyIfTargetChanged: Bool = false) {
         let due = DispatchTime.now() + delay
         if keepEarlier, let pending = displayRestartDue, displayRestart?.isCancelled == false, pending <= due { return }
         displayRestart?.cancel()
@@ -998,6 +1066,11 @@ final class Session: @unchecked Sendable {
             guard let self else { return }
             if self.displayRestartSeq == seq { self.displayRestart = nil; self.displayRestartDue = nil }
             guard !self.ended else { return }
+            if onlyIfTargetChanged, ProcessInfo.processInfo.environment["GLIDE_RECAPTURE_ALWAYS"] != "1",
+               let running = p.runningTarget, !CaptureTarget.recaptureNeeded(running: running, wanted: p.wantedTarget()) {
+                log("session \(self.id): \(why); still capturing \(running) -> no re-capture needed")
+                return
+            }
             log("session \(self.id): \(why) -> re-capturing")
             Task { await p.stop(); await self.captureLoop(p) }
         }
@@ -1130,13 +1203,15 @@ final class Session: @unchecked Sendable {
                 func pct(_ a: [Double], _ p: Int) -> Double? { let v = a.sorted(); return v.isEmpty ? nil : v[min(v.count - 1, v.count * p / 100)] }
                 let capMed = pct(s.captureMs, 50), capP95 = pct(s.captureMs, 95), waitMed = pct(s.waitMs, 50)
                 HostStatus.shared.stats(id: self.id, fps: Double(s.encoded) / 5, mbps: Double(s.bytes) * 8 / 5 / 1e6, encodeMs: med, captureMs: capMed)
+                let (stale, queuedKB) = self.videoLock.withLock { (self.videoQueue.takeDropped(), self.videoQueue.queuedBytes / 1024) }
                 guard logStats else { return }
                 if let capMed, let capP95 {
                     log(String(format: "latency: capture->callback p50 %.1fms p95 %.1fms, callback->encode p50 %.1fms, encode p50 %.1fms p95 %.1fms", capMed, capP95, waitMed ?? 0, med, p95)
                         + (self.viewerLatency.map { "; viewer " + $0.summary } ?? ""))
                 }
-                log(String(format: "stats: sent %.1f fps, %.1f Mbps, encode p50 %.1fms p95 %.1fms, captured %d, keyframes %d, rect frames %d (avg %.1f rects), sharp %d sent/%d dropped (p50 %.1fms), diff p50 %.2fms, identical %d, skipped busy %d / net %d, in-flight %d KB",
-                           Double(s.encoded) / 5, Double(s.bytes) * 8 / 5 / 1e6, med, p95, s.captured, s.keyframes, s.rectFrames, s.rectFrames > 0 ? Double(s.rectCount) / Double(s.rectFrames) : 0, s.sharpSent, s.sharpDropped, sharpMed, diffMed, s.identical, s.skippedBusy, s.skippedNet, self.channel.bytesInFlight / 1024))
+                log(String(format: "stats: sent %.1f fps, %.1f Mbps, encode p50 %.1fms p95 %.1fms, captured %d, keyframes %d, rect frames %d (avg %.1f rects), sharp %d sent/%d dropped (p50 %.1fms), diff p50 %.2fms, identical %d, skipped busy %d / net %d, in-flight %d KB, queued %d KB, stale dropped %d, keyframe requests coalesced %d",
+                           Double(s.encoded) / 5, Double(s.bytes) * 8 / 5 / 1e6, med, p95, s.captured, s.keyframes, s.rectFrames, s.rectFrames > 0 ? Double(s.rectCount) / Double(s.rectFrames) : 0, s.sharpSent, s.sharpDropped, sharpMed, diffMed, s.identical, s.skippedBusy, s.skippedNet, self.channel.bytesInFlight / 1024,
+                           queuedKB, stale + s.discarded, s.keyframeRequestsCoalesced))
             }
         }
         t.resume()

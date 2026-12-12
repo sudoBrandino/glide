@@ -63,11 +63,26 @@ does the following:
 
 ### Scheduling and backpressure
 
-- **Frames in flight:** the host keeps at most one frame in flight in the encoder (`GLIDE_INFLIGHT`
-  overrides this). Two frames in flight measured +10–20 ms of pure queueing.
-- **Network:** `canSend` checks the bytes still queued on the connection (6 MiB budget). When the
-  socket backs up, new captures are skipped instead of queued, so latency stays bounded and the
-  next frame sent is the newest one.
+- **Frames in flight:** the host keeps up to two frames in flight in the encoder
+  (`GLIDE_INFLIGHT` overrides this). VideoToolbox pipelines them, so at 4K a new frame no longer
+  waits for the previous one to finish: capture → encoded p50 went from 31.7 to 23.2 ms and the
+  encoder keeps up with 60 fps ([LATENCY.md](LATENCY.md#capture-size-frames-in-flight-and-frame-rate)).
+  An earlier measurement of +10–20 ms with two in flight was with low-latency rate control,
+  which still behaves that way. After a lost frame, deltas already submitted behind it are
+  dropped until the keyframe it asked for comes out.
+- **Network:** `canSend` holds new encodes while the link is backed up: a video record the
+  network stack hasn't taken for 50 ms, or more bytes on their way (send queue, channel and the
+  socket's unacknowledged bytes) than 100 ms at the link's measured drain rate (at least
+  128 KiB). Skipped captures aren't queued, so latency stays bounded and the next frame sent is
+  the newest one. Encoded frames wait in the session's `VideoSendQueue` until the channel takes
+  them; a base keyframe or a capture restart drops the stale ones still waiting there, and a
+  viewer's keyframe request is ignored while a keyframe is already on its way.
+- **Capture size (fast mode):** when the encoder skips more than 15% of the frames during
+  sustained motion for 2 s, the capture width is capped (2560, then 1920) until the screen has
+  been still for 5 s; if it falls behind again within a minute the cap stays for the session.
+  Sharp and hybrid modes keep the native size. `GLIDE_ADAPTIVE_WIDTH=0` turns it off.
+- **Display changes:** a display reconfiguration re-captures only if the captured display, its
+  mode or the capture size changed (`GLIDE_RECAPTURE_ALWAYS=1` restores the old behavior).
 - **Idle frames:** the host sends nothing while the screen is idle. In fast mode, an idle timer
   re-encodes the last frame a few times as **refresh** frames (flag bit1), so the rate controller
   can spend spare bits sharpening static text. Viewers exclude these frames from latency stats.

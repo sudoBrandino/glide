@@ -171,7 +171,12 @@ slower and produced a softer picture (`glide-host --encode-bench`, [`docs/LATENC
 | Output | Continuous motion (≥ 20 fps) | Isolated frame after idle (≤ 5 fps), e.g. one keystroke |
 |---|---|---|
 | 2560×1440 | ~10.5 ms | ~11 ms with frame-counter PTS (default); ~20 ms with the old wall-clock PTS |
-| 3840×2160 | ~18 ms | not measured |
+| 3840×2160 | ~22 ms | ~24 ms (one change every 100 ms) |
+
+With two frames in flight (the default), capture → encoded at 3840×2160 and
+60 fps is about 24 ms p50 and keeps up with 60 fps of full-screen motion. 1080p and 1440p keep up
+with 120 fps. In fast mode the host captures at 2560 px wide while the encoder can't keep up at
+4K (`glide-host --encode-bench 4 --matrix`, [`docs/LATENCY.md`](docs/LATENCY.md#capture-size-frames-in-flight-and-frame-rate)).
 
 The encoder PTS is now a frame counter at the nominal rate. With wall-clock timestamps,
 VideoToolbox's real-time mode paced itself by the gap since the previous frame, so the first
@@ -192,7 +197,7 @@ measurements, before the PTS change):
 | HEVC 4:2:0, low-latency RC (`GLIDE_LL=1`) | 14.8 / 21.9 ms |
 | H.264 low-latency | 14.5 / 22.0 ms |
 | HEVC 4:4:4 every frame ("sharp" mode) | 27.7 / 42.5 ms |
-| any config, 2 frames in flight | +10–20 ms (queueing) |
+| any config, 2 frames in flight, low-latency RC | +10–20 ms (queueing); with normal RC two in flight is faster (see above) |
 
 **Latency breakdown.** Every frame carries a per-stage breakdown. It shows up in:
 
