@@ -104,7 +104,7 @@ its operator API; later in the admin console).
 
 Settings, pairings, keys and any cloud enrollment (`~/Library/Application Support/Glide` on the
 Mac, `%APPDATA%\Glide` on Windows) and logs (`~/Library/Logs/glide-host.log`,
-`%LOCALAPPDATA%\Glide\viewer.log` and `host.log`, each with a previous `.1` copy). Logs hold connection events, peer names and addresses; Glide never uploads them.
+`%LOCALAPPDATA%\Glide\app.log`, `viewer.log` and `host.log`, each with a previous `.1` copy). Logs hold connection events, peer names and addresses; Glide never uploads them.
 [INSTALL.md](INSTALL.md#6-uninstall) says how to delete all of it.
 
 ## System changes
@@ -113,19 +113,19 @@ Glide changes your system's configuration only as part of something you choose. 
 
 | Change | When | Warning |
 |---|---|---|
-| Starts at login (Mac LaunchAgent or login item; Windows sign-in entry or Startup shortcut) | you choose it in the setup window or run an install script | the setup window's checkbox; macOS shows its background-item notice; `install.ps1` asks |
+| Starts at login (Mac LaunchAgent or login item; Windows sign-in entry **Glide**) | you choose it in the setup window, in Windows' This computer (**Open Glide when I sign in**, and always while **Allow this computer to be controlled** is on), or run an install script | the checkbox, and This computer's note; macOS shows its background-item notice; `install.ps1` asks |
 | Screen Recording and Accessibility permissions (Mac) | the setup window asks | macOS's own permission prompts |
-| Viewer: **Allow in Windows Firewall** adds an inbound TCP rule *Glide Viewer* for `glide-client.exe` on Private and Domain networks (any local port), and removes inbound Block rules for that exe and older *Glide Viewer* rules | you click the button | the Windows administrator (UAC) prompt |
-| Glide Host: **Repair firewall…** adds an inbound rule *Glide Host* for `glide-host.exe` on its TCP port (Private and Domain), and turns off the Block rule Windows created when its "allow access" prompt was dismissed. Public-network rules, UDP, other blocks and policy are left alone | you click the button | a confirmation naming the program and port, then UAC |
-| `install.ps1`: the same allow rules, scoped to Glide's port, plus, if Tailscale is on a Public network, a *(Tailscale)* rule limited to the Tailscale adapter and tailnet addresses. It removes the program's Block rules and its earlier rules of the same name, and inbound rules for a same-named Glide exe in another folder (an older copy, or a second installation) | you answer yes | it asks first, then UAC |
+| Windows, This computer → **Repair**: adds an inbound rule *Glide* for `Glide.exe` on the host's TCP port (7421), and *Glide (reverse connect)* on 7420 while a saved computer uses reverse connect (Private and Domain), turns off the Block rule Windows created when its "allow access" prompt was dismissed, and removes Glide 0.7's rules for `glide-client.exe` and `glide-host.exe` in the same folder. Public-network rules, UDP, other blocks and policy are left alone. (Glide also checks the rules, read-only, when it starts with control allowed and tells you if the Mac can't get in.) | you click the button | a confirmation naming the program and ports, then UAC |
+| `install.ps1`: the same allow rules, scoped to Glide's ports, plus, if Tailscale is on a Public network, a *(Tailscale)* rule limited to the Tailscale adapter and tailnet addresses. It removes the program's Block rules and its earlier rules of the same name, and inbound rules for a same-named Glide exe in another folder (an older copy, or a second installation) | you answer yes | it asks first, then UAC |
 | Removes the "downloaded from the internet" mark from Glide's own files (macOS quarantine flag, Windows Mark of the Web) | `install.sh`, the Homebrew cask and `install.ps1`, as they install | documented in [INSTALL.md](INSTALL.md); no separate prompt |
 | A virtual display and display mode changes (Mac host) | during a session | on by default; the virtual display goes about 10 seconds after the session ends (on a Mac with no monitor it stays, as the only display, and you can choose to keep it always). The monitor's own mode is put back unless you chose to keep it. See [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md) |
 | Keeps the Mac awake while the host runs, and its display on during a session | while the host runs | listed in `pmset -g assertions` |
 
 The MSI, which administrators use to deploy Glide with Intune, ConfigMgr or Group Policy, has no
-dialogs. By default it adds four inbound allow rules on Private and Domain networks: *Glide
-Viewer* for `glide-client.exe` on TCP 7420 and *Glide Host* for `glide-host.exe` on TCP 7421 (one
-rule per network type). `DISABLELANMODE=1` leaves them out, and uninstalling the MSI removes them. Starting at sign-in and managed mode are off unless the administrator sets their
+dialogs. By default it adds inbound allow rules on Private and Domain networks (one rule per
+network type): *Glide* for `Glide.exe` on TCP 7421, and with `REVERSECONNECT=1` (or when it
+upgrades a 0.7 MSI, which always had it) *Glide (reverse connect)* on TCP 7420.
+`DISABLELANMODE=1` leaves them out, and uninstalling the MSI removes them. Starting at sign-in and managed mode are off unless the administrator sets their
 properties ([DEPLOYMENT.md](DEPLOYMENT.md)). The Mac `.pkg` for MDM installs the host's LaunchAgent
 for all users.
 
