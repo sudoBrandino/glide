@@ -1,5 +1,5 @@
-# Code signing for the Mac app bundles, sourced by tools/make-host-app.sh and
-# tools/make-viewer-app.sh (after tools/build-env.sh). Environment:
+# Code signing for Glide.app, sourced by tools/make-host-app.sh
+# (after tools/build-env.sh). Environment:
 #   GLIDE_SIGN_ID            identity name or SHA-1, or "-" for ad hoc (tools/build-env.sh)
 #   GLIDE_HARDENED_RUNTIME=1 hardened runtime + secure timestamp, as notarization requires (needs a
 #                            Developer ID GLIDE_SIGN_ID)

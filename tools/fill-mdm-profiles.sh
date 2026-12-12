@@ -1,10 +1,10 @@
 #!/bin/bash
-# Fills in the MDM profile templates in packaging/mdm/ for a signed Glide Host release, ready to
+# Fills in the MDM profile templates in packaging/mdm/ for a signed Glide release, ready to
 # upload to Jamf, Intune or Kandji (packaging/mdm/README.md).
 #
 #   tools/fill-mdm-profiles.sh [options] GLIDE_HOST [OUTDIR]
 #
-# GLIDE_HOST is "Glide Host.app", the release's Glide-Host-*-macos-*.zip, or its .pkg. OUTDIR
+# GLIDE_HOST is "Glide.app" (or "Glide Host.app" up to 0.7), the release's Glide-*-macos-*.zip, or its .pkg. OUTDIR
 # defaults to dist/mdm. What it does:
 #   - glide-pppc.mobileconfig: the app's real designated requirement (codesign -dr -), which pins
 #     its bundle id and your Developer ID team, in place of the TEAMID placeholder
@@ -60,11 +60,11 @@ case "$input" in
   *.pkg)
     pkgutil --expand-full "$input" "$work/pkg" >/dev/null
     app="$(find "$work/pkg" -path '*/Payload/Applications/*.app' -maxdepth 4 -type d | head -1)" ;;
-  *) die "$input: expected Glide Host.app, a .zip or a .pkg" ;;
+  *) die "$input: expected Glide.app, a .zip or a .pkg" ;;
 esac
 [[ -n "${app:-}" && -d "$app" ]] || die "no app found in $input"
 bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
-[[ "$bundle_id" == *.host ]] || die "$app is $bundle_id, not Glide Host (the PPPC profile is for the host)"
+[[ "$bundle_id" == *.host ]] || die "$app is $bundle_id, not Glide (the PPPC profile is for the app that is controlled)"
 
 # Its signature.
 codesign --verify --strict "$app" || die "$app has a broken signature"

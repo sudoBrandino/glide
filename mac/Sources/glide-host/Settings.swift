@@ -2,10 +2,12 @@ import AppKit
 import GlideCore
 import SwiftUI
 
-/// The Settings window (menu bar → Settings…, ⌘,): everything Glide Host keeps in host.json and
-/// the login item, in one place. Display and virtual-display choices go through their controllers
-/// (they apply at once, like the menu); clipboard, audio and file transfer apply to the next
-/// connection; listening applies after a restart. The setup window stays the first-run checklist.
+/// Glide → Settings… (⌘,): the viewer's preferences (viewer.json) under General, and under This
+/// Computer the switch "Allow this computer to be controlled" (Hosting.swift) with everything about
+/// being controlled: status, paired devices, permissions. The rest of host.json is under Display,
+/// Sharing and Advanced. Display and virtual-display choices go through their controllers (they
+/// apply at once, like the menu); clipboard, audio and file transfer apply to the next connection;
+/// listening applies after a restart. The setup window stays as an optional checklist.
 final class SettingsModel: ObservableObject {
     struct Actions {
         /// Dial this PC now (nil stops dialing). The listener is unaffected.
@@ -19,23 +21,37 @@ final class SettingsModel: ObservableObject {
         /// Tailscale preference changed.
         var tailscaleChanged: (HostConfig) -> Void = { _ in }
         var showSetup: () -> Void = {}
+        /// viewer.json changed (the modifier mapping applies to running sessions at once).
+        var viewerChanged: (ViewerConfig) -> Void = { _ in }
+        /// Sign in to the organization (Glide Cloud) as a viewer.
+        var signIn: () -> Void = {}
     }
 
     enum Tab: String, CaseIterable, Identifiable {
-        case general, connection, display, viewers, sharing, advanced
+        case general, thisComputer = "this-computer", display, sharing, advanced
         var id: String { rawValue }
-        var title: String { rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
+        var title: String { self == .thisComputer ? "This Computer" : rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
         var symbol: String {
             switch self {
             case .general: return "gearshape"
-            case .connection: return "network"
+            case .thisComputer: return "desktopcomputer"
             case .display: return "display"
-            case .viewers: return "person.2"
             case .sharing: return "arrow.left.arrow.right"
             case .advanced: return "slider.horizontal.3"
             }
         }
+
+        /// `--settings-preview --tab NAME`; the tab names of earlier releases still work.
+        static func named(_ s: String) -> Tab? {
+            switch s {
+            case "connection": return .advanced
+            case "viewers", "this", "host": return .thisComputer
+            default: return Tab(rawValue: s)
+            }
+        }
     }
+
+    enum Check: Equatable { case ok, missing, unknown }
 
     let actions: Actions
     @Published var tab: Tab = .general
@@ -55,6 +71,27 @@ final class SettingsModel: ObservableObject {
     @Published var notice: String?
     /// The listen setting was changed: it only applies after a restart.
     @Published private(set) var needsRestart = false
+    /// "Allow this computer to be controlled" and whether it can be changed here.
+    @Published private(set) var allowControl = Hosting.shared.state.on
+    @Published private(set) var allowLocked = Hosting.shared.state.locked
+    @Published private(set) var screen: Check = .unknown
+    /// Screen Recording is granted, but this process started before the grant.
+    @Published private(set) var screenNeedsRestart = false
+    @Published private(set) var accessibility: Check = .unknown
+    @Published private(set) var addresses: [(address: String, interface: String)] = []
+    /// viewer.json (General): nil while it can't be read.
+    @Published private(set) var viewer: ViewerConfig? = ViewerConfig()
+    @Published private(set) var viewerProblem: String?
+    @Published private(set) var viewerManaged = ManagedViewer.shared.isManaged
+    /// This Mac's viewer key (the PC shows it when pairing); nil until known.
+    var viewerFingerprint: String?
+    /// Command-line flags of this run that override viewer.json.
+    var noRemapFlag = false
+    var fullscreenFlag = false
+    /// Granted at launch (CGPreflightScreenCaptureAccess is only right for a fresh process).
+    private let screenAtLaunch = CGPreflightScreenCaptureAccess()
+    private var checkingScreen = false
+    private var ticks = 0
 
     private var timer: Timer?
     private var shownConnect: String??
@@ -88,12 +125,119 @@ final class SettingsModel: ObservableObject {
         let li = Instance.loginItem
         if li != loginItem { loginItem = li }
         status = HostStatus.shared.snapshot
+        let st = Hosting.shared.state
+        if st.on != allowControl { allowControl = st.on }
+        if st.locked != allowLocked { allowLocked = st.locked }
+        if ManagedViewer.shared.isManaged != viewerManaged { viewerManaged = ManagedViewer.shared.isManaged }
+        refreshViewer()
+        refreshPermissions()
         let dm = DisplayModeController.shared
         dm.loadSettings()
         if dm.settings != display { display = dm.settings }
         let vd = VirtualDisplayManager.shared
         vd.loadConfig()
         if vd.config != virtual { virtual = vd.config }
+    }
+
+    /// Screen Recording and Accessibility, for This Computer (only asked for while the switch is
+    /// on). A fresh process sees a new Screen Recording grant; this one only after a relaunch, so a
+    /// child (this app's own binary, so macOS answers for Glide) checks every few seconds.
+    private func refreshPermissions() {
+        let ax: Check = AXIsProcessTrusted() ? .ok : .missing
+        if ax != accessibility { accessibility = ax }
+        let ts = status.managed?.lanAllowed == false ? nil : status.tailscale
+        let a = Tailscale.orderedLocalAddresses(tailscale: ts, lan: Instance.localAddresses(), preferTailscale: config.prefersTailscale)
+        if a.map(\.address) != addresses.map(\.address) { addresses = a }
+        if screenAtLaunch { if screen != .ok { screen = .ok }; return }
+        ticks += 1
+        guard !checkingScreen, screen == .unknown || ticks % 3 == 0, Instance.isAppBundle else {
+            if !Instance.isAppBundle, screen == .unknown { screen = .missing }
+            return
+        }
+        checkingScreen = true
+        DispatchQueue.global().async {
+            let r = Instance.run(Bundle.main.executablePath ?? CommandLine.arguments[0], ["--permission-status"])
+            let granted = r.output.contains("screen-recording=granted")
+            DispatchQueue.main.async {
+                self.checkingScreen = false
+                self.screen = granted ? .ok : .missing
+                self.screenNeedsRestart = granted
+            }
+        }
+    }
+
+    private func refreshViewer() {
+        do {
+            let c = try ViewerStore.load()
+            if c != viewer { viewer = c }
+            if viewerProblem != nil { viewerProblem = nil }
+        } catch {
+            let p = "\(error)"
+            if viewer != nil { viewer = nil }
+            if p != viewerProblem { viewerProblem = p }
+        }
+    }
+
+    // MARK: This Computer
+
+    func setAllowControl(_ on: Bool) {
+        if !on && status.viewer != nil {
+            let a = NSAlert()
+            a.messageText = "Stop allowing this computer to be controlled?"
+            a.informativeText = "The computer connected to this Mac is disconnected. Paired devices stay paired."
+            a.addButton(withTitle: "Turn Off")
+            a.addButton(withTitle: "Cancel")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+        }
+        let problem = Hosting.shared.setAllowed(on, from: "Settings")
+        error = problem
+        notice = problem == nil ? (on ? "Other computers you pair can now control this Mac. Glide starts when you log in."
+                                       : "This Mac can't be controlled now. Paired devices stay paired; turn it on again to let them connect.") : nil
+        refresh()
+    }
+
+    func requestScreen() {
+        // A grant made for an earlier build (signed ad hoc) can look switched on without applying;
+        // clear it so macOS asks again. Nothing is lost: the permission is missing either way.
+        Instance.run("/usr/bin/tccutil", ["reset", "ScreenCapture", Instance.bundleID])
+        if !CGRequestScreenCaptureAccess() {
+            SetupModel.openPrivacy("Privacy_ScreenCapture")
+            PermissionDragHelper.shared.show(permission: "Screen Recording") { [weak self] in self?.screen == .ok }
+        }
+    }
+
+    func requestAccessibility() {
+        Instance.run("/usr/bin/tccutil", ["reset", "Accessibility", Instance.bundleID])
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        SetupModel.openPrivacy("Privacy_Accessibility")
+        PermissionDragHelper.shared.show(permission: "Accessibility") { AXIsProcessTrusted() }
+    }
+
+    // MARK: Viewer preferences (General)
+
+    func setViewer(_ what: String, _ change: @escaping (inout ViewerConfig) -> Void) {
+        var saved: ViewerConfig?
+        let err = ViewerStore.update { c in change(&c); saved = c }
+        if let err {
+            error = "Couldn't save \(what): \(err). Fix viewer.json or move it away (it holds the computers you pinned)."
+        } else if let saved {
+            error = nil
+            viewer = saved
+            actions.viewerChanged(saved)
+        }
+    }
+
+    func copyViewerFingerprint() {
+        guard let f = viewerFingerprint else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(f, forType: .string)
+        notice = "Copied this Mac's viewer key."
+    }
+
+    func revealViewerFile() {
+        let url = ViewerPaths.config
+        if FileManager.default.fileExists(atPath: url.path) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        else { NSWorkspace.shared.open(url.deletingLastPathComponent()) }
     }
 
     /// Read-modify-write of host.json; false (and `error` says why) when the file can't be used.
@@ -114,36 +258,6 @@ final class SettingsModel: ObservableObject {
 
     var startsAtLogin: Bool { loginItem == .on || loginItem == .onViaScript || loginItem == .needsApproval || loginItem == .managed }
 
-    func setStartAtLogin(_ on: Bool) {
-        guard loginItem != .managed else { return }
-        do {
-            if on {
-                try Instance.enableLoginItem()
-                if Instance.loginItem == .needsApproval {
-                    notice = "Allow Glide Host in System Settings → General → Login Items."
-                    SMAppServiceHelper.openLoginItems()
-                } else {
-                    notice = "Glide Host starts when you log in."
-                }
-            } else {
-                if Instance.launchdLabel != nil {
-                    let a = NSAlert()
-                    a.messageText = "Stop starting Glide Host at login?"
-                    a.informativeText = "This copy was started at login, so macOS may quit it now. Open Glide Host from Applications to keep using it until you log out."
-                    a.addButton(withTitle: "Turn Off")
-                    a.addButton(withTitle: "Cancel")
-                    guard a.runModal() == .alertFirstButtonReturn else { return }
-                }
-                try Instance.disableLoginItem()
-                notice = "Glide Host no longer starts at login."
-            }
-            error = nil
-        } catch {
-            self.error = "Couldn't change the login item: \(error.localizedDescription)"
-        }
-        refresh()
-    }
-
     func openLog() { NSWorkspace.shared.open(StatusMenu.logURL()) }
 
     // MARK: Connection
@@ -161,13 +275,13 @@ final class SettingsModel: ObservableObject {
             // Dial the new address now only if Glide would anyway (at launch, or already dialing).
             if c.dialsAtLaunch || actions.isDialing() {
                 actions.setDialTarget(target)
-                notice = "Saved. Glide Host is connecting to \(target)."
+                notice = "Saved. Glide is connecting to \(target)."
             } else {
-                notice = "Saved. Glide Host connects to \(target) when you click Connect Now (or menu bar → Connect to PC)."
+                notice = "Saved. Glide connects to \(target) when you click Connect Now (or menu bar → Connect to PC)."
             }
         } else {
             actions.setDialTarget(nil)
-            notice = "PC address removed. Glide Host only waits for the PC to connect."
+            notice = "PC address removed. Glide only waits for the PC to connect."
         }
     }
 
@@ -178,8 +292,8 @@ final class SettingsModel: ObservableObject {
 
     func setConnectAtLaunch(_ on: Bool) {
         guard save("the connect-at-launch setting", { $0.connectAtLaunch = on ? nil : false }) != nil else { return }
-        notice = on ? "Glide Host connects to the PC whenever it starts."
-            : "Glide Host won't connect to the PC on its own when it starts. Use Connect Now, or menu bar → Connect to PC."
+        notice = on ? "Glide connects to the PC whenever it starts."
+            : "Glide won't connect to the PC on its own when it starts. Use Connect Now, or menu bar → Connect to PC."
     }
 
     func connectNow() {
@@ -190,13 +304,13 @@ final class SettingsModel: ObservableObject {
 
     func stopConnecting() {
         actions.setDialTarget(nil)
-        notice = "Stopped connecting to the PC. Glide Host still waits for the PC to connect" + (config.dialsAtLaunch ? ", and connects out again when it restarts." : ".")
+        notice = "Stopped connecting to the PC. Glide still waits for the PC to connect" + (config.dialsAtLaunch ? ", and connects out again when it restarts." : ".")
     }
 
     func setListen(_ on: Bool) {
         guard save("the listen setting", { $0.listen = on ? nil : false }) != nil else { return }
         needsRestart = true
-        notice = "Takes effect when Glide Host restarts."
+        notice = "Takes effect when Glide restarts."
     }
 
     func setPreferTailscale(_ on: Bool) {
@@ -206,8 +320,8 @@ final class SettingsModel: ObservableObject {
             $0.tailscale = (t.preferTailscale == nil && t.bindOnly == nil) ? nil : t
         }) else { return }
         actions.tailscaleChanged(c)
-        notice = on ? "Glide Host prefers Tailscale addresses when showing addresses and dialing out."
-            : "Glide Host uses configured LAN/DNS addresses directly."
+        notice = on ? "Glide prefers Tailscale addresses when showing addresses and dialing out."
+            : "Glide uses configured LAN/DNS addresses directly."
     }
 
     func setTailscaleBindOnly(_ on: Bool) {
@@ -217,7 +331,7 @@ final class SettingsModel: ObservableObject {
             $0.tailscale = (t.preferTailscale == nil && t.bindOnly == nil) ? nil : t
         }) != nil else { return }
         needsRestart = true
-        notice = "Takes effect when Glide Host restarts."
+        notice = "Takes effect when Glide restarts."
     }
 
     func restart() { Instance.relaunch(reason: "Settings window") }
@@ -324,7 +438,7 @@ final class SettingsModel: ObservableObject {
     func resetSettings() {
         let a = NSAlert()
         a.alertStyle = .warning
-        a.messageText = "Reset Glide Host's settings?"
+        a.messageText = "Reset Glide's settings?"
         a.informativeText = "Every setting goes back to its default: the PC's address is removed and connecting out stops, the display mode is Automatic, the virtual display is on, and clipboard, audio and file transfer are on.\n\nYour paired viewers, this Mac's key and the login item are kept."
         a.addButton(withTitle: "Reset")
         a.addButton(withTitle: "Cancel")
@@ -336,7 +450,7 @@ final class SettingsModel: ObservableObject {
         actions.setDialTarget(nil)
         actions.sharingChanged(c)
         if !wasListening { needsRestart = true }
-        notice = "Settings reset." + (wasListening ? "" : " Listening for the PC starts when Glide Host restarts.")
+        notice = "Settings reset." + (wasListening ? "" : " Listening for the PC starts when Glide restarts.")
         shownConnect = nil
         shownDownloadDir = nil
         refresh()
@@ -351,16 +465,15 @@ struct SettingsView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let p = m.configProblem {
-                Text("Settings can't be saved: \(p). Glide Host won't overwrite it, so your paired viewers are kept. Fix the file, or move it away to start over.")
+                Text("Settings can't be saved: \(p). Glide won't overwrite it, so your paired viewers are kept. Fix the file, or move it away to start over.")
                     .foregroundStyle(.red).font(.callout).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding([.horizontal, .top], 16)
             }
             TabView(selection: $m.tab) {
                 general.tabItem { Label("General", systemImage: SettingsModel.Tab.general.symbol) }.tag(SettingsModel.Tab.general)
-                connection.tabItem { Label("Connection", systemImage: SettingsModel.Tab.connection.symbol) }.tag(SettingsModel.Tab.connection)
+                thisComputer.tabItem { Label("This Computer", systemImage: SettingsModel.Tab.thisComputer.symbol) }.tag(SettingsModel.Tab.thisComputer)
                 displayTab.tabItem { Label("Display", systemImage: SettingsModel.Tab.display.symbol) }.tag(SettingsModel.Tab.display)
-                viewers.tabItem { Label("Viewers", systemImage: SettingsModel.Tab.viewers.symbol) }.tag(SettingsModel.Tab.viewers)
                 sharing.tabItem { Label("Sharing", systemImage: SettingsModel.Tab.sharing.symbol) }.tag(SettingsModel.Tab.sharing)
                 advanced.tabItem { Label("Advanced", systemImage: SettingsModel.Tab.advanced.symbol) }.tag(SettingsModel.Tab.advanced)
             }
@@ -381,7 +494,7 @@ struct SettingsView: View {
                 Text(n).foregroundStyle(.secondary).font(.callout).lineLimit(3)
             }
             Spacer(minLength: 8)
-            if m.needsRestart { Button("Restart Glide Host") { m.restart() } }
+            if m.needsRestart { Button("Restart Glide") { m.restart() } }
         }
         .frame(minHeight: 28)
         .padding(.horizontal, 20).padding(.vertical, 10)
@@ -406,7 +519,7 @@ struct SettingsView: View {
                 if let u = g.cloudURL { LabeledContent("Glide Cloud", value: u) }
                 if let e = g.enrolledAt { LabeledContent("Enrolled", value: SettingsModel.pairedDate(e)) }
                 if g.updateRequired {
-                    Text("This version (\(GlideVersion.version)) is older than your organization's minimum (\(g.minAppVersion ?? "?")). Update Glide Host to accept sessions through Glide Cloud.")
+                    Text("This version (\(GlideVersion.version)) is older than your organization's minimum (\(g.minAppVersion ?? "?")). Update Glide to accept sessions through Glide Cloud.")
                         .foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
                 if !g.lanAllowed { note("LAN connections are \(g.lanOffReason ?? "off"): viewers connect through Glide Cloud only.") }
@@ -420,41 +533,75 @@ struct SettingsView: View {
         }
     }
 
-    private var general: some View {
-        Form {
-            organization
+    /// Glide Cloud as a viewer (ENTERPRISE.md): sign in to connect to the organization's computers.
+    @ViewBuilder private var viewerOrganization: some View {
+        let mv = ManagedViewer.shared
+        if m.viewerManaged {
             Section {
-                if m.loginItem == .managed {
-                    LabeledContent("Start Glide Host at login", value: "Managed by your organization")
-                } else {
-                    toggle("Start Glide Host at login", m.startsAtLogin) { m.setStartAtLogin($0) }
-                        .disabled(m.loginItem == .onViaScript || !Instance.isAppBundle
-                                  || (!m.startsAtLogin && (!Instance.isInApplications || Instance.isTranslocated)))
+                LabeledContent("Status", value: mv.status?.summary ?? "Managed")
+                if let u = mv.user { LabeledContent("Signed in as", value: u.label) } else if mv.isEnrolled { LabeledContent("Signed in as", value: "Not signed in") }
+                if let why = mv.lanBlockedReason { note("LAN connections are \(why).") }
+                if mv.policy.updateRequired { Text("Update required: \(mv.orgName) requires \(mv.policy.minAppVersion ?? "?") or later.").font(.callout).foregroundStyle(.red) }
+                HStack {
+                    Spacer()
+                    if mv.isSignedIn { Button("Sign Out") { mv.signOut(); m.refresh() } }
+                    else { Button("Sign In…") { m.actions.signIn() }.disabled(!mv.isEnrolled) }
                 }
-                switch m.loginItem {
-                case .managed:
-                    note("Your organization's installer starts Glide Host at login for every user of this Mac.")
-                case .needsApproval:
-                    HStack {
-                        note("Waiting for your approval in System Settings → General → Login Items.")
-                        Spacer()
-                        Button("Open Login Items") { SMAppServiceHelper.openLoginItems() }
+            } header: {
+                Text("Your organization")
+            }
+        }
+    }
+
+    private var general: some View {
+        let v = m.viewer
+        return Form {
+            viewerOrganization
+            Section {
+                if let p = m.viewerProblem {
+                    Text("Can't read viewer.json (\(p)). Fix or move the file; these can't be changed until then.")
+                        .foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
+                toggle("Map Mac modifier keys to PC keys", v?.remapModifiers ?? true) { on in m.setViewer("the modifier mapping") { $0.remapModifiers = on } }
+                    .disabled(v == nil)
+                note("Command → Control, Control → Windows, Option → Alt, so ⌘C, ⌘V and ⌘Z do what they do on the Mac. Off: keys are sent as they are (Command → Windows)."
+                     + (m.noRemapFlag ? " This run was started with --no-remap, which turns mapping off until Glide restarts." : ""))
+                toggle("Open sessions in full screen", v?.startFullScreen ?? false) { on in m.setViewer("the full screen setting") { $0.startFullScreen = on } }
+                    .disabled(v == nil)
+                if m.fullscreenFlag { note("This run was started with --fullscreen.") }
+                toggle("Prefer Tailscale when connecting", v?.preferTailscale ?? false) { on in m.setViewer("the Tailscale preference") { $0.preferTailscale = on } }
+                    .disabled(v == nil)
+                note("Resolve Tailscale MagicDNS names and prefer Tailscale addresses, with the LAN as fallback. Key pinning still applies.")
+            } header: {
+                Text("Controlling other computers")
+            }
+            Section {
+                ForEach(ViewerShortcut.allCases, id: \.self) { s in
+                    LabeledContent {
+                        Text(s.help).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                    } label: {
+                        Text(ShortcutBindings.label(s)).font(.system(.body, design: .monospaced))
                     }
-                case .onViaScript:
-                    note("Started at login by the LaunchAgent the install script set up. Turn it off with glide-host --login-item off, or remove Glide with the install script's --uninstall.")
-                case .on:
-                    note("Glide Host also restarts on its own if it quits unexpectedly. Whether it connects out to the PC when it starts is under Connection.")
-                case .off:
-                    note("Off: open Glide Host by hand after you log in, or the PC can't reach this Mac.")
                 }
+            } header: {
+                Text("Session shortcuts")
+            } footer: {
+                note("Control + Option + Shift + key, on this Mac's keys whatever the modifier mapping. They are never sent to the other computer, also in full screen.")
+            }
+            Section {
+                LabeledContent("This Mac's viewer key") {
+                    HStack(spacing: 6) {
+                        Text(m.viewerFingerprint ?? "?").font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                        Button { m.copyViewerFingerprint() } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.borderless).help("Copy")
+                    }
+                }
+                note("The other computer shows this key in its pairing dialog: compare it there. It is kept in viewer-key next to viewer.json, apart from this Mac's key as a host.")
+                LabeledContent("Connections file") { Button("Show viewer.json in Finder") { m.revealViewerFile() } }
             }
             Section {
                 LabeledContent("Version", value: GlideVersion.display)
                 LabeledContent("Log") {
                     Button("Open Log") { m.openLog() }
-                }
-                LabeledContent("Setup checklist") {
-                    Button("Set Up Glide Host…") { m.actions.showSetup() }
                 }
             }
         }
@@ -477,8 +624,7 @@ struct SettingsView: View {
         return parts.joined(separator: " ")
     }
 
-    private var connection: some View {
-        Form {
+    @ViewBuilder private var connectionSections: some View {
             Section {
                 note(connectionStatus)
                 if let g = m.status.managed, !g.lanAllowed {
@@ -495,7 +641,7 @@ struct SettingsView: View {
                     if m.config.connect != nil { Button("Clear") { m.clearConnect() } }
                 }
                 if let p = m.connectProblem { Text(p).font(.callout).foregroundStyle(.red) }
-                toggle("Connect out to the PC automatically when Glide Host starts", m.config.dialsAtLaunch) { m.setConnectAtLaunch($0) }
+                toggle("Connect out to the PC automatically when Glide starts", m.config.dialsAtLaunch) { m.setConnectAtLaunch($0) }
                     .disabled(m.config.connect == nil)
                 HStack {
                     if m.status.dialTarget != nil {
@@ -506,9 +652,9 @@ struct SettingsView: View {
                     Spacer()
                 }
             } header: {
-                Text("Connect out to the PC")
+                Text("Reverse connect: connect out to the PC")
             } footer: {
-                note("Only needed when the network lets this Mac reach the PC but not the other way round. Glide Host retries every few seconds until the PC answers. Turn the automatic connection off if you'd rather connect only when you ask.")
+                note("Only needed when the network lets this Mac reach the PC but not the other way round. Glide retries every few seconds until the PC answers. Turn the automatic connection off if you'd rather connect only when you ask.")
             }
             Section {
                 toggle("Accept connections from the PC", m.config.listen != false || m.config.connect == nil) { m.setListen($0) }
@@ -517,31 +663,14 @@ struct SettingsView: View {
             } header: {
                 Text("Listen")
             } footer: {
-                note("Turning this off needs a PC address above: then nothing on this Mac accepts connections, and only this Mac connects. Takes effect when Glide Host restarts. The port is set with glide-host --port; the viewer must use the same one.")
+                note("Turning this off needs a PC address above: then nothing on this Mac accepts connections, and only this Mac connects. Takes effect when Glide restarts. The port is set with glide-host --port; the viewer must use the same one.")
             }
             if m.status.managed?.lanAllowed != false { tailscaleSection }
-        }
-        .formStyle(.grouped)
     }
 
     /// Hidden while the organization turns LAN mode off: Tailscale connections are LAN ones.
     @ViewBuilder private var tailscaleSection: some View {
             Section {
-                if let ts = m.status.tailscale, ts.isRunning, let addr = ts.selfPreferredAddress {
-                    LabeledContent("This Mac on Tailscale") {
-                        HStack(spacing: 6) {
-                            Text(addr).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                            Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(addr, forType: .string) } label: {
-                                Image(systemName: "doc.on.doc")
-                            }.buttonStyle(.borderless).help("Copy")
-                        }
-                    }
-                    if let v4 = ts.selfNode?.ipv4, v4 != addr {
-                        LabeledContent("Tailscale IP", value: v4)
-                    }
-                } else {
-                    LabeledContent("Status", value: "Not running (using LAN)")
-                }
                 toggle("Prefer Tailscale addresses", m.config.prefersTailscale) { m.setPreferTailscale($0) }
                 toggle("Listen on Tailscale only", m.config.tailscaleBindOnly) { m.setTailscaleBindOnly($0) }
             } header: {
@@ -603,15 +732,103 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
-    // MARK: Viewers
+    // MARK: This Computer
 
-    private var viewers: some View {
+    private var hostingStatus: String {
+        let s = m.status
+        if !m.allowControl { return "Off. Other computers can't connect to this Mac, and Glide doesn't start at login for this." }
+        if let v = s.viewer, let u = v.cloudUser { return "Connected through Glide Cloud: \(u.label)." }
+        if let v = s.viewer { return "\(v.name) is connected (\(v.address))." }
+        if s.paused { return "Paused from the menu bar: not accepting connections." }
+        if let e = s.serverError { return e }
+        if let p = s.listenPort { return "Ready: waiting for a paired computer on port \(p)." }
+        return "Starting…"
+    }
+
+    @ViewBuilder private func permissionRow(_ title: String, _ check: SettingsModel.Check, why: String, restart: Bool = false, _ fix: @escaping () -> Void) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Image(systemName: check == .ok && !restart ? "checkmark.circle.fill" : check == .unknown ? "circle.dotted" : "exclamationmark.circle.fill")
+                .foregroundStyle(check == .ok && !restart ? .green : check == .unknown ? .secondary : .orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                note(restart ? "Allowed. Restart Glide to use it." : check == .ok ? "Allowed." : why)
+            }
+            Spacer()
+            if restart { Button("Restart Glide") { m.restart() } }
+            else if check == .missing { Button("Allow…", action: fix) }
+        }
+    }
+
+    private var thisComputer: some View {
         let s = m.status
         let open = s.pairingUntil.map { $0 > Date() } ?? false
         return Form {
             Section {
+                Toggle("Allow this computer to be controlled", isOn: Binding(get: { m.allowControl }, set: { m.setAllowControl($0) }))
+                    .disabled(m.allowLocked)
+                note(hostingStatus)
+                if m.allowLocked { note("Your organization's installer starts Glide at login for every user of this Mac; this can't be turned off here.") }
+                if m.allowControl {
+                    switch m.loginItem {
+                    case .needsApproval:
+                        HStack {
+                            note("Glide starts at login once you allow it in System Settings → General → Login Items.")
+                            Spacer()
+                            Button("Open Login Items") { SMAppServiceHelper.openLoginItems() }
+                        }
+                    case .off:
+                        if !Instance.isAppBundle || !Instance.isInApplications || Instance.isTranslocated {
+                            note("Move Glide to Applications so it can start at login; until then open it by hand after you log in.")
+                        }
+                    case .onViaScript:
+                        note("Started at login by the LaunchAgent the install script set up.")
+                    case .on, .managed:
+                        EmptyView()
+                    }
+                }
+            } footer: {
+                note("While this is on, Glide keeps running in the menu bar when its windows are closed, starts when you log in, and keeps this Mac awake. Paired devices and settings stay when you turn it off.")
+            }
+            if m.allowControl {
+                Section {
+                    permissionRow("Screen Recording", m.screen, why: "Needed to show this Mac's screen. Switch on Glide in the list that opens.",
+                                  restart: m.screenNeedsRestart) { m.requestScreen() }
+                    permissionRow("Accessibility", m.accessibility, why: "Needed for the other computer's mouse and keyboard. Switch on Glide in the list that opens.") { m.requestAccessibility() }
+                } header: {
+                    Text("Permissions")
+                }
+                Section {
+                    ForEach(m.addresses.prefix(4), id: \.address) { a in
+                        LabeledContent(a.interface.hasPrefix("utun") || a.interface == "tailscale" ? "Tailscale" : "Address (\(a.interface))") {
+                            Text(a.address + (s.listenPort.map { $0 == 7420 ? "" : ":\($0)" } ?? "")).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                        }
+                    }
+                    if m.status.managed?.lanAllowed != false {
+                        if let ts = s.tailscale, ts.isRunning, let addr = ts.selfPreferredAddress {
+                            LabeledContent("This Mac on Tailscale") {
+                                HStack(spacing: 6) {
+                                    Text(addr).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                                    Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(addr, forType: .string) } label: {
+                                        Image(systemName: "doc.on.doc")
+                                    }.buttonStyle(.borderless).help("Copy")
+                                }
+                            }
+                        } else {
+                            LabeledContent("Tailscale", value: "Not running (using LAN)")
+                        }
+                    }
+                    if let g = m.status.managed, !g.lanAllowed {
+                        note("LAN connections are \(g.lanOffReason ?? "off"): other computers connect through Glide Cloud only.")
+                    }
+                } header: {
+                    Text("Address")
+                } footer: {
+                    note("Other computers connect to one of these. Reverse connect (this Mac connecting out) is under Advanced.")
+                }
+            }
+            Section {
                 if s.pairedViewers.isEmpty {
-                    note("No viewer is paired yet. Pair one to let a PC connect.")
+                    note("No device is paired yet.")
                 }
                 ForEach(s.pairedViewers, id: \.key) { v in
                     HStack(alignment: .center) {
@@ -627,27 +844,32 @@ struct SettingsView: View {
                         Button("Unpair…") { m.unpair(v) }
                     }
                 }
-            } header: {
-                Text("Paired viewers")
-            }
-            Section {
                 HStack {
-                    if let who = s.pairingWith {
+                    if !m.allowControl {
+                        note("Turn on “Allow this computer to be controlled” to pair a new device.")
+                    } else if let who = s.pairingWith {
                         note("Pairing with “\(who)”: compare the code on both screens.")
                     } else if open, let until = s.pairingUntil {
                         let left = max(0, Int(until.timeIntervalSinceNow.rounded(.up)))
-                        note(String(format: "Pairing is open for %d:%02d. Connect from the PC; both screens show the same code.", left / 60, left % 60))
+                        note(String(format: "Pairing is open for %d:%02d. Connect from the other computer; both screens show the same code.", left / 60, left % 60))
                     } else if let g = s.managed, !g.pairingAllowed {
-                        note("Pairing is turned off by \(g.orgName ?? "your organization"). Viewers connect through Glide Cloud.")
+                        note("Pairing is turned off by \(g.orgName ?? "your organization"). Others connect through Glide Cloud.")
                     } else {
-                        note("A new viewer proves who it is once, with a code shown on both screens.")
+                        note("A new device proves who it is once, with a code shown on both screens.")
                     }
                     Spacer()
                     if open { Button("Stop Pairing") { m.cancelPairing() } }
-                    else { Button("Pair New Viewer…") { m.pair() }.disabled(s.pairingWith != nil || s.managed?.pairingAllowed == false) }
+                    else { Button("Pair New Viewer…") { m.pair() }.disabled(!m.allowControl || s.pairingWith != nil || s.managed?.pairingAllowed == false) }
                 }
                 LabeledContent("This Mac's key") {
                     Text(s.hostFingerprint ?? "?").font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                }
+            } header: {
+                Text("Paired devices")
+            }
+            Section {
+                LabeledContent("Setup checklist") {
+                    Button("Set Up This Computer…") { m.actions.showSetup() }.disabled(!m.allowControl)
                 }
             }
         }
@@ -697,6 +919,7 @@ struct SettingsView: View {
 
     private var advanced: some View {
         Form {
+            connectionSections
             Section {
                 LabeledContent("Settings file") {
                     HStack {
@@ -716,7 +939,7 @@ struct SettingsView: View {
                 HStack {
                     note("Quit and start again, e.g. after changing Listen.")
                     Spacer()
-                    Button("Restart Glide Host") { m.restart() }
+                    Button("Restart Glide") { m.restart() }
                 }
             }
         }
@@ -735,7 +958,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.model = model
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 560), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         super.init()
-        window.title = "Glide Host Settings"
+        window.title = "Glide Settings"
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentView = NSHostingView(rootView: SettingsView(m: model))
@@ -772,15 +995,18 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 }
 
-/// A menu-bar app becomes a regular app (Dock icon, Cmd-Tab, keyboard focus) while one of its
-/// windows is open, and goes back to the menu bar only when the last one closes.
+/// Glide's windows (Settings, setup) report here. In the app, GlideAppDelegate keeps the Dock icon
+/// while any window is open and decides what happens when the last one closes (AppPresence); the
+/// installer role (no app delegate of that kind) goes back to the menu bar.
 enum AppWindows {
     static func opened() {
+        if let app = GlideAppDelegate.shared { app.windowOpened(); return }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     static func closed(_ closing: NSWindow) {
+        guard GlideAppDelegate.shared == nil else { return }  // it watches every window closing
         let others = [SetupWindowController.shared?.window, SettingsWindowController.shared?.window]
             .compactMap { $0 }.filter { $0 !== closing && $0.isVisible }
         if others.isEmpty { NSApp.setActivationPolicy(.accessory) }

@@ -373,7 +373,7 @@ func runVirtualDisplaySelfTestWorker(viewer: String?, hz: Double?) -> Never {
         for _ in 0..<50 where listed == nil { spin(0.1) }
         say("CHECK \(listed == true ? "ok" : "fail") SCShareableContent lists display \(id)")
     } else {
-        say("INFO skip: Screen Recording is not granted to this binary (run it from the Glide Host.app context to check)")
+        say("INFO skip: Screen Recording is not granted to this binary (run it from the Glide.app context to check)")
     }
 
     say("SECTION mirroring (with a stand-in virtual monitor; no physical display is touched)")

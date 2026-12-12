@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Managed login items for Glide Host (macOS 13+). The Glide Host .pkg installs a LaunchAgent,
+  Managed login items for Glide (macOS 13+). The Glide .pkg installs a LaunchAgent,
   /Library/LaunchAgents/dev.brandino.glide.host.plist; without this profile macOS notifies the
   user about a new background item and lets them switch it off in System Settings → General →
   Login Items. With it, the item is shown as managed and stays on.
@@ -28,7 +28,7 @@
       <array>
         <dict>
           <key>Comment</key>
-          <string>Glide Host LaunchAgent</string>
+          <string>Glide LaunchAgent</string>
           <key>RuleType</key>
           <string>Label</string>
           <key>RuleValue</key>
@@ -36,7 +36,7 @@
         </dict>
         <dict>
           <key>Comment</key>
-          <string>Glide Host app</string>
+          <string>Glide app</string>
           <key>RuleType</key>
           <string>BundleIdentifier</string>
           <key>RuleValue</key>
@@ -46,9 +46,9 @@
     </dict>
   </array>
   <key>PayloadDescription</key>
-  <string>Keeps Glide Host starting at login.</string>
+  <string>Keeps Glide starting at login.</string>
   <key>PayloadDisplayName</key>
-  <string>Glide Host: login item</string>
+  <string>Glide: login item</string>
   <key>PayloadIdentifier</key>
   <string>dev.brandino.glide.loginitems</string>
   <key>PayloadOrganization</key>

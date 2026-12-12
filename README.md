@@ -15,7 +15,8 @@ are native:
   cursor.
 
 **New (preview):** the reverse direction, a Mac controlling a Windows PC: turn on **Allow this
-computer to be controlled** in Glide on the PC and use `glide-viewer` on the Mac. See [`docs/WINDOWS_HOST.md`](docs/WINDOWS_HOST.md).
+computer to be controlled** in Glide on the PC and use the same Glide app on the Mac (or
+`glide-viewer` in Terminal). See [`docs/WINDOWS_HOST.md`](docs/WINDOWS_HOST.md).
 
 ## Why
 
@@ -146,7 +147,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the details.
 | Viewer: borderless fullscreen, auto-reconnect, status overlay, dims last frame on disconnect | done |
 | `ViewSize`: host re-captures to match the viewer's monitor (no resampling at 1:1) | done |
 | Either side connects: both listen and dial once they know the other's address (one-way firewalls), auto-redial | done |
-| Signed `Glide Host.app` + LaunchAgent (stable TCC grants), `host.json` config | done |
+| One signed `Glide.app` (control other computers; allow this Mac to be controlled) + LaunchAgent (stable TCC grants), `host.json` config | done |
 | Power management: no idle sleep while hosting, display kept awake during a session | done |
 | CI: Swift build + selftest, Rust tests, Windows cross-build artifact, vector check | done |
 | Clipboard sync (text + images, both directions) | done |
@@ -212,10 +213,13 @@ A block-code test pattern measures true glass-to-glass latency. See
 
 To install a prebuilt release instead of building from source, download it from the
 [Releases page](https://github.com/sudoBrandino/glide/releases): on the Mac, open the `.dmg`, drag
-Glide Host to Applications and open it; on the PC, run `Glide.exe` from
-`Glide-<version>-windows-x64.zip` (or the MSI). The Mac app has a setup window for the permissions,
-the connection and pairing; on the PC, add the Mac in Glide's computer list and click Connect. No
-Terminal needed. Terminal installers exist too:
+Glide to Applications and open it; on the PC, run `Glide.exe` from
+`Glide-<version>-windows-x64.zip` (or the MSI). On the Mac, Glide opens to your list of computers;
+to let other computers control this Mac, turn on **Settings → This Computer → Allow this computer
+to be controlled** (it is off on a new install), which asks for the permissions and shows pairing.
+On the PC, add the Mac in Glide's computer list and click Connect. No Terminal needed.
+Upgrading from 0.7 or earlier replaces `Glide Host.app` (and retires `Glide Viewer.app`) with
+`Glide.app`, and keeps this Mac controllable if it was. Terminal installers exist too:
 
 ```sh
 # Mac (Terminal); or: brew install --cask sudobrandino/glide/glide-host && glide-setup
@@ -230,8 +234,8 @@ irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex
 [`docs/INSTALL.md`](docs/INSTALL.md) has the details, and the same steps by hand.
 
 To [control the PC from the Mac](docs/WINDOWS_HOST.md#set-up-both-directions), turn on **Allow
-this computer to be controlled** in Glide’s **This computer** on the PC (off by default) and choose
-**Control a Windows PC…** in the Mac host’s menu bar. Pair each direction separately.
+this computer to be controlled** in Glide’s **This computer** on the PC (off by default) and add
+the PC in Glide’s computer list on the Mac. Pair each direction separately.
 
 ### Requirements
 
@@ -246,7 +250,7 @@ this computer to be controlled** in Glide’s **This computer** on the PC (off b
 ### Host (Mac)
 
 ```sh
-# Build, sign and install "Glide Host.app" + a per-user LaunchAgent (starts at login, restarts on exit)
+# Build, sign and install "Glide.app" + a per-user LaunchAgent (starts at login, restarts on exit)
 tools/make-host-app.sh && tools/install-host.sh
 ```
 
@@ -259,15 +263,16 @@ tools/make-host-app.sh && tools/install-host.sh
 - `install-host.sh` runs the installer (`install.sh`) unattended on the app you built.
   `--no-start` installs without starting the app; `--uninstall` removes the app and the agent but
   keeps the config. For the guided setup (permissions, connection, pairing), run
-  `./install.sh --app "dist/Glide Host.app"`.
+  `./install.sh --app dist/Glide.app`. The installer turns on *Allow this computer to be
+  controlled*.
 - The host rotates `~/Library/Logs/glide-host.log` at 10 MiB and keeps one archive (`.log.1`).
   If you set a custom launchd `StandardErrorPath`, manage rotation for that file separately.
 
 **Permissions.** The host needs **Screen Recording** to capture and **Accessibility** to inject
-input. Grant both to *Glide Host*, not to Terminal:
+input. Grant both to *Glide*, not to Terminal:
 
 ```sh
-~/Applications/Glide\ Host.app/Contents/MacOS/glide-host --request-permissions
+~/Applications/Glide.app/Contents/MacOS/glide-host --request-permissions
 ```
 
 This prompts for both permissions and waits until they are granted. A new Screen Recording grant
@@ -308,7 +313,9 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
 - `--connect HOST[:PORT]`
 - `--no-listen`: don't listen (only with `--connect`); `--set-listen on|off` saves it as `listen`
 - `--tailscale-only`: listen only on this Mac's Tailscale addresses; `--no-tailscale` ignores Tailscale
-- `--login-item on|off|unregister|status`: start the app at login, like the setup window's button
+- `--allow-control on|off|status`: the *Allow this computer to be controlled* switch (tells a
+  running Glide, or saves `allowControl` in `host.json`)
+- `--login-item on|off|unregister|status`: start the app at login (the switch does this itself)
 - `--fps N` (default 60)
 - `--bitrate-kbps N` (0 means automatic)
 - `--max-width PX` (default 3840)
@@ -375,21 +382,24 @@ hooks.
 
 ## Host menu bar and display mode
 
-`Glide Host.app` (built by `tools/make-host-app.sh`, installed as a LaunchAgent by
-`tools/install-host.sh`) shows a menu-bar item: state icon (waiting / dialing / connected / paused /
+`Glide.app` (built by `tools/make-host-app.sh`, installed as a LaunchAgent by
+`tools/install-host.sh`) shows a menu-bar item while *Allow this computer to be controlled* is on: state icon (waiting / dialing / connected / paused /
 problem), viewer name + IP, stream mode, resolution, fps / Mbps / encode ms, and actions (Disconnect,
 Pause, Connect to PC / Stop Connecting to PC, Send Files to Viewer…, Recent Transfers, Pair New Viewer…, Paired Viewers ▸ name ▸ Remove…,
-Display Mode, Virtual Display, Settings… (⌘,), Open Log, Restart, Quit Until Next Login — plain Quit would just be relaunched by the
-agent's KeepAlive). The last security event ("Rejected unknown viewer …", "Paired …") is shown as an
+Display Mode, Virtual Display, Open Glide, Settings… (⌘,), Open Log, Allow This Computer to Be Controlled (unchecking it
+turns hosting off), Restart, Quit Glide, which asks first and stops the agent until the next login).
+With the switch on and no window open, Glide runs in the menu bar only; opening a window brings back
+its Dock icon. The last security event ("Rejected unknown viewer …", "Paired …") is shown as an
 info row.
 
-**Settings…** (⌘,, also in the setup window) opens a Settings window with everything the host
-keeps: start at login and the log (General); the PC's address, whether to connect out to it
-automatically at startup, Connect Now / Stop Connecting, and listening (Connection); display mode
-and virtual display (Display); paired viewers with their key and pairing date, Unpair and Pair New
-Viewer (Viewers); clipboard, audio and file transfer with the received-files folder (Sharing); and
-the config folder and Reset Settings, which keeps paired viewers, this Mac's key and the login item
-(Advanced). `glide-host --settings-preview OUT.png --tab NAME` renders a tab without a server.
+**Settings…** (⌘,) opens one Settings window for both roles: the viewer's organization sign-in,
+key remapping, full screen, Tailscale preference, session shortcuts and the log (General); *Allow
+this computer to be controlled*, its status, permissions, addresses, Tailscale, paired viewers with
+Pair New Viewer… and the setup checklist (This Computer); display mode and virtual display
+(Display); clipboard, audio and file transfer with the received-files folder (Sharing); and the
+PC's address for reverse connect, listening, Tailscale-only, the config folder and Reset Settings,
+which keeps paired viewers, this Mac's key and the switch (Advanced).
+`glide-host --settings-preview OUT.png --tab NAME` renders a tab without a server.
 
 ## File transfer
 
@@ -398,7 +408,7 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
 - **PC → Mac:** drag files or folders from Explorer onto the Glide window, or use the Glide menu's
   *Send files to the Mac…* / *Send folder to the Mac…* (multi-select pickers). They land in
   `~/Downloads/Glide/` on the Mac, which posts a notification ("Received 3 files", click to show
-  in Finder; the first time macOS asks to allow Glide Host's notifications) and lists them under
+  in Finder; the first time macOS asks to allow Glide's notifications) and lists them under
   the menu bar's *Recent Transfers*.
 - **Mac → PC:** menu bar → *Send Files to Viewer…* (files and folders, multi-select), or copy
   files in Finder (Cmd+C) and press **Ctrl+Alt+Shift+V** in the viewer (Glide menu: *Receive files

@@ -3,14 +3,17 @@ import Foundation
 import GlideCore
 import ServiceManagement
 
-/// One Glide Host per user, whichever way it was started (Finder/Launch Services, the login item,
-/// the install script's LaunchAgent), plus the pieces the setup window needs to install, start at
-/// login and relaunch without Terminal.
+/// One Glide per user, whichever way it was started (Finder/Launch Services, the login item, the
+/// install script's LaunchAgent, `glide-viewer HOST`), plus the pieces the setup window needs to
+/// install, start at login and relaunch without Terminal.
 ///
-/// Rules when a host is already running (it answers on the control socket):
+/// Rules when Glide is already running (it answers on the control socket):
 /// - Started by launchd (login item / LaunchAgent) and the running one wasn't: ask it to hand off
-///   (it quits), then take over. A launchd job must win, or KeepAlive would relaunch it forever.
-/// - Opened by hand, same app and version: bring up the running host's setup window and quit.
+///   (it quits, and the new one shows the main window if it had windows open), then take over. A
+///   launchd job must win, or KeepAlive would relaunch it forever. A copy with viewer sessions
+///   open refuses (quitting would end them): the launchd copy waits and exits, and tries again.
+/// - Opened by hand, same app and version: bring up the running app's main window (or hand it the
+///   connection asked for: `glide-viewer HOST`) and quit.
 /// - Opened by hand, another version or location (a new download): run as the installer only
 ///   (no server), so the setup window can replace the running copy. When this copy already sits
 ///   where the running host's app is (dragged over it in Applications), installing restarts into
@@ -19,7 +22,7 @@ import ServiceManagement
 enum Instance {
     enum Role: Equatable {
         case primary
-        /// Another host is running and will show its window; quit.
+        /// Another copy of Glide is running and will show its window; quit.
         case defer_
         /// Replace the running host (`version` at `path`, nil when it's too old to say).
         case installer(version: String?, path: String?)
@@ -44,6 +47,9 @@ enum Instance {
         return (true, HostInstance.parse(reply))
     }
 
+    /// A launchd copy that took over from one with windows open shows the main window.
+    private(set) static var showWindowAfterHandoff = false
+
     static func resolveRole() -> Role {
         let (answered, theirs) = queryRunning()
         switch HostInstance.decide(launchd: launchdLabel != nil, answered: answered, running: theirs,
@@ -52,12 +58,15 @@ enum Instance {
             return .primary
         case .askHandoff:
             log("instance: a host opened by hand is running (\(theirs?.path ?? "?")); asking it to hand over")
-            if send("handoff") == "ok handoff", waitUntilGone(seconds: 8) { return .primary }
+            if let r = send("handoff"), r.hasPrefix("ok handoff"), waitUntilGone(seconds: 8) {
+                showWindowAfterHandoff = r == "ok handoff show"
+                return .primary
+            }
             fallthrough
         case .waitThenExit:
             // Another launchd job (an old LaunchAgent under another label) or an old host: wait
             // a while before exiting, so KeepAlive doesn't relaunch us every few seconds.
-            log("instance: another Glide Host is running (\(theirs?.path ?? "an older version")); exiting in 60 s")
+            log("instance: another Glide is running (\(theirs?.path ?? "an older version")); exiting in 60 s")
             Thread.sleep(forTimeInterval: 60)
             exit(0)
         case .showRunning:
@@ -65,6 +74,24 @@ enum Instance {
         case .installer:
             return .installer(version: theirs?.version, path: theirs?.path)
         }
+    }
+
+    /// `glide-viewer` with no Glide running (main.swift): start Glide.app through Launch Services,
+    /// so it runs as Glide and not as part of the terminal, with the connection asked for
+    /// (`--open-viewer`). The GLIDE_* variables (config folder, control socket) go along. False if
+    /// `open` failed.
+    static func openApp(viewer options: ViewerOptions) -> Bool {
+        var a = ["-n", "-a", bundlePath]
+        for (k, v) in ProcessInfo.processInfo.environment.sorted(by: { $0.key < $1.key }) where k.hasPrefix("GLIDE_") {
+            a += ["--env", "\(k)=\(v)"]
+        }
+        if options != ViewerOptions(), let line = options.command {
+            a += ["--args", "--open-viewer", String(line.dropFirst("open-viewer ".count))]
+        }
+        log("instance: Glide isn't running; opening \(bundlePath)\(options.target.map { " to connect to \($0)" } ?? "")")
+        let r = run("/usr/bin/open", a)
+        if r.status != 0 { log("instance: open failed (\(r.status)): \(r.output.trimmingCharacters(in: .whitespacesAndNewlines))") }
+        return r.status == 0
     }
 
     /// One command to the running host; its first reply line.
@@ -87,7 +114,13 @@ enum Instance {
         return (try? ControlClient(path: PairingController.socketPath)) == nil
     }
 
-    /// The primary host's answers (PairingController.instanceCommand).
+    /// Some Glide window is open / a viewer session runs (main thread writes, the control socket
+    /// reads: `handoff`).
+    static let windowsOpen = AtomicBool()
+    static let viewerSessionsOpen = AtomicBool()
+
+    /// The primary copy's answers (PairingController.instanceCommand). `showSetup`: the main
+    /// window (`show-setup` is what earlier releases send).
     static func handle(_ line: String, showSetup: @escaping () -> Void, quit: @escaping (String) -> Void) -> String? {
         switch line {
         case "instance":
@@ -99,11 +132,14 @@ enum Instance {
             guard launchdLabel == nil else { return "error this host is the login item" }
             // Halfway through installing (moving itself), quitting could leave no host at all.
             guard !installing.isSet else { return "error installing" }
+            // Quitting would end the viewer sessions: the login item waits instead (and retries).
+            guard !viewerSessionsOpen.isSet else { return "error busy" }
+            let show = windowsOpen.isSet
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                 guard !installing.isSet else { log("instance: handoff ignored while installing"); return }
                 quit("handoff to the login item")
             }
-            return "ok handoff"
+            return show ? "ok handoff show" : "ok handoff"
         case "quit":
             guard !installing.isSet else { return "error installing" }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
@@ -175,7 +211,7 @@ enum Instance {
         case needsApproval
         case off
         /// An organization's installer put a system-wide LaunchAgent in /Library/LaunchAgents
-        /// (same label): it starts Glide Host at login for every user, and the app must not
+        /// (same label): it starts Glide at login for every user, and the app must not
         /// register its own login item next to it.
         case managed
     }
@@ -190,7 +226,7 @@ enum Instance {
     static var hasSystemAgent: Bool { FileManager.default.fileExists(atPath: systemAgentURL.path) }
 
     struct ManagedLoginItem: LocalizedError {
-        var errorDescription: String? { "Glide Host is started at login by your organization (\(Instance.systemAgentURL.path)); its login item can't be changed here." }
+        var errorDescription: String? { "Glide is started at login by your organization (\(Instance.systemAgentURL.path)); its login item can't be changed here." }
     }
 
     static var loginService: SMAppService { SMAppService.agent(plistName: "\(bundleID).plist") }
@@ -235,12 +271,12 @@ enum Instance {
         guard !hasSystemAgent else { throw ManagedLoginItem() }
         // Two jobs with one label: launchd loads one of them, and which is undefined.
         guard !hasScriptAgent else {
-            throw LoginItemRefused(errorDescription: "Glide Host already starts at login through the install script's LaunchAgent (\(scriptAgentURL.path)).")
+            throw LoginItemRefused(errorDescription: "Glide already starts at login through the install script's LaunchAgent (\(scriptAgentURL.path)).")
         }
         // Registered from Downloads or a translocated copy, the login item would point at a copy
         // that moves or disappears.
         if isAppBundle, !isInApplications || isTranslocated {
-            throw LoginItemRefused(errorDescription: "Move Glide Host to Applications first, so it can start at login.")
+            throw LoginItemRefused(errorDescription: "Move Glide to Applications first, so it can start at login.")
         }
         try loginService.register()
         log("login item: registered (\(loginService.status.rawValue))")
@@ -318,6 +354,22 @@ enum Instance {
         }
     }
 
+    /// install.sh's LaunchAgent still starts `Glide Host.app`, which is gone: an upgrade that
+    /// replaced it without install.sh (Homebrew, the .dmg dragged over it). Point it at this app and
+    /// start it (it takes over from this copy), so Glide keeps starting at login. Only for a copy in
+    /// Applications, and never while the old app is still there.
+    static func retargetStaleScriptAgent() {
+        guard launchdLabel == nil, isAppBundle, isInApplications, !isTranslocated, !hasSystemAgent, hasScriptAgent,
+              let a = scriptAgents().first(where: { $0.label == bundleID && HostInstance.samePath($0.url.path, scriptAgentURL.path) }),
+              let program = a.program, !GlideAppBundle.startsApp(program: program, app: bundlePath),
+              let old = GlideAppBundle.appPath(ofProgram: program),
+              (old as NSString).lastPathComponent == GlideAppBundle.legacyHostFileName,
+              !FileManager.default.fileExists(atPath: old) else { return }
+        log("login item: the LaunchAgent starts \(old), which is gone; it starts \(bundlePath) now")
+        if isLoaded(bundleID) { _ = bootout(a) }
+        if let moved = retargetAgent(a, to: URL(fileURLWithPath: bundlePath)) { bootstrap(moved) }
+    }
+
     // MARK: Install / replace
 
     /// In /Applications or ~/Applications, or a folder inside one (/Applications/Utilities).
@@ -328,16 +380,17 @@ enum Instance {
     /// Launch Services runs quarantined downloads from a random read-only copy.
     static var isTranslocated: Bool { bundlePath.contains("/AppTranslocation/") }
 
-    /// Where Install copies the app: over the running host's copy when it's in an Applications
-    /// folder, else /Applications (if writable), else ~/Applications.
+    /// Where Install copies the app: Glide.app in the running copy's Applications folder (over
+    /// it, or next to the `Glide Host.app` it replaces), else /Applications (if writable), else
+    /// ~/Applications.
     static func installDestination(existing: String?) -> URL {
         let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
         if let e = existing, e.hasSuffix(".app"),
            ["/Applications", home.path].contains((e as NSString).deletingLastPathComponent) {
-            return URL(fileURLWithPath: e)
+            return URL(fileURLWithPath: GlideAppBundle.upgradedPath(existing: e))
         }
-        if FileManager.default.isWritableFile(atPath: "/Applications") { return URL(fileURLWithPath: "/Applications/Glide Host.app") }
-        return home.appendingPathComponent("Glide Host.app")
+        if FileManager.default.isWritableFile(atPath: "/Applications") { return URL(fileURLWithPath: "/Applications/\(GlideAppBundle.fileName)") }
+        return home.appendingPathComponent(GlideAppBundle.fileName)
     }
 
     /// True when Install would put this app where it already is: it was dragged over the running
@@ -367,7 +420,16 @@ enum Instance {
         log("install: \(bundlePath) → \(dest.path) (\(plan))")
         let agents = scriptAgents()
         var keep = agents.filter { HostInstance.keepsAgent(label: $0.label, program: $0.program, bundleID: bundleID, installedApp: dest.path) }
-        let stale = agents.filter { a in !keep.contains(a) }
+        // The running copy is `Glide Host.app` (an earlier release) and this one installs as
+        // `Glide.app` next to it: the old app goes to the Trash once this one is in place, and
+        // install.sh's LaunchAgent that started it starts Glide.app instead.
+        let oldApp = runningPath.flatMap { p -> String? in
+            HostInstance.samePath(p, dest.path) || HostInstance.samePath(p, bundlePath) ? nil : p
+        }
+        let retarget = oldApp.map { o in
+            agents.filter { HostInstance.retargetsAgent(label: $0.label, program: $0.program, bundleID: bundleID, oldApp: o, installedApp: dest.path) }
+        } ?? []
+        let stale = agents.filter { a in !keep.contains(a) && !retarget.contains(a) }
         // install.sh's LaunchAgent of an earlier release (older bundle id) that starts the
         // installed copy: moved to this app's label once the old one is removed, so the host still
         // starts at login after the bundle id changed.
@@ -382,24 +444,36 @@ enum Instance {
 
         case .restartInPlace:
             // LaunchAgents that start another copy would bring an old host back: stop them first.
-            let stopped = stale.filter(notMine).filter { bootout($0) }
+            let stopped = (stale + retarget).filter(notMine).filter { bootout($0) }
             stopLegacyLoginItems()
+            // The old app's own login item restarts the old app: stop it too (this copy registers
+            // its own once it runs).
+            if oldApp != nil, isLoaded(bundleID) { run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(bundleID)"]) }
             let launchdStartsIt = isLoaded(bundleID)
             log("install: in place; asking the running host to quit (\(launchdStartsIt ? "launchd restarts this version" : "then opening this copy"))")
             send("quit")
             var outcome = waitForTakeover(installed: dest, launchdStartsIt: launchdStartsIt)
             if outcome == .oldStillRunning {
                 stopped.forEach { bootstrap($0) }
-                return "The running Glide Host didn't quit. Quit it from its menu (or log out and back in), then open this copy again."
+                return "The running Glide didn't quit. Quit it from its menu (or log out and back in), then open this copy again."
             }
             removeAgents(stale)
-            if outcome == .openNew, let legacy, let moved = migrateLegacyAgent(legacy, plist: legacyPlist), bootstrap(moved) {
+            let moved = retarget.compactMap { retargetAgent($0, to: dest) }
+            if let oldApp { trashLegacyApp(oldApp) }
+            if outcome == .openNew, !moved.isEmpty, !moved.filter({ bootstrap($0) }).isEmpty {
+                outcome = waitForTakeover(installed: dest, launchdStartsIt: true, oldHostGone: true)
+            } else if outcome == .openNew, let legacy, let moved = migrateLegacyAgent(legacy, plist: legacyPlist), bootstrap(moved) {
                 outcome = waitForTakeover(installed: dest, launchdStartsIt: true, oldHostGone: true)
             }
             finishInstall(dest, outcome, isHost: false)
 
         case .copy:
             let fm = FileManager.default
+            // "Glide.app" is a common name: only Glide itself is ever replaced there.
+            if ConfigFile.entryExists(dest), !GlideAppBundle.mayReplace(existingBundleID: bundleID(at: dest), bundleID: bundleID) {
+                log("install: \(dest.path) is another app (\(bundleID(at: dest) ?? "no bundle id")); not replacing it")
+                return "There is already an app called \(dest.lastPathComponent) in \(dest.deletingLastPathComponent().path) that isn't Glide. Rename or move it, then install again."
+            }
             // Copy first, next to the destination and while the old host still runs: a copy that
             // fails, or an installer that is quit meanwhile, leaves the installed app and its
             // host as they were. Swapping it in later is a rename.
@@ -411,7 +485,7 @@ enum Instance {
             } catch {
                 try? fm.removeItem(at: stage)
                 log("install: copy failed (\(error.localizedDescription)); nothing changed")
-                return "Couldn't copy Glide Host to \(dest.deletingLastPathComponent().path): \(error.localizedDescription)"
+                return "Couldn't copy Glide to \(dest.deletingLastPathComponent().path): \(error.localizedDescription)"
             }
             // Signed ad hoc and not notarized: Gatekeeper would block the copy while it's quarantined.
             run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", stage.path])
@@ -428,7 +502,7 @@ enum Instance {
                     // Still running: leave it be, and its LaunchAgents as they were.
                     stopped.forEach { bootstrap($0) }
                     try? fm.removeItem(at: stage)
-                    return "The running Glide Host didn't quit. Quit it from its menu, then try again."
+                    return "The running Glide didn't quit. Quit it from its menu, then try again."
                 }
             } else {
                 stopped = agents.filter(notMine).filter { bootout($0) }
@@ -444,10 +518,13 @@ enum Instance {
                 stopped.forEach { bootstrap($0) }
                 if stopRunning { reopen(runningPath ?? (existed ? dest.path : nil), if: stopped.isEmpty) }
                 log("install: moving the copy into place failed (\(reason)); previous state restored")
-                return "Couldn't put Glide Host in \(dest.deletingLastPathComponent().path): \(reason)"
+                return "Couldn't put Glide in \(dest.deletingLastPathComponent().path): \(reason)"
             }
             if existed { trashReplaced(stage, name: dest.lastPathComponent) }
             removeAgents(stale.filter(notMine))
+            keep += retarget.compactMap { retargetAgent($0, to: dest) }
+            // Stopped above (stopOtherHost): nothing runs from it any more.
+            if stopRunning, let oldApp { trashLegacyApp(oldApp) }
             if let legacy, let moved = migrateLegacyAgent(legacy, plist: legacyPlist) { keep.append(moved) }
             // This process is the running host moving itself: run the exit steps (control socket
             // removed, displays back) before the kept LaunchAgent starts the new copy, so its
@@ -462,7 +539,7 @@ enum Instance {
             }
             let outcome = waitForTakeover(installed: dest, launchdStartsIt: launchdStartsIt, oldHostGone: true)
             if outcome == .oldStillRunning {
-                return "Glide Host \(GlideVersion.display) is installed in \(dest.deletingLastPathComponent().path), but another Glide Host keeps running. Quit it from its menu, then open the new copy."
+                return "Glide \(GlideVersion.display) is installed in \(dest.deletingLastPathComponent().path), but another copy keeps running. Quit it from its menu, then open the new copy."
             }
             finishInstall(dest, outcome, isHost: false)
         }
@@ -483,6 +560,60 @@ enum Instance {
             log("install: deleted the previous copy (Trash: \(error.localizedDescription))")
         }
         try? fm.removeItem(at: holder)
+    }
+
+    /// The bundle id in `app`'s Info.plist, read afresh (Bundle(url:) caches per path).
+    static func bundleID(at app: URL) -> String? {
+        (NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist")) as? [String: Any])?["CFBundleIdentifier"] as? String
+    }
+
+    /// `Glide Host.app` (an earlier release, replaced by Glide.app) to the Trash; only an app of
+    /// that name with this app's bundle id, so nothing else is ever moved. Its own login item
+    /// (Start at Login, SMAppService) is unregistered first, by the old app itself as install.sh
+    /// does: left registered, it would point at the trashed app, and macOS could report it as
+    /// Glide.app's (same bundle id and plist name), so Glide.app would never register its own.
+    /// Not when install.sh's LaunchAgent starts Glide (same label): install.sh removed the login
+    /// item when it wrote that agent, and macOS can count the agent as the login item.
+    private static func trashLegacyApp(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        guard url.lastPathComponent == GlideAppBundle.legacyHostFileName,
+              bundleID(at: url) == bundleID else { return }
+        let oldBinary = url.appendingPathComponent("Contents/MacOS/\(GlideAppBundle.hostCommand)").path
+        if !hasScriptAgent, !hasSystemAgent, FileManager.default.isExecutableFile(atPath: oldBinary) {
+            let r = run(oldBinary, ["--login-item", "unregister"])
+            log("install: \(r.status == 0 ? "unregistered" : "couldn't unregister") the login item of \(path)"
+                + (r.status == 0 ? "" : ": \(r.output.split(separator: "\n").first.map(String.init) ?? "no details")"))
+        }
+        do { try FileManager.default.trashItem(at: url, resultingItemURL: nil); log("install: moved \(path) to the Trash (Glide.app replaces it)") } catch {
+            log("install: couldn't move \(path) to the Trash: \(error.localizedDescription)")
+        }
+    }
+
+    /// install.sh's LaunchAgent that started `Glide Host.app` (already stopped): rewritten to start
+    /// `dest` (Contents/MacOS/Glide), keeping its label and other keys. The agent, or nil.
+    private static func retargetAgent(_ a: ScriptAgent, to dest: URL) -> ScriptAgent? {
+        guard let data = try? Data(contentsOf: a.url),
+              var plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            log("install: couldn't read \(a.url.path); not moving it to \(dest.path)")
+            return nil
+        }
+        let program = dest.appendingPathComponent("Contents/MacOS/\(GlideAppBundle.executable)").path
+        if var args = plist["ProgramArguments"] as? [String], !args.isEmpty { args[0] = program; plist["ProgramArguments"] = args }
+        if plist["Program"] != nil { plist["Program"] = program }
+        // install.sh's KeepAlive PathState names the binary too (launchd runs it while it exists).
+        if var keepAlive = plist["KeepAlive"] as? [String: Any], let state = keepAlive["PathState"] as? [String: Any], let old = a.program {
+            keepAlive["PathState"] = Dictionary(uniqueKeysWithValues: state.map { ($0.key == old ? program : $0.key, $0.value) })
+            plist["KeepAlive"] = keepAlive
+        }
+        do {
+            let out = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try out.write(to: a.url, options: .atomic)
+        } catch {
+            log("install: couldn't write \(a.url.path): \(error.localizedDescription)")
+            return nil
+        }
+        log("install: LaunchAgent \(a.label) now starts \(program)")
+        return ScriptAgent(label: a.label, url: a.url, program: program)
     }
 
     /// An install is under way (the Setup window and the menu don't quit meanwhile).
@@ -549,7 +680,7 @@ enum Instance {
     /// own LaunchAgent, removed last (booting it out ends this process).
     private static func finishInstall(_ dest: URL, _ outcome: TakeoverOutcome, isHost: Bool, thenRemove: [ScriptAgent] = []) -> Never {
         if outcome == .newRunning {
-            log("install: done; launchd runs Glide Host \(GlideVersion.display) from \(dest.path)")
+            log("install: done; launchd runs Glide \(GlideVersion.display) from \(dest.path)")
             if !isHost { send("show-setup") }
         } else {
             log("install: done; opening \(dest.path)")
@@ -571,11 +702,13 @@ enum Instance {
         return waitUntilGone(seconds: 4)
     }
 
-    /// SIGTERM to every other glide-host process of a Glide Host app.
+    /// SIGTERM to every other process of a Glide Host app (earlier releases) or a Glide app.
     private static func killOtherHosts() {
         let me = getpid()
-        for line in run("/usr/bin/pgrep", ["-f", "Glide Host.app/Contents/MacOS/glide-host"]).output.split(separator: "\n") {
-            if let pid = Int32(line.trimmingCharacters(in: .whitespaces)), pid != me { kill(pid, SIGTERM) }
+        for pattern in ["Glide Host.app/Contents/MacOS/glide-host", "/Glide.app/Contents/MacOS/"] {
+            for line in run("/usr/bin/pgrep", ["-f", pattern]).output.split(separator: "\n") {
+                if let pid = Int32(line.trimmingCharacters(in: .whitespaces)), pid != me { kill(pid, SIGTERM) }
+            }
         }
     }
 

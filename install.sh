@@ -1,30 +1,36 @@
 #!/bin/bash
-# Glide host installer and setup assistant for macOS.
+# Glide installer and host setup assistant for macOS.
 #
 #   curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash
 #
-# Run it in a terminal and it walks through everything: download and verify the release, install
-# Glide Host.app and its LaunchAgent, grant Screen Recording and Accessibility, set up the
-# connection and pair the PC. Run it again at any time to update, re-check the permissions, change
-# the connection or pair another viewer. Homebrew installs it as `glide-setup`; source checkouts
-# reach it through tools/install-host.sh. No administrator rights are needed.
+# Run it in a terminal and it walks through letting this Mac be controlled: download and verify
+# the release, install Glide.app and its LaunchAgent, turn on "Allow this computer to be
+# controlled", grant Screen Recording and Accessibility, set up the connection and pair the PC.
+# Run it again at any time to update, re-check the permissions, change the connection or pair
+# another viewer. Homebrew installs it as `glide-setup`; source checkouts reach it through
+# tools/install-host.sh. No administrator rights are needed.
+#
+# Glide.app replaced Glide Host.app and Glide Viewer.app in 0.8 (same bundle id as Glide Host, so
+# settings, pairings and privacy grants stay): an update puts Glide.app where Glide Host.app was,
+# points the LaunchAgent at it, and moves both old apps to the Trash.
 #
 # The host always listens on TCP port 7420, so the PC can connect to it. Given the PC's address,
 # it also dials the PC; whichever direction the network allows connects.
 #
 # Options (pass them after `bash -s --` when piping from curl):
 #   --version X.Y.Z        install that release instead of the latest one
-#   --app PATH             install this Glide Host.app, or a release .zip, instead of downloading
-#   --dir DIR              where to put the app (default: where Glide Host.app is now, in
-#                          /Applications or ~/Applications; else ~/Applications)
+#   --app PATH             install this Glide.app (or Glide Host.app), or a release .zip, instead
+#                          of downloading
+#   --dir DIR              where to put the app (default: where Glide is now, in /Applications or
+#                          ~/Applications; else ~/Applications)
 #   --connect HOST[:PORT]  the PC's address: the Mac dials it as well as listening
 #   --no-listen            with --connect: the Mac only dials, nothing listens on it
 #                          (host.json "listen": false)
 #   --listen               forget the PC's address: the Mac only listens and the PC dials it
 #   --yes, -y              unattended: no questions, keep the current connection settings, skip
 #                          the permission and pairing steps
-#   --no-start             install without starting the host
-#   --replace-other        remove other Glide Host LaunchAgents (older bundle ids) without asking
+#   --no-start             install without starting it
+#   --replace-other        remove other Glide LaunchAgents (older bundle ids) without asking
 #   --uninstall [--purge]  remove the app and the LaunchAgent; --purge also removes the settings,
 #                          the pairings, the log and the privacy grants
 #   --label ID             LaunchAgent label for --uninstall when the app is already gone
@@ -35,7 +41,7 @@
 # (tests: stand in for the settings folder, /Applications, /Library/LaunchAgents and the real and
 # earlier bundle ids).
 #
-# A Mac where the .pkg installed Glide Host (usually through MDM: docs/DEPLOYMENT.md) is managed
+# A Mac where the .pkg installed Glide (usually through MDM: docs/DEPLOYMENT.md) is managed
 # by its administrator: this script then changes nothing and says so.
 #
 # Everything runs from main() at the bottom, so a download that stops halfway runs nothing.
@@ -45,7 +51,7 @@ set -euo pipefail
 
 GLIDE_REPO="${GLIDE_REPO:-sudoBrandino/glide}"
 # GLIDE_DEFAULT_LABEL and GLIDE_LEGACY_LABELS stand in for both in tools/test-install.sh, so a test
-# run never stops or resets the privacy grants of the real Glide Host.
+# run never stops or resets the privacy grants of the real Glide.
 DEFAULT_LABEL="${GLIDE_DEFAULT_LABEL:-dev.brandino.glide.host}"
 # Bundle ids (= LaunchAgent labels) of earlier releases. Their agent and app are replaced without
 # asking, also with --yes: it's the same program under its old name.
@@ -55,6 +61,10 @@ SYSTEM_AGENTS="${GLIDE_SYSTEM_AGENTS_DIR:-/Library/LaunchAgents}"
 DEFAULT_PORT=7420
 MIN_MACOS=14
 SYS_APPS="${GLIDE_APPLICATIONS_DIR:-/Applications}"
+# The app since 0.8; the host app it replaces (same bundle id); the retired Mac viewer app.
+APP_NAME="Glide.app"
+LEGACY_APP_NAME="Glide Host.app"
+VIEWER_APP_NAME="Glide Viewer.app"
 
 # ---------------------------------------------------------------------------------------------
 # Output and questions
@@ -127,7 +137,7 @@ restore_start_at_login() {
   [[ -n "${PLIST:-}" && "${HOST_STARTED:-0}" != 1 && "${OPT_NO_START:-0}" != 1 ]] || return 0
   if [[ -f "$PLIST" ]] && { [[ $FILES_DONE == 1 || $AGENT_STOPPED == 1 ]]; }; then
     if launchctl bootstrap "gui/$(id -u)" "$PLIST" >/dev/null 2>&1; then
-      printf '    (stopped early: started Glide Host again from %s)\n' "$PLIST" >&2
+      printf '    (stopped early: started Glide again from %s)\n' "$PLIST" >&2
     fi
   elif [[ -n "$LOGIN_ITEM_REMOVED" && -x "$LOGIN_ITEM_REMOVED/Contents/MacOS/glide-host" ]]; then
     if "$LOGIN_ITEM_REMOVED/Contents/MacOS/glide-host" --login-item on >/dev/null 2>&1; then
@@ -139,6 +149,26 @@ restore_start_at_login() {
 trap cleanup EXIT
 
 plist_get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null || true; }
+
+# The binary a LaunchAgent starts in APP: Contents/MacOS/Glide since 0.8 (glide-host and
+# glide-viewer are links to it), glide-host before.
+app_bin() { if [[ -x "$1/Contents/MacOS/Glide" ]]; then printf '%s' "$1/Contents/MacOS/Glide"; else printf '%s' "$1/Contents/MacOS/glide-host"; fi; }
+
+# A program path in an app (…/X.app/Contents/MacOS/y) -> the app.
+program_app() { printf '%s' "${1%/Contents/MacOS/*}"; }
+
+# Moves an app Glide.app replaces to the Trash (deleted if that fails). Its processes are stopped
+# first: the old host, or a viewer that is still open.
+trash_app() {
+  local a="$1" dest=""
+  [[ -d "$a" ]] || return 0
+  pkill -f "^$(regex_escape "$a")/Contents/MacOS/" 2>/dev/null || true
+  mkdir -p "$HOME/.Trash" 2>/dev/null || true
+  dest="$HOME/.Trash/$(basename "$a" .app) $(date +%Y-%m-%d\ %H.%M.%S).app"
+  if mv "$a" "$dest" 2>/dev/null; then ok "moved $a to the Trash (Glide.app replaces it)"
+  elif rm -rf "$a" 2>/dev/null; then ok "removed $a (Glide.app replaces it)"
+  else warn "could not remove $a; delete it yourself (Glide.app replaces it)"; fi
+}
 xml_escape() { local s="${1//&/&amp;}"; s="${s//</&lt;}"; printf '%s' "${s//>/&gt;}"; }
 
 config_dir() { printf "%s" "${GLIDE_HOST_CONFIG_DIR:-$HOME/Library/Application Support/Glide}"; }
@@ -149,8 +179,27 @@ config_get() { # config_get KEY: a top-level string from host.json, or nothing
 
 is_legacy_label() { case " $LEGACY_LABELS " in *" $1 "*) return 0 ;; esac; return 1; }
 
+# "Glide.app" is a common name: an app at a Glide path is replaced or deleted only when it is Glide,
+# by its bundle id (ID, else LABEL; the real bundle id, or an earlier one). is_glide_app APP [ID]
+is_glide_app() {
+  local id=""
+  id="$(plist_get "$1" CFBundleIdentifier)"
+  [[ -n "$id" ]] || return 1
+  [[ "$id" == "${2:-$LABEL}" || "$id" == "$DEFAULT_LABEL" ]] || is_legacy_label "$id"
+}
+
+# Glide.app runs this Mac's sessions controlling other computers in the same process as the host,
+# so stopping or replacing it ends them. True when the running Glide says one is open (a Glide
+# Host before 0.8 has none: it answers "error unknown command").
+viewer_sessions_open() {
+  local sock="${GLIDE_HOST_CONTROL_SOCKET:-$(config_dir)/control.sock}" reply=""
+  [[ -S "$sock" ]] || return 1
+  reply="$(printf 'viewer-sessions\n' | /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
+  [[ "$reply" == "viewer-sessions open" ]]
+}
+
 # The LaunchAgent the .pkg installs for all users (/Library/LaunchAgents/*.glide.host.plist), if
-# any: then the Mac's administrator manages Glide Host.
+# any: then the Mac's administrator manages Glide.
 system_agent() {
   local f=""
   for f in "$SYSTEM_AGENTS/"*.glide.host.plist; do [[ -e "$f" ]] && { printf '%s' "$f"; return 0; }; done
@@ -227,7 +276,7 @@ parse_args() {
 # Steps
 
 preflight() {
-  [[ "$(uname -s)" == Darwin ]] || die "the Glide host runs on macOS. On the Windows PC, use install.ps1 (see docs/INSTALL.md)."
+  [[ "$(uname -s)" == Darwin ]] || die "Glide.app runs on macOS. On the Windows PC, use install.ps1 (see docs/INSTALL.md)."
   [[ "$(id -u)" != 0 ]] || die "run this as your own user, not with sudo: the host is a per-user LaunchAgent."
   local v; v="$(sw_vers -productVersion)"
   [[ "${v%%.*}" -ge $MIN_MACOS ]] || die "Glide needs macOS $MIN_MACOS or later (this Mac runs $v)."
@@ -237,7 +286,7 @@ preflight() {
   fi
 }
 
-# Is this script running from inside an installed Glide Host.app (Homebrew's glide-setup)?
+# Is this script running from inside an installed Glide.app (Homebrew's glide-setup)?
 SELF_APP=""
 detect_self_app() {
   local me=""
@@ -248,7 +297,7 @@ detect_self_app() {
   return 0
 }
 
-# Sets SRC_APP to a Glide Host.app to install (in a temporary folder unless it's SELF_APP).
+# Sets SRC_APP to a Glide.app to install (in a temporary folder unless it's SELF_APP).
 SRC_APP="" SRC_DESC=""
 obtain_app() {
   if [[ -n "$OPT_APP" ]]; then
@@ -261,7 +310,7 @@ obtain_app() {
       SRC_APP="$(find "$TMP/unzip" -maxdepth 2 -name '*.app' -type d | head -1)"
       [[ -n "$SRC_APP" ]] || die "$OPT_APP holds no .app"
     else
-      die "--app must be a Glide Host.app folder or a release .zip"
+      die "--app must be a Glide.app folder or a release .zip"
     fi
     SRC_DESC="$OPT_APP"
     return
@@ -275,7 +324,7 @@ obtain_app() {
 
 download_release() {
   local tag="" ver="" name="" want="" got="" base="" err=""
-  step "Downloading Glide Host"
+  step "Downloading Glide"
   command -v curl >/dev/null || die "curl is missing"
   if [[ -n "$OPT_VERSION" ]]; then
     ver="$OPT_VERSION"
@@ -290,12 +339,13 @@ download_release() {
   base="https://github.com/$GLIDE_REPO/releases/download/v$ver"
   TMP="$(mktemp -d)"
   curl -fsSL -o "$TMP/SHA256SUMS" "$base/SHA256SUMS" || die "release v$ver not found (no SHA256SUMS at $base)"
-  # Prefer the arm64 build; fall back to a universal one.
-  for name in "Glide-Host-$ver-macos-arm64.zip" "Glide-Host-$ver-macos-universal.zip"; do
+  # Prefer the arm64 build; fall back to a universal one. Releases before 0.8 named it Glide-Host-*.
+  for name in "Glide-$ver-macos-arm64.zip" "Glide-$ver-macos-universal.zip" \
+              "Glide-Host-$ver-macos-arm64.zip" "Glide-Host-$ver-macos-universal.zip"; do
     want="$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1; exit }' "$TMP/SHA256SUMS")"
     [[ -n "$want" ]] && break
   done
-  [[ -n "$want" ]] || die "release v$ver has no Mac host download"
+  [[ -n "$want" ]] || die "release v$ver has no Mac download"
   info "release v$ver: $name"
   curl -fL --progress-bar -o "$TMP/$name" "$base/$name" || die "download failed"
   got="$(shasum -a 256 "$TMP/$name" | awk '{ print $1 }')"
@@ -313,14 +363,15 @@ download_release() {
     info "${D}build provenance not checked (needs the GitHub CLI, signed in: gh auth login)${N}"
   fi
   ditto -x -k "$TMP/$name" "$TMP/unzip" || die "could not unzip $name"
-  SRC_APP="$TMP/unzip/Glide Host.app"
-  [[ -d "$SRC_APP" ]] || die "$name does not contain Glide Host.app"
+  SRC_APP="$TMP/unzip/$APP_NAME"
+  [[ -d "$SRC_APP" ]] || SRC_APP="$TMP/unzip/$LEGACY_APP_NAME"
+  [[ -d "$SRC_APP" ]] || die "$name does not contain $APP_NAME"
   SRC_DESC="release v$ver"
 }
 
-# The installed Glide Host.app with this bundle id (LABEL) or an earlier one (LEGACY_LABELS), if
-# any: the one its LaunchAgent runs, else the one in /Applications (where the .dmg and the app's
-# own Install put it), else the one in ~/Applications.
+# The installed Glide.app or Glide Host.app with this bundle id (LABEL) or an earlier one
+# (LEGACY_LABELS), if any: the one its LaunchAgent runs, else the one in /Applications (where the
+# .dmg and the app's own Install put it), else the one in ~/Applications.
 existing_app() {
   local a="" from_agent="" id="" l=""
   from_agent="$(plutil -extract ProgramArguments.0 raw -o - "$PLIST" 2>/dev/null || true)"
@@ -328,9 +379,10 @@ existing_app() {
     [[ -z "$from_agent" ]] || break
     from_agent="$(plutil -extract ProgramArguments.0 raw -o - "$HOME/Library/LaunchAgents/$l.plist" 2>/dev/null || true)"
   done
-  from_agent="${from_agent%/Contents/MacOS/glide-host}"
-  [[ "$from_agent" == */"Glide Host.app" ]] || from_agent=""
-  for a in "$from_agent" "$SYS_APPS/Glide Host.app" "$HOME/Applications/Glide Host.app"; do
+  from_agent="$(program_app "$from_agent")"
+  case "$from_agent" in */"$APP_NAME"|*/"$LEGACY_APP_NAME") ;; *) from_agent="" ;; esac
+  for a in "$from_agent" "$SYS_APPS/$APP_NAME" "$HOME/Applications/$APP_NAME" \
+           "$SYS_APPS/$LEGACY_APP_NAME" "$HOME/Applications/$LEGACY_APP_NAME"; do
     [[ -n "$a" && -x "$a/Contents/MacOS/glide-host" ]] || continue
     id="$(plist_get "$a" CFBundleIdentifier)"
     if [[ "$id" == "$LABEL" ]] || is_legacy_label "$id"; then
@@ -362,41 +414,59 @@ login_item_unregister() {
   return 1
 }
 
-# Fills LABEL, NEW_VERSION, APP, PLIST from the app to install.
-LABEL="" NEW_VERSION="" APP="" PLIST="" OLD_VERSION="" IN_PLACE=0 FOUND_APP=""
+# Fills LABEL, NEW_VERSION, APP, PLIST from the app to install. REPLACED_APP: the Glide Host.app
+# that Glide.app takes the place of (removed once the new app is in).
+LABEL="" NEW_VERSION="" APP="" PLIST="" OLD_VERSION="" IN_PLACE=0 FOUND_APP="" REPLACED_APP="" DEST_NAME=""
 inspect_app() {
   LABEL="$(plist_get "$SRC_APP" CFBundleIdentifier)"
   NEW_VERSION="$(plist_get "$SRC_APP" CFBundleShortVersionString)"
-  [[ -n "$LABEL" && -x "$SRC_APP/Contents/MacOS/glide-host" ]] || die "$SRC_APP is not a Glide Host app"
+  [[ -n "$LABEL" && -x "$SRC_APP/Contents/MacOS/glide-host" ]] || die "$SRC_APP is not a Glide app"
+  # Glide.app (0.8 and later: Contents/MacOS/Glide), else an earlier Glide Host.app.
+  DEST_NAME="$LEGACY_APP_NAME"
+  [[ -x "$SRC_APP/Contents/MacOS/Glide" ]] && DEST_NAME="$APP_NAME"
   codesign --verify --strict "$SRC_APP" 2>/dev/null || die "$SRC_APP has a broken code signature; not installing it"
   PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
   if [[ -n "$SELF_APP" && "$SRC_APP" == "$SELF_APP" && -z "$OPT_DIR" ]]; then
     IN_PLACE=1; APP="$SRC_APP"
   else
     if [[ -n "$OPT_DIR" ]]; then
-      APP="$OPT_DIR/Glide Host.app"
+      APP="$OPT_DIR/$DEST_NAME"
     else
       # Update the copy that is installed (for example the one the .dmg put in /Applications)
-      # instead of adding a second one under the same launchd label.
+      # instead of adding a second one under the same launchd label. Glide.app goes next to the
+      # Glide Host.app it replaces.
       FOUND_APP="$(existing_app)"
-      APP="${FOUND_APP:-$HOME/Applications/Glide Host.app}"
+      if [[ -n "$FOUND_APP" ]]; then
+        APP="$(dirname "$FOUND_APP")/$DEST_NAME"
+        [[ "$FOUND_APP" != "$APP" ]] && REPLACED_APP="$FOUND_APP"
+      else
+        APP="$HOME/Applications/$DEST_NAME"
+      fi
     fi
     # --app naming the installed app itself: copying it over itself would delete it first.
     if [[ -d "$APP" && "$(cd "$SRC_APP" && pwd -P)" == "$(cd "$APP" && pwd -P)" ]]; then
       IN_PLACE=1; APP="$SRC_APP"
     fi
   fi
-  [[ -d "$APP" ]] && OLD_VERSION="$(plist_get "$APP" CFBundleShortVersionString)"
-  if [[ $IN_PLACE == 1 ]]; then
-    ok "Glide Host $NEW_VERSION at $APP"
-  elif [[ "$OLD_VERSION" == "$NEW_VERSION" ]]; then
-    ok "reinstalling Glide Host $NEW_VERSION ($SRC_DESC)"
-  elif [[ -n "$OLD_VERSION" ]]; then
-    ok "updating Glide Host $OLD_VERSION → $NEW_VERSION ($SRC_DESC)"
-  else
-    ok "installing Glide Host $NEW_VERSION ($SRC_DESC)"
+  # Never replace another app that happens to be called Glide.app (or Glide Host.app).
+  if [[ $IN_PLACE != 1 ]] && [[ -e "$APP" || -L "$APP" ]] && ! is_glide_app "$APP"; then
+    local other_id=""
+    other_id="$(plist_get "$APP" CFBundleIdentifier)"
+    die "$APP is another app (${other_id:-no bundle id}), not Glide; it was left alone. Rename or move it, or pass --dir to install Glide in another folder."
   fi
-  if [[ $IN_PLACE != 1 && -n "$FOUND_APP" && "$FOUND_APP" != "$HOME/Applications/Glide Host.app" ]]; then
+  if [[ -d "$APP" ]]; then OLD_VERSION="$(plist_get "$APP" CFBundleShortVersionString)"
+  elif [[ -n "$REPLACED_APP" ]]; then OLD_VERSION="$(plist_get "$REPLACED_APP" CFBundleShortVersionString)"; fi
+  if [[ $IN_PLACE == 1 ]]; then
+    ok "Glide $NEW_VERSION at $APP"
+  elif [[ "$OLD_VERSION" == "$NEW_VERSION" ]]; then
+    ok "reinstalling Glide $NEW_VERSION ($SRC_DESC)"
+  elif [[ -n "$OLD_VERSION" ]]; then
+    ok "updating Glide $OLD_VERSION → $NEW_VERSION ($SRC_DESC)"
+  else
+    ok "installing Glide $NEW_VERSION ($SRC_DESC)"
+  fi
+  [[ -n "$REPLACED_APP" ]] && info "$APP_NAME replaces $REPLACED_APP (settings, pairings and permissions stay)"
+  if [[ $IN_PLACE != 1 && -n "$FOUND_APP" && "$(dirname "$FOUND_APP")" != "$HOME/Applications" ]]; then
     info "into $(dirname "$APP"), where it is installed now (--dir picks another folder)"
   fi
   return 0
@@ -404,6 +474,16 @@ inspect_app() {
 
 # Only one host can capture the screen. Agents under another label (an older bundle id, or a
 # developer build) must go.
+# Stopping or replacing Glide ends the sessions it runs (this Mac controlling another computer).
+# Ask first; without an answer (--yes, no terminal) nothing is changed.
+check_sessions() {
+  viewer_sessions_open || return 0
+  step "Glide is in use"
+  info "Glide is controlling another computer right now. Updating it quits Glide and ends that session."
+  if [[ $INTERACTIVE == 1 ]] && confirm "Quit Glide and end the session now?" n; then return 0; fi
+  die "not updating while a session is open. Close it (or quit Glide), then run this again."
+}
+
 remove_other_agents() {
   local others=() f="" other_label=""
   for f in "$HOME/Library/LaunchAgents/"*.glide.host.plist; do
@@ -415,14 +495,14 @@ remove_other_agents() {
     fi
   done
   [[ ${#others[@]} -gt 0 ]] || return 0
-  step "Another Glide Host is installed"
+  step "Another Glide is installed"
   for f in "${others[@]}"; do info "$f"; done
   info "Two hosts would fight over screen capture, so the old one has to go."
   if [[ $OPT_REPLACE_OTHER != 1 ]]; then
     if [[ $INTERACTIVE != 1 ]]; then
-      die "another Glide Host agent is installed (above). Remove it first, or pass --replace-other."
+      die "another Glide agent is installed (above). Remove it first, or pass --replace-other."
     fi
-    confirm "Stop and remove it?" y || die "not installing next to another Glide Host"
+    confirm "Stop and remove it?" y || die "not installing next to another Glide"
   fi
   for f in "${others[@]}"; do
     other_label="$(basename "$f" .plist)"
@@ -434,11 +514,11 @@ remove_other_agents() {
 
 # An agent of an earlier release, under its old bundle id: stop and remove it, and clear the
 # privacy grants recorded for the old id (they no longer apply, and System Settings would list
-# Glide Host twice). Settings and pairings are in the same folder for both ids and stay.
+# Glide twice). Settings and pairings are in the same folder for both ids and stay.
 migrate_legacy_agent() {
   local f="$1" l=""
   l="$(basename "$f" .plist)"
-  step "Moving Glide Host to its new bundle id"
+  step "Moving Glide to its new bundle id"
   info "$l → $LABEL"
   stop_agent "$l"
   rm -f "$f"
@@ -450,7 +530,7 @@ migrate_legacy_agent() {
 
 install_files() {
   step "Installing"
-  local label_x="" app_x="" home_x="" parent="" a="" seen=":" err="" l="" old_id="" reset=""
+  local label_x="" bin_x="" home_x="" parent="" a="" seen=":" err="" l="" old_id="" reset=""
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
   if [[ $IN_PLACE != 1 ]]; then
     # Copy next to the destination first, then swap it in with two renames: a copy that fails
@@ -465,7 +545,9 @@ install_files() {
   # A login item (the setup window's Start at Login) and this script's LaunchAgent would be two
   # launchd jobs with the same label: the LaunchAgent takes over. Other copies lose theirs too, so
   # only one host starts at login.
-  for a in "$APP" "$SYS_APPS/Glide Host.app" "$HOME/Applications/Glide Host.app"; do
+  for a in "$APP" "$REPLACED_APP" "$SYS_APPS/$APP_NAME" "$HOME/Applications/$APP_NAME" \
+           "$SYS_APPS/$LEGACY_APP_NAME" "$HOME/Applications/$LEGACY_APP_NAME"; do
+    [[ -n "$a" ]] || continue
     [[ "$seen" == *":$a:"* ]] && continue
     seen="$seen$a:"
     if login_item_on "$a"; then
@@ -480,19 +562,20 @@ install_files() {
         info "${D}macOS reports the existing LaunchAgent as its login item (${err:-no details}); it is replaced below.${N}"
       else
         warn "could not turn that login item off: ${err:-no details}"
-        warn "If Glide Host starts twice at login, turn off Start at Login in its setup window."
+        warn "If Glide starts twice at login, turn off Start at Login in its setup window."
       fi
     fi
-    if [[ "$a" != "$APP" && -d "$a" ]]; then
+    if [[ "$a" != "$APP" && "$a" != "$REPLACED_APP" && -d "$a" ]]; then
       warn "another copy is at $a; it doesn't start at login. Delete it if you don't use it."
     fi
   done
   # An earlier release's own login item (its old bundle id, KeepAlive) can't be unregistered by
   # this build, but it must not restart the old host meanwhile. The privacy grants recorded for an
-  # earlier id no longer apply (System Settings would list Glide Host twice): cleared whenever the
+  # earlier id no longer apply (System Settings would list Glide twice): cleared whenever the
   # app being replaced, or a job still running, has that id. (Only for the real bundle id: the
   # earlier ids are its predecessors, not a test build's.)
   [[ -d "$APP" ]] && old_id="$(plist_get "$APP" CFBundleIdentifier)"
+  [[ -z "$old_id" && -n "$REPLACED_APP" ]] && old_id="$(plist_get "$REPLACED_APP" CFBundleIdentifier)"
   for l in $LEGACY_LABELS; do
     if [[ "$LABEL" != "$DEFAULT_LABEL" || "$l" == "$LABEL" ]]; then continue; fi
     if agent_loaded "$l"; then
@@ -524,7 +607,7 @@ install_files() {
   # Developer ID) would be refused by Gatekeeper while they carry a quarantine flag (set by
   # browsers and by Homebrew). curl downloads don't carry one; a notarized app doesn't need this.
   xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
-  label_x="$(xml_escape "$LABEL")" app_x="$(xml_escape "$APP")" home_x="$(xml_escape "$HOME")"
+  label_x="$(xml_escape "$LABEL")" bin_x="$(xml_escape "$(app_bin "$APP")")" home_x="$(xml_escape "$HOME")"
   # KeepAlive PathState: launchd restarts the host whenever it exits, but only while the binary
   # exists. Deleting the app (or `brew uninstall`) leaves nothing retrying in the background, and
   # when an upgrade puts the app back, launchd starts it by itself.
@@ -535,12 +618,12 @@ install_files() {
 <dict>
   <key>Label</key><string>$label_x</string>
   <key>ProgramArguments</key>
-  <array><string>$app_x/Contents/MacOS/glide-host</string></array>
+  <array><string>$bin_x</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key>
   <dict>
     <key>PathState</key>
-    <dict><key>$app_x/Contents/MacOS/glide-host</key><true/></dict>
+    <dict><key>$bin_x</key><true/></dict>
   </dict>
   <key>ThrottleInterval</key><integer>5</integer>
   <key>ProcessType</key><string>Interactive</string>
@@ -553,10 +636,25 @@ PLIST
   plutil -lint "$PLIST" >/dev/null || die "wrote an invalid $PLIST"
   FILES_DONE=1
   ok "$PLIST (starts at login, restarts if it exits)"
+  # Glide.app does what Glide Host.app and Glide Viewer.app did: both go (settings, pairings and
+  # the viewer's saved computers stay in ~/Library/Application Support/Glide). Only now that the
+  # LaunchAgent starts Glide.app: until then the old agent still starts Glide Host.app. Only apps
+  # that are Glide (by bundle id).
+  if [[ -n "$REPLACED_APP" && "$REPLACED_APP" != "$APP" ]] && is_glide_app "$REPLACED_APP"; then trash_app "$REPLACED_APP"; fi
+  if [[ "$DEST_NAME" == "$APP_NAME" ]]; then
+    for a in "$SYS_APPS/$VIEWER_APP_NAME" "$HOME/Applications/$VIEWER_APP_NAME"; do
+      [[ -d "$a" && "$(plist_get "$a" CFBundleExecutable)" == glide-viewer && "$(plist_get "$a" CFBundleIdentifier)" == *.glide.viewer ]] || continue
+      if pgrep -f "^$(regex_escape "$a")/Contents/MacOS/" >/dev/null 2>&1; then
+        warn "$a is open: quit it, then delete it (Glide.app controls other computers now)"
+      else
+        trash_app "$a"
+      fi
+    done
+  fi
 }
 
 # The app is started through Launch Services (open -a), so macOS attributes permission checks
-# and requests to Glide Host and not to this terminal.
+# and requests to Glide and not to this terminal.
 
 # perm_status -> "screen-recording=granted|missing accessibility=granted|missing", or nothing
 # when this build has no --permission-status (0.2.0): then the request's own output is used.
@@ -578,7 +676,7 @@ perm_request() { # background `glide-host --request-permissions`: shows the macO
 
 perm_stop() {
   [[ -n "$PERM_PID" ]] || return 0
-  pkill -f "^$(regex_escape "$APP")/Contents/MacOS/glide-host --request-permissions" 2>/dev/null || true
+  pkill -f "^$(regex_escape "$APP")/Contents/MacOS/(Glide|glide-host) --request-permissions" 2>/dev/null || true
   wait "$PERM_PID" 2>/dev/null || true
   PERM_PID=""
 }
@@ -615,8 +713,8 @@ permissions() {
   fi
   [[ -n "$PERM_PID" ]] || perm_request
   info "macOS asks now. In each dialog choose ${B}Open System Settings${N}, then switch on"
-  info "${B}Glide Host${N} under Privacy & Security → Screen Recording, and → Accessibility."
-  info "If macOS offers to quit and reopen Glide Host, choose ${B}Later${N}: the installer restarts it."
+  info "${B}Glide${N} under Privacy & Security → Screen Recording, and → Accessibility."
+  info "If macOS offers to quit and reopen Glide, choose ${B}Later${N}: the installer restarts it."
   info "${D}Waiting for both. Press Enter to skip.${N}"
   i=0
   while kill -0 "$PERM_PID" 2>/dev/null; do
@@ -643,7 +741,7 @@ permissions() {
   else
     warn "not granted yet. Without Screen Recording the viewer stays black; without"
     warn "Accessibility the mouse and keyboard don't work. Grant them later in System Settings"
-    warn "and restart the host (menu bar → Restart Glide Host), or run this installer again."
+    warn "and restart Glide (menu bar → Restart Glide), or run this installer again."
   fi
 }
 
@@ -725,14 +823,30 @@ connection() {
   fi
 }
 
+# Glide.app hosts only while "Allow this computer to be controlled" is on (Settings → This
+# Computer). Installing it as a host turns that on. (Glide Host.app before 0.8 always hosted.)
+allow_control() {
+  local out=""
+  [[ -x "$APP/Contents/MacOS/Glide" ]] || return 0
+  if out="$("$APP/Contents/MacOS/glide-host" --allow-control on 2>&1)"; then
+    ok "Allow this computer to be controlled: on (Glide → Settings → This Computer turns it off)"
+  else
+    die "could not turn on \"Allow this computer to be controlled\": $out"
+  fi
+}
+
 HOST_STARTED=0
 start_host() {
-  step "Starting Glide Host"
+  step "Starting Glide"
   local i="" sock="" err="" loaded_from="" unloaded=0
   sock="$(config_dir)/control.sock"
   # "Quit & Reopen" in the Screen Recording prompt starts a host outside launchd, and only one
-  # host may run.
-  pkill -f "^$(regex_escape "$APP")/Contents/MacOS/glide-host\$" 2>/dev/null || true
+  # host may run. Glide.app opened by hand hands over to the LaunchAgent's copy by itself (it quits,
+  # or keeps its sessions and the agent's copy waits for them): it isn't killed. A Glide Host before
+  # 0.8 can't, so it is stopped.
+  if [[ ! -x "$APP/Contents/MacOS/Glide" ]]; then
+    pkill -f "^$(regex_escape "$APP")/Contents/MacOS/glide-host\$" 2>/dev/null || true
+  fi
   # The app's own login item has this same label. One registered since the install step (an
   # earlier build opened by hand re-registers it) would be loaded already, and launchd refuses a
   # second job under the label.
@@ -785,7 +899,7 @@ pairing() {
 }
 
 summary() {
-  printf '\n%s%sGlide Host %s is set up.%s\n' "$B" "$G" "$NEW_VERSION" "$N"
+  printf '\n%s%sGlide %s is set up: this Mac can be controlled.%s\n' "$B" "$G" "$NEW_VERSION" "$N"
   info "App:      $APP"
   info "Log:      ~/Library/Logs/glide-host.log (menu bar → Open Log)"
   info "Settings: $(config_dir)/host.json"
@@ -804,18 +918,20 @@ managed_check() {
   sys="$(system_agent)"
   [[ -n "$sys" ]] || return 0
   printf '\n'
-  info "Glide Host on this Mac was installed by its administrator (the .pkg; $sys)."
+  info "Glide on this Mac was installed by its administrator (the .pkg; $sys)."
   info "It starts at login for every user, and updates come from the administrator."
   info "Grant Screen Recording and Accessibility, and see its status, from the menu-bar icon."
   if [[ $OPT_UNINSTALL == 1 ]]; then
-    info "To remove it (administrator rights): sudo \"$SYS_APPS/Glide Host.app/Contents/Resources/glide-uninstall\""
+    local a="$SYS_APPS/$APP_NAME"
+    [[ -d "$a" ]] || a="$SYS_APPS/$LEGACY_APP_NAME"
+    info "To remove it (administrator rights): sudo \"$a/Contents/Resources/glide-uninstall\""
   fi
   exit 0
 }
 
 uninstall() {
   managed_check
-  local labels=() f="" l="" app=""
+  local labels=() f="" l="" app="" cand=""
   if [[ -n "$OPT_LABEL" ]]; then
     labels=("$OPT_LABEL")
   else
@@ -829,16 +945,25 @@ uninstall() {
       tccutil reset Accessibility "$l" >/dev/null 2>&1 || true
     done
   fi
-  step "Uninstalling Glide Host"
+  step "Uninstalling Glide"
   for l in "${labels[@]}"; do
     f="$HOME/Library/LaunchAgents/$l.plist"
     app="$(plutil -extract ProgramArguments.0 raw -o - "$f" 2>/dev/null || true)"
-    app="${app%/Contents/MacOS/glide-host}"
+    [[ -n "$app" ]] && app="$(program_app "$app")"
     stop_agent "$l"
     rm -f "$f"
     ok "removed LaunchAgent $l"
-    [[ -n "$app" ]] || app="${OPT_DIR:-$HOME/Applications}/Glide Host.app"
-    [[ -d "$app" || -n "$OPT_DIR" ]] || app="$SYS_APPS/Glide Host.app"
+    if [[ -z "$app" ]]; then
+      for cand in "${OPT_DIR:-$HOME/Applications}/$APP_NAME" "${OPT_DIR:-$HOME/Applications}/$LEGACY_APP_NAME" \
+                  "$SYS_APPS/$APP_NAME" "$SYS_APPS/$LEGACY_APP_NAME"; do
+        if [[ -d "$cand" ]] && is_glide_app "$cand" "$l"; then app="$cand"; break; fi
+      done
+    fi
+    # Only Glide itself is deleted: never another app that happens to be called Glide.app.
+    if [[ -d "$app" ]] && ! is_glide_app "$app" "$l"; then
+      warn "$app is not Glide ($(plist_get "$app" CFBundleIdentifier)); left alone"
+      app=""
+    fi
     if [[ -d "$app" ]]; then
       # The login item the app's setup window registers (stops that host too). Hosts before 0.3
       # don't know the flag; nothing to undo there.
@@ -868,13 +993,15 @@ main() {
   detect_self_app
   if [[ $OPT_UNINSTALL == 1 ]]; then uninstall; return; fi
 
-  printf '%sGlide host setup%s %s(%s)%s\n' "$B" "$N" "$D" "$GLIDE_REPO" "$N"
+  printf '%sGlide setup%s %s(%s)%s\n' "$B" "$N" "$D" "$GLIDE_REPO" "$N"
   managed_check
   preflight
   obtain_app
   inspect_app
+  check_sessions
   remove_other_agents
   install_files
+  allow_control
   VIEWER_HINT=""
   if [[ $INTERACTIVE == 1 ]]; then permissions; fi
   connection

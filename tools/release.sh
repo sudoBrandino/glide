@@ -2,12 +2,12 @@
 # Builds a Glide release locally, without CI: the same steps .github/workflows/release.yml runs.
 #
 #   tools/release.sh                 everything below, into dist/release/<version>/
-#   tools/release.sh host            Glide-Host-<ver>-macos-<arch>.zip   (macOS only)
-#   tools/release.sh mac-viewer      Glide-Viewer-<ver>-macos-<arch>.zip (macOS only; Glide Viewer.app)
-#   tools/release.sh dmg             Glide-Host-<ver>-macos-<arch>.dmg from that zip (macOS only;
+#   tools/release.sh host            Glide-<ver>-macos-<arch>.zip (macOS only; Glide.app, the one Mac
+#                                    app: docs/design/ONE_APP.md)
+#   tools/release.sh dmg             Glide-<ver>-macos-<arch>.dmg from that zip (macOS only;
 #                                    after notarizing, so the DMG holds the stapled app)
-#   tools/release.sh pkg             Glide-{Host,Viewer}-<ver>-macos-<arch>.pkg from the zips:
-#                                    installers for MDM (macOS only; after notarizing the zips)
+#   tools/release.sh pkg             Glide-<ver>-macos-<arch>.pkg from the zip: the installer for
+#                                    MDM (macOS only; after notarizing the zip)
 #   tools/release.sh viewer          Glide-<ver>-windows-x64.zip  (macOS or Linux, MinGW-w64):
 #                                    viewer-build, then viewer-zip
 #   tools/release.sh viewer-build    cargo test + cross-build; Glide.exe and the forwarders
@@ -26,7 +26,7 @@
 #   GLIDE_RELEASE_OUT=DIR     output folder (default: dist/release/<version>)
 #   GLIDE_SKIP_TESTS=1        skip glide-selftest and cargo test before packaging
 #   GLIDE_HOST_ARCHS="arm64 x86_64"  universal host binary (default: arm64 only; see docs/INSTALL.md)
-#   GLIDE_SIGN_ID, GLIDE_BUNDLE_ID, GLIDE_VIEWER_BUNDLE_ID, GLIDE_HARDENED_RUNTIME,
+#   GLIDE_SIGN_ID, GLIDE_BUNDLE_ID, GLIDE_HARDENED_RUNTIME,
 #   GLIDE_SIGN_KEYCHAIN: see tools/mac-sign.sh and tools/build-env.sh (.dev/build.env is read)
 #   GLIDE_INSTALLER_SIGN_ID   "Developer ID Installer: …" identity for the .pkg (default: unsigned)
 #   GLIDE_MAC_NOTARIZED=1, GLIDE_WINDOWS_SIGNED=1   notes: say the downloads are notarized / signed;
@@ -43,7 +43,9 @@ source "$ROOT/tools/mac-sign.sh"
 VERSION="$("$ROOT/tools/version.sh")"
 OUT="${GLIDE_RELEASE_OUT:-$ROOT/dist/release/$VERSION}"
 DEFAULT_BUNDLE_ID="dev.brandino.glide.host"
-DEFAULT_VIEWER_BUNDLE_ID="dev.brandino.glide.viewer"
+# The Mac app (Glide.app) and its downloads; up to 0.7 it was "Glide Host.app" in Glide-Host-*.
+MAC_APP="Glide.app"
+MAC_PREFIX="Glide-$VERSION-macos"
 VIEWER_ZIP="Glide-$VERSION-windows-x64.zip"
 # Glide.exe is the app; glide-client.exe and glide-host.exe only start it (0.7 shortcuts, scripts).
 WINDOWS_EXES=(Glide.exe glide-client.exe glide-host.exe)
@@ -135,8 +137,8 @@ cmd_host() {
   check_release_identity GLIDE_BUNDLE_ID "$GLIDE_BUNDLE_ID" "$DEFAULT_BUNDLE_ID"
   mkdir -p "$OUT"
   local stage; stage="$(mktemp -d)"
-  say "host: Glide Host.app (sign id: $GLIDE_SIGN_ID, bundle id: $GLIDE_BUNDLE_ID)"
-  GLIDE_APP_OUT="$stage/Glide Host.app" "$ROOT/tools/make-host-app.sh"
+  say "mac: $MAC_APP (sign id: $GLIDE_SIGN_ID, bundle id: $GLIDE_BUNDLE_ID)"
+  GLIDE_APP_OUT="$stage/$MAC_APP" "$ROOT/tools/make-host-app.sh"
   if [[ "${GLIDE_SKIP_TESTS:-0}" != 1 ]]; then
     local selftest=""
     if [[ -z "${GLIDE_HOST_ARCHS:-}" ]]; then
@@ -163,65 +165,49 @@ cmd_host() {
       die "glide-selftest failed (output above)"
     fi
   fi
-  local app="$stage/Glide Host.app" bin arch_name
-  bin="$app/Contents/MacOS/glide-host"
+  local app="$stage/$MAC_APP" bin arch_name name
+  bin="$app/Contents/MacOS/Glide"
   arch_name="$(arch_name "$bin")"
-  local got; got="$("$bin" --version)"
+  # The command names are symlinks to the one binary, which reads its argv[0].
+  for name in glide-host glide-viewer; do
+    [[ "$(readlink "$app/Contents/MacOS/$name")" == Glide ]] || die "$MAC_APP: Contents/MacOS/$name is not a link to Glide"
+  done
+  local got; got="$("$app/Contents/MacOS/glide-host" --version)"
   [[ "$got" == "glide-host $VERSION ("*")"* ]] || die "glide-host --version says '$got', expected $VERSION"
   echo "$got"
-  [[ -x "$app/Contents/MacOS/glide-viewer" ]] || die "Glide Host.app holds no glide-viewer"
-  [[ "$(lipo -archs "$app/Contents/MacOS/glide-viewer")" == "$(lipo -archs "$bin")" ]] \
-    || die "glide-viewer is built for $(lipo -archs "$app/Contents/MacOS/glide-viewer"), glide-host for $(lipo -archs "$bin")"
+  got="$("$app/Contents/MacOS/glide-viewer" --version)"
+  [[ "$got" == "glide-viewer $VERSION ("*")"* ]] || die "glide-viewer --version says '$got', expected $VERSION"
   [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$VERSION" ]] \
     || die "Info.plist CFBundleShortVersionString != $VERSION"
-  local zip="$OUT/Glide-Host-$VERSION-macos-$arch_name.zip"
-  rm -f "$OUT"/Glide-Host-"$VERSION"-macos-*.zip
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")" == Glide ]] \
+    || die "Info.plist CFBundleExecutable != Glide"
+  local zip="$OUT/$MAC_PREFIX-$arch_name.zip"
+  rm -f "$OUT"/"$MAC_PREFIX"-*.zip
   # ditto keeps the bundle's symlinks, extended attributes and code signature intact.
   ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
   rm -rf "$stage"
   echo "wrote $zip"
 }
 
-cmd_mac_viewer() {
-  [[ "$(uname -s)" == Darwin ]] || die "the Mac viewer app can only be built on macOS"
-  check_release_identity GLIDE_VIEWER_BUNDLE_ID "$GLIDE_VIEWER_BUNDLE_ID" "$DEFAULT_VIEWER_BUNDLE_ID"
-  mkdir -p "$OUT"
-  local stage; stage="$(mktemp -d)"
-  say "mac viewer: Glide Viewer.app (sign id: $GLIDE_SIGN_ID, bundle id: $GLIDE_VIEWER_BUNDLE_ID)"
-  GLIDE_VIEWER_APP_OUT="$stage/Glide Viewer.app" "$ROOT/tools/make-viewer-app.sh"
-  local app="$stage/Glide Viewer.app" arch
-  arch="$(arch_name "$app/Contents/MacOS/glide-viewer")"
-  [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$VERSION" ]] \
-    || die "Info.plist CFBundleShortVersionString != $VERSION"
-  local zip="$OUT/Glide-Viewer-$VERSION-macos-$arch.zip"
-  rm -f "$OUT"/Glide-Viewer-"$VERSION"-macos-*.zip
-  ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
-  rm -rf "$stage"
-  echo "wrote $zip"
-}
-
-# Installer packages for MDM (docs/DEPLOYMENT.md), from the (notarized, stapled) zips: one per app,
-# installed to /Applications for all users. The host's also installs the system-wide LaunchAgent
-# (packaging/macos/dev.brandino.glide.host.plist) and a postinstall that starts it for whoever is
-# logged in and removes per-user agents (packaging/macos/scripts/host/postinstall). Signed with
+# The installer package for MDM (docs/DEPLOYMENT.md), from the (notarized, stapled) zip: Glide.app
+# in /Applications for all users, the system-wide LaunchAgent (packaging/macos/
+# dev.brandino.glide.host.plist: "Allow this computer to be controlled" is on, and locked, for every
+# user) and a postinstall that starts it for whoever is logged in, removes per-user agents and the
+# apps Glide.app replaces (packaging/macos/scripts/host/postinstall). Signed with
 # GLIDE_INSTALLER_SIGN_ID ("Developer ID Installer: …") when set.
 cmd_pkg() {
   [[ "$(uname -s)" == Darwin ]] || die "pkg needs macOS (pkgbuild, productbuild)"
   local zip="" found=0
-  for zip in "$OUT"/Glide-Host-"$VERSION"-macos-*.zip "$OUT"/Glide-Viewer-"$VERSION"-macos-*.zip; do
+  for zip in "$OUT"/"$MAC_PREFIX"-*.zip; do
     [[ -e "$zip" ]] || continue
     build_pkg "$zip"
     found=1
   done
-  [[ $found == 1 ]] || die "no Glide-{Host,Viewer}-$VERSION-macos-*.zip in $OUT (run: tools/release.sh host mac-viewer)"
+  [[ $found == 1 ]] || die "no $MAC_PREFIX-*.zip in $OUT (run: tools/release.sh host)"
 }
 
 build_pkg() {
-  local zip="$1" kind="" arch="" archs="" stage="" root="" app="" id="" pkg="" label=""
-  case "$(basename "$zip")" in
-    Glide-Host-*) kind=Host ;;
-    Glide-Viewer-*) kind=Viewer ;;
-  esac
+  local zip="$1" arch="" archs="" stage="" root="" app="" id="" pkg="" label=""
   arch="${zip##*-macos-}"; arch="${arch%.zip}"
   case "$arch" in
     arm64) archs=arm64 ;;
@@ -232,30 +218,28 @@ build_pkg() {
   stage="$(mktemp -d)"; root="$stage/root"
   mkdir -p "$root/Applications" "$stage/pkgs"
   ditto -x -k "$zip" "$root/Applications"
-  app="$root/Applications/Glide $kind.app"
-  [[ -d "$app" ]] || die "$zip holds no Glide $kind.app"
-  codesign --verify --strict "$app" || die "Glide $kind.app in $zip has a broken signature"
+  app="$root/Applications/$MAC_APP"
+  [[ -d "$app" ]] || die "$zip holds no $MAC_APP"
+  codesign --verify --strict "$app" || die "$MAC_APP in $zip has a broken signature"
   id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
   local scripts=()
   # No extended attributes (quarantine, Finder info) in the payload: pkgbuild ships them as ._
   # AppleDouble entries. The signature and a stapled ticket live in files, not xattrs. (A developer
   # Mac re-attaches com.apple.provenance, which can't be cleared; CI runners don't set it.)
   xattr -cr "$root"
-  codesign --verify --strict "$app" || die "Glide $kind.app lost its signature without xattrs"
-  if [[ $kind == Host ]]; then
-    # The packaging files name the public bundle id; a custom one (GLIDE_RELEASE_CUSTOM_ID) is
-    # substituted so the agent label, the postinstall and the app agree.
-    label="$id"
-    mkdir -p "$root/Library/LaunchAgents" "$stage/scripts"
-    sed "s/dev\.brandino\.glide\.host/$label/g" "$ROOT/packaging/macos/dev.brandino.glide.host.plist" \
-      > "$root/Library/LaunchAgents/$label.plist"
-    chmod 0644 "$root/Library/LaunchAgents/$label.plist"
-    plutil -lint -s "$root/Library/LaunchAgents/$label.plist" || die "bad LaunchAgent plist"
-    sed "s/^LABEL=\"dev\.brandino\.glide\.host\"$/LABEL=\"$label\"/" "$ROOT/packaging/macos/scripts/host/postinstall" \
-      > "$stage/scripts/postinstall"
-    chmod 0755 "$stage/scripts/postinstall"
-    scripts=(--scripts "$stage/scripts")
-  fi
+  codesign --verify --strict "$app" || die "$MAC_APP lost its signature without xattrs"
+  # The packaging files name the public bundle id; a custom one (GLIDE_RELEASE_CUSTOM_ID) is
+  # substituted so the agent label, the postinstall and the app agree.
+  label="$id"
+  mkdir -p "$root/Library/LaunchAgents" "$stage/scripts"
+  sed "s/dev\.brandino\.glide\.host/$label/g" "$ROOT/packaging/macos/dev.brandino.glide.host.plist" \
+    > "$root/Library/LaunchAgents/$label.plist"
+  chmod 0644 "$root/Library/LaunchAgents/$label.plist"
+  plutil -lint -s "$root/Library/LaunchAgents/$label.plist" || die "bad LaunchAgent plist"
+  sed "s/^LABEL=\"dev\.brandino\.glide\.host\"$/LABEL=\"$label\"/" "$ROOT/packaging/macos/scripts/host/postinstall" \
+    > "$stage/scripts/postinstall"
+  chmod 0755 "$stage/scripts/postinstall"
+  scripts=(--scripts "$stage/scripts")
   # Never relocate: Installer would otherwise update a copy of the app it finds elsewhere (for
   # example ~/Applications) instead of installing to /Applications, where the LaunchAgent and
   # the MDM profiles expect it.
@@ -268,9 +252,9 @@ build_pkg() {
   done
   pkgbuild --quiet --root "$root" --component-plist "$stage/component.plist" --install-location / \
     --identifier "$id.pkg" --version "$VERSION" ${scripts[@]+"${scripts[@]}"} "$stage/pkgs/component.pkg"
-  sed -e "s/@TITLE@/Glide $kind $VERSION/" -e "s/@PKG_ID@/$id.pkg/g" -e "s/@VERSION@/$VERSION/" \
+  sed -e "s/@TITLE@/Glide $VERSION/" -e "s/@PKG_ID@/$id.pkg/g" -e "s/@VERSION@/$VERSION/" \
       -e "s/@ARCHS@/$archs/" "$ROOT/packaging/macos/distribution.xml.in" > "$stage/distribution.xml"
-  pkg="$OUT/Glide-$kind-$VERSION-macos-$arch.pkg"
+  pkg="$OUT/$MAC_PREFIX-$arch.pkg"
   rm -f "$pkg"
   local sign=()
   if [[ -n "${GLIDE_INSTALLER_SIGN_ID:-}" ]]; then
@@ -287,20 +271,20 @@ build_pkg() {
   echo "wrote $pkg"
 }
 
-# The download most people use: open it, drag Glide Host to Applications, open it from there.
-# The app's setup window does the rest (login item, permissions, connection, pairing).
+# The download most people use: open it, drag Glide to Applications, open it from there. Its
+# window lists the computers to control; Settings → This Computer lets this Mac be controlled.
 cmd_dmg() {
   [[ "$(uname)" == Darwin ]] || die "dmg needs macOS (hdiutil)"
   local zip="" dmg="" stage=""
-  for zip in "$OUT"/Glide-Host-"$VERSION"-macos-*.zip; do
-    [[ -e "$zip" ]] || die "no Glide-Host-$VERSION-macos-*.zip in $OUT (run: tools/release.sh host)"
+  for zip in "$OUT"/"$MAC_PREFIX"-*.zip; do
+    [[ -e "$zip" ]] || die "no $MAC_PREFIX-*.zip in $OUT (run: tools/release.sh host)"
     dmg="${zip%.zip}.dmg"
     stage="$(mktemp -d)"
     ditto -x -k "$zip" "$stage"
-    [[ -d "$stage/Glide Host.app" ]] || die "$zip holds no Glide Host.app"
+    [[ -d "$stage/$MAC_APP" ]] || die "$zip holds no $MAC_APP"
     ln -s /Applications "$stage/Applications"
     rm -f "$dmg"
-    hdiutil create -quiet -volname "Glide Host $VERSION" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg"
+    hdiutil create -quiet -volname "Glide $VERSION" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg"
     rm -rf "$stage"
     hdiutil verify -quiet "$dmg"
     # With a Developer ID the DMG is signed too, so it can be notarized and stapled itself.
@@ -371,7 +355,8 @@ only if they match. Settings: %APPDATA%\\Glide\\config.json.
 Requires a GPU with HEVC hardware decode and the "HEVC Video Extensions" from the Microsoft Store.
 
 To control this PC from a Mac (preview): in Glide, This computer -> "Allow this computer to be
-controlled", then Pair New Mac. The PC listens on TCP port 7421.
+controlled", then Pair New Mac, and open Glide on the Mac (Glide.app; glide-viewer from a
+terminal). The PC listens on TCP port 7421.
 Guide: https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/WINDOWS_HOST.md
 
 glide-client.exe and glide-host.exe only start Glide.exe (for shortcuts and scripts from 0.7).
@@ -435,18 +420,14 @@ cmd_notes() {
     echo
     echo "| File | For |"
     echo "|---|---|"
-    for z in "$OUT"/Glide-Host-"$VERSION"-macos-*.dmg "$OUT"/Glide-Host-"$VERSION"-macos-*.zip \
-             "$OUT"/Glide-Host-"$VERSION"-macos-*.pkg "$OUT"/Glide-Viewer-"$VERSION"-macos-*.zip \
-             "$OUT"/Glide-Viewer-"$VERSION"-macos-*.pkg; do
+    for z in "$OUT"/"$MAC_PREFIX"-*.dmg "$OUT"/"$MAC_PREFIX"-*.zip "$OUT"/"$MAC_PREFIX"-*.pkg; do
       [[ -e "$z" ]] || continue
       desc="macOS 14+ on Apple silicon"
       [[ "$z" == *-universal.* ]] && desc="macOS 14+, universal (Apple silicon; Intel untested, see the install guide)"
       case "$(basename "$z")" in
-        Glide-Host-*.dmg) echo "| \`$(basename "$z")\` | **Mac host, start here:** open it, drag Glide Host to Applications, open it; its setup window does the rest. $desc |" ;;
-        Glide-Host-*.zip) echo "| \`$(basename "$z")\` | Mac host as a zip (install script, Homebrew), $desc$([[ $notarized == 1 ]] || echo ". Not notarized") |" ;;
-        Glide-Host-*.pkg) echo "| \`$(basename "$z")\` | Mac host installer for all users, for MDM (Jamf, Intune, Kandji): [deployment guide]($blob/docs/DEPLOYMENT.md). $desc$([[ $pkgs_notarized == 1 ]] || echo ". Unsigned, not notarized") |" ;;
-        Glide-Viewer-*.zip) echo "| \`$(basename "$z")\` | Mac viewer for a Windows host (preview, [docs]($blob/docs/WINDOWS_HOST.md)), $desc |" ;;
-        Glide-Viewer-*.pkg) echo "| \`$(basename "$z")\` | Mac viewer installer, for MDM, $desc$([[ $pkgs_notarized == 1 ]] || echo ". Unsigned, not notarized") |" ;;
+        *.dmg) echo "| \`$(basename "$z")\` | **Mac, start here:** open it, drag Glide to Applications, open it. One app to control other computers and, if you turn it on, to be controlled. Replaces Glide Host and Glide Viewer. $desc |" ;;
+        *.zip) echo "| \`$(basename "$z")\` | Glide.app as a zip (install script, Homebrew), $desc$([[ $notarized == 1 ]] || echo ". Not notarized") |" ;;
+        *.pkg) echo "| \`$(basename "$z")\` | Mac installer for all users, for MDM (Jamf, Intune, Kandji): [deployment guide]($blob/docs/DEPLOYMENT.md). $desc$([[ $pkgs_notarized == 1 ]] || echo ". Unsigned, not notarized") |" ;;
       esac
     done
     echo "| \`$VIEWER_ZIP\` | Windows app \`Glide.exe\`: connect to your Mac, and let a Mac control this PC (preview). Windows 10/11 x64 |"
@@ -459,15 +440,20 @@ cmd_notes() {
     echo "## Install"
     echo
     if [[ $notarized == 1 ]]; then
-      echo "**Mac:** download the \`.dmg\`, drag **Glide Host** to Applications and open it. The app is"
-      echo "signed with a Developer ID and notarized by Apple. The setup window walks through starting at"
-      echo "login, the two permissions, the connection and pairing."
+      echo "**Mac:** download the \`.dmg\`, drag **Glide** to Applications and open it. The app is"
+      echo "signed with a Developer ID and notarized by Apple. Its window lists the computers you can"
+      echo "control; to control this Mac from another computer, turn on Glide → Settings → This Computer →"
+      echo "**Allow this computer to be controlled**."
     else
-      echo "**Mac:** download the \`.dmg\`, drag **Glide Host** to Applications and open it. The app is"
+      echo "**Mac:** download the \`.dmg\`, drag **Glide** to Applications and open it. The app is"
       echo "not notarized, so the first time macOS refuses to open it: go to System Settings → Privacy &"
-      echo "Security and click **Open Anyway**. Then the setup window walks through starting at login,"
-      echo "the two permissions, the connection and pairing."
+      echo "Security and click **Open Anyway**. Its window lists the computers you can control; to"
+      echo "control this Mac from another computer, turn on Glide → Settings → This Computer →"
+      echo "**Allow this computer to be controlled**."
     fi
+    echo
+    echo "**Upgrading from Glide Host:** Glide.app replaces Glide Host.app (and Glide Viewer.app) and keeps"
+    echo "its settings, paired devices and permissions; a Mac that was being controlled stays that way."
     echo
     if [[ $signed == 1 ]]; then
       echo "**Windows:** run the PowerShell line below, or download the zip and run \`Glide.exe\` (code-signed). Add your Mac and click Connect."
@@ -479,8 +465,8 @@ cmd_notes() {
     echo "templates are described in the [deployment guide]($blob/docs/DEPLOYMENT.md)."
     echo
     echo "**Controlling a PC from a Mac (preview):** in Glide on the PC, This computer → **Allow this computer to be"
-    echo "controlled**, then **Pair New Mac**; run \`glide-viewer\` on the Mac. It ships inside Glide Host: Homebrew puts it on PATH, otherwise run"
-    echo "\`\"/Applications/Glide Host.app/Contents/MacOS/glide-viewer\"\`. See [WINDOWS_HOST.md](https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/WINDOWS_HOST.md)."
+    echo "controlled**, then **Pair New Mac**; then open Glide on the Mac and add the PC. From a terminal, \`glide-viewer\`"
+    echo "(Homebrew puts it on PATH; otherwise \`/Applications/Glide.app/Contents/MacOS/glide-viewer\`). See [WINDOWS_HOST.md](https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/WINDOWS_HOST.md)."
     echo
     echo "From a terminal instead (same result): \`curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/v$VERSION/install.sh | bash\`,"
     echo "or \`brew install --cask sudobrandino/glide/glide-host\` (then \`glide-setup\`). Windows, in PowerShell:"
@@ -491,10 +477,10 @@ cmd_notes() {
     echo
     echo "To install by hand, follow the [install guide]($blob/docs/INSTALL.md):"
     if [[ $notarized == 1 ]]; then
-      echo "the host needs the Screen Recording and Accessibility permissions."
+      echo "a Mac that may be controlled needs the Screen Recording and Accessibility permissions."
     else
       echo "the Mac app is not notarized, so macOS blocks it until you clear the quarantine flag, and"
-      echo "the host needs the Screen Recording and Accessibility permissions."
+      echo "a Mac that may be controlled needs the Screen Recording and Accessibility permissions."
     fi
     echo
     echo "## Code signing policy"
@@ -505,16 +491,17 @@ cmd_notes() {
   echo "wrote $notes"
 }
 
-# The Homebrew cask for the Mac host, from packaging/homebrew/glide-host.rb.in and SHA256SUMS.
+# The Homebrew cask for Glide.app (token glide-host, kept so `brew upgrade` finds it), from
+# packaging/homebrew/glide-host.rb.in and SHA256SUMS.
 cmd_cask() {
   local zip="" sha="" arch="" depends=""
   [[ -f "$OUT/SHA256SUMS" ]] || die "no $OUT/SHA256SUMS (run: tools/release.sh sums)"
   for arch in arm64 universal; do
-    zip="Glide-Host-$VERSION-macos-$arch.zip"
+    zip="$MAC_PREFIX-$arch.zip"
     sha="$(awk -v f="$zip" '$2 == f || $2 == "*" f { print $1; exit }' "$OUT/SHA256SUMS")"
     [[ -n "$sha" ]] && break
   done
-  [[ -n "$sha" ]] || die "SHA256SUMS lists no Glide-Host-$VERSION-macos-{arm64,universal}.zip"
+  [[ -n "$sha" ]] || die "SHA256SUMS lists no $MAC_PREFIX-{arm64,universal}.zip"
   [[ "$arch" == arm64 ]] && depends="depends_on arch: :arm64"
   # Swap the template's header comment for a "generated" note; drop @ARCH_DEPENDS@'s line when
   # the build is universal.
@@ -540,7 +527,7 @@ cmd_sums() {
 case "${1:-all}" in
   check) cmd_check ;;
   host) cmd_host ;;
-  mac-viewer) cmd_mac_viewer ;;
+  mac-viewer) die "Glide Viewer.app is retired: Glide.app (tools/release.sh host) controls other computers too" ;;
   dmg) cmd_dmg ;;
   pkg) cmd_pkg ;;
   viewer) cmd_viewer ;;
@@ -553,7 +540,6 @@ case "${1:-all}" in
     cmd_check
     rm -rf "$OUT"
     cmd_host
-    GLIDE_SKIP_BUILD=1 cmd_mac_viewer
     cmd_dmg
     cmd_pkg
     cmd_viewer

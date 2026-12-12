@@ -472,6 +472,10 @@ reverse-connect setup (Mac dials PC) keeps working after the update.
 
 ### Phase 3: Mac, one app (0.9.0)
 
+Status: implemented on `feat/mac-one-app` (one app delegate, the switch and its migration,
+packaging). Not yet: the two first-run screens, an MDM `AllowControl` policy, and cask `glide`
+(the `glide-host` token now installs `Glide.app`).
+
 - PR: Merge `glide-host` and `glide-viewer` mains into one app delegate; multiple viewer
   session windows; activation-policy switching.
 - PR: Switch-driven LaunchAgent registration and permission prompts; onboarding.

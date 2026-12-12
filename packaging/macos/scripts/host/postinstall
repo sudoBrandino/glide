@@ -1,25 +1,30 @@
 #!/bin/bash
-# postinstall of the Glide Host .pkg (tools/release.sh pkg). Runs as root after the payload is in
-# place: /Applications/Glide Host.app and /Library/LaunchAgents/dev.brandino.glide.host.plist.
+# postinstall of the Glide .pkg (tools/release.sh pkg). Runs as root after the payload is in
+# place: /Applications/Glide.app and /Library/LaunchAgents/dev.brandino.glide.host.plist. With the
+# system-wide agent, "Allow this computer to be controlled" is on (and locked) for every user.
 # MDM installs often run with nobody logged in, or with the user at the login window: then launchd
 # loads the agent at the next login and there is nothing to start now.
 #
 # For every local user it removes what would compete with the system-wide agent: per-user
 # LaunchAgents written by install.sh (~/Library/LaunchAgents/*.glide.host.plist, including those
 # of earlier bundle ids) and, for users logged in now, the app's own login item and running jobs.
-# Then it (re)starts the host in each logged-in user's GUI session. Settings and pairings in
-# ~/Library/Application Support/Glide are kept. Output goes to /var/log/install.log.
+# Then it (re)starts Glide in each logged-in user's GUI session. Glide.app replaces Glide Host.app
+# and Glide Viewer.app of earlier releases: both are removed from /Applications. Settings and
+# pairings in ~/Library/Application Support/Glide are kept. Output goes to /var/log/install.log.
 #
 # Arguments from Installer: $1 package path, $2 destination, $3 target volume.
 set -u
 
 LABEL="dev.brandino.glide.host"
 LEGACY_LABELS="io.github.sudobrandino.glide.host"   # bundle ids of releases up to 0.4.x
-APP="/Applications/Glide Host.app"
-BIN="$APP/Contents/MacOS/glide-host"
+APP="/Applications/Glide.app"
+BIN="$APP/Contents/MacOS/glide-host"   # a link to Contents/MacOS/Glide, the command-line name
 AGENT="/Library/LaunchAgents/$LABEL.plist"
+# Replaced by Glide.app: the host app (same bundle id) and the viewer app of releases up to 0.7.
+OLD_APPS="/Applications/Glide Host.app|$LABEL
+/Applications/Glide Viewer.app|dev.brandino.glide.viewer"
 
-log() { echo "glide-host postinstall: $*"; }
+log() { echo "glide postinstall: $*"; }
 
 # Runs a command, killing it after $1 seconds (Installer must never hang on us).
 with_timeout() {
@@ -97,7 +102,17 @@ main() {
     done
   done < <(dscl . -list /Users UniqueID 2>/dev/null)
 
-  # Grants recorded for an earlier bundle id no longer apply (System Settings would list Glide Host
+  # The apps Glide.app replaces (only with the expected bundle id; a running copy keeps running
+  # until it quits, and the host's job is restarted from Glide.app below).
+  local old="" id=""
+  while IFS='|' read -r old id; do
+    [[ -d "$old" ]] || continue
+    if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$old/Contents/Info.plist" 2>/dev/null)" == "$id" ]]; then
+      rm -rf "$old" && log "removed $old (Glide.app replaces it)"
+    fi
+  done <<<"$OLD_APPS"
+
+  # Grants recorded for an earlier bundle id no longer apply (System Settings would list Glide
   # twice). Screen Recording and Accessibility live in the system TCC database.
   for l in $LEGACY_LABELS; do
     tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || true
@@ -109,7 +124,7 @@ main() {
   local uids="" status="" out=""
   uids="$(gui_uids)"
   if [[ -z "$uids" ]]; then
-    log "nobody is logged in: Glide Host starts at the next login"
+    log "nobody is logged in: Glide starts at the next login"
     exit 0
   fi
   for uid in $uids; do
@@ -128,9 +143,9 @@ main() {
     fi
     bootout_wait "$uid" "$LABEL"
     if launchctl bootstrap "gui/$uid" "$AGENT" 2>/dev/null || loaded "$uid" "$LABEL"; then
-      log "started Glide Host for $user"
+      log "started Glide for $user"
     else
-      log "could not start Glide Host for $user now; it starts at their next login"
+      log "could not start Glide for $user now; it starts at their next login"
     fi
   done
   exit 0

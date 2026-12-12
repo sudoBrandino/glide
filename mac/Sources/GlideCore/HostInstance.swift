@@ -100,7 +100,15 @@ public enum HostInstance {
     /// earlier bundle id, or another copy of the app, would keep starting an old host).
     public static func keepsAgent(label: String, program: String?, bundleID: String, installedApp: String) -> Bool {
         guard label == bundleID, let program else { return false }
-        return samePath(program, (installedApp as NSString).appendingPathComponent("Contents/MacOS/glide-host"))
+        return GlideAppBundle.startsApp(program: program, app: installedApp)
+    }
+
+    /// install.sh's LaunchAgent under this app's label that starts `oldApp` (the `Glide Host.app`
+    /// an upgrade to `Glide.app` replaces): rewritten to start the new copy instead of removed, so
+    /// Glide keeps starting at login (docs/design/ONE_APP.md, Migration).
+    public static func retargetsAgent(label: String, program: String?, bundleID: String, oldApp: String, installedApp: String) -> Bool {
+        guard label == bundleID, let program, !samePath(oldApp, installedApp) else { return false }
+        return GlideAppBundle.startsApp(program: program, app: oldApp)
     }
 
     /// `bundlePath` is in /Applications or `home`/Applications, directly or in a folder inside it.
@@ -120,7 +128,7 @@ public enum HostInstance {
     /// own LaunchAgent for that copy (`keepsAgent`).
     public static func migratesAgent(label: String, program: String?, bundleID: String, installedApp: String, alreadyKept: Bool) -> Bool {
         guard !alreadyKept, label != bundleID, legacyBundleIDs.contains(label), let program else { return false }
-        return samePath(program, (installedApp as NSString).appendingPathComponent("Contents/MacOS/glide-host"))
+        return GlideAppBundle.startsApp(program: program, app: installedApp)
     }
 
     /// The plist a loaded job came from: `launchctl print`'s first `path = …` line.

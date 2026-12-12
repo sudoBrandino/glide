@@ -3,7 +3,7 @@ import GlideCore
 import SwiftUI
 
 /// The setup window: everything a first install needs, without Terminal. A checklist rather than
-/// a wizard, so it also works as a status page later (menu bar → Set Up Glide Host…).
+/// a wizard, so it also works as a status page later (menu bar → Set Up Glide…).
 ///
 /// 1. Install: copy the app into Applications (or replace the running copy).
 /// 2. Start at login: the bundled LaunchAgent via SMAppService (KeepAlive, so it restarts on a crash).
@@ -24,7 +24,7 @@ final class SetupModel: ObservableObject {
 
     enum Check: Equatable { case ok, missing, unknown }
 
-    /// Installer role: another Glide Host is running (this is a new download, or another copy).
+    /// Installer role: another Glide is running (this is a new download, or another copy).
     let installer: (version: String?, path: String?)?
     let actions: Actions
 
@@ -89,7 +89,7 @@ final class SetupModel: ObservableObject {
         guard !checking else { return }
         if screenAtLaunch { screen = .ok; screenNeedsRestart = false; return }
         // A fresh process sees a new Screen Recording grant; this one only after a relaunch. The
-        // child is this app's own binary, so macOS answers for Glide Host.
+        // child is this app's own binary, so macOS answers for Glide.
         checking = true
         DispatchQueue.global().async {
             let r = Instance.run(Bundle.main.executablePath ?? CommandLine.arguments[0], ["--permission-status"])
@@ -107,7 +107,7 @@ final class SetupModel: ObservableObject {
     func install() {
         let dest = Instance.installDestination(existing: installer?.path)
         let stop = installer != nil, running = installer?.path
-        busy = stop && Instance.installsInPlace(existing: running) ? "Restarting Glide Host…" : "Installing…"
+        busy = stop && Instance.installsInPlace(existing: running) ? "Restarting Glide…" : "Installing…"
         installing = true
         DispatchQueue.global().async {
             let err = Instance.installAndRelaunch(to: dest, stopRunning: stop, runningPath: running)  // returns only on failure
@@ -122,7 +122,7 @@ final class SetupModel: ObservableObject {
             else if Instance.launchdLabel == nil {
                 // launchd starts the login item now; it takes over from this copy and reopens
                 // this window.
-                busy = "Starting Glide Host in the background…"
+                busy = "Starting Glide in the background…"
             }
         } catch {
             self.error = "Couldn't add the login item: \(error.localizedDescription)"
@@ -209,7 +209,7 @@ struct SetupView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let p = m.configProblem {
-                        Text("Settings can't be saved: \(p). Glide Host won't overwrite it, so your paired viewers are kept. Fix the file, or move it away to start over.")
+                        Text("Settings can't be saved: \(p). Glide won't overwrite it, so your paired viewers are kept. Fix the file, or move it away to start over.")
                             .foregroundStyle(.red).font(.callout).textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -238,7 +238,7 @@ struct SetupView: View {
         HStack(spacing: 12) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 44, height: 44)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Set Up Glide Host").font(.title2.weight(.semibold))
+                Text("Set Up Glide").font(.title2.weight(.semibold))
                 Text("Lets your Windows PC see and control this Mac. Version \(GlideVersion.display).")
                     .foregroundStyle(.secondary)
             }
@@ -264,22 +264,22 @@ struct SetupView: View {
     // MARK: Rows
 
     private func installerRow(_ i: (version: String?, path: String?)) -> some View {
-        let running = "Glide Host \(i.version ?? "(an older version)") is running\(i.path.map { " from \($0)" } ?? ""). "
+        let running = "Glide \(i.version ?? "(an older version)") is running\(i.path.map { " from \($0)" } ?? ""). "
         // This copy already replaced the running host's app on disk: restart into it, no copy.
         let inPlace = Instance.installsInPlace(existing: i.path)
-        return Row(state: .todo, title: inPlace ? "Restart with this version" : "Replace the running Glide Host",
+        return Row(state: .todo, title: inPlace ? "Restart with this version" : "Replace the running Glide",
             detail: running + (inPlace
-                ? "This copy (\(GlideVersion.display)) is already in its place. Restart Glide Host to use it? Your settings and paired viewers stay."
+                ? "This copy (\(GlideVersion.display)) is already in its place. Restart Glide to use it? Your settings and paired viewers stay."
                 : "Install this version (\(GlideVersion.display)) in its place? Your settings and paired viewers stay.")) {
-            Button(inPlace ? "Restart Glide Host" : "Install \(GlideVersion.display)") { m.install() }
+            Button(inPlace ? "Restart Glide" : "Install \(GlideVersion.display)") { m.install() }
                 .keyboardShortcut(.defaultAction).disabled(m.busy != nil)
         }
     }
 
     private var installRow: some View {
         Row(state: m.inApplications ? .done : .todo, title: "Install in Applications",
-            detail: m.inApplications ? "Glide Host is in \((Instance.bundlePath as NSString).deletingLastPathComponent)."
-                : "Glide Host is running from \(Instance.isTranslocated ? "the download" : (Instance.bundlePath as NSString).deletingLastPathComponent). Move it to Applications so it can start at login.") {
+            detail: m.inApplications ? "Glide is in \((Instance.bundlePath as NSString).deletingLastPathComponent)."
+                : "Glide is running from \(Instance.isTranslocated ? "the download" : (Instance.bundlePath as NSString).deletingLastPathComponent). Move it to Applications so it can start at login.") {
             if !m.inApplications { Button("Move to Applications") { m.install() }.disabled(m.busy != nil) }
         }
     }
@@ -288,11 +288,11 @@ struct SetupView: View {
         let state: Row<AnyView>.State
         let detail: String
         switch m.loginItem {
-        case .on: state = .done; detail = "Glide Host starts when you log in, and restarts if it quits unexpectedly."
+        case .on: state = .done; detail = "Glide starts when you log in, and restarts if it quits unexpectedly."
         case .onViaScript: state = .done; detail = "Started at login by the LaunchAgent the install script set up."
-        case .needsApproval: state = .todo; detail = "Allow Glide Host in System Settings → General → Login Items."
+        case .needsApproval: state = .todo; detail = "Allow Glide in System Settings → General → Login Items."
         case .off: state = m.inApplications ? .todo : .waiting; detail = "So the Mac is reachable after a restart, without logging in to open it by hand."
-        case .managed: state = .done; detail = "Managed by your organization: Glide Host starts at login for every user."
+        case .managed: state = .done; detail = "Managed by your organization: Glide starts at login for every user."
         }
         return Row(state: state, title: "Start at login", detail: detail) {
             AnyView(Group {
@@ -308,10 +308,10 @@ struct SetupView: View {
     private var screenRow: some View {
         Row(state: m.screen == .ok && !m.screenNeedsRestart ? .done : (m.screen == .unknown ? .waiting : .todo),
             title: "Screen Recording",
-            detail: m.screenNeedsRestart ? "Allowed. Glide Host restarts to use it."
+            detail: m.screenNeedsRestart ? "Allowed. Glide restarts to use it."
                 : m.screen == .ok ? "Allowed: the PC can see this Mac's screen."
-                : "Needed to show this Mac's screen on the PC. Switch on Glide Host in the list that opens, or drag it in if it isn't listed.") {
-            if m.screenNeedsRestart { Button("Restart Glide Host") { m.restartForScreen() }.keyboardShortcut(.defaultAction) }
+                : "Needed to show this Mac's screen on the PC. Switch on Glide in the list that opens, or drag it in if it isn't listed.") {
+            if m.screenNeedsRestart { Button("Restart Glide") { m.restartForScreen() }.keyboardShortcut(.defaultAction) }
             else if m.screen == .missing { Button("Allow…") { m.requestScreen() } }
         }
     }
@@ -319,7 +319,7 @@ struct SetupView: View {
     private var accessibilityRow: some View {
         Row(state: m.accessibility == .ok ? .done : .todo, title: "Accessibility",
             detail: m.accessibility == .ok ? "Allowed: the PC's mouse and keyboard control this Mac."
-                : "Needed for the PC's mouse and keyboard. Switch on Glide Host in the list that opens, or drag it in if it isn't listed.") {
+                : "Needed for the PC's mouse and keyboard. Switch on Glide in the list that opens, or drag it in if it isn't listed.") {
             if m.accessibility != .ok { Button("Allow…") { m.requestAccessibility() } }
         }
     }
@@ -431,7 +431,7 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         self.model = model
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 720), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         super.init()
-        window.title = "Glide Host Setup"
+        window.title = "Glide Setup"
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentView = NSHostingView(rootView: SetupView(m: model) { [weak self] in self?.window.close() })

@@ -2,11 +2,13 @@
 # shellcheck disable=SC2016  # the bash -c snippets get their values as positional arguments
 # Exercises install.sh without touching this Mac's real Glide setup: a throwaway home folder,
 # config folder, stand-in for /Applications and bundle id, and --no-start, so no LaunchAgent is
-# ever loaded. The fake app's binary is the real glide-host, so install.sh asks it for its login
-# item status (read only, for the fake bundle id); the login item that gets turned off below
-# belongs to a stub script.
+# ever loaded. The fake Glide.app's binary is the real one (Contents/MacOS/Glide, with the
+# glide-host and glide-viewer links), so install.sh asks it for its login item status (read only,
+# for the fake bundle id) and turns on "Allow this computer to be controlled" in the throwaway
+# config folder; the login item that gets turned off below belongs to a stub script.
 #   tools/test-install.sh [PATH-TO-glide-host]   (default: mac/.build/release/glide-host)
-# The binary only has to answer --set-connect; the app bundle around it is assembled here.
+# The binary only has to answer --set-connect and --allow-control; the app bundle around it is
+# assembled here.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${1:-$ROOT/mac/.build/release/glide-host}"
@@ -54,23 +56,32 @@ fail() { echo "FAIL $*"; fails=$((fails + 1)); }
 check() { local what="$1"; shift; if "$@"; then pass "$what"; else fail "$what"; fi; }
 run() { "$ROOT/install.sh" "$@" >"$T/out" 2>&1; }
 
-SRC="$T/src/Glide Host.app"
-mkdir -p "$SRC/Contents/MacOS" "$SRC/Contents/Resources"
-cp "$BIN" "$SRC/Contents/MacOS/glide-host"
-cat > "$SRC/Contents/Info.plist" <<PLIST
+# make_app DIR EXECUTABLE ID VERSION: a minimal app bundle around the real binary.
+make_app() {
+  local dir="$1" exe="$2" id="$3" ver="$4"
+  mkdir -p "$dir/Contents/MacOS" "$dir/Contents/Resources"
+  cp "$BIN" "$dir/Contents/MacOS/$exe"
+  if [[ "$exe" == Glide ]]; then
+    ln -s Glide "$dir/Contents/MacOS/glide-host"
+    ln -s Glide "$dir/Contents/MacOS/glide-viewer"
+  fi
+  cat > "$dir/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>$LABEL</string>
-  <key>CFBundleExecutable</key><string>glide-host</string>
+  <key>CFBundleIdentifier</key><string>$id</string>
+  <key>CFBundleExecutable</key><string>$exe</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>9.9.9</string>
+  <key>CFBundleShortVersionString</key><string>$ver</string>
 </dict></plist>
 PLIST
-install -m 0755 "$ROOT/install.sh" "$SRC/Contents/Resources/glide-setup"
-codesign --force --sign - --identifier "$LABEL" "$SRC" 2>/dev/null
+  install -m 0755 "$ROOT/install.sh" "$dir/Contents/Resources/glide-setup"
+  codesign --force --sign - --identifier "$id" "$dir" 2>/dev/null
+}
+SRC="$T/src/Glide.app"
+make_app "$SRC" Glide "$LABEL" 9.9.9
 
-APP="$HOME/Applications/Glide Host.app"
+APP="$HOME/Applications/Glide.app"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 connect() { plutil -extract connect raw -o - "$GLIDE_HOST_CONFIG_DIR/host.json" 2>/dev/null || true; }
 listen() { plutil -extract listen raw -o - "$GLIDE_HOST_CONFIG_DIR/host.json" 2>/dev/null || true; }
@@ -81,11 +92,13 @@ check "conflicting options are refused" bash -c '! "$0/install.sh" --connect a -
 check "--no-listen without --connect is refused" bash -c '! "$0/install.sh" --no-listen >/dev/null 2>&1' "$ROOT"
 
 check "install from an app folder" run --yes --no-start --app "$SRC" --connect 127.0.0.1:9
-check "  app copied to ~/Applications" test -x "$APP/Contents/MacOS/glide-host"
+check "  app copied to ~/Applications" test -x "$APP/Contents/MacOS/Glide"
+check "  command links kept" test "$(readlink "$APP/Contents/MacOS/glide-viewer")" == Glide
+check "  allow control turned on" test "$(plutil -extract allowControl raw -o - "$GLIDE_HOST_CONFIG_DIR/host.json")" == true
 check "  LaunchAgent is valid" plutil -lint -s "$PLIST"
 check "  LaunchAgent label is the bundle id" test "$(plutil -extract Label raw -o - "$PLIST")" == "$LABEL"
 check "  KeepAlive tied to the binary (PathState)" \
-  bash -c '/usr/libexec/PlistBuddy -c "Print :KeepAlive:PathState" "$0" | grep -qxF "    $1/Contents/MacOS/glide-host = true"' "$PLIST" "$APP"
+  bash -c '/usr/libexec/PlistBuddy -c "Print :KeepAlive:PathState" "$0" | grep -qxF "    $1/Contents/MacOS/Glide = true"' "$PLIST" "$APP"
 check "  connect target saved" test "$(connect)" == "127.0.0.1:9"
 check "  the host still listens" test -z "$(listen)"
 check "  no staging folder left" no_stage "$HOME/Applications"
@@ -99,7 +112,7 @@ check "  still dial only" test "$(listen)" == false
 check "  still dials the PC" test "$(connect)" == "127.0.0.1:9"
 
 check "reinstall with --listen" run --yes --no-start --app "$SRC" --listen
-check "  says reinstalling" grep -q "reinstalling Glide Host 9.9.9" "$T/out"
+check "  says reinstalling" grep -q "reinstalling Glide 9.9.9" "$T/out"
 check "  connect target removed" test -z "$(connect)"
 check "  listening switched back on" test -z "$(listen)"
 
@@ -122,6 +135,21 @@ check "  no staging folder left" no_stage "$HOME/Applications"
 check "a working copy replaces it" run --yes --no-start --app "$SRC"
 check "  new app in place" test ! -e "$APP/Contents/Resources/marker"
 
+# "Glide.app" is a common name: another app called that is never replaced, moved or deleted.
+mv "$APP" "$T/ours.app"
+make_app "$APP" Glide com.example.not-glide 1.0
+echo keep > "$APP/Contents/Resources/marker"
+check "another app called Glide.app stops the install" bash -c '! "$0" --yes --no-start --app "$1" >"$2" 2>&1' "$ROOT/install.sh" "$SRC" "$T/out"
+check "  says why" grep -qF "is another app (com.example.not-glide)" "$T/out"
+check "  that app untouched" test -f "$APP/Contents/Resources/marker"
+check "  nothing in the Trash" bash -c '! compgen -G "$0/.Trash/*" >/dev/null' "$HOME"
+check "  no staging folder left" no_stage "$HOME/Applications"
+check "--uninstall leaves it alone" run --uninstall
+check "  still there" test -f "$APP/Contents/Resources/marker"
+rm -rf "$APP"
+mv "$T/ours.app" "$APP"
+check "  LaunchAgent written again" run --yes --no-start --app "$SRC"
+
 OTHER="$HOME/Library/LaunchAgents/com.example.old.glide.host.plist"
 cp "$PLIST" "$OTHER"
 check "another Glide agent blocks an unattended install" bash -c '! "$0" --yes --no-start --app "$1" >/dev/null 2>&1' "$ROOT/install.sh" "$SRC"
@@ -137,13 +165,14 @@ check "  app installed" test -x "$APP/Contents/MacOS/glide-host"
 check "glide-setup inside the app installs in place" \
   bash -c '"$0/Contents/Resources/glide-setup" --yes --no-start >/dev/null 2>&1' "$APP"
 check "  agent points into that app" \
-  test "$(plutil -extract ProgramArguments.0 raw -o - "$PLIST")" == "$(realpath "$APP")/Contents/MacOS/glide-host"
+  test "$(plutil -extract ProgramArguments.0 raw -o - "$PLIST")" == "$(realpath "$APP")/Contents/MacOS/Glide"
 
 # The setup window installs to /Applications and may register a login item with the same launchd
 # label as the LaunchAgent. The installer updates that copy and lets the LaunchAgent take over.
-SYSAPP="$GLIDE_APPLICATIONS_DIR/Glide Host.app"
+SYSAPP="$GLIDE_APPLICATIONS_DIR/Glide.app"
 rm -rf "$APP"
 ditto "$SRC" "$SYSAPP"
+rm -f "$SYSAPP/Contents/MacOS/glide-host"
 cat > "$SYSAPP/Contents/MacOS/glide-host" <<STUB
 #!/bin/sh
 case "\$*" in
@@ -152,17 +181,59 @@ case "\$*" in
   "--login-item off") echo off >> "$T/login-item.log"; echo "login-item=off" ;;
 esac
 STUB
+chmod 0755 "$SYSAPP/Contents/MacOS/glide-host"
 check "an app in /Applications is updated there" run --yes --no-start --app "$SRC"
-check "  replaced in /Applications" cmp -s "$SYSAPP/Contents/MacOS/glide-host" "$SRC/Contents/MacOS/glide-host"
+check "  replaced in /Applications" cmp -s "$SYSAPP/Contents/MacOS/glide-host" "$SRC/Contents/MacOS/Glide"
 check "  no second copy in ~/Applications" test ! -e "$APP"
 check "  its login item turned off" grep -qx off "$T/login-item.log"
 check "  agent points into /Applications" \
-  test "$(plutil -extract ProgramArguments.0 raw -o - "$PLIST")" == "$SYSAPP/Contents/MacOS/glide-host"
+  test "$(plutil -extract ProgramArguments.0 raw -o - "$PLIST")" == "$SYSAPP/Contents/MacOS/Glide"
 check "  no staging folder left" no_stage "$GLIDE_APPLICATIONS_DIR"
 check "--dir still picks the folder" run --yes --no-start --app "$SRC" --dir "$HOME/Applications"
 check "  app in ~/Applications" test -x "$APP/Contents/MacOS/glide-host"
 check "  says the other copy is there" grep -qF "another copy is at $SYSAPP" "$T/out"
 rm -rf "$SYSAPP"
+
+# Upgrade from 0.7: Glide.app takes the place of Glide Host.app (same bundle id), its LaunchAgent
+# starts Glide.app, and Glide Host.app and the retired Glide Viewer.app go to the Trash.
+rm -rf "$APP" "$GLIDE_HOST_CONFIG_DIR"
+OLDAPP="$HOME/Applications/Glide Host.app"
+make_app "$OLDAPP" glide-host "$LABEL" 0.7.0
+make_app "$GLIDE_APPLICATIONS_DIR/Glide Viewer.app" glide-viewer org.example.installtest.glide.viewer 0.7.0
+mkdir -p "$GLIDE_HOST_CONFIG_DIR"
+echo '{}' > "$GLIDE_HOST_CONFIG_DIR/host.json"
+plutil -create xml1 "$PLIST"
+plutil -insert Label -string "$LABEL" "$PLIST"
+plutil -insert ProgramArguments -array "$PLIST"
+plutil -insert ProgramArguments.0 -string "$OLDAPP/Contents/MacOS/glide-host" "$PLIST"
+# Another app called Glide.app where Glide.app would go: refused; Glide Host.app stays installed.
+make_app "$HOME/Applications/Glide.app" Glide com.example.not-glide 1.0
+check "upgrade refused next to another Glide.app" bash -c '! "$0" --yes --no-start --app "$1" >"$2" 2>&1' "$ROOT/install.sh" "$SRC" "$T/out"
+check "  Glide Host.app untouched" test -x "$OLDAPP/Contents/MacOS/glide-host"
+check "  the other app untouched" test "$(plutil -extract CFBundleIdentifier raw -o - "$APP/Contents/Info.plist")" == com.example.not-glide
+check "  LaunchAgent still starts Glide Host.app" test "$(plutil -extract ProgramArguments.0 raw -o - "$PLIST")" == "$OLDAPP/Contents/MacOS/glide-host"
+rm -rf "$APP"
+# The new LaunchAgent is written before Glide Host.app goes: if writing it fails, the old app (and
+# the agent that starts it) stay.
+cp "$PLIST" "$T/old-agent.plist"
+rm -f "$PLIST"; mkdir "$PLIST"   # a folder there: writing the plist fails
+check "a LaunchAgent that can't be written stops the upgrade" bash -c '! "$0" --yes --no-start --app "$1" >"$2" 2>&1' "$ROOT/install.sh" "$SRC" "$T/out"
+check "  Glide Host.app not moved to the Trash" test -x "$OLDAPP/Contents/MacOS/glide-host"
+check "  Glide Viewer.app not moved to the Trash" test -d "$GLIDE_APPLICATIONS_DIR/Glide Viewer.app"
+rmdir "$PLIST"; cp "$T/old-agent.plist" "$PLIST"
+rm -rf "$APP"
+# A "Glide Viewer.app" that isn't Glide's viewer stays.
+make_app "$HOME/Applications/Glide Viewer.app" glide-viewer com.example.viewer 1.0
+check "an upgrade from Glide Host.app" run --yes --no-start --app "$SRC"
+check "  another app called Glide Viewer.app stays" test -d "$HOME/Applications/Glide Viewer.app"
+rm -rf "$HOME/Applications/Glide Viewer.app"
+check "  says it replaces Glide Host.app" grep -qF "replaces $OLDAPP" "$T/out"
+check "  Glide.app next to where it was" test -x "$APP/Contents/MacOS/Glide"
+check "  Glide Host.app moved to the Trash" bash -c 'test ! -e "$0" && compgen -G "$1/.Trash/Glide Host *.app" >/dev/null' "$OLDAPP" "$HOME"
+check "  Glide Viewer.app moved to the Trash" bash -c 'test ! -e "$0" && compgen -G "$1/.Trash/Glide Viewer *.app" >/dev/null' "$GLIDE_APPLICATIONS_DIR/Glide Viewer.app" "$HOME"
+check "  LaunchAgent starts Glide.app" test "$(plutil -extract ProgramArguments.0 raw -o - "$PLIST")" == "$APP/Contents/MacOS/Glide"
+check "  allow control on, other settings kept" test "$(plutil -extract allowControl raw -o - "$GLIDE_HOST_CONFIG_DIR/host.json")" == true
+check "  says updating" grep -q "updating Glide 0.7.0 → 9.9.9" "$T/out"
 
 # An install of the earlier bundle id is replaced and its grants cleared (test ids only).
 mkdir -p "$HOME/Library/LaunchAgents"

@@ -72,10 +72,10 @@ Crypto / Noise	(^|/)(noise|crypto)\.(rs|swift)$|^tools/glide_noise\.py$|^docs/no
 Auth / pairing / trust / identity	(^|/)(auth|trust|trustcli|pairing|identity|signin)\.(rs|swift)$
 File transfer	(^|/)(files|filetransfer|filenames|hostfiles)\.(rs|swift)$
 Clipboard privacy	(^|/)(clipboard|clipboardlogic|clipboardsync)\.(rs|swift)$|^docs/clipboard-privacy-vectors\.json$
-Cloud policy / grants / relay	^windows/src/cloud/|^windows/src/win/managed\.rs$|^mac/sources/glidecore/cloud/|^mac/sources/glide-(host|viewer)/cloud(host|viewer)\.swift$|^packaging/mdm/
+Cloud policy / grants / relay	^windows/src/cloud/|^windows/src/win/managed\.rs$|^mac/sources/glidecore/cloud/|^mac/sources/glide-host/(viewer/)?cloud(host|viewer)\.swift$|^packaging/mdm/
 Protocol spec / threat model	^docs/(protocol|threat_model|enterprise)\.md$|^security\.md$
 Test vectors	^docs/[^/]*vectors[^/]*\.json$|^tools/(gen_vectors|mock_host)\.py$
-Signing / release	^tools/(release|notarize|mac-sign|signing-preflight|version|build-env|make-host-app|make-viewer-app)\.sh$|^version$|^docs/releasing\.md$
+Signing / release	^tools/(release|notarize|mac-sign|signing-preflight|version|build-env|make-host-app)\.sh$|^version$|^docs/releasing\.md$
 CI workflows / repo policy	^\.github/|^\.gitleaks\.toml$
 Installers	^install\.(sh|ps1)$|^tools/(install-host|test-install)\.sh$
 Packaging	^packaging/

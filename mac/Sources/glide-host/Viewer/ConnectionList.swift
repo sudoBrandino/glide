@@ -2,10 +2,12 @@ import AppKit
 import GlideCore
 import Network
 
-/// The Connections window (glide-viewer with no arguments, or Connection → Connections…): the
-/// saved connections in viewer.json with Connect, Add, Edit, Duplicate, Remove and Unpair, and a
-/// search field. It mirrors the Windows viewer's Connections window. All rules (validation, row
-/// order, what Remove forgets) live in GlideCore (`ViewerConnections.swift`); this is a view of them.
+/// Glide's main window, "your computers" (docs/design/ONE_APP.md): the saved connections in
+/// viewer.json (favorites first) with Connect (double-click or Return), Add, Edit, Duplicate,
+/// Remove and Unpair, a search field, the computers Tailscale finds, the organization's computers
+/// when managed, and a footer that says what this computer is doing (Settings → This Computer).
+/// It mirrors the Windows viewer's Connections window. All rules (validation, row order, what
+/// Remove forgets) live in GlideCore (`ViewerConnections.swift`); this is a view of them.
 final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate,
     NSWindowDelegate
 {
@@ -51,6 +53,12 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     var onConnectCloud: ((CloudHost, Bool) -> Void)?
     /// "Sign In…" (the app shows the sign-in window).
     var onSignIn: (() -> Void)?
+    /// The footer's text and button title, for "This computer" (the app knows the switch).
+    var thisComputer: () -> (text: String, button: String) = { ("", "") }
+    /// The footer's button (Settings → This Computer).
+    var onThisComputer: (() -> Void)?
+    private let footerText = NSTextField(labelWithString: "")
+    private let footerButton = NSButton(title: "Turn On…", target: nil, action: nil)
 
     private enum Column: String, CaseIterable {
         case name, address, status, lastUsed
@@ -73,11 +81,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     override init() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 380), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 420), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
-        w.title = "Connections"
+        w.title = "Glide"
         w.isReleasedWhenClosed = false
-        w.minSize = NSSize(width: 520, height: 240)
+        w.minSize = NSSize(width: 520, height: 280)
         w.setFrameAutosaveName("GlideViewerConnections")
         window = w
         super.init()
@@ -145,8 +153,22 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         diagnostics.orientation = .horizontal
         diagnostics.spacing = 12
         diagnostics.translatesAutoresizingMaskIntoConstraints = false
+        footerText.textColor = .secondaryLabelColor
+        footerText.lineBreakMode = .byTruncatingTail
+        footerText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        footerButton.target = self
+        footerButton.action = #selector(thisComputerClicked(_:))
+        footerButton.bezelStyle = .inline
+        footerButton.controlSize = .small
+        let footer = NSStackView(views: [footerText, NSView(), footerButton])
+        footer.orientation = .horizontal
+        footer.spacing = 8
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        let rule = NSBox()
+        rule.boxType = .separator
+        rule.translatesAutoresizingMaskIntoConstraints = false
         let content = NSView()
-        for v in [search, scroll, empty, buttons, diagnostics] as [NSView] { content.addSubview(v) }
+        for v in [search, scroll, empty, buttons, diagnostics, rule, footer] as [NSView] { content.addSubview(v) }
         NSLayoutConstraint.activate([
             search.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
             search.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
@@ -164,7 +186,13 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             buttons.topAnchor.constraint(equalTo: diagnostics.bottomAnchor, constant: 8),
             buttons.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
             buttons.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-            buttons.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+            rule.topAnchor.constraint(equalTo: buttons.bottomAnchor, constant: 10),
+            rule.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            rule.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            footer.topAnchor.constraint(equalTo: rule.bottomAnchor, constant: 6),
+            footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            footer.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
         ])
         w.contentView = content
         NotificationCenter.default.addObserver(forName: ManagedViewer.changed, object: nil, queue: .main) { [weak self] _ in
@@ -174,12 +202,24 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         reload()
     }
 
+    /// Redraws the "This computer" footer (the app calls it when the switch or the host changes).
+    func refreshFooter() {
+        let f = thisComputer()
+        if footerText.stringValue != f.text { footerText.stringValue = f.text }
+        footerButton.title = f.button
+        footerButton.isHidden = f.button.isEmpty
+    }
+
+    @objc private func thisComputerClicked(_ sender: Any?) { onThisComputer?() }
+
     func show() {
+        refreshFooter()
         ManagedViewer.shared.refreshHosts()
         refreshTailscalePeers()
         hostRefresh?.invalidate()
         hostRefresh = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             guard let self, self.window.isVisible else { return }
+            self.refreshFooter()
             ManagedViewer.shared.refreshHosts()
             self.refreshTailscalePeers()
         }
@@ -248,7 +288,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         } else if config.connections.isEmpty && (ManagedViewer.shared.isManaged || tsCount > 0) {
             empty.stringValue = ""
         } else if config.connections.isEmpty {
-            empty.stringValue = "No saved connections yet.\nClick Add… and enter the address of the PC running glide-host.exe."
+            empty.stringValue = "No computers yet.\nClick Add… and enter the address of a computer running Glide, or turn on Tailscale to find them."
         } else if rows.isEmpty && tsCount == 0 {
             empty.stringValue = "No connection matches “\(search.stringValue)”."
         } else {
@@ -808,6 +848,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     func windowDidBecomeKey(_ notification: Notification) {
         // Pick up changes made elsewhere (a session that just paired or connected, another viewer).
         if editor == nil, window.attachedSheet == nil { reload() }
+        refreshFooter()
     }
 
     private func showError(_ title: String, _ text: String) {

@@ -1,7 +1,8 @@
 import AppKit
 import GlideCore
 
-/// The host's only UI: a menu-bar status item (the app is LSUIElement).
+/// The menu-bar icon of Glide.app: shown only while "Allow this computer to be controlled" is on
+/// (Hosting.swift); the computer list, sessions and Settings are the app's windows.
 final class StatusMenu: NSObject, NSMenuDelegate {
     /// What the menu can ask the server to do.
     struct Actions {
@@ -22,6 +23,11 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         /// Dial the saved PC address now (host.json `connect`), or stop dialing.
         var connectNow: () -> Void = {}
         var stopDialing: () -> Void = {}
+        /// The app's main window (the computer list).
+        var openApp: () -> Void = {}
+        /// "Allow This Computer to Be Controlled" unchecked.
+        var turnOff: () -> Void = {}
+        var quit: () -> Void = {}
     }
 
     let menu = NSMenu()
@@ -99,15 +105,28 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         launchdLabel = Instance.launchdLabel
         super.init()
         buildMenu()
-        if showStatusItem {
-            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-            item.menu = menu
-            item.button?.toolTip = "Glide Host"
-            statusItem = item
-        }
+        setVisible(showStatusItem)
         HostStatus.shared.onChange = { [weak self] in self?.refresh() }
         refresh()
     }
+
+    /// Shows or removes the menu-bar icon (only while hosting is on: AppPresence.showsStatusItem).
+    func setVisible(_ visible: Bool) {
+        if visible, statusItem == nil {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            item.menu = menu
+            item.button?.toolTip = "Glide"
+            statusItem = item
+            lastIconPhase = nil
+            lastToolTip = nil
+            refresh()
+        } else if !visible, let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
+    }
+
+    var isVisible: Bool { statusItem != nil }
 
     // MARK: Building
 
@@ -203,18 +222,14 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(virtualItem)
 
         menu.addItem(.separator())
+        add("Open Glide", #selector(openApp))
         add("Settings…", #selector(showSettings)).keyEquivalent = ","
-        add("Set Up Glide Host…", #selector(showSetup))
-        add("Control a Windows PC…", #selector(openViewer))
         add("Open Log", #selector(openLog))
-        menu.addItem(withTitle: "Glide Host \(GlideVersion.display)", action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(withTitle: "Glide \(GlideVersion.display)", action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(.separator())
-        if launchdLabel != nil {
-            add("Restart Glide Host", #selector(restart))
-            add("Quit Until Next Login", #selector(quitUntilLogin))
-        } else {
-            add("Quit Glide Host", #selector(quit))
-        }
+        add("Allow This Computer to Be Controlled", #selector(turnOff)).state = .on
+        if launchdLabel != nil { add("Restart Glide", #selector(restart)) }
+        add("Quit Glide", #selector(quit))
     }
 
     /// "Latency: capture→callback 4.1 · encode 10.8 · glass ~27 ms" (p50s; glass from the viewer).
@@ -248,9 +263,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         let tip: String
         if let u = s.viewer?.cloudUser {
             // Managed session: a persistent indicator of who is connected (ENTERPRISE.md §3.2).
-            tip = "Glide Host — \(u.label) is connected"
+            tip = "Glide — \(u.label) is connected"
         } else {
-            tip = "Glide Host — \(Self.phaseTitle(phase))"
+            tip = "Glide — \(Self.phaseTitle(phase))"
         }
         if tip != lastToolTip {
             lastToolTip = tip
@@ -260,7 +275,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         // until the menu is actually open (menuWillOpen).
         guard menuOpen || force else { return }
 
-        headerItem.title = "Glide Host — \(Self.phaseTitle(phase))"
+        headerItem.title = "Glide — \(Self.phaseTitle(phase))"
         if let u = s.viewer?.cloudUser {
             headerItem.title = "\(u.label) is connected"
         } else if let who = s.pendingApproval {
@@ -540,7 +555,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         case .error: names = ["exclamationmark.triangle", "display"]
         }
         for n in names {
-            if let img = NSImage(systemSymbolName: n, accessibilityDescription: "Glide Host: \(phaseTitle(p))") {
+            if let img = NSImage(systemSymbolName: n, accessibilityDescription: "Glide: \(phaseTitle(p))") {
                 let sized = img.withSymbolConfiguration(.init(pointSize: 14, weight: .regular)) ?? img
                 sized.isTemplate = true
                 return sized
@@ -700,25 +715,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         refresh()
     }
 
-    /// The Host app also ships the viewer. A launch without a target opens Connections only.
-    @objc private func openViewer() {
-        let viewer = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/glide-viewer")
-        let process = Process()
-        process.executableURL = viewer
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            let alert = NSAlert()
-            alert.messageText = "Couldn’t open Glide Viewer"
-            alert.informativeText = "Install the complete Glide Host app or open Glide Viewer separately.\n\n\(error.localizedDescription)"
-            alert.runModal()
-        }
-    }
-
     @objc private func showSetup() { actions.showSetup() }
+    @objc private func openApp() { actions.openApp() }
+    @objc private func turnOff() { actions.turnOff() }
     @objc private func showSettings() { actions.showSettings() }
 
     @objc private func toggleDial() {
@@ -736,20 +735,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     @objc private func quit() {
         guard !Instance.installing.isSet else { NSSound.beep(); log("menu: quit ignored while installing"); return }
         log("menu: quit")
-        shutdown(reason: "quit")
-    }
-
-    @objc private func quitUntilLogin() {
-        guard !Instance.installing.isSet else { NSSound.beep(); return }
-        guard let label = launchdLabel else { quit(); return }
-        HostShutdown.prepare(reason: "quit until next login")
-        log("menu: quit until next login (launchctl bootout gui/\(getuid())/\(label))")
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["bootout", "gui/\(getuid())/\(label)"]
-        do { try p.run() } catch { log("menu: launchctl failed: \(error); exiting (KeepAlive may relaunch)"); exit(0) }
-        // bootout SIGTERMs us; fall back to exiting if it hasn't within a few seconds.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { exit(0) }
+        actions.quit()
     }
 
     // MARK: --selftest-ui

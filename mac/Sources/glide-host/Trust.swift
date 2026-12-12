@@ -151,6 +151,9 @@ final class PairingController: NSObject, @unchecked Sendable {
     /// Org policy (ENTERPRISE.md §7, `allow_local_pairing`, `lan_mode`): may the window open?
     var pairingAllowed: () -> Bool = { true }
     static let pairingOffText = "Pairing new viewers is turned off by your organization"
+    static let hostingOffText = "This computer isn't allowed to be controlled: turn on Glide → Settings → This Computer first"
+    /// Why the window can't open now (shown and sent to `glide-host --pair`).
+    var refusalText: () -> String = { PairingController.pairingOffText }
 
     private let lock = NSLock()
     private var pending: PendingPairing?
@@ -172,7 +175,7 @@ final class PairingController: NSObject, @unchecked Sendable {
     func openWindow(source: String, duration: TimeInterval = PairingWindow.defaultDuration) {
         guard pairingAllowed() else {
             log("pairing: not opening the window (\(source)): turned off by the organization's policy")
-            HostStatus.shared.note(Self.pairingOffText, warning: true)
+            HostStatus.shared.note(refusalText(), warning: true)
             return
         }
         window.open(duration: duration)
@@ -406,7 +409,7 @@ final class PairingController: NSObject, @unchecked Sendable {
         let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
         switch parts.first ?? "" {
         case "open":
-            guard pairingAllowed() else { c.send("error \(Self.pairingOffText.lowercased())"); return }
+            guard pairingAllowed() else { c.send("error \(refusalText().lowercased())"); return }
             openWindow(source: "glide-host --pair")
             c.send("ok open \(Int(PairingWindow.defaultDuration))")
         case "wait":
