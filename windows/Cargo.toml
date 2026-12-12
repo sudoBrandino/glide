@@ -83,6 +83,9 @@ features = [
     "Win32_System_SystemInformation",
     # Glide Cloud (managed mode): HTTPS + WebSocket through the system proxy and certificate store.
     "Win32_Networking_WinHttp",
+    # Setup windows: Windows Firewall check and repair through INetFwPolicy2 (no PowerShell).
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_System_Environment",
 ]
 
 [features]

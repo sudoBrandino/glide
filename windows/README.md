@@ -19,7 +19,8 @@ The wire protocol is defined in `../docs/PROTOCOL.md`.
 | `src/annexb.rs`, `src/bench.rs` | Annex-B access-unit splitting, and the headless benchmark driver. |
 | `src/settings.rs` | The Settings window's model, platform independent: settings read from the config, validation of the typed fields, which changes apply at once and which need a restart, writing only the changed fields back. Unit-tested. |
 | `src/cloud/` | Managed mode (Glide Cloud, `../docs/ENTERPRISE.md`): policy, API types, WinHTTP transport, enrollment, hub, relay bridge, session grants, permissions, audit, sign-in. See *Managed mode* below. |
-| `src/setup.rs` | Setup logic, platform independent: install folder, "offer to install?", Mac address check and port test, this PC's address, the firewall PowerShell (check + elevated allow). |
+| `src/setup.rs` | Setup logic, platform independent: install folder, "offer to install?", Mac address check and port test, this PC's address. |
+| `src/firewall.rs` | Windows Firewall decisions for both setup windows, platform independent and unit-tested: which rules let the Mac in or block it, and exactly which rules a repair may change. `src/win/firewall.rs` reads and writes the rules through the `INetFwPolicy2` COM API (no PowerShell). |
 | `src/tailscale.rs` | Tailscale detection, peer discovery, Tailscale-first dial resolution, `--tailscale-only` binding, and Connections-window peer rows (zero hard dependency). Unit-tested. |
 | `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (pairing dialog), `settings` (Settings window), `setup` (setup dialog, self-install, firewall, start at sign-in), `placement` (monitors), `tray`. |
 | `src/host/`, `src/bin/glide-host.rs` | **glide-host.exe**, the Windows host (a Mac controls this PC, see below). Platform independent and unit-tested: `trust` (host.json, pairing window, host key), `auth` (host side of the handshake, pairing, rate limiting; tested end to end against the viewer's `net::Connection`), `stream` (validated viewer messages), `input` (HID → scancode, wheel, absolute mouse), `video` (sizes, codec, bitrate, Annex-B, cursor bitmaps), `hdr` (HDR desktop → SDR: SDR white level, capture format, tone-mapping math). Windows only, `src/host/win/`: `capture` (DXGI Desktop Duplication), `tonemap` (GPU tone mapping of HDR desktops), `convert` (D3D11 video processor, BGRA → NV12), `encoder` (Media Foundation H.264/HEVC MFT), `inject` (SendInput), `cursor`, `confirm` (pairing dialog), `tray`, `session`. |
@@ -51,7 +52,16 @@ glide-client.exe --tailscale [host[:port]]                          (list discov
 glide-client.exe --no-tailscale <host[:port]>                       (disable Tailscale-first resolution for this run)
 glide-client.exe --forget-host [host[:port] | --listen [PORT]]   (unpair, then exit)
 glide-client.exe --identity                                         (print this viewer's key fingerprint)
+glide-client.exe --firewall-status                                  (what Windows Firewall says about this exe and the listen port)
 ```
+
+Both exes are Windows GUI programs: started from Explorer, the Start menu, a shortcut or at sign-in, no
+console window appears, and messages go to `%LOCALAPPDATA%\Glide\viewer.log` (`host.log` for glide-host,
+moved to `.log.1` past 2 MB). Started from a terminal, they attach to it: the printing options (`--help`,
+`--version`, `--identity`, `--list-connections`, `--probe`, …) and the log print there, and output redirected
+to a file or pipe stays redirected. The terminal doesn't wait for a GUI program, so its prompt comes back
+first; `start /wait glide-client.exe …` (cmd) or `Start-Process -Wait -NoNewWindow glide-client.exe …`
+(PowerShell) waits. Ctrl+C at that prompt doesn't close the viewer or the host.
 
 ### Setup dialog (no command line needed)
 
@@ -61,10 +71,12 @@ tray icon (*Set up…*), and `--setup` opens it.
 
 - **Mac's address** and **Test**: a TCP connect to the Mac's Glide port, with the answer below it.
 - **Let the Mac send its screen to this PC** (config `accept_incoming`, on by default) and **Allow in Windows
-  Firewall** (UAC shield): one elevated PowerShell step that removes inbound Block rules for the exe
+  Firewall** (UAC shield): one administrator prompt for Glide itself (the exe runs again elevated, with
+  an internal `--repair-firewall` option, and exits), which removes inbound Block rules for the exe
   (Windows adds one when someone cancels its own prompt) and adds an inbound Allow rule "Glide Viewer"
-  for TCP 7420 on Private and Domain networks. The dialog checks the rules (and warns when the network
-  is set to Public) without elevation. When Windows put the Tailscale adapter in the Public profile
+  for TCP on Private and Domain networks. No PowerShell: the rules are read and changed through the
+  Windows Firewall API. The dialog checks the rules (and warns when the network is set to Public)
+  without elevation. When Windows put the Tailscale adapter in the Public profile
   (common), these rules don't apply on it. `install.ps1` detects that and offers a second rule ("Glide
   Viewer (Tailscale)", "Glide Host (Tailscale)") for Public networks, limited to the Tailscale adapter
   and to tailnet addresses (100.64.0.0/10, fd7a:115c:a1e0::/48). The other way is to set that network
@@ -474,7 +486,7 @@ Ping/Pong. Not yet: hybrid/sharp 4:4:4, audio, clipboard, file transfer, display
 ```
 glide-host.exe [--port N] [--bind ADDR | --tailscale-only] [--no-tailscale] [--pair] [--name NAME]
                [--bitrate KBPS] [--test-mode] [--allow-elevated]
-glide-host.exe --paired | --unpair NAME|KEY | --identity | --tailscale-status | --version
+glide-host.exe --paired | --unpair NAME|KEY | --identity | --tailscale-status | --firewall-status | --version
 ```
 
 | flag | |
@@ -484,6 +496,7 @@ glide-host.exe --paired | --unpair NAME|KEY | --identity | --tailscale-status | 
 | `--tailscale-only` | listen only on this PC's Tailscale IPv4 (else IPv6); nothing listens while Tailscale isn't running (host.json `"tailscaleOnly"`; not with `--bind`; `../docs/TAILSCALE.md`) |
 | `--no-tailscale` | don't show the Tailscale address first for this run (host.json `"preferTailscale": false` turns it off for good) |
 | `--tailscale-status` | print this PC's Tailscale status and the Mac peers it sees, then exit |
+| `--firewall-status` | print what the setup window's firewall check finds for this exe and port (`allow=N block=N public=0\|1 custom=0\|1` and a summary), then exit; changes nothing |
 | `--pair` | open the pairing window for 2 minutes at start |
 | `--name NAME` | name shown on the Mac (default the computer name; host.json `"name"`) |
 | `--bitrate KBPS` | fixed bitrate (default automatic: about 0.13 bit/pixel/frame, ≈ 29 Mbps H.264 at 1440p60, 6–80 Mbps) |
@@ -500,14 +513,17 @@ listener, firewall, sign-in and pairing status without opening a pairing window.
 `--pair`), then connect from the Mac. The PC shows the 6-digit code, both key fingerprints and the Mac's address
 in the pairing dialog (Cancel is the default; *Codes Match — Pair* is enabled after 1 s); the Mac shows the same
 code. Both users must confirm within 60 s. Without an interactive desktop (SSH) the console asks instead: type
-the code the Mac shows, or `no`. One successful pairing closes the window.
+the code the Mac shows, or `no` (with no console either, the pairing is declined and logged). One successful
+pairing closes the window.
 
 **While running.** Tray icon: *Pair New Mac…*, *Paired Macs* ▸ *Remove…*, *Open config file*, *Quit Glide
 Host* (managed: the organization, the running session and *End session*, see *Managed mode*). Started from a
 terminal, it also takes console commands: `pair`, `paired`, `unpair NAME|KEY`, `status`, `tailscale` (or `peers`),
-`end`, `quit`, and logs to the console (stderr). Started from the Start menu, a shortcut or the viewer, it closes
-the console window it would otherwise leave open (only the tray icon stays) and logs to
-`%LOCALAPPDATA%\Glide\host.log` (moved to `host.log.1` past 2 MB). One session at a time; a newly authenticated Mac replaces the current one, except a managed (Glide
+`end`, `quit`, and logs to the console (stderr). The terminal doesn't wait for it, so start it with
+`start /wait glide-host.exe` (cmd) or `Start-Process -Wait -NoNewWindow glide-host.exe` (PowerShell) to type
+commands, and stop it with `quit`. Started from the Start menu, a shortcut or the viewer, it has no console
+window at all (only the tray icon) and logs to `%LOCALAPPDATA%\Glide\host.log` (moved to `host.log.1` past
+2 MB). One session at a time; a newly authenticated Mac replaces the current one, except a managed (Glide
 Cloud) session, during which a LAN Mac is answered AuthResult 5 (busy). Before authentication: at most 16
 handshakes at once and 4 per address (IPv4) or /64 (IPv6), 2 s for the first flight and 5 s in total, records
 up to 64 KiB. Failed handshakes and rejected viewers back off per address (1 s doubling to 60 s, HostPreamble

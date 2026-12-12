@@ -4648,7 +4648,6 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             SetTimer(Some(hwnd), EXIT_TIMER, (secs * 1000.0) as u32, None);
         }
     }
-    super::console::detach_if_own_console();
 
     // --- message loop
     unsafe {

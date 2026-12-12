@@ -16,6 +16,30 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- `glide-host.exe --firewall-status` and `glide-client.exe --firewall-status` print what the setup
+  window's Windows Firewall check finds, without changing anything.
+
+### Changed
+
+- Checking and repairing Windows Firewall in the setup windows of the viewer and Glide Host no
+  longer runs PowerShell. Glide reads the rules itself, and **Repair firewall…** / **Allow in
+  Windows Firewall** asks for administrator approval once, for Glide rather than for
+  "Windows PowerShell". The changes it makes are the same as before.
+- Glide Host's firewall check now says so when Windows Security is set to block all incoming
+  connections, which no rule can get past.
+- Run from a terminal, the Windows viewer and Glide Host print there but don't hold the prompt:
+  use `start /wait` (cmd) or `Start-Process -Wait -NoNewWindow` (PowerShell) to type Glide Host's
+  console commands. Ctrl+C at the prompt no longer closes them.
+
+### Fixed
+
+- The Windows viewer and Glide Host no longer open a console window, not even for a moment, when
+  started from Explorer, the Start menu, a Startup shortcut, at sign-in or by the viewer: only the
+  window or tray icon appears. Their messages go to `%LOCALAPPDATA%\Glide\viewer.log` and
+  `host.log`.
+
 ## [0.7.1] - 2026-12-12
 
 Windows fixes for controlling a PC from a Mac and for opening the viewer. Protocol version 2 is

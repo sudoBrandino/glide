@@ -1,10 +1,12 @@
-//! Diagnostics for GUI launches. A double-clicked or sign-in viewer owns (then detaches) its
-//! console, so stderr would go nowhere: there, stderr is pointed at `%LOCALAPPDATA%\Glide\viewer.log`
-//! (`host.log` for glide-host, [`start_as`]) instead, which catches every `eprintln!` (and panic messages) without touching call sites.
+//! Diagnostics for GUI launches. The exes are GUI-subsystem programs: started from Explorer, the
+//! Start menu or at sign-in they have no console, so stderr would go nowhere. There, stderr is
+//! pointed at `%LOCALAPPDATA%\Glide\viewer.log` (`host.log` for glide-host, [`start_as`]) instead,
+//! which catches every `eprintln!` (and panic messages) without touching call sites.
 //! `viewer_log!` adds a timestamp and keeps the file bounded: past `LIMIT` it becomes
 //! `viewer.log.1` (replacing the previous one) and a fresh file starts.
 //!
-//! Launched from a terminal, or with stderr redirected by the caller (tests, SSH), nothing changes.
+//! Launched from a terminal (attached to its console, `win::console::attach_parent`), or with
+//! stderr redirected by the caller (tests, SSH), nothing changes.
 
 use std::fmt;
 use std::fs::File;
@@ -77,30 +79,12 @@ pub fn start_as(name: &'static str, banner: &str) {
     }
 }
 
-/// After `FreeConsole`: make sure stderr still points at the log.
-#[cfg(windows)]
-pub fn reassert() {
-    if let Some(log) = LOG.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        set_stderr(&log.file);
-    }
-}
-
-/// No usable stderr, or a console that only this process uses (it gets detached for the GUI).
+/// No usable stderr: no terminal to attach to, and no file or pipe from the caller (NUL counts as
+/// none).
 #[cfg(windows)]
 fn stderr_is_lost() -> bool {
-    use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR};
-    use windows::Win32::System::Console::{GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE};
-    unsafe {
-        let Ok(h) = GetStdHandle(STD_ERROR_HANDLE) else { return true };
-        if h.is_invalid() || h.0.is_null() {
-            return true;
-        }
-        if GetFileType(h) != FILE_TYPE_CHAR {
-            return false; // the caller redirected stderr to a file or pipe: keep it
-        }
-        let mut pids = [0u32; 4];
-        GetConsoleProcessList(&mut pids) == 1
-    }
+    use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+    !crate::win::console::handle_connected(unsafe { GetStdHandle(STD_ERROR_HANDLE) })
 }
 
 #[cfg(windows)]

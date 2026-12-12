@@ -1,10 +1,16 @@
 //! glide-host: the Windows host — lets a Mac (glide-viewer) control this PC (docs/WINDOWS_HOST.md).
 //!
 //! Usage: glide-host [--port N] [--bind ADDR] [--pair] [--name NAME] [--bitrate KBPS] [--test-mode]
-//!        glide-host --paired | --unpair NAME|KEY | --identity | --version
+//!        glide-host --paired | --unpair NAME|KEY | --identity | --firewall-status | --version
 //! Listens on TCP 7421. Tray menu: Pair New Mac…, Paired Macs, Quit. Console commands while
 //! running: `pair`, `stop` (close the pairing window), `paired`, `unpair NAME|KEY`, `quit`; while a
 //! pairing is waiting, type the 6-digit code shown on the Mac (or `no`) if no dialog appeared.
+//!
+//! A GUI-subsystem program: no console window, ever (from the Start menu, the Startup folder or
+//! the Run key it logs to %LOCALAPPDATA%\Glide\host.log). Run from a terminal it attaches to the
+//! terminal's console, so the printing flags and the console commands still work there
+//! (`win::console`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use glide::host::auth::{serve_until, Authed, HostCtx, LocalConfirm, PairRequest};
 use glide::host::stream::{run_test_session, SessionSlot};
@@ -27,6 +33,8 @@ Lets a Mac running Glide Viewer see and control this PC.
   --tailscale-only  listen only on this PC's Tailscale IP(s) (host.json \"tailscaleOnly\")
   --no-tailscale    disable Tailscale-first status/display preference for this run
   --tailscale-status print local Tailscale status and discovered Mac peers, then exit
+  --firewall-status print whether Windows Firewall lets a Mac reach this exe on its port
+                    (allow=N block=N public=0|1 custom=0|1 and a summary), then exit
   --setup           show the Windows host setup dialog
   --pair            open the pairing window for 2 minutes at start (also: type `pair`)
   --name NAME       name shown on the Mac (default: the computer name; host.json \"name\")
@@ -41,7 +49,10 @@ Lets a Mac running Glide Viewer see and control this PC.
 Files: %APPDATA%\\Glide\\host.json (paired viewers, port), %APPDATA%\\Glide\\host-identity.dpapi
 (this PC's key, DPAPI-protected). GLIDE_CONFIG_DIR overrides the folder.
 Tray icon: Pair New Mac…, Stop Pairing (while open), Paired Macs ▸ Remove…, Open config file, Quit.
-Console commands while running: pair, stop, paired, unpair NAME|KEY, quit.";
+Console commands while running from a terminal: pair, stop, paired, unpair NAME|KEY, status,
+tailscale, end, quit. The terminal doesn't wait for glide-host: to type commands, start it with
+`start /wait glide-host.exe` (cmd) or `Start-Process -Wait -NoNewWindow glide-host.exe`
+(PowerShell), and stop it with `quit` (Ctrl+C is left to the terminal).";
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -50,6 +61,7 @@ struct Args {
     tailscale_only: bool,
     no_tailscale: bool,
     tailscale_status: bool,
+    firewall_status: bool,
     setup: bool,
     pair: bool,
     name: Option<String>,
@@ -73,6 +85,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--tailscale-only" => a.tailscale_only = true,
             "--no-tailscale" => a.no_tailscale = true,
             "--tailscale-status" => a.tailscale_status = true,
+            "--firewall-status" => a.firewall_status = true,
             "--setup" => a.setup = true,
             "--pair" => a.pair = true,
             "--name" => a.name = Some(val("--name")?),
@@ -101,6 +114,9 @@ fn parse(argv: &[String]) -> Result<Args, String> {
 struct ConsoleConfirm {
     /// The waiting pairing: (its claim number `PairRequest::seq`, code, answer channel).
     pending: Mutex<Option<(u64, String, mpsc::Sender<bool>)>>,
+    /// No console to type on (started from Explorer, the Startup folder or the Run key): a pairing
+    /// that reaches the console (its dialog couldn't be shown) is declined at once.
+    unavailable: bool,
 }
 
 impl ConsoleConfirm {
@@ -128,6 +144,10 @@ impl ConsoleConfirm {
 
 impl LocalConfirm for ConsoleConfirm {
     fn confirm(&self, req: &PairRequest, cancel: Arc<AtomicBool>) -> bool {
+        if self.unavailable {
+            log(&format!("pairing with “{}” at {} declined: the pairing dialog couldn't be shown and there is no console to confirm on", req.viewer_name, req.peer));
+            return false;
+        }
         let (tx, rx) = mpsc::channel();
         {
             let mut g = self.pending.lock().unwrap();
@@ -568,8 +588,55 @@ fn watch_authorization(id: u64, authorized: Box<dyn Fn() -> bool + Send>, stop: 
 #[cfg(windows)]
 const HOST_LOG: &str = "host.log";
 
+/// Console commands can be typed (a terminal) or piped in (tests).
+fn console_input() -> bool {
+    #[cfg(windows)]
+    {
+        glide::win::console::stdin_usable()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// `--firewall-status`: the setup window's read-only check, printed.
+fn firewall_status(port: u16) -> ExitCode {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().unwrap_or_default();
+        match glide::win::firewall::host_check(&exe, port) {
+            Ok(c) => {
+                println!("{}", c.line());
+                println!("{} (TCP {port}, {})", c.summary(), exe.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("glide-host: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        eprintln!("glide-host: --firewall-status is only available on Windows");
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    {
+        // The setup window's elevated firewall step (one UAC prompt), before anything else: it
+        // runs as administrator, which the host itself refuses.
+        if argv.first().is_some_and(|a| a == glide::win::firewall::REPAIR_FLAG) {
+            return ExitCode::from(glide::win::firewall::repair_main(&argv) as u8);
+        }
+        // Started from a terminal: print (and read console commands) there.
+        glide::win::console::attach_parent();
+    }
     let args = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
@@ -603,6 +670,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let cfg_path = dir.join(CONFIG_FILE);
+    if args.firewall_status {
+        return firewall_status(args.port.or(HostConfig::load(&cfg_path).ok().and_then(|c| c.port)).unwrap_or(DEFAULT_PORT));
+    }
     let cfg = match HostConfig::load(&cfg_path) {
         Ok(c) => c,
         Err(e) => {
@@ -660,14 +730,13 @@ fn main() -> ExitCode {
         println!("{}", identity.fingerprint());
         return ExitCode::SUCCESS;
     }
-    // Started from the Start menu, a Startup shortcut or the viewer, the console window exists
-    // only for this process: log to %LOCALAPPDATA%\Glide\host.log and close the window, so only
-    // the tray icon is left. From a terminal both stay (console commands keep working).
+    // Started from the Start menu, a Startup shortcut or the viewer there is no console: log to
+    // %LOCALAPPDATA%\Glide\host.log (only the tray icon shows). From a terminal, log there.
     #[cfg(windows)]
-    {
-        glide::viewer_log::start_as(HOST_LOG, &format!("glide-host {} (protocol v{})", env!("CARGO_PKG_VERSION"), glide::protocol::PROTOCOL_VERSION));
-        glide::win::console::detach_if_own_console();
-    }
+    glide::viewer_log::start_as(HOST_LOG, &format!("glide-host {} (protocol v{})", env!("CARGO_PKG_VERSION"), glide::protocol::PROTOCOL_VERSION));
+    let console_input = console_input();
+    #[cfg(windows)]
+    glide::win::console::ignore_ctrl_c();
 
     #[cfg(windows)]
     glide::host::win::set_dpi_awareness();
@@ -676,7 +745,7 @@ fn main() -> ExitCode {
     let prefer_tailscale = !args.no_tailscale && cfg.prefer_tailscale.unwrap_or(true);
     let tailscale_only = args.tailscale_only || cfg.tailscale_only.unwrap_or(false);
     let host_name = args.name.clone().or(cfg.name.clone()).unwrap_or_else(default_name);
-    let console = Arc::new(ConsoleConfirm::default());
+    let console = Arc::new(ConsoleConfirm { unavailable: !console_input, ..Default::default() });
     #[cfg(windows)]
     let confirm: Arc<dyn LocalConfirm> = Arc::new(glide::host::win::confirm::DialogConfirm { fallback: console.clone() });
     #[cfg(not(windows))]
@@ -883,7 +952,8 @@ fn main() -> ExitCode {
         }
         let paired = ctx.trust.list();
         if paired.is_empty() && !args.pair {
-            log("no paired Mac yet: choose Pair New Mac… in the tray menu, type `pair` here (or start with --pair), then connect from the Mac");
+            let typed = if console_input { ", type `pair` here" } else { "" };
+            log(&format!("no paired Mac yet: choose Pair New Mac… in the tray menu{typed} (or start with --pair), then connect from the Mac"));
         }
     } else {
         log(&format!("glide-host {} “{host_name}” (key {fp}): LAN connections are off; managed sessions only", env!("CARGO_PKG_VERSION")));
@@ -967,9 +1037,10 @@ fn main() -> ExitCode {
         });
     }
 
-    // Console commands (and typed pairing codes).
+    // Console commands (and typed pairing codes), when there is a console (or input from the caller).
     let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
+    let lines: Box<dyn Iterator<Item = std::io::Result<String>>> = if console_input { Box::new(stdin.lock().lines()) } else { Box::new(std::iter::empty()) };
+    for line in lines {
         let Ok(line) = line else { break };
         if console.answer(&line) {
             continue;

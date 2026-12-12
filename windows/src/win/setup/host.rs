@@ -1,7 +1,9 @@
 //! The Windows host owns this dialog, even when opened from the viewer. Only the firewall
-//! change is elevated. The listener and pairing state come from the running host itself.
+//! change is elevated (this exe again, `--repair-firewall`). The listener and pairing state come
+//! from the running host itself.
 use super::*;
-use crate::host::setup::{firewall_script, Check};
+use crate::firewall::HostCheck as Check;
+use crate::win::firewall::{self as fw, EXIT_OK, EXIT_REFUSED};
 use crate::host::win::tray::TrayActions;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -25,8 +27,7 @@ pub fn firewall_attention() -> bool {
 pub fn check_at_startup(port: u16) {
     std::thread::spawn(move || {
         let Ok(exe) = std::env::current_exe() else { return };
-        let Some(path) = exe.to_str() else { return };
-        let result = run_check(&firewall_script(path, port, false)).and_then(|s| Check::parse(&s));
+        let result = fw::host_check(&exe, port).ok();
         let _ = STATUS.compare_exchange(UNCHECKED, status(result), Ordering::Relaxed, Ordering::Relaxed);
     });
 }
@@ -44,7 +45,8 @@ struct Dialog {
     actions: Rc<TrayActions>,
     exe: PathBuf,
     managed: bool,
-    pending: RefCell<Option<mpsc::Receiver<(bool, Option<Check>)>>>,
+    /// The repair's exit code (None: no repair, or it didn't finish) and the check after it.
+    pending: RefCell<Option<mpsc::Receiver<(Option<Option<i32>>, Option<Check>)>>>,
     repairable: Cell<bool>,
     window: Cell<HWND>,
 }
@@ -127,10 +129,7 @@ impl Dialog {
         if self.pending.borrow().is_some() || !(a.lan_allowed)() {
             return;
         }
-        let Some(path) = self.exe.to_str() else {
-            set_text(h, RULES, "Cannot read this program's path.");
-            return;
-        };
+        let path = self.exe.display();
         let port = a.port;
         let proc = if repair {
             if self.managed || !(a.listening)() || !self.repairable.replace(false) {
@@ -141,7 +140,7 @@ impl Dialog {
                 self.repairable.set(true);
                 return;
             }
-            match elevate(h, &firewall_script(path, port, true)) {
+            match fw::elevate(h, &format!("{} --port {port}", fw::REPAIR_FLAG)) {
                 Ok(proc) => Some(proc),
                 Err(err) => {
                     set_text(h, RULES, err);
@@ -152,15 +151,15 @@ impl Dialog {
         } else {
             None
         };
-        let script = firewall_script(path, port, false);
+        let exe = self.exe.clone();
         let (tx, rx) = mpsc::channel();
         self.pending.replace(Some(rx));
         self.repairable.set(false);
         set_text(h, RULES, if repair { "Updating Windows Firewall and checking again…" } else { "Checking this program’s inbound TCP rules…" });
         std::thread::spawn(move || {
-            let ok = proc.is_none_or(wait_for_repair);
-            let result = run_check(&script).and_then(|s| Check::parse(&s));
-            let _ = tx.send((ok, result));
+            let repaired = proc.map(fw::Elevated::wait);
+            let result = fw::host_check(&exe, port).ok();
+            let _ = tx.send((repaired, result));
         });
     }
 
@@ -199,15 +198,21 @@ impl Dialog {
         let result = self.pending.borrow().as_ref().and_then(|rx| match rx.try_recv() {
             Ok(value) => Some(value),
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some((false, None)),
+            Err(mpsc::TryRecvError::Disconnected) => Some((None, None)),
         });
-        if let Some((ok, result)) = result {
+        if let Some((repaired, result)) = result {
             self.pending.take();
             STATUS.store(status(result), Ordering::Relaxed);
-            self.repairable.set(result.is_some_and(Check::can_repair));
+            let refused = repaired == Some(Some(EXIT_REFUSED));
+            self.repairable.set(!refused && result.is_some_and(Check::can_repair));
             let text = match result {
                 None => "Could not check Windows Firewall. Check again or ask your administrator.".into(),
-                Some(_) if !ok => "Repair did not finish successfully. Check again or ask your administrator.".into(),
+                Some(r) if refused && !r.rules.ok() => {
+                    "A custom or managed firewall rule may block Glide Host, so Repair changed nothing. Ask your administrator to review it.".into()
+                }
+                Some(_) if repaired.is_some_and(|code| code != Some(EXIT_OK)) => {
+                    "Repair did not finish successfully. Check again or ask your administrator.".into()
+                }
                 Some(r) if self.managed && !r.rules.ok() => {
                     "The rules may block this host. Ask your administrator to check the installer’s firewall settings.".into()
                 }
@@ -261,7 +266,6 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, _: LPARAM) 
 }
 
 pub fn from_viewer(owner: HWND) {
-    use std::os::windows::process::CommandExt;
     if crate::host::win::tray::request_setup() {
         return;
     }
@@ -279,7 +283,11 @@ pub fn from_viewer(owner: HWND) {
     {
         return;
     }
-    if let Err(e) = std::process::Command::new(exe).arg("--setup").creation_flags(CREATE_NO_WINDOW).spawn() {
+    let mut cmd = std::process::Command::new(exe);
+    // Not our handles: glide-host opens its own log (host.log) when it has none.
+    cmd.arg("--setup").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    crate::win::console::no_parent_console(&mut cmd);
+    if let Err(e) = cmd.spawn() {
         message(Some(owner), &format!("Could not start Glide Host: {e}"), MB_ICONERROR);
     }
 }
