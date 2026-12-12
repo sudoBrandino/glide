@@ -218,16 +218,28 @@ pub fn update(c: &mut Config, id: &str, draft: &Draft) -> Result<bool, (Field, S
 pub fn duplicate(c: &mut Config, id: &str) -> Option<String> {
     let src = get(c, id)?.clone();
     let taken = |n: &str| c.connections.iter().any(|s| s.name.to_lowercase() == n.to_lowercase());
-    let mut name = format!("{} (copy)", src.name);
-    let mut k = 2;
-    while taken(&name) {
-        name = format!("{} (copy {k})", src.name);
+    let mut k = 1;
+    let name = loop {
+        let suffix = if k == 1 { " (copy)".into() } else { format!(" (copy {k})") };
+        // Leave room for the ASCII suffix so even a full-length name can be edited and saved.
+        let base: String = src.name.chars().take(MAX_NAME - suffix.len()).collect();
+        let candidate = format!("{}{suffix}", base.trim_end());
+        if !taken(&candidate) {
+            break candidate;
+        }
         k += 1;
-    }
+    };
     let s = SavedConnection { id: next_id(c), name, last_connected: None, ..src };
     let new = s.id.clone();
     c.connections.push(s);
     Some(new)
+}
+
+/// Change only the star. A favorite never switches the running connection or changes a pin.
+pub fn set_favorite(c: &mut Config, id: &str, favorite: bool) {
+    if let Some(s) = c.connections.iter_mut().find(|s| s.id == id) {
+        s.favorite = favorite;
+    }
 }
 
 /// What `remove` did, for the caller to report / act on.
@@ -433,19 +445,37 @@ pub struct Row {
     pub supported: bool,
 }
 
+/// Every search word must match the same computer, but words may match different fields.
+/// Keep this independent of display formatting and the exact-match CLI connection lookup.
+pub(crate) struct Search(String);
+
+impl Search {
+    pub(crate) fn new(text: &str) -> Self {
+        Self(text.trim().to_lowercase())
+    }
+
+    pub(crate) fn matches<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> bool {
+        if self.0.is_empty() {
+            return true;
+        }
+        let fields: Vec<_> = fields.into_iter().map(str::to_lowercase).collect();
+        self.0.split_whitespace().all(|word| fields.iter().any(|field| field.contains(word)))
+    }
+}
+
 /// The rows to show: those matching `filter` (name, address or group; case-insensitive),
 /// grouped (ungrouped first, then groups A→Z), favorites first within a group, then by name.
 pub fn rows(c: &Config, filter: &str, now: std::time::SystemTime) -> Vec<Row> {
-    let f = filter.trim().to_lowercase();
+    saved_rows(c, filter, false, now)
+}
+
+pub fn saved_rows(c: &Config, filter: &str, favorites_only: bool, now: std::time::SystemTime) -> Vec<Row> {
+    let search = Search::new(filter);
     let mut v: Vec<&SavedConnection> = c
         .connections
         .iter()
-        .filter(|s| {
-            f.is_empty()
-                || s.name.to_lowercase().contains(&f)
-                || s.address.to_lowercase().contains(&f)
-                || s.group.as_deref().is_some_and(|g| g.to_lowercase().contains(&f))
-        })
+        .filter(|s| !favorites_only || s.favorite)
+        .filter(|s| search.matches([s.name.as_str(), &s.address, s.group.as_deref().unwrap_or_default()]))
         .collect();
     v.sort_by_key(|s| (s.group.as_ref().map(|g| g.to_lowercase()), !s.favorite, s.name.to_lowercase()));
     v.into_iter()
@@ -674,6 +704,42 @@ mod tests {
         assert_eq!(get(&c, &a).unwrap().name, "Studio (copy)");
         assert_eq!(get(&c, &b).unwrap().name, "Studio (copy 2)");
         assert_eq!(c.active_connection.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn duplicate_full_length_unicode_names_stay_editable_and_unique() {
+        let mut c = Config::default();
+        add(&mut c, &draft(&"机".repeat(MAX_NAME), "192.168.1.20")).unwrap();
+        for suffix in [" (copy)", " (copy 2)"] {
+            let id = duplicate(&mut c, "c1").unwrap();
+            let copy = Draft::from_saved(get(&c, &id).unwrap());
+            assert_eq!(copy.name.chars().count(), MAX_NAME);
+            assert!(copy.name.ends_with(suffix));
+            assert!(!update(&mut c, &id, &copy).unwrap());
+        }
+    }
+
+    #[test]
+    fn favorites_and_search_keep_the_target_and_pairing() {
+        let mut c = Config::default();
+        add(&mut c, &draft("Desk", "10.0.0.1")).unwrap();
+        let id = add(&mut c, &Draft { group: "Home Office".into(), ..draft("Écran", "10.0.0.2") }).unwrap();
+        pin(&mut c, "10.0.0.2:7420", "Studio");
+        let before = c.clone();
+        let now = UNIX_EPOCH;
+        assert!(saved_rows(&c, "", true, now).is_empty());
+        set_favorite(&mut c, &id, true);
+        assert_eq!(quick_list(&c, 1)[0].0, id);
+        let visible = saved_rows(&c, "  0.0.2  OFFICE\téCRAN ", true, now);
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].favorite && visible[0].paired && !visible[0].active);
+        assert_eq!(visible[0].id, id);
+        assert!(saved_rows(&c, "Desk", true, now).is_empty());
+        assert!(rows(&c, "Desk office", now).is_empty());
+        assert_eq!(rows(&c, "  \t", now).len(), 2);
+        assert!(find(&c, "office Écran").is_none());
+        set_favorite(&mut c, &id, false);
+        assert_eq!(c, before);
     }
 
     #[test]

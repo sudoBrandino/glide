@@ -97,9 +97,10 @@ Next:
 - [ ] Glass-to-glass latency measurement on the real LAN
 - [ ] Clipboard: delayed-render virtual files on Windows paste (Explorer Ctrl+V of Mac files); big
   clipboard images could reuse the chunked file path so they don't stall video
-- [ ] File transfer: OLE `IDropTarget` (drop feedback, virtual files from Outlook/zip), resume of
-  interrupted transfers, and the "Send files/folder to the Mac…" pickers in the tray menu too (they
-  are in the Glide menu already, not yet in the tray)
+- [x] Send files and folders to the Mac from either the tray or the Glide menu
+- [x] Windows Connections: multi-word search and a favorites filter
+- [ ] File transfer: OLE `IDropTarget` (drop feedback, virtual files from Outlook/zip) and resume of
+  interrupted transfers
 - [ ] Audio: Opus (codec 2) for non-LAN links; needs a Windows decoder that builds with MinGW
 
 ## v2 — beyond the LAN

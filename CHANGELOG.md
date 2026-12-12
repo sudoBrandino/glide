@@ -16,8 +16,23 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
+Faster ways to find a computer in the Windows viewer and more reliable Mac video after
+sleep, network stalls and reconnects. Protocol version 2 is unchanged.
+
+### Added
+
+- Windows Connections now matches multiple search words across fields. Try a group and part of
+  an address, a Tailscale peer and tailnet, or an organization and host tag. The result count
+  updates as you type.
+- Mark a saved connection as a favorite directly from the list. Choose **Favorites only** to
+  narrow the list, or **Clear** to reset both filters. Favorites also come first in the tray.
+
 ### Fixed
 
+- Windows viewer: duplicating a connection with a long name now leaves room for the copy
+  number so you can edit and save it.
 - Mac host: after sleep/wake broke the 4:4:4 sharp-layer encoder, the host no longer takes a
   full-screen screenshot every 250 ms forever. It backs off, rebuilds the encoder, and after
   repeated failures streams without the sharp layer until capture restarts. A base encoder that
@@ -618,7 +633,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/sudoBrandino/glide/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/sudoBrandino/glide/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/sudoBrandino/glide/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sudoBrandino/glide/compare/v0.3.1...v0.4.0

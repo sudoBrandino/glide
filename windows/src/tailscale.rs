@@ -250,18 +250,14 @@ impl Node {
         }
     }
 
-    /// Substring search match for UI filtering.
+    /// Search a single peer outside the context of a tailnet.
     pub fn matches_filter(&self, filter: &str) -> bool {
-        let f = filter.trim().to_lowercase();
-        if f.is_empty() || "tailscale".contains(&f) {
-            return true;
-        }
-        self.display_name().to_lowercase().contains(&f)
-            || self.host_name.to_lowercase().contains(&f)
-            || self.dns_name.as_deref().is_some_and(|d| d.to_lowercase().contains(&f))
-            || self.os.display_name().to_lowercase().contains(&f)
-            || self.tailscale_ips.iter().any(|ip| ip.to_lowercase().contains(&f))
-            || self.tags.iter().any(|t| t.to_lowercase().contains(&f))
+        self.matches_search(&crate::connections::Search::new(filter), "")
+    }
+
+    fn matches_search(&self, search: &crate::connections::Search, tailnet: &str) -> bool {
+        let fields = ["tailscale", tailnet, self.display_name(), &self.host_name, self.dns_name.as_deref().unwrap_or_default(), self.os.display_name()];
+        search.matches(fields.into_iter().chain(self.tailscale_ips.iter().chain(&self.tags).map(String::as_str)))
     }
 }
 
@@ -313,13 +309,15 @@ impl Status {
     /// Peers filtered and ranked: online before offline, direct before relay before unknown,
     /// then alphabetically by display name.
     pub fn ranked_peers(&self, os_filter: Option<&Os>, include_offline: bool, filter: &str) -> Vec<&Node> {
+        let search = crate::connections::Search::new(filter);
+        let tailnet = self.tailnet_name.as_deref().unwrap_or_default();
         let mut out: Vec<&Node> = self
             .peers
             .iter()
             .filter(|p| {
                 os_filter.is_none_or(|want| &p.os == want)
                     && (include_offline || p.online)
-                    && p.matches_filter(filter)
+                    && p.matches_search(&search, tailnet)
             })
             .collect();
         out.sort_by(|a, b| {
@@ -1316,6 +1314,8 @@ mod tests {
         assert!(rows[0].paired && rows[0].supported);
         assert_eq!(rows[0].address, "studio-mac.tail9876.ts.net (100.64.0.10)");
         assert_eq!(rows[0].status, "Online · direct · Paired with Studio Mac");
+        assert_eq!(peer_rows(&st, &cfg, "Example.com studio 100.64.0.10", true, now), rows[..1]);
+        assert!(peer_rows(&st, &cfg, "studio 100.64.0.11", true, now).is_empty());
         assert_eq!(rows[1].status, "Online · relay (sfo) · Not paired");
         assert_eq!(rows[2].last_used, "2 hours ago");
 

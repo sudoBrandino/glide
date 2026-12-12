@@ -43,6 +43,10 @@ const IDC_CN_STATUS: i32 = 1307;
 const IDC_CN_ORG: i32 = 1308;
 /// Managed mode: Connect (view only) to an organization host.
 const IDC_CN_VIEWONLY: i32 = 1309;
+const IDC_CN_FAVORITES: i32 = 1310;
+const IDC_CN_CLEAR: i32 = 1311;
+const IDC_CN_FAVORITE: i32 = 1312;
+const IDC_CN_COUNT: i32 = 1313;
 /// The organization's host list arrived (background refresh).
 const WM_CN_ORG: u32 = WM_APP + 2;
 /// Discovered Tailscale peers arrived (background refresh).
@@ -381,15 +385,22 @@ unsafe fn selected(h: HWND, ctx: &Ctx) -> Option<Row> {
 unsafe fn refresh(h: HWND, ctx: &Ctx, prefer: Option<String>) {
     let c = snapshot();
     let filter = get_text(h, IDC_CN_SEARCH);
-    let mut rows = logic::rows(&c, &filter, SystemTime::now());
-    if let Some(a) = super::managed::agent().filter(|a| a.signed_in().is_some()) {
-        rows.extend(crate::cloud::viewer::host_rows(&a.hosts(), &a.org_name(), &filter, SystemTime::now()));
-    }
-    if super::managed::lan_allowed() {
-        if let Some(ts) = ctx.ts_status.borrow().as_ref() {
-            rows.extend(crate::tailscale::peer_rows(ts, &c, &filter, true, SystemTime::now()));
+    let favorites = checked(h, IDC_CN_FAVORITES);
+    let now = SystemTime::now();
+    let mut rows = logic::saved_rows(&c, &filter, favorites, now);
+    if !favorites {
+        if let Some(a) = super::managed::agent().filter(|a| a.signed_in().is_some()) {
+            rows.extend(crate::cloud::viewer::host_rows(&a.hosts(), &a.org_name(), &filter, now));
+        }
+        if super::managed::lan_allowed() {
+            if let Some(ts) = ctx.ts_status.borrow().as_ref() {
+                rows.extend(crate::tailscale::peer_rows(ts, &c, &filter, true, now));
+            }
         }
     }
+    enable(h, IDC_CN_CLEAR, favorites || !filter.is_empty());
+    let count = rows.len();
+    set_text(h, IDC_CN_COUNT, &format!("{count} result{}", if count == 1 { "" } else { "s" }));
     *ctx.rows.borrow_mut() = rows.clone();
     let lv = list(h);
     ctx.refreshing.set(true);
@@ -469,12 +480,13 @@ unsafe fn update_selection(h: HWND, ctx: &Ctx) {
     enable(h, IDOK.0, sel.as_ref().is_some_and(|r| if is_org(r) || is_ts(r) { r.supported } else { can_connect(r) }));
     enable(h, IDC_CN_VIEWONLY, sel.as_ref().is_some_and(|r| is_org(r) && r.supported));
     enable(h, IDC_CN_EDIT, any);
+    enable(h, IDC_CN_FAVORITE, any);
+    set_text(h, IDC_CN_FAVORITE, if sel.as_ref().is_some_and(|r| r.favorite) { "Unfavori&te" } else { "Favori&te" });
     enable(h, IDC_CN_DUPLICATE, any);
     enable(h, IDC_CN_REMOVE, any);
     enable(h, IDC_CN_UNPAIR, !org_sel && sel.as_ref().is_some_and(|r| r.paired));
     sync_org_button(h);
 
-    let total = snapshot().connections.len();
     let shown = ctx.rows.borrow().len();
     let org_line = super::managed::status_line();
     let mut text = match &sel {
@@ -492,10 +504,16 @@ unsafe fn update_selection(h: HWND, ctx: &Ctx) {
             }
             parts.join(" · ")
         }
-        _ if total == 0 && shown == 0 && org_line.is_some() => format!("{}. Sign in to see your organization's computers.", org_line.clone().unwrap_or_default()),
-        _ if total == 0 && shown == 0 => "No saved connections yet. Click Add… to add your Mac.".to_string(),
-        _ if shown == 0 => format!("No connection matches “{}”.", get_text(h, IDC_CN_SEARCH).trim()),
-        None => format!("{total} saved connection{}. Select one to connect to it, edit or remove it.", if total == 1 { "" } else { "s" }),
+        _ if shown == 0 && !get_text(h, IDC_CN_SEARCH).trim().is_empty() => "No matches. Try fewer words or choose Clear to show all computers.".into(),
+        _ if shown == 0 && checked(h, IDC_CN_FAVORITES) => "No favorites yet. Choose Clear, select a saved connection and choose Favorite.".into(),
+        _ if shown == 0 => match org_line {
+            Some(line) if super::managed::agent().is_some_and(|a| a.signed_in().is_some()) => {
+                format!("{line}. No organization computers to show yet.")
+            }
+            Some(line) => format!("{line}. Sign in to see your organization's computers."),
+            None => "No saved connections yet. Choose Add to add your Mac.".into(),
+        },
+        None => "Select a computer to see its connection details.".into(),
         Some(r) => {
             let mut parts = vec![r.name.clone(), r.address.clone(), r.status.clone(), last_used_phrase(r)];
             if r.active {
@@ -561,14 +579,34 @@ unsafe fn do_connect(h: HWND, ctx: &Ctx, view_only: bool) {
     let _ = EndDialog(h, IDOK.0 as isize);
 }
 
+/// Reset both filters in one rebuild. Setting the search text sends EN_CHANGE synchronously.
+unsafe fn clear_filters(h: HWND, ctx: &Ctx, prefer: Option<String>) {
+    ctx.refreshing.set(true);
+    check(h, IDC_CN_FAVORITES, false);
+    set_text(h, IDC_CN_SEARCH, "");
+    ctx.refreshing.set(false);
+    refresh(h, ctx, prefer);
+}
+
+unsafe fn do_favorite(h: HWND, ctx: &Ctx) {
+    let Some(r) = selected(h, ctx).filter(|r| !is_org(r) && !is_ts(r)) else { return };
+    if let Err(e) = super::app::try_update_store(|c| logic::set_favorite(c, &r.id, !r.favorite)) {
+        error_box(Some(h), &format!("Glide couldn't save this favorite change. It applies only until you quit.\n\n{e}"));
+    }
+    refresh(h, ctx, Some(r.id));
+    if checked(h, IDC_CN_FAVORITES) {
+        // The row just disappeared. Move focus off the toggle for the next favorite.
+        focus(h, if ctx.rows.borrow().is_empty() { IDC_CN_FAVORITES } else { IDC_CN_LIST });
+    }
+}
+
 unsafe fn do_add(h: HWND, ctx: &Ctx) {
     if let Some((id, changed)) = edit_dialog(h, None) {
         if changed {
             ctx.restart.set(true);
         }
         // Show the new one even if the search would hide it.
-        set_text(h, IDC_CN_SEARCH, "");
-        refresh(h, ctx, Some(id));
+        clear_filters(h, ctx, Some(id));
     }
 }
 
@@ -578,7 +616,12 @@ unsafe fn do_edit(h: HWND, ctx: &Ctx) {
         if changed {
             ctx.restart.set(true);
         }
-        refresh(h, ctx, Some(id));
+        refresh(h, ctx, Some(id.clone()));
+        // A rename or unchecking Favorite can hide the very row the user just saved.
+        let hidden = !ctx.rows.borrow().iter().any(|row| row.id == id);
+        if hidden {
+            clear_filters(h, ctx, Some(id));
+        }
     }
 }
 
@@ -587,9 +630,10 @@ unsafe fn do_duplicate(h: HWND, ctx: &Ctx) {
     let mut new = None;
     super::app::update_store(|c| new = logic::duplicate(c, &r.id));
     if new.is_some() {
-        set_text(h, IDC_CN_SEARCH, "");
+        clear_filters(h, ctx, new);
+    } else {
+        refresh(h, ctx, Some(r.id));
     }
-    refresh(h, ctx, new.or(Some(r.id)));
 }
 
 unsafe fn do_remove(h: HWND, ctx: &Ctx) {
@@ -695,7 +739,8 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = SetWindowTextW(h, TITLE);
             set_text(h, IDC_CN_ADD, "&Add…");
             set_text(h, IDC_CN_EDIT, "&Edit…");
-            cue(h, IDC_CN_SEARCH, "Search by name, address or group", true);
+            cue(h, IDC_CN_SEARCH, "Name, address, group or tag", true);
+            send(item(h, IDC_CN_SEARCH), EM_SETLIMITTEXT, 511, 0);
             set_icons(h, ctx);
             setup_list(h);
             refresh(h, ctx, None);
@@ -708,6 +753,10 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Focus the list (return 0: we set the focus ourselves).
             let target = if ctx.rows.borrow().is_empty() { IDC_CN_ADD } else { IDC_CN_LIST };
             let _ = SetFocus(Some(item(h, target)));
+            0
+        }
+        WM_DESTROY => {
+            super::uimsg::discard(h);
             0
         }
         WM_CN_ORG => {
@@ -779,11 +828,18 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let code = ((wp.0 >> 16) & 0xFFFF) as u32;
             let Some(ctx) = ctx_of::<Ctx>(h) else { return 0 };
             match id {
-                IDC_CN_SEARCH if code == EN_CHANGE => {
+                IDC_CN_SEARCH if code == EN_CHANGE && !ctx.refreshing.get() => {
                     let keep = selected(h, ctx).map(|r| r.id);
                     refresh(h, ctx, keep);
                 }
                 IDC_CN_SEARCH => return 0,
+                IDC_CN_FAVORITES => refresh(h, ctx, selected(h, ctx).map(|r| r.id)),
+                IDC_CN_CLEAR => {
+                    let keep = selected(h, ctx).map(|r| r.id);
+                    focus(h, IDC_CN_SEARCH);
+                    clear_filters(h, ctx, keep);
+                }
+                IDC_CN_FAVORITE => do_favorite(h, ctx),
                 x if x == IDOK.0 => do_connect(h, ctx, false),
                 IDC_CN_VIEWONLY => do_connect(h, ctx, true),
                 IDC_CN_ADD => do_add(h, ctx),
