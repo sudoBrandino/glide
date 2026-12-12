@@ -39,6 +39,7 @@ pub mod net;
 pub mod noise;
 pub mod peers;
 pub mod protocol;
+pub mod reverse;
 #[cfg(any(windows, test))]
 mod render_queue;
 pub mod settings;

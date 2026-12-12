@@ -64,6 +64,17 @@ Windows: one app, `Glide.exe`, replaces the separate viewer and host programs.
 
 ### Fixed
 
+- Windows: reverse connect (the Mac connects to this PC) works with the new app. While Glide runs,
+  with its window open or only its notification-area icon, it listens on TCP 7420 for the saved
+  computers that use reverse connect, and a paired Mac that connects opens that computer's window.
+  Before, nothing listened until you opened that computer yourself. If another program holds the
+  port, a notification says so.
+- Windows: `Glide.exe --version` (and the logs) now say "Glide <version> (<commit>), protocol v2"
+  instead of "glide-client …", and test builds from CI record the commit they were built from.
+- Windows: the documentation and `install.ps1 -Yes` no longer suggest that Windows stays quiet
+  when Glide listens in the background. Without a firewall rule, a Windows Security prompt can
+  appear as soon as control of this PC starts; choosing Allow needs administrator rights, and
+  otherwise Windows blocks Glide until Glide → This computer → **Repair** fixes it.
 - Windows: install.ps1 no longer warns that Windows Firewall blocks Glide Host when the only
   Block rule is the UDP one Windows leaves behind after a cancelled prompt; Glide uses TCP only.
 - Windows: the exes' version information (description, product name and version) is stored under

@@ -5,7 +5,8 @@
 /// Marketing version (semver), e.g. "0.2.0".
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Git commit the release was built from (set by tools/release.sh via `GLIDE_BUILD_COMMIT`).
+/// Git commit the exe was built from: `GLIDE_BUILD_COMMIT` at build time, set by tools/release.sh
+/// and by CI's Windows builds. A plain `cargo build` has none.
 pub const COMMIT: Option<&str> = option_env!("GLIDE_BUILD_COMMIT");
 
 /// "0.2.0" or "0.2.0 (abc1234)".
@@ -16,9 +17,10 @@ pub fn display() -> String {
     }
 }
 
-/// One line for `--version`: "glide-client 0.2.0 (abc1234), protocol v2".
+/// One line for `--version` (every role of Glide.exe, and the forwarders, which run it) and the
+/// top of each log: "Glide 0.2.0 (abc1234), protocol v2".
 pub fn banner() -> String {
-    format!("glide-client {}, protocol v{}", display(), crate::protocol::PROTOCOL_VERSION)
+    format!("Glide {}, protocol v{}", display(), crate::protocol::PROTOCOL_VERSION)
 }
 
 #[cfg(test)]
@@ -30,8 +32,11 @@ mod tests {
     }
 
     #[test]
-    fn banner_names_protocol() {
-        assert!(super::banner().starts_with(&format!("glide-client {}", super::VERSION)));
-        assert!(super::banner().ends_with(&format!("protocol v{}", crate::protocol::PROTOCOL_VERSION)));
+    fn banner_names_the_app_and_protocol() {
+        let b = super::banner();
+        assert!(b.starts_with(&format!("Glide {}", super::VERSION)), "{b}");
+        assert!(b.starts_with(&format!("Glide {},", super::display())), "{b}");
+        assert!(b.ends_with(&format!(", protocol v{}", crate::protocol::PROTOCOL_VERSION)), "{b}");
+        assert!(!b.contains("glide-client") && !b.contains("glide-host"), "{b}");
     }
 }

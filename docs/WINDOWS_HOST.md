@@ -36,7 +36,11 @@ Private and Domain networks; it also removes Glide 0.7's rules for `glide-client
 are left alone. The check and the repair use the Windows Firewall API directly (no
 PowerShell); the repair is one administrator prompt for Glide itself, and
 `Glide.exe --host-agent --firewall-status` prints the same check from a terminal. Review the
-rest separately if a connection still fails. An MSI installation already has the rule. For
+rest separately if a connection still fails. An MSI installation already has the rule.
+Without one, Windows Security asks whether to allow Glide as soon as the host agent starts
+listening, although the agent has no window. **Allow** there needs administrator rights; while
+the prompt is open, or once it is cancelled, Windows adds Block rules for `Glide.exe`, and the
+check reports them until **Repair firewall…** turns them off. For
 managed installations, ask the administrator about firewall and sign-in changes: the
 `AllowControl` policy can turn the switch on or off for you and grey it out.
 

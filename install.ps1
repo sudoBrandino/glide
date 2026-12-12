@@ -643,13 +643,19 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         $stale += $old.Count
         if ($todo.Count -eq 0 -and $todoTs.Count -eq 0 -and $stale -eq 0) { return }
         if (-not $Interactive) {
-            # Unattended, nothing is changed, but a missing rule is said plainly: Windows doesn't
-            # ask for a program that listens in the background (an update from 0.7 leaves the old
-            # "Glide Host" rule naming glide-host.exe, and Glide.exe then has none for its port).
+            # Unattended, nothing is changed, but a missing rule is said plainly (an update from 0.7
+            # leaves the old "Glide Host" rule naming glide-host.exe, and Glide.exe then has none
+            # for its port). Windows Security may still prompt the moment Glide.exe starts
+            # listening, even from the host agent, which has no window: Allow there needs
+            # administrator rights, and while the prompt is unanswered (or once it is cancelled)
+            # Windows adds Block rules for Glide.exe, which keep the Mac out until This computer ->
+            # Repair removes them.
             foreach ($item in $todo) {
                 Warn "Windows Firewall has no rule letting the Mac reach $($item.Label) on TCP $($item.Port): the Mac can't connect to this PC there (-Yes adds no rules)."
             }
             if ($todo.Count -gt 0) {
+                Warn 'When Glide starts listening, a Windows Security prompt may ask whether to allow it. Choosing Allow'
+                Warn 'needs administrator rights; without them, or if the prompt is cancelled, Windows blocks Glide.'
                 Warn 'To fix it, open Glide -> This computer -> Repair (Windows asks for administrator approval), or run in an administrator PowerShell:'
                 foreach ($item in $todo) {
                     Warn "  New-NetFirewallRule -DisplayName $(Quote $item.Rule) -Direction Inbound -Program $(Quote $item.Exe) -Protocol TCP -LocalPort $($item.Port) -Action Allow -Profile Private,Domain"

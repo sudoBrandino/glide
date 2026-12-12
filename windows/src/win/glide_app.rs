@@ -12,6 +12,8 @@
 //! - **Pipe server** (`win::pipe`, messages in `crate::ipc`): the agent's status and its pairing /
 //!   managed-session prompts (shown here: the agent has no UI), the sessions (to bring one
 //!   forward), and second launches.
+//! - **Reverse connect** (`win::reverse`): while a paired saved computer uses it, the app listens on
+//!   the viewer's port (7420) for its Mac and opens that computer's session window when it dials in.
 //! - **Migration** from 0.7 (`crate::app_migrate`, every start, idempotent): the switch's first
 //!   value, the old sign-in entries and Start menu shortcuts, the HKCU Run "Glide" entry.
 //!
@@ -675,6 +677,26 @@ fn open_session_ids() -> Vec<String> {
     state().sessions.iter().map(|s| s.id.clone()).collect()
 }
 
+/// Session windows open or starting (reverse connect stays off the port of one that listens).
+fn busy_session_ids() -> Vec<String> {
+    let st = state();
+    let launching = st.launching.iter().filter(|(_, t)| t.elapsed() < LAUNCH_GRACE).map(|(id, _)| id.clone());
+    st.sessions.iter().map(|s| s.id.clone()).chain(launching).collect()
+}
+
+/// Reverse connect started a session process for `id` (`true`), or that process ended (`false`).
+fn session_launched(id: &str, started: bool) {
+    {
+        let mut st = state();
+        if started {
+            st.launching.insert(id.to_string(), Instant::now());
+        } else {
+            st.launching.remove(id);
+        }
+    }
+    post(WM_REFRESH);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Pipe clients
 
@@ -992,6 +1014,15 @@ fn run_ui(first: Activation) -> ExitCode {
         update_tray();
         SetTimer(Some(hwnd), RELOAD_TIMER, 5000, None);
         check_firewall();
+        // After the window: its notifications need the tray icon.
+        super::reverse::start(super::reverse::Side {
+            exe: app().exe.clone(),
+            open: busy_session_ids,
+            launched: session_launched,
+            quitting: || state().quitting,
+            listening: |_| check_firewall(),
+            warn,
+        });
         activate(first);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

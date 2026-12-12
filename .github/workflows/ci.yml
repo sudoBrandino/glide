@@ -224,8 +224,13 @@ jobs:
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      # Stamped with the commit like a release (version.rs COMMIT), so `Glide.exe --version` on a
+      # test PC names the build it came from.
       - name: Cross-build Glide.exe and the forwarders glide-client.exe, glide-host.exe (x86_64-pc-windows-gnu)
-        run: cargo build --locked --release --target x86_64-pc-windows-gnu
+        run: |
+          export GLIDE_BUILD_COMMIT="${GITHUB_SHA:0:12}"
+          cargo build --locked --release --target x86_64-pc-windows-gnu
+          grep -aq "$GLIDE_BUILD_COMMIT" target/x86_64-pc-windows-gnu/release/Glide.exe || { echo "::error::Glide.exe doesn't record commit $GLIDE_BUILD_COMMIT"; exit 1; }
       - name: Check exes
         run: |
           for EXE in target/x86_64-pc-windows-gnu/release/Glide.exe \
@@ -291,7 +296,20 @@ jobs:
           echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
           cargo test --locked
       - name: Build (release, MSVC)
-        run: cargo build --locked --release
+        run: GLIDE_BUILD_COMMIT="${GITHUB_SHA:0:12}" cargo build --locked --release
+      - name: Version line (Glide.exe and through the glide-client.exe forwarder)
+        shell: pwsh
+        run: |
+          $want = '^Glide ' + [regex]::Escape((Get-Content ..\VERSION -Raw).Trim()) + ' \(' + $env:GITHUB_SHA.Substring(0, 12) + '\), protocol v\d+$'
+          foreach ($exe in 'Glide', 'glide-client') {
+            $p = Start-Process -FilePath "target\release\$exe.exe" -ArgumentList '--version' `
+                  -NoNewWindow -PassThru -RedirectStandardOutput "$exe-ver.txt" -RedirectStandardError "$exe-ver.err"
+            $null = $p.Handle
+            if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Error "$exe --version hung"; exit 1 }
+            $first = Get-Content "$exe-ver.txt" | Select-Object -First 1
+            "$exe --version: $first"
+            if ($p.ExitCode -ne 0 -or $first -notmatch $want) { Write-Error "unexpected $exe --version: $first (exit $($p.ExitCode))"; exit 1 }
+          }
       # Through the forwarders: glide-client.exe and glide-host.exe run Glide.exe (--viewer,
       # --host-agent), wait for it and pass its output and exit code on.
       - name: Read the firewall status through both exes (INetFwPolicy2, read only)

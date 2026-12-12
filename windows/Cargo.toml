@@ -95,6 +95,8 @@ features = [
     "Win32_System_Pipes",
     "Win32_System_IO",
     "Win32_Security_Authorization",
+    # Reverse connect: the app hands a Mac's accepted socket to the session it starts (win::reverse).
+    "Win32_Networking_WinSock",
 ]
 
 [features]
