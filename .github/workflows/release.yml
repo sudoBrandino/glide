@@ -26,12 +26,12 @@ name: Release
 #   Windows AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT,
 #           AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE      Azure Artifact Signing
 #   or      SIGNPATH_API_TOKEN (secret) with the repository variables SIGNPATH_ORGANIZATION_ID,
-#           SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG (and optionally
-#           SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG, SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG)
+#           SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG,
+#           SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG, SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG
 #                                                     SignPath (SignPath Foundation certificate,
 #                                                     docs/CODE_SIGNING.md); used instead of Azure
 #                                                     when both are set. Nothing changes until
-#                                                     all four are set.
+#                                                     all six are set; final X.Y.Z tags only.
 #
 # Third-party actions are pinned to commit SHAs, as in ci.yml. No caches: release builds start
 # clean so nothing a pull-request build wrote can reach a release.
@@ -147,7 +147,9 @@ jobs:
       HAS_NOTARY_KEY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_P8 != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER != '' }}
       HAS_SELF_SIGN: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SELF_SIGN_P12 != '' }}
       HAS_AZURE_SIGNING: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_CERT_PROFILE != '' }}
-      HAS_SIGNPATH_SIGNING: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+      # Final X.Y.Z tags only: a prerelease's exes say X.Y.Z-pre but its MSI can only say X.Y.Z, and
+      # SignPath Foundation requires one product version across a release (docs/CODE_SIGNING.md).
+      HAS_SIGNPATH_SIGNING: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' && vars.SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG != '' && vars.SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG != '' }}
       GLIDE_ALLOW_UNSIGNED: ${{ vars.GLIDE_ALLOW_UNSIGNED }}
     steps: &mac-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -388,7 +390,8 @@ jobs:
     name: Windows (sign, zip, MSI)
     needs: windows-build
     runs-on: windows-latest
-    timeout-minutes: 30
+    # Two SignPath requests, each waiting up to an hour for approval, plus packaging.
+    timeout-minutes: 150
     outputs: &windows-outputs
       signed: ${{ steps.signed.outputs.signed }}
     defaults: &windows-defaults

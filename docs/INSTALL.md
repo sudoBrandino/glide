@@ -23,12 +23,14 @@ The host and the viewer must be the same release, or at least speak the same pro
 (Windows) with an MDM, Intune, Group Policy or Configuration Manager, and connect them to Glide
 Cloud for single sign-on, policies and relayed sessions: see [DEPLOYMENT.md](DEPLOYMENT.md).
 
-**Signed builds.** When the release notes say so, the Mac apps are signed with Glide's Apple
-Developer ID and notarized by Apple, and the Windows exes and MSI are code-signed (Azure Artifact
-Signing). Then macOS opens the app without a warning, Windows shows a verified publisher, and the
-quarantine and SmartScreen steps below don't apply. Check a download yourself:
+**Signed builds.** Release notes warn at the top when a download is not production-signed.
+Otherwise the Mac apps are signed with Glide's Apple Developer ID and notarized by Apple, and the
+Windows exes and MSI are code-signed (see the [code signing policy](CODE_SIGNING.md)). Then macOS
+opens the app without a warning and the quarantine steps below don't apply; Windows shows a
+verified publisher, though SmartScreen may still warn about a new release until it has built up
+reputation. Check a download yourself:
 `spctl -a -vv -t exec "/Applications/Glide Host.app"` should say `source=Notarized Developer ID`;
-on Windows, `Get-AuthenticodeSignature .\glide-client.exe` should say `Valid`. Releases without a
+on Windows, `Get-AuthenticodeSignature .\glide-client.exe` should say `Valid` and name the signer. Releases without a
 Developer ID are signed ad hoc or with the project's own certificate, as described below.
 
 **Before you start:**
@@ -422,13 +424,16 @@ Pairings and settings survive updates.
 ## 6. Uninstall
 
 **Mac.** `install.sh --uninstall` (or `glide-setup --uninstall`) does the first three lines, and
-`--purge` the rest; with Homebrew, `brew uninstall --zap glide-host`. By hand:
+`--purge` the rest; with Homebrew, `brew uninstall --zap glide-host`. Those purges leave the
+previous log, `~/Library/Logs/glide-host.log.1`; delete it too. The settings folder is shared with
+Glide Viewer.app: deleting it also removes the viewer's saved connections and keys (to keep them,
+delete everything in it except `viewer.json`, `viewer-key` and `cloud-viewer.json`). By hand:
 
 ```sh
 launchctl bootout gui/$(id -u)/dev.brandino.glide.host
 rm -f ~/Library/LaunchAgents/dev.brandino.glide.host.plist
 rm -rf ~/Applications/Glide\ Host.app
-# Optional: settings, this Mac's key and the paired viewers; the log; the privacy grants
+# Optional: settings, keys and pairings (Glide Viewer.app's too, see above); the logs; the privacy grants
 rm -rf ~/Library/Application\ Support/Glide ~/Library/Logs/glide-host.log ~/Library/Logs/glide-host.log.1
 tccutil reset ScreenCapture dev.brandino.glide.host
 tccutil reset Accessibility dev.brandino.glide.host
@@ -443,14 +448,18 @@ tccutil reset Accessibility dev.brandino.glide.host
 **Settings → Apps → Glide**, or ask whoever deployed it. Otherwise run the installer with `-Uninstall` (add `-Purge` for the settings):
 `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1))) -Uninstall`.
 By hand: quit the viewer (tray → **Quit Glide**), turn off **Start Glide when I sign in** in its
-setup window, delete its folder and its Start menu shortcut, and optionally delete
-`%APPDATA%\Glide` (settings, this PC's key, the pinned Mac key) and any firewall rule you added.
+setup window, delete its folder and its Start menu shortcut. Optionally delete its settings and
+keys from `%APPDATA%\Glide` (`config.json`, `identity.dpapi` or `identity.key`,
+`cloud-viewer.dpapi`, and `password.dpapi` from old versions) and its logs
+(`%LOCALAPPDATA%\Glide\viewer.log` and `viewer.log.1`), and any firewall rule you added (below).
+Deleting the whole `%APPDATA%\Glide` folder, as `-Purge` does, also removes Glide Host's
+pairings and keys.
 
 **Glide Host on the PC** (`glide-host.exe`, from the same zip): quit it (tray → **Quit**), delete
 `Glide Host.lnk` from your Startup folder (`shell:startup`) if you chose **Start Glide Host when I
 sign in**, then delete the exe. Optionally delete, from `%APPDATA%\Glide`, `host.json`,
-`host-identity.dpapi` and `cloud-host.dpapi` (paired Macs, this PC's host key, a managed-mode
-enrollment), and `%LOCALAPPDATA%\Glide\host.log` and `host.log.1`. The rest of those folders
+`blocked.json`, `host-identity.dpapi` (or `host-identity.key`) and `cloud-host.dpapi` (paired
+Macs, this PC's host key, a managed-mode enrollment), and `%LOCALAPPDATA%\Glide\host.log` and `host.log.1`. The rest of those folders
 belongs to the viewer.
 
 **Firewall rules.** The MSI removes its own rules. Rules that Glide's setup windows or

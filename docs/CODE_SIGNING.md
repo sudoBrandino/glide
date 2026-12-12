@@ -10,9 +10,9 @@ tools.
 
 **Status:** Glide is applying to SignPath Foundation. The release workflow is ready to sign with
 SignPath once the project is set up there. Until then, Windows releases are signed with
-another certificate or not at all. Each release says which at the top of its notes, and
-`Get-AuthenticodeSignature` (or the file's Properties → Digital Signatures) shows who signed a
-file.
+another certificate or not at all; a release whose Windows files are unsigned says so at the top of
+its notes. `Get-AuthenticodeSignature` (or the file's Properties → Digital Signatures) shows
+whether a file is signed and by whom.
 
 ## What gets signed
 
@@ -33,10 +33,13 @@ Only files built from this repository's source by its GitHub Actions
 Every signing request is approved by hand (see the roles below), in GitHub and in SignPath.
 Builds made anywhere else (pull-request dry runs, local builds) are never signed with this
 certificate. Every signed file
-carries the product name `Glide` and the release's version in its Windows file properties.
+carries the product name `Glide` and the release's version in its Windows file properties. Only
+final `X.Y.Z` releases are signed with this certificate: a prerelease's exes carry `X.Y.Z-pre`
+while Windows Installer can only hold `X.Y.Z`, so the two can't match.
 
-The two exes are compiled entirely from this repository and from the open source Rust crates in
-[`windows/Cargo.lock`](../windows/Cargo.lock), all under OSI-approved licenses. The MSI packs those
+The two exes are compiled from this repository and the open source Rust crates locked in
+[`windows/Cargo.lock`](../windows/Cargo.lock) (all under OSI-approved licenses), with Rust's
+standard library and the MinGW-w64 toolchain, whose runtime is linked in statically. The MSI packs those
 two signed exes and is built with the [WiX Toolset](https://github.com/wixtoolset/wix) (MS-RL,
 OSI-approved), whose firewall extension adds its own native custom-action DLL to the MSI; that
 upstream binary is included as WiX ships it, not signed by this project.

@@ -39,8 +39,8 @@ If Tailscale is installed, Glide runs the local `tailscale status --json` comman
 tailnet's devices and addresses. That reads information already on your computer; Glide sends
 nothing to Tailscale for it, and does not install or configure Tailscale. When you connect over
 your tailnet, the session travels through Tailscale like any other traffic you send there: directly
-between your computers, or through one of Tailscale's DERP relays when a direct path isn't
-possible. Glide's own encryption still covers it end to end. Tailscale's
+between your computers, or, when a direct path isn't possible, through one of Tailscale's DERP
+relays or a peer relay (another device in your tailnet set up to forward traffic). Glide's own encryption still covers it end to end. Tailscale's
 [privacy policy](https://tailscale.com/privacy-policy) applies to your use of Tailscale. See
 [TAILSCALE.md](TAILSCALE.md).
 
@@ -62,6 +62,10 @@ configuration profile, Windows Group Policy, or the MSI's properties
 a user cannot turn it on: on a Mac, Glide only reads those values from a configuration profile;
 on Windows only from the `Policies\Glide` registry keys, `HKLM` first, then `HKCU`. Once enrolled,
 a device keeps its enrollment for that `CloudURL` and no longer needs the token.
+
+Glide Cloud is still being built: enrollment, the device heartbeat and audit events work today;
+sign-in, relayed sessions and the admin console are not finished. The list below is what Glide
+sends to a service that implements all of them.
 
 When it is on, Glide sends to the organization's Glide Cloud address over HTTPS (TLS, ended by
 Cloudflare, which hosts the service; plain HTTP is accepted only for a loopback address, for
@@ -91,10 +95,10 @@ them) work as above and are not relayed or audited by the service.
 The service is operated by the Glide maintainers. What it stores, and for how long, is in
 [ENTERPRISE.md §10](ENTERPRISE.md#10-data-the-service-keeps); audit events are kept for the
 organization's `audit_retention_days`, 365 days unless it chooses otherwise.
-[Cloudflare's privacy policy](https://www.cloudflare.com/privacypolicy/) covers its part. Glide
-Cloud is not generally available yet. To turn managed mode off, the administrator removes the
-`CloudURL` setting (removing only the `EnrollmentToken` is not enough: an enrolled device
-reconnects), and revokes the device in the console.
+[Cloudflare's privacy policy](https://www.cloudflare.com/privacypolicy/) covers its part. To turn managed
+mode off, the administrator removes the `CloudURL` setting (removing only the `EnrollmentToken` is
+not enough: an enrolled device reconnects), and revokes the device in the service (today through
+its operator API; later in the admin console).
 
 ## What stays on your computer
 
@@ -113,14 +117,15 @@ Glide changes your system's configuration only as part of something you choose. 
 | Screen Recording and Accessibility permissions (Mac) | the setup window asks | macOS's own permission prompts |
 | Viewer: **Allow in Windows Firewall** adds an inbound TCP rule *Glide Viewer* for `glide-client.exe` on Private and Domain networks (any local port), and removes inbound Block rules for that exe and older *Glide Viewer* rules | you click the button | the Windows administrator (UAC) prompt |
 | Glide Host: **Repair firewall…** adds an inbound rule *Glide Host* for `glide-host.exe` on its TCP port (Private and Domain), and turns off the Block rule Windows created when its "allow access" prompt was dismissed. Public-network rules, UDP, other blocks and policy are left alone | you click the button | a confirmation naming the program and port, then UAC |
-| `install.ps1`: the same allow rules, scoped to Glide's port, plus, if Tailscale is on a Public network, a *(Tailscale)* rule limited to the Tailscale adapter and tailnet addresses; it removes Glide's own Block rules | you answer yes | it asks first, then UAC |
+| `install.ps1`: the same allow rules, scoped to Glide's port, plus, if Tailscale is on a Public network, a *(Tailscale)* rule limited to the Tailscale adapter and tailnet addresses. It removes the program's Block rules and its earlier rules of the same name, and inbound rules for a same-named Glide exe in another folder (an older copy, or a second installation) | you answer yes | it asks first, then UAC |
 | Removes the "downloaded from the internet" mark from Glide's own files (macOS quarantine flag, Windows Mark of the Web) | `install.sh`, the Homebrew cask and `install.ps1`, as they install | documented in [INSTALL.md](INSTALL.md); no separate prompt |
-| A virtual display and display mode changes (Mac host) | during a session | on by default; the virtual display is removed when the session ends, and the monitor's own mode is put back unless you chose to keep it. See [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md) |
+| A virtual display and display mode changes (Mac host) | during a session | on by default; the virtual display goes about 10 seconds after the session ends (on a Mac with no monitor it stays, as the only display, and you can choose to keep it always). The monitor's own mode is put back unless you chose to keep it. See [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md) |
 | Keeps the Mac awake while the host runs, and its display on during a session | while the host runs | listed in `pmset -g assertions` |
 
 The MSI, which administrators use to deploy Glide with Intune, ConfigMgr or Group Policy, has no
-dialogs. By default it adds the firewall rules above for its two programs; `DISABLELANMODE=1`
-leaves them out. Starting at sign-in and managed mode are off unless the administrator sets their
+dialogs. By default it adds four inbound allow rules on Private and Domain networks: *Glide
+Viewer* for `glide-client.exe` on TCP 7420 and *Glide Host* for `glide-host.exe` on TCP 7421 (one
+rule per network type). `DISABLELANMODE=1` leaves them out, and uninstalling the MSI removes them. Starting at sign-in and managed mode are off unless the administrator sets their
 properties ([DEPLOYMENT.md](DEPLOYMENT.md)). The Mac `.pkg` for MDM installs the host's LaunchAgent
 for all users.
 
