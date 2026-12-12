@@ -20,6 +20,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Windows: install.ps1 no longer warns that Windows Firewall blocks Glide Host when the only
   Block rule is the UDP one Windows leaves behind after a cancelled prompt; Glide uses TCP only.
+- The privacy policy now separates direct and managed (Glide Cloud) sessions, says how Tailscale
+  relays and Cloudflare fit in, lists each Windows Firewall change exactly, and says that removing
+  only the `EnrollmentToken` doesn't turn managed mode off. The uninstall steps now cover each
+  app's keys, enrollment and old logs, remove firewall rules by program path (so an MSI copy keeps
+  its rules), and give the standalone Mac viewer its own steps.
 
 ## [0.7.2] - 2026-12-12
 

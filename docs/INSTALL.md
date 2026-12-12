@@ -113,7 +113,8 @@ irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex 
 ```
 
 `install.sh` downloads the latest release, checks it against `SHA256SUMS` (and its build
-provenance, when the GitHub CLI is installed and signed in), installs the app with a LaunchAgent,
+provenance, when the GitHub CLI is installed and signed in), clears the app's quarantine flag (as
+the Homebrew cask does; `install.ps1` likewise unblocks the files it copies), installs the app with a LaunchAgent,
 removes an older Glide Host that would compete for the screen, walks through the permissions, the
 connection (the PC's address is optional: the Mac listens either way) and pairing; `--help` lists
 its options. It updates the copy that is already installed, in `/Applications` or
@@ -428,7 +429,7 @@ launchctl bootout gui/$(id -u)/dev.brandino.glide.host
 rm -f ~/Library/LaunchAgents/dev.brandino.glide.host.plist
 rm -rf ~/Applications/Glide\ Host.app
 # Optional: settings, this Mac's key and the paired viewers; the log; the privacy grants
-rm -rf ~/Library/Application\ Support/Glide ~/Library/Logs/glide-host.log
+rm -rf ~/Library/Application\ Support/Glide ~/Library/Logs/glide-host.log ~/Library/Logs/glide-host.log.1
 tccutil reset ScreenCapture dev.brandino.glide.host
 tccutil reset Accessibility dev.brandino.glide.host
 ```
@@ -447,22 +448,29 @@ setup window, delete its folder and its Start menu shortcut, and optionally dele
 
 **Glide Host on the PC** (`glide-host.exe`, from the same zip): quit it (tray → **Quit**), delete
 `Glide Host.lnk` from your Startup folder (`shell:startup`) if you chose **Start Glide Host when I
-sign in**, then delete the exe. Optionally delete `%APPDATA%\Glide\host.json` and
-`host-identity.dpapi` (paired Macs, this PC's host key) and `%LOCALAPPDATA%\Glide\host.log`.
+sign in**, then delete the exe. Optionally delete, from `%APPDATA%\Glide`, `host.json`,
+`host-identity.dpapi` and `cloud-host.dpapi` (paired Macs, this PC's host key, a managed-mode
+enrollment), and `%LOCALAPPDATA%\Glide\host.log` and `host.log.1`. The rest of those folders
+belongs to the viewer.
 
 **Firewall rules.** The MSI removes its own rules. Rules that Glide's setup windows or
-`install.ps1` added are named *Glide Viewer* and *Glide Host* (plus a *(Tailscale)* variant of each); remove them in an administrator
-PowerShell:
+`install.ps1` added (*Glide Viewer*, *Glide Host*, and a *(Tailscale)* variant of each) stay
+behind. The MSI uses the same names, so remove them by the path of the exe you deleted, in an
+administrator PowerShell:
 
 ```powershell
-Remove-NetFirewallRule -DisplayName 'Glide Viewer', 'Glide Viewer (Tailscale)', 'Glide Host', 'Glide Host (Tailscale)' -ErrorAction SilentlyContinue
+$exe = "$env:LOCALAPPDATA\Glide\glide-client.exe"   # or glide-host.exe, or wherever it was
+Get-NetFirewallApplicationFilter -PolicyStore PersistentStore |
+  Where-Object { $_.Program -eq $exe } | Get-NetFirewallRule | Remove-NetFirewallRule
 ```
 
 **Glide Viewer.app on the Mac** (the standalone viewer for a Windows host): quit it and delete
-`Glide Viewer.app`. Optionally delete `~/Library/Application Support/Glide/viewer.json` (saved
-connections and pinned host keys); the rest of that folder belongs to Glide Host. With Homebrew,
-the viewer goes with `brew uninstall glide-host`; a Mac installed from the viewer `.pkg` uses
-`glide-uninstall` as above.
+`Glide Viewer.app` (from `/Applications` or `~/Applications`). If it came from the viewer `.pkg`,
+also run `sudo pkgutil --forget dev.brandino.glide.viewer.pkg`. Optionally delete, from
+`~/Library/Application Support/Glide`, `viewer.json`, `viewer-key` and `cloud-viewer.json` (saved
+connections and pinned host keys, this Mac's viewer key, a managed-mode enrollment); the rest of
+that folder belongs to Glide Host. With Homebrew, the viewer goes with `brew uninstall glide-host`.
+(`glide-uninstall` inside Glide Host removes both apps; `--keep-viewer` keeps the viewer.)
 
 ## 7. Troubleshooting
 
