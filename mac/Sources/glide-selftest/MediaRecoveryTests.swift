@@ -26,6 +26,12 @@ func mediaRecoveryTests() {
           "sharp: \(SharpRetryPolicy.disableAfter) failures in a row turn the sharp layer off")
     check(intervals.allSatisfy { $0 <= 30_000 } && intervals.contains(30_000) && intervals == intervals.sorted(),
           "sharp: spacing grows to a 30 s cap \(intervals)")
+    let off: UInt64 = 1_000_000_000, wait = SharpRetryPolicy.reprobeAfterUs
+    check(!SharpRetryPolicy.reprobeDue(disabledAtUs: off, nowUs: off + wait - 1) && SharpRetryPolicy.reprobeDue(disabledAtUs: off, nowUs: off + wait),
+          "sharp: a turned-off sharp layer is tried again after \(wait / 60_000_000) min")
+    check(!SharpRetryPolicy.reprobeDue(disabledAtUs: off, nowUs: off - 1), "sharp: a clock before the fallback never counts as due")
+    check(SharpRetryPolicy.reprobeDelayUs(disabledAtUs: off, nowUs: off + 1_000) == wait - 1_000
+          && SharpRetryPolicy.reprobeDelayUs(disabledAtUs: off, nowUs: off + wait + 5) == 0, "sharp: the re-probe delay counts down to 0")
 
     // OutputEpoch: retirement drops in-flight output; delivery runs outside the lock.
     let e = OutputEpoch()

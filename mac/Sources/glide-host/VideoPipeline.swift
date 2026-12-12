@@ -140,6 +140,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private static let maxRectsDuringSharp = 256
     /// Spacing, encoder rebuilds and give-up after failed sharp frames (GlideCore SharpRetryPolicy).
     private var sharpRetry = SharpRetryPolicy()
+    /// The sharp layer `disableSharp` turned off in this capture: what it needs to come back, and
+    /// when it went off (`resumeSharpIfDue` tries it again after `SharpRetryPolicy.reprobeAfterUs`).
+    private var sharpSuspended: (filter: SCContentFilter, config: SCStreamConfiguration, settings: VideoEncoder.Settings, atUs: UInt64)?
     // While small areas keep changing (spinners, clocks), re-sharpen at most this often: each 4K 4:4:4
     // IDR occupies the encoder ~25-40 ms and delays base frames behind it.
     private let sharpMinIntervalUs: UInt64 = 3_000_000
@@ -320,6 +323,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.config = vc
             self.pendingConfig = (vc, sharpVC)
             self.sharpRetry = SharpRetryPolicy()
+            self.sharpSuspended = nil
             self.latest = nil
             self.dirty = false
             self.encoding = 0
@@ -352,7 +356,10 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             queue.sync { teardownQueueState() }
             throw error
         }
-        queue.async { if self.sessionGen == gen { self.announceConfigIfNeeded() } }
+        // Synchronously, so ServerHello is queued on the channel before start() returns and the
+        // session starts the cursor monitor: its messages can't overtake it. Safe: this runs inside
+        // `lifecycle`, never on `queue`, and onConfig only queues sends (as the queue.sync above).
+        queue.sync { if self.sessionGen == gen { self.announceConfigIfNeeded() } }
         // A stop() from here on waits for this start to return, then stops what it started.
         if wallclockPts { log("capture: encoder PTS = wall clock (GLIDE_PTS=wallclock)") }
         if queueDepth != 5 || nativeInterval { log("capture: SCK queueDepth \(queueDepth), minimumFrameInterval \(nativeInterval ? "native (none)" : "1/\(fps)")") }
@@ -388,6 +395,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         pendingConfig = nil
         rectsDuringSharp = []
         fullDuringSharp = false
+        sharpSuspended = nil
     }
 
     /// On `queue`: passes the current start's configs to `onConfig` once, before its first frame.
@@ -441,6 +449,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         stats.captured += 1
         stats.captureMs.append(Double(Int64(cbUs) - Int64(us)) / 1000)
         if latest != nil, dirty { stats.skippedBusy += 1 }
+        resumeSharpIfDue(now: cbUs)
         latest = (pb, us, cbUs)
         lastBaseCaptureUs = us
         dirty = true
@@ -699,6 +708,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // triggers a full 4:4:4 IDR (each costs ~25-40 ms of encoder time at 4K).
         let screenArea = frameSize.width * frameSize.height
         let smallEnough = smallAreaSinceSharp > screenArea * 0.03 && now - lastNewFrameAt >= 1_000_000
+            && now - lastSharpAt >= sharpMinIntervalUs
         guard significantSinceSharp || smallEnough else { return }
         guard now - lastSharpAt >= sharpRetry.intervalUs else { return }
 
@@ -816,10 +826,14 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         scheduleIdleTimerIfNeeded()
     }
 
-    /// Falls back to fast mode for the rest of this capture: base layer only (full updates, idle
-    /// refresh), no more sharp screenshots or 4:4:4 encodes. The next capture start tries again.
+    /// Falls back to fast mode: base layer only (full updates, idle refresh), no more sharp
+    /// screenshots or 4:4:4 encodes. `resumeSharpIfDue` tries the layer again after
+    /// `SharpRetryPolicy.reprobeAfterUs`; the next capture start does too.
     private func disableSharp(_ why: String) {
-        log("capture: \(why); sharp layer off until the next capture start")
+        log("capture: \(why); sharp layer off, trying it again in \(SharpRetryPolicy.reprobeAfterUs / 60_000_000) min")
+        if let filter = sharpFilter, let cfg = sharpConfig, let settings = sharpEncoder?.settings ?? sharpSuspended?.settings {
+            sharpSuspended = (filter, cfg, settings, hostTimeMicros())
+        }
         sharpEncoder?.invalidate()
         sharpEncoder = nil
         sharpFilter = nil
@@ -832,6 +846,42 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         if let viewer = HostStatus.shared.snapshot.viewer, let config {
             HostStatus.shared.video(id: viewer.sessionId, config: config, hybrid: false)
         }
+    }
+
+    /// Brings back a sharp layer `disableSharp` turned off, once `SharpRetryPolicy.reprobeAfterUs`
+    /// has passed: a fresh encoder and a fresh backoff. If it keeps failing, `sharpFailed` turns it
+    /// off again and the wait starts over.
+    private func resumeSharpIfDue(now: UInt64) {
+        guard running, !hybridActive, let s = sharpSuspended,
+              SharpRetryPolicy.reprobeDue(disabledAtUs: s.atUs, nowUs: now) else { return }
+        guard let enc = try? VideoEncoder(s.settings) else {
+            sharpSuspended?.atUs = now
+            log("capture: the sharp encoder still can't be created; trying again in \(SharpRetryPolicy.reprobeAfterUs / 60_000_000) min")
+            return
+        }
+        sharpSuspended = nil
+        sharpEncoder = enc
+        sharpFilter = s.filter
+        sharpConfig = s.config
+        sharpRetry = SharpRetryPolicy()
+        hybridActive = true
+        refinesLeft = 0
+        rectsDuringSharp = []
+        fullDuringSharp = false
+        smallAreaSinceSharp = 0
+        lastSharpAt = 0
+        log("capture: trying the sharp layer again")
+        if let viewer = HostStatus.shared.snapshot.viewer, let config {
+            HostStatus.shared.video(id: viewer.sessionId, config: config, hybrid: true)
+        }
+        // Start from a full base frame (a keyframe replaces the whole canvas), then sharpen it once
+        // the screen settles, as after any keyframe. The callers pump: the idle timer when `dirty`,
+        // the capture callback with its new frame.
+        encoder?.requestKeyframe()
+        if latest != nil { dirty = true }
+        dirtySinceSharp = true
+        significantSinceSharp = true
+        lastSignificantAt = now
     }
 
     /// Diagnostic: compares the same pixel in the base (420v from SCK) and sharp (BGRA) buffers.
@@ -888,17 +938,22 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             if !significantSinceSharp {
                 let sinceNew = now >= lastNewFrameAt ? now - lastNewFrameAt : 0
                 if sinceNew < 1_000_000 { waitUs = max(waitUs, 1_000_000 - sinceNew) }
+                if sinceSharp < sharpMinIntervalUs { waitUs = max(waitUs, sharpMinIntervalUs - sinceSharp) }
             }
             if waitUs == 0 && !canSend() { return 25_000 }
             return waitUs == 0 ? 5_000 : waitUs + 1_000
         }
-        // 3. Fast-mode idle refinement.
+        // 3. Fast-mode idle refinement, and trying a turned-off sharp layer again.
+        var next: UInt64?
         if refinesLeft > 0 {
             let sinceNew = now >= lastNewFrameAt ? now - lastNewFrameAt : 0
-            if sinceNew <= 120_000 { return (120_000 - sinceNew) + 1_000 }
-            return canSend() ? 5_000 : 25_000
+            if sinceNew <= 120_000 { next = (120_000 - sinceNew) + 1_000 } else { next = canSend() ? 5_000 : 25_000 }
         }
-        return nil
+        if let s = sharpSuspended {
+            let d = SharpRetryPolicy.reprobeDelayUs(disabledAtUs: s.atUs, nowUs: now) + 1_000
+            next = min(next ?? d, d)
+        }
+        return next
     }
 
     private func scheduleIdleTimerIfNeeded() {
@@ -926,6 +981,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private func onIdleTimerFired() {
         idleTimerDeadlineUs = .max
         guard running else { cancelIdleTimer(); return }
+        resumeSharpIfDue(now: hostTimeMicros())
         if dirty {
             pump()
         } else if hybrid {
