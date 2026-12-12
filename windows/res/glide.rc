@@ -215,9 +215,12 @@ BEGIN
     LTEXT           "Stream &mode:", 1620, 118, 20, 120, 10
     COMBOBOX        1621, 118, 31, 140, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP
     LTEXT           "", 1622, 118, 49, 286, 28, SS_NOPREFIX
-    LTEXT           "Glide remembers which Mac display you picked for each Mac (Glide menu, Display).", 1623, 118, 84, 286, 18
-    PUSHBUTTON      "&Forget remembered displays", 1624, 118, 104, 110, 14, WS_TABSTOP
-    LTEXT           "", 1625, 234, 107, 170, 12, SS_NOPREFIX
+    LTEXT           "Stream &resolution:", 1626, 118, 80, 120, 10
+    COMBOBOX        1627, 118, 91, 140, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP
+    LTEXT           "", 1628, 118, 109, 286, 20, SS_NOPREFIX
+    LTEXT           "Glide remembers which Mac display you picked for each Mac (Glide menu, Display).", 1623, 118, 136, 286, 18
+    PUSHBUTTON      "&Forget remembered displays", 1624, 118, 156, 110, 14, WS_TABSTOP
+    LTEXT           "", 1625, 234, 159, 170, 12, SS_NOPREFIX
 
     // Keyboard and mouse
     AUTOCHECKBOX    "&Ctrl acts as Command, Win as Control", 1640, 118, 20, 286, 12, WS_TABSTOP | WS_GROUP

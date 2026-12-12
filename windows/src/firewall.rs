@@ -277,6 +277,120 @@ pub fn host_repair(rules: &[Rule], exe: &str, port: u16) -> HostRepair {
     HostRepair::Apply { add_allow: check.rules.allow == 0, disable }
 }
 
+/// Glide's own Allow rule `name` for `exe` on TCP `port`, as the repair, the MSI and install.ps1
+/// add it: enabled, inbound, TCP (or any protocol), on both Private and Domain networks. A rule
+/// Windows created from its firewall prompt never counts, whatever its name (Glide.exe's file
+/// description is "Glide", so a prompt rule can carry it): it covers the one network type that was
+/// active when the prompt was answered, and answering a later prompt differently replaces it.
+fn own_rule(r: &Rule, exe: &str, port: u16, name: &str) -> bool {
+    const BOTH: u32 = PROFILE_PRIVATE | PROFILE_DOMAIN;
+    r.name.eq_ignore_ascii_case(name) && r.enabled && r.inbound && r.allow && r.for_exe(exe) && r.admits_tcp(port) && r.profiles & BOTH == BOTH && r.prompt != Some(true)
+}
+
+/// `exe` has Glide's own rule `name` for TCP `port` (`own_rule`).
+pub fn has_own_rule(rules: &[Rule], exe: &str, port: u16, name: &str) -> bool {
+    rules.iter().any(|r| own_rule(r, exe, port, name))
+}
+
+/// What Glide.exe's elevated repair changes. Indices are into the rules it was decided from.
+#[derive(Debug, Default, PartialEq)]
+pub struct AppRepair {
+    /// Local rules to remove: the old programs' rules in Glide.exe's folder (`old_rules`), and
+    /// Allow rules with Glide's own name for this exe that no longer do its job (turned off,
+    /// another port, one network type), which the repair replaces.
+    pub remove: Vec<usize>,
+    /// Windows prompt blocks to disable (`host_repair`).
+    pub disable: Vec<usize>,
+    /// Glide's own rules to add: (name, TCP port), for this exe, on Private and Domain networks.
+    pub add: Vec<(&'static str, u16)>,
+    /// Something the repair won't change still blocks a port: a custom, policy or Public block,
+    /// or "Block all incoming connections". The rest is still done.
+    pub refused: bool,
+}
+
+/// Glide.exe's repair (decided again on elevation): Glide's own rule "Glide" for the host agent's
+/// `port`, and "Glide (reverse connect)" for `reverse` while reverse connect is used, always, even
+/// when a Windows prompt rule lets Glide in today (`own_rule`); the old programs' rules removed;
+/// Windows prompt blocks disabled as `host_repair` decides. `blocks_all`: Windows Firewall blocks
+/// every incoming connection (reported as refused; the rules are still put right for later).
+pub fn app_repair(rules: &[Rule], exe: &str, port: u16, reverse: Option<u16>, blocks_all: bool) -> AppRepair {
+    let mut plan = AppRepair { remove: old_rules(rules, exe), refused: blocks_all, ..Default::default() };
+    for (p, name) in std::iter::once((port, APP_RULE)).chain(reverse.map(|r| (r, REVERSE_RULE))) {
+        if !has_own_rule(rules, exe, p, name) {
+            plan.add.push((name, p));
+            let stale = rules.iter().enumerate().filter(|(_, r)| {
+                r.source == Source::Local && r.allow && r.name.eq_ignore_ascii_case(name) && r.for_exe(exe) && r.prompt != Some(true)
+            });
+            for (i, _) in stale {
+                if !plan.remove.contains(&i) {
+                    plan.remove.push(i);
+                }
+            }
+        }
+        match host_repair(rules, exe, p) {
+            HostRepair::Refuse => plan.refused = true,
+            HostRepair::Apply { disable, .. } => {
+                for i in disable {
+                    if !plan.disable.contains(&i) {
+                        plan.disable.push(i);
+                    }
+                }
+            }
+        }
+    }
+    plan
+}
+
+/// One rule for the repair's log: `“Glide” (Allow TCP 7421, Private+Domain, Windows prompt rule)`.
+pub fn describe_rule(r: &Rule) -> String {
+    let proto = match r.protocol {
+        PROTO_TCP => "TCP".to_string(),
+        17 => "UDP".to_string(),
+        PROTO_ANY => "any protocol".to_string(),
+        n => format!("protocol {n}"),
+    };
+    let ports = match r.local_ports.trim() {
+        "" | "*" => "any port".to_string(),
+        p => p.to_string(),
+    };
+    let profiles: Vec<&str> = [(PROFILE_PRIVATE, "Private"), (PROFILE_DOMAIN, "Domain"), (PROFILE_PUBLIC, "Public")]
+        .iter()
+        .filter(|(bit, _)| r.profiles & bit != 0)
+        .map(|(_, n)| *n)
+        .collect();
+    let mut extra = String::new();
+    if !r.enabled {
+        extra.push_str(", off");
+    }
+    if r.prompt == Some(true) {
+        extra.push_str(", Windows prompt rule");
+    }
+    if r.source == Source::Policy {
+        extra.push_str(", Group Policy");
+    }
+    format!(
+        "“{}” ({} {proto} {ports}, {}{extra}) for {}",
+        r.name,
+        if r.allow { "Allow" } else { "Block" },
+        profiles.join("+"),
+        if r.app.is_empty() { "any program" } else { &r.app }
+    )
+}
+
+/// The repair's last log line.
+pub fn repair_result(plan: &AppRepair, failed: usize) -> String {
+    let what = format!("{} removed, {} disabled, {} added", plan.remove.len(), plan.disable.len(), plan.add.len());
+    if failed > 0 {
+        format!("Windows Firewall repair: FAILED ({failed} change(s) failed; {what})")
+    } else if plan.refused {
+        format!("Windows Firewall repair: done, but a block it won't change remains ({what})")
+    } else if plan.remove.is_empty() && plan.disable.is_empty() && plan.add.is_empty() {
+        "Windows Firewall repair: done (nothing to change)".to_string()
+    } else {
+        format!("Windows Firewall repair: done ({what})")
+    }
+}
+
 /// Local rules for the programs Glide.exe replaced, in `glide_exe`'s folder (another copy of
 /// Glide elsewhere keeps its rules).
 pub fn old_rules(rules: &[Rule], glide_exe: &str) -> Vec<usize> {
@@ -303,6 +417,10 @@ pub struct AppCheck {
     pub reverse: Option<HostCheck>,
     /// Rules for glide-host.exe / glide-client.exe in the install folder.
     pub old: usize,
+    /// Glide's own rules are there (`has_own_rule`: "Glide", and "Glide (reverse connect)" when
+    /// `reverse` was checked). Without them only a Windows prompt rule may be letting Glide in,
+    /// which Repair replaces with Glide's own.
+    pub own: bool,
 }
 
 impl AppCheck {
@@ -311,7 +429,7 @@ impl AppCheck {
     }
 
     pub fn can_repair(self) -> bool {
-        self.host.can_repair() || self.reverse.is_some_and(HostCheck::can_repair) || (self.old > 0 && !self.host.blocks_all)
+        self.host.can_repair() || self.reverse.is_some_and(HostCheck::can_repair) || ((self.old > 0 || !self.own) && !self.host.blocks_all)
     }
 
     /// `reverse_port`: the viewer's listen port (7420).
@@ -322,6 +440,9 @@ impl AppCheck {
                 " Reverse connect (TCP {reverse_port}) isn't allowed yet{}",
                 if r.can_repair() { ": Repair adds it." } else { "." }
             ));
+        }
+        if !self.own && self.ok() && !self.host.blocks_all {
+            s.push_str(" Only a rule from a Windows Firewall prompt lets Glide in, and that can change: Repair adds Glide’s own rule.");
         }
         if self.old > 0 && self.ok() {
             s.push_str(" Repair also removes the old Glide Viewer and Glide Host rules.");
@@ -433,7 +554,7 @@ mod tests {
     fn app_check() {
         let ok = HostCheck { rules: FirewallStatus { allow: 1, block: 0, public: false }, custom: false, blocks_all: false };
         let missing = HostCheck { rules: FirewallStatus { allow: 0, block: 0, public: false }, ..ok };
-        let c = AppCheck { host: ok, reverse: None, old: 0 };
+        let c = AppCheck { host: ok, reverse: None, old: 0, own: true };
         assert!(c.ok() && !c.can_repair());
         assert!(AppCheck { old: 2, ..c }.can_repair());
         assert!(AppCheck { old: 2, ..c }.summary(7420).contains("old Glide Viewer"));
@@ -441,8 +562,114 @@ mod tests {
         assert!(!r.ok() && r.can_repair());
         assert!(r.summary(7420).contains("Reverse connect (TCP 7420)"));
         let blocked = HostCheck { blocks_all: true, ..missing };
-        assert!(!AppCheck { host: blocked, reverse: None, old: 1 }.can_repair());
+        assert!(!AppCheck { host: blocked, reverse: None, old: 1, own: true }.can_repair());
         assert!(!c.summary(7420).contains("Glide Host"));
+    }
+
+    const GLIDE: &str = r"C:\Program Files\Glide\Glide.exe";
+
+    /// What the PC in the field had: Windows' prompt had allowed glide.exe (TCP and UDP, Private,
+    /// any port), and 0.7's rules for the old programs were still there. Repair removed the old
+    /// rules but added no "Glide" rule, because the prompt rule already let TCP 7421 in.
+    #[test]
+    fn app_repair_adds_own_rule_next_to_prompt_rules() {
+        let rules = vec![
+            prompt(rule("glide.exe", true, PROTO_TCP, "*", PROFILE_PRIVATE, GLIDE)),
+            prompt(rule("glide.exe", true, 17, "*", PROFILE_PRIVATE, GLIDE)),
+            rule("Glide Host", true, PROTO_TCP, "7421", PROFILE_PRIVATE | PROFILE_DOMAIN, r"C:\Program Files\Glide\glide-host.exe"),
+            rule("Glide Viewer", true, PROTO_TCP, "", PROFILE_PRIVATE | PROFILE_DOMAIN, r"C:\Program Files\Glide\glide-client.exe"),
+        ];
+        // Reachable today, but not through Glide's own rule.
+        assert!(host_check(&rules, GLIDE, 7421, false, false).rules.ok());
+        assert!(!has_own_rule(&rules, GLIDE, 7421, APP_RULE));
+        let plan = app_repair(&rules, GLIDE, 7421, None, false);
+        assert_eq!(plan, AppRepair { remove: vec![2, 3], disable: vec![], add: vec![(APP_RULE, 7421)], refused: false });
+        // With reverse connect, its rule too.
+        let plan = app_repair(&rules, GLIDE, 7421, Some(7420), false);
+        assert_eq!(plan.add, vec![(APP_RULE, 7421), (REVERSE_RULE, 7420)]);
+        // The check offers Repair and says why, though the Mac can connect.
+        let host = host_check(&rules, GLIDE, 7421, false, false);
+        let c = AppCheck { host, reverse: None, old: 0, own: false };
+        assert!(c.ok() && c.can_repair());
+        assert!(c.summary(7420).contains("Glide’s own rule"), "{}", c.summary(7420));
+        assert_eq!(app_alert(c, true, 7421, None), None, "reachable: no notification");
+    }
+
+    #[test]
+    fn app_repair_keeps_a_good_own_rule() {
+        let rules = vec![
+            rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE | PROFILE_DOMAIN, GLIDE),
+            rule(REVERSE_RULE, true, PROTO_TCP, "7420", PROFILE_ALL, GLIDE),
+        ];
+        let plan = app_repair(&rules, GLIDE, 7421, Some(7420), false);
+        assert_eq!(plan, AppRepair::default());
+        assert_eq!(repair_result(&plan, 0), "Windows Firewall repair: done (nothing to change)");
+        let c = AppCheck { host: host_check(&rules, GLIDE, 7421, false, false), reverse: None, old: 0, own: true };
+        assert!(c.ok() && !c.can_repair());
+    }
+
+    #[test]
+    fn app_repair_what_is_not_glides_own_rule() {
+        let both = PROFILE_PRIVATE | PROFILE_DOMAIN;
+        let other_copy = r"D:\Tools\Glide\Glide.exe";
+        let mut off = rule(APP_RULE, true, PROTO_TCP, "7421", both, GLIDE);
+        off.enabled = false;
+        // A prompt rule that Windows named after the file description ("Glide").
+        let named_prompt = prompt(rule(APP_RULE, true, PROTO_TCP, "*", both, GLIDE));
+        let cases = [
+            off,
+            rule(APP_RULE, true, PROTO_TCP, "7500", both, GLIDE),
+            rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, GLIDE),
+            rule(APP_RULE, true, 17, "7421", both, GLIDE),
+            rule("Glide 7421", true, PROTO_TCP, "7421", both, GLIDE),
+            rule(APP_RULE, true, PROTO_TCP, "7421", both, other_copy),
+            named_prompt.clone(),
+        ];
+        for r in &cases {
+            assert!(!has_own_rule(std::slice::from_ref(r), GLIDE, 7421, APP_RULE), "{r:?}");
+        }
+        // Stale "Glide" Allow rules for this exe are replaced; other copies' rules, other names
+        // and Windows' own rules stay.
+        let plan = app_repair(&cases, GLIDE, 7421, None, false);
+        assert_eq!(plan.add, vec![(APP_RULE, 7421)]);
+        assert_eq!(plan.remove, vec![0, 1, 2, 3]);
+        // A Group Policy rule with the name counts (and is never removed); any protocol counts.
+        let gp = Rule { source: Source::Policy, ..rule(APP_RULE, true, PROTO_ANY, "7421", PROFILE_ALL, GLIDE) };
+        assert!(has_own_rule(&[gp], GLIDE, 7421, APP_RULE));
+        // A rule whose kind is unknown (the registry couldn't be read) counts in the check.
+        let unknown = Rule { prompt: None, ..rule(APP_RULE, true, PROTO_TCP, "7421", both, GLIDE) };
+        assert!(has_own_rule(&[unknown], GLIDE, 7421, APP_RULE));
+    }
+
+    #[test]
+    fn app_repair_blocks() {
+        let both = PROFILE_PRIVATE | PROFILE_DOMAIN;
+        // A Windows prompt block is disabled, and the own rule added.
+        let rules = vec![prompt(rule("glide.exe", false, PROTO_TCP, "*", PROFILE_PRIVATE, GLIDE))];
+        let plan = app_repair(&rules, GLIDE, 7421, Some(7420), false);
+        assert_eq!(plan, AppRepair { remove: vec![], disable: vec![0], add: vec![(APP_RULE, 7421), (REVERSE_RULE, 7420)], refused: false });
+        assert_eq!(repair_result(&plan, 0), "Windows Firewall repair: done (0 removed, 1 disabled, 2 added)");
+        assert!(repair_result(&plan, 1).contains("FAILED"));
+        // A custom block stays and is reported; the own rule is still added for when it goes.
+        let rules = vec![rule("manual", false, PROTO_TCP, "7421", both, GLIDE)];
+        let plan = app_repair(&rules, GLIDE, 7421, None, false);
+        assert_eq!(plan, AppRepair { remove: vec![], disable: vec![], add: vec![(APP_RULE, 7421)], refused: true });
+        assert!(repair_result(&plan, 0).contains("won't change"));
+        // Block all incoming: refused, rules still put right.
+        let plan = app_repair(&[], GLIDE, 7421, None, true);
+        assert!(plan.refused && plan.add == vec![(APP_RULE, 7421)]);
+        let c = AppCheck { host: host_check(&[], GLIDE, 7421, false, true), reverse: None, old: 0, own: false };
+        assert!(!c.can_repair());
+    }
+
+    #[test]
+    fn rule_descriptions() {
+        let r = prompt(rule("glide.exe", true, 17, "*", PROFILE_PRIVATE, GLIDE));
+        assert_eq!(describe_rule(&r), r"“glide.exe” (Allow UDP any port, Private, Windows prompt rule) for C:\Program Files\Glide\Glide.exe");
+        let mut r = rule(APP_RULE, false, PROTO_TCP, "7421", PROFILE_PRIVATE | PROFILE_DOMAIN, "");
+        r.enabled = false;
+        r.source = Source::Policy;
+        assert_eq!(describe_rule(&r), "“Glide” (Block TCP 7421, Private+Domain, off, Group Policy) for any program");
     }
 
     #[test]
@@ -452,27 +679,27 @@ mod tests {
         let prompt_block = HostCheck { rules: FirewallStatus { allow: 1, block: 1, public: false }, ..ok };
         let custom = HostCheck { custom: true, ..prompt_block };
         // An update from 0.7: the old "Glide Host" rule names glide-host.exe, Glide.exe has none.
-        let upgraded = AppCheck { host: missing, reverse: None, old: 1 };
+        let upgraded = AppCheck { host: missing, reverse: None, old: 1, own: true };
         let text = app_alert(upgraded, true, 7421, None).unwrap();
         assert!(text.contains("TCP 7421") && text.contains("This computer") && text.contains("Repair"), "{text}");
         // The switch off: the agent's port doesn't matter.
         assert_eq!(app_alert(upgraded, false, 7421, None), None);
         // Allowed: nothing to say (leftover old rules are This computer's business).
-        assert_eq!(app_alert(AppCheck { host: ok, reverse: None, old: 2 }, true, 7421, None), None);
+        assert_eq!(app_alert(AppCheck { host: ok, reverse: None, old: 2, own: true }, true, 7421, None), None);
         // A Windows prompt block is repaired; a custom one isn't.
-        assert!(app_alert(AppCheck { host: prompt_block, reverse: None, old: 0 }, true, 7421, None).unwrap().contains("Repair"));
-        assert!(app_alert(AppCheck { host: custom, reverse: None, old: 0 }, true, 7421, None).unwrap().contains("administrator"));
+        assert!(app_alert(AppCheck { host: prompt_block, reverse: None, old: 0, own: true }, true, 7421, None).unwrap().contains("Repair"));
+        assert!(app_alert(AppCheck { host: custom, reverse: None, old: 0, own: true }, true, 7421, None).unwrap().contains("administrator"));
         let all = HostCheck { blocks_all: true, ..missing };
-        assert!(app_alert(AppCheck { host: all, reverse: None, old: 0 }, true, 7421, None).unwrap().contains("blocks all incoming"));
+        assert!(app_alert(AppCheck { host: all, reverse: None, old: 0, own: true }, true, 7421, None).unwrap().contains("blocks all incoming"));
         // Reverse connect counts whether the switch is on or not.
-        let rev = AppCheck { host: missing, reverse: Some(missing), old: 0 };
+        let rev = AppCheck { host: missing, reverse: Some(missing), old: 0, own: true };
         let text = app_alert(rev, false, 7421, Some(7420)).unwrap();
         assert!(text.contains("TCP 7420") && !text.contains("7421"), "{text}");
         let text = app_alert(rev, true, 7421, Some(7420)).unwrap();
         assert!(text.contains("TCP 7421 and TCP 7420"), "{text}");
-        assert_eq!(app_alert(AppCheck { host: ok, reverse: Some(ok), old: 0 }, true, 7421, Some(7420)), None);
+        assert_eq!(app_alert(AppCheck { host: ok, reverse: Some(ok), old: 0, own: true }, true, 7421, Some(7420)), None);
         // Short enough for a notification (Windows cuts its text at 255 characters).
-        assert!(app_alert(AppCheck { host: all, reverse: Some(missing), old: 0 }, true, 65535, Some(65534)).unwrap().chars().count() < 256);
+        assert!(app_alert(AppCheck { host: all, reverse: Some(missing), old: 0, own: true }, true, 65535, Some(65534)).unwrap().chars().count() < 256);
     }
 
     fn line(rules: &[Rule]) -> String {

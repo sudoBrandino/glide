@@ -11,6 +11,7 @@
 
 use crate::config::{mode_from_str, Config};
 use crate::protocol::Mode;
+use crate::view_size::StreamResolution;
 
 /// Largest transfer limit the window accepts, in GB (GiB, as Explorer counts them).
 pub const MAX_TRANSFER_GB: f64 = 16_384.0;
@@ -76,6 +77,15 @@ pub fn mode_help(m: Option<Mode>, has444: bool) -> String {
     s
 }
 
+/// One line about a Stream resolution choice, for under the list.
+pub fn stream_resolution_help(r: StreamResolution) -> &'static str {
+    match r {
+        StreamResolution::Window => "The Mac streams at the size of this window: full detail, and a larger window costs more to encode.",
+        StreamResolution::Max2560 => "At most 2560 pixels wide, scaled up to fill a bigger window. Lower latency on 4K monitors.",
+        StreamResolution::Max1920 => "At most 1920 pixels wide, scaled up to fill a bigger window. The lowest latency and bandwidth.",
+    }
+}
+
 /// One host key pinned by pairing, as the Network page lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairedRow {
@@ -98,6 +108,7 @@ pub struct Settings {
     pub hud: bool,
     /// None = automatic.
     pub mode: Option<Mode>,
+    pub stream_resolution: StreamResolution,
     pub ctrl_as_cmd: bool,
     pub natural_scrolling: bool,
     pub audio: bool,
@@ -128,6 +139,7 @@ impl Settings {
             bar_pinned: c.bar_pinned,
             hud: c.hud,
             mode: c.mode.as_deref().and_then(mode_from_str),
+            stream_resolution: c.stream_resolution(),
             ctrl_as_cmd: c.ctrl_as_cmd,
             natural_scrolling: c.natural_scrolling,
             audio: c.audio,
@@ -315,6 +327,7 @@ pub enum Live {
     BarPinned(bool),
     /// None = automatic.
     Mode(Option<Mode>),
+    StreamResolution(StreamResolution),
     CtrlAsCmd(bool),
     NaturalScrolling(bool),
     AudioMuted(bool),
@@ -352,6 +365,7 @@ pub fn diff(before: &Settings, after: &Settings, run: &Running) -> Changes {
     live(before.hud != after.hud, Live::Hud(after.hud));
     live(before.bar_pinned != after.bar_pinned, Live::BarPinned(after.bar_pinned));
     live(before.mode != after.mode, Live::Mode(after.mode));
+    live(before.stream_resolution != after.stream_resolution, Live::StreamResolution(after.stream_resolution));
     live(before.ctrl_as_cmd != after.ctrl_as_cmd, Live::CtrlAsCmd(after.ctrl_as_cmd));
     live(before.natural_scrolling != after.natural_scrolling, Live::NaturalScrolling(after.natural_scrolling));
     // Muting needs running playback; otherwise it is saved for the next start.
@@ -423,6 +437,9 @@ pub fn apply(c: &mut Config, before: &Settings, after: &Settings) {
     if before.mode != after.mode {
         c.mode = after.mode.map(|m| m.name().to_string());
     }
+    if before.stream_resolution != after.stream_resolution {
+        c.set_stream_resolution(after.stream_resolution);
+    }
     if before.accept_incoming != after.accept_incoming {
         c.accept_incoming = after.accept_incoming;
         // The active saved connection carries it too (`connections::sync_from_host` mirrors it).
@@ -470,6 +487,7 @@ pub fn to_text(d: &Draft, has444: bool) -> String {
     line(format!("connection bar pinned: {}; stats overlay: {}", b(v.bar_pinned), b(v.hud)));
     line(format!("[{}]", Page::Picture.title()));
     line(format!("mode: {} ({})", mode_label(v.mode), mode_help(v.mode, has444)));
+    line(format!("stream resolution: {} ({})", v.stream_resolution.label(), stream_resolution_help(v.stream_resolution)));
     line(format!("remembered Mac displays: {}", v.remembered_displays));
     line(format!("[{}]", Page::Input.title()));
     line(format!("ctrl as command: {}; natural scrolling: {}", b(v.ctrl_as_cmd), b(v.natural_scrolling)));
@@ -542,6 +560,25 @@ mod tests {
         assert!(mode_help(Some(Mode::Sharp), false).contains("uses Fast"));
         assert!(!mode_help(Some(Mode::Fast), false).contains("uses Fast"));
         assert!(mode_help(None, true).starts_with("Hybrid"));
+    }
+
+    #[test]
+    fn stream_resolution_round_trip() {
+        let mut c = Config::default();
+        let before = Settings::from_config(&c, false);
+        assert_eq!(before.stream_resolution, StreamResolution::Window);
+        let after = Settings { stream_resolution: StreamResolution::Max2560, ..before.clone() };
+        let ch = diff(&before, &after, &Running::default());
+        assert_eq!(ch.live, vec![Live::StreamResolution(StreamResolution::Max2560)]);
+        assert!(ch.restart.is_empty());
+        apply(&mut c, &before, &after);
+        assert_eq!(c.stream_resolution.as_deref(), Some("2560"));
+        assert_eq!(Settings::from_config(&c, false).stream_resolution, StreamResolution::Max2560);
+        apply(&mut c, &after, &before);
+        assert_eq!(c.stream_resolution, None);
+        // Reset goes back to matching the window.
+        assert_eq!(after.reset().stream_resolution, StreamResolution::Window);
+        assert!(to_text(&Draft::from_settings(&after), true).contains("stream resolution: Up to 2560 wide"));
     }
 
     #[test]

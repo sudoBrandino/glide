@@ -246,9 +246,11 @@ centered rather than resampled.
 
 ### View size
 
-- **At connect:** ClientHello reports the physical pixel size of the monitor the window is on.
-- **On changes:** moving to another monitor or a DPI or display change sends `ViewSize`, debounced
-  by 300 ms.
+- **At connect:** ClientHello reports the window's client area in physical pixels (a maximized or
+  fullscreen window: about the monitor's size), capped by the viewer's Stream resolution setting.
+- **On changes:** a new window size (resize, maximize, another monitor, a DPI or display change)
+  sends `ViewSize` once it has been stable for 400 ms, never during a resize drag, because the Mac
+  host rebuilds its virtual display for each new size.
 - **Host response:** the host re-captures so the encoded width is at most the view width, and
   never sends more pixels than the viewer can show 1:1. This is why the Mac's display mode should
   match the viewer monitor (see the README's troubleshooting section).

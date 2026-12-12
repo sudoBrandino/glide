@@ -9,6 +9,7 @@
 //! longer read, and a plaintext `"password"` key is dropped from the file.
 
 use crate::protocol::{Mode, DEFAULT_PORT};
+use crate::view_size::StreamResolution;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -88,6 +89,10 @@ pub struct Config {
     pub connect_on_open: bool,
     /// "fast" | "sharp" | "hybrid"; None = automatic (hybrid if 4:4:4 decode works).
     pub mode: Option<String>,
+    /// Stream resolution (`view_size::StreamResolution`): "2560" or "1920" caps the width the Mac
+    /// is asked for; absent = match the window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_resolution: Option<String>,
     /// Ctrl → Command, Win → Control, Alt → Option (menu → Input; `--no-ctrl-as-cmd`).
     pub ctrl_as_cmd: bool,
     /// Invert the wheel / touchpad scroll direction sent to the Mac (menu → Input).
@@ -154,6 +159,7 @@ impl Default for Config {
             connect_at_signin: false,
             connect_on_open: false,
             mode: None,
+            stream_resolution: None,
             ctrl_as_cmd: true,
             natural_scrolling: false,
             hud: false,
@@ -196,6 +202,13 @@ impl Config {
     }
     pub fn set_mode(&mut self, m: Mode) {
         self.mode = Some(m.name().to_string());
+    }
+    pub fn stream_resolution(&self) -> StreamResolution {
+        self.stream_resolution.as_deref().and_then(StreamResolution::from_name).unwrap_or_default()
+    }
+    /// Match window is the default, so it isn't written.
+    pub fn set_stream_resolution(&mut self, r: StreamResolution) {
+        self.stream_resolution = (r != StreamResolution::Window).then(|| r.name().to_string());
     }
     /// The host key pinned for `target` (`pin_target`), if any and valid.
     pub fn pinned_key(&self, target: &str) -> Option<[u8; 32]> {
@@ -356,6 +369,12 @@ pub fn parse(text: &str) -> Loaded {
     if c.listen_port == 0 {
         c.listen_port = d.listen_port;
         bad.push("listen_port");
+    }
+    // Optional (absent = match the window), so a config without it needn't be rewritten.
+    match obj.remove("stream_resolution") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(r)) if StreamResolution::from_name(&r).is_some() => c.set_stream_resolution(StreamResolution::from_name(&r).unwrap_or_default()),
+        Some(_) => bad.push("stream_resolution"),
     }
     if c.mode.as_deref().is_some_and(|m| mode_from_str(m).is_none()) {
         c.mode = None;
@@ -1085,6 +1104,28 @@ mod tests {
         assert!(l.config.accept_incoming && l.config.portable_exe.is_none());
         let c = Config { accept_incoming: false, portable_exe: Some("C:\\x\\glide-client.exe".into()), ..Config::default() };
         assert_eq!(parse(&to_json(&c)).config, c);
+    }
+
+    #[test]
+    fn stream_resolution_setting() {
+        let mut c = Config::default();
+        assert_eq!(c.stream_resolution(), StreamResolution::Window);
+        assert!(!to_json(&c).contains("stream_resolution"), "the default isn't written");
+        c.set_stream_resolution(StreamResolution::Max1920);
+        assert!(to_json(&c).contains(r#""stream_resolution": "1920""#));
+        let back = parse(&to_json(&c));
+        assert_eq!(back.config.stream_resolution(), StreamResolution::Max1920);
+        assert!(!back.needs_save && back.warning.is_none());
+        c.set_stream_resolution(StreamResolution::Window);
+        assert_eq!(c.stream_resolution, None);
+        // A config without it needs no rewrite; a bad value is reported and dropped.
+        let plain = parse(&to_json(&Config::default()));
+        assert!(!plain.needs_save);
+        let l = parse(r#"{"version":1,"stream_resolution":"8k"}"#);
+        assert!(l.warning.as_deref().unwrap().contains("stream_resolution"));
+        assert_eq!(l.config.stream_resolution, None);
+        assert!(!l.config.extra.contains_key("stream_resolution"));
+        assert_eq!(parse(r#"{"version":1,"stream_resolution":" 2560 "}"#).config.stream_resolution.as_deref(), Some("2560"));
     }
 
     #[test]
