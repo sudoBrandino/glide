@@ -16,6 +16,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: install.ps1 no longer warns that Windows Firewall blocks Glide Host when the only
+  Block rule is the UDP one Windows leaves behind after a cancelled prompt; Glide uses TCP only.
+
 ## [0.7.2] - 2026-12-12
 
 Windows: no console windows and no PowerShell. Protocol version 2 is unchanged.
