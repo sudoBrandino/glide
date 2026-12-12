@@ -445,6 +445,25 @@ By hand: quit the viewer (tray → **Quit Glide**), turn off **Start Glide when 
 setup window, delete its folder and its Start menu shortcut, and optionally delete
 `%APPDATA%\Glide` (settings, this PC's key, the pinned Mac key) and any firewall rule you added.
 
+**Glide Host on the PC** (`glide-host.exe`, from the same zip): quit it (tray → **Quit**), delete
+`Glide Host.lnk` from your Startup folder (`shell:startup`) if you chose **Start Glide Host when I
+sign in**, then delete the exe. Optionally delete `%APPDATA%\Glide\host.json` and
+`host-identity.dpapi` (paired Macs, this PC's host key) and `%LOCALAPPDATA%\Glide\host.log`.
+
+**Firewall rules.** The MSI removes its own rules. Rules that Glide's setup windows or
+`install.ps1` added are named *Glide Viewer* and *Glide Host* (plus a *(Tailscale)* variant of each); remove them in an administrator
+PowerShell:
+
+```powershell
+Remove-NetFirewallRule -DisplayName 'Glide Viewer', 'Glide Viewer (Tailscale)', 'Glide Host', 'Glide Host (Tailscale)' -ErrorAction SilentlyContinue
+```
+
+**Glide Viewer.app on the Mac** (the standalone viewer for a Windows host): quit it and delete
+`Glide Viewer.app`. Optionally delete `~/Library/Application Support/Glide/viewer.json` (saved
+connections and pinned host keys); the rest of that folder belongs to Glide Host. With Homebrew,
+the viewer goes with `brew uninstall glide-host`; a Mac installed from the viewer `.pkg` uses
+`glide-uninstall` as above.
+
 ## 7. Troubleshooting
 
 Look at the logs first: on the Mac, menu bar → **Open Log** (`~/Library/Logs/glide-host.log`; the
