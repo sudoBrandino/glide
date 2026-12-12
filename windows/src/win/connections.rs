@@ -65,6 +65,7 @@ const IDC_CE_GROUP: i32 = 1404;
 const IDC_CE_ACCEPT: i32 = 1405;
 const IDC_CE_FAVORITE: i32 = 1406;
 const IDC_CE_ERROR: i32 = 1407;
+const IDC_CE_AUTO_OPEN: i32 = 1408;
 
 /// Background → edit form: Box<(generation, Result<text, text>, address)> of a Test.
 const WM_CE_TESTED: u32 = WM_APP + 1;
@@ -1055,8 +1056,12 @@ unsafe fn edit_dialog(owner: HWND, editing: Option<String>) -> Option<(String, b
     ctx.outcome.into_inner()
 }
 
+/// "Let the Mac send its screen" needs an address (without one the Mac always calls); "Open
+/// automatically when this computer calls" needs the Mac to call.
 unsafe fn sync_accept(h: HWND) {
-    enable(h, IDC_CE_ACCEPT, !get_text(h, IDC_CE_ADDR).trim().is_empty());
+    let address = !get_text(h, IDC_CE_ADDR).trim().is_empty();
+    enable(h, IDC_CE_ACCEPT, address);
+    enable(h, IDC_CE_AUTO_OPEN, !address || checked(h, IDC_CE_ACCEPT));
 }
 
 unsafe fn start_test(h: HWND, ctx: &EditCtx) {
@@ -1091,6 +1096,7 @@ unsafe fn save(h: HWND, ctx: &EditCtx) {
         name: get_text(h, IDC_CE_NAME),
         address: get_text(h, IDC_CE_ADDR),
         accept_incoming: checked(h, IDC_CE_ACCEPT),
+        open_when_called: checked(h, IDC_CE_AUTO_OPEN) && (get_text(h, IDC_CE_ADDR).trim().is_empty() || checked(h, IDC_CE_ACCEPT)),
         group: get_text(h, IDC_CE_GROUP),
         favorite: checked(h, IDC_CE_FAVORITE),
     };
@@ -1149,6 +1155,7 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             set_text(h, IDC_CE_ADDR, &ctx.init.address);
             set_text(h, IDC_CE_GROUP, &ctx.init.group);
             check(h, IDC_CE_ACCEPT, ctx.init.accept_incoming);
+            check(h, IDC_CE_AUTO_OPEN, ctx.init.open_when_called);
             check(h, IDC_CE_FAVORITE, ctx.init.favorite);
             show(h, IDC_CE_ERROR, false);
             sync_accept(h);
@@ -1195,6 +1202,7 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     set_text(h, IDC_CE_TEST_RESULT, "");
                     sync_accept(h);
                 }
+                IDC_CE_ACCEPT => sync_accept(h),
                 x if x == IDOK.0 => save(h, ctx),
                 x if x == IDCANCEL.0 => {
                     let _ = EndDialog(h, IDCANCEL.0 as isize);

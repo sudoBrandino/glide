@@ -13,7 +13,9 @@
 //!   managed-session prompts (shown here: the agent has no UI), the sessions (to bring one
 //!   forward), and second launches.
 //! - **Reverse connect** (`win::reverse`): while a paired saved computer uses it, the app listens on
-//!   the viewer's port (7420) for its Mac and opens that computer's session window when it dials in.
+//!   the viewer's port (7420) for its Mac. When it dials in, a notification asks ("<computer> wants
+//!   to connect"); a click opens the computer's session window. Only a computer set to "Open
+//!   automatically when this computer calls" opens without asking.
 //! - **Migration** from 0.7 (`crate::app_migrate`, every start, idempotent): the switch's first
 //!   value, the old sign-in entries and Start menu shortcuts, the HKCU Run "Glide" entry.
 //!
@@ -51,6 +53,9 @@ const WM_REFRESH: u32 = WM_APP + 3;
 /// Boxed (title, text) (`uimsg`): a warning notification from the tray icon. A click on it opens
 /// This computer.
 const WM_WARN: u32 = WM_APP + 4;
+/// Boxed (id, name) (`uimsg`): a paired computer's Mac called (reverse connect): ask with a
+/// notification, which opens the computer when clicked.
+const WM_CALL: u32 = WM_APP + 5;
 
 const RELOAD_TIMER: usize = 1;
 
@@ -638,6 +643,14 @@ pub fn note_firewall(check: crate::firewall::AppCheck, port: u16, reverse: Optio
     post(WM_REFRESH);
 }
 
+/// Reverse connect: "<name> wants to connect" from the tray icon (any thread).
+fn ask_call(id: &str, name: &str) {
+    let h = app().hwnd.load(Ordering::SeqCst);
+    if h == 0 || !super::uimsg::post(h, WM_CALL, (id.to_string(), name.to_string())) {
+        crate::viewer_log!("notification dropped: no window");
+    }
+}
+
 /// A warning notification from the tray icon (any thread).
 fn warn(title: &str, text: &str) {
     let h = app().hwnd.load(Ordering::SeqCst);
@@ -651,6 +664,7 @@ fn warn(title: &str, text: &str) {
 
 /// Open a session window for saved computer `id` (or `org`), or bring its open one forward.
 fn open_session(id: &str) {
+    super::reverse::opened(id);
     let open = state().sessions.iter().find(|s| s.id == id).map(|s| (s.pid, s.conn.clone()));
     if let Some((pid, conn)) = open {
         unsafe {
@@ -985,6 +999,9 @@ thread_local! {
     static TRAY: std::cell::RefCell<Option<Tray>> = const { std::cell::RefCell::new(None) };
     /// The computers listed in the tray menu, by position.
     static MENU_IDS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The last notification asked about a call (reverse connect), not about This computer: a
+    /// click on it goes to `win::reverse::clicked`.
+    static CALL_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn activate(a: Activation) {
@@ -1022,6 +1039,7 @@ fn run_ui(first: Activation) -> ExitCode {
             quitting: || state().quitting,
             listening: |_| check_firewall(),
             warn,
+            ask: ask_call,
         });
         activate(first);
         let mut msg = MSG::default();
@@ -1227,9 +1245,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     show_main();
                     exit_if_idle();
                 }
-                // The notifications are all about This computer (firewall, the agent can't run).
+                // A call (reverse connect) opens the computer while its offer lasts, else the list;
+                // the other notifications are about This computer (firewall, the agent can't run).
                 windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK => {
-                    show_this_computer(None, false);
+                    if CALL_SHOWN.with(|c| c.replace(false)) {
+                        match super::reverse::clicked() {
+                            Some(id) => open_session(&id),
+                            None => show_main(),
+                        }
+                    } else {
+                        show_this_computer(None, false);
+                    }
                     exit_if_idle();
                 }
                 _ => {}
@@ -1244,9 +1270,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_WARN => {
             if let Some((title, text)) = super::uimsg::take::<(String, String)>(hwnd, WM_WARN) {
+                CALL_SHOWN.with(|c| c.set(false));
                 TRAY.with(|t| {
                     if let Some(t) = t.borrow().as_ref() {
                         t.warn(&title, &text);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_CALL => {
+            if let Some((id, name)) = super::uimsg::take::<(String, String)>(hwnd, WM_CALL) {
+                let (title, text) = crate::reverse::ask_text(&name);
+                crate::viewer_log!("asking about the call from {name} ({id})");
+                CALL_SHOWN.with(|c| c.set(true));
+                TRAY.with(|t| {
+                    if let Some(t) = t.borrow().as_ref() {
+                        t.notify(&title, &text);
                     }
                 });
             }

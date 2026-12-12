@@ -16,6 +16,24 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Changed
+
+- Windows: **a Mac that calls this PC (reverse connect) no longer opens a window by itself.** Glide
+  checks that it is the paired Mac and shows a notification, "*Studio* wants to connect"; click it
+  to open that computer's window. A computer is asked about at most once every 5 minutes, unless
+  you open its window. To open without asking, as 0.8.0 did, turn on **Open automatically when this
+  computer calls** for that computer (Edit…, under **Let the Mac send its screen to this PC**).
+- Windows: reverse connect is turned off once for your saved computers that have the Mac's
+  address. Glide 0.7 turned it on for every computer by default, and 0.8.0 then opened a session
+  window with the Mac's audio whenever that Mac called, for example at every sign-in. Turn it back
+  on in Edit… for a computer that needs it. A computer without an address, which only waits for
+  its Mac, keeps it. `install.ps1 -Reverse` keeps the choice it makes.
+
+### Fixed
+
+- Windows: **Open Glide when I sign in** wasn't read back from `config.json`, so Glide decided it
+  again at every start, and the file could hold the setting twice.
+
 ## [0.8.0] - 2026-12-12
 
 One app on each computer: `Glide.app` on the Mac and `Glide.exe` on Windows replace the separate

@@ -630,6 +630,48 @@ pub fn parse_addr(s: &str) -> String {
     }
 }
 
+/// The handshake up to the host's key: -> ClientPreamble, msg1; <- HostPreamble, msg2. Nothing
+/// about this viewer is sent yet (Noise XX sends the initiator's static key in msg3).
+fn read_host_key(stream: &mut TcpStream, hs: &mut ViewerHandshake, preauth: Instant) -> Result<([u8; 32], crate::handshake::HostInfo), ConnectError> {
+    if let Err(e) = stream.write_all(&hs.first_flight()) {
+        // Already closed by the peer (e.g. a connection the Mac gave up on while it waited in
+        // the listen backlog): like closing before the preamble, nothing came from the host.
+        return Err(if is_eof(&e) || e.kind() == std::io::ErrorKind::BrokenPipe { ConnectError::ClosedBeforeHandshake } else { ConnectError::Io(e) });
+    }
+    let mut pre = [0u8; HOST_PREAMBLE_LEN];
+    let mut reading = timed(stream, preauth);
+    let closed = |e: std::io::Error| if is_eof(&e) { ConnectError::ClosedBeforeHandshake } else { ConnectError::Io(e) };
+    reading.read_exact(&mut pre[..4]).map_err(closed)?;
+    if &pre[..4] == b"GLD1" {
+        return Err(ConnectError::HostIsV1);
+    }
+    reading.read_exact(&mut pre[4..]).map_err(closed)?;
+    let version = match parse_host_preamble(&pre) {
+        Ok(v) => v,
+        Err(HsError::BadMagic { v1: true }) => return Err(ConnectError::HostIsV1),
+        Err(HsError::Status { version, status }) => return Err(ConnectError::Refused { status, version }),
+        Err(e) => return Err(ConnectError::Handshake(e)),
+    };
+    let msg2 = read_frame(&mut timed(stream, preauth))?;
+    hs.read_msg2(&msg2, version).map_err(ConnectError::Handshake)
+}
+
+/// Reverse connect, asking first (`win::reverse`): check that the Mac that dialed in on `stream`
+/// holds the `pinned` key, then hang up before msg3. A throwaway key stands in for this viewer's,
+/// which msg3 would carry, so the Mac learns nothing about this PC; it sees a dial that ended
+/// before authenticating and redials later, backing off (PROTOCOL.md §0, §2.5).
+pub fn check_host_key(mut stream: TcpStream, pinned: [u8; 32], timeout: Duration) -> Result<(), ConnectError> {
+    stream.set_nodelay(true).map_err(ConnectError::Io)?;
+    let preauth = Instant::now() + timeout.min(HANDSHAKE_TIMEOUT).max(Duration::from_millis(50));
+    let mut hs = ViewerHandshake::new(Identity::generate().secret(), "", None, None);
+    let r = read_host_key(&mut stream, &mut hs, preauth);
+    let _ = stream.shutdown(Shutdown::Both);
+    match r? {
+        (presented, _) if presented == pinned => Ok(()),
+        (presented, _) => Err(ConnectError::HostKeyChanged { pinned, presented }),
+    }
+}
+
 /// One `u16 length || message` handshake frame.
 fn read_frame(r: &mut impl Read) -> Result<Vec<u8>, ConnectError> {
     let mut len = [0u8; 2];
@@ -867,31 +909,8 @@ impl Connection {
     ) -> Result<Connection, ConnectError> {
         stream.set_nodelay(true).map_err(ConnectError::Io)?;
         let preauth = Instant::now() + read_timeout.min(HANDSHAKE_TIMEOUT).max(Duration::from_millis(50));
-
-        // -> ClientPreamble, msg1
         let mut hs = ViewerHandshake::new(auth.identity.secret(), &auth.name, None, None);
-        if let Err(e) = stream.write_all(&hs.first_flight()) {
-            // Already closed by the peer (e.g. a connection the Mac gave up on while it waited in
-            // the listen backlog): like closing before the preamble, nothing came from the host.
-            return Err(if is_eof(&e) || e.kind() == std::io::ErrorKind::BrokenPipe { ConnectError::ClosedBeforeHandshake } else { ConnectError::Io(e) });
-        }
-        // <- HostPreamble, msg2
-        let mut pre = [0u8; HOST_PREAMBLE_LEN];
-        let mut reading = timed(&mut stream, preauth);
-        let closed = |e: std::io::Error| if is_eof(&e) { ConnectError::ClosedBeforeHandshake } else { ConnectError::Io(e) };
-        reading.read_exact(&mut pre[..4]).map_err(closed)?;
-        if &pre[..4] == b"GLD1" {
-            return Err(ConnectError::HostIsV1);
-        }
-        reading.read_exact(&mut pre[4..]).map_err(closed)?;
-        let version = match parse_host_preamble(&pre) {
-            Ok(v) => v,
-            Err(HsError::BadMagic { v1: true }) => return Err(ConnectError::HostIsV1),
-            Err(HsError::Status { version, status }) => return Err(ConnectError::Refused { status, version }),
-            Err(e) => return Err(ConnectError::Handshake(e)),
-        };
-        let msg2 = read_frame(&mut timed(&mut stream, preauth))?;
-        let (host_key, info) = hs.read_msg2(&msg2, version).map_err(ConnectError::Handshake)?;
+        let (host_key, info) = read_host_key(&mut stream, &mut hs, preauth)?;
         if let Some(pinned) = auth.pinned {
             if pinned != host_key {
                 // Abort before msg3: an impostor learns nothing about this viewer.
@@ -1190,6 +1209,29 @@ pub(crate) mod tests {
         let r = Connection::connect(&addr.to_string(), a, &hello());
         let out = h.join().unwrap();
         (r, out)
+    }
+
+    /// Reverse connect, asking first: the host dials in and the viewer only checks its key.
+    fn check_dialed(cfg: HostCfg, pinned: [u8; 32]) -> (Result<(), ConnectError>, Outcome) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = thread::spawn(move || serve(TcpStream::connect(addr).unwrap(), &cfg));
+        let r = check_host_key(l.accept().unwrap().0, pinned, HANDSHAKE_TIMEOUT);
+        (r, h.join().unwrap())
+    }
+
+    #[test]
+    fn key_check_hangs_up_before_msg3() {
+        let host = Identity::generate();
+        let (r, out) = check_dialed(HostCfg::new(host.clone()), host.public());
+        assert!(r.is_ok(), "{r:?}");
+        assert!(matches!(&out, Outcome::Closed(why) if why.starts_with("viewer left before msg3")), "nothing about this PC is sent: {out:?}");
+        let other = Identity::generate();
+        let (r, out) = check_dialed(HostCfg::new(other.clone()), host.public());
+        assert!(matches!(r, Err(ConnectError::HostKeyChanged { presented, .. }) if presented == other.public()), "{r:?}");
+        assert!(matches!(out, Outcome::Closed(_)));
+        let (r, _) = check_dialed(HostCfg { status: 3, ..HostCfg::new(host.clone()) }, host.public());
+        assert!(matches!(r, Err(ConnectError::Refused { status: 3, .. })), "{r:?}");
     }
 
     #[derive(Clone, Default)]

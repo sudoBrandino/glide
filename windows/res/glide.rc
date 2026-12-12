@@ -77,6 +77,7 @@
 #define IDC_CE_ACCEPT    1405
 #define IDC_CE_FAVORITE  1406
 #define IDC_CE_ERROR     1407
+#define IDC_CE_AUTO_OPEN 1408
 // Settings: the page list, one group box per page (1501 + page), the status line and Apply; each
 // page's controls are 1600 + 20 * page .. + 19 (win/settings.rs shows the current page's).
 #define IDD_SETTINGS     106
@@ -166,7 +167,7 @@ END
 
 // Add / edit one connection (win/connections.rs). Titles, cue banners and results are set at
 // runtime. Keep this file ASCII.
-IDD_CONN_EDIT DIALOGEX 0, 0, 280, 196
+IDD_CONN_EDIT DIALOGEX 0, 0, 280, 211
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Glide: Connection"
 FONT 9, "Segoe UI", 400, 0, 1
@@ -180,10 +181,11 @@ BEGIN
     LTEXT           "&Group (optional):", -1, 10, 87, 120, 10
     COMBOBOX        IDC_CE_GROUP, 10, 98, 260, 90, CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP | WS_GROUP
     AUTOCHECKBOX    "&Let the Mac send its screen to this PC", IDC_CE_ACCEPT, 10, 119, 260, 12, WS_TABSTOP | WS_GROUP
-    AUTOCHECKBOX    "&Favorite (listed first)", IDC_CE_FAVORITE, 10, 134, 260, 12, WS_TABSTOP | WS_GROUP
-    LTEXT           "", IDC_CE_ERROR, 10, 151, 260, 18, SS_NOPREFIX
-    DEFPUSHBUTTON   "&Save", IDOK, 162, 174, 52, 14, WS_TABSTOP | WS_GROUP
-    PUSHBUTTON      "Cancel", IDCANCEL, 218, 174, 52, 14, WS_TABSTOP
+    AUTOCHECKBOX    "&Open automatically when this computer calls", IDC_CE_AUTO_OPEN, 22, 134, 248, 12, WS_TABSTOP | WS_GROUP
+    AUTOCHECKBOX    "&Favorite (listed first)", IDC_CE_FAVORITE, 10, 149, 260, 12, WS_TABSTOP | WS_GROUP
+    LTEXT           "", IDC_CE_ERROR, 10, 166, 260, 18, SS_NOPREFIX
+    DEFPUSHBUTTON   "&Save", IDOK, 162, 189, 52, 14, WS_TABSTOP | WS_GROUP
+    PUSHBUTTON      "Cancel", IDCANCEL, 218, 189, 52, 14, WS_TABSTOP
 END
 
 // Settings (win/settings.rs): a page list on the left; every page's controls are in this

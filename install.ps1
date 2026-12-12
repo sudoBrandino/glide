@@ -851,6 +851,8 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             $lanOff = Test-LanModeDisabled
             $macAddress = $currentHost
             $accept = $currentAccept
+            # Reverse connect chosen here (-Reverse, or a yes to the question), not kept from before.
+            $acceptChosen = [bool]$Reverse
             if ($Mac) {
                 $macAddress = $Mac.Trim()
                 $accept = [bool]$Reverse -or ((Test-SamePath $macAddress $currentHost) -and $currentAccept -and -not $NoListen)
@@ -875,6 +877,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 }
                 if ($macAddress -and -not $lanOff) {
                     $accept = Confirm 'Also let the Mac connect to this PC (reverse connect; needs a Windows Firewall rule)?' $currentAccept
+                    $acceptChosen = $true
                 }
             }
             if ($macAddress -match '[\s/\\]') { throw "'$macAddress' is not an address: use the Mac's IP address or name, for example 192.168.1.50" }
@@ -888,6 +891,16 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
 
             Set-ConfigValue $config 'host' $(if ($macAddress) { $macAddress } else { $null })
             Set-ConfigValue $config 'accept_incoming' ([bool]$accept)
+            if ($accept -and $acceptChosen -and -not (Get-ConfigValue $config 'reverse_connect_reviewed')) {
+                # Glide turns reverse connect off once in a config from 0.7 or 0.8.0, whose "on" was
+                # 0.7's default (windows/src/reverse.rs, review). Do that review here, so it keeps the
+                # choice just made: off for the other saved computers with an address; Glide turns
+                # it on for this Mac from "host" and "accept_incoming" when it starts.
+                foreach ($c in @(Get-ConfigValue $config 'connections')) {
+                    if ($c -and $c.PSObject.Properties['address'] -and ([string]$c.address).Trim()) { Set-ConfigValue $c 'accept_incoming' $false }
+                }
+                Set-ConfigValue $config 'reverse_connect_reviewed' $true
+            }
             Save-ViewerConfig $config
             Ok "saved in $ConfigFile"
 

@@ -1,10 +1,17 @@
 //! Reverse connect in the Glide app (the rules: `crate::reverse`).
 //!
 //! - **App** (`start`): a thread that listens on the viewer's port (7420) while `reverse::listen_port`
-//!   says so, admits a Mac that dials in (`peers::admit`: `allowed_peers`, back-off), picks the saved
-//!   computer, starts `Glide.exe --session ID --incoming` and hands it the accepted socket
-//!   (`WSADuplicateSocketW` for that process, the description on its stdin). Then it stays off the
-//!   port: the session window listens itself (both mode) until it closes.
+//!   says so, admits a Mac that dials in (`peers::admit`: `allowed_peers`, back-off) and picks the
+//!   saved computer. Then, as `reverse::Calls` answers:
+//!   - **Ask** (the default): check the Mac's key against the computer's pin and hang up
+//!     (`net::check_host_key`, on a thread of its own, one call at a time), then show "<computer>
+//!     wants to connect" from the tray icon (`Side::ask`). A click opens the computer's window
+//!     (`clicked`). A key that doesn't match counts against the peer's address.
+//!   - **Open** ("Open automatically when this computer calls"): start `Glide.exe --session ID
+//!     --incoming` and hand it the accepted socket (`WSADuplicateSocketW` for that process, the
+//!     description on its stdin). Then it stays off the port: the session window listens itself
+//!     (both mode) until it closes.
+//!   - **Ignore**: asked about this computer a moment ago; hang up.
 //! - **Session** (`incoming`): takes the socket and runs the handshake against the computer's
 //!   pinned key before the window opens. A failure ends the process with `reverse::EXIT_*`, which
 //!   the app counts against the peer's address.
@@ -12,13 +19,14 @@
 use crate::net::{Auth, ConnectError, Connection, PairPrompt, PairingUi};
 use crate::peers::{self, Admission, Backoff};
 use crate::protocol::ClientMsg;
-use crate::reverse::{self as rc, Caller};
+use crate::reverse::{self as rc, Answer, Caller, Calls};
 use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::windows::io::{AsRawSocket, FromRawSocket, RawSocket};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows::Win32::Networking::WinSock::{WSADuplicateSocketW, WSAGetLastError, WSASocketW, WSAStartup, FROM_PROTOCOL_INFO, SOCKET, WSADATA, WSAPROTOCOL_INFOW, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED};
 
@@ -42,6 +50,27 @@ pub struct Side {
     pub listening: fn(u16),
     /// A notification from the tray icon (title, text).
     pub warn: fn(&str, &str),
+    /// "<computer> wants to connect" from the tray icon (id, name); a click calls `clicked`.
+    pub ask: fn(&str, &str),
+}
+
+/// The calls asked about (any thread: the listener, the UI thread's clicks and Connects).
+static CALLS: std::sync::LazyLock<Mutex<Calls>> = std::sync::LazyLock::new(Mutex::default);
+/// A key check runs (one at a time; a call that comes meanwhile is hung up on).
+static CHECKING: AtomicBool = AtomicBool::new(false);
+
+fn calls() -> MutexGuard<'static, Calls> {
+    CALLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The user opened saved computer `id`'s window: its next call asks again.
+pub fn opened(id: &str) {
+    calls().opened(id);
+}
+
+/// The "wants to connect" notification was clicked: the computer to open, while its offer lasts.
+pub fn clicked() -> Option<String> {
+    calls().clicked(Instant::now())
 }
 
 /// Starts the app's listener thread.
@@ -138,8 +167,8 @@ fn bind(port: u16) -> std::io::Result<TcpListener> {
     Ok(l)
 }
 
-/// A Mac dialed in: admit it, then start the computer's session with the socket. Returns whether
-/// a session was started.
+/// A Mac dialed in: admit it, then ask (or, if the computer is set to, start its session with the
+/// socket). Returns whether a session was started.
 fn answer(side: &Side, cfg: &crate::config::Config, backoff: &Arc<Mutex<Backoff>>, stream: TcpStream, peer: IpAddr) -> bool {
     let ip = peers::canonical(peer);
     let callers = rc::callers(cfg);
@@ -153,7 +182,18 @@ fn answer(side: &Side, cfg: &crate::config::Config, backoff: &Arc<Mutex<Backoff>
         }
     };
     let exact = peers::is_pinned_address(&cfg.allowed_peers, ip);
-    crate::viewer_log!("reverse connect: {ip} connected; opening a window for {} ({})", caller.name, caller.id);
+    match calls().answer(&caller, Instant::now()) {
+        Answer::Open => {}
+        Answer::Ask => {
+            ask(side, cfg, backoff, caller, stream, Peer { ip, exact, weight });
+            return false;
+        }
+        Answer::Ignore => {
+            crate::viewer_log!("reverse connect: {ip} called again for {}; already asked, hanging up", caller.name);
+            return false;
+        }
+    }
+    crate::viewer_log!("reverse connect: {ip} connected; opening a window for {} ({}), as set for it", caller.name, caller.id);
     match hand_over(&side.exe, &caller, &stream) {
         Ok(mut child) => {
             (side.launched)(&caller.id, true);
@@ -191,6 +231,55 @@ fn answer(side: &Side, cfg: &crate::config::Config, backoff: &Arc<Mutex<Backoff>
             crate::viewer_log!("reverse connect: can't open a window for {}: {e}", caller.name);
             false
         }
+    }
+}
+
+/// Who called, for the back-off (`peers::Backoff::failed_in`).
+#[derive(Clone, Copy)]
+struct Peer {
+    ip: IpAddr,
+    exact: bool,
+    weight: u32,
+}
+
+/// Check the calling Mac's key and hang up; if it is the computer's Mac, ask with a notification.
+fn ask(side: &Side, cfg: &crate::config::Config, backoff: &Arc<Mutex<Backoff>>, caller: Caller, stream: TcpStream, peer: Peer) {
+    let pinned = crate::connections::get(cfg, &caller.id).and_then(|s| s.pairing(cfg)).and_then(|p| p.key_bytes());
+    let Some(pinned) = pinned else { return };
+    if CHECKING.swap(true, Ordering::SeqCst) {
+        crate::viewer_log!("reverse connect: {} called while another call is checked; hanging up", peer.ip);
+        return;
+    }
+    let roaming = !peers::is_allowed(&cfg.allowed_peers, peer.ip);
+    let (backoff, notify) = (backoff.clone(), side.ask);
+    let check = move || {
+        let _ = stream.set_nonblocking(false);
+        let r = crate::net::check_host_key(stream, pinned, crate::net::HANDSHAKE_TIMEOUT);
+        CHECKING.store(false, Ordering::SeqCst);
+        let ip = peer.ip;
+        match r {
+            Ok(()) if calls().ask(&caller.id, Instant::now()) => {
+                crate::viewer_log!("reverse connect: {ip} ({}) wants to connect; asking", caller.name);
+                notify(&caller.id, &caller.name);
+            }
+            Ok(()) => crate::viewer_log!("reverse connect: {ip} ({}) called again; already asked", caller.name),
+            Err(e) => {
+                if let crate::net::ConnectError::HostKeyChanged { .. } = e {
+                    crate::viewer_log!("reverse connect: {ip} isn't the Mac paired as {}", caller.name);
+                }
+                match peers::classify(&e, roaming) {
+                    peers::Outcome::Failure => {
+                        let d = backoff.lock().unwrap().failed_in(ip, peer.exact, Instant::now(), peer.weight);
+                        crate::viewer_log!("reverse connect: the call from {ip} failed: {e}; ignoring {ip} for {} s", d.as_secs());
+                    }
+                    peers::Outcome::Neutral => crate::viewer_log!("reverse connect: the call from {ip} ended: {e}"),
+                }
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("glide-reverse-ask".into()).spawn(check) {
+        CHECKING.store(false, Ordering::SeqCst);
+        crate::viewer_log!("reverse connect: {e}");
     }
 }
 

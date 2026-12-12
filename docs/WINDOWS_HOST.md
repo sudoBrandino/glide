@@ -132,7 +132,9 @@ Without any of them the switch starts off, managed or not. See
 
 The Windows host listens on **TCP 7421** by default, not 7420. With reverse connect on for a saved
 computer, Glide's viewer side listens on 7420 for a Mac host that dials in (§0), so the two
-would otherwise collide. The Mac viewer uses 7421 when a target has no port. The firewall
+would otherwise collide. Such a call shows a notification ("*Studio* wants to connect") and opens
+the computer's window only when you click it, unless **Open automatically when this computer
+calls** is on for it. The Mac viewer uses 7421 when a target has no port. The firewall
 rules are **Glide** (`Glide.exe`, TCP 7421) and, only while reverse connect is used, **Glide
 (reverse connect)** (`Glide.exe`, TCP 7420).
 

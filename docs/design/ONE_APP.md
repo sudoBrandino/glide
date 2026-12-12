@@ -331,10 +331,14 @@ The Mac host dialing a Windows viewer (`docs/PROTOCOL.md` §0, `host.json` `conn
 per computer, under Edit… → **Advanced → "This computer calls me"**, which:
 
 - on the viewer side, listens on 7420 for that computer only while the main window or tray is up,
-  and offers the 7420 firewall rule then;
+  and offers the 7420 firewall rule then. A call asks before it opens anything (a notification,
+  "<computer> wants to connect"; a click opens the window), unless the computer's **Open
+  automatically when this computer calls** is on;
 - on the host side, appears as **Settings → This computer → Advanced → Also call these devices**.
 
-Default off. New users never see port 7420.
+Default off. New users never see port 7420. Glide 0.8.1 turns it off once for saved computers
+with an address that had it on by 0.7's default (0.8.0 kept that default and opened a window at
+every call).
 
 ### What disappears
 
