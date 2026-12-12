@@ -112,6 +112,12 @@ saves the choice and restarts the viewer onto it (like **Connect** in the setup 
 - **Connections window** (Glide menu or tray → *Connections…*): the saved Macs, grouped, with
   their pairing state and when each was last used. Connect, add, edit, duplicate, remove and unpair
   from there. Like *Set up…*, a Mac connecting to this PC may start pairing while it is open.
+- **Search** (Alt+S) matches all words on the same computer, in any order. Try `office 10.0`
+  for a group and part of an address. Tailscale peers also match tailnet names, IPs and tags.
+  Organization hosts match the organization name and tags. The count includes all visible results.
+- **Favorite** (Alt+T) stars the selected saved connection without switching sessions. Use
+  **Favorites only** (Alt+F) with or without a search. **Clear** (Alt+L) resets both filters.
+  These filters apply only while the window is open.
 - **Tray → Connect to**: up to 10 saved connections (favorites first, then the most recently
   used); a check marks the active one. Pick another to switch.
 - `--connection NAME` picks one by name, id or address and makes it the active one, so plain

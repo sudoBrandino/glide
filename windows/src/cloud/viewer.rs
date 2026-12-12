@@ -594,12 +594,12 @@ impl ViewerAgent {
 pub const ROW_PREFIX: &str = "org:";
 
 /// The organization's hosts as Connections-window rows (group "Organization: NAME"), filtered by
-/// name or tag like the saved connections. `supported` = online (Connect is possible).
+/// name, organization or tags. `supported` = online (Connect is possible).
 pub fn host_rows(hosts: &[HostEntry], org: &str, filter: &str, now: SystemTime) -> Vec<crate::connections::Row> {
-    let f = filter.trim().to_lowercase();
+    let search = crate::connections::Search::new(filter);
     hosts
         .iter()
-        .filter(|h| f.is_empty() || h.name.to_lowercase().contains(&f) || h.tags.iter().any(|t| t.to_lowercase().contains(&f)) || "organization".contains(&f))
+        .filter(|h| search.matches([h.name.as_str(), "organization", org].into_iter().chain(h.tags.iter().map(String::as_str))))
         .map(|h| {
             let mut status = if h.online { "Online".to_string() } else { "Offline".to_string() };
             if h.approval != "none" {
@@ -714,6 +714,10 @@ mod tests {
         assert_eq!((r[1].status.as_str(), r[1].supported, r[1].address.as_str()), ("Offline · view only", false, "PC · Glide Cloud"));
         assert_eq!(r[1].last_used, "1 hour ago");
         assert_eq!(host_rows(&hosts, "Acme", "lab", now).len(), 1);
+        assert_eq!(host_rows(&hosts, "Acme", "ACME studio", now), r[..1]);
+        assert!(host_rows(&hosts, "Acme", "studio lab", now).is_empty());
+        let tagged = HostEntry { name: "Desk".into(), tags: vec!["design".into()], ..Default::default() };
+        assert_eq!(host_rows(&[tagged], "Acme", "design  desk", now).len(), 1);
         assert!(host_rows(&hosts, "Acme", "zzz", now).is_empty());
     }
 
