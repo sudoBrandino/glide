@@ -505,13 +505,15 @@ Get-NetFirewallApplicationFilter -PolicyStore PersistentStore |
   Where-Object { $_.Program -eq $exe } | Get-NetFirewallRule | Remove-NetFirewallRule
 ```
 
-**Glide Viewer.app on the Mac** (the standalone viewer for a Windows host): quit it and delete
-`Glide Viewer.app` (from `/Applications` or `~/Applications`). If it came from the viewer `.pkg`,
-also run `sudo pkgutil --forget dev.brandino.glide.viewer.pkg`. Optionally delete, from
-`~/Library/Application Support/Glide`, `viewer.json`, `viewer-key` and `cloud-viewer.json` (saved
-connections and pinned host keys, this Mac's viewer key, a managed-mode enrollment); the rest of
-that folder belongs to Glide Host. With Homebrew, the viewer goes with `brew uninstall glide-host`.
-(`glide-uninstall` inside Glide Host removes both apps; `--keep-viewer` keeps the viewer.)
+**Glide Viewer.app on the Mac** (the standalone viewer of releases up to 0.7; Glide.app replaces
+it and installing Glide moves it to the Trash): quit it and delete `Glide Viewer.app` (from
+`/Applications` or `~/Applications`). If it came from the viewer `.pkg`, also run
+`sudo pkgutil --forget dev.brandino.glide.viewer.pkg`. To keep Glide for controlling other
+computers but stop this Mac from being controlled, turn off **Settings → This Computer → Allow
+this computer to be controlled** (or `glide-uninstall --keep-viewer` on a Mac installed from the
+`.pkg`). Optionally delete, from `~/Library/Application Support/Glide`, `viewer.json`,
+`viewer-key` and `cloud-viewer.json` (saved connections and pinned host keys, this Mac's viewer
+key, a managed-mode enrollment).
 
 ## 7. Troubleshooting
 
