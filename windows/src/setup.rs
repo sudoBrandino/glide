@@ -1,6 +1,6 @@
 //! Setup logic shared by the setup dialog (`win::setup`), kept platform independent so it is
 //! unit-tested on macOS: where the viewer installs, whether to offer installing, the Mac address
-//! check, this PC's address as the Mac sees it, and the PowerShell the firewall step runs.
+//! check, this PC's address as the Mac sees it (the firewall rules are in `firewall`).
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -96,74 +96,7 @@ pub fn local_ipv4_toward(toward: Option<SocketAddr>) -> Option<std::net::Ipv4Add
     }
 }
 
-/// `'...'` PowerShell literal. PowerShell treats the typographic quotes U+2018–U+201B as single
-/// quotes too, so each of them is doubled as well (doubling keeps the character itself); without
-/// that, a folder name with ’ could end the literal early in the elevated firewall script.
-pub fn ps_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for c in s.chars() {
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-            out.push(c);
-        }
-        out.push(c);
-    }
-    out.push('\'');
-    out
-}
-
-/// `powershell -EncodedCommand` argument: base64 of the UTF-16LE script (no quoting issues).
-pub fn ps_encode(script: &str) -> String {
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    base64(&bytes)
-}
-
-fn base64(b: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
-    for c in b.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            if i <= c.len() {
-                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-/// Read-only firewall check (runs unelevated): enabled inbound Block rules for `exe`, Allow rules
-/// for it that actually admit TCP `port` on a Private or Domain network (a rule for another port,
-/// or Public-only, doesn't count), and whether a connected network is Public (a Private/Domain
-/// rule doesn't apply there). Prints one line: `allow=N block=N public=0|1`.
-pub fn firewall_check_script(exe: &str, port: u16) -> String {
-    format!(
-        "$p={}; $r=@(Get-NetFirewallApplicationFilter -Program $p -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' }}); \
-         $ok=@($r | Where-Object {{ $_.Action -eq 'Allow' -and \"$($_.Profile)\" -match 'Any|Private|Domain' }} | Where-Object {{ $f=@($_ | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue); $f.Count -eq 0 -or @($f | Where-Object {{ ($_.Protocol -eq 'Any' -or $_.Protocol -eq 'TCP') -and ($_.LocalPort -contains 'Any' -or $_.LocalPort -contains '{port}') }}).Count -gt 0 }}); \
-         $pub=@(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object {{ $_.NetworkCategory -eq 'Public' }}).Count; \
-         \"allow=$($ok.Count) block=$(@($r | Where-Object {{ $_.Action -eq 'Block' }}).Count) public=$([int]($pub -gt 0))\"",
-        ps_quote(exe)
-    )
-}
-
-/// The elevated firewall step: remove inbound Block rules for `exe` (Windows adds one when
-/// someone clicks Cancel on its own prompt) and any old "Glide Viewer" rule, then allow inbound
-/// TCP for `exe` on Private and Domain networks. Not tied to a port: the rule names the program,
-/// and a later change of the listen port (Settings) must not silently break inbound.
-pub fn firewall_allow_script(exe: &str) -> String {
-    format!(
-        "$p={}; Get-NetFirewallApplicationFilter -Program $p -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' }} | Remove-NetFirewallRule; \
-         Get-NetFirewallRule -DisplayName {} -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
-         New-NetFirewallRule -DisplayName {} -Direction Inbound -Program $p -Protocol TCP -Profile Private,Domain -Action Allow | Out-Null",
-        ps_quote(exe),
-        ps_quote(FIREWALL_RULE),
-        ps_quote(FIREWALL_RULE)
-    )
-}
-
-/// Result of `firewall_check_script`.
+/// What Windows Firewall says about the viewer's exe and listen port (`firewall::viewer_check`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FirewallStatus {
     pub allow: u32,
@@ -173,22 +106,6 @@ pub struct FirewallStatus {
 }
 
 impl FirewallStatus {
-    pub fn parse(out: &str) -> Option<FirewallStatus> {
-        let line = out.lines().rev().find(|l| l.trim_start().starts_with("allow="))?;
-        let mut st = FirewallStatus::default();
-        for kv in line.split_whitespace() {
-            let (k, v) = kv.split_once('=')?;
-            let n: u32 = v.parse().ok()?;
-            match k {
-                "allow" => st.allow = n,
-                "block" => st.block = n,
-                "public" => st.public = n != 0,
-                _ => {}
-            }
-        }
-        Some(st)
-    }
-
     /// The Mac can connect (as far as the firewall goes): an Allow rule and no Block rule
     /// (Block wins in Windows Firewall).
     pub fn ok(&self) -> bool {
@@ -274,39 +191,13 @@ mod tests {
     }
 
     #[test]
-    fn base64_and_powershell() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
-        // UTF-16LE: "a" = 61 00
-        assert_eq!(ps_encode("a"), "YQA=");
-        assert_eq!(ps_quote("C:\\O'Brien\\glide.exe"), "'C:\\O''Brien\\glide.exe'");
-        // Typographic single quotes end a PowerShell literal too: doubled, so they stay data.
-        assert_eq!(ps_quote("C:\\O\u{2019}Brien"), "'C:\\O\u{2019}\u{2019}Brien'");
-        assert_eq!(ps_quote("a\u{2018}b\u{201A}c\u{201B}d"), "'a\u{2018}\u{2018}b\u{201A}\u{201A}c\u{201B}\u{201B}d'");
-        assert_eq!(ps_quote("x'; calc; '"), "'x''; calc; '''");
-        let s = firewall_allow_script("C:\\x\\glide-client.exe");
-        assert!(s.starts_with("$p='C:\\x\\glide-client.exe';"));
-        assert!(s.contains("-Protocol TCP -Profile Private,Domain -Action Allow"));
-        assert!(!s.contains("-LocalPort"));
-        assert!(s.contains("-DisplayName 'Glide Viewer'"));
-        let c = firewall_check_script("C:\\x.exe", 7444);
-        assert!(c.contains("allow=$($ok.Count)"));
-        assert!(c.contains("-contains '7444'"), "only rules that admit the listen port count");
-    }
-
-    #[test]
     fn firewall_status() {
-        let st = FirewallStatus::parse("WARNING: x\r\nallow=1 block=0 public=0\r\n").unwrap();
-        assert!(st.ok() && !st.public);
-        let st = FirewallStatus::parse("allow=2 block=1 public=1").unwrap();
-        assert!(!st.ok() && st.public);
+        let st = FirewallStatus { allow: 1, block: 0, public: false };
+        assert!(st.ok());
+        let st = FirewallStatus { allow: 2, block: 1, public: true };
+        assert!(!st.ok());
         assert!(st.describe().contains("blocks") && st.describe().contains("Public"));
-        assert!(!FirewallStatus::parse("allow=0 block=0 public=0").unwrap().ok());
-        assert_eq!(FirewallStatus::parse("garbage"), None);
-        assert_eq!(FirewallStatus::parse("allow=x"), None);
+        assert!(!FirewallStatus::default().ok());
         assert_eq!(run_value(Path::new("C:\\a b\\g.exe")), "\"C:\\a b\\g.exe\" --startup");
     }
 

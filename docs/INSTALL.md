@@ -293,9 +293,10 @@ New-NetFirewallRule -DisplayName "Glide viewer (from the Mac only)" -Direction I
 
 A viewer that only dials the Mac needs no inbound rule.
 
-When you double-click the exe, its console window closes and messages are not shown. To see them,
-run it from a Command Prompt or PowerShell window. `glide-client.exe --help` lists every option,
-and [`windows/README.md`](../windows/README.md) documents the config file and all flags.
+Glide opens no console window. When you double-click the exe, messages go to
+`%LOCALAPPDATA%\Glide\viewer.log`. Run from a Command Prompt or PowerShell window, it prints them
+there instead. `glide-client.exe --help` lists every option, and
+[`windows/README.md`](../windows/README.md) documents the config file and all flags.
 
 Settings are in `%APPDATA%\Glide\config.json`, which is created on first run. The tray icon →
 **Settings…** edits them; its **Advanced** page opens the file itself.
@@ -447,8 +448,9 @@ setup window, delete its folder and its Start menu shortcut, and optionally dele
 ## 7. Troubleshooting
 
 Look at the logs first: on the Mac, menu bar → **Open Log** (`~/Library/Logs/glide-host.log`; the
-host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on the PC, run
-`glide-client.exe` from a terminal to see its messages.
+host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on the PC,
+`%LOCALAPPDATA%\Glide\viewer.log` (Glide Host: `host.log` in the same folder), or run
+`glide-client.exe` from a terminal to see its messages there.
 
 | Symptom | What to do |
 |---|---|

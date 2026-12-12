@@ -16,6 +16,7 @@ pub mod connections;
 pub mod crypto;
 pub mod displays;
 pub mod files;
+pub mod firewall;
 pub mod handshake;
 pub mod hid;
 pub mod host;

@@ -1,0 +1,532 @@
+//! Windows Firewall decisions for the viewer's and the host's setup windows, kept platform
+//! independent so they are unit-tested anywhere. `win::firewall` reads the rules (the
+//! `INetFwPolicy2` COM API, plus the Group Policy rules in the registry), feeds them through these
+//! functions and applies the result; nothing here touches the machine.
+//!
+//! The host (glide-host.exe) is narrow on purpose: its repair adds one Allow rule for its own exe
+//! and TCP port on Private and Domain networks, and disables only the inbound TCP Block rules that
+//! Windows itself created for that exe when someone dismissed its firewall prompt (the
+//! "TCP Query User{…}" rules), on Private or Domain networks. Public-network, UDP, custom and
+//! Group Policy rules are left alone: a block among those is reported, never changed.
+//!
+//! The viewer's repair (glide-client.exe) is what its setup window always did: remove this exe's
+//! inbound Block rules from the local store, replace any rule named "Glide Viewer", and allow
+//! inbound TCP for the exe on Private and Domain networks.
+
+use crate::setup::FirewallStatus;
+
+/// `NET_FW_PROFILE_TYPE2` bits.
+pub const PROFILE_DOMAIN: u32 = 1;
+pub const PROFILE_PRIVATE: u32 = 2;
+pub const PROFILE_PUBLIC: u32 = 4;
+/// Every profile (a rule's profiles are masked to these three bits).
+pub const PROFILE_ALL: u32 = PROFILE_DOMAIN | PROFILE_PRIVATE | PROFILE_PUBLIC;
+/// `NET_FW_IP_PROTOCOL`.
+pub const PROTO_TCP: i32 = 6;
+pub const PROTO_ANY: i32 = 256;
+
+/// The host's Allow rule (the same name the MSI and install.ps1 use).
+pub const HOST_RULE: &str = "Glide Host";
+/// The viewer's Allow rule (`setup::FIREWALL_RULE`).
+pub use crate::setup::FIREWALL_RULE as VIEWER_RULE;
+
+/// Where a rule lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// This PC's own rules (what `INetFwPolicy2::Rules` lists, and what it can change).
+    Local,
+    /// Group Policy (read from the registry; never changed here).
+    Policy,
+}
+
+/// One firewall rule, as far as these decisions need it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rule {
+    /// The display name (`INetFwRule::Name`).
+    pub name: String,
+    /// The program path, environment variables expanded ("" = any program).
+    pub app: String,
+    pub enabled: bool,
+    pub inbound: bool,
+    /// Allow (else Block).
+    pub allow: bool,
+    /// IP protocol number; `PROTO_ANY` for any.
+    pub protocol: i32,
+    /// Local ports as `INetFwRule::LocalPorts` gives them: "*", "7421", "7000-7100,7421", or a
+    /// keyword such as "RPC" ("" = any).
+    pub local_ports: String,
+    /// `PROFILE_*` bits.
+    pub profiles: u32,
+    pub source: Source,
+    /// One of the rules Windows creates when its firewall prompt is dismissed (rule ID
+    /// "TCP Query User{…}…"). `INetFwPolicy2` doesn't expose rule IDs, so this comes from the
+    /// local rules in the registry (`mark_prompt_rules`); None when that couldn't be read.
+    pub prompt: Option<bool>,
+}
+
+impl Rule {
+    fn for_exe(&self, exe: &str) -> bool {
+        !self.app.is_empty() && norm_path(&self.app) == norm_path(exe)
+    }
+
+    /// Lets in (or blocks) inbound TCP on `port`.
+    fn admits_tcp(&self, port: u16) -> bool {
+        (self.protocol == PROTO_ANY || self.protocol == PROTO_TCP) && ports_include(&self.local_ports, port)
+    }
+
+    /// Identifies the same rule in `INetFwPolicy2` and in the registry.
+    fn key(&self) -> (String, String, bool, bool, i32, u32) {
+        (self.name.to_lowercase(), norm_path(&self.app), self.allow, self.inbound, self.protocol, self.profiles & PROFILE_ALL)
+    }
+}
+
+/// Case-insensitive Windows path for comparison: `/` as `\`, no `\\?\` prefix, no trailing `\`.
+pub fn norm_path(p: &str) -> String {
+    let s = p.trim().replace('/', "\\");
+    let s = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+    s.trim_end_matches('\\').to_lowercase()
+}
+
+/// A local-ports list ("*", "7421", "7000-7100,7421", keywords) includes `port`.
+pub fn ports_include(list: &str, port: u16) -> bool {
+    let list = list.trim();
+    if list.is_empty() {
+        return true;
+    }
+    list.split(',').map(str::trim).any(|p| {
+        if p == "*" || p.eq_ignore_ascii_case("any") {
+            return true;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            return matches!((a.trim().parse::<u16>(), b.trim().parse::<u16>()), (Ok(a), Ok(b)) if a <= port && port <= b);
+        }
+        p.parse::<u16>() == Ok(port)
+    })
+}
+
+/// A rule ID Windows gives the Block/Allow rules it creates from its firewall prompt:
+/// `TCP Query User{GUID}C:\path\program.exe`.
+pub fn is_prompt_rule_id(id: &str) -> bool {
+    const PREFIX: &str = "tcp query user{";
+    let Some(head) = id.get(..PREFIX.len()) else { return false };
+    if !head.eq_ignore_ascii_case(PREFIX) {
+        return false;
+    }
+    let rest = &id[PREFIX.len()..];
+    let Some(end) = rest.find('}') else { return false };
+    end > 0 && rest[..end].chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// One rule as Windows stores it in the registry (`v2.30|Action=Block|Active=TRUE|Dir=In|…|`, the
+/// grammar in [MS-GPFAS] 2.2.2.10). None for an action other than Allow/Block, or nonsense.
+pub fn parse_rule_string(data: &str, source: Source) -> Option<Rule> {
+    let mut r = Rule {
+        name: String::new(),
+        app: String::new(),
+        enabled: false,
+        inbound: false,
+        allow: false,
+        protocol: PROTO_ANY,
+        local_ports: String::new(),
+        profiles: 0,
+        source,
+        prompt: Some(false),
+    };
+    let (mut action, mut ports) = (None, Vec::new());
+    for field in data.split('|') {
+        let Some((k, v)) = field.split_once('=') else { continue };
+        match k.to_ascii_lowercase().as_str() {
+            "action" if v.eq_ignore_ascii_case("allow") => action = Some(true),
+            "action" if v.eq_ignore_ascii_case("block") => action = Some(false),
+            "action" => return None,
+            "active" => r.enabled = v.eq_ignore_ascii_case("true"),
+            "dir" => r.inbound = v.eq_ignore_ascii_case("in"),
+            "protocol" => r.protocol = v.parse().ok()?,
+            "profile" if v.eq_ignore_ascii_case("domain") => r.profiles |= PROFILE_DOMAIN,
+            "profile" if v.eq_ignore_ascii_case("private") => r.profiles |= PROFILE_PRIVATE,
+            "profile" if v.eq_ignore_ascii_case("public") => r.profiles |= PROFILE_PUBLIC,
+            // LPort2_10, LPort2_20…: keywords (RPC, IPHTTPS, …) in later grammar versions.
+            k if k == "lport" || k.starts_with("lport2_") => ports.push(v.to_string()),
+            "app" => r.app = v.to_string(),
+            "name" => r.name = v.to_string(),
+            _ => {}
+        }
+    }
+    r.allow = action?;
+    if r.profiles == 0 {
+        r.profiles = PROFILE_ALL;
+    }
+    r.local_ports = ports.join(",");
+    Some(r)
+}
+
+/// Marks which of the local rules from `INetFwPolicy2` are Windows prompt rules, by matching them
+/// with the local rules stored in the registry (`ID → rule string`). A rule matching both a prompt
+/// rule and another rule (same name, program, action, protocol and profiles) is not marked: when
+/// in doubt, it isn't Windows' own.
+pub fn mark_prompt_rules(rules: &mut [Rule], stored: &[(String, String)]) {
+    let parsed: Vec<(bool, Rule)> = stored.iter().filter_map(|(id, data)| Some((is_prompt_rule_id(id), parse_rule_string(data, Source::Local)?))).collect();
+    for r in rules.iter_mut().filter(|r| r.source == Source::Local) {
+        let key = r.key();
+        let matches: Vec<bool> = parsed.iter().filter(|(_, s)| s.key() == key).map(|(p, _)| *p).collect();
+        r.prompt = Some(!matches.is_empty() && matches.iter().all(|p| *p));
+    }
+}
+
+/// What the firewall says about the host's exe and port.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostCheck {
+    pub rules: FirewallStatus,
+    /// A blocking rule this repair won't change (custom, Group Policy, or Public networks).
+    pub custom: bool,
+    /// Windows Firewall blocks every incoming connection ("Block all incoming connections").
+    pub blocks_all: bool,
+}
+
+impl HostCheck {
+    pub fn can_repair(self) -> bool {
+        !self.custom && !self.blocks_all && !self.rules.ok()
+    }
+
+    /// The `--firewall-status` line (the format the PowerShell check printed).
+    pub fn line(self) -> String {
+        format!("allow={} block={} public={} custom={}", self.rules.allow, self.rules.block, u8::from(self.rules.public), u8::from(self.custom))
+    }
+
+    pub fn summary(self) -> String {
+        let status = if self.blocks_all {
+            "Windows Firewall blocks all incoming connections on this network. Turn off “Blocks all incoming connections” in Windows Security → Firewall & network protection."
+        } else if self.custom {
+            "A custom or managed firewall rule may block Glide Host. Ask your administrator to review it."
+        } else if self.rules.block > 0 {
+            "Windows Firewall blocks this host. Choose Repair to disable the Windows prompt block."
+        } else if self.rules.allow == 0 {
+            "No matching Private network rule. Choose Repair to allow this host on Private and Domain networks."
+        } else {
+            "Found a matching Private network rule. Test the connection from your Mac."
+        };
+        if self.rules.public {
+            format!("{status} A Public network is active. Repair excludes Public networks.")
+        } else {
+            status.into()
+        }
+    }
+}
+
+/// Enabled inbound rules for `exe` that apply on Private or Domain networks and cover TCP `port`.
+fn host_rules<'a>(rules: &'a [Rule], exe: &'a str, port: u16) -> impl Iterator<Item = (usize, &'a Rule)> + 'a {
+    rules
+        .iter()
+        .enumerate()
+        .filter(move |(_, r)| r.enabled && r.inbound && r.for_exe(exe) && r.profiles & (PROFILE_PRIVATE | PROFILE_DOMAIN) != 0 && r.admits_tcp(port))
+}
+
+/// A block the host's repair may disable: Windows' own prompt rule, local, not on Public networks.
+/// `strict`: a rule whose kind is unknown (the registry couldn't be read) is not one. The
+/// unelevated check isn't strict (so Repair is offered); the elevated repair is.
+fn prompt_block(r: &Rule, strict: bool) -> bool {
+    r.source == Source::Local && r.profiles & PROFILE_PUBLIC == 0 && r.prompt.unwrap_or(!strict)
+}
+
+fn host_scan(rules: &[Rule], exe: &str, port: u16, public: bool, blocks_all: bool, strict: bool) -> HostCheck {
+    let (mut allow, mut block, mut custom) = (0, 0, false);
+    for (_, r) in host_rules(rules, exe, port) {
+        if r.allow {
+            allow += u32::from(r.profiles & PROFILE_PRIVATE != 0);
+        } else {
+            block += 1;
+            custom |= !prompt_block(r, strict);
+        }
+    }
+    HostCheck { rules: FirewallStatus { allow, block, public }, custom, blocks_all }
+}
+
+/// The read-only check (runs unelevated).
+pub fn host_check(rules: &[Rule], exe: &str, port: u16, public: bool, blocks_all: bool) -> HostCheck {
+    host_scan(rules, exe, port, public, blocks_all, false)
+}
+
+/// What the host's elevated repair does.
+#[derive(Debug, PartialEq)]
+pub enum HostRepair {
+    /// Nothing it may change would help: a custom, policy or Public block (or block-all).
+    Refuse,
+    Apply {
+        /// Add the "Glide Host" Allow rule (no Private-network Allow rule yet).
+        add_allow: bool,
+        /// Indices into the rules: Windows prompt blocks to disable.
+        disable: Vec<usize>,
+    },
+}
+
+/// Decided again on elevation, strictly: never a custom rule, a policy rule or a Public block.
+pub fn host_repair(rules: &[Rule], exe: &str, port: u16) -> HostRepair {
+    let check = host_scan(rules, exe, port, false, false, true);
+    if check.custom {
+        return HostRepair::Refuse;
+    }
+    let disable = host_rules(rules, exe, port).filter(|(_, r)| !r.allow && r.protocol == PROTO_TCP && prompt_block(r, true)).map(|(i, _)| i).collect();
+    HostRepair::Apply { add_allow: check.rules.allow == 0, disable }
+}
+
+/// The viewer's check: enabled inbound local rules for `exe`. Allow rules count when they apply on
+/// a Private or Domain network and admit TCP `port`; every Block rule counts (Block wins).
+pub fn viewer_check(rules: &[Rule], exe: &str, port: u16, public: bool) -> FirewallStatus {
+    let mine = rules.iter().filter(|r| r.source == Source::Local && r.enabled && r.inbound && r.for_exe(exe));
+    let (mut allow, mut block) = (0, 0);
+    for r in mine {
+        if !r.allow {
+            block += 1;
+        } else if r.profiles & (PROFILE_PRIVATE | PROFILE_DOMAIN) != 0 && r.admits_tcp(port) {
+            allow += 1;
+        }
+    }
+    FirewallStatus { allow, block, public }
+}
+
+/// The viewer's repair: the local rules to remove (inbound Block rules for `exe`, and any rule
+/// named "Glide Viewer", which is then added again for `exe`).
+pub fn viewer_repair(rules: &[Rule], exe: &str) -> Vec<usize> {
+    rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.source == Source::Local && ((r.inbound && !r.allow && r.for_exe(exe)) || r.name.eq_ignore_ascii_case(VIEWER_RULE)))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXE: &str = r"C:\O'Brien\Glide\glide-host.exe";
+    const PORT: u16 = 7523;
+
+    fn rule(name: &str, allow: bool, protocol: i32, ports: &str, profiles: u32, app: &str) -> Rule {
+        Rule {
+            name: name.into(),
+            app: app.into(),
+            enabled: true,
+            inbound: true,
+            allow,
+            protocol,
+            local_ports: ports.into(),
+            profiles,
+            source: Source::Local,
+            prompt: Some(false),
+        }
+    }
+
+    fn prompt(r: Rule) -> Rule {
+        Rule { prompt: Some(true), ..r }
+    }
+
+    fn line(rules: &[Rule]) -> String {
+        host_check(rules, EXE, PORT, false, false).line()
+    }
+
+    /// The cases windows/tests/host-firewall.ps1 covered for firewall.ps1.
+    #[test]
+    fn host_overlapping_allow_and_prompt_block() {
+        let rules = vec![
+            prompt(rule("glide-host.exe", false, PROTO_TCP, "*", PROFILE_PRIVATE, EXE)),
+            prompt(rule("glide-host.exe", false, 17, "*", PROFILE_PRIVATE, EXE)), // UDP
+            rule("unrelated", false, PROTO_TCP, "7420", PROFILE_PRIVATE, EXE),
+            rule("public", false, PROTO_TCP, "*", PROFILE_PUBLIC, EXE),
+            rule("another app", false, PROTO_TCP, "*", PROFILE_PRIVATE, r"C:\another\glide-host.exe"),
+            rule(HOST_RULE, true, PROTO_TCP, "7523", PROFILE_PRIVATE, EXE),
+        ];
+        assert_eq!(line(&rules), "allow=1 block=1 public=0 custom=0", "only the TCP prompt block counts");
+        assert!(host_check(&rules, EXE, PORT, false, false).can_repair());
+        // The repair disables exactly the TCP prompt block and adds nothing.
+        assert_eq!(host_repair(&rules, EXE, PORT), HostRepair::Apply { add_allow: false, disable: vec![0] });
+    }
+
+    #[test]
+    fn host_custom_block_is_never_changed() {
+        let rules = vec![rule("manual", false, PROTO_TCP, "7500-7600", PROFILE_PRIVATE, EXE)];
+        let c = host_check(&rules, EXE, PORT, false, false);
+        assert_eq!(c.line(), "allow=0 block=1 public=0 custom=1");
+        assert!(!c.can_repair());
+        assert!(c.summary().contains("administrator"));
+        assert_eq!(host_repair(&rules, EXE, PORT), HostRepair::Refuse);
+    }
+
+    #[test]
+    fn host_no_rules_adds_one_scoped_allow() {
+        assert_eq!(line(&[]), "allow=0 block=0 public=0 custom=0");
+        assert!(host_check(&[], EXE, PORT, false, false).can_repair());
+        assert_eq!(host_repair(&[], EXE, PORT), HostRepair::Apply { add_allow: true, disable: vec![] });
+    }
+
+    #[test]
+    fn host_custom_port_and_ranges() {
+        let allow = |ports: &str| [rule(HOST_RULE, true, PROTO_TCP, ports, PROFILE_PRIVATE, EXE)];
+        assert_eq!(line(&allow("7523")), "allow=1 block=0 public=0 custom=0");
+        assert_eq!(line(&allow("7000-8000")), "allow=1 block=0 public=0 custom=0");
+        assert_eq!(line(&allow("80,7523")), "allow=1 block=0 public=0 custom=0");
+        assert_eq!(line(&allow("*")), "allow=1 block=0 public=0 custom=0");
+        assert_eq!(line(&allow("7421")), "allow=0 block=0 public=0 custom=0", "another port");
+        assert_eq!(line(&allow("RPC")), "allow=0 block=0 public=0 custom=0", "a keyword");
+        // Any protocol counts as TCP; a check on the default port sees the default-port rule.
+        assert_eq!(line(&[rule(HOST_RULE, true, PROTO_ANY, "", PROFILE_ALL, EXE)]), "allow=1 block=0 public=0 custom=0");
+        let r = [rule(HOST_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, EXE)];
+        assert_eq!(host_check(&r, EXE, 7421, false, false).line(), "allow=1 block=0 public=0 custom=0");
+    }
+
+    #[test]
+    fn host_unrelated_programs_protocols_and_directions() {
+        let mut out = rule("out", false, PROTO_TCP, "*", PROFILE_PRIVATE, EXE);
+        out.inbound = false;
+        let mut off = rule("off", false, PROTO_TCP, "*", PROFILE_PRIVATE, EXE);
+        off.enabled = false;
+        let rules = vec![
+            out,
+            off,
+            rule("udp", false, 17, "*", PROFILE_PRIVATE, EXE),
+            rule("other", false, PROTO_TCP, "*", PROFILE_PRIVATE, r"C:\other.exe"),
+            rule("any program", false, PROTO_TCP, "*", PROFILE_PRIVATE, ""),
+            rule("other port", false, PROTO_TCP, "7420", PROFILE_PRIVATE, EXE),
+        ];
+        assert_eq!(line(&rules), "allow=0 block=0 public=0 custom=0");
+        // Same program, other spelling: case, `/`, `\\?\`.
+        let r = [rule(HOST_RULE, true, PROTO_TCP, "*", PROFILE_PRIVATE, r"\\?\c:/o'brien/GLIDE/glide-host.exe")];
+        assert_eq!(line(&r), "allow=1 block=0 public=0 custom=0");
+    }
+
+    #[test]
+    fn host_public_profile() {
+        // A Public block on its own doesn't apply on Private networks: not counted.
+        assert_eq!(line(&[prompt(rule("p", false, PROTO_TCP, "*", PROFILE_PUBLIC, EXE))]), "allow=0 block=0 public=0 custom=0");
+        // A prompt rule that also covers Public is left alone (custom).
+        let both = [prompt(rule("p", false, PROTO_TCP, "*", PROFILE_PRIVATE | PROFILE_PUBLIC, EXE))];
+        assert_eq!(line(&both), "allow=0 block=1 public=0 custom=1");
+        assert_eq!(host_repair(&both, EXE, PORT), HostRepair::Refuse);
+        // A Domain-only Allow doesn't count as Private, and a Public-only Allow not at all.
+        assert_eq!(line(&[rule("d", true, PROTO_TCP, "*", PROFILE_DOMAIN, EXE)]), "allow=0 block=0 public=0 custom=0");
+        assert_eq!(line(&[rule("p", true, PROTO_TCP, "*", PROFILE_PUBLIC, EXE)]), "allow=0 block=0 public=0 custom=0");
+        // A connected Public network is reported; Repair still offered for Private.
+        let c = host_check(&[], EXE, PORT, true, false);
+        assert_eq!(c.line(), "allow=0 block=0 public=1 custom=0");
+        assert!(c.can_repair() && c.summary().contains("Public"));
+        let ok = host_check(&[rule(HOST_RULE, true, PROTO_TCP, "*", PROFILE_PRIVATE, EXE)], EXE, PORT, true, false);
+        assert!(!ok.can_repair() && ok.summary().contains("Public"));
+    }
+
+    #[test]
+    fn host_policy_rules_are_never_changed() {
+        let mut gp = prompt(rule("gp", false, PROTO_TCP, "*", PROFILE_PRIVATE, EXE));
+        gp.source = Source::Policy;
+        assert_eq!(line(std::slice::from_ref(&gp)), "allow=0 block=1 public=0 custom=1");
+        assert_eq!(host_repair(&[gp], EXE, PORT), HostRepair::Refuse);
+        // A policy Allow counts.
+        let mut allow = rule("gp allow", true, PROTO_TCP, "7523", PROFILE_PRIVATE, EXE);
+        allow.source = Source::Policy;
+        assert_eq!(line(&[allow]), "allow=1 block=0 public=0 custom=0");
+    }
+
+    #[test]
+    fn host_unknown_rule_kind() {
+        // The registry couldn't be read unelevated: Repair is offered, and the elevated repair
+        // (which reads it) decides. If it still can't tell, it refuses.
+        let r = [Rule { prompt: None, ..rule("glide-host.exe", false, PROTO_TCP, "*", PROFILE_PRIVATE, EXE) }];
+        let c = host_check(&r, EXE, PORT, false, false);
+        assert_eq!(c.line(), "allow=0 block=1 public=0 custom=0");
+        assert!(c.can_repair());
+        assert_eq!(host_repair(&r, EXE, PORT), HostRepair::Refuse);
+    }
+
+    #[test]
+    fn host_any_protocol_prompt_block_is_counted_but_kept() {
+        // firewall.ps1 disabled only TCP blocks: an Any-protocol prompt block is reported, kept.
+        let r = [prompt(rule("glide-host.exe", false, PROTO_ANY, "", PROFILE_PRIVATE, EXE))];
+        assert_eq!(line(&r), "allow=0 block=1 public=0 custom=0");
+        assert_eq!(host_repair(&r, EXE, PORT), HostRepair::Apply { add_allow: true, disable: vec![] });
+    }
+
+    #[test]
+    fn host_blocks_all_inbound() {
+        let c = host_check(&[], EXE, PORT, false, true);
+        assert!(!c.can_repair());
+        assert!(c.summary().contains("all incoming"));
+    }
+
+    #[test]
+    fn prompt_rule_ids() {
+        assert!(is_prompt_rule_id(r"TCP Query User{6D3A1F2B-0C4E-4E1B-9A0B-1234567890AB}C:\x\glide-host.exe"));
+        assert!(is_prompt_rule_id("tcp query user{aabb-1234}c:\\x.exe"));
+        assert!(!is_prompt_rule_id("UDP Query User{aabb-1234}C:\\x.exe"));
+        assert!(!is_prompt_rule_id("TCP Query User{}C:\\x.exe"));
+        assert!(!is_prompt_rule_id("TCP Query User{zz}C:\\x.exe"));
+        assert!(!is_prompt_rule_id("TCP Query User{aabb"));
+        assert!(!is_prompt_rule_id("Glide Host"));
+        assert!(!is_prompt_rule_id(""));
+    }
+
+    #[test]
+    fn rule_strings() {
+        let r = parse_rule_string(r"v2.30|Action=Block|Active=TRUE|Dir=In|Protocol=6|Profile=Private|App=C:\x\glide-host.exe|Name=glide-host|Desc=glide-host|Defer=User|", Source::Local).unwrap();
+        assert!(r.enabled && r.inbound && !r.allow);
+        assert_eq!((r.protocol, r.profiles, r.local_ports.as_str(), r.app.as_str(), r.name.as_str()), (6, PROFILE_PRIVATE, "", r"C:\x\glide-host.exe", "glide-host"));
+        let r = parse_rule_string("v2.10|Action=Allow|Active=FALSE|Dir=Out|LPort=7421|LPort=7000-7100|Profile=Domain|Profile=Public|Name=x|", Source::Policy).unwrap();
+        assert!(!r.enabled && !r.inbound && r.allow);
+        assert_eq!((r.protocol, r.profiles, r.local_ports.as_str(), r.source), (PROTO_ANY, PROFILE_DOMAIN | PROFILE_PUBLIC, "7421,7000-7100", Source::Policy));
+        // No profile = all of them.
+        assert_eq!(parse_rule_string("v2.10|Action=Allow|Dir=In|", Source::Local).unwrap().profiles, PROFILE_ALL);
+        assert_eq!(parse_rule_string("v2.10|Action=ByPass|Dir=In|", Source::Local), None);
+        assert_eq!(parse_rule_string("v2.10|Dir=In|", Source::Local), None);
+        assert_eq!(parse_rule_string("v2.10|Action=Allow|Protocol=x|", Source::Local), None);
+    }
+
+    #[test]
+    fn prompt_rules_are_found_through_the_registry() {
+        let stored = vec![
+            (
+                r"TCP Query User{6D3A1F2B-0C4E-4E1B-9A0B-1234567890AB}C:\x\glide-host.exe".to_string(),
+                r"v2.30|Action=Block|Active=TRUE|Dir=In|Protocol=6|Profile=Private|App=c:\x\glide-host.exe|Name=glide-host|".to_string(),
+            ),
+            ("{0E1F}".to_string(), r"v2.30|Action=Block|Active=TRUE|Dir=In|Protocol=6|Profile=Domain|App=C:\x\glide-host.exe|Name=glide-host|".to_string()),
+            ("{AAAA}".to_string(), r"v2.30|Action=Block|Active=TRUE|Dir=In|Protocol=17|Profile=Private|App=C:\x\glide-host.exe|Name=dup|".to_string()),
+            (r"TCP Query User{1234}C:\x\glide-host.exe".to_string(), r"v2.30|Action=Block|Active=TRUE|Dir=In|Protocol=17|Profile=Private|App=C:\x\glide-host.exe|Name=dup|".to_string()),
+        ];
+        let exe = r"C:\x\glide-host.exe";
+        let mut rules = vec![
+            rule("glide-host", false, PROTO_TCP, "*", PROFILE_PRIVATE, exe),
+            rule("glide-host", false, PROTO_TCP, "*", PROFILE_DOMAIN, exe),
+            rule("Glide Host", true, PROTO_TCP, "7421", PROFILE_PRIVATE | PROFILE_DOMAIN, exe),
+            rule("dup", false, 17, "*", PROFILE_PRIVATE, exe),
+        ];
+        rules.iter_mut().for_each(|r| r.prompt = None);
+        mark_prompt_rules(&mut rules, &stored);
+        let marks: Vec<_> = rules.iter().map(|r| r.prompt).collect();
+        assert_eq!(marks, [Some(true), Some(false), Some(false), Some(false)], "ambiguous matches are not Windows' own");
+    }
+
+    #[test]
+    fn viewer_rules() {
+        let exe = r"C:\Users\me\AppData\Local\Glide\glide-client.exe";
+        let mut gp = rule("gp", false, PROTO_TCP, "*", PROFILE_PRIVATE, exe);
+        gp.source = Source::Policy;
+        let rules = vec![
+            rule(VIEWER_RULE, true, PROTO_TCP, "", PROFILE_PRIVATE | PROFILE_DOMAIN, exe),
+            rule("domain only", true, PROTO_TCP, "7420", PROFILE_DOMAIN, exe),
+            rule("other port", true, PROTO_TCP, "7421", PROFILE_PRIVATE, exe),
+            rule("public allow", true, PROTO_TCP, "*", PROFILE_PUBLIC, exe),
+            rule("public block", false, 17, "*", PROFILE_PUBLIC, exe),
+            rule(VIEWER_RULE, true, PROTO_TCP, "", PROFILE_PRIVATE, r"C:\old\glide-client.exe"),
+            rule("other app", false, PROTO_TCP, "*", PROFILE_PRIVATE, r"C:\old\glide-client.exe"),
+            gp,
+        ];
+        assert_eq!(viewer_check(&rules, exe, 7420, true), FirewallStatus { allow: 2, block: 1, public: true });
+        // Every local inbound Block for this exe, and every "Glide Viewer" rule (any program).
+        assert_eq!(viewer_repair(&rules, exe), vec![0, 4, 5]);
+        assert_eq!(viewer_check(&[], exe, 7420, false), FirewallStatus::default());
+    }
+
+    #[test]
+    fn port_lists() {
+        assert!(ports_include("", 1) && ports_include("*", 1) && ports_include(" Any ", 1));
+        assert!(ports_include("7000-7100, 7421", 7421) && ports_include("7000-7100,7421", 7000) && ports_include("7000-7100", 7100));
+        assert!(!ports_include("7000-7100", 7101) && !ports_include("RPC,RPC-EPMap", 135) && !ports_include("7100-7000", 7050));
+    }
+}

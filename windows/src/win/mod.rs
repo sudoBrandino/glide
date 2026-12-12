@@ -12,6 +12,7 @@ pub mod d3d;
 pub mod decoder;
 pub mod dpapi;
 pub mod files;
+pub mod firewall;
 pub mod managed;
 pub mod menu;
 pub mod placement;

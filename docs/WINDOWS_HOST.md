@@ -28,7 +28,10 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 The Windows host checks enabled inbound rules for its own executable and port.
 Repair can disable a local TCP block created by the Windows Firewall prompt and add
 a missing allow rule for that TCP port on Private and Domain networks. Public rules,
-UDP, custom blocks and organization policy are left alone. Review those separately
+UDP, custom blocks and organization policy are left alone. The check and the repair
+use the Windows Firewall API directly (no PowerShell); the repair is one administrator
+prompt for Glide Host itself, and `glide-host.exe --firewall-status` prints the same
+check from a terminal. Review those separately
 if a connection still fails. For managed installations, ask the administrator about
 firewall and sign-in changes. The sign-in option manages the current user's standard
 Glide Host Startup shortcut and leaves custom shortcuts alone.

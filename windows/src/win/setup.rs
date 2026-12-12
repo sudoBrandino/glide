@@ -5,7 +5,8 @@
 //! - **This PC's address**, for the Mac's own setup window when only Mac → PC connections work.
 //! - **Let the Mac connect to this PC** (config `accept_incoming`; with an address the viewer
 //!   dials *and* listens, see `app::both_round`) + **Allow in Windows Firewall**: one elevated
-//!   PowerShell step (UAC shield) that removes Block rules for the exe and adds an Allow rule.
+//!   step (UAC shield; this exe again with `--repair-firewall`, see `win::firewall`) that removes
+//!   Block rules for the exe and adds an Allow rule.
 //! - **Start Glide when I sign in** (HKCU Run value, with `--startup`: it opens without connecting
 //!   unless config `connect_at_signin`; see `crate::signin`).
 //! - **Install Glide Viewer on this PC** when the exe runs from somewhere else (Downloads): copy to
@@ -36,7 +37,7 @@ use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCES
 use windows::Win32::UI::Controls::{CheckDlgButton, IsDlgButtonChecked, BCM_SETSHIELD, BST_CHECKED, BST_UNCHECKED};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
-use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteExW, ShellLink, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const IDD_SETUP: u16 = 103;
@@ -63,8 +64,6 @@ const HOOK_TIMER: usize = 1;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const EXE_NAME: &str = "glide-client.exe";
-/// CREATE_NO_WINDOW: the firewall check's PowerShell never flashes a console.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// What `at_startup` decided.
 pub enum Startup {
@@ -496,6 +495,7 @@ pub(super) fn spawn(exe: &Path) -> Result<(), String> {
 pub(super) fn spawn_args(exe: &Path, args: &[String]) -> Result<(), String> {
     let mut c = std::process::Command::new(exe);
     c.args(args);
+    super::console::no_parent_console(&mut c);
     // Not our stderr: when it is the viewer log, the new viewer opens the log itself
     // (timestamps, rotation) instead of writing raw lines into an inherited handle.
     c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -689,45 +689,12 @@ unsafe fn firewall_exe(h: HWND, ctx: &Ctx) -> PathBuf {
     }
 }
 
-/// Windows PowerShell by its full path in the system folder, never through the search path (the
-/// current or the exe's folder could hold a planted powershell.exe, and one call is elevated).
-fn powershell_path() -> PathBuf {
-    let mut buf = [0u16; 260];
-    let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buf)) } as usize;
-    let sys = if n > 0 && n < buf.len() { PathBuf::from(String::from_utf16_lossy(&buf[..n])) } else { PathBuf::from(r"C:\Windows\System32") };
-    sys.join(r"WindowsPowerShell\v1.0\powershell.exe")
-}
-
 fn run_firewall_check(exe: &Path, port: u16) -> Option<FirewallStatus> {
-    FirewallStatus::parse(&run_check(&logic::firewall_check_script(&exe.to_string_lossy(), port))?)
-}
-
-fn run_check(script: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    use std::io::Read;
-    use std::process::Stdio;
-    let mut child = std::process::Command::new(powershell_path())
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &logic::ps_encode(script)])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let until = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let mut text = String::new();
-                child.stdout.take()?.take(1024).read_to_string(&mut text).ok()?;
-                return Some(text);
-            }
-            Ok(Some(_)) => return None,
-            Ok(None) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+    match super::firewall::viewer_check(exe, port) {
+        Ok(st) => Some(st),
+        Err(e) => {
+            crate::viewer_log!("setup: {e}");
+            None
         }
     }
 }
@@ -745,41 +712,11 @@ unsafe fn start_firewall_check(h: HWND, ctx: &Ctx) {
     std::thread::spawn(move || post_box(hh, WM_SU_FIREWALL, (generation, run_firewall_check(&exe, port))));
 }
 
-unsafe fn elevate(h: HWND, script: &str) -> Result<isize, &'static str> {
-    let params = wide(&format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}", logic::ps_encode(script)));
-    let ps = wide(&powershell_path().to_string_lossy());
-    let mut sei = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
-        hwnd: h,
-        lpVerb: w!("runas"),
-        lpFile: PCWSTR(ps.as_ptr()),
-        lpParameters: PCWSTR(params.as_ptr()),
-        nShow: SW_HIDE.0,
-        ..Default::default()
-    };
-    if let Err(e) = ShellExecuteExW(&mut sei) {
-        return Err(if e.code() == ERROR_CANCELLED.to_hresult() { "Windows approval cancelled. No changes made." } else { "Could not start the firewall step." });
-    }
-    Ok(sei.hProcess.0 as isize)
-}
-
-fn wait_for_repair(proc: isize) -> bool {
-    unsafe {
-        let p = HANDLE(proc as *mut _);
-        if p.is_invalid() { return false; }
-        let mut code = 1;
-        let ok = WaitForSingleObject(p, 60_000) == WAIT_OBJECT_0
-            && windows::Win32::System::Threading::GetExitCodeProcess(p, &mut code).is_ok() && code == 0;
-        let _ = CloseHandle(p);
-        ok
-    }
-}
-
 /// The elevated step (UAC prompt), then a fresh check once it has finished.
 unsafe fn allow_in_firewall(h: HWND, ctx: &Ctx) {
     let exe = firewall_exe(h, ctx);
-    let proc = match elevate(h, &logic::firewall_allow_script(&exe.to_string_lossy())) {
+    let args = format!("{} --program {}", super::firewall::REPAIR_FLAG, super::firewall::quote(&exe.to_string_lossy()));
+    let proc = match super::firewall::elevate(h, &args) {
         Ok(proc) => proc,
         Err(err) => {
             set_text(h, IDC_SU_FW_STATUS, err);
@@ -792,7 +729,9 @@ unsafe fn allow_in_firewall(h: HWND, ctx: &Ctx) {
     let generation = ctx.firewall_gen.get().wrapping_add(1);
     ctx.firewall_gen.set(generation);
     std::thread::spawn(move || {
-        wait_for_repair(proc);
+        if let Some(code) = proc.wait().filter(|c| *c != super::firewall::EXIT_OK) {
+            crate::viewer_log!("setup: the firewall step ended with code {code}");
+        }
         post_box(hh, WM_SU_FIREWALL, (generation, run_firewall_check(&exe, port)));
     });
 }

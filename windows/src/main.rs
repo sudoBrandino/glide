@@ -7,6 +7,10 @@
 //! the Mac's address it dials the Mac and also listens, so either side may connect. A plain
 //! launch with nothing set up (or from outside the install folder) opens the setup dialog.
 //! Security v2: no passwords; the viewer pairs with the host once (docs/PROTOCOL.md §2).
+//!
+//! A GUI-subsystem program: no console window, ever. Run from a terminal it attaches to the
+//! terminal's console, so the printing flags still print (`win::console`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use glide::config::{self, Store, TargetSpec};
 use glide::connections;
@@ -58,6 +62,8 @@ pub struct Args {
     startup: bool,
     /// Print discovered Tailscale peers (or prefer Tailscale when combined with a target).
     tailscale: bool,
+    /// Print what Windows Firewall says about this exe and the listen port, then exit.
+    firewall_status: bool,
     /// Disable Tailscale-first resolution for this run.
     no_tailscale: bool,
 }
@@ -80,6 +86,8 @@ const USAGE: &str = "usage: glide-client [host[:port] [--no-listen] | --listen [
                      (with a host: prefer Tailscale for this run)
   --no-tailscale     don't use Tailscale-first address resolution for this run
   --setup            open the setup dialog (Mac address, firewall, start at sign-in, install)
+  --firewall-status  print whether Windows Firewall lets the Mac reach this exe on the listen
+                     port (allow=N block=N public=0|1 and a summary), then exit
   --startup          what the sign-in entry passes: open the window without connecting (until
                      Connect) unless config \"connect_at_signin\" is true
                      (with no target and no --startup, Glide opens Connections and waits for
@@ -168,6 +176,7 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
             "--connection" => a.connection = Some(it.next().filter(|v| !v.trim().is_empty()).ok_or("--connection needs NAME")?),
             "--list-connections" => a.list_connections = true,
             "--tailscale" => a.tailscale = true,
+            "--firewall-status" => a.firewall_status = true,
             "--no-tailscale" => a.no_tailscale = true,
             glide::signin::STARTUP_FLAG => a.startup = true,
             "-h" | "--help" | "/?" => return Err(String::new()),
@@ -320,6 +329,16 @@ fn client_name() -> String {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    {
+        // The setup window's elevated firewall step (one UAC prompt), before anything else.
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        if argv.first().is_some_and(|a| a == glide::win::firewall::REPAIR_FLAG) {
+            return ExitCode::from(glide::win::firewall::repair_main(&argv) as u8);
+        }
+        // Started from a terminal: print there (no console window of our own, ever).
+        glide::win::console::attach_parent();
+    }
     // Physical pixels everywhere (monitor sizes for ClientHello/ViewSize, window, swap chain).
     #[cfg(windows)]
     glide::win::set_dpi_awareness();
@@ -370,6 +389,30 @@ fn main() -> ExitCode {
         #[cfg(not(windows))]
         {
             eprintln!("--probe is only available on Windows");
+            return ExitCode::from(1);
+        }
+    }
+
+    if args.firewall_status {
+        #[cfg(windows)]
+        {
+            let port = Store::open(config::config_dir()).0.config.listen_port;
+            let exe = std::env::current_exe().unwrap_or_default();
+            return match glide::win::firewall::viewer_check(&exe, port) {
+                Ok(st) => {
+                    println!("allow={} block={} public={}", st.allow, st.block, u8::from(st.public));
+                    println!("{} (TCP {port}, {})", st.describe(), exe.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("--firewall-status is only available on Windows");
             return ExitCode::from(1);
         }
     }
@@ -588,6 +631,7 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         {
             start_managed_mode(cfg_dir.as_deref(), &identity);
+            glide::win::console::ignore_ctrl_c();
             use glide::win::app::{Connector, Options, Target};
             let target = match target {
                 TargetSpec::Listen(port) => Target::Listen(port),

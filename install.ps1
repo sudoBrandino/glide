@@ -184,9 +184,13 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         $psi.Arguments = $Arguments
         $psi.WorkingDirectory = [IO.Path]::GetDirectoryName($Exe)
         $psi.UseShellExecute = $true
-        # glide-host.exe is a tray app with a console only for terminals: don't flash its window.
         if ($Hidden) { $psi.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden }
-        [void][Diagnostics.Process]::Start($psi)
+        # Glide's exes attach to the console of the terminal that starts them (for CLI output).
+        # Not to this installer's window: it closes when the installer ends. The variable is
+        # inherited through ShellExecute (UseShellExecute can't take an environment of its own).
+        $old = $env:GLIDE_NO_PARENT_CONSOLE
+        $env:GLIDE_NO_PARENT_CONSOLE = '1'
+        try { [void][Diagnostics.Process]::Start($psi) } finally { $env:GLIDE_NO_PARENT_CONSOLE = $old }
     }
 
     # DisableLANMode (REG_DWORD, non-zero = LAN connections off) in HKLM or HKCU
@@ -517,7 +521,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     }
 
     # glide-host.exe was running before the update: start the new one the same way a Startup
-    # shortcut does (no arguments, hidden console). Not from an elevated installer: glide-host
+    # shortcut does (no arguments, no console). Not from an elevated installer: glide-host
     # refuses to run as administrator, so it would only show that refusal.
     function Restart-Host([string]$HostExe) {
         if (-not (Test-Path -LiteralPath $HostExe -PathType Leaf)) { return }
