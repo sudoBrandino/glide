@@ -10,12 +10,15 @@
 //! - `input`: HID usage → Windows scancode, held-key tracking, wheel accumulation, absolute
 //!   mouse mapping;
 //! - `video`: capture/encode sizing (`ViewSize`), codec choice, bitrate, Annex-B helpers and
-//!   cursor bitmap conversion.
+//!   cursor bitmap conversion;
+//! - `hdr`: HDR desktops (scRGB) → SDR: SDR white level, capture format choice, and a reference
+//!   of the GPU tone-mapping math.
 //!
 //! The Windows-only pipeline (DXGI Desktop Duplication, D3D11 video processor, Media Foundation
 //! encoder, SendInput, cursor polling) is in `host::win`.
 
 pub mod auth;
+pub mod hdr;
 pub mod input;
 pub mod setup;
 pub mod stream;

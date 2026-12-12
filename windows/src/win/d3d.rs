@@ -1,11 +1,48 @@
 //! D3D11 device creation (video support + multithread protection) and the MF DXGI device manager.
 
-use windows::core::{Interface, Result};
+use windows::core::{Interface, Result, PCSTR};
 use windows::Win32::Foundation::{HMODULE, S_FALSE, S_OK};
+use windows::Win32::Graphics::Direct3D::Fxc::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::MediaFoundation::*;
+
+/// Compiles one entry point of HLSL source `src` (D3DCompile, d3dcompiler_47.dll: part of
+/// Windows, so the build needs no shader compiler). `name` labels compile errors.
+pub fn compile_hlsl(src: &str, name: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
+    unsafe {
+        let name_c = format!("{name}\0");
+        let entry_c = format!("{entry}\0");
+        let target_c = format!("{target}\0");
+        let mut code = None;
+        let mut errors = None;
+        let r = D3DCompile(
+            src.as_ptr() as *const _,
+            src.len(),
+            PCSTR(name_c.as_ptr()),
+            None,
+            None,
+            PCSTR(entry_c.as_ptr()),
+            PCSTR(target_c.as_ptr()),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        );
+        if let Err(e) = r {
+            let msg = errors
+                .map(|b: ID3DBlob| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()))
+                        .into_owned()
+                })
+                .unwrap_or_default();
+            return Err(windows::core::Error::new(e.code(), format!("shader {entry}: {msg}")));
+        }
+        let b: ID3DBlob = code.unwrap();
+        Ok(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec())
+    }
+}
 
 pub struct Gpu {
     pub device: ID3D11Device,

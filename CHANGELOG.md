@@ -30,6 +30,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
   `%LOCALAPPDATA%\Glide\host.log`.
 - Updating Glide on Windows with `install.ps1` starts Glide Host again if it was running, so a
   paired Mac can still connect after the update.
+- Controlling a Windows PC with HDR turned on shows correct colors. The colors used to look
+  wrong; windows and text now look as they do on the PC itself, and HDR video and games are
+  shown as well as an SDR stream allows.
 
 ## [0.7.0] - 2026-12-12
 

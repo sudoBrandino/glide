@@ -9,9 +9,8 @@
 
 use super::d3d::Gpu;
 use super::decoder::FrameTex;
-use windows::core::{Interface, Owned, Result, PCSTR, PCWSTR};
+use windows::core::{Interface, Owned, Result, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
-use windows::Win32::Graphics::Direct3D::Fxc::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -78,36 +77,7 @@ fn no_render_target() -> windows::core::Error {
 }
 
 fn compile(entry: &str, target: &str) -> Result<Vec<u8>> {
-    unsafe {
-        let entry_c = format!("{entry}\0");
-        let target_c = format!("{target}\0");
-        let mut code = None;
-        let mut errors = None;
-        let r = D3DCompile(
-            SHADER.as_ptr() as *const _,
-            SHADER.len(),
-            PCSTR(c"glide.hlsl".as_ptr().cast()),
-            None,
-            None,
-            PCSTR(entry_c.as_ptr()),
-            PCSTR(target_c.as_ptr()),
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut errors),
-        );
-        if let Err(e) = r {
-            let msg = errors
-                .map(|b: ID3DBlob| {
-                    String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()))
-                        .into_owned()
-                })
-                .unwrap_or_default();
-            return Err(windows::core::Error::new(e.code(), format!("shader {entry}: {msg}")));
-        }
-        let b: ID3DBlob = code.unwrap();
-        Ok(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec())
-    }
+    super::d3d::compile_hlsl(SHADER, "glide.hlsl", entry, target)
 }
 
 pub struct Renderer {

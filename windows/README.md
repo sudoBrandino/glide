@@ -22,7 +22,7 @@ The wire protocol is defined in `../docs/PROTOCOL.md`.
 | `src/setup.rs` | Setup logic, platform independent: install folder, "offer to install?", Mac address check and port test, this PC's address, the firewall PowerShell (check + elevated allow). |
 | `src/tailscale.rs` | Tailscale detection, peer discovery, Tailscale-first dial resolution, `--tailscale-only` binding, and Connections-window peer rows (zero hard dependency). Unit-tested. |
 | `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (pairing dialog), `settings` (Settings window), `setup` (setup dialog, self-install, firewall, start at sign-in), `placement` (monitors), `tray`. |
-| `src/host/`, `src/bin/glide-host.rs` | **glide-host.exe**, the Windows host (a Mac controls this PC, see below). Platform independent and unit-tested: `trust` (host.json, pairing window, host key), `auth` (host side of the handshake, pairing, rate limiting; tested end to end against the viewer's `net::Connection`), `stream` (validated viewer messages), `input` (HID → scancode, wheel, absolute mouse), `video` (sizes, codec, bitrate, Annex-B, cursor bitmaps). Windows only, `src/host/win/`: `capture` (DXGI Desktop Duplication), `convert` (D3D11 video processor, BGRA → NV12), `encoder` (Media Foundation H.264/HEVC MFT), `inject` (SendInput), `cursor`, `confirm` (pairing dialog), `tray`, `session`. |
+| `src/host/`, `src/bin/glide-host.rs` | **glide-host.exe**, the Windows host (a Mac controls this PC, see below). Platform independent and unit-tested: `trust` (host.json, pairing window, host key), `auth` (host side of the handshake, pairing, rate limiting; tested end to end against the viewer's `net::Connection`), `stream` (validated viewer messages), `input` (HID → scancode, wheel, absolute mouse), `video` (sizes, codec, bitrate, Annex-B, cursor bitmaps), `hdr` (HDR desktop → SDR: SDR white level, capture format, tone-mapping math). Windows only, `src/host/win/`: `capture` (DXGI Desktop Duplication), `tonemap` (GPU tone mapping of HDR desktops), `convert` (D3D11 video processor, BGRA → NV12), `encoder` (Media Foundation H.264/HEVC MFT), `inject` (SendInput), `cursor`, `confirm` (pairing dialog), `tray`, `session`. |
 | `res/`, `build.rs` | Icon, manifest (themed controls, PerMonitorV2), pairing dialog and version info, linked into the exe: MinGW `windres` for the GNU target, `rc.exe` (via `embed-resource`) for MSVC. Regenerate the icon with `../tools/make_icon.py`. |
 | `assets/` | Small clips embedded in the exe for `--probe`. Regenerate them with `../tools/make_streams.sh --clips-only`. |
 
@@ -520,7 +520,7 @@ unreadable file is an error, never replaced: delete it to make the PC a new, unp
 uses another folder.
 
 **Pipeline.** DXGI Desktop Duplication of the primary monitor (re-created after `DXGI_ERROR_ACCESS_LOST`) → our
-own BGRA copy → D3D11 video processor scales to the encoded size (width ≤ min(monitor, viewer `view_w`, 3840),
+own BGRA copy (with Windows HDR on: an FP16 scRGB copy, tone-mapped to BGRA sRGB by a pixel shader, see below) → D3D11 video processor scales to the encoded size (width ≤ min(monitor, viewer `view_w`, 3840),
 aspect kept, even) and converts to NV12 BT.709 limited → Media Foundation encoder MFT (hardware first, on the
 capture GPU; the Microsoft software MFT as fallback), low-latency, no B-frames, CBR, keyframes on demand, Annex-B
 with parameter sets in-band. Frames go out only when the screen changes (or on a keyframe request / new
@@ -529,6 +529,16 @@ configuration), at most the viewer's `max_fps` (10–144; 0 = 60), one at a time
 Input uses SendInput (scancodes; absolute mouse over the captured monitor; X buttons; wheel in 1/120 notches).
 The cursor is polled at ~120 Hz and sent as shape (cached per cursor handle) + position. The process is
 per-monitor-DPI aware.
+
+**HDR desktops.** With "Use HDR" on for the captured monitor (`IDXGIOutput6::GetDesc1` reports the HDR10
+color space; checked whenever the duplicator is created and every 5 s), the desktop is duplicated as
+`R16G16B16A16_FLOAT` (scRGB) instead of BGRA8, whose conversion by Windows looks washed out. A pixel shader maps
+it to BGRA8 sRGB, only over the regions that changed: scRGB × 80 / *SDR white* (Windows' "SDR content
+brightness", read with `DisplayConfigGetDeviceInfo`; 203 nits if unavailable, re-read every 5 s), so SDR
+windows and text come out as they would on an SDR desktop; out-of-gamut colors are desaturated at constant
+luminance; colors brighter than SDR white keep their hue and turn paler instead of clipping per channel
+(`host::hdr`). The stream stays SDR (BT.709, 8-bit). The log says once per capture start whether HDR is on,
+the capture format and the SDR white level. If the shader can't be built, HDR desktops fall back to BGRA8.
 
 **Limits.** A normal user process can't see or control the **secure desktop**: UAC prompts, the lock screen and
 the sign-in screen. While one is up the stream pauses (capture fails with an access error) and input is ignored;
