@@ -1,5 +1,6 @@
-//! Windows-only host pipeline: DXGI Desktop Duplication of the primary output (`capture`), GPU
-//! scaling + BGRA→NV12 with the D3D11 video processor (`convert`), a Media Foundation H.264/HEVC
+//! Windows-only host pipeline: DXGI Desktop Duplication of the primary output (`capture`), HDR
+//! desktops tone-mapped to SDR on the GPU (`tonemap`), GPU scaling + BGRA→NV12 with the D3D11
+//! video processor (`convert`), a Media Foundation H.264/HEVC
 //! encoder MFT (`encoder`), SendInput (`inject`), cursor polling (`cursor`), the pairing dialog
 //! (`confirm`), the notification-area icon (`tray`) and the per-session loop (`session`).
 //!
@@ -15,6 +16,7 @@ pub mod cursor;
 pub mod encoder;
 pub mod inject;
 pub mod session;
+pub mod tonemap;
 pub mod tray;
 
 /// Per-monitor DPI awareness (v2), so every coordinate and size is in physical pixels.

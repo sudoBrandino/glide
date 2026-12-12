@@ -66,6 +66,10 @@ other can't handle.
 - **Primary display only**, and whole frames are encoded when the screen changes (no dirty-rect
   patches yet).
 - Cursor shapes are scaled to encoded pixels, as the Mac host does.
+- **HDR:** with Windows HDR on, the host captures the desktop in HDR and tone-maps it to the SDR
+  stream: windows, text and other SDR content look as they do on the PC at its "SDR content
+  brightness" setting; HDR video and games are mapped into SDR (highlights brighter than SDR white
+  get paler rather than shifting color). The stream itself is SDR.
 
 See [`windows/README.md`](../windows/README.md) for `glide-host.exe` flags, the tray menu and the
 console commands.
