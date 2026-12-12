@@ -175,6 +175,9 @@ func tailscaleTests() throws {
     check(Tailscale.findCLI(env: env, allowUserPaths: true, isExecutable: { $0 == "/opt/ts/tailscale" }) == "/opt/ts/tailscale", "tailscale: GLIDE_TAILSCALE_CLI honored with user paths")
     check(Tailscale.findCLI(env: env, allowUserPaths: true, isExecutable: { _ in false }) == nil, "tailscale: absent CLI returns nil")
 
+    // The app binary only acts as the CLI with a CLI environment (launchd gives it none)
+    let cliEnv = Tailscale.cliEnvironment(["PATH": "/usr/bin:/bin"])
+    check(cliEnv["TAILSCALE_BE_CLI"] == "1" && cliEnv["PATH"] == "/usr/bin:/bin", "tailscale: CLI runs force CLI mode and keep the environment")
     // CLI output interpretation (mirrored in Rust): exit 0 + garbage = not started; long errors capped
     if case .notRunning(.noState, _) = Tailscale.interpret(code: 0, stdout: Data("garbage".utf8), stderr: Data()) {
         check(true, "tailscale: unparseable output with exit 0 = not started")

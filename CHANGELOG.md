@@ -16,6 +16,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Mac host: with the standalone Tailscale app, Glide Host started at login now detects
+  Tailscale. It used to report "Not started" and fall back to LAN addresses, so Tailscale peer
+  discovery and `--tailscale-only` didn't work. The log now also says why Tailscale counts as
+  not running.
+
 ## [0.6.0] - 2026-12-12
 
 Faster ways to find a computer in the Windows viewer and more reliable Mac video after
