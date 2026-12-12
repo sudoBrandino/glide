@@ -579,7 +579,9 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         foreach ($item in $Items) {
             $name = [IO.Path]::GetFileName($item.Exe)
             $mine = @($rules | Where-Object { $_.Enabled -and (Test-SamePath $_.Program $item.Exe) })
-            $blocking = @($mine | Where-Object { $_.Action -eq 'Block' })
+            # Only Block rules that catch TCP on the port matter: Windows' cancelled prompt also
+            # leaves a UDP one, which Glide doesn't use.
+            $blocking = @($mine | Where-Object { $_.Action -eq 'Block' -and (Test-RulePort $_ $item.Port) })
             $allowing = @($mine | Where-Object { $_.Action -eq 'Allow' -and (Test-RulePort $_ $item.Port) })
             $covered = @($needed | Where-Object {
                 $need = $_
