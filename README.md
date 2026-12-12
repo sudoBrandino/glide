@@ -65,7 +65,8 @@ NVIDIA-GPU Windows PC). It works well there and has had little testing elsewhere
   releases have a notarized, Developer ID-signed Mac app and code-signed Windows files; until the
   project's signing accounts are in place, a release may instead be self-signed (Mac) and unsigned
   (Windows), and says so at the top of its notes. See [`docs/INSTALL.md`](docs/INSTALL.md) to
-  install them, or build both yourself as described below.
+  install them, or build both yourself as described below. The
+  [code signing policy](docs/CODE_SIGNING.md) says how they are built and signed.
 
 See the feature table below and [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is planned.
 
@@ -85,6 +86,8 @@ See the feature table below and [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is
 | [`windows/README.md`](windows/README.md) | Viewer reference: all flags, env vars, headless modes |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to build, test and send changes |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability |
+| [`docs/PRIVACY.md`](docs/PRIVACY.md) | Privacy policy: what Glide sends, to whom, and the system changes it makes |
+| [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md) | Code signing policy: how releases are built and signed, and who approves them |
 
 ## Architecture
 
@@ -567,6 +570,20 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the checks to run before you send a
 Bug reports, fixes and ideas are welcome. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) first, and
 note the [code of conduct](CODE_OF_CONDUCT.md). Report security problems privately, as described
 in [`SECURITY.md`](SECURITY.md).
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+The Windows releases are built from this repository by GitHub Actions and signed only after the
+maintainer approves each release. Team roles (Authors, Reviewers, Approvers), what is signed and
+how to verify it: [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md).
+
+**Privacy:** this program will not transfer any information to other networked systems unless
+specifically requested by the user or the person installing or operating it. In normal use Glide
+talks only to the computers you pair; an organization's administrator can turn on managed mode,
+which also talks to Glide Cloud. Details: [`docs/PRIVACY.md`](docs/PRIVACY.md).
 
 ## License
 
