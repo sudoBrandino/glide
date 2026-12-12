@@ -3,25 +3,34 @@
   Glide for Windows, per-machine MSI (WiX Toolset v5). Built by packaging/windows/build-msi.ps1;
   deployment: docs/DEPLOYMENT.md.
 
-  Installs glide-client.exe (the viewer) and glide-host.exe (the Windows host) to
-  %ProgramFiles%\Glide with Start menu shortcuts. Features:
-    Core       the two programs and shortcuts (always)
+  Installs Glide.exe (the app: computer list, sessions, and the host agent that lets a Mac control
+  this PC) to %ProgramFiles%\Glide with one Start menu shortcut, "Glide". glide-client.exe and
+  glide-host.exe, 0.7's programs, come along as small forwarders that start Glide.exe, so old
+  scripts keep working. Features:
+    Core       Glide.exe, the forwarders and the shortcut (always)
     Policy     HKLM\SOFTWARE\Policies\Glide values from the properties below (always; only the
                values whose property is set are written)
-    Firewall   inbound TCP rules for glide-client.exe (7420) and glide-host.exe (7421), scoped to
-               those programs, Domain and Private profiles; left out when DISABLELANMODE=1
-    Autostart  start the viewer at every user's sign-in (HKLM Run); only with AUTOSTART=1 or
-               ADDLOCAL=Autostart
-    HostAutostart  start the Windows host at every user's sign-in (HKLM Run), so the PC can be
-               reached through Glide Cloud; only with HOSTAUTOSTART=1 or ADDLOCAL=HostAutostart
+    Firewall   an inbound rule "Glide" for Glide.exe on TCP 7421 (a Mac controls this PC), and with
+               REVERSECONNECT=1 "Glide (reverse connect)" on TCP 7420 (a Mac host dials this PC);
+               Domain and Private profiles; left out when DISABLELANMODE=1
+    Autostart  open Glide in the notification area at every user's sign-in (HKLM Run "Glide" =
+               Glide.exe with its background flag); only with AUTOSTART=1 or ADDLOCAL=Autostart
+    HostAutostart  the same sign-in entry, and "Allow this computer to be controlled" starts on
+               for every user who hasn't chosen yet, so the PC can be reached (also through Glide
+               Cloud); only with HOSTAUTOSTART=1 or ADDLOCAL=HostAutostart
+  Upgrading from 0.7 removes its two components, shortcuts ("Glide Viewer", "Glide Host"), Run
+  values and firewall rules (glide-client.exe 7420, glide-host.exe 7421) with the old product.
 
   Public properties (msiexec /i Glide-X.Y.Z-windows-x64.msi CLOUDURL=… ENROLLMENTTOKEN=… /qn):
     CLOUDURL         → CloudURL (REG_SZ)         Glide Cloud URL, e.g. https://glide.example.com
     ENROLLMENTTOKEN  → EnrollmentToken (REG_SZ)  from the admin console (kept out of MSI logs)
     DEVICENAME       → DeviceName (REG_SZ)       optional; default the computer name
     DISABLELANMODE=1 → DisableLANMode (REG_DWORD 1), and no firewall rules
+    ALLOWCONTROL=1|0 → AllowControl (REG_DWORD): "Allow this computer to be controlled" forced on
+                       (1) or off (0) for every user
     AUTOSTART=1      → the Autostart feature
     HOSTAUTOSTART=1  → the HostAutostart feature
+    REVERSECONNECT=1 → the reverse-connect firewall rule (TCP 7420)
   docs/ENTERPRISE.md §11.2 defines the values; packaging/windows/admx/ sets the same ones through
   Group Policy (Tags too). A value given at install is kept across upgrades (read back from the
   registry when the property isn't passed again) and removed on uninstall. Only values the MSI
@@ -39,7 +48,7 @@
            Scope="perMachine"
            Compressed="yes"
            Language="1033">
-    <SummaryInformation Description="Glide remote desktop: viewer and Windows host" />
+    <SummaryInformation Description="Glide remote desktop for Windows" />
 
     <MajorUpgrade AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of Glide is already installed." />
@@ -54,7 +63,7 @@
                       Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" />
     </Property>
 
-    <Icon Id="GlideIcon" SourceFile="$(var.ExeDir)\glide-client.exe" />
+    <Icon Id="GlideIcon" SourceFile="$(var.ExeDir)\Glide.exe" />
     <Property Id="ARPPRODUCTICON" Value="GlideIcon" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/sudoBrandino/glide" />
     <Property Id="ARPHELPLINK" Value="https://github.com/sudoBrandino/glide/blob/main/docs/DEPLOYMENT.md" />
@@ -70,8 +79,10 @@
     <Property Id="ENROLLMENTTOKEN" Secure="yes" Hidden="yes" />
     <Property Id="DEVICENAME" Secure="yes" />
     <Property Id="DISABLELANMODE" Secure="yes" />
+    <Property Id="ALLOWCONTROL" Secure="yes" />
     <Property Id="AUTOSTART" Secure="yes" />
     <Property Id="HOSTAUTOSTART" Secure="yes" />
+    <Property Id="REVERSECONNECT" Secure="yes" />
 
     <Property Id="SAVED_CLOUDURL" Secure="yes">
       <RegistrySearch Id="FindCloudURL" Root="HKLM" Bitness="always64" Key="SOFTWARE\Policies\Glide" Name="CloudURL" Type="raw" />
@@ -98,6 +109,15 @@
     <Property Id="MSIWROTE_DISABLELANMODE" Secure="yes">
       <RegistrySearch Id="FindMsiWroteDisableLANMode" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="PolicyDisableLANMode" Type="raw" />
     </Property>
+    <Property Id="SAVED_ALLOWCONTROL" Secure="yes">
+      <RegistrySearch Id="FindAllowControl" Root="HKLM" Bitness="always64" Key="SOFTWARE\Policies\Glide" Name="AllowControl" Type="raw" />
+    </Property>
+    <Property Id="MSIWROTE_ALLOWCONTROL" Secure="yes">
+      <RegistrySearch Id="FindMsiWroteAllowControl" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="PolicyAllowControl" Type="raw" />
+    </Property>
+    <Property Id="SAVED_REVERSECONNECT" Secure="yes">
+      <RegistrySearch Id="FindReverseConnect" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="ReverseConnect" Type="raw" />
+    </Property>
     <Property Id="SAVED_AUTOSTART" Secure="yes">
       <RegistrySearch Id="FindAutostart" Root="HKLM" Bitness="always64" Key="SOFTWARE\Glide\Installer" Name="Autostart" Type="raw" />
     </Property>
@@ -110,6 +130,12 @@
                  Condition="NOT DEVICENAME AND SAVED_DEVICENAME AND MSIWROTE_DEVICENAME = &quot;#1&quot;" />
     <SetProperty Id="DISABLELANMODE" Value="1" After="AppSearch" Sequence="both"
                  Condition="NOT DISABLELANMODE AND SAVED_DISABLELANMODE = &quot;#1&quot; AND MSIWROTE_DISABLELANMODE = &quot;#1&quot;" />
+    <SetProperty Id="ALLOWCONTROL" Action="SetAllowControlOn" Value="1" After="AppSearch" Sequence="both"
+                 Condition="NOT ALLOWCONTROL AND SAVED_ALLOWCONTROL = &quot;#1&quot; AND MSIWROTE_ALLOWCONTROL = &quot;#1&quot;" />
+    <SetProperty Id="ALLOWCONTROL" Action="SetAllowControlOff" Value="0" After="AppSearch" Sequence="both"
+                 Condition="NOT ALLOWCONTROL AND SAVED_ALLOWCONTROL = &quot;#0&quot; AND MSIWROTE_ALLOWCONTROL = &quot;#1&quot;" />
+    <SetProperty Id="REVERSECONNECT" Value="1" After="AppSearch" Sequence="both"
+                 Condition="NOT REVERSECONNECT AND SAVED_REVERSECONNECT = &quot;#1&quot;" />
     <SetProperty Id="AUTOSTART" Value="1" After="AppSearch" Sequence="both"
                  Condition="NOT AUTOSTART AND SAVED_AUTOSTART = &quot;#1&quot;" />
     <Property Id="SAVED_HOSTAUTOSTART" Secure="yes">
@@ -124,8 +150,9 @@
     <StandardDirectory Id="ProgramMenuFolder" />
 
     <Feature Id="Core" Title="Glide" Level="1" AllowAbsent="no" Display="expand">
-      <ComponentRef Id="Viewer" />
-      <ComponentRef Id="Host" />
+      <ComponentRef Id="App" />
+      <ComponentRef Id="ClientForwarder" />
+      <ComponentRef Id="HostForwarder" />
       <ComponentRef Id="InstallMarker" />
     </Feature>
 
@@ -135,34 +162,37 @@
 
     <Feature Id="Firewall" Title="Windows Firewall rules for LAN connections" Level="1">
       <Level Value="0" Condition="DISABLELANMODE = 1" />
-      <ComponentRef Id="FirewallViewer" />
-      <ComponentRef Id="FirewallHost" />
+      <ComponentRef Id="FirewallApp" />
+      <ComponentRef Id="FirewallReverse" />
     </Feature>
 
-    <Feature Id="Autostart" Title="Start the viewer at sign-in" Level="1000">
+    <Feature Id="Autostart" Title="Open Glide at sign-in" Level="1000">
       <Level Value="1" Condition="AUTOSTART = 1" />
-      <ComponentRef Id="AutostartViewer" />
+      <ComponentRef Id="SignIn" />
+      <ComponentRef Id="AutostartMarker" />
     </Feature>
 
-    <Feature Id="HostAutostart" Title="Start the Windows host at sign-in" Level="1000">
+    <Feature Id="HostAutostart" Title="Let a Mac control this PC from sign-in" Level="1000">
       <Level Value="1" Condition="HOSTAUTOSTART = 1" />
-      <ComponentRef Id="AutostartHost" />
+      <ComponentRef Id="SignIn" />
+      <ComponentRef Id="HostAutostartMarker" />
     </Feature>
   </Package>
 
   <Fragment>
     <DirectoryRef Id="INSTALLFOLDER">
-      <Component Id="Viewer" Bitness="always64">
-        <File Id="GlideClientExe" Source="$(var.ExeDir)\glide-client.exe" KeyPath="yes">
-          <Shortcut Id="ViewerShortcut" Directory="ProgramMenuFolder" Name="Glide Viewer"
-                    Description="Control a Mac from this PC" WorkingDirectory="INSTALLFOLDER" />
+      <Component Id="App" Bitness="always64">
+        <File Id="GlideExe" Source="$(var.ExeDir)\Glide.exe" KeyPath="yes">
+          <Shortcut Id="AppShortcut" Directory="ProgramMenuFolder" Name="Glide"
+                    Description="Connect to your computers, and let a Mac control this PC" WorkingDirectory="INSTALLFOLDER" />
         </File>
       </Component>
-      <Component Id="Host" Bitness="always64">
-        <File Id="GlideHostExe" Source="$(var.ExeDir)\glide-host.exe" KeyPath="yes">
-          <Shortcut Id="HostShortcut" Directory="ProgramMenuFolder" Name="Glide Host"
-                    Description="Let a Mac control this PC" WorkingDirectory="INSTALLFOLDER" />
-        </File>
+      <!-- 0.7's programs, now forwarders that start Glide.exe (old scripts and shortcuts). -->
+      <Component Id="ClientForwarder" Bitness="always64">
+        <File Id="GlideClientExe" Source="$(var.ExeDir)\glide-client.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="HostForwarder" Bitness="always64">
+        <File Id="GlideHostExe" Source="$(var.ExeDir)\glide-host.exe" KeyPath="yes" />
       </Component>
       <!-- install.ps1 checks this key to step aside for an MSI install. -->
       <Component Id="InstallMarker" Bitness="always64">
@@ -172,36 +202,39 @@
                        Value="$(var.Version)" />
       </Component>
 
-      <!-- Inbound rules for LAN mode, scoped to each program: the viewer listens on 7420 (the Mac
-           connects to it), the Windows host on 7421. Domain and Private networks only. -->
-      <Component Id="FirewallViewer" Bitness="always64">
-        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="FirewallViewer" Type="integer"
+      <!-- Inbound rules for LAN mode, scoped to Glide.exe, Domain and Private networks only: the host
+           agent listens on 7421 (a Mac controls this PC); the viewer on 7420 only for reverse
+           connect (a Mac host dials this PC), with REVERSECONNECT=1. -->
+      <Component Id="FirewallApp" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="FirewallApp" Type="integer"
                        Value="1" KeyPath="yes" />
-        <fw:FirewallException Id="FwViewerDomain" Name="Glide Viewer" Description="Glide viewer, LAN connections from a Mac (TCP 7420)"
-                              Program="[#GlideClientExe]" Port="7420" Protocol="tcp" Scope="any" Profile="domain" />
-        <fw:FirewallException Id="FwViewerPrivate" Name="Glide Viewer" Description="Glide viewer, LAN connections from a Mac (TCP 7420)"
-                              Program="[#GlideClientExe]" Port="7420" Protocol="tcp" Scope="any" Profile="private" />
+        <fw:FirewallException Id="FwAppDomain" Name="Glide" Description="Glide, LAN connections from a Mac viewer (TCP 7421)"
+                              Program="[#GlideExe]" Port="7421" Protocol="tcp" Scope="any" Profile="domain" />
+        <fw:FirewallException Id="FwAppPrivate" Name="Glide" Description="Glide, LAN connections from a Mac viewer (TCP 7421)"
+                              Program="[#GlideExe]" Port="7421" Protocol="tcp" Scope="any" Profile="private" />
       </Component>
-      <Component Id="FirewallHost" Bitness="always64">
-        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="FirewallHost" Type="integer"
+      <Component Id="FirewallReverse" Bitness="always64" Condition="REVERSECONNECT = 1">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="ReverseConnect" Type="integer"
                        Value="1" KeyPath="yes" />
-        <fw:FirewallException Id="FwHostDomain" Name="Glide Host" Description="Glide Windows host, LAN connections from a Mac viewer (TCP 7421)"
-                              Program="[#GlideHostExe]" Port="7421" Protocol="tcp" Scope="any" Profile="domain" />
-        <fw:FirewallException Id="FwHostPrivate" Name="Glide Host" Description="Glide Windows host, LAN connections from a Mac viewer (TCP 7421)"
-                              Program="[#GlideHostExe]" Port="7421" Protocol="tcp" Scope="any" Profile="private" />
+        <fw:FirewallException Id="FwReverseDomain" Name="Glide (reverse connect)" Description="Glide, a Mac host connects to this PC (TCP 7420)"
+                              Program="[#GlideExe]" Port="7420" Protocol="tcp" Scope="any" Profile="domain" />
+        <fw:FirewallException Id="FwReversePrivate" Name="Glide (reverse connect)" Description="Glide, a Mac host connects to this PC (TCP 7420)"
+                              Program="[#GlideExe]" Port="7420" Protocol="tcp" Scope="any" Profile="private" />
       </Component>
 
-      <!-- Every user's sign-in starts the viewer paused (the startup flag: it opens without connecting,
-           windows/src/signin.rs). Same value name as the viewer's own per-user entry. -->
-      <Component Id="AutostartViewer" Bitness="always64">
-        <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run" Name="Glide Viewer"
-                       Type="string" Value="&quot;[#GlideClientExe]&quot; --startup" KeyPath="yes" />
-        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="Autostart" Type="integer" Value="1" />
+      <!-- The one sign-in entry, for every user: Glide opens in the notification area, runs the
+           host agent while that user's "Allow this computer to be controlled" is on, and exits
+           otherwise. Shared by both features; each records its own marker. -->
+      <Component Id="SignIn" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run" Name="Glide"
+                       Type="string" Value="&quot;[#GlideExe]&quot; --background" KeyPath="yes" />
       </Component>
-      <Component Id="AutostartHost" Bitness="always64">
-        <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run" Name="Glide Host"
-                       Type="string" Value="&quot;[#GlideHostExe]&quot;" KeyPath="yes" />
-        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="HostAutostart" Type="integer" Value="1" />
+      <Component Id="AutostartMarker" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="Autostart" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <!-- Glide reads this marker: the switch starts on for users who haven't chosen. -->
+      <Component Id="HostAutostartMarker" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="HostAutostart" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </DirectoryRef>
   </Fragment>
@@ -230,6 +263,11 @@
         <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\Glide" Name="DisableLANMode" Type="integer"
                        Value="1" KeyPath="yes" />
         <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="PolicyDisableLANMode" Type="integer" Value="1" />
+      </Component>
+      <Component Id="PolicyAllowControl" Bitness="always64" Condition="ALLOWCONTROL = &quot;1&quot; OR ALLOWCONTROL = &quot;0&quot;">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\Glide" Name="AllowControl" Type="integer"
+                       Value="[ALLOWCONTROL]" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="PolicyAllowControl" Type="integer" Value="1" />
       </Component>
     </ComponentGroup>
   </Fragment>

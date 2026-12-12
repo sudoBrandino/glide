@@ -51,22 +51,7 @@
 #define IDC_PAIR_TEXT    1101
 #define IDC_PAIR_CODE    1102
 #define IDC_PAIR_DETAIL  1103
-#define IDD_SETUP        103
-#define IDC_SU_ICON      1200
-#define IDC_SU_INTRO     1201
-#define IDC_SU_ADDR      1202
-#define IDC_SU_TEST      1203
-#define IDC_SU_TEST_RESULT 1204
-#define IDC_SU_ACCEPT    1205
-#define IDC_SU_FIREWALL  1206
-#define IDC_SU_FW_STATUS 1207
-#define IDC_SU_THIS_PC   1208
-#define IDC_SU_AUTOSTART 1209
-#define IDC_SU_INSTALL   1210
-#define IDC_SU_INSTALL_NOTE 1211
-#define IDC_SU_ADDR_LABEL 1212
-#define IDC_SU_HOST      1213
-#define IDD_HOST_SETUP   107
+#define IDD_THIS_PC      108
 #define IDD_CONNS        104
 #define IDC_CN_SEARCH    1300
 #define IDC_CN_LIST      1301
@@ -79,6 +64,7 @@
 #define IDC_CN_ORG       1308
 #define IDC_CN_VIEWONLY  1309
 #define IDC_CN_FAVORITES 1310
+#define IDC_CN_THIS      1314
 #define IDC_CN_CLEAR     1311
 #define IDC_CN_FAVORITE  1312
 #define IDC_CN_COUNT     1313
@@ -122,57 +108,36 @@ BEGIN
     DEFPUSHBUTTON   "Cancel", IDCANCEL, 202, 146, 50, 14, WS_TABSTOP
 END
 
-// Setup (win/setup.rs): Mac address + test, firewall, start at sign-in, install. Tab order is
-// the order below; texts that depend on state are set at runtime. Keep this file ASCII.
-IDD_SETUP DIALOGEX 0, 0, 300, 250
+// Settings -> This computer, in the Glide app (win/this_computer.rs). Texts are set at runtime.
+IDD_THIS_PC DIALOGEX 0, 0, 330, 300
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | DS_SETFOREGROUND | WS_POPUP | WS_CAPTION | WS_SYSMENU
 EXSTYLE WS_EX_APPWINDOW
-CAPTION "Glide: Set up"
+CAPTION "Glide: This computer"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-    CONTROL         "", IDC_SU_ICON, "Static", SS_ICON | SS_CENTERIMAGE, 10, 10, 24, 24
-    LTEXT           "Connect this PC to your Mac. Glide Host on the Mac shows its address in its setup window (menu bar icon, Set Up...).", IDC_SU_INTRO, 44, 10, 246, 26
-    LTEXT           "&Mac's address:", IDC_SU_ADDR_LABEL, 10, 42, 120, 10
-    EDITTEXT        IDC_SU_ADDR, 10, 53, 222, 14, ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP | WS_GROUP
-    PUSHBUTTON      "&Test", IDC_SU_TEST, 238, 53, 52, 14, WS_TABSTOP
-    LTEXT           "", IDC_SU_TEST_RESULT, 10, 70, 280, 26
-    AUTOCHECKBOX    "&Let the Mac send its screen to this PC", IDC_SU_ACCEPT, 10, 100, 170, 12, WS_TABSTOP | WS_GROUP
-    PUSHBUTTON      "&Allow in Windows Firewall", IDC_SU_FIREWALL, 182, 99, 108, 14, WS_TABSTOP
-    LTEXT           "", IDC_SU_FW_STATUS, 22, 116, 268, 26
-    LTEXT           "", IDC_SU_THIS_PC, 22, 144, 268, 26
-    AUTOCHECKBOX    "&Start Glide when I sign in (opens without connecting)", IDC_SU_AUTOSTART, 10, 176, 280, 12, WS_TABSTOP | WS_GROUP
-    AUTOCHECKBOX    "&Install Glide Viewer on this PC", IDC_SU_INSTALL, 10, 192, 280, 12, WS_TABSTOP
-    LTEXT           "", IDC_SU_INSTALL_NOTE, 22, 205, 268, 18
-    PUSHBUTTON      "Set up control of this &PC...", IDC_SU_HOST, 10, 228, 136, 14, WS_TABSTOP
-    DEFPUSHBUTTON   "&Connect", IDOK, 184, 228, 52, 14, WS_TABSTOP | WS_GROUP
-    PUSHBUTTON      "Cancel", IDCANCEL, 240, 228, 50, 14, WS_TABSTOP
-END
-
-// Control this PC from a Mac (win/setup/host.rs).
-IDD_HOST_SETUP DIALOGEX 0, 0, 320, 242
-STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | DS_SETFOREGROUND | WS_POPUP | WS_CAPTION | WS_SYSMENU
-EXSTYLE WS_EX_APPWINDOW
-CAPTION "Glide Host - Control this PC from a Mac"
-FONT 9, "Segoe UI", 400, 0, 1
-BEGIN
-    GROUPBOX        "This PC", -1, 10, 6, 300, 66
-    LTEXT           "", 1701, 20, 18, 280, 27, SS_NOPREFIX
-    AUTOCHECKBOX    "Start Glide Host when I &sign in", 1702, 19, 50, 280, 13, WS_TABSTOP
-    GROUPBOX        "Windows Firewall", -1, 10, 78, 300, 66
-    LTEXT           "", 1703, 20, 90, 280, 29, SS_NOPREFIX
-    PUSHBUTTON      "&Check again", 1704, 133, 122, 70, 15, WS_TABSTOP
-    PUSHBUTTON      "&Repair firewall...", 1705, 208, 122, 92, 15, WS_TABSTOP | WS_DISABLED
-    GROUPBOX        "Pair a Mac", -1, 10, 150, 300, 62
-    LTEXT           "", 1706, 20, 162, 280, 25, SS_NOPREFIX
-    PUSHBUTTON      "&Pair New Mac...", 1707, 208, 190, 92, 15, WS_TABSTOP
-    DEFPUSHBUTTON   "Close", IDCANCEL, 244, 219, 66, 15, WS_TABSTOP
+    AUTOCHECKBOX    "&Allow this computer to be controlled", 1801, 10, 8, 310, 12, WS_TABSTOP | WS_GROUP
+    LTEXT           "", 1802, 22, 22, 298, 28, SS_NOPREFIX
+    GROUPBOX        "Paired devices", -1, 10, 54, 310, 112
+    LISTBOX         1803, 18, 66, 220, 62, LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER | WS_TABSTOP
+    PUSHBUTTON      "&Remove...", 1804, 244, 66, 68, 14, WS_TABSTOP
+    LTEXT           "", 1805, 18, 134, 220, 28, SS_NOPREFIX
+    PUSHBUTTON      "&Pair New Mac...", 1806, 244, 134, 68, 14, WS_TABSTOP
+    GROUPBOX        "Windows Firewall", -1, 10, 172, 310, 62
+    LTEXT           "", 1807, 18, 184, 294, 28, SS_NOPREFIX
+    PUSHBUTTON      "Check a&gain", 1808, 158, 214, 70, 14, WS_TABSTOP
+    PUSHBUTTON      "R&epair firewall...", 1809, 232, 214, 80, 14, WS_TABSTOP | WS_DISABLED
+    AUTOCHECKBOX    "&Open Glide when I sign in", 1810, 10, 242, 310, 12, WS_TABSTOP | WS_GROUP
+    LTEXT           "", 1811, 22, 256, 298, 18, SS_NOPREFIX
+    DEFPUSHBUTTON   "Close", IDCANCEL, 254, 279, 66, 15, WS_TABSTOP | WS_GROUP
 END
 
 // Connections (win/connections.rs): search, the saved Macs (report list view, grouped at runtime
 // when there is more than one group), actions on the right, a status line for the selection.
 // Connect is IDOK (Enter / double-click), Close is IDCANCEL (Esc). IDC_CN_VIEWONLY ("Connect
 // (view only)" for organization hosts) and IDC_CN_ORG (Sign in... / Sign out of the organization)
-// are hidden at runtime unless Glide is managed. Keep this file ASCII.
+// are hidden at runtime unless Glide is managed. As the Glide app's main window the title is
+// "Glide", IDC_CN_THIS (This computer...) shows and IDC_CN_ORG opens the organization's computers.
+// Keep this file ASCII.
 IDD_CONNS DIALOGEX 0, 0, 440, 260
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | DS_SETFOREGROUND | WS_POPUP | WS_CAPTION | WS_SYSMENU
 EXSTYLE WS_EX_APPWINDOW
@@ -193,7 +158,8 @@ BEGIN
     PUSHBUTTON      "D&uplicate", IDC_CN_DUPLICATE, 362, 130, 68, 14, WS_TABSTOP
     PUSHBUTTON      "&Remove", IDC_CN_REMOVE, 362, 154, 68, 14, WS_TABSTOP
     PUSHBUTTON      "U&npair", IDC_CN_UNPAIR, 362, 172, 68, 14, WS_TABSTOP
-    PUSHBUTTON      "Sign &in...", IDC_CN_ORG, 362, 204, 68, 14, WS_TABSTOP
+    PUSHBUTTON      "Sign &in...", IDC_CN_ORG, 362, 196, 68, 14, WS_TABSTOP
+    PUSHBUTTON      "T&his computer...", IDC_CN_THIS, 362, 216, 68, 14, WS_TABSTOP
     LTEXT           "", IDC_CN_STATUS, 10, 223, 344, 30, SS_NOPREFIX
     PUSHBUTTON      "Close", IDCANCEL, 362, 238, 68, 14, WS_TABSTOP | WS_GROUP
 END
@@ -240,9 +206,8 @@ BEGIN
     GROUPBOX        "Advanced", 1508, 108, 4, 304, 206
 
     // General
-    AUTOCHECKBOX    "&Start Glide when I sign in", 1600, 118, 20, 286, 12, WS_TABSTOP | WS_GROUP
-    AUTOCHECKBOX    "&Connect to the Mac right away when Glide starts at sign-in", 1601, 130, 34, 274, 12, WS_TABSTOP
-    LTEXT           "Off: Glide starts in the notification area and waits until you choose Connect.", 1602, 130, 48, 274, 18
+    AUTOCHECKBOX    "&Open Glide when I sign in (in the notification area)", 1600, 118, 20, 286, 12, WS_TABSTOP | WS_GROUP
+    LTEXT           "While this computer can be controlled (This computer, in the Glide window), Glide always starts at sign-in.", 1602, 130, 34, 274, 26
     AUTOCHECKBOX    "&Pin the connection bar (always show it at the top)", 1603, 118, 72, 286, 12, WS_TABSTOP
     AUTOCHECKBOX    "Show the s&tats overlay (Ctrl+Alt+Shift+H)", 1604, 118, 88, 286, 12, WS_TABSTOP
 

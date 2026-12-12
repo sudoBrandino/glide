@@ -2,7 +2,7 @@
 
 Glide was built for one direction: a Windows PC viewing a Mac. This document describes the
 reverse direction: a **Mac viewer** (`glide-viewer`, Swift, in `mac/`) controlling a **Windows
-host** (`glide-host.exe`, Rust, in `windows/`).
+host** (the host agent inside `Glide.exe`, Rust, in `windows/`).
 
 The wire protocol does not change. [`PROTOCOL.md`](PROTOCOL.md) defines its roles as *host* (the
 machine being controlled) and *viewer* (the machine in front of you). Those roles were written with
@@ -12,32 +12,36 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 
 ## Set up both directions
 
-1. On Windows, open **Glide Viewer → Set up control of this PC…** in the notification
-   area. If Glide Host is already running, you can use **Glide Host → Set up Glide Host…**.
-   Check the listening address and port. Select **Start Glide Host when I sign in** if
-   you want the PC to be available after login.
-2. Setup checks Windows Firewall automatically. If offered, choose **Repair firewall…**
-   and review the program and port before approving the Windows administrator prompt.
-   **Check again** refreshes the result. The host continues running as your usual user.
+1. On Windows, open **Glide** (Start menu) and click **This computer…** in its window, or
+   choose **This computer…** from the Glide icon in the notification area. Turn on **Allow
+   this computer to be controlled**. Glide starts its host agent, shows where it listens
+   (with this PC's Tailscale name first, if it has one), and starts Glide at sign-in for as
+   long as the switch is on. The switch is off on a new install.
+2. The page checks Windows Firewall. If it offers **Repair firewall…**, review the program
+   and port before approving the Windows administrator prompt. **Check again** refreshes
+   the result. Glide and its host agent keep running as your usual user.
 3. On the Mac, choose **Control a Windows PC…** in the Glide Host menu. Select the PC
    in Connections, either saved or discovered on Tailscale. **Test Connection** tries
    its TCP port without starting a session. A reply only establishes TCP reachability.
-4. For a new pairing, choose **Pair New Mac…** on the PC, then **Connect** on the Mac
-   within two minutes. Confirm only if both screens show the same six digits.
+4. For a new pairing, click **Pair New Mac…** on the PC (This computer, or **Pair a new
+   device…** in the tray menu), then **Connect** on the Mac within the countdown. Confirm only
+   if both screens show the same six digits. Paired Macs are listed on the same page, with
+   **Remove…**.
 
-The Windows host checks enabled inbound rules for its own executable and port.
-Repair can disable a local TCP block created by the Windows Firewall prompt and add
-a missing allow rule for that TCP port on Private and Domain networks. Public rules,
-UDP, custom blocks and organization policy are left alone. The check and the repair
-use the Windows Firewall API directly (no PowerShell); the repair is one administrator
-prompt for Glide Host itself, and `glide-host.exe --firewall-status` prints the same
-check from a terminal. Review those separately
-if a connection still fails. For managed installations, ask the administrator about
-firewall and sign-in changes. The sign-in option manages the current user's standard
-Glide Host Startup shortcut and leaves custom shortcuts alone.
+The firewall check looks at enabled inbound rules for `Glide.exe` and its port (TCP 7421, and
+7420 too when one of your saved computers uses reverse connect). Repair can disable a local TCP
+block created by the Windows Firewall prompt and add the **Glide** allow rule for that port on
+Private and Domain networks; it also removes Glide 0.7's rules for `glide-client.exe` and
+`glide-host.exe` in Glide's folder. Public rules, UDP, custom blocks and organization policy
+are left alone. The check and the repair use the Windows Firewall API directly (no
+PowerShell); the repair is one administrator prompt for Glide itself, and
+`Glide.exe --host-agent --firewall-status` prints the same check from a terminal. Review the
+rest separately if a connection still fails. An MSI installation already has the rule. For
+managed installations, ask the administrator about firewall and sign-in changes: the
+`AllowControl` policy can turn the switch on or off for you and grey it out.
 
-These settings are separate from the Windows viewer's connection to the Mac on TCP 7420.
-Each direction has its own pairing.
+These settings are separate from Glide's connection to the Mac on TCP 7420. Each direction
+has its own pairing.
 
 ## Status
 
@@ -62,10 +66,11 @@ other can't handle.
 
 - **Secure desktop:** UAC prompts and the lock screen can't be seen or controlled. Capturing them
   needs a service running as SYSTEM; the host logs and retries until the normal desktop returns.
-- **Elevated windows:** Windows blocks input to windows running as administrator. `glide-host.exe`
-  refuses to start elevated ("Run as administrator", or a scheduled task with "Run with highest
-  privileges"), because paired Macs could then control administrator windows: it shows a message
-  and exits. Pass `--allow-elevated` to accept that. With UAC turned off it starts as before.
+- **Elevated windows:** Windows blocks input to windows running as administrator. The host
+  agent refuses to start elevated (Glide started with "Run as administrator", or a scheduled
+  task with "Run with highest privileges"), because paired Macs could then control administrator
+  windows: it logs why and exits. `Glide.exe --host-agent --allow-elevated` accepts that. With
+  UAC turned off it starts as before.
 - **Primary display only**, and whole frames are encoded when the screen changes (no dirty-rect
   patches yet).
 - Cursor shapes are scaled to encoded pixels, as the Mac host does.
@@ -74,43 +79,59 @@ other can't handle.
   brightness" setting; HDR video and games are mapped into SDR (highlights brighter than SDR white
   get paler rather than shifting color). The stream itself is SDR.
 
-See [`windows/README.md`](../windows/README.md) for `glide-host.exe` flags, the tray menu and the
-console commands.
+See [`windows/README.md`](../windows/README.md) for the host agent's flags
+(`Glide.exe --host-agent …`), the tray menu and the console commands.
 
 ## Tailscale
 
-Both `glide-host.exe` and `glide-viewer` have built-in Tailscale support (zero hard dependency):
-`glide-host.exe` displays this PC's Tailscale MagicDNS name and IP first and supports
-`--tailscale-status`, `--tailscale-only`, and `--no-tailscale`, while `glide-viewer` lists
+Both the Windows host and `glide-viewer` have built-in Tailscale support (zero hard dependency):
+This computer shows this PC's Tailscale MagicDNS name and IP first, and
+`Glide.exe --host-agent` supports `--tailscale-status`, `--tailscale-only`, and
+`--no-tailscale`, while `glide-viewer` lists
 discovered Windows peers in the Connections window and supports `--tailscale` / `--no-tailscale`
 and connecting by short Tailscale hostname or MagicDNS name. See [`TAILSCALE.md`](TAILSCALE.md).
 
 ## Managed mode
 
 In an organization using Glide Cloud ([`ENTERPRISE.md`](ENTERPRISE.md)), Group Policy or Intune sets
-`CloudURL` and `EnrollmentToken` under `HKLM\SOFTWARE\Policies\Glide`. `glide-host.exe` then enrolls the PC,
+`CloudURL` and `EnrollmentToken` under `HKLM\SOFTWARE\Policies\Glide`. While **Allow this computer to be
+controlled** is on (the MSI's `HOSTAUTOSTART=1` turns it on for every user, the `AllowControl` policy can
+force it), Glide's host agent enrolls the PC,
 stays connected to the organization's hub over HTTPS (system proxy and certificate store, through WinHTTP)
 and accepts **relayed** sessions from signed-in users the organization's policies allow, without pairing
 and without an open inbound port:
 
-- With `approval: required` the PC asks "NAME (email) from your organization asks to see and control this
+- With `approval: required` Glide asks "NAME (email) from your organization asks to see and control this
   PC" (Decline is the default; it declines by itself after 50 s). Otherwise it accepts unless another
   session is running.
 - The viewer key the cloud grants is accepted for that one session only, and never added to the paired
   Macs.
 - The session's permissions apply here too: a view-only session can't send input, and clipboard and file
   data are refused in directions the session doesn't allow.
-- While a managed session runs, the tray says "NAME (email) is connected" and offers **End session**.
+- While a managed session runs, Glide's tray menu shows who is connected and offers **End the managed
+  session**.
 - The organization can turn LAN mode off (the host stops listening on 7421) and local pairing off (Pair New
   Mac… is disabled). `DisableLANMode` = 1 in the policy key turns LAN mode off locally.
 
-See [`windows/README.md`](../windows/README.md#managed-mode-glide-cloud) for the details.
+For every user of a PC, the MSI (`packaging/windows/wix/Glide.wxs`) and Group Policy set:
+
+| Setting | Effect |
+|---|---|
+| `ALLOWCONTROL=1` / `0` (MSI), or **Allow this computer to be controlled** (ADMX, `AllowControl` REG_DWORD under `SOFTWARE\Policies\Glide`) | Forces the switch on (1) or off (0) and greys it out. Off also stops a host agent started by hand. The machine value wins over the user value |
+| `HOSTAUTOSTART=1` (MSI) | The HKLM sign-in entry **Glide** (`Glide.exe --background`), and the switch starts on for every user who hasn't chosen yet |
+| `AUTOSTART=1` (MSI) | The same sign-in entry, and **Open Glide when I sign in** starts on for every user who hasn't chosen yet |
+| `REVERSECONNECT=1` (MSI) | Adds the **Glide (reverse connect)** firewall rule (TCP 7420) besides **Glide** (TCP 7421) |
+
+Without any of them the switch starts off, managed or not. See
+[`windows/README.md`](../windows/README.md#managed-mode-glide-cloud) for the details.
 
 ## Ports
 
-The Windows host listens on **TCP 7421** by default, not 7420. A PC that also runs the Windows
-viewer already listens on 7420 for a Mac host that dials in (§0), so the two programs would
-otherwise collide. The Mac viewer uses 7421 when a target has no port.
+The Windows host listens on **TCP 7421** by default, not 7420. With reverse connect on for a saved
+computer, Glide's viewer side listens on 7420 for a Mac host that dials in (§0), so the two
+would otherwise collide. The Mac viewer uses 7421 when a target has no port. The firewall
+rules are **Glide** (`Glide.exe`, TCP 7421) and, only while reverse connect is used, **Glide
+(reverse connect)** (`Glide.exe`, TCP 7420).
 
 ## Keyboard mapping
 
@@ -149,7 +170,7 @@ group with favorites first. Type in the search field to filter by name, address 
 | Remove | **Remove…**, Delete key, right-click | Asks first. Also forgets the pinned PC key, unless another saved connection uses the same address |
 | Unpair | **Unpair…**, right-click | Asks first. Forgets the pinned PC key; the next connection pairs again with a 6-digit code |
 
-These follow the same rules as the Windows viewer's Connections window. An address that doesn't
+These follow the same rules as the computer list in the Windows Glide window. An address that doesn't
 parse, or a connection whose `platform` this viewer doesn't know, is listed but can't be opened.
 
 **Disconnect** (⌃⌥⇧Q, Connection → Disconnect, or closing the session window) ends the session
@@ -233,6 +254,6 @@ Accessibility permission, and in full screen.
 `platform` names the host's OS (`"windows"` or `"mac"`); the viewer uses it to choose the default
 port (7421 for Windows, 7420 for a Mac). Connections added in the Connections window are
 `"windows"`; editing one keeps its platform. Older files without `startFullScreen` read as off. `address` is `HOST[:PORT]` in one string. The
-fields match the saved connections in the Windows viewer's `config.json` (`id`, `name`,
+fields match the saved computers in Windows Glide's `config.json` (`id`, `name`,
 `platform`, `address`, `group`, `favorite`, `last_connected`), so both connection lists behave
 the same way.

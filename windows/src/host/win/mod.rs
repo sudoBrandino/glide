@@ -1,23 +1,22 @@
 //! Windows-only host pipeline: DXGI Desktop Duplication of the primary output (`capture`), HDR
 //! desktops tone-mapped to SDR on the GPU (`tonemap`), GPU scaling + BGRA→NV12 with the D3D11
 //! video processor (`convert`), a Media Foundation H.264/HEVC
-//! encoder MFT (`encoder`), SendInput (`inject`), cursor polling (`cursor`), the pairing dialog
-//! (`confirm`), the notification-area icon (`tray`) and the per-session loop (`session`).
+//! encoder MFT (`encoder`), SendInput (`inject`), cursor polling (`cursor`), the link to the Glide
+//! app that shows its prompts and status (`agent_link`) and the per-session loop (`session`).
 //!
-//! Limits of a normal user process (see windows/README.md, glide-host.exe): the secure desktop (UAC
+//! Limits of a normal user process (see docs/WINDOWS_HOST.md): the secure desktop (UAC
 //! prompts, the lock and sign-in screens) can be neither captured nor injected into. While it is
 //! up, capture fails with access errors and SendInput is ignored; the host logs this and keeps
 //! retrying, and the stream resumes when the normal desktop returns.
 
+pub mod agent_link;
 pub mod capture;
-pub mod confirm;
 pub mod convert;
 pub mod cursor;
 pub mod encoder;
 pub mod inject;
 pub mod session;
 pub mod tonemap;
-pub mod tray;
 
 /// Per-monitor DPI awareness (v2), so every coordinate and size is in physical pixels.
 pub fn set_dpi_awareness() {

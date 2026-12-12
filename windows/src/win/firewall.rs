@@ -1,5 +1,5 @@
-//! Windows Firewall through the `INetFwPolicy2` COM API: the setup windows' read-only checks
-//! (unelevated) and their repairs, which run this same exe elevated (`--repair-firewall`, one UAC
+//! Windows Firewall through the `INetFwPolicy2` COM API: This computer's read-only check
+//! (unelevated) and the repairs, which run this same exe elevated (`--repair-firewall`, one UAC
 //! prompt naming Glide) and wait for its exit code. No PowerShell. The decisions are in
 //! `crate::firewall`; this module only reads and writes rules.
 //!
@@ -24,6 +24,8 @@ use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_DISPATCH};
 /// half of Repair. glide-host: `--repair-firewall --port N`; glide-client: `--repair-firewall
 /// --program PATH`.
 pub const REPAIR_FLAG: &str = "--repair-firewall";
+/// Glide.exe: also allow reverse connect's port (`--repair-firewall --port 7421 --reverse-port 7420`).
+pub const REVERSE_PORT_FLAG: &str = "--reverse-port";
 
 /// The elevated repair's exit codes.
 pub const EXIT_OK: i32 = 0;
@@ -132,8 +134,17 @@ fn read_rule(r: &INetFwRule) -> Rule {
 
 /// Reads the firewall. `exe`: only rules naming this program, or named `name`, are kept.
 fn snapshot(exe: &Path, name: &str) -> Result<Snapshot, String> {
+    snapshot_with(exe, name, &[])
+}
+
+/// `snapshot` that also keeps the rules for the programs in `also`.
+fn snapshot_with(exe: &Path, name: &str, also: &[std::path::PathBuf]) -> Result<Snapshot, String> {
     let exe = exe.to_string_lossy();
-    let keep = |r: &Rule| logic::norm_path(&r.app) == logic::norm_path(&exe) || r.name.eq_ignore_ascii_case(name);
+    let also: Vec<String> = also.iter().map(|p| logic::norm_path(&p.to_string_lossy())).collect();
+    let keep = |r: &Rule| {
+        let app = logic::norm_path(&r.app);
+        app == logic::norm_path(&exe) || r.name.eq_ignore_ascii_case(name) || also.contains(&app)
+    };
     unsafe {
         let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("Windows Firewall: {e}"))?;
         let list = policy.Rules().map_err(|e| format!("Windows Firewall rules: {e}"))?;
@@ -185,6 +196,74 @@ pub fn viewer_check(exe: &Path, port: u16) -> Result<FirewallStatus, String> {
     let _com = Com::init();
     let s = snapshot(exe, logic::VIEWER_RULE)?;
     Ok(logic::viewer_check(&s.rules, &exe.to_string_lossy(), port, s.public))
+}
+
+/// The old programs' paths next to `exe` (Glide.exe).
+fn old_programs(exe: &Path) -> Vec<std::path::PathBuf> {
+    exe.parent().map(|d| logic::OLD_EXES.iter().map(|n| d.join(n)).collect()).unwrap_or_default()
+}
+
+/// Glide.exe's read-only check (This computer window): the host agent's `port`, `reverse` (the
+/// viewer's listen port) while reverse connect is on, and the old programs' rules.
+pub fn app_check(exe: &Path, port: u16, reverse: Option<u16>) -> Result<logic::AppCheck, String> {
+    let _com = Com::init();
+    let s = snapshot_with(exe, logic::APP_RULE, &old_programs(exe))?;
+    let path = exe.to_string_lossy();
+    Ok(logic::AppCheck {
+        host: logic::host_check(&s.rules, &path, port, s.public, s.blocks_all),
+        reverse: reverse.map(|r| logic::host_check(&s.rules, &path, r, s.public, s.blocks_all)),
+        old: logic::old_rules(&s.rules, &path).len(),
+    })
+}
+
+/// Glide.exe's elevated repair: removes the old programs' rules in its folder, then makes the
+/// narrow changes of `firewall::host_repair` for `port` (rule "Glide") and, when given, `reverse`
+/// (rule "Glide (reverse connect)").
+fn app_repair(exe: &Path, port: u16, reverse: Option<u16>) -> i32 {
+    let _com = Com::init();
+    let s = match snapshot_with(exe, logic::APP_RULE, &old_programs(exe)) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::viewer_log!("firewall repair: {e}");
+            return EXIT_FAILED;
+        }
+    };
+    let path = exe.to_string_lossy();
+    let mut code = EXIT_OK;
+    unsafe {
+        let Ok(list) = s.policy.Rules() else { return EXIT_FAILED };
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+        for (n, i) in logic::old_rules(&s.rules, &path).into_iter().enumerate() {
+            // INetFwRules removes by name, and names repeat: give the rule a unique one first.
+            let unique = BSTR::from(format!("Glide removal {}-{stamp}-{n}", std::process::id()));
+            if let Err(e) = s.com[i].SetName(&unique).and_then(|_| list.Remove(&unique)) {
+                crate::viewer_log!("firewall repair: can't remove “{}”: {e}", s.rules[i].name);
+                code = EXIT_FAILED;
+            }
+        }
+        if s.blocks_all {
+            return EXIT_REFUSED;
+        }
+        for (p, name) in std::iter::once((port, logic::APP_RULE)).chain(reverse.map(|r| (r, logic::REVERSE_RULE))) {
+            let HostRepair::Apply { add_allow, disable } = logic::host_repair(&s.rules, &path, p) else {
+                code = EXIT_REFUSED;
+                continue;
+            };
+            for i in disable {
+                if let Err(e) = s.com[i].SetEnabled(VARIANT_FALSE) {
+                    crate::viewer_log!("firewall repair: can't disable “{}”: {e}", s.rules[i].name);
+                    code = EXIT_FAILED;
+                }
+            }
+            if add_allow {
+                if let Err(e) = new_allow_rule(name, exe, Some(p)).and_then(|r| list.Add(&r)) {
+                    crate::viewer_log!("firewall repair: can't add the {name} rule: {e}");
+                    code = EXIT_FAILED;
+                }
+            }
+        }
+    }
+    code
 }
 
 fn new_allow_rule(name: &str, exe: &Path, port: Option<u16>) -> windows::core::Result<INetFwRule> {
@@ -272,25 +351,37 @@ fn viewer_repair(exe: &Path) -> i32 {
 /// `--repair-firewall …` (both exes, elevated by `elevate`). Returns the exit code.
 pub fn repair_main(args: &[String]) -> i32 {
     let mut it = args.iter();
-    let (mut port, mut program) = (None, None);
+    let (mut port, mut reverse, mut program) = (None, None, None);
     while let Some(a) = it.next() {
         match a.as_str() {
             REPAIR_FLAG => {}
             "--port" => port = it.next().and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0),
+            REVERSE_PORT_FLAG => reverse = Some(it.next().and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0)),
             "--program" => program = it.next().cloned(),
             _ => return EXIT_USAGE,
         }
     }
     let Ok(me) = std::env::current_exe() else { return EXIT_FAILED };
-    // No console: what goes wrong is logged where the setup window's own messages go.
-    let log = if port.is_some() { "host.log" } else { "viewer.log" };
+    // No console: what goes wrong is logged next to the calling program's own log.
+    let is_app = me.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Glide.exe"));
+    let log = if is_app {
+        "app.log"
+    } else if port.is_some() {
+        "host.log"
+    } else {
+        "viewer.log"
+    };
     crate::viewer_log::start_as(log, &format!("{} {}: Windows Firewall repair (administrator)", me.file_name().unwrap_or_default().to_string_lossy(), env!("CARGO_PKG_VERSION")));
-    match (port, program) {
-        // glide-host: its own exe.
-        (Some(p), None) => host_repair(&me, p),
+    match (port, reverse, program) {
+        // A reverse port that isn't one.
+        (_, Some(None), _) => EXIT_USAGE,
+        // Glide.exe (This computer): the host agent's port, reverse connect's, the old rules.
+        (Some(p), r, None) if is_app => app_repair(&me, p, r.flatten()),
+        // glide-host (a build without Glide.exe): its own exe.
+        (Some(p), None, None) => host_repair(&me, p),
         // glide-client: the viewer at the path the setup window names (the installed copy when
         // Install is ticked): only ever a glide-client.exe, by absolute path.
-        (None, Some(prog)) => {
+        (None, None, Some(prog)) => {
             let path = Path::new(&prog);
             let viewer = path.is_absolute() && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("glide-client.exe"));
             if viewer {

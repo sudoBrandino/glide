@@ -1,0 +1,42 @@
+//! `Glide.exe`'s `main`: picks the role (`app_args::role`) and runs it.
+
+use crate::app_args::{self, Role};
+use std::process::ExitCode;
+
+pub fn main(argv: Vec<String>) -> ExitCode {
+    let role = app_args::role(&argv);
+    #[cfg(windows)]
+    {
+        // The elevated firewall step (one UAC prompt), before anything else.
+        if let Ok(Role::RepairFirewall(a)) = &role {
+            return ExitCode::from(crate::win::firewall::repair_main(a) as u8);
+        }
+        // Started from a terminal: print there (no console window of our own, ever).
+        crate::win::console::attach_parent();
+    }
+    match role {
+        Err(e) => {
+            eprintln!("Glide: {e}\n\n{}", app_args::USAGE);
+            ExitCode::from(2)
+        }
+        Ok(Role::Help) => {
+            println!("{}", app_args::USAGE);
+            ExitCode::SUCCESS
+        }
+        Ok(Role::Version) => {
+            println!("{}", crate::version::banner());
+            ExitCode::SUCCESS
+        }
+        Ok(Role::Session(a) | Role::Viewer(a)) => crate::viewer_main::main(a),
+        Ok(Role::HostAgent(a)) => crate::host_main::main(a),
+        #[cfg(windows)]
+        Ok(Role::App(l)) => crate::win::glide_app::main(l),
+        #[cfg(not(windows))]
+        Ok(Role::App(_) | Role::RepairFirewall(_)) => {
+            eprintln!("Glide: the app is only available on Windows (try --viewer --bench, or --host-agent --test-mode)");
+            ExitCode::from(1)
+        }
+        #[cfg(windows)]
+        Ok(Role::RepairFirewall(_)) => unreachable!("handled above"),
+    }
+}

@@ -77,6 +77,9 @@ pub struct Options {
     pub pick_connection: bool,
     /// The Mac's saved name or address, for the paused status line (`signin::connect_label`).
     pub connect_label: String,
+    /// `--session ID`: a session window of the Glide app (no tray icon of its own; Connections…
+    /// and This computer… open the app, see `session_link`). None = `--viewer` (glide-client.exe).
+    pub session: Option<String>,
 }
 
 /// How the viewer reaches the host. The session thread retries forever.
@@ -117,6 +120,8 @@ const WM_APP_CONNECT: u32 = WM_APP + 9;
 const WM_APP_CONFIG_WARNING: u32 = WM_APP + 10;
 /// Opened by hand without a target: show Connections (`Options::pick_connection`).
 const WM_APP_PICK: u32 = WM_APP + 11;
+/// The app asks for this session window (Connect on its computer, `session_link`).
+const WM_APP_FOCUS: u32 = WM_APP + 12;
 const TITLE_TIMER: usize = 1;
 const EXIT_TIMER: usize = 2;
 const VIEW_TIMER: usize = 3;
@@ -2886,14 +2891,35 @@ fn forget_host(hwnd: HWND) {
 /// "Set up…" (Glide menu / tray). While it is open, and for `INBOUND_PAIRING_WINDOW` after, a Mac
 /// that connects to this PC may start pairing (its setup window is the usual next step).
 fn set_up(hwnd: HWND) {
-    allow_inbound_pairing(false);
-    super::setup::from_menu(hwnd);
-    allow_inbound_pairing(false);
+    open_app(hwnd, false);
 }
+
+/// The Glide app's main window (Set up… / Connections… in a session) or This computer.
+fn open_app(hwnd: HWND, this_computer: bool) {
+    if let Err(e) = super::session_link::open_app(this_computer) {
+        let t: Vec<u16> = format!("Glide couldn't open its main window.\n\n{e}").encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            MessageBoxW(Some(hwnd), windows::core::PCWSTR(t.as_ptr()), w!("Glide"), MB_OK | MB_ICONWARNING);
+        }
+    }
+}
+
+/// This window is the Glide app's session for a saved computer (not the organization's list,
+/// which picks in its own Connections window).
+fn app_session() -> bool {
+    SESSION.get().is_some_and(|s| s.as_deref().is_some_and(|id| id != crate::viewer_main::ORG_SESSION))
+}
+
+/// `Options::session`, for the menu handlers.
+static SESSION: OnceLock<Option<String>> = OnceLock::new();
 
 /// "Connections…" (Glide menu / tray). Like Set up…: adding a Mac there is usually followed by
 /// pairing from the Mac, so this PC accepts inbound pairing while it is open and for a while after.
 fn manage_connections(hwnd: HWND) {
+    if app_session() {
+        open_app(hwnd, false);
+        return;
+    }
     allow_inbound_pairing(false);
     super::connections::manage(hwnd);
     allow_inbound_pairing(false);
@@ -3127,7 +3153,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = DestroyWindow(hwnd);
                 }
                 Some(tray::MenuCmd::SetUp) => set_up(hwnd),
-                Some(tray::MenuCmd::HostSetup) => super::setup::host::from_viewer(hwnd),
+                Some(tray::MenuCmd::HostSetup) => open_app(hwnd, true),
                 Some(tray::MenuCmd::AllowPairing) => allow_inbound_pairing(true),
                 Some(tray::MenuCmd::Connections) => manage_connections(hwnd),
                 Some(tray::MenuCmd::OrgSignIn) => super::managed::sign_in(hwnd),
@@ -3344,6 +3370,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             apply_cursor_if_inside(hwnd);
             update_title(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_FOCUS => {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
             LRESULT(0)
         }
         WM_APP_PICK => {
@@ -4420,6 +4453,8 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     let opts_bar_pinned = opts.store.config.bar_pinned;
     let opts_clipboard = opts.clipboard;
     let opts_pick = opts.pick_connection;
+    let session = opts.session.clone();
+    let _ = SESSION.set(session.clone());
     let restore = {
         let ms = placement::monitors();
         config::choose_placement(&opts.store.config, &ms, placement::cursor_monitor_index(&ms))
@@ -4631,7 +4666,10 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             SetTimer(Some(hwnd), TEST_ACTION_TIMER, ms, None);
         }
     }
-    if std::env::var("GLIDE_NO_TRAY").as_deref() != Ok("1") {
+    // A session window of the app has no icon of its own: the app's is the one.
+    if let Some(id) = &session {
+        super::session_link::start(id.clone(), hwnd_raw, WM_APP_FOCUS);
+    } else if std::env::var("GLIDE_NO_TRAY").as_deref() != Ok("1") {
         let t = tray::Tray::new(hwnd, WM_APP_TRAY);
         t.add();
         STATE.with(|s| s.borrow_mut().tray = Some(t));

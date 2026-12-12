@@ -438,6 +438,7 @@ jobs:
           signing-account-name: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.AZURE_SIGNING_ACCOUNT || '' }}
           certificate-profile-name: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.AZURE_CERT_PROFILE || '' }}
           files: |
+            ${{ github.workspace }}\out\windows\Glide.exe
             ${{ github.workspace }}\out\windows\glide-client.exe
             ${{ github.workspace }}\out\windows\glide-host.exe
           file-digest: SHA256

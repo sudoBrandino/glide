@@ -134,6 +134,11 @@ pub struct Config {
     pub active_connection: Option<String>,
     /// Prefer Tailscale peer addresses when connecting (docs/TAILSCALE.md; default on).
     pub prefer_tailscale: bool,
+    /// Windows: start the Glide app (tray icon) at sign-in even while "Allow this computer to be
+    /// controlled" is off. None = not chosen yet (the first app run decides from the old Glide
+    /// Viewer sign-in entry, see `app_migrate`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_at_signin: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -170,6 +175,7 @@ impl Default for Config {
             connections: Vec::new(),
             active_connection: None,
             prefer_tailscale: true,
+            open_at_signin: None,
             extra: Map::new(),
         }
     }

@@ -119,9 +119,17 @@ impl Draft {
         }
     }
     /// A new, empty draft (accepts incoming by default, like the Set up dialog).
+    /// A new computer: reverse connect (the Mac connects to this PC) starts off; existing ones
+    /// keep theirs.
     pub fn new_default() -> Draft {
-        Draft { accept_incoming: true, ..Default::default() }
+        Draft { accept_incoming: false, ..Default::default() }
     }
+}
+
+/// Some saved computer needs this PC to listen for its Mac (reverse connect on, or no address):
+/// the firewall must let the viewer's port in.
+pub fn uses_reverse_connect(c: &Config) -> bool {
+    c.connections.iter().any(|s| s.is_supported() && (s.accept_incoming || s.address.trim().is_empty()))
 }
 
 /// A field the edit form should point at when `validate` fails.
@@ -573,6 +581,20 @@ mod tests {
 
     fn pin(c: &mut Config, target: &str, name: &str) {
         c.pinned_hosts.insert(target.into(), PinnedHost { key: KEY.into(), name: name.into(), paired: "2026-01-01T00:00:00Z".into() });
+    }
+
+    #[test]
+    fn reverse_connect_is_off_for_new_computers() {
+        assert!(!Draft::new_default().accept_incoming);
+        let mut c = Config::default();
+        assert!(!uses_reverse_connect(&c));
+        add(&mut c, &Draft { name: "A".into(), address: "mac.local".into(), ..Draft::new_default() }).unwrap();
+        assert!(!uses_reverse_connect(&c));
+        add(&mut c, &draft("B", "mac2.local")).unwrap();
+        assert!(uses_reverse_connect(&c));
+        let mut l = Config::default();
+        add(&mut l, &Draft { name: "Waits".into(), ..Draft::new_default() }).unwrap();
+        assert!(uses_reverse_connect(&l));
     }
 
     #[test]

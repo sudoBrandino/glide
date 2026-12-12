@@ -14,8 +14,8 @@ are native:
   swap chain, raw keyboard and mouse capture, and the host cursor shown as the native Windows
   cursor.
 
-**New (preview):** the reverse direction, a Mac controlling a Windows PC, with `glide-host.exe`
-on the PC and `glide-viewer` on the Mac. See [`docs/WINDOWS_HOST.md`](docs/WINDOWS_HOST.md).
+**New (preview):** the reverse direction, a Mac controlling a Windows PC: turn on **Allow this
+computer to be controlled** in Glide on the PC and use `glide-viewer` on the Mac. See [`docs/WINDOWS_HOST.md`](docs/WINDOWS_HOST.md).
 
 ## Why
 
@@ -92,7 +92,7 @@ See the feature table below and [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is
 ## Architecture
 
 ```
- Mac host (glide-host, Swift)                                Windows viewer (glide-client.exe, Rust)
+ Mac host (glide-host, Swift)                                Windows viewer (Glide.exe, Rust)
  ───────────────────────────────                              ──────────────────────────────────────
  ScreenCaptureKit ─┬─ 420v stream ─► TileDiff ─► VT HEVC 4:2:0 ─┐      ┌─► MF decoder #1 (base) ──┐
    (display)       │   (pixel diff → dirty rects, 16-px aligned)│      │                           ▼
@@ -207,8 +207,10 @@ A block-code test pattern measures true glass-to-glass latency. See
 
 To install a prebuilt release instead of building from source, download it from the
 [Releases page](https://github.com/sudoBrandino/glide/releases): on the Mac, open the `.dmg`, drag
-Glide Host to Applications and open it; on the PC, run `glide-client.exe`. Each has a setup window
-for the permissions, the connection and pairing; no Terminal needed. Terminal installers exist too:
+Glide Host to Applications and open it; on the PC, run `Glide.exe` from
+`Glide-<version>-windows-x64.zip` (or the MSI). The Mac app has a setup window for the permissions,
+the connection and pairing; on the PC, add the Mac in Glide's computer list and click Connect. No
+Terminal needed. Terminal installers exist too:
 
 ```sh
 # Mac (Terminal); or: brew install --cask sudobrandino/glide/glide-host && glide-setup
@@ -222,9 +224,9 @@ irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex
 
 [`docs/INSTALL.md`](docs/INSTALL.md) has the details, and the same steps by hand.
 
-To [control the PC from the Mac](docs/WINDOWS_HOST.md#set-up-both-directions), choose
-**Set up control of this PC…** in the Windows viewer’s tray menu and **Control a Windows PC…**
-in the Mac host’s menu bar. Pair each direction separately.
+To [control the PC from the Mac](docs/WINDOWS_HOST.md#set-up-both-directions), turn on **Allow
+this computer to be controlled** in Glide’s **This computer** on the PC (off by default) and choose
+**Control a Windows PC…** in the Mac host’s menu bar. Pair each direction separately.
 
 ### Requirements
 
@@ -330,26 +332,29 @@ Stop the LaunchAgent before you run a host from the shell (see Troubleshooting).
 
 To get the exe, either:
 
-- download it from the `glide-client-windows-x64` artifact of a green
+- download it from the `glide-windows-x64` artifact of a green
   [CI run](https://github.com/sudoBrandino/glide/actions/workflows/ci.yml), or
 - cross-build it on the Mac:
 
 ```sh
 cd windows
 cargo test                                                 # platform-independent tests incl. vectors
-cargo build --release --target x86_64-pc-windows-gnu       # → target/x86_64-pc-windows-gnu/release/glide-client.exe
+cargo build --release --target x86_64-pc-windows-gnu       # → target/x86_64-pc-windows-gnu/release/Glide.exe
 ```
 
 The exe is self-contained: it uses static CRT and needs only system DLLs. Run it in the
 interactive desktop session:
 
 ```bat
-glide-client.exe 192.168.1.50         :: dial the host, and listen on 7420 so it can dial in too
-glide-client.exe 192.168.1.50 --no-listen   :: dial only
-glide-client.exe --listen 7420        :: only wait for the host (glide-host --connect PC:7420)
-glide-client.exe                      :: use the config file (the setup window opens the first time)
-glide-client.exe --connection "Studio Mac"  :: use a saved connection (and make it the default)
+Glide.exe                                     :: the app: your computers, Connect opens a session window
+Glide.exe --viewer 192.168.1.50               :: dial the host directly (0.7's glide-client.exe command line)
+Glide.exe --viewer 192.168.1.50 --no-listen   :: dial only
+Glide.exe --viewer --listen 7420              :: only wait for the host (glide-host --connect PC:7420)
+Glide.exe --viewer --connection "Studio Mac"  :: use a saved connection (and make it the default)
 ```
+
+`glide-client.exe` and `glide-host.exe` still ship for one release; they start `Glide.exe`
+(`glide-client.exe ARGS` = `Glide.exe --viewer ARGS`), so 0.7 shortcuts and scripts keep working.
 
 - **F11** or **Alt+Enter** toggles borderless fullscreen.
 - `--mode fast|sharp|hybrid` picks the mode. The default is `hybrid` when the GPU decodes HEVC
@@ -453,9 +458,9 @@ at the same time, so one direction that the network allows is enough:
 | Side | Listens | Dials | Turn listening off |
 |---|---|---|---|
 | **Host** | On :7420 | The PC, once it knows its address: `glide-host --connect PC[:PORT]`, `connect` in `host.json`, or the setup window | `"listen": false` in `host.json` (only with a PC address) |
-| **Viewer** | On :7420 (`listen_port`), unless turned off | The Mac, once it knows its address: `glide-client.exe MAC[:PORT]`, `host` in `config.json`, or the setup window | `--no-listen`, or `"accept_incoming": false` |
+| **Viewer** | On :7420 (`listen_port`) for a computer with reverse connect on ("Let the Mac send its screen to this PC"; off for computers you add) | The Mac, once it knows its address: a saved computer in Glide, or `Glide.exe --viewer MAC[:PORT]` | Turn reverse connect off in Edit, `--no-listen`, or `"accept_incoming": false` |
 
-The viewer with no Mac address (`glide-client.exe --listen [PORT]`, or no `host` in its config)
+The viewer with no Mac address (`Glide.exe --viewer --listen [PORT]`)
 only listens. Dialers retry every 2 s while disconnected, a listening viewer accepts again after
 every disconnect, and there is one session at a time.
 
@@ -464,9 +469,9 @@ The firewall lets the Mac reach the PC (192.168.1.60) but blocks the other direc
 
 - The host has `connect` set to `192.168.1.60:7420` (the setup window's PC address), and
   `"listen": false` so nothing listens on the Mac.
-- The viewer listens on 7420: `--listen 7420`, or the Mac's address with "Let the Mac connect to
-  this PC" on (its dialing just fails).
-- A Windows Firewall rule on the PC admits only 192.168.1.50 to `glide-client.exe` at a fixed path.
+- The viewer listens on 7420: `--listen 7420`, or the Mac saved with "Let the Mac send its screen
+  to this PC" on (its dialing just fails).
+- A Windows Firewall rule on the PC admits only 192.168.1.50 to `Glide.exe` at a fixed path.
 
 Nothing listens on the Mac, and the PC accepts the connection only from the Mac.
 
@@ -494,7 +499,7 @@ Security v2 ([`docs/PROTOCOL.md`](docs/PROTOCOL.md) §1–2):
 
 Without a screen on the Mac: `glide-host --pair` (non-interactive) then, once the PC shows the
 code, `glide-host --pair-code NNNNNN` — the host checks the typed code itself.
-To unpair: viewer tray → *Forget host (unpair)…*; Mac menu → *Paired Viewers ▸ name ▸ Remove…*
+To unpair: **Unpair…** in Glide's computer list on the PC; Mac menu → *Paired Viewers ▸ name ▸ Remove…*
 (or `glide-host --unpair NAME`).
 
 Keep Glide on a trusted LAN and prefer the host-dials setup with a firewall rule that admits only
@@ -545,7 +550,7 @@ the Mac.
 - **Viewer says the host "is probably still running Glide v1"** (or a v1 viewer says
   "unsupported protocol version 2"): update the other side.
 - **No hybrid or sharp mode.** The viewer advertises HEVC 4:4:4 only if its embedded 4:4:4 test
-  clip decodes on the GPU at startup. Run `glide-client.exe --probe` to see why it doesn't.
+  clip decodes on the GPU at startup. Run `Glide.exe --viewer --probe` to see why it doesn't.
 
 ## Development
 

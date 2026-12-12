@@ -42,8 +42,6 @@ const PAGE_SPAN: i32 = 20;
 
 // General
 const IDC_AUTOSTART: i32 = 1600;
-const IDC_CONNECT_AT_SIGNIN: i32 = 1601;
-const IDC_SIGNIN_NOTE: i32 = 1602;
 const IDC_BAR_PINNED: i32 = 1603;
 const IDC_HUD: i32 = 1604;
 // Picture
@@ -309,7 +307,6 @@ unsafe fn load(h: HWND, ctx: &Ctx, d: &Draft) {
     *ctx.draft.borrow_mut() = d.clone();
     let v = &d.values;
     check(h, IDC_AUTOSTART, v.autostart);
-    check(h, IDC_CONNECT_AT_SIGNIN, v.connect_at_signin);
     check(h, IDC_BAR_PINNED, v.bar_pinned);
     check(h, IDC_HUD, v.hud);
     send(item(h, IDC_MODE), CB_SETCURSEL, mode_index(v.mode), 0);
@@ -337,7 +334,6 @@ unsafe fn read(h: HWND, ctx: &Ctx) -> Draft {
     let mut d = ctx.draft.borrow().clone();
     let v = &mut d.values;
     v.autostart = checked(h, IDC_AUTOSTART);
-    v.connect_at_signin = checked(h, IDC_CONNECT_AT_SIGNIN);
     v.bar_pinned = checked(h, IDC_BAR_PINNED);
     v.hud = checked(h, IDC_HUD);
     let sel = send(item(h, IDC_MODE), CB_GETCURSEL, 0, 0);
@@ -370,8 +366,6 @@ unsafe fn sync(h: HWND, ctx: &Ctx) {
     }
     let d = read(h, ctx);
     let v = &d.values;
-    enable(h, IDC_CONNECT_AT_SIGNIN, v.autostart);
-    enable(h, IDC_SIGNIN_NOTE, v.autostart);
     // The MSI's Autostart feature manages sign-in start itself; otherwise it's the user's choice.
     enable(h, IDC_AUTOSTART, super::setup::autostart_user_managed());
     set_text(h, IDC_MODE_HELP, &logic::mode_help(v.mode, ctx.has444));

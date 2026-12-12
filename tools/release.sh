@@ -8,11 +8,12 @@
 #                                    after notarizing, so the DMG holds the stapled app)
 #   tools/release.sh pkg             Glide-{Host,Viewer}-<ver>-macos-<arch>.pkg from the zips:
 #                                    installers for MDM (macOS only; after notarizing the zips)
-#   tools/release.sh viewer          Glide-Viewer-<ver>-windows-x64.zip  (macOS or Linux, MinGW-w64):
+#   tools/release.sh viewer          Glide-<ver>-windows-x64.zip  (macOS or Linux, MinGW-w64):
 #                                    viewer-build, then viewer-zip
-#   tools/release.sh viewer-build    cargo test + cross-build; glide-client.exe and glide-host.exe
-#                                    into <out>/windows/ (the release workflow signs them there)
-#   tools/release.sh viewer-zip      the viewer zip from <out>/windows/ (needs zip or 7z)
+#   tools/release.sh viewer-build    cargo test + cross-build; Glide.exe and the forwarders
+#                                    glide-client.exe and glide-host.exe into <out>/windows/ (the
+#                                    release workflow signs them there)
+#   tools/release.sh viewer-zip      the Windows zip from <out>/windows/ (needs zip or 7z)
 #   tools/release.sh notes           RELEASE_NOTES.md from CHANGELOG.md
 #   tools/release.sh sums            SHA256SUMS over the zips, DMGs, pkgs and MSI in the output folder
 #   tools/release.sh cask            glide-host.rb, the Homebrew cask, from SHA256SUMS
@@ -43,7 +44,9 @@ VERSION="$("$ROOT/tools/version.sh")"
 OUT="${GLIDE_RELEASE_OUT:-$ROOT/dist/release/$VERSION}"
 DEFAULT_BUNDLE_ID="dev.brandino.glide.host"
 DEFAULT_VIEWER_BUNDLE_ID="dev.brandino.glide.viewer"
-VIEWER_ZIP="Glide-Viewer-$VERSION-windows-x64.zip"
+VIEWER_ZIP="Glide-$VERSION-windows-x64.zip"
+# Glide.exe is the app; glide-client.exe and glide-host.exe only start it (0.7 shortcuts, scripts).
+WINDOWS_EXES=(Glide.exe glide-client.exe glide-host.exe)
 TARGET="x86_64-pc-windows-gnu"
 
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
@@ -332,7 +335,7 @@ cmd_viewer_build() {
   say "viewer: cross-build $TARGET"
   (cd "$ROOT/windows" && cargo build --locked --release --target "$TARGET")
   local exe=""
-  for exe in glide-client.exe glide-host.exe; do
+  for exe in "${WINDOWS_EXES[@]}"; do
     [[ -f "$ROOT/windows/target/$TARGET/release/$exe" ]] || die "build produced no $exe"
     # Static CRT (+crt-static in windows/.cargo/config.toml): no MinGW runtime DLLs allowed.
     if command -v x86_64-w64-mingw32-objdump >/dev/null; then
@@ -342,50 +345,43 @@ cmd_viewer_build() {
     fi
     cp "$ROOT/windows/target/$TARGET/release/$exe" "$OUT/windows/$exe"
   done
-  echo "wrote $OUT/windows/glide-client.exe, glide-host.exe"
+  echo "wrote $OUT/windows/${WINDOWS_EXES[*]}"
 }
 
-# The viewer zip, from the exes in <out>/windows/ (signed by then in the release workflow).
+# The Windows zip, from the exes in <out>/windows/ (signed by then in the release workflow).
 cmd_viewer_zip() {
   local exe=""
-  for exe in glide-client.exe glide-host.exe; do
-    [[ -f "$OUT/windows/$exe" ]] || die "no $OUT/windows/$exe (run: tools/release.sh viewer-build)"
-  done
   local stage; stage="$(mktemp -d)"
-  cp "$OUT/windows/glide-client.exe" "$stage/glide-client.exe"
-  # The Windows host (a Mac controls this PC, docs/WINDOWS_HOST.md), in the same zip.
-  cp "$OUT/windows/glide-host.exe" "$stage/glide-host.exe"
+  for exe in "${WINDOWS_EXES[@]}"; do
+    [[ -f "$OUT/windows/$exe" ]] || die "no $OUT/windows/$exe (run: tools/release.sh viewer-build)"
+    cp "$OUT/windows/$exe" "$stage/$exe"
+  done
   # Text files for Notepad: CRLF line endings.
   sed 's/$/\r/' "$ROOT/LICENSE" > "$stage/LICENSE.txt"
   sed 's/$/\r/' > "$stage/README.txt" <<EOF
-Glide viewer $VERSION (Windows 10/11 x64), protocol v2, commit $GLIDE_BUILD_COMMIT
+Glide $VERSION (Windows 10/11 x64), protocol v2, commit $GLIDE_BUILD_COMMIT
 
-Run glide-client.exe. The first time, its setup window offers to install it, asks for the
-Mac's address, and whether the Mac may connect to this PC as well (with a Windows Firewall
-rule). Either side can open the connection on TCP port 7420; one direction that your network
-allows is enough. From a command line instead:
+Easiest: install with PowerShell (it keeps Glide in one folder, adds the Start menu entry and the
+firewall rules): https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/INSTALL.md
 
-    glide-client.exe 192.168.1.50              dial the Mac; it may also connect to this PC
-    glide-client.exe 192.168.1.50 --no-listen  dial only
-    glide-client.exe --listen                  only wait for the Mac to connect
-
-The first connection pairs this PC with the Mac: both screens show the same 6-digit code;
-confirm on both only if they match. Settings: %APPDATA%\\Glide\\config.json.
+Or run Glide.exe from a folder you keep. Its window lists your computers: Add your Mac's address
+(or pick it from Tailscale) and click Connect. The Mac connects on TCP port 7420. The first
+connection pairs this PC with the Mac: both screens show the same 6-digit code; confirm on both
+only if they match. Settings: %APPDATA%\\Glide\\config.json.
 Requires a GPU with HEVC hardware decode and the "HEVC Video Extensions" from the Microsoft Store.
 
-To control this PC from a Mac instead (preview), run glide-host.exe here and glide-viewer on the
-Mac (it comes with Glide Host). The PC listens on TCP port 7421; pair from its tray icon with
-"Pair New Mac...". Guide: https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/WINDOWS_HOST.md
+To control this PC from a Mac (preview): in Glide, This computer -> "Allow this computer to be
+controlled", then Pair New Mac. The PC listens on TCP port 7421.
+Guide: https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/WINDOWS_HOST.md
 
-Install guide (SmartScreen, firewall, pairing, troubleshooting):
-https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/INSTALL.md
-All viewer options: glide-client.exe --help
+glide-client.exe and glide-host.exe only start Glide.exe (for shortcuts and scripts from 0.7).
+All options: Glide.exe --help
 EOF
   rm -f "$OUT/$VIEWER_ZIP"
   if command -v zip >/dev/null; then
-    (cd "$stage" && zip -X -q "$OUT/$VIEWER_ZIP" glide-client.exe glide-host.exe README.txt LICENSE.txt)
+    (cd "$stage" && zip -X -q "$OUT/$VIEWER_ZIP" "${WINDOWS_EXES[@]}" README.txt LICENSE.txt)
   elif command -v 7z >/dev/null; then   # Windows runners (Git Bash) have 7-Zip, not zip
-    (cd "$stage" && 7z a -tzip -bd -bso0 "$OUT/$VIEWER_ZIP" glide-client.exe glide-host.exe README.txt LICENSE.txt)
+    (cd "$stage" && 7z a -tzip -bd -bso0 "$OUT/$VIEWER_ZIP" "${WINDOWS_EXES[@]}" README.txt LICENSE.txt)
   else
     die "neither zip nor 7z is installed"
   fi
@@ -453,10 +449,10 @@ cmd_notes() {
         Glide-Viewer-*.pkg) echo "| \`$(basename "$z")\` | Mac viewer installer, for MDM, $desc$([[ $pkgs_notarized == 1 ]] || echo ". Unsigned, not notarized") |" ;;
       esac
     done
-    echo "| \`$VIEWER_ZIP\` | Windows viewer \`glide-client.exe\`, and \`glide-host.exe\` to control this PC from a Mac (preview). Windows 10/11 x64 |"
+    echo "| \`$VIEWER_ZIP\` | Windows app \`Glide.exe\`: connect to your Mac, and let a Mac control this PC (preview). Windows 10/11 x64 |"
     for z in "$OUT"/Glide-*-windows-x64.msi; do
       [[ -e "$z" ]] || continue
-      echo "| \`$(basename "$z")\` | Windows installer for all users (viewer and host, Program Files), for Intune, SCCM or Group Policy: [deployment guide]($blob/docs/DEPLOYMENT.md) |"
+      echo "| \`$(basename "$z")\` | Windows installer for all users (Glide.exe, Program Files), for Intune, SCCM or Group Policy: [deployment guide]($blob/docs/DEPLOYMENT.md) |"
     done
     echo "| \`SHA256SUMS\` | Checksums: \`shasum -a 256 -c SHA256SUMS\` (Mac) or \`Get-FileHash\` (Windows) |"
     echo
@@ -474,16 +470,16 @@ cmd_notes() {
     fi
     echo
     if [[ $signed == 1 ]]; then
-      echo "**Windows:** download the viewer zip, run \`glide-client.exe\` (code-signed) and follow its setup window."
+      echo "**Windows:** run the PowerShell line below, or download the zip and run \`Glide.exe\` (code-signed). Add your Mac and click Connect."
     else
-      echo "**Windows:** download the viewer zip, run \`glide-client.exe\` and follow its setup window."
+      echo "**Windows:** run the PowerShell line below, or download the zip and run \`Glide.exe\`. Add your Mac and click Connect."
     fi
     echo
     echo "**Organizations:** the \`.pkg\` and \`.msi\` installers, configuration profiles and Group Policy"
     echo "templates are described in the [deployment guide]($blob/docs/DEPLOYMENT.md)."
     echo
-    echo "**Controlling a PC from a Mac (preview):** run \`glide-host.exe\` from the same zip on the PC and"
-    echo "\`glide-viewer\` on the Mac. It ships inside Glide Host: Homebrew puts it on PATH, otherwise run"
+    echo "**Controlling a PC from a Mac (preview):** in Glide on the PC, This computer → **Allow this computer to be"
+    echo "controlled**, then **Pair New Mac**; run \`glide-viewer\` on the Mac. It ships inside Glide Host: Homebrew puts it on PATH, otherwise run"
     echo "\`\"/Applications/Glide Host.app/Contents/MacOS/glide-viewer\"\`. See [WINDOWS_HOST.md](https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/WINDOWS_HOST.md)."
     echo
     echo "From a terminal instead (same result): \`curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/v$VERSION/install.sh | bash\`,"

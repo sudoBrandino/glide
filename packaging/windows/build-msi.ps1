@@ -6,7 +6,7 @@ Runs on Windows (the release workflow's windows job); WiX does not build MSIs el
 
   -OutDir   where the MSI goes (default: $env:GLIDE_RELEASE_OUT, else dist\release\<version>,
             like tools/release.sh)
-  -ExeDir   folder with glide-client.exe and glide-host.exe (default: <OutDir>\windows, where
+  -ExeDir   folder with Glide.exe, glide-client.exe and glide-host.exe (default: <OutDir>\windows, where
             tools/release.sh viewer-build puts them). Sign them first: the MSI embeds them.
   -StrictIce  fail the build (and delete the MSI) when ICE validation reports errors. Off by
             default: validation needs the Windows Installer service, which a build machine may
@@ -47,7 +47,7 @@ if (-not $OutDir) {
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 if (-not $ExeDir) { $ExeDir = Join-Path $OutDir 'windows' }
-foreach ($exe in 'glide-client.exe', 'glide-host.exe') {
+foreach ($exe in 'Glide.exe', 'glide-client.exe', 'glide-host.exe') {
     if (-not (Test-Path (Join-Path $ExeDir $exe))) { throw "no $exe in $ExeDir (run: tools/release.sh viewer-build)" }
 }
 $ExeDir = (Resolve-Path $ExeDir).Path

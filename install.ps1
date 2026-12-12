@@ -1,41 +1,49 @@
 <#
-Glide viewer installer and setup assistant for Windows 10/11 (x64).
+Glide installer and setup assistant for Windows 10/11 (x64).
 
   irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex
 
-It downloads the latest release, checks it against SHA256SUMS, installs glide-client.exe (in
-the folder an existing viewer already uses, so firewall rules keep applying), asks for the Mac's
-address and whether the Mac may connect to this PC, saves both in the viewer's settings
-(%APPDATA%\Glide\config.json, like the viewer's own setup window), offers Windows Firewall rules
-for the viewer and for glide-host.exe (the Windows host, in the same zip), adds a Start menu
-shortcut, optionally starts the viewer at sign-in, and starts it for pairing. Run it again to
-update. No administrator rights are needed except for the optional firewall rules, which ask for
-them separately.
+It downloads the latest release (Glide-<version>-windows-x64.zip), checks it against SHA256SUMS,
+installs Glide.exe (in the folder an existing Glide already uses, so firewall rules keep
+applying; glide-client.exe and glide-host.exe come along, they only start Glide.exe for old
+shortcuts and scripts), asks for the Mac's address, saves it in Glide's settings
+(%APPDATA%\Glide\config.json), offers Windows Firewall rules for Glide.exe, adds a Start menu
+shortcut, optionally opens Glide at sign-in, and starts it. Run it again to update. No
+administrator rights are needed except for the optional firewall rules, which ask for them
+separately.
+
+Glide.exe is one app: its window lists your computers (Connect opens a window per computer), and
+This computer -> "Allow this computer to be controlled" lets a paired Mac control this PC. The
+first time the new Glide starts, it takes over a 0.7 setup: the "Glide Viewer" and "Glide Host"
+sign-in entries become one ("Glide"), and control of this PC stays on if Glide Host started at
+sign-in or had paired Macs. Settings, keys, pairings and ports stay as they are.
 
 If Glide was installed for all users with the MSI (Glide-<version>-windows-x64.msi, usually by an
 organization: docs/DEPLOYMENT.md), this script steps aside: it neither installs a second copy nor
 removes that one. Update or remove it with the MSI (Settings -> Apps, or msiexec).
 
-The viewer dials the Mac when it knows the Mac's address, and also listens on TCP port 7420 so
-the Mac can connect to it (unless that is turned off). Whichever direction the network allows
-connects. glide-host.exe (a Mac controls this PC) listens on TCP port 7421 ("port" in
+Glide dials the Mac at its address. With reverse connect (a computer's Advanced option, off for
+new computers; -Reverse here) it also listens on TCP port 7420 so the Mac can connect to this PC.
+When this computer can be controlled, Glide listens on TCP port 7421 ("port" in
 %APPDATA%\Glide\host.json). With the DisableLANMode policy (HKLM or HKCU
-SOFTWARE\Policies\Glide) the viewer doesn't listen and no firewall rules are offered.
+SOFTWARE\Policies\Glide) Glide doesn't listen and no firewall rules are offered.
 
 Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in one line:
   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1))) -Mac 192.168.1.50
   -Version X.Y.Z   install that release instead of the latest one
-  -Zip PATH        install from a downloaded Glide-Viewer zip instead of downloading
-  -Dir PATH        install folder (default: the current viewer's folder, else %LOCALAPPDATA%\Glide)
-  -Mac ADDRESS     the Mac's address: the viewer dials it, and also lets the Mac connect
-  -NoListen        with -Mac: dial only, the viewer doesn't listen (config "accept_incoming": false)
-  -Listen          forget the Mac's address: the viewer only waits for the Mac to connect
+  -Zip PATH        install from a downloaded Glide zip instead of downloading
+  -Dir PATH        install folder (default: the current Glide folder, else %LOCALAPPDATA%\Glide)
+  -Mac ADDRESS     the Mac's address: Glide dials it
+  -Reverse         with -Mac: also let the Mac connect to this PC (reverse connect, TCP 7420)
+  -NoListen        with -Mac: dial only (reverse connect off; the default for a new computer)
+  -Listen          forget the Mac's address: Glide only waits for the Mac to connect
   -Yes             unattended: no questions, keep the connection settings unless -Mac or -Listen
-                   says otherwise, no firewall rules, keep the sign-in entry as it is (a new
-                   install gets none), don't start the viewer
-  -NoLaunch        don't start the viewer at the end
-  -Uninstall       remove the viewer, its shortcut and its sign-in entry (-Purge also removes the
-                   settings, this PC's key and the pairing in %APPDATA%\Glide)
+                   says otherwise, no firewall rules, keep "Open Glide when I sign in" as it is,
+                   don't open Glide's window (Glide still starts in the background once, to take
+                   over a 0.7 setup, unless -NoLaunch)
+  -NoLaunch        don't start Glide at the end
+  -Uninstall       remove Glide, its shortcut and its sign-in entry (-Purge also removes the
+                   settings, this PC's keys and the pairings in %APPDATA%\Glide)
 #>
 
 # Everything runs in a child scope, parameters included: with `irm | iex` this script runs inside
@@ -48,6 +56,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         [string]$Zip,
         [string]$Dir,
         [string]$Mac,
+        [switch]$Reverse,
         [switch]$NoListen,
         [switch]$Listen,
         [switch]$Yes,
@@ -58,23 +67,29 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow with the progress bar
     if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
-        Write-Host 'error: the Glide viewer runs on Windows. On the Mac, use install.sh (see docs/INSTALL.md).' -ForegroundColor Red
+        Write-Host 'error: this installs Glide for Windows. On the Mac, use install.sh (see docs/INSTALL.md).' -ForegroundColor Red
         return
     }
     $Repo = if ($env:GLIDE_REPO) { $env:GLIDE_REPO } else { 'sudoBrandino/glide' }
     $Port = 7420
     $HostPort = 7421
-    $ExeName = 'glide-client.exe'
-    $HostExeName = 'glide-host.exe'
-    $ShortcutName = 'Glide Viewer.lnk'
-    $FirewallRule = 'Glide Viewer'          # the same name the viewer's setup window uses
-    $HostFirewallRule = 'Glide Host'        # the same names the MSI uses
-    $StartMenu = Join-Path ([Environment]::GetFolderPath('Programs')) $ShortcutName
-    # Older versions of this script started the viewer at sign-in with a Startup folder shortcut;
-    # now it is the same HKCU Run value the viewer's setup window writes.
-    $Startup = Join-Path ([Environment]::GetFolderPath('Startup')) $ShortcutName
+    $ExeName = 'Glide.exe'
+    # The 0.7 programs: forwarders to Glide.exe now (same zip, same folder).
+    $LegacyExeNames = @('glide-client.exe', 'glide-host.exe')
+    $ProcessNames = @('Glide', 'glide-client', 'glide-host')
+    $ShortcutName = 'Glide.lnk'
+    # 0.7's Start menu entries; removed when they start this folder's programs.
+    $OldShortcutNames = @('Glide Viewer.lnk', 'Glide Host.lnk', 'Glide Host - Pair New Mac.lnk')
+    $FirewallRule = 'Glide'                      # TCP 7421, the same name the MSI and the app use
+    $ReverseFirewallRule = 'Glide (reverse connect)'   # TCP 7420, while reverse connect is used
+    $StartMenuDir = [Environment]::GetFolderPath('Programs')
+    $StartMenu = Join-Path $StartMenuDir $ShortcutName
+    # Older versions of this script started the viewer at sign-in with a Startup folder shortcut.
+    # Glide.exe takes those over itself the first time it starts (app_migrate): left alone here.
+    $Startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'Glide Viewer.lnk'
     $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-    $RunValue = 'Glide Viewer'
+    $RunValue = 'Glide'
+    $OldRunValue = 'Glide Viewer'
     $ConfigDir = Join-Path $env:APPDATA 'Glide'
     $ConfigFile = Join-Path $ConfigDir 'config.json'
     $HostConfigFile = Join-Path $ConfigDir 'host.json'
@@ -221,7 +236,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         return ($Text | ConvertFrom-Json)
     }
 
-    # The port glide-host.exe listens on: "port" in host.json, else 7421.
+    # The port Glide listens on while this computer can be controlled: "port" in host.json, else 7421.
     function Get-HostPort {
         try {
             if (Test-Path -LiteralPath $HostConfigFile) {
@@ -260,28 +275,35 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         $lnk.TargetPath = $Target
         $lnk.Arguments = ''
         $lnk.WorkingDirectory = [IO.Path]::GetDirectoryName($Target)
-        $lnk.Description = 'Glide viewer: control your Mac'
+        $lnk.Description = 'Glide: control your Mac, and let your Mac control this PC'
         $lnk.Save()
     }
 
-    # The exe the sign-in entry starts (the Run value holds it in double quotes, then --startup), or $null.
-    function Get-RunExe {
-        try { $v = (Get-ItemProperty -Path $RunKey -Name $RunValue -ErrorAction Stop).$RunValue } catch { return $null }
+    # The exe a sign-in entry starts (the Run value holds it in double quotes, then its options),
+    # or $null. -Name: "Glide", or 0.7's "Glide Viewer".
+    function Get-RunExe([string]$Name = $RunValue) {
+        try { $v = (Get-ItemProperty -Path $RunKey -Name $Name -ErrorAction Stop).$Name } catch { return $null }
         if ($v -match '^"([^"]+)"') { return $Matches[1] }
         return $v
     }
 
-    function Get-Autostart { return [bool](Get-RunExe) -or (Test-Path -LiteralPath $Startup) }
+    # "Open Glide when I sign in": config "open_at_signin", else (before Glide.exe first ran) the
+    # 0.7 viewer's sign-in entry.
+    function Get-Autostart($Config) {
+        $v = Get-ConfigValue $Config 'open_at_signin'
+        if ($v -is [bool]) { return $v }
+        return [bool](Get-RunExe) -or [bool](Get-RunExe $OldRunValue) -or (Test-Path -LiteralPath $Startup)
+    }
 
+    # Saved in config.json; the HKCU Run value "Glide" (Glide.exe --background) is added now when
+    # on. Glide.exe keeps that entry in step with its settings each time it starts: it stays while
+    # "Allow this computer to be controlled" is on, whatever this says.
     function Set-Autostart([bool]$On, [string]$Exe) {
-        # An older Startup shortcut may carry old arguments, and two entries would start it twice.
-        if (Test-Path -LiteralPath $Startup) { Remove-Item -LiteralPath $Startup -Force }
+        $config = Read-ViewerConfig
+        Set-ConfigValue $config 'open_at_signin' $On
+        Save-ViewerConfig $config
         if ($On) {
-            # --startup: sign-in opens the viewer without connecting, until Connect (the viewer's
-            # config "connect_at_signin": true connects right away instead).
-            New-ItemProperty -Path $RunKey -Name $RunValue -Value ('"' + $Exe + '" --startup') -PropertyType String -Force | Out-Null
-        } else {
-            Remove-ItemProperty -Path $RunKey -Name $RunValue -ErrorAction SilentlyContinue
+            New-ItemProperty -Path $RunKey -Name $RunValue -Value ('"' + $Exe + '" --background') -PropertyType String -Force | Out-Null
         }
     }
 
@@ -349,13 +371,14 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         }
     }
 
-    # Inbound firewall rules for glide-client.exe and glide-host.exe, at any path, from every
-    # store (local and Group Policy). Reading them needs no elevation; it takes a few seconds, so
+    # Inbound firewall rules for Glide.exe and the 0.7 programs, at any path, from every store
+    # (local and Group Policy). Reading them needs no elevation; it takes a few seconds, so
     # callers read them once.
     function Get-GlideRules {
+        $names = @($ExeName) + $LegacyExeNames
         try {
             @(Get-NetFirewallApplicationFilter -ErrorAction Stop |
-                Where-Object { $_.Program -like "*\$ExeName" -or $_.Program -like "*\$HostExeName" } |
+                Where-Object { $p = $_.Program; @($names | Where-Object { $p -like "*\$_" }).Count -gt 0 } |
                 ForEach-Object {
                     $program = [Environment]::ExpandEnvironmentVariables($_.Program)
                     foreach ($r in @($_ | Get-NetFirewallRule -ErrorAction Stop)) {
@@ -445,7 +468,8 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             if (-not $key) { return $null }
             $dir = [string]$key.GetValue('InstallDir')
             $key.Close()
-            if ($dir -and (Test-Path -LiteralPath (Join-Path $dir $ExeName))) { return $dir.TrimEnd('\') }
+            # Glide.exe, or an MSI from before it (glide-client.exe).
+            if ($dir -and ((Test-Path -LiteralPath (Join-Path $dir $ExeName)) -or (Test-Path -LiteralPath (Join-Path $dir $LegacyExeNames[0])))) { return $dir.TrimEnd('\') }
         } catch { }
         return $null
     }
@@ -453,26 +477,29 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     function Show-MsiInstall([string]$MsiDir) {
         Info "Glide is installed for all users in $MsiDir (the Glide MSI, usually deployed by your"
         Info 'organization). This script leaves that installation alone and does not add a second copy.'
-        Info 'Start it from the Start menu (Glide Viewer). Update it with a newer MSI; remove it in'
+        Info 'Start it from the Start menu (Glide). Update it with a newer MSI; remove it in'
         Info 'Settings -> Apps -> Glide, or ask your IT department.'
     }
 
-    # Where an existing per-user viewer lives: a running one, a firewall rule, a shortcut, the
+    # Where an existing per-user Glide lives: a running one, a firewall rule, a shortcut, a
     # sign-in entry, or the default. The MSI's folder doesn't count (that copy is the MSI's to
     # update or remove), nor do Downloads, temp folders or a cargo build folder (target\release,
     # target\debug): the viewer shouldn't live there (docs/INSTALL.md).
     function Find-InstallDir([string]$MsiDir) {
         $candidates = @()
-        foreach ($proc in @(Get-Process -Name 'glide-client', 'glide-host' -ErrorAction SilentlyContinue)) {
+        foreach ($proc in @(Get-Process -Name $ProcessNames -ErrorAction SilentlyContinue)) {
             try { if ($proc.Path) { $candidates += $proc.Path } } catch { }
         }
         $candidates += @(Get-GlideRules | ForEach-Object { $_.Program } | Select-Object -Unique)
-        foreach ($s in @($StartMenu, $Startup)) {
+        $links = @($StartMenu, $Startup) + @($OldShortcutNames | ForEach-Object { Join-Path $StartMenuDir $_ })
+        foreach ($s in $links) {
             $info = Get-ShortcutInfo $s
             if ($info -and $info.Target) { $candidates += $info.Target }
         }
-        $runExe = Get-RunExe
-        if ($runExe) { $candidates += $runExe }
+        foreach ($name in @($RunValue, $OldRunValue)) {
+            $runExe = Get-RunExe $name
+            if ($runExe) { $candidates += $runExe }
+        }
         $avoid = @((Join-Path $env:USERPROFILE 'Downloads'), [IO.Path]::GetTempPath())
         foreach ($c in $candidates) {
             if (-not $c) { continue }
@@ -491,7 +518,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     # when they belong to someone else.
     function Get-GlideProcesses([string]$Folder) {
         $session = (Get-Process -Id $PID).SessionId
-        @(Get-Process -Name 'glide-client', 'glide-host' -ErrorAction SilentlyContinue | Where-Object {
+        @(Get-Process -Name $ProcessNames -ErrorAction SilentlyContinue | Where-Object {
             $path = $null
             try { $path = $_.Path } catch { }
             $_.SessionId -eq $session -and $path -and (Test-SamePath ([IO.Path]::GetDirectoryName($path)) $Folder)
@@ -499,12 +526,12 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     }
 
     function Stop-Viewer([string]$Folder) {
-        # glide-host.exe (control this PC from a Mac) ships in the same zip and folder.
+        # Glide.exe (the app, its windows, the host agent) and the 0.7 programs.
         $procs = @(Get-GlideProcesses $Folder)
-        # Started again after the update (Restart-Host), so a Mac can still reach this PC.
-        $script:HostWasRunning = @($procs | Where-Object { $_.ProcessName -eq 'glide-host' }).Count -gt 0
+        # Started again after the update, so a Mac can still reach this PC.
+        $script:GlideWasRunning = $procs.Count -gt 0
         if ($procs.Count -eq 0) { return $true }
-        Info 'Glide is running from this folder (the viewer or glide-host.exe). It has to close to be replaced.'
+        Info 'Glide is running from this folder. It has to close to be replaced (its windows close too).'
         if (-not (Confirm 'Close it now?' $true)) { return $false }
         foreach ($proc in $procs) {
             try { $proc.Kill() } catch { }   # already gone, or not ours to stop
@@ -520,21 +547,21 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         return $true
     }
 
-    # glide-host.exe was running before the update: start the new one the same way a Startup
-    # shortcut does (no arguments, no console). Not from an elevated installer: glide-host
-    # refuses to run as administrator, so it would only show that refusal.
-    function Restart-Host([string]$HostExe) {
-        if (-not (Test-Path -LiteralPath $HostExe -PathType Leaf)) { return }
+    # Start Glide in the background, as the sign-in entry does: it takes over a 0.7 setup, and
+    # starts the host agent if this computer can be controlled. Not from an elevated installer: the
+    # host agent refuses to run as administrator.
+    function Start-Background([string]$Exe) {
         $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
         if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-            Warn 'Glide Host was running. Start it again from the Start menu or sign out and in (it does not run as administrator).'
-            return
+            Warn 'This PowerShell runs as administrator, so Glide is not started from here. Open Glide from the Start menu.'
+            return $false
         }
         try {
-            Start-Exe $HostExe -Hidden
-            Ok 'started Glide Host again (it was running), so your Mac can still connect'
+            Start-Exe $Exe '--background' -Hidden
+            return $true
         } catch {
-            Warn "Glide Host was running but could not be started again: $($_.Exception.Message)"
+            Warn "Glide could not be started: $($_.Exception.Message)"
+            return $false
         }
     }
 
@@ -558,8 +585,10 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     # Public networks stay closed, with one exception: when the Tailscale adapter is in the Public
     # profile, it offers a second rule ("<rule> (Tailscale)") for Public networks that only applies
     # on that adapter and only to tailnet addresses (docs/TAILSCALE.md).
-    function Set-FirewallRules([object[]]$Items) {
+    # $Obsolete: programs whose local rules all go (the 0.7 exes in the install folder).
+    function Set-FirewallRules([object[]]$Items, [string[]]$Obsolete = @()) {
         $rules = Get-GlideRules
+        $old = @($rules | Where-Object { $r = $_; $_.Local -and @($Obsolete | Where-Object { Test-SamePath $r.Program $_ }).Count -gt 0 })
         $needed = Get-NeededProfiles
         $tsAlias = Get-PublicTailscaleAlias
         try {
@@ -576,6 +605,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         $todoTs = @()
         $todo = @()
         $stale = 0
+        $seen = @{}
         foreach ($item in $Items) {
             $name = [IO.Path]::GetFileName($item.Exe)
             $mine = @($rules | Where-Object { $_.Enabled -and (Test-SamePath $_.Program $item.Exe) })
@@ -587,9 +617,13 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 $need = $_
                 @($allowing | Where-Object { $_.Profile -eq 'Any' -or (($_.Profile -split ',\s*') -contains $need) }).Count -gt 0
             })
-            $stale += @($rules | Where-Object {
-                $_.Local -and ([IO.Path]::GetFileName($_.Program) -eq $name) -and -not (Test-SamePath $_.Program $item.Exe)
-            }).Count
+            # Rules for a copy in another folder (once per program: two items may share one).
+            if (-not $seen.ContainsKey($name)) {
+                $seen[$name] = $true
+                $stale += @($rules | Where-Object {
+                    $_.Local -and ([IO.Path]::GetFileName($_.Program) -eq $name) -and -not (Test-SamePath $_.Program $item.Exe)
+                }).Count
+            }
             if ($blocking.Count -gt 0) {
                 Warn "Windows Firewall blocks $($item.Label): $(($blocking | ForEach-Object { $_.DisplayName } | Select-Object -Unique) -join ', ')"
                 if (@($blocking | Where-Object { -not $_.Local }).Count -gt 0) {
@@ -606,6 +640,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 $todoTs += $item
             }
         }
+        $stale += $old.Count
         if ($todo.Count -eq 0 -and $todoTs.Count -eq 0 -and $stale -eq 0) { return }
         if (-not $Interactive) {
             Info 'No firewall rules added (-Yes). Windows asks on the first connection from the Mac.'
@@ -625,7 +660,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             $whatTs = @($todoTs | ForEach-Object { "$($_.Label) (TCP $($_.Port))" }) -join ' and '
             $parts += "allow $whatTs on the Tailscale adapter from tailnet addresses ($($TailnetRanges -join ', '))"
         }
-        if ($stale -gt 0) { $parts += "remove $stale old rule(s) for Glide in other folders" }
+        if ($stale -gt 0) { $parts += "remove $stale old rule(s) for Glide (other folders, or the 0.7 programs)" }
         $question = $parts -join ', and '
         if ($todo.Count -eq 0) { $question = $question.Substring(0, 1).ToUpper() + $question.Substring(1) }
         if ($todoTs.Count -gt 0) { Info "The Tailscale rule applies only on the $tsAlias adapter (Public profile) and only to tailnet addresses." }
@@ -649,6 +684,11 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         }
         # All programs in the same elevated step, so Windows asks once.
         $cmd = ''
+        foreach ($o in $Obsolete) {
+            $cmd += "`$o = $(Quote $o); foreach (`$f in @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore -ErrorAction SilentlyContinue | " +
+                "Where-Object { [string]::Equals([Environment]::ExpandEnvironmentVariables(`$_.Program), `$o, [StringComparison]::OrdinalIgnoreCase) })) { " +
+                "`$f | Get-NetFirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Continue }; "
+        }
         foreach ($item in $Items) {
             $add = $todo -contains $item
             $addTs = $todoTs -contains $item
@@ -685,7 +725,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     }
 
     function Install-Viewer {
-        Write-Host 'Glide viewer setup' -NoNewline; Write-Host " ($Repo)" -ForegroundColor DarkGray
+        Write-Host 'Glide setup' -NoNewline; Write-Host " ($Repo)" -ForegroundColor DarkGray
 
         $msiDir = Get-MsiInstallDir
         if ($msiDir) {
@@ -694,9 +734,9 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             return
         }
 
-        if (-not [Environment]::Is64BitOperatingSystem) { throw 'the Glide viewer needs 64-bit Windows 10 or 11.' }
+        if (-not [Environment]::Is64BitOperatingSystem) { throw 'Glide needs 64-bit Windows 10 or 11.' }
         if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
-            Warn 'This PC has an ARM processor: the x64 viewer runs under emulation and is untested there.'
+            Warn 'This PC has an ARM processor: x64 Glide runs under emulation and is untested there.'
         }
         # TLS 1.2 for GitHub, for this run only: the caller's session gets its setting back.
         $savedProtocol = [Net.ServicePointManager]::SecurityProtocol
@@ -711,14 +751,16 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) { throw "$zipPath not found" }
                 $source = $zipPath
             } else {
-                Step 'Downloading the Glide viewer'
+                Step 'Downloading Glide'
                 $ver = $Version
                 if (-not $ver) {
                     $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -UserAgent 'glide-installer'
                     $ver = $release.tag_name
                 }
                 $ver = $ver.TrimStart('v')
-                $name = "Glide-Viewer-$ver-windows-x64.zip"
+                # Glide-<ver>-windows-x64.zip from 0.8 on (Glide.exe); 0.7's was Glide-Viewer-<ver>-…,
+                # which this script can't install (use install.ps1 from that release's tag).
+                $name = "Glide-$ver-windows-x64.zip"
                 $base = "https://github.com/$Repo/releases/download/v$ver"
                 Get-Download "$base/SHA256SUMS" (Join-Path $tmp 'SHA256SUMS')
                 $want = Get-Content -LiteralPath (Join-Path $tmp 'SHA256SUMS') | ForEach-Object {
@@ -736,7 +778,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             }
             Expand-Archive -LiteralPath $zipPath -DestinationPath (Join-Path $tmp 'unzip') -Force
             $newExe = Get-ChildItem -LiteralPath (Join-Path $tmp 'unzip') -Recurse -Filter $ExeName | Select-Object -First 1
-            if (-not $newExe) { throw "the zip holds no $ExeName" }
+            if (-not $newExe) { throw "the zip holds no $ExeName (a release before 0.8? Use install.ps1 from that release's tag)" }
 
             # 2. Where to put it.
             Step 'Installing'
@@ -744,7 +786,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 $target = Resolve-InstallPath $Dir
             } else {
                 $target = Find-InstallDir $msiDir
-                Info 'Keep the viewer in one folder: Windows Firewall rules are tied to the path of the exe.'
+                Info 'Keep Glide in one folder: Windows Firewall rules are tied to the path of the exe.'
                 while ($true) {
                     $answer = Ask 'Install folder:' $target
                     try { $target = Resolve-InstallPath $answer; break } catch {
@@ -754,9 +796,10 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 }
             }
             $exe = Join-Path $target $ExeName
-            $hostExe = Join-Path $target $HostExeName
+            $legacyExes = @($LegacyExeNames | ForEach-Object { Join-Path $target $_ })
             $old = Get-ExeVersion $exe
-            if (-not (Stop-Viewer $target)) { throw 'the viewer is still running; close it and run this again' }
+            if (-not $old) { $old = Get-ExeVersion $legacyExes[0] }
+            if (-not (Stop-Viewer $target)) { throw 'Glide is still running; quit it (notification area) and run this again' }
             [void][IO.Directory]::CreateDirectory($target)
             $files = @(Get-ChildItem -LiteralPath $newExe.DirectoryName -File)
             foreach ($f in $files) {
@@ -768,10 +811,9 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             $new = Get-ExeVersion $exe
             if ($old) { Ok "updated $old -> $new" } else { Ok "installed $new ($source)" }
             Info $exe
-            if ($script:HostWasRunning) { Restart-Host $hostExe }
 
-            # 3. The connection, saved in the viewer's settings (the viewer's setup window edits
-            # the same two values: "host" and "accept_incoming").
+            # 3. The connection, saved in Glide's settings ("host" and "accept_incoming": Glide
+            # turns them into the current saved computer when it starts).
             $config = Read-ViewerConfig
             # Older versions of this script put the Mac's address (or --listen) on the shortcut.
             $legacy = ''
@@ -780,7 +822,8 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             $savedHost = [string](Get-ConfigValue $config 'host')
             $currentHost = if ($savedHost.Trim()) { $savedHost.Trim() } else { $legacy }
             $savedAccept = Get-ConfigValue $config 'accept_incoming'
-            $currentAccept = if ($savedAccept -is [bool]) { $savedAccept } else { $true }
+            # Reverse connect: an existing setup keeps its choice; a new computer starts without.
+            $currentAccept = if ($currentHost -and $savedAccept -is [bool]) { $savedAccept } else { $false }
             $listenPort = $Port
             $savedPort = (Get-ConfigValue $config 'listen_port') -as [int]
             if ($savedPort -gt 0 -and $savedPort -le 65535) { $listenPort = $savedPort }
@@ -790,7 +833,10 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             $accept = $currentAccept
             if ($Mac) {
                 $macAddress = $Mac.Trim()
-                $accept = -not $NoListen
+                $accept = [bool]$Reverse -or ((Test-SamePath $macAddress $currentHost) -and $currentAccept -and -not $NoListen)
+            } elseif ($Reverse) {
+                if (-not $currentHost) { throw "-Reverse needs the Mac's address (-Mac)" }
+                $accept = $true
             } elseif ($Listen) {
                 $macAddress = ''
             } elseif ($NoListen) {
@@ -798,8 +844,8 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 $accept = $false
             } elseif ($Interactive) {
                 Step 'Connecting to the Mac'
-                Info "The viewer dials the Mac when it knows the Mac's address, and can also let the Mac"
-                Info 'connect to this PC. One direction that your network allows is enough.'
+                Info "Glide dials the Mac at its address. If this PC can't reach the Mac (a firewall on the way),"
+                Info 'the Mac can connect to this PC instead (reverse connect). Most networks need only the first.'
                 $question = if ($currentHost) { "The Mac's address (name or IP, optionally :port; - for none):" } else { "The Mac's address (optional; name or IP, optionally :port):" }
                 while ($true) {
                     $answer = Ask $question $currentHost
@@ -808,15 +854,15 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                     Warn "'$macAddress' is not an address: use the Mac's IP address or name, for example 192.168.1.50"
                 }
                 if ($macAddress -and -not $lanOff) {
-                    $accept = Confirm 'Also let the Mac connect to this PC (needs a Windows Firewall rule)?' $currentAccept
+                    $accept = Confirm 'Also let the Mac connect to this PC (reverse connect; needs a Windows Firewall rule)?' $currentAccept
                 }
             }
             if ($macAddress -match '[\s/\\]') { throw "'$macAddress' is not an address: use the Mac's IP address or name, for example 192.168.1.50" }
-            if (-not $macAddress) { $accept = $true }   # without the address the viewer can only wait for the Mac
+            if (-not $macAddress) { $accept = $true }   # without the address Glide can only wait for the Mac
             if ($lanOff) {
                 # The viewer refuses LAN connections then: it doesn't listen, and no firewall rules.
                 $accept = $false
-                Warn 'Your organization turned LAN connections off (DisableLANMode policy): the viewer does not'
+                Warn 'Your organization turned LAN connections off (DisableLANMode policy): Glide does not'
                 Warn 'listen for the Mac, and no Windows Firewall rules are added. Connections go through Glide Cloud.'
             }
 
@@ -826,65 +872,77 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             Ok "saved in $ConfigFile"
 
             if ($macAddress) {
-                Ok "the viewer dials the Mac at $macAddress"
+                Ok "Glide dials the Mac at $macAddress"
                 $hp = Split-HostPort $macAddress
                 if (Test-Port $hp[0] $hp[1]) {
                     Ok "the Mac answers on port $($hp[1])"
                 } elseif ($accept) {
-                    Info "Nothing answers at $($hp[0]):$($hp[1]) yet. The viewer keeps trying, and the Mac can connect to this PC."
+                    Info "Nothing answers at $($hp[0]):$($hp[1]) yet. Glide keeps trying, and the Mac can connect to this PC."
                 } else {
                     Warn "nothing answers at $($hp[0]):$($hp[1]) yet. Is Glide Host running on the Mac (menu bar icon)?"
-                    Warn 'The viewer keeps retrying, so it connects once the host is reachable.'
+                    Warn 'Glide keeps retrying, so it connects once the host is reachable.'
                 }
             }
             if ($accept) {
-                if ($macAddress) { Ok "the viewer also listens on port $listenPort, so the Mac can connect to this PC" }
-                else { Ok "the viewer waits for the Mac to connect on port $listenPort" }
+                if ($macAddress) { Ok "reverse connect: Glide also listens on port $listenPort, so the Mac can connect to this PC" }
+                else { Ok "Glide waits for the Mac to connect on port $listenPort" }
                 $ip = Get-LocalAddress
                 Info ("If only the Mac can reach this PC, enter this PC's address in Glide Host's setup window on the Mac" + $(if ($ip) { ": $ip" } else { '.' }))
             } elseif (-not $lanOff) {
-                Ok 'the viewer only dials; it does not listen'
+                Ok 'Glide only dials the Mac (reverse connect off)'
             }
-            # Firewall rules: the viewer's when it listens, glide-host.exe's (a Mac controls this
-            # PC) whenever it was installed; none when the policy turns LAN connections off.
+            # Firewall rules for Glide.exe: TCP 7421 (a Mac controls this PC, when This computer ->
+            # "Allow this computer to be controlled" is on), and the viewer's port while reverse
+            # connect is on. The 0.7 programs' rules in this folder go. None when the policy turns
+            # LAN connections off.
             if (-not $lanOff) {
-                $fwItems = @()
-                if ($accept) { $fwItems += [pscustomobject]@{ Exe = $exe; Rule = $FirewallRule; Port = $listenPort; Label = 'the viewer' } }
-                if (Test-Path -LiteralPath $hostExe -PathType Leaf) {
-                    $fwItems += [pscustomobject]@{ Exe = $hostExe; Rule = $HostFirewallRule; Port = (Get-HostPort); Label = 'glide-host.exe' }
-                }
-                if ($fwItems.Count -gt 0) { Set-FirewallRules $fwItems }
+                $fwItems = @([pscustomobject]@{ Exe = $exe; Rule = $FirewallRule; Port = (Get-HostPort); Label = 'Glide (your Mac controls this PC)' })
+                if ($accept) { $fwItems += [pscustomobject]@{ Exe = $exe; Rule = $ReverseFirewallRule; Port = $listenPort; Label = 'Glide (reverse connect)' } }
+                Set-FirewallRules $fwItems $legacyExes
             }
 
-            # 4. Shortcut (no arguments) and sign-in entry (--startup: opens without connecting).
+            # 4. One Start menu shortcut (no arguments); 0.7's go when they start this folder's
+            # programs.
             Set-Shortcut $StartMenu $exe
-            Ok 'Start menu: Glide Viewer'
-            # Unattended (-Yes), the sign-in entry stays as it is; asked, a listening viewer suggests it.
-            $autostartNow = Get-Autostart
-            $autostartDefault = if ($Interactive) { $autostartNow -or $accept } else { $autostartNow }
-            if (Confirm 'Open the viewer when you sign in to Windows? (It waits for you to click Connect.)' $autostartDefault) {
+            Ok 'Start menu: Glide'
+            foreach ($n in $OldShortcutNames) {
+                $s = Join-Path $StartMenuDir $n
+                $info = Get-ShortcutInfo $s
+                if ($info -and $info.Target -and (Test-SamePath ([IO.Path]::GetDirectoryName($info.Target)) $target)) {
+                    Remove-Item -LiteralPath $s -Force
+                    Ok "removed the old Start menu entry $([IO.Path]::GetFileNameWithoutExtension($n))"
+                }
+            }
+            # "Open Glide when I sign in": unattended (-Yes) it stays as it is.
+            $config = Read-ViewerConfig
+            $autostartNow = Get-Autostart $config
+            if (Confirm 'Open Glide when you sign in to Windows? (It waits in the notification area.)' $autostartNow) {
                 Set-Autostart $true $exe
-                Ok 'opens at sign-in, without connecting until you click Connect'
-            } elseif ($autostartNow) {
+                Ok 'opens at sign-in, in the notification area'
+            } elseif ($Interactive -or (Get-ConfigValue $config 'open_at_signin') -isnot [bool]) {
                 Set-Autostart $false $exe
-                Ok 'no longer starts at sign-in'
+                Ok 'does not open at sign-in (it still starts then while this computer can be controlled)'
             }
 
-            # 5. Start it; pairing happens in the viewer.
-            if (-not $NoLaunch -and $Interactive -and (Confirm 'Start the viewer now?' $true)) {
-                # Without the Mac's address, --listen says what the settings say; started without
-                # arguments, a viewer that isn't paired yet would open its setup window first.
-                if ($macAddress -or $lanOff) { Start-Exe $exe }
-                else { Start-Exe $exe "--listen $listenPort" }
-                Ok 'started'
-                Info 'First connection: the PC and the Mac both show a 6-digit code. If they match,'
-                Info 'confirm on both. On the Mac: menu bar -> Glide -> Pair New Viewer... (or glide-setup).'
+            # 5. Start it. In the background first: the first start takes over a 0.7 setup (sign-in
+            # entries, control of this PC) and starts the host agent if this PC can be controlled.
+            if (-not $NoLaunch) {
+                $started = Start-Background $exe
+                if ($started -and $script:GlideWasRunning) { Ok 'started Glide again (it was running)' }
+                if ($started -and $Interactive -and (Confirm 'Open Glide now?' $true)) {
+                    Start-Sleep -Milliseconds 800
+                    Start-Exe $exe
+                    Ok 'opened Glide'
+                    Info 'Double-click your Mac to connect. The first time, the PC and the Mac both show a 6-digit'
+                    Info 'code: if they match, confirm on both. To let your Mac control this PC: This computer ->'
+                    Info 'Allow this computer to be controlled, then Pair New Mac.'
+                }
             }
 
             Write-Host ''
-            Write-Host "Glide viewer is set up." -ForegroundColor Green
-            Info "Viewer:   $exe"
-            Info "Settings: $ConfigFile (Glide menu or tray icon -> Set up...)"
+            Write-Host "Glide is set up." -ForegroundColor Green
+            Info "Glide:    $exe"
+            Info "Settings: $ConfigFile"
             Info 'Run this installer again to update or change the connection.'
         } finally {
             [Net.ServicePointManager]::SecurityProtocol = $savedProtocol
@@ -893,7 +951,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     }
 
     function Uninstall-Viewer {
-        Step 'Uninstalling the Glide viewer'
+        Step 'Uninstalling Glide'
         # The per-user copy only: an MSI install (all users) is the MSI's to remove, and its folder
         # is never picked here, so a per-user copy next to it can still be removed.
         $msiDir = Get-MsiInstallDir
@@ -902,27 +960,36 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             Show-MsiInstall $msiDir
             return
         }
-        if (-not (Stop-Viewer $target)) { throw 'the viewer is still running' }
+        if (-not (Stop-Viewer $target)) { throw 'Glide is still running' }
         $exe = Join-Path $target $ExeName
-        $hostExe = Join-Path $target $HostExeName
-        if (Test-Path -LiteralPath $exe) {
-            Remove-Item -LiteralPath $exe -Force
-            Remove-Item -LiteralPath $hostExe -Force -ErrorAction SilentlyContinue
+        $legacyExes = @($LegacyExeNames | ForEach-Object { Join-Path $target $_ })
+        $programs = @($exe) + $legacyExes
+        if (@($programs | Where-Object { Test-Path -LiteralPath $_ }).Count -gt 0) {
+            foreach ($p in $programs) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
             # The zip's text files, but only if they are ours (the folder may hold other files).
             $readme = Join-Path $target 'README.txt'
-            if ((Test-Path -LiteralPath $readme) -and ((Get-Content -LiteralPath $readme -TotalCount 1) -like 'Glide viewer*')) {
+            if ((Test-Path -LiteralPath $readme) -and ((Get-Content -LiteralPath $readme -TotalCount 1) -like 'Glide*')) {
                 Remove-Item -LiteralPath $readme -Force
                 Remove-Item -LiteralPath (Join-Path $target 'LICENSE.txt') -Force -ErrorAction SilentlyContinue
             }
             if (-not (Get-ChildItem -LiteralPath $target -Force)) { Remove-Item -LiteralPath $target -Force }
             Ok "removed $exe"
         } else {
-            Info "no viewer in $target"
+            Info "no Glide in $target"
         }
-        foreach ($s in @($StartMenu, $Startup)) { if (Test-Path -LiteralPath $s) { Remove-Item -LiteralPath $s -Force; Ok "removed $s" } }
-        $runExe = Get-RunExe
-        if ($runExe -and -not ($msiDir -and (Test-UnderFolder $runExe $msiDir))) { Set-Autostart $false $exe; Ok 'removed the sign-in entry' }
-        $left = @(Get-GlideRules | Where-Object { $_.Local -and ((Test-SamePath $_.Program $exe) -or (Test-SamePath $_.Program $hostExe)) })
+        $links = @($StartMenu, $Startup, (Join-Path ([Environment]::GetFolderPath('Startup')) 'Glide Host.lnk')) + @($OldShortcutNames | ForEach-Object { Join-Path $StartMenuDir $_ })
+        foreach ($s in $links) {
+            $info = Get-ShortcutInfo $s
+            if ($info -and (-not $info.Target -or (Test-SamePath ([IO.Path]::GetDirectoryName($info.Target)) $target))) { Remove-Item -LiteralPath $s -Force; Ok "removed $s" }
+        }
+        foreach ($name in @($RunValue, $OldRunValue, 'Glide Host')) {
+            $runExe = Get-RunExe $name
+            if ($runExe -and (Test-SamePath ([IO.Path]::GetDirectoryName($runExe)) $target)) {
+                Remove-ItemProperty -Path $RunKey -Name $name -ErrorAction SilentlyContinue
+                Ok "removed the sign-in entry $name"
+            }
+        }
+        $left = @(Get-GlideRules | Where-Object { $r = $_; $_.Local -and @($programs | Where-Object { Test-SamePath $r.Program $_ }).Count -gt 0 })
         foreach ($program in @($left | ForEach-Object { $_.Program } | Select-Object -Unique)) {
             $names = ($left | Where-Object { $_.Program -eq $program } | ForEach-Object { $_.DisplayName } | Select-Object -Unique) -join ', '
             Info "Firewall rules still name $program ($names). Remove them in an administrator PowerShell with:"
@@ -930,7 +997,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         }
         if ($Purge) {
             Remove-Item -LiteralPath $ConfigDir -Recurse -Force -ErrorAction SilentlyContinue
-            Ok "removed $ConfigDir (settings, this PC's key, the pairing)"
+            Ok "removed $ConfigDir (settings, this PC's keys, the pairings)"
             if ($msiDir) { Info 'The all-users installation uses the same settings folder; it starts unpaired now.' }
         } else {
             Info "kept $ConfigDir (-Purge removes it)"
@@ -942,6 +1009,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
 
     try {
         if ($Mac -and $Listen) { throw '-Mac and -Listen exclude each other' }
+        if ($Reverse -and ($Listen -or $NoListen)) { throw '-Reverse excludes -Listen and -NoListen' }
         if ($NoListen -and $Listen) { throw '-NoListen and -Listen exclude each other' }
         if ($Uninstall) { Uninstall-Viewer } else { Install-Viewer }
     } catch {

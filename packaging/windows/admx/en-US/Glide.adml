@@ -2,13 +2,14 @@
 <!-- English strings for Glide.admx. -->
 <policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema"
                            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-                           revision="1.0" schemaVersion="1.0"
+                           revision="1.1" schemaVersion="1.0"
                            xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
   <displayName>Glide</displayName>
   <description>Managed configuration for the Glide viewer and Windows host (Glide Cloud).</description>
   <resources>
     <stringTable>
       <string id="SUPPORTED_GlideManaged">Glide releases with managed mode (Glide Cloud)</string>
+      <string id="SUPPORTED_Glide08">Glide 0.8 and later (Windows)</string>
       <string id="Cat_Glide">Glide</string>
       <string id="Cat_Glide_Help">Connects the Glide viewer (glide-client.exe) and the Windows host (glide-host.exe) to your organization's Glide Cloud. Computer policies apply to everyone on the PC and take precedence over User policies.</string>
 
@@ -44,6 +45,14 @@ Registry: SOFTWARE\Policies\Glide, Tags (REG_MULTI_SZ).</string>
 This can only make Glide stricter than your organization's Glide Cloud setting: if either the Computer or the User policy enables it, LAN mode is off. If disabled or not configured, the Glide Cloud setting decides.
 
 Registry: SOFTWARE\Policies\Glide, DisableLANMode (REG_DWORD, 1 = off).</string>
+      <string id="AllowControl">Allow this computer to be controlled</string>
+      <string id="AllowControl_Help">Sets Glide's "Allow this computer to be controlled" switch (This computer in the Glide app) for the user, and greys it out.
+
+If enabled, the switch is on: Glide starts its host agent at sign-in, so a paired Mac (or a session through Glide Cloud) can control this PC. If disabled, the switch is off and the host agent does not run, even when started by hand. If not configured, each user turns the switch on or off; it starts off unless Glide 0.7's host was set to start at sign-in or had paired Macs.
+
+The Computer policy is used when set; otherwise the User policy. Pairing and LAN connections still follow your organization's Glide Cloud settings and the "Turn off LAN mode" policy.
+
+Registry: SOFTWARE\Policies\Glide, AllowControl (REG_DWORD, 1 = on, 0 = off).</string>
     </stringTable>
     <presentationTable>
       <presentation id="CloudURL">

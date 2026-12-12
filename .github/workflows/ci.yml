@@ -224,11 +224,12 @@ jobs:
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
-      - name: Cross-build glide-client.exe and glide-host.exe (x86_64-pc-windows-gnu)
+      - name: Cross-build Glide.exe and the forwarders glide-client.exe, glide-host.exe (x86_64-pc-windows-gnu)
         run: cargo build --locked --release --target x86_64-pc-windows-gnu
       - name: Check exes
         run: |
-          for EXE in target/x86_64-pc-windows-gnu/release/glide-client.exe \
+          for EXE in target/x86_64-pc-windows-gnu/release/Glide.exe \
+                     target/x86_64-pc-windows-gnu/release/glide-client.exe \
                      target/x86_64-pc-windows-gnu/release/glide-host.exe; do
             ls -l "$EXE"
             file "$EXE"
@@ -241,6 +242,12 @@ jobs:
               echo "::error::$EXE is not a Windows GUI-subsystem program"; exit 1
             fi
           done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glide-windows-x64
+          path: windows/target/x86_64-pc-windows-gnu/release/Glide.exe
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glide-client-windows-x64
@@ -285,6 +292,8 @@ jobs:
           cargo test --locked
       - name: Build (release, MSVC)
         run: cargo build --locked --release
+      # Through the forwarders: glide-client.exe and glide-host.exe run Glide.exe (--viewer,
+      # --host-agent), wait for it and pass its output and exit code on.
       - name: Read the firewall status through both exes (INetFwPolicy2, read only)
         shell: pwsh
         run: |

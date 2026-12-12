@@ -1,6 +1,6 @@
-//! Embeds the Windows resources (icon, manifest, dialogs, version info) into glide-client.exe and
-//! glide-host.exe. Both get the same resources except the version info's file description and
-//! file names, so each exe says what it is in Explorer's Properties → Details and in signing
+//! Embeds the Windows resources (icon, manifest, dialogs, version info) into Glide.exe and the
+//! glide-client.exe / glide-host.exe forwarders. All get the same resources except the version
+//! info's file description and file names, so each exe says what it is in Explorer's Properties → Details and in signing
 //! metadata (ProductName "Glide" and ProductVersion = the crate version in both).
 //! - windows-gnu: MinGW `windres` (`WINDRES` overrides; `<arch>-w64-mingw32-windres` when cross-compiling).
 //! - windows-msvc: `rc.exe` from the Windows SDK via the `embed-resource` crate.
@@ -13,7 +13,8 @@ use std::process::Command;
 const FILES: [&str; 3] = ["glide.rc", "glide.ico", "glide.manifest"];
 
 /// (bin name, FileDescription) for every exe in Cargo.toml.
-const BINS: [(&str, &str); 2] = [
+const BINS: [(&str, &str); 3] = [
+    ("Glide", "Glide"),
     ("glide-client", "Glide remote desktop viewer"),
     ("glide-host", "Glide remote desktop host"),
 ];

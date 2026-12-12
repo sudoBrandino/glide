@@ -25,7 +25,7 @@ From each [release](https://github.com/sudoBrandino/glide/releases):
 |---|---|---|
 | `Glide-Host-<version>-macos-arm64.pkg` | `/Applications/Glide Host.app` (lets the Mac be controlled; also carries the `glide-viewer` command) and the LaunchAgent `/Library/LaunchAgents/dev.brandino.glide.host.plist`, which starts it in every user's session | Developer ID Installer; the app with Developer ID Application, hardened runtime; notarized and stapled |
 | `Glide-Viewer-<version>-macos-arm64.pkg` | `/Applications/Glide Viewer.app` (controls a Windows PC from the Mac) | as above |
-| `Glide-<version>-windows-x64.msi` | `C:\Program Files\Glide\glide-client.exe` (viewer: controls a Mac) and `glide-host.exe` (lets the PC be controlled), Start menu shortcuts, optional firewall rules and sign-in start | Authenticode (Azure Artifact Signing), timestamped |
+| `Glide-<version>-windows-x64.msi` | `C:\Program Files\Glide\Glide.exe` (controls a Mac, and lets the PC be controlled), one Start menu entry, optional firewall rules and sign-in start | Authenticode (Azure Artifact Signing), timestamped |
 | `SHA256SUMS` | checksums of every file | build provenance attestation: `gh attestation verify <file> --repo sudoBrandino/glide` |
 
 And from this repository:
@@ -111,12 +111,18 @@ Per-machine install to `C:\Program Files\Glide`. Properties:
 | `ENROLLMENTTOKEN=<token>` | `…\EnrollmentToken` (REG_SZ); hidden from MSI logs |
 | `DEVICENAME=<name>` | `…\DeviceName` (REG_SZ); default: the computer name |
 | `DISABLELANMODE=1` | `…\DisableLANMode` (REG_DWORD 1), and the firewall rules are left out |
-| `AUTOSTART=1` | start the viewer at every user's sign-in (it opens without connecting) |
-| `HOSTAUTOSTART=1` | start `glide-host.exe` at every user's sign-in: needed for PCs people connect *to* |
+| `ALLOWCONTROL=1` or `0` | `…\AllowControl` (REG_DWORD): **Allow this computer to be controlled** forced on or off for every user, greyed out in Glide |
+| `AUTOSTART=1` | the sign-in entry (HKLM Run **Glide** = `Glide.exe --background`); **Open Glide when I sign in** starts on for users who haven't chosen |
+| `HOSTAUTOSTART=1` | the same sign-in entry, and **Allow this computer to be controlled** starts on for users who haven't chosen: needed for PCs people connect *to* |
+| `REVERSECONNECT=1` | also the firewall rule for reverse connect (TCP 7420, a Mac host dials this PC) |
 
-Without `DISABLELANMODE=1` the MSI adds inbound Windows Firewall rules for LAN connections,
-scoped to the two programs, Domain and Private profiles: `glide-client.exe` TCP 7420,
-`glide-host.exe` TCP 7421. Managed sessions don't need them (they are outbound only).
+The MSI installs `Glide.exe` (with `glide-client.exe` and `glide-host.exe`, small programs that
+start it, for 0.7 scripts) and one Start menu entry, **Glide**. Without `DISABLELANMODE=1` it adds
+inbound Windows Firewall rules for LAN connections, scoped to `Glide.exe`, Domain and Private
+profiles: **Glide** on TCP 7421 (a Mac controls this PC), and with `REVERSECONNECT=1` **Glide
+(reverse connect)** on TCP 7420. Managed sessions don't need them (they are outbound only).
+Upgrading from 0.7 removes its shortcuts, sign-in entries and firewall rules
+(`glide-client.exe` 7420, `glide-host.exe` 7421) with the old version.
 
 ```bat
 msiexec /i Glide-<version>-windows-x64.msi CLOUDURL=https://glide.example.com ENROLLMENTTOKEN=<token> HOSTAUTOSTART=1 /qn /l*v "%TEMP%\glide-msi.log"
@@ -129,7 +135,8 @@ itself: a value already set by policy is never adopted by an upgrade or deleted 
 the enrollment token's default tags.
 
 Tip: machine policy is read before user policy. The enrollment values come as one set from the
-first scope that has a `CloudURL`, and `DisableLANMode` applies if either scope sets it
+first scope that has a `CloudURL`, `DisableLANMode` applies if either scope sets it, and
+`AllowControl` comes from the first scope that sets it
 ([ENTERPRISE.md §11.2](ENTERPRISE.md#112-windows)).
 
 ### 4.2 Intune
@@ -143,8 +150,8 @@ first scope that has a `CloudURL`, and `DisableLANMode` applies if either scope 
 2. **Settings by policy instead (or as well):** Devices → Configuration → Create → Windows 10
    and later → **Templates → Imported Administrative templates**; first import `Glide.admx` and
    `en-US/Glide.adml` under Devices → Configuration → Import ADMX. Then configure *Glide* → Glide
-   Cloud URL, Enrollment token, Device name, Device tags, Turn off LAN mode, under Computer
-   Configuration.
+   Cloud URL, Enrollment token, Device name, Device tags, Turn off LAN mode, Allow this computer
+   to be controlled, under Computer Configuration.
 3. HEVC Video Extensions for viewers: Apps → Microsoft Store app (new).
 
 ### 4.3 Group Policy
@@ -154,7 +161,8 @@ first scope that has a `CloudURL`, and `DisableLANMode` applies if either scope 
    `en-US` folder.
 2. In a GPO: Computer Configuration → Policies → Administrative Templates → **Glide**: set
    *Glide Cloud URL*, *Enrollment token*, optionally *Device name* (rarely useful machine-wide),
-   *Device tags*, *Turn off LAN mode*. The same policies exist under User Configuration.
+   *Device tags*, *Turn off LAN mode*, *Allow this computer to be controlled* (Glide 0.8 and
+   later). The same policies exist under User Configuration.
 3. Software installation: Computer Configuration → Policies → Software Settings → Software
    installation → New → Package → the MSI on a share readable by computer accounts → *Assigned*.
    Assigned packages take no command-line properties: set the values with the ADMX policies
@@ -220,7 +228,7 @@ The host's menu bar menu says "Managed by <organization>" once it has enrolled.
 ```powershell
 Get-ItemProperty HKLM:\SOFTWARE\Policies\Glide
 Get-ItemProperty HKLM:\SOFTWARE\Glide\Installer
-Get-AuthenticodeSignature "C:\Program Files\Glide\glide-client.exe" | Format-List Status, SignerCertificate
+Get-AuthenticodeSignature "C:\Program Files\Glide\Glide.exe" | Format-List Status, SignerCertificate
 Get-NetFirewallRule -DisplayName 'Glide*' | Format-Table DisplayName, Profile, Enabled
 ```
 

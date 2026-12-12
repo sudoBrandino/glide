@@ -27,6 +27,14 @@ pub const PROTO_ANY: i32 = 256;
 
 /// The host's Allow rule (the same name the MSI and install.ps1 use).
 pub const HOST_RULE: &str = "Glide Host";
+/// Glide.exe's Allow rule for the host agent's port (TCP 7421; the MSI and install.ps1 add it too).
+pub const APP_RULE: &str = "Glide";
+/// Glide.exe's Allow rule for reverse connect (the Mac connects to this PC, TCP 7420): only while
+/// a saved computer has it on.
+pub const REVERSE_RULE: &str = "Glide (reverse connect)";
+/// The programs Glide.exe replaced. Their rules (in Glide.exe's own folder only) are removed by
+/// the repair: they are forwarders now and never listen.
+pub const OLD_EXES: [&str; 2] = ["glide-host.exe", "glide-client.exe"];
 /// The viewer's Allow rule (`setup::FIREWALL_RULE`).
 pub use crate::setup::FIREWALL_RULE as VIEWER_RULE;
 
@@ -269,6 +277,59 @@ pub fn host_repair(rules: &[Rule], exe: &str, port: u16) -> HostRepair {
     HostRepair::Apply { add_allow: check.rules.allow == 0, disable }
 }
 
+/// Local rules for the programs Glide.exe replaced, in `glide_exe`'s folder (another copy of
+/// Glide elsewhere keeps its rules).
+pub fn old_rules(rules: &[Rule], glide_exe: &str) -> Vec<usize> {
+    let exe = norm_path(glide_exe);
+    let Some(cut) = exe.rfind('\\') else { return Vec::new() };
+    let dir = &exe[..=cut];
+    rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.source == Source::Local && !r.app.is_empty())
+        .filter(|(_, r)| {
+            let app = norm_path(&r.app);
+            app.strip_prefix(dir).is_some_and(|name| OLD_EXES.iter().any(|old| name.eq_ignore_ascii_case(old)))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The This computer window's firewall check of Glide.exe: the host agent's port, reverse connect's
+/// port when a saved computer uses it, and the old programs' leftover rules.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppCheck {
+    pub host: HostCheck,
+    pub reverse: Option<HostCheck>,
+    /// Rules for glide-host.exe / glide-client.exe in the install folder.
+    pub old: usize,
+}
+
+impl AppCheck {
+    pub fn ok(self) -> bool {
+        self.host.rules.ok() && self.reverse.is_none_or(|r| r.rules.ok())
+    }
+
+    pub fn can_repair(self) -> bool {
+        self.host.can_repair() || self.reverse.is_some_and(HostCheck::can_repair) || (self.old > 0 && !self.host.blocks_all)
+    }
+
+    /// `reverse_port`: the viewer's listen port (7420).
+    pub fn summary(self, reverse_port: u16) -> String {
+        let mut s = self.host.summary().replace("Glide Host", "Glide").replace("this host", "Glide");
+        if let Some(r) = self.reverse.filter(|r| !r.rules.ok()) {
+            s.push_str(&format!(
+                " Reverse connect (TCP {reverse_port}) isn't allowed yet{}",
+                if r.can_repair() { ": Repair adds it." } else { "." }
+            ));
+        }
+        if self.old > 0 && self.ok() {
+            s.push_str(" Repair also removes the old Glide Viewer and Glide Host rules.");
+        }
+        s
+    }
+}
+
 /// The viewer's check: enabled inbound local rules for `exe`. Allow rules count when they apply on
 /// a Private or Domain network and admit TCP `port`; every Block rule counts (Block wins).
 pub fn viewer_check(rules: &[Rule], exe: &str, port: u16, public: bool) -> FirewallStatus {
@@ -319,6 +380,39 @@ mod tests {
 
     fn prompt(r: Rule) -> Rule {
         Rule { prompt: Some(true), ..r }
+    }
+
+    #[test]
+    fn old_program_rules() {
+        let glide = r"C:\Users\Ann\AppData\Local\Glide\Glide.exe";
+        let rules = [
+            rule("Glide Host", true, PROTO_TCP, "7421", PROFILE_PRIVATE, r"C:\Users\Ann\AppData\Local\Glide\glide-host.exe"),
+            rule("Glide Viewer", true, PROTO_TCP, "", PROFILE_PRIVATE, r"%LOCALAPPDATA%\Glide\GLIDE-CLIENT.EXE"),
+            rule("Glide", true, PROTO_TCP, "7421", PROFILE_PRIVATE, glide),
+            // Another copy elsewhere keeps its rules; a rule without a program is never ours.
+            rule("Glide Host", true, PROTO_TCP, "7421", PROFILE_PRIVATE, r"D:\Tools\glide-host.exe"),
+            rule("Glide Host", true, PROTO_TCP, "7421", PROFILE_PRIVATE, ""),
+            Rule { source: Source::Policy, ..rule("Glide Host", false, PROTO_TCP, "7421", PROFILE_PRIVATE, r"C:\Users\Ann\AppData\Local\Glide\glide-host.exe") },
+        ];
+        // %LOCALAPPDATA% is expanded by the Windows side before this runs; unexpanded it doesn't match.
+        assert_eq!(old_rules(&rules, glide), vec![0]);
+        assert!(old_rules(&rules, "Glide.exe").is_empty());
+    }
+
+    #[test]
+    fn app_check() {
+        let ok = HostCheck { rules: FirewallStatus { allow: 1, block: 0, public: false }, custom: false, blocks_all: false };
+        let missing = HostCheck { rules: FirewallStatus { allow: 0, block: 0, public: false }, ..ok };
+        let c = AppCheck { host: ok, reverse: None, old: 0 };
+        assert!(c.ok() && !c.can_repair());
+        assert!(AppCheck { old: 2, ..c }.can_repair());
+        assert!(AppCheck { old: 2, ..c }.summary(7420).contains("old Glide Viewer"));
+        let r = AppCheck { reverse: Some(missing), ..c };
+        assert!(!r.ok() && r.can_repair());
+        assert!(r.summary(7420).contains("Reverse connect (TCP 7420)"));
+        let blocked = HostCheck { blocks_all: true, ..missing };
+        assert!(!AppCheck { host: blocked, reverse: None, old: 1 }.can_repair());
+        assert!(!c.summary(7420).contains("Glide Host"));
     }
 
     fn line(rules: &[Rule]) -> String {

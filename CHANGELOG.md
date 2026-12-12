@@ -16,6 +16,49 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+Windows: one app, `Glide.exe`, replaces the separate viewer and host programs.
+
+### Added
+
+- **Glide.exe**, one Windows app with one notification-area icon. Its window lists your
+  computers (saved ones and your Tailscale devices) with Connect, Add, Edit, Remove and Unpair.
+  Each connection opens in a window of its own. Starting Glide again brings the open window
+  forward instead of starting a second copy.
+- **This computer** (a button in the Glide window, and in the tray menu): one switch, **Allow
+  this computer to be controlled**, lets a paired Mac control this PC. While it is on, Glide
+  runs the host in the background (restarting it if it stops) and starts at sign-in. The page
+  also shows the host's status and paired Macs (with Remove), **Pair New Mac** with a countdown,
+  and a Windows Firewall check with **Repair** (one administrator prompt). The switch is off on
+  a new install.
+- Pairing requests from a Mac now appear in Glide's own prompt, wherever the host runs.
+- Group Policy and MSI: `AllowControl` (ADMX "Allow this computer to be controlled", MSI
+  `ALLOWCONTROL=1|0`) turns the switch on or off for every user and greys it out. MSI
+  `REVERSECONNECT=1` adds the firewall rule for reverse connect (TCP 7420).
+
+### Changed
+
+- Updating from 0.7 keeps your settings, keys, ports and pairings. The switch is turned on for
+  you if Glide Host started at sign-in or had paired Macs. Glide then replaces 0.7's sign-in
+  entries ("Glide Viewer", the Glide Host Startup shortcut) with one, **Glide**, that exists only
+  while the switch or **Open Glide when I sign in** is on. It also replaces the "Glide Viewer",
+  "Glide Host" and "Glide Host - Pair New Mac" Start menu entries with one **Glide** entry.
+- Windows Firewall: one rule, **Glide**, for `Glide.exe` on TCP 7421. The 7420 rule is added
+  only for computers that use reverse connect, where the Mac connects to this PC. The firewall
+  repair removes 0.7's rules for the programs in Glide's folder.
+- Reverse connect (the Mac connects to this PC) is now off for computers you add; computers you
+  already saved keep their setting. `install.ps1 -Reverse` turns it on.
+- The Windows download is now `Glide-<version>-windows-x64.zip` (it was
+  `Glide-Viewer-<version>-windows-x64.zip`). The MSI keeps its name and installs `Glide.exe`
+  with one Start menu entry. `HOSTAUTOSTART=1` now turns the switch on for every user who
+  hasn't chosen. `AUTOSTART=1` opens Glide at sign-in.
+- `glide-client.exe` and `glide-host.exe` remain only as small programs that start `Glide.exe`,
+  so 0.7 shortcuts and scripts keep working. They will be removed in a later release.
+
+### Removed
+
+- The viewer's first-run setup window and Glide Host's own setup window and tray icon: the
+  Glide window and This computer do their jobs.
+
 ### Fixed
 
 - Windows: install.ps1 no longer warns that Windows Firewall blocks Glide Host when the only
