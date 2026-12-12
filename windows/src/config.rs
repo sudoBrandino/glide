@@ -80,9 +80,12 @@ pub struct Config {
     pub portable_exe: Option<String>,
     /// When Windows starts the viewer at sign-in (the Run value passes `--startup`), connect right
     /// away. Off (the default): it opens disconnected — no dialing, no listening for the Mac —
-    /// until Connect (Glide menu, tray, Enter or a click in the window). Launches by hand always
-    /// connect. See `signin::start_paused`.
+    /// until Connect (Glide menu, tray, Enter or a click in the window). See `signin::launch_paused`.
     pub connect_at_signin: bool,
+    /// When the viewer is opened by hand with no target (Start menu, double-click), connect to the
+    /// active connection right away. Off (the default): it opens disconnected with the
+    /// Connections window on top, and connects to the one picked there.
+    pub connect_on_open: bool,
     /// "fast" | "sharp" | "hybrid"; None = automatic (hybrid if 4:4:4 decode works).
     pub mode: Option<String>,
     /// Ctrl → Command, Win → Control, Alt → Option (menu → Input; `--no-ctrl-as-cmd`).
@@ -144,6 +147,7 @@ impl Default for Config {
             accept_incoming: true,
             portable_exe: None,
             connect_at_signin: false,
+            connect_on_open: false,
             mode: None,
             ctrl_as_cmd: true,
             natural_scrolling: false,
@@ -320,6 +324,7 @@ pub fn parse(text: &str) -> Loaded {
     field!(accept_incoming);
     field!(portable_exe);
     field!(connect_at_signin);
+    field!(connect_on_open);
     field!(mode);
     field!(ctrl_as_cmd);
     field!(natural_scrolling);

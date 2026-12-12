@@ -76,7 +76,8 @@ pub fn switch_to(hwnd: HWND, id: &str) {
     super::app::update_store(|c| res = logic::activate(c, id).map(|changed| changed || !is_running(c, id)));
     match res {
         Ok(true) => restart(hwnd),
-        Ok(false) => {}
+        // Already running this target: connect if it is waiting (opened without connecting).
+        Ok(false) => super::app::connect_now(hwnd),
         Err(e) => error_box(Some(hwnd), &e),
     }
 }
@@ -87,9 +88,10 @@ fn is_running(c: &crate::config::Config, id: &str) -> bool {
     logic::get(c, id).is_some_and(|s| s.pin_key(c.listen_port) == super::app::running_pin_target())
 }
 
-/// Connect makes sense for this row: a supported connection this viewer isn't already using.
+/// Connect makes sense for this row: a supported connection this viewer isn't already using
+/// (or is running but not connected to, while paused).
 fn can_connect(r: &Row) -> bool {
-    r.supported && !(r.active && is_running(&snapshot(), &r.id))
+    r.supported && !(r.active && is_running(&snapshot(), &r.id) && !super::app::is_paused())
 }
 
 /// Start a fresh viewer (it reads the new active connection) and close this one.

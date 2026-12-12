@@ -16,6 +16,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Changed
+
+- Opening the Windows viewer from the Start menu or a shortcut no longer connects to the Mac by
+  itself. It opens Connections so you pick the computer to control, then connects to that one.
+  A host on the command line still connects right away, and `"connect_on_open": true` in
+  `config.json` brings back the old behavior.
+
 ## [0.7.0] - 2026-12-12
 
 Set up control of a Windows PC from a Mac without a terminal. Protocol version 2 is unchanged.
