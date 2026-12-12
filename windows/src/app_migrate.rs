@@ -183,11 +183,11 @@ mod tests {
 
     #[test]
     fn entries_follow_this_install_only() {
-        let exe = Path::new(r"C:\Users\a\AppData\Local\Glide\Glide.exe");
+        let exe = Path::new(r"C:\Users\me\AppData\Local\Glide\Glide.exe");
         assert!(retarget(None, false, exe));
         assert!(!retarget(Some(exe), true, exe), "already ours");
-        assert!(retarget(Some(Path::new(r"C:\Users\a\AppData\Local\Glide\glide-client.exe")), true, exe));
-        let other = Path::new(r"C:\Users\a\Downloads\Glide.exe");
+        assert!(retarget(Some(Path::new(r"C:\Users\me\AppData\Local\Glide\glide-client.exe")), true, exe));
+        let other = Path::new(r"C:\Users\me\Downloads\Glide.exe");
         assert!(!retarget(Some(other), true, exe), "another copy that still exists keeps it");
         assert!(retarget(Some(other), false, exe), "a copy that is gone doesn't");
         assert!(!retarget(Some(Path::new(r"C:\Tools\other.exe")), true, exe));
