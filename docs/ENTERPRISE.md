@@ -51,7 +51,7 @@ managed sessions (they are always relayed).
 |---|---|
 | Glide Cloud | The hosted service: API, admin console, OIDC client, and the `DeviceHub` (one per device: presence, push) and `Relay` (one per session: byte pump) Durable Objects, with state in D1. Developed and operated separately from this repository |
 | Client, Rust | `windows/src/cloud/`: managed config, API client, hub, relay bridge, grants. WinHTTP on Windows (system proxy and trust store) |
-| Client, Swift | `mac/Sources/GlideCore/Cloud/` plus glue in `glide-host` and `glide-viewer`. `URLSession` (system proxy and trust store) |
+| Client, Swift | `mac/Sources/GlideCore/Cloud/` plus glue in `glide-host` (the Glide app, viewer code under `Viewer/`). `URLSession` (system proxy and trust store) |
 
 ## 3. Trust model
 

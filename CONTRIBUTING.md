@@ -13,7 +13,7 @@ problems privately, as described in [SECURITY.md](SECURITY.md), not in a public 
 
 | Path | What |
 |---|---|
-| `mac/` | The host: a Swift package with `GlideCore` (protocol, crypto, logic), `glide-host`, `glide-probe` and `glide-selftest` |
+| `mac/` | The Mac app, Glide (host and viewer in one process): a Swift package with `GlideCore` (protocol, crypto, logic), `glide-host` (the app's executable; viewer code in `Viewer/`), `glide-probe` and `glide-selftest` |
 | `windows/` | The viewer: a Rust crate. Everything outside `src/win/` is platform-independent and unit-tested |
 | `docs/PROTOCOL.md` | The wire protocol. It is **normative**: the code follows the document |
 | `docs/*.json` | Test vectors that both implementations are checked against |

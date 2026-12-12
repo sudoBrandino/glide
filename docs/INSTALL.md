@@ -8,14 +8,21 @@ Glide has two parts:
 
 | Part | Runs on | Release file |
 |---|---|---|
-| **Host** (`Glide Host.app`) | The Mac you want to control: macOS 14 or later, Apple silicon | `Glide-Host-<version>-macos-arm64.dmg` (or `.zip`) |
+| **Host** (`Glide.app`) | The Mac you want to control: macOS 14 or later, Apple silicon | `Glide-<version>-macos-arm64.dmg` (or `.zip`) |
 | **Glide for Windows** (`Glide.exe`) | The Windows PC you control it from: Windows 10/11 x64 | `Glide-<version>-windows-x64.zip` (or the `.msi`) |
 
 To control a Windows PC from a Mac instead (preview), the same two downloads carry the other
 side: `Glide.exe` on the PC does both (**This computer → Allow this computer to be controlled**),
-and `glide-viewer` is inside `Glide Host.app`
-(Homebrew links it). `Glide-Viewer-<version>-macos-arm64.zip` has the Mac viewer on its own, as
-**Glide Viewer.app**, for a Mac that only controls PCs. See [WINDOWS_HOST.md](WINDOWS_HOST.md).
+and on the Mac the same **Glide.app** opens to your list of computers (in Terminal:
+`glide-viewer`, which Homebrew links). See [WINDOWS_HOST.md](WINDOWS_HOST.md).
+
+**Since 0.8 the Mac has one app, Glide.app**, for both directions. Letting other computers
+control the Mac is the switch **Settings → This Computer → Allow this computer to be
+controlled**: off on a new install, so a Mac that only controls PCs never listens, and on after
+an upgrade from a Mac that was set up as a host (it had `host.json`, or Glide started at login).
+An upgrade replaces `Glide Host.app` with `Glide.app` in the same folder and moves
+`Glide Viewer.app` to the Trash; settings, keys, pairings and the privacy grants (same bundle id
+and signature) are kept.
 
 The host and the viewer must be the same release, or at least speak the same protocol version.
 `glide-host --version` and `Glide.exe --version` print both.
@@ -30,7 +37,7 @@ Windows exes and MSI are code-signed (see the [code signing policy](CODE_SIGNING
 opens the app without a warning and the quarantine steps below don't apply; Windows shows a
 verified publisher, though SmartScreen may still warn about a new release until it has built up
 reputation. Check a download yourself:
-`spctl -a -vv -t exec "/Applications/Glide Host.app"` should say `source=Notarized Developer ID`;
+`spctl -a -vv -t exec /Applications/Glide.app` should say `source=Notarized Developer ID`;
 on Windows, `Get-AuthenticodeSignature .\Glide.exe` should say `Valid` and name the signer. Releases without a
 Developer ID are signed ad hoc or with the project's own certificate, as described below.
 
@@ -52,31 +59,31 @@ Developer ID are signed ad hoc or with the project's own certificate, as describ
 
 ## Quick install
 
-No Terminal needed. The Mac app has a setup window that walks through everything below; on the
-PC, Glide's window lists your computers.
+No Terminal needed. On the Mac, Glide walks you through everything below; on the PC, Glide's
+window lists your computers.
 
 **Mac**
 
-1. Download `Glide-Host-<version>-macos-arm64.dmg`, open it and drag **Glide Host** to
+1. Download `Glide-<version>-macos-arm64.dmg`, open it and drag **Glide** to
    **Applications**.
-2. Open Glide Host from Applications. A notarized release (see *Signed builds* above) just opens.
+2. Open Glide from Applications. A notarized release (see *Signed builds* above) just opens.
    Otherwise, the first time macOS says it can't check it: open **System Settings → Privacy &
    Security**, scroll down and click **Open Anyway**.
-3. The **Glide Host Setup** window opens. From top to bottom:
-   - **Start at Login**, so the Mac is reachable after a restart.
-   - **Screen Recording → Allow…**, switch on Glide Host, then **Restart Glide Host** when the
-     window offers it.
-   - **Accessibility → Allow…**, switch on Glide Host.
-   - If Glide Host isn't in the list that opens, a small panel next to System Settings shows its
-     icon: drag the icon into the list, then switch Glide Host on.
-   - **Connect the PC:** the window shows this Mac's address for the viewer. If your network
-     only lets the Mac reach the PC, also enter the PC's address.
-   - **Pair a Viewer…**, then connect from the PC: both screens show the same code; confirm on
+3. Glide opens to your list of computers. To control this Mac from the PC, open **Glide →
+   Settings… → This Computer** and turn on **Allow this computer to be controlled**. Glide then
+   starts at login, keeps running in the menu bar when its windows are closed, and asks for:
+   - **Screen Recording → Allow…**, switch on Glide, then **Restart Glide** when it offers it.
+   - **Accessibility → Allow…**, switch on Glide.
+   - If Glide isn't in the list that opens, a small panel next to System Settings shows its
+     icon: drag the icon into the list, then switch Glide on.
+   - The same page shows this Mac's addresses for the viewer. If your network only lets the Mac
+     reach the PC, enter the PC's address in **Settings → Advanced**.
+   - **Pair New Viewer…**, then connect from the PC: both screens show the same code; confirm on
      both.
 
-The window opens again by itself while something is missing, and any time from the menu bar icon →
-**Set Up Glide Host…**. Opening a newer download while Glide Host runs offers to replace it,
-keeping the settings and pairings.
+**Set Up This Computer…** on that page opens the same steps as a checklist. While hosting is on,
+Glide shows Settings → This Computer by itself when a permission is missing. Opening a newer
+download while Glide runs offers to replace it, keeping the settings and pairings.
 
 **Signing.** Releases are signed either with Glide's Apple Developer ID (notarized) or, before
 that is in place, with the project's own certificate, "Glide Release Signing". Both keep the
@@ -85,9 +92,9 @@ Accessibility grants across updates. (Builds signed ad hoc, as pull-request buil
 again after every update.) Only the Developer ID avoids Gatekeeper's question on the first launch.
 The first release with the bundle id `dev.brandino.glide.host` (earlier:
 `io.github.sudobrandino.glide.host`) asks for both permissions once more. After an update, open
-Glide Host once if it doesn't start at login by itself: macOS ties the login item to the exact
-build, and opening the new one registers it again (replacing it from the setup window does this
-for you).
+Glide once if it doesn't start at login by itself: macOS ties the login item to the exact
+build, and opening the new one registers it again (replacing it from inside Glide does this for
+you).
 
 **Windows**
 
@@ -118,11 +125,12 @@ irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex 
 `install.sh` downloads the latest release, checks it against `SHA256SUMS` (and its build
 provenance, when the GitHub CLI is installed and signed in), clears the app's quarantine flag (as
 the Homebrew cask does; `install.ps1` likewise unblocks the files it copies), installs the app with a LaunchAgent,
-removes an older Glide Host that would compete for the screen, walks through the permissions, the
+replaces `Glide Host.app` of 0.7 and earlier (and retires `Glide Viewer.app`), turns on *Allow
+this computer to be controlled*, walks through the permissions, the
 connection (the PC's address is optional: the Mac listens either way) and pairing; `--help` lists
 its options. It updates the copy that is already installed, in `/Applications` or
-`~/Applications`, else installs to `~/Applications`; if that copy was set to Start at Login in its
-setup window, the LaunchAgent takes over from the login item. With Homebrew, run `glide-setup`
+`~/Applications`, else installs to `~/Applications`; if that copy started at login as a login item,
+the LaunchAgent takes over from it. With Homebrew, run `glide-setup`
 again after each `brew upgrade` (each build needs the permissions again). `install.ps1` downloads
 `Glide-<version>-windows-x64.zip`, checks it against `SHA256SUMS`, installs `Glide.exe` where an
 existing Glide lives (a 0.7 viewer's folder included), saves the Mac's address (optional) in
@@ -173,37 +181,41 @@ allow it, remove the quarantine flag that the browser added:
 
 ```sh
 cd ~/Downloads
-ditto -x -k Glide-Host-<version>-macos-arm64.zip .      # or double-click the zip in Finder
-xattr -dr com.apple.quarantine "Glide Host.app"
+ditto -x -k Glide-<version>-macos-arm64.zip .      # or double-click the zip in Finder
+xattr -dr com.apple.quarantine Glide.app
 mkdir -p ~/Applications
-mv "Glide Host.app" ~/Applications/
+mv Glide.app ~/Applications/
 ```
 
 Install it to **`~/Applications`** (the Applications folder in your home folder), which is where
-the LaunchAgent below expects it. Only run `xattr` on files you have verified (step 1).
+the LaunchAgent below expects it. Only run `xattr` on files you have verified (step 1). Upgrading
+from 0.7 or earlier by hand: quit Glide Host (menu bar → Quit Until Next Login), then move
+`Glide Host.app` (and `Glide Viewer.app`, if you have it) to the Trash.
 
 ### 2.2 Start it at login (LaunchAgent)
 
-The host runs in the background as a per-user LaunchAgent: it starts at login and restarts if it
-exits. No administrator rights are needed. Pick one of the two ways below.
+While *Allow this computer to be controlled* is on, Glide runs in the background as a per-user
+LaunchAgent: it starts at login and restarts if it exits. (Turning the switch on in Settings
+registers Glide's own login item instead; the installer's LaunchAgent does the same job.) No administrator rights are needed. Pick one of the two ways below.
 
 **Option A: with the installer, from the zip you downloaded.** It skips the download and does
 the rest of the guided setup:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh \
-  | bash -s -- --app ~/Downloads/Glide-Host-<version>-macos-arm64.zip
+  | bash -s -- --app ~/Downloads/Glide-<version>-macos-arm64.zip
 ```
 
 From a clone of the repository, `./install.sh --app …` does the same.
 
 **Option B: by hand.** This creates the same LaunchAgent as `install.sh`. The label must be the
 app's bundle identifier, `dev.brandino.glide.host` (releases up to 0.4.x: `io.github.sudobrandino.glide.host`). `KeepAlive` restarts the host
-whenever it exits, as long as the app is still there:
+whenever it exits, as long as the app is still there. The agent turns the switch on the first
+time it starts Glide:
 
 ```sh
 LABEL=dev.brandino.glide.host
-APP="$HOME/Applications/Glide Host.app"
+APP="$HOME/Applications/Glide.app"
 mkdir -p ~/Library/LaunchAgents ~/Library/Logs
 cat > ~/Library/LaunchAgents/$LABEL.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -212,12 +224,12 @@ cat > ~/Library/LaunchAgents/$LABEL.plist <<EOF
 <dict>
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key>
-  <array><string>$APP/Contents/MacOS/glide-host</string></array>
+  <array><string>$APP/Contents/MacOS/Glide</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key>
   <dict>
     <key>PathState</key>
-    <dict><key>$APP/Contents/MacOS/glide-host</key><true/></dict>
+    <dict><key>$APP/Contents/MacOS/Glide</key><true/></dict>
   </dict>
   <key>ThrottleInterval</key><integer>5</integer>
   <key>ProcessType</key><string>Interactive</string>
@@ -238,26 +250,27 @@ Run only one host at a time: a second `glide-host` interrupts the first one's sc
 ### 2.3 Grant Screen Recording and Accessibility
 
 The host needs **Screen Recording** to capture the screen and **Accessibility** to inject the
-keyboard and mouse. Both must be granted to *Glide Host* itself, not to Terminal.
+keyboard and mouse. Both must be granted to *Glide* itself, not to Terminal.
 
 The host started by the LaunchAgent (section 2.2) asks for both the first time it runs: answer
-the system prompts, then turn **Glide Host** on in **System Settings → Privacy & Security →
-Screen Recording** and **→ Accessibility**. If it isn't listed, drag Glide Host's icon from the
-panel the setup window shows next to System Settings into the list, or add it with the **+**
-button (choose `Glide Host.app` in Applications).
+the system prompts, then turn **Glide** on in **System Settings → Privacy & Security →
+Screen Recording** and **→ Accessibility**. If it isn't listed, drag Glide's icon from the
+panel Glide shows next to System Settings into the list, or add it with the **+**
+button (choose `Glide.app` in Applications). **Settings → This Computer** shows both
+permissions, with an **Allow…** button for each that is missing.
 
 To bring the prompts back later, launch the app through Launch Services so macOS attributes the
-request to Glide Host:
+request to Glide:
 
 ```sh
-open -n -a ~/Applications/Glide\ Host.app --args --request-permissions
+open -n -a ~/Applications/Glide.app --args --request-permissions
 ```
 
 Don't run the binary inside the bundle from a Terminal window for this: macOS would attribute the
 request to Terminal and ask you to grant Terminal access instead.
 
 A new Screen Recording grant only takes effect after the host restarts: menu bar → **Restart
-Glide Host** (the LaunchAgent starts it again).
+Glide** (the LaunchAgent starts it again).
 
 ### 2.4 Mac firewall
 
@@ -354,19 +367,18 @@ network allows is enough. Below,
 
 | | Mac (host) | PC (viewer) |
 |---|---|---|
-| **Listens** | Always, on port 7420 | On port 7420 only for a computer with reverse connect on (**Let the Mac send its screen to this PC** in Add/Edit; off for computers you add, `install.ps1 -Reverse`) |
-| **Dials the other** | Once it has the PC's address: **Settings → Connection** or the setup window, or `glide-host --set-connect PC-ADDRESS:7420` then menu bar → Restart Glide Host | The Mac you connect to in Glide's computer list, or `Glide.exe --viewer MAC-ADDRESS` |
+| **Listens** | On port 7420 while *Allow this computer to be controlled* is on | On port 7420 only for a computer with reverse connect on (**Let the Mac send its screen to this PC** in Add/Edit; off for computers you add, `install.ps1 -Reverse`) |
+| **Dials the other** | Once it has the PC's address: **Settings → Advanced**, or `glide-host --set-connect PC-ADDRESS:7420` then menu bar → Restart Glide | The Mac you connect to in Glide's computer list, or `Glide.exe --viewer MAC-ADDRESS` |
 
 - Usually it is enough to add the Mac on the PC. If only the Mac can reach the PC (for example a
   Mac on a restricted network segment), turn on reverse connect for it on the PC, give the Mac the
   PC's address, and allow Glide through Windows Firewall (This computer → **Repair firewall…**).
 - The PC's address is saved in `~/Library/Application Support/Glide/host.json` (`"connect"`). The
   host redials every 2 seconds while disconnected. Menu bar → **Stop Connecting to PC** stops it
-  until the next start; to stop for good, clear the address in **Settings → Connection** (or the
-  setup window).
+  until the next start; to stop for good, clear the address in **Settings → Advanced**.
 - To keep the address but only connect when you ask, turn off **Connect out to the PC
-  automatically when Glide Host starts** in **Settings → Connection** (`"connectAtLaunch": false`).
-  Glide Host then still listens, and menu bar → **Connect to PC** (or **Connect Now** in Settings)
+  automatically when Glide starts** in **Settings → Advanced** (`"connectAtLaunch": false`).
+  Glide then still listens, and menu bar → **Connect to PC** (or **Connect Now** in Settings)
   dials it.
 - With **Accept connections from the PC** off (`"listen": false`, needs the PC's address), nothing
   listens on the Mac: only the Mac connects. That one applies after a restart.
@@ -400,7 +412,7 @@ What you see on the Mac itself:
   matches the viewer exactly, Glide streams the monitor directly and creates nothing.
 - **Headless Mac or lid closed:** the virtual display is the Mac's screen while you're connected.
 
-Quitting or restarting Glide Host ends the mirror, puts the monitor's mode back and removes the
+Quitting or restarting Glide (or turning hosting off) ends the mirror, puts the monitor's mode back and removes the
 virtual display. Nothing Glide changes survives logging out.
 
 To turn it off: **Settings → Display**, or menu bar → **Virtual Display** → untick **Use a
@@ -431,13 +443,15 @@ Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#qui
 `brew upgrade glide-host && glide-setup`. By hand:
 
 1. Mac: unzip the new app and clear its quarantine flag ([2.1](#21-unzip-and-clear-the-quarantine-flag)).
-   Quit the old host (menu bar → **Quit Until Next Login**, which unloads the LaunchAgent),
-   replace `~/Applications/Glide Host.app`, and load the agent again:
+   Quit Glide (menu bar → **Quit Glide**, which unloads the LaunchAgent until the next login),
+   replace `~/Applications/Glide.app` (up to 0.7: `Glide Host.app`; when upgrading from it, also
+   point the agent's two `…/Contents/MacOS/glide-host` paths at `Glide.app/Contents/MacOS/Glide`,
+   which `install.sh` does for you), and load the agent again:
    `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.brandino.glide.host.plist`
    (or log out and back in). Coming from 0.4.x or earlier, the agent was
    `io.github.sudobrandino.glide.host.plist`: `install.sh` moves it to the new label for you.
 2. A release signed ad hoc counts as a new app for macOS, which may ignore the old permissions
-   (Developer ID and "Glide Release Signing" builds keep them). If capture or input stops working, remove *Glide Host* from **Screen
+   (Developer ID and "Glide Release Signing" builds keep them). If capture or input stops working, remove *Glide* from **Screen
    Recording** and **Accessibility** in System Settings (the **−** button), then repeat
    [2.3](#23-grant-screen-recording-and-accessibility).
 3. PC: quit Glide (tray → **Quit Glide**) and replace `Glide.exe` (and the two forwarders) at
@@ -457,7 +471,7 @@ delete everything in it except `viewer.json`, `viewer-key` and `cloud-viewer.jso
 ```sh
 launchctl bootout gui/$(id -u)/dev.brandino.glide.host
 rm -f ~/Library/LaunchAgents/dev.brandino.glide.host.plist
-rm -rf ~/Applications/Glide\ Host.app
+rm -rf ~/Applications/Glide.app ~/Applications/Glide\ Host.app
 # Optional: settings, keys and pairings (Glide Viewer.app's too, see above); the logs; the privacy grants
 rm -rf ~/Library/Application\ Support/Glide ~/Library/Logs/glide-host.log ~/Library/Logs/glide-host.log.1
 tccutil reset ScreenCapture dev.brandino.glide.host
@@ -466,7 +480,7 @@ tccutil reset Accessibility dev.brandino.glide.host
 
 (Releases up to 0.4.x used `io.github.sudobrandino.glide.host` in place of
 `dev.brandino.glide.host`. A Mac installed from the `.pkg` uses
-`sudo "/Applications/Glide Host.app/Contents/Resources/glide-uninstall"`: see
+`sudo /Applications/Glide.app/Contents/Resources/glide-uninstall`: see
 [DEPLOYMENT.md](DEPLOYMENT.md#8-uninstall).)
 
 **PC.** If Glide came with the MSI (it lives in `C:\Program Files\Glide`), remove it in
@@ -507,10 +521,10 @@ host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on 
 
 | Symptom | What to do |
 |---|---|
-| macOS says *Glide Host* "is damaged" or "can't be opened" | The quarantine flag is still set: `xattr -dr com.apple.quarantine ~/Applications/Glide\ Host.app` ([2.1](#21-unzip-and-clear-the-quarantine-flag)) |
+| macOS says *Glide* "is damaged" or "can't be opened" | The quarantine flag is still set: `xattr -dr com.apple.quarantine ~/Applications/Glide.app` ([2.1](#21-unzip-and-clear-the-quarantine-flag)) |
 | No menu-bar icon | Check that the agent is loaded: `launchctl print gui/$(id -u)/dev.brandino.glide.host`. Read the log for errors |
-| Black screen, or "Screen recording NOT granted" in the log | Grant Screen Recording ([2.3](#23-grant-screen-recording-and-accessibility)), then **Restart Glide Host**. After an update, remove and re-add the grant |
-| The picture works but the mouse and keyboard don't | Grant Accessibility to *Glide Host* ([2.3](#23-grant-screen-recording-and-accessibility)) |
+| Black screen, or "Screen recording NOT granted" in the log | Grant Screen Recording ([2.3](#23-grant-screen-recording-and-accessibility)), then **Restart Glide**. After an update, remove and re-add the grant |
+| The picture works but the mouse and keyboard don't | Grant Accessibility to *Glide* ([2.3](#23-grant-screen-recording-and-accessibility)) |
 | "capture unavailable" in the log | The display is asleep, locked or being reconfigured. The host wakes it and retries every 2 s |
 | Viewer: "Not paired" or "doesn't recognize this PC" | Open the pairing window on the Mac (**Pair New Viewer…**). The viewer keeps retrying |
 | Viewer: "HOST KEY CHANGED" | The Mac presented a different key from the one you paired. If you reset or reinstalled the Mac's Glide settings, select it in Glide's computer list, choose **Unpair…** and pair again. Otherwise, treat it as an impersonation attempt |

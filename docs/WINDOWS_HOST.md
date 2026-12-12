@@ -1,7 +1,7 @@
 # Controlling a Windows PC from a Mac
 
 Glide was built for one direction: a Windows PC viewing a Mac. This document describes the
-reverse direction: a **Mac viewer** (`glide-viewer`, Swift, in `mac/`) controlling a **Windows
+reverse direction: a **Mac viewer** (the Glide app, or `glide-viewer` in Terminal; Swift, in `mac/`) controlling a **Windows
 host** (the host agent inside `Glide.exe`, Rust, in `windows/`).
 
 The wire protocol does not change. [`PROTOCOL.md`](PROTOCOL.md) defines its roles as *host* (the
@@ -20,8 +20,7 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 2. The page checks Windows Firewall. If it offers **Repair firewall…**, review the program
    and port before approving the Windows administrator prompt. **Check again** refreshes
    the result. Glide and its host agent keep running as your usual user.
-3. On the Mac, choose **Control a Windows PC…** in the Glide Host menu. Select the PC
-   in Connections, either saved or discovered on Tailscale. **Test Connection** tries
+3. On the Mac, open Glide. Select the PC in its computer list, either saved or discovered on Tailscale. **Test Connection** tries
    its TCP port without starting a session. A reply only establishes TCP reachability.
 4. For a new pairing, click **Pair New Mac…** on the PC (This computer, or **Pair a new
    device…** in the tray menu), then **Connect** on the Mac within the countdown. Confirm only
@@ -92,7 +91,7 @@ Both the Windows host and `glide-viewer` have built-in Tailscale support (zero h
 This computer shows this PC's Tailscale MagicDNS name and IP first, and
 `Glide.exe --host-agent` supports `--tailscale-status`, `--tailscale-only`, and
 `--no-tailscale`, while `glide-viewer` lists
-discovered Windows peers in the Connections window and supports `--tailscale` / `--no-tailscale`
+discovered Windows peers in the computer list and supports `--tailscale` / `--no-tailscale`
 and connecting by short Tailscale hostname or MagicDNS name. See [`TAILSCALE.md`](TAILSCALE.md).
 
 ## Managed mode
@@ -155,20 +154,23 @@ Turn off **Map Mac modifier keys to PC keys** in Settings (`"remapModifiers": fa
 
 ## Using the Mac viewer
 
-The Mac viewer is `glide-viewer` inside `Glide Host.app` (Homebrew links it), or **Glide
-Viewer.app** on its own (`Glide-Viewer-<version>-macos-arm64.zip`, or the `.pkg` for MDM).
-`glide-viewer` with no arguments opens the **Connections** window and never connects on its own.
+The Mac viewer is **Glide.app** itself: opening it shows the computer list. Since 0.8 the same
+app also hosts (Settings → This Computer), and it replaces `Glide Host.app` and `Glide Viewer.app`.
+In Terminal, `glide-viewer` is a link to the app's executable (Homebrew links it; also
+`/Applications/Glide.app/Contents/MacOS/glide-viewer`). It hands over to a running Glide, so
+sessions open as windows of the one app. `glide-viewer` with no arguments opens the computer list
+and never connects on its own.
 `glide-viewer NAME|HOST[:PORT]` connects straight away (`--pair`, `--no-remap`, `--fullscreen`),
 and `glide-viewer --forget HOST[:PORT]` unpairs from the command line.
 
-**Connections** (Connection → Connections…, ⌘0) lists the saved connections with their address,
+**The computer list** (Connection → Computers, ⌘0) lists the saved connections with their address,
 pairing state ("Paired with GAMING-PC", "Not paired yet") and when each was last used, grouped by
 group with favorites first. Type in the search field to filter by name, address or group.
 
 | Action | How | What it does |
 |---|---|---|
-| Connect | Return, double-click, **Connect** | Opens a session window; the Connections window hides |
-| Add | **Add…**, Connection → New Connection… (⌘N) | Name, address, port (blank = 7421), group, favorite |
+| Connect | Return, double-click, **Connect** | Opens a session window; several can be open at once, and connecting to a computer that already has one brings it forward |
+| Add | **Add…**, Connection → Add Computer… (⌘N) | Name, address, port (blank = 7421), group, favorite |
 | Edit | **Edit…**, right-click | Same form. A blank name becomes the address; names are unique (case-insensitive) |
 | Duplicate | **Duplicate**, right-click | A copy named "NAME (copy)", never used |
 | Remove | **Remove…**, Delete key, right-click | Asks first. Also forgets the pinned PC key, unless another saved connection uses the same address |
@@ -178,7 +180,7 @@ These follow the same rules as the computer list in the Windows Glide window. An
 parse, or a connection whose `platform` this viewer doesn't know, is listed but can't be opened.
 
 **Disconnect** (⌃⌥⇧Q, Connection → Disconnect, or closing the session window) ends the session
-and returns to the Connections window, also when the session was started from the command line.
+and shows the computer list when it was the last session, also when the session was started from the command line.
 Quit with ⌘Q when no session has the keyboard.
 
 ### Session shortcuts
@@ -189,11 +191,11 @@ Accessibility permission, and in full screen.
 
 | Shortcut | What it does |
 |---|---|
-| ⌃⌥⇧Q | Disconnect: back to the Connections window |
+| ⌃⌥⇧Q | Disconnect: back to the computer list |
 | ⌃⌥⇧F | Enter or leave full screen |
 | ⌃⌥⇧K | Release the keyboard: keys and system shortcuts (⌘Tab, ⌘Space, ⌘Q) stay on the Mac until you click the session window, switch back to it, or press ⌃⌥⇧K again |
 | ⌃⌥⇧D | Reconnect |
-| ⌃⌥⇧Space | The session menu at the pointer (Disconnect, Reconnect, full screen, Release Keyboard, Connections…, Settings…) |
+| ⌃⌥⇧Space | The session menu at the pointer (Disconnect, Reconnect, full screen, Release Keyboard, Computers…, Settings…) |
 
 - They're Control + Option + Shift + key on the **physical Mac keys**, whatever the
   [modifier mapping](#keyboard-mapping). Mapped, that chord would have reached the PC as
@@ -211,7 +213,7 @@ Accessibility permission, and in full screen.
   when a session starts streaming and when it enters full screen.
 - With VoiceOver on, ⌃⌥ is the VoiceOver modifier, so VoiceOver may take these first.
 
-**Settings** (Glide Viewer → Settings…, ⌘,):
+**Settings** (Glide → Settings…, ⌘,; the General tab):
 
 - **Map Mac modifier keys to PC keys** (`remapModifiers`, on by default): see
   [Keyboard mapping](#keyboard-mapping).
@@ -256,7 +258,7 @@ Accessibility permission, and in full screen.
 ```
 
 `platform` names the host's OS (`"windows"` or `"mac"`); the viewer uses it to choose the default
-port (7421 for Windows, 7420 for a Mac). Connections added in the Connections window are
+port (7421 for Windows, 7420 for a Mac). Connections added in the computer list are
 `"windows"`; editing one keeps its platform. Older files without `startFullScreen` read as off. `address` is `HOST[:PORT]` in one string. The
 fields match the saved computers in Windows Glide's `config.json` (`id`, `name`,
 `platform`, `address`, `group`, `favorite`, `last_connected`), so both connection lists behave

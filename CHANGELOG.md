@@ -16,10 +16,17 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
-Windows: one app, `Glide.exe`, replaces the separate viewer and host programs.
+One app on each computer: `Glide.app` on the Mac and `Glide.exe` on Windows replace the separate
+viewer and host programs.
 
 ### Added
 
+- **One Glide app on the Mac.** `Glide.app` replaces Glide Host and Glide Viewer: it opens to your
+  list of computers, and sessions open as windows of the same app, several at once (connecting to
+  a computer that already has a window brings it forward). Settings has a new **This Computer**
+  page with the switch **Allow this computer to be controlled**, the host's status, permissions,
+  addresses, Tailscale, paired viewers and **Pair New Viewer…**.
+- `glide-host --allow-control on|off|status` sets or shows the switch from Terminal.
 - **Glide.exe**, one Windows app with one notification-area icon. Its window lists your
   computers (saved ones and your Tailscale devices) with Connect, Add, Edit, Remove and Unpair.
   Each connection opens in a window of its own. Starting Glide again brings the open window
@@ -42,6 +49,23 @@ Windows: one app, `Glide.exe`, replaces the separate viewer and host programs.
 
 ### Changed
 
+- Letting other computers control the Mac is now the **Allow this computer to be controlled**
+  switch. It is off on a new install: nothing listens, no permission is asked for and Glide doesn't
+  start at login. Turning it on asks for Screen Recording and Accessibility, starts Glide at login
+  and keeps it in the menu bar when its windows are closed; turning it off stops hosting at once
+  and removes the login item. The menu-bar icon shows only while it is on. Pairing a new viewer
+  needs it on. The `.pkg` turns it on (and locks it) for every user.
+- **Upgrading from 0.7 or earlier** keeps the Mac controllable when it was set up as a host (it
+  had `host.json`, or Glide started at login). The DMG's in-app update, `install.sh`, the `.pkg`
+  and `brew upgrade glide-host` replace `Glide Host.app` with `Glide.app` in the same folder,
+  point an existing LaunchAgent at it, and move `Glide Viewer.app` to the Trash. The bundle id,
+  ports, settings, keys, pairings and privacy grants stay the same.
+- Mac release files are now `Glide-<version>-macos-arm64.{zip,dmg,pkg}`; the Homebrew cask is
+  still `glide-host` and installs `Glide.app`.
+- Reverse connect (the Mac dialing the PC) moved to **Settings → Advanced**. The Mac's viewer
+  settings (key mapping, full screen, Tailscale, shortcuts, sign-in) are under **General**.
+- **Quit Glide** while the Mac may be controlled asks first, then stops Glide until the next
+  login (it was *Quit Until Next Login*).
 - Updating from 0.7 keeps your settings, keys, ports and pairings. The switch is turned on for
   you if Glide Host started at sign-in or had paired Macs. Glide then replaces 0.7's sign-in
   entries ("Glide Viewer", the Glide Host Startup shortcut) with one, **Glide**, that exists only
@@ -70,6 +94,8 @@ Windows: one app, `Glide.exe`, replaces the separate viewer and host programs.
 
 ### Removed
 
+- `Glide Viewer.app` and the `Glide-Host-*` / `Glide-Viewer-*` Mac downloads. The `glide-viewer`
+  and `glide-host` commands still work: both are links inside `Glide.app`.
 - The viewer's first-run setup window and Glide Host's own setup window and tray icon: the
   Glide window and This computer do their jobs.
 

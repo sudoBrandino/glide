@@ -45,7 +45,7 @@ Done:
   - Color-matched layers: BT.709 tagging, so there are no seams between patches and sharp pixels.
   - Encode takes about 10–12 ms at 2560×1440 and about 18 ms at 4K.
 - [x] **App bundle and LaunchAgent:**
-  - The signed `Glide Host.app` keeps its privacy (TCC) grants across rebuilds.
+  - The signed `Glide.app` (`Glide Host.app` up to 0.7) keeps its privacy (TCC) grants across rebuilds.
   - `tools/make-host-app.sh` and `tools/install-host.sh` build and install it.
   - `--request-permissions`.
   - `host.json` stores the connect target (`--set-connect`) and, since security v2, the paired

@@ -23,8 +23,8 @@ From each [release](https://github.com/sudoBrandino/glide/releases):
 
 | File | Installs | Signed |
 |---|---|---|
-| `Glide-Host-<version>-macos-arm64.pkg` | `/Applications/Glide Host.app` (lets the Mac be controlled; also carries the `glide-viewer` command) and the LaunchAgent `/Library/LaunchAgents/dev.brandino.glide.host.plist`, which starts it in every user's session | Developer ID Installer; the app with Developer ID Application, hardened runtime; notarized and stapled |
-| `Glide-Viewer-<version>-macos-arm64.pkg` | `/Applications/Glide Viewer.app` (controls a Windows PC from the Mac) | as above |
+| `Glide-<version>-macos-arm64.pkg` | `/Applications/Glide.app` (controls other computers, and lets the Mac be controlled; also carries the `glide-host` and `glide-viewer` commands) and the LaunchAgent `/Library/LaunchAgents/dev.brandino.glide.host.plist`, which starts it in every user's session. With that agent, *Allow this computer to be controlled* is on and locked. It replaces `Glide Host.app` and `Glide Viewer.app` of releases up to 0.7 | Developer ID Installer; the app with Developer ID Application, hardened runtime; notarized and stapled |
+| `Glide-<version>-macos-arm64.zip` | `Glide.app` alone, without the LaunchAgent: for Macs that only control other computers (deploy the app, e.g. as a Jamf/Intune app from the zip or DMG; the switch starts off) | as above |
 | `Glide-<version>-windows-x64.msi` | `C:\Program Files\Glide\Glide.exe` (controls a Mac, and lets the PC be controlled), one Start menu entry, optional firewall rules and sign-in start | Authenticode (Azure Artifact Signing), timestamped |
 | `SHA256SUMS` | checksums of every file | build provenance attestation: `gh attestation verify <file> --repo sudoBrandino/glide` |
 
@@ -69,7 +69,7 @@ Overview (the MDM-specific steps are in [packaging/mdm/README.md](../packaging/m
 
    ```sh
    tools/fill-mdm-profiles.sh --cloud-url https://glide.example.com --token "<enrollment token>" \
-     --org "Example Corp" Glide-Host-<version>-macos-arm64.pkg out/
+     --org "Example Corp" Glide-<version>-macos-arm64.pkg out/
    ```
 
    This writes `glide-pppc.mobileconfig` with the host's real code requirement (bundle id
@@ -78,8 +78,9 @@ Overview (the MDM-specific steps are in [packaging/mdm/README.md](../packaging/m
    keys (domain `dev.brandino.glide`): `CloudURL`, `EnrollmentToken`, `DeviceName`, `Tags`,
    `DisableLANMode`.
 2. **Upload and scope the profiles** first: PPPC, managed login items, managed preferences.
-3. **Deploy the pkg(s)**: Glide Host on Macs that people connect *to*; Glide Viewer on Macs used
-   to control Windows PCs.
+3. **Deploy the pkg** on Macs that people connect *to* (it can also control other computers).
+   On Macs used only to control Windows PCs, deploy `Glide.app` from the zip instead: without the
+   pkg's LaunchAgent, nobody can connect to them until a user turns the switch on.
 
 | | Jamf Pro | Microsoft Intune | Kandji |
 |---|---|---|---|
@@ -89,14 +90,15 @@ Overview (the MDM-specific steps are in [packaging/mdm/README.md](../packaging/m
 | Settings | Application & Custom Settings (domain `dev.brandino.glide`, `$COMPUTERNAME` allowed) or upload | Templates → Preference file (domain `dev.brandino.glide`) | Custom Profile (`$DEVICE_NAME` allowed) |
 
 What the user still does: **Screen Recording.** Apple does not let an MDM grant it; the PPPC
-profile only allows a *standard* user to switch it on. At the first start, Glide Host's setup
-window shows **Screen Recording → Allow…**, which opens the right page in System Settings. Until
+profile only allows a *standard* user to switch it on. At the first start, Glide opens
+**Settings → This Computer**, which shows **Screen Recording → Allow…**, which opens the right page in System Settings. Until
 then the Mac can enroll and be listed, but sessions show no picture. Accessibility (remote input)
 is granted by the profile.
 
 The pkg's postinstall starts the host for whoever is logged in, removes per-user LaunchAgents left
 by earlier personal installs (including the label `io.github.sudobrandino.glide.host` of releases up to 0.4.x) and
-turns off the app's own login item, so exactly one host runs. Settings and pairings in
+turns off the app's own login item, so exactly one host runs. It also removes `Glide Host.app`
+and `Glide Viewer.app` of releases up to 0.7 (checked by bundle id). Settings and pairings in
 `~/Library/Application Support/Glide` are kept. Its log is in `/var/log/install.log`.
 
 ## 4. Windows
@@ -245,7 +247,7 @@ Common problems:
 | Device never appears | Cloud URL reachable (`curl -I https://glide.example.com/` from the device, through the same proxy); token valid, not expired or used up; on a Mac, the host's log (`~/Library/Logs/glide-host.log`, lines with `cloud:`) |
 | "host offline" | The host app runs (Mac: LaunchAgent; Windows: `HOSTAUTOSTART=1` or start it); WebSockets allowed by the proxy |
 | Session starts but stays black (Mac) | Screen Recording not yet allowed by the user |
-| No remote input (Mac) | PPPC profile installed and its code requirement matches the deployed app (`codesign -dr - "/Applications/Glide Host.app"`) |
+| No remote input (Mac) | PPPC profile installed and its code requirement matches the deployed app (`codesign -dr - /Applications/Glide.app`) |
 | SmartScreen warning on Windows | The file is signed (check above); a new signing identity needs some downloads to build reputation |
 
 ## 7. Update
@@ -264,12 +266,14 @@ An org setting `min_app_version` in the console makes older apps refuse managed 
 **Mac:** run, as root (an MDM script or policy):
 
 ```sh
-"/Applications/Glide Host.app/Contents/Resources/glide-uninstall" --purge
+/Applications/Glide.app/Contents/Resources/glide-uninstall --purge
 ```
 
-It stops the host for every logged-in user, removes the LaunchAgents, both apps and the package
-receipts; `--purge` also removes every user's Glide settings, keys, enrollment and log and
-resets the privacy grants (`--keep-viewer` keeps Glide Viewer.app). Then remove the
+It stops the host for every logged-in user, removes the LaunchAgents, the app (and `Glide Host.app` /
+`Glide Viewer.app` of earlier releases) and the package receipts; `--purge` also removes every
+user's Glide settings, keys, enrollment and log and resets the privacy grants. `--keep-viewer`
+keeps `Glide.app` for controlling other computers and turns *Allow this computer to be
+controlled* off. Then remove the
 configuration profiles in the MDM. Revoke the devices in the console so their enrollment can't
 be reused.
 

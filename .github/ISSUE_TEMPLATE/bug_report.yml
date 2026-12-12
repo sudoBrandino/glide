@@ -38,7 +38,7 @@ body:
     id: host-version
     attributes:
       label: Host version
-      description: The git commit you built, or the version shown in Finder's Get Info for Glide Host.app.
+      description: The git commit you built, or the version shown in Finder's Get Info for Glide.app (Glide Host.app up to 0.7).
       placeholder: "commit a28cbc3"
     validations:
       required: true

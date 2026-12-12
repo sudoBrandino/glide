@@ -13,7 +13,7 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 |---|---|---|
 | `check` | Ubuntu | tag = `VERSION`, tag on `main`, changelog entry, test vectors |
 | `windows-build` | Ubuntu | `Glide.exe`, `glide-client.exe`, `glide-host.exe` (cargo test, MinGW cross-build) |
-| `mac` | macOS, `release` environment | `Glide-Host-X.Y.Z-macos-arm64.{zip,dmg,pkg}`, `Glide-Viewer-X.Y.Z-macos-arm64.{zip,pkg}`: apps signed with the Developer ID Application certificate (hardened runtime, secure timestamp), pkgs signed with the Developer ID Installer certificate, apps, DMG and pkgs notarized and stapled |
+| `mac` | macOS, `release` environment | `Glide-X.Y.Z-macos-arm64.{zip,dmg,pkg}` (one app, `Glide.app`; up to 0.7 these were `Glide-Host-*` and `Glide-Viewer-*`): the app signed with the Developer ID Application certificate (hardened runtime, secure timestamp), the pkg signed with the Developer ID Installer certificate, app, DMG and pkg notarized and stapled |
 | `windows` | Windows, `release` environment | the three exes signed (SignPath or Azure Artifact Signing), `Glide-X.Y.Z-windows-x64.zip`, `Glide-X.Y.Z-windows-x64.msi` (signed) |
 | `publish` | Ubuntu | `SHA256SUMS`, the Homebrew cask, release notes, build provenance attestation, a **draft** GitHub Release |
 
@@ -97,7 +97,7 @@ required (for Windows, Azure or SignPath).
 
 | Secret | What | Used by |
 |---|---|---|
-| `MACOS_CERT_P12` | base64 of a `.p12` holding the **Developer ID Application** certificate and its private key | imported into a temporary keychain; `tools/mac-sign.sh` signs Glide Host.app (and the `glide-viewer` inside it) and Glide Viewer.app with `--options runtime --timestamp`; `tools/release.sh dmg` signs the DMG |
+| `MACOS_CERT_P12` | base64 of a `.p12` holding the **Developer ID Application** certificate and its private key | imported into a temporary keychain; `tools/mac-sign.sh` signs Glide.app (whose `glide-host` and `glide-viewer` are links to its one executable) with `--options runtime --timestamp`; `tools/release.sh dmg` signs the DMG |
 | `MACOS_CERT_PASSWORD` | the `.p12`'s export password | `security import` |
 | `MACOS_INSTALLER_P12` | base64 of a `.p12` holding the **Developer ID Installer** certificate and its private key | same keychain; `tools/release.sh pkg` signs both pkgs (`productbuild --sign`) |
 | `MACOS_INSTALLER_PASSWORD` | its export password | `security import` |
@@ -333,11 +333,11 @@ its notice lists, and check that the notice is there):
 
 ```sh
 shasum -a 256 -c SHA256SUMS
-spctl -a -vv -t exec "Glide Host.app"          # accepted, source=Notarized Developer ID
-xcrun stapler validate Glide-Host-X.Y.Z-macos-arm64.dmg
-pkgutil --check-signature Glide-Host-X.Y.Z-macos-arm64.pkg
-spctl -a -vv -t install Glide-Host-X.Y.Z-macos-arm64.pkg
-gh attestation verify Glide-Host-X.Y.Z-macos-arm64.pkg --repo sudoBrandino/glide
+spctl -a -vv -t exec Glide.app                 # accepted, source=Notarized Developer ID
+xcrun stapler validate Glide-X.Y.Z-macos-arm64.dmg
+pkgutil --check-signature Glide-X.Y.Z-macos-arm64.pkg
+spctl -a -vv -t install Glide-X.Y.Z-macos-arm64.pkg
+gh attestation verify Glide-X.Y.Z-macos-arm64.pkg --repo sudoBrandino/glide
 ```
 
 ```powershell
