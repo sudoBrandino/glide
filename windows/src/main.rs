@@ -82,6 +82,8 @@ const USAGE: &str = "usage: glide-client [host[:port] [--no-listen] | --listen [
   --setup            open the setup dialog (Mac address, firewall, start at sign-in, install)
   --startup          what the sign-in entry passes: open the window without connecting (until
                      Connect) unless config \"connect_at_signin\" is true
+                     (with no target and no --startup, Glide opens Connections and waits for
+                     you to pick one, unless config \"connect_on_open\" is true)
   --mode M           fast = 4:2:0 only; sharp = 4:4:4 every frame; hybrid = 4:2:0 while moving +
                      4:4:4 refinement at rest. Default: config, else hybrid if this PC decodes
                      HEVC 4:4:4, else fast
@@ -456,10 +458,13 @@ fn main() -> ExitCode {
     if args.bench.is_none() && !args.forget_host && !args.identity {
         glide::win::setup::migrate_signin_entry();
     }
+    let launch = glide::signin::Launch::of(args.startup, args.host.is_some() || args.listen.is_some() || args.connection.is_some(), args.after_setup);
     #[allow(unused_mut)]
-    let mut start_paused = glide::signin::start_paused(args.startup, store.config.connect_at_signin);
-    if start_paused {
-        eprintln!("started at sign-in: not connecting until Connect (config \"connect_at_signin\" turns this off)");
+    let mut start_paused = glide::signin::launch_paused(launch, store.config.connect_at_signin, store.config.connect_on_open);
+    match launch {
+        _ if !start_paused => {}
+        glide::signin::Launch::SignIn => eprintln!("started at sign-in: not connecting until Connect (config \"connect_at_signin\" turns this off)"),
+        _ => eprintln!("opened without a target: not connecting until a connection is chosen (config \"connect_on_open\" turns this off)"),
     }
 
     // Visual setup (GUI launches only): nothing set up yet, an exe outside the install folder,
@@ -599,6 +604,7 @@ fn main() -> ExitCode {
                 latency_test: args.latency_test,
                 clipboard: args.clipboard.unwrap_or(store.config.clipboard),
                 start_paused,
+                pick_connection: glide::signin::pick_on_open(launch, start_paused),
                 connect_label,
                 store,
             };

@@ -5,7 +5,12 @@
 //! the setup dialog and install.ps1), or an older install.ps1's Startup folder shortcut. Both pass
 //! [`STARTUP_FLAG`]. With it, and config `connect_at_signin` off (the default), the viewer opens
 //! paused: window and tray icon up, no dialing, no listening, until the user clicks Connect.
-//! Launches by hand (Start menu, double-click, a CLI target) never carry the flag and connect.
+//!
+//! A launch by hand (Start menu, double-click) also opens paused, with the Connections window on
+//! top so the user picks the computer to control, like a remote desktop app's computer list
+//! (config `connect_on_open` brings back connecting straight away). Only an explicit target
+//! connects at once: a host, `--listen` or `--connection` on the command line, or the restart
+//! after Connect in Connections or Set up (`--after-setup`). See [`launch_paused`].
 //!
 //! Entries written before the flag existed are rewritten with it ([`migrate_run_value`],
 //! [`migrate_shortcut_args`]), but only when they start this very exe: an older copy elsewhere
@@ -16,9 +21,43 @@ use std::path::Path;
 /// The argument the sign-in entries pass.
 pub const STARTUP_FLAG: &str = "--startup";
 
-/// Open paused (Disconnected) instead of connecting.
-pub fn start_paused(startup_launch: bool, connect_at_signin: bool) -> bool {
-    startup_launch && !connect_at_signin
+/// How the viewer was started, for [`launch_paused`] and [`pick_on_open`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Launch {
+    /// Windows started it at sign-in ([`STARTUP_FLAG`]).
+    SignIn,
+    /// Started by hand with no target: Start menu, desktop shortcut, double-click.
+    ByHand,
+    /// A target was chosen: a host, `--listen` or `--connection` on the command line, or the
+    /// restart after Connect in Connections or Set up (`--after-setup`).
+    Explicit,
+}
+
+impl Launch {
+    pub fn of(startup_flag: bool, explicit_target: bool, after_setup: bool) -> Launch {
+        if explicit_target || after_setup {
+            Launch::Explicit
+        } else if startup_flag {
+            Launch::SignIn
+        } else {
+            Launch::ByHand
+        }
+    }
+}
+
+/// Open paused (Disconnected: no dialing, no listening) instead of connecting.
+pub fn launch_paused(launch: Launch, connect_at_signin: bool, connect_on_open: bool) -> bool {
+    match launch {
+        Launch::SignIn => !connect_at_signin,
+        Launch::ByHand => !connect_on_open,
+        Launch::Explicit => false,
+    }
+}
+
+/// Open the Connections window at startup, so the user picks whom to connect to. Only for a
+/// launch by hand that opened paused: at sign-in nobody asked for a window to take the focus.
+pub fn pick_on_open(launch: Launch, paused: bool) -> bool {
+    launch == Launch::ByHand && paused
 }
 
 /// Does a command-line argument string carry [`STARTUP_FLAG`] (as a whole word)?
@@ -109,11 +148,31 @@ mod tests {
     const EXE: &str = "C:\\Users\\me\\AppData\\Local\\Glide\\glide-client.exe";
 
     #[test]
-    fn paused_only_for_signin_launches() {
-        assert!(start_paused(true, false), "sign-in, default config: paused");
-        assert!(!start_paused(true, true), "sign-in, connect_at_signin: connects");
-        assert!(!start_paused(false, false), "by hand: connects");
-        assert!(!start_paused(false, true));
+    fn launch_kind() {
+        assert_eq!(Launch::of(true, false, false), Launch::SignIn);
+        assert_eq!(Launch::of(false, false, false), Launch::ByHand);
+        assert_eq!(Launch::of(false, true, false), Launch::Explicit, "a CLI target");
+        assert_eq!(Launch::of(true, true, false), Launch::Explicit, "a CLI target wins over --startup");
+        assert_eq!(Launch::of(false, false, true), Launch::Explicit, "restart after Connect");
+    }
+
+    #[test]
+    fn paused_unless_a_target_was_chosen() {
+        assert!(launch_paused(Launch::SignIn, false, false), "sign-in, default config: paused");
+        assert!(!launch_paused(Launch::SignIn, true, false), "sign-in, connect_at_signin: connects");
+        assert!(launch_paused(Launch::SignIn, false, true), "connect_on_open is for launches by hand");
+        assert!(launch_paused(Launch::ByHand, false, false), "by hand, default config: pick first");
+        assert!(launch_paused(Launch::ByHand, true, false), "connect_at_signin is for sign-in only");
+        assert!(!launch_paused(Launch::ByHand, false, true), "by hand, connect_on_open: connects");
+        assert!(!launch_paused(Launch::Explicit, false, false), "a chosen target always connects");
+    }
+
+    #[test]
+    fn connections_open_only_for_paused_launches_by_hand() {
+        assert!(pick_on_open(Launch::ByHand, true));
+        assert!(!pick_on_open(Launch::ByHand, false), "connect_on_open: no picker");
+        assert!(!pick_on_open(Launch::SignIn, true), "sign-in: no window takes the focus");
+        assert!(!pick_on_open(Launch::Explicit, false));
     }
 
     #[test]

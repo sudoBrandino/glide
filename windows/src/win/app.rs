@@ -69,9 +69,12 @@ pub struct Options {
     /// Clipboard sync switch at startup (config "clipboard" / --no-clipboard); toggled at runtime
     /// from the menu. ClientHello advertises clipboard support only while it is on.
     pub clipboard: bool,
-    /// Open Disconnected (no dialing, no listening) until Connect: started at sign-in with config
-    /// `connect_at_signin` off (`signin::start_paused`). The window opens at normal size.
+    /// Open Disconnected (no dialing, no listening) until Connect (`signin::launch_paused`): started
+    /// at sign-in, or by hand with no target. The window opens at normal size.
     pub start_paused: bool,
+    /// Open the Connections window once the main window is up, so the user picks whom to connect
+    /// to (`signin::pick_on_open`).
+    pub pick_connection: bool,
     /// The Mac's saved name or address, for the paused status line (`signin::connect_label`).
     pub connect_label: String,
 }
@@ -112,6 +115,8 @@ pub(super) const WM_APP_TRAY: u32 = WM_APP + 8;
 /// Enter while paused (posted from the keyboard hook): Connect.
 const WM_APP_CONNECT: u32 = WM_APP + 9;
 const WM_APP_CONFIG_WARNING: u32 = WM_APP + 10;
+/// Opened by hand without a target: show Connections (`Options::pick_connection`).
+const WM_APP_PICK: u32 = WM_APP + 11;
 const TITLE_TIMER: usize = 1;
 const EXIT_TIMER: usize = 2;
 const VIEW_TIMER: usize = 3;
@@ -403,6 +408,19 @@ pub(super) fn store_snapshot() -> Store {
 /// the saved active connection).
 pub(super) fn running_pin_target() -> String {
     ui().shared.pin_target.clone()
+}
+
+/// Not connected and not trying to (paused): Connect on the running target resumes it.
+pub(super) fn is_paused() -> bool {
+    ui().shared.paused.load(Ordering::Relaxed)
+}
+
+/// Connect to the running target (Connections → Connect on the connection already in use while
+/// paused): the same as the tray's Connect.
+pub(super) fn connect_now(hwnd: HWND) {
+    if is_paused() {
+        set_paused(hwnd, false);
+    }
 }
 
 /// Change and save the live config (setup dialog).
@@ -3328,6 +3346,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             update_title(hwnd);
             LRESULT(0)
         }
+        WM_APP_PICK => {
+            // Still waiting for a choice (not connected from the window in the meantime).
+            if paused_idle() {
+                manage_connections(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_APP_CONFIG_WARNING => {
             if let Some(message) = super::uimsg::take::<String>(hwnd, WM_APP_CONFIG_WARNING) {
                 let mut text: Vec<u16> = message.encode_utf16().collect();
@@ -4394,6 +4419,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     let opts_audio_muted = opts.audio_muted;
     let opts_bar_pinned = opts.store.config.bar_pinned;
     let opts_clipboard = opts.clipboard;
+    let opts_pick = opts.pick_connection;
     let restore = {
         let ms = placement::monitors();
         config::choose_placement(&opts.store.config, &ms, placement::cursor_monitor_index(&ms))
@@ -4611,6 +4637,10 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         STATE.with(|s| s.borrow_mut().tray = Some(t));
     }
     update_title(hwnd);
+    if opts_pick {
+        // After the window and tray are up, so Connections opens on top of them, modal to the window.
+        post(hwnd_raw, WM_APP_PICK);
+    }
     // Test hook: GLIDE_EXIT_AFTER=SECONDS closes the window automatically (smoke tests).
     let exit_after = std::env::var("GLIDE_EXIT_AFTER").ok().and_then(|v| v.parse::<f64>().ok());
     if let Some(secs) = exit_after {

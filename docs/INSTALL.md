@@ -95,7 +95,8 @@ for you).
    when I sign in** is optional: at sign-in the viewer opens without connecting, and connects
    when you press Enter or click in its window (or choose **Connect** in the Glide menu or the
    tray). Set `"connect_at_signin": true` in `%APPDATA%\Glide\config.json` to connect right away
-   instead. Starting it yourself from the Start menu always connects.
+   instead. Starting it yourself from the Start menu opens **Connections**: pick the Mac and
+   choose **Connect** (`"connect_on_open": true` connects to the last one straight away).
 3. **Connect.** The first time, the pairing window shows the code to compare with the Mac.
 
 Open the setup window again from the Glide menu or the tray icon → **Set up…**.

@@ -96,8 +96,13 @@ another Mac first. Set `"connect_at_signin": true` in the config to connect at s
 maximized, it opens windowed at sign-in, and that preference is kept for later launches until you
 resize, maximize or toggle fullscreen.
 
-Launching the viewer yourself (Start menu, double-click, a command line with or without a target)
-never passes `--startup` and connects right away.
+Opening the viewer yourself (Start menu, double-click) without a target also opens it
+disconnected, with the **Connections** window on top: pick the Mac to control and choose
+**Connect** (or double-click it), like a remote desktop app's computer list. Closing Connections
+leaves the viewer waiting; Enter, a click or **Connect** in the Glide menu or the tray connects to
+the active connection. Set `"connect_on_open": true` in the config to connect to the active
+connection straight away instead. A target on the command line (a host, `--listen` or
+`--connection`) always connects right away.
 
 Older sign-in entries without the flag (the Run value, or an older install.ps1's Startup folder
 shortcut) are rewritten with it when the viewer starts, but only when they start this same exe:
@@ -187,6 +192,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   "active_connection": null, // id of the saved connection in use ("c1"), or null
   "portable_exe": null,     // an exe the user chose to run without installing (setup dialog)
   "connect_at_signin": false, // true = connect when started at sign-in (--startup); false = wait for Connect
+  "connect_on_open": false, // true = connect when opened by hand without a target; false = pick in Connections
   "mode": null,             // "fast" | "hybrid" | "sharp"; null = auto (hybrid if 4:4:4 decodes)
   "ctrl_as_cmd": true,       // Ctrl → Command, Win → Control (menu → Input)
   "natural_scrolling": false, // reverse the wheel/touchpad direction sent to the Mac (menu → Input)
