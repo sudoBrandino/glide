@@ -3,10 +3,16 @@
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
 [SignPath Foundation](https://signpath.org).
 
-This policy covers the Windows files that Glide releases are signed with SignPath Foundation's
+This policy covers the Windows files that Glide releases sign with SignPath Foundation's
 certificate: `glide-client.exe` (the Windows viewer), `glide-host.exe` (the Windows host) and the
-`Glide-<version>-windows-x64.msi` installer. The Mac apps are signed separately with Glide's own
-Apple Developer ID and notarized by Apple.
+`Glide-<version>-windows-x64.msi` installer. The Mac apps are signed separately, with Apple's
+tools.
+
+**Status:** Glide is applying to SignPath Foundation. The release workflow is ready to sign with
+SignPath once the project is set up there. Until then, Windows releases are signed with
+another certificate or not at all; a release whose Windows files are unsigned says so at the top of
+its notes. `Get-AuthenticodeSignature` (or the file's Properties → Digital Signatures) shows
+whether a file is signed and by whom.
 
 ## What gets signed
 
@@ -15,20 +21,28 @@ Only files built from this repository's source by its GitHub Actions
 
 1. The `windows-build` job runs the Rust tests and cross-builds the exes from source on a
    GitHub-hosted runner (`tools/release.sh viewer-build`).
-2. The `windows` job, in the protected `release` environment, signs those exes, builds the MSI
-   from them, and signs the MSI.
+2. The `windows` job runs in the protected `release` environment, which waits for the
+   maintainer's approval in GitHub. It sends the exes to SignPath, builds the MSI from the signed
+   exes, and sends the MSI. Each SignPath signing request is approved separately, in SignPath, by
+   an Approver.
 3. The `publish` job writes `SHA256SUMS`, records a GitHub
    [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations)
    for every download, and creates a **draft** release that the maintainer reviews before
    publishing it.
 
-Every signing request is approved by hand (see the roles below). Builds made anywhere else
-(pull-request dry runs, local builds) are never signed with this certificate. Every signed file
-carries the product name `Glide` and the release's version in its Windows file properties.
+Every signing request is approved by hand (see the roles below), in GitHub and in SignPath.
+Builds made anywhere else (pull-request dry runs, local builds) are never signed with this
+certificate. Every signed file
+carries the product name `Glide` and the release's version in its Windows file properties. Only
+final `X.Y.Z` releases are signed with this certificate: a prerelease's exes carry `X.Y.Z-pre`
+while Windows Installer can only hold `X.Y.Z`, so the two can't match.
 
-Glide contains no third-party binaries: everything in the signed files is compiled from this
-repository and from the open source Rust crates in [`windows/Cargo.lock`](../windows/Cargo.lock),
-which are all under OSI-approved licenses.
+The two exes are compiled from this repository and the open source Rust crates locked in
+[`windows/Cargo.lock`](../windows/Cargo.lock) (all under OSI-approved licenses), with Rust's
+standard library and the MinGW-w64 toolchain, whose runtime is linked in statically. The MSI packs those
+two signed exes and is built with the [WiX Toolset](https://github.com/wixtoolset/wix) (MS-RL,
+OSI-approved), whose firewall extension adds its own native custom-action DLL to the MSI; that
+upstream binary is included as WiX ships it, not signed by this project.
 
 You can check a download against its provenance:
 
@@ -56,8 +70,8 @@ it.
 
 ## System changes
 
-Glide changes the system only when you ask it to, and says what it will change first. See
-[PRIVACY.md](PRIVACY.md#system-changes) for the list.
+Glide changes the system only as part of something you choose. [PRIVACY.md](PRIVACY.md#system-changes)
+lists each change and how you are told about it.
 
 ## Uninstalling
 

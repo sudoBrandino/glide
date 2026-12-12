@@ -14,7 +14,7 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | `check` | Ubuntu | tag = `VERSION`, tag on `main`, changelog entry, test vectors |
 | `windows-build` | Ubuntu | `glide-client.exe`, `glide-host.exe` (cargo test, MinGW cross-build) |
 | `mac` | macOS, `release` environment | `Glide-Host-X.Y.Z-macos-arm64.{zip,dmg,pkg}`, `Glide-Viewer-X.Y.Z-macos-arm64.{zip,pkg}`: apps signed with the Developer ID Application certificate (hardened runtime, secure timestamp), pkgs signed with the Developer ID Installer certificate, apps, DMG and pkgs notarized and stapled |
-| `windows` | Windows, `release` environment | both exes signed with Azure Artifact Signing, `Glide-Viewer-X.Y.Z-windows-x64.zip`, `Glide-X.Y.Z-windows-x64.msi` (signed) |
+| `windows` | Windows, `release` environment | both exes signed (SignPath, or Azure Artifact Signing), `Glide-Viewer-X.Y.Z-windows-x64.zip`, `Glide-X.Y.Z-windows-x64.msi` (signed) |
 | `publish` | Ubuntu | `SHA256SUMS`, the Homebrew cask, release notes, build provenance attestation, a **draft** GitHub Release |
 
 **Each tag release waits for the maintainer's approval.** `mac` and `windows` run in the protected
@@ -23,11 +23,11 @@ so they reach the environment together and the run pauses once, with *Review dep
 both jobs to approve together. Nothing is signed before that, and nothing outside those two jobs
 can read the signing secrets.
 
-Tag builds fail if any Developer ID Application, Developer ID Installer, Apple notarization, or
-Azure signing credential is missing. The first step of both signing jobs
+Tag builds fail if any Developer ID Application, Developer ID Installer or Apple notarization
+credential is missing, or if Windows has neither SignPath nor Azure signing set up. The first step of both signing jobs
 (`tools/signing-preflight.sh`, run right after the approval, because only a job inside the
 environment can see its secrets) checks every group for both platforms, names any missing one and
-stops before anything is built, signed or notarized: a missing Azure group stops the `mac` job
+stops before anything is built, signed or notarized: missing Windows signing stops the `mac` job
 too. The only way past it is the deliberate
 [`GLIDE_ALLOW_UNSIGNED` override](#releasing-without-production-signing).
 
@@ -116,15 +116,15 @@ Production tag releases require both Developer ID identities and notarization. D
 
 ## Releasing without production signing
 
-Until the Developer ID and Azure accounts exist, a tag release can only go out under an explicit
+Until the Developer ID and a Windows signer (SignPath or Azure) exist, a tag release can only go out under an explicit
 override: the **repository variable** (not a secret, and not an environment variable, so the
 signing jobs read it on every run) `GLIDE_ALLOW_UNSIGNED`, under **Settings → Secrets and
 variables → Actions → Variables**. Release 0.5.0 is configured with
 `GLIDE_ALLOW_UNSIGNED=mac,windows` so the Mac apps sign with the self-signed "Glide Release
 Signing" certificate (`MACOS_SELF_SIGN_P12`) without notarization while Apple Developer ID
-enrollment is pending, and the Windows files remain unsigned until Azure Artifact Signing is set up.
-Drop `mac` from the value once the Developer ID secrets are in place, and `windows` once the Azure
-ones are.
+enrollment is pending, and the Windows files remain unsigned until SignPath or Azure Artifact Signing is set up.
+Drop `mac` from the value once the Developer ID secrets are in place, and `windows` once the
+SignPath (or Azure) ones are.
 
 | Value | Effect on a tag release with that platform's secrets missing |
 |---|---|
@@ -176,8 +176,10 @@ every cache in the release workflow.
 
 The alternative to Azure, free for open source projects that SignPath Foundation accepts
 ([code signing policy](CODE_SIGNING.md), [terms](https://signpath.org/terms)). The workflow uses
-it instead of Azure when both are set, and does nothing with it until all four values below
-exist.
+it instead of Azure when both are set, and does nothing with it until all six values below
+exist. It signs final `vX.Y.Z` tags only: a prerelease's exes carry `X.Y.Z-pre` but its MSI can
+only carry `X.Y.Z`, so it can't meet the one-product-version rule. Release a prerelease with Azure
+or under the `windows` override.
 
 | Name | Kind | What |
 |---|---|---|
@@ -185,21 +187,26 @@ exist.
 | `SIGNPATH_ORGANIZATION_ID` | repository variable | the SignPath organization ID |
 | `SIGNPATH_PROJECT_SLUG` | repository variable | the project's slug in SignPath (e.g. `glide`) |
 | `SIGNPATH_SIGNING_POLICY_SLUG` | repository variable | the signing policy, e.g. `release-signing` |
-| `SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG` | repository variable, optional | artifact configuration for the exes (the project's default if unset) |
-| `SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG` | repository variable, optional | artifact configuration for the MSI |
+| `SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG` | repository variable | artifact configuration for the exes, e.g. `exes` |
+| `SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG` | repository variable | artifact configuration for the MSI, e.g. `msi` |
+
+Set both configuration slugs: without them both requests go to the project's default
+configuration, which can't fit both artifacts.
 
 The `windows` job submits two signing requests with `SignPath/github-action-submit-signing-request`
 (pinned to v2, commit `c92b958`): first the `windows-exes` artifact exactly as `windows-build`
 uploaded it (a zip with `glide-client.exe` and `glide-host.exe`), then the MSI built from the
-signed exes. Each waits up to an hour for an Approver to approve it in SignPath, then replaces the
+signed exes (also a zip, holding `Glide-X.Y.Z-windows-x64.msi`: GitHub artifacts are always
+zipped). Each waits up to an hour for an Approver to approve it in SignPath, then replaces the
 unsigned files. The job also gets `actions: read`, which SignPath needs to fetch the artifacts and
 check that they came from this repository's workflow.
 
 Once SignPath Foundation has accepted the project, set up in SignPath:
 
 1. A GitHub **trusted build system** for `sudoBrandino/glide`, linked to the project.
-2. **Artifact configurations** for the two requests: a zip holding `glide-client.exe` and
-   `glide-host.exe`, each Authenticode-signed; and an MSI, Authenticode-signed. Restrict their
+2. **Artifact configurations** for the two requests, both with a zip at the root: `exes`, a zip
+   holding `glide-client.exe` and `glide-host.exe`, each Authenticode-signed; and `msi`, a zip
+   holding one `Glide-*-windows-x64.msi`, Authenticode-signed. Restrict their
    metadata, as SignPath Foundation requires: product name `Glide` and product version equal
    to the release's version. Both exes carry these (`windows/build.rs` sets them from the crate
    version, which tests keep equal to `VERSION`), and the MSI's product name is `Glide`.
@@ -214,6 +221,8 @@ Then set the variables and the secret:
 gh variable set SIGNPATH_ORGANIZATION_ID --body <organization-id>
 gh variable set SIGNPATH_PROJECT_SLUG --body glide
 gh variable set SIGNPATH_SIGNING_POLICY_SLUG --body release-signing
+gh variable set SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG --body exes
+gh variable set SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG --body msi
 gh secret set SIGNPATH_API_TOKEN --env release      # paste the token
 ```
 
