@@ -740,7 +740,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         }
     };
     if args.version {
-        println!("glide-host {} (protocol v{})", env!("CARGO_PKG_VERSION"), crate::protocol::PROTOCOL_VERSION);
+        println!("{}", crate::version::banner());
         return ExitCode::SUCCESS;
     }
     // Running as the agent (not a one-shot command such as --paired): from here on, everything
@@ -750,7 +750,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     let agent = !(args.tailscale_status || args.firewall_status || args.paired || args.unpair.is_some() || args.identity);
     #[cfg(windows)]
     if agent {
-        crate::viewer_log::start_as(HOST_LOG, &format!("glide-host {} (protocol v{})", env!("CARGO_PKG_VERSION"), crate::protocol::PROTOCOL_VERSION));
+        crate::viewer_log::start_as(HOST_LOG, &format!("{} (host agent)", crate::version::banner()));
     }
     let config_error = if agent { ExitCode::from(crate::ipc::AGENT_CONFIG_ERROR) } else { ExitCode::FAILURE };
     let Some(dir) = config_dir() else {

@@ -71,6 +71,9 @@ pub struct Args {
     /// `org` = the organization's computers (managed mode): opens this process's own
     /// Connections window with the organization list.
     session: Option<String>,
+    /// `--session ID --incoming`: started by the app for a Mac that dialed this PC; the socket
+    /// comes on stdin (`win::reverse`). Hidden: only the app passes it.
+    incoming: bool,
 }
 
 const USAGE: &str = "usage: Glide.exe --viewer [host[:port] [--no-listen] | --listen [PORT] | --connection NAME] [options...]
@@ -172,6 +175,7 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
                 };
                 a.listen = Some(port);
             }
+            crate::reverse::INCOMING_FLAG => a.incoming = true,
             "--session" => a.session = Some(it.next().filter(|v| !v.trim().is_empty()).ok_or("--session needs a computer id")?),
             "--connection" => a.connection = Some(it.next().filter(|v| !v.trim().is_empty()).ok_or("--connection needs NAME")?),
             "--list-connections" => a.list_connections = true,
@@ -196,6 +200,9 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
         if id != ORG_SESSION {
             a.connection = Some(id);
         }
+    }
+    if a.incoming && a.session.as_deref().is_none_or(|id| id == ORG_SESSION) {
+        return Err(format!("{} is only for a saved computer's --session", crate::reverse::INCOMING_FLAG));
     }
     if a.connection.is_some() && (a.host.is_some() || a.listen.is_some()) {
         return Err("--connection picks the target: don't also give a host or --listen".into());
@@ -628,6 +635,29 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 TargetSpec::Connect(h) => Target::Connect(h),
                 TargetSpec::Both { host, port } => Target::Both { addr: host, port },
             };
+            // A Mac dialed this PC and the app handed the socket over: authenticate it before
+            // any window opens (a port scan or another Mac opens nothing).
+            let incoming = if args.incoming {
+                let clipboard = args.clipboard.unwrap_or(store.config.clipboard);
+                let pinned = store.config.pinned_key_or(&pin_target, pin_fallback.as_deref());
+                let i = crate::win::reverse::Incoming {
+                    identity: &identity,
+                    name: client_name(),
+                    pin_target: &pin_target,
+                    pinned,
+                    allowed_peers: &store.config.allowed_peers,
+                    hello: crate::win::app::incoming_hello(&hello, clipboard),
+                };
+                match crate::win::reverse::incoming(i) {
+                    Ok(c) => Some(c),
+                    Err(code) => {
+                        crate::win::managed::shutdown(std::time::Duration::from_secs(2));
+                        return code;
+                    }
+                }
+            } else {
+                None
+            };
             let opts = Options {
                 ctrl_as_cmd,
                 mode,
@@ -643,7 +673,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 session: args.session.clone(),
                 store,
             };
-            let r = crate::win::app::run(Connector { target, identity, pin_target, pin_fallback, hello, prefer_tailscale }, opts);
+            let r = crate::win::app::run(Connector { target, identity, pin_target, pin_fallback, hello, prefer_tailscale, incoming }, opts);
             // Audit events from the last seconds must reach the organization's cloud.
             crate::win::managed::shutdown(std::time::Duration::from_secs(2));
             return match r {
@@ -784,6 +814,18 @@ mod tests {
         assert!(p(&["a", "b"]).is_err());
         assert!(p(&["--nope"]).is_err());
         assert_eq!(p(&["--help"]), Err(String::new()));
+    }
+
+    #[test]
+    fn incoming_only_with_a_saved_computer_session() {
+        let a = p(&["--session", "c1", "--incoming"]).unwrap();
+        assert!(a.incoming);
+        assert_eq!(a.connection.as_deref(), Some("c1"));
+        assert!(!p(&["--session", "c1"]).unwrap().incoming);
+        assert!(p(&["--incoming"]).is_err());
+        assert!(p(&["--session", "org", "--incoming"]).is_err(), "the organization's window has no computer yet");
+        assert!(p(&["mac.local", "--incoming"]).is_err());
+        assert!(p(&["--connection", "c1", "--incoming"]).is_err());
     }
 
     #[test]

@@ -103,6 +103,9 @@ pub struct Connector {
     pub hello: ClientMsg,
     /// Prefer Tailscale addresses before LAN when resolving dial targets.
     pub prefer_tailscale: bool,
+    /// `--incoming`: the Mac dialed this PC, the app handed the socket over and the handshake
+    /// already succeeded (`win::reverse`); the first round runs this connection.
+    pub incoming: Option<(Connection, std::net::IpAddr)>,
 }
 
 const WM_APP_CURSOR: u32 = WM_APP + 1;
@@ -3531,7 +3534,8 @@ enum Attempt {
     Quit,
 }
 
-fn session_thread(connector: Connector, shared: Arc<Shared>, tx: Arc<RenderQueue<RenderCmd>>, hwnd_raw: isize) {
+fn session_thread(mut connector: Connector, shared: Arc<Shared>, tx: Arc<RenderQueue<RenderCmd>>, hwnd_raw: isize) {
+    let mut incoming = connector.incoming.take();
     let mut listener: Option<std::net::TcpListener> = None;
     // Both mode: why the listener isn't up (shown in the status line); retried every round.
     let mut listen_problem: Option<String> = None;
@@ -3658,8 +3662,9 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: Arc<RenderQueue
             set_status(&shared, &tx, hwnd_raw, Some(format!("{line} — {waiting}")));
             *last_refused.borrow_mut() = Some((line, Instant::now()));
         };
-        let attempt = match &connector.target {
-            Target::Listen(port) => {
+        let attempt = match (incoming.take(), &connector.target) {
+            (Some((conn, ip)), _) => inbound_connected(conn, ip, &shared),
+            (None, Target::Listen(port)) => {
                 if listener.is_none() {
                     match crate::net::bind_listener(*port) {
                         Ok(l) => {
@@ -3677,14 +3682,14 @@ fn session_thread(connector: Connector, shared: Arc<Shared>, tx: Arc<RenderQueue
                 }
                 accept_round(listener.as_ref().unwrap(), &auth, &hello, &shared, &mut backoff, None, &refused)
             }
-            Target::Connect(addr) => {
+            (None, Target::Connect(addr)) => {
                 let ts = cached_tailscale(&mut ts_cache, connector.prefer_tailscale);
                 match dial(addr, Duration::from_secs(5), &auth, &hello, ts, connector.prefer_tailscale, &mut skip_substitute) {
                     Ok(conn) => Attempt::Connected { conn, inbound: false },
                     Err(e) => Attempt::DialFailed(e),
                 }
             }
-            Target::Both { addr, port } => {
+            (None, Target::Both { addr, port }) => {
                 if listener.is_none() {
                     match crate::net::bind_listener(*port) {
                         Ok(l) => {
@@ -3979,31 +3984,34 @@ fn accept_round(
 ) -> Attempt {
     let allowed = || ui().store.lock().unwrap().config.allowed_peers.clone();
     match peers::accept_admitted_within(listener, auth, hello, &shared.abort_accept, &allowed, backoff, crate::net::HANDSHAKE_TIMEOUT, wait, refused) {
-        Ok(Some((conn, ip))) => {
-            // Trust on first use: pin the first host IP that authenticates; if the paired Mac
-            // (its pinned key checked out) came from a new address, the pin follows it.
-            let mut change = peers::PinChange::Unchanged;
-            ui().store.lock().unwrap().update(|c| change = peers::pin_after_session(&mut c.allowed_peers, ip));
-            let note = match change {
-                peers::PinChange::Unchanged => None,
-                peers::PinChange::Pinned => {
-                    crate::viewer_log!("pinned host {ip} (config allowed_peers); other IPs are now refused");
-                    Some(format!("pinned host {ip}"))
-                }
-                peers::PinChange::Moved { from } => {
-                    crate::viewer_log!("the paired Mac now connects from {ip} (was {from}); allowed_peers updated");
-                    Some(format!("the Mac's address changed to {ip}"))
-                }
-            };
-            if note.is_some() {
-                *shared.just_pinned.lock().unwrap() = note;
-            }
-            Attempt::Connected { conn, inbound: true }
-        }
+        Ok(Some((conn, ip))) => inbound_connected(conn, ip, shared),
         Ok(None) if shared.quit.load(Ordering::Relaxed) => Attempt::Quit,
         Ok(None) => Attempt::Again, // paused, or `wait` ran out
         Err(e) => Attempt::InboundFailed(e),
     }
+}
+
+/// A Mac that dialed this PC authenticated (here, or in the app's hand-off, `Connector::incoming`).
+fn inbound_connected(conn: Connection, ip: std::net::IpAddr, shared: &Shared) -> Attempt {
+    // Trust on first use: pin the first host IP that authenticates; if the paired Mac (its pinned
+    // key checked out) came from a new address, the pin follows it.
+    let mut change = peers::PinChange::Unchanged;
+    ui().store.lock().unwrap().update(|c| change = peers::pin_after_session(&mut c.allowed_peers, ip));
+    let note = match change {
+        peers::PinChange::Unchanged => None,
+        peers::PinChange::Pinned => {
+            crate::viewer_log!("pinned host {ip} (config allowed_peers); other IPs are now refused");
+            Some(format!("pinned host {ip}"))
+        }
+        peers::PinChange::Moved { from } => {
+            crate::viewer_log!("the paired Mac now connects from {ip} (was {from}); allowed_peers updated");
+            Some(format!("the Mac's address changed to {ip}"))
+        }
+    };
+    if note.is_some() {
+        *shared.just_pinned.lock().unwrap() = note;
+    }
+    Attempt::Connected { conn, inbound: true }
 }
 
 /// One round of both mode, holding at most one connection: take a Mac that dialed in while we
@@ -4070,13 +4078,38 @@ fn hello_name(hello: &ClientMsg) -> String {
 /// The active layout of the viewer window is a proxy for physical geometry. Leave
 /// unrecognized layouts unspecified so the host can use its own keyboard settings.
 fn keyboard_caps(hwnd: HWND) -> u32 {
-    let lang = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(hwnd, None)).0 as usize as u16 };
+    layout_caps(unsafe { GetKeyboardLayout(GetWindowThreadProcessId(hwnd, None)).0 as usize as u16 })
+}
+
+fn layout_caps(lang: u16) -> u32 {
     match lang {
         0x0411 => protocol::CAP_KEYBOARD_JIS, // Japanese
         0x0409 => protocol::CAP_KEYBOARD_ANSI, // US
         0x0809 | 0x1809 | 0x0407 | 0x0807 | 0x0c07 | 0x040c | 0x080c | 0x100c |
         0x0406 | 0x040b | 0x0410 | 0x0414 | 0x0416 | 0x0816 | 0x040a | 0x0c0a | 0x041d => protocol::CAP_KEYBOARD_ISO,
         _ => 0,
+    }
+}
+
+/// `--incoming`: the ClientHello for the handshake the session runs before its window exists
+/// (`win::reverse`), as `hello_for` would make it with clipboard sync `clipboard` and this thread's
+/// keyboard layout. The next connection uses the window's.
+pub fn incoming_hello(template: &ClientMsg, clipboard: bool) -> ClientMsg {
+    match template {
+        ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name } => {
+            let codec_caps = if clipboard && *codec_caps & protocol::CAP_CLIPBOARD != 0 { *codec_caps | protocol::CAP_CLIPBOARD_PRIVACY } else { *codec_caps & !protocol::CAP_CLIPBOARD };
+            let layout = unsafe { GetKeyboardLayout(0).0 as usize as u16 };
+            ClientMsg::ClientHello {
+                version: *version,
+                codec_caps: codec_caps | layout_caps(layout),
+                view_w: *view_w,
+                view_h: *view_h,
+                mode: *mode,
+                max_fps: *max_fps,
+                client_name: client_name.clone(),
+            }
+        }
+        other => other.clone(),
     }
 }
 

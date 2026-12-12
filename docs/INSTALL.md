@@ -287,13 +287,19 @@ Get-ChildItem "$env:LOCALAPPDATA\Glide\*.exe" | Unblock-File
 
 **Firewall.** Connecting to the Mac needs no inbound rule: Glide dials it. Glide listens on
 TCP 7420 only for a computer with reverse connect on (**Let the Mac send its screen to this PC**
-in Add/Edit, off for computers you add), and on TCP 7421 only while **Allow this computer to be
-controlled** is on. This computer's **Windows Firewall** check finds the rules Glide needs, and
+in Add/Edit, off for computers you add), while Glide runs (its window or its notification-area
+icon): a paired Mac that dials in opens that computer's window. It listens on TCP 7421 only
+while **Allow this computer to be controlled** is on. This computer's **Windows Firewall** check finds the rules Glide needs, and
 **Repair firewall…** adds them with one administrator prompt: **Glide** (`Glide.exe`, TCP 7421)
 and, while reverse connect is used, **Glide (reverse connect)** (TCP 7420), on Private and Domain
-networks. `install.ps1` and the MSI add the same rules. Otherwise Windows Defender Firewall asks
-the first time. Allow it on **Private** networks only. For a tighter reverse-connect rule that
-admits only your Mac (run in an elevated PowerShell, with your path and the Mac's address):
+networks. `install.ps1` (unless run with `-Yes`) and the MSI add the same rules. Without them,
+a **Windows Security** prompt asks whether to allow Glide the moment it starts listening, also
+when nothing of Glide is on screen (the host starts in the background as soon as **Allow this
+computer to be controlled** is on). Allow it on **Private** networks only. Choosing **Allow**
+needs administrator rights, and while the prompt is unanswered or after it is cancelled,
+Windows adds Block rules for `Glide.exe` that keep the Mac out: **Repair firewall…** turns
+them off. For a tighter reverse-connect rule that admits only your Mac (run in an elevated
+PowerShell, with your path and the Mac's address):
 
 ```powershell
 New-NetFirewallRule -DisplayName "Glide (from the Mac only)" -Direction Inbound `
@@ -316,7 +322,10 @@ at sign-in or had paired Macs, and **Open Glide when I sign in** on if the viewe
 sign-in. Then it replaces 0.7's sign-in entries ("Glide Viewer", the Glide Host Startup
 shortcut) with one, **Glide**, and the Start menu's "Glide Viewer", "Glide Host" and "Glide Host
 - Pair New Mac" with one **Glide** entry. **Repair firewall…** in This computer then replaces
-0.7's *Glide Viewer* and *Glide Host* rules with the new ones.
+0.7's *Glide Viewer* and *Glide Host* rules with the new ones. Until it does, 0.7's rules don't
+cover `Glide.exe`: when its host starts, Windows Security may ask whether to allow Glide, and
+leaves Block rules behind if nobody with administrator rights chooses **Allow** (see
+**Firewall** above).
 
 ## 4. Pair and connect
 

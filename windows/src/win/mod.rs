@@ -21,6 +21,7 @@ pub mod placement;
 pub mod probe;
 pub mod prompt;
 pub mod render;
+pub mod reverse;
 pub mod scanout;
 pub mod session_link;
 pub mod settings;
