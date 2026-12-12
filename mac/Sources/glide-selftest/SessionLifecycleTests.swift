@@ -15,6 +15,7 @@ func sessionLifecycleTests() throws {
     logCoalescerTests()
     captureLifecycleTests()
     try v1AdmissionTest()
+    streamLatencyTests()
 }
 
 private func viewSizeTests() {

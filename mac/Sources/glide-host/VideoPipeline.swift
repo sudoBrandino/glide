@@ -19,6 +19,12 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         var fps: Int
         var bitrateKbps: Int  // 0 = auto
         var maxWidth: Int
+        /// Fast mode: the width `CaptureSizeGovernor` capped the capture at because the encoder
+        /// couldn't keep up at the native size (nil = native). Kept across restarts.
+        var adaptiveCap: Int? = nil
+
+        /// The width a start captures at most.
+        var effectiveMaxWidth: Int { min(maxWidth, adaptiveCap ?? .max) }
     }
 
     struct Frame {
@@ -42,6 +48,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     var onConfig: ((_ base: VideoConfig, _ sharp: VideoConfig?) -> Void)?
     /// Returns false when the network is backed up and new frames should be skipped.
     var canSend: () -> Bool = { true }
+    /// Called on `queue` when `CaptureSizeGovernor` wants a re-capture with a new adaptive cap
+    /// (0 = lift it). The owner restarts with `restart(adaptiveCap:)`.
+    var onAdaptiveCap: ((Int) -> Void)?
     /// System audio rides on the base stream when set (see AudioPipeline). Set before `start()`.
     var audio: AudioPipeline?
 
@@ -86,7 +95,14 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var dirty = false
     private var encoding = 0
     private var sharpEncoding = false
-    private var maxInFlight = Int(ProcessInfo.processInfo.environment["GLIDE_INFLIGHT"] ?? "") ?? 1
+    /// Base frames inside VideoToolbox at once (StreamTuning.inFlight, `GLIDE_INFLIGHT`).
+    private let maxInFlight = StreamTuning.inFlight(env: ProcessInfo.processInfo.environment["GLIDE_INFLIGHT"])
+    /// Base encodes in flight that were submitted as forced keyframes.
+    private var keyEncodesInFlight = 0
+    /// With more than one frame in flight, a `lost` frame (it may be in the encoder's reference
+    /// chain but never reaches the viewer) makes the deltas already submitted after it
+    /// undecodable: drop base output until the keyframe it requested comes out.
+    private var discardUntilKeyframe = false
     private var refinesLeft = 0
     private var nextIsRefresh = false
     private var lastNewFrameAt: UInt64 = 0
@@ -169,6 +185,10 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         var captured = 0, encoded = 0, skippedBusy = 0, skippedNet = 0, bytes = 0, keyframes = 0
         var sharpSent = 0, sharpDropped = 0, rectFrames = 0, rectCount = 0
         var identical = 0
+        /// Base frames encoded but not sent: submitted behind a lost frame (see discardUntilKeyframe).
+        var discarded = 0
+        /// Viewer keyframe requests already covered by a keyframe on its way (not encoded again).
+        var keyframeRequestsCoalesced = 0
         var encodeMs: [Double] = [], sharpMs: [Double] = [], diffUs: [Double] = []
         /// SCK frame PTS -> our capture callback (base stream), ms.
         var captureMs: [Double] = []
@@ -210,12 +230,14 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         await lifecycle.run { await self.stopLocked() }
     }
 
-    func restart(mode: StreamMode? = nil, bitrateKbps: Int? = nil, fps: Int? = nil, maxWidth: Int? = nil) async throws {
+    /// `adaptiveCap`: a new `Options.adaptiveCap`, 0 to lift it.
+    func restart(mode: StreamMode? = nil, bitrateKbps: Int? = nil, fps: Int? = nil, maxWidth: Int? = nil, adaptiveCap: Int? = nil) async throws {
         epoch.requestStop()
         try await lifecycle.run {
             await self.stopLocked()
             self.updateOptions { o in
                 if let maxWidth, maxWidth > 0 { o.maxWidth = maxWidth }
+                if let adaptiveCap { o.adaptiveCap = adaptiveCap > 0 ? adaptiveCap : nil }
                 if let mode { o.mode = mode }
                 if let bitrateKbps { o.bitrateKbps = bitrateKbps }
                 if let fps, fps > 0 { o.fps = fps }
@@ -261,9 +283,15 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let scale = Float(nativeW) / Float(max(display.width, 1))
         // Downscale very large displays (keep aspect), round to even; never below 2x2 (a tiny
         // ViewSize used to make this 0x0, ViewSizeLimits).
-        updateOptions { o in if o.mode == .hybrid && o.codec != .hevc { o.mode = .fast } }
+        updateOptions { o in
+            if o.mode == .hybrid && o.codec != .hevc { o.mode = .fast }
+            // The adaptive cap is for fast mode; sharp and hybrid keep the native size for text.
+            if o.mode != .fast || !Self.adaptiveWidthEnabled { o.adaptiveCap = nil }
+        }
         let opts = options  // one consistent snapshot for this start
-        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: mode?.pixelHeight ?? display.height, maxWidth: opts.maxWidth)
+        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: mode?.pixelHeight ?? display.height, maxWidth: opts.effectiveMaxWidth)
+        let target = mode.map { CaptureTarget(displayID: display.displayID, pointWidth: $0.width, pointHeight: $0.height,
+                                              pixelWidth: $0.pixelWidth, pixelHeight: $0.pixelHeight, captureWidth: pw, captureHeight: ph) }
         let hybrid = opts.mode == .hybrid
         let baseChroma: Chroma = (opts.mode == .sharp && opts.codec == .hevc) ? .yuv444 : .yuv420
         let fps = max(1, min(opts.fps, 240))
@@ -327,6 +355,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.latest = nil
             self.dirty = false
             self.encoding = 0
+            self.keyEncodesInFlight = 0
+            self.discardUntilKeyframe = false
             self.encodeFailures = 0
             self.sharpEncoding = false
             self.pendingChanges = []
@@ -344,6 +374,15 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.hybridActive = hybrid
             self.ptsFps = fps
             self.running = true
+            self.captureWidth = pw
+            if opts.mode == .fast && Self.adaptiveWidthEnabled {
+                if self.governor?.fps != fps { self.governor = CaptureSizeGovernor(fps: fps, cap: opts.adaptiveCap) }
+                self.governor?.restarted(nowUs: hostTimeMicros())
+                self.startGovernorTimer()
+            } else {
+                self.governor = nil
+            }
+            self.optionsLock.withLock { self.runningTargetValue = target }
             return self.sessionGen
         }
         do {
@@ -363,6 +402,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // A stop() from here on waits for this start to return, then stops what it started.
         if wallclockPts { log("capture: encoder PTS = wall clock (GLIDE_PTS=wallclock)") }
         if queueDepth != 5 || nativeInterval { log("capture: SCK queueDepth \(queueDepth), minimumFrameInterval \(nativeInterval ? "native (none)" : "1/\(fps)")") }
+        if let cap = opts.adaptiveCap, cap < opts.maxWidth, cap < nativeW { log("capture: fast mode capped at \(cap) px wide (the encoder couldn't keep up at \(min(nativeW, opts.maxWidth)) px)") }
         log("capture: display \(display.displayID) \(display.width)x\(display.height)pt (\(nativeW)px wide) -> \(pw)x\(ph)px, mode \(opts.mode), \(opts.codec) base \(baseChroma == .yuv444 ? "4:4:4" : "4:2:0")\(hybrid ? " + 4:4:4 sharp layer (on-demand)" : ""), \(fps)fps, \(bps / 1_000_000) Mbps")
     }
 
@@ -389,6 +429,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         sharpEncoder?.invalidate(); sharpEncoder = nil
         latest = nil; prevBase = nil
         encoding = 0; sharpEncoding = false
+        keyEncodesInFlight = 0; discardUntilKeyframe = false
+        governorTimer?.cancel(); governorTimer = nil
+        optionsLock.withLock { runningTargetValue = nil }
         pendingChanges = []
         inFlightDiffs = []
         awaitingDiff = []
@@ -409,8 +452,18 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// mode switch is about to trigger a re-capture anyway).
     func setMaxWidth(_ w: Int) { if w > 0 { updateOptions { $0.maxWidth = w } } }
 
-    func requestKeyframe() {
+    /// `alreadyCovered` (evaluated on `queue`, where frames are handed on): the owner still holds a
+    /// base keyframe the viewer hasn't received. A viewer request is then answered by that one,
+    /// or by a keyframe this pipeline is about to encode or is encoding, instead of another
+    /// full-size frame (several 4K keyframes in a row are what turned one display change into
+    /// seconds of backlog).
+    func requestKeyframe(alreadyCovered: (() -> Bool)? = nil) {
         queue.async {
+            if let alreadyCovered, self.running,
+               self.encoder?.keyframePending == true || self.keyEncodesInFlight > 0 || alreadyCovered() {
+                self.stats.keyframeRequestsCoalesced += 1
+                return
+            }
             self.encoder?.requestKeyframe()
             self.dirty = true
             // The keyframe replaces the whole canvas: resend the sharp layer once it settles.
@@ -419,6 +472,47 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.pump()
             self.scheduleIdleTimerIfNeeded()
         }
+    }
+
+    // MARK: Adaptive capture size (fast mode)
+
+    /// `GLIDE_ADAPTIVE_WIDTH=0` turns the fast-mode adaptive cap off.
+    static let adaptiveWidthEnabled = ProcessInfo.processInfo.environment["GLIDE_ADAPTIVE_WIDTH"] != "0"
+    /// Queue-confined. Kept across restarts of the same mode and rate, so a cap that keeps
+    /// coming back stays (see `CaptureSizeGovernor.lifting`).
+    private var governor: CaptureSizeGovernor?
+    private var governorTimer: DispatchSourceTimer?
+    /// Encoded width of the current start (queue-confined).
+    private var captureWidth = 0
+
+    private func startGovernorTimer() {
+        governorTimer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+        t.setEventHandler { [weak self] in
+            guard let self, self.running, var g = self.governor else { return }
+            let lifted = g.idleCheck(nowUs: hostTimeMicros())
+            self.governor = g
+            if lifted {
+                log("capture: the screen has been still; lifting the fast-mode cap (re-capturing at the native width)")
+                self.onAdaptiveCap?(0)
+            }
+        }
+        t.resume()
+        governorTimer = t
+    }
+
+    /// What the running capture captures (nil while stopped, or when the mode was unknown).
+    private var runningTargetValue: CaptureTarget?
+    var runningTarget: CaptureTarget? { optionsLock.withLock { runningTargetValue } }
+
+    /// What a start would capture now. Any thread.
+    func wantedTarget() -> CaptureTarget? {
+        let id = ActiveDisplay.current()
+        guard let m = ActiveDisplay.mode(of: id) else { return nil }
+        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: m.pixelWidth, pixelH: m.pixelHeight, maxWidth: options.effectiveMaxWidth)
+        return CaptureTarget(displayID: id, pointWidth: m.width, pointHeight: m.height, pixelWidth: m.pixelWidth, pixelHeight: m.pixelHeight,
+                             captureWidth: pw, captureHeight: ph)
     }
 
     // MARK: Capture
@@ -448,7 +542,14 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // hardware encoder works, so diffing never stalls encode completion callbacks on `queue`.
         stats.captured += 1
         stats.captureMs.append(Double(Int64(cbUs) - Int64(us)) / 1000)
-        if latest != nil, dirty { stats.skippedBusy += 1 }
+        let replacedPending = latest != nil && dirty
+        if replacedPending { stats.skippedBusy += 1 }
+        // Only frames skipped because the encoder was full count against the capture size; frames
+        // held back by network backpressure (`canSend`) are the send queue's business.
+        if let cap = governor?.frameCaptured(nowUs: cbUs, replacedPending: replacedPending && encoding >= maxInFlight, captureWidth: captureWidth) {
+            log("capture: the encoder can't keep up at \(captureWidth) px wide and \(ptsFps) fps (more than \(Int((governor?.skipRatio ?? 0) * 100))% of frames skipped); re-capturing at \(cap) px")
+            onAdaptiveCap?(cap)
+        }
         resumeSharpIfDue(now: cbUs)
         latest = (pb, us, cbUs)
         lastBaseCaptureUs = us
@@ -578,6 +679,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             // so the owner must stop() + start() (or restart()) to capture again.
             guard self.running, stream === self.baseStream else { return }
             self.running = false
+            self.optionsLock.withLock { self.runningTargetValue = nil }
             self.cancelIdleTimer()
             self.onStreamStopped?(error)
         }
@@ -631,6 +733,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let forcedKey = enc.keyframePending
         lastSubmittedUs = f.us
         encoding += 1
+        if forcedKey { keyEncodesInFlight += 1 }
         // Encoder PTS: strictly increasing even when re-encoding the same buffer (see wallclockPts).
         let submitUs = hostTimeMicros()
         if !isRefresh { stats.waitMs.append(Double(Int64(submitUs) - Int64(f.cb)) / 1000) }
@@ -644,6 +747,18 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 // A completion from an earlier start: teardown already reset `encoding`.
                 guard self.running, self.sessionGen == gen else { return }
                 self.encoding -= 1
+                if forcedKey { self.keyEncodesInFlight -= 1 }
+                if case let .frame(_, key) = result, self.discardUntilKeyframe {
+                    if key {
+                        self.discardUntilKeyframe = false
+                    } else {
+                        // Submitted before the lost frame's keyframe request: references it.
+                        self.stats.discarded += 1
+                        self.dirty = true
+                        self.scheduleIdleTimerIfNeeded()
+                        return
+                    }
+                }
                 guard case let .frame(data, key) = result else {
                     self.encodeFailures += 1
                     if result.isSessionInvalid || self.encodeFailures >= Self.maxEncodeFailures {
@@ -654,6 +769,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                         log("capture: \(why) (\(self.encodeFailures) failed encodes in a row); restarting capture")
                         self.encodeFailures = 0
                         self.running = false
+                        self.optionsLock.withLock { self.runningTargetValue = nil }
                         self.cancelIdleTimer()
                         self.onStreamStopped?(NSError(domain: "Glide", code: 2, userInfo: [NSLocalizedDescriptionKey: why]))
                         return
@@ -662,7 +778,10 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                     // pending). Via the idle timer, not pump(), so an encoder that keeps failing
                     // can't spin. A frame that may have entered the reference chain (`lost`), or a
                     // dropped forced keyframe, needs a keyframe next.
-                    if case .lost = result { self.encoder?.requestKeyframe() } else if forcedKey { self.encoder?.requestKeyframe() }
+                    if case .lost = result {
+                        self.encoder?.requestKeyframe()
+                        if self.encoding > 0 { self.discardUntilKeyframe = true }
+                    } else if forcedKey { self.encoder?.requestKeyframe() }
                     self.dirty = true
                     self.scheduleIdleTimerIfNeeded()
                     return

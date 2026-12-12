@@ -12,6 +12,8 @@ final class VideoEncoder {
         var chroma: Chroma
         var fps: Int
         var bitrate: Int  // bits/s
+        /// Low-latency rate control (4:2:0 only); nil = the default (`GLIDE_LL`).
+        var lowLatencyRC: Bool? = nil
     }
 
     enum Result {
@@ -48,7 +50,7 @@ final class VideoEncoder {
         settings = s
         // Low-latency RC measured worse on real 4K desktop content (22 vs 18.5 ms, and ~6x fewer bits per
         // frame -> visibly softer), and ~100 ms with 4:4:4. Default to normal RC; GLIDE_LL=1 opts in.
-        let lowLatency = s.chroma == .yuv420 && ProcessInfo.processInfo.environment["GLIDE_LL"] == "1"
+        let lowLatency = s.chroma == .yuv420 && (s.lowLatencyRC ?? (ProcessInfo.processInfo.environment["GLIDE_LL"] == "1"))
         var spec: [CFString: Any] = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true]
         if lowLatency { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true }
         var sess: VTCompressionSession?

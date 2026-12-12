@@ -59,6 +59,14 @@ Windows: one app, `Glide.exe`, replaces the separate viewer and host programs.
   hasn't chosen. `AUTOSTART=1` opens Glide at sign-in.
 - `glide-client.exe` and `glide-host.exe` remain only as small programs that start `Glide.exe`,
   so 0.7 shortcuts and scripts keep working. They will be removed in a later release.
+- Mac host: lower stream latency at 4K. The encoder now works on two frames at once, so at
+  3840×2160 a frame is ready to send about 7 ms sooner (capture → encoded p50 24 ms instead of
+  31 ms) and moving content keeps up with 60 fps instead of about 44. The host's frame-rate cap
+  is now 120 fps (still capped by the viewer's refresh rate and `--fps` / `GLIDE_FPS`), so
+  1080p and 1440p streams run at up to 120 fps. In fast mode, when the encoder can't keep up at
+  the native size (4K at 120 fps), the host captures at 2560 px wide while the screen keeps
+  moving and returns to the native size once it is still. Sharp and hybrid modes keep the
+  native size. `GLIDE_INFLIGHT=1` and `GLIDE_ADAPTIVE_WIDTH=0` restore the old behavior.
 
 ### Removed
 
@@ -88,6 +96,13 @@ Windows: one app, `Glide.exe`, replaces the separate viewer and host programs.
   Glide in; such a rule covers only one network type and changes if a later prompt is answered
   differently. This computer now offers Repair in that case, and the repair logs every rule it
   removes, disables and adds, and its result, to `app.log`.
+- Mac host: a display change (for example a monitor leaving the mirror) no longer leaves
+  seconds of video queued for a slow link. The host stops encoding while the link is backed up,
+  measured by how long sent data waits rather than by a fixed 6 MiB, drops queued frames that a
+  newer keyframe or a restart makes stale, answers a keyframe request with the keyframe already
+  on its way instead of another one, and skips the re-capture (and its full keyframe) when the
+  captured display didn't change. With a link held to 20 Mbps, frame delay after three
+  re-captures fell from 1.3 s (up to 2.8 s) to 0.17 s (up to 0.5 s).
 - Windows: install.ps1 no longer warns that Windows Firewall blocks Glide Host when the only
   Block rule is the UDP one Windows leaves behind after a cancelled prompt; Glide uses TCP only.
 - Windows: the exes' version information (description, product name and version) is stored under
