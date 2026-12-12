@@ -659,12 +659,25 @@ public enum Tailscale {
         }
     }
 
+    /// Environment for the CLI run. The standalone app's binary
+    /// (`/Applications/Tailscale.app/Contents/MacOS/Tailscale`) is both the GUI and the CLI, and
+    /// picks CLI mode from the environment: a shell's `SHLVL`/`TERM`, or `TAILSCALE_BE_CLI`.
+    /// Started by launchd (Glide Host's LaunchAgent, an app opened from Finder) it has none of
+    /// them, so it tries to open the GUI, prints "Cannot run Tailscale GUI. Another instance is
+    /// already running." and exits 0, which reads as "Not started". Pure, unit-tested.
+    public static func cliEnvironment(_ env: [String: String]) -> [String: String] {
+        var e = env
+        e["TAILSCALE_BE_CLI"] = "1"
+        return e
+    }
+
     /// Runs a CLI binary with a hard timeout (SIGTERM, then SIGKILL after 0.5 s), returning
     /// `(exitCode, stdout, stderr)` or nil on timeout/launch error.
     private static func runCLI(_ executable: String, args: [String], timeout: TimeInterval) -> (Int32, Data, Data)? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = args
+        p.environment = cliEnvironment(ProcessInfo.processInfo.environment)
         let outPipe = Pipe(), errPipe = Pipe()
         p.standardOutput = outPipe
         p.standardError = errPipe

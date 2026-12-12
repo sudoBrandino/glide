@@ -456,7 +456,9 @@ final class Server: @unchecked Sendable {
                 let ipNote = (st.selfNode?.ipv4).flatMap { $0 != addr ? " (\($0))" : nil } ?? ""
                 let lan = Instance.localAddresses().filter { !Tailscale.isTailscaleIPv4($0.address) }.map(\.address)
                 line = "tailscale: connected as \(addr)\(ipNote)" + (lan.isEmpty ? "" : "; LAN fallback: \(lan.joined(separator: ", "))")
-            case let .notRunning(state, _)?: line = "tailscale: \(state.label); using LAN addresses"
+            case let .notRunning(state, detail)?:
+                let why = detail.flatMap { $0 != state.label && !$0.isEmpty ? " (\($0))" : nil } ?? ""
+                line = "tailscale: \(state.label)\(why); using LAN addresses"
             case .notInstalled?, nil: line = nil
             }
             if let line, line != lastTailscaleLine { log(line) }
