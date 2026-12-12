@@ -14,14 +14,18 @@ pub mod dpapi;
 pub mod files;
 pub mod firewall;
 pub mod managed;
+pub mod glide_app;
 pub mod menu;
+pub mod pipe;
 pub mod placement;
 pub mod probe;
 pub mod prompt;
 pub mod render;
 pub mod scanout;
+pub mod session_link;
 pub mod settings;
 pub mod setup;
+pub mod this_computer;
 pub mod tray;
 pub mod uimsg;
 

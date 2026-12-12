@@ -4,7 +4,8 @@ Free code signing provided by [SignPath.io](https://about.signpath.io), certific
 [SignPath Foundation](https://signpath.org).
 
 This policy covers the Windows files that Glide releases sign with SignPath Foundation's
-certificate: `glide-client.exe` (the Windows viewer), `glide-host.exe` (the Windows host) and the
+certificate: `Glide.exe` (the Windows app), `glide-client.exe` and `glide-host.exe` (small
+programs that start `Glide.exe`, for shortcuts and scripts made for 0.7) and the
 `Glide-<version>-windows-x64.msi` installer. The Mac apps are signed separately, with Apple's
 tools.
 

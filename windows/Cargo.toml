@@ -12,11 +12,16 @@ build = "build.rs"
 name = "glide"
 path = "src/lib.rs"
 
+# Glide.exe: the app, its viewer sessions (--session) and its host agent (--host-agent).
+[[bin]]
+name = "Glide"
+path = "src/bin/glide.rs"
+
+# 0.7's two programs, now forwarders to Glide.exe so old shortcuts and scripts keep working.
 [[bin]]
 name = "glide-client"
-path = "src/main.rs"
+path = "src/bin/glide-client.rs"
 
-# Windows host: lets a Mac viewer control this PC (docs/WINDOWS_HOST.md).
 [[bin]]
 name = "glide-host"
 path = "src/bin/glide-host.rs"
@@ -86,6 +91,10 @@ features = [
     # Setup windows: Windows Firewall check and repair through INetFwPolicy2 (no PowerShell).
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_System_Environment",
+    # The app's per-user named pipe to its host agent and sessions (win::pipe).
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_Security_Authorization",
 ]
 
 [features]

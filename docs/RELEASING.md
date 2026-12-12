@@ -12,9 +12,9 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | Job | Runner | Produces |
 |---|---|---|
 | `check` | Ubuntu | tag = `VERSION`, tag on `main`, changelog entry, test vectors |
-| `windows-build` | Ubuntu | `glide-client.exe`, `glide-host.exe` (cargo test, MinGW cross-build) |
+| `windows-build` | Ubuntu | `Glide.exe`, `glide-client.exe`, `glide-host.exe` (cargo test, MinGW cross-build) |
 | `mac` | macOS, `release` environment | `Glide-Host-X.Y.Z-macos-arm64.{zip,dmg,pkg}`, `Glide-Viewer-X.Y.Z-macos-arm64.{zip,pkg}`: apps signed with the Developer ID Application certificate (hardened runtime, secure timestamp), pkgs signed with the Developer ID Installer certificate, apps, DMG and pkgs notarized and stapled |
-| `windows` | Windows, `release` environment | both exes signed (SignPath, or Azure Artifact Signing), `Glide-Viewer-X.Y.Z-windows-x64.zip`, `Glide-X.Y.Z-windows-x64.msi` (signed) |
+| `windows` | Windows, `release` environment | the three exes signed (SignPath or Azure Artifact Signing), `Glide-X.Y.Z-windows-x64.zip`, `Glide-X.Y.Z-windows-x64.msi` (signed) |
 | `publish` | Ubuntu | `SHA256SUMS`, the Homebrew cask, release notes, build provenance attestation, a **draft** GitHub Release |
 
 **Each tag release waits for the maintainer's approval.** `mac` and `windows` run in the protected
@@ -167,8 +167,8 @@ gh variable delete GLIDE_ALLOW_UNSIGNED                   # after the draft rele
 | `AZURE_SIGNING_ACCOUNT` | the Artifact Signing account name | `signing-account-name` |
 | `AZURE_CERT_PROFILE` | the certificate profile name | `certificate-profile-name` |
 
-The action (pinned to v2.0.0, commit `c7ab2a8`) signs `glide-client.exe` and `glide-host.exe`
-before they are zipped and packed into the MSI, then the MSI itself; SHA-256 file digest, RFC 3161
+The action (pinned to v2.0.0, commit `c7ab2a8`) signs `Glide.exe`, `glide-client.exe` and
+`glide-host.exe` before they are zipped and packed into the MSI, then the MSI itself; SHA-256 file digest, RFC 3161
 timestamp from `http://timestamp.acs.microsoft.com`. Its dependency cache is turned off, like
 every cache in the release workflow.
 
@@ -195,9 +195,9 @@ configuration, which can't fit both artifacts.
 
 The `windows` job submits two signing requests with `SignPath/github-action-submit-signing-request`
 (pinned to v2, commit `c92b958`): first the `windows-exes` artifact exactly as `windows-build`
-uploaded it (a zip with `glide-client.exe` and `glide-host.exe`), then the MSI built from the
-signed exes (also a zip, holding `Glide-X.Y.Z-windows-x64.msi`: GitHub artifacts are always
-zipped). Each waits up to an hour for an Approver to approve it in SignPath, then replaces the
+uploaded it (a zip with `Glide.exe`, `glide-client.exe` and `glide-host.exe`), then the MSI
+built from the signed exes (also a zip, holding `Glide-X.Y.Z-windows-x64.msi`: GitHub artifacts
+are always zipped). Each waits up to an hour for an Approver to approve it in SignPath, then replaces the
 unsigned files. The job also gets `actions: read`, which SignPath needs to fetch the artifacts and
 check that they came from this repository's workflow.
 
@@ -205,10 +205,11 @@ Once SignPath Foundation has accepted the project, set up in SignPath:
 
 1. A GitHub **trusted build system** for `sudoBrandino/glide`, linked to the project.
 2. **Artifact configurations** for the two requests, both with a zip at the root: `exes`, a zip
-   holding `glide-client.exe` and `glide-host.exe`, each Authenticode-signed; and `msi`, a zip
-   holding one `Glide-*-windows-x64.msi`, Authenticode-signed. Restrict their
+   holding `Glide.exe`, `glide-client.exe` and `glide-host.exe`, each Authenticode-signed (from
+   0.8; 0.7's zip had only the last two); and `msi`, a zip holding one
+   `Glide-*-windows-x64.msi`, Authenticode-signed. Restrict their
    metadata, as SignPath Foundation requires: product name `Glide` and product version equal
-   to the release's version. Both exes carry these (`windows/build.rs` sets them from the crate
+   to the release's version. All three exes carry these (`windows/build.rs` sets them from the crate
    version, which tests keep equal to `VERSION`), and the MSI's product name is `Glide`.
 3. A **signing policy** (`release-signing`) with manual approval by the Approvers in
    [CODE_SIGNING.md](CODE_SIGNING.md), restricted to the trusted build system and to `v*` tags
@@ -340,7 +341,7 @@ gh attestation verify Glide-Host-X.Y.Z-macos-arm64.pkg --repo sudoBrandino/glide
 ```
 
 ```powershell
-Get-AuthenticodeSignature .\glide-client.exe, .\glide-host.exe, .\Glide-X.Y.Z-windows-x64.msi |
+Get-AuthenticodeSignature .\Glide.exe, .\glide-client.exe, .\glide-host.exe, .\Glide-X.Y.Z-windows-x64.msi |
   Format-Table Status, SignerCertificate -AutoSize
 ```
 

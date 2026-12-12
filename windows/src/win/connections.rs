@@ -1,10 +1,14 @@
-//! Connections window (tray / Glide menu → Connections…): the saved Macs, with Connect, Add,
-//! Edit, Duplicate, Remove and Unpair. The model and its rules live in `crate::connections`;
-//! this is the Win32 UI on top of it.
+//! Connections window: the saved Macs, with Connect, Add, Edit, Duplicate, Remove and Unpair.
+//! The model and its rules live in `crate::connections`; this is the Win32 UI on top of it.
 //!
-//! Switching to another connection saves it as the active one and restarts the viewer onto it
-//! (the same `--after-setup` restart the Set up dialog uses): the session thread resolves its
-//! target once, at startup.
+//! Two homes:
+//! - The Glide app's main window ([`app_window`], `win::glide_app`): computers saved and found on
+//!   Tailscale. Connect opens (or brings forward) a viewer session process for the computer
+//!   (`Glide.exe --session <id>`); the window stays open. Config changes are read from and merged
+//!   into config.json directly (sessions write it too).
+//! - A viewer session's own window (`--session org`, Glide Cloud): Connect switches that viewer to
+//!   another computer, restarting it when the target changes (the session thread resolves its
+//!   target once, at startup).
 //!
 //! - `IDD_CONNS` (res/glide.rc): a search box, a report list view (grouped by the connection's
 //!   group when the visible rows span more than one), the actions, and a status line about the
@@ -67,13 +71,92 @@ const WM_CE_TESTED: u32 = WM_APP + 1;
 const HOOK_TIMER: usize = 1;
 
 const TITLE: PCWSTR = w!("Glide — Connections");
+const APP_TITLE: PCWSTR = w!("Glide");
 const RESTART_NOTE: &str = "Glide will reconnect when you close this window.";
+/// App mode: "This computer…" (the main window's way to Settings → This computer).
+const IDC_CN_THIS: i32 = 1314;
+
+/// What the Glide app gives its main window ([`app_window`]).
+pub struct AppSide {
+    /// Open a session window for saved connection `id`, or bring its open one forward.
+    pub connect: Box<dyn Fn(&str) + Send + Sync>,
+    /// Ids of the saved connections with an open session window.
+    pub open: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// Glide Cloud: the organization's computers (a `--session org` window), None when unmanaged.
+    pub org: Option<Box<dyn Fn() + Send + Sync>>,
+    /// This computer… (Settings → This computer), modal to the given window.
+    pub this_computer: Box<dyn Fn(HWND) + Send + Sync>,
+}
+
+static APP_SIDE: std::sync::OnceLock<AppSide> = std::sync::OnceLock::new();
+/// The app's main window while it is open (0 = closed).
+static APP_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn app_side() -> Option<&'static AppSide> {
+    APP_SIDE.get()
+}
+
+/// The app's main window, if it is open.
+pub fn app_window_handle() -> Option<HWND> {
+    let h = APP_WINDOW.load(std::sync::atomic::Ordering::SeqCst);
+    (h != 0).then_some(HWND(h as *mut _))
+}
+
+/// The Glide app's main window (modal loop; returns once it closes). `side` is installed on the
+/// first call. A second call while it is open brings it forward instead.
+pub fn app_window(side: impl FnOnce() -> AppSide) {
+    if let Some(h) = app_window_handle() {
+        unsafe {
+            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = SetForegroundWindow(h);
+        }
+        return;
+    }
+    if APP_SIDE.get().is_none() {
+        let _ = APP_SIDE.set(side());
+    }
+    manage(HWND::default());
+}
+
+/// Refresh the app's main window (a session window opened or closed).
+pub fn app_window_changed() {
+    if let Some(h) = app_window_handle() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CN_ORG, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Config access: the viewer's live store in a session, config.json itself in the app.
+fn update_store(f: impl FnOnce(&mut crate::config::Config)) {
+    if app_side().is_some() {
+        crate::config::Store::open(crate::config::config_dir()).0.update(f);
+    } else {
+        super::app::update_store(f);
+    }
+}
+
+fn try_update_store(f: impl FnOnce(&mut crate::config::Config)) -> std::io::Result<()> {
+    if app_side().is_some() {
+        crate::config::Store::open(crate::config::config_dir()).0.try_update(f)
+    } else {
+        super::app::try_update_store(f)
+    }
+}
+
+/// The restart a session needs after a change to its target (never in the app: sessions there
+/// resolve their computer when they start).
+fn note_restart(ctx: &Ctx) {
+    if app_side().is_none() {
+        ctx.restart.set(true);
+    }
+}
 
 /// Make `id` the active connection; restart the viewer onto it if the target changed.
 /// Errors are shown to the user.
 pub fn switch_to(hwnd: HWND, id: &str) {
     let mut res = Ok(false);
-    super::app::update_store(|c| res = logic::activate(c, id).map(|changed| changed || !is_running(c, id)));
+    update_store(|c| res = logic::activate(c, id).map(|changed| changed || !is_running(c, id)));
     match res {
         Ok(true) => restart(hwnd),
         // Already running this target: connect if it is waiting (opened without connecting).
@@ -89,14 +172,20 @@ fn is_running(c: &crate::config::Config, id: &str) -> bool {
 }
 
 /// Connect makes sense for this row: a supported connection this viewer isn't already using
-/// (or is running but not connected to, while paused).
+/// (or is running but not connected to, while paused). In the app: any supported one (an open
+/// one comes forward).
 fn can_connect(r: &Row) -> bool {
-    r.supported && !(r.active && is_running(&snapshot(), &r.id) && !super::app::is_paused())
+    r.supported && (app_side().is_some() || !r.active || !is_running(&snapshot(), &r.id) || super::app::is_paused())
 }
 
-/// Start a fresh viewer (it reads the new active connection) and close this one.
+/// Start a fresh viewer on the active connection (a session window of its own) and close this
+/// one. Without an active connection, open the Glide app instead.
 pub(super) fn restart(hwnd: HWND) {
-    match super::setup::spawn(&super::setup::current_exe()) {
+    let args: Vec<String> = match snapshot().active_connection {
+        Some(id) => vec![crate::app_args::SESSION_FLAG.into(), id],
+        None => Vec::new(),
+    };
+    match super::setup::spawn_args(&super::setup::current_exe(), &args) {
         Ok(()) => unsafe {
             let _ = DestroyWindow(hwnd);
         },
@@ -153,7 +242,7 @@ pub fn manage(hwnd: HWND) {
         (Some(id), true) => {
             // Something else already needs a restart: activate, then restart either way.
             let mut res = Ok(false);
-            super::app::update_store(|c| res = logic::activate(c, &id));
+            update_store(|c| res = logic::activate(c, &id));
             if let Err(e) = res {
                 error_box(Some(hwnd), &e);
             }
@@ -231,6 +320,12 @@ fn refresh_org_hosts(h: HWND) {
 /// The Organization button: Sign in… / Sign out, and Connect (view only) (hidden when not
 /// managed).
 unsafe fn sync_org_button(h: HWND) {
+    if let Some(side) = app_side() {
+        show(h, IDC_CN_ORG, side.org.is_some());
+        show(h, IDC_CN_VIEWONLY, false);
+        set_text(h, IDC_CN_ORG, "&Organization…");
+        return;
+    }
     match super::managed::agent() {
         None => {
             show(h, IDC_CN_ORG, false);
@@ -249,7 +344,12 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn snapshot() -> crate::config::Config {
-    super::app::store_snapshot().config
+    if app_side().is_some() {
+        // Sessions change it too (pairings, last used): read it each time.
+        crate::config::Store::open(crate::config::config_dir()).0.config
+    } else {
+        super::app::store_snapshot().config
+    }
 }
 
 unsafe fn ctx_of<T>(h: HWND) -> Option<&'static T> {
@@ -332,9 +432,15 @@ fn last_used_phrase(r: &Row) -> String {
     }
 }
 
-/// The list's first column: "★ Studio Mac (current)".
+/// The list's first column: "★ Studio Mac (current)" ("(open)" in the app: `active` marks the
+/// computers with a session window there).
 fn name_label(r: &Row) -> String {
-    format!("{}{}{}", if r.favorite { "★ " } else { "" }, r.name, if r.active { " (current)" } else { "" })
+    let mark = match (r.active, app_side().is_some()) {
+        (false, _) => "",
+        (true, false) => " (current)",
+        (true, true) => " (open)",
+    };
+    format!("{}{}{mark}", if r.favorite { "★ " } else { "" }, r.name)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -390,6 +496,12 @@ unsafe fn refresh(h: HWND, ctx: &Ctx, prefer: Option<String>) {
     let favorites = checked(h, IDC_CN_FAVORITES);
     let now = SystemTime::now();
     let mut rows = logic::saved_rows(&c, &filter, favorites, now);
+    if let Some(side) = app_side() {
+        let open = (side.open)();
+        for r in rows.iter_mut() {
+            r.active = open.contains(&r.id);
+        }
+    }
     if !favorites {
         if let Some(a) = super::managed::agent().filter(|a| a.signed_in().is_some()) {
             rows.extend(crate::cloud::viewer::host_rows(&a.hosts(), &a.org_name(), &filter, now));
@@ -519,7 +631,7 @@ unsafe fn update_selection(h: HWND, ctx: &Ctx) {
         Some(r) => {
             let mut parts = vec![r.name.clone(), r.address.clone(), r.status.clone(), last_used_phrase(r)];
             if r.active {
-                parts.push("Current connection".into());
+                parts.push(if app_side().is_some() { "Open in a window" } else { "Current connection" }.into());
             }
             parts.join(" · ")
         }
@@ -564,8 +676,12 @@ unsafe fn do_connect(h: HWND, ctx: &Ctx, view_only: bool) {
         };
         let Some((display_name, address)) = target else { return };
         let mut saved: Result<String, String> = Err(String::new());
-        super::app::update_store(|c| saved = crate::tailscale::find_or_save_peer(c, &display_name, &address));
+        update_store(|c| saved = crate::tailscale::find_or_save_peer(c, &display_name, &address));
         match saved {
+            Ok(id) if app_side().is_some() => {
+                open_session(&id);
+                refresh(h, ctx, Some(id));
+            }
             Ok(id) => {
                 *ctx.connect.borrow_mut() = Some(id);
                 let _ = EndDialog(h, IDOK.0 as isize);
@@ -577,8 +693,19 @@ unsafe fn do_connect(h: HWND, ctx: &Ctx, view_only: bool) {
     if view_only || !can_connect(&r) {
         return;
     }
+    if app_side().is_some() {
+        open_session(&r.id);
+        return;
+    }
     *ctx.connect.borrow_mut() = Some(r.id);
     let _ = EndDialog(h, IDOK.0 as isize);
+}
+
+/// The app: open (or bring forward) the session window for saved connection `id`.
+fn open_session(id: &str) {
+    if let Some(side) = app_side() {
+        (side.connect)(id);
+    }
 }
 
 /// Reset both filters in one rebuild. Setting the search text sends EN_CHANGE synchronously.
@@ -592,7 +719,7 @@ unsafe fn clear_filters(h: HWND, ctx: &Ctx, prefer: Option<String>) {
 
 unsafe fn do_favorite(h: HWND, ctx: &Ctx) {
     let Some(r) = selected(h, ctx).filter(|r| !is_org(r) && !is_ts(r)) else { return };
-    if let Err(e) = super::app::try_update_store(|c| logic::set_favorite(c, &r.id, !r.favorite)) {
+    if let Err(e) = try_update_store(|c| logic::set_favorite(c, &r.id, !r.favorite)) {
         error_box(Some(h), &format!("Glide couldn't save this favorite change. It applies only until you quit.\n\n{e}"));
     }
     refresh(h, ctx, Some(r.id));
@@ -605,7 +732,7 @@ unsafe fn do_favorite(h: HWND, ctx: &Ctx) {
 unsafe fn do_add(h: HWND, ctx: &Ctx) {
     if let Some((id, changed)) = edit_dialog(h, None) {
         if changed {
-            ctx.restart.set(true);
+            note_restart(ctx);
         }
         // Show the new one even if the search would hide it.
         clear_filters(h, ctx, Some(id));
@@ -616,7 +743,7 @@ unsafe fn do_edit(h: HWND, ctx: &Ctx) {
     let Some(r) = selected(h, ctx) else { return };
     if let Some((id, changed)) = edit_dialog(h, Some(r.id)) {
         if changed {
-            ctx.restart.set(true);
+            note_restart(ctx);
         }
         refresh(h, ctx, Some(id.clone()));
         // A rename or unchecking Favorite can hide the very row the user just saved.
@@ -630,7 +757,7 @@ unsafe fn do_edit(h: HWND, ctx: &Ctx) {
 unsafe fn do_duplicate(h: HWND, ctx: &Ctx) {
     let Some(r) = selected(h, ctx) else { return };
     let mut new = None;
-    super::app::update_store(|c| new = logic::duplicate(c, &r.id));
+    update_store(|c| new = logic::duplicate(c, &r.id));
     if new.is_some() {
         clear_filters(h, ctx, new);
     } else {
@@ -655,7 +782,7 @@ unsafe fn do_remove(h: HWND, ctx: &Ctx) {
             "\n\nIts pairing is forgotten too: if you add this Mac again, both screens show a code to confirm."
         });
     }
-    if r.active {
+    if r.active && app_side().is_none() {
         let next = c.connections.iter().find(|o| o.id != s.id && o.is_supported());
         text.push_str(&match next {
             Some(n) => format!("\n\nIt is the current connection: when you close this window, Glide switches to “{}”.", n.name),
@@ -671,9 +798,9 @@ unsafe fn do_remove(h: HWND, ctx: &Ctx) {
         rows.iter().position(|x| x.id == r.id).and_then(|i| rows.get(i + 1).or(i.checked_sub(1).and_then(|p| rows.get(p)))).map(|x| x.id.clone())
     };
     let mut removed = None;
-    super::app::update_store(|c| removed = logic::remove(c, &r.id));
+    update_store(|c| removed = logic::remove(c, &r.id));
     if removed.is_some_and(|x| x.was_active) {
-        ctx.restart.set(true);
+        note_restart(ctx);
     }
     refresh(h, ctx, neighbour);
 }
@@ -699,29 +826,29 @@ unsafe fn do_unpair(h: HWND, ctx: &Ctx) {
             return;
         }
         let mut removed = false;
-        if let Err(e) = super::app::try_update_store(|c| removed = c.pinned_hosts.remove(&key).is_some()) {
+        if let Err(e) = try_update_store(|c| removed = c.pinned_hosts.remove(&key).is_some()) {
             error_box(Some(h), &unpair_not_saved(&e));
         }
-        if removed && key == super::app::running_pin_target() {
-            ctx.restart.set(true);
+        if removed && app_side().is_none() && key == super::app::running_pin_target() {
+            note_restart(ctx);
         }
         refresh(h, ctx, Some(r.id));
         return;
     }
     let mut text = format!("Forget the pairing with “{}”?\n\nThe next time Glide connects to it, both screens show a code to confirm.", r.name);
-    if r.active {
+    if r.active && app_side().is_none() {
         text.push_str("\n\nIt is the current connection: Glide reconnects when you close this window.");
     }
     if !confirm(h, &text) {
         return;
     }
     let mut any = false;
-    if let Err(e) = super::app::try_update_store(|c| any = logic::unpair(c, &r.id)) {
+    if let Err(e) = try_update_store(|c| any = logic::unpair(c, &r.id)) {
         error_box(Some(h), &unpair_not_saved(&e));
     }
     if any && r.active {
         // The running session holds the old pin; a fresh viewer pairs cleanly.
-        ctx.restart.set(true);
+        note_restart(ctx);
     }
     refresh(h, ctx, Some(r.id));
 }
@@ -738,7 +865,17 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_INITDIALOG => {
             SetWindowLongPtrW(h, GWLP_USERDATA, lp.0);
             let ctx = &*(lp.0 as *const Ctx);
-            let _ = SetWindowTextW(h, TITLE);
+            if app_side().is_some() {
+                APP_WINDOW.store(h.0 as isize, std::sync::atomic::Ordering::SeqCst);
+                let _ = SetWindowTextW(h, APP_TITLE);
+                // A main window: minimizes to the taskbar.
+                let style = GetWindowLongPtrW(h, GWL_STYLE);
+                SetWindowLongPtrW(h, GWL_STYLE, style | WS_MINIMIZEBOX.0 as isize);
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            } else {
+                let _ = SetWindowTextW(h, TITLE);
+            }
+            show(h, IDC_CN_THIS, app_side().is_some());
             set_text(h, IDC_CN_ADD, "&Add…");
             set_text(h, IDC_CN_EDIT, "&Edit…");
             cue(h, IDC_CN_SEARCH, "Name, address, group or tag", true);
@@ -759,6 +896,7 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             super::uimsg::discard(h);
+            let _ = APP_WINDOW.compare_exchange(h.0 as isize, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
             0
         }
         WM_CN_ORG => {
@@ -849,6 +987,16 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 IDC_CN_DUPLICATE => do_duplicate(h, ctx),
                 IDC_CN_REMOVE => do_remove(h, ctx),
                 IDC_CN_UNPAIR => do_unpair(h, ctx),
+                IDC_CN_THIS => {
+                    if let Some(side) = app_side() {
+                        (side.this_computer)(h);
+                    }
+                }
+                IDC_CN_ORG if app_side().is_some() => {
+                    if let Some(org) = app_side().and_then(|s| s.org.as_ref()) {
+                        org();
+                    }
+                }
                 IDC_CN_ORG => {
                     match super::managed::agent().map(|a| a.signed_in().is_some()) {
                         Some(true) => super::managed::sign_out(h),
@@ -949,7 +1097,7 @@ unsafe fn save(h: HWND, ctx: &EditCtx) {
     let editing = ctx.editing.as_deref();
     let mut res = logic::validate(&snapshot(), &draft, editing).map(|_| (String::new(), false));
     if res.is_ok() {
-        super::app::update_store(|c| {
+        update_store(|c| {
             res = match editing {
                 Some(id) => logic::update(c, id, &draft).map(|changed| (id.to_string(), changed)),
                 None => {

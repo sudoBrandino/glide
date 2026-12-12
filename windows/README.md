@@ -1,8 +1,18 @@
-# Glide Windows client (`glide-client.exe`)
+# Glide for Windows (`Glide.exe`)
 
-Rust viewer for the Glide remote desktop: it decodes HEVC/H.264 with Media Foundation on the
-GPU through D3D11, renders through a flip-model swap chain, and forwards keyboard and mouse input.
-The wire protocol is defined in `../docs/PROTOCOL.md`.
+One Windows app, `Glide.exe`, with three roles (`../docs/design/ONE_APP.md`):
+
+- **The app** (no options): the computer list, one tray icon, Settings → This computer. One per
+  Windows user; starting it again brings the open window forward.
+- **A session** (`--session ID`, started by the app on Connect): the Rust viewer for one saved
+  computer, in a window of its own. It decodes HEVC/H.264 with Media Foundation on the GPU
+  through D3D11, renders through a flip-model swap chain, and forwards keyboard and mouse input.
+- **The host agent** (`--host-agent`, headless): lets a Mac control this PC
+  (`../docs/WINDOWS_HOST.md`). The app runs it while "Allow this computer to be controlled" is on.
+
+The wire protocol is defined in `../docs/PROTOCOL.md`. `glide-client.exe` and `glide-host.exe`,
+0.7's two programs, ship for one more release as small forwarders that start `Glide.exe` with the
+matching role (see *Run*).
 
 ## Layout
 
@@ -19,11 +29,13 @@ The wire protocol is defined in `../docs/PROTOCOL.md`.
 | `src/annexb.rs`, `src/bench.rs` | Annex-B access-unit splitting, and the headless benchmark driver. |
 | `src/settings.rs` | The Settings window's model, platform independent: settings read from the config, validation of the typed fields, which changes apply at once and which need a restart, writing only the changed fields back. Unit-tested. |
 | `src/cloud/` | Managed mode (Glide Cloud, `../docs/ENTERPRISE.md`): policy, API types, WinHTTP transport, enrollment, hub, relay bridge, session grants, permissions, audit, sign-in. See *Managed mode* below. |
-| `src/setup.rs` | Setup logic, platform independent: install folder, "offer to install?", Mac address check and port test, this PC's address. |
-| `src/firewall.rs` | Windows Firewall decisions for both setup windows, platform independent and unit-tested: which rules let the Mac in or block it, and exactly which rules a repair may change. `src/win/firewall.rs` reads and writes the rules through the `INetFwPolicy2` COM API (no PowerShell). |
+| `src/app_args.rs`, `src/dispatch.rs`, `src/forwarder.rs`, `src/bin/` | `Glide.exe`'s command line and roles (app, `--session`, `--viewer`, `--host-agent`, `--repair-firewall`), what a second launch hands to the running app, and what the forwarders `glide-client.exe` / `glide-host.exe` run. Unit-tested. |
+| `src/ipc.rs`, `src/supervisor.rs`, `src/app_migrate.rs` | The app's per-user pipe messages (JSON, validated), the host agent's restart backoff (1 s doubling to 60 s), and the update from 0.7 (switch state, sign-in entries, shortcuts). Platform independent, unit-tested. |
+| `src/setup.rs` | Setup logic, platform independent: install folder, Mac address check and port test, this PC's address. |
+| `src/firewall.rs` | Windows Firewall decisions, platform independent and unit-tested: which rules let the Mac in or block it, which 0.7 rules are left over, and exactly which rules a repair may change. `src/win/firewall.rs` reads and writes the rules through the `INetFwPolicy2` COM API (no PowerShell). |
 | `src/tailscale.rs` | Tailscale detection, peer discovery, Tailscale-first dial resolution, `--tailscale-only` binding, and Connections-window peer rows (zero hard dependency). Unit-tested. |
-| `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (pairing dialog), `settings` (Settings window), `setup` (setup dialog, self-install, firewall, start at sign-in), `placement` (monitors), `tray`. |
-| `src/host/`, `src/bin/glide-host.rs` | **glide-host.exe**, the Windows host (a Mac controls this PC, see below). Platform independent and unit-tested: `trust` (host.json, pairing window, host key), `auth` (host side of the handshake, pairing, rate limiting; tested end to end against the viewer's `net::Connection`), `stream` (validated viewer messages), `input` (HID → scancode, wheel, absolute mouse), `video` (sizes, codec, bitrate, Annex-B, cursor bitmaps), `hdr` (HDR desktop → SDR: SDR white level, capture format, tone-mapping math). Windows only, `src/host/win/`: `capture` (DXGI Desktop Duplication), `tonemap` (GPU tone mapping of HDR desktops), `convert` (D3D11 video processor, BGRA → NV12), `encoder` (Media Foundation H.264/HEVC MFT), `inject` (SendInput), `cursor`, `confirm` (pairing dialog), `tray`, `session`. |
+| `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (pairing dialog), `settings` (Settings window), `setup` (shortcut and registry helpers), `placement` (monitors), `tray` (a `--viewer` window's tray icon), `glide_app` (the app: single instance, tray, migration, agent supervision, sessions), `pipe` (`\\.\pipe\glide-<SID>`: current user only, no remote clients), `session_link` (a session's link to the app), `connections` (the computer list; the app's main window), `this_computer` (Settings → This computer). |
+| `src/host/`, `src/host_main.rs` | **The host agent** (`Glide.exe --host-agent`), the Windows host (a Mac controls this PC, see below). Platform independent and unit-tested: `trust` (host.json, pairing window, host key), `auth` (host side of the handshake, pairing, rate limiting; tested end to end against the viewer's `net::Connection`), `stream` (validated viewer messages), `input` (HID → scancode, wheel, absolute mouse), `video` (sizes, codec, bitrate, Annex-B, cursor bitmaps), `hdr` (HDR desktop → SDR: SDR white level, capture format, tone-mapping math). Windows only, `src/host/win/`: `capture` (DXGI Desktop Duplication), `tonemap` (GPU tone mapping of HDR desktops), `convert` (D3D11 video processor, BGRA → NV12), `encoder` (Media Foundation H.264/HEVC MFT), `inject` (SendInput), `cursor`, `agent_link` (status and pairing prompts to the app over the pipe), `session`. |
 | `res/`, `build.rs` | Icon, manifest (themed controls, PerMonitorV2), pairing dialog and version info, linked into the exe: MinGW `windres` for the GNU target, `rc.exe` (via `embed-resource`) for MSVC. Regenerate the icon with `../tools/make_icon.py`. |
 | `assets/` | Small clips embedded in the exe for `--probe`. Regenerate them with `../tools/make_streams.sh --clips-only`. |
 
@@ -33,110 +45,127 @@ The wire protocol is defined in `../docs/PROTOCOL.md`.
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"   # or ~/.cargo/bin
 cargo test                                                    # native unit tests, including the test vectors
 cargo build --release --target x86_64-pc-windows-gnu          # needs x86_64-w64-mingw32-gcc (Homebrew mingw-w64)
-scp target/x86_64-pc-windows-gnu/release/glide-client.exe <pc>:glide/glide-client.exe      # or ../tools/deploy-viewer.sh
+scp target/x86_64-pc-windows-gnu/release/Glide.exe <pc>:glide/Glide.exe      # plus glide-client.exe / glide-host.exe for old shortcuts
 ```
 
-`.cargo/config.toml` sets the MinGW linker and `+crt-static`. The exe needs only system DLLs.
+`.cargo/config.toml` sets the MinGW linker and `+crt-static`. The exes need only system DLLs.
 Shaders are compiled at runtime with `D3DCompile` from `d3dcompiler_47.dll`, which ships with Windows.
 
 ## Run
 
 ```
-glide-client.exe                               (uses the config file; opens the setup dialog when nothing is set up)
-glide-client.exe <host[:port]> [--no-listen] [--mode fast|sharp|hybrid] [--no-ctrl-as-cmd] [--no-clipboard] [--clipboard-sync-secrets] [--no-audio] [--bench SECONDS] [--probe]
-glide-client.exe --listen [PORT] [same options]
-glide-client.exe --setup                       (open the setup dialog)
-glide-client.exe --connection NAME [same options]                   (use a saved connection; it becomes the default)
-glide-client.exe --list-connections                                 (print the saved connections)
-glide-client.exe --tailscale [host[:port]]                          (list discovered Tailscale Mac peers, or force Tailscale-first for host)
-glide-client.exe --no-tailscale <host[:port]>                       (disable Tailscale-first resolution for this run)
-glide-client.exe --forget-host [host[:port] | --listen [PORT]]   (unpair, then exit)
-glide-client.exe --identity                                         (print this viewer's key fingerprint)
-glide-client.exe --firewall-status                                  (what Windows Firewall says about this exe and the listen port)
+Glide.exe [--background] [--this-computer] [--pair]     (the app)
+Glide.exe --session ID [viewer options]                 (one saved computer; the app starts this on Connect)
+Glide.exe --viewer [viewer options]                     (0.7's glide-client.exe command line)
+Glide.exe --host-agent [host options]                   (0.7's glide-host.exe command line; see below)
+Glide.exe --version | --help
 ```
 
-Both exes are Windows GUI programs: started from Explorer, the Start menu, a shortcut or at sign-in, no
-console window appears, and messages go to `%LOCALAPPDATA%\Glide\viewer.log` (`host.log` for glide-host,
-moved to `.log.1` past 2 MB). Started from a terminal, they attach to it: the printing options (`--help`,
-`--version`, `--identity`, `--list-connections`, `--probe`, …) and the log print there, and output redirected
-to a file or pipe stays redirected. The terminal doesn't wait for a GUI program, so its prompt comes back
-first; `start /wait glide-client.exe …` (cmd) or `Start-Process -Wait -NoNewWindow glide-client.exe …`
-(PowerShell) waits. Ctrl+C at that prompt doesn't close the viewer or the host.
+- No options: open Glide, its computer list. `--this-computer` opens Settings → This computer;
+  `--pair` opens it with the pairing window (Pair New Mac). `--background` is what the sign-in
+  entry passes: Glide starts in the notification area without a window, unless **Open Glide when
+  I sign in** is on.
+- The viewer options (after `--viewer`, or after `--session ID`):
 
-### Setup dialog (no command line needed)
+```
+Glide.exe --viewer <host[:port]> [--no-listen] [--mode fast|sharp|hybrid] [--no-ctrl-as-cmd] [--no-clipboard] [--clipboard-sync-secrets] [--no-audio] [--bench SECONDS] [--probe]
+Glide.exe --viewer --listen [PORT] [same options]
+Glide.exe --viewer --connection NAME [same options]                  (use a saved connection; it becomes the default)
+Glide.exe --viewer --list-connections                                (print the saved connections)
+Glide.exe --viewer --tailscale [host[:port]]                         (list discovered Tailscale Mac peers, or force Tailscale-first for host)
+Glide.exe --viewer --no-tailscale <host[:port]>                      (disable Tailscale-first resolution for this run)
+Glide.exe --viewer --forget-host [host[:port] | --listen [PORT]]     (unpair, then exit)
+Glide.exe --viewer --identity                                        (print this viewer's key fingerprint)
+Glide.exe --viewer --firewall-status                                 (what Windows Firewall says about Glide.exe and the listen port)
+```
 
-Double-click `glide-client.exe`. When nothing is set up yet, or the exe runs from outside the install
-folder (for example Downloads), the **setup dialog** opens first. It is also in the Glide menu and the
-tray icon (*Set up…*), and `--setup` opens it.
+- **Forwarders.** `glide-client.exe ARGS` runs `Glide.exe --viewer ARGS`, and `glide-host.exe
+  ARGS` runs `Glide.exe --host-agent ARGS`: both wait for it and pass its output and exit code on.
+  A plain launch opens the app instead: `glide-client.exe` (or with `--startup`, 0.7's sign-in
+  entry: `--background`), `glide-host.exe` with no options (0.7's Startup shortcut: the app in the
+  background), `glide-host.exe --setup` (This computer) and `glide-host.exe --pair` (Pair New Mac).
+  They will be removed in a later release.
 
-- **Mac's address** and **Test**: a TCP connect to the Mac's Glide port, with the answer below it.
-- **Let the Mac send its screen to this PC** (config `accept_incoming`, on by default) and **Allow in Windows
-  Firewall** (UAC shield): one administrator prompt for Glide itself (the exe runs again elevated, with
-  an internal `--repair-firewall` option, and exits), which removes inbound Block rules for the exe
-  (Windows adds one when someone cancels its own prompt) and adds an inbound Allow rule "Glide Viewer"
-  for TCP on Private and Domain networks. No PowerShell: the rules are read and changed through the
-  Windows Firewall API. The dialog checks the rules (and warns when the network is set to Public)
-  without elevation. When Windows put the Tailscale adapter in the Public profile
-  (common), these rules don't apply on it. `install.ps1` detects that and offers a second rule ("Glide
-  Viewer (Tailscale)", "Glide Host (Tailscale)") for Public networks, limited to the Tailscale adapter
-  and to tailnet addresses (100.64.0.0/10, fd7a:115c:a1e0::/48). The other way is to set that network
-  to Private (`Set-NetConnectionProfile -InterfaceAlias Tailscale -NetworkCategory Private`, as
-  administrator; `../docs/TAILSCALE.md`).
-- **This PC's address**: to type into the Mac's setup window when only Mac → PC connections work.
-- **Start Glide when I sign in (opens without connecting)**: the `HKCU\…\Run` value "Glide Viewer",
-  `"<exe>" --startup` (an install.ps1 Startup shortcut is replaced, since it may carry old
-  arguments). See *Start at sign-in* below.
-- **Install Glide Viewer on this PC** (shown when running from elsewhere): copies the exe (and
-  README.txt/LICENSE.txt beside it) to `%LOCALAPPDATA%\Glide`, or to the folder the Start Menu
-  shortcut "Glide Viewer.lnk" already points to; writes that shortcut; closes a running viewer first
-  (asks); starts the installed copy. The downloaded file stays where it is. Declining remembers this
-  exe (`portable_exe`) so it doesn't ask again.
-- **Connect** saves the settings. From the menu it restarts the viewer with them.
-- A Start Menu shortcut that carries arguments (older install.ps1) is rewritten without them, so the
-  config decides.
-- Test hooks (builds with `--features test-hooks` only, see below): `GLIDE_SETUP_DUMP=x.bmp` saves a
-  capture of the dialog; `GLIDE_SETUP_ANSWER=connect|cancel` presses a button after about 0.5 s.
+`Glide.exe` is a Windows GUI program: started from Explorer, the Start menu, a shortcut or at sign-in, no
+console window appears, and messages go to `%LOCALAPPDATA%\Glide\app.log` (the app), `viewer.log` (sessions
+and `--viewer`) and `host.log` (the host agent), each moved to `.log.1` past 2 MB. Started from a terminal,
+it attaches to it: the printing options (`--help`, `--version`, `--identity`, `--list-connections`,
+`--probe`, …) and the log print there, and output redirected to a file or pipe stays redirected. The terminal
+doesn't wait for a GUI program, so its prompt comes back first; `start /wait Glide.exe …` (cmd) or
+`Start-Process -Wait -NoNewWindow Glide.exe …` (PowerShell) waits (the forwarders wait by themselves). Ctrl+C
+at that prompt doesn't close Glide.
+
+### The Glide app
+
+Double-click `Glide.exe` or open **Glide** from the Start menu. One copy runs per Windows user: a
+second launch only brings the open window forward (it hands its options to the running app over
+the per-user pipe `\\.\pipe\glide-<SID>`, which only this user's processes can open, and never
+from another computer).
+
+- **The Glide window** lists your computers: the saved ones and the Macs Tailscale sees, with
+  Connect, Add, Edit, Duplicate, Remove and Unpair, and **This computer…**. Connect (or a
+  double-click) opens that computer in its own session window (`Glide.exe --session ID`); a
+  computer whose session is already open is marked "(open)", and Connect brings its window
+  forward. Closing the Glide window keeps Glide in the notification area.
+- **The tray icon** (one, the app's): Open Glide, up to 10 saved computers (favorites first, then
+  the most recently used; a check marks the open ones), your organization's computers (managed),
+  **Allow this computer to be controlled**, Pair a new device…, the running managed session with
+  **End the managed session**, This computer…, the version, Quit Glide (it asks first while this
+  computer can be controlled).
+- **This computer** (`--this-computer`): the switch **Allow this computer to be controlled** (off
+  on a new install; the `AllowControl` policy can force it and grey it out), the host agent's
+  status and where it listens, the paired Macs with **Remove…**, **Pair New Mac…** with a
+  countdown, the Windows Firewall check with **Check again** and **Repair firewall…** (one
+  administrator prompt: `Glide.exe --repair-firewall`, run elevated, adds the **Glide** rule for
+  TCP 7421, and **Glide (reverse connect)** for TCP 7420 while a saved computer uses reverse
+  connect, and removes 0.7's rules for the programs in this folder), and **Open Glide when I sign
+  in**.
+- **The host agent.** While the switch is on, the app runs `Glide.exe --host-agent` (no window)
+  and restarts it if it stops, waiting 1 s, then twice as long each time up to 60 s (an agent
+  that ran for a minute starts that over). The agent reports its status and sends pairing and managed-session
+  prompts to the app, which shows them. Turning the switch off stops it. The agent exits by itself
+  if the `AllowControl` policy turns control off.
+- **Pairing prompts.** A Mac that wants to control this PC: the agent asks the app over the pipe,
+  and the app shows the 6-digit dialog (and the managed-session approval) and sends the answer
+  back. A Mac this PC connects to: its session window shows the dialog.
+- Test hooks (`--features test-hooks` builds only): `GLIDE_CONNS_DUMP=x.bmp` (see *Saved
+  connections*).
 
 ### Start at sign-in
 
-The sign-in entry (setup dialog or install.ps1) starts the viewer with `--startup`. With it the
-viewer opens **disconnected**: the window (normal size, never fullscreen or maximized) and the tray
-icon are up, but it doesn't dial the Mac or listen for it. The status line says so and how to
-connect: press **Enter** or **click** in the window (a click that only brings the window to the
-front doesn't count), or choose **Connect** in the Glide menu or the tray. *Connections…* picks
-another Mac first. Set `"connect_at_signin": true` in the config to connect at sign-in as before. If the window was last fullscreen or
-maximized, it opens windowed at sign-in, and that preference is kept for later launches until you
-resize, maximize or toggle fullscreen.
+One sign-in entry, the `HKCU\…\Run` value **Glide** = `"<folder>\Glide.exe" --background`. Glide
+writes it while **Allow this computer to be controlled** or **Open Glide when I sign in** is on,
+and removes it when both are off (the MSI's `AUTOSTART=1` / `HOSTAUTOSTART=1` write the same
+entry for every user under `HKLM`). Started that way, Glide opens no window unless **Open Glide
+when I sign in** is on, runs the host agent if the switch is on, and exits if neither needs it.
 
-Opening the viewer yourself (Start menu, double-click) without a target also opens it
-disconnected, with the **Connections** window on top: pick the Mac to control and choose
-**Connect** (or double-click it), like a remote desktop app's computer list. Closing Connections
-leaves the viewer waiting; Enter, a click or **Connect** in the Glide menu or the tray connects to
-the active connection. Set `"connect_on_open": true` in the config to connect to the active
-connection straight away instead. A target on the command line (a host, `--listen` or
-`--connection`) always connects right away.
-
-Older sign-in entries without the flag (the Run value, or an older install.ps1's Startup folder
-shortcut) are rewritten with it when the viewer starts, but only when they start this same exe:
-an older copy elsewhere wouldn't know the option. Started paused, the inbound pairing window opens
-at the first Connect instead of at startup.
+Updating from 0.7, the first start of `Glide.exe` turns the switch on if Glide Host started at
+sign-in (its Startup shortcut "Glide Host.lnk", a Run value "Glide Host", or the MSI's
+`HOSTAUTOSTART`) or had paired Macs, and **Open Glide when I sign in** on if the viewer started at
+sign-in (Run value "Glide Viewer", or the MSI's `AUTOSTART`). It then removes those 0.7 entries, and the Start menu's
+"Glide Viewer", "Glide Host" and "Glide Host - Pair New Mac" shortcuts, when they point into this
+folder, and adds one Start menu entry, **Glide** (not for an MSI installation, which has its
+own). Settings, keys, ports and pairings stay as they are.
 
 ### Saved connections
 
-The viewer remembers the Macs it connects to. It still connects to one Mac at a time; switching
-saves the choice and restarts the viewer onto it (like **Connect** in the setup dialog).
+Glide remembers the Macs it connects to; each session window shows one of them.
 
-- **Connections window** (Glide menu or tray → *Connections…*): the saved Macs, grouped, with
+- **The Glide window** (in a session: Glide menu → *Connections…*): the saved Macs, grouped, with
   their pairing state and when each was last used. Connect, add, edit, duplicate, remove and unpair
-  from there. Like *Set up…*, a Mac connecting to this PC may start pairing while it is open.
+  from there.
+- **Reverse connect** is a per-computer option, **Let the Mac send its screen to this PC** in
+  Add/Edit (`accept_incoming`): the session also listens on `listen_port` (7420) so the Mac can
+  connect to this PC. It is off for computers you add; computers saved before keep their setting.
+  It needs the **Glide (reverse connect)** firewall rule (This computer → Repair firewall…).
 - **Search** (Alt+S) matches all words on the same computer, in any order. Try `office 10.0`
   for a group and part of an address. Tailscale peers also match tailnet names, IPs and tags.
   Organization hosts match the organization name and tags. The count includes all visible results.
 - **Favorite** (Alt+T) stars the selected saved connection without switching sessions. Use
   **Favorites only** (Alt+F) with or without a search. **Clear** (Alt+L) resets both filters.
   These filters apply only while the window is open.
-- **Tray → Connect to**: up to 10 saved connections (favorites first, then the most recently
-  used); a check marks the active one. Pick another to switch.
+- **Tray**: up to 10 saved connections (favorites first, then the most recently used); a check
+  marks the open ones. Pick one to connect.
 - `--connection NAME` picks one by name, id or address and makes it the active one, so plain
   launches use it from then on. It can't be combined with a positional host or `--listen`. An
   unknown name exits with code 2 and lists the saved names.
@@ -144,7 +173,7 @@ saves the choice and restarts the viewer onto it (like **Connect** in the setup 
 - Config: `connections` (list of `{ "id", "name", "platform": "mac", "address", "accept_incoming",
   "group", "favorite", "last_connected" }`) and `active_connection` (an id). The active connection
   is mirrored into `host` / `accept_incoming`, which the connect path and pairing still use; a
-  `host` written by the setup dialog, by hand or by an older viewer is added to (or updates) the
+  `host` written by install.ps1, by hand or by an older viewer is added to (or updates) the
   list when the config loads. A session started with a host on the command line doesn't change
   the list.
 - Pairing is per connection. A Mac paired while this PC was only listening is pinned under
@@ -161,7 +190,7 @@ remembered displays and Reset to defaults).
 
 | Page | Settings (config key) |
 |---|---|
-| General | Start Glide when I sign in (the `HKCU\…\Run` value, as in Set up), Connect to the Mac right away when Glide starts at sign-in (`connect_at_signin`, off by default), pin the connection bar (`bar_pinned`), stats overlay (`hud`) |
+| General | Open Glide when I sign in (`open_at_signin`; see *Start at sign-in*), pin the connection bar (`bar_pinned`), stats overlay (`hud`) |
 | Picture | Stream mode: Automatic, Hybrid, Fast or Sharp (`mode`; Automatic = `null`), with a line about each and a note when this PC can't decode HEVC 4:4:4; Forget remembered displays (`last_display`) |
 | Keyboard & mouse | Ctrl acts as Command (`ctrl_as_cmd`), natural scrolling (`natural_scrolling`) |
 | Audio | Play the Mac's sound (`audio`), muted (`audio_muted`) |
@@ -179,7 +208,7 @@ remembered displays and Reset to defaults).
   connection), forgotten displays.
 - **After a restart:** turning the Mac's sound on or off, everything on the Files page, the listen
   port, letting the Mac connect, and unpairing the Mac Glide is using. The status line says so, and
-  when the window closes Glide offers to restart (the same restart as *Connect* in Set up).
+  when the window closes Glide offers to restart the session.
 - Changing the listen port keeps a pairing made while the Mac connected to this PC
   (`pinned_hosts` / `last_display` under `listen:PORT` move to the new port). The Mac must then use
   that port too.
@@ -202,9 +231,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   "accept_incoming": true,  // with "host": also listen on listen_port; false = dial only
   "connections": [],        // saved connections (see Saved connections); the active one sets "host"
   "active_connection": null, // id of the saved connection in use ("c1"), or null
-  "portable_exe": null,     // an exe the user chose to run without installing (setup dialog)
-  "connect_at_signin": false, // true = connect when started at sign-in (--startup); false = wait for Connect
-  "connect_on_open": false, // true = connect when opened by hand without a target; false = pick in Connections
+  "open_at_signin": false,  // "Open Glide when I sign in" (absent = decided on the first start of Glide.exe)
   "mode": null,             // "fast" | "hybrid" | "sharp"; null = auto (hybrid if 4:4:4 decodes)
   "ctrl_as_cmd": true,       // Ctrl → Command, Win → Control (menu → Input)
   "natural_scrolling": false, // reverse the wheel/touchpad direction sent to the Mac (menu → Input)
@@ -244,10 +271,10 @@ is created on first run and rewritten when settings change. Most of it is in the
   - `--no-clipboard` wins over `"clipboard"`.
 - **Identity and pairing (security v2, `docs/PROTOCOL.md` §1–2):** no password.
   - The viewer's key is `identity.dpapi` next to `config.json` (DPAPI, current user: only this Windows account on this PC can use it). It is created on first run; `--identity` prints its fingerprint.
-  - First connection to a host: the Mac must be in pairing mode (Glide menu → *Pair New Viewer…*, or `glide-host --pair`). A dialog shows a 6-digit code and both key fingerprints; click *Codes Match — Pair* only if the Mac shows the same code, and confirm there too. The host key is then pinned in `pinned_hosts`.
+  - First connection to a host: the Mac must be in pairing mode (Glide Host menu → *Pair New Viewer…*, or `glide-host --pair` on the Mac). A dialog shows a 6-digit code and both key fingerprints; click *Codes Match — Pair* only if the Mac shows the same code, and confirm there too. The host key is then pinned in `pinned_hosts`.
   - The dialog names the address it is pairing with: the address dialed, or, when the Mac connected to this PC, the IP that connection came from. *Cancel* is the default button, *Codes Match — Pair* stays disabled for a second after the dialog appears (and again when it is activated from the keyboard), so a Return or Space typed just then can't confirm it. It doesn't take the keyboard from another app: its taskbar button flashes instead.
   - Not paired yet / Mac not in pairing mode: the window says so ("the Mac isn't accepting pairing — … Pair New Viewer…") and keeps retrying, so opening the pairing window on the Mac is enough. The Mac's handshake says whether its pairing window is open; while it is closed the viewer doesn't send a pair request at all.
-  - **Inbound pairing window:** an unpaired viewer accepts a pairing started by a Mac that *connects to this PC* only for 15 minutes after Glide starts (which includes the setup dialog's *Connect*), after *Set up…* is opened, after *Forget host*, or after tray → *Allow the Mac to pair* (started at sign-in without connecting: from the first *Connect*). Outside it, such a connection is closed before the pairing prompt and the status line says how to allow it. This keeps first setup working on a network where only the Mac can connect (start the viewer, then open *Pair New Viewer…* on the Mac), without letting any host on the LAN raise the prompt at any time. One successful pairing closes the window. Pairing when this PC dials the Mac, and re-pairing a host whose key is already pinned, don't need it.
+  - **Inbound pairing window:** an unpaired viewer accepts a pairing started by a Mac that *connects to this PC* (reverse connect) only for 15 minutes after its session starts, after *Forget host*, or after *Allow the Mac to pair* (a `--viewer` window's tray). Outside it, such a connection is closed before the pairing prompt and the status line says how to allow it. This keeps first setup working on a network where only the Mac can connect (start the viewer, then open *Pair New Viewer…* on the Mac), without letting any host on the LAN raise the prompt at any time. One successful pairing closes the window. Pairing when this PC dials the Mac, and re-pairing a host whose key is already pinned, don't need it.
   - A different host key than the pinned one: "HOST KEY CHANGED …", and the viewer never reveals its own key to it. If the Mac was really reset: tray → *Forget host (unpair)…*, then pair again.
   - If the Mac removed this viewer, the next attempt asks to pair again (still requiring the pinned Mac key).
   - Pre-auth limits: until the host has proven its pairing commitment the 5 s pre-auth deadline applies (wall clock); the pairing dialog then has 120 s in total.
@@ -265,10 +292,12 @@ is created on first run and rewritten when settings change. Most of it is in the
   - **Pre-auth timeout:** a peer that hasn't completed the handshake after 5 s is disconnected.
 
   These limit who may start a handshake; the host's pinned key is what authenticates it.
-- **Tray icon:** Connect / Disconnect / Reconnect, Stats overlay, Mute, Allow the Mac to pair (listening and not paired), Connections…, Set up…, Settings…, Forget host (unpair)…, Quit.
+- **Tray icon:** a session window has none (the app's icon is the one; *Connections…* and
+  *Set up control of this PC…* in the Glide menu open the app). A `--viewer` window has its own:
+  Connect / Disconnect / Reconnect, Stats overlay, Mute, Allow the Mac to pair (listening and not
+  paired), Connections…, Set up control of this PC…, Settings…, Forget host (unpair)…, Quit.
   - *Disconnect* also stops listening, so the host can't reconnect until you choose *Connect*
-    (or press Enter / click in the window). Started at sign-in, the viewer begins in this state
-    (see *Start at sign-in*).
+    (or press Enter / click in the window).
   - Left-click brings the window to the front.
 
 
@@ -299,7 +328,7 @@ is created on first run and rewritten when settings change. Most of it is in the
 - `--listen [PORT]` is reverse connect. It binds `0.0.0.0:PORT` (default 7420) and accepts the host's
   connection (`glide-host --connect PC:PORT`). The GUI viewer accepts again after each disconnect; `--bench` accepts only once. The protocol is unchanged: the viewer still writes first (it is the Noise initiator).
   Use this mode when the firewall blocks PC → Mac. A Windows Firewall rule on the PC can then allow
-  only the Mac's address to reach `glide-client.exe`. Such a rule is bound to the exe's path, so
+  only the Mac's address to reach `Glide.exe`. Such a rule is bound to the exe's path, so
   keep the exe at that path.
 - `--mode` takes one of three values:
   - `fast`: 4:2:0 only.
@@ -423,11 +452,10 @@ is created on first run and rewritten when settings change. Most of it is in the
 The GUI command for the real host (run it in the interactive desktop session, e.g. from a shortcut):
 
 ```
-%USERPROFILE%\glide\glide-client.exe
+%USERPROFILE%\glide\Glide.exe
 ```
 
-On first run the setup dialog asks for the Mac's address (or leave it empty and let the Mac connect).
-With the default config and no address this listens on port 7420. Then pair: on the Mac choose Glide →
+Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose Glide Host →
 *Pair New Viewer…* (or `glide-host --pair`), then confirm the code on both screens.
 
 ### Headless modes (these work over SSH in session 0)
@@ -457,7 +485,7 @@ With the default config and no address this listens on port 7420. Then pair: on 
   echo suppression, external changes) on hidden windows and prints one line per check. Session 0
   has its own clipboard, so running it over SSH doesn't touch the desktop user's clipboard.
 - Test hooks for the viewer. The ones that answer dialogs, dump captures or act for the user
-  (`GLIDE_PAIR_CONFIRM`, `GLIDE_PROMPT_DUMP`, `GLIDE_SETUP_ANSWER`, `GLIDE_SETUP_DUMP`, `GLIDE_CONNS_DUMP`, `GLIDE_DUMP_FRAME`,
+  (`GLIDE_PAIR_CONFIRM`, `GLIDE_PROMPT_DUMP`, `GLIDE_CONNS_DUMP`, `GLIDE_DUMP_FRAME`,
   `GLIDE_DUMP_MENU`, `GLIDE_TEST_ACTIONS`, `GLIDE_TEST_SEND_FILES`) only work in a build with the
   `test-hooks` cargo feature (`cargo build --release --features test-hooks`); a normal build ignores them
   and says so once at startup, so a variable left set (for example with `setx`) can never confirm a
@@ -473,20 +501,21 @@ With the default config and no address this listens on port 7420. Then pair: on 
   - `GLIDE_TEST_ACTIONS=mode,keyframe,hud,fullscreen,keyboard,reconnect,pullfiles,cancelfiles` fires those hotkey actions one at a time, every `GLIDE_TEST_ACTIONS_MS` (default 1500 ms).
   - `GLIDE_TEST_SEND_FILES=C:\a.bin;C:\folder` sends these to the host once it sent `FileCaps` (drag & drop can't be scripted over SSH). Point `download_dir` into a test folder (config in `GLIDE_CONFIG_DIR`).
   - `GLIDE_PAIR_CONFIRM=yes|no` answers the pairing dialog once its confirm button is enabled (about 1.3 s; and the `--bench` console prompt); `GLIDE_PROMPT_DUMP=x.bmp` captures the dialog first.
-  - `GLIDE_NO_TRAY=1` skips the tray icon.
+  - `GLIDE_NO_TRAY=1` skips a `--viewer` window's tray icon.
 
-## glide-host.exe: control this PC from a Mac
+## The host agent: control this PC from a Mac
 
-`glide-host.exe` is the reverse direction (`../docs/WINDOWS_HOST.md`): the PC is the **host** (Noise responder)
-and a Mac running Glide Viewer controls it. Same wire protocol (`../docs/PROTOCOL.md`), fast mode only:
+The host agent (`Glide.exe --host-agent`; 0.7's `glide-host.exe`) is the reverse direction
+(`../docs/WINDOWS_HOST.md`): the PC is the **host** (Noise responder) and a Mac running Glide Viewer
+controls it. Same wire protocol (`../docs/PROTOCOL.md`), fast mode only:
 hardware H.264, or HEVC when the viewer decodes it, 4:2:0, keyboard, mouse, wheel, cursor shape and position,
 Ping/Pong. Not yet: hybrid/sharp 4:4:4, audio, clipboard, file transfer, display picker, input extensions
 (none of them is advertised), dial-out (the host only listens).
 
 ```
-glide-host.exe [--port N] [--bind ADDR | --tailscale-only] [--no-tailscale] [--pair] [--name NAME]
-               [--bitrate KBPS] [--test-mode] [--allow-elevated]
-glide-host.exe --paired | --unpair NAME|KEY | --identity | --tailscale-status | --firewall-status | --version
+Glide.exe --host-agent [--port N] [--bind ADDR | --tailscale-only] [--no-tailscale] [--pair] [--name NAME]
+                       [--bitrate KBPS] [--test-mode] [--allow-elevated]
+Glide.exe --host-agent --paired | --unpair NAME|KEY | --identity | --tailscale-status | --firewall-status | --version
 ```
 
 | flag | |
@@ -496,7 +525,7 @@ glide-host.exe --paired | --unpair NAME|KEY | --identity | --tailscale-status | 
 | `--tailscale-only` | listen only on this PC's Tailscale IPv4 (else IPv6); nothing listens while Tailscale isn't running (host.json `"tailscaleOnly"`; not with `--bind`; `../docs/TAILSCALE.md`) |
 | `--no-tailscale` | don't show the Tailscale address first for this run (host.json `"preferTailscale": false` turns it off for good) |
 | `--tailscale-status` | print this PC's Tailscale status and the Mac peers it sees, then exit |
-| `--firewall-status` | print what the setup window's firewall check finds for this exe and port (`allow=N block=N public=0\|1 custom=0\|1` and a summary), then exit; changes nothing |
+| `--firewall-status` | print what This computer's firewall check finds for `Glide.exe` and the port (`allow=N block=N public=0\|1 custom=0\|1` and a summary), then exit; changes nothing |
 | `--pair` | open the pairing window for 2 minutes at start |
 | `--name NAME` | name shown on the Mac (default the computer name; host.json `"name"`) |
 | `--bitrate KBPS` | fixed bitrate (default automatic: about 0.13 bit/pixel/frame, ≈ 29 Mbps H.264 at 1440p60, 6–80 Mbps) |
@@ -505,25 +534,25 @@ glide-host.exe --paired | --unpair NAME|KEY | --identity | --tailscale-status | 
 | `--identity` | print this PC's key fingerprint and exit |
 | `--allow-elevated` | start even when run as administrator (refused otherwise: paired Macs could control elevated windows) |
 
-Use **Set up Glide Host…** in the tray or `glide-host.exe --setup` for the
-[guided setup](../docs/WINDOWS_HOST.md#set-up-both-directions). Opening setup checks the
-listener, firewall, sign-in and pairing status without opening a pairing window.
+Normally the app runs it: turn on **Allow this computer to be controlled** in This computer
+([guided setup](../docs/WINDOWS_HOST.md#set-up-both-directions)). The agent refuses to start
+(exit code 4) while the `AllowControl` policy turns control off, and exits (code 3) when another
+agent already runs for this user, so stop the switch before running it by hand from a terminal.
+The printing options (`--paired`, `--identity`, …) work either way.
 
-**Pairing.** Open the pairing window (tray icon → *Pair New Mac…*, type `pair` in the console, or start with
-`--pair`), then connect from the Mac. The PC shows the 6-digit code, both key fingerprints and the Mac's address
+**Pairing.** Open the pairing window (This computer → *Pair New Mac…*, tray → *Pair a new device…*, type `pair`
+in the console, or start with `--pair`), then connect from the Mac. The PC shows the 6-digit code, both key fingerprints and the Mac's address
 in the pairing dialog (Cancel is the default; *Codes Match — Pair* is enabled after 1 s); the Mac shows the same
 code. Both users must confirm within 60 s. Without an interactive desktop (SSH) the console asks instead: type
 the code the Mac shows, or `no` (with no console either, the pairing is declined and logged). One successful
 pairing closes the window.
 
-**While running.** Tray icon: *Pair New Mac…*, *Paired Macs* ▸ *Remove…*, *Open config file*, *Quit Glide
-Host* (managed: the organization, the running session and *End session*, see *Managed mode*). Started from a
-terminal, it also takes console commands: `pair`, `paired`, `unpair NAME|KEY`, `status`, `tailscale` (or `peers`),
-`end`, `quit`, and logs to the console (stderr). The terminal doesn't wait for it, so start it with
-`start /wait glide-host.exe` (cmd) or `Start-Process -Wait -NoNewWindow glide-host.exe` (PowerShell) to type
-commands, and stop it with `quit`. Started from the Start menu, a shortcut or the viewer, it has no console
-window at all (only the tray icon) and logs to `%LOCALAPPDATA%\Glide\host.log` (moved to `host.log.1` past
-2 MB). One session at a time; a newly authenticated Mac replaces the current one, except a managed (Glide
+**While running.** The agent has no window or tray icon of its own: This computer and the app's tray show its
+status, the paired Macs (*Remove…*) and the running managed session (*End the managed session*, see *Managed
+mode*). Started from a terminal, it also takes console commands: `pair`, `paired`, `unpair NAME|KEY`, `status`,
+`tailscale` (or `peers`), `end`, `quit`, and logs to the console (stderr); start it with
+`start /wait Glide.exe --host-agent` (cmd) or `glide-host.exe` with options, which waits. Started by the app it
+logs to `%LOCALAPPDATA%\Glide\host.log` (moved to `host.log.1` past 2 MB). One session at a time; a newly authenticated Mac replaces the current one, except a managed (Glide
 Cloud) session, during which a LAN Mac is answered AuthResult 5 (busy). Before authentication: at most 16
 handshakes at once and 4 per address (IPv4) or /64 (IPv6), 2 s for the first flight and 5 s in total, records
 up to 64 KiB. Failed handshakes and rejected viewers back off per address (1 s doubling to 60 s, HostPreamble
@@ -558,8 +587,8 @@ the capture format and the SDR white level. If the shader can't be built, HDR de
 
 **Limits.** A normal user process can't see or control the **secure desktop**: UAC prompts, the lock screen and
 the sign-in screen. While one is up the stream pauses (capture fails with an access error) and input is ignored;
-glide-host logs it, retries every 0.5 s and resumes on its own. Input into windows of elevated programs is also
-blocked: glide-host refuses to start elevated (it shows a message and exits) unless `--allow-elevated` is given,
+the host agent logs it, retries every 0.5 s and resumes on its own. Input into windows of elevated programs is also
+blocked: the host agent refuses to start elevated (it logs why and exits) unless `--allow-elevated` is given,
 since paired Macs could then control administrator windows; with UAC off it starts as before. Windows Firewall must allow inbound TCP 7421 (Private network). Not yet
 tested on real hardware: rotated monitors, every vendor's encoder MFT.
 
@@ -592,7 +621,7 @@ policy wins, nothing is mixed between the two); `DisableLANMode` applies if eith
 - **Display strings.** Names, emails, device, host and org names from the cloud are shown without control,
   format (bidirectional, zero-width…), separator, tag or variation-selector characters; long emails are
   shortened in their local part so the real domain stays visible.
-- **Viewer.** Tray and Connections window: *Sign in to your organization…* opens the browser on the
+- **Viewer.** The Glide window (*Organization…*) and a `--viewer` window's tray: *Sign in to your organization…* opens the browser on the
   sign-in page (only an `https` page on the `CloudURL`'s host) and shows the code it should display; the
   dialog closes once you approve (device authorization grant; polling backs off on network and server
   errors). The Connections window then lists the organization's computers in an
@@ -600,15 +629,15 @@ policy wins, nothing is mixed between the two); `DisableLANMode` applies if eith
   organization and who is signed in. **Connect** (or **Connect (view only)**) shows "Waiting for NAME to
   approve…" while the person at the host decides, then "Connecting … through Glide Cloud". The session runs
   once: it is never redialed. Whenever the viewer's side closes a session (including failures and the host
-  ending it) it tells the cloud (`POST /v1/sessions/{id}/end`). *Sign out* is in the tray and the
-  Connections window.
+  ending it) it tells the cloud (`POST /v1/sessions/{id}/end`). *Sign out* is next to *Sign in*.
 - **Host.** An offer is declined as `timeout` once its `expires_at` has passed, as `busy` (without a prompt)
   while another session runs, and as `policy` if it lacks a security field, the app is older than the org's
   `min_app_version` or the relay URL isn't the tenant's own; with `approval: required` the PC shows
   "NAME (email) … asks to see and control this PC" ("see this PC (view only)" for a view-only session;
   Decline is the default, Accept is enabled after 1 s, it declines itself after 50 s). The grant lives from
-  acceptance until the earlier of `expires_at` and 120 s later. While a managed session runs, the tray tooltip says "NAME (email) is
-  connected" (also announced once), and the tray menu has **End session**; console: `status`, `end`.
+  acceptance until the earlier of `expires_at` and 120 s later. The app shows the prompt for the agent. While
+  a managed session runs, the app's tray menu shows "NAME (email)" and **End the managed session**; console:
+  `status`, `end`.
 - **Trust.** The viewer pins the host key the cloud names for target `relay:<session_id>`, in memory only.
   The host accepts exactly one Noise session for the session id, from the granted viewer key, never pairs on
   a relay connection, never writes the key to `pairedViewers`, and doesn't charge the relay connection to the
@@ -621,13 +650,14 @@ policy wins, nothing is mixed between the two); `DisableLANMode` applies if eith
 - **Org settings.** `lan_mode: false` (or `DisableLANMode`): no LAN listening or dialing (the host closes
   its listeners and ends LAN sessions; the viewer stops at once). `allow_local_pairing: false`: the host's
   pairing window can't open, the viewer won't pair a new Mac or PC.
-- **Per-machine install.** Run from under Program Files (the MSI), or with the HKLM policy key present, the
-  viewer doesn't offer to copy itself to `%LOCALAPPDATA%` and leaves sign-in start and the firewall rule to
-  the installer; with the policy present the setup dialog doesn't open by itself.
+- **Per-machine install.** Run from the MSI's folder, Glide leaves the Start menu entry and the firewall
+  rules to the installer (the MSI adds the **Glide** rule, and the reverse-connect one with
+  `REVERSECONNECT=1`); the sign-in entry is the MSI's `HKLM` one with `AUTOSTART=1` or `HOSTAUTOSTART=1`.
 
 Code: `src/cloud/` (platform independent and unit-tested: policy, API types, client, enrollment store,
 hub, relay bridge, grants, permissions, settings, audit, sign-in; `winhttp.rs` is the Windows transport),
-`src/win/managed.rs` (viewer UI glue), `src/host/win/confirm.rs` (approval prompt).
+`src/win/managed.rs` (viewer UI glue), `src/host/win/agent_link.rs` (the agent's prompts, shown by
+`src/win/glide_app.rs`).
 
 ## Testing without the Mac host
 

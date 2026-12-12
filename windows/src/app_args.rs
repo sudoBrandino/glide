@@ -1,0 +1,257 @@
+//! `Glide.exe`'s command line: which of its three roles this process plays (docs/design/ONE_APP.md
+//! §2), what a second launch hands to the running app, and what the two forwarder exes
+//! (`glide-client.exe`, `glide-host.exe`, kept so old shortcuts and scripts still work) run.
+//! Platform independent and unit-tested; `win::glide_app` does the work.
+//!
+//! | Command line | Role |
+//! |---|---|
+//! | `Glide.exe [--background] [--this-computer] [--pair]` | The app: computer list, tray icon, Settings → This computer, supervises the agent. One per user session. |
+//! | `Glide.exe --session ID [viewer options]` | One viewer session (a saved computer), started by the app on Connect. |
+//! | `Glide.exe --host-agent [host options]` | The host core (lets other computers control this one), headless, started by the app while the switch is on. |
+//! | `Glide.exe --viewer [glide-client options]` | The old glide-client command line (what `glide-client.exe` forwards). |
+//! | `Glide.exe --repair-firewall …` | The elevated firewall step (one UAC prompt). |
+
+/// One saved computer per process: `--session ID`.
+pub const SESSION_FLAG: &str = "--session";
+/// The headless host core: `--host-agent`.
+pub const HOST_AGENT_FLAG: &str = "--host-agent";
+/// The old glide-client command line: `--viewer ARGS…`.
+pub const VIEWER_FLAG: &str = "--viewer";
+/// What the sign-in entry passes: no window unless the user chose to open Glide at sign-in.
+pub const BACKGROUND_FLAG: &str = "--background";
+/// Open Settings → This computer.
+pub const THIS_COMPUTER_FLAG: &str = "--this-computer";
+/// Open Settings → This computer and the pairing window.
+pub const PAIR_FLAG: &str = "--pair";
+/// The elevated firewall step (`win::firewall::REPAIR_FLAG`).
+pub const REPAIR_FIREWALL_FLAG: &str = "--repair-firewall";
+
+/// What a launch of the app asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppLaunch {
+    /// Started at sign-in (`--background`, or the old `--startup`).
+    pub background: bool,
+    /// Open Settings → This computer.
+    pub this_computer: bool,
+    /// Open the pairing window too.
+    pub pair: bool,
+}
+
+/// The role of this process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    App(AppLaunch),
+    /// The viewer's arguments, `--session ID` included.
+    Session(Vec<String>),
+    /// The viewer's arguments (after `--viewer`).
+    Viewer(Vec<String>),
+    /// The host's arguments (after `--host-agent`).
+    HostAgent(Vec<String>),
+    /// All arguments, the flag included (what `win::firewall::repair_main` takes).
+    RepairFirewall(Vec<String>),
+    Version,
+    Help,
+}
+
+pub const USAGE: &str = "usage: Glide.exe [--background] [--this-computer] [--pair]
+       Glide.exe --session ID [viewer options]
+       Glide.exe --viewer [glide-client options]     (glide-client.exe forwards here)
+       Glide.exe --host-agent [glide-host options]   (glide-host.exe forwards here)
+
+  (no options)     open Glide: your computers, and Settings → This computer
+  --background     what the sign-in entry passes: keep Glide in the notification area (when
+                   \"Allow this computer to be controlled\" is on) without opening a window,
+                   unless \"Open Glide when I sign in\" is on
+  --this-computer  open Settings → This computer
+  --pair           open Settings → This computer and the pairing window (Pair a new device…)
+  --session ID     connect to the saved computer ID in a window of its own (the app does this
+                   when you double-click a computer)
+  --version        print the version
+
+Glide runs once per Windows user: a second launch brings the open window forward.";
+
+/// Which role `argv` (without the program name) asks for.
+pub fn role(argv: &[String]) -> Result<Role, String> {
+    let Some(first) = argv.first().map(String::as_str) else { return Ok(Role::App(AppLaunch::default())) };
+    match first {
+        REPAIR_FIREWALL_FLAG => return Ok(Role::RepairFirewall(argv.to_vec())),
+        SESSION_FLAG => return Ok(Role::Session(argv.to_vec())),
+        VIEWER_FLAG => return Ok(Role::Viewer(argv[1..].to_vec())),
+        HOST_AGENT_FLAG => return Ok(Role::HostAgent(argv[1..].to_vec())),
+        _ => {}
+    }
+    let mut l = AppLaunch::default();
+    for a in argv {
+        match a.as_str() {
+            BACKGROUND_FLAG | crate::signin::STARTUP_FLAG => l.background = true,
+            THIS_COMPUTER_FLAG => l.this_computer = true,
+            PAIR_FLAG => {
+                l.this_computer = true;
+                l.pair = true;
+            }
+            // Older relaunches (the setup dialog's restart): just open Glide.
+            "--after-setup" | "--setup" => {}
+            "--version" | "-V" => return Ok(Role::Version),
+            "--help" | "-h" | "/?" => return Ok(Role::Help),
+            SESSION_FLAG | VIEWER_FLAG | HOST_AGENT_FLAG | REPAIR_FIREWALL_FLAG => return Err(format!("{a} must come first")),
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    Ok(Role::App(l))
+}
+
+/// What the running app does with a launch: the first instance's own, or one a second instance
+/// forwarded to it (`ipc::Msg::Activate`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Activation {
+    /// Open (or bring forward) the main window.
+    pub show_main: bool,
+    /// Open (or bring forward) Settings → This computer.
+    pub this_computer: bool,
+    /// Open the pairing window.
+    pub pair: bool,
+}
+
+/// `first`: this process is the app starting up (else a second launch forwarded to it).
+/// `open_at_signin`: the user's "Open Glide when I sign in" choice.
+pub fn activation(l: AppLaunch, first: bool, open_at_signin: bool) -> Activation {
+    let page = l.this_computer || l.pair;
+    let show_main = if l.background {
+        // At sign-in: a window only if the user asked for one, and never for a second sign-in
+        // entry (the HKLM one and the HKCU one both start Glide) of an app that already runs.
+        first && open_at_signin && !page
+    } else {
+        !page
+    };
+    Activation { show_main, this_computer: page, pair: l.pair }
+}
+
+/// The two exes Glide.exe replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Legacy {
+    /// glide-client.exe: the viewer.
+    Client,
+    /// glide-host.exe: the host.
+    Host,
+}
+
+/// What a forwarder runs: `Glide.exe ARGS`, and whether it waits for it (a command-line use,
+/// whose output and exit code the caller wants) or starts it and exits (the app).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forward {
+    pub args: Vec<String>,
+    pub wait: bool,
+}
+
+/// The Glide.exe command line equivalent to the old exe's.
+pub fn forward(exe: Legacy, args: &[String]) -> Forward {
+    let app = |args: Vec<String>| Forward { args, wait: false };
+    match exe {
+        Legacy::Client => {
+            // A plain launch (Start menu, the sign-in entry, the setup dialog's restart) is the app.
+            let plain = args.iter().all(|a| matches!(a.as_str(), crate::signin::STARTUP_FLAG | "--setup" | "--after-setup"));
+            if plain {
+                let background = args.iter().any(|a| a == crate::signin::STARTUP_FLAG);
+                return app(if background { vec![BACKGROUND_FLAG.into()] } else { Vec::new() });
+            }
+            Forward { args: std::iter::once(VIEWER_FLAG.to_string()).chain(args.iter().cloned()).collect(), wait: true }
+        }
+        Legacy::Host => match args {
+            // The 0.7 Startup folder's "Glide Host" (and its Start menu entry): the app in the
+            // background. Its first run turns "Allow this computer to be controlled" on because of
+            // that very shortcut (`app_migrate`), so the host starts as it used to, and no window
+            // opens at sign-in.
+            [] => app(vec![BACKGROUND_FLAG.into()]),
+            // "Set up…": This computer.
+            [a] if a == "--setup" => app(vec![THIS_COMPUTER_FLAG.into()]),
+            // "Glide Host - Pair New Mac".
+            [a] if a == PAIR_FLAG => app(vec![PAIR_FLAG.into()]),
+            _ => Forward { args: std::iter::once(HOST_AGENT_FLAG.to_string()).chain(args.iter().cloned()).collect(), wait: true },
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn roles() {
+        assert_eq!(role(&[]).unwrap(), Role::App(AppLaunch::default()));
+        assert_eq!(role(&v(&["--background"])).unwrap(), Role::App(AppLaunch { background: true, ..Default::default() }));
+        assert_eq!(role(&v(&["--startup"])).unwrap(), Role::App(AppLaunch { background: true, ..Default::default() }), "the old sign-in flag");
+        assert_eq!(role(&v(&["--pair"])).unwrap(), Role::App(AppLaunch { this_computer: true, pair: true, background: false }));
+        assert_eq!(role(&v(&["--this-computer", "--background"])).unwrap(), Role::App(AppLaunch { this_computer: true, pair: false, background: true }));
+        assert_eq!(role(&v(&["--after-setup"])).unwrap(), Role::App(AppLaunch::default()));
+        assert_eq!(role(&v(&["--session", "c1", "--mode", "fast"])).unwrap(), Role::Session(v(&["--session", "c1", "--mode", "fast"])));
+        assert_eq!(role(&v(&["--viewer", "mac.local"])).unwrap(), Role::Viewer(v(&["mac.local"])));
+        assert_eq!(role(&v(&["--host-agent", "--paired"])).unwrap(), Role::HostAgent(v(&["--paired"])));
+        assert_eq!(role(&v(&["--repair-firewall", "--port", "7421"])).unwrap(), Role::RepairFirewall(v(&["--repair-firewall", "--port", "7421"])));
+        assert_eq!(role(&v(&["--version"])).unwrap(), Role::Version);
+        assert_eq!(role(&v(&["--help"])).unwrap(), Role::Help);
+        assert!(role(&v(&["--nope"])).is_err());
+        assert!(role(&v(&["--background", "--session", "c1"])).is_err(), "a role flag must come first");
+        assert!(role(&v(&["mac.local"])).is_err());
+    }
+
+    #[test]
+    fn first_launch_activation() {
+        let plain = AppLaunch::default();
+        let bg = AppLaunch { background: true, ..Default::default() };
+        // Start menu: the main window.
+        assert_eq!(activation(plain, true, false), Activation { show_main: true, ..Default::default() });
+        // Sign-in: no window, unless the user chose to open Glide at sign-in.
+        assert_eq!(activation(bg, true, false), Activation::default());
+        assert_eq!(activation(bg, true, true), Activation { show_main: true, ..Default::default() });
+        // Old "Glide Host" shortcuts: This computer only.
+        let page = AppLaunch { this_computer: true, ..Default::default() };
+        assert_eq!(activation(page, true, true), Activation { this_computer: true, ..Default::default() });
+        let pair = AppLaunch { this_computer: true, pair: true, ..Default::default() };
+        assert_eq!(activation(pair, true, false), Activation { this_computer: true, pair: true, show_main: false });
+    }
+
+    #[test]
+    fn forwarded_launch_activation() {
+        // A second Start-menu launch brings the main window forward.
+        assert!(activation(AppLaunch::default(), false, false).show_main);
+        // A second sign-in entry (HKLM and HKCU both start Glide) changes nothing.
+        assert_eq!(activation(AppLaunch { background: true, ..Default::default() }, false, true), Activation::default());
+        let pair = AppLaunch { this_computer: true, pair: true, ..Default::default() };
+        assert_eq!(activation(pair, false, false), Activation { this_computer: true, pair: true, show_main: false });
+    }
+
+    #[test]
+    fn client_forwarder() {
+        assert_eq!(forward(Legacy::Client, &[]), Forward { args: vec![], wait: false });
+        // The old "Glide Viewer" Run value.
+        assert_eq!(forward(Legacy::Client, &v(&["--startup"])), Forward { args: v(&["--background"]), wait: false });
+        assert_eq!(forward(Legacy::Client, &v(&["--after-setup"])), Forward { args: vec![], wait: false });
+        // Command-line uses keep their meaning, and their output and exit code.
+        assert_eq!(forward(Legacy::Client, &v(&["192.168.1.50", "--startup"])), Forward { args: v(&["--viewer", "192.168.1.50", "--startup"]), wait: true });
+        assert_eq!(forward(Legacy::Client, &v(&["--identity"])), Forward { args: v(&["--viewer", "--identity"]), wait: true });
+        assert_eq!(forward(Legacy::Client, &v(&["--bench", "5", "mac"])).args, v(&["--viewer", "--bench", "5", "mac"]));
+        assert_eq!(forward(Legacy::Client, &v(&["--connection", "Studio"])).args, v(&["--viewer", "--connection", "Studio"]));
+    }
+
+    #[test]
+    fn host_forwarder() {
+        // "Glide Host" in the Start menu or the Startup folder.
+        assert_eq!(forward(Legacy::Host, &[]), Forward { args: v(&["--background"]), wait: false });
+        assert_eq!(forward(Legacy::Host, &v(&["--setup"])), Forward { args: v(&["--this-computer"]), wait: false });
+        // "Glide Host - Pair New Mac".
+        assert_eq!(forward(Legacy::Host, &v(&["--pair"])), Forward { args: v(&["--pair"]), wait: false });
+        assert_eq!(forward(Legacy::Host, &v(&["--paired"])), Forward { args: v(&["--host-agent", "--paired"]), wait: true });
+        assert_eq!(forward(Legacy::Host, &v(&["--unpair", "MacBook"])).args, v(&["--host-agent", "--unpair", "MacBook"]));
+        assert_eq!(forward(Legacy::Host, &v(&["--pair", "--port", "7500"])).args, v(&["--host-agent", "--pair", "--port", "7500"]));
+        // Every forwarded command line is one Glide.exe accepts.
+        for f in [forward(Legacy::Host, &[]), forward(Legacy::Host, &v(&["--pair"])), forward(Legacy::Client, &v(&["--startup"]))] {
+            assert!(matches!(role(&f.args), Ok(Role::App(_))), "{f:?}");
+        }
+        assert!(matches!(role(&forward(Legacy::Host, &v(&["--identity"])).args), Ok(Role::HostAgent(_))));
+        assert!(matches!(role(&forward(Legacy::Client, &v(&["mac"])).args), Ok(Role::Viewer(_))));
+    }
+}

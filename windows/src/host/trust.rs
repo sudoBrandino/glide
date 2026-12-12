@@ -110,6 +110,10 @@ pub struct HostConfig {
     /// Bind only to Tailscale interface IPs (default false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_only: Option<bool>,
+    /// Windows: "Allow this computer to be controlled" (the Glide app starts the host agent while
+    /// on). None = not chosen yet (the first app run decides, see `app_migrate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_control: Option<bool>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -284,6 +288,15 @@ impl TrustStore {
         *mem = c;
         Ok(r)
     }
+}
+
+/// Sets `allowControl` in host.json (locked read-modify-write; everything else is kept).
+pub fn set_allow_control(path: &Path, on: bool) -> Result<(), String> {
+    TrustStore::new(Some(path.to_path_buf()), HostConfig::default()).update(|c| {
+        let changed = c.allow_control != Some(on);
+        c.allow_control = Some(on);
+        ((), changed)
+    })
 }
 
 /// Takes the exclusive interprocess lock that guards changes to `config` (a sidecar

@@ -9,15 +9,16 @@ Glide has two parts:
 | Part | Runs on | Release file |
 |---|---|---|
 | **Host** (`Glide Host.app`) | The Mac you want to control: macOS 14 or later, Apple silicon | `Glide-Host-<version>-macos-arm64.dmg` (or `.zip`) |
-| **Viewer** (`glide-client.exe`) | The Windows PC you control it from: Windows 10/11 x64 | `Glide-Viewer-<version>-windows-x64.zip` |
+| **Glide for Windows** (`Glide.exe`) | The Windows PC you control it from: Windows 10/11 x64 | `Glide-<version>-windows-x64.zip` (or the `.msi`) |
 
 To control a Windows PC from a Mac instead (preview), the same two downloads carry the other
-side: `glide-host.exe` is in the Windows zip and `glide-viewer` is inside `Glide Host.app`
+side: `Glide.exe` on the PC does both (**This computer → Allow this computer to be controlled**),
+and `glide-viewer` is inside `Glide Host.app`
 (Homebrew links it). `Glide-Viewer-<version>-macos-arm64.zip` has the Mac viewer on its own, as
 **Glide Viewer.app**, for a Mac that only controls PCs. See [WINDOWS_HOST.md](WINDOWS_HOST.md).
 
 The host and the viewer must be the same release, or at least speak the same protocol version.
-`glide-host --version` and `glide-client.exe --version` print both.
+`glide-host --version` and `Glide.exe --version` print both.
 
 **Deploying to many machines?** Organizations use the `.pkg` installers (Mac) and the `.msi`
 (Windows) with an MDM, Intune, Group Policy or Configuration Manager, and connect them to Glide
@@ -30,15 +31,14 @@ opens the app without a warning and the quarantine steps below don't apply; Wind
 verified publisher, though SmartScreen may still warn about a new release until it has built up
 reputation. Check a download yourself:
 `spctl -a -vv -t exec "/Applications/Glide Host.app"` should say `source=Notarized Developer ID`;
-on Windows, `Get-AuthenticodeSignature .\glide-client.exe` should say `Valid` and name the signer. Releases without a
+on Windows, `Get-AuthenticodeSignature .\Glide.exe` should say `Valid` and name the signer. Releases without a
 Developer ID are signed ad hoc or with the project's own certificate, as described below.
 
 **Before you start:**
 
-- Glide connects the two machines directly, with no relay server, on TCP port 7420. Either side
-  may start the connection: the Mac and the viewer both listen *and* dial the other once they
-  know its address, so one allowed direction is enough (for example a Mac on a separate network
-  segment that may reach the PC, but not the other way round).
+- Glide connects the two machines directly, with no relay server, on TCP port 7420. The PC dials
+  the Mac. If your network only lets the Mac reach the PC (for example a Mac on a separate network
+  segment), turn on reverse connect for that computer on the PC, and the Mac dials the PC instead.
 - **Using Tailscale?** If Tailscale is installed and signed in on both machines, Glide detects it
   automatically, shows your Tailscale MagicDNS name and IP first, lists your peers in the
   Connections window, and falls back to LAN when Tailscale isn't running. See
@@ -52,7 +52,8 @@ Developer ID are signed ad hoc or with the project's own certificate, as describ
 
 ## Quick install
 
-No Terminal needed. Both apps have a setup window that walks through everything below.
+No Terminal needed. The Mac app has a setup window that walks through everything below; on the
+PC, Glide's window lists your computers.
 
 **Mac**
 
@@ -90,18 +91,18 @@ for you).
 
 **Windows**
 
-1. Download `Glide-Viewer-<version>-windows-x64.zip`, extract it and run `glide-client.exe`.
-2. The setup window offers to **install** it (into `%LOCALAPPDATA%\Glide`, with a Start menu
-   entry), asks for the **Mac's address** (with a **Test** button), and, if the Mac should be able
-   to connect to the PC, **Allow in Windows Firewall** (one administrator prompt). **Start Glide
-   when I sign in** is optional: at sign-in the viewer opens without connecting, and connects
-   when you press Enter or click in its window (or choose **Connect** in the Glide menu or the
-   tray). Set `"connect_at_signin": true` in `%APPDATA%\Glide\config.json` to connect right away
-   instead. Starting it yourself from the Start menu opens **Connections**: pick the Mac and
-   choose **Connect** (`"connect_on_open": true` connects to the last one straight away).
-3. **Connect.** The first time, the pairing window shows the code to compare with the Mac.
+1. Easiest: run the PowerShell line below (*From a terminal instead*). It installs `Glide.exe`
+   into `%LOCALAPPDATA%\Glide`, adds the **Glide** Start menu entry and the firewall rule, and
+   asks for the Mac's address. Or download `Glide-<version>-windows-x64.zip`, extract it into a
+   folder you keep (for example `%LOCALAPPDATA%\Glide`) and run `Glide.exe`: it adds the Start
+   menu entry for that copy. Organizations use the `.msi` ([DEPLOYMENT.md](DEPLOYMENT.md)).
+2. In the Glide window, **Add…** your Mac (its address, or pick it from your Tailscale devices),
+   then **Connect** (or double-click it). Each computer opens in a window of its own.
+3. The first time, the pairing window shows the code to compare with the Mac.
 
-Open the setup window again from the Glide menu or the tray icon → **Set up…**.
+Glide stays in the notification area: its icon opens the window and lists your computers. To
+open it when you sign in, turn on **Open Glide when I sign in** (This computer, or Settings →
+General). To let your Mac control this PC as well, see [WINDOWS_HOST.md](WINDOWS_HOST.md).
 
 **From a terminal instead.** The scripts do the same, and suit scripted or remote installs:
 
@@ -122,10 +123,13 @@ connection (the PC's address is optional: the Mac listens either way) and pairin
 its options. It updates the copy that is already installed, in `/Applications` or
 `~/Applications`, else installs to `~/Applications`; if that copy was set to Start at Login in its
 setup window, the LaunchAgent takes over from the login item. With Homebrew, run `glide-setup`
-again after each `brew upgrade` (each build needs the permissions again). `install.ps1` installs
-the viewer where an existing one lives, saves the Mac's address (optional) and whether the Mac may
-connect to the PC in the viewer's settings, offers the firewall rule when it may, and adds a Start
-menu shortcut. Read a script before you pipe it into a shell: both are short and in this repository
+again after each `brew upgrade` (each build needs the permissions again). `install.ps1` downloads
+`Glide-<version>-windows-x64.zip`, checks it against `SHA256SUMS`, installs `Glide.exe` where an
+existing Glide lives (a 0.7 viewer's folder included), saves the Mac's address (optional) in
+Glide's settings, adds the **Glide** firewall rule (TCP 7421) and, with `-Reverse` (the Mac
+connects to the PC), the **Glide (reverse connect)** rule (TCP 7420), adds the **Glide** Start
+menu entry and asks whether to open Glide at sign-in. `-Uninstall` removes it again; the
+script's header lists the options. Read a script before you pipe it into a shell: both are short and in this repository
 ([`install.sh`](../install.sh), [`install.ps1`](../install.ps1)). The sections below are the same
 steps by hand.
 
@@ -133,7 +137,7 @@ steps by hand.
 
 1. [Verify the download](#1-verify-the-download)
 2. [Install the host on the Mac](#2-install-the-host-on-the-mac)
-3. [Install the viewer on the PC](#3-install-the-viewer-on-the-pc)
+3. [Install Glide on the PC](#3-install-glide-on-the-pc)
 4. [Pair and connect](#4-pair-and-connect)
 5. [Update](#5-update)
 6. [Uninstall](#6-uninstall)
@@ -150,7 +154,7 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
 
 ```powershell
 # Windows PowerShell: compare the hash with the matching line in SHA256SUMS
-Get-FileHash .\Glide-Viewer-<version>-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Glide-<version>-windows-x64.zip -Algorithm SHA256
 ```
 
 Releases built by GitHub Actions also carry a build provenance attestation. If you have the
@@ -262,12 +266,15 @@ Host* may accept incoming connections: the host listens on port 7420 even when i
 PC. Allow it if the PC should be able to connect to the Mac. Only with `"listen": false` (see
 [4.2](#42-choose-who-connects)) does nothing listen on the Mac, and then no rule is needed.
 
-## 3. Install the viewer on the PC
+## 3. Install Glide on the PC
 
-1. Unzip `Glide-Viewer-<version>-windows-x64.zip` (right-click → **Extract All…**) into a folder
-   that will stay put, for example `%LOCALAPPDATA%\Glide`. Firewall rules are tied to the exe's
-   path, so don't run it from the Downloads folder or from inside the zip.
-2. Run `glide-client.exe`. It is a single self-contained file; nothing else is installed.
+1. Unzip `Glide-<version>-windows-x64.zip` (right-click → **Extract All…**) into a folder
+   that will stay put, for example `%LOCALAPPDATA%\Glide`. Firewall rules and the sign-in entry
+   are tied to the exe's path, so don't run it from the Downloads folder or from inside the zip.
+2. Run `Glide.exe`. It is a single self-contained file. On its first start it adds the **Glide**
+   Start menu entry for this copy; nothing else is installed. (`glide-client.exe` and
+   `glide-host.exe` in the zip only start `Glide.exe`, so 0.7 shortcuts and scripts keep
+   working; they will be removed in a later release.)
 
 **SmartScreen.** A signed release shows a verified publisher; SmartScreen may still warn while
 a new signing identity builds reputation. An unsigned exe may show "Windows protected your PC" on
@@ -275,34 +282,41 @@ the first run: click **More info → Run anyway**. You can also clear the downlo
 right-click the exe → **Properties** → tick **Unblock** → OK, or in PowerShell:
 
 ```powershell
-Unblock-File "$env:LOCALAPPDATA\Glide\glide-client.exe"
+Get-ChildItem "$env:LOCALAPPDATA\Glide\*.exe" | Unblock-File
 ```
 
-**Firewall.** Besides dialing the Mac, the viewer *listens* on TCP port 7420 so the Mac can
-connect to it, unless **Let the Mac connect to this PC** is off in its setup window
-(`"accept_incoming": false`, or `--no-listen`). Without the Mac's address it only listens. The
-setup window's **Allow in Windows Firewall** adds a rule for the viewer program on Private and
-Domain networks; `install.ps1` adds the same "Glide Viewer" rule for the listen port and, when it
-installs `glide-host.exe`, a "Glide Host" rule for TCP 7421 (or host.json `"port"`). Otherwise
-Windows Defender Firewall asks the first time. Allow it on **Private** networks only.
-For a tighter rule that admits only your Mac (run in an elevated PowerShell, with your path and
-the Mac's address):
+**Firewall.** Connecting to the Mac needs no inbound rule: Glide dials it. Glide listens on
+TCP 7420 only for a computer with reverse connect on (**Let the Mac send its screen to this PC**
+in Add/Edit, off for computers you add), and on TCP 7421 only while **Allow this computer to be
+controlled** is on. This computer's **Windows Firewall** check finds the rules Glide needs, and
+**Repair firewall…** adds them with one administrator prompt: **Glide** (`Glide.exe`, TCP 7421)
+and, while reverse connect is used, **Glide (reverse connect)** (TCP 7420), on Private and Domain
+networks. `install.ps1` and the MSI add the same rules. Otherwise Windows Defender Firewall asks
+the first time. Allow it on **Private** networks only. For a tighter reverse-connect rule that
+admits only your Mac (run in an elevated PowerShell, with your path and the Mac's address):
 
 ```powershell
-New-NetFirewallRule -DisplayName "Glide viewer (from the Mac only)" -Direction Inbound `
-  -Program "$env:LOCALAPPDATA\Glide\glide-client.exe" -Protocol TCP -LocalPort 7420 `
+New-NetFirewallRule -DisplayName "Glide (from the Mac only)" -Direction Inbound `
+  -Program "$env:LOCALAPPDATA\Glide\Glide.exe" -Protocol TCP -LocalPort 7420 `
   -RemoteAddress 192.168.1.50 -Action Allow -Profile Private
 ```
 
-A viewer that only dials the Mac needs no inbound rule.
-
-Glide opens no console window. When you double-click the exe, messages go to
-`%LOCALAPPDATA%\Glide\viewer.log`. Run from a Command Prompt or PowerShell window, it prints them
-there instead. `glide-client.exe --help` lists every option, and
+Glide opens no console window. Its messages go to `%LOCALAPPDATA%\Glide\app.log` (the app),
+`viewer.log` (connections) and `host.log` (control of this PC). Run from a Command Prompt or
+PowerShell window, `Glide.exe --help` lists the options, and
 [`windows/README.md`](../windows/README.md) documents the config file and all flags.
 
-Settings are in `%APPDATA%\Glide\config.json`, which is created on first run. The tray icon →
-**Settings…** edits them; its **Advanced** page opens the file itself.
+Settings are in `%APPDATA%\Glide\config.json`, which is created on first run. A session's Glide
+menu → **Settings…** edits them; its **Advanced** page opens the file itself.
+
+**Updating from 0.7.** Run `install.ps1` again, or quit the 0.7 viewer and Glide Host, replace
+the files in their folder with the new zip's, and run `Glide.exe`. It keeps your settings, keys,
+ports and pairings. It turns **Allow this computer to be controlled** on if Glide Host started
+at sign-in or had paired Macs, and **Open Glide when I sign in** on if the viewer started at
+sign-in. Then it replaces 0.7's sign-in entries ("Glide Viewer", the Glide Host Startup
+shortcut) with one, **Glide**, and the Start menu's "Glide Viewer", "Glide Host" and "Glide Host
+- Pair New Mac" with one **Glide** entry. **Repair firewall…** in This computer then replaces
+0.7's *Glide Viewer* and *Glide Host* rules with the new ones.
 
 ## 4. Pair and connect
 
@@ -312,7 +326,7 @@ There are no passwords. Each viewer is paired with the Mac once, by comparing a 
 
 1. On the Mac: menu bar → **Pair New Viewer…**. This opens a 2-minute pairing window. (Without a
    menu bar, for example over SSH: `~/Applications/Glide\ Host.app/Contents/MacOS/glide-host --pair`.)
-2. Start the viewer, or let it reconnect (see [4.2](#42-choose-who-connects)). A dialog on the PC
+2. On the PC, **Connect** to the Mac in Glide, or let it reconnect (see [4.2](#42-choose-who-connects)). A dialog on the PC
    shows a 6-digit code, and the Mac shows a code in an alert.
 3. If the two codes match, confirm on **both** sides. If they don't, cancel: something else
    answered.
@@ -323,19 +337,20 @@ screen on the Mac, run `glide-host --pair` and then, once the PC shows the code,
 
 ### 4.2 Choose who connects
 
-Either side can open the connection, and the protocol is the same in both directions. Both sides
-listen and dial at the same time, so one direction that your network allows is enough. Below,
+Either side can open the connection, and the protocol is the same in both directions. With
+reverse connect on, both sides listen and dial at the same time, so one direction that your
+network allows is enough. Below,
 `glide-host` stands for `~/Applications/Glide\ Host.app/Contents/MacOS/glide-host` (or the copy in
 `/Applications`).
 
 | | Mac (host) | PC (viewer) |
 |---|---|---|
-| **Listens** | Always, on port 7420 | On port 7420, unless **Let the Mac connect to this PC** is off (`"accept_incoming": false`, `--no-listen`) |
-| **Dials the other** | Once it has the PC's address: **Settings → Connection** or the setup window, or `glide-host --set-connect PC-ADDRESS:7420` then menu bar → Restart Glide Host | Once it has the Mac's address: setup window, `"host": "MAC-ADDRESS:7420"` in `config.json`, or `glide-client.exe MAC-ADDRESS` |
+| **Listens** | Always, on port 7420 | On port 7420 only for a computer with reverse connect on (**Let the Mac send its screen to this PC** in Add/Edit; off for computers you add, `install.ps1 -Reverse`) |
+| **Dials the other** | Once it has the PC's address: **Settings → Connection** or the setup window, or `glide-host --set-connect PC-ADDRESS:7420` then menu bar → Restart Glide Host | The Mac you connect to in Glide's computer list, or `Glide.exe --viewer MAC-ADDRESS` |
 
-- Usually it is enough to give the viewer the Mac's address. If only the Mac can reach the PC (for
-  example a Mac on a restricted network segment), also give the Mac the PC's address, and allow
-  the viewer through Windows Firewall.
+- Usually it is enough to add the Mac on the PC. If only the Mac can reach the PC (for example a
+  Mac on a restricted network segment), turn on reverse connect for it on the PC, give the Mac the
+  PC's address, and allow Glide through Windows Firewall (This computer → **Repair firewall…**).
 - The PC's address is saved in `~/Library/Application Support/Glide/host.json` (`"connect"`). The
   host redials every 2 seconds while disconnected. Menu bar → **Stop Connecting to PC** stops it
   until the next start; to stop for good, clear the address in **Settings → Connection** (or the
@@ -357,7 +372,7 @@ listen and dial at the same time, so one direction that your network allows is e
 - The clipboard (text and images), Mac audio and files dragged onto the window work out of the
   box. Received files land in `~/Downloads/Glide` on the Mac and `Downloads\Glide` on the PC.
 - **Ctrl+Alt+Shift+H** shows the stats overlay, and **Ctrl+Alt+Shift+Space** opens the Glide
-  menu. The tray icon has a menu too (Connect, Disconnect, Forget host, Quit).
+  menu. The tray icon has a menu too (your computers, This computer, Quit Glide).
 
 See the [README](../README.md) for display modes, file transfer and the other features.
 
@@ -416,8 +431,9 @@ Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#qui
    (Developer ID and "Glide Release Signing" builds keep them). If capture or input stops working, remove *Glide Host* from **Screen
    Recording** and **Accessibility** in System Settings (the **−** button), then repeat
    [2.3](#23-grant-screen-recording-and-accessibility).
-3. PC: close the viewer and replace `glide-client.exe` at the same path, so firewall rules keep
-   applying.
+3. PC: quit Glide (tray → **Quit Glide**) and replace `Glide.exe` (and the two forwarders) at
+   the same path, so firewall rules and the sign-in entry keep applying. Coming from 0.7, see
+   *Updating from 0.7* in [section 3](#3-install-glide-on-the-pc).
 
 Pairings and settings survive updates.
 
@@ -447,28 +463,21 @@ tccutil reset Accessibility dev.brandino.glide.host
 **PC.** If Glide came with the MSI (it lives in `C:\Program Files\Glide`), remove it in
 **Settings → Apps → Glide**, or ask whoever deployed it. Otherwise run the installer with `-Uninstall` (add `-Purge` for the settings):
 `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1))) -Uninstall`.
-By hand: quit the viewer (tray → **Quit Glide**), turn off **Start Glide when I sign in** in its
-setup window, delete its folder and its Start menu shortcut. Optionally delete its settings and
-keys from `%APPDATA%\Glide` (`config.json`, `identity.dpapi` or `identity.key`,
-`cloud-viewer.dpapi`, and `password.dpapi` from old versions) and its logs
-(`%LOCALAPPDATA%\Glide\viewer.log` and `viewer.log.1`), and any firewall rule you added (below).
-Deleting the whole `%APPDATA%\Glide` folder, as `-Purge` does, also removes Glide Host's
-pairings and keys.
+By hand: in Glide turn off **Allow this computer to be controlled** and **Open Glide when I sign
+in** (This computer), which removes the **Glide** sign-in entry, then quit Glide (tray → **Quit
+Glide**). Delete its folder (`Glide.exe`, `glide-client.exe`, `glide-host.exe`) and its Start
+menu shortcut **Glide**. Optionally delete its settings and keys from `%APPDATA%\Glide`
+(`config.json`, `host.json`, `blocked.json`, the `*.dpapi` or `*.key` files: saved computers,
+pinned Mac keys, paired Macs, this PC's keys, a managed-mode enrollment) and its logs
+(`%LOCALAPPDATA%\Glide\*.log` and `*.log.1`), and any firewall rule you added (below).
 
-**Glide Host on the PC** (`glide-host.exe`, from the same zip): quit it (tray → **Quit**), delete
-`Glide Host.lnk` from your Startup folder (`shell:startup`) if you chose **Start Glide Host when I
-sign in**, then delete the exe. Optionally delete, from `%APPDATA%\Glide`, `host.json`,
-`blocked.json`, `host-identity.dpapi` (or `host-identity.key`) and `cloud-host.dpapi` (paired
-Macs, this PC's host key, a managed-mode enrollment), and `%LOCALAPPDATA%\Glide\host.log` and `host.log.1`. The rest of those folders
-belongs to the viewer.
-
-**Firewall rules.** The MSI removes its own rules. Rules that Glide's setup windows or
-`install.ps1` added (*Glide Viewer*, *Glide Host*, and a *(Tailscale)* variant of each) stay
-behind. The MSI uses the same names, so remove them by the path of the exe you deleted, in an
-administrator PowerShell:
+**Firewall rules.** The MSI removes its own rules. Rules that This computer's **Repair** or
+`install.ps1` added stay behind: *Glide* and *Glide (reverse connect)*; Glide 0.7's were *Glide
+Viewer* and *Glide Host* (plus a *(Tailscale)* variant of each). The MSI uses the same names, so
+remove them by the path of the exe you deleted, in an administrator PowerShell:
 
 ```powershell
-$exe = "$env:LOCALAPPDATA\Glide\glide-client.exe"   # or glide-host.exe, or wherever it was
+$exe = "$env:LOCALAPPDATA\Glide\Glide.exe"   # or glide-client.exe / glide-host.exe (0.7), or wherever it was
 Get-NetFirewallApplicationFilter -PolicyStore PersistentStore |
   Where-Object { $_.Program -eq $exe } | Get-NetFirewallRule | Remove-NetFirewallRule
 ```
@@ -485,8 +494,7 @@ that folder belongs to Glide Host. With Homebrew, the viewer goes with `brew uni
 
 Look at the logs first: on the Mac, menu bar → **Open Log** (`~/Library/Logs/glide-host.log`; the
 host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on the PC,
-`%LOCALAPPDATA%\Glide\viewer.log` (Glide Host: `host.log` in the same folder), or run
-`glide-client.exe` from a terminal to see its messages there.
+`%LOCALAPPDATA%\Glide\app.log`, `viewer.log` (connections) and `host.log` (control of this PC).
 
 | Symptom | What to do |
 |---|---|
@@ -496,13 +504,13 @@ host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on 
 | The picture works but the mouse and keyboard don't | Grant Accessibility to *Glide Host* ([2.3](#23-grant-screen-recording-and-accessibility)) |
 | "capture unavailable" in the log | The display is asleep, locked or being reconfigured. The host wakes it and retries every 2 s |
 | Viewer: "Not paired" or "doesn't recognize this PC" | Open the pairing window on the Mac (**Pair New Viewer…**). The viewer keeps retrying |
-| Viewer: "HOST KEY CHANGED" | The Mac presented a different key from the one you paired. If you reset or reinstalled the Mac's Glide settings, use tray → **Forget host (unpair)…** and pair again. Otherwise, treat it as an impersonation attempt |
+| Viewer: "HOST KEY CHANGED" | The Mac presented a different key from the one you paired. If you reset or reinstalled the Mac's Glide settings, select it in Glide's computer list, choose **Unpair…** and pair again. Otherwise, treat it as an impersonation attempt |
 | A message about protocol v1, or "unsupported protocol version" | The other side runs an older build. Install the same release on both |
-| The viewer waits forever ("Waiting for host on port 7420…") | It has no Mac address, so it only listens. Enter the Mac's address (Glide menu or tray → **Set up…**), or give the Mac the PC's address (its setup window, or `--set-connect`). Check the Windows firewall rule |
+| The viewer waits forever ("Waiting for host on port 7420…") | It has no Mac address, so it only listens. Edit the computer in Glide and enter the Mac's address, or give the Mac the PC's address (its setup window, or `--set-connect`) and check This computer's firewall check |
 | Can't connect to the Mac | Check the address and that port 7420 is reachable (`Test-NetConnection MAC-ADDRESS -Port 7420` in PowerShell), and the macOS firewall ([2.4](#24-mac-firewall)) |
-| No hybrid or sharp mode, or no picture at all | Install the HEVC Video Extensions. `glide-client.exe --probe` prints what the GPU can decode |
+| No hybrid or sharp mode, or no picture at all | Install the HEVC Video Extensions. `Glide.exe --viewer --probe` prints what the GPU can decode |
 | Blurry picture | See *Blurry picture* in the README's [Troubleshooting](../README.md#troubleshooting) section |
 
-When you report a bug, include `glide-host --version`, `glide-client.exe --version`, the Mac and
+When you report a bug, include `glide-host --version`, `Glide.exe --version`, the Mac and
 GPU models, and the relevant log lines. Report security problems privately, as described in
 [SECURITY.md](../SECURITY.md).

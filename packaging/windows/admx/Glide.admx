@@ -5,7 +5,7 @@
   Computer writes HKLM\SOFTWARE\Policies\Glide, User writes HKCU\SOFTWARE\Policies\Glide. The
   apps read the machine values first; the enrollment values (CloudURL, EnrollmentToken, DeviceName,
   Tags) come as one set from the first scope that has a CloudURL, and DisableLANMode applies if
-  either scope sets it.
+  either scope sets it. AllowControl: the first scope (machine, then user) that sets it decides.
 
   Install: copy Glide.admx to %SystemRoot%\PolicyDefinitions (or the domain's Central Store,
   \\<domain>\SYSVOL\<domain>\Policies\PolicyDefinitions) and en-US\Glide.adml to its en-US
@@ -13,15 +13,16 @@
 -->
 <policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema"
                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-                   revision="1.0" schemaVersion="1.0"
+                   revision="1.1" schemaVersion="1.0"
                    xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
   <policyNamespaces>
     <target prefix="glide" namespace="Glide.Policies.Glide" />
   </policyNamespaces>
-  <resources minRequiredRevision="1.0" />
+  <resources minRequiredRevision="1.1" />
   <supportedOn>
     <definitions>
       <definition name="SUPPORTED_GlideManaged" displayName="$(string.SUPPORTED_GlideManaged)" />
+      <definition name="SUPPORTED_Glide08" displayName="$(string.SUPPORTED_Glide08)" />
     </definitions>
   </supportedOn>
   <categories>
@@ -65,6 +66,13 @@
             key="SOFTWARE\Policies\Glide" valueName="DisableLANMode">
       <parentCategory ref="Glide" />
       <supportedOn ref="SUPPORTED_GlideManaged" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="AllowControl" class="Both" displayName="$(string.AllowControl)" explainText="$(string.AllowControl_Help)"
+            key="SOFTWARE\Policies\Glide" valueName="AllowControl">
+      <parentCategory ref="Glide" />
+      <supportedOn ref="SUPPORTED_Glide08" />
       <enabledValue><decimal value="1" /></enabledValue>
       <disabledValue><decimal value="0" /></disabledValue>
     </policy>

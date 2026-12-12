@@ -190,10 +190,19 @@ impl Tray {
 
     /// A notification balloon/toast from the tray icon (clicks arrive as NIN_BALLOONUSERCLICK).
     pub fn notify(&self, title: &str, body: &str) {
+        self.balloon(title, body, NIIF_INFO);
+    }
+
+    /// [`notify`](Self::notify) with the warning icon.
+    pub fn warn(&self, title: &str, body: &str) {
+        self.balloon(title, body, NIIF_WARNING);
+    }
+
+    fn balloon(&self, title: &str, body: &str, icon: NOTIFY_ICON_INFOTIP_FLAGS) {
         let mut d = self.data(NIF_INFO);
         wcopy(&mut d.szInfoTitle, title);
         wcopy(&mut d.szInfo, body);
-        d.dwInfoFlags = NIIF_INFO;
+        d.dwInfoFlags = icon;
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
         }

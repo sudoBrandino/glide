@@ -1,0 +1,1260 @@
+//! The Glide app: `Glide.exe` started without a role (docs/design/ONE_APP.md §1). One per Windows
+//! user and session (a named mutex); a second launch hands its command line to the running app
+//! over the pipe and exits, and the app brings its window forward.
+//!
+//! - **Main window**: the computers (saved and found on Tailscale) in the Connections window
+//!   (`win::connections::app_window`). Connect starts a viewer session process,
+//!   `Glide.exe --session <id>`, one per computer; Connect on an open one brings it forward.
+//! - **This computer** (`win::this_computer`): "Allow this computer to be controlled" starts the
+//!   host agent (`Glide.exe --host-agent`) and keeps it running (restart back-off 1 s → 60 s,
+//!   `crate::supervisor`) while on; pairing, paired devices, Windows Firewall.
+//! - **Tray icon**: open Glide, the saved computers, the switch, pair a device, quit.
+//! - **Pipe server** (`win::pipe`, messages in `crate::ipc`): the agent's status and its pairing /
+//!   managed-session prompts (shown here: the agent has no UI), the sessions (to bring one
+//!   forward), and second launches.
+//! - **Migration** from 0.7 (`crate::app_migrate`, every start, idempotent): the switch's first
+//!   value, the old sign-in entries and Start menu shortcuts, the HKCU Run "Glide" entry.
+//!
+//! The app keeps running in the notification area while the switch is on (or "Open Glide when I
+//! sign in" is), or a session runs; otherwise it exits when its last window closes. Logs go to
+//! `%LOCALAPPDATA%\Glide\app.log`.
+
+use crate::app_args::{self, Activation, AppLaunch};
+use crate::app_migrate::{self as migrate, Found};
+use crate::ipc::{self, AgentStatus, Msg, Role};
+use crate::supervisor::{self, Backoff, Exit, Permanent, Want};
+use crate::viewer_log;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use super::pipe::{self, Conn};
+use super::setup::{appdata_path, read_shortcut, registry_dword, registry_string, remove_shortcut, write_shortcut, RUN_KEY};
+use super::tray::Tray;
+
+const WM_TRAY: u32 = WM_APP + 1;
+/// Boxed [`Activation`] (`uimsg`): a launch to act on.
+const WM_ACTIVATION: u32 = WM_APP + 2;
+/// Something changed (agent status, sessions): update the tray, maybe exit.
+const WM_REFRESH: u32 = WM_APP + 3;
+/// Boxed (title, text) (`uimsg`): a warning notification from the tray icon. A click on it opens
+/// This computer.
+const WM_WARN: u32 = WM_APP + 4;
+
+const RELOAD_TIMER: usize = 1;
+
+const ID_OPEN: usize = 1;
+const ID_ALLOW: usize = 2;
+const ID_PAIR: usize = 3;
+const ID_THIS: usize = 4;
+const ID_END_CLOUD: usize = 5;
+const ID_QUIT: usize = 6;
+const ID_ORG: usize = 7;
+const ID_CONNECT_BASE: usize = 100;
+/// Saved computers in the tray menu.
+const MENU_COMPUTERS: usize = 10;
+
+/// A session process that was started but hasn't said hello yet isn't started again for this long.
+const LAUNCH_GRACE: Duration = Duration::from_secs(15);
+/// `quit` is sent again this often while the agent hasn't stopped, and it is killed after
+/// [`KILL_AFTER`].
+const QUIT_AGAIN: Duration = Duration::from_secs(5);
+const KILL_AFTER: Duration = Duration::from_secs(10);
+
+struct Session {
+    pid: u32,
+    id: String,
+    conn: Arc<Conn>,
+}
+
+/// The agent process the app started.
+struct Agent {
+    child: Child,
+    started: Instant,
+    /// When `quit` was last sent (None: not asked to stop).
+    asked: Option<Instant>,
+    first_asked: Option<Instant>,
+}
+
+#[derive(Default)]
+struct State {
+    /// "Allow this computer to be controlled" (after policy).
+    allow: bool,
+    /// Set by the AllowControl policy.
+    forced: bool,
+    open_at_signin: bool,
+    /// The MSI's machine-wide sign-in entry exists (HKLM Run "Glide").
+    machine_run: bool,
+    /// The connected agent (ours, or one from before the app restarted).
+    agent_conn: Option<Arc<Conn>>,
+    status: Option<(AgentStatus, Instant)>,
+    agent: Option<Agent>,
+    backoff: Backoff,
+    /// Don't start an agent before this (back-off).
+    next_start: Option<Instant>,
+    /// Why the agent isn't running (shown in This computer).
+    agent_note: Option<String>,
+    /// The last agent exited for a reason starting it again won't fix: no restart until the
+    /// switch is turned off and on (or the policy changes).
+    blocked: Option<Permanent>,
+    /// What Windows Firewall keeps out (`crate::firewall::app_alert`), from the app's own check
+    /// or This computer's; None when nothing (or not checked).
+    firewall: Option<String>,
+    sessions: Vec<Session>,
+    launching: HashMap<String, Instant>,
+    /// Open prompts' cancel flags, by seq.
+    prompts: HashMap<u64, Arc<AtomicBool>>,
+    /// Open the pairing window once the agent is connected (`--pair`, Pair a new device…).
+    pending_pair: bool,
+    /// Windows open on the UI thread (main, This computer).
+    windows: u32,
+    quitting: bool,
+}
+
+struct App {
+    exe: PathBuf,
+    /// Glide Cloud: the organization's computers are in a `--session org` window.
+    org: bool,
+    state: Mutex<State>,
+    hwnd: AtomicIsize,
+}
+
+static APP: OnceLock<App> = OnceLock::new();
+
+fn app() -> &'static App {
+    APP.get().expect("Glide app")
+}
+
+fn state() -> MutexGuard<'static, State> {
+    app().state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn post(msg: u32) {
+    let h = app().hwnd.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn message(owner: Option<HWND>, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let t = wide(text);
+    unsafe { MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("Glide"), flags) }
+}
+
+fn host_json() -> Option<PathBuf> {
+    crate::host::trust::config_dir().map(|d| d.join(crate::host::trust::CONFIG_FILE))
+}
+
+fn config_store() -> crate::config::Store {
+    crate::config::Store::open(crate::config::config_dir()).0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entry
+
+/// `Glide.exe` [--background] [--this-computer] [--pair].
+pub fn main(l: AppLaunch) -> ExitCode {
+    viewer_log::start_as("app.log", &crate::version::banner());
+    super::set_dpi_awareness();
+    let sid = match pipe::current_user_sid() {
+        Ok(s) => s,
+        Err(e) => {
+            crate::viewer_log!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(mutex) = ipc::mutex_name(&sid) else {
+        crate::viewer_log!("error: unexpected user SID {sid}");
+        return ExitCode::FAILURE;
+    };
+    let name = wide(&mutex);
+    // Held (never closed) for the life of the process.
+    let first = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.is_ok_and(|_| unsafe { GetLastError() } != ERROR_ALREADY_EXISTS);
+    if !first {
+        return hand_over(l);
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Glide.exe"));
+    crate::viewer_log!("Glide app {} ({})", crate::version::display(), exe.display());
+    let org = apply_policy();
+    let _ = APP.set(App { exe: exe.clone(), org, state: Mutex::new(State::default()), hwnd: AtomicIsize::new(0) });
+
+    let plan = migrate_now(&exe);
+    {
+        let mut st = state();
+        st.allow = plan.allow_control;
+        st.forced = plan.forced;
+        st.open_at_signin = plan.open_at_signin;
+        st.machine_run = machine_run();
+    }
+    let act = app_args::activation(l, true, plan.open_at_signin);
+    if l.background && !act.show_main && !act.this_computer && !migrate::keep_running(plan.allow_control || plan.open_at_signin, false, 0) {
+        crate::viewer_log!("started at sign-in with nothing to do: exiting");
+        return ExitCode::SUCCESS;
+    }
+    if let Err(e) = pipe::serve(on_client) {
+        // Another app owns the pipe (it started between our mutex check and now?): hand over.
+        crate::viewer_log!("pipe: {e}");
+        message(None, &format!("Glide couldn't start its connection between its windows.\n\n{e}"), MB_ICONERROR);
+        return ExitCode::FAILURE;
+    }
+    std::thread::Builder::new().name("glide-supervisor".into()).spawn(supervise).expect("supervisor thread");
+    run_ui(act)
+}
+
+/// A second launch: hand the command line to the running app.
+fn hand_over(l: AppLaunch) -> ExitCode {
+    for _ in 0..10 {
+        match pipe::connect(2000) {
+            Ok(c) => {
+                // It may take the foreground: this launch came from the user.
+                unsafe {
+                    let _ = AllowSetForegroundWindow(c.peer_pid);
+                }
+                let hello = Msg::Hello { v: ipc::VERSION, role: Role::Launch, pid: std::process::id(), id: None, version: env!("CARGO_PKG_VERSION").into() };
+                let act = Msg::Activate { background: l.background, this_computer: l.this_computer, pair: l.pair };
+                if c.send(&hello).and_then(|_| c.send(&act)).is_ok() {
+                    // Let it read before the handle closes.
+                    std::thread::sleep(Duration::from_millis(200));
+                    return ExitCode::SUCCESS;
+                }
+            }
+            // Starting up (no pipe yet), or busy: try again.
+            Err(e) => crate::viewer_log!("second launch: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if !l.background {
+        message(None, "Glide is already running, but it doesn't answer. Quit it from the notification area (or end Glide.exe in Task Manager) and start it again.", MB_ICONWARNING);
+    }
+    ExitCode::FAILURE
+}
+
+/// Managed mode for the app: LAN connections off (DisableLANMode / no usable cloud), and whether
+/// the organization's computers can be listed (a `--session org` window enrolls and signs in).
+fn apply_policy() -> bool {
+    let Some(m) = crate::cloud::managed::load() else { return false };
+    let no_cloud_service = m.has_cloud() && (crate::config::config_dir().is_none() || crate::cloud::platform_http().is_none());
+    super::managed::set_local_lan_off(m.lan_forced_off() || no_cloud_service);
+    m.has_cloud() && m.cloud_url_error.is_none() && !no_cloud_service
+}
+
+// ---------------------------------------------------------------------------------------------
+// Migration and the sign-in entry
+
+fn run_get(root: HKEY, name: &str) -> Option<String> {
+    let n = wide(name);
+    registry_string(root, RUN_KEY, PCWSTR(n.as_ptr()))
+}
+
+fn run_delete(name: &str) -> Result<(), String> {
+    let n = wide(name);
+    match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(n.as_ptr())) } {
+        ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
+        e => Err(format!("can't remove the sign-in entry “{name}” ({})", windows::core::Error::from(e.to_hresult()))),
+    }
+}
+
+fn run_set(name: &str, value: &str) -> Result<(), String> {
+    let (n, v) = (wide(name), wide(value));
+    let bytes = (v.len() * 2) as u32;
+    match unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(n.as_ptr()), REG_SZ.0, Some(v.as_ptr().cast()), bytes) } {
+        ERROR_SUCCESS => Ok(()),
+        e => Err(format!("can't add the sign-in entry ({})", windows::core::Error::from(e.to_hresult()))),
+    }
+}
+
+fn machine_run() -> bool {
+    run_get(HKEY_LOCAL_MACHINE, migrate::RUN_VALUE).is_some()
+}
+
+fn startup_dir() -> Option<PathBuf> {
+    appdata_path(r"Microsoft\Windows\Start Menu\Programs\Startup")
+}
+
+fn programs_dir() -> Option<PathBuf> {
+    appdata_path(r"Microsoft\Windows\Start Menu\Programs")
+}
+
+/// A shortcut that starts one of this install's exes.
+fn link_is_ours(lnk: &Path, exe: &Path) -> bool {
+    lnk.is_file() && read_shortcut(lnk.to_path_buf()).is_some_and(|(target, _)| migrate::is_ours(&target, exe))
+}
+
+/// Installed by the MSI (its folder is this exe's): the MSI owns the shortcuts then.
+fn msi_installed(exe: &Path) -> bool {
+    registry_string(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Glide\Installer"), w!("InstallDir"))
+        .is_some_and(|d| exe.parent().is_some_and(|p| crate::setup::same_path(Path::new(&d), p)))
+}
+
+fn find(exe: &Path) -> Found {
+    use crate::cloud::managed::registry::RegSource;
+    let host = host_json().and_then(|p| crate::host::trust::HostConfig::load(&p).ok()).unwrap_or_default();
+    let cfg = config_store().config;
+    let startup = startup_dir();
+    let viewer_link = startup.as_ref().map(|d| d.join(crate::setup::SHORTCUT_NAME)).is_some_and(|l| link_is_ours(&l, exe));
+    Found {
+        allow_control: host.allow_control,
+        policy: migrate::allow_control_policy(&[&RegSource::machine(), &RegSource::user()]),
+        host_startup_link: startup.as_ref().map(|d| d.join(migrate::OLD_HOST_STARTUP_LINK)).is_some_and(|l| link_is_ours(&l, exe)),
+        host_run_user: run_get(HKEY_CURRENT_USER, migrate::OLD_HOST_RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, exe)),
+        host_run_machine: run_get(HKEY_LOCAL_MACHINE, migrate::OLD_HOST_RUN_VALUE).is_some(),
+        // The MSI writes HostAutostart = 1 (REG_DWORD) with HOSTAUTOSTART=1.
+        msi_host_autostart: registry_dword(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Glide\Installer"), w!("HostAutostart")) == Some(1),
+        paired_viewers: host.paired_viewers.len(),
+        open_at_signin: cfg.open_at_signin,
+        msi_autostart: registry_dword(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Glide\Installer"), w!("Autostart")) == Some(1),
+        viewer_run_user: viewer_link || run_get(HKEY_CURRENT_USER, migrate::OLD_VIEWER_RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, exe)),
+        machine_run: machine_run(),
+    }
+}
+
+/// Every start: decide (first run) and tidy up 0.7's entries. Failures are logged; nothing here
+/// stops Glide from starting.
+fn migrate_now(exe: &Path) -> migrate::Plan {
+    let found = find(exe);
+    let plan = migrate::plan(&found);
+    if found != Found::default() {
+        crate::viewer_log!("migration: found {found:?}");
+    }
+    let log_err = |what: &str, r: Result<(), String>| {
+        if let Err(e) = r {
+            crate::viewer_log!("migration: {what}: {e}");
+        }
+    };
+    if let (Some(on), Some(p)) = (plan.save_allow_control, host_json()) {
+        crate::viewer_log!("migration: Allow this computer to be controlled = {on}");
+        log_err("host.json", crate::host::trust::set_allow_control(&p, on));
+    }
+    if let Some(on) = plan.save_open_at_signin {
+        log_err("config.json", config_store().try_update(|c| c.open_at_signin = Some(on)).map_err(|e| e.to_string()));
+    }
+    if plan.remove_host_startup_link {
+        if let Some(d) = startup_dir() {
+            log_err("Startup shortcut", remove_shortcut(&d.join(migrate::OLD_HOST_STARTUP_LINK)));
+        }
+    }
+    if plan.remove_host_run_user {
+        log_err("Run value", run_delete(migrate::OLD_HOST_RUN_VALUE));
+    }
+    if plan.remove_viewer_run_user {
+        if run_get(HKEY_CURRENT_USER, migrate::OLD_VIEWER_RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, exe)) {
+            log_err("Run value", run_delete(migrate::OLD_VIEWER_RUN_VALUE));
+        }
+        if let Some(l) = startup_dir().map(|d| d.join(crate::setup::SHORTCUT_NAME)).filter(|l| link_is_ours(l, exe)) {
+            log_err("Startup shortcut", remove_shortcut(&l));
+        }
+    }
+    log_err("sign-in entry", sync_signin_with(exe, plan.signin_entry));
+    start_menu(exe);
+    plan
+}
+
+/// One "Glide" shortcut in the Start menu (unless the MSI made its own); the 0.7 ones go when
+/// they start this install's exes.
+fn start_menu(exe: &Path) {
+    let Some(dir) = programs_dir() else { return };
+    for old in migrate::OLD_START_MENU_LINKS {
+        let l = dir.join(old);
+        if link_is_ours(&l, exe) {
+            if let Err(e) = remove_shortcut(&l) {
+                crate::viewer_log!("migration: {e}");
+            }
+        }
+    }
+    if msi_installed(exe) {
+        return;
+    }
+    let ours = dir.join(migrate::START_MENU_LINK);
+    let current = ours.is_file().then(|| read_shortcut(ours.clone())).flatten().map(|(t, _)| t);
+    if migrate::retarget(current.as_deref(), current.as_ref().is_some_and(|t| t.is_file()), exe) {
+        if let Err(e) = write_shortcut(ours, exe.to_path_buf()) {
+            crate::viewer_log!("Start menu shortcut: {e}");
+        }
+    }
+}
+
+fn sync_signin_with(exe: &Path, wanted: bool) -> Result<(), String> {
+    let current = run_get(HKEY_CURRENT_USER, migrate::RUN_VALUE);
+    if wanted {
+        let value = migrate::run_value(exe);
+        let target = current.as_deref().map(|v| crate::signin::split_run_value(v).map_or_else(|| PathBuf::from(v), |(e, _)| PathBuf::from(e)));
+        let mine = target.as_deref().is_some_and(|t| crate::setup::same_path(t, exe));
+        if current.as_deref() != Some(value.as_str()) && (mine || migrate::retarget(target.as_deref(), target.as_ref().is_some_and(|t| t.is_file()), exe)) {
+            run_set(migrate::RUN_VALUE, &value)?;
+        }
+    } else if current.is_some_and(|v| migrate::run_value_is_ours(&v, exe)) {
+        run_delete(migrate::RUN_VALUE)?;
+    }
+    Ok(())
+}
+
+/// The HKCU Run "Glide" entry follows the switch and "Open Glide when I sign in".
+fn sync_signin() {
+    let wanted = {
+        let st = state();
+        migrate::signin_wanted(st.allow, st.open_at_signin, st.machine_run)
+    };
+    if let Err(e) = sync_signin_with(&app().exe, wanted) {
+        crate::viewer_log!("sign-in entry: {e}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the This computer window uses
+
+/// A snapshot for the This computer window and the tray.
+pub struct View {
+    pub allow: bool,
+    pub forced: bool,
+    pub open_at_signin: bool,
+    pub machine_run: bool,
+    /// The agent's last status, with `pairing_left` counted down to now.
+    pub status: Option<AgentStatus>,
+    /// Why the agent isn't running ("Starting…", the back-off).
+    pub agent_note: Option<String>,
+    /// Windows Firewall keeps the Mac out (`crate::firewall::app_alert`).
+    pub firewall: Option<String>,
+}
+
+pub fn view() -> View {
+    let st = state();
+    let status = st.agent_conn.as_ref().and(st.status.as_ref()).map(|(s, at)| {
+        let mut s = s.clone();
+        s.pairing_left = s.pairing_left.map(|l| l.saturating_sub(at.elapsed().as_secs())).filter(|l| *l > 0);
+        s
+    });
+    let agent_note = if !st.allow || status.is_some() {
+        None
+    } else if let Some(p) = st.blocked {
+        Some(p.message().to_string())
+    } else if let Some(t) = st.next_start.filter(|t| *t > Instant::now()) {
+        Some(format!(
+            "{} Glide tries again in {} s (details in host.log).",
+            st.agent_note.as_deref().unwrap_or("Couldn't start."),
+            t.saturating_duration_since(Instant::now()).as_secs().max(1)
+        ))
+    } else {
+        Some("Starting…".into())
+    };
+    View {
+        allow: st.allow,
+        forced: st.forced,
+        open_at_signin: st.open_at_signin,
+        machine_run: st.machine_run,
+        status,
+        agent_note,
+        firewall: st.firewall.clone(),
+    }
+}
+
+/// The switch. Saved in host.json; starts or stops the agent; updates the sign-in entry.
+pub fn set_allow(on: bool) -> Result<(), String> {
+    {
+        let mut st = state();
+        if st.forced {
+            return Err("This setting is managed by your organization.".into());
+        }
+        if st.allow == on {
+            return Ok(());
+        }
+        if let Some(p) = host_json() {
+            crate::host::trust::set_allow_control(&p, on)?;
+        }
+        st.allow = on;
+        st.next_start = None;
+        st.blocked = None;
+        st.backoff.reset();
+        if !on {
+            st.pending_pair = false;
+            // What it said was about the agent's port (This computer checks again when opened).
+            st.firewall = None;
+        }
+    }
+    crate::viewer_log!("Allow this computer to be controlled: {}", if on { "on" } else { "off" });
+    sync_signin();
+    if on {
+        check_firewall();
+    }
+    post(WM_REFRESH);
+    Ok(())
+}
+
+pub fn set_open_at_signin(on: bool) -> Result<(), String> {
+    save_open_at_signin(on)?;
+    post(WM_REFRESH);
+    Ok(())
+}
+
+/// Saves "Open Glide when I sign in" and updates the sign-in entry. From any Glide process: the
+/// app, or a session window's Settings (the app picks the change up within a few seconds).
+pub fn save_open_at_signin(on: bool) -> Result<(), String> {
+    config_store().try_update(|c| c.open_at_signin = Some(on)).map_err(|e| e.to_string())?;
+    let allow = match APP.get() {
+        Some(_) => {
+            let mut st = state();
+            st.open_at_signin = on;
+            st.allow
+        }
+        None => allow_control_now(),
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    sync_signin_with(&exe, migrate::signin_wanted(allow, on, machine_run()))
+}
+
+/// The switch as saved (and set by policy), for a process other than the app.
+fn allow_control_now() -> bool {
+    use crate::cloud::managed::registry::RegSource;
+    migrate::allow_control_policy(&[&RegSource::machine(), &RegSource::user()])
+        .or_else(|| host_json().and_then(|p| crate::host::trust::HostConfig::load(&p).ok()).and_then(|c| c.allow_control))
+        .unwrap_or(false)
+}
+
+/// Picks up "Open Glide when I sign in" changed in a session window, and an AllowControl policy
+/// set or removed while Glide runs.
+fn reload_settings() {
+    use crate::cloud::managed::registry::RegSource;
+    let on = config_store().config.open_at_signin.unwrap_or(false);
+    let policy = migrate::allow_control_policy(&[&RegSource::machine(), &RegSource::user()]);
+    let changed = {
+        let mut st = state();
+        st.open_at_signin = on;
+        let before = (st.allow, st.forced);
+        match policy {
+            Some(p) => {
+                st.allow = p;
+                st.forced = true;
+            }
+            None if st.forced => {
+                st.forced = false;
+                st.allow = host_json().and_then(|p| crate::host::trust::HostConfig::load(&p).ok()).and_then(|c| c.allow_control).unwrap_or(false);
+            }
+            None => {}
+        }
+        before != (st.allow, st.forced)
+    };
+    if changed {
+        crate::viewer_log!("AllowControl policy changed: {policy:?}");
+        let on = {
+            let mut st = state();
+            st.blocked = None;
+            st.allow
+        };
+        sync_signin();
+        if on {
+            check_firewall();
+        }
+    }
+}
+
+fn send_agent(m: &Msg) -> bool {
+    let c = state().agent_conn.clone();
+    c.is_some_and(|c| c.send(m).is_ok())
+}
+
+/// Open (or, `false`, close) the pairing window. Waits for the agent if it is starting.
+pub fn pairing(open: bool) {
+    if open {
+        if !send_agent(&Msg::OpenPairing {}) {
+            state().pending_pair = true;
+        }
+    } else {
+        state().pending_pair = false;
+        send_agent(&Msg::ClosePairing {});
+    }
+}
+
+pub fn end_cloud_session() {
+    send_agent(&Msg::EndCloudSession {});
+}
+
+/// The firewall check's ports: the agent's, and the viewer's while reverse connect is used.
+pub fn firewall_ports() -> (u16, Option<u16>) {
+    let port = state()
+        .status
+        .as_ref()
+        .map(|(s, _)| s.port)
+        .filter(|p| *p != 0)
+        .or_else(|| host_json().and_then(|p| crate::host::trust::HostConfig::load(&p).ok()).and_then(|c| c.port))
+        .unwrap_or(crate::host::DEFAULT_PORT);
+    let c = config_store().config;
+    (port, crate::connections::uses_reverse_connect(&c).then_some(c.listen_port))
+}
+
+/// Checks Windows Firewall in the background, without being asked: at start and when the switch
+/// turns on, while it is on or reverse connect is used. If the Mac can't get in (an update from
+/// 0.7 leaves the old "Glide Host" rule naming glide-host.exe, for one), a notification says so
+/// and This computer shows it, without waiting for the user to open that window.
+fn check_firewall() {
+    if !super::managed::lan_allowed() {
+        state().firewall = None;
+        return;
+    }
+    let (port, reverse) = firewall_ports();
+    if !state().allow && reverse.is_none() {
+        state().firewall = None;
+        post(WM_REFRESH);
+        return;
+    }
+    let exe = app().exe.clone();
+    let spawned = std::thread::Builder::new().name("glide-firewall-check".into()).spawn(move || match super::firewall::app_check(&exe, port, reverse) {
+        Ok(check) => note_firewall(check, port, reverse, true),
+        Err(e) => crate::viewer_log!("firewall check: {e}"),
+    });
+    if let Err(e) = spawned {
+        crate::viewer_log!("firewall check: {e}");
+    }
+}
+
+/// A firewall check's result (the app's own, `notify`, or This computer's): kept for This
+/// computer and the tray; a problem found by the app's own check also shows a notification.
+pub fn note_firewall(check: crate::firewall::AppCheck, port: u16, reverse: Option<u16>, notify: bool) {
+    let alert = {
+        let mut st = state();
+        let alert = crate::firewall::app_alert(check, st.allow, port, reverse);
+        st.firewall = alert.clone();
+        alert
+    };
+    if let Some(text) = alert.filter(|_| notify) {
+        crate::viewer_log!("firewall: {text}");
+        warn("Your Mac can't connect to this PC", &text);
+    }
+    post(WM_REFRESH);
+}
+
+/// A warning notification from the tray icon (any thread).
+fn warn(title: &str, text: &str) {
+    let h = app().hwnd.load(Ordering::SeqCst);
+    if h == 0 || !super::uimsg::post(h, WM_WARN, (title.to_string(), text.to_string())) {
+        crate::viewer_log!("notification dropped: no window");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sessions
+
+/// Open a session window for saved computer `id` (or `org`), or bring its open one forward.
+fn open_session(id: &str) {
+    let open = state().sessions.iter().find(|s| s.id == id).map(|s| (s.pid, s.conn.clone()));
+    if let Some((pid, conn)) = open {
+        unsafe {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        if conn.send(&Msg::Focus {}).is_ok() {
+            return;
+        }
+    }
+    let mut st = state();
+    if st.launching.get(id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) {
+        return;
+    }
+    st.launching.insert(id.to_string(), Instant::now());
+    drop(st);
+    crate::viewer_log!("opening a window for {id}");
+    if let Err(e) = super::setup::spawn_args(&app().exe, &[app_args::SESSION_FLAG.to_string(), id.to_string()]) {
+        state().launching.remove(id);
+        message(None, &format!("Glide couldn't open a window for this computer.\n\n{e}"), MB_ICONERROR);
+    }
+}
+
+fn open_session_ids() -> Vec<String> {
+    state().sessions.iter().map(|s| s.id.clone()).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pipe clients
+
+fn on_client(c: Arc<Conn>) {
+    let mut role: Option<Role> = None;
+    let r = c.read_loop(|m| {
+        match (role, m) {
+            (None, Msg::Hello { role: r, pid, id, version, .. }) => {
+                if pid != c.peer_pid {
+                    crate::viewer_log!("pipe: hello from pid {pid} on a connection from {}", c.peer_pid);
+                    c.close();
+                    return;
+                }
+                role = Some(r);
+                hello(&c, r, id, &version);
+            }
+            (None, other) => {
+                crate::viewer_log!("pipe: {other:?} before hello");
+                c.close();
+            }
+            (Some(Role::Launch), Msg::Activate { background, this_computer, pair }) => {
+                let l = AppLaunch { background, this_computer, pair };
+                let open_at_signin = state().open_at_signin;
+                activate(app_args::activation(l, false, open_at_signin));
+            }
+            (Some(Role::Agent), m) => from_agent(&c, m),
+            (Some(Role::Session), Msg::OpenApp { this_computer }) => activate(Activation { show_main: !this_computer, this_computer, pair: false }),
+            (Some(r), other) => crate::viewer_log!("pipe: ignored {other:?} from {r:?}"),
+        }
+    });
+    if let Err(e) = r {
+        crate::viewer_log!("pipe: closed a connection from process {}: {e}", c.peer_pid);
+    }
+    gone(&c, role);
+}
+
+fn hello(c: &Arc<Conn>, role: Role, id: Option<String>, version: &str) {
+    let mut st = state();
+    match role {
+        Role::Agent => {
+            crate::viewer_log!("host agent connected (process {}, version {version})", c.peer_pid);
+            if let Some(old) = st.agent_conn.replace(c.clone()) {
+                old.close();
+            }
+            st.status = None;
+            st.agent_note = None;
+            // An agent from another version (Glide was updated while it ran): replace it.
+            let stop = version != env!("CARGO_PKG_VERSION") || !st.allow;
+            drop(st);
+            if stop {
+                let _ = c.send(&Msg::Quit {});
+            }
+        }
+        Role::Session => {
+            let id = id.unwrap_or_default();
+            st.launching.remove(&id);
+            st.sessions.push(Session { pid: c.peer_pid, id, conn: c.clone() });
+            drop(st);
+            super::connections::app_window_changed();
+            post(WM_REFRESH);
+        }
+        Role::Launch => {}
+    }
+}
+
+fn gone(c: &Arc<Conn>, role: Option<Role>) {
+    let mut st = state();
+    match role {
+        Some(Role::Agent) if st.agent_conn.as_ref().is_some_and(|a| Arc::ptr_eq(a, c)) => {
+            st.agent_conn = None;
+            st.status = None;
+            // Its prompts can't be answered any more.
+            for (_, cancel) in st.prompts.drain() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            crate::viewer_log!("host agent disconnected");
+        }
+        Some(Role::Session) => {
+            st.sessions.retain(|s| !Arc::ptr_eq(&s.conn, c));
+            drop(st);
+            super::connections::app_window_changed();
+        }
+        _ => {}
+    }
+    post(WM_REFRESH);
+}
+
+fn from_agent(c: &Arc<Conn>, m: Msg) {
+    match m {
+        Msg::AgentStatus { status } => {
+            let pair = {
+                let mut st = state();
+                st.status = Some((status, Instant::now()));
+                std::mem::take(&mut st.pending_pair) && st.allow
+            };
+            if pair {
+                let _ = c.send(&Msg::OpenPairing {});
+            }
+            post(WM_REFRESH);
+        }
+        Msg::PairPrompt { seq, code, name, peer, viewer_key, host_key } => {
+            let t = super::prompt::PairText {
+                text: format!("A Mac at {peer} asks to control this PC.\nIf you started pairing on that Mac, type the 6-digit code it shows."),
+                code,
+                detail: format!("Mac name: {name}\nMac (viewer) key: {viewer_key}\nThis PC's key: {host_key}\nOnce paired, this Mac can see this screen and use the keyboard and mouse."),
+            };
+            prompt(c.clone(), seq, move |cancel| {
+                let ok = super::prompt::ask_pairing_typed(None, t, cancel, "Glide — Pair with a Mac").unwrap_or_else(|e| {
+                    crate::viewer_log!("pairing prompt: {e}");
+                    false
+                });
+                Msg::PairAnswer { seq, ok }
+            });
+        }
+        Msg::CloudPrompt { seq, text, detail, timeout_s } => {
+            prompt(c.clone(), seq, move |cancel| {
+                let start = Instant::now();
+                let total = Duration::from_secs(u64::from(timeout_s));
+                let spec = super::prompt::PromptSpec {
+                    title: "Glide — Remote session request".into(),
+                    t: super::prompt::PairText { text, code: String::new(), detail },
+                    confirm: "Accept".into(),
+                    cancel: "Decline".into(),
+                    code_pt: 12,
+                    on_confirm: None,
+                    live_code: Some(Box::new(move || format!("Declines automatically in {} s", total.saturating_sub(start.elapsed()).as_secs()))),
+                };
+                let accept = super::prompt::ask(None, spec, cancel).unwrap_or_else(|e| {
+                    crate::viewer_log!("session request prompt: {e}");
+                    false
+                });
+                Msg::CloudAnswer { seq, accept }
+            });
+        }
+        Msg::PromptDone { seq } => {
+            if let Some(cancel) = state().prompts.remove(&seq) {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        other => crate::viewer_log!("pipe: ignored {other:?} from the agent"),
+    }
+}
+
+/// Shows a prompt on a thread of its own (it has its own modal loop) and sends the answer.
+fn prompt(c: Arc<Conn>, seq: u64, show: impl FnOnce(Arc<AtomicBool>) -> Msg + Send + 'static) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(old) = state().prompts.insert(seq, cancel.clone()) {
+        old.store(true, Ordering::SeqCst);
+    }
+    let spawned = std::thread::Builder::new().name("glide-prompt".into()).spawn(move || {
+        let answer = show(cancel);
+        state().prompts.remove(&seq);
+        let _ = c.send(&answer);
+    });
+    if spawned.is_err() {
+        state().prompts.remove(&seq);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The agent supervisor
+
+fn start_agent(st: &mut State) {
+    let mut cmd = Command::new(&app().exe);
+    cmd.arg(app_args::HOST_AGENT_FLAG).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    super::console::no_parent_console(&mut cmd);
+    if let Some(d) = app().exe.parent() {
+        cmd.current_dir(d);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            crate::viewer_log!("started the host agent (process {})", child.id());
+            st.agent = Some(Agent { child, started: Instant::now(), asked: None, first_asked: None });
+            st.next_start = None;
+        }
+        Err(e) => {
+            let delay = st.backoff.after_exit(Duration::ZERO);
+            crate::viewer_log!("can't start the host agent: {e}; trying again in {} s", delay.as_secs());
+            st.agent_note = Some("Couldn't start.".into());
+            st.next_start = Some(Instant::now() + delay);
+        }
+    }
+}
+
+fn supervise() {
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let mut st = state();
+        if st.quitting {
+            return;
+        }
+        let now = Instant::now();
+        // Reap the agent we started.
+        if let Some(a) = st.agent.as_mut() {
+            if let Ok(Some(status)) = a.child.try_wait() {
+                let (ran, asked) = (a.started.elapsed(), a.asked.is_some());
+                st.agent = None;
+                match supervisor::classify(status.code(), asked) {
+                    Exit::Asked => {
+                        crate::viewer_log!("host agent stopped");
+                        st.backoff.reset();
+                    }
+                    Exit::AlreadyRunning => {
+                        // One from before the app restarted: it connects by itself.
+                        crate::viewer_log!("a host agent already runs; waiting for it to connect");
+                        st.next_start = Some(now + Duration::from_secs(5));
+                    }
+                    Exit::Permanent(p) => {
+                        crate::viewer_log!("host agent exited ({status}): {} Not restarting it (details in host.log).", p.message());
+                        st.blocked = Some(p);
+                        st.agent_note = Some(p.message().into());
+                        if p != Permanent::Policy {
+                            drop(st);
+                            warn("Your Macs can't control this PC", p.message());
+                            post(WM_REFRESH);
+                            continue;
+                        }
+                    }
+                    Exit::Failed => {
+                        let delay = st.backoff.after_exit(ran);
+                        crate::viewer_log!("host agent exited ({status}) after {} s; restarting in {} s", ran.as_secs(), delay.as_secs());
+                        st.agent_note = Some(format!("The host agent stopped ({status})."));
+                        st.next_start = Some(now + delay);
+                    }
+                }
+                drop(st);
+                post(WM_REFRESH);
+                continue;
+            }
+        }
+        let waiting = st.next_start.is_some_and(|t| now < t) || st.blocked.is_some();
+        match supervisor::want(st.allow, st.agent.is_some(), st.agent_conn.is_some(), waiting) {
+            Want::Start => start_agent(&mut st),
+            Want::Stop => {
+                let conn = st.agent_conn.clone();
+                let resend = st.agent.as_ref().is_none_or(|a| a.asked.is_none_or(|t| t.elapsed() >= QUIT_AGAIN));
+                if resend {
+                    if let Some(c) = &conn {
+                        drop(st);
+                        let _ = c.send(&Msg::Quit {});
+                        st = state();
+                    }
+                }
+                if let Some(a) = st.agent.as_mut() {
+                    if resend {
+                        a.asked = Some(now);
+                    }
+                    let first = *a.first_asked.get_or_insert(now);
+                    if first.elapsed() >= KILL_AFTER {
+                        crate::viewer_log!("host agent didn't stop; ending it");
+                        let _ = a.child.kill();
+                    }
+                }
+            }
+            Want::Nothing => {}
+        }
+    }
+}
+
+/// Stops the agent (Quit Glide), waiting up to `wait`.
+fn stop_agent(wait: Duration) {
+    let (conn, child) = {
+        let mut st = state();
+        st.quitting = true;
+        (st.agent_conn.clone(), st.agent.take())
+    };
+    if let Some(c) = &conn {
+        let _ = c.send(&Msg::Quit {});
+    }
+    if let Some(mut a) = child {
+        let end = Instant::now() + wait;
+        while Instant::now() < end {
+            if let Ok(Some(_)) = a.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = a.child.kill();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// UI thread: tray window, main window, This computer
+
+thread_local! {
+    static TRAY: std::cell::RefCell<Option<Tray>> = const { std::cell::RefCell::new(None) };
+    /// The computers listed in the tray menu, by position.
+    static MENU_IDS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn activate(a: Activation) {
+    let h = app().hwnd.load(Ordering::SeqCst);
+    if h == 0 || !super::uimsg::post(h, WM_ACTIVATION, a) {
+        crate::viewer_log!("activation dropped: no window");
+    }
+}
+
+fn run_ui(first: Activation) -> ExitCode {
+    unsafe {
+        let Ok(hinst) = GetModuleHandleW(None) else { return ExitCode::FAILURE };
+        let class = w!("GlideApp");
+        let wc = WNDCLASSW { lpfnWndProc: Some(wnd_proc), hInstance: hinst.into(), lpszClassName: class, ..Default::default() };
+        RegisterClassW(&wc);
+        let hwnd = match CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("Glide"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(hinst.into()), None) {
+            Ok(h) => h,
+            Err(e) => {
+                crate::viewer_log!("error: no window: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        app().hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
+        let tray = Tray::new(hwnd, WM_TRAY);
+        tray.add();
+        TRAY.with(|t| *t.borrow_mut() = Some(tray));
+        update_tray();
+        SetTimer(Some(hwnd), RELOAD_TIMER, 5000, None);
+        check_firewall();
+        activate(first);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        TRAY.with(|t| {
+            if let Some(t) = t.borrow_mut().take() {
+                t.remove();
+            }
+        });
+    }
+    ExitCode::SUCCESS
+}
+
+/// Exit when nothing keeps Glide running (no window, switch off, no session).
+fn exit_if_idle() {
+    let (keep, quitting) = {
+        let st = state();
+        let launching = st.launching.values().filter(|t| t.elapsed() < LAUNCH_GRACE).count();
+        (migrate::keep_running(st.allow || st.open_at_signin, st.windows > 0, st.sessions.len() + launching), st.quitting)
+    };
+    if !keep && !quitting {
+        crate::viewer_log!("nothing open and this computer can't be controlled: exiting");
+        quit_now();
+    }
+}
+
+fn quit_now() {
+    stop_agent(Duration::from_secs(3));
+    unsafe {
+        PostQuitMessage(0);
+    }
+}
+
+/// Runs a window (modal loop) counted in `State::windows`.
+fn with_window(f: impl FnOnce()) {
+    state().windows += 1;
+    f();
+    state().windows -= 1;
+    post(WM_REFRESH);
+}
+
+fn show_main() {
+    if super::connections::app_window_handle().is_some() {
+        super::connections::app_window(side);
+        return;
+    }
+    with_window(|| super::connections::app_window(side));
+}
+
+fn side() -> super::connections::AppSide {
+    super::connections::AppSide {
+        connect: Box::new(open_session),
+        open: Box::new(open_session_ids),
+        org: if app().org { Some(Box::new(|| open_session(crate::viewer_main::ORG_SESSION))) } else { None },
+        this_computer: Box::new(|owner| show_this_computer(Some(owner), false)),
+    }
+}
+
+fn show_this_computer(owner: Option<HWND>, pair: bool) {
+    if pair && view().allow {
+        pairing(true);
+    }
+    if super::this_computer::bring_forward() {
+        return;
+    }
+    let owner = owner.or_else(super::connections::app_window_handle);
+    with_window(|| super::this_computer::show(owner));
+}
+
+fn on_activation(a: Activation) {
+    if a.this_computer {
+        show_this_computer(None, a.pair);
+    } else if a.show_main {
+        show_main();
+    }
+    exit_if_idle();
+}
+
+fn update_tray() {
+    let v = view();
+    let tip = match (&v.status, v.allow) {
+        (_, false) => "Glide".to_string(),
+        (None, true) if state().blocked.is_some() => "Glide — this computer can't be controlled".to_string(),
+        (_, true) if v.firewall.is_some() => "Glide — Windows Firewall keeps your Mac out".to_string(),
+        (Some(s), true) if s.cloud_session.is_some() => format!("Glide — {}", s.cloud_session.clone().unwrap_or_default()),
+        (Some(s), true) if s.pairing_left.is_some() => "Glide — pairing is open".to_string(),
+        (Some(_), true) => "Glide — this computer can be controlled".to_string(),
+        (None, true) => "Glide — starting…".to_string(),
+    };
+    TRAY.with(|t| {
+        if let Some(t) = t.borrow().as_ref() {
+            t.set_tip(&tip);
+        }
+    });
+}
+
+fn tray_menu(hwnd: HWND) {
+    let v = view();
+    let cfg = config_store().config;
+    let open = open_session_ids();
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let add = |id: usize, text: &str, flags: MENU_ITEM_FLAGS| {
+            let t = wide(text);
+            let _ = AppendMenuW(m, MF_STRING | flags, id, PCWSTR(t.as_ptr()));
+        };
+        let gray = |b: bool| if b { MF_GRAYED } else { MF_ENABLED };
+        add(ID_OPEN, "&Open Glide", MF_ENABLED);
+        let _ = SetMenuDefaultItem(m, ID_OPEN as u32, 0);
+        // Favorites first, then the most recently used.
+        let mut list: Vec<&crate::connections::SavedConnection> = cfg.connections.iter().filter(|s| s.is_supported()).collect();
+        list.sort_by(|a, b| b.favorite.cmp(&a.favorite).then_with(|| b.last_connected.cmp(&a.last_connected)));
+        list.truncate(MENU_COMPUTERS);
+        MENU_IDS.with(|ids| *ids.borrow_mut() = list.iter().map(|s| s.id.clone()).collect());
+        if !list.is_empty() {
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+            for (i, s) in list.iter().enumerate() {
+                let check = if open.contains(&s.id) { MF_CHECKED } else { MF_UNCHECKED };
+                add(ID_CONNECT_BASE + i, &format!("{}{}", if s.favorite { "★ " } else { "" }, s.name.replace('&', "&&")), check);
+            }
+        }
+        if app().org {
+            add(ID_ORG, "Your &organization's computers…", MF_ENABLED);
+        }
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        add(ID_ALLOW, "&Allow this computer to be controlled", if v.allow { MF_CHECKED } else { MF_UNCHECKED } | gray(v.forced));
+        let can_pair = v.status.as_ref().is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty());
+        let pair_text = if v.status.as_ref().is_some_and(|s| s.pairing_left.is_some()) { "Pairing is open…" } else { "&Pair a new device…" };
+        add(ID_PAIR, pair_text, gray(!v.allow || !can_pair));
+        if let Some(who) = v.status.as_ref().and_then(|s| s.cloud_session.clone()) {
+            add(0, &who.replace('&', "&&"), MF_GRAYED);
+            add(ID_END_CLOUD, "&End the managed session", MF_ENABLED);
+        }
+        add(ID_THIS, "&This computer…", MF_ENABLED);
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        add(0, &format!("Glide {}", crate::version::display()), MF_GRAYED);
+        add(ID_QUIT, "&Quit Glide", MF_ENABLED);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // Required so the menu closes when clicking elsewhere (KB135788).
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(m);
+    }
+}
+
+fn on_command(hwnd: HWND, id: usize) {
+    match id {
+        ID_OPEN => show_main(),
+        ID_ALLOW => {
+            let on = !view().allow;
+            if let Err(e) = set_allow(on) {
+                message(None, &e, MB_ICONWARNING);
+            }
+        }
+        ID_PAIR => show_this_computer(None, true),
+        ID_THIS => show_this_computer(None, false),
+        ID_END_CLOUD => end_cloud_session(),
+        ID_ORG => open_session(crate::viewer_main::ORG_SESSION),
+        ID_QUIT => {
+            let (allow, windows) = {
+                let st = state();
+                (st.allow, st.windows)
+            };
+            if windows > 0 {
+                // Modal windows are open: close them first (their loops run inside this one).
+                message(None, "Close Glide's windows first, then quit.", MB_ICONINFORMATION);
+                return;
+            }
+            if allow
+                && message(
+                    Some(hwnd),
+                    "Quit Glide?\n\nYour Macs can't control this computer until Glide starts again (the next time you sign in, or when you open Glide). Open session windows stay open.",
+                    MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
+                ) != IDOK
+            {
+                return;
+            }
+            crate::viewer_log!("quit from the tray");
+            quit_now();
+        }
+        n if n >= ID_CONNECT_BASE => {
+            if let Some(id) = MENU_IDS.with(|ids| ids.borrow().get(n - ID_CONNECT_BASE).cloned()) {
+                open_session(&id);
+            }
+        }
+        _ => {}
+    }
+    exit_if_idle();
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            const NIN_KEYSELECT: u32 = windows::Win32::UI::Shell::NIN_SELECT | 1;
+            match (lp.0 & 0xFFFF) as u32 {
+                WM_CONTEXTMENU | WM_RBUTTONUP => tray_menu(hwnd),
+                windows::Win32::UI::Shell::NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONDBLCLK => {
+                    show_main();
+                    exit_if_idle();
+                }
+                // The notifications are all about This computer (firewall, the agent can't run).
+                windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK => {
+                    show_this_computer(None, false);
+                    exit_if_idle();
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATION => {
+            if let Some(a) = super::uimsg::take::<Activation>(hwnd, WM_ACTIVATION) {
+                on_activation(a);
+            }
+            LRESULT(0)
+        }
+        WM_WARN => {
+            if let Some((title, text)) = super::uimsg::take::<(String, String)>(hwnd, WM_WARN) {
+                TRAY.with(|t| {
+                    if let Some(t) = t.borrow().as_ref() {
+                        t.warn(&title, &text);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_REFRESH => {
+            update_tray();
+            super::this_computer::refresh();
+            exit_if_idle();
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            on_command(hwnd, wp.0 & 0xFFFF);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == RELOAD_TIMER => {
+            reload_settings();
+            update_tray();
+            exit_if_idle();
+            LRESULT(0)
+        }
+        WM_ENDSESSION if wp.0 != 0 => {
+            // Windows is signing out: the agent ends with it.
+            stop_agent(Duration::from_secs(1));
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            super::uimsg::discard(hwnd);
+            LRESULT(0)
+        }
+        m if m == super::tray::taskbar_created_msg() => {
+            TRAY.with(|t| {
+                if let Some(t) = t.borrow().as_ref() {
+                    t.add();
+                }
+            });
+            update_tray();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}

@@ -1,10 +1,15 @@
-//! Glide Windows viewer client.
+//! Glide for Windows: one program, `Glide.exe`, in three roles (docs/design/ONE_APP.md §2): the
+//! app (computer list, tray icon, Settings), viewer sessions (`--session`) and the host agent
+//! (`--host-agent`). `dispatch` picks the role; `glide-client.exe` and `glide-host.exe` are small
+//! forwarders (`forwarder`).
 //!
 //! Platform-independent modules (`protocol`, `crypto`, `net`, `hid`, `annexb`, `bench`,
-//! `latency`, `blockcode`)
+//! `latency`, `blockcode`, `ipc`, `app_args`, `app_migrate`, `supervisor`)
 //! build and test on any OS; the Windows-only decoder/renderer/UI live in `win`.
 
 pub mod annexb;
+pub mod app_args;
+pub mod app_migrate;
 pub mod audio;
 pub mod bench;
 pub mod blockcode;
@@ -14,16 +19,20 @@ pub mod config;
 pub mod connbar;
 pub mod connections;
 pub mod crypto;
+pub mod dispatch;
 pub mod displays;
 pub mod files;
 pub mod firewall;
+pub mod forwarder;
 pub mod handshake;
 pub mod hid;
 pub mod host;
+pub mod host_main;
 pub mod hotkeys;
 pub mod hud;
 pub mod identity;
 pub mod input;
+pub mod ipc;
 pub mod latency;
 pub mod menu_model;
 pub mod net;
@@ -35,10 +44,12 @@ mod render_queue;
 pub mod settings;
 pub mod setup;
 pub mod signin;
+pub mod supervisor;
 pub mod tailscale;
 pub mod util;
 pub mod version;
 pub mod viewer_log;
+pub mod viewer_main;
 #[cfg(any(windows, test))]
 mod scanout;
 #[cfg(any(windows, test))]
