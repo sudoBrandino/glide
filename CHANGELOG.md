@@ -23,6 +23,14 @@ changed for them, not how. Delete empty subsections when the release is cut.
   A host on the command line still connects right away, and `"connect_on_open": true` in
   `config.json` brings back the old behavior.
 
+### Fixed
+
+- Glide Host on Windows no longer leaves a terminal window open when started from the Start
+  menu, a Startup shortcut or the viewer: only its tray icon stays. It now logs to
+  `%LOCALAPPDATA%\Glide\host.log`.
+- Updating Glide on Windows with `install.ps1` starts Glide Host again if it was running, so a
+  paired Mac can still connect after the update.
+
 ## [0.7.0] - 2026-12-12
 
 Set up control of a Windows PC from a Mac without a terminal. Protocol version 2 is unchanged.
