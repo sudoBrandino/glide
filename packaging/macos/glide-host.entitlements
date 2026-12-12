@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Hardened-runtime entitlements for Glide Host.app (tools/make-host-app.sh). Deliberately empty:
+  Hardened-runtime entitlements for Glide.app (tools/make-host-app.sh). Deliberately empty:
   every hardened-runtime exception stays off.
 
   What the host does, and why none of it needs an entitlement:
