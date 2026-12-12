@@ -1,6 +1,6 @@
 //! Diagnostics for GUI launches. A double-clicked or sign-in viewer owns (then detaches) its
 //! console, so stderr would go nowhere: there, stderr is pointed at `%LOCALAPPDATA%\Glide\viewer.log`
-//! instead, which catches every `eprintln!` (and panic messages) without touching call sites.
+//! (`host.log` for glide-host, [`start_as`]) instead, which catches every `eprintln!` (and panic messages) without touching call sites.
 //! `viewer_log!` adds a timestamp and keeps the file bounded: past `LIMIT` it becomes
 //! `viewer.log.1` (replacing the previous one) and a fresh file starts.
 //!
@@ -13,24 +13,28 @@ use std::path::{Path, PathBuf};
 
 /// Rotate once the log passes this size.
 pub const LIMIT: u64 = 2 * 1024 * 1024;
+#[cfg(any(windows, test))]
 const NAME: &str = "viewer.log";
+#[cfg(test)]
 const PREVIOUS: &str = "viewer.log.1";
 
 /// The open log, if stderr points at it.
 struct Log {
     dir: PathBuf,
+    /// The file name in `dir` (`viewer.log`, `host.log`); the previous one adds `.1`.
+    name: &'static str,
     file: File,
 }
 
 static LOG: std::sync::Mutex<Option<Log>> = std::sync::Mutex::new(None);
 
-/// Open `dir\viewer.log` for appending, first moving an oversized one to `viewer.log.1`.
-fn open(dir: &Path, limit: u64) -> io::Result<File> {
+/// Open `dir\name` (`viewer.log`) for appending, first moving an oversized one to `name.1`.
+fn open(dir: &Path, name: &str, limit: u64) -> io::Result<File> {
     std::fs::create_dir_all(dir)?;
-    let current = dir.join(NAME);
+    let current = dir.join(name);
     if std::fs::metadata(&current).is_ok_and(|m| m.len() >= limit) {
         // Another viewer may have just done the same; either way a fresh file follows.
-        let _ = std::fs::rename(&current, dir.join(PREVIOUS));
+        let _ = std::fs::rename(&current, dir.join(format!("{name}.1")));
     }
     // Append-only handles: concurrent viewers (a restart overlaps the old process) never
     // interleave within a write. std opens with FILE_SHARE_DELETE, so a rename works while open.
@@ -45,7 +49,7 @@ impl Log {
         if self.file.metadata().ok()?.len() < limit {
             return None;
         }
-        let file = open(&self.dir, limit).ok()?;
+        let file = open(&self.dir, self.name, limit).ok()?;
         (file.metadata().ok()?.len() < limit).then_some(file)
     }
 }
@@ -53,17 +57,23 @@ impl Log {
 /// Point stderr at the log file when it would otherwise be lost (GUI launch). Call once, early.
 #[cfg(windows)]
 pub fn start() {
+    start_as(NAME, &crate::version::banner());
+}
+
+/// [`start`] with another file name in `%LOCALAPPDATA%\Glide` and first line (glide-host).
+#[cfg(windows)]
+pub fn start_as(name: &'static str, banner: &str) {
     if !stderr_is_lost() {
         return;
     }
     let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()) else { return };
     let dir = PathBuf::from(local).join("Glide");
-    let Ok(file) = open(&dir, LIMIT) else { return };
+    let Ok(file) = open(&dir, name, LIMIT) else { return };
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if log.is_none() && set_stderr(&file) {
-        *log = Some(Log { dir, file });
+        *log = Some(Log { dir, name, file });
         drop(log);
-        write(format_args!("{}", crate::version::banner()));
+        write(format_args!("{banner}"));
     }
 }
 
@@ -138,7 +148,7 @@ mod tests {
     fn rotation_keeps_one_previous_log() {
         let dir = std::env::temp_dir().join(format!("glide-viewer-log-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut log = Log { dir: dir.clone(), file: open(&dir, 8).unwrap() };
+        let mut log = Log { dir: dir.clone(), name: NAME, file: open(&dir, NAME, 8).unwrap() };
         log.file.write_all(b"first\n").unwrap();
         assert!(log.rotated(8).is_none(), "under the limit");
         log.file.write_all(b"second\n").unwrap();
@@ -148,7 +158,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(PREVIOUS)).unwrap(), b"first\nsecond\n");
         // A later start with an oversized file rotates it too (replacing the older backup).
         log.file.write_all(b"fourth\n").unwrap();
-        let _fresh = open(&dir, 8).unwrap();
+        let _fresh = open(&dir, NAME, 8).unwrap();
         assert_eq!(std::fs::read(dir.join(PREVIOUS)).unwrap(), b"third\nfourth\n");
         assert_eq!(std::fs::read(dir.join(NAME)).unwrap(), b"");
         std::fs::remove_dir_all(dir).unwrap();

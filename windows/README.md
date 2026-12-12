@@ -503,9 +503,11 @@ code. Both users must confirm within 60 s. Without an interactive desktop (SSH) 
 the code the Mac shows, or `no`. One successful pairing closes the window.
 
 **While running.** Tray icon: *Pair New Mac…*, *Paired Macs* ▸ *Remove…*, *Open config file*, *Quit Glide
-Host* (managed: the organization, the running session and *End session*, see *Managed mode*). Console commands:
-`pair`, `paired`, `unpair NAME|KEY`, `status`, `tailscale` (or `peers`), `end`, `quit`. Logs go to the console
-(stderr). One session at a time; a newly authenticated Mac replaces the current one, except a managed (Glide
+Host* (managed: the organization, the running session and *End session*, see *Managed mode*). Started from a
+terminal, it also takes console commands: `pair`, `paired`, `unpair NAME|KEY`, `status`, `tailscale` (or `peers`),
+`end`, `quit`, and logs to the console (stderr). Started from the Start menu, a shortcut or the viewer, it closes
+the console window it would otherwise leave open (only the tray icon stays) and logs to
+`%LOCALAPPDATA%\Glide\host.log` (moved to `host.log.1` past 2 MB). One session at a time; a newly authenticated Mac replaces the current one, except a managed (Glide
 Cloud) session, during which a LAN Mac is answered AuthResult 5 (busy). Before authentication: at most 16
 handshakes at once and 4 per address (IPv4) or /64 (IPv6), 2 s for the first flight and 5 s in total, records
 up to 64 KiB. Failed handshakes and rejected viewers back off per address (1 s doubling to 60 s, HostPreamble

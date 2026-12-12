@@ -564,6 +564,10 @@ fn watch_authorization(id: u64, authorized: Box<dyn Fn() -> bool + Send>, stop: 
     }
 }
 
+/// glide-host's log in %LOCALAPPDATA%\Glide when it has no console of its own.
+#[cfg(windows)]
+const HOST_LOG: &str = "host.log";
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse(&argv) {
@@ -655,6 +659,14 @@ fn main() -> ExitCode {
     if args.identity {
         println!("{}", identity.fingerprint());
         return ExitCode::SUCCESS;
+    }
+    // Started from the Start menu, a Startup shortcut or the viewer, the console window exists
+    // only for this process: log to %LOCALAPPDATA%\Glide\host.log and close the window, so only
+    // the tray icon is left. From a terminal both stay (console commands keep working).
+    #[cfg(windows)]
+    {
+        glide::viewer_log::start_as(HOST_LOG, &format!("glide-host {} (protocol v{})", env!("CARGO_PKG_VERSION"), glide::protocol::PROTOCOL_VERSION));
+        glide::win::console::detach_if_own_console();
     }
 
     #[cfg(windows)]

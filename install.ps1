@@ -178,12 +178,14 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         } catch { return $null }
     }
 
-    function Start-Exe([string]$Exe, [string]$Arguments = '') {
+    function Start-Exe([string]$Exe, [string]$Arguments = '', [switch]$Hidden) {
         $psi = New-Object Diagnostics.ProcessStartInfo
         $psi.FileName = $Exe
         $psi.Arguments = $Arguments
         $psi.WorkingDirectory = [IO.Path]::GetDirectoryName($Exe)
         $psi.UseShellExecute = $true
+        # glide-host.exe is a tray app with a console only for terminals: don't flash its window.
+        if ($Hidden) { $psi.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden }
         [void][Diagnostics.Process]::Start($psi)
     }
 
@@ -495,6 +497,8 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     function Stop-Viewer([string]$Folder) {
         # glide-host.exe (control this PC from a Mac) ships in the same zip and folder.
         $procs = @(Get-GlideProcesses $Folder)
+        # Started again after the update (Restart-Host), so a Mac can still reach this PC.
+        $script:HostWasRunning = @($procs | Where-Object { $_.ProcessName -eq 'glide-host' }).Count -gt 0
         if ($procs.Count -eq 0) { return $true }
         Info 'Glide is running from this folder (the viewer or glide-host.exe). It has to close to be replaced.'
         if (-not (Confirm 'Close it now?' $true)) { return $false }
@@ -510,6 +514,24 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         }
         Ok 'closed Glide'
         return $true
+    }
+
+    # glide-host.exe was running before the update: start the new one the same way a Startup
+    # shortcut does (no arguments, hidden console). Not from an elevated installer: glide-host
+    # refuses to run as administrator, so it would only show that refusal.
+    function Restart-Host([string]$HostExe) {
+        if (-not (Test-Path -LiteralPath $HostExe -PathType Leaf)) { return }
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            Warn 'Glide Host was running. Start it again from the Start menu or sign out and in (it does not run as administrator).'
+            return
+        }
+        try {
+            Start-Exe $HostExe -Hidden
+            Ok 'started Glide Host again (it was running), so your Mac can still connect'
+        } catch {
+            Warn "Glide Host was running but could not be started again: $($_.Exception.Message)"
+        }
     }
 
     function Get-LocalAddress {
@@ -740,6 +762,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             $new = Get-ExeVersion $exe
             if ($old) { Ok "updated $old -> $new" } else { Ok "installed $new ($source)" }
             Info $exe
+            if ($script:HostWasRunning) { Restart-Host $hostExe }
 
             # 3. The connection, saved in the viewer's settings (the viewer's setup window edits
             # the same two values: "host" and "accept_incoming").
