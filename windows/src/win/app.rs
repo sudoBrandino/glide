@@ -3109,6 +3109,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = DestroyWindow(hwnd);
                 }
                 Some(tray::MenuCmd::SetUp) => set_up(hwnd),
+                Some(tray::MenuCmd::HostSetup) => super::setup::host::from_viewer(hwnd),
                 Some(tray::MenuCmd::AllowPairing) => allow_inbound_pairing(true),
                 Some(tray::MenuCmd::Connections) => manage_connections(hwnd),
                 Some(tray::MenuCmd::OrgSignIn) => super::managed::sign_in(hwnd),

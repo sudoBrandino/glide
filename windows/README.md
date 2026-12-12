@@ -60,7 +60,7 @@ folder (for example Downloads), the **setup dialog** opens first. It is also in 
 tray icon (*Set up…*), and `--setup` opens it.
 
 - **Mac's address** and **Test**: a TCP connect to the Mac's Glide port, with the answer below it.
-- **Let the Mac connect to this PC** (config `accept_incoming`, on by default) and **Allow in Windows
+- **Let the Mac send its screen to this PC** (config `accept_incoming`, on by default) and **Allow in Windows
   Firewall** (UAC shield): one elevated PowerShell step that removes inbound Block rules for the exe
   (Windows adds one when someone cancels its own prompt) and adds an inbound Allow rule "Glide Viewer"
   for TCP 7420 on Private and Domain networks. The dialog checks the rules (and warns when the network
@@ -485,6 +485,10 @@ glide-host.exe --paired | --unpair NAME|KEY | --identity | --tailscale-status | 
 | `--paired` / `--unpair NAME\|KEY` | list / remove paired Macs and exit (a running host ends that Mac's session within about a second) |
 | `--identity` | print this PC's key fingerprint and exit |
 | `--allow-elevated` | start even when run as administrator (refused otherwise: paired Macs could control elevated windows) |
+
+Use **Set up Glide Host…** in the tray or `glide-host.exe --setup` for the
+[guided setup](../docs/WINDOWS_HOST.md#set-up-both-directions). Opening setup checks the
+listener, firewall, sign-in and pairing status without opening a pairing window.
 
 **Pairing.** Open the pairing window (tray icon → *Pair New Mac…*, type `pair` in the console, or start with
 `--pair`), then connect from the Mac. The PC shows the 6-digit code, both key fingerprints and the Mac's address

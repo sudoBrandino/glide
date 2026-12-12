@@ -205,6 +205,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         add("Settings…", #selector(showSettings)).keyEquivalent = ","
         add("Set Up Glide Host…", #selector(showSetup))
+        add("Control a Windows PC…", #selector(openViewer))
         add("Open Log", #selector(openLog))
         menu.addItem(withTitle: "Glide Host \(GlideVersion.display)", action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(.separator())
@@ -697,6 +698,24 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         guard a.runModal() == .alertFirstButtonReturn else { return }
         actions.removeViewer(v)
         refresh()
+    }
+
+    /// The Host app also ships the viewer. A launch without a target opens Connections only.
+    @objc private func openViewer() {
+        let viewer = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/glide-viewer")
+        let process = Process()
+        process.executableURL = viewer
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Couldn’t open Glide Viewer"
+            alert.informativeText = "Install the complete Glide Host app or open Glide Viewer separately.\n\n\(error.localizedDescription)"
+            alert.runModal()
+        }
     }
 
     @objc private func showSetup() { actions.showSetup() }

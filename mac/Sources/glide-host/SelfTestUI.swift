@@ -83,6 +83,7 @@ func runSelfTestUI(outDir: String?) -> Never {
         let titles = menu.menu.items.filter { !$0.isHidden }.map(\.title)
         check(titles.contains { $0.hasPrefix("Display Mode") } && titles.contains("Open Log") && titles.contains { $0.hasPrefix("Paired Viewers") }, "\(name): core items present")
         check(!titles.contains { $0.localizedCaseInsensitiveContains("password") }, "\(name): no password items (security v2)")
+        check(titles.contains("Control a Windows PC…"), "menu opens the bundled viewer")
         if name == "idle" { check(titles.contains("Pair New Viewer…"), "idle: pair item") }
         if name == "pairing-open" { check(titles.contains { $0.hasPrefix("Pairing Open — 1:") && $0.hasSuffix("(Cancel)") }, "pairing-open: countdown + cancel") }
         if name == "pairing-code" { check(titles.contains("Pairing with “DESKTOP-NEW” — compare the code…"), "pairing-code: waiting for confirmation") }

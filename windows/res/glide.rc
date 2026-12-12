@@ -64,6 +64,8 @@
 #define IDC_SU_INSTALL   1210
 #define IDC_SU_INSTALL_NOTE 1211
 #define IDC_SU_ADDR_LABEL 1212
+#define IDC_SU_HOST      1213
+#define IDD_HOST_SETUP   107
 #define IDD_CONNS        104
 #define IDC_CN_SEARCH    1300
 #define IDC_CN_LIST      1301
@@ -133,15 +135,36 @@ BEGIN
     EDITTEXT        IDC_SU_ADDR, 10, 53, 222, 14, ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP | WS_GROUP
     PUSHBUTTON      "&Test", IDC_SU_TEST, 238, 53, 52, 14, WS_TABSTOP
     LTEXT           "", IDC_SU_TEST_RESULT, 10, 70, 280, 26
-    AUTOCHECKBOX    "&Let the Mac connect to this PC", IDC_SU_ACCEPT, 10, 100, 170, 12, WS_TABSTOP | WS_GROUP
+    AUTOCHECKBOX    "&Let the Mac send its screen to this PC", IDC_SU_ACCEPT, 10, 100, 170, 12, WS_TABSTOP | WS_GROUP
     PUSHBUTTON      "&Allow in Windows Firewall", IDC_SU_FIREWALL, 182, 99, 108, 14, WS_TABSTOP
     LTEXT           "", IDC_SU_FW_STATUS, 22, 116, 268, 26
     LTEXT           "", IDC_SU_THIS_PC, 22, 144, 268, 26
     AUTOCHECKBOX    "&Start Glide when I sign in (opens without connecting)", IDC_SU_AUTOSTART, 10, 176, 280, 12, WS_TABSTOP | WS_GROUP
     AUTOCHECKBOX    "&Install Glide Viewer on this PC", IDC_SU_INSTALL, 10, 192, 280, 12, WS_TABSTOP
     LTEXT           "", IDC_SU_INSTALL_NOTE, 22, 205, 268, 18
+    PUSHBUTTON      "Set up control of this &PC...", IDC_SU_HOST, 10, 228, 136, 14, WS_TABSTOP
     DEFPUSHBUTTON   "&Connect", IDOK, 184, 228, 52, 14, WS_TABSTOP | WS_GROUP
     PUSHBUTTON      "Cancel", IDCANCEL, 240, 228, 50, 14, WS_TABSTOP
+END
+
+// Control this PC from a Mac (win/setup/host.rs).
+IDD_HOST_SETUP DIALOGEX 0, 0, 320, 242
+STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | DS_SETFOREGROUND | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "Glide Host - Control this PC from a Mac"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+    GROUPBOX        "This PC", -1, 10, 6, 300, 66
+    LTEXT           "", 1701, 20, 18, 280, 27, SS_NOPREFIX
+    AUTOCHECKBOX    "Start Glide Host when I &sign in", 1702, 19, 50, 280, 13, WS_TABSTOP
+    GROUPBOX        "Windows Firewall", -1, 10, 78, 300, 66
+    LTEXT           "", 1703, 20, 90, 280, 29, SS_NOPREFIX
+    PUSHBUTTON      "&Check again", 1704, 133, 122, 70, 15, WS_TABSTOP
+    PUSHBUTTON      "&Repair firewall...", 1705, 208, 122, 92, 15, WS_TABSTOP | WS_DISABLED
+    GROUPBOX        "Pair a Mac", -1, 10, 150, 300, 62
+    LTEXT           "", 1706, 20, 162, 280, 25, SS_NOPREFIX
+    PUSHBUTTON      "&Pair New Mac...", 1707, 208, 190, 92, 15, WS_TABSTOP
+    DEFPUSHBUTTON   "Close", IDCANCEL, 244, 219, 66, 15, WS_TABSTOP
 END
 
 // Connections (win/connections.rs): search, the saved Macs (report list view, grouped at runtime
@@ -189,7 +212,7 @@ BEGIN
     LTEXT           "", IDC_CE_TEST_RESULT, 10, 66, 260, 18, SS_NOPREFIX
     LTEXT           "&Group (optional):", -1, 10, 87, 120, 10
     COMBOBOX        IDC_CE_GROUP, 10, 98, 260, 90, CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP | WS_GROUP
-    AUTOCHECKBOX    "&Let the Mac connect to this PC", IDC_CE_ACCEPT, 10, 119, 260, 12, WS_TABSTOP | WS_GROUP
+    AUTOCHECKBOX    "&Let the Mac send its screen to this PC", IDC_CE_ACCEPT, 10, 119, 260, 12, WS_TABSTOP | WS_GROUP
     AUTOCHECKBOX    "&Favorite (listed first)", IDC_CE_FAVORITE, 10, 134, 260, 12, WS_TABSTOP | WS_GROUP
     LTEXT           "", IDC_CE_ERROR, 10, 151, 260, 18, SS_NOPREFIX
     DEFPUSHBUTTON   "&Save", IDOK, 162, 174, 52, 14, WS_TABSTOP | WS_GROUP

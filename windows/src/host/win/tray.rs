@@ -20,6 +20,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// What the menu does; called on the tray thread.
 pub struct TrayActions {
+    pub port: u16,
+    pub local_address: String,
+    pub lan_allowed: Box<dyn Fn() -> bool + Send>,
+    pub listening: Box<dyn Fn() -> bool + Send>,
+    pub show_setup: bool,
+    pub custom_start: bool,
     /// Opens the pairing window.
     pub pair: Box<dyn Fn() + Send>,
     /// Closes it ("Stop Pairing"); a pairing in progress stops too.
@@ -47,6 +53,7 @@ pub struct TrayActions {
 const WM_TRAY: u32 = WM_APP + 1;
 /// Posted by `refresh`: recompute the tooltip.
 const WM_REFRESH: u32 = WM_APP + 2;
+const ID_SETUP: usize = 6;
 const ID_PAIR: usize = 1;
 const ID_CONFIG: usize = 2;
 const ID_QUIT: usize = 3;
@@ -146,6 +153,10 @@ pub fn start(actions: TrayActions) {
         };
         let size = GetSystemMetrics(SM_CXSMICON);
         let icon = crate::win::prompt::app_icon(size).or_else(|| LoadIconW(None, IDI_APPLICATION).ok()).unwrap_or_default();
+        let show_setup = actions.show_setup;
+        if !show_setup && (actions.lan_allowed)() && (actions.listening)() {
+            crate::win::setup::host::check_at_startup(actions.port);
+        }
         STATE.with(|s| *s.borrow_mut() = Some(State { actions: Rc::new(actions), keys: Vec::new(), icon, tip: DEFAULT_TIP.into() }));
         let d = icon_data(hwnd, icon);
         if Shell_NotifyIconW(NIM_ADD, &d).as_bool() {
@@ -156,6 +167,9 @@ pub fn start(actions: TrayActions) {
         TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         // A managed session may have started before the tray existed.
         update_tip(hwnd);
+        if show_setup {
+            let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(ID_SETUP), LPARAM(0));
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
@@ -191,7 +205,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             };
             match id {
                 ID_END_SESSION => (actions.end_session)(),
-                ID_PAIR => (actions.pair)(),
+                ID_SETUP => crate::win::setup::host::show_setup(hwnd, actions),
+                ID_PAIR => {
+                    (actions.pair)();
+                    crate::win::setup::host::show_setup(hwnd, actions);
+                }
                 ID_STOP_PAIRING => (actions.stop_pairing)(),
                 ID_CONFIG => {
                     let p = wide(&format!("\"{}\"", actions.config_path.display()));
@@ -299,6 +317,8 @@ unsafe fn show_menu(hwnd: HWND) {
             add(m, 0, &format!("Tailscale: {}", ts.replace('&', "&&")), MF_GRAYED);
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         }
+        let needs_setup = (st.actions.lan_allowed)() && crate::win::setup::host::firewall_attention();
+        add(m, ID_SETUP, if needs_setup { "Set up Glide Host… (check firewall)" } else { "Set up Glide Host…" }, MF_ENABLED);
         if !(st.actions.pairing_allowed)() {
             add(m, ID_PAIR, "Pair New Mac… (turned off by your organization)", MF_GRAYED);
         } else {
@@ -340,4 +360,12 @@ unsafe fn show_menu(hwnd: HWND) {
     let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(m);
     redo_pending_refresh(hwnd);
+}
+
+/// The viewer can bring an existing host to the foreground without starting a second listener.
+pub fn request_setup() -> bool {
+    unsafe {
+        let Ok(h) = FindWindowW(w!("GlideHostTray"), w!("Glide Host")) else { return false };
+        PostMessageW(Some(h), WM_COMMAND, WPARAM(ID_SETUP), LPARAM(0)).is_ok()
+    }
 }

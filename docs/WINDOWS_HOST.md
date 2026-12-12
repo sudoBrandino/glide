@@ -10,6 +10,32 @@ a Mac host and a Windows viewer in mind, but nothing on the wire depends on the 
 programs implement the other side of each role: the Windows host is a Noise **responder** like the
 Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 
+## Set up both directions
+
+1. On Windows, open **Glide Viewer → Set up control of this PC…** in the notification
+   area. If Glide Host is already running, you can use **Glide Host → Set up Glide Host…**.
+   Check the listening address and port. Select **Start Glide Host when I sign in** if
+   you want the PC to be available after login.
+2. Setup checks Windows Firewall automatically. If offered, choose **Repair firewall…**
+   and review the program and port before approving the Windows administrator prompt.
+   **Check again** refreshes the result. The host continues running as your usual user.
+3. On the Mac, choose **Control a Windows PC…** in the Glide Host menu. Select the PC
+   in Connections, either saved or discovered on Tailscale. **Test Connection** tries
+   its TCP port without starting a session. A reply only establishes TCP reachability.
+4. For a new pairing, choose **Pair New Mac…** on the PC, then **Connect** on the Mac
+   within two minutes. Confirm only if both screens show the same six digits.
+
+The Windows host checks enabled inbound rules for its own executable and port.
+Repair can disable a local TCP block created by the Windows Firewall prompt and add
+a missing allow rule for that TCP port on Private and Domain networks. Public rules,
+UDP, custom blocks and organization policy are left alone. Review those separately
+if a connection still fails. For managed installations, ask the administrator about
+firewall and sign-in changes. The sign-in option manages the current user's standard
+Glide Host Startup shortcut and leaves custom shortcuts alone.
+
+These settings are separate from the Windows viewer's connection to the Mac on TCP 7420.
+Each direction has its own pairing.
+
 ## Status
 
 First cut. It is built and unit-tested in CI. It has not yet had a live session on real hardware.

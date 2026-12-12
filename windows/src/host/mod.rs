@@ -17,6 +17,7 @@
 
 pub mod auth;
 pub mod input;
+pub mod setup;
 pub mod stream;
 pub mod trust;
 pub mod video;

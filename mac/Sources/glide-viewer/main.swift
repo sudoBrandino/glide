@@ -154,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func connectionList() -> ConnectionListController {
         if let list { return list }
         let l = ConnectionListController()
+        l.preferTailscale = { [weak self] config in self?.usesTailscale(config) ?? false }
         l.onConnect = { [weak self] c in
             guard let self, let t = c.target else { return }
             self.list?.window.orderOut(nil)
