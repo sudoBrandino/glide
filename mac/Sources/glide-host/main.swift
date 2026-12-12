@@ -316,9 +316,10 @@ if let v = takeValue("--set-connect") {
 if let v = takeValue("--allow-control") {  // Settings → This Computer, for scripts, install.sh and the .pkg
     guard ["on", "off", "status"].contains(v) else { usage() }
     // The running app changes it (and starts or stops hosting); else host.json, applied at launch.
-    if let reply = Instance.send(v == "status" ? "allow-control" : "allow-control \(v)") {
+    // A host from before 0.8 answers "error unknown …": then save it, as when nothing runs.
+    if let reply = Instance.send(v == "status" ? "allow-control" : "allow-control \(v)"), !reply.hasPrefix("error unknown") {
         if reply.hasPrefix("error ") { print(reply); exit(1) }
-        if !reply.hasPrefix("error unknown") { print(reply.replacingOccurrences(of: "ok ", with: "")); exit(0) }
+        print(reply.replacingOccurrences(of: "ok ", with: "")); exit(0)
     }
     if v == "status" {
         let saved = ((try? ConfigFile.read(HostConfig.self, from: HostConfig.url)) ?? nil)?.allowControl

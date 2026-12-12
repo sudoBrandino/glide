@@ -58,7 +58,7 @@ uninstall_cask() {
 }
 
 main() {
-  local purge=0 keep_viewer=0 a=""
+  local purge=0 keep_viewer=0 failed=0 a=""
   for a in "$@"; do
     case "$a" in
       --purge) purge=1 ;;
@@ -84,9 +84,6 @@ main() {
       [[ -x "$APPS_DIR/$app/Contents/MacOS/glide-host" ]] || continue
       launchctl asuser "$uid" sudo -u "$user" "$APPS_DIR/$app/Contents/MacOS/glide-host" \
         --login-item off >/dev/null 2>&1 && say "turned off the login item for $user"
-      # --keep-viewer: Glide stays for controlling other computers; this Mac isn't controlled.
-      [[ $keep_viewer == 1 && "$app" == Glide.app ]] && launchctl asuser "$uid" sudo -u "$user" \
-        "$APPS_DIR/$app/Contents/MacOS/glide-host" --allow-control off >/dev/null 2>&1
     done
     for l in $LABELS; do launchctl bootout "gui/$uid/$l" 2>/dev/null && say "stopped $l for $user"; done
   done
@@ -99,6 +96,21 @@ main() {
       [[ -e "$f" || -L "$f" ]] || continue
       rm_as "$user" "$f" && say "removed $f"
     done
+    # --keep-viewer: Glide stays for controlling other computers, so "Allow this computer to be
+    # controlled" must be off for every user, logged in or not; else a saved "on" (the system
+    # agent saved it) turns hosting and the login item back on when they next open Glide. The
+    # agents are gone by now, so nothing locks the switch: a running Glide takes it over its
+    # control socket, otherwise it is saved in that user's host.json (as the user, never root).
+    if [[ $keep_viewer == 1 && -x "$APPS_DIR/Glide.app/Contents/MacOS/glide-host" \
+          && -d "$home/Library/Application Support/Glide" ]]; then
+      if sudo -n -H -u "$user" env HOME="$home" "$APPS_DIR/Glide.app/Contents/MacOS/glide-host" \
+           --allow-control off </dev/null >/dev/null 2>&1; then
+        say "turned off \"Allow this computer to be controlled\" for $user"
+      else
+        say "could not turn off \"Allow this computer to be controlled\" for $user: run Glide as $user and turn it off in Settings → This Computer"
+        failed=1
+      fi
+    fi
     if [[ $purge == 1 ]]; then
       if rm_as "$user" "$home/Library/Application Support/Glide" "$home/Library/Logs/glide-host.log"; then
         say "removed $user's Glide settings, keys, pairings and log"
@@ -131,6 +143,7 @@ main() {
     done
     say "reset the Screen Recording and Accessibility grants"
   fi
+  if [[ $failed == 1 ]]; then say "done, with the problems above"; exit 1; fi
   say "done"
 }
 
