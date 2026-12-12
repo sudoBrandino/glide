@@ -183,15 +183,14 @@ final class ManagedViewer: @unchecked Sendable {
     var audit: AuditReporter? { isEnrolled ? device?.audit : nil }
     var client: CloudClient? { device?.client }
 
-    /// Quitting: ends the running managed session at the cloud (the person at this Mac ended it)
+    /// Quitting: ends the running managed sessions at the cloud (the person at this Mac ended them)
     /// and sends queued audit events, waiting at most `timeout` in all.
-    func prepareToExit(active: CloudConnector?, timeout: TimeInterval = 2) {
+    func prepareToExit(active: [CloudConnector], timeout: TimeInterval = 2) {
         let deadline = DispatchTime.now() + timeout
-        if let a = active, a.sessionId != nil {
-            let sem = DispatchSemaphore(value: 0)
-            a.close(byUser: true) { sem.signal() }
-            _ = sem.wait(timeout: deadline)
-        }
+        let open = active.filter { $0.sessionId != nil }
+        let sem = DispatchSemaphore(value: 0)
+        for a in open { a.close(byUser: true) { sem.signal() } }
+        for _ in open { _ = sem.wait(timeout: deadline) }
         let left = max(0.2, Double(deadline.uptimeNanoseconds &- min(deadline.uptimeNanoseconds, DispatchTime.now().uptimeNanoseconds)) / 1e9)
         if let a = audit, !a.drain(timeout: left) { print("cloud: quitting with \(a.queuedCount) audit event(s) not sent") }
     }

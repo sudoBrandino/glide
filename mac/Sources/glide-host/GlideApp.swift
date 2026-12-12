@@ -1,0 +1,568 @@
+import AppKit
+import CryptoKit
+import Foundation
+import GlideCore
+
+/// Glide.app (docs/design/ONE_APP.md): one process, one Dock icon, at most one menu-bar icon.
+///
+/// - The main window is the computer list (ConnectionListController). Double-click connects.
+/// - Each viewer session is its own window in this process; several can run at once.
+/// - Settings → This Computer holds "Allow this computer to be controlled" (Hosting.swift): the
+///   host runs in this process while it is on, with the menu-bar icon.
+/// - Dock icon while any window is open; menu bar only when the switch is on and every window is
+///   closed; not running at all when the switch is off and nothing is open (AppPresence).
+final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+    static private(set) weak var shared: GlideAppDelegate?
+
+    /// `glide-viewer` options for this run (a target connects at launch; flags apply to every session).
+    private var options: ViewerOptions
+    let launchMode: AppLaunch.Mode
+    /// Started by launchd after taking over from a copy that had windows open: show the main window.
+    private let showWindowAtLaunch: Bool
+    private var viewerIdentity: Curve25519.KeyAgreement.PrivateKey?
+    private var list: ConnectionListController?
+    private var sessions = SessionList<ViewerSession>()
+    private var signIn: SignInController?
+    /// Quit Glide was confirmed while hosting is on: also stop launchd from starting it again
+    /// until the next login.
+    private var quitUntilLogin = false
+    private var launched = false
+
+    init(options: ViewerOptions, launchMode: AppLaunch.Mode, showWindowAtLaunch: Bool) {
+        self.options = options
+        self.launchMode = launchMode
+        self.showWindowAtLaunch = showWindowAtLaunch
+        super.init()
+        GlideAppDelegate.shared = self
+    }
+
+    // MARK: Launch
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMenu()
+        let identity = ViewerCLI.loadIdentity()
+        viewerIdentity = identity
+        log("viewer: this Mac's viewer key is \(GlideHandshake.fingerprint(identity.publicKey.rawRepresentation))")
+        // Managed mode (docs/ENTERPRISE.md): enrollment and sign-in from the managed settings.
+        ManagedViewer.shared.prepare(identity: identity)
+        let hosting = Hosting.shared
+        hosting.actions = .init(
+            openApp: { [weak self] in self?.showList() },
+            showSettings: { [weak self] tab in self?.showSettings(tab: tab) },
+            showSetup: { [weak self] in self?.showSetup() },
+            changed: { [weak self] in self?.hostingChanged() },
+            quit: { [weak self] in self?.quitGlide(nil) })
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] _ in
+            // After the window is gone.
+            DispatchQueue.main.async { self?.updatePresence() }
+        }
+        if let t = options.target {
+            connect(cliTarget: t)
+        } else if launchMode == .window || showWindowAtLaunch {
+            showList()
+        }
+        if hosting.isOn {
+            // Each ad-hoc-signed build needs new grants; without them hosting is useless.
+            if Hosting.permissionsMissing { showSettings(tab: .thisComputer) }
+            // The switch is on: Glide starts at login. After an update the login item may be
+            // registered but refused by launchd, or point at the app's old name (Instance.swift).
+            if Instance.launchdLabel == nil {
+                DispatchQueue.main.async {
+                    Instance.retargetStaleScriptAgent()
+                    Instance.reviveLoginItemIfNeeded()
+                    if let p = hosting.ensureLoginItem() { log("login item: \(p)") }
+                }
+            }
+        }
+        launched = true
+        updatePresence()
+    }
+
+    /// Hosting turned on or off.
+    private func hostingChanged() {
+        list?.refreshFooter()
+        updatePresence()
+    }
+
+    // MARK: Presence (Dock icon / menu bar / not running)
+
+    /// Windows that keep Glide in the Dock: the computer list, sessions, Settings, setup, sign-in.
+    private var openWindowCount: Int {
+        let shown = { (w: NSWindow?) -> Bool in guard let w else { return false }; return w.isVisible || w.isMiniaturized }
+        var n = sessions.count
+        for w in [list?.window, SettingsWindowController.shared?.window, SetupWindowController.shared?.window, signIn?.window] where shown(w) { n += 1 }
+        return n
+    }
+
+    func updatePresence() {
+        guard launched else { return }
+        // For `handoff` (Instance.handle, on the control socket's thread).
+        Instance.windowsOpen.set(openWindowCount > 0)
+        Instance.viewerSessionsOpen.set(!sessions.isEmpty)
+        let decision = AppPresence.decide(hostingOn: Hosting.shared.isOn, openWindows: openWindowCount,
+                                          busy: Instance.installing.isSet || PairingController.shared.pendingCode != nil)
+        switch decision {
+        case .regular:
+            if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        case .accessory:
+            if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
+        case .quit:
+            log("app: no window open and this computer isn't controlled; quitting")
+            NSApp.terminate(nil)
+        }
+    }
+
+    /// A window opened (Settings, setup): Dock icon and focus.
+    func windowOpened() {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: The computer list
+
+    private func connectionList() -> ConnectionListController {
+        if let list { return list }
+        let l = ConnectionListController()
+        l.preferTailscale = { [weak self] config in self?.usesTailscale(config) ?? false }
+        l.onConnect = { [weak self] c in
+            guard let self, let t = c.target else { return }
+            let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
+            self.open(target: t, connectionID: c.id, label: c.name.isEmpty ? t.display : c.name, config: cfg)
+        }
+        l.onConnectTailscale = { [weak self] peer, status in
+            guard let self, let t = peer.hostTarget(magicDNSEnabled: status.magicDNSEnabled) else { return }
+            let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
+            let savedID = cfg.connectionIndex(id: nil, target: t).map { cfg.connections[$0].id }
+            self.open(target: t, connectionID: savedID, label: peer.displayName, config: cfg, forceTailscale: true)
+        }
+        l.onConnectCloud = { [weak self] host, viewOnly in self?.openCloud(host, viewOnly: viewOnly) }
+        l.onSignIn = { [weak self] in self?.showSignIn(nil) }
+        l.thisComputer = { Self.footer() }
+        l.onThisComputer = { [weak self] in self?.showSettings(tab: .thisComputer) }
+        list = l
+        return l
+    }
+
+    /// "This computer: …" at the bottom of the computer list.
+    static func footer() -> (text: String, button: String) {
+        let h = Hosting.shared
+        guard h.isOn else { return ("This computer: not shared.", "Turn On…") }
+        let s = HostStatus.shared.snapshot
+        if let v = s.viewer { return ("This computer: \(v.cloudUser?.label ?? v.name) is connected.", "Settings…") }
+        if Hosting.permissionsMissing { return ("This computer: can be controlled, but a permission is missing.", "Fix…") }
+        if let e = s.serverError { return ("This computer: \(e)", "Settings…") }
+        let n = s.pairedViewers.count
+        return ("This computer: ready. \(n == 0 ? "No device is paired yet." : "\(n) paired device\(n == 1 ? "" : "s") can connect.")", "Settings…")
+    }
+
+    private func showList() {
+        connectionList().show()
+        windowOpened()
+    }
+
+    // MARK: Sessions
+
+    /// `glide-viewer NAME|HOST[:PORT]` (at launch, or handed over by a second launch).
+    private func connect(cliTarget t: String) {
+        let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
+        guard let r = cfg.resolve(t) else {
+            log("viewer: not a saved connection or HOST[:PORT]: \(t)")
+            showList()
+            return
+        }
+        if let why = ManagedViewer.shared.lanBlockedReason {
+            log("viewer: LAN connections are \(why); not connecting to \(t)")
+            showList()
+            return
+        }
+        let name = cfg.connections.first { $0.id == r.connectionID }?.name
+        let open = { self.open(target: r.target, connectionID: r.connectionID, label: (name?.isEmpty == false ? name : nil) ?? r.target.display,
+                               config: cfg, forcePair: self.options.pair) }
+        // The first Tailscale probe runs off the main thread; the session dials once it's in.
+        if usesTailscale(cfg) { TailscaleCache.shared.refresh { _ in open() } } else { open() }
+    }
+
+    /// A second launch (`glide-viewer HOST`, or opening the app again) handed this to us.
+    func handOver(_ o: ViewerOptions) {
+        options.noRemap = options.noRemap || o.noRemap
+        options.fullscreen = o.fullscreen
+        options.tailscale = o.tailscale
+        options.noTailscale = o.noTailscale
+        options.pair = o.pair
+        if let t = o.target { connect(cliTarget: t) } else { showList() }
+    }
+
+    /// Tailscale-first dialing for this run: `--tailscale`, else the setting; `--no-tailscale` wins.
+    private func usesTailscale(_ cfg: ViewerConfig) -> Bool {
+        (options.tailscale || cfg.preferTailscale) && !options.noTailscale
+    }
+
+    private func open(target: ViewerTarget, connectionID: String?, label: String, config: ViewerConfig, forceTailscale: Bool = false, forcePair: Bool = false) {
+        let key = SessionList<ViewerSession>.key(connectionID: connectionID, pinKey: target.pinKey)
+        if let running = sessions.session(for: key) {
+            // One session per computer: bring its window forward instead of connecting twice.
+            running.window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        guard let identity = viewerIdentity else { return }
+        // Recomputed for every attempt from the latest snapshot (TailscaleCache), which the
+        // session refreshes in the background between attempts.
+        let preferTS = forceTailscale || usesTailscale(config)
+        let candidates: (() -> [ViewerTarget])? = preferTS ? {
+            TailscaleCache.shared.refresh()
+            return Tailscale.resolveDial(target: target, status: TailscaleCache.shared.current).candidates
+        } : nil
+        let s = ViewerSession(target: target, dialCandidates: candidates, connectionID: connectionID, label: label, identity: identity,
+                              remap: config.remapModifiers && !options.noRemap, forcePair: forcePair,
+                              fullscreen: options.fullscreen || config.startFullScreen)
+        start(s, key: key)
+    }
+
+    /// A managed session with one of the organization's hosts (ENTERPRISE.md §5.3).
+    private func openCloud(_ host: CloudHost, viewOnly: Bool) {
+        let key = SessionList<ViewerSession>.cloudKey(hostID: host.id)
+        if let running = sessions.session(for: key) {
+            running.window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        guard let identity = viewerIdentity else { return }
+        let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
+        let target = ViewerTarget(host: "relay:" + host.id, port: 0)
+        let s = ViewerSession(target: target, connectionID: nil, label: CloudText.name(host.name, fallback: "the computer"), identity: identity,
+                              remap: cfg.remapModifiers && !options.noRemap, forcePair: false,
+                              fullscreen: options.fullscreen || cfg.startFullScreen, cloud: CloudConnector(host: host, viewOnly: viewOnly))
+        start(s, key: key)
+    }
+
+    private func start(_ s: ViewerSession, key: String) {
+        s.onEnd = { [weak self, weak s] in
+            guard let self, let s, self.sessions.remove(s) else { return }
+            // The last session window closed: back to the computer list, as before (and so the
+            // app doesn't quit under the person who just disconnected).
+            if self.sessions.isEmpty, self.list?.window.isVisible != true { self.showList() }
+            self.list?.reload()
+            self.updatePresence()
+        }
+        s.sessionMenu = { [weak self] in self?.makeSessionMenu() }
+        sessions.add(s, key: key)
+        windowOpened()
+        s.start()
+    }
+
+    /// The session the menu commands act on: the key window's, else the main window's.
+    private var session: ViewerSession? {
+        sessions.active(isKey: { $0.window.isKeyWindow }, isMain: { $0.window.isMainWindow })
+    }
+
+    /// Settings changed the modifier mapping: every running session follows.
+    func viewerSettingsChanged(_ cfg: ViewerConfig) {
+        for s in sessions.sessions { s.setRemap(cfg.remapModifiers && !options.noRemap) }
+    }
+
+    // MARK: Windows
+
+    func showSettings(tab: SettingsModel.Tab? = nil) {
+        let ctl = SettingsWindowController.shared ?? SettingsWindowController(model: SettingsModel(actions: Self.settingsActions()))
+        SettingsWindowController.shared = ctl
+        ctl.model.viewerFingerprint = viewerIdentity.map { GlideHandshake.fingerprint($0.publicKey.rawRepresentation) }
+        ctl.model.noRemapFlag = options.noRemap
+        ctl.model.fullscreenFlag = options.fullscreen
+        ctl.show(tab: tab)
+    }
+
+    static func settingsActions() -> SettingsModel.Actions {
+        let pairing = PairingController.shared
+        return .init(
+            setDialTarget: { Hosting.shared.server?.setDialTarget($0) },
+            isDialing: { Hosting.shared.server?.isDialing ?? false },
+            openPairing: { pairing.openWindow(source: "settings window") },
+            cancelPairing: { pairing.cancelWindow(source: "settings window") },
+            removeViewer: { Hosting.shared.removeViewer($0, via: "settings window") },
+            sharingChanged: { Hosting.shared.sharingChanged($0) },
+            tailscaleChanged: { Hosting.shared.server?.updateTailscale($0) },
+            showSetup: { GlideAppDelegate.shared?.showSetup() },
+            viewerChanged: { GlideAppDelegate.shared?.viewerSettingsChanged($0) },
+            signIn: { GlideAppDelegate.shared?.showSignIn(nil) })
+    }
+
+    /// The setup checklist (Setup.swift): installing into Applications, the permissions, pairing.
+    func showSetup() {
+        let pairing = PairingController.shared
+        let ctl = SetupWindowController.shared ?? SetupWindowController(model: SetupModel(installer: nil, actions: .init(
+            setDialTarget: { Hosting.shared.server?.setDialTarget($0) },
+            isDialing: { Hosting.shared.server?.isDialing ?? false },
+            openPairing: { pairing.openWindow(source: "setup window") },
+            cancelPairing: { pairing.cancelWindow(source: "setup window") },
+            showSettings: { GlideAppDelegate.shared?.showSettings(tab: .thisComputer) })))
+        SetupWindowController.shared = ctl
+        ctl.show()
+    }
+
+    @objc func showSignIn(_ sender: Any?) {
+        if let s = signIn { s.window.makeKeyAndOrderFront(nil); windowOpened(); return }
+        let s = SignInController()
+        s.onClose = { [weak self] in self?.signIn = nil; self?.updatePresence() }
+        signIn = s
+        windowOpened()
+        s.start()
+    }
+
+    @objc private func signOut(_ sender: Any?) { ManagedViewer.shared.signOut() }
+
+    // MARK: Quit
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { showList() }
+        return true
+    }
+
+    /// Glide → Quit Glide (⌘Q) and the menu-bar menu's Quit. While this computer may be
+    /// controlled, quitting stops that until the next login (or until Glide is opened again);
+    /// the switch itself stays on.
+    @objc func quitGlide(_ sender: Any?) {
+        guard !Instance.installing.isSet else { NSSound.beep(); return }
+        if Hosting.shared.isOn {
+            let a = NSAlert()
+            a.messageText = "Quit Glide?"
+            a.informativeText = "This computer can't be controlled until you open Glide again or log in again. “Allow this computer to be controlled” stays on."
+                + (sessions.isEmpty ? "" : " Your open sessions are disconnected.")
+            a.addButton(withTitle: "Quit")
+            a.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+            quitUntilLogin = true
+        }
+        NSApp.terminate(sender)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Not halfway through installing (Instance.installAndRelaunch): the old copy may be
+        // stopped and the new one not yet in place.
+        if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
+        ManagedViewer.shared.prepareToExit(active: sessions.sessions.compactMap(\.cloud))
+        // Cmd-Q, logout, shutdown: the same steps as every exit (Shutdown.swift); AppKit exits.
+        HostShutdown.prepare(reason: "application quit")
+        if quitUntilLogin { Self.stopLaunchdJob() }
+        // The switch went off while this copy ran as the login item: remove it now (launchd stops
+        // this process with it).
+        Hosting.shared.finishLoginItem()
+        return .terminateNow
+    }
+
+    /// launchd would start Glide again (KeepAlive) after it quits: unload the job until the next
+    /// login. When this process is that job, launchd sends it SIGTERM, which exits it the usual way.
+    static func stopLaunchdJob() {
+        let label = Instance.launchdLabel ?? Instance.bundleID
+        guard Instance.launchdLabel != nil || Instance.isLoaded(label) else { return }
+        log("quit: until the next login (launchctl bootout gui/\(getuid())/\(label))")
+        Instance.spawnDetached("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"])
+    }
+
+    // MARK: Instance commands (a second launch, glide-host --allow-control)
+
+    /// The running app's extra control-socket commands (Instance.handle covers the rest).
+    func instanceCommand(_ line: String) -> String? {
+        if line.hasPrefix("open-viewer ") {
+            guard let o = ViewerOptions(command: line) else { return "error bad options" }
+            DispatchQueue.main.async { self.handOver(o) }
+            return "ok"
+        }
+        if line == "allow-control on" || line == "allow-control off" {
+            let on = line.hasSuffix(" on")
+            let sem = DispatchSemaphore(value: 0)
+            var problem: String?
+            DispatchQueue.main.async { problem = Hosting.shared.setAllowed(on, from: "glide-host --allow-control"); sem.signal() }
+            _ = sem.wait(timeout: .now() + 10)
+            return problem.map { "error \($0)" } ?? "ok allow-control \(on ? "on" : "off")"
+        }
+        if line == "allow-control" {
+            return "allow-control \(Hosting.shared.state.on ? "on" : "off")"
+        }
+        return nil
+    }
+
+    /// Viewer sessions run here: a launchd copy must not take over (that would end them).
+    var hasViewerSessions: Bool { !sessions.isEmpty }
+
+    /// Some Glide window is on screen (a launchd copy that takes over shows the main window).
+    var hasOpenWindows: Bool { openWindowCount > 0 }
+
+    // MARK: Menu actions
+
+    @objc private func showConnections(_ sender: Any?) { showList() }
+
+    @objc private func newConnection(_ sender: Any?) {
+        let l = connectionList()
+        showList()
+        l.addClicked(sender)
+    }
+
+    @objc private func disconnect(_ sender: Any?) { session?.close() }
+
+    @objc private func reconnect(_ sender: Any?) { session?.reconnect(sender) }
+
+    @objc private func toggleKeyboard(_ sender: Any?) {
+        guard let s = session else { return }
+        s.setKeyboardReleased(!s.keyboardReleased)
+    }
+
+    @objc private func toggleSessionFullScreen(_ sender: Any?) { session?.toggleFullScreen() }
+
+    @objc private func showSessionMenu(_ sender: Any?) { session?.showSessionMenu() }
+
+    @objc private func showSettingsMenu(_ sender: Any?) { showSettings() }
+
+    @objc private func toggleAllowControl(_ sender: Any?) {
+        if Hosting.shared.isOn { Hosting.shared.confirmTurnOff() } else { showSettings(tab: .thisComputer) }
+    }
+
+    /// ⌃⌥⇧Space: the session's own menu at the pointer (handy in full screen, where the menu bar
+    /// hides).
+    private func makeSessionMenu() -> NSMenu {
+        let m = NSMenu(title: "Glide")
+        m.autoenablesItems = true
+        shortcutItem(m, "Disconnect", #selector(disconnect(_:)), .disconnect)
+        shortcutItem(m, "Reconnect", #selector(reconnect(_:)), .reconnect)
+        m.addItem(.separator())
+        let fs = session?.window.styleMask.contains(.fullScreen) == true
+        shortcutItem(m, fs ? "Exit Full Screen" : "Enter Full Screen", #selector(toggleSessionFullScreen(_:)), .toggleFullScreen)
+        shortcutItem(m, "Release Keyboard", #selector(toggleKeyboard(_:)), .releaseKeyboard)
+        m.addItem(.separator())
+        let c = m.addItem(withTitle: "Computers…", action: #selector(showConnections(_:)), keyEquivalent: "")
+        c.target = self
+        let st = m.addItem(withTitle: "Settings…", action: #selector(showSettingsMenu(_:)), keyEquivalent: "")
+        st.target = self
+        return m
+    }
+
+    /// A menu item whose key equivalent is a session shortcut (⌃⌥⇧+key). In a menu it works while
+    /// keys are not being sent to the PC; while they are, KeyCapture takes the same chord first.
+    @discardableResult
+    private func shortcutItem(_ m: NSMenu, _ title: String, _ action: Selector, _ s: ViewerShortcut) -> NSMenuItem {
+        let i = m.addItem(withTitle: title, action: action, keyEquivalent: s.character)
+        i.keyEquivalentModifierMask = [.control, .option, .shift]
+        i.target = self
+        return i
+    }
+
+    @objc private func showAbout(_ sender: Any?) {
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: "Glide",
+            .applicationVersion: GlideVersion.display,
+            .version: "protocol v\(GlideVersion.protocolVersion)",
+        ])
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(disconnect(_:)), #selector(reconnect(_:)), #selector(showSessionMenu(_:)): return session != nil
+        case #selector(toggleSessionFullScreen(_:)):
+            item.title = session?.window.styleMask.contains(.fullScreen) == true ? "Exit Full Screen" : "Enter Full Screen"
+            return session != nil
+        case #selector(toggleKeyboard(_:)):
+            item.title = session?.keyboardReleased == true ? "Capture Keyboard" : "Release Keyboard"
+            return session?.phase == .streaming
+        case #selector(toggleAllowControl(_:)):
+            item.state = Hosting.shared.isOn ? .on : .off
+            return !Hosting.shared.state.locked
+        case #selector(showSignIn(_:)):
+            item.isHidden = !ManagedViewer.shared.isManaged || ManagedViewer.shared.isSignedIn
+            return ManagedViewer.shared.isEnrolled
+        case #selector(signOut(_:)):
+            item.isHidden = !ManagedViewer.shared.isSignedIn
+            return true
+        default: return true
+        }
+    }
+
+    private func buildMenu() {
+        let main = NSMenu()
+        func submenu(_ title: String) -> NSMenu {
+            let item = NSMenuItem()
+            main.addItem(item)
+            let m = NSMenu(title: title)
+            item.submenu = m
+            return m
+        }
+        func add(_ m: NSMenu, _ title: String, _ action: Selector, _ key: String = "", _ mods: NSEvent.ModifierFlags = .command, target: AnyObject? = nil) {
+            let i = m.addItem(withTitle: title, action: action, keyEquivalent: key)
+            i.keyEquivalentModifierMask = mods
+            i.target = target
+        }
+
+        let app = submenu("Glide")
+        add(app, "About Glide", #selector(showAbout(_:)), target: self)
+        app.addItem(.separator())
+        add(app, "Settings…", #selector(showSettingsMenu(_:)), ",", target: self)
+        add(app, "Allow This Computer to Be Controlled", #selector(toggleAllowControl(_:)), target: self)
+        app.addItem(.separator())
+        add(app, "Sign In to Your Organization…", #selector(showSignIn(_:)), target: self)
+        add(app, "Sign Out of Your Organization", #selector(signOut(_:)), target: self)
+        app.addItem(.separator())
+        let services = NSMenu(title: "Services")
+        app.addItem(withTitle: "Services", action: nil, keyEquivalent: "").submenu = services
+        NSApp.servicesMenu = services
+        app.addItem(.separator())
+        add(app, "Hide Glide", #selector(NSApplication.hide(_:)), "h")
+        add(app, "Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option])
+        add(app, "Show All", #selector(NSApplication.unhideAllApplications(_:)))
+        app.addItem(.separator())
+        add(app, "Quit Glide", #selector(quitGlide(_:)), "q", target: self)
+
+        let conn = submenu("Connection")
+        add(conn, "Add Computer…", #selector(newConnection(_:)), "n", target: self)
+        add(conn, "Computers", #selector(showConnections(_:)), "0", target: self)
+        conn.addItem(.separator())
+        // Session shortcuts (⌃⌥⇧+key): never sent to the PC, so they work while streaming too.
+        shortcutItem(conn, "Reconnect", #selector(reconnect(_:)), .reconnect)
+        shortcutItem(conn, "Disconnect", #selector(disconnect(_:)), .disconnect)
+        conn.addItem(.separator())
+        shortcutItem(conn, "Release Keyboard", #selector(toggleKeyboard(_:)), .releaseKeyboard)
+        shortcutItem(conn, "Session Menu", #selector(showSessionMenu(_:)), .openMenu)
+
+        // Text fields (Add / Edit, search, Settings) need these for ⌘C / ⌘V / ⌘A to work.
+        let edit = submenu("Edit")
+        add(edit, "Undo", Selector(("undo:")), "z")
+        add(edit, "Redo", Selector(("redo:")), "z", [.command, .shift])
+        edit.addItem(.separator())
+        add(edit, "Cut", #selector(NSText.cut(_:)), "x")
+        add(edit, "Copy", #selector(NSText.copy(_:)), "c")
+        add(edit, "Paste", #selector(NSText.paste(_:)), "v")
+        add(edit, "Select All", #selector(NSText.selectAll(_:)), "a")
+
+        let view = submenu("View")
+        // NSWindow's own action (nil target): AppKit keeps the title (Enter / Exit) and doesn't
+        // add a second full-screen item.
+        shortcutItem(view, "Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), .toggleFullScreen).target = nil
+
+        let window = submenu("Window")
+        add(window, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")
+        add(window, "Zoom", #selector(NSWindow.performZoom(_:)))
+        add(window, "Close Window", #selector(NSWindow.performClose(_:)), "w")
+        window.addItem(.separator())
+        add(window, "Bring All to Front", #selector(NSApplication.arrangeInFront(_:)))
+        NSApp.windowsMenu = window
+        NSApp.mainMenu = main
+    }
+}
+
+/// The installer role's app delegate: no quitting halfway through an install.
+final class InstallerAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
+        return .terminateNow
+    }
+}
+
+/// GLIDE_HOST_TEST_MODE=1: a protocol-only host with no windows (main.swift).
+final class TestModeAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        HostShutdown.prepare(reason: "application quit")
+        return .terminateNow
+    }
+}

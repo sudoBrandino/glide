@@ -69,6 +69,8 @@ final class HostStatus: @unchecked Sendable {
         var listenPort: UInt16?
         var dialDetail: String?   // e.g. "waiting: connection refused"
         var paused = false
+        /// "Allow this computer to be controlled" is on and the host runs (Hosting.swift).
+        var hostingOn = false
         var serverError: String?
         var viewer: Viewer?
         /// Security v2: pairing window open until this time.

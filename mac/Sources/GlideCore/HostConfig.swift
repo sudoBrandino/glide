@@ -50,7 +50,7 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
     /// Every key (the synthesized Codable uses this enum); ConfigFile keeps any other key as is.
     enum CodingKeys: String, CodingKey, CaseIterable {
         case salt, password, connect, connectAtLaunch, listen, display, clipboard, audio, pairedViewers, files
-        case virtualDisplay, tailscale, setupVersion
+        case virtualDisplay, tailscale, setupVersion, allowControl
     }
     public static var knownKeys: Set<String> { keys(CodingKeys.self) }
 
@@ -82,15 +82,19 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
     public var tailscale: TailscaleSettings?
     /// The version whose setup window was last finished (Setup.swift); nil = never.
     public var setupVersion: String?
+    /// Glide.app's "Allow this computer to be controlled" (docs/design/ONE_APP.md). nil: not decided
+    /// yet; the app derives it once from what was running before (AllowControl.initial) and saves it.
+    public var allowControl: Bool?
 
     public init(salt: String? = nil, password: String? = nil, connect: String? = nil, connectAtLaunch: Bool? = nil,
                 listen: Bool? = nil, display: DisplaySettings? = nil, clipboard: ClipboardSettings? = nil,
                 audio: AudioSettings? = nil, pairedViewers: [PairedViewer]? = nil, files: FileSettings? = nil,
-                virtualDisplay: VirtualDisplayConfig? = nil, tailscale: TailscaleSettings? = nil, setupVersion: String? = nil) {
+                virtualDisplay: VirtualDisplayConfig? = nil, tailscale: TailscaleSettings? = nil, setupVersion: String? = nil,
+                allowControl: Bool? = nil) {
         self.salt = salt; self.password = password; self.connect = connect; self.connectAtLaunch = connectAtLaunch
         self.listen = listen; self.display = display; self.clipboard = clipboard; self.audio = audio
         self.pairedViewers = pairedViewers; self.files = files; self.virtualDisplay = virtualDisplay
-        self.tailscale = tailscale; self.setupVersion = setupVersion
+        self.tailscale = tailscale; self.setupVersion = setupVersion; self.allowControl = allowControl
     }
 
     /// Prefer Tailscale addresses when showing this Mac's addresses and dialing out (default true).
@@ -120,10 +124,10 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
 
     /// "Reset Settings" (Settings window): every preference back to its default. Kept: the paired
     /// viewers (removing them is its own action), the v1 leftovers (a rollback to v1 still works),
-    /// setup having been finished, and the display mode Glide still has to give back to a monitor
+    /// setup having been finished, the "Allow this computer to be controlled" switch, and the display mode Glide still has to give back to a monitor
     /// (`display.restore…`; dropping it could leave a monitor in the viewer's mode).
     public func resettingPreferences() -> HostConfig {
-        var c = HostConfig(salt: salt, password: password, pairedViewers: pairedViewers, setupVersion: setupVersion)
+        var c = HostConfig(salt: salt, password: password, pairedViewers: pairedViewers, setupVersion: setupVersion, allowControl: allowControl)
         if let d = display, d.restore != nil || d.restoreDisplay != nil || d.restoreIdentity != nil || d.restoreFromMirror != nil {
             c.display = DisplaySettings(restore: d.restore, restoreDisplay: d.restoreDisplay, restoreIdentity: d.restoreIdentity,
                                         restoreFromMirror: d.restoreFromMirror, restoreBootSession: d.restoreBootSession)
