@@ -428,6 +428,11 @@ cmd_notes() {
       echo "> \`gh attestation verify <file> --repo sudoBrandino/glide\`."
       echo
     fi
+    # What Glide is, for anyone who lands on the release page first.
+    echo "Glide is an open source remote desktop for controlling a Mac from a Windows PC (and, in"
+    echo "preview, a Windows PC from a Mac). It connects your own computers directly, over the LAN or"
+    echo "Tailscale, end-to-end encrypted: see the [README](https://github.com/sudoBrandino/glide#readme)."
+    echo
     echo "$body"
     echo
     echo "## Downloads"
@@ -495,6 +500,11 @@ cmd_notes() {
       echo "the Mac app is not notarized, so macOS blocks it until you clear the quarantine flag, and"
       echo "the host needs the Screen Recording and Accessibility permissions."
     fi
+    echo
+    echo "## Code signing policy"
+    echo
+    echo "How these files are built and signed, and who approves them: [code signing policy]($blob/docs/CODE_SIGNING.md)."
+    echo "What Glide sends over the network: [privacy policy]($blob/docs/PRIVACY.md)."
   } > "$notes"
   echo "wrote $notes"
 }

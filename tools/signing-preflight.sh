@@ -5,7 +5,8 @@
 # platforms: a missing Azure group stops the mac job before it notarizes, and the other way round.
 #
 # Input (environment), set by the workflow from `secrets.*` presence (never the values):
-#   HAS_DEVELOPER_ID, HAS_INSTALLER_ID, HAS_NOTARY_KEY, HAS_SELF_SIGN, HAS_AZURE_SIGNING  true|false
+#   HAS_DEVELOPER_ID, HAS_INSTALLER_ID, HAS_NOTARY_KEY, HAS_SELF_SIGN, HAS_AZURE_SIGNING,
+#   HAS_SIGNPATH_SIGNING  true|false (Windows needs Azure or SignPath; SignPath wins if both)
 #   GLIDE_ALLOW_UNSIGNED   repository variable: "", mac, windows or mac,windows (docs/RELEASING.md)
 #   GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY   from Actions
 # Output: mac=… and windows=… in $GITHUB_OUTPUT: production, override or dry-run.
@@ -30,6 +31,7 @@ done
 
 docs="see docs/RELEASING.md#secrets (secrets belong in the 'release' environment)"
 azure="AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE"
+signpath="SIGNPATH_API_TOKEN, and the variables SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG"
 fail=0
 missing=()
 [[ "${HAS_DEVELOPER_ID:-}" == true ]] || missing+=("Developer ID Application (MACOS_CERT_P12, MACOS_CERT_PASSWORD)")
@@ -53,14 +55,15 @@ else
   fail=1
 fi
 
-if [[ "${HAS_AZURE_SIGNING:-}" == true ]]; then
+if [[ "${HAS_SIGNPATH_SIGNING:-}" == true || "${HAS_AZURE_SIGNING:-}" == true ]]; then
   windows=production
-  [[ $allow_windows == false ]] || echo "::warning::GLIDE_ALLOW_UNSIGNED includes windows but every Azure secret is set: signing normally. Remove windows from the variable."
+  [[ "${HAS_SIGNPATH_SIGNING:-}" == true ]] && echo "Windows: signing with SignPath." || echo "Windows: signing with Azure Artifact Signing."
+  [[ $allow_windows == false ]] || echo "::warning::GLIDE_ALLOW_UNSIGNED includes windows but Windows signing is configured: signing normally. Remove windows from the variable."
 elif [[ $allow_windows == true ]]; then
   windows=override
-  echo "::warning::UNSIGNED RELEASE (GLIDE_ALLOW_UNSIGNED=windows): missing Azure Artifact Signing ($azure). Windows exes and MSI will be unsigned."
+  echo "::warning::UNSIGNED RELEASE (GLIDE_ALLOW_UNSIGNED=windows): no Windows signing configured (SignPath: $signpath; or Azure Artifact Signing: $azure). Windows exes and MSI will be unsigned."
 else
-  echo "::error::Tag releases require the Azure Artifact Signing secrets ($azure); $docs"
+  echo "::error::Tag releases require Windows signing: SignPath ($signpath) or Azure Artifact Signing ($azure); $docs"
   fail=1
 fi
 

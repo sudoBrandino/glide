@@ -91,7 +91,7 @@ Environment secrets** (`gh secret set NAME --env release`), not as repository se
 includes `MACOS_SELF_SIGN_P12` and its password; move them from the repository secrets if they are
 still there (a job in the environment sees both, and the environment's copy wins). Only
 `HOMEBREW_TAP_TOKEN` stays a repository secret. For tag releases, all production groups are
-required.
+required (for Windows, Azure or SignPath).
 
 ### macOS: Developer ID signing and notarization
 
@@ -171,6 +171,51 @@ The action (pinned to v2.0.0, commit `c7ab2a8`) signs `glide-client.exe` and `gl
 before they are zipped and packed into the MSI, then the MSI itself; SHA-256 file digest, RFC 3161
 timestamp from `http://timestamp.acs.microsoft.com`. Its dependency cache is turned off, like
 every cache in the release workflow.
+
+### Windows: SignPath (SignPath Foundation certificate)
+
+The alternative to Azure, free for open source projects that SignPath Foundation accepts
+([code signing policy](CODE_SIGNING.md), [terms](https://signpath.org/terms)). The workflow uses
+it instead of Azure when both are set, and does nothing with it until all four values below
+exist.
+
+| Name | Kind | What |
+|---|---|---|
+| `SIGNPATH_API_TOKEN` | secret, in the `release` environment | API token of a SignPath CI user that may submit signing requests to the project |
+| `SIGNPATH_ORGANIZATION_ID` | repository variable | the SignPath organization ID |
+| `SIGNPATH_PROJECT_SLUG` | repository variable | the project's slug in SignPath (e.g. `glide`) |
+| `SIGNPATH_SIGNING_POLICY_SLUG` | repository variable | the signing policy, e.g. `release-signing` |
+| `SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG` | repository variable, optional | artifact configuration for the exes (the project's default if unset) |
+| `SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG` | repository variable, optional | artifact configuration for the MSI |
+
+The `windows` job submits two signing requests with `SignPath/github-action-submit-signing-request`
+(pinned to v2, commit `c92b958`): first the `windows-exes` artifact exactly as `windows-build`
+uploaded it (a zip with `glide-client.exe` and `glide-host.exe`), then the MSI built from the
+signed exes. Each waits up to an hour for an Approver to approve it in SignPath, then replaces the
+unsigned files. The job also gets `actions: read`, which SignPath needs to fetch the artifacts and
+check that they came from this repository's workflow.
+
+Once SignPath Foundation has accepted the project, set up in SignPath:
+
+1. A GitHub **trusted build system** for `sudoBrandino/glide`, linked to the project.
+2. **Artifact configurations** for the two requests: a zip holding `glide-client.exe` and
+   `glide-host.exe`, each Authenticode-signed; and an MSI, Authenticode-signed. Restrict their
+   metadata, as SignPath Foundation requires: product name `Glide` and product version equal
+   to the release's version. Both exes carry these (`windows/build.rs` sets them from the crate
+   version, which tests keep equal to `VERSION`), and the MSI's product name is `Glide`.
+3. A **signing policy** (`release-signing`) with manual approval by the Approvers in
+   [CODE_SIGNING.md](CODE_SIGNING.md), restricted to the trusted build system and to `v*` tags
+   on `main`.
+4. A CI user with a submitter role on that policy; its API token is `SIGNPATH_API_TOKEN`.
+
+Then set the variables and the secret:
+
+```sh
+gh variable set SIGNPATH_ORGANIZATION_ID --body <organization-id>
+gh variable set SIGNPATH_PROJECT_SLUG --body glide
+gh variable set SIGNPATH_SIGNING_POLICY_SLUG --body release-signing
+gh secret set SIGNPATH_API_TOKEN --env release      # paste the token
+```
 
 ## Getting the certificates and keys
 

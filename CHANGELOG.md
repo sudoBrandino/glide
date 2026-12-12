@@ -20,9 +20,15 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - `glide-host.exe --firewall-status` and `glide-client.exe --firewall-status` print what the setup
   window's Windows Firewall check finds, without changing anything.
+- A [privacy policy](docs/PRIVACY.md) (what Glide sends over the network, to whom, and the system
+  changes it makes) and a [code signing policy](docs/CODE_SIGNING.md) (how Windows releases are
+  built, signed and approved). Release notes link both. [INSTALL.md](docs/INSTALL.md#6-uninstall)
+  now covers uninstalling Glide Host on Windows, Glide Viewer.app and leftover firewall rules.
 
 ### Changed
 
+- `glide-host.exe` now describes itself as "Glide remote desktop host" in its file properties
+  (Properties → Details), with its own file name, instead of repeating the viewer's.
 - Checking and repairing Windows Firewall in the setup windows of the viewer and Glide Host no
   longer runs PowerShell. Glide reads the rules itself, and **Repair firewall…** / **Allow in
   Windows Firewall** asks for administrator approval once, for Glide rather than for
