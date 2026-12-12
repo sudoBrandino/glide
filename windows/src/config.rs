@@ -144,6 +144,10 @@ pub struct Config {
     /// Viewer sign-in entry, see `app_migrate`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_at_signin: Option<bool>,
+    /// Reverse connect was reviewed once (`reverse::review`, Glide 0.8.1): absent in a config from
+    /// 0.7 or 0.8.0, which turns it off for computers that had it on by 0.7's default. A config
+    /// made by this version needs no review.
+    pub reverse_connect_reviewed: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -182,6 +186,7 @@ impl Default for Config {
             active_connection: None,
             prefer_tailscale: true,
             open_at_signin: None,
+            reverse_connect_reviewed: true,
             extra: Map::new(),
         }
     }
@@ -276,6 +281,8 @@ pub struct Loaded {
     pub needs_save: bool,
     /// Non-fatal problem (e.g. unparsable file, which was moved aside).
     pub warning: Option<String>,
+    /// Saved computers whose reverse connect `reverse::review` turned off just now.
+    pub reverse_connect_off: Vec<String>,
     needs_backup: bool,
     read_only: bool,
 }
@@ -376,6 +383,13 @@ pub fn parse(text: &str) -> Loaded {
         Some(Value::String(r)) if StreamResolution::from_name(&r).is_some() => c.set_stream_resolution(StreamResolution::from_name(&r).unwrap_or_default()),
         Some(_) => bad.push("stream_resolution"),
     }
+    // Optional (absent = not chosen yet, `app_migrate`).
+    match obj.remove("open_at_signin") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => c.open_at_signin = Some(b),
+        Some(_) => bad.push("open_at_signin"),
+    }
+    let reviewed = obj.remove("reverse_connect_reviewed");
     if c.mode.as_deref().is_some_and(|m| mode_from_str(m).is_none()) {
         c.mode = None;
         bad.push("mode");
@@ -410,6 +424,15 @@ pub fn parse(text: &str) -> Loaded {
     }
     // A `host` from the Set up dialog, a hand edit or an older viewer becomes a saved connection.
     if crate::connections::sync_from_host(&mut c) {
+        out.needs_save = true;
+    }
+    // Once, after `sync_from_host` (a `host` from 0.7 is a saved computer by now).
+    if reviewed != Some(Value::Bool(true)) {
+        if reviewed.as_ref().is_some_and(|v| !v.is_boolean()) {
+            bad.push("reverse_connect_reviewed");
+        }
+        out.reverse_connect_off = crate::reverse::review(&mut c);
+        c.reverse_connect_reviewed = true;
         out.needs_save = true;
     }
     c.version = version.max(u64::from(CONFIG_VERSION)).min(u64::from(u32::MAX)) as u32;
@@ -565,6 +588,12 @@ impl Store {
             }
         };
         let l = parse_file(bytes.as_deref());
+        if !l.reverse_connect_off.is_empty() && !l.read_only {
+            warnings.push(format!(
+                "reverse connect is now off for {}: a Mac that calls this PC no longer opens a window (turn it back on in Edit…)",
+                l.reverse_connect_off.join(", ")
+            ));
+        }
         st.config = l.config;
         st.read_only = l.read_only;
         warnings.extend(l.warning);
@@ -896,6 +925,65 @@ mod tests {
         assert_eq!(again.config, l.config);
     }
 
+    /// A 0.7 viewer's config: two saved computers, reverse connect on by 0.7's default.
+    const V07: &str = r#"{"version":1,"listen_port":7420,"host":"192.168.1.20","accept_incoming":true,
+        "pinned_hosts":{"192.168.1.20:7420":{"key":"0101010101010101010101010101010101010101010101010101010101010101","name":"Studio","paired":"2026-11-01T00:00:00Z"}},
+        "connections":[{"id":"c1","name":"Studio","platform":"mac","address":"192.168.1.20","accept_incoming":true},
+                       {"id":"c2","name":"Waits","platform":"mac","address":"","accept_incoming":true}],
+        "active_connection":"c1"}"#;
+
+    #[test]
+    fn reverse_connect_turned_off_once_from_0_7() {
+        let l = parse(V07);
+        assert!(l.needs_save && l.warning.is_none());
+        assert_eq!(l.reverse_connect_off, vec!["Studio".to_string()]);
+        let c = &l.config;
+        assert!(c.reverse_connect_reviewed && !c.accept_incoming);
+        assert!(!c.connections[0].accept_incoming && !c.connections[0].open_when_called);
+        assert!(c.connections[0].pairing(c).is_some(), "still paired");
+        assert_eq!(resolve_target(None, None, false, c), TargetSpec::Connect("192.168.1.20".into()));
+        assert!(c.connections[1].accept_incoming, "one without an address only waits for its Mac");
+        // Saved, it stays as the user leaves it from now on.
+        let again = parse(&to_json(c));
+        assert!(!again.needs_save && again.reverse_connect_off.is_empty());
+        assert_eq!(&again.config, c);
+        let mut on = c.clone();
+        crate::connections::update(&mut on, "c1", &crate::connections::Draft { accept_incoming: true, open_when_called: true, ..crate::connections::Draft::from_saved(&c.connections[0]) }).unwrap();
+        let l = parse(&to_json(&on));
+        assert!(l.reverse_connect_off.is_empty() && !l.needs_save);
+        assert!(l.config.connections[0].accept_incoming && l.config.connections[0].open_when_called && l.config.accept_incoming);
+    }
+
+    #[test]
+    fn reverse_connect_turned_off_once_from_0_8_0() {
+        // 0.8.0 had already migrated this 0.7 config (open_at_signin decided) and kept reverse
+        // connect on; it has no marker, so 0.8.1 reviews it once too.
+        let mut v: Value = serde_json::from_str(V07).unwrap();
+        v["open_at_signin"] = true.into();
+        let l = parse(&v.to_string());
+        assert_eq!(l.reverse_connect_off, vec!["Studio".to_string()]);
+        assert_eq!(l.config.open_at_signin, Some(true));
+        assert!(!l.config.extra.contains_key("open_at_signin"));
+        let j = to_json(&l.config);
+        assert_eq!(j.matches("\"open_at_signin\"").count(), 1, "{j}");
+        // A marker that isn't a boolean counts as missing.
+        v["reverse_connect_reviewed"] = "yes".into();
+        let l = parse(&v.to_string());
+        assert!(l.warning.as_deref().unwrap().contains("reverse_connect_reviewed"));
+        assert!(l.config.reverse_connect_reviewed && !l.config.connections[0].accept_incoming);
+        v["reverse_connect_reviewed"] = false.into();
+        assert_eq!(parse(&v.to_string()).reverse_connect_off, vec!["Studio".to_string()]);
+    }
+
+    #[test]
+    fn new_config_needs_no_review() {
+        assert!(Config::default().reverse_connect_reviewed);
+        let l = parse("{}");
+        assert!(l.config.reverse_connect_reviewed && l.reverse_connect_off.is_empty());
+        let l = parse(&to_json(&Config::default()));
+        assert!(!l.needs_save, "{:?}", l.warning);
+    }
+
     #[test]
     fn password_removed_even_in_current_version() {
         let mut c = serde_json::to_value(Config::default()).unwrap();
@@ -1101,7 +1189,8 @@ mod tests {
         assert!(!c.needs_setup());
         // new keys round-trip and default sensibly in old files
         let l = parse(r#"{"version":1,"host":"mac"}"#);
-        assert!(l.config.accept_incoming && l.config.portable_exe.is_none());
+        assert!(l.config.portable_exe.is_none());
+        assert!(!l.config.accept_incoming, "an old file's reverse connect is reviewed once (reverse::review)");
         let c = Config { accept_incoming: false, portable_exe: Some("C:\\x\\glide-client.exe".into()), ..Config::default() };
         assert_eq!(parse(&to_json(&c)).config, c);
     }

@@ -39,6 +39,9 @@ pub struct SavedConnection {
     pub address: String,
     /// With an address: also listen, so the Mac can connect to this PC (one-way firewalls).
     pub accept_incoming: bool,
+    /// When its Mac dials this PC (reverse connect), open its window at once instead of asking
+    /// with a notification first (`reverse::Calls`). Off unless the user turns it on.
+    pub open_when_called: bool,
     /// Optional group ("Home", "Office"); the list is grouped by it.
     pub group: Option<String>,
     /// Pinned to the top of its group and of the tray's quick-connect list.
@@ -55,6 +58,7 @@ impl Default for SavedConnection {
             platform: PLATFORM_MAC.into(),
             address: String::new(),
             accept_incoming: true,
+            open_when_called: false,
             group: None,
             favorite: false,
             last_connected: None,
@@ -104,6 +108,7 @@ pub struct Draft {
     pub name: String,
     pub address: String,
     pub accept_incoming: bool,
+    pub open_when_called: bool,
     pub group: String,
     pub favorite: bool,
 }
@@ -114,6 +119,7 @@ impl Draft {
             name: s.name.clone(),
             address: s.address.clone(),
             accept_incoming: s.accept_incoming,
+            open_when_called: s.open_when_called,
             group: s.group.clone().unwrap_or_default(),
             favorite: s.favorite,
         }
@@ -174,6 +180,7 @@ fn apply_draft(s: &mut SavedConnection, d: &Draft) {
     s.name = d.name.clone();
     s.address = d.address.clone();
     s.accept_incoming = d.accept_incoming;
+    s.open_when_called = d.open_when_called;
     s.group = Some(d.group.clone()).filter(|g| !g.is_empty());
     s.favorite = d.favorite;
 }

@@ -902,9 +902,8 @@ pub fn find_or_save_peer(c: &mut Config, name: &str, address: &str) -> Result<St
     let draft = crate::connections::Draft {
         name: unique,
         address: address.trim().to_string(),
-        accept_incoming: false,
         group: "Tailscale".into(),
-        favorite: false,
+        ..crate::connections::Draft::new_default()
     };
     crate::connections::add(c, &draft).map_err(|(_, e)| e)
 }

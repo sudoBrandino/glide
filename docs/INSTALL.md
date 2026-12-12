@@ -301,7 +301,12 @@ Get-ChildItem "$env:LOCALAPPDATA\Glide\*.exe" | Unblock-File
 **Firewall.** Connecting to the Mac needs no inbound rule: Glide dials it. Glide listens on
 TCP 7420 only for a computer with reverse connect on (**Let the Mac send its screen to this PC**
 in Add/Edit, off for computers you add), while Glide runs (its window or its notification-area
-icon): a paired Mac that dials in opens that computer's window. It listens on TCP 7421 only
+icon). A paired Mac that dials in opens nothing by itself: a notification says "*Studio* wants to
+connect", and clicking it opens that computer's window (at most one such notification per computer
+every 5 minutes). **Open automatically when this computer calls**, under it in Add/Edit, opens the
+window without asking. Glide 0.8.1 turns reverse connect off once for saved computers with an
+address, because 0.7 turned it on for every computer by default; turn it back on in Edit… where
+you need it. It listens on TCP 7421 only
 while **Allow this computer to be controlled** is on. This computer's **Windows Firewall** check finds the rules Glide needs, and
 **Repair firewall…** adds them with one administrator prompt: **Glide** (`Glide.exe`, TCP 7421)
 and, while reverse connect is used, **Glide (reverse connect)** (TCP 7420), on Private and Domain
@@ -373,6 +378,8 @@ network allows is enough. Below,
 - Usually it is enough to add the Mac on the PC. If only the Mac can reach the PC (for example a
   Mac on a restricted network segment), turn on reverse connect for it on the PC, give the Mac the
   PC's address, and allow Glide through Windows Firewall (This computer → **Repair firewall…**).
+  When the Mac calls, the PC asks with a notification before it opens anything, unless **Open
+  automatically when this computer calls** is on for that computer.
 - The PC's address is saved in `~/Library/Application Support/Glide/host.json` (`"connect"`). The
   host redials every 2 seconds while disconnected. Menu bar → **Stop Connecting to PC** stops it
   until the next start; to stop for good, clear the address in **Settings → Advanced**.

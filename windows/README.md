@@ -32,7 +32,7 @@ matching role (see *Run*).
 | `src/app_args.rs`, `src/dispatch.rs`, `src/forwarder.rs`, `src/bin/` | `Glide.exe`'s command line and roles (app, `--session`, `--viewer`, `--host-agent`, `--repair-firewall`), what a second launch hands to the running app, and what the forwarders `glide-client.exe` / `glide-host.exe` run. Unit-tested. |
 | `src/ipc.rs`, `src/supervisor.rs`, `src/app_migrate.rs` | The app's per-user pipe messages (JSON, validated), the host agent's restart backoff (1 s doubling to 60 s), and the update from 0.7 (switch state, sign-in entries, shortcuts). Platform independent, unit-tested. |
 | `src/setup.rs` | Setup logic, platform independent: install folder, Mac address check and port test, this PC's address. |
-| `src/reverse.rs` | Reverse connect in the app, platform independent and unit-tested: which saved computers it answers for, when it listens, which computer a Mac dialing in is, and the socket hand-off line. |
+| `src/reverse.rs` | Reverse connect in the app, platform independent and unit-tested: which saved computers it answers for, when it listens, which computer a Mac dialing in is, whether to ask or open (and how often to ask), the one-time review of 0.7's default, and the socket hand-off line. |
 | `src/firewall.rs` | Windows Firewall decisions, platform independent and unit-tested: which rules let the Mac in or block it, which 0.7 rules are left over, and exactly which rules a repair may change. `src/win/firewall.rs` reads and writes the rules through the `INetFwPolicy2` COM API (no PowerShell). |
 | `src/tailscale.rs` | Tailscale detection, peer discovery, Tailscale-first dial resolution, `--tailscale-only` binding, and Connections-window peer rows (zero hard dependency). Unit-tested. |
 | `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (pairing dialog), `settings` (Settings window), `setup` (shortcut and registry helpers), `placement` (monitors), `tray` (a `--viewer` window's tray icon), `glide_app` (the app: single instance, tray, migration, agent supervision, sessions), `reverse` (the app's reverse-connect listener and the socket hand-off to a session), `pipe` (`\\.\pipe\glide-<SID>`: current user only, no remote clients), `session_link` (a session's link to the app), `connections` (the computer list; the app's main window), `this_computer` (Settings → This computer). |
@@ -158,13 +158,24 @@ Glide remembers the Macs it connects to; each session window shows one of them.
 - **Reverse connect** is a per-computer option, **Let the Mac send its screen to this PC** in
   Add/Edit (`accept_incoming`): the Mac can connect to this PC on `listen_port` (7420). While a
   paired computer has it on and Glide runs (window or tray icon), the app listens there; when the
-  Mac dials in, it admits the address (`allowed_peers`, back-off), picks the computer (the only
-  one, else by its address) and hands the socket to a new session process (`--session ID
-  --incoming`, `src/reverse.rs`, `win/reverse.rs`), which checks the Mac's pinned key before it
-  opens a window. While that computer's window is open, the window listens itself (both mode).
-  An unpaired computer pairs from its window (Connect). It is off for computers you add;
-  computers saved before keep their setting. It needs the **Glide (reverse connect)** firewall
-  rule (This computer → Repair firewall…); if the port is taken, a notification says so.
+  Mac dials in, it admits the address (`allowed_peers`, back-off) and picks the computer (the only
+  one, else by its address). **A call opens nothing by itself:** the app checks the Mac's key
+  against the computer's pin and hangs up before this PC's part of the handshake
+  (`net::check_host_key`; the Mac learns nothing about this PC and redials later, backing off), then
+  shows a notification, "*Studio* wants to connect". Clicking it within 30 s opens the computer's
+  window, which connects as Connect does (it dials the Mac, or waits for its next call); a later
+  click opens the Glide window. A computer is asked about at most once every 5 minutes, unless its
+  window was opened since (`reverse::Calls`). A Mac with another key counts against its address
+  and shows nothing. **Open automatically when this computer calls** (Add/Edit, under reverse
+  connect; `open_when_called`, off by default) opens the window without asking instead: the app
+  hands the socket to a new session process (`--session ID --incoming`, `win/reverse.rs`), which
+  checks the Mac's pinned key before it opens a window. While that computer's window is open, the
+  window listens itself (both mode). An unpaired computer pairs from its window (Connect).
+  Reverse connect is off for computers you add. Glide 0.8.1 turns it off once for every saved
+  computer with an address (config `reverse_connect_reviewed`, `reverse::review`): 0.7 had it on
+  by default and its config can't tell that from a choice. A computer without an address only
+  waits for its Mac and keeps it. It needs the **Glide (reverse connect)** firewall rule (This
+  computer → Repair firewall…); if the port is taken, a notification says so.
 - **Search** (Alt+S) matches all words on the same computer, in any order. Try `office 10.0`
   for a group and part of an address. Tailscale peers also match tailnet names, IPs and tags.
   Organization hosts match the organization name and tags. The count includes all visible results.
@@ -178,7 +189,7 @@ Glide remembers the Macs it connects to; each session window shows one of them.
   unknown name exits with code 2 and lists the saved names.
 - `--list-connections` prints them (`*` = active) with address, group and pairing state.
 - Config: `connections` (list of `{ "id", "name", "platform": "mac", "address", "accept_incoming",
-  "group", "favorite", "last_connected" }`) and `active_connection` (an id). The active connection
+  "open_when_called", "group", "favorite", "last_connected" }`) and `active_connection` (an id). The active connection
   is mirrored into `host` / `accept_incoming`, which the connect path and pairing still use; a
   `host` written by install.ps1, by hand or by an older viewer is added to (or updates) the
   list when the config loads. A session started with a host on the command line doesn't change
