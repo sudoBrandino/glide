@@ -202,6 +202,23 @@ public enum ViewerStatusText {
         }
     }
 
+    /// A tailnet presence report is independent of the PC's listener and firewall.
+    public static func setupHint(target: ViewerTarget, status: TailscaleStatus?, paired: Bool, mayPair: Bool) -> String {
+        let peer = status?.findPeer(matching: target.host)
+        if peer?.online == false { return "Offline on Tailscale. Wake the PC and check its Tailscale connection." }
+        if peer == nil && Tailscale.isTailscaleAddress(target.host) && status == nil {
+            return "Tailscale is unavailable on this Mac. Check Tailscale before connecting."
+        }
+        let route = peer == nil ? "" : "Online on Tailscale. "
+        if paired { return route + "Paired. Connect or test TCP port \(target.port)." }
+        if !mayPair { return route + "Your organization has turned off local pairing." }
+        return route + "On the PC choose Glide Host → Pair New Mac, then connect and compare the codes."
+    }
+
+    public static func portHint(_ port: UInt16) -> String {
+        "On the PC open Glide Host → Set up Glide Host. Check the listener and Windows Firewall for TCP \(port)."
+    }
+
     public static func pairingClosed(host: String) -> String {
         "Not paired with \(host) yet, and it isn't accepting pairing. On the PC choose Pair New Mac…; a code will appear here."
     }

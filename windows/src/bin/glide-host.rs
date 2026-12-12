@@ -27,6 +27,7 @@ Lets a Mac running Glide Viewer see and control this PC.
   --tailscale-only  listen only on this PC's Tailscale IP(s) (host.json \"tailscaleOnly\")
   --no-tailscale    disable Tailscale-first status/display preference for this run
   --tailscale-status print local Tailscale status and discovered Mac peers, then exit
+  --setup           show the Windows host setup dialog
   --pair            open the pairing window for 2 minutes at start (also: type `pair`)
   --name NAME       name shown on the Mac (default: the computer name; host.json \"name\")
   --bitrate KBPS    fixed video bitrate (default: automatic, ~30 Mbps at 1440p)
@@ -49,6 +50,7 @@ struct Args {
     tailscale_only: bool,
     no_tailscale: bool,
     tailscale_status: bool,
+    setup: bool,
     pair: bool,
     name: Option<String>,
     bitrate: Option<u32>,
@@ -71,6 +73,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--tailscale-only" => a.tailscale_only = true,
             "--no-tailscale" => a.no_tailscale = true,
             "--tailscale-status" => a.tailscale_status = true,
+            "--setup" => a.setup = true,
             "--pair" => a.pair = true,
             "--name" => a.name = Some(val("--name")?),
             "--bitrate" => a.bitrate = Some(val("--bitrate")?.parse().map_err(|_| "bad --bitrate".to_string())?),
@@ -577,6 +580,8 @@ fn main() -> ExitCode {
         println!("glide-host {} (protocol v{})", env!("CARGO_PKG_VERSION"), glide::protocol::PROTOCOL_VERSION);
         return ExitCode::SUCCESS;
     }
+    #[cfg(windows)]
+    if args.setup && glide::host::win::tray::request_setup() { return ExitCode::SUCCESS; }
     let Some(dir) = config_dir() else {
         eprintln!("glide-host: no configuration folder (%APPDATA% not set; set GLIDE_CONFIG_DIR)");
         return ExitCode::FAILURE;
@@ -859,6 +864,8 @@ fn main() -> ExitCode {
             Err(e) if tailscale_only => lan.note_err(format!("{e}; retrying every minute")),
             Err(e) => {
                 eprintln!("glide-host: {e}");
+                #[cfg(windows)]
+                if args.setup { refusal_box(&e); }
                 return ExitCode::FAILURE;
             }
         }
@@ -895,7 +902,24 @@ fn main() -> ExitCode {
         let (c1, c2, c3, c4, c5, c7, slot2) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone(), slot.clone());
         let (k1, k2, k3, k4) = (cloud.clone(), cloud.clone(), cloud.clone(), cloud.clone());
         let lan_tray = lan.clone();
+        let listener = lan.clone();
+        let policy = ctx.clone();
+        let local_address = if !ctx.lan_allowed() {
+            host_name.clone()
+        } else if tailscale_only {
+            "Tailscale only".to_string()
+        } else if explicit_bind {
+            join_addrs(&lan.listening())
+        } else {
+            glide::setup::local_ipv4_toward(None).map(|ip| ip.to_string()).unwrap_or_else(|| host_name.clone())
+        };
         start(TrayActions {
+            port,
+            local_address,
+            lan_allowed: Box::new(move || policy.lan_allowed()),
+            listening: Box::new(move || !listener.listening().is_empty()),
+            show_setup: args.setup || args.pair,
+            custom_start: std::env::args_os().skip(1).any(|arg| arg != "--setup" && arg != "--pair"),
             pair: Box::new(move || {
                 if c1.open_pairing(PAIRING_WINDOW) {
                     log("pairing window open for 2 minutes (Pair New Mac…): connect from the Mac now");
@@ -903,7 +927,7 @@ fn main() -> ExitCode {
             }),
             stop_pairing: Box::new(move || c7.close_pairing()),
             pairing_allowed: Box::new(move || c5.local_pairing_allowed()),
-            tailscale_address: Box::new(move || lan_tray.tailscale_address()),
+            tailscale_address: Box::new(move || if explicit_bind { None } else { lan_tray.tailscale_address() }),
             cloud_status: Box::new(move || k1.as_ref().map(|c| c.status())),
             cloud_session: Box::new(move || k2.as_ref().and_then(|c| c.active()).map(|a| a.label())),
             end_session: Box::new(move || {
@@ -1010,6 +1034,8 @@ mod tests {
     #[test]
     fn args() {
         assert_eq!(p(&[]).unwrap(), Args::default());
+        let setup = p(&["--setup"]).unwrap();
+        assert!(setup.setup && !setup.pair && !setup.allow_elevated);
         let a = p(&["--port", "7500", "--pair", "--bind", "192.168.1.5", "--bitrate", "20000", "--test-mode"]).unwrap();
         assert_eq!((a.port, a.pair, a.bind.as_deref(), a.bitrate, a.test_mode), (Some(7500), true, Some("192.168.1.5"), Some(20000), true));
         assert_eq!(p(&["--unpair", "MacBook"]).unwrap().unpair.as_deref(), Some("MacBook"));

@@ -16,6 +16,20 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
+Set up control of a Windows PC from a Mac without a terminal. Protocol version 2 is unchanged.
+
+### Added
+
+- Windows checks Glide Host’s inbound firewall rules at startup. From the tray, open
+  **Set up Glide Host** to check the listening port, address and pairing status, manage
+  sign-in startup, or repair a Windows prompt block with administrator approval.
+  Glide Viewer can also start the host from **Set up control of this PC**.
+- On the Mac, choose **Control a Windows PC** from Glide Host’s menu. Connections shows
+  Tailscale availability and pairing guidance. **Test Connection** checks the selected
+  PC’s TCP port without opening a desktop session.
+
 ## [0.6.1] - 2026-12-12
 
 Mac host fixes: Tailscale is detected when Glide Host starts at login, and the sharp (4:4:4)
@@ -652,7 +666,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/sudoBrandino/glide/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/sudoBrandino/glide/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/sudoBrandino/glide/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/sudoBrandino/glide/compare/v0.5.0...v0.5.1

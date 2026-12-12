@@ -219,6 +219,10 @@ irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex
 
 [`docs/INSTALL.md`](docs/INSTALL.md) has the details, and the same steps by hand.
 
+To [control the PC from the Mac](docs/WINDOWS_HOST.md#set-up-both-directions), choose
+**Set up control of this PC…** in the Windows viewer’s tray menu and **Control a Windows PC…**
+in the Mac host’s menu bar. Pair each direction separately.
+
 ### Requirements
 
 - **Host:** macOS 14 or later on Apple silicon, which has hardware HEVC 4:4:4 encode. Building

@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import Network
 
 /// The Connections window (glide-viewer with no arguments, or Connection → Connections…): the
 /// saved connections in viewer.json with Connect, Add, Edit, Duplicate, Remove and Unpair, and a
@@ -24,6 +25,10 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private let table = ConnectionTableView()
     private let search = NSSearchField()
     private let empty = NSTextField(wrappingLabelWithString: "")
+    private let setupHint = NSTextField(wrappingLabelWithString: "")
+    private let testButton = NSButton(title: "Test Connection", target: nil, action: nil)
+    private var testConnection: NWConnection?
+    var preferTailscale: (ViewerConfig) -> Bool = { $0.preferTailscale }
     private let connectButton = NSButton(title: "Connect", target: nil, action: nil)
     private let editButton = NSButton(title: "Edit…", target: nil, action: nil)
     private let duplicateButton = NSButton(title: "Duplicate", target: nil, action: nil)
@@ -130,8 +135,18 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         buttons.spacing = 8
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
+        setupHint.textColor = .secondaryLabelColor
+        setupHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        setupHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        testButton.target = self
+        testButton.action = #selector(testClicked(_:))
+        testButton.toolTip = "Check the selected TCP port without pairing or starting a desktop session."
+        let diagnostics = NSStackView(views: [setupHint, testButton])
+        diagnostics.orientation = .horizontal
+        diagnostics.spacing = 12
+        diagnostics.translatesAutoresizingMaskIntoConstraints = false
         let content = NSView()
-        for v in [search, scroll, empty, buttons] as [NSView] { content.addSubview(v) }
+        for v in [search, scroll, empty, buttons, diagnostics] as [NSView] { content.addSubview(v) }
         NSLayoutConstraint.activate([
             search.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
             search.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
@@ -142,7 +157,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
             empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
             empty.widthAnchor.constraint(lessThanOrEqualTo: scroll.widthAnchor, constant: -40),
-            buttons.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 12),
+            diagnostics.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 8),
+            diagnostics.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
+            diagnostics.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
+            diagnostics.heightAnchor.constraint(greaterThanOrEqualToConstant: 38),
+            buttons.topAnchor.constraint(equalTo: diagnostics.bottomAnchor, constant: 8),
             buttons.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
             buttons.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
             buttons.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
@@ -311,6 +330,71 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         duplicateButton.isEnabled = r != nil
         removeButton.isEnabled = r != nil
         unpairButton.isEnabled = (r?.paired == true) || tsPaired
+        cancelTest()
+        testButton.isEnabled = testTarget != nil
+        if let target = testTarget {
+            setupHint.stringValue = ViewerStatusText.setupHint(target: target, status: tailscaleStatus,
+                paired: config.pinnedKey(for: target) != nil,
+                mayPair: ViewerLANGate.mayPair(managedSession: false, policy: ManagedViewer.shared.policy))
+        } else {
+            setupHint.stringValue = lanBlocked ? "Your organization has turned off direct connections." : "Select a saved PC or a Windows computer discovered on Tailscale."
+        }
+    }
+
+    private var testTarget: ViewerTarget? {
+        guard ManagedViewer.shared.lanBlockedReason == nil else { return nil }
+        if let r = selectedRow, r.supported { return saved(r)?.target }
+        guard let ts = tailscaleStatus else { return nil }
+        return selectedTailscale?.hostTarget(magicDNSEnabled: ts.magicDNSEnabled)
+    }
+
+    private func cancelTest() {
+        testConnection?.cancel()
+        testConnection = nil
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        cancelTest()
+        hostRefresh?.invalidate()
+    }
+
+    @objc private func testClicked(_ sender: Any?) {
+        guard let target = testTarget, testConnection == nil else { return }
+        let candidates = Tailscale.resolveDial(target: target, status: tailscaleStatus,
+            preferTailscale: selectedTailscale != nil || preferTailscale(config)).candidates
+        testButton.isEnabled = false
+        test(candidates[...])
+    }
+
+    /// Only contact the selected computer on request. No handshake, pin changes or input.
+    private func test(_ candidates: ArraySlice<ViewerTarget>) {
+        guard let target = candidates.first, let port = NWEndpoint.Port(rawValue: target.port),
+              testTarget != nil, window.isVisible else { return }
+        let connection = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: .tcp)
+        testConnection = connection
+        setupHint.stringValue = "Testing \(target.display)…"
+        let finish: (Bool) -> Void = { [weak self, weak connection] reachable in
+            guard let self, let connection, self.testConnection === connection else { return }
+            self.cancelTest()
+            guard self.testTarget != nil, self.window.isVisible else { return }
+            if !reachable && candidates.count > 1 {
+                self.test(candidates.dropFirst())
+                return
+            }
+            self.testButton.isEnabled = true
+            self.setupHint.stringValue = reachable
+                ? "TCP port \(target.port) answered on \(target.host). Choose Connect to verify the PC’s identity."
+                : "No response on port \(target.port). " + ViewerStatusText.portHint(target.port)
+        }
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready: finish(true)
+            case .failed: finish(false)
+            default: break
+            }
+        }
+        connection.start(queue: .main)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { finish(false) }
     }
 
     // MARK: Table
@@ -534,6 +618,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     // MARK: Actions
 
     @objc func connectClicked(_ sender: Any?) {
+        cancelTest()
         if let p = selectedTailscale, let ts = tailscaleStatus {
             if let why = ManagedViewer.shared.lanBlockedReason {
                 showError("Can't connect to “\(p.displayName)”", "LAN connections are \(why). Use your organization's list below.")

@@ -28,6 +28,7 @@ pub enum MenuCmd {
     Connections,
     OrgSignIn,
     OrgSignOut,
+    HostSetup,
 }
 
 /// The organization part of the menu (managed mode).
@@ -62,7 +63,7 @@ pub struct MenuState {
 }
 
 const BASE: u16 = 0x4100;
-const CMDS: [MenuCmd; 15] = [
+const CMDS: [MenuCmd; 16] = [
     MenuCmd::Connect,
     MenuCmd::Disconnect,
     MenuCmd::Reconnect,
@@ -78,6 +79,7 @@ const CMDS: [MenuCmd; 15] = [
     MenuCmd::Connections,
     MenuCmd::OrgSignIn,
     MenuCmd::OrgSignOut,
+    MenuCmd::HostSetup,
 ];
 
 /// "Connect to" items: `CONNECT_BASE` + position in the list shown. Well above `BASE + CMDS.len()`
@@ -285,6 +287,7 @@ fn show_menu(hwnd: HWND, st: &MenuState) {
         }
         item(MenuCmd::Connections, "Co&nnections…", MF_ENABLED);
         item(MenuCmd::SetUp, "Set &up…", MF_ENABLED);
+        item(MenuCmd::HostSetup, "Set up control of this PC…", MF_ENABLED);
         item(MenuCmd::Settings, "S&ettings…", MF_ENABLED);
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         match &st.paired {

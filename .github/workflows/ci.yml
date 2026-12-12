@@ -116,6 +116,7 @@ jobs:
           for PS_FILE in install.ps1 packaging/windows/build-msi.ps1; do
             PS_FILE="$PS_FILE" pwsh -NoProfile -Command '$e = $null; [void][Management.Automation.Language.Parser]::ParseFile("$PWD/$env:PS_FILE", [ref]$null, [ref]$e); if ($e) { $e | ForEach-Object { "{0}: {1}" -f $_.Extent.StartLineNumber, $_.Message }; exit 1 }'
           done
+          pwsh -NoProfile -File windows/tests/host-firewall.ps1
           # WiX source, ADMX/ADML, pkg distribution template, LaunchAgent and profiles
           python3 -c 'import sys, xml.dom.minidom as m; [m.parse(f) for f in sys.argv[1:]]' \
             packaging/windows/wix/Glide.wxs packaging/windows/admx/Glide.admx \
@@ -281,6 +282,16 @@ jobs:
           cargo test --locked
       - name: Build (release, MSVC)
         run: cargo build --locked --release
+      - name: Read the host firewall status with Windows PowerShell
+        shell: powershell
+        run: |
+          $program = (Resolve-Path target\release\glide-host.exe).Path
+          $port = 7421
+          $repair = $false
+          $result = & .\src\host\firewall.ps1
+          if ($result -notmatch '^allow=\d+ block=\d+ public=[01] custom=\d+$' -or !$result) {
+            throw "Unexpected firewall status $result"
+          }
       - name: Probe smoke test
         shell: pwsh
         run: |

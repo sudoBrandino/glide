@@ -321,7 +321,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 self.channel = nil
                 self.connectCandidate(index: index + 1, gen: gen)
             } else {
-                self.failed(gen, msg, retryAfter: nil)
+                self.failed(gen, msg + "\n" + ViewerStatusText.portHint(cand.port), retryAfter: nil)
             }
         }
         conn.stateUpdateHandler = { [weak self] st in
@@ -410,7 +410,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             switch self.phase {
             case .connecting, .handshaking, .pairing, .authenticating:
                 if self.fallBackFromSubstitute(gen, "Timed out \(what)") { return }
-                self.failed(gen, "Timed out \(what) (\(self.label))", retryAfter: nil)
+                let hint = self.phase == .connecting && self.cloud == nil ? "\n" + ViewerStatusText.portHint(self.target.port) : ""
+                self.failed(gen, "Timed out \(what) (\(self.label))" + hint, retryAfter: nil)
             default: break
             }
         }

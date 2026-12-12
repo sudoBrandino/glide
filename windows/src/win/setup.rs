@@ -20,6 +20,8 @@
 //! `GLIDE_SETUP_DUMP=x.bmp` saves a capture of the dialog, `GLIDE_SETUP_ANSWER=connect|cancel`
 //! presses the button after ~0.5 s.
 
+pub mod host;
+
 use crate::config::{Config, Store};
 use crate::setup::{self as logic, FirewallStatus};
 use std::cell::{Cell, RefCell};
@@ -49,6 +51,7 @@ const IDC_SU_THIS_PC: i32 = 1208;
 const IDC_SU_AUTOSTART: i32 = 1209;
 const IDC_SU_INSTALL: i32 = 1210;
 const IDC_SU_INSTALL_NOTE: i32 = 1211;
+const IDC_SU_HOST: i32 = 1213;
 
 /// Background → dialog: Box<(generation, Result<text, text>)> of a Test.
 const WM_SU_TESTED: u32 = WM_APP + 1;
@@ -179,7 +182,8 @@ fn write_shortcut_with_args(lnk: PathBuf, target: PathBuf, args: String) -> Resu
         if let Some(dir) = target.parent() {
             let _ = link.SetWorkingDirectory(PCWSTR(wide(&dir.to_string_lossy()).as_ptr()));
         }
-        let _ = link.SetDescription(w!("Glide viewer: control your Mac"));
+        let description = if target.ends_with("glide-host.exe") { w!("Glide Host: control this PC from a Mac") } else { w!("Glide viewer: control your Mac") };
+        let _ = link.SetDescription(description);
         if let Some(dir) = lnk.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -695,11 +699,15 @@ fn powershell_path() -> PathBuf {
 }
 
 fn run_firewall_check(exe: &Path, port: u16) -> Option<FirewallStatus> {
+    FirewallStatus::parse(&run_check(&logic::firewall_check_script(&exe.to_string_lossy(), port))?)
+}
+
+fn run_check(script: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     use std::io::Read;
     use std::process::Stdio;
     let mut child = std::process::Command::new(powershell_path())
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &logic::ps_encode(&logic::firewall_check_script(&exe.to_string_lossy(), port))])
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &logic::ps_encode(script)])
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -711,7 +719,7 @@ fn run_firewall_check(exe: &Path, port: u16) -> Option<FirewallStatus> {
             Ok(Some(status)) if status.success() => {
                 let mut text = String::new();
                 child.stdout.take()?.take(1024).read_to_string(&mut text).ok()?;
-                return FirewallStatus::parse(&text);
+                return Some(text);
             }
             Ok(Some(_)) => return None,
             Ok(None) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
@@ -737,13 +745,8 @@ unsafe fn start_firewall_check(h: HWND, ctx: &Ctx) {
     std::thread::spawn(move || post_box(hh, WM_SU_FIREWALL, (generation, run_firewall_check(&exe, port))));
 }
 
-/// The elevated step (UAC prompt), then a fresh check once it has finished.
-unsafe fn allow_in_firewall(h: HWND, ctx: &Ctx) {
-    let exe = firewall_exe(h, ctx);
-    let params = wide(&format!(
-        "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}",
-        logic::ps_encode(&logic::firewall_allow_script(&exe.to_string_lossy()))
-    ));
+unsafe fn elevate(h: HWND, script: &str) -> Result<isize, &'static str> {
+    let params = wide(&format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}", logic::ps_encode(script)));
     let ps = wide(&powershell_path().to_string_lossy());
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -755,24 +758,41 @@ unsafe fn allow_in_firewall(h: HWND, ctx: &Ctx) {
         nShow: SW_HIDE.0,
         ..Default::default()
     };
-    if ShellExecuteExW(&mut sei).is_err() {
-        let e = windows::core::Error::from_thread();
-        let cancelled = e.code() == ERROR_CANCELLED.to_hresult();
-        set_text(h, IDC_SU_FW_STATUS, if cancelled { "Not changed: the Windows prompt was cancelled." } else { "Could not start the firewall step." });
-        return;
+    if let Err(e) = ShellExecuteExW(&mut sei) {
+        return Err(if e.code() == ERROR_CANCELLED.to_hresult() { "Windows approval cancelled. No changes made." } else { "Could not start the firewall step." });
     }
+    Ok(sei.hProcess.0 as isize)
+}
+
+fn wait_for_repair(proc: isize) -> bool {
+    unsafe {
+        let p = HANDLE(proc as *mut _);
+        if p.is_invalid() { return false; }
+        let mut code = 1;
+        let ok = WaitForSingleObject(p, 60_000) == WAIT_OBJECT_0
+            && windows::Win32::System::Threading::GetExitCodeProcess(p, &mut code).is_ok() && code == 0;
+        let _ = CloseHandle(p);
+        ok
+    }
+}
+
+/// The elevated step (UAC prompt), then a fresh check once it has finished.
+unsafe fn allow_in_firewall(h: HWND, ctx: &Ctx) {
+    let exe = firewall_exe(h, ctx);
+    let proc = match elevate(h, &logic::firewall_allow_script(&exe.to_string_lossy())) {
+        Ok(proc) => proc,
+        Err(err) => {
+            set_text(h, IDC_SU_FW_STATUS, err);
+            return;
+        }
+    };
     set_text(h, IDC_SU_FW_STATUS, "Updating Windows Firewall…");
-    let proc = sei.hProcess.0 as isize;
     let hh = h.0 as isize;
     let port = ctx.init.port;
     let generation = ctx.firewall_gen.get().wrapping_add(1);
     ctx.firewall_gen.set(generation);
     std::thread::spawn(move || {
-        let p = HANDLE(proc as *mut _);
-        if !p.is_invalid() {
-            WaitForSingleObject(p, 60_000);
-            let _ = CloseHandle(p);
-        }
+        wait_for_repair(proc);
         post_box(hh, WM_SU_FIREWALL, (generation, run_firewall_check(&exe, port)));
     });
 }
@@ -943,6 +963,10 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let code = ((wp.0 >> 16) & 0xFFFF) as u32;
             let Some(ctx) = ctx_of(h) else { return 0 };
             match id {
+                IDC_SU_HOST => {
+                    host::from_viewer(h);
+                    1
+                }
                 IDC_SU_TEST => {
                     start_test(h, ctx);
                     1
