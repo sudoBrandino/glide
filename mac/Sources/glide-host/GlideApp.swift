@@ -61,15 +61,15 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         } else if launchMode == .window || showWindowAtLaunch {
             showList()
         }
-        if hosting.isOn {
+        if hosting.keepsAppRunning {
             // Each ad-hoc-signed build needs new grants; without them hosting is useless.
-            if Hosting.permissionsMissing { showSettings(tab: .thisComputer) }
+            if hosting.isOn, Hosting.permissionsMissing { showSettings(tab: .thisComputer) }
             // The switch is on: Glide starts at login. After an update the login item may be
-            // registered but refused by launchd, or point at the app's old name (Instance.swift).
+            // registered but refused by launchd, or point at the app's old name (Instance.swift;
+            // ensureLoginItem registers it again then).
             if Instance.launchdLabel == nil {
                 DispatchQueue.main.async {
                     Instance.retargetStaleScriptAgent()
-                    Instance.reviveLoginItemIfNeeded()
                     if let p = hosting.ensureLoginItem() { log("login item: \(p)") }
                 }
             }
@@ -99,7 +99,9 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         // For `handoff` (Instance.handle, on the control socket's thread).
         Instance.windowsOpen.set(openWindowCount > 0)
         Instance.viewerSessionsOpen.set(!sessions.isEmpty)
-        let decision = AppPresence.decide(hostingOn: Hosting.shared.isOn, openWindows: openWindowCount,
+        // A start that failed counts as hosting (the switch is on): quitting would only make launchd
+        // start Glide again every few seconds. The menu-bar icon shows the error instead.
+        let decision = AppPresence.decide(hostingOn: Hosting.shared.keepsAppRunning, openWindows: openWindowCount,
                                           busy: Instance.installing.isSet || PairingController.shared.pendingCode != nil)
         switch decision {
         case .regular:
@@ -325,7 +327,10 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     /// the switch itself stays on.
     @objc func quitGlide(_ sender: Any?) {
         guard !Instance.installing.isSet else { NSSound.beep(); return }
-        if Hosting.shared.isOn {
+        if Hosting.shared.startFailed {
+            // Nothing to interrupt, but launchd would start it again at once: until the next login.
+            quitUntilLogin = true
+        } else if Hosting.shared.isOn {
             let a = NSAlert()
             a.messageText = "Quit Glide?"
             a.informativeText = "This computer can't be controlled until you open Glide again or log in again. “Allow this computer to be controlled” stays on."
@@ -373,11 +378,19 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         }
         if line == "allow-control on" || line == "allow-control off" {
             let on = line.hasSuffix(" on")
-            let sem = DispatchSemaphore(value: 0)
-            var problem: String?
-            DispatchQueue.main.async { problem = Hosting.shared.setAllowed(on, from: "glide-host --allow-control"); sem.signal() }
-            _ = sem.wait(timeout: .now() + 10)
+            // Answered on the control socket's thread; the switch changes on the main thread. The
+            // result is read only once the main thread has written it (no reply of "ok" for a change
+            // still pending or refused).
+            let result = LockedResult()
+            DispatchQueue.main.async { result.set(Hosting.shared.setAllowed(on, from: "glide-host --allow-control")) }
+            guard let problem = result.wait(seconds: 10) else {
+                return "error Glide didn't answer within 10 s; check Settings → This Computer"
+            }
             return problem.map { "error \($0)" } ?? "ok allow-control \(on ? "on" : "off")"
+        }
+        // install.sh / glide-setup: quitting Glide now would end these (it asks first).
+        if line == "viewer-sessions" {
+            return "viewer-sessions \(Instance.viewerSessionsOpen.isSet ? "open" : "none")"
         }
         if line == "allow-control" {
             return "allow-control \(Hosting.shared.state.on ? "on" : "off")"
@@ -564,5 +577,24 @@ final class TestModeAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         HostShutdown.prepare(reason: "application quit")
         return .terminateNow
+    }
+}
+
+/// A result handed from the main thread to a waiting thread: set once, read under the lock.
+private final class LockedResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private let done = DispatchSemaphore(value: 0)
+    private var value: String??
+
+    func set(_ v: String?) {
+        lock.lock(); value = .some(v); lock.unlock()
+        done.signal()
+    }
+
+    /// The value (itself optional), or nil if it wasn't set within `seconds`.
+    func wait(seconds: Double) -> String?? {
+        _ = done.wait(timeout: .now() + seconds)
+        lock.lock(); defer { lock.unlock() }
+        return value
     }
 }

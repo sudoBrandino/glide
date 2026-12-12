@@ -31,6 +31,16 @@ final class Hosting {
     var options = HostLaunchOptions()
     /// GLIDE_HOST_TEST_MODE=1: protocol only, no UI, no capture (main.swift).
     var testMode = false
+    /// `glide-viewer` running a session in its own process (main.swift): it never hosts, whatever
+    /// the switch says, and leaves host.json and the login item alone.
+    var viewerOnly = false
+    /// The switch is on but hosting couldn't start (this Mac's key unreadable, the server not
+    /// created). Glide stays in the menu bar with the error instead of quitting: started by launchd,
+    /// quitting would only make KeepAlive start it again every few seconds.
+    private(set) var startFailed = false
+
+    /// Glide keeps running (menu-bar icon) for hosting: the switch is on, running or failed.
+    var keepsAppRunning: Bool { isOn || startFailed }
 
     private(set) var server: Server?
     private(set) var statusMenu: StatusMenu?
@@ -60,6 +70,10 @@ final class Hosting {
     /// host.json existed before anything in this launch could create it (main.swift checks first).
     /// Decides the switch once (AllowControl.initial), saves it, and logs where it came from.
     func loadSwitch(hostConfigExisted: Bool) {
+        if viewerOnly {
+            log("allow control: not in this process (glide-viewer from a terminal; open Glide to let this Mac be controlled)")
+            return
+        }
         let saved = ((try? ConfigFile.read(HostConfig.self, from: HostConfig.url)) ?? nil)?.allowControl
         let registered = Instance.loginItem != .off || Instance.isLoaded(Instance.bundleID) || !Instance.scriptAgents().isEmpty
         state = AllowControl.initial(saved: saved, hostConfigExisted: hostConfigExisted, loginItemRegistered: registered,
@@ -84,6 +98,7 @@ final class Hosting {
     /// `glide-host --allow-control`). Returns an error to show, or nil.
     @discardableResult
     func setAllowed(_ on: Bool, from source: String) -> String? {
+        guard !viewerOnly else { return "This Glide was started from a terminal (glide-viewer) and only controls other computers. Open Glide from Applications to let other computers control this Mac." }
         guard !state.locked else { return "Your organization's installer starts Glide at login for every user of this Mac; this can't be turned off here." }
         guard on != state.on || on != isOn else { return nil }
         if let e = save(on) { return HostConfig.notSavedText(e, what: "the setting") }
@@ -110,9 +125,15 @@ final class Hosting {
     /// show (needs approval, not in Applications), or nil.
     @discardableResult
     func ensureLoginItem() -> String? {
-        guard !testMode, Instance.isAppBundle else { return nil }
+        guard !testMode, !viewerOnly, Instance.isAppBundle else { return nil }
         switch Instance.loginItem {
-        case .on, .onViaScript, .managed: return nil
+        case .on:
+            // Registered, yet launchd doesn't run it (this copy was opened by hand): after an update
+            // the registration can be refused, or belong to the replaced Glide Host.app (same bundle
+            // id and plist name). Registering again makes it this app's (Instance.swift).
+            if Instance.launchdLabel == nil, !Instance.isLoaded(Instance.bundleID) { Instance.reviveLoginItemIfNeeded() }
+            return nil
+        case .onViaScript, .managed: return nil
         case .needsApproval:
             return "Allow Glide in System Settings → General → Login Items, so it starts when you log in."
         case .off:
@@ -129,7 +150,7 @@ final class Hosting {
     /// The switch went off: Glide no longer starts at login. When this process is the login
     /// item's own job, that waits until the app quits (removing it ends this process).
     private func removeLoginItem() {
-        guard !testMode, Instance.isAppBundle, Instance.loginItem != .managed else { return }
+        guard !testMode, !viewerOnly, Instance.isAppBundle, Instance.loginItem != .managed else { return }
         if Instance.launchdLabel != nil {
             loginItemRemovalPending = true
             log("login item: removed when Glide quits (this copy was started at login)")
@@ -169,6 +190,8 @@ final class Hosting {
     /// managed mode, the pairing hooks and the menu-bar menu.
     private func build() -> Bool {
         guard !built else { return true }
+        // First: a start that fails below still has the menu-bar icon to show why.
+        if !testMode, statusMenu == nil { statusMenu = makeStatusMenu() }
         var config = HostConfig.load()
         if config.password != nil || config.salt != nil || ProcessInfo.processInfo.environment["GLIDE_PASSWORD"] != nil {
             log("config: the v1 password (host.json salt/password, $GLIDE_PASSWORD) is no longer used — viewers pair with this Mac instead; host.json keeps it for a rollback to v1")
@@ -200,6 +223,7 @@ final class Hosting {
         let server: Server
         do { server = try Server(settings: settings) } catch {
             log("server: \(error)")
+            HostStatus.shared.update { $0.serverError = "Glide couldn't start hosting: \(error)" }
             return false
         }
         self.server = server
@@ -219,30 +243,7 @@ final class Hosting {
         managed.applyInitialPolicy(to: server)
         pairing.onOpen = { [weak server] in server?.kickDialer() }
         pairing.onRemove = { [weak server] gone in server?.endSessions(of: gone.compactMap(\.keyData)) }
-        if !testMode {
-            let menu = StatusMenu(actions: .init(
-                disconnect: { [weak server] in
-                    if let s = server?.current, s.relaySessionId != nil { managed.endByHostUser(s) } else { server?.disconnect() }
-                },
-                setPaused: { [weak server] in server?.setPaused($0) },
-                openPairing: { pairing.openWindow(source: "menu") },
-                cancelPairing: { pairing.cancelWindow(source: "menu") },
-                removeViewer: { [weak self] v in self?.removeViewer(v, via: "menu") },
-                sendFiles: { [weak server] in server?.current?.sendFiles($0) ?? false },
-                cancelFiles: { [weak server] in server?.current?.cancelFiles() },
-                selectDisplay: { [weak server] in server?.current?.selectDisplay($0, by: .host) },
-                showSetup: { [weak self] in self?.actions.showSetup() },
-                showSettings: { [weak self] in self?.actions.showSettings(nil) },
-                connectNow: { [weak server] in if let pc = HostConfig.load().connect { server?.setDialTarget(pc) } },
-                stopDialing: { [weak server] in server?.setDialTarget(nil) },
-                openApp: { [weak self] in self?.actions.openApp() },
-                turnOff: { [weak self] in self?.confirmTurnOff() },
-                quit: { [weak self] in self?.actions.quit() }),
-                showStatusItem: false)
-            menu.downloadDir = settings.files.downloadDir
-            statusMenu = menu
-            HostNotifier.shared.setUp()
-        }
+        statusMenu?.downloadDir = settings.files.downloadDir
         log("files: transfer \(settings.files.enabled ? "on" : "off"), receiving \(settings.files.receive ? "on" : "off") into \(settings.files.downloadDir.path)")
         log("pairing: \(TrustStore.shared.list.count) paired viewer(s)\(TrustStore.shared.list.isEmpty ? " — Glide → Settings → This Computer → Pair New Viewer… (or glide-host --pair) adds one" : "")")
         built = true
@@ -250,8 +251,14 @@ final class Hosting {
     }
 
     func start(reason: String) {
-        guard !isOn else { return }
-        guard build(), let server else { return }
+        guard !isOn, !viewerOnly else { return }
+        guard build(), let server else {
+            log("hosting: couldn't start (\(reason)); staying in the menu bar with the error")
+            startFailed = true
+            statusMenu?.setVisible(AppPresence.showsStatusItem(hostingOn: true))
+            return
+        }
+        startFailed = false
         isOn = true
         log("hosting: on (\(reason))")
         server.setEnabled(true)
@@ -282,6 +289,10 @@ final class Hosting {
     }
 
     func stop(reason: String) {
+        if startFailed {
+            startFailed = false
+            statusMenu?.setVisible(AppPresence.showsStatusItem(hostingOn: false))
+        }
         guard isOn, let server else { return }
         isOn = false
         log("hosting: off (\(reason))")
@@ -296,6 +307,35 @@ final class Hosting {
         // A virtual display kept "always on" for viewers isn't needed any more.
         if VirtualDisplayManager.shared.config.alwaysOn { VirtualDisplayManager.shared.removeNow() }
         HostStatus.shared.update { $0.hostingOn = false; $0.pairingUntil = nil }
+    }
+
+    /// The menu-bar menu. Its actions reach the server through `self`: the menu exists before the
+    /// server does (build), and stays when starting fails.
+    private func makeStatusMenu() -> StatusMenu {
+        let managed = ManagedHost.shared
+        let pairing = PairingController.shared
+        let menu = StatusMenu(actions: .init(
+            disconnect: { [weak self] in
+                guard let server = self?.server else { return }
+                if let s = server.current, s.relaySessionId != nil { managed.endByHostUser(s) } else { server.disconnect() }
+            },
+            setPaused: { [weak self] in self?.server?.setPaused($0) },
+            openPairing: { pairing.openWindow(source: "menu") },
+            cancelPairing: { pairing.cancelWindow(source: "menu") },
+            removeViewer: { [weak self] v in self?.removeViewer(v, via: "menu") },
+            sendFiles: { [weak self] in self?.server?.current?.sendFiles($0) ?? false },
+            cancelFiles: { [weak self] in self?.server?.current?.cancelFiles() },
+            selectDisplay: { [weak self] in self?.server?.current?.selectDisplay($0, by: .host) },
+            showSetup: { [weak self] in self?.actions.showSetup() },
+            showSettings: { [weak self] in self?.actions.showSettings(nil) },
+            connectNow: { [weak self] in if let pc = HostConfig.load().connect { self?.server?.setDialTarget(pc) } },
+            stopDialing: { [weak self] in self?.server?.setDialTarget(nil) },
+            openApp: { [weak self] in self?.actions.openApp() },
+            turnOff: { [weak self] in self?.confirmTurnOff() },
+            quit: { [weak self] in self?.actions.quit() }),
+            showStatusItem: false)
+        HostNotifier.shared.setUp()
+        return menu
     }
 
     // MARK: Actions shared by the menu and Settings

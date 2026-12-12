@@ -100,6 +100,27 @@ import Testing
         #expect(ViewerOptions(command: "show-setup") == nil)
     }
 
+    @Test func homebrewLinkRunsInsideTheApp() {
+        let app = "/Applications/Glide.app"
+        #expect(GlideAppBundle.inAppCommand(resolvedExecutable: app + "/Contents/MacOS/Glide", invokedAs: "/opt/homebrew/bin/glide-viewer",
+                                            currentExecutable: "/opt/homebrew/bin/glide-viewer") == app + "/Contents/MacOS/glide-viewer")
+        #expect(GlideAppBundle.inAppCommand(resolvedExecutable: app + "/Contents/MacOS/Glide", invokedAs: "glide-viewer",
+                                            currentExecutable: app + "/Contents/MacOS/glide-viewer") == nil)
+    }
+
+    @Test func onlyGlideIsReplaced() {
+        #expect(GlideAppBundle.mayReplace(existingBundleID: "dev.brandino.glide.host", bundleID: "dev.brandino.glide.host"))
+        #expect(!GlideAppBundle.mayReplace(existingBundleID: "com.example.Glide", bundleID: "dev.brandino.glide.host"))
+        #expect(!GlideAppBundle.mayReplace(existingBundleID: nil, bundleID: "dev.brandino.glide.host"))
+    }
+
+    @Test func viewerCommandNeverHosts() {
+        #expect(ViewerLaunch.decide(running: false, inApp: true) == .openApp)
+        #expect(ViewerLaunch.decide(running: false, inApp: false) == .viewerOnly)
+        #expect(ViewerLaunch.decide(running: true, inApp: false) == .handToRunning)
+        #expect(ViewerLaunch.refusal(reply: "error unknown command") == .runHere)
+    }
+
     @Test func viewerCommandLine() {
         let o = ViewerCLI.parse(["gaming-pc", "--pair", "--no-remap", "--fullscreen", "--no-tailscale"])
         #expect(o.target == "gaming-pc" && o.pair && o.noRemap && o.fullscreen && o.noTailscale && !o.tailscale)

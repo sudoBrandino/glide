@@ -135,6 +135,21 @@ check "  no staging folder left" no_stage "$HOME/Applications"
 check "a working copy replaces it" run --yes --no-start --app "$SRC"
 check "  new app in place" test ! -e "$APP/Contents/Resources/marker"
 
+# "Glide.app" is a common name: another app called that is never replaced, moved or deleted.
+mv "$APP" "$T/ours.app"
+make_app "$APP" Glide com.example.not-glide 1.0
+echo keep > "$APP/Contents/Resources/marker"
+check "another app called Glide.app stops the install" bash -c '! "$0" --yes --no-start --app "$1" >"$2" 2>&1' "$ROOT/install.sh" "$SRC" "$T/out"
+check "  says why" grep -qF "is another app (com.example.not-glide)" "$T/out"
+check "  that app untouched" test -f "$APP/Contents/Resources/marker"
+check "  nothing in the Trash" bash -c '! compgen -G "$0/.Trash/*" >/dev/null' "$HOME"
+check "  no staging folder left" no_stage "$HOME/Applications"
+check "--uninstall leaves it alone" run --uninstall
+check "  still there" test -f "$APP/Contents/Resources/marker"
+rm -rf "$APP"
+mv "$T/ours.app" "$APP"
+check "  LaunchAgent written again" run --yes --no-start --app "$SRC"
+
 OTHER="$HOME/Library/LaunchAgents/com.example.old.glide.host.plist"
 cp "$PLIST" "$OTHER"
 check "another Glide agent blocks an unattended install" bash -c '! "$0" --yes --no-start --app "$1" >/dev/null 2>&1' "$ROOT/install.sh" "$SRC"
@@ -191,7 +206,27 @@ plutil -create xml1 "$PLIST"
 plutil -insert Label -string "$LABEL" "$PLIST"
 plutil -insert ProgramArguments -array "$PLIST"
 plutil -insert ProgramArguments.0 -string "$OLDAPP/Contents/MacOS/glide-host" "$PLIST"
+# Another app called Glide.app where Glide.app would go: refused; Glide Host.app stays installed.
+make_app "$HOME/Applications/Glide.app" Glide com.example.not-glide 1.0
+check "upgrade refused next to another Glide.app" bash -c '! "$0" --yes --no-start --app "$1" >"$2" 2>&1' "$ROOT/install.sh" "$SRC" "$T/out"
+check "  Glide Host.app untouched" test -x "$OLDAPP/Contents/MacOS/glide-host"
+check "  the other app untouched" test "$(plutil -extract CFBundleIdentifier raw -o - "$APP/Contents/Info.plist")" == com.example.not-glide
+check "  LaunchAgent still starts Glide Host.app" test "$(plutil -extract ProgramArguments.0 raw -o - "$PLIST")" == "$OLDAPP/Contents/MacOS/glide-host"
+rm -rf "$APP"
+# The new LaunchAgent is written before Glide Host.app goes: if writing it fails, the old app (and
+# the agent that starts it) stay.
+cp "$PLIST" "$T/old-agent.plist"
+rm -f "$PLIST"; mkdir "$PLIST"   # a folder there: writing the plist fails
+check "a LaunchAgent that can't be written stops the upgrade" bash -c '! "$0" --yes --no-start --app "$1" >"$2" 2>&1' "$ROOT/install.sh" "$SRC" "$T/out"
+check "  Glide Host.app not moved to the Trash" test -x "$OLDAPP/Contents/MacOS/glide-host"
+check "  Glide Viewer.app not moved to the Trash" test -d "$GLIDE_APPLICATIONS_DIR/Glide Viewer.app"
+rmdir "$PLIST"; cp "$T/old-agent.plist" "$PLIST"
+rm -rf "$APP"
+# A "Glide Viewer.app" that isn't Glide's viewer stays.
+make_app "$HOME/Applications/Glide Viewer.app" glide-viewer com.example.viewer 1.0
 check "an upgrade from Glide Host.app" run --yes --no-start --app "$SRC"
+check "  another app called Glide Viewer.app stays" test -d "$HOME/Applications/Glide Viewer.app"
+rm -rf "$HOME/Applications/Glide Viewer.app"
 check "  says it replaces Glide Host.app" grep -qF "replaces $OLDAPP" "$T/out"
 check "  Glide.app next to where it was" test -x "$APP/Contents/MacOS/Glide"
 check "  Glide Host.app moved to the Trash" bash -c 'test ! -e "$0" && compgen -G "$1/.Trash/Glide Host *.app" >/dev/null' "$OLDAPP" "$HOME"

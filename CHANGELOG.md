@@ -66,6 +66,9 @@ viewer and host programs.
   settings (key mapping, full screen, Tailscale, shortcuts, sign-in) are under **General**.
 - **Quit Glide** while the Mac may be controlled asks first, then stops Glide until the next
   login (it was *Quit Until Next Login*).
+- `install.sh` and `glide-setup` ask before updating while Glide has a session open (and change
+  nothing without an answer), no longer stop a Glide you opened yourself, and never replace or
+  delete another app that happens to be called `Glide.app`.
 - Updating from 0.7 keeps your settings, keys, ports and pairings. The switch is turned on for
   you if Glide Host started at sign-in or had paired Macs. Glide then replaces 0.7's sign-in
   entries ("Glide Viewer", the Glide Host Startup shortcut) with one, **Glide**, that exists only
@@ -95,7 +98,9 @@ viewer and host programs.
 ### Removed
 
 - `Glide Viewer.app` and the `Glide-Host-*` / `Glide-Viewer-*` Mac downloads. The `glide-viewer`
-  and `glide-host` commands still work: both are links inside `Glide.app`.
+  and `glide-host` commands still work: both are links inside `Glide.app`. `glide-viewer HOST`
+  opens the session in Glide (starting it if needed) instead of in the terminal, so the terminal
+  never hosts or holds Glide's permissions.
 - The viewer's first-run setup window and Glide Host's own setup window and tray icon: the
   Glide window and This computer do their jobs.
 

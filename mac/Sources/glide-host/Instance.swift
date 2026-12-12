@@ -76,6 +76,24 @@ enum Instance {
         }
     }
 
+    /// `glide-viewer` with no Glide running (main.swift): start Glide.app through Launch Services,
+    /// so it runs as Glide and not as part of the terminal, with the connection asked for
+    /// (`--open-viewer`). The GLIDE_* variables (config folder, control socket) go along. False if
+    /// `open` failed.
+    static func openApp(viewer options: ViewerOptions) -> Bool {
+        var a = ["-n", "-a", bundlePath]
+        for (k, v) in ProcessInfo.processInfo.environment.sorted(by: { $0.key < $1.key }) where k.hasPrefix("GLIDE_") {
+            a += ["--env", "\(k)=\(v)"]
+        }
+        if options != ViewerOptions(), let line = options.command {
+            a += ["--args", "--open-viewer", String(line.dropFirst("open-viewer ".count))]
+        }
+        log("instance: Glide isn't running; opening \(bundlePath)\(options.target.map { " to connect to \($0)" } ?? "")")
+        let r = run("/usr/bin/open", a)
+        if r.status != 0 { log("instance: open failed (\(r.status)): \(r.output.trimmingCharacters(in: .whitespacesAndNewlines))") }
+        return r.status == 0
+    }
+
     /// One command to the running host; its first reply line.
     @discardableResult
     static func send(_ line: String) -> String? {
@@ -451,6 +469,11 @@ enum Instance {
 
         case .copy:
             let fm = FileManager.default
+            // "Glide.app" is a common name: only Glide itself is ever replaced there.
+            if ConfigFile.entryExists(dest), !GlideAppBundle.mayReplace(existingBundleID: bundleID(at: dest), bundleID: bundleID) {
+                log("install: \(dest.path) is another app (\(bundleID(at: dest) ?? "no bundle id")); not replacing it")
+                return "There is already an app called \(dest.lastPathComponent) in \(dest.deletingLastPathComponent().path) that isn't Glide. Rename or move it, then install again."
+            }
             // Copy first, next to the destination and while the old host still runs: a copy that
             // fails, or an installer that is quit meanwhile, leaves the installed app and its
             // host as they were. Swapping it in later is a rename.
@@ -539,12 +562,28 @@ enum Instance {
         try? fm.removeItem(at: holder)
     }
 
+    /// The bundle id in `app`'s Info.plist, read afresh (Bundle(url:) caches per path).
+    static func bundleID(at app: URL) -> String? {
+        (NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist")) as? [String: Any])?["CFBundleIdentifier"] as? String
+    }
+
     /// `Glide Host.app` (an earlier release, replaced by Glide.app) to the Trash; only an app of
-    /// that name with this app's bundle id, so nothing else is ever moved.
+    /// that name with this app's bundle id, so nothing else is ever moved. Its own login item
+    /// (Start at Login, SMAppService) is unregistered first, by the old app itself as install.sh
+    /// does: left registered, it would point at the trashed app, and macOS could report it as
+    /// Glide.app's (same bundle id and plist name), so Glide.app would never register its own.
+    /// Not when install.sh's LaunchAgent starts Glide (same label): install.sh removed the login
+    /// item when it wrote that agent, and macOS can count the agent as the login item.
     private static func trashLegacyApp(_ path: String) {
         let url = URL(fileURLWithPath: path)
         guard url.lastPathComponent == GlideAppBundle.legacyHostFileName,
-              Bundle(url: url)?.bundleIdentifier == bundleID else { return }
+              bundleID(at: url) == bundleID else { return }
+        let oldBinary = url.appendingPathComponent("Contents/MacOS/\(GlideAppBundle.hostCommand)").path
+        if !hasScriptAgent, !hasSystemAgent, FileManager.default.isExecutableFile(atPath: oldBinary) {
+            let r = run(oldBinary, ["--login-item", "unregister"])
+            log("install: \(r.status == 0 ? "unregistered" : "couldn't unregister") the login item of \(path)"
+                + (r.status == 0 ? "" : ": \(r.output.split(separator: "\n").first.map(String.init) ?? "no details")"))
+        }
         do { try FileManager.default.trashItem(at: url, resultingItemURL: nil); log("install: moved \(path) to the Trash (Glide.app replaces it)") } catch {
             log("install: couldn't move \(path) to the Trash: \(error.localizedDescription)")
         }

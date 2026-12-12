@@ -46,6 +46,58 @@ public enum GlideAppBundle {
               parts[i + 1] == "Contents", parts[i + 2] == "MacOS" else { return nil }
         return NSString.path(withComponents: Array(parts[...i]))
     }
+
+    /// Started through a link outside the app (Homebrew's /opt/homebrew/bin/glide-viewer → …/Glide.app/
+    /// Contents/MacOS/glide-viewer), `Bundle.main` is the link's folder: no bundle id, no Info.plist,
+    /// and the one-Glide check would be skipped. The same command inside the app, to run instead
+    /// (exec), or nil when `currentExecutable` (the path the process was started as) already is in
+    /// an app or `resolvedExecutable` (every link followed) isn't.
+    public static func inAppCommand(resolvedExecutable: String, invokedAs argv0: String, currentExecutable: String) -> String? {
+        guard appPath(ofProgram: currentExecutable) == nil, let app = appPath(ofProgram: resolvedExecutable) else { return nil }
+        let name = (argv0 as NSString).lastPathComponent
+        let command = [executable, hostCommand, viewerCommand].contains(name) ? name : executable
+        return (app as NSString).appendingPathComponent("Contents/MacOS/\(command)")
+    }
+
+    /// May an install replace (or an uninstall delete) the app at a Glide path (`Glide.app`, or
+    /// `Glide Host.app` of earlier releases)? Only when it is Glide: its bundle id is this app's
+    /// (`bundleID`) or an earlier one. "Glide.app" is a common name; another app called that is
+    /// never touched. `existingBundleID` nil: no readable Info.plist (refused too).
+    public static func mayReplace(existingBundleID: String?, bundleID: String, earlierIDs: [String] = HostInstance.legacyBundleIDs) -> Bool {
+        guard let id = existingBundleID, !id.isEmpty else { return false }
+        return id == bundleID || earlierIDs.contains(id)
+    }
+}
+
+/// `glide-viewer` from a terminal (or Homebrew's link to it). It must never host: macOS would
+/// attribute Screen Recording and Accessibility to the terminal, not to Glide.
+public enum ViewerLaunch {
+    public enum Action: Equatable, Sendable {
+        /// Glide runs: hand it the connection (or show its window) and exit.
+        case handToRunning
+        /// Glide doesn't run: start Glide.app through Launch Services with the connection, and exit.
+        case openApp
+        /// No app to start (a bare `swift build` binary), or the running Glide can't take it (a
+        /// Glide Host before 0.8 has no viewer): run the session in this process, never hosting.
+        case viewerOnly
+    }
+
+    /// `running`: a Glide answers on the control socket. `inApp`: this binary is inside Glide.app.
+    public static func decide(running: Bool, inApp: Bool) -> Action {
+        if running { return .handToRunning }
+        return inApp ? .openApp : .viewerOnly
+    }
+
+    /// The running Glide's reply to the hand-over: nil when it took it; otherwise whether to run
+    /// the session here instead (it has no viewer: an earlier release, or it went away) or to fail.
+    public enum Refusal: Equatable, Sendable { case runHere, fail(String) }
+
+    public static func refusal(reply: String?) -> Refusal? {
+        guard let reply else { return .runHere }
+        if reply == "ok" { return nil }
+        if reply.hasPrefix("error unknown") { return .runHere }
+        return .fail(reply)
+    }
 }
 
 /// "Allow this computer to be controlled": off for a new install, on after an upgrade when this

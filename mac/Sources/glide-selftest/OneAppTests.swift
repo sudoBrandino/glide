@@ -57,6 +57,7 @@ func oneAppTests() {
     check(list.isEmpty && list.active(isKey: { _ in true }, isMain: { _ in true }) == nil, "empty list")
 
     // Command names and bundle paths.
+    let id1 = "dev.brandino.glide.host"
     check(GlideAppBundle.command(argv0: "/Applications/Glide.app/Contents/MacOS/Glide") == .host, "Glide: host command line")
     check(GlideAppBundle.command(argv0: "/opt/homebrew/bin/glide-viewer") == .viewer, "glide-viewer: viewer command line")
     check(GlideAppBundle.command(argv0: "glide-host") == .host, "glide-host: host command line")
@@ -69,6 +70,37 @@ func oneAppTests() {
     check(GlideAppBundle.upgradedPath(existing: "/Users/you/Applications/Glide.app") == "/Users/you/Applications/Glide.app", "upgrade in place")
     check(GlideAppBundle.appPath(ofProgram: old + "/Contents/MacOS/glide-host") == old, "program → app")
     check(GlideAppBundle.appPath(ofProgram: "/usr/local/bin/glide-host") == nil, "a bare binary has no app")
+
+    // Homebrew's links (/opt/homebrew/bin/glide-viewer → …/Glide.app/Contents/MacOS/glide-viewer):
+    // run as the same command inside the app, so Bundle.main is Glide.app.
+    let brew = "/opt/homebrew/bin/glide-viewer", real = app + "/Contents/MacOS/Glide"
+    check(GlideAppBundle.inAppCommand(resolvedExecutable: real, invokedAs: brew, currentExecutable: brew) == app + "/Contents/MacOS/glide-viewer",
+          "a link outside the app: the viewer command inside it")
+    check(GlideAppBundle.inAppCommand(resolvedExecutable: real, invokedAs: "glide-host", currentExecutable: "/opt/homebrew/bin/glide-host") == app + "/Contents/MacOS/glide-host",
+          "the glide-host link too")
+    check(GlideAppBundle.inAppCommand(resolvedExecutable: real, invokedAs: "glide", currentExecutable: "/usr/local/bin/glide") == app + "/Contents/MacOS/Glide",
+          "another link name: the app's executable")
+    check(GlideAppBundle.inAppCommand(resolvedExecutable: real, invokedAs: app + "/Contents/MacOS/glide-viewer", currentExecutable: app + "/Contents/MacOS/glide-viewer") == nil,
+          "already inside the app: nothing to do (no exec loop)")
+    check(GlideAppBundle.inAppCommand(resolvedExecutable: "/Users/you/glide/mac/.build/release/glide-host", invokedAs: "glide-viewer", currentExecutable: "/tmp/glide-viewer") == nil,
+          "a bare swift build binary: no app to run")
+
+    // Only Glide is replaced or deleted at a Glide path ("Glide.app" is a common name).
+    check(GlideAppBundle.mayReplace(existingBundleID: id1, bundleID: id1), "Glide.app with this bundle id: replaced")
+    check(GlideAppBundle.mayReplace(existingBundleID: "io.github.sudobrandino.glide.host", bundleID: id1), "an earlier bundle id: replaced")
+    check(!GlideAppBundle.mayReplace(existingBundleID: "com.example.glide", bundleID: id1), "another app called Glide.app: refused")
+    check(!GlideAppBundle.mayReplace(existingBundleID: nil, bundleID: id1) && !GlideAppBundle.mayReplace(existingBundleID: "", bundleID: id1),
+          "no readable bundle id: refused")
+
+    // glide-viewer from a terminal never hosts.
+    check(ViewerLaunch.decide(running: true, inApp: true) == .handToRunning && ViewerLaunch.decide(running: true, inApp: false) == .handToRunning,
+          "glide-viewer with Glide running: hand it the connection")
+    check(ViewerLaunch.decide(running: false, inApp: true) == .openApp, "glide-viewer, Glide not running: open Glide.app (Launch Services)")
+    check(ViewerLaunch.decide(running: false, inApp: false) == .viewerOnly, "glide-viewer outside an app: viewer only in this process")
+    check(ViewerLaunch.refusal(reply: "ok") == nil, "the running Glide took it")
+    check(ViewerLaunch.refusal(reply: "error unknown command") == .runHere && ViewerLaunch.refusal(reply: nil) == .runHere,
+          "a Glide Host before 0.8 (no viewer), or gone: run the session here, viewer only")
+    check(ViewerLaunch.refusal(reply: "error bad options") == .fail("error bad options"), "another refusal: fail")
 
     // install.sh's LaunchAgent that started Glide Host.app now starts Glide.app.
     let id = "dev.brandino.glide.host"

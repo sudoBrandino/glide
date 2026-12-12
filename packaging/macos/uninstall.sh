@@ -15,13 +15,36 @@
 # preferences, login items) are removed through the MDM, not here.
 set -u
 
-LABELS="dev.brandino.glide.host io.github.sudobrandino.glide.host"
+HOST_IDS=("dev.brandino.glide.host" "io.github.sudobrandino.glide.host")
+LABELS="${HOST_IDS[*]}"
 BUNDLE_IDS="$LABELS dev.brandino.glide.viewer"
 RECEIPTS="dev.brandino.glide.host.pkg dev.brandino.glide.viewer.pkg"
 APPS_DIR="/Applications"
 APP_NAMES=("Glide.app" "Glide Host.app")
 
 say() { echo "glide-uninstall: $*"; }
+
+# "Glide.app" is a common name: an app is stopped or deleted only when its bundle id is Glide's.
+# is_glide APP ID...
+is_glide() {
+  local app="$1" id="" want=""
+  shift
+  id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)" || return 1
+  for want in "$@"; do [[ "$id" == "$want" ]] && return 0; done
+  return 1
+}
+
+# Deletes APP (named for the messages) if it is Glide (bundle ids IDS); else says it was left alone.
+remove_app() { # remove_app APP IDS...
+  local app="$1"
+  shift
+  [[ -e "$app" || -L "$app" ]] || return 0
+  if ! is_glide "$app" "$@"; then
+    say "$app is not Glide (another app with that name); left alone"
+    return 0
+  fi
+  rm -rf "$app" && say "removed $app"
+}
 
 gui_uids() {
   ps -axo uid=,comm= | awk '$2 ~ /(^|\/)loginwindow$/ && $1 != 0 { print $1 }' | sort -u
@@ -82,6 +105,7 @@ main() {
     user="$(id -un "$uid" 2>/dev/null)" || continue
     for app in "${APP_NAMES[@]}"; do
       [[ -x "$APPS_DIR/$app/Contents/MacOS/glide-host" ]] || continue
+      is_glide "$APPS_DIR/$app" "${HOST_IDS[@]}" || continue
       launchctl asuser "$uid" sudo -u "$user" "$APPS_DIR/$app/Contents/MacOS/glide-host" \
         --login-item off >/dev/null 2>&1 && say "turned off the login item for $user"
     done
@@ -102,7 +126,7 @@ main() {
     # agents are gone by now, so nothing locks the switch: a running Glide takes it over its
     # control socket, otherwise it is saved in that user's host.json (as the user, never root).
     if [[ $keep_viewer == 1 && -x "$APPS_DIR/Glide.app/Contents/MacOS/glide-host" \
-          && -d "$home/Library/Application Support/Glide" ]]; then
+          && -d "$home/Library/Application Support/Glide" ]] && is_glide "$APPS_DIR/Glide.app" "${HOST_IDS[@]}"; then
       if sudo -n -H -u "$user" env HOME="$home" "$APPS_DIR/Glide.app/Contents/MacOS/glide-host" \
            --allow-control off </dev/null >/dev/null 2>&1; then
         say "turned off \"Allow this computer to be controlled\" for $user"
@@ -122,18 +146,14 @@ main() {
 
   if [[ $keep_viewer != 1 ]]; then
     uninstall_cask
-    if [[ -e "$APPS_DIR/Glide.app" ]]; then
-      rm -rf "$APPS_DIR/Glide.app" && say "removed $APPS_DIR/Glide.app"
-    fi
+    remove_app "$APPS_DIR/Glide.app" "${HOST_IDS[@]}"
   fi
-  if [[ -e "$APPS_DIR/Glide Host.app" ]]; then
-    rm -rf "$APPS_DIR/Glide Host.app" && say "removed $APPS_DIR/Glide Host.app"
-  fi
+  remove_app "$APPS_DIR/Glide Host.app" "${HOST_IDS[@]}"
   if [[ $keep_viewer != 1 ]]; then
-    pkill -x glide-viewer 2>/dev/null || true
-    if [[ -e "$APPS_DIR/Glide Viewer.app" ]]; then
-      rm -rf "$APPS_DIR/Glide Viewer.app" && say "removed $APPS_DIR/Glide Viewer.app"
+    if is_glide "$APPS_DIR/Glide Viewer.app" dev.brandino.glide.viewer; then
+      pkill -f "^$APPS_DIR/Glide Viewer.app/Contents/MacOS/" 2>/dev/null || true
     fi
+    remove_app "$APPS_DIR/Glide Viewer.app" dev.brandino.glide.viewer
   fi
   for id in $RECEIPTS; do pkgutil --forget "$id" >/dev/null 2>&1 && say "forgot receipt $id"; done
   if [[ $purge == 1 ]]; then

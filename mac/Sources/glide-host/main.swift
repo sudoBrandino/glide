@@ -142,6 +142,19 @@ func usage() -> Never {
     exit(2)
 }
 
+// Started through a link outside the app (Homebrew's glide-host and glide-viewer in
+// /opt/homebrew/bin): Bundle.main would be the link's folder (no bundle id, and the one-Glide check
+// below would be skipped, so a second host could start). Run as the same command inside Glide.app
+// instead: same process, arguments and terminal.
+if let current = Bundle.main.executablePath,
+   let inApp = GlideAppBundle.inAppCommand(resolvedExecutable: URL(fileURLWithPath: current).resolvingSymlinksInPath().path,
+                                           invokedAs: CommandLine.arguments[0], currentExecutable: current),
+   FileManager.default.isExecutableFile(atPath: inApp) {
+    var cArgs: [UnsafeMutablePointer<CChar>?] = ([inApp] + CommandLine.arguments.dropFirst()).map { strdup($0) } + [nil]
+    execv(inApp, &cArgs)
+    FileHandle.standardError.write(Data("warning: couldn't run \(inApp) (\(String(cString: strerror(errno)))); continuing outside the app\n".utf8))
+}
+
 // Before anything can create it: whether host.json was already there decides the switch on an
 // upgrade (AllowControl.initial).
 let hostConfigExisted = FileManager.default.fileExists(atPath: HostConfig.url.path)
@@ -352,6 +365,11 @@ hostOptions.tailscaleOnly = args.contains("--tailscale-only")
 args.removeAll { $0 == "--tailscale-only" }
 hostOptions.noTailscale = args.contains("--no-tailscale")
 args.removeAll { $0 == "--no-tailscale" }
+// `glide-viewer HOST` started Glide through Launch Services (below) and passed the connection on.
+if let v = takeValue("--open-viewer") {
+    guard let o = ViewerOptions(command: "open-viewer \(v)") else { usage() }
+    viewerOptions = o
+}
 // -NSDocumentRevisionsDebugMode etc. (Xcode) and -psn_… (old Finder launches): AppKit's own.
 args = args.enumerated().filter { i, a in
     !(a.hasPrefix("-NS") || a.hasPrefix("-Apple") || a.hasPrefix("-psn_")) && !(i > 0 && (args[i - 1].hasPrefix("-NS") || args[i - 1].hasPrefix("-Apple")))
@@ -388,9 +406,44 @@ if hostTestMode {
     exit(0)
 }
 
+// `glide-viewer` from a terminal (or Homebrew's link) never becomes the Glide that hosts: macOS
+// would attribute Screen Recording and Accessibility to the terminal. It hands the connection to
+// the running Glide, or starts Glide.app through Launch Services with it; only when neither can
+// take it (no app around this binary, or a Glide Host before 0.8 runs) does the session run here,
+// viewer only (Hosting.viewerOnly: no hosting, no control socket, no login item).
+var viewerOnly = false
+if GlideAppBundle.command(argv0: CommandLine.arguments[0]) == .viewer {
+    switch ViewerLaunch.decide(running: Instance.queryRunning().answered, inApp: Instance.isAppBundle) {
+    case .handToRunning:
+        let line = viewerOptions.target == nil ? "show-setup" : viewerOptions.command ?? "show-setup"
+        log("instance: Glide is already running; \(viewerOptions.target.map { "handing it the connection to \($0)" } ?? "showing its window")")
+        switch ViewerLaunch.refusal(reply: Instance.send(line)) {
+        case nil: exit(0)
+        case .runHere:
+            log("instance: the running Glide has no viewer (an earlier release); connecting from this process, viewer only")
+            viewerOnly = true
+        case let .fail(reply)?:
+            print("error: the running Glide didn't take the connection (\(reply)); quit it and try again")
+            exit(1)
+        }
+    case .openApp:
+        if Instance.openApp(viewer: viewerOptions) { exit(0) }
+        viewerOnly = true
+    case .viewerOnly:
+        log("instance: not inside Glide.app; connecting from this process, viewer only")
+        viewerOnly = true
+    }
+}
+
+if viewerOnly {
+    // Never the host: its exit must not unlink the running Glide's control socket, restore
+    // displays or release input it never touched, or end managed sessions.
+    HostShutdown.steps = .init(armBackstop: HostShutdown.real.armBackstop, unlinkSocket: {}, restoreDisplays: { _ in }, endManaged: {})
+}
+
 // One Glide per user (Instance.swift). Only for the app bundle: a bare binary from `swift build`
 // keeps the old behaviour.
-let role: Instance.Role = Instance.isAppBundle ? Instance.resolveRole() : .primary
+let role: Instance.Role = Instance.isAppBundle && !viewerOnly ? Instance.resolveRole() : .primary
 switch role {
 case .primary: break
 case .defer_:
@@ -423,8 +476,9 @@ HostLog.shared.manageStandardLog()
 
 // "Allow this computer to be controlled" (Hosting.swift): decided once, from host.json, or on an
 // upgrade from what was there before.
+hosting.viewerOnly = viewerOnly
 hosting.loadSwitch(hostConfigExisted: hostConfigExisted)
-let launchMode = AppLaunch.mode(launchd: Instance.launchdLabel != nil, allowControl: hosting.state.on)
+let launchMode: AppLaunch.Mode = viewerOnly ? .window : AppLaunch.mode(launchd: Instance.launchdLabel != nil, allowControl: hosting.state.on)
 if launchMode == .removeLoginItem {
     // launchd started Glide but the switch is off: that job shouldn't exist (turned off while
     // another copy ran, or host.json changed). Remove it; that also stops this process.
@@ -435,7 +489,8 @@ if launchMode == .removeLoginItem {
 app.setActivationPolicy(launchMode == .background && !Instance.showWindowAfterHandoff ? .accessory : .regular)
 let appDelegate = GlideAppDelegate(options: viewerOptions, launchMode: launchMode, showWindowAtLaunch: Instance.showWindowAfterHandoff)
 app.delegate = appDelegate
-pairing.startControlSocket()
+// A viewer-only process isn't the Glide others hand connections to or ask to quit.
+if !viewerOnly { pairing.startControlSocket() }
 pairing.instanceCommand = { line in
     if let r = appDelegate.instanceCommand(line) { return r }
     return Instance.handle(line, showSetup: { GlideAppDelegate.shared?.handOver(ViewerOptions()) }, quit: { reason in
