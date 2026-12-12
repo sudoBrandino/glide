@@ -22,6 +22,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
   Tailscale. It used to report "Not started" and fall back to LAN addresses, so Tailscale peer
   discovery and `--tailscale-only` didn't work. The log now also says why Tailscale counts as
   not running.
+- Mac host: after the sharp (4:4:4) layer turns itself off because it keeps failing, the host
+  tries it again after 5 minutes instead of staying in the softer base-only mode until the next
+  reconnect or display change.
+- Mac host: while only small areas keep changing (a clock, a progress bar), the screen is
+  re-sharpened at most every 3 seconds, as intended, so those full-quality frames don't keep
+  delaying normal ones.
+- Mac host: the stream's settings now always reach the viewer before any cursor update.
 
 ## [0.6.0] - 2026-12-12
 

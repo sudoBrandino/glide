@@ -11,13 +11,19 @@ public struct SharpRetryPolicy: Equatable {
     public static let rebuildAfter = 2
     /// Consecutive failures (screenshot or encode) before the sharp layer is turned off.
     public static let disableAfter = 8
+    /// After the layer is turned off, how long until it is tried again (a fresh encoder and a
+    /// fresh backoff) while the same capture keeps running. The cause is often transient (a
+    /// screenshot failure around sleep/wake), and without this a session with no display change
+    /// or reconnect stayed in the softer base-only mode for good.
+    public static let reprobeAfterUs: UInt64 = 300_000_000
 
     public enum Action: Equatable {
         /// Try again after `intervalUs`.
         case retry
         /// Replace the sharp encoder, then try again after `intervalUs`.
         case rebuildEncoder
-        /// Stop sharpening: fall back to the base layer alone until the next capture start.
+        /// Stop sharpening: fall back to the base layer alone, and try again after `reprobeAfterUs`
+        /// (or at the next capture start).
         case disable
     }
 
@@ -29,6 +35,17 @@ public struct SharpRetryPolicy: Equatable {
     /// Minimum time between sharp attempts: 250 ms, doubling per consecutive failure, at most 30 s.
     public var intervalUs: UInt64 {
         min(Self.baseIntervalUs << UInt64(min(failures, 8)), Self.maxIntervalUs)
+    }
+
+    /// Whether a sharp layer turned off at `disabledAtUs` should be tried again at `nowUs`.
+    public static func reprobeDue(disabledAtUs: UInt64, nowUs: UInt64) -> Bool {
+        nowUs >= disabledAtUs && nowUs - disabledAtUs >= reprobeAfterUs
+    }
+
+    /// Microseconds from `nowUs` until a layer turned off at `disabledAtUs` is due again (0: due).
+    public static func reprobeDelayUs(disabledAtUs: UInt64, nowUs: UInt64) -> UInt64 {
+        let due = disabledAtUs &+ reprobeAfterUs
+        return nowUs >= due ? 0 : due - nowUs
     }
 
     public mutating func succeeded() {
