@@ -812,6 +812,37 @@ pub fn host_bind_addrs(probe: &Probe, port: u16) -> Result<Vec<String>, String> 
 
 // ------------------------------------------------------------------ UI & CLI formatting
 
+/// The picker keeps saved names, favorites, groups and last-use dates. Fold in discovery only
+/// for the same endpoint that Connect would reuse. A different alias or port may have its own
+/// trust record. Presence says nothing about whether Glide is listening on the peer.
+pub fn picker_rows(cfg: &Config, status: Option<&Status>, filter: &str, favorites: bool, now: SystemTime) -> Vec<Row> {
+    let Some(st) = status.filter(|s| s.is_running()) else {
+        return crate::connections::saved_rows(cfg, filter, favorites, now);
+    };
+    let search = crate::connections::Search::new(filter);
+    let mut rows = crate::connections::saved_rows(cfg, "", favorites, now);
+    let mut peers = HashMap::new();
+    for peer in st.ranked_peers(Some(&Os::MacOS), true, "") {
+        if let Some(addr) = peer.preferred_address(st.magic_dns_enabled) {
+            peers.entry(crate::net::parse_addr(addr).to_ascii_lowercase()).or_insert(peer);
+        }
+    }
+    let mut represented = std::collections::HashSet::new();
+    rows.retain_mut(|r| {
+        let matches = search.matches([r.name.as_str(), &r.address, &r.group]);
+        let key = crate::net::parse_addr(&r.address).to_ascii_lowercase();
+        let Some(peer) = peers.get(&key).filter(|_| r.supported) else { return matches };
+        represented.insert(format!("{TS_ROW_PREFIX}{}", peer.id));
+        let presence = if peer.online { "Online" } else { "Offline" };
+        r.status = format!("{presence} on Tailscale · {}", r.status);
+        matches || peer.matches_search(&search, st.tailnet_name.as_deref().unwrap_or_default())
+    });
+    if !favorites {
+        rows.extend(peer_rows(st, cfg, filter, true, now).into_iter().filter(|r| !represented.contains(&r.id)));
+    }
+    rows
+}
+
 /// Build Connections-window rows for discovered Mac hosts on Tailscale (`TS_ROW_PREFIX`).
 /// Respects managed-mode `lan_allowed`.
 pub fn peer_rows(status: &Status, cfg: &Config, filter: &str, lan_allowed: bool, now: SystemTime) -> Vec<Row> {
@@ -1321,6 +1352,27 @@ mod tests {
         // Managed mode with LAN disabled marks Tailscale peers unsupported!
         let blocked = peer_rows(&st, &cfg, "", false, now);
         assert!(blocked.iter().all(|r| !r.supported && r.status.contains("policy")));
+    }
+
+    #[test]
+    fn picker_combines_only_matching_endpoints_and_preserves_saved_actions() {
+        let st = parse_status_json(SAMPLE_STATUS).unwrap();
+        let mut cfg = Config::default();
+        let id = find_or_save_peer(&mut cfg, "Work", "STUDIO-MAC.tail9876.ts.net:7420").unwrap();
+        cfg.connections[0].favorite = true;
+        let other = find_or_save_peer(&mut cfg, "Other port", "studio-mac.tail9876.ts.net:9000").unwrap();
+        let rows = picker_rows(&cfg, Some(&st), "", false, UNIX_EPOCH);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].id, id);
+        assert!(rows[0].favorite && !rows[0].paired);
+        assert_eq!(rows[0].name, "Work");
+        assert_eq!(rows[0].status, "Online on Tailscale · Not paired yet");
+        assert_eq!(rows[1].id, other);
+        assert_eq!(rows[1].status, "Not paired yet");
+        assert_eq!(picker_rows(&cfg, Some(&st), "100.64.0.10", false, UNIX_EPOCH), rows[..1]);
+        assert_eq!(picker_rows(&cfg, Some(&st), "Work", true, UNIX_EPOCH), rows[..1]);
+        assert_eq!(picker_rows(&cfg, Some(&st), "", true, UNIX_EPOCH), rows[..1]);
+        assert_eq!(picker_rows(&cfg, None, "", false, UNIX_EPOCH), crate::connections::saved_rows(&cfg, "", false, UNIX_EPOCH));
     }
 
     #[test]

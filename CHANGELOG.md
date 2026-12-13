@@ -16,6 +16,20 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Changed
+
+- The Mac and Windows computer pickers put search, **Add Computer** and **Connect** up front.
+  **More** holds Edit, Duplicate, Unpair and Remove. The footer shows this computer’s sharing
+  status and opens its settings. On Windows you can also resize the list and refresh discovery.
+- A saved computer and a Tailscale result with the same address and port now share one row.
+  Your saved name, favorite, pairing and history stay together, even when searching by the
+  discovered IP address. An online device may still need Glide setup.
+
+### Fixed
+
+- Windows could quit while opening the computer list when remote control and launch at sign-in
+  were off. Glide now opens the requested window before checking whether it can exit.
+
 ## [0.8.1] - 2026-12-12
 
 ### Changed
