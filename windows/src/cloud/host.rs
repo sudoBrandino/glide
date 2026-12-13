@@ -235,13 +235,10 @@ impl HostCloud {
 /// Starts managed mode in the background: enroll (retrying), then the hub, heartbeat and audit.
 pub fn start(managed: ManagedConfig, store: Store, http: Arc<dyn Http>, facts: DeviceFacts, grants: Arc<GrantStore>, ui: Arc<dyn HostUi>, hooks: HostHooks) -> Arc<HostCloud> {
     let cloud = Arc::new(HostCloud { agent: OnceLock::new(), status: Arc::new(Mutex::new("Glide Cloud: enrolling…".into())), grants: grants.clone(), stop: StopFlag::new() });
-    // The last known settings apply until the hub sends fresh ones.
-    if let Ok(Some(e)) = store.load() {
-        if e.cloud_url == managed.cloud_url {
-            if let Some(s) = &e.settings {
-                (hooks.settings)(s);
-            }
-        }
+    // The last known settings apply until the hub sends fresh ones: only from a usable
+    // enrollment or a revocation record for this CloudURL (`Store::cached_settings_for`).
+    if let Some(s) = store.cached_settings_for(&managed.cloud_url) {
+        (hooks.settings)(&s);
     }
     let c = cloud.clone();
     thread::Builder::new()
@@ -1418,6 +1415,48 @@ pub(crate) mod tests {
         assert_eq!(*applied.lock().unwrap(), vec![lan_off]);
         assert_eq!(f.http.count("POST /v1/enroll"), 0, "never enrolls again at that CloudURL");
         let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// Startup applies cached settings only from a usable enrollment or a revocation record:
+    /// a record that decodes, for the right CloudURL, but without valid device credentials
+    /// (here one that would turn LAN mode on) is never trusted.
+    #[test]
+    fn startup_ignores_settings_from_an_invalid_record() {
+        let lan_on = Settings { lan_mode: true, allow_local_pairing: true, ..Settings::default() };
+        let base = crate::cloud::store::Enrollment {
+            cloud_url: "https://c.example.com".into(),
+            device_id: "dev_h".into(),
+            device_token: "gd_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            settings: Some(lan_on.clone()),
+            ..Default::default()
+        };
+        let cases = [
+            (crate::cloud::store::Enrollment { device_token: String::new(), ..base.clone() }, false),
+            (crate::cloud::store::Enrollment { device_token: "bogus".into(), ..base.clone() }, false),
+            (crate::cloud::store::Enrollment { device_id: String::new(), ..base.clone() }, false),
+            (crate::cloud::store::Enrollment { cloud_url: "https://other.example.com".into(), ..base.clone() }, false),
+            (base.clone(), true),
+        ];
+        for (record, trusted) in cases {
+            let f = fixture(None, false);
+            f.agent.store.save(&record).unwrap();
+            let managed = ManagedConfig { cloud_url: "https://c.example.com".into(), ..Default::default() };
+            let applied = Arc::new(Mutex::new(Vec::new()));
+            let a2 = applied.clone();
+            let hooks = HostHooks { busy: Box::new(|| false), reserve: Box::new(|| true), release: Box::new(|| {}), run_session: Box::new(|_, _| Ok(())), settings: Box::new(move |s: &Settings| a2.lock().unwrap().push(s.clone())) };
+            let ui: Arc<dyn HostUi> = Arc::new(ScriptUi { answer: None, asked: Mutex::new(vec![]), delay: Duration::ZERO });
+            let facts = DeviceFacts { kind: enroll::Kind::Host, identity: crate::identity::Identity::from_bytes([1; 32]), name: "PC".into(), os_version: "10".into(), app_version: "0.4.0".into() };
+            let cloud = start(managed, f.agent.store.clone(), f.http.clone(), facts, Arc::new(GrantStore::default()), ui, hooks);
+            // Applied (or not) synchronously, before the background thread runs.
+            let seen = applied.lock().unwrap().clone();
+            cloud.stop();
+            if trusted {
+                assert_eq!(seen, vec![lan_on.clone()], "a usable enrollment's settings apply at startup");
+            } else {
+                assert!(seen.is_empty(), "settings from an invalid record applied: {record:?}");
+            }
+            let _ = std::fs::remove_dir_all(&f.dir);
+        }
     }
 
     #[test]

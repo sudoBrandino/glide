@@ -96,22 +96,33 @@ impl std::fmt::Display for EnrollError {
 /// The stored enrollment if it is for `managed.cloud_url`; otherwise enrolls (replacing one for
 /// another cloud) and stores the result.
 pub fn ensure(managed: &ManagedConfig, store: &Store, client: &CloudClient, facts: &DeviceFacts) -> Result<Enrollment, EnrollError> {
-    match store.load_checked() {
-        // Revoked at this CloudURL: never enroll again until the CloudURL changes (§6.7).
-        Ok(Some(e)) if e.cloud_url == managed.cloud_url && e.revoked => return Err(EnrollError::Revoked),
-        Ok(Some(e)) if e.cloud_url == managed.cloud_url && e.plausible() => return Ok(e),
+    // Revoked at this CloudURL: never enroll again until the CloudURL changes (§6.7).
+    let usable = |e: Enrollment| if e.revoked { Err(EnrollError::Revoked) } else { Ok(e) };
+    let stale = match store.load_checked() {
+        Ok(Some(e)) if e.usable_cache_for(&managed.cloud_url) => return usable(e),
         Ok(Some(e)) => {
-            crate::host::log(&format!("cloud: stored enrollment is for {} (now {}); enrolling again", e.cloud_url, managed.cloud_url));
-            store.wipe().map_err(EnrollError::Storage)?;
+            if e.cloud_url == managed.cloud_url {
+                crate::host::log("cloud: stored enrollment has no usable device token; enrolling again");
+            } else {
+                crate::host::log(&format!("cloud: stored enrollment is for {} (now {}); enrolling again", e.cloud_url, managed.cloud_url));
+            }
+            true
         }
-        Ok(None) => {}
+        Ok(None) => false,
         // Locked by a scanner, a sharing violation: try again later; nothing is replaced.
         Err(LoadError::Unreadable(e)) => return Err(EnrollError::Storage(e)),
         // Will never decode (DPAPI key changed, damaged JSON): enroll again. The same key gets
         // the same device and a fresh token, or `409 device_revoked` if it was revoked.
         Err(LoadError::Damaged(e)) => {
             crate::host::log(&format!("cloud: {e}; enrolling again"));
-            store.wipe().map_err(EnrollError::Storage)?;
+            true
+        }
+    };
+    // Deleted only if still stale inside the transaction: another session process may have
+    // enrolled meanwhile.
+    if stale {
+        if let Some(e) = store.wipe_unless_usable(&managed.cloud_url).map_err(EnrollError::Storage)? {
+            return usable(e);
         }
     }
     let token = managed.enrollment_token.clone().ok_or(EnrollError::NoToken)?;

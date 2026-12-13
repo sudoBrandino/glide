@@ -579,7 +579,12 @@ The first scope that has a `CloudURL` is used as a set (`CloudURL`, `EnrollmentT
 - Mac host: `~/Library/Application Support/Glide/cloud-host.json` (0600, folder 0700).
 - Mac viewer: same folder, `cloud-viewer.json`.
 - Windows: `cloud-host.dpapi` / `cloud-viewer.dpapi` in `%APPDATA%\Glide`, next to the host's
-  `host.json` and the viewer's `config.json` (DPAPI, current user).
+  `host.json` and the viewer's `config.json` (DPAPI, current user). Every change (load, change,
+  atomic replace or delete) holds an OS lock on an empty companion file (`cloud-viewer.dpapi.lock`,
+  `cloud-host.dpapi.lock`), so the app and its session windows never save over each other.
+- Cached settings (the startup LAN decision, `--bench`, the Windows app's reverse-connect
+  listener) count only from a record for the same CloudURL that is a usable enrollment (a
+  `device_id` and a `gd_` token) or a revocation record. Anything else means "not known" (LAN off).
 
 Content: `{"cloud_url", "org_id", "device_id", "device_token", "enrolled_at"}`; the viewer also
 keeps `user_token` and `user_token_expires` there so a restart within the token lifetime doesn't

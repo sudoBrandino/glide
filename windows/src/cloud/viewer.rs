@@ -9,7 +9,7 @@ use super::audit::AuditQueue;
 use super::backoff::Backoff;
 use super::bridge::{self, Bridge};
 use super::client::{CloudClient, CloudError};
-use super::devauth::{self, SignInError};
+use super::devauth::{self, SignInError, SignInGate};
 use super::enroll::{self, DeviceFacts, EnrollError};
 use super::grants::parse_key;
 use super::hub::{self, HubExit, HubHandler, HubLink};
@@ -20,7 +20,6 @@ use super::store::{Enrollment, Store};
 use super::transport::Http;
 use crate::host::log;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -76,7 +75,8 @@ fn now_s() -> i64 {
 
 impl ViewerAgent {
     pub fn new(managed: ManagedConfig, store: Store, http: Arc<dyn Http>) -> Arc<ViewerAgent> {
-        let stored = store.load().ok().flatten().filter(|e| e.cloud_url == managed.cloud_url);
+        // Only a usable enrollment or a revocation record for this CloudURL (`cached_for`).
+        let stored = store.cached_for(&managed.cloud_url);
         // Revoked at this CloudURL: the record's settings keep applying, across restarts (§6.7).
         let revoked = stored.as_ref().is_some_and(|e| e.revoked);
         let revoked_settings = stored.as_ref().filter(|e| e.revoked).and_then(|e| e.settings.clone());
@@ -305,13 +305,25 @@ impl ViewerAgent {
         })
     }
 
-    /// Step 2: poll until approved; stores the user token.
-    pub fn finish_sign_in(&self, start: &DeviceStartResponse, cancel: &AtomicBool) -> Result<User, SignInError> {
+    /// Step 2: poll until approved; stores the user token. `gate` settles the race with the
+    /// dialog's Cancel once (`SignInGate`): a token that arrives after a Cancel is revoked and
+    /// never installed, and once the sign-in commits a Cancel loses (`gate.cancel()` is false)
+    /// and the caller reports the sign-in instead of dismissing it.
+    pub fn finish_sign_in(&self, start: &DeviceStartResponse, gate: &SignInGate) -> Result<User, SignInError> {
+        let user = self.complete_sign_in(start, gate)?;
+        let _ = self.refresh_hosts();
+        Ok(user)
+    }
+
+    /// `finish_sign_in` without the host refresh that follows it: once this returns, the
+    /// outcome is final and nothing but local state changed after the commit (the sign-in
+    /// dialog waits for it when its Cancel lost the race).
+    pub fn complete_sign_in(&self, start: &DeviceStartResponse, gate: &SignInGate) -> Result<User, SignInError> {
         let c = self.client().ok_or_else(|| SignInError::Failed("not enrolled".into()))?;
-        let t = devauth::poll(&c, start, cancel, &|d| {
+        let t = devauth::poll(&c, start, gate, &|d| {
             let end = Instant::now() + d;
             while Instant::now() < end {
-                if cancel.load(Ordering::SeqCst) {
+                if gate.is_cancelled() {
                     return false;
                 }
                 thread::sleep(Duration::from_millis(100));
@@ -324,19 +336,29 @@ impl ViewerAgent {
                 self.revoked("device_revoked");
             }
         })?;
-        if cancel.load(Ordering::SeqCst) {
-            // Cancelled while the last poll was in flight: don't sign in after all, and revoke the
-            // token the cloud just issued (best effort).
+        // The one decision point: from here on either the sign-in completes or the token is
+        // revoked, whatever the dialog does meanwhile.
+        let revoke = |why: &str| {
+            log(&format!("cloud: {why}; revoking the token it was issued"));
             if let Err(e) = c.clone().with_user(Some(&t.user_token)).signout() {
-                log(&format!("cloud: revoking the cancelled sign-in: {e}"));
+                log(&format!("cloud: revoking the discarded sign-in: {e}"));
             }
+        };
+        if !gate.commit() {
+            // Cancelled while the last poll was in flight: don't sign in after all.
+            revoke("sign-in cancelled after approval");
             return Err(SignInError::Cancelled);
         }
         let exp = crate::config::rfc3339_utc(SystemTime::now() + Duration::from_secs(t.expires_in));
         let user = t.user.clone();
         let device_id = {
             let mut st = self.state.lock().unwrap();
-            let Some(e) = st.enrollment.as_mut() else { return Err(SignInError::Failed("not enrolled".into())) };
+            let Some(e) = st.enrollment.as_mut() else {
+                drop(st);
+                // Revoked (or re-enrolled) while the sign-in was pending.
+                revoke("the enrollment went away during sign-in");
+                return Err(SignInError::Failed("not enrolled".into()));
+            };
             e.user_token = Some(t.user_token.clone());
             e.user_token_expires = Some(exp.clone());
             e.user = Some(user.clone());
@@ -355,7 +377,6 @@ impl ViewerAgent {
         }
         log(&format!("cloud: signed in as {}", user.log_label()));
         self.changed();
-        let _ = self.refresh_hosts();
         Ok(user)
     }
 
@@ -685,8 +706,12 @@ mod tests {
     use std::io::{Read, Write};
 
     fn agent(http: Arc<FakeHttp>, user: bool) -> (Arc<ViewerAgent>, std::path::PathBuf) {
+        agent_sealed(http, user, Arc::new(Plain))
+    }
+
+    fn agent_sealed(http: Arc<FakeHttp>, user: bool, seal: Arc<dyn crate::cloud::store::Seal>) -> (Arc<ViewerAgent>, std::path::PathBuf) {
         let dir = temp_dir("viewer");
-        let store = Store::new(&dir, "cloud-viewer.dpapi", Arc::new(Plain));
+        let store = Store::new(&dir, "cloud-viewer.dpapi", seal);
         let mut e = Enrollment {
             cloud_url: "https://c.example.com".into(),
             org_id: "org_1".into(),
@@ -759,7 +784,7 @@ mod tests {
         http.on("GET /v1/hosts", 200, r#"{"hosts":[{"id":"dev_b","name":"b","online":false},{"id":"dev_a","name":"A","online":true,"approval":"required"}]}"#);
         let s = a.begin_sign_in().unwrap();
         assert_eq!(s.user_code, "WXYZ-1234");
-        let u = a.finish_sign_in(&s, &AtomicBool::new(false)).unwrap();
+        let u = a.finish_sign_in(&s, &SignInGate::new()).unwrap();
         assert_eq!(u.email, "bo@example.com");
         assert!(a.status_line().ends_with("signed in as Bo (bo@example.com)"));
         assert_eq!(a.hosts().iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), vec!["dev_a", "dev_b"], "online first");
@@ -773,12 +798,122 @@ mod tests {
         assert!(a.signed_in().is_none());
         assert!(a.enrolled());
         // Sign-out when signed in revokes the token at the cloud.
-        a.finish_sign_in(&s, &AtomicBool::new(false)).unwrap();
+        a.finish_sign_in(&s, &SignInGate::new()).unwrap();
         http.on("POST /v1/auth/signout", 204, "");
         a.sign_out();
         assert!(a.signed_in().is_none());
         assert_eq!(http.count("POST /v1/auth/signout"), 1);
         assert!(a.store.load().unwrap().unwrap().user_token.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const START: &str = r#"{"device_code":"dc","user_code":"WXYZ-1234","verification_uri":"https://c.example.com/auth/device","interval":1,"expires_in":600}"#;
+    const TOKEN: &str = r#"{"user_token":"gu_late","expires_in":3600,"user":{"id":"usr_2","email":"bo@example.com","name":"Bo"}}"#;
+
+    fn wait_for(what: &str, ok: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Cancel while the final poll is in flight (the cloud approves it anyway): Cancel wins, the
+    /// issued token is revoked with that very token, and nothing is installed or persisted.
+    #[test]
+    fn cancel_during_the_final_poll_revokes_the_issued_token() {
+        let http = Arc::new(FakeHttp::default());
+        let (a, dir) = agent(http.clone(), false);
+        http.on("POST /v1/auth/device/start", 200, START);
+        http.on("POST /v1/auth/device/token", 200, TOKEN);
+        http.on("POST /v1/auth/signout", 204, "");
+        let poll = http.hold("POST /v1/auth/device/token");
+        let s = a.begin_sign_in().unwrap();
+        let gate = Arc::new(SignInGate::new());
+        let worker = {
+            let (a, gate) = (a.clone(), gate.clone());
+            thread::spawn(move || a.finish_sign_in(&s, &gate))
+        };
+        wait_for("the token poll", || http.count("POST /v1/auth/device/token") == 1);
+        assert!(gate.cancel(), "nothing committed yet: Cancel wins");
+        poll.release();
+        assert_eq!(worker.join().unwrap(), Err(SignInError::Cancelled));
+        assert!(a.signed_in().is_none(), "not signed in after Cancel");
+        assert!(a.store.load().unwrap().unwrap().user_token.is_none(), "no token persisted");
+        assert_eq!(http.count("GET /v1/hosts"), 0, "no host refresh");
+        let revoked: Vec<_> = http.requests.lock().unwrap().iter().filter(|r| r.url.ends_with("/v1/auth/signout")).cloned().collect();
+        assert_eq!(revoked.len(), 1, "the issued token is revoked");
+        assert!(revoked[0].headers.iter().any(|(k, v)| k == "X-Glide-User" && v == "gu_late"), "revoked with the token that was issued");
+        assert!(!gate.commit(), "the gate stays cancelled");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Cancel while the credentials are being committed (the store write is in progress): the
+    /// commit already won, so Cancel reports false and the sign-in completes, in memory and on
+    /// disk, instead of the dialog vanishing over a half-finished sign-in.
+    #[test]
+    fn cancel_during_the_credential_commit_loses_and_the_sign_in_completes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        struct HoldSeal {
+            armed: AtomicBool,
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+            go: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl crate::cloud::store::Seal for HoldSeal {
+            fn seal(&self, p: &[u8]) -> Result<Vec<u8>, String> {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.go.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+                Plain.seal(p)
+            }
+            fn open(&self, b: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+                Plain.open(b)
+            }
+        }
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let seal = Arc::new(HoldSeal { armed: AtomicBool::new(false), entered: Mutex::new(Some(entered_tx)), go: Mutex::new(Some(go_rx)) });
+        let http = Arc::new(FakeHttp::default());
+        let (a, dir) = agent_sealed(http.clone(), false, seal.clone());
+        http.on("POST /v1/auth/device/start", 200, START);
+        http.on("POST /v1/auth/device/token", 200, TOKEN);
+        http.on("POST /v1/auth/signout", 204, "");
+        let s = a.begin_sign_in().unwrap();
+        let gate = Arc::new(SignInGate::new());
+        seal.armed.store(true, Ordering::SeqCst);
+        let worker = {
+            let (a, gate) = (a.clone(), gate.clone());
+            thread::spawn(move || a.finish_sign_in(&s, &gate))
+        };
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("the credential save started");
+        assert!(!gate.cancel(), "Cancel during the commit loses: the sign-in goes through");
+        go_tx.send(()).unwrap();
+        let u = worker.join().unwrap().expect("signed in");
+        assert_eq!(u.email, "bo@example.com");
+        assert_eq!(a.signed_in().map(|u| u.id), Some("usr_2".into()));
+        assert_eq!(a.store.load().unwrap().unwrap().user_token.as_deref(), Some("gu_late"), "persisted");
+        assert_eq!(http.count("POST /v1/auth/signout"), 0, "a committed sign-in is not revoked");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A Cancel before the poll answers at all stops polling without asking for a token.
+    #[test]
+    fn cancel_before_the_poll_asks_nothing() {
+        let http = Arc::new(FakeHttp::default());
+        let (a, dir) = agent(http.clone(), false);
+        http.on("POST /v1/auth/device/start", 200, START);
+        let s = a.begin_sign_in().unwrap();
+        let gate = SignInGate::new();
+        assert!(gate.cancel());
+        assert_eq!(a.finish_sign_in(&s, &gate), Err(SignInError::Cancelled));
+        assert_eq!(http.count("POST /v1/auth/device/token"), 0);
+        assert!(a.signed_in().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

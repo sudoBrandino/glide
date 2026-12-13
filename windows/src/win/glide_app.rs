@@ -251,13 +251,30 @@ fn hand_over(l: AppLaunch) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Managed mode for the app: LAN connections off (DisableLANMode / no usable cloud), and whether
-/// the organization's computers can be listed (a `--session org` window enrolls and signs in).
+/// Managed mode for the app: LAN connections and pairing within the policy and the
+/// organization's cached settings (`refresh_policy`), and whether the organization's computers
+/// can be listed (a `--session org` window enrolls and signs in).
 fn apply_policy() -> bool {
-    let Some(m) = crate::cloud::managed::load() else { return false };
+    let Some(m) = refresh_policy() else { return false };
     let no_cloud_service = m.has_cloud() && (crate::config::config_dir().is_none() || crate::cloud::platform_http().is_none());
-    super::managed::set_local_lan_off(m.lan_forced_off() || no_cloud_service);
     m.has_cloud() && m.cloud_url_error.is_none() && !no_cloud_service
+}
+
+/// The app runs no viewer agent, yet its reverse-connect listener and firewall check must obey
+/// the organization: `DisableLANMode`, an invalid CloudURL, and for a CloudURL the settings
+/// its session windows cached (`cloud::settings::cached_policy`: only a usable enrollment or a
+/// revocation record counts; none known means LAN off). Read at start and again by the
+/// listener before each decision (`reverse::Side::policy`), so new settings a session saved
+/// from the hub, or a revocation, apply within seconds. Returns the managed configuration.
+fn refresh_policy() -> Option<crate::cloud::managed::ManagedConfig> {
+    use crate::cloud::{enroll, managed, settings, store};
+    let m = managed::load();
+    let st = crate::config::config_dir().map(|d| store::Store::new(&d, enroll::Kind::Viewer.file(), store::platform_seal()));
+    let (lan, pairing) = settings::cached_policy(m.as_ref(), st.as_ref());
+    if super::managed::set_cached_policy(lan, pairing) {
+        crate::viewer_log!("managed: LAN connections {} (policy or organization settings)", if lan { "allowed" } else { "turned off" });
+    }
+    m
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1038,6 +1055,9 @@ fn run_ui(first: Activation) -> ExitCode {
             launched: session_launched,
             quitting: || state().quitting,
             listening: |_| check_firewall(),
+            policy: || {
+                refresh_policy();
+            },
             warn,
             ask: ask_call,
         });

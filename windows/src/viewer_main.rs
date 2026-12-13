@@ -319,24 +319,15 @@ fn start_managed_mode(cfg_dir: Option<&std::path::Path>, identity: &crate::ident
 /// `--bench`: the same organization limits as the window, from the managed configuration and the
 /// cached org settings (no cloud connection here). (LAN allowed, pairing a new host allowed).
 fn bench_policy(cfg_dir: Option<&std::path::Path>) -> (bool, bool) {
-    use crate::cloud::{enroll, managed, settings, store};
-    let Some(m) = managed::load() else { return (true, true) };
-    if m.lan_forced_off() {
-        return (false, false);
-    }
-    let cached = if m.has_cloud() {
-        cfg_dir.and_then(|dir| {
-            store::Store::new(dir, enroll::Kind::Viewer.file(), store::platform_seal())
-                .load()
-                .ok()
-                .flatten()
-                .filter(|e| e.cloud_url == m.cloud_url)
-                .and_then(|e| e.settings)
-        })
-    } else {
-        None
-    };
-    (settings::lan_allowed(cached.as_ref(), m.disable_lan_mode), settings::local_pairing_allowed(cached.as_ref(), m.disable_lan_mode))
+    bench_policy_with(crate::cloud::managed::load().as_ref(), cfg_dir, crate::cloud::store::platform_seal())
+}
+
+/// `bench_policy` for a given managed configuration and sealing (tests). Cached settings count
+/// only from a usable enrollment or a revocation record for the CloudURL (`cached_policy`).
+fn bench_policy_with(m: Option<&crate::cloud::managed::ManagedConfig>, cfg_dir: Option<&std::path::Path>, seal: std::sync::Arc<dyn crate::cloud::store::Seal>) -> (bool, bool) {
+    use crate::cloud::{enroll, settings, store};
+    let st = cfg_dir.map(|dir| store::Store::new(dir, enroll::Kind::Viewer.file(), seal));
+    settings::cached_policy(m, st.as_ref())
 }
 
 fn client_name() -> String {
@@ -786,6 +777,40 @@ mod tests {
 
     fn p(v: &[&str]) -> Result<Args, String> {
         parse_args_from(v.iter().map(|s| s.to_string()))
+    }
+
+    /// `--bench` uses the shared cache check: cached org settings count only from a usable
+    /// enrollment or a revocation record for the managed CloudURL.
+    #[test]
+    fn bench_policy_loads_only_a_usable_cache() {
+        use crate::cloud::api::Settings;
+        use crate::cloud::managed::ManagedConfig;
+        use crate::cloud::store::{temp_dir, Enrollment, Plain, Store};
+        let url = "https://c.example.com";
+        let m = ManagedConfig { cloud_url: url.into(), ..Default::default() };
+        let dir = temp_dir("bench-policy");
+        let seal = || -> Arc<dyn crate::cloud::store::Seal> { Arc::new(Plain) };
+        let st = Store::new(&dir, crate::cloud::enroll::Kind::Viewer.file(), seal());
+        let on = Settings { lan_mode: true, allow_local_pairing: true, ..Settings::default() };
+        let live = Enrollment { cloud_url: url.into(), device_id: "dev_v".into(), device_token: "gd_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(), settings: Some(on.clone()), ..Default::default() };
+        assert_eq!(bench_policy_with(None, Some(&dir), seal()), (true, true), "unmanaged");
+        assert_eq!(bench_policy_with(Some(&m), None, seal()), (false, false), "no config folder");
+        assert_eq!(bench_policy_with(Some(&m), Some(&dir), seal()), (false, false), "nothing cached");
+        st.save(&live).unwrap();
+        assert_eq!(bench_policy_with(Some(&m), Some(&dir), seal()), (true, true), "a usable enrollment's settings");
+        assert_eq!(bench_policy_with(Some(&ManagedConfig { disable_lan_mode: true, ..m.clone() }), Some(&dir), seal()), (false, false));
+        for bad in [
+            Enrollment { device_token: String::new(), ..live.clone() },
+            Enrollment { device_token: "gd_".into(), ..live.clone() },
+            Enrollment { device_id: String::new(), ..live.clone() },
+            Enrollment { cloud_url: "https://other.example.com".into(), ..live.clone() },
+        ] {
+            st.save(&bad).unwrap();
+            assert_eq!(bench_policy_with(Some(&m), Some(&dir), seal()), (false, false), "invalid record trusted: {bad:?}");
+        }
+        st.mark_revoked(url, Some(Settings { lan_mode: true, ..Settings::default() }), "Acme").unwrap();
+        assert_eq!(bench_policy_with(Some(&m), Some(&dir), seal()), (true, false), "a revocation record's settings");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

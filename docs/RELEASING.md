@@ -15,7 +15,7 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | `windows-build` | Ubuntu | `Glide.exe`, `glide-client.exe`, `glide-host.exe` (cargo test, MinGW cross-build) |
 | `mac` | macOS, `release` environment | `Glide-X.Y.Z-macos-arm64.{zip,dmg,pkg}` (one app, `Glide.app`; up to 0.7 these were `Glide-Host-*` and `Glide-Viewer-*`): the app signed with the Developer ID Application certificate (hardened runtime, secure timestamp), the pkg signed with the Developer ID Installer certificate, app, DMG and pkg notarized and stapled |
 | `windows` | Windows, `release` environment | the three exes signed (SignPath or Azure Artifact Signing), `Glide-X.Y.Z-windows-x64.zip`, `Glide-X.Y.Z-windows-x64.msi` (signed) |
-| `publish` | Ubuntu | `SHA256SUMS`, the Homebrew cask, release notes, build provenance attestation, a **draft** GitHub Release |
+| `publish` | Ubuntu | downloads `release-mac` and `release-windows` by name and checks that they hold exactly the five packages of this version (`tools/release.sh verify`, nothing missing or extra), then `SHA256SUMS`, the Homebrew cask, release notes, the same check of the final set (`verify-final`), build provenance attestation, a **draft** GitHub Release |
 
 **Each tag release waits for the maintainer's approval.** `mac` and `windows` run in the protected
 `release` environment, which holds the signing secrets. Both wait for `check` and `windows-build`,

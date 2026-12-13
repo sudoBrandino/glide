@@ -461,19 +461,8 @@ impl Lan {
 /// cached at the last enrollment: for CLI listings before the host runs.
 fn cli_lan_allowed(dir: &std::path::Path) -> bool {
     use crate::cloud::{enroll, managed, settings, store};
-    let Some(m) = managed::load() else { return true };
-    if m.lan_forced_off() {
-        return false;
-    }
-    let cached = m.has_cloud().then(|| {
-        store::Store::new(dir, enroll::Kind::Host.file(), store::platform_seal())
-            .load()
-            .ok()
-            .flatten()
-            .filter(|e| e.cloud_url == m.cloud_url)
-            .and_then(|e| e.settings)
-    });
-    settings::lan_allowed(cached.flatten().as_ref(), m.disable_lan_mode)
+    let st = store::Store::new(dir, enroll::Kind::Host.file(), store::platform_seal());
+    settings::cached_policy(managed::load().as_ref(), Some(&st)).0
 }
 
 /// Managed-mode prompt where there is no dialog (non-Windows builds): every request needing

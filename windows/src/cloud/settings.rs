@@ -1,6 +1,8 @@
 //! What the org settings (docs/ENTERPRISE.md §7) mean for this app, as pure functions.
 
 use super::api::Settings;
+use super::managed::ManagedConfig;
+use super::store::Store;
 
 /// A managed device (a `CloudURL` is configured) may listen on and dial its LAN port. A local
 /// `DisableLANMode` only makes this stricter. `settings` None = the org's settings aren't known
@@ -14,6 +16,21 @@ pub fn lan_allowed(settings: Option<&Settings>, local_disable: bool) -> bool {
 /// The LAN pairing window may be opened (host) / a new LAN host may be paired (viewer).
 pub fn local_pairing_allowed(settings: Option<&Settings>, local_disable: bool) -> bool {
     lan_allowed(settings, local_disable) && settings.is_some_and(|s| s.allow_local_pairing)
+}
+
+/// (LAN allowed, pairing a new computer allowed) where no cloud agent of this process has
+/// answered: the Windows app (its reverse-connect listener), `--bench`, CLI listings, and every
+/// startup before the hub is back. From the managed configuration `m` and the org settings
+/// cached for its CloudURL in `store` (`Store::cached_settings_for`: only a usable enrollment or
+/// a revocation record counts). Unmanaged: both allowed. Managed with no usable cache (none, a
+/// damaged or credential-less record, another CloudURL, no store): both off (fail closed).
+pub fn cached_policy(m: Option<&ManagedConfig>, store: Option<&Store>) -> (bool, bool) {
+    let Some(m) = m else { return (true, true) };
+    if m.lan_forced_off() || !m.has_cloud() {
+        return (false, false);
+    }
+    let cached = store.and_then(|s| s.cached_settings_for(&m.cloud_url));
+    (lan_allowed(cached.as_ref(), m.disable_lan_mode), local_pairing_allowed(cached.as_ref(), m.disable_lan_mode))
 }
 
 /// Dotted numeric version → components ("0.3.1" → [0, 3, 1]); a pre-release or build suffix
@@ -69,6 +86,65 @@ mod tests {
         assert!(!local_pairing_allowed(Some(&s(true, false)), false));
         assert!(!local_pairing_allowed(Some(&s(false, true)), false), "no LAN, no LAN pairing");
         assert!(!local_pairing_allowed(None, true));
+    }
+
+    /// The policy of a process without an agent (the app's listener, `--bench`, CLI): only a
+    /// usable enrollment or a revocation record for the CloudURL counts, and it is re-read on
+    /// every call, so settings a session saves later apply.
+    #[test]
+    fn cached_policy_trusts_only_usable_records() {
+        use crate::cloud::store::{temp_dir, Enrollment, Plain, Store};
+        use std::sync::Arc;
+        let url = "https://c.example.com";
+        let m = ManagedConfig { cloud_url: url.into(), ..Default::default() };
+        let dir = temp_dir("cached-policy");
+        let st = Store::new(&dir, "cloud-viewer.dpapi", Arc::new(Plain));
+        let live = Enrollment {
+            cloud_url: url.into(),
+            device_id: "dev_1".into(),
+            device_token: "gd_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            settings: Some(s(true, true)),
+            ..Default::default()
+        };
+        assert_eq!(cached_policy(None, None), (true, true), "unmanaged");
+        assert_eq!(cached_policy(Some(&ManagedConfig { disable_lan_mode: true, ..Default::default() }), Some(&st)), (false, false));
+        assert_eq!(cached_policy(Some(&ManagedConfig { cloud_url_error: Some("bad".into()), ..Default::default() }), Some(&st)), (false, false));
+        assert_eq!(cached_policy(Some(&m), None), (false, false), "no config folder: unknown, off");
+        assert_eq!(cached_policy(Some(&m), Some(&st)), (false, false), "nothing cached: off");
+        st.save(&live).unwrap();
+        assert_eq!(cached_policy(Some(&m), Some(&st)), (true, true));
+        assert_eq!(cached_policy(Some(&ManagedConfig { disable_lan_mode: true, ..m.clone() }), Some(&st)), (false, false), "DisableLANMode wins");
+        // Settings a session saves later apply at the next read.
+        st.update(|e| {
+            e.settings = Some(s(false, true));
+            true
+        })
+        .unwrap();
+        assert_eq!(cached_policy(Some(&m), Some(&st)), (false, false), "org turned LAN mode off");
+        st.update(|e| {
+            e.settings = Some(s(true, false));
+            true
+        })
+        .unwrap();
+        assert_eq!(cached_policy(Some(&m), Some(&st)), (true, false), "pairing off, LAN on");
+        // Decodable but not usable: no credentials, damaged token, another CloudURL.
+        for bad in [
+            Enrollment { cloud_url: url.into(), settings: Some(s(true, true)), ..Default::default() },
+            Enrollment { device_token: "not-a-token".into(), ..live.clone() },
+            Enrollment { device_id: String::new(), ..live.clone() },
+            Enrollment { cloud_url: "https://other.example.com".into(), ..live.clone() },
+        ] {
+            st.save(&bad).unwrap();
+            assert_eq!(cached_policy(Some(&m), Some(&st)), (false, false), "{bad:?}");
+        }
+        // A revocation record keeps applying its last settings (§6.7).
+        st.mark_revoked(url, Some(s(true, false)), "Acme").unwrap();
+        assert_eq!(cached_policy(Some(&m), Some(&st)), (true, false));
+        st.mark_revoked(url, Some(s(false, false)), "Acme").unwrap();
+        assert_eq!(cached_policy(Some(&m), Some(&st)), (false, false));
+        std::fs::write(&st.path, b"\x00damaged").unwrap();
+        assert_eq!(cached_policy(Some(&m), Some(&st)), (false, false), "damaged file: off");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

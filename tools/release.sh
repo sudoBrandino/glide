@@ -16,6 +16,12 @@
 #   tools/release.sh viewer-zip      the Windows zip from <out>/windows/ (needs zip or 7z)
 #   tools/release.sh notes           RELEASE_NOTES.md from CHANGELOG.md
 #   tools/release.sh sums            SHA256SUMS over the zips, DMGs, pkgs and MSI in the output folder
+#   tools/release.sh verify          the output folder holds exactly the five packages of this
+#                                    version (Mac zip, DMG and pkg of one arch, Windows zip and
+#                                    MSI) and nothing else: the release workflow's gate before
+#                                    notes, checksums and attestation
+#   tools/release.sh verify-final    the same five plus RELEASE_NOTES.md, SHA256SUMS (listing
+#                                    exactly the five) and glide-host.rb, and nothing else
 #   tools/release.sh cask            glide-host.rb, the Homebrew cask, from SHA256SUMS
 #                                    (packaging/homebrew/README.md)
 #   tools/release.sh check           version consistency + CHANGELOG entry, nothing is built
@@ -515,6 +521,41 @@ cmd_cask() {
   echo "wrote $OUT/glide-host.rb ($zip)"
 }
 
+# The five packages of this version that a release publishes, in the output folder, and nothing
+# else (an extra or misnamed file, a folder, a second Mac arch, another version: all refused).
+# With "final": also RELEASE_NOTES.md, glide-host.rb and SHA256SUMS listing exactly the five.
+cmd_verify() {
+  local final="${1:-}" arch="" a="" f="" want=() extra=() missing=() listed=""
+  [[ -d "$OUT" ]] || die "no output folder $OUT"
+  for a in arm64 x86_64 universal; do
+    if [[ -e "$OUT/$MAC_PREFIX-$a.zip" ]]; then
+      [[ -z "$arch" ]] || die "more than one Mac build in $OUT ($arch and $a)"
+      arch="$a"
+    fi
+  done
+  [[ -n "$arch" ]] || die "no $MAC_PREFIX-{arm64,x86_64,universal}.zip in $OUT"
+  want=("$MAC_PREFIX-$arch.zip" "$MAC_PREFIX-$arch.dmg" "$MAC_PREFIX-$arch.pkg"
+        "$VIEWER_ZIP" "Glide-$VERSION-windows-x64.msi")
+  local packages=("${want[@]}")
+  [[ "$final" == final ]] && want+=(RELEASE_NOTES.md SHA256SUMS glide-host.rb)
+  for f in "${want[@]}"; do
+    [[ -f "$OUT/$f" && ! -L "$OUT/$f" && -s "$OUT/$f" ]] || missing+=("$f")
+  done
+  while IFS= read -r -d '' f; do
+    f="${f#"$OUT"/}"
+    [[ " ${want[*]} " == *" $f "* ]] || extra+=("$f")
+  done < <(find "$OUT" -mindepth 1 -maxdepth 1 -print0)
+  [[ ${#missing[@]} -eq 0 ]] || die "missing from $OUT: ${missing[*]}"
+  [[ ${#extra[@]} -eq 0 ]] || die "unexpected in $OUT: ${extra[*]}"
+  if [[ "$final" == final ]]; then
+    listed="$(awk '{ sub(/^\*/, "", $2); print $2 }' "$OUT/SHA256SUMS" | LC_ALL=C sort)"
+    [[ "$listed" == "$(printf '%s\n' "${packages[@]}" | LC_ALL=C sort)" ]] \
+      || die "SHA256SUMS does not list exactly the five packages"
+    (cd "$OUT" && sha256 -c SHA256SUMS >/dev/null) || die "SHA256SUMS does not match the packages"
+  fi
+  echo "release $VERSION: ${#want[@]} expected files, nothing else (Mac $arch)"
+}
+
 cmd_sums() {
   ( cd "$OUT"
     shopt -s nullglob
@@ -536,6 +577,8 @@ case "${1:-all}" in
   notes) cmd_notes ;;
   sums) cmd_sums ;;
   cask) cmd_cask ;;
+  verify) cmd_verify ;;
+  verify-final) cmd_verify final ;;
   all)
     cmd_check
     rm -rf "$OUT"

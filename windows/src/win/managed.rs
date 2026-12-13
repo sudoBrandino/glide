@@ -10,7 +10,7 @@
 
 use crate::cloud::api::{clean_display, HostEntry, Permissions};
 use crate::cloud::audit::AuditQueue;
-use crate::cloud::devauth::SignInError;
+use crate::cloud::devauth::{SignInError, SignInGate};
 use crate::cloud::viewer::{ManagedSession, ViewerAgent};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -75,14 +75,25 @@ pub fn lan_allowed() -> bool {
 
 /// A new LAN host may be paired (org `allow_local_pairing`, and LAN mode).
 pub fn local_pairing_allowed() -> bool {
-    lan_allowed() && AGENT.get().is_none_or(|a| a.local_pairing_allowed())
+    lan_allowed() && !LOCAL_PAIRING_OFF.load(Ordering::Relaxed) && AGENT.get().is_none_or(|a| a.local_pairing_allowed())
 }
 
-/// `DisableLANMode` without a cloud (policy only).
+/// `DisableLANMode` without a cloud (policy only), or in a process with no agent of its own
+/// (the app), the org's LAN limits from the cached settings (`set_cached_policy`).
 static LOCAL_LAN_OFF: AtomicBool = AtomicBool::new(false);
+/// Pairing a new computer is off in a process with no agent (`set_cached_policy`).
+static LOCAL_PAIRING_OFF: AtomicBool = AtomicBool::new(false);
 
 pub fn set_local_lan_off(off: bool) {
     LOCAL_LAN_OFF.store(off, Ordering::Relaxed);
+}
+
+/// The app (no viewer agent here: its session windows enroll and sign in) applies the
+/// managed policy and the org settings its sessions cached (`cloud::settings::cached_policy`).
+/// True when this changed LAN mode.
+pub fn set_cached_policy(lan: bool, pairing: bool) -> bool {
+    LOCAL_PAIRING_OFF.store(!pairing, Ordering::Relaxed);
+    LOCAL_LAN_OFF.swap(!lan, Ordering::Relaxed) == lan
 }
 
 /// The status line while LAN mode is off and nothing managed is happening.
@@ -289,14 +300,21 @@ pub fn sign_in(owner: HWND) {
     let cloud_url = agent.cloud_url().to_string();
     open_url(&cloud_url, start.browser_uri());
     let close = Arc::new(AtomicBool::new(false));
-    let stop_poll = Arc::new(AtomicBool::new(false));
-    let result: Arc<Mutex<Option<Result<crate::cloud::api::User, SignInError>>>> = Arc::new(Mutex::new(None));
+    // Cancel and success settle once, here (`SignInGate`): never a dismissed dialog over a
+    // sign-in that still completes.
+    let gate = Arc::new(SignInGate::new());
+    let result: Arc<(Mutex<Option<SignInResult>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
     {
-        let (agent, start, close, stop_poll, result) = (agent.clone(), start.clone(), close.clone(), stop_poll.clone(), result.clone());
+        let (agent, start, close, gate, result) = (agent.clone(), start.clone(), close.clone(), gate.clone(), result.clone());
         std::thread::spawn(move || {
-            let r = agent.finish_sign_in(&start, &stop_poll);
-            *result.lock().unwrap() = Some(r);
+            let r = agent.complete_sign_in(&start, &gate);
+            let ok = r.is_ok();
+            *result.0.lock().unwrap() = Some(r);
+            result.1.notify_all();
             close.store(true, Ordering::SeqCst);
+            if ok {
+                let _ = agent.refresh_hosts();
+            }
         });
     }
     let url = start.browser_uri().to_string();
@@ -324,13 +342,36 @@ pub fn sign_in(owner: HWND) {
     if let Err(e) = super::prompt::ask(Some(owner), spec, close.clone()) {
         eprintln!("managed: {e}");
     }
-    stop_poll.store(true, Ordering::SeqCst);
-    let r = result.lock().unwrap().take();
+    // The dialog closed: Cancel, its close box, or the poller's outcome. A Cancel that loses to
+    // a commit already under way waits for it (local state only) and reports the sign-in.
+    let r = settle(&gate, &result);
     match r {
         Some(Ok(u)) => message(owner, &format!("Signed in to {} as {}.", agent.org_name(), u.label()), MB_ICONINFORMATION),
         Some(Err(SignInError::Cancelled)) | None => {}
         Some(Err(e)) => message(owner, &e.to_string(), MB_ICONWARNING),
     }
+}
+
+type SignInResult = Result<crate::cloud::api::User, SignInError>;
+
+/// The outcome once the sign-in dialog has closed: the poller's result if it has one; else
+/// cancel (`SignInGate::cancel`), and if the commit won that race, wait for the result it is
+/// about to deliver. `None` = cancelled before anything was signed in.
+fn settle(gate: &SignInGate, result: &(Mutex<Option<SignInResult>>, Condvar)) -> Option<SignInResult> {
+    let mut r = result.0.lock().unwrap();
+    if r.is_none() && !gate.cancel() {
+        // Committed: only the local install and save are left. Bounded, in case the poller died.
+        let end = Instant::now() + Duration::from_secs(30);
+        while r.is_none() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                eprintln!("managed: the sign-in committed but never reported its outcome");
+                break;
+            }
+            r = result.1.wait_timeout(r, left).unwrap().0;
+        }
+    }
+    r.take()
 }
 
 /// "Sign out": asks first, then revokes the user token (in the background).
@@ -341,5 +382,71 @@ pub fn sign_out(owner: HWND) {
     let ok = unsafe { MessageBoxW(Some(owner), PCWSTR(text.as_ptr()), w!("Glide"), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) } == IDOK;
     if ok {
         std::thread::spawn(move || agent.sign_out());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::api::User;
+
+    fn slot() -> Arc<(Mutex<Option<SignInResult>>, Condvar)> {
+        Arc::new((Mutex::new(None), Condvar::new()))
+    }
+
+    /// The app (no agent) follows the cached org policy, and a refresh that turns LAN mode back
+    /// off takes effect at once (the reverse-connect listener asks `lan_allowed` next).
+    #[test]
+    fn the_app_follows_the_cached_policy() {
+        assert!(AGENT.get().is_none());
+        set_cached_policy(true, true);
+        assert!(lan_allowed() && local_pairing_allowed());
+        assert!(set_cached_policy(false, false), "LAN mode changed");
+        assert!(!lan_allowed() && !local_pairing_allowed());
+        assert!(!set_cached_policy(false, false), "unchanged");
+        assert!(set_cached_policy(true, false));
+        assert!(lan_allowed() && !local_pairing_allowed(), "pairing stays off");
+        set_cached_policy(true, true);
+    }
+
+    /// The dialog closed with no outcome yet and nothing committed: Cancel wins, nothing to show.
+    #[test]
+    fn settle_cancel_before_commit() {
+        let gate = SignInGate::new();
+        assert!(settle(&gate, &slot()).is_none());
+        assert!(gate.is_cancelled() && !gate.commit(), "a token arriving now is revoked");
+    }
+
+    /// The poller already finished (signed in, or failed): its outcome is shown as is.
+    #[test]
+    fn settle_reports_a_finished_outcome() {
+        let gate = SignInGate::new();
+        assert!(gate.commit());
+        let r = slot();
+        *r.0.lock().unwrap() = Some(Ok(User { id: "usr_1".into(), ..Default::default() }));
+        assert!(matches!(settle(&gate, &r), Some(Ok(u)) if u.id == "usr_1"));
+        let r = slot();
+        *r.0.lock().unwrap() = Some(Err(SignInError::Denied));
+        assert_eq!(settle(&SignInGate::new(), &r).unwrap().unwrap_err(), SignInError::Denied);
+    }
+
+    /// Cancel during the credential commit: it loses, and the dialog waits for and reports the
+    /// sign-in instead of closing over it.
+    #[test]
+    fn settle_waits_for_a_commit_that_won() {
+        let gate = Arc::new(SignInGate::new());
+        assert!(gate.commit(), "the poller committed");
+        let r = slot();
+        let deliver = {
+            let r = r.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                *r.0.lock().unwrap() = Some(Ok(User { id: "usr_2".into(), ..Default::default() }));
+                r.1.notify_all();
+            })
+        };
+        assert!(matches!(settle(&gate, &r), Some(Ok(u)) if u.id == "usr_2"));
+        assert!(!gate.is_cancelled());
+        deliver.join().unwrap();
     }
 }

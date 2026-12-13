@@ -29,6 +29,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Windows could quit while opening the computer list when remote control and launch at sign-in
   were off. Glide now opens the requested window before checking whether it can exit.
+- Glide Cloud on Windows: two Glide windows changing the organization sign-in or settings at
+  the same time could undo each other's change. Changes to the saved enrollment now take turns
+  across every Glide process.
 
 ### Security
 
@@ -38,6 +41,18 @@ changed for them, not how. Delete empty subsections when the release is cut.
   public key. A refused proof is tried once more with a fresh challenge. If the service still
   asks for a proof Glide did not send (`proof_required`), Glide stops and says to update it
   instead of retrying.
+- Glide Cloud sign-in: pressing **Cancel** just as the browser approval arrived could close the
+  window and still leave you signed in. Now either the Cancel wins, and the token the service
+  just issued is revoked, or the sign-in completes and Glide says so. Mac and Windows.
+- Glide Cloud on Windows: the Glide app's reverse-connect listener now follows the organization's
+  LAN setting (and `DisableLANMode`) from the settings its windows last received, and stops
+  listening within seconds when the organization turns LAN mode off. Before, a PC with a paired
+  Mac could keep listening while the organization had LAN mode off or not yet known.
+- Glide Cloud on Windows: cached organization settings count only from a saved enrollment with
+  valid device credentials or a revocation record for the same CloudURL. A damaged or
+  credential-less record can no longer turn LAN mode on for `--bench` or the host at startup.
+- Releases are published only from the two signing jobs' artifacts, and only when they hold
+  exactly the five expected packages of the tagged version.
 
 ## [0.8.1] - 2026-12-12
 

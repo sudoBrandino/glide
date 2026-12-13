@@ -105,6 +105,14 @@ impl Enrollment {
     pub fn plausible(&self) -> bool {
         !self.revoked && !self.device_id.is_empty() && self.device_token.starts_with("gd_") && self.device_token.len() >= 10
     }
+
+    /// This record may stand in for the cloud at `cloud_url` before it answers (its settings
+    /// decide LAN mode at startup): it is for that CloudURL, and it is either a usable enrollment
+    /// (`plausible`) or an explicit revocation record (§6.7). A record that merely decodes (no
+    /// or a damaged device token, another CloudURL) never authorizes anything.
+    pub fn usable_cache_for(&self, cloud_url: &str) -> bool {
+        !cloud_url.is_empty() && self.cloud_url == cloud_url && (self.plausible() || self.revoked)
+    }
 }
 
 impl std::fmt::Debug for Enrollment {
@@ -204,8 +212,20 @@ pub fn platform_seal() -> Arc<dyn Seal> {
     }
 }
 
-/// Serializes enrollment saves and deletes within the process (see `Store::save`).
+/// Serializes enrollment saves and deletes within the process (see `Store::save`); the file lock
+/// (`Store::lock`) does the same between processes.
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A transaction on the enrollment file: this process's `WRITE_LOCK` and an exclusive OS lock on
+/// the file's `.lock` companion (`LockFileEx` on Windows, `flock` elsewhere), held from the load
+/// through the change to the atomic replacement or deletion. The viewer's session processes
+/// and the app share one enrollment file, so a process-local mutex alone lets one process save
+/// a stale copy over another's newer settings or sign-out. The companion is never deleted: the
+/// enrollment file itself is replaced by rename, so a lock on it would guard the old inode.
+struct Txn<'a> {
+    _file: std::fs::File,
+    _process: std::sync::MutexGuard<'a, ()>,
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -218,6 +238,32 @@ impl Store {
         Store { path: dir.join(file), seal }
     }
 
+    /// The companion file whose OS lock serializes transactions between processes.
+    pub fn lock_path(&self) -> PathBuf {
+        let mut p = self.path.clone().into_os_string();
+        p.push(".lock");
+        PathBuf::from(p)
+    }
+
+    /// Starts a transaction (`Txn`): blocks until no other thread or process holds one.
+    fn lock(&self) -> Result<Txn<'static>, String> {
+        let process = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let lock_path = self.lock_path();
+        if let Some(d) = lock_path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path).map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+        file.lock().map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+        Ok(Txn { _file: file, _process: process })
+    }
+
     /// Ok(None) = not enrolled. Err = the file exists but can't be read (kept, not replaced).
     pub fn load(&self) -> Result<Option<Enrollment>, String> {
         self.load_checked().map_err(|e| e.to_string())
@@ -225,7 +271,8 @@ impl Store {
 
     /// `load`, telling a file that can't be read right now (sharing violation, antivirus,
     /// permissions: try again later) from one that will never decode (DPAPI can't open it, or
-    /// the JSON is damaged: enroll again).
+    /// the JSON is damaged: enroll again). Readers take no lock: the file is only ever replaced
+    /// whole (rename), so a read sees the old or the new record.
     pub fn load_checked(&self) -> Result<Option<Enrollment>, LoadError> {
         let blob = match std::fs::read(&self.path) {
             Ok(b) => b,
@@ -237,20 +284,35 @@ impl Store {
         Ok(Some(e))
     }
 
-    /// Atomic write (temp file + rename). Saves and deletes are serialized in this process (the
-    /// hub's settings handler and the device refresh may save at once), and each save writes its
-    /// own temporary file, so concurrent saves can't damage the sealed file.
+    /// The stored record for `cloud_url` if it may stand in for the cloud
+    /// (`Enrollment::usable_cache_for`): a usable enrollment or a revocation record. The one
+    /// check every startup path uses (the viewer agent, the host agent, `--bench`, the app's
+    /// listener, CLI listings) before trusting cached settings.
+    pub fn cached_for(&self, cloud_url: &str) -> Option<Enrollment> {
+        let e = Zeroizing::new(self.load().ok().flatten()?);
+        e.usable_cache_for(cloud_url).then(|| (*e).clone())
+    }
+
+    /// The org settings cached for `cloud_url` (`cached_for`), without the credentials.
+    pub fn cached_settings_for(&self, cloud_url: &str) -> Option<Settings> {
+        self.cached_for(cloud_url).map(Zeroizing::new).and_then(|e| e.settings.clone())
+    }
+
+    /// Atomic write (temp file + rename) in a transaction (`Txn`: one at a time across threads
+    /// and processes), and each save writes its own temporary file, so concurrent saves can't
+    /// damage the sealed file.
     pub fn save(&self, e: &Enrollment) -> Result<(), String> {
-        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _t = self.lock()?;
         self.save_locked(e)
     }
 
-    /// Changes some fields of the stored enrollment as one transaction (load, `change`, save
-    /// under the write lock), so concurrent updates of different fields (settings from the hub,
-    /// the device refresh, sign-in) never undo each other. `change` returns false to leave the
-    /// file as it is. Ok(false) when nothing was stored or nothing changed.
+    /// Changes some fields of the stored enrollment as one transaction (load, `change`, save,
+    /// all under the lock of every thread and process), so concurrent updates of different
+    /// fields (settings from the hub, the device refresh, sign-in, another session's sign-out)
+    /// never undo each other. `change` returns false to leave the file as it is. Ok(false) when
+    /// nothing was stored or nothing changed.
     pub fn update(&self, change: impl FnOnce(&mut Enrollment) -> bool) -> Result<bool, String> {
-        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _t = self.lock()?;
         let Some(e) = self.load()? else { return Ok(false) };
         let mut e = Zeroizing::new(e);
         if !change(&mut e) {
@@ -271,9 +333,10 @@ impl Store {
     }
 
     /// Revoked (§6.7): replace the enrollment with `Enrollment::revoked_record`. The credentials
-    /// must go even if that record can't be written, so the file is then deleted.
+    /// must go even if that record can't be written, so the file is then deleted (the record
+    /// is still written if the lock can't be taken: a revocation must never wait on it).
     pub fn mark_revoked(&self, cloud_url: &str, settings: Option<Settings>, org_name: &str) -> Result<(), String> {
-        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _t = self.lock().inspect_err(|e| crate::host::log(&format!("cloud: {e}; revoking anyway")));
         self.save_locked(&Enrollment::revoked_record(cloud_url, settings, org_name)).or_else(|e| {
             self.wipe_locked()?;
             Err(format!("{e} (the enrollment was deleted instead)"))
@@ -294,7 +357,7 @@ impl Store {
     /// The managed CloudURL was removed: a revocation record stops applying, so it is deleted
     /// (a live enrollment is kept). Errors are ignored.
     pub fn forget_revoked(&self) {
-        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(_t) = self.lock() else { return };
         if let Ok(Some(e)) = self.load() {
             let e = Zeroizing::new(e);
             if e.revoked {
@@ -303,9 +366,24 @@ impl Store {
         }
     }
 
+    /// Deletes the stored record unless, checked again inside the transaction, it is usable for
+    /// `cloud_url` (`Enrollment::usable_cache_for`): enrollment replaces a record for another
+    /// CloudURL or a damaged one, but never one another process has just written for this
+    /// CloudURL. Ok(Some) = that record, kept.
+    pub fn wipe_unless_usable(&self, cloud_url: &str) -> Result<Option<Enrollment>, String> {
+        let _t = self.lock()?;
+        if let Ok(Some(e)) = self.load_checked() {
+            if e.usable_cache_for(cloud_url) {
+                return Ok(Some(e));
+            }
+            drop(Zeroizing::new(e));
+        }
+        self.wipe_locked().map(|()| None)
+    }
+
     /// Delete the enrollment (re-enrolling elsewhere).
     pub fn wipe(&self) -> Result<(), String> {
-        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _t = self.lock()?;
         self.wipe_locked()
     }
 
@@ -787,6 +865,138 @@ mod tests {
         assert!(cap_err.is_err());
         assert_eq!(cap_calls.load(Ordering::SeqCst), 6, "bounded to 1 initial attempt + 5 retries");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn live(url: &str) -> Enrollment {
+        Enrollment {
+            cloud_url: url.into(),
+            org_id: "org_1".into(),
+            device_id: "dev_1".into(),
+            device_token: "gd_0123456789012345678901234567890123456789012".into(),
+            settings: Some(Settings { lan_mode: true, ..Settings::default() }),
+            ..Default::default()
+        }
+    }
+
+    /// The one cache check: the same CloudURL and a usable enrollment or a revocation record.
+    #[test]
+    fn cache_validation() {
+        let url = "https://c.example.com";
+        let dir = temp_dir("cache-validation");
+        let s = Store::new(&dir, VIEWER_FILE, Arc::new(Xor));
+        assert!(s.cached_for(url).is_none(), "nothing stored");
+        s.save(&live(url)).unwrap();
+        assert_eq!(s.cached_for(url), Some(live(url)));
+        assert!(s.cached_settings_for(url).is_some_and(|x| x.lan_mode));
+        assert!(s.cached_for("https://other.example.com").is_none(), "another CloudURL");
+        assert!(s.cached_for("").is_none(), "no CloudURL");
+        for bad in [
+            Enrollment { device_token: String::new(), ..live(url) },
+            Enrollment { device_token: "gd_".into(), ..live(url) },
+            Enrollment { device_token: "xx_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(), ..live(url) },
+            Enrollment { device_id: String::new(), ..live(url) },
+        ] {
+            assert!(!bad.usable_cache_for(url));
+            s.save(&bad).unwrap();
+            assert!(s.cached_for(url).is_none() && s.cached_settings_for(url).is_none(), "{bad:?}");
+        }
+        s.mark_revoked(url, Some(Settings::default()), "Acme").unwrap();
+        assert!(s.cached_for(url).is_some_and(|e| e.revoked), "a revocation record counts");
+        std::fs::write(&s.path, b"garbage").unwrap();
+        assert!(s.cached_for(url).is_none(), "damaged");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Enrollment deletes a stale record only if it is still stale inside the transaction.
+    #[test]
+    fn wipe_unless_usable_keeps_a_fresh_enrollment() {
+        let url = "https://c.example.com";
+        let dir = temp_dir("wipe-unless");
+        let s = Store::new(&dir, HOST_FILE, Arc::new(Xor));
+        s.save(&live(url)).unwrap();
+        assert_eq!(s.wipe_unless_usable(url).unwrap(), Some(live(url)), "kept");
+        assert_eq!(s.load().unwrap(), Some(live(url)));
+        assert_eq!(s.wipe_unless_usable("https://other.example.com").unwrap(), None);
+        assert_eq!(s.load(), Ok(None), "another CloudURL's record is deleted");
+        std::fs::write(&s.path, b"garbage").unwrap();
+        assert_eq!(s.wipe_unless_usable(url).unwrap(), None);
+        assert_eq!(s.load(), Ok(None), "a damaged file is deleted");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every transaction holds the OS file lock from the load to the replacement: another handle
+    /// (as another process would have) cannot take it meanwhile, and gets it right after.
+    #[test]
+    fn transactions_hold_the_os_file_lock() {
+        let dir = temp_dir("os-lock");
+        let s = Store::new(&dir, VIEWER_FILE, Arc::new(Xor));
+        s.save(&live("https://c.example.com")).unwrap();
+        let other = || std::fs::OpenOptions::new().read(true).write(true).open(s.lock_path()).unwrap();
+        let mut seen = false;
+        s.update(|e| {
+            assert!(matches!(other().try_lock(), Err(std::fs::TryLockError::WouldBlock)), "locked during the change");
+            seen = true;
+            e.org_name = "Acme".into();
+            true
+        })
+        .unwrap();
+        assert!(seen);
+        let f = other();
+        f.try_lock().expect("released after the transaction");
+        // While another holder has it, a transaction waits for it.
+        let (s2, done) = (s.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let d2 = done.clone();
+        let t = std::thread::spawn(move || {
+            s2.wipe().unwrap();
+            d2.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!done.load(std::sync::atomic::Ordering::SeqCst), "the delete waits for the lock");
+        assert!(s.load().unwrap().is_some());
+        f.unlock().unwrap();
+        t.join().unwrap();
+        assert_eq!(s.load(), Ok(None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two processes updating different fields of one enrollment file: with the file lock,
+    /// neither saves a stale copy over the other (this test runs itself as the second process).
+    #[test]
+    fn interprocess_updates_of_different_fields_all_stick() {
+        const ROUNDS: usize = 40;
+        if let Some(dir) = std::env::var_os("GLIDE_STORE_LOCK_CHILD") {
+            let s = Store::new(Path::new(&dir), HOST_FILE, Arc::new(Xor));
+            for i in 0..ROUNDS {
+                s.update(|e| {
+                    e.device_name = format!("pc-{i}");
+                    true
+                })
+                .unwrap();
+            }
+            return;
+        }
+        let dir = temp_dir("interprocess");
+        let s = Store::new(&dir, HOST_FILE, Arc::new(Xor));
+        s.save(&live("https://c.example.com")).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cloud::store::tests::interprocess_updates_of_different_fields_all_stick", "--test-threads=1", "--quiet"])
+            .env("GLIDE_STORE_LOCK_CHILD", &dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for i in 0..ROUNDS {
+            s.update(|e| {
+                e.org_name = format!("org-{i}");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                true
+            })
+            .unwrap();
+        }
+        assert!(child.wait().unwrap().success(), "the second process failed");
+        let e = s.load().unwrap().unwrap();
+        let last = ROUNDS - 1;
+        assert_eq!((e.device_name, e.org_name), (format!("pc-{last}"), format!("org-{last}")), "neither process undid the other");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

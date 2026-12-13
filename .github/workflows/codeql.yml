@@ -22,7 +22,8 @@ permissions:
 
 jobs:
   # Decide whether Swift CodeQL needs to run on this PR. Fails open: every non-PR
-  # event, any git error, or any change touching mac/ or this workflow runs Swift.
+  # event, a missing base, any git error, or any change touching mac/ or this
+  # workflow runs Swift.
   changes:
     name: CodeQL scope
     runs-on: ubuntu-latest
@@ -42,14 +43,22 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          # Pathspecs, not parsed file names: git's quoting of non-ASCII names
+          # can't hide a change. Exit 0 = nothing under them changed; 1 =
+          # changed; anything else (a missing base commit, a git error) runs
+          # Swift too.
           swift=true
-          if [ "$EVENT" = pull_request ] && [ -n "$BASE_SHA" ]; then
-            if files="$(git diff --name-only "$BASE_SHA...HEAD")"; then
-              if ! grep -Eq '^(mac/|\.github/workflows/codeql\.yml$)' <<< "$files"; then
-                swift=false
-              fi
+          if [ "$EVENT" = pull_request ]; then
+            if [ -z "$BASE_SHA" ]; then
+              echo "::warning::no pull request base commit; running Swift CodeQL"
             else
-              echo "::warning::couldn't determine changed files; running Swift CodeQL"
+              rc=0
+              git diff --quiet "$BASE_SHA...HEAD" -- mac/ .github/workflows/codeql.yml || rc=$?
+              case "$rc" in
+                0) swift=false ;;
+                1) ;;
+                *) echo "::warning::git diff failed ($rc); running Swift CodeQL" ;;
+              esac
             fi
           fi
           echo "swift=$swift"

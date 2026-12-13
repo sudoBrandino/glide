@@ -52,6 +52,9 @@ pub struct Side {
     pub warn: fn(&str, &str),
     /// "<computer> wants to connect" from the tray icon (id, name); a click calls `clicked`.
     pub ask: fn(&str, &str),
+    /// Re-reads the managed policy and the organization's cached settings, before each
+    /// decision to listen (`win::managed::lan_allowed` then reflects them).
+    pub policy: fn(),
 }
 
 /// The calls asked about (any thread: the listener, the UI thread's clicks and Connects).
@@ -104,6 +107,7 @@ fn run(side: Side) {
             first = false;
             cfg = config();
             checked = Instant::now();
+            (side.policy)();
             want = rc::listen_port(&cfg, super::managed::lan_allowed(), &(side.open)());
         }
         match (want, bound.as_ref().map(|(p, _)| *p)) {

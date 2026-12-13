@@ -64,8 +64,10 @@ final class ManagedViewer: @unchecked Sendable {
 
     // MARK: Sign-in (§5.2)
 
-    /// Starts the device authorization grant. `progress` gets the code to show; `done` the outcome.
-    func signIn(progress: @escaping (DeviceAuthStart) -> Void, isCancelled: @escaping () -> Bool, done: @escaping (String?) -> Void) {
+    /// Starts the device authorization grant. `progress` gets the code to show; `done` the outcome
+    /// (nil: signed in, or cancelled). `gate` settles the window's Cancel against the poll once
+    /// (`SignInGate`): a token issued after a Cancel is revoked, and a Cancel after the commit loses.
+    func signIn(gate: SignInGate, progress: @escaping (DeviceAuthStart) -> Void, done: @escaping (String?) -> Void) {
         guard let d = device, let c = d.client, isEnrolled else { done("This Mac isn't enrolled with \(orgName) yet."); return }
         Task {
             let start: DeviceAuthStart
@@ -76,23 +78,18 @@ final class ManagedViewer: @unchecked Sendable {
                 return
             }
             await MainActor.run { progress(start) }
-            let r = await DeviceAuthPoll.run(client: c, start: start, isCancelled: isCancelled)
+            let outcome = await DeviceAuthPoll.finish(client: c, start: start, gate: gate)
             await MainActor.run {
-                switch r {
-                case let .success(t):
-                    // Cancelled while the last poll was in flight: don't sign in after all, and
-                    // revoke the token the cloud just issued (best effort).
-                    guard !isCancelled() else {
-                        let discard = CloudClient(baseURL: c.baseURL, deviceToken: c.deviceToken, userToken: t.userToken, transport: c.transport)
-                        Task { try? await discard.signOut() }
-                        done(nil)
-                        return
-                    }
+                switch outcome {
+                case let .signedIn(t):
+                    // Committed: a Cancel from now on loses, so this always completes.
                     self.signedIn(t, client: c)
                     done(nil)
-                case let .failure(e):
+                case .cancelled:
+                    done(nil)
+                case let .failed(e):
                     d.deviceCallFailed(e)  // revoked only on 401 device_revoked
-                    done(isCancelled() ? nil : e.description)
+                    done(e.description)
                 }
             }
         }
@@ -340,7 +337,8 @@ final class SignInController: NSObject, NSWindowDelegate {
     private let openButton = NSButton(title: "Open Browser Again", target: nil, action: nil)
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
     private var verificationURL: URL?
-    private var cancelled = false
+    /// Cancel against the poll, settled once (read by the poll off the main thread).
+    private let gate = SignInGate()
     private var finished = false
     var onClose: (() -> Void)?
 
@@ -392,15 +390,15 @@ final class SignInController: NSObject, NSWindowDelegate {
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        mv.signIn(progress: { [weak self] s in
-            guard let self, !self.cancelled else { return }
+        mv.signIn(gate: gate, progress: { [weak self] s in
+            guard let self, !self.gate.isCancelled else { return }
             self.code.stringValue = s.userCode
             self.verificationURL = Self.safeURL(s.verificationURIComplete) ?? Self.safeURL(s.verificationURI)
             self.openButton.isEnabled = self.verificationURL != nil
             self.statusLabel.stringValue = "Waiting for you to approve in the browser… (the code expires in \(max(1, s.expiresIn / 60)) min)"
             self.openBrowser()
-        }, isCancelled: { [weak self] in self?.cancelled ?? true }, done: { [weak self] err in
-            guard let self, !self.cancelled else { return }
+        }, done: { [weak self] err in
+            guard let self, !self.gate.isCancelled else { return }
             self.finished = true
             if let err {
                 self.statusLabel.stringValue = err
@@ -424,10 +422,18 @@ final class SignInController: NSObject, NSWindowDelegate {
         if let u = verificationURL { NSWorkspace.shared.open(u) }
     }
 
-    @objc private func cancel() { window.close() }
+    /// Cancel closes the window only if it wins against the poll; once the sign-in committed,
+    /// it completes and `done` closes the window.
+    @objc private func cancel() {
+        if finished || gate.cancel() { window.close() } else { statusLabel.stringValue = "Signed in. Finishing…" }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        finished || gate.cancel()
+    }
 
     func windowWillClose(_ notification: Notification) {
-        if !finished { cancelled = true }
+        if !finished { gate.cancel() }
         onClose?()
     }
 }
