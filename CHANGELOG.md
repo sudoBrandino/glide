@@ -30,6 +30,15 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Windows could quit while opening the computer list when remote control and launch at sign-in
   were off. Glide now opens the requested window before checking whether it can exit.
 
+### Security
+
+- Glide Cloud: a managed Mac or PC now proves it holds its device key every time it enrolls
+  (`POST /v1/enroll/challenge`, then a key proof on `/v1/enroll`). This lets the service refuse
+  to re-enroll a known device for someone who only has an enrollment token and the device's
+  public key. A refused proof is tried once more with a fresh challenge. If the service still
+  asks for a proof Glide did not send (`proof_required`), Glide stops and says to update it
+  instead of retrying.
+
 ## [0.8.1] - 2026-12-12
 
 ### Changed

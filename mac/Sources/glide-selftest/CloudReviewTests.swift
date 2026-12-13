@@ -1,4 +1,5 @@
 import CoreFoundation
+import CryptoKit
 import Foundation
 import GlideCore
 import Network
@@ -48,6 +49,7 @@ func cloudReviewTests() throws {
     try revocationTests()
     try deviceRefreshTests()
     enrollmentFileFailureTests()
+    try enrollmentProofTests()
 }
 
 // MARK: Display strings (Windows parity)
@@ -268,8 +270,10 @@ func viewOnlyTests() {
 // MARK: 8. Enrollment retries
 
 func enrollRetryTests() {
-    check(EnrollRetry.isFinal(.http(status: 401, code: "invalid_enrollment_token", message: "")) && EnrollRetry.isFinal(.http(status: 409, code: "device_revoked", message: "")),
-          "enroll: final on 401 invalid_enrollment_token and 409 device_revoked")
+    check(EnrollRetry.isFinal(.http(status: 401, code: "invalid_enrollment_token", message: "")) && EnrollRetry.isFinal(.http(status: 409, code: "device_revoked", message: ""))
+          && EnrollRetry.isFinal(.http(status: 401, code: "proof_required", message: "")),
+          "enroll: final on 401 invalid_enrollment_token, 401 proof_required and 409 device_revoked")
+    check(!EnrollRetry.isFinal(.http(status: 401, code: "invalid_proof", message: "")), "enroll: 401 invalid_proof is retried")
     for e: CloudError in [.http(status: 401, code: "unauthorized", message: ""), .http(status: 403, code: "token_expired", message: ""),
                           .http(status: 400, code: "invalid_request", message: ""), .http(status: 429, code: "rate_limited", message: ""),
                           .http(status: 500, code: "http_500", message: ""), .http(status: 409, code: "conflict", message: ""), .transport("offline")] {
@@ -286,7 +290,7 @@ func enrollRetryTests() {
     let cfg = ManagedConfig.read(DictionarySource(["CloudURL": "https://g.example.com", "EnrollmentToken": "enr_x"]))
     func run(_ status: Int, _ code: String) -> CloudDevice.State {
         let t = ScriptTransport { _ in (status, #"{"error":{"code":"\#(code)","message":""}}"#) }
-        let d = CloudDevice(kind: .host, publicKey: Data(repeating: 1, count: 32), store: EnrollmentStore.file(for: .host, in: dir), config: cfg,
+        let d = CloudDevice(kind: .host, identity: testIdentity(1), store: EnrollmentStore.file(for: .host, in: dir), config: cfg,
                             transport: t, wsFactory: { _ in FakeSocket() })
         d.start()
         _ = waitUntil { d.queue.sync { if case .failed = d.status.state { return true }; return false } }
@@ -475,9 +479,10 @@ func endSessionTests() {
 func revocationTests() throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-revoke-\(getpid())-\(UInt32.random(in: 0...UInt32.max))")
     defer { try? FileManager.default.removeItem(at: dir) }
-    let key = Data(repeating: 0xcd, count: 32)
+    let ident = testIdentity(0xcd)
     let t = ScriptTransport { r in
         switch (r.httpMethod ?? "", r.url?.path ?? "") {
+        case ("POST", "/v1/enroll/challenge"): return popChallengeReply
         case ("POST", "/v1/enroll"): return (201, #"{"device_id":"dev_v1","device_token":"gd_tok","org":{"id":"org_1","slug":"ex","name":"Example"},"settings":{"lan_mode":false,"allow_local_pairing":false}}"#)
         case ("GET", "/v1/device"): return (200, #"{"device_id":"dev_v1","name":"V","settings":{"lan_mode":false,"allow_local_pairing":false}}"#)
         case ("POST", "/v1/device/heartbeat"): return (204, "")
@@ -488,7 +493,7 @@ func revocationTests() throws {
     var socks: [FakeSocket] = []
     let cfg = ManagedConfig.read(DictionarySource(["CloudURL": "https://g.example.com", "EnrollmentToken": "enr_x"]))
     let store = EnrollmentStore.file(for: .viewer, in: dir)
-    let dev = CloudDevice(kind: .viewer, publicKey: key, store: store, config: cfg, appVersion: "0.4.0", transport: t,
+    let dev = CloudDevice(kind: .viewer, identity: ident, store: store, config: cfg, appVersion: "0.4.0", transport: t,
                           wsFactory: { r in let s = FakeSocket(request: r); lock.withLock { socks.append(s) }; return s })
     var revoked = false
     dev.onRevoked = { _ in lock.withLock { revoked = true } }
@@ -503,21 +508,21 @@ func revocationTests() throws {
     check(dev.queue.sync { !dev.status.policy.lanAllowed && !dev.status.policy.localPairingAllowed }, "revoke: the last settings still apply (no setLANAllowed(true))")
     // A restart with the same CloudURL: still revoked, still LAN off, no enrollment attempt.
     let before = t.count("POST", "/v1/enroll")
-    let again = CloudDevice(kind: .viewer, publicKey: key, store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
+    let again = CloudDevice(kind: .viewer, identity: ident, store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
     check(!again.status.policy.lanAllowed && { if case .revoked = again.status.state { return true }; return false }(), "revoke: applies across restarts from launch")
     again.start()
     usleep(200_000)
     check(t.count("POST", "/v1/enroll") == before && again.queue.sync { !again.status.policy.lanAllowed }, "revoke: no new enrollment while CloudURL is unchanged")
     // CloudURL changes: the record no longer applies; the device enrolls with the new cloud.
     let other = ManagedConfig.read(DictionarySource(["CloudURL": "https://other.example.com", "EnrollmentToken": "enr_y"]))
-    let moved = CloudDevice(kind: .viewer, publicKey: key, store: store, config: other, transport: t, wsFactory: { _ in FakeSocket() })
+    let moved = CloudDevice(kind: .viewer, identity: ident, store: store, config: other, transport: t, wsFactory: { _ in FakeSocket() })
     check(moved.status.settings == nil && moved.status.state != .revoked("removed by an administrator") && !moved.status.policy.lanAllowed,
           "revoke: another CloudURL -> the old record no longer applies (the new org's settings are unknown: LAN off)")
     moved.start()
     check(waitUntil { t.count("POST", "/v1/enroll") == before + 1 }, "revoke: another CloudURL enrolls again")
     moved.stop()
     // Removed CloudURL: unmanaged, LAN allowed.
-    let gone = CloudDevice(kind: .viewer, publicKey: key, store: EnrollmentStore.file(for: .viewer, in: dir), config: ManagedConfig(), transport: t, wsFactory: { _ in FakeSocket() })
+    let gone = CloudDevice(kind: .viewer, identity: ident, store: EnrollmentStore.file(for: .viewer, in: dir), config: ManagedConfig(), transport: t, wsFactory: { _ in FakeSocket() })
     check(gone.status.policy.lanAllowed, "revoke: CloudURL removed -> unmanaged, LAN allowed")
     dev.stop(); again.stop()
 }
@@ -531,7 +536,11 @@ func enrollmentFileFailureTests() {
     defer { try? FileManager.default.removeItem(at: dir) }
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let t = ScriptTransport { r in
-        r.url?.path == "/v1/enroll" ? (201, #"{"device_id":"dev_e1","device_token":"gd_tok","org":{"id":"org_1","name":"Example"},"settings":{}}"#) : (404, "")
+        switch r.url?.path {
+        case "/v1/enroll/challenge": return popChallengeReply
+        case "/v1/enroll": return (201, #"{"device_id":"dev_e1","device_token":"gd_tok","org":{"id":"org_1","name":"Example"},"settings":{}}"#)
+        default: return (404, "")
+        }
     }
     let cfg = ManagedConfig.read(DictionarySource(["CloudURL": "https://g.example.com", "EnrollmentToken": "enr_x"]))
     let store = EnrollmentStore.file(for: .host, in: dir)
@@ -541,7 +550,7 @@ func enrollmentFileFailureTests() {
     do { _ = try store.load(); check(false, "store: undecodable file = damaged") } catch EnrollmentStore.Failure.damaged {
         check(true, "store: undecodable file = damaged")
     } catch { check(false, "store: undecodable file = damaged (\(error))") }
-    let d1 = CloudDevice(kind: .host, publicKey: Data(repeating: 3, count: 32), store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
+    let d1 = CloudDevice(kind: .host, identity: testIdentity(3), store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
     check(!d1.status.policy.lanAllowed, "enrollment file: damaged -> LAN off from launch")
     d1.start()
     check(waitUntil { t.count("POST", "/v1/enroll") == 1 } && waitUntil { (try? store.load())??.deviceId == "dev_e1" },
@@ -551,7 +560,7 @@ func enrollmentFileFailureTests() {
     guard getuid() != 0 else { return }  // root reads anything
     chmod(file.path, 0o000)
     defer { chmod(file.path, 0o600) }
-    let d2 = CloudDevice(kind: .host, publicKey: Data(repeating: 3, count: 32), store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
+    let d2 = CloudDevice(kind: .host, identity: testIdentity(3), store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
     d2.start()
     check(waitUntil { d2.queue.sync { if case .failed(_, false) = d2.status.state { return true }; return false } }
           && t.count("POST", "/v1/enroll") == 1 && d2.queue.sync { !d2.status.policy.lanAllowed },
@@ -568,6 +577,7 @@ func deviceRefreshTests() throws {
     var revokedCode = "unauthorized"
     let t = ScriptTransport { r in
         switch (r.httpMethod ?? "", r.url?.path ?? "") {
+        case ("POST", "/v1/enroll/challenge"): return popChallengeReply
         case ("POST", "/v1/enroll"): return (201, #"{"device_id":"dev_h1","device_token":"gd_tok","org":{"id":"org_1","name":"Example"},"settings":{}}"#)
         case ("GET", "/v1/device"):
             return lock.withLock {
@@ -582,7 +592,7 @@ func deviceRefreshTests() throws {
     var socks: [FakeSocket] = []
     let cfg = ManagedConfig.read(DictionarySource(["CloudURL": "https://g.example.com", "EnrollmentToken": "enr_x"]))
     let store = EnrollmentStore.file(for: .host, in: dir)
-    let dev = CloudDevice(kind: .host, publicKey: Data(repeating: 2, count: 32), store: store, config: cfg, transport: t,
+    let dev = CloudDevice(kind: .host, identity: testIdentity(2), store: store, config: cfg, transport: t,
                           wsFactory: { r in let s = FakeSocket(request: r); lock.withLock { socks.append(s) }; return s })
     dev.start()
     _ = waitUntil { lock.withLock { socks.count == 1 } }
@@ -623,4 +633,143 @@ func deviceRefreshTests() throws {
           && dev.queue.sync { !dev.status.policy.lanAllowed } && store.loadRevoked()?.settings?.lanMode == false,
           "refresh: 401 device_revoked on GET /v1/device = revoked, last settings kept")
     dev.stop()
+}
+
+// MARK: Enrollment key proof (§5.1, glide-cloud issue #2)
+
+/// glide-cloud's reference values (its own src/lib/pop.ts, checked against an independent
+/// implementation): device private key 01..20, server private key a0..bf. The Windows tests use
+/// the same ones (windows/src/cloud/enroll.rs).
+let popVectorDevicePublic = "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"
+let popVectorServerPublic = "605a725d2a4adfeeb1a29e17edd621c1b7593ee8cdbc44ac6c4ab6e2f805d23c"
+let popVectorChallenge = "chl_ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+let popChallengeReply = popChallenge(popVectorChallenge)
+
+func popChallenge(_ id: String, serverKey: String = popVectorServerPublic) -> (Int, String) {
+    (201, #"{"challenge_id":"\#(id)","server_public_key":"\#(serverKey)","expires_at":"2026-12-13T00:02:00.000Z"}"#)
+}
+
+func testIdentity(_ byte: UInt8) -> Curve25519.KeyAgreement.PrivateKey {
+    try! Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(repeating: byte, count: 32))
+}
+
+func enrollmentProofTests() throws {
+    // The proof itself, against the reference values.
+    let vec = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data((1...32).map { UInt8($0) }))
+    check(vec.publicKey.rawRepresentation.hex == popVectorDevicePublic, "proof: reference device key")
+    let mac = try EnrollmentProof.mac(identity: vec, origin: "https://glide.example.com", challengeId: popVectorChallenge, kind: "host",
+                                      serverPublicKey: popVectorServerPublic)
+    check(mac == "8fde813f80db111d76b78cb448a57e6046974cb94b978b34a16ac0ca769932da", "proof: matches glide-cloud's MAC (\(mac))")
+    let mac2 = try EnrollmentProof.mac(identity: vec, origin: "https://glide.example.com:8443", challengeId: popVectorChallenge, kind: "viewer",
+                                       serverPublicKey: popVectorServerPublic.uppercased())
+    check(mac2 == "a767ab356057dfa9cc32d91dd405af6010da92e010d4baabbb98b3510a88cd7e", "proof: bound to origin (port) and kind; server key in any case")
+    func refused(_ id: String, _ key: String) -> Bool {
+        (try? EnrollmentProof.mac(identity: vec, origin: "https://glide.example.com", challengeId: id, kind: "host", serverPublicKey: key)) == nil
+    }
+    check(refused(popVectorChallenge, String(repeating: "00", count: 32)), "proof: a low-order server key (all-zero secret) is refused")
+    check(refused(popVectorChallenge, String(repeating: "0", count: 63)) && refused(popVectorChallenge, String(repeating: "zz", count: 32)),
+          "proof: a server key that isn't 64 hex is refused")
+    for bad in ["", "chl_x\nhost", "chl-1", String(repeating: "c", count: 65), "chl_é"] {
+        check(refused(bad, popVectorServerPublic), "proof: challenge id \(bad.debugDescription) refused")
+    }
+    // The origin the cloud computes (URL.origin) from a CloudURL.
+    for (url, origin) in [("https://G.Example.com", "https://g.example.com"), ("https://g.example.com:443", "https://g.example.com"),
+                          ("https://g.example.com:8443", "https://g.example.com:8443"), ("http://127.0.0.1:8787", "http://127.0.0.1:8787"),
+                          ("http://[::1]:8787", "http://[::1]:8787")] {
+        let u = try ManagedConfig.parseCloudURL(url).get()
+        check(EnrollmentProof.origin(of: u) == origin, "proof: origin of \(url) is \(origin) (got \(EnrollmentProof.origin(of: u)))")
+    }
+
+    // Wire shapes.
+    let enc = JSONEncoder.cloud
+    let req = EnrollRequest(enrollmentToken: "enr_tok", kind: .host, publicKey: "ab", name: "Mac", osVersion: "15", appVersion: "0.8.2", tags: nil,
+                            proof: EnrollProof(challengeId: "chl_1", mac: "cd"))
+    check(String(decoding: try enc.encode(req), as: UTF8.self).contains(#""proof":{"challenge_id":"chl_1","mac":"cd"}"#), "wire: enroll proof")
+    check(String(decoding: try enc.encode(EnrollChallengeRequest(enrollmentToken: "enr_tok", kind: .viewer, publicKey: "ab")), as: UTF8.self)
+          == #"{"enrollment_token":"enr_tok","kind":"viewer","public_key":"ab"}"#, "wire: POST /v1/enroll/challenge body")
+    let ch = try JSONDecoder().decode(EnrollChallenge.self, from: Data(popChallengeReply.1.utf8))
+    check(ch.challengeId == popVectorChallenge && ch.serverPublicKey == popVectorServerPublic, "wire: challenge 201")
+
+    // Through CloudDevice.
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-enrollproof-\(getpid())-\(UInt32.random(in: 0...UInt32.max))")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cfg = ManagedConfig.read(DictionarySource(["CloudURL": "https://G.example.com:443", "EnrollmentToken": "enr_x"]))
+    let ok = (201, #"{"device_id":"dev_p1","device_token":"gd_tok","org":{"id":"org_1","name":"Example"},"settings":{}}"#)
+    let invalid = (401, #"{"error":{"code":"invalid_proof","message":"The key proof is unknown, expired, already used or does not match this device key."}}"#)
+    func proofs(_ t: ScriptTransport) -> [[String: String]] {
+        t.all.filter { $0.url?.path == "/v1/enroll" }.compactMap {
+            ((try? JSONSerialization.jsonObject(with: $0.httpBody ?? Data())) as? [String: Any])?["proof"] as? [String: String]
+        }
+    }
+    func device(_ t: ScriptTransport, _ n: Int) -> CloudDevice {
+        CloudDevice(kind: .host, identity: vec, store: EnrollmentStore.file(for: .host, in: dir.appendingPathComponent("\(n)")), config: cfg,
+                    transport: t, wsFactory: { _ in FakeSocket() })
+    }
+    func failed(_ d: CloudDevice) -> (String, Bool)? {
+        let done = waitUntil { d.queue.sync { if case .failed = d.status.state { return true }; return false } }
+        guard done else { return nil }
+        return d.queue.sync { if case let .failed(why, fin) = d.status.state { return (why, fin) }; return nil }
+    }
+
+    // Happy path: a challenge, then /v1/enroll with the proof for this origin (normalized) and key.
+    let lock = NSLock()
+    var challengeIds = ["chl_first", "chl_second"]
+    var enrollAnswers = [invalid, ok]
+    let t1 = ScriptTransport { r in
+        switch r.url?.path {
+        case "/v1/enroll/challenge": return lock.withLock { popChallenge(challengeIds.count > 1 ? challengeIds.removeFirst() : challengeIds[0]) }
+        case "/v1/enroll": return lock.withLock { enrollAnswers.count > 1 ? enrollAnswers.removeFirst() : enrollAnswers[0] }
+        default: return (404, "")
+        }
+    }
+    lock.withLock { challengeIds = [popVectorChallenge]; enrollAnswers = [ok] }
+    let d1 = device(t1, 1)
+    d1.start()
+    check(waitUntil { (try? d1.store.load())?.deviceId == "dev_p1" }, "proof: enrolled")
+    let expected = try EnrollmentProof.mac(identity: vec, origin: "https://g.example.com", challengeId: popVectorChallenge, kind: "host",
+                                           serverPublicKey: popVectorServerPublic)
+    check(proofs(t1) == [["challenge_id": popVectorChallenge, "mac": expected]], "proof: sent on /v1/enroll for the CloudURL's origin")
+    let chReq = t1.all.first { $0.url?.path == "/v1/enroll/challenge" }
+    check(chReq?.value(forHTTPHeaderField: "Authorization") == nil
+          && String(decoding: chReq?.httpBody ?? Data(), as: UTF8.self) == #"{"enrollment_token":"enr_x","kind":"host","public_key":"\#(popVectorDevicePublic)"}"#,
+          "proof: challenge request (no bearer; token, kind, key)")
+    check(t1.all.map { $0.url?.path ?? "" }.prefix(2) == ["/v1/enroll/challenge", "/v1/enroll"], "proof: challenge first")
+    d1.stop()
+
+    // Refused once (expired, used meanwhile): one fresh challenge, then enrolled.
+    lock.withLock { challengeIds = ["chl_first", "chl_second"]; enrollAnswers = [invalid, ok] }
+    let t2 = ScriptTransport(t1.handler)
+    let d2 = device(t2, 2)
+    d2.start()
+    check(waitUntil { (try? d2.store.load())?.deviceId == "dev_p1" } && proofs(t2).map { $0["challenge_id"] ?? "" } == ["chl_first", "chl_second"],
+          "proof: invalid_proof -> a fresh challenge, enrolled")
+    d2.stop()
+
+    // Refused twice: retried later (not final), nothing stored.
+    lock.withLock { challengeIds = [popVectorChallenge]; enrollAnswers = [invalid] }
+    let t3 = ScriptTransport(t1.handler)
+    let d3 = device(t3, 3)
+    d3.start()
+    let f3 = failed(d3)
+    check(f3?.1 == false && t3.count("POST", "/v1/enroll") == 2 && t3.count("POST", "/v1/enroll/challenge") == 2 && (try? d3.store.load())?.deviceId == nil,
+          "proof: invalid_proof twice -> retried with backoff (\(String(describing: f3)))")
+    d3.stop()
+
+    // proof_required: final, and the user is told to update Glide.
+    lock.withLock { challengeIds = [popVectorChallenge]; enrollAnswers = [(401, #"{"error":{"code":"proof_required","message":"This device is already enrolled."}}"#)] }
+    let t4 = ScriptTransport(t1.handler)
+    let d4 = device(t4, 4)
+    d4.start()
+    let f4 = failed(d4)
+    check(f4?.1 == true && f4?.0 == EnrollRetry.updateRequiredText && f4?.0.contains("update Glide") == true && t4.count("POST", "/v1/enroll") == 1,
+          "proof: proof_required is final with an update message (\(String(describing: f4)))")
+    d4.stop()
+
+    // A challenge that can't be answered: no /v1/enroll, retried.
+    let t5 = ScriptTransport { r in r.url?.path == "/v1/enroll/challenge" ? popChallenge("chl_1", serverKey: String(repeating: "00", count: 32)) : ok }
+    let d5 = device(t5, 5)
+    d5.start()
+    let f5 = failed(d5)
+    check(f5?.1 == false && t5.count("POST", "/v1/enroll") == 0, "proof: unusable challenge -> no enrollment, retried (\(String(describing: f5)))")
+    d5.stop()
 }

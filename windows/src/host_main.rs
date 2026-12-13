@@ -979,7 +979,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             use crate::cloud::{enroll, host as chost, settings, store};
             let facts = enroll::DeviceFacts {
                 kind: enroll::Kind::Host,
-                public_key: ctx.identity.public(),
+                identity: ctx.identity.clone(),
                 name: m.device_name.clone().unwrap_or_else(|| host_name.clone()),
                 os_version: crate::cloud::os_version(),
                 app_version: settings::app_version().into(),

@@ -1,11 +1,25 @@
 //! Device enrollment (docs/ENTERPRISE.md §5.1): with no stored enrollment, or one for a different
 //! `CloudURL`, call `POST /v1/enroll` with the managed `EnrollmentToken` and store the result.
+//!
+//! Every enrollment proves possession of the device key: `POST /v1/enroll/challenge` first, then
+//! `proof: {challenge_id, mac}` on `/v1/enroll` (`proof_mac`). The cloud requires the proof to
+//! enroll a key it already knows (a lost enrollment file, a damaged one, a new CloudURL that is
+//! the same service), so a stolen enrollment token plus the public key can't take a device over.
 
-use super::api::{DeviceInfo, EnrollRequest, Settings};
+use super::api::{DeviceInfo, EnrollChallengeRequest, EnrollProof, EnrollRequest, Settings};
 use super::client::{CloudClient, CloudError};
 use super::managed::ManagedConfig;
 use super::store::{Enrollment, LoadError, Store};
+use crate::identity::Identity;
 use crate::util::hex;
+use hkdf::hmac::{Hmac, KeyInit, Mac};
+use hkdf::Hkdf;
+use sha2::Sha256;
+use x25519_dalek::PublicKey;
+use zeroize::Zeroizing;
+
+/// Domain label of the enrollment key proof: the HKDF salt and the transcript's first line.
+pub const POP_LABEL: &str = "glide-enroll-pop-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -32,11 +46,18 @@ impl Kind {
 #[derive(Debug, Clone)]
 pub struct DeviceFacts {
     pub kind: Kind,
-    pub public_key: [u8; 32],
+    /// The device's X25519 identity: its public key is enrolled, its private key proves it.
+    pub identity: Identity,
     /// Managed `DeviceName`, else the computer name.
     pub name: String,
     pub os_version: String,
     pub app_version: String,
+}
+
+impl DeviceFacts {
+    pub fn public_key(&self) -> [u8; 32] {
+        self.identity.public()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +68,9 @@ pub enum EnrollError {
     Revoked,
     /// `401 invalid_enrollment_token`: retrying won't help until the configuration changes.
     Refused(String),
+    /// `401 proof_required`: the cloud knows this key and wants a proof this build didn't send.
+    /// Final: only another version of Glide can change it.
+    UpdateRequired,
     /// Couldn't reach the cloud, or a server error: retry later.
     Retry(String),
     /// The enrollment file can't be read or written right now: retry later (fail closed
@@ -60,6 +84,9 @@ impl std::fmt::Display for EnrollError {
             EnrollError::NoToken => write!(f, "not enrolled and no EnrollmentToken is configured"),
             EnrollError::Revoked => write!(f, "this device was revoked by the organization"),
             EnrollError::Refused(e) => write!(f, "enrollment refused: {e}"),
+            EnrollError::UpdateRequired => {
+                write!(f, "this device is already enrolled, and Glide Cloud needs proof of its key to enroll it again: update Glide")
+            }
             EnrollError::Retry(e) => write!(f, "enrollment failed, will retry: {e}"),
             EnrollError::Storage(e) => write!(f, "{e}"),
         }
@@ -88,17 +115,18 @@ pub fn ensure(managed: &ManagedConfig, store: &Store, client: &CloudClient, fact
         }
     }
     let token = managed.enrollment_token.clone().ok_or(EnrollError::NoToken)?;
-    let req = EnrollRequest {
+    let mut req = EnrollRequest {
         enrollment_token: token,
         kind: facts.kind.name().into(),
-        public_key: hex(&facts.public_key),
+        public_key: hex(&facts.public_key()),
         name: facts.name.clone(),
         platform: "windows".into(),
         os_version: facts.os_version.clone(),
         app_version: facts.app_version.clone(),
         tags: (!managed.tags.is_empty()).then(|| managed.tags.clone()),
+        proof: None,
     };
-    let r = client.enroll(&req).map_err(classify).inspect_err(|e| {
+    let r = enroll_with_proof(client, &managed.cloud_url, facts, &mut req).inspect_err(|e| {
         if *e == EnrollError::Revoked {
             // 409 device_revoked: remembered, so a restart doesn't ask again.
             if let Err(err) = store.mark_revoked(&managed.cloud_url, None, "") {
@@ -125,12 +153,77 @@ pub fn ensure(managed: &ManagedConfig, store: &Store, client: &CloudClient, fact
     Ok(e)
 }
 
+/// Challenge, prove, enroll. A proof the cloud refuses (`401 invalid_proof`: it expired, or a
+/// concurrent request used it) is tried once more with a fresh challenge, then retried later.
+/// `origin` is the CloudURL, already in origin form (`managed::normalize_cloud_url`).
+fn enroll_with_proof(client: &CloudClient, origin: &str, facts: &DeviceFacts, req: &mut EnrollRequest) -> Result<super::api::EnrollResponse, EnrollError> {
+    let mut fresh_tries = 1;
+    loop {
+        let ch = client
+            .enroll_challenge(&EnrollChallengeRequest { enrollment_token: req.enrollment_token.clone(), kind: req.kind.clone(), public_key: req.public_key.clone() })
+            .map_err(classify)?;
+        let mac = proof_mac(&facts.identity, origin, &ch.challenge_id, &req.kind, &ch.server_public_key)
+            .map_err(|e| EnrollError::Retry(format!("unusable enrollment challenge: {e}")))?;
+        req.proof = Some(EnrollProof { challenge_id: ch.challenge_id, mac });
+        match client.enroll(req) {
+            Err(CloudError::Api { status: 401, code, .. }) if code == "invalid_proof" && fresh_tries > 0 => {
+                fresh_tries -= 1;
+                crate::host::log("cloud: the enrollment key proof was not accepted; trying once more with a fresh challenge");
+            }
+            r => return r.map_err(classify),
+        }
+    }
+}
+
 fn classify(e: CloudError) -> EnrollError {
     match &e {
         CloudError::Api { status: 409, code, .. } if code == "device_revoked" => EnrollError::Revoked,
         CloudError::Api { status: 401, code, .. } if code == "invalid_enrollment_token" => EnrollError::Refused(e.user_message()),
+        CloudError::Api { status: 401, code, .. } if code == "proof_required" => EnrollError::UpdateRequired,
+        // Expired or used meanwhile, or made for another origin (CloudURL not the service's own
+        // address): the token still works, so retry with backoff.
+        CloudError::Api { status: 401, code, .. } if code == "invalid_proof" => {
+            EnrollError::Retry(format!("Glide Cloud did not accept this device's key proof ({})", e.user_message()))
+        }
         _ => EnrollError::Retry(e.to_string()),
     }
+}
+
+/// The enrollment key proof (§5.1). The device key is X25519 and can't sign, so the proof is a
+/// MAC keyed by a Diffie-Hellman with the challenge's ephemeral server key:
+///
+/// ```text
+/// shared = X25519(device_private, server_public_key)        (all zeros: refused)
+/// info   = "glide-enroll-pop-v1\n" + origin + "\n" + challenge_id + "\n" + kind + "\n"
+///          + public_key + "\n" + server_public_key           (keys as 64 lowercase hex)
+/// key    = HKDF-SHA256(ikm = shared, salt = "glide-enroll-pop-v1", info, 32 bytes)
+/// mac    = hex(HMAC-SHA256(key, info))
+/// ```
+///
+/// `origin` is the CloudURL as `scheme://host[:port]`, binding the proof to one service.
+pub fn proof_mac(identity: &Identity, origin: &str, challenge_id: &str, kind: &str, server_public_key: &str) -> Result<String, String> {
+    if challenge_id.is_empty() || challenge_id.len() > 64 || !challenge_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err("the challenge id is malformed".into());
+    }
+    let server_hex = server_public_key.to_ascii_lowercase();
+    if server_hex.len() != 64 || !server_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("the server key is not 64 hexadecimal characters".into());
+    }
+    let mut server = [0u8; 32];
+    server.copy_from_slice(&crate::util::unhex(&server_hex));
+    let shared = identity.secret().diffie_hellman(&PublicKey::from(server));
+    // A low-order server key gives a secret anyone can compute: no proof over it.
+    if !shared.was_contributory() {
+        return Err("the server key is not usable".into());
+    }
+    let info = [POP_LABEL, origin, challenge_id, kind, &hex(&identity.public()), &server_hex].join("\n");
+    let mut key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(POP_LABEL.as_bytes()), shared.as_bytes())
+        .expand(info.as_bytes(), key.as_mut())
+        .map_err(|_| "HKDF output length".to_string())?;
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_ref()).map_err(|_| "HMAC key length".to_string())?;
+    mac.update(info.as_bytes());
+    Ok(hex(&mac.finalize().into_bytes()))
 }
 
 /// `GET /v1/device` (on each hub connection, §6.7): refreshes the device name, tags and org name
@@ -188,13 +281,39 @@ mod tests {
     use crate::cloud::store::{temp_dir, Plain};
     use std::sync::Arc;
 
+    /// From glide-cloud's own `src/lib/pop.ts` (checked against an independent implementation):
+    /// device private key 01..20, server private key a0..bf, challenge `chl_ABC…XYZ`.
+    const VEC_DEVICE_PUBLIC: &str = "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c";
+    const VEC_SERVER_PUBLIC: &str = "605a725d2a4adfeeb1a29e17edd621c1b7593ee8cdbc44ac6c4ab6e2f805d23c";
+    const VEC_CHALLENGE: &str = "chl_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    fn vec_identity() -> Identity {
+        Identity::from_bytes(std::array::from_fn(|i| i as u8 + 1))
+    }
+
+    fn challenge_body(id: &str) -> String {
+        format!(r#"{{"challenge_id":"{id}","server_public_key":"{VEC_SERVER_PUBLIC}","expires_at":"2026-12-13T00:02:00.000Z"}}"#)
+    }
+
+    /// Clears every route and answers challenges again (what most tests need before `/v1/enroll`).
+    fn reset(http: &FakeHttp) {
+        http.routes.lock().unwrap().clear();
+        http.on("POST /v1/enroll/challenge", 201, &challenge_body(VEC_CHALLENGE));
+    }
+
+    fn bodies(http: &FakeHttp, path: &str) -> Vec<serde_json::Value> {
+        let url = format!("https://c.example.com{path}");
+        http.requests.lock().unwrap().iter().filter(|r| r.url == url).map(|r| serde_json::from_slice(r.body.as_ref().unwrap()).unwrap()).collect()
+    }
+
     fn setup(token: Option<&str>) -> (Arc<FakeHttp>, CloudClient, Store, ManagedConfig, DeviceFacts, std::path::PathBuf) {
         let http = Arc::new(FakeHttp::default());
+        reset(&http);
         let client = CloudClient::new("https://c.example.com", http.clone());
         let dir = temp_dir("enroll");
         let store = Store::new(&dir, Kind::Host.file(), Arc::new(Plain));
         let m = ManagedConfig { cloud_url: "https://c.example.com".into(), enrollment_token: token.map(Into::into), tags: vec!["lab".into()], ..Default::default() };
-        let f = DeviceFacts { kind: Kind::Host, public_key: [7; 32], name: "PC".into(), os_version: "10.0".into(), app_version: "0.3.1".into() };
+        let f = DeviceFacts { kind: Kind::Host, identity: vec_identity(), name: "PC".into(), os_version: "10.0".into(), app_version: "0.3.1".into() };
         (http, client, store, m, f, dir)
     }
 
@@ -227,9 +346,9 @@ mod tests {
         let e = ensure(&m, &store, &client, &f).unwrap();
         assert_eq!((e.device_id.as_str(), e.org_name.as_str()), ("dev_1", "Acme"));
         assert!(!e.settings.unwrap().lan_mode);
-        let body: serde_json::Value = serde_json::from_slice(http.requests.lock().unwrap()[0].body.as_ref().unwrap()).unwrap();
+        let body = bodies(&http, "/v1/enroll").remove(0);
         assert_eq!(body["kind"], "host");
-        assert_eq!(body["public_key"], "07".repeat(32));
+        assert_eq!(body["public_key"], VEC_DEVICE_PUBLIC);
         assert_eq!(body["platform"], "windows");
         assert_eq!(body["tags"], serde_json::json!(["lab"]));
         ensure(&m, &store, &client, &f).unwrap();
@@ -257,28 +376,29 @@ mod tests {
         // Another CloudURL enrolls afresh.
         let m2 = ManagedConfig { cloud_url: "https://other.example.com".into(), ..m.clone() };
         let c2 = CloudClient::new("https://other.example.com", http.clone());
-        http.routes.lock().unwrap().clear();
+        reset(&http);
         http.on("POST /v1/enroll", 201, OK);
         assert!(ensure(&m2, &store, &c2, &f).is_ok());
         store.wipe().unwrap();
-        http.routes.lock().unwrap().clear();
+        reset(&http);
         http.on("POST /v1/enroll", 401, r#"{"error":{"code":"invalid_enrollment_token","message":"The enrollment token is not valid."}}"#);
         assert_eq!(ensure(&m, &store, &client, &f), Err(EnrollError::Refused("The enrollment token is not valid.".into())));
         // Anything else retries (with backoff), even other 4xx answers.
-        http.routes.lock().unwrap().clear();
+        reset(&http);
         http.on("POST /v1/enroll", 403, r#"{"error":{"code":"forbidden","message":"x"}}"#);
         assert!(matches!(ensure(&m, &store, &client, &f), Err(EnrollError::Retry(_))));
-        http.routes.lock().unwrap().clear();
+        reset(&http);
         http.on("POST /v1/enroll", 503, "");
         assert!(matches!(ensure(&m, &store, &client, &f), Err(EnrollError::Retry(_))));
         // Final only for exactly those two codes: other 401 / 409 answers, 429, garbage retry.
         for (status, body) in [(401, r#"{"error":{"code":"unauthorized","message":"x"}}"#), (409, r#"{"error":{"code":"conflict","message":"x"}}"#), (429, r#"{"error":{"code":"rate_limited","message":"x"}}"#), (401, ""), (201, "{}")] {
-            http.routes.lock().unwrap().clear();
+            reset(&http);
             http.on("POST /v1/enroll", status, body);
             assert!(matches!(ensure(&m, &store, &client, &f), Err(EnrollError::Retry(_))), "{status} {body}");
         }
         // No server at all: retry.
-        http.routes.lock().unwrap().clear();
+        http.routes.lock().unwrap().remove("POST /v1/enroll");
+        http.routes.lock().unwrap().remove("POST /v1/enroll/challenge");
         assert!(matches!(ensure(&m, &store, &client, &f), Err(EnrollError::Retry(_))));
         assert_eq!(store.load(), Ok(None), "nothing stored on failure");
         let _ = std::fs::remove_dir_all(dir);
@@ -300,6 +420,106 @@ mod tests {
         std::fs::create_dir(&store.path).unwrap();
         assert!(matches!(ensure(&m, &store, &client, &f), Err(EnrollError::Storage(_))));
         assert_eq!(http.count("POST /v1/enroll"), 1, "not re-enrolled over a file it couldn't read");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proof_matches_reference_vectors() {
+        let id = vec_identity();
+        assert_eq!(hex(&id.public()), VEC_DEVICE_PUBLIC);
+        let mac = proof_mac(&id, "https://glide.example.com", VEC_CHALLENGE, "host", VEC_SERVER_PUBLIC).unwrap();
+        assert_eq!(mac, "8fde813f80db111d76b78cb448a57e6046974cb94b978b34a16ac0ca769932da");
+        // Bound to the origin (port included) and kind; the server key is read in any case.
+        let mac = proof_mac(&id, "https://glide.example.com:8443", VEC_CHALLENGE, "viewer", &VEC_SERVER_PUBLIC.to_uppercase()).unwrap();
+        assert_eq!(mac, "a767ab356057dfa9cc32d91dd405af6010da92e010d4baabbb98b3510a88cd7e");
+        // Refused: a low-order server key (all-zero secret), bad hex, a malformed challenge id.
+        assert!(proof_mac(&id, "https://glide.example.com", VEC_CHALLENGE, "host", &"00".repeat(32)).is_err());
+        assert!(proof_mac(&id, "https://glide.example.com", VEC_CHALLENGE, "host", &"0".repeat(63)).is_err());
+        assert!(proof_mac(&id, "https://glide.example.com", VEC_CHALLENGE, "host", &"zz".repeat(32)).is_err());
+        for bad in ["", "chl_x\nhost", "chl-1", &"c".repeat(65)] {
+            assert!(proof_mac(&id, "https://glide.example.com", bad, "host", VEC_SERVER_PUBLIC).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Every enrollment asks for a challenge, then sends the proof for this CloudURL and key.
+    #[test]
+    fn enrollment_proves_the_device_key() {
+        let (http, client, store, m, f, dir) = setup(Some("enr_x"));
+        http.on("POST /v1/enroll", 201, OK);
+        ensure(&m, &store, &client, &f).unwrap();
+        let ch = bodies(&http, "/v1/enroll/challenge");
+        assert_eq!(ch, vec![serde_json::json!({"enrollment_token":"enr_x","kind":"host","public_key":VEC_DEVICE_PUBLIC})]);
+        let req = http.requests.lock().unwrap()[0].clone();
+        assert!(req.headers.iter().all(|(k, _)| k != "Authorization"), "no bearer on the challenge");
+        let body = bodies(&http, "/v1/enroll").remove(0);
+        let mac = proof_mac(&f.identity, "https://c.example.com", VEC_CHALLENGE, "host", VEC_SERVER_PUBLIC).unwrap();
+        assert_eq!(body["proof"], serde_json::json!({"challenge_id": VEC_CHALLENGE, "mac": mac}));
+        let completed = http.completed.lock().unwrap().clone();
+        assert_eq!(completed, vec!["POST /v1/enroll/challenge", "POST /v1/enroll"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A proof refused once (it expired, or was used meanwhile) gets one fresh challenge; refused
+    /// again, enrollment retries later with backoff and the token stays usable.
+    #[test]
+    fn invalid_or_expired_challenge() {
+        const INVALID: &str = r#"{"error":{"code":"invalid_proof","message":"The key proof is unknown, expired, already used or does not match this device key."}}"#;
+        let (http, client, store, m, f, dir) = setup(Some("enr_x"));
+        http.routes.lock().unwrap().clear();
+        http.on("POST /v1/enroll/challenge", 201, &challenge_body("chl_first"));
+        http.on("POST /v1/enroll/challenge", 201, &challenge_body("chl_second"));
+        http.on("POST /v1/enroll", 401, INVALID);
+        http.on("POST /v1/enroll", 201, OK);
+        assert_eq!(ensure(&m, &store, &client, &f).unwrap().device_id, "dev_1");
+        let ids: Vec<_> = bodies(&http, "/v1/enroll").iter().map(|b| b["proof"]["challenge_id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ids, ["chl_first", "chl_second"], "a fresh challenge for the second try");
+        store.wipe().unwrap();
+
+        // Refused twice: Retry (not final), two challenges, nothing stored.
+        reset(&http);
+        http.on("POST /v1/enroll", 401, INVALID);
+        let before = (http.count("POST /v1/enroll/challenge"), http.count("POST /v1/enroll"));
+        match ensure(&m, &store, &client, &f) {
+            Err(EnrollError::Retry(e)) => assert!(e.contains("did not accept this device's key proof"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!((http.count("POST /v1/enroll/challenge"), http.count("POST /v1/enroll")), (before.0 + 2, before.1 + 2));
+        assert_eq!(store.load(), Ok(None));
+
+        // A challenge that can't be answered (low-order server key, malformed id) or refused:
+        // no enrollment request at all.
+        for (status, body) in [
+            (201, format!(r#"{{"challenge_id":"chl_1","server_public_key":"{}"}}"#, "00".repeat(32))),
+            (201, challenge_body("chl bad")),
+            (201, r#"{"challenge_id":"chl_1"}"#.to_string()),
+            (429, r#"{"error":{"code":"rate_limited","message":"x"}}"#.to_string()),
+        ] {
+            http.routes.lock().unwrap().clear();
+            http.on("POST /v1/enroll/challenge", status, &body);
+            http.on("POST /v1/enroll", 201, OK);
+            let n = http.count("POST /v1/enroll");
+            assert!(matches!(ensure(&m, &store, &client, &f), Err(EnrollError::Retry(_))), "{body}");
+            assert_eq!(http.count("POST /v1/enroll"), n, "{body}");
+        }
+        // The token refused at the challenge: final, as on /v1/enroll.
+        http.routes.lock().unwrap().clear();
+        http.on("POST /v1/enroll/challenge", 401, r#"{"error":{"code":"invalid_enrollment_token","message":"The enrollment token is not valid."}}"#);
+        assert_eq!(ensure(&m, &store, &client, &f), Err(EnrollError::Refused("The enrollment token is not valid.".into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `401 proof_required`: final, with a message that says to update Glide; nothing stored and
+    /// nothing marked revoked.
+    #[test]
+    fn proof_required_is_final() {
+        let (http, client, store, m, f, dir) = setup(Some("enr_x"));
+        http.on("POST /v1/enroll", 401, r#"{"error":{"code":"proof_required","message":"This device is already enrolled."}}"#);
+        let e = ensure(&m, &store, &client, &f).unwrap_err();
+        assert_eq!(e, EnrollError::UpdateRequired);
+        assert!(e.to_string().contains("update Glide"), "{e}");
+        assert_eq!(http.count("POST /v1/enroll"), 1, "not retried with another challenge");
+        assert_eq!(store.load(), Ok(None));
+        assert!(store.revoked_for(&m.cloud_url).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

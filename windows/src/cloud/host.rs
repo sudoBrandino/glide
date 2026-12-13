@@ -267,6 +267,11 @@ pub fn start(managed: ManagedConfig, store: Store, http: Arc<dyn Http>, facts: D
                             return;
                         }
                     }
+                    Err(EnrollError::UpdateRequired) => {
+                        crate::host::log("cloud: enrollment refused: proof_required (this build sent no key proof)");
+                        c.set_status("Glide Cloud: this PC is already enrolled. Update Glide to enroll it again.");
+                        return;
+                    }
                     Err(EnrollError::Revoked) => {
                         // The last settings (applied above from the revocation record) stay.
                         let org = store.revoked_for(&managed.cloud_url).map(|r| r.org_name).filter(|n| !n.is_empty()).unwrap_or_else(|| "your organization".into());
@@ -1403,7 +1408,7 @@ pub(crate) mod tests {
         let a2 = applied.clone();
         let hooks = HostHooks { busy: Box::new(|| false), reserve: Box::new(|| true), release: Box::new(|| {}), run_session: Box::new(|_, _| Ok(())), settings: Box::new(move |s: &Settings| a2.lock().unwrap().push(s.clone())) };
         let ui: Arc<dyn HostUi> = Arc::new(ScriptUi { answer: None, asked: Mutex::new(vec![]), delay: Duration::ZERO });
-        let facts = DeviceFacts { kind: enroll::Kind::Host, public_key: [1; 32], name: "PC".into(), os_version: "10".into(), app_version: "0.4.0".into() };
+        let facts = DeviceFacts { kind: enroll::Kind::Host, identity: crate::identity::Identity::from_bytes([1; 32]), name: "PC".into(), os_version: "10".into(), app_version: "0.4.0".into() };
         let cloud = start(managed, f.agent.store.clone(), f.http.clone(), facts, Arc::new(GrantStore::default()), ui, hooks);
         let t = Instant::now();
         while !cloud.status().starts_with("Removed") && t.elapsed() < Duration::from_secs(5) {

@@ -160,6 +160,12 @@ impl CloudClient {
         Self::need(anon.call("POST", "/v1/enroll", Some(req), false, TIMEOUT))
     }
 
+    /// `POST /v1/enroll/challenge` (no bearer): a one-time challenge to prove the device key.
+    pub fn enroll_challenge(&self, req: &EnrollChallengeRequest) -> Result<EnrollChallenge, CloudError> {
+        let anon = CloudClient { device_token: None, user_token: None, ..self.clone() };
+        Self::need(anon.call("POST", "/v1/enroll/challenge", Some(req), false, TIMEOUT))
+    }
+
     pub fn device(&self) -> Result<DeviceInfo, CloudError> {
         Self::need(self.call::<(), _>("GET", "/v1/device", None, false, TIMEOUT))
     }
@@ -365,6 +371,7 @@ mod tests {
                 os_version: "1".into(),
                 app_version: "1".into(),
                 tags: None,
+                proof: None,
             })
             .unwrap();
         assert_eq!(e.device_token, "gd_new");
