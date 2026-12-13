@@ -145,16 +145,16 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         return l
     }
 
-    /// "This computer: …" at the bottom of the computer list.
+    /// What this computer is doing, beside "This Computer" at the bottom of the computer list.
     static func footer() -> (text: String, button: String) {
         let h = Hosting.shared
-        guard h.isOn else { return ("This computer: not shared.", "Turn On…") }
+        guard h.isOn else { return ("Not shared.", "Turn On…") }
         let s = HostStatus.shared.snapshot
-        if let v = s.viewer { return ("This computer: \(v.cloudUser?.label ?? v.name) is connected.", "Settings…") }
-        if Hosting.permissionsMissing { return ("This computer: can be controlled, but a permission is missing.", "Fix…") }
-        if let e = s.serverError { return ("This computer: \(e)", "Settings…") }
+        if let v = s.viewer { return ("\(v.cloudUser?.label ?? v.name) is connected.", "Settings…") }
+        if Hosting.permissionsMissing { return ("Can be controlled, but a permission is missing.", "Fix…") }
+        if let e = s.serverError { return ("\(e)", "Settings…") }
         let n = s.pairedViewers.count
-        return ("This computer: ready. \(n == 0 ? "No device is paired yet." : "\(n) paired device\(n == 1 ? "" : "s") can connect.")", "Settings…")
+        return ("Ready. \(n == 0 ? "No device is paired yet." : "\(n) paired device\(n == 1 ? "" : "s") can connect.")", "Settings…")
     }
 
     private func showList() {

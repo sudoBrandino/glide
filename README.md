@@ -217,7 +217,11 @@ Glide to Applications and open it; on the PC, run `Glide.exe` from
 `Glide-<version>-windows-x64.zip` (or the MSI). On the Mac, Glide opens to your list of computers;
 to let other computers control this Mac, turn on **Settings → This Computer → Allow this computer
 to be controlled** (it is off on a new install), which asks for the permissions and shows pairing.
-On the PC, add the Mac in Glide's computer list and click Connect. No Terminal needed.
+In **Computers**, search for the other computer or choose **Add Computer** to enter its address.
+Select it and press Return or double-click it to connect. On the first connection, open
+**Pair New Viewer** on the Mac and compare the codes. Use **More** to edit, duplicate, unpair
+or remove a saved computer. **This Computer** shows sharing status and opens local settings,
+including the Windows Firewall check on the PC.
 Upgrading from 0.7 or earlier replaces `Glide Host.app` (and retires `Glide Viewer.app`) with
 `Glide.app`, and keeps this Mac controllable if it was. Terminal installers exist too:
 

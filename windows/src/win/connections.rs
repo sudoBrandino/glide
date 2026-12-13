@@ -11,7 +11,7 @@
 //!   target once, at startup).
 //!
 //! - `IDD_CONNS` (res/glide.rc): a search box, a report list view (grouped by the connection's
-//!   group when the visible rows span more than one), the actions, and a status line about the
+//!   group when a named group is visible), the actions, and a status line about the
 //!   selection. Connect is IDOK (Enter, double-click); Delete removes, F2 edits.
 //! - `IDD_CONN_EDIT`: Add / Edit one connection (name, address + Test, group, accept incoming,
 //!   favorite), validated with `logic::validate`.
@@ -21,6 +21,8 @@
 //!
 //! Test hook (`test-hooks` builds only, see `util::test_hook`): `GLIDE_CONNS_DUMP=x.bmp` saves a
 //! capture of the window after ~0.5 s and closes it.
+
+mod layout;
 
 use crate::connections::{self as logic, Draft, Field, Row};
 use std::cell::{Cell, RefCell};
@@ -51,6 +53,14 @@ const IDC_CN_FAVORITES: i32 = 1310;
 const IDC_CN_CLEAR: i32 = 1311;
 const IDC_CN_FAVORITE: i32 = 1312;
 const IDC_CN_COUNT: i32 = 1313;
+const IDC_CN_HEADING: i32 = 1315;
+const IDC_CN_MORE: i32 = 1316;
+const IDC_CN_EMPTY: i32 = 1317;
+const IDC_CN_HINT: i32 = 1318;
+const IDC_CN_DIVIDER: i32 = 1319;
+const IDC_CN_SHARING: i32 = 1320;
+const IDC_CN_REFRESH: i32 = 1321;
+const WM_CN_LAYOUT: u32 = WM_APP + 4;
 /// The organization's host list arrived (background refresh).
 const WM_CN_ORG: u32 = WM_APP + 2;
 /// Discovered Tailscale peers arrived (background refresh).
@@ -124,6 +134,27 @@ pub fn app_window_changed() {
     if let Some(h) = app_window_handle() {
         unsafe {
             let _ = PostMessageW(Some(h), WM_CN_ORG, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Agent changes need only update the footer. Keep focus, scroll and search intact.
+pub(super) fn update_sharing(v: &super::glide_app::View) {
+    let Some(h) = app_window_handle() else { return };
+    let label = match (&v.status, v.allow) {
+        _ if v.firewall.is_some() => "Windows Firewall needs attention",
+        (_, false) => "Remote control is off",
+        (None, true) if v.agent_note.as_deref() == Some("Starting…") => "Starting remote control…",
+        (None, true) => "Remote control is unavailable",
+        (Some(s), true) if s.cloud_session.is_some() => "Remote session in progress",
+        (Some(s), true) if s.pairing_left.is_some() => "Pairing is open",
+        (Some(s), true) if !s.lan_allowed => "Managed by your organization",
+        (Some(s), true) if s.listening.is_empty() => "Waiting for a listening address",
+        _ => "Remote control is on",
+    };
+    unsafe {
+        if get_text(h, IDC_CN_SHARING) != label {
+            set_text(h, IDC_CN_SHARING, label);
         }
     }
 }
@@ -210,6 +241,7 @@ fn error_box(owner: Option<HWND>, text: &str) {
 pub fn manage(hwnd: HWND) {
     init_common_controls();
     let ctx = Ctx {
+        layout: std::cell::OnceCell::new(),
         rows: RefCell::new(Vec::new()),
         refreshing: Cell::new(false),
         restart: Cell::new(false),
@@ -264,6 +296,7 @@ fn init_common_controls() {
 /// The Connections window's state. Shared (`&Ctx`) with interior mutability: list view calls made
 /// while handling a message send notifications back into the dialog procedure.
 struct Ctx {
+    layout: std::cell::OnceCell<layout::Layout>,
     /// The rows shown, in list order; each item's lParam is its index here.
     rows: RefCell<Vec<Row>>,
     /// Set while the list is rebuilt (its LVN_ITEMCHANGED storm is ignored).
@@ -453,20 +486,15 @@ unsafe fn list(h: HWND) -> HWND {
 
 unsafe fn setup_list(h: HWND) {
     let lv = list(h);
-    let ex = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize;
+    let _ = SetWindowTheme(lv, w!("Explorer"), None);
+    let ex = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP) as isize;
     send(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as usize, ex);
-    let mut rc = RECT::default();
-    let _ = GetClientRect(lv, &mut rc);
-    let dpi = GetDpiForWindow(h).max(96);
-    // Leave room for a vertical scroll bar so a long list never needs a horizontal one.
-    let width = (rc.right - rc.left - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi)).max(200);
-    let cols: [(&str, i32); 5] = [("Name", 28), ("Address", 22), ("Group", 14), ("Status", 22), ("Last used", 14)];
-    for (i, (title, pct)) in cols.iter().enumerate() {
+    for (i, title) in ["Computer", "Address", "Status", "Last activity"].iter().enumerate() {
         let mut t = wide(title);
         let col = LVCOLUMNW {
             mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT,
             fmt: LVCFMT_LEFT,
-            cx: width * pct / 100,
+            cx: 100,
             pszText: PWSTR(t.as_mut_ptr()),
             iSubItem: i as i32,
             ..Default::default()
@@ -496,21 +524,18 @@ unsafe fn refresh(h: HWND, ctx: &Ctx, prefer: Option<String>) {
     let filter = get_text(h, IDC_CN_SEARCH);
     let favorites = checked(h, IDC_CN_FAVORITES);
     let now = SystemTime::now();
-    let mut rows = logic::saved_rows(&c, &filter, favorites, now);
+    let ts = ctx.ts_status.borrow();
+    let mut rows = crate::tailscale::picker_rows(&c, ts.as_ref().filter(|_| super::managed::lan_allowed()), &filter, favorites, now);
+    drop(ts);
     if let Some(side) = app_side() {
         let open = (side.open)();
-        for r in rows.iter_mut() {
+        for r in rows.iter_mut().filter(|r| !is_ts(r)) {
             r.active = open.contains(&r.id);
         }
     }
     if !favorites {
         if let Some(a) = super::managed::agent().filter(|a| a.signed_in().is_some()) {
             rows.extend(crate::cloud::viewer::host_rows(&a.hosts(), &a.org_name(), &filter, now));
-        }
-        if super::managed::lan_allowed() {
-            if let Some(ts) = ctx.ts_status.borrow().as_ref() {
-                rows.extend(crate::tailscale::peer_rows(ts, &c, &filter, true, now));
-            }
         }
     }
     enable(h, IDC_CN_CLEAR, favorites || !filter.is_empty());
@@ -530,11 +555,11 @@ unsafe fn refresh(h: HWND, ctx: &Ctx, prefer: Option<String>) {
             groups.push(r.group.clone());
         }
     }
-    let grouped = groups.len() > 1;
+    let grouped = groups.len() > 1 || groups.first().is_some_and(|g| !g.is_empty());
     send(lv, LVM_ENABLEGROUPVIEW, grouped as usize, 0);
     if grouped {
         for (i, g) in groups.iter().enumerate() {
-            let mut t = wide(if g.is_empty() { "Ungrouped" } else { g });
+            let mut t = wide(if g.is_empty() { "Saved computers" } else { g });
             let lg = LVGROUP {
                 cbSize: std::mem::size_of::<LVGROUP>() as u32,
                 mask: LVGF_HEADER | LVGF_GROUPID | LVGF_STATE,
@@ -552,7 +577,8 @@ unsafe fn refresh(h: HWND, ctx: &Ctx, prefer: Option<String>) {
         let mut name = wide(&name_label(r));
         let gid = groups.iter().position(|g| g.eq_ignore_ascii_case(&r.group)).map_or(0, |p| p as i32 + 1);
         let it = LVITEMW {
-            mask: if grouped { LVIF_TEXT | LVIF_PARAM | LVIF_GROUPID } else { LVIF_TEXT | LVIF_PARAM },
+            mask: LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE | if grouped { LVIF_GROUPID } else { LIST_VIEW_ITEM_FLAGS(0) },
+            iImage: if is_org(r) { 2 } else if is_ts(r) { 1 } else { 0 },
             iItem: i as i32,
             pszText: PWSTR(name.as_mut_ptr()),
             lParam: LPARAM(i as isize),
@@ -563,7 +589,7 @@ unsafe fn refresh(h: HWND, ctx: &Ctx, prefer: Option<String>) {
         if idx < 0 {
             continue;
         }
-        for (sub, text) in [(1, &r.address), (2, &r.group), (3, &r.status), (4, &r.last_used)] {
+        for (sub, text) in [(1, &r.address), (2, &r.status), (3, &r.last_used)] {
             let mut t = wide(text);
             let si = LVITEMW { iSubItem: sub, pszText: PWSTR(t.as_mut_ptr()), ..Default::default() };
             send(lv, LVM_SETITEMTEXTW, idx as usize, &si as *const LVITEMW as isize);
@@ -581,6 +607,12 @@ unsafe fn refresh(h: HWND, ctx: &Ctx, prefer: Option<String>) {
         send(lv, LVM_ENSUREVISIBLE, i, 0);
     }
     let _ = SendMessageW(lv, WM_SETREDRAW, Some(WPARAM(1)), None);
+    show(h, IDC_CN_LIST, count > 0);
+    show(h, IDC_CN_EMPTY, count == 0);
+    show(h, IDC_CN_HINT, count == 0);
+    if count == 0 && GetFocus() == lv {
+        focus(h, if favorites || !filter.is_empty() { IDC_CN_CLEAR } else { IDC_CN_ADD });
+    }
     let _ = InvalidateRect(Some(lv), None, true);
     ctx.refreshing.set(false);
     update_selection(h, ctx);
@@ -591,51 +623,43 @@ unsafe fn update_selection(h: HWND, ctx: &Ctx) {
     let sel = selected(h, ctx);
     let org_sel = sel.as_ref().is_some_and(is_org);
     let ts_sel = sel.as_ref().is_some_and(is_ts);
-    let any = sel.is_some() && !org_sel && !ts_sel;
+    let saved = sel.is_some() && !org_sel && !ts_sel;
     enable(h, IDOK.0, sel.as_ref().is_some_and(|r| if is_org(r) || is_ts(r) { r.supported } else { can_connect(r) }));
     enable(h, IDC_CN_VIEWONLY, sel.as_ref().is_some_and(|r| is_org(r) && r.supported));
-    enable(h, IDC_CN_EDIT, any);
-    enable(h, IDC_CN_FAVORITE, any);
+    let bring_forward = app_side().is_some() && saved && sel.as_ref().is_some_and(|r| r.active);
+    set_text(h, IDOK.0, if bring_forward { "Show &window" } else { "&Connect" });
+    enable(h, IDC_CN_MORE, saved || (ts_sel && sel.as_ref().is_some_and(|r| r.paired)));
+    enable(h, IDC_CN_FAVORITE, saved);
     set_text(h, IDC_CN_FAVORITE, if sel.as_ref().is_some_and(|r| r.favorite) { "Unfavori&te" } else { "Favori&te" });
-    enable(h, IDC_CN_DUPLICATE, any);
-    enable(h, IDC_CN_REMOVE, any);
-    enable(h, IDC_CN_UNPAIR, !org_sel && sel.as_ref().is_some_and(|r| r.paired));
     sync_org_button(h);
 
     let shown = ctx.rows.borrow().len();
     let org_line = super::managed::status_line();
     let mut text = match &sel {
-        Some(r) if is_org(r) => {
-            let mut parts = vec![r.name.clone(), r.status.clone()];
-            if let Some(l) = &org_line {
-                parts.push(l.clone());
-            }
-            parts.join(" · ")
+        Some(r) if is_org(r) => [Some(r.name.clone()), Some(r.status.clone()), org_line].into_iter().flatten().collect::<Vec<_>>().join(" · "),
+        Some(r) if bring_forward => format!("{} already has an open session. Choose Show window to return to it.", r.name),
+        Some(r) if !r.supported => format!("{} · {}", r.name, r.status),
+        Some(r) if !r.paired && !super::managed::local_pairing_allowed() => "Your organization has turned off local pairing.".into(),
+        Some(r) if !r.paired => "On the Mac, choose Pair New Viewer in Glide. Then choose Connect here and compare the codes.".into(),
+        Some(r) if is_ts(r) => format!("{} · {} · {}", r.name, r.address, r.status),
+        Some(r) => format!("{} · {} · {} · {}", r.name, r.address, r.status, last_used_phrase(r)),
+        None if shown == 0 => {
+            let (title, hint) = if !get_text(h, IDC_CN_SEARCH).trim().is_empty() {
+                ("No matching computers", "Try a different name or address, or choose Clear to reset the filters.")
+            } else if checked(h, IDC_CN_FAVORITES) {
+                ("No favorites yet", "Choose Clear, select a saved computer, then choose Favorite.")
+            } else if super::managed::agent().is_some_and(|a| a.signed_in().is_some()) {
+                ("No computers available", "Choose Refresh to check for new computers.")
+            } else if org_line.is_some() {
+                ("No computers yet", "Sign in to see your organization’s computers.")
+            } else {
+                ("Add your first computer", "Choose Add computer to enter your Mac’s address. Macs found on Tailscale appear here automatically.")
+            };
+            set_text(h, IDC_CN_EMPTY, title);
+            set_text(h, IDC_CN_HINT, hint);
+            org_line.unwrap_or_default()
         }
-        Some(r) if is_ts(r) => {
-            let mut parts = vec![r.name.clone(), r.address.clone(), r.status.clone()];
-            if r.supported {
-                parts.push("Click Connect to connect over Tailscale".into());
-            }
-            parts.join(" · ")
-        }
-        _ if shown == 0 && !get_text(h, IDC_CN_SEARCH).trim().is_empty() => "No matches. Try fewer words or choose Clear to show all computers.".into(),
-        _ if shown == 0 && checked(h, IDC_CN_FAVORITES) => "No favorites yet. Choose Clear, select a saved connection and choose Favorite.".into(),
-        _ if shown == 0 => match org_line {
-            Some(line) if super::managed::agent().is_some_and(|a| a.signed_in().is_some()) => {
-                format!("{line}. No organization computers to show yet.")
-            }
-            Some(line) => format!("{line}. Sign in to see your organization's computers."),
-            None => "No saved connections yet. Choose Add to add your Mac.".into(),
-        },
-        None => "Select a computer to see its connection details.".into(),
-        Some(r) => {
-            let mut parts = vec![r.name.clone(), r.address.clone(), r.status.clone(), last_used_phrase(r)];
-            if r.active {
-                parts.push(if app_side().is_some() { "Open in a window" } else { "Current connection" }.into());
-            }
-            parts.join(" · ")
-        }
+        None => "Choose a computer to see its details.".into(),
     };
     if ctx.restart.get() {
         text.push('\n');
@@ -647,6 +671,35 @@ unsafe fn update_selection(h: HWND, ctx: &Ctx) {
     let f = GetFocus();
     if !f.is_invalid() && !IsWindowEnabled(f).as_bool() {
         focus(h, if shown > 0 { IDC_CN_LIST } else { IDC_CN_ADD });
+    }
+}
+
+/// Open the menu below its button. Discovery can finish during the nested menu loop.
+/// Never apply a choice to a different computer if the selection changed in the meantime.
+unsafe fn more(h: HWND, ctx: &Ctx) {
+    let Some(row) = selected(h, ctx) else { return };
+    let saved = !is_ts(&row) && !is_org(&row);
+    if !saved && (!is_ts(&row) || !row.paired) {
+        return;
+    }
+    let mut rect = RECT::default();
+    let _ = GetWindowRect(item(h, IDC_CN_MORE), &mut rect);
+    let Ok(menu) = CreatePopupMenu() else { return };
+    if saved {
+        let _ = AppendMenuW(menu, MF_STRING, IDC_CN_EDIT as usize, w!("&Edit…\tF2"));
+        let _ = AppendMenuW(menu, MF_STRING, IDC_CN_DUPLICATE as usize, w!("&Duplicate"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    }
+    if row.paired {
+        let _ = AppendMenuW(menu, MF_STRING, IDC_CN_UNPAIR as usize, w!("&Unpair…"));
+    }
+    if saved {
+        let _ = AppendMenuW(menu, MF_STRING, IDC_CN_REMOVE as usize, w!("&Remove…\tDelete"));
+    }
+    let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON).0, rect.left, rect.bottom, h, None);
+    let _ = DestroyMenu(menu);
+    if cmd.0 != 0 && selected(h, ctx).is_some_and(|now| now.id == row.id) {
+        send(h, WM_COMMAND, cmd.0 as usize, 0);
     }
 }
 
@@ -877,14 +930,21 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = SetWindowTextW(h, TITLE);
             }
             show(h, IDC_CN_THIS, app_side().is_some());
-            set_text(h, IDC_CN_ADD, "&Add…");
-            set_text(h, IDC_CN_EDIT, "&Edit…");
+            set_text(h, IDC_CN_ADD, "+  &Add computer…");
+            set_text(h, IDC_CN_MORE, "&More…");
+            set_text(h, IDC_CN_THIS, "T&his computer…");
+            if app_side().is_some() {
+                update_sharing(&super::glide_app::view());
+            }
             cue(h, IDC_CN_SEARCH, "Name, address, group or tag", true);
             send(item(h, IDC_CN_SEARCH), EM_SETLIMITTEXT, 511, 0);
             set_icons(h, ctx);
             setup_list(h);
+            let layout = ctx.layout.get_or_init(|| layout::Layout::capture(h));
+            layout.resize(h);
             refresh(h, ctx, None);
             refresh_org_hosts(h);
+            enable(h, IDC_CN_REFRESH, !super::managed::lan_allowed());
             refresh_tailscale(h);
             let _ = SetForegroundWindow(h);
             if crate::util::test_hook("GLIDE_CONNS_DUMP").is_some() {
@@ -893,6 +953,24 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Focus the list (return 0: we set the focus ourselves).
             let target = if ctx.rows.borrow().is_empty() { IDC_CN_ADD } else { IDC_CN_LIST };
             let _ = SetFocus(Some(item(h, target)));
+            0
+        }
+        WM_GETMINMAXINFO => {
+            if let Some(layout) = ctx_of::<Ctx>(h).and_then(|c| c.layout.get()) {
+                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = layout.minimum(h);
+                return 1;
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            // Let the per-monitor-aware dialog manager update its fonts and frame first.
+            let _ = PostMessageW(Some(h), WM_CN_LAYOUT, WPARAM(0), LPARAM(0));
+            0
+        }
+        WM_SIZE | WM_CN_LAYOUT => {
+            if let Some(layout) = ctx_of::<Ctx>(h).and_then(|c| c.layout.get()) {
+                layout.resize(h);
+            }
             0
         }
         WM_DESTROY => {
@@ -908,6 +986,7 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             1
         }
         WM_CN_TS => {
+            enable(h, IDC_CN_REFRESH, true);
             let Some(st) = super::uimsg::take::<Option<crate::tailscale::Status>>(h, WM_CN_TS) else { return 1 };
             if let Some(ctx) = ctx_of::<Ctx>(h) {
                 let keep = selected(h, ctx).map(|r| r.id);
@@ -980,10 +1059,22 @@ unsafe extern "system" fn conns_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     focus(h, IDC_CN_SEARCH);
                     clear_filters(h, ctx, keep);
                 }
+                IDC_CN_REFRESH => {
+                    let keep = selected(h, ctx).map(|r| r.id);
+                    refresh(h, ctx, keep);
+                    refresh_org_hosts(h);
+                    if super::managed::lan_allowed() {
+                        focus(h, if ctx.rows.borrow().is_empty() { IDC_CN_SEARCH } else { IDC_CN_LIST });
+                        enable(h, IDC_CN_REFRESH, false);
+                        refresh_tailscale(h);
+                    }
+                }
+                IDC_CN_MORE => more(h, ctx),
                 IDC_CN_FAVORITE => do_favorite(h, ctx),
                 x if x == IDOK.0 => do_connect(h, ctx, false),
                 IDC_CN_VIEWONLY => do_connect(h, ctx, true),
                 IDC_CN_ADD => do_add(h, ctx),
+                IDC_CN_EDIT | IDC_CN_DUPLICATE | IDC_CN_REMOVE if selected(h, ctx).is_none_or(|r| is_org(&r) || is_ts(&r)) => {}
                 IDC_CN_EDIT => do_edit(h, ctx),
                 IDC_CN_DUPLICATE => do_duplicate(h, ctx),
                 IDC_CN_REMOVE => do_remove(h, ctx),

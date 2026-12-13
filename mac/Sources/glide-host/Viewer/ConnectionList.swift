@@ -2,12 +2,52 @@ import AppKit
 import GlideCore
 import Network
 
-/// Glide's main window, "your computers" (docs/design/ONE_APP.md): the saved connections in
-/// viewer.json (favorites first) with Connect (double-click or Return), Add, Edit, Duplicate,
-/// Remove and Unpair, a search field, the computers Tailscale finds, the organization's computers
-/// when managed, and a footer that says what this computer is doing (Settings → This Computer).
-/// It mirrors the Windows viewer's Connections window. All rules (validation, row order, what
-/// Remove forgets) live in GlideCore (`ViewerConnections.swift`); this is a view of them.
+/// A discovered PC may already have a saved name and pairing. Combine only identical
+/// pin keys, keeping the saved row's actions and any matching discovery search terms.
+struct PickerContents {
+    let saved: [ConnectionRow]
+    let discovered: [TailscaleNode]
+    let presence: [String: Bool]
+
+    init(config: ViewerConfig, status: TailscaleStatus?, filter: String) {
+        let matches = config.connectionRows(filter: filter)
+        guard let status, status.isRunning else {
+            saved = matches
+            discovered = []
+            presence = [:]
+            return
+        }
+        var idsByKey: [String: [String]] = [:]
+        for c in config.connections where c.isSupported {
+            if let key = c.target?.pinKey { idsByKey[key, default: []].append(c.id) }
+        }
+        var ids = Set(matches.map(\.id))
+        var online: [String: Bool] = [:]
+        var peers: [TailscaleNode] = []
+        for peer in status.rankedPeers(os: .windows) {
+            let key = peer.hostTarget(magicDNSEnabled: status.magicDNSEnabled)?.pinKey
+            if let key, let savedIDs = idsByKey[key] {
+                for id in savedIDs { online[id] = (online[id] == true) || peer.online }
+                if peer.matchesFilter(filter) { ids.formUnion(savedIDs) }
+            } else if peer.matchesFilter(filter) {
+                peers.append(peer)
+            }
+        }
+        saved = ids.count == matches.count ? matches : config.connectionRows().filter { ids.contains($0.id) }
+        discovered = peers
+        presence = online
+    }
+}
+
+/// Glide's main window, "Computers" (docs/design/ONE_APP.md): the saved connections in viewer.json
+/// (favorites first), the computers Tailscale finds and the organization's computers when managed,
+/// one row per computer (icon, name over address, pairing and last use or online state). The
+/// header has the search field and Add Computer; the action bar has Connect (double-click or
+/// Return) and a More menu with Edit, Duplicate, Favorite, Copy Address, Test Connection, Unpair
+/// and Remove (the same actions as the row's context menu); the footer says what this computer is
+/// doing (Settings → This Computer). It mirrors the Windows viewer's Connections window. Nothing is
+/// dialed until the user chooses Connect or Test Connection. All rules (validation, row order,
+/// what Remove forgets) live in GlideCore (`ViewerConnections.swift`); this is a view of them.
 final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate,
     NSWindowDelegate
 {
@@ -26,16 +66,22 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     let window: NSWindow
     private let table = ConnectionTableView()
     private let search = NSSearchField()
+    /// Shown over the list when there is nothing to list: no computers yet, no match, or a
+    /// viewer.json that can't be read.
+    private let emptyView = NSStackView()
+    private let emptyIcon = NSImageView()
+    private let emptyTitle = NSTextField(labelWithString: "")
     private let empty = NSTextField(wrappingLabelWithString: "")
+    private let emptyAdd = NSButton(title: "Add Computer…", target: nil, action: nil)
+    /// What the selected computer needs (or the Test Connection result), beside Connect.
     private let setupHint = NSTextField(wrappingLabelWithString: "")
-    private let testButton = NSButton(title: "Test Connection", target: nil, action: nil)
     private var testConnection: NWConnection?
     var preferTailscale: (ViewerConfig) -> Bool = { $0.preferTailscale }
     private let connectButton = NSButton(title: "Connect", target: nil, action: nil)
-    private let editButton = NSButton(title: "Edit…", target: nil, action: nil)
-    private let duplicateButton = NSButton(title: "Duplicate", target: nil, action: nil)
-    private let removeButton = NSButton(title: "Remove…", target: nil, action: nil)
-    private let unpairButton = NSButton(title: "Unpair…", target: nil, action: nil)
+    private let addButton = NSButton(title: "Add Computer…", target: nil, action: nil)
+    /// Opens the selected computer's secondary actions (Edit, Duplicate, Unpair, Remove…).
+    private let moreButton = NSButton(title: "More", target: nil, action: nil)
+    private let moreMenu = NSMenu()
     /// "Sign In…" / "Sign Out" for the organization (hidden when not managed).
     private let orgButton = NSButton(title: "Sign In…", target: nil, action: nil)
     private var hostRefresh: Timer?
@@ -44,6 +90,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private var editor: ConnectionEditor?
     /// The snapshot the list was drawn from (TailscaleCache; nil when not installed/running).
     private var tailscaleStatus: TailscaleStatus?
+    private var presence: [String: Bool] = [:]
 
     /// The user picked a connection (only supported ones are passed).
     var onConnect: ((SavedConnection) -> Void)?
@@ -53,62 +100,43 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     var onConnectCloud: ((CloudHost, Bool) -> Void)?
     /// "Sign In…" (the app shows the sign-in window).
     var onSignIn: (() -> Void)?
-    /// The footer's text and button title, for "This computer" (the app knows the switch).
+    /// The footer's text and button title, for "This Computer" (the app knows the switch).
     var thisComputer: () -> (text: String, button: String) = { ("", "") }
     /// The footer's button (Settings → This Computer).
     var onThisComputer: (() -> Void)?
     private let footerText = NSTextField(labelWithString: "")
     private let footerButton = NSButton(title: "Turn On…", target: nil, action: nil)
 
-    private enum Column: String, CaseIterable {
-        case name, address, status, lastUsed
-        var title: String {
-            switch self {
-            case .name: return "Name"
-            case .address: return "Address"
-            case .status: return "Pairing"
-            case .lastUsed: return "Last Used"
-            }
-        }
-        var width: CGFloat {
-            switch self {
-            case .name: return 170
-            case .address: return 160
-            case .status: return 170
-            case .lastUsed: return 100
-            }
-        }
-    }
+    private static let column = NSUserInterfaceItemIdentifier("computer")
 
     override init() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 420), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 480), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
         w.title = "Glide"
         w.isReleasedWhenClosed = false
-        w.minSize = NSSize(width: 520, height: 280)
+        w.minSize = NSSize(width: 540, height: 340)
         w.setFrameAutosaveName("GlideViewerConnections")
         window = w
         super.init()
         w.delegate = self
 
-        for c in Column.allCases {
-            let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(c.rawValue))
-            col.title = c.title
-            col.width = c.width
-            col.minWidth = 60
-            col.resizingMask = [.autoresizingMask, .userResizingMask]
-            table.addTableColumn(col)
-        }
+        let col = NSTableColumn(identifier: Self.column)
+        col.title = "Computer"
+        col.resizingMask = .autoresizingMask
+        table.addTableColumn(col)
+        table.headerView = nil
+        table.style = .inset
         table.dataSource = self
         table.delegate = self
-        table.rowHeight = 22
-        table.usesAlternatingRowBackgroundColors = true
+        table.rowHeight = 50
+        table.intercellSpacing = NSSize(width: 0, height: 2)
         table.allowsMultipleSelection = false
         table.allowsEmptySelection = true
-        table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         table.target = self
         table.doubleAction = #selector(connectClicked(_:))
         table.onDelete = { [weak self] in self?.removeClicked(nil) }
+        table.setAccessibilityLabel("Computers")
         let menu = NSMenu()
         menu.delegate = self
         table.menu = menu
@@ -116,85 +144,155 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         let scroll = NSScrollView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
-        empty.alignment = .center
-        empty.textColor = .secondaryLabelColor
-        empty.translatesAutoresizingMaskIntoConstraints = false
+        // Header: "Computers", a line of help, search and Add Computer.
+        let title = NSTextField(labelWithString: "Computers")
+        title.font = .systemFont(ofSize: 20, weight: .semibold)
+        title.setAccessibilityRole(.staticText)
+        let subtitle = NSTextField(labelWithString: "Double-click to connect.")
+        subtitle.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        subtitle.textColor = .secondaryLabelColor
+        let titles = NSStackView(views: [title, subtitle])
+        titles.orientation = .vertical
+        titles.alignment = .leading
+        titles.spacing = 1
+        titles.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
-        search.placeholderString = "Search name, address or group"
+        search.placeholderString = "Search computers"
+        search.toolTip = "Search by name, address or group (⌘F)"
         search.delegate = self
         search.sendsSearchStringImmediately = true
-        search.translatesAutoresizingMaskIntoConstraints = false
+        search.setAccessibilityLabel("Search computers")
+        let searchWidth = search.widthAnchor.constraint(equalToConstant: 240)
+        searchWidth.priority = NSLayoutConstraint.Priority(450)
+        searchWidth.isActive = true
+        search.widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
 
-        let add = NSButton(title: "Add…", target: self, action: #selector(addClicked(_:)))
-        for (b, sel) in [(editButton, #selector(editClicked(_:))), (duplicateButton, #selector(duplicateClicked(_:))),
-                         (removeButton, #selector(removeClicked(_:))), (unpairButton, #selector(unpairClicked(_:))),
-                         (connectButton, #selector(connectClicked(_:))), (orgButton, #selector(orgClicked(_:)))] {
+        for (b, symbol, sel) in [(addButton, "plus", #selector(addClicked(_:))), (emptyAdd, "plus", #selector(addClicked(_:))),
+                                 (moreButton, "ellipsis.circle", #selector(moreClicked(_:)))] {
+            b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            b.imagePosition = .imageLeading
+            b.target = self
+            b.action = sel
+        }
+        addButton.toolTip = "Save a computer by its name or address"
+        moreButton.toolTip = "More actions for the selected computer"
+        moreButton.setAccessibilityLabel("More actions")
+        let header = NSStackView(views: [titles, NSView(), search, addButton])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 10
+        header.translatesAutoresizingMaskIntoConstraints = false
+
+        // Empty state, centered over the list.
+        emptyIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 40, weight: .light)
+        emptyIcon.contentTintColor = .tertiaryLabelColor
+        emptyTitle.font = .systemFont(ofSize: 15, weight: .semibold)
+        emptyTitle.alignment = .center
+        empty.alignment = .center
+        empty.textColor = .secondaryLabelColor
+        empty.preferredMaxLayoutWidth = 360
+        for v in [emptyIcon, emptyTitle, empty, emptyAdd] as [NSView] { emptyView.addArrangedSubview(v) }
+        emptyView.orientation = .vertical
+        emptyView.alignment = .centerX
+        emptyView.spacing = 8
+        emptyView.setCustomSpacing(14, after: empty)
+        emptyView.translatesAutoresizingMaskIntoConstraints = false
+
+        // Action bar: More, what the selection needs, Sign In, Connect.
+        for (b, sel) in [(connectButton, #selector(connectClicked(_:))), (orgButton, #selector(orgClicked(_:)))] {
             b.target = self
             b.action = sel
         }
         connectButton.keyEquivalent = "\r"
-        unpairButton.toolTip = "Forget the PC's pinned key on this Mac. The next connection pairs again with a 6-digit code."
-        removeButton.toolTip = "Delete the saved connection (and its pairing, unless another connection uses the same address)."
-        let buttons = NSStackView(views: [add, editButton, duplicateButton, removeButton, unpairButton, NSView(), orgButton, connectButton])
-        buttons.orientation = .horizontal
-        buttons.spacing = 8
-        buttons.translatesAutoresizingMaskIntoConstraints = false
-
+        connectButton.controlSize = .large
+        connectButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
         setupHint.textColor = .secondaryLabelColor
         setupHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        setupHint.maximumNumberOfLines = 2
+        setupHint.cell?.truncatesLastVisibleLine = true
         setupHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        testButton.target = self
-        testButton.action = #selector(testClicked(_:))
-        testButton.toolTip = "Check the selected TCP port without pairing or starting a desktop session."
-        let diagnostics = NSStackView(views: [setupHint, testButton])
-        diagnostics.orientation = .horizontal
-        diagnostics.spacing = 12
-        diagnostics.translatesAutoresizingMaskIntoConstraints = false
+        setupHint.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let actions = NSStackView(views: [moreButton, setupHint, orgButton, connectButton])
+        actions.orientation = .horizontal
+        actions.alignment = .centerY
+        actions.spacing = 10
+        actions.setCustomSpacing(14, after: setupHint)
+        actions.translatesAutoresizingMaskIntoConstraints = false
+
+        // Footer: This Computer.
+        let footerIcon = NSImageView(image: NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil) ?? NSImage())
+        footerIcon.contentTintColor = .secondaryLabelColor
+        footerIcon.setAccessibilityElement(false)
+        let footerTitle = NSTextField(labelWithString: "This Computer")
+        footerTitle.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
+        footerText.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         footerText.textColor = .secondaryLabelColor
         footerText.lineBreakMode = .byTruncatingTail
         footerText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         footerButton.target = self
         footerButton.action = #selector(thisComputerClicked(_:))
-        footerButton.bezelStyle = .inline
         footerButton.controlSize = .small
-        let footer = NSStackView(views: [footerText, NSView(), footerButton])
+        let footer = NSStackView(views: [footerIcon, footerTitle, footerText, NSView(), footerButton])
         footer.orientation = .horizontal
-        footer.spacing = 8
+        footer.alignment = .centerY
+        footer.spacing = 6
+        footer.setCustomSpacing(8, after: footerTitle)
         footer.translatesAutoresizingMaskIntoConstraints = false
-        let rule = NSBox()
-        rule.boxType = .separator
-        rule.translatesAutoresizingMaskIntoConstraints = false
-        let content = NSView()
-        for v in [search, scroll, empty, buttons, diagnostics, rule, footer] as [NSView] { content.addSubview(v) }
+
+        func rule() -> NSBox {
+            let r = NSBox()
+            r.boxType = .separator
+            r.translatesAutoresizingMaskIntoConstraints = false
+            return r
+        }
+        let (topRule, actionRule, footerRule) = (rule(), rule(), rule())
+        let content = ConnectionListContentView()
+        content.onFind = { [weak self] in
+            guard let self else { return }
+            self.window.makeFirstResponder(self.search)
+        }
+        for v in [header, topRule, scroll, emptyView, actionRule, actions, footerRule, footer] as [NSView] { content.addSubview(v) }
         NSLayoutConstraint.activate([
-            search.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
-            search.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            search.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-            scroll.topAnchor.constraint(equalTo: search.bottomAnchor, constant: 8),
-            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-            empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
-            empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
-            empty.widthAnchor.constraint(lessThanOrEqualTo: scroll.widthAnchor, constant: -40),
-            diagnostics.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 8),
-            diagnostics.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
-            diagnostics.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
-            diagnostics.heightAnchor.constraint(greaterThanOrEqualToConstant: 38),
-            buttons.topAnchor.constraint(equalTo: diagnostics.bottomAnchor, constant: 8),
-            buttons.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            buttons.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-            rule.topAnchor.constraint(equalTo: buttons.bottomAnchor, constant: 10),
-            rule.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            rule.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            footer.topAnchor.constraint(equalTo: rule.bottomAnchor, constant: 6),
-            footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            footer.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-            footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+            header.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
+            header.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            header.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            topRule.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
+            topRule.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            topRule.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: topRule.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            emptyView.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            emptyView.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+            emptyView.widthAnchor.constraint(lessThanOrEqualTo: scroll.widthAnchor, constant: -40),
+            actionRule.topAnchor.constraint(equalTo: scroll.bottomAnchor),
+            actionRule.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            actionRule.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            actions.topAnchor.constraint(equalTo: actionRule.bottomAnchor, constant: 10),
+            actions.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            actions.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            actions.heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
+            footerRule.topAnchor.constraint(equalTo: actions.bottomAnchor, constant: 10),
+            footerRule.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            footerRule.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            footer.topAnchor.constraint(equalTo: footerRule.bottomAnchor, constant: 8),
+            footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            footer.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
         ])
         w.contentView = content
+        w.initialFirstResponder = table
+        search.nextKeyView = addButton
+        addButton.nextKeyView = table
+        table.nextKeyView = moreButton
+        moreButton.nextKeyView = orgButton
+        orgButton.nextKeyView = connectButton
+        connectButton.nextKeyView = footerButton
+        footerButton.nextKeyView = search
         NotificationCenter.default.addObserver(forName: ManagedViewer.changed, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.editor == nil else { return }
             self.reload()
@@ -202,10 +300,13 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         reload()
     }
 
-    /// Redraws the "This computer" footer (the app calls it when the switch or the host changes).
+    /// Redraws the "This Computer" footer (the app calls it when the switch or the host changes).
     func refreshFooter() {
         let f = thisComputer()
-        if footerText.stringValue != f.text { footerText.stringValue = f.text }
+        if footerText.stringValue != f.text {
+            footerText.stringValue = f.text
+            footerText.toolTip = f.text
+        }
         footerButton.title = f.button
         footerButton.isHidden = f.button.isEmpty
     }
@@ -243,14 +344,30 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         let keep = select ?? selectedRow?.id ?? selectedTailscale.map { "ts:" + $0.id } ?? selectedCloud.map { "cloud:" + $0.id }
         // A file that can't be read is reported in the list itself, not with an alert: this runs
         // whenever the window becomes key, which closing an alert would trigger again.
-        var loadError: Error?
         do {
             config = try ViewerStore.load()
         } catch {
+            // An error should never leave a hidden, actionable discovery result under the warning.
             config = ViewerConfig()
-            loadError = error
+            items = []
+            presence = [:]
+            table.reloadData()
+            table.deselectAll(nil)
+            addButton.isEnabled = false
+            orgButton.isHidden = true
+            emptyAdd.keyEquivalent = ""
+            connectButton.keyEquivalent = ""
+            updateButtons()
+            showEmpty("exclamationmark.triangle", "Can’t read your computers",
+                      "Glide couldn’t read viewer.json. Check the file before continuing. It may contain paired device keys.\n\(error)", add: false)
+            return
         }
-        let rows = config.connectionRows(filter: search.stringValue)
+        addButton.isEnabled = true
+        let filter = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let status = ManagedViewer.shared.lanBlockedReason == nil ? tailscaleStatus : nil
+        let contents = PickerContents(config: config, status: status, filter: filter)
+        let rows = contents.saved
+        presence = contents.presence
         let grouped = rows.contains { !$0.group.isEmpty }
         items = []
         var lastGroup: String?
@@ -261,8 +378,17 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             lastGroup = r.group
             items.append(.row(r))
         }
-        let tsCount = appendTailscaleItems()
+        let tsCount = contents.discovered.count
+        if tsCount > 0 {
+            items.append(.header(status?.tailnetName.map { "Tailscale — \($0)" } ?? "Tailscale"))
+            for peer in contents.discovered { items.append(.tailscale(peer)) }
+        }
+        let beforeCloud = items.count
         appendCloudItems()
+        // Name the saved computers when other sections follow (ungrouped ones sort first).
+        if let first = rows.first, first.group.isEmpty, grouped || tsCount > 0 || items.count > beforeCloud {
+            items.insert(.header("Saved"), at: 0)
+        }
         table.reloadData()
         let target = items.firstIndex {
             switch $0 {
@@ -273,7 +399,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             }
         } ?? items.firstIndex {
             switch $0 {
-            case .row, .tailscale: return true
+            case .row, .tailscale, .cloud: return true
             default: return false
             }
         }
@@ -283,19 +409,27 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         } else {
             table.deselectAll(nil)
         }
-        if let loadError {
-            empty.stringValue = "Can't read viewer.json: \(loadError)\nFix or move the file (it may hold pinned host keys), then reopen this window."
-        } else if config.connections.isEmpty && (ManagedViewer.shared.isManaged || tsCount > 0) {
-            empty.stringValue = ""
-        } else if config.connections.isEmpty {
-            empty.stringValue = "No computers yet.\nClick Add… and enter the address of a computer running Glide, or turn on Tailscale to find them."
-        } else if rows.isEmpty && tsCount == 0 {
-            empty.stringValue = "No connection matches “\(search.stringValue)”."
+        let noComputers = filter.isEmpty && config.connections.isEmpty && !ManagedViewer.shared.isManaged && tsCount == 0
+        if noComputers {
+            showEmpty("display.2", "No computers yet",
+                      "Add a computer running Glide by its name or address. With Tailscale on, your tailnet's PCs appear here too.", add: true)
+        } else if !filter.isEmpty, items.isEmpty {
+            showEmpty("magnifyingglass", "No matches", "No computer matches “\(search.stringValue)”.", add: false)
         } else {
-            empty.stringValue = ""
+            emptyView.isHidden = true
         }
-        empty.isHidden = empty.stringValue.isEmpty
+        // With nothing to connect to, Return adds a computer instead.
+        connectButton.keyEquivalent = noComputers ? "" : "\r"
+        emptyAdd.keyEquivalent = noComputers ? "\r" : ""
         updateButtons()
+    }
+
+    private func showEmpty(_ symbol: String, _ title: String, _ text: String, add: Bool) {
+        emptyIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        emptyTitle.stringValue = title
+        empty.stringValue = text
+        emptyAdd.isHidden = !add
+        emptyView.isHidden = false
     }
 
     private var selectedRow: ConnectionRow? { row(at: table.selectedRow) }
@@ -305,18 +439,6 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private func tailscalePeer(at i: Int) -> TailscaleNode? {
         guard i >= 0, i < items.count, case let .tailscale(p) = items[i] else { return nil }
         return p
-    }
-
-    /// Discovered Windows peers on the local Tailscale tailnet. Hidden when the organization's
-    /// policy turns LAN mode off: a tailnet connection is a direct connection too (TAILSCALE.md).
-    private func appendTailscaleItems() -> Int {
-        guard ManagedViewer.shared.lanBlockedReason == nil, let ts = tailscaleStatus, ts.isRunning else { return 0 }
-        let peers = ts.rankedPeers(os: .windows, includeOffline: true, filter: search.stringValue)
-        guard !peers.isEmpty else { return 0 }
-        let header = ts.tailnetName.map { "Tailscale — \($0)" } ?? "Tailscale"
-        items.append(.header(header))
-        for p in peers { items.append(.tailscale(p)) }
-        return peers.count
     }
 
     private var selectedCloud: CloudHost? { cloudHost(at: table.selectedRow) }
@@ -333,6 +455,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         orgButton.title = mv.isSignedIn ? "Sign Out" : "Sign In…"
         orgButton.isEnabled = mv.isEnrolled
         guard mv.isManaged else { return }
+        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matching = mv.hosts.filter { host in
+            query.isEmpty || ([host.name, host.platform, mv.orgName] + host.tags).contains { $0.localizedCaseInsensitiveContains(query) }
+        }
+        if !query.isEmpty, mv.isSignedIn, !mv.hosts.isEmpty, matching.isEmpty { return }
         var header = "\(mv.orgName) — Glide Cloud"
         if let u = mv.user { header += " — \(u.label)" }
         items.append(.header(header))
@@ -346,7 +473,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             if mv.policy.updateRequired {
                 items.append(.cloudInfo("Update Glide Viewer: \(mv.orgName) requires version \(mv.policy.minAppVersion ?? "?") or later."))
             }
-            for h in mv.hosts { items.append(.cloud(h)) }
+            for h in matching { items.append(.cloud(h)) }
         }
     }
 
@@ -362,23 +489,22 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         let ts = selectedTailscale
         let lanBlocked = ManagedViewer.shared.lanBlockedReason != nil
         let tsTarget = ts.flatMap { p in tailscaleStatus.flatMap { p.hostTarget(magicDNSEnabled: $0.magicDNSEnabled) } }
-        let tsPaired = tsTarget.map { config.pinnedKey(for: $0) != nil } ?? false
         connectButton.isEnabled = (r?.supported == true && !lanBlocked)
             || (tsTarget != nil && !lanBlocked)
             || (selectedCloud.map { $0.online && !ManagedViewer.shared.policy.updateRequired } ?? false)
-        editButton.isEnabled = r != nil
-        duplicateButton.isEnabled = r != nil
-        removeButton.isEnabled = r != nil
-        unpairButton.isEnabled = (r?.paired == true) || tsPaired
+        moreButton.isEnabled = r != nil || ts != nil || selectedCloud != nil
         cancelTest()
-        testButton.isEnabled = testTarget != nil
-        if let target = testTarget {
+        if let h = selectedCloud {
+            setupHint.stringValue = h.online ? "Connects through Glide Cloud." : "“\(h.name)” is offline."
+        } else if let target = testTarget {
             setupHint.stringValue = ViewerStatusText.setupHint(target: target, status: tailscaleStatus,
                 paired: config.pinnedKey(for: target) != nil,
                 mayPair: ViewerLANGate.mayPair(managedSession: false, policy: ManagedViewer.shared.policy))
         } else {
-            setupHint.stringValue = lanBlocked ? "Your organization has turned off direct connections." : "Select a saved PC or a Windows computer discovered on Tailscale."
+            setupHint.stringValue = lanBlocked ? "Your organization has turned off direct connections."
+                : items.isEmpty ? "" : "Select a computer to connect to."
         }
+        setupHint.toolTip = setupHint.stringValue
     }
 
     private var testTarget: ViewerTarget? {
@@ -402,7 +528,6 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         guard let target = testTarget, testConnection == nil else { return }
         let candidates = Tailscale.resolveDial(target: target, status: tailscaleStatus,
             preferTailscale: selectedTailscale != nil || preferTailscale(config)).candidates
-        testButton.isEnabled = false
         test(candidates[...])
     }
 
@@ -421,10 +546,10 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
                 self.test(candidates.dropFirst())
                 return
             }
-            self.testButton.isEnabled = true
             self.setupHint.stringValue = reachable
                 ? "TCP port \(target.port) answered on \(target.host). Choose Connect to verify the PC’s identity."
                 : "No response on port \(target.port). " + ViewerStatusText.portHint(target.port)
+            self.setupHint.toolTip = self.setupHint.stringValue
         }
         connection.stateUpdateHandler = { state in
             switch state {
@@ -446,27 +571,12 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         return false
     }
 
-    private func textCell(_ tableView: NSTableView, _ id: String) -> NSTableCellView {
-        (tableView.makeView(withIdentifier: NSUserInterfaceItemIdentifier("cell-" + id), owner: self) as? NSTableCellView) ?? {
-            let c = NSTableCellView()
-            c.identifier = NSUserInterfaceItemIdentifier("cell-" + id)
-            let tf = NSTextField(labelWithString: "")
-            tf.lineBreakMode = .byTruncatingTail
-            tf.translatesAutoresizingMaskIntoConstraints = false
-            c.addSubview(tf)
-            c.textField = tf
-            NSLayoutConstraint.activate([
-                tf.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 2),
-                tf.trailingAnchor.constraint(equalTo: c.trailingAnchor, constant: -2),
-                tf.centerYAnchor.constraint(equalTo: c.centerYAnchor),
-            ])
-            return c
-        }()
-    }
-
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        if case .header = items[row] { return 20 }
-        return tableView.rowHeight
+        switch items[row] {
+        case .header: return 26
+        case .cloudInfo: return 36
+        default: return tableView.rowHeight
+        }
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
@@ -475,189 +585,171 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         return false
     }
 
+    /// How row `i` looks (nil for headers and lines of explanation).
+    private func look(at i: Int) -> ComputerRowLook? {
+        let lanBlocked = ManagedViewer.shared.lanBlockedReason
+        switch items[i] {
+        case let .row(r):
+            var look = ComputerRowLook.saved(r, platform: saved(r)?.platform, lanBlocked: lanBlocked)
+            if let online = presence[r.id], lanBlocked == nil {
+                look.subtitle += online ? " · Online on Tailscale" : " · Offline on Tailscale"
+                look.toolTip = look.subtitle
+            }
+            return look
+        case let .tailscale(p):
+            let magicDNS = tailscaleStatus?.magicDNSEnabled ?? true
+            let paired = p.hostTarget(magicDNSEnabled: magicDNS).flatMap { config.pinnedHosts[$0.pinKey] }.flatMap { $0.keyData != nil ? $0 : nil }
+            return .tailscale(p, magicDNSEnabled: magicDNS, pairedName: paired.map { $0.name }, lanBlocked: lanBlocked)
+        case let .cloud(h):
+            return .cloud(h)
+        case .header, .cloudInfo:
+            return nil
+        }
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard row >= 0, row < items.count else { return nil }
         switch items[row] {
-        case let .cloudInfo(text):
-            guard tableColumn?.identifier.rawValue == Column.name.rawValue else { return nil }
-            let cell = textCell(tableView, "cloudinfo")
-            cell.textField?.stringValue = text
-            cell.textField?.textColor = .secondaryLabelColor
-            cell.textField?.font = NSFont.systemFont(ofSize: 13)
-            cell.toolTip = text
-            return cell
-        case let .tailscale(p):
-            guard let id = tableColumn?.identifier.rawValue, let col = Column(rawValue: id) else { return nil }
-            let cell = textCell(tableView, id)
-            let magicDNS = tailscaleStatus?.magicDNSEnabled ?? true
-            let prefAddr = p.preferredAddress(magicDNSEnabled: magicDNS) ?? ""
-            let target = p.hostTarget(magicDNSEnabled: magicDNS)
-            let pin = target.flatMap { config.pinnedHosts[$0.pinKey] }
-            let lanBlocked = ManagedViewer.shared.lanBlockedReason
-            var color = NSColor.labelColor
-            let text: String
-            switch col {
-            case .name:
-                text = p.displayName
-            case .address:
-                if let ip = p.ipv4, !prefAddr.isEmpty, ip != prefAddr {
-                    text = "\(prefAddr) (\(ip))"
-                } else {
-                    text = prefAddr.isEmpty ? "—" : prefAddr
-                }
-            case .status:
-                if let why = lanBlocked {
-                    text = "LAN \(why)"
-                    color = .systemRed
-                } else if let pin, pin.keyData != nil {
-                    let n = pin.name.trimmingCharacters(in: .whitespaces)
-                    text = n.isEmpty ? "Paired" : "Paired with \(n)"
-                } else {
-                    text = "Not paired yet"
-                    color = .secondaryLabelColor
-                }
-            case .lastUsed:
-                if p.online {
-                    let path = p.connectionKind.shortLabel
-                    text = path.isEmpty ? "Online" : "Online · \(path)"
-                    color = .systemGreen
-                } else {
-                    text = "Offline"
-                    color = .secondaryLabelColor
-                }
-            }
-            cell.textField?.stringValue = text
-            cell.textField?.textColor = color
-            cell.textField?.font = col == .name ? NSFont.systemFont(ofSize: 13, weight: .medium) : NSFont.systemFont(ofSize: 13)
-            cell.toolTip = col == .name ? "\(p.displayName)\nTailscale · \(p.os.displayName)\(prefAddr.isEmpty ? "" : "\n\(prefAddr)")\(p.ipv4.map { "\nIP: \($0)" } ?? "")" : nil
-            return cell
-        case let .cloud(h):
-            guard let id = tableColumn?.identifier.rawValue, let col = Column(rawValue: id) else { return nil }
-            let cell = textCell(tableView, id)
-            var color = NSColor.labelColor
-            let text: String
-            switch col {
-            case .name: text = h.name
-            case .address: text = "Glide Cloud · " + (h.platform == "macos" ? "Mac" : h.platform == "windows" ? "PC" : h.platform)
-            case .status:
-                text = h.permissions.summary + (h.approval == .required ? " · asks first" : "")
-                color = .secondaryLabelColor
-            case .lastUsed:
-                if h.online { text = "Online"; color = .systemGreen }
-                else { text = "Offline"; color = .secondaryLabelColor }
-            }
-            cell.textField?.stringValue = text
-            cell.textField?.textColor = color
-            cell.textField?.font = col == .name ? NSFont.systemFont(ofSize: 13, weight: .medium) : NSFont.systemFont(ofSize: 13)
-            cell.toolTip = col == .name ? "\(h.name)\n\(h.permissions.summary)\(h.tags.isEmpty ? "" : "\nTags: " + h.tags.joined(separator: ", "))" : nil
-            return cell
         case let .header(g):
-            let c = NSTableCellView()
-            let t = NSTextField(labelWithString: g)
-            t.font = NSFont.boldSystemFont(ofSize: NSFont.smallSystemFontSize)
-            t.textColor = .secondaryLabelColor
-            t.translatesAutoresizingMaskIntoConstraints = false
-            c.addSubview(t)
-            NSLayoutConstraint.activate([
-                t.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 4),
-                t.centerYAnchor.constraint(equalTo: c.centerYAnchor),
-            ])
+            let id = NSUserInterfaceItemIdentifier("header")
+            let c = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? Self.textCell(id: id)
+            c.textField?.stringValue = g
+            c.textField?.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
+            c.textField?.textColor = .secondaryLabelColor
+            c.setAccessibilityRole(.staticText)
             return c
-        case let .row(r):
-            guard let id = tableColumn?.identifier.rawValue, let col = Column(rawValue: id) else { return nil }
-            let text: String
-            var color = NSColor.labelColor
-            switch col {
-            case .name: text = r.favorite ? "★ \(r.name)" : r.name
-            case .address: text = r.address
-            case .status:
-                text = ManagedViewer.shared.lanBlockedReason.map { "LAN \($0)" } ?? r.status
-                if !r.paired { color = .secondaryLabelColor }
-                if !r.supported || ManagedViewer.shared.lanBlockedReason != nil { color = .systemRed }
-            case .lastUsed:
-                text = r.lastUsed
-                color = .secondaryLabelColor
-            }
-            let cell = (tableView.makeView(withIdentifier: NSUserInterfaceItemIdentifier("cell-" + id), owner: self) as? NSTableCellView) ?? {
-                let c = NSTableCellView()
-                c.identifier = NSUserInterfaceItemIdentifier("cell-" + id)
-                let tf = NSTextField(labelWithString: "")
-                tf.lineBreakMode = .byTruncatingTail
-                tf.translatesAutoresizingMaskIntoConstraints = false
-                c.addSubview(tf)
-                c.textField = tf
-                NSLayoutConstraint.activate([
-                    tf.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 2),
-                    tf.trailingAnchor.constraint(equalTo: c.trailingAnchor, constant: -2),
-                    tf.centerYAnchor.constraint(equalTo: c.centerYAnchor),
-                ])
-                return c
-            }()
-            cell.textField?.stringValue = text
-            cell.textField?.textColor = color
-            cell.textField?.font = col == .name ? NSFont.systemFont(ofSize: 13, weight: .medium) : NSFont.systemFont(ofSize: 13)
-            cell.toolTip = col == .name && !r.group.isEmpty ? "\(r.name) (\(r.group))" : nil
+        case let .cloudInfo(text):
+            let id = NSUserInterfaceItemIdentifier("info")
+            let c = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? Self.textCell(id: id)
+            c.textField?.stringValue = text
+            c.textField?.textColor = .secondaryLabelColor
+            c.textField?.font = .systemFont(ofSize: 13)
+            c.toolTip = text
+            return c
+        case .row, .tailscale, .cloud:
+            guard let look = look(at: row) else { return nil }
+            let cell = (tableView.makeView(withIdentifier: ComputerCellView.reuseID, owner: self) as? ComputerCellView) ?? ComputerCellView(frame: .zero)
+            cell.configure(look)
             return cell
         }
     }
 
+    private static func textCell(id: NSUserInterfaceItemIdentifier) -> NSTableCellView {
+        let c = NSTableCellView()
+        c.identifier = id
+        let tf = NSTextField(labelWithString: "")
+        tf.lineBreakMode = .byTruncatingTail
+        tf.translatesAutoresizingMaskIntoConstraints = false
+        c.addSubview(tf)
+        c.textField = tf
+        NSLayoutConstraint.activate([
+            tf.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 6),
+            tf.trailingAnchor.constraint(lessThanOrEqualTo: c.trailingAnchor, constant: -6),
+            tf.centerYAnchor.constraint(equalTo: c.centerYAnchor),
+        ])
+        return c
+    }
+
     func tableViewSelectionDidChange(_ notification: Notification) { updateButtons() }
 
-    // MARK: Context menu
+    // MARK: Menus (context menu and More)
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let clicked = table.clickedRow
-        // Select the clicked row (saved computer or organization host): the actions act on the
-        // selection.
+        // Select the clicked row (saved computer, Tailscale peer or organization host): the
+        // actions act on the selection.
         if clicked >= 0, row(at: clicked) != nil || tailscalePeer(at: clicked) != nil || cloudHost(at: clicked) != nil, clicked != table.selectedRow {
             table.selectRowIndexes(IndexSet(integer: clicked), byExtendingSelection: false)
         }
-        if let p = tailscalePeer(at: clicked >= 0 ? clicked : table.selectedRow), let ts = tailscaleStatus {
-            let lanBlocked = ManagedViewer.shared.lanBlockedReason != nil
+        fillActions(menu, row: clicked >= 0 ? clicked : table.selectedRow, includeConnect: true)
+    }
+
+    @objc private func moreClicked(_ sender: Any?) {
+        moreMenu.removeAllItems()
+        fillActions(moreMenu, row: table.selectedRow, includeConnect: false)
+        moreMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: moreButton.bounds.height + 4), in: moreButton)
+    }
+
+    /// The actions for row `i`: the context menu shows them all, More all but Connect (the button
+    /// beside it). Disabled items stay visible so the menu reads the same for every computer.
+    private func fillActions(_ menu: NSMenu, row i: Int, includeConnect: Bool) {
+        func add(_ title: String, _ action: Selector?, enabled: Bool = true, symbol: String? = nil) {
+            let item = menu.addItem(withTitle: title, action: enabled ? action : nil, keyEquivalent: "")
+            item.target = self
+            if let symbol { item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+        }
+        let lanBlocked = ManagedViewer.shared.lanBlockedReason != nil
+        let canTest = testTarget != nil && testConnection == nil
+        if let p = tailscalePeer(at: i), let ts = tailscaleStatus {
             let target = p.hostTarget(magicDNSEnabled: ts.magicDNSEnabled)
             let paired = target.map { config.pinnedKey(for: $0) != nil } ?? false
-            menu.addItem(withTitle: "Connect", action: (!lanBlocked && target != nil) ? #selector(connectClicked(_:)) : nil, keyEquivalent: "").target = self
-            menu.addItem(withTitle: "Save to Connections", action: target != nil ? #selector(saveTailscalePeer(_:)) : nil, keyEquivalent: "").target = self
-            menu.addItem(withTitle: "Copy Address", action: #selector(copyAddress(_:)), keyEquivalent: "").target = self
-            menu.addItem(.separator())
-            menu.addItem(withTitle: "Unpair…", action: paired ? #selector(unpairClicked(_:)) : nil, keyEquivalent: "").target = self
-            menu.addItem(withTitle: "Refresh Tailscale", action: #selector(refreshTailscaleClicked(_:)), keyEquivalent: "").target = self
-            return
-        }
-        if let h = cloudHost(at: clicked >= 0 ? clicked : table.selectedRow) {
-            let ok = h.online && !ManagedViewer.shared.policy.updateRequired
-            menu.addItem(withTitle: "Connect", action: ok ? #selector(connectClicked(_:)) : nil, keyEquivalent: "").target = self
-            if h.permissions.control {
-                menu.addItem(withTitle: "Connect View Only", action: ok ? #selector(connectViewOnly(_:)) : nil, keyEquivalent: "").target = self
+            if includeConnect {
+                add("Connect", #selector(connectClicked(_:)), enabled: !lanBlocked && target != nil)
+                menu.addItem(.separator())
             }
+            add("Save to Computers…", #selector(saveTailscalePeer(_:)), enabled: target != nil, symbol: "plus.circle")
+            add("Copy Address", #selector(copyAddress(_:)), symbol: "doc.on.doc")
+            add("Test Connection", #selector(testClicked(_:)), enabled: canTest, symbol: "stethoscope")
             menu.addItem(.separator())
-            menu.addItem(withTitle: "Refresh List", action: #selector(refreshCloud(_:)), keyEquivalent: "").target = self
+            add("Unpair…", #selector(unpairClicked(_:)), enabled: paired, symbol: "lock.open")
+            add("Refresh Tailscale", #selector(refreshTailscaleClicked(_:)), symbol: "arrow.clockwise")
             return
         }
-        guard let r = row(at: clicked >= 0 ? clicked : table.selectedRow) else {
-            menu.addItem(withTitle: "Add…", action: #selector(addClicked(_:)), keyEquivalent: "").target = self
+        if let h = cloudHost(at: i) {
+            let ok = h.online && !ManagedViewer.shared.policy.updateRequired
+            if includeConnect { add("Connect", #selector(connectClicked(_:)), enabled: ok) }
+            if h.permissions.control { add("Connect View Only", #selector(connectViewOnly(_:)), enabled: ok, symbol: "eye") }
+            if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+            add("Refresh List", #selector(refreshCloud(_:)), symbol: "arrow.clockwise")
             return
         }
-        let connect = menu.addItem(withTitle: "Connect", action: r.supported ? #selector(connectClicked(_:)) : nil, keyEquivalent: "")
-        connect.target = self
+        guard let r = row(at: i) else {
+            add("Add Computer…", #selector(addClicked(_:)), symbol: "plus")
+            if tailscaleStatus?.isRunning == true { add("Refresh Tailscale", #selector(refreshTailscaleClicked(_:)), symbol: "arrow.clockwise") }
+            return
+        }
+        if includeConnect {
+            add("Connect", #selector(connectClicked(_:)), enabled: r.supported && !lanBlocked)
+            menu.addItem(.separator())
+        }
+        add("Edit…", #selector(editClicked(_:)), symbol: "pencil")
+        add("Duplicate", #selector(duplicateClicked(_:)), symbol: "plus.square.on.square")
+        add(r.favorite ? "Remove from Favorites" : "Add to Favorites", #selector(toggleFavorite(_:)), symbol: r.favorite ? "star.slash" : "star")
+        add("Copy Address", #selector(copyAddress(_:)), symbol: "doc.on.doc")
+        add("Test Connection", #selector(testClicked(_:)), enabled: canTest, symbol: "stethoscope")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Edit…", action: #selector(editClicked(_:)), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Duplicate", action: #selector(duplicateClicked(_:)), keyEquivalent: "").target = self
-        menu.addItem(withTitle: r.favorite ? "Remove from Favorites" : "Add to Favorites", action: #selector(toggleFavorite(_:)), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Copy Address", action: #selector(copyAddress(_:)), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Unpair…", action: r.paired ? #selector(unpairClicked(_:)) : nil, keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Remove…", action: #selector(removeClicked(_:)), keyEquivalent: "").target = self
+        add("Unpair…", #selector(unpairClicked(_:)), enabled: r.paired, symbol: "lock.open")
+        add("Remove…", #selector(removeClicked(_:)), symbol: "trash")
     }
 
     // MARK: Search
 
     func controlTextDidChange(_ obj: Notification) { reload() }
 
+    /// From the search field: Down moves into the list, Return connects to the selection.
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === search else { return false }
+        switch commandSelector {
+        case #selector(NSResponder.moveDown(_:)):
+            window.makeFirstResponder(table)
+            if table.selectedRow < 0, let first = (0 ..< items.count).first(where: { tableView(table, shouldSelectRow: $0) }) {
+                table.selectRowIndexes(IndexSet(integer: first), byExtendingSelection: false)
+            }
+            return true
+        case #selector(NSResponder.insertNewline(_:)):
+            if connectButton.isEnabled { connectClicked(nil) }
+            else if emptyAdd.keyEquivalent == "\r" { addClicked(nil) }
+            return true
+        default:
+            return false
+        }
+    }
+
     // MARK: Actions
 
     @objc func connectClicked(_ sender: Any?) {
+        if sender is NSTableView, table.clickedRow < 0 || table.clickedRow != table.selectedRow { return }
         cancelTest()
         if let p = selectedTailscale, let ts = tailscaleStatus {
             if let why = ManagedViewer.shared.lanBlockedReason {
@@ -672,6 +764,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             return
         }
         if let h = selectedCloud {
+            guard !ManagedViewer.shared.policy.updateRequired else { return }
             guard h.online else { showError("“\(h.name)” is offline", "It isn't connected to Glide Cloud right now."); return }
             onConnectCloud?(h, false)
             return
@@ -695,7 +788,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     @objc private func connectViewOnly(_ sender: Any?) {
-        if let h = selectedCloud, h.online { onConnectCloud?(h, true) }
+        if let h = selectedCloud, h.online, !ManagedViewer.shared.policy.updateRequired { onConnectCloud?(h, true) }
     }
 
     @objc private func refreshCloud(_ sender: Any?) { ManagedViewer.shared.refreshHosts() }
@@ -724,7 +817,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     @objc func addClicked(_ sender: Any?) {
-        openEditor(title: "Add Connection", saveTitle: "Add", draft: ConnectionDraft(), editing: nil)
+        guard addButton.isEnabled else { return }
+        openEditor(title: "Add Computer", saveTitle: "Add", draft: ConnectionDraft(), editing: nil)
     }
 
     @objc private func editClicked(_ sender: Any?) {
@@ -994,4 +1088,237 @@ final class ConnectionEditor: NSObject {
     }
 
     @objc private func cancelClicked(_ sender: Any?) { parent?.endSheet(panel, returnCode: .cancel) }
+}
+
+/// The window's content view: ⌘F moves to the search field.
+final class ConnectionListContentView: NSView {
+    var onFind: (() -> Void)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, event.charactersIgnoringModifiers == "f" {
+            onFind?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+/// What a computer's row shows, worked out apart from the view (tested in ComputerListTests).
+struct ComputerRowLook: Equatable {
+    enum Tone: Equatable { case normal, good, muted, bad }
+
+    /// SF Symbol for the computer: "pc" for a Windows PC, "desktopcomputer" for a Mac.
+    var symbol: String
+    /// What the symbol stands for, for VoiceOver ("Windows PC").
+    var kind: String
+    var title: String
+    var subtitle: String
+    var favorite = false
+    /// Pairing (saved and Tailscale) or what the organization allows (Glide Cloud).
+    var badge: String
+    var badgeSymbol: String?
+    var badgeTone: Tone
+    /// Last use (saved) or online state (Tailscale, Glide Cloud).
+    var detail: String
+    var detailTone: Tone
+    /// Can't be connected to as it is (offline, unsupported, blocked): drawn quieter.
+    var dimmed = false
+    var toolTip: String?
+
+    static func icon(platform: String?) -> (symbol: String, kind: String) {
+        switch platform?.lowercased() {
+        case "mac", "macos": return ("desktopcomputer", "Mac")
+        default: return ("pc", "Windows PC")
+        }
+    }
+
+    /// "Never connected", "Last used 3 hours ago", "Last used yesterday", "Last used 2026-01-02".
+    static func lastUsedText(_ s: String) -> String {
+        switch s {
+        case "Never": return "Never connected"
+        case "Unknown", "": return "Last use unknown"
+        default: return "Last used " + s.prefix(1).lowercased() + String(s.dropFirst())
+        }
+    }
+
+    static func saved(_ r: ConnectionRow, platform: String?, lanBlocked: String?) -> ComputerRowLook {
+        let (symbol, kind) = Self.icon(platform: platform)
+        var look = ComputerRowLook(symbol: symbol, kind: kind, title: r.name, subtitle: r.address, favorite: r.favorite,
+                                   badge: r.status, badgeSymbol: nil, badgeTone: .muted,
+                                   detail: lastUsedText(r.lastUsed), detailTone: .muted)
+        if let why = lanBlocked {
+            look.badge = "LAN \(why)"
+            look.badgeSymbol = "nosign"
+            look.badgeTone = .bad
+            look.dimmed = true
+        } else if !r.supported {
+            look.badgeSymbol = "exclamationmark.triangle.fill"
+            look.badgeTone = .bad
+            look.dimmed = true
+        } else if r.paired {
+            look.badgeSymbol = "checkmark.seal.fill"
+            look.badgeTone = .good
+        } else {
+            look.badgeSymbol = "lock.open"
+        }
+        look.toolTip = r.group.isEmpty ? "\(r.name)\n\(r.address)" : "\(r.name) (\(r.group))\n\(r.address)"
+        return look
+    }
+
+    static func tailscale(_ p: TailscaleNode, magicDNSEnabled: Bool, pairedName: String?, lanBlocked: String?) -> ComputerRowLook {
+        let addr = p.preferredAddress(magicDNSEnabled: magicDNSEnabled) ?? ""
+        var subtitle = addr.isEmpty ? "No address" : addr
+        if let ip = p.ipv4, !addr.isEmpty, ip != addr { subtitle += " (\(ip))" }
+        subtitle += " · Tailscale"
+        var look = ComputerRowLook(symbol: "pc", kind: "Windows PC on Tailscale", title: p.displayName, subtitle: subtitle,
+                                   badge: "Not paired yet", badgeSymbol: "lock.open", badgeTone: .muted,
+                                   detail: "Offline", detailTone: .muted, dimmed: !p.online)
+        if let why = lanBlocked {
+            look.badge = "LAN \(why)"
+            look.badgeSymbol = "nosign"
+            look.badgeTone = .bad
+            look.dimmed = true
+        } else if let name = pairedName {
+            let n = name.trimmingCharacters(in: .whitespaces)
+            look.badge = n.isEmpty ? "Paired" : "Paired with \(n)"
+            look.badgeSymbol = "checkmark.seal.fill"
+            look.badgeTone = .good
+        }
+        if p.online {
+            let path = p.connectionKind.shortLabel
+            look.detail = path.isEmpty ? "Online" : "Online · \(path)"
+            look.detailTone = .good
+        }
+        look.toolTip = "\(p.displayName)\nTailscale · \(p.os.displayName)\(addr.isEmpty ? "" : "\n\(addr)")\(p.ipv4.map { "\nIP: \($0)" } ?? "")"
+        return look
+    }
+
+    static func cloud(_ h: CloudHost) -> ComputerRowLook {
+        let (symbol, kind) = Self.icon(platform: h.platform)
+        let platform = h.platform == "macos" ? "Mac" : h.platform == "windows" ? "PC" : h.platform
+        return ComputerRowLook(symbol: symbol, kind: kind, title: h.name, subtitle: "Glide Cloud · \(platform)",
+                               badge: h.permissions.summary + (h.approval == .required ? " · asks first" : ""),
+                               badgeSymbol: "building.2", badgeTone: .muted,
+                               detail: h.online ? "Online" : "Offline", detailTone: h.online ? .good : .muted, dimmed: !h.online,
+                               toolTip: "\(h.name)\n\(h.permissions.summary)\(h.tags.isEmpty ? "" : "\nTags: " + h.tags.joined(separator: ", "))")
+    }
+}
+
+/// One computer in the list: its symbol, name (and a favorite star) over its address, and on the
+/// right its pairing over its last use or online state.
+final class ComputerCellView: NSTableCellView {
+    static let reuseID = NSUserInterfaceItemIdentifier("computer-cell")
+
+    private let icon = NSImageView()
+    private let title = NSTextField(labelWithString: "")
+    private let star = NSImageView()
+    private let subtitle = NSTextField(labelWithString: "")
+    private let badgeIcon = NSImageView()
+    private let badge = NSTextField(labelWithString: "")
+    private let detail = NSTextField(labelWithString: "")
+    private var look: ComputerRowLook?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        identifier = Self.reuseID
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 22, weight: .regular)
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        star.image = NSImage(systemSymbolName: "star.fill", accessibilityDescription: "Favorite")
+        star.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        star.contentTintColor = .systemYellow
+        badgeIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        badgeIcon.setAccessibilityElement(false)
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        subtitle.font = .systemFont(ofSize: 11)
+        badge.font = .systemFont(ofSize: 11, weight: .medium)
+        detail.font = .systemFont(ofSize: 11)
+        detail.alignment = .right
+        for t in [title, subtitle, badge, detail] {
+            t.lineBreakMode = .byTruncatingTail
+            t.maximumNumberOfLines = 1
+        }
+        textField = title
+        imageView = icon
+
+        let titleRow = NSStackView(views: [title, star])
+        titleRow.spacing = 4
+        titleRow.alignment = .centerY
+        let left = NSStackView(views: [titleRow, subtitle])
+        left.orientation = .vertical
+        left.alignment = .leading
+        left.spacing = 2
+        let badgeRow = NSStackView(views: [badgeIcon, badge])
+        badgeRow.spacing = 4
+        badgeRow.alignment = .centerY
+        let right = NSStackView(views: [badgeRow, detail])
+        right.orientation = .vertical
+        right.alignment = .trailing
+        right.spacing = 2
+        for v in [icon, left, right] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        // The name and address give way first; the pairing keeps up to ~45% of the row.
+        for t in [title, subtitle] { t.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
+        for t in [badge, detail] { t.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(500), for: .horizontal) }
+        left.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 30),
+            icon.heightAnchor.constraint(equalToConstant: 30),
+            left.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 10),
+            left.centerYAnchor.constraint(equalTo: centerYAnchor),
+            left.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -12),
+            right.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            right.centerYAnchor.constraint(equalTo: centerYAnchor),
+            right.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.45),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configure(_ look: ComputerRowLook) {
+        self.look = look
+        icon.image = NSImage(systemSymbolName: look.symbol, accessibilityDescription: look.kind)
+            ?? NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: look.kind)
+        title.stringValue = look.title
+        star.isHidden = !look.favorite
+        subtitle.stringValue = look.subtitle
+        badge.stringValue = look.badge
+        badgeIcon.image = look.badgeSymbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        badgeIcon.isHidden = look.badgeSymbol == nil
+        detail.stringValue = look.detail
+        toolTip = look.toolTip
+        setAccessibilityLabel([look.title, look.favorite ? "Favorite" : nil, look.kind, look.subtitle, look.badge, look.detail]
+            .compactMap { $0 }.joined(separator: ", "))
+        applyColors()
+    }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { applyColors() }
+    }
+
+    /// Status colors, or the selection's text color while the row is selected (accent fill).
+    private func applyColors() {
+        guard let look else { return }
+        let selected = backgroundStyle == .emphasized
+        func color(_ tone: ComputerRowLook.Tone) -> NSColor {
+            if selected { return .alternateSelectedControlTextColor }
+            switch tone {
+            case .normal: return .labelColor
+            case .good: return .systemGreen
+            case .muted: return .secondaryLabelColor
+            case .bad: return .systemRed
+            }
+        }
+        title.textColor = selected ? .alternateSelectedControlTextColor : look.dimmed ? .secondaryLabelColor : .labelColor
+        subtitle.textColor = color(.muted)
+        icon.contentTintColor = selected ? .alternateSelectedControlTextColor : look.dimmed ? .tertiaryLabelColor : .controlAccentColor
+        star.contentTintColor = selected ? .alternateSelectedControlTextColor : .systemYellow
+        badge.textColor = color(look.badgeTone)
+        badgeIcon.contentTintColor = color(look.badgeTone)
+        detail.textColor = color(look.detailTone)
+    }
 }

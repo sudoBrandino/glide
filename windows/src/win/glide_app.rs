@@ -1041,7 +1041,10 @@ fn run_ui(first: Activation) -> ExitCode {
             warn,
             ask: ask_call,
         });
-        activate(first);
+        // Open the first window before dispatching queued refreshes. With sharing off,
+        // check_firewall posts WM_REFRESH immediately. If activation also waits in the
+        // queue, exit_if_idle sees no windows and quits as the picker is opening.
+        on_activation(first);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -1123,6 +1126,7 @@ fn on_activation(a: Activation) {
 
 fn update_tray() {
     let v = view();
+    super::connections::update_sharing(&v);
     let tip = match (&v.status, v.allow) {
         (_, false) => "Glide".to_string(),
         (None, true) if state().blocked.is_some() => "Glide — this computer can't be controlled".to_string(),

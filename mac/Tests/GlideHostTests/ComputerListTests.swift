@@ -1,0 +1,85 @@
+import Foundation
+import GlideCore
+import Testing
+@testable import glide_host
+
+// MARK: The computer list's rows (ConnectionList.swift)
+
+/// What a saved computer's row says: pure, no window or table.
+@Suite struct ComputerListTests {
+    private func rows(_ connections: [SavedConnection], now: Date = Date()) -> [ConnectionRow] {
+        ViewerConfig(connections: connections).connectionRows(now: now)
+    }
+
+    @Test func unpairedWindowsPC() throws {
+        let r = try #require(rows([SavedConnection(name: "Gaming PC", address: "192.168.1.20")]).first)
+        let look = ComputerRowLook.saved(r, platform: "windows", lanBlocked: nil)
+        #expect(look.symbol == "pc")
+        #expect(look.kind == "Windows PC")
+        #expect(look.title == "Gaming PC")
+        #expect(look.subtitle == r.address)
+        #expect(look.badge == "Not paired yet")
+        #expect(look.badgeTone == .muted)
+        #expect(look.detail == "Never connected")
+        #expect(!look.dimmed)
+    }
+
+    @Test func macFavoriteRecentlyUsed() throws {
+        let now = Date()
+        let used = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3 * 3600))
+        let r = try #require(rows([SavedConnection(name: "Studio", platform: "mac", address: "studio.local", favorite: true,
+                                                   lastConnected: used)], now: now).first)
+        let look = ComputerRowLook.saved(r, platform: "mac", lanBlocked: nil)
+        #expect(look.symbol == "desktopcomputer")
+        #expect(look.favorite)
+        #expect(look.detail == "Last used 3 hours ago")
+    }
+
+    @Test func unsupportedIsDimmedAndRed() throws {
+        let r = try #require(rows([SavedConnection(name: "Box", platform: "linux", address: "box.local")]).first)
+        let look = ComputerRowLook.saved(r, platform: "linux", lanBlocked: nil)
+        #expect(look.badgeTone == .bad)
+        #expect(look.dimmed)
+    }
+
+    @Test func lanBlockedWins() throws {
+        let r = try #require(rows([SavedConnection(name: "Gaming PC", address: "192.168.1.20")]).first)
+        let look = ComputerRowLook.saved(r, platform: "windows", lanBlocked: "turned off by your organization")
+        #expect(look.badge == "LAN turned off by your organization")
+        #expect(look.badgeTone == .bad)
+        #expect(look.dimmed)
+    }
+
+    @Test(arguments: [("Never", "Never connected"), ("Unknown", "Last use unknown"), ("Just now", "Last used just now"),
+                      ("Yesterday", "Last used yesterday"), ("5 minutes ago", "Last used 5 minutes ago"),
+                      ("2026-01-02", "Last used 2026-01-02")])
+    func lastUsed(_ raw: String, _ expected: String) {
+        #expect(ComputerRowLook.lastUsedText(raw) == expected)
+    }
+}
+
+@Suite struct PickerContentsTests {
+    @Test func matchesByPinKeyAndKeepsSavedIdentity() throws {
+        let pc = SavedConnection(name: "Gaming PC", address: "DESK.example.ts.net:7421", favorite: true)
+        let other = SavedConnection(name: "Other port", address: "desk.example.ts.net:8001")
+        var config = ViewerConfig(connections: [pc, other])
+        let target = try #require(pc.target)
+        config.pin(target, key: Data(repeating: 7, count: 32), name: "Desk", at: Date())
+        let peer = TailscaleNode(id: "pc", hostName: "Desk", dnsName: "desk.example.ts.net", os: .windows,
+                                 tailscaleIPs: ["100.64.0.22"], online: true)
+        let me = TailscaleNode(id: "me", hostName: "Mac", dnsName: nil, os: .macOS, tailscaleIPs: ["100.64.0.20"], online: true)
+        let status = TailscaleStatus(backendState: .running, magicDNSEnabled: true, selfNode: me, peers: [peer])
+        let all = PickerContents(config: config, status: status, filter: "")
+        #expect(all.saved.map(\.id) == [pc.id, other.id])
+        #expect(all.discovered.isEmpty)
+        #expect(all.presence == [pc.id: true])
+        let byIP = PickerContents(config: config, status: status, filter: "100.64.0.22")
+        let row = try #require(byIP.saved.first)
+        #expect(row.id == pc.id && row.favorite && row.paired)
+        #expect(ComputerRowLook.saved(row, platform: pc.platform, lanBlocked: nil).badge == "Paired with Desk")
+        #expect(byIP.discovered.isEmpty)
+        let separate = PickerContents(config: ViewerConfig(connections: [other]), status: status, filter: "")
+        #expect(separate.discovered == [peer])
+        #expect(PickerContents(config: config, status: nil, filter: "100.64.0.22").saved.isEmpty)
+    }
+}

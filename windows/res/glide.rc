@@ -6,6 +6,9 @@
 #define DS_MODALFRAME     0x80
 #define DS_SETFOREGROUND  0x200
 #define DS_CENTER         0x800
+#define WS_THICKFRAME     0x00040000L
+#define WS_MAXIMIZEBOX    0x00010000L
+#define SS_ETCHEDHORZ     0x10
 #define WS_POPUP          0x80000000L
 #define WS_CAPTION        0x00C00000L
 #define WS_SYSMENU        0x00080000L
@@ -68,6 +71,13 @@
 #define IDC_CN_CLEAR     1311
 #define IDC_CN_FAVORITE  1312
 #define IDC_CN_COUNT     1313
+#define IDC_CN_HEADING   1315
+#define IDC_CN_MORE      1316
+#define IDC_CN_EMPTY     1317
+#define IDC_CN_HINT      1318
+#define IDC_CN_DIVIDER   1319
+#define IDC_CN_SHARING   1320
+#define IDC_CN_REFRESH   1321
 #define IDD_CONN_EDIT    105
 #define IDC_CE_NAME      1400
 #define IDC_CE_ADDR      1401
@@ -132,37 +142,35 @@ BEGIN
     DEFPUSHBUTTON   "Close", IDCANCEL, 254, 279, 66, 15, WS_TABSTOP | WS_GROUP
 END
 
-// Connections (win/connections.rs): search, the saved Macs (report list view, grouped at runtime
-// when there is more than one group), actions on the right, a status line for the selection.
-// Connect is IDOK (Enter / double-click), Close is IDCANCEL (Esc). IDC_CN_VIEWONLY ("Connect
-// (view only)" for organization hosts) and IDC_CN_ORG (Sign in... / Sign out of the organization)
-// are hidden at runtime unless Glide is managed. As the Glide app's main window the title is
-// "Glide", IDC_CN_THIS (This computer...) shows and IDC_CN_ORG opens the organization's computers.
-// Keep this file ASCII.
-IDD_CONNS DIALOGEX 0, 0, 440, 260
-STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | DS_SETFOREGROUND | WS_POPUP | WS_CAPTION | WS_SYSMENU
+// Computers. The report expands with the window. The empty state replaces it when needed.
+// More owns the saved-computer commands. The bottom strip is for app / organization settings.
+IDD_CONNS DIALOGEX 0, 0, 494, 308
+STYLE DS_SHELLFONT | DS_CENTER | DS_SETFOREGROUND | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX
 EXSTYLE WS_EX_APPWINDOW
-CAPTION "Glide: Connections"
+CAPTION "Glide"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-    LTEXT           "&Search", -1, 10, 10, 30, 10
-    EDITTEXT        IDC_CN_SEARCH, 42, 8, 182, 14, ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP | WS_GROUP
-    AUTOCHECKBOX    "&Favorites only", IDC_CN_FAVORITES, 232, 9, 76, 12, WS_TABSTOP
-    PUSHBUTTON      "C&lear", IDC_CN_CLEAR, 312, 8, 42, 14, WS_TABSTOP
-    RTEXT           "", IDC_CN_COUNT, 362, 10, 68, 10, SS_NOPREFIX
-    CONTROL         "", IDC_CN_LIST, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER | WS_BORDER | WS_TABSTOP, 10, 28, 344, 190
-    DEFPUSHBUTTON   "&Connect", IDOK, 362, 28, 68, 14, WS_TABSTOP | WS_GROUP
-    PUSHBUTTON      "Connect (&view only)", IDC_CN_VIEWONLY, 362, 46, 68, 22, WS_TABSTOP | BS_MULTILINE
-    PUSHBUTTON      "&Add...", IDC_CN_ADD, 362, 76, 68, 14, WS_TABSTOP
-    PUSHBUTTON      "&Edit...", IDC_CN_EDIT, 362, 94, 68, 14, WS_TABSTOP
-    PUSHBUTTON      "Favori&te", IDC_CN_FAVORITE, 362, 112, 68, 14, WS_TABSTOP
-    PUSHBUTTON      "D&uplicate", IDC_CN_DUPLICATE, 362, 130, 68, 14, WS_TABSTOP
-    PUSHBUTTON      "&Remove", IDC_CN_REMOVE, 362, 154, 68, 14, WS_TABSTOP
-    PUSHBUTTON      "U&npair", IDC_CN_UNPAIR, 362, 172, 68, 14, WS_TABSTOP
-    PUSHBUTTON      "Sign &in...", IDC_CN_ORG, 362, 196, 68, 14, WS_TABSTOP
-    PUSHBUTTON      "T&his computer...", IDC_CN_THIS, 362, 216, 68, 14, WS_TABSTOP
-    LTEXT           "", IDC_CN_STATUS, 10, 223, 344, 30, SS_NOPREFIX
-    PUSHBUTTON      "Close", IDCANCEL, 362, 238, 68, 14, WS_TABSTOP | WS_GROUP
+    LTEXT           "Computers", IDC_CN_HEADING, 14, 9, 90, 24
+    LTEXT           "", IDC_CN_COUNT, 105, 14, 135, 12, SS_NOPREFIX
+    PUSHBUTTON      "&Refresh", IDC_CN_REFRESH, 327, 10, 58, 19, WS_TABSTOP | WS_GROUP
+    PUSHBUTTON      "&Add computer...", IDC_CN_ADD, 391, 10, 89, 19, WS_TABSTOP
+    LTEXT           "&Search", -1, 14, 41, 34, 12
+    EDITTEXT        IDC_CN_SEARCH, 51, 37, 292, 18, ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP | WS_GROUP
+    PUSHBUTTON      "C&lear", IDC_CN_CLEAR, 349, 37, 43, 18, WS_TABSTOP
+    AUTOCHECKBOX    "&Favorites only", IDC_CN_FAVORITES, 402, 39, 78, 14, WS_TABSTOP
+    CONTROL         "", IDC_CN_LIST, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER | WS_BORDER | WS_TABSTOP, 14, 63, 466, 151
+    CTEXT           "", IDC_CN_EMPTY, 24, 112, 446, 24, SS_NOPREFIX
+    CTEXT           "", IDC_CN_HINT, 24, 140, 446, 34, SS_NOPREFIX
+    LTEXT           "", IDC_CN_STATUS, 15, 220, 464, 24, SS_NOPREFIX
+    PUSHBUTTON      "Favori&te", IDC_CN_FAVORITE, 14, 246, 70, 21, WS_TABSTOP | WS_GROUP
+    PUSHBUTTON      "&More...", IDC_CN_MORE, 90, 246, 58, 21, WS_TABSTOP
+    PUSHBUTTON      "&View only", IDC_CN_VIEWONLY, 301, 246, 76, 21, WS_TABSTOP
+    DEFPUSHBUTTON   "&Connect", IDOK, 383, 246, 97, 21, WS_TABSTOP
+    CONTROL         "", IDC_CN_DIVIDER, "Static", SS_ETCHEDHORZ, 14, 276, 466, 1
+    PUSHBUTTON      "T&his computer...", IDC_CN_THIS, 14, 283, 90, 18, WS_TABSTOP | WS_GROUP
+    LTEXT           "", IDC_CN_SHARING, 112, 286, 209, 16, SS_NOPREFIX
+    PUSHBUTTON      "Sign &in...", IDC_CN_ORG, 325, 283, 83, 18, WS_TABSTOP
+    PUSHBUTTON      "Close", IDCANCEL, 414, 283, 66, 18, WS_TABSTOP
 END
 
 // Add / edit one connection (win/connections.rs). Titles, cue banners and results are set at
