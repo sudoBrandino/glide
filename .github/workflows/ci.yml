@@ -57,14 +57,37 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          # The same areas as `tools/pr-map.sh --areas`, asked with pathspecs
+          # instead of parsed file names: git's quoting of non-ASCII names
+          # can't hide a change. git diff --quiet exits 0 when nothing under
+          # the pathspecs changed and 1 when something did; anything else (a
+          # missing base commit, a git error) runs every job.
           mac=true rust=true
-          if [ "$EVENT" = pull_request ] && [ -n "$BASE_SHA" ]; then
-            if files="$(git diff --name-only "$BASE_SHA...HEAD")" \
-               && out="$(printf '%s\n' "$files" | tools/pr-map.sh --areas)"; then
-              case "$out" in *mac=false*) mac=false ;; esac
-              case "$out" in *rust=false*) rust=false ;; esac
+          diff_rc() {
+            local rc=0
+            git diff --quiet "$BASE_SHA...HEAD" -- "$@" || rc=$?
+            echo "$rc"
+          }
+          if [ "$EVENT" = pull_request ]; then
+            if [ -z "$BASE_SHA" ]; then
+              echo "::warning::no pull request base commit; running every job"
             else
-              echo "::warning::couldn't work out the changed files; running every job"
+              # Markdown other than CHANGELOG.md (which the version check
+              # reads) is outside both areas.
+              all="$(diff_rc)"
+              changelog="$(diff_rc CHANGELOG.md)"
+              not_windows="$(diff_rc . ':!*.md' ':!windows/' \
+                ':!packaging/windows/' ':!install.ps1')"
+              not_mac="$(diff_rc . ':!*.md' ':!mac/' ':!packaging/macos/' \
+                ':!packaging/mdm/' ':!packaging/homebrew/' ':!install.sh')"
+              case "$all$changelog$not_windows$not_mac" in
+                *[!01]*)
+                  echo "::warning::git diff failed; running every job" ;;
+                0*) ;;  # no changes at all: fail open
+                *)
+                  if [ "$changelog$not_windows" = 00 ]; then mac=false; fi
+                  if [ "$changelog$not_mac" = 00 ]; then rust=false; fi ;;
+              esac
             fi
           fi
           echo "mac=$mac rust=$rust"
