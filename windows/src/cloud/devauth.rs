@@ -5,8 +5,48 @@
 
 use super::api::{DeviceStartResponse, DeviceTokenResponse};
 use super::client::{CloudClient, CloudError};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
+
+/// One sign-in attempt's outcome, settled once between the user's Cancel and the poller's
+/// success: a single atomic transition from "running" to either "cancelled" or "committed".
+/// Whichever comes first wins and the other side learns it lost, so a Cancel can never dismiss
+/// the dialog while the sign-in still goes through, and a token issued after a Cancel is
+/// revoked instead of installed.
+#[derive(Debug, Default)]
+pub struct SignInGate(AtomicU8);
+
+const RUNNING: u8 = 0;
+const CANCELLED: u8 = 1;
+const COMMITTED: u8 = 2;
+
+impl SignInGate {
+    pub fn new() -> SignInGate {
+        SignInGate::default()
+    }
+
+    /// The user cancelled. True: cancellation won (now or earlier), nothing will be signed in.
+    /// False: the sign-in was already committed and completes (the user is signed in).
+    pub fn cancel(&self) -> bool {
+        match self.0.compare_exchange(RUNNING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => true,
+            Err(state) => state == CANCELLED,
+        }
+    }
+
+    /// The poller got a token. True: it may install it (nothing can cancel any more). False:
+    /// cancelled first, so the token must be revoked, not installed.
+    pub fn commit(&self) -> bool {
+        match self.0.compare_exchange(RUNNING, COMMITTED, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => true,
+            Err(state) => state == COMMITTED,
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == CANCELLED
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInError {
@@ -64,12 +104,12 @@ pub const TRANSIENT_MAX: Duration = Duration::from_secs(60);
 /// Polls until done (§6.7): every `interval` (5 s more after each `slow_down`); network errors,
 /// `429` and `5xx` are retried with a delay that doubles from `interval` up to `TRANSIENT_MAX`,
 /// until `expires_in`; any other error stops. `sleep(d)` waits and returns false when cancelled.
-pub fn poll(client: &CloudClient, start: &DeviceStartResponse, cancel: &AtomicBool, sleep: &dyn Fn(Duration) -> bool) -> Result<DeviceTokenResponse, SignInError> {
+pub fn poll(client: &CloudClient, start: &DeviceStartResponse, cancel: &SignInGate, sleep: &dyn Fn(Duration) -> bool) -> Result<DeviceTokenResponse, SignInError> {
     let deadline = Instant::now() + Duration::from_secs(start.expires_in.clamp(30, 1800));
     let mut interval = Duration::from_secs(start.interval.clamp(1, 60));
     let mut delay = interval;
     loop {
-        if cancel.load(Ordering::SeqCst) || !sleep(delay) {
+        if cancel.is_cancelled() || !sleep(delay) {
             return Err(SignInError::Cancelled);
         }
         if Instant::now() >= deadline {
@@ -123,7 +163,7 @@ mod tests {
         http.on("POST /v1/auth/device/token", 200, r#"{"user_token":"gu_tok","expires_in":43200,"user":{"id":"usr_1","email":"a@example.com","name":"A"}}"#);
         let c = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
         let slept = Mutex::new(Vec::new());
-        let t = poll(&c, &start(), &AtomicBool::new(false), &|d| {
+        let t = poll(&c, &start(), &SignInGate::new(), &|d| {
             slept.lock().unwrap().push(d.as_secs());
             true
         })
@@ -144,7 +184,7 @@ mod tests {
         http.on("POST /v1/auth/device/token", 200, r#"{"user_token":"gu_tok","expires_in":43200}"#);
         let c = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
         let slept = Mutex::new(Vec::new());
-        let t = poll(&c, &start(), &AtomicBool::new(false), &|d| {
+        let t = poll(&c, &start(), &SignInGate::new(), &|d| {
             slept.lock().unwrap().push(d.as_secs());
             true
         })
@@ -159,7 +199,7 @@ mod tests {
             let http = Arc::new(FakeHttp::default());
             http.on("POST /v1/auth/device/token", status, &body);
             let c = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
-            assert!(matches!(poll(&c, &start(), &AtomicBool::new(false), &|_| true), Err(SignInError::Failed(_))), "{status}");
+            assert!(matches!(poll(&c, &start(), &SignInGate::new(), &|_| true), Err(SignInError::Failed(_))), "{status}");
             assert_eq!(http.count("POST /v1/auth/device/token"), 1);
         }
     }
@@ -170,15 +210,40 @@ mod tests {
             let http = Arc::new(FakeHttp::default());
             http.on("POST /v1/auth/device/token", 400, &err(code));
             let c = CloudClient::new("https://c.example.com", http).with_device("gd_x");
-            poll(&c, &start(), &AtomicBool::new(false), &|_| true)
+            poll(&c, &start(), &SignInGate::new(), &|_| true)
         };
         assert_eq!(run("access_denied"), Err(SignInError::Denied));
         assert_eq!(run("expired_token"), Err(SignInError::Expired));
         assert!(matches!(run("invalid_grant"), Err(SignInError::Failed(_))));
         let http = Arc::new(FakeHttp::default());
         let c = CloudClient::new("https://c.example.com", http).with_device("gd_x");
-        assert_eq!(poll(&c, &start(), &AtomicBool::new(true), &|_| true), Err(SignInError::Cancelled));
-        assert_eq!(poll(&c, &start(), &AtomicBool::new(false), &|_| false), Err(SignInError::Cancelled));
+        let cancelled = SignInGate::new();
+        assert!(cancelled.cancel());
+        assert_eq!(poll(&c, &start(), &cancelled, &|_| true), Err(SignInError::Cancelled));
+        assert_eq!(poll(&c, &start(), &SignInGate::new(), &|_| false), Err(SignInError::Cancelled));
         assert!(matches!(classify(Ok(DeviceTokenResponse { user_token: "nope".into(), expires_in: 1, user: Default::default() })), Poll::Failed(_)));
+    }
+
+    /// Cancel and commit settle once: the first wins, the loser learns it, and repeats agree.
+    #[test]
+    fn gate_settles_once() {
+        let g = SignInGate::new();
+        assert!(!g.is_cancelled());
+        assert!(g.commit(), "nothing cancelled: the sign-in commits");
+        assert!(!g.cancel(), "a Cancel after the commit loses: the user is signed in");
+        assert!(g.commit() && !g.is_cancelled());
+        let g = SignInGate::new();
+        assert!(g.cancel());
+        assert!(!g.commit(), "a token after the Cancel must not be installed");
+        assert!(g.cancel() && g.is_cancelled());
+        // Racing threads: exactly one side wins, every time.
+        for _ in 0..200 {
+            let g = std::sync::Arc::new(SignInGate::new());
+            let (a, b) = (g.clone(), g.clone());
+            let t1 = std::thread::spawn(move || a.cancel());
+            let t2 = std::thread::spawn(move || b.commit());
+            let (cancelled, committed) = (t1.join().unwrap(), t2.join().unwrap());
+            assert!(cancelled != committed, "exactly one of cancel/commit wins");
+        }
     }
 }

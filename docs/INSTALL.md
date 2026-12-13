@@ -497,7 +497,7 @@ By hand: in Glide turn off **Allow this computer to be controlled** and **Open G
 in** (This computer), which removes the **Glide** sign-in entry, then quit Glide (tray → **Quit
 Glide**). Delete its folder (`Glide.exe`, `glide-client.exe`, `glide-host.exe`) and its Start
 menu shortcut **Glide**. Optionally delete its settings and keys from `%APPDATA%\Glide`
-(`config.json`, `host.json`, `blocked.json`, the `*.dpapi` or `*.key` files: saved computers,
+(`config.json`, `host.json`, `blocked.json`, the `*.dpapi`, `*.dpapi.lock` or `*.key` files: saved computers,
 pinned Mac keys, paired Macs, this PC's keys, a managed-mode enrollment) and its logs
 (`%LOCALAPPDATA%\Glide\*.log` and `*.log.1`), and any firewall rule you added (below).
 

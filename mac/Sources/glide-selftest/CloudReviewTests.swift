@@ -41,6 +41,7 @@ func cloudReviewTests() throws {
     grantLifetimeTests()
     enrollRetryTests()
     devicePollTests()
+    signInCancelTests()
     auditDropTests()
     viewerLANGateTests()
     relayFailureTests()
@@ -344,6 +345,89 @@ func devicePollTests() {
     let (r4, s4, n4) = poll([])
     if case .failure = r4, s4.allSatisfy({ $0 >= 5 }), s4.reduce(0, +) >= 600, n4 < 30 { check(true, "poll: retries stop at expires_in (\(n4) attempts)") }
     else { check(false, "poll: expires_in (\(s4))") }
+}
+
+// MARK: 9b. Sign-in Cancel against the poll (SignInGate)
+
+func signInCancelTests() {
+    // The gate settles once: the first of Cancel and commit wins; repeats agree.
+    let g1 = SignInGate()
+    check(g1.commit() && !g1.cancel() && g1.commit() && !g1.isCancelled, "sign-in gate: a Cancel after the commit loses")
+    let g2 = SignInGate()
+    check(g2.cancel() && !g2.commit() && g2.cancel() && g2.isCancelled, "sign-in gate: a token after a Cancel is not installed")
+    // Racing threads: exactly one side wins, every time.
+    var oneWinner = true
+    for _ in 0..<200 {
+        let g = SignInGate()
+        let lock = NSLock()
+        var wins = [false, false]
+        DispatchQueue.concurrentPerform(iterations: 2) { i in
+            let w = i == 0 ? g.cancel() : g.commit()
+            lock.withLock { wins[i] = w }
+        }
+        if wins[0] == wins[1] { oneWinner = false }
+    }
+    check(oneWinner, "sign-in gate: Cancel and commit racing, exactly one wins")
+
+    let start = try! JSONDecoder().decode(DeviceAuthStart.self, from: Data(#"{"device_code":"dc","user_code":"U","verification_uri":"https://g.example.com/auth/device","interval":1,"expires_in":600}"#.utf8))
+    let issued = #"{"user_token":"gu_late","expires_in":3600,"user":{"id":"u","email":"e@x.com","name":"E"}}"#
+    func signOuts(_ t: ScriptTransport) -> [URLRequest] { t.all.filter { $0.httpMethod == "POST" && $0.url?.path == "/v1/auth/signout" } }
+
+    // Cancel while the final poll is in flight (the cloud approves it anyway): Cancel wins, and
+    // the token is revoked with that very token before finish returns.
+    let gate = SignInGate()
+    let t = ScriptTransport { r in
+        switch r.url?.path {
+        case "/v1/auth/device/token":
+            _ = gate.cancel()  // the user presses Cancel while this answer is on its way
+            return (200, issued)
+        case "/v1/auth/signout": return (204, "")
+        default: return (404, "")
+        }
+    }
+    let c = CloudClient(baseURL: URL(string: "https://g.example.com")!, deviceToken: "gd_dev", transport: t)
+    let r1 = blocking { await DeviceAuthPoll.finish(client: c, start: start, gate: gate, sleep: { _ in }) }
+    var cancelledOutcome = false
+    if case .success(.cancelled) = r1 { cancelledOutcome = true }
+    let revoked = signOuts(t)
+    check(cancelledOutcome && revoked.count == 1 && revoked.first?.value(forHTTPHeaderField: "X-Glide-User") == "gu_late"
+          && !gate.commit() && c.userToken == nil,
+          "sign-in: Cancel during the final poll revokes the issued token and installs nothing")
+
+    // Cancel during the commit (after the poll returned the token): the commit won, so Cancel
+    // loses and the sign-in completes; nothing is revoked.
+    let gate2 = SignInGate()
+    let t2 = ScriptTransport { r in r.url?.path == "/v1/auth/device/token" ? (200, issued) : (404, "") }
+    let c2 = CloudClient(baseURL: URL(string: "https://g.example.com")!, deviceToken: "gd_dev", transport: t2)
+    let r2 = blocking { await DeviceAuthPoll.finish(client: c2, start: start, gate: gate2, sleep: { _ in }) }
+    var token: String?
+    if case let .success(.signedIn(tok)) = r2 { token = tok.userToken }
+    check(token == "gu_late" && !gate2.cancel() && !gate2.isCancelled && signOuts(t2).isEmpty,
+          "sign-in: Cancel during the credential commit loses; the sign-in completes")
+
+    // Cancel before any poll: nothing is asked for.
+    let gate3 = SignInGate()
+    gate3.cancel()
+    let t3 = ScriptTransport { _ in (200, issued) }
+    let c3 = CloudClient(baseURL: URL(string: "https://g.example.com")!, deviceToken: "gd_dev", transport: t3)
+    let r3 = blocking { await DeviceAuthPoll.finish(client: c3, start: start, gate: gate3, sleep: { _ in }) }
+    var early = false
+    if case .success(.cancelled) = r3 { early = true }
+    check(early && t3.count("POST", "/v1/auth/device/token") == 0, "sign-in: Cancel before the first poll asks for nothing")
+
+    // A failure after a Cancel is just a Cancel (no error shown); without one it is reported.
+    let gate4 = SignInGate()
+    let t4 = ScriptTransport { _ in _ = gate4.cancel(); return (400, #"{"error":{"code":"access_denied","message":""}}"#) }
+    let c4 = CloudClient(baseURL: URL(string: "https://g.example.com")!, deviceToken: "gd_dev", transport: t4)
+    let r4 = blocking { await DeviceAuthPoll.finish(client: c4, start: start, gate: gate4, sleep: { _ in }) }
+    var quiet = false
+    if case .success(.cancelled) = r4 { quiet = true }
+    let t5 = ScriptTransport { _ in (400, #"{"error":{"code":"access_denied","message":""}}"#) }
+    let c5 = CloudClient(baseURL: URL(string: "https://g.example.com")!, deviceToken: "gd_dev", transport: t5)
+    let r5 = blocking { await DeviceAuthPoll.finish(client: c5, start: start, gate: SignInGate(), sleep: { _ in }) }
+    var failed = false
+    if case .success(.failed) = r5 { failed = true }
+    check(quiet && failed, "sign-in: a failure after Cancel stays quiet; otherwise it is reported")
 }
 
 // MARK: 10. Audit drops
