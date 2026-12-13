@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// One app's Glide Cloud membership (docs/ENTERPRISE.md §5.1, §6.4, §7, §11): managed config →
@@ -82,6 +83,8 @@ public final class CloudDevice: @unchecked Sendable {
     public var log: (String) -> Void = { _ in }
 
     private let publicKey: Data
+    /// Proves the key on enrollment (`EnrollmentProof`); never leaves this object.
+    private let identity: Curve25519.KeyAgreement.PrivateKey
     private let config: ManagedConfig
     private let appVersion: String
     private let transport: CloudHTTPTransport
@@ -92,10 +95,12 @@ public final class CloudDevice: @unchecked Sendable {
     private var lastHeartbeat: Date?
     private var started = false
 
-    public init(kind: DeviceKind, publicKey: Data, store: EnrollmentStore, config: ManagedConfig, appVersion: String = GlideVersion.version,
-                transport: CloudHTTPTransport = URLSessionTransport.shared, wsFactory: @escaping CloudWebSocketFactory = URLSessionWebSocket.factory) {
+    public init(kind: DeviceKind, identity: Curve25519.KeyAgreement.PrivateKey, store: EnrollmentStore, config: ManagedConfig,
+                appVersion: String = GlideVersion.version, transport: CloudHTTPTransport = URLSessionTransport.shared,
+                wsFactory: @escaping CloudWebSocketFactory = URLSessionWebSocket.factory) {
         self.kind = kind
-        self.publicKey = publicKey
+        self.identity = identity
+        self.publicKey = identity.publicKey.rawRepresentation
         self.store = store
         self.config = config
         self.appVersion = appVersion
@@ -249,14 +254,38 @@ public final class CloudDevice: @unchecked Sendable {
                                 name: config.deviceName ?? DeviceFacts.computerName, osVersion: DeviceFacts.osVersion,
                                 appVersion: appVersion, tags: config.tags.isEmpty ? nil : config.tags)
         let c = CloudClient(baseURL: url, transport: transport)
+        let identity = self.identity
         Task {
             do {
-                let r = try await c.enroll(req)
+                let r = try await Self.enrollWithProof(c, req, identity: identity, origin: EnrollmentProof.origin(of: url), log: log)
                 queue.async { [self] in enrolled(r, url: url, name: req.name) }
             } catch let e as CloudError {
                 queue.async { [self] in enrollFailed(e) }
             } catch {
                 queue.async { [self] in enrollFailed(.transport("\(error)")) }
+            }
+        }
+    }
+
+    /// Challenge, prove, enroll (§5.1). A proof the cloud refuses (`401 invalid_proof`: it
+    /// expired, or a concurrent request used it) is tried once more with a fresh challenge; refused
+    /// again, the error goes to the usual retry with backoff. A challenge that can't be answered is
+    /// a retryable `.decoding` error.
+    static func enrollWithProof(_ c: CloudClient, _ request: EnrollRequest, identity: Curve25519.KeyAgreement.PrivateKey, origin: String,
+                                log: (String) -> Void) async throws -> EnrollResponse {
+        var req = request
+        var freshTries = 1
+        while true {
+            let ch = try await c.enrollChallenge(EnrollChallengeRequest(enrollmentToken: req.enrollmentToken, kind: req.kind, publicKey: req.publicKey))
+            let mac: String
+            do {
+                mac = try EnrollmentProof.mac(identity: identity, origin: origin, challengeId: ch.challengeId, kind: req.kind.rawValue,
+                                              serverPublicKey: ch.serverPublicKey)
+            } catch { throw CloudError.decoding("unusable enrollment challenge: \(error)") }
+            req.proof = EnrollProof(challengeId: ch.challengeId, mac: mac)
+            do { return try await c.enroll(req) } catch let e as CloudError where EnrollRetry.isInvalidProof(e) && freshTries > 0 {
+                freshTries -= 1
+                log("cloud: the enrollment key proof was not accepted; trying once more with a fresh challenge")
             }
         }
     }
@@ -307,6 +336,11 @@ public final class CloudDevice: @unchecked Sendable {
         if EnrollRetry.isTokenRefused(e) {
             log("cloud: enrollment refused: \(e)")
             setState(.failed("the enrollment token was refused (\(e.code ?? ""))", final: true))
+            return
+        }
+        if EnrollRetry.isProofRequired(e) {
+            log("cloud: enrollment refused: proof_required (this build sent no key proof)")
+            setState(.failed(EnrollRetry.updateRequiredText, final: true))
             return
         }
         let delay = enrollBackoff.next()

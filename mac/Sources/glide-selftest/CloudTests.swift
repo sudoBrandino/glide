@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import GlideCore
 import Network
@@ -872,6 +873,7 @@ func cloudDeviceTests() throws {
     var enrollBodies: [String] = []
     let t = FakeTransport { r in
         switch (r.httpMethod ?? "", r.url?.path ?? "") {
+        case ("POST", "/v1/enroll/challenge"): return popChallengeReply
         case ("POST", "/v1/enroll"):
             lock.withLock { enrollBodies.append(String(decoding: r.httpBody ?? Data(), as: UTF8.self)) }
             return (201, #"{"device_id":"dev_h1","device_token":"gd_tok","org":{"id":"org_1","slug":"ex","name":"Example"},"settings":{"lan_mode":true}}"#)
@@ -883,8 +885,9 @@ func cloudDeviceTests() throws {
     }
     var socks: [FakeSocket] = []
     let cfg = ManagedConfig.read(DictionarySource(["CloudURL": "https://g.example.com", "EnrollmentToken": "enr_x", "DeviceName": "Front Desk", "Tags": ["lobby"]]))
-    let key = Data(repeating: 0xab, count: 32)
-    let dev = CloudDevice(kind: .host, publicKey: key, store: store, config: cfg, appVersion: "0.3.1", transport: t,
+    let ident = testIdentity(0xab)
+    let key = ident.publicKey.rawRepresentation
+    let dev = CloudDevice(kind: .host, identity: ident, store: store, config: cfg, appVersion: "0.3.1", transport: t,
                           wsFactory: { r in let s = FakeSocket(request: r); lock.withLock { socks.append(s) }; return s })
     var revokedReason: String?
     var offers: [SessionOffer] = []
@@ -897,6 +900,7 @@ func cloudDeviceTests() throws {
     check(body.contains(#""kind":"host""#) && body.contains(#""public_key":"\#(key.hex)""#) && body.contains(#""name":"Front Desk""#)
           && body.contains(#""tags":["lobby"]"#) && body.contains(#""enrollment_token":"enr_x""#) && body.contains(#""platform":"macos""#),
           "device: enrollment body (kind, public key, name, tags)")
+    check(body.contains(#""proof":{"challenge_id":"\#(popVectorChallenge)","mac":""#), "device: enrollment proves the key")
     check((try? store.load())?.deviceToken == "gd_tok", "device: enrollment stored")
     let hubReq = lock.withLock { socks[0].request }
     check(hubReq?.value(forHTTPHeaderField: "Authorization") == "Bearer gd_tok", "device: hub upgrade with the new device token")
@@ -906,7 +910,7 @@ func cloudDeviceTests() throws {
           "device: GET /v1/device refreshes names; the hello's lan_mode false applies (the device answer's settings aren't read)")
     check(waitUntil { (try? store.load())?.settings?.lanMode == false }, "device: org settings cached in the enrollment")
     // The cached settings apply at the next launch before any network.
-    let relaunch = CloudDevice(kind: .host, publicKey: key, store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
+    let relaunch = CloudDevice(kind: .host, identity: ident, store: store, config: cfg, transport: t, wsFactory: { _ in FakeSocket() })
     check(!relaunch.status.policy.lanAllowed && relaunch.status.orgName == "Example Corp", "device: cached policy applies from launch")
     let k2 = String(repeating: "07", count: 32)
     lock.withLock { socks[0] }.pushText(#"{"type":"session_offer","session_id":"ses_1","viewer":{"device_id":"dev_v","name":"V","public_key":"\#(k2)"},"user":{"id":"u","email":"e@x.com","name":"E"},"permissions":{"control":true},"approval":"none","relay_url":"wss://g.example.com/v1/relay/ses_1","ticket":"t"}"#)
@@ -917,12 +921,14 @@ func cloudDeviceTests() throws {
           "device: revoked deletes the credentials but keeps {cloud_url, revoked, settings} and their policy (§6.7)")
 
     // Enrolling a revoked key is refused for good.
-    let t409 = FakeTransport { _ in (409, #"{"error":{"code":"device_revoked","message":"This device was revoked."}}"#) }
-    let dev2 = CloudDevice(kind: .viewer, publicKey: key, store: EnrollmentStore.file(for: .viewer, in: dir), config: cfg, transport: t409, wsFactory: { _ in FakeSocket() })
+    let t409 = FakeTransport { r in
+        r.url?.path == "/v1/enroll/challenge" ? popChallengeReply : (409, #"{"error":{"code":"device_revoked","message":"This device was revoked."}}"#)
+    }
+    let dev2 = CloudDevice(kind: .viewer, identity: ident, store: EnrollmentStore.file(for: .viewer, in: dir), config: cfg, transport: t409, wsFactory: { _ in FakeSocket() })
     dev2.start()
-    check(waitUntil { dev2.queue.sync { if case .revoked = dev2.status.state { return true }; return false } } && t409.all.count == 1,
+    check(waitUntil { dev2.queue.sync { if case .revoked = dev2.status.state { return true }; return false } } && t409.all.count == 2,
           "device: 409 device_revoked is final (no retry loop)")
-    let unmanaged = CloudDevice(kind: .host, publicKey: key, store: store, config: ManagedConfig(), transport: t, wsFactory: { _ in FakeSocket() })
+    let unmanaged = CloudDevice(kind: .host, identity: ident, store: store, config: ManagedConfig(), transport: t, wsFactory: { _ in FakeSocket() })
     unmanaged.start()
     check(waitUntil { unmanaged.queue.sync { unmanaged.status.state == .unmanaged } } && unmanaged.status.policy.lanAllowed, "device: no CloudURL = unmanaged")
 }

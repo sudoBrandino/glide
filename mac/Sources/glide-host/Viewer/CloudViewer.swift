@@ -39,7 +39,7 @@ final class ManagedViewer: @unchecked Sendable {
         config = ManagedConfig.read()
         for p in config.problems { print("cloud: managed settings: \(p)") }
         guard config.cloudURL != nil else { return }
-        let d = CloudDevice(kind: .viewer, publicKey: identity.publicKey.rawRepresentation,
+        let d = CloudDevice(kind: .viewer, identity: identity,
                             store: EnrollmentStore.file(for: .viewer, in: ViewerPaths.directory), config: config)
         d.log = { print($0) }
         d.onStatus = { [weak self] st in DispatchQueue.main.async { self?.statusChanged(st) } }

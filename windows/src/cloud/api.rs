@@ -465,6 +465,49 @@ pub struct EnrollRequest {
     pub app_version: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tags: Option<Vec<String>>,
+    /// Proof of the device key (§5.1): the answer to `POST /v1/enroll/challenge`. Required to
+    /// enroll a key that is already enrolled (`401 proof_required` without it); checked when sent.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub proof: Option<EnrollProof>,
+}
+
+/// `proof` on `POST /v1/enroll`: the challenge answered and the MAC (64 lowercase hex) only the
+/// holder of the device's private key can compute (`cloud::enroll::proof_mac`). Single use.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct EnrollProof {
+    pub challenge_id: String,
+    pub mac: String,
+}
+
+/// `POST /v1/enroll/challenge` (no bearer). `Debug` redacts the enrollment token.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct EnrollChallengeRequest {
+    pub enrollment_token: String,
+    /// "host" | "viewer"
+    pub kind: String,
+    /// 64 hex chars.
+    pub public_key: String,
+}
+
+impl std::fmt::Debug for EnrollChallengeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollChallengeRequest")
+            .field("enrollment_token", &redacted(&self.enrollment_token))
+            .field("kind", &self.kind)
+            .field("public_key", &self.public_key)
+            .finish()
+    }
+}
+
+/// `201` from `POST /v1/enroll/challenge`: answer it within 120 s, once.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct EnrollChallenge {
+    pub challenge_id: String,
+    /// The server's ephemeral X25519 public key, 64 lowercase hex.
+    pub server_public_key: String,
+    /// RFC 3339; informational (the server judges expiry by its own clock).
+    #[serde(default)]
+    pub expires_at: String,
 }
 
 impl std::fmt::Debug for EnrollRequest {
@@ -478,6 +521,7 @@ impl std::fmt::Debug for EnrollRequest {
             .field("os_version", &self.os_version)
             .field("app_version", &self.app_version)
             .field("tags", &self.tags)
+            .field("proof", &self.proof)
             .finish()
     }
 }
@@ -936,6 +980,7 @@ mod tests {
             os_version: "11".into(),
             app_version: "1.0".into(),
             tags: Some(vec!["t".into()]),
+            proof: None,
         };
         let resp = EnrollResponse { device_id: "dev_1".into(), device_token: DEVICE.into(), org: Org::default(), settings: SettingsUpdate::default() };
         let tok = DeviceTokenResponse { user_token: USER.into(), expires_in: 60, user: User::default() };
@@ -1105,12 +1150,21 @@ mod tests {
             os_version: "10.0.26100".into(),
             app_version: "0.3.1".into(),
             tags: None,
+            proof: None,
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(
             v,
             json!({"enrollment_token":"enr_tok","kind":"host","public_key":"ab".repeat(32),"name":"GAMING-PC","platform":"windows","os_version":"10.0.26100","app_version":"0.3.1"})
         );
+        // With a key proof (§5.1), and the challenge request and answer.
+        let proved = EnrollRequest { proof: Some(EnrollProof { challenge_id: "chl_1".into(), mac: "cd".repeat(32) }), ..req.clone() };
+        assert_eq!(serde_json::to_value(&proved).unwrap()["proof"], json!({"challenge_id":"chl_1","mac":"cd".repeat(32)}));
+        let creq = EnrollChallengeRequest { enrollment_token: "enr_tok".into(), kind: "host".into(), public_key: "ab".repeat(32) };
+        assert_eq!(serde_json::to_value(&creq).unwrap(), json!({"enrollment_token":"enr_tok","kind":"host","public_key":"ab".repeat(32)}));
+        assert!(!format!("{creq:?}").contains("enr_tok"), "Debug redacts the enrollment token");
+        let ch: EnrollChallenge = rt(r#"{"challenge_id":"chl_1","server_public_key":"ef","expires_at":"2026-12-13T00:02:00.000Z"}"#);
+        assert_eq!((ch.challenge_id.as_str(), ch.server_public_key.as_str()), ("chl_1", "ef"));
         let r: EnrollResponse = rt(r#"{"device_id":"dev_01","device_token":"gd_x","org":{"id":"org_1","slug":"acme","name":"Acme"},"settings":{"lan_mode":false}}"#);
         let st = r.settings.apply(None).unwrap();
         assert_eq!((r.org.slug.as_str(), st.lan_mode, st.user_session_hours), ("acme", false, 12));

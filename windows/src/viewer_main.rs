@@ -305,7 +305,7 @@ fn start_managed_mode(cfg_dir: Option<&std::path::Path>, identity: &crate::ident
     eprintln!("managed by Glide Cloud at {}", m.cloud_url);
     let facts = enroll::DeviceFacts {
         kind: enroll::Kind::Viewer,
-        public_key: identity.public(),
+        identity: identity.clone(),
         name: m.device_name.clone().unwrap_or_else(client_name),
         os_version: crate::cloud::os_version(),
         app_version: settings::app_version().into(),

@@ -230,17 +230,55 @@ public struct EnrollRequest: Codable, Equatable, Sendable {
     public var osVersion: String
     public var appVersion: String
     public var tags: [String]?
+    /// Proof of the device key (§5.1): required to enroll a key that is already enrolled
+    /// (`401 proof_required` without it), checked whenever it is sent. Left out when nil.
+    public var proof: EnrollProof?
 
     public init(enrollmentToken: String, kind: DeviceKind, publicKey: String, name: String, platform: String = "macos",
-                osVersion: String, appVersion: String, tags: [String]?) {
+                osVersion: String, appVersion: String, tags: [String]?, proof: EnrollProof? = nil) {
         self.enrollmentToken = enrollmentToken; self.kind = kind; self.publicKey = publicKey; self.name = name
         self.platform = platform; self.osVersion = osVersion; self.appVersion = appVersion; self.tags = tags
+        self.proof = proof
     }
 
     enum CodingKeys: String, CodingKey {
         case enrollmentToken = "enrollment_token", kind, publicKey = "public_key", name, platform
-        case osVersion = "os_version", appVersion = "app_version", tags
+        case osVersion = "os_version", appVersion = "app_version", tags, proof
     }
+}
+
+/// `proof` on `POST /v1/enroll`: the challenge answered and the MAC (64 lowercase hex) only the
+/// holder of the device's private key can compute (`EnrollmentProof.mac`). Single use.
+public struct EnrollProof: Codable, Equatable, Sendable {
+    public var challengeId: String
+    public var mac: String
+    public init(challengeId: String, mac: String) { self.challengeId = challengeId; self.mac = mac }
+    enum CodingKeys: String, CodingKey { case challengeId = "challenge_id", mac }
+}
+
+/// `POST /v1/enroll/challenge` (no bearer).
+public struct EnrollChallengeRequest: Codable, Equatable, Sendable {
+    public var enrollmentToken: String
+    public var kind: DeviceKind
+    /// 64 hex chars.
+    public var publicKey: String
+    public init(enrollmentToken: String, kind: DeviceKind, publicKey: String) {
+        self.enrollmentToken = enrollmentToken; self.kind = kind; self.publicKey = publicKey
+    }
+    enum CodingKeys: String, CodingKey { case enrollmentToken = "enrollment_token", kind, publicKey = "public_key" }
+}
+
+/// `201` from `POST /v1/enroll/challenge`: answer it within 120 s, once.
+public struct EnrollChallenge: Codable, Equatable, Sendable {
+    public var challengeId: String
+    /// The server's ephemeral X25519 public key, 64 lowercase hex.
+    public var serverPublicKey: String
+    /// RFC 3339; informational (the server judges expiry by its own clock).
+    public var expiresAt: String?
+    public init(challengeId: String, serverPublicKey: String, expiresAt: String? = nil) {
+        self.challengeId = challengeId; self.serverPublicKey = serverPublicKey; self.expiresAt = expiresAt
+    }
+    enum CodingKeys: String, CodingKey { case challengeId = "challenge_id", serverPublicKey = "server_public_key", expiresAt = "expires_at" }
 }
 
 public struct EnrollResponse: Codable, Equatable, Sendable {

@@ -49,7 +49,7 @@ final class ManagedHost: @unchecked Sendable {
             publish(nil)
             return
         }
-        let d = CloudDevice(kind: .host, publicKey: identity.publicKey.rawRepresentation,
+        let d = CloudDevice(kind: .host, identity: identity,
                             store: EnrollmentStore.file(for: .host, in: HostConfig.dir), config: config)
         d.log = { log($0) }
         d.onStatus = { [weak self] st in DispatchQueue.main.async { self?.publish(st) } }

@@ -107,15 +107,41 @@ is what protects session contents.
 
 1. The app reads its managed configuration (§11): `CloudURL`, `EnrollmentToken`, optional
    `DeviceName` and `Tags`.
-2. With no stored enrollment (or one for a different `CloudURL`) it calls `POST /v1/enroll` with
-   the token, its kind, public key, name, platform, OS and app version.
-3. The cloud checks the token, creates the device and returns `device_id`, `device_token` and the
-   effective settings. Audit: `device.enrolled`.
-4. The app stores the enrollment (§11.3) and connects to the hub.
+2. With no stored enrollment (or one for a different `CloudURL`) it asks for a key challenge,
+   `POST /v1/enroll/challenge` with the token, its kind and public key, and computes the proof
+   below.
+3. It calls `POST /v1/enroll` with the token, its kind, public key, name, platform, OS and app
+   version, and `proof: {challenge_id, mac}`.
+4. The cloud checks the token and the proof, creates the device and returns `device_id`,
+   `device_token` and the effective settings. Audit: `device.enrolled`.
+5. The app stores the enrollment (§11.3) and connects to the hub.
 
-Enrolling again with the same public key and a valid token returns the existing device (a fresh
-`device_token` replaces the old one). A revoked device is not brought back: enrolling its key
-again is refused with `409 device_revoked`.
+Enrolling again with the same public key, a valid token and a valid proof returns the existing
+device (a fresh `device_token` replaces the old one). Without a proof that re-enrollment is
+refused with `401 proof_required`, so an enrollment token and a device's public key are not
+enough to take that device over. A first enrollment is accepted without a proof (a proof that is
+sent is checked); both apps always send one. A revoked device is not brought back: enrolling its
+key again is refused with `409 device_revoked`.
+
+**Proof of possession.** The device key is X25519 and can't sign, so the proof is a MAC keyed by a
+Diffie-Hellman with an ephemeral key the cloud makes for the challenge. The challenge answer
+gives `challenge_id`, `server_public_key` (64 lowercase hex) and `expires_at`; it can be used once,
+within 120 s, for the same org, kind and key. The device computes:
+
+```text
+shared = X25519(device_private_key, server_public_key)     (refuse an all-zero result)
+info   = "glide-enroll-pop-v1\n" + origin + "\n" + challenge_id + "\n" + kind + "\n"
+         + public_key + "\n" + server_public_key            (keys as 64 lowercase hex)
+key    = HKDF-SHA256(ikm = shared, salt = "glide-enroll-pop-v1", info = info, length = 32)
+mac    = hex(HMAC-SHA256(key, info))                         (64 lowercase hex)
+```
+
+`origin` is the `CloudURL` in origin form, `https://host[:port]`: lowercase, the default port left
+out, no trailing slash. It binds the proof to one service, so it must be the address the service
+knows itself by (its public origin). The cloud keeps only a hash of the expected MAC and discards
+its ephemeral private key. A proof that is wrong, expired, already used, made for another origin
+or for another key, kind or org is refused with `401 invalid_proof`; the enrollment token keeps
+working in every refused case.
 
 ### 5.2 User sign-in on a viewer (device authorization grant)
 
@@ -199,7 +225,8 @@ All with `Authorization: Bearer gd_…` unless noted; "user" = also needs `X-Gli
 
 | Method & path | Request → response |
 |---|---|
-| `POST /v1/enroll` | no bearer. `{enrollment_token, kind, public_key (64 hex), name, platform ("macos"\|"windows"), os_version, app_version, tags?}` → `201 {device_id, device_token, org:{id,slug,name}, settings}`. Errors: `400 invalid_request`, `401 invalid_enrollment_token` (unknown, expired, revoked or used up), `409 device_revoked`, `429 rate_limited` |
+| `POST /v1/enroll/challenge` | no bearer. `{enrollment_token, kind, public_key (64 hex)}` → `201 {challenge_id, server_public_key (64 hex), expires_at}`: one use, 120 s (§5.1). Issued for any usable token and key, enrolled or not. Errors: `400 invalid_request` (also a public key that isn't a usable X25519 key), `401 invalid_enrollment_token`, `429 rate_limited` |
+| `POST /v1/enroll` | no bearer. `{enrollment_token, kind, public_key (64 hex), name, platform ("macos"\|"windows"), os_version, app_version, tags?, proof?: {challenge_id, mac (64 hex)}}` → `201 {device_id, device_token, org:{id,slug,name}, settings}`. `proof` is required when the key is already enrolled (§5.1). Errors: `400 invalid_request` (also a non-canonical or low-order public key), `401 invalid_enrollment_token` (unknown, expired, revoked or used up), `401 proof_required` (the key is enrolled and no proof was sent), `401 invalid_proof` (wrong, expired, used, or for another origin, key, kind or org), `409 device_revoked`, `409 enrollment_conflict` (the same key enrolling concurrently: retry), `429 rate_limited` |
 | `GET /v1/device` | → `{device_id, kind, name, tags, org, settings}`. Clients read the name, tags and org; they take settings only from `/v1/enroll` and the hub (§6.7) |
 | `POST /v1/device/heartbeat` | `{app_version, os_version, name?}` → `204` |
 | `POST /v1/audit` | `{events:[{type, ts, session_id?, detail}]}` (≤ 100) → `202`; only the client types of §9 |
@@ -400,8 +427,11 @@ So that the Mac and Windows apps behave the same and fail safe:
   on the LAN, end any LAN session at once, and refuse LAN connections at admission. When
   `allow_local_pairing` is false (or `lan_mode` is false), neither app starts or accepts a
   pairing.
-- **Retries.** Enrollment stops for good on `401 invalid_enrollment_token` or `409 device_revoked`;
-  other failures retry with backoff from 5 s doubling to 10 min (±20 % jitter). Device-code polling
+- **Retries.** Enrollment stops for good on `401 invalid_enrollment_token`, `409 device_revoked`
+  or `401 proof_required` (shown as "update Glide": only another version can send the proof).
+  A `401 invalid_proof` (the challenge expired or was used meanwhile) is tried once more at once
+  with a fresh challenge. Other failures, including a second `invalid_proof` and a challenge
+  the app can't answer, retry with backoff from 5 s doubling to 10 min (±20 % jitter). Device-code polling
   retries network errors, `429` and `5xx` (at least `interval` apart, backing off) until
   `expires_in`, and stops on any other error. Audit batches rejected with a `4xx` other than `401`
   or `429` are dropped (logged locally), not retried.
@@ -566,7 +596,8 @@ enrollment answer is saved only if it has a valid `device_id` and a `gd_` token.
 | Wait for the second relay peer | 60 s |
 | Device code lifetime / poll interval | 600 s / 5 s |
 | Audit batch | ≤ 100 events, ≤ 256 KiB |
-| Rate limits | 120 requests/min per device; 10/min per IP on `/v1/enroll` and `/auth/*` |
+| Enrollment challenge | one use, 120 s |
+| Rate limits | 120 requests/min per device; 10/min per IP on `/v1/enroll` and `/v1/enroll/challenge` together (an enrollment makes two requests) and on `/auth/*`; 60/min per IP on all of `/v1/*` (clients behind one address share it) |
 
 ## 13. Operating Glide Cloud
 

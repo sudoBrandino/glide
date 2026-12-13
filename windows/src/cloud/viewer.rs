@@ -141,6 +141,11 @@ impl ViewerAgent {
                             me.set_problem(Some(format!("Your organization refused this PC's enrollment: {err}")));
                             return;
                         }
+                        Err(EnrollError::UpdateRequired) => {
+                            log("cloud: enrollment refused: proof_required (this build sent no key proof)");
+                            me.set_problem(Some("This PC is already enrolled with your organization. Update Glide to enroll it again.".into()));
+                            return;
+                        }
                         Err(EnrollError::Revoked) => {
                             // Revoked here before (or 409 device_revoked): the last settings stay.
                             log("cloud: this device was revoked by the organization; not enrolling again");
@@ -819,7 +824,7 @@ mod tests {
         let m = ManagedConfig { cloud_url: "https://c.example.com".into(), enrollment_token: Some("enr".into()), ..Default::default() };
         let b = ViewerAgent::new(m.clone(), a.store.clone(), http.clone());
         assert!(b.is_revoked() && !b.enrolled() && !b.lan_allowed());
-        b.start(DeviceFacts { kind: enroll::Kind::Viewer, public_key: [2; 32], name: "PC".into(), os_version: "10".into(), app_version: "0.4.0".into() });
+        b.start(DeviceFacts { kind: enroll::Kind::Viewer, identity: crate::identity::Identity::from_bytes([2; 32]), name: "PC".into(), os_version: "10".into(), app_version: "0.4.0".into() });
         thread::sleep(Duration::from_millis(200));
         assert_eq!(http.count("POST /v1/enroll"), 0);
         assert!(b.is_revoked() && !b.lan_allowed());

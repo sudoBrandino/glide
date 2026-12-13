@@ -165,6 +165,11 @@ public final class CloudClient: @unchecked Sendable {
 
     // MARK: Endpoints
 
+    /// A one-time challenge to prove the device key on `/v1/enroll` (§5.1).
+    public func enrollChallenge(_ r: EnrollChallengeRequest) async throws -> EnrollChallenge {
+        try decode(EnrollChallenge.self, try await call("POST", "/v1/enroll/challenge", auth: .none, body: try encode(r)))
+    }
+
     public func enroll(_ r: EnrollRequest) async throws -> EnrollResponse {
         try decode(EnrollResponse.self, try await call("POST", "/v1/enroll", auth: .none, body: try encode(r)))
     }
@@ -317,8 +322,8 @@ public enum DeviceAuthPoll: Equatable {
     }
 }
 
-/// Enrollment retries (§6.7): final only on `401 invalid_enrollment_token` or `409
-/// device_revoked`; everything else retries with backoff from 5 s doubling to 10 min (±20 %).
+/// Enrollment retries (§6.7): final only on `401 invalid_enrollment_token`, `401 proof_required`
+/// or `409 device_revoked`; everything else retries with backoff from 5 s doubling to 10 min (±20 %).
 public enum EnrollRetry {
     public static func backoff() -> CloudBackoff { CloudBackoff(initial: 5, max: 600, jitter: 0.2) }
 
@@ -326,7 +331,15 @@ public enum EnrollRetry {
     public static func isTokenRefused(_ e: CloudError) -> Bool { e.status == 401 && e.code == "invalid_enrollment_token" }
     /// This device's key was revoked.
     public static func isRevoked(_ e: CloudError) -> Bool { e.status == 409 && e.code == "device_revoked" }
-    public static func isFinal(_ e: CloudError) -> Bool { isTokenRefused(e) || isRevoked(e) }
+    /// The cloud knows this key and wants a key proof this build didn't send: only another
+    /// version of Glide can change that.
+    public static func isProofRequired(_ e: CloudError) -> Bool { e.status == 401 && e.code == "proof_required" }
+    /// The key proof was refused (expired, used meanwhile, or made for another origin). The token
+    /// still works: try once more with a fresh challenge, then retry with backoff.
+    public static func isInvalidProof(_ e: CloudError) -> Bool { e.status == 401 && e.code == "invalid_proof" }
+    public static func isFinal(_ e: CloudError) -> Bool { isTokenRefused(e) || isRevoked(e) || isProofRequired(e) }
+    /// What the user sees for `proof_required`.
+    public static let updateRequiredText = "this device is already enrolled, and Glide Cloud needs proof of its key to enroll it again: update Glide"
 }
 
 /// This Mac, for enrollment and heartbeats.
