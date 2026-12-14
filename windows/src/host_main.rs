@@ -1090,7 +1090,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         "Tailscale only".to_string()
     } else if explicit_bind {
         // Bound to many sockets: cut to fit the status message (`AgentStatus` validation).
-        crate::ipc::local_address_list(&lan.listening())
+        // Routable first, so a cut list still has the address Copy address should offer.
+        let mut socks = lan.listening();
+        crate::ipc::reachable_first(&mut socks);
+        crate::ipc::local_address_list(&socks)
     } else {
         crate::setup::local_ipv4_toward(None).map(|ip| ip.to_string()).unwrap_or_else(|| host_name.clone())
     };

@@ -79,5 +79,8 @@ fn notes_are_logged_once_per_encoder() {
     for i in 0..100 {
         NOTED.first(&format!("encoder {i}"));
     }
-    assert!(!NOTED.first("one too many"), "bounded");
+    // Past the bound nothing more is stored, but a new name still gets its note and a
+    // remembered one stays quiet.
+    assert!(NOTED.first("one too many"), "a new encoder past the bound is still noted");
+    assert!(!NOTED.first("NVIDIA HEVC Encoder MFT"), "remembered past the bound");
 }

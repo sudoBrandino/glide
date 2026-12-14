@@ -35,6 +35,18 @@ pub const MAX_LIST: usize = 64;
 /// `AgentStatus::local_address` for an explicit bind: the listening sockets, `a, b, c`, cut after
 /// the last whole entry that fits with `, …` so the status always passes [`Msg::validate`] however
 /// many sockets the host is bound to. Every entry shown parses back as a socket address.
+/// The order to list listening sockets in, so a cut list (`local_address_list`) keeps what a Mac
+/// can reach: routable addresses first, then link-local, then wildcard and loopback. Stable.
+pub fn reachable_first(addrs: &mut [std::net::SocketAddr]) {
+    use std::net::IpAddr;
+    addrs.sort_by_key(|a| match a.ip() {
+        ip if ip.is_unspecified() || ip.is_loopback() => 2,
+        IpAddr::V4(v4) if v4.is_link_local() => 1,
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => 1,
+        _ => 0,
+    });
+}
+
 pub fn local_address_list<T: ToString>(addrs: &[T]) -> String {
     const MORE: &str = ", …";
     let more = MORE.chars().count();
@@ -369,6 +381,18 @@ mod tests {
         assert!(!server_trusted(MEDIUM, HIGH));
         assert!(server_trusted(LOW, LOW));
         assert!(!server_trusted(MEDIUM + 0x100, MEDIUM + 0x101));
+    }
+
+    #[test]
+    fn reachable_first_orders_routable_then_link_local() {
+        use std::net::SocketAddr;
+        let mut a: Vec<SocketAddr> = ["0.0.0.0:1", "[fe80::1%3]:1", "169.254.0.9:1", "10.0.0.2:1", "127.0.0.1:1", "[fd00::5]:1"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        reachable_first(&mut a);
+        let s: Vec<String> = a.iter().map(|x| x.to_string()).collect();
+        assert_eq!(s, ["10.0.0.2:1", "[fd00::5]:1", "[fe80::1%3]:1", "169.254.0.9:1", "0.0.0.0:1", "127.0.0.1:1"]);
     }
 
     #[test]

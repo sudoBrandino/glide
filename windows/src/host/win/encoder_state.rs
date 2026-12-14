@@ -86,7 +86,7 @@ impl NotedOnce {
         let seen = seen.get_or_insert_with(HashSet::new);
         // A handful of encoders per PC; stay bounded whatever the names.
         if seen.len() >= 64 {
-            return false;
+            return !seen.contains(key);
         }
         seen.insert(key.to_string())
     }
