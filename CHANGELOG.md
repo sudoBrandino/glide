@@ -37,7 +37,6 @@ changed for them, not how. Delete empty subsections when the release is cut.
   stderr (with timestamps) rather than stdout.
 - Windows: `install.ps1` no longer rewrites `%APPDATA%\Glide\config.json` when its settings
   didn't change, and keeps the file's line endings when it does (it used to turn LF into CRLF).
-
 - Windows: the connection bar no longer shows an empty gap (`mac ·  (1/2)`) for a Mac display
   without a name; it says which display it is, such as **Display 2**.
 - Windows: shortening a long Mac display name in the connection bar no longer splits an accented

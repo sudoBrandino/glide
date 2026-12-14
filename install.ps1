@@ -98,7 +98,10 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     $ConfigFile = Join-Path $ConfigDir 'config.json'
     $HostConfigFile = Join-Path $ConfigDir 'host.json'
     $state = @{ Step = 0 }
-    $Interactive = -not $Yes
+    # No prompts without someone to answer them: -Yes, a session with no user (services, Intune's
+    # system context), redirected input or powershell -NonInteractive all mean unattended.
+    $Interactive = -not $Yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and
+        -not ([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^-NonI' })
 
     function Step([string]$Text) {
         $state.Step++
@@ -305,7 +308,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     function Set-Autostart([bool]$On, [string]$Exe) {
         $config = Read-ViewerConfig
         Set-ConfigValue $config 'open_at_signin' $On
-        Save-ViewerConfig $config
+        [void](Save-ViewerConfig $config)
         if ($On) {
             New-ItemProperty -Path $RunKey -Name $RunValue -Value ('"' + $Exe + '" --background') -PropertyType String -Force | Out-Null
         }
@@ -376,13 +379,14 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                     $oldJson = ConvertTo-Json -InputObject (ConvertFrom-JsonText $oldText) -Depth 32 -Compress
                     $same = $oldJson -ceq (ConvertTo-Json -InputObject $Config -Depth 32 -Compress)
                 } catch { }
-                if ($same) { return }
+                if ($same) { return $false }
                 if ($oldText.Contains("`r`n")) { $json = $json -replace "`n", "`r`n" }
             }
             $newline = if ($json.Contains("`r`n")) { "`r`n" } else { "`n" }
             $tmpFile = "$ConfigFile.tmp"
             [IO.File]::WriteAllText($tmpFile, $json + $newline, (New-Object Text.UTF8Encoding $false))
             Move-Item -LiteralPath $tmpFile -Destination $ConfigFile -Force
+            return $true
         } finally {
             if ($lock) {
                 try { $lock.Unlock(0, [long]::MaxValue) } catch { }
@@ -559,8 +563,9 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         } catch { }
         $sessionIds = @()
         try {
-            $sessionIds = @(Get-CimInstance Win32_Process -Filter "Name = 'Glide.exe'" -ErrorAction Stop | Where-Object {
-                $ids -contains [int]$_.ProcessId -and [string]$_.CommandLine -match '(^|\s)--session(\s|$)'
+            # 0.7's "Glide Viewer.exe" was a session window whatever its arguments.
+            $sessionIds = @(Get-CimInstance Win32_Process -Filter "Name = 'Glide.exe' OR Name = 'Glide Viewer.exe'" -ErrorAction Stop | Where-Object {
+                $ids -contains [int]$_.ProcessId -and ([string]$_.Name -eq 'Glide Viewer.exe' -or [string]$_.CommandLine -match '(^|\s)--session(\s|$)')
             } | ForEach-Object { [int]$_.ProcessId })
         } catch { }
         foreach ($c in $conns) {
@@ -571,7 +576,9 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         foreach ($sessionId in $sessionIds) {
             $remote = @($conns | Where-Object { [int]$_.OwningProcess -eq $sessionId } | ForEach-Object { [string]$_.RemoteAddress } | Select-Object -Unique)
             if ($remote.Count -gt 0) { "this PC is controlling the computer at $($remote -join ', ')" }
-            else { 'a Glide window is connecting to a computer' }
+            # A window still trying to reach a computer (say, a Mac that's asleep) only stops a run
+            # someone can answer; unattended updates go ahead.
+            elseif ($Interactive) { 'a Glide window is connecting to a computer' }
         }
     }
 
@@ -594,7 +601,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             } elseif ($Force) {
                 Warn '-Force: updating anyway; the session above ends now.'
             } else {
-                throw 'not updating unattended (-Yes) while a session is live. Run this again when it is over, or add -Force to end it.'
+                throw 'not updating unattended while a session is live. Run this again when it is over, or add -Force to end it.'
             }
         } else {
             Info 'Glide is running from this folder. It has to close to be replaced (its windows close too).'
@@ -968,8 +975,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 }
                 Set-ConfigValue $config 'reverse_connect_reviewed' $true
             }
-            Save-ViewerConfig $config
-            Ok "saved in $ConfigFile"
+            if (Save-ViewerConfig $config) { Ok "saved in $ConfigFile" } else { Ok "$ConfigFile unchanged" }
 
             if ($macAddress) {
                 Ok "Glide dials the Mac at $macAddress"

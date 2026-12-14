@@ -486,11 +486,20 @@ session_pids() { # the processes of the Glide being replaced: its LaunchAgent an
     [[ -n "$a" ]] && { pgrep -f "^$(regex_escape "$a")/Contents/MacOS/" 2>/dev/null || true; }
   done
 }
+# The port of a "connect" value: host:port or [v6]:port, else the default (host, [v6], bare v6).
+port_of() {
+  local a="$1"
+  [[ -z "$a" ]] && return 0
+  if [[ "$a" == \[*\]:* ]]; then printf '%s' "${a##*]:}"
+  elif [[ "$a" == \[* || "$a" == *:*:* ]]; then printf '%s' "$DEFAULT_PORT"
+  elif [[ "$a" == *:* ]]; then printf '%s' "${a##*:}"
+  else printf '%s' "$DEFAULT_PORT"; fi
+}
 live_sessions() {
   local pids="" dial_port="" line="" local_end="" remote=""
   pids="$(session_pids | grep -E '^[0-9]+$' | sort -u | paste -sd, - || true)"
   dial_port="$(config_get connect)"
-  if [[ -n "$dial_port" ]]; then dial_port="$(with_port "$dial_port")"; dial_port="${dial_port##*:}"; fi
+  dial_port="$(port_of "$dial_port")"
   if [[ -n "$pids" ]]; then
     # -F n: "n<local>-><remote>" per connection; ports stay numbers (-P), addresses too (-n).
     while IFS= read -r line; do
@@ -499,7 +508,7 @@ live_sessions() {
       if [[ "${local_end##*:}" == "$DEFAULT_PORT" ]]; then
         printf 'a PC at %s is controlling this Mac\n' "$remote"
       elif [[ -n "$dial_port" && "${remote##*:}" == "$dial_port" ]]; then
-        printf 'a PC at %s is controlling this Mac (the Mac dialed it)\n' "$remote"
+        printf 'Glide on this Mac is connected to %s (it dialed it)\n' "$remote"
       fi
     done < <(lsof -nP -a -p "$pids" -iTCP -sTCP:ESTABLISHED -F n 2>/dev/null || true)
   fi
