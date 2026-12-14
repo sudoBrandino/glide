@@ -16,6 +16,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-14
+
 ### Changed
 
 - Mac: **Make it the main display** (virtual display, "Add an extra virtual display") now applies
@@ -1000,7 +1002,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.8.4...HEAD
+[0.8.4]: https://github.com/sudoBrandino/glide/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/sudoBrandino/glide/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/sudoBrandino/glide/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/sudoBrandino/glide/compare/v0.8.0...v0.8.1
