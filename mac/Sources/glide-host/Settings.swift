@@ -63,6 +63,10 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var status = HostStatus.shared.snapshot
     @Published private(set) var display = DisplaySettings()
     @Published private(set) var virtual = VirtualDisplayConfig()
+    /// The connected viewer's session began with another "with a physical display" choice
+    /// (`virtualMainPending`: "make it the main display"); it applies from the next connection.
+    @Published private(set) var virtualModePending = false
+    @Published private(set) var virtualMainPending = false
     /// The PC address field (saved with Save / Return).
     @Published var connectDraft = ""
     @Published var downloadDirDraft = ""
@@ -137,6 +141,8 @@ final class SettingsModel: ObservableObject {
         let vd = VirtualDisplayManager.shared
         vd.loadConfig()
         if vd.config != virtual { virtual = vd.config }
+        if vd.monitorModePending != virtualModePending { virtualModePending = vd.monitorModePending }
+        if vd.makeMainPending != virtualMainPending { virtualMainPending = vd.makeMainPending }
     }
 
     /// Screen Recording and Accessibility, for This Computer (only asked for while the switch is
@@ -717,16 +723,18 @@ struct SettingsView: View {
                     ForEach(VirtualDisplayMonitorMode.allCases, id: \.self) { mode in Text(StatusMenu.monitorModeTitle(mode)).tag(mode) }
                 }
                 .disabled(!m.virtual.isEnabled)
+                if m.virtual.isEnabled && m.virtualModePending { note(StatusMenu.appliesNextConnection) }
                 if m.virtual.monitorMode == .extend {
                     toggle("Make it the main display", m.virtual.wantsMain) { m.setMakeMain($0) }
                         .disabled(!m.virtual.isEnabled)
+                    if m.virtual.isEnabled && m.virtualMainPending && !m.virtualModePending { note(StatusMenu.appliesNextConnection) }
                 }
                 toggle("Keep it when no viewer is connected", m.virtual.alwaysOn) { m.setAlwaysOn($0) }
                     .disabled(!m.virtual.isEnabled)
             } header: {
                 Text("Virtual display")
             } footer: {
-                note("Glide never mirrors or rearranges your physical displays. By default it streams them as they are and creates a virtual display with the viewer's exact pixels and refresh rate only when this Mac is headless (no monitor, or the lid closed); it is removed as soon as a physical display is back. “Add an extra virtual display” puts one beside your displays instead (docs/DISPLAY_MANAGEMENT.md). Turning it on or off applies now when no viewer is connected; the physical-display choice applies from the next connection.")
+                note("Glide never mirrors or rearranges your physical displays. By default it streams them as they are and creates a virtual display with the viewer's exact pixels and refresh rate only when this Mac is headless (no monitor, or the lid closed); it is removed half a second after a physical display is back. “Add an extra virtual display” puts one beside your displays instead (docs/DISPLAY_MANAGEMENT.md). Turning it on or off applies now when no viewer is connected; the physical-display choice and “Make it the main display” apply from the next connection.")
             }
         }
         .formStyle(.grouped)

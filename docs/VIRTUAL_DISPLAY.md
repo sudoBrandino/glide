@@ -54,7 +54,9 @@ created discards it. See
 
 **With `"extend"`** (opt-in: **Add an extra virtual display alongside physical displays**): while a
 viewer is connected, the virtual display sits beside your monitors and, with `makeMain` (the
-default), is the main display (menu bar, Dock, new windows). When the viewer disconnects, Glide
+default), is the main display (menu bar, Dock, new windows). Both choices are taken when the viewer
+connects: changing either mid-session applies from the next connection (the menu bar and Settings
+say so), so windows don't jump between displays while you work. When the viewer disconnects, Glide
 waits `keepAliveSeconds` (10 s) in case it reconnects, then restores the arrangement and removes
 the display. Every arrangement change is made `.forSession`, so nothing survives logout.
 
@@ -93,7 +95,7 @@ Sleep: a session keeps the displays awake (as before). When idle, the displays s
 | --- | --- | --- |
 | `enabled` | `true` | Master switch. `false` opts out. A `--display N` pin also turns the default off; set `true` explicitly to use both. |
 | `whenMonitorAttached` | `"stream"` | `"stream"`: physical displays are streamed as they are; a virtual display only while the Mac is headless, always-on included. `"extend"`: a virtual display beside your physical displays while a viewer is connected. The legacy `"mirror"` is read as `"stream"`. |
-| `makeMain` | `true` | `"extend"` only: make the virtual display the main display (menu bar, Dock, new windows) while it is streamed. |
+| `makeMain` | `true` | `"extend"` only: make the virtual display the main display (menu bar, Dock, new windows) while it is streamed. A change applies from the next connection. |
 | `lifetime` | `"session"` | `"session"`: created when a viewer connects, removed `keepAliveSeconds` after it leaves (kept while it is the only display). `"always"`: created at launch and kept; when idle it hides behind your main monitor (the virtual display mirrors the monitor, which is untouched), so it adds no invisible desktop area. Not with `"stream"` while a physical display is online. |
 | `keepAliveSeconds` | `10` | After a disconnect, keep the streaming arrangement this long, so a quick reconnect changes nothing. `0` = at once. |
 | `refreshRate` | unset | Panel refresh rate in Hz (24–240). Unset: the viewer's monitor refresh rate (ClientHello `max_fps`, which the Windows viewer fills from its monitor), else 120 Hz. If macOS refuses the rate, Glide uses 60 Hz. |

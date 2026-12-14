@@ -21,7 +21,7 @@ enum ViewerStore {
             _ = try ConfigFile.update(ViewerPaths.config, defaults: { ViewerConfig() }) { c in change(&c) }
             return nil
         } catch {
-            print("error: \(error)")
+            viewerLog("error: \(error)")
             return error
         }
     }
@@ -241,10 +241,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let mv = ManagedViewer.shared
         guard ViewerLANGate.mustEnd(managedSession: cloud != nil, pairing: phase == .pairing, policy: mv.policy) else { return }
         if let why = mv.lanBlockedReason {
-            print("LAN mode turned off (\(why)): ending the session with \(label)")
+            viewerLog("LAN mode turned off (\(why)): ending the session with \(label)")
             stop(message: "LAN connections were \(why), so the session with \(label) ended.")
         } else {
-            print("pairing turned off by \(mv.orgName): ending the pairing with \(label)")
+            viewerLog("pairing turned off by \(mv.orgName): ending the pairing with \(label)")
             stop(message: pairingOffText)
         }
     }
@@ -260,7 +260,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     /// Connecting, pairing, authenticating or waiting for an approval: a spinner and Cancel.
     private func showBusy(_ title: String, detail: String = "") {
-        print(detail.isEmpty ? title : "\(title) (\(detail))")
+        viewerLog(detail.isEmpty ? title : "\(title) (\(detail))")
         overlay.busy(title: title, detail: detail)
         applyOverlay()
     }
@@ -292,7 +292,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     private func cardAction(_ a: SessionCardAction) {
-        print("status card: \(a.title)")
+        viewerLog("status card: \(a.title)")
         switch a {
         case .reconnectNow, .reconnect:
             reconnect(nil)
@@ -367,7 +367,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private func fallBackFromSubstitute(_ gen: Int, _ why: String) -> Bool {
         guard gen == generation, cloud == nil, phase != .streaming, phase != .stopped,
               candidateIndex < dialCandidates.count - 1 else { return false }
-        print("\(why) via \(dialCandidates[candidateIndex].display); trying \(target.display)")
+        viewerLog("\(why) via \(dialCandidates[candidateIndex].display); trying \(target.display)")
         skipSubstitutes = true
         let last = dialCandidates.count - 1
         drop()
@@ -399,7 +399,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let fallbackOrFail: (String) -> Void = { [weak self] msg in
             guard let self, isCurrent() else { return }
             if hasFallback {
-                print("\(msg); falling back to \(self.dialCandidates[index + 1].display)")
+                viewerLog("\(msg); falling back to \(self.dialCandidates[index + 1].display)")
                 ch?.onClose = nil
                 ch?.close()
                 self.channel = nil
@@ -657,7 +657,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                     stop(message: "The host accepted pairing, but Glide could not save its key: \(error.localizedDescription)")
                     return
                 }
-                print("paired; pinned host key \(GlideHandshake.fingerprint(key)) for \(t.pinKey)")
+                viewerLog("paired; pinned host key \(GlideHandshake.fingerprint(key)) for \(t.pinKey)")
                 repair = false
                 forcePair = false
                 pendingPair = nil
@@ -698,7 +698,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                     if let key { c.renamePin(t, key: key, name: name) }
                 }
             }
-            print("connected to '\(name)': \(cfg.width)x\(cfg.height) \(cfg.codec)")
+            viewerLog("connected to '\(name)': \(cfg.width)x\(cfg.height) \(cfg.codec)")
             hasStreamed = true
             video.clearIfUnframed()
             video.resetHostCursor()
@@ -772,7 +772,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let now = Date()
         guard now.timeIntervalSince(lastKeyframeRequest) > 0.5 else { return }
         lastKeyframeRequest = now
-        print("decode problem (\(why)); requesting a keyframe")
+        viewerLog("decode problem (\(why)); requesting a keyframe")
         channel?.send(ClientMessage.requestKeyframe.encoded)
     }
 
@@ -802,7 +802,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         drop()
         let delay = retryAfter ?? backoff.next()
         phase = .idle
-        print("\(message); retrying in \(delay) s")
+        viewerLog("\(message); retrying in \(delay) s")
         let now = ProcessInfo.processInfo.systemUptime
         overlay.retrying(title: SessionCardText.retrying(label, wasStreaming: hasStreamed), detail: message, until: now + delay, now: now)
         applyOverlay()
@@ -866,7 +866,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         retryWork?.cancel()
         retryWork = nil
         phase = .stopped
-        if let message { print(message) }
+        if let message { viewerLog(message) }
         overlay.stopped(title: SessionCardText.stopped(label, wasStreaming: hasStreamed), detail: message ?? "")
         applyOverlay()
     }
@@ -1006,7 +1006,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         // the capture, and the menu runs its own tracking loop).
         DispatchQueue.main.async { [weak self] in
             guard let self, self.phase != .stopped || s == .disconnect || s == .reconnect else { return }
-            print("shortcut \(ShortcutBindings.label(s)): \(s.title)")
+            viewerLog("shortcut \(ShortcutBindings.label(s)): \(s.title)")
             switch s {
             case .disconnect: self.close()
             case .reconnect: self.reconnect(nil)
@@ -1059,7 +1059,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let px = screenPixels(window.screen)
         if let s = sentViewSize, s.w == px.w, s.h == px.h { return }
         sentViewSize = px
-        print("view size -> \(px.w)x\(px.h) (screen changed); sending ViewSize")
+        viewerLog("view size -> \(px.w)x\(px.h) (screen changed); sending ViewSize")
         send(.viewSize(w: UInt16(clamping: px.w), h: UInt16(clamping: px.h)))
     }
 

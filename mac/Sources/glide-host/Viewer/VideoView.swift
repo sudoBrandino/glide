@@ -156,7 +156,7 @@ final class VideoView: NSView {
 
     @objc private func layerFailed() {
         let retry = formatLock.withLock { restorePolicy.layerFailed() }
-        print("viewer video layer failed: \(String(describing: sampleLayer.error))\(retry ? "" : " (not re-showing the last frame again)")")
+        viewerLog("video layer failed: \(String(describing: sampleLayer.error))\(retry ? "" : " (not re-showing the last frame again)")")
         guard retry else { return }
         DispatchQueue.main.async { [weak self] in self?.restoreFrame() }
     }

@@ -88,6 +88,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private var virtualMonitorItems: [VirtualDisplayMonitorMode: NSMenuItem] = [:]
     private let virtualAlwaysItem = NSMenuItem(title: "Keep It When No Viewer Is Connected", action: #selector(toggleVirtualAlways), keyEquivalent: "")
     private let virtualMainItem = NSMenuItem(title: "Make It the Main Display", action: #selector(toggleVirtualMain), keyEquivalent: "")
+    /// Under the choices above while a connected viewer's session began with other ones.
+    private let virtualPendingItem = NSMenuItem(title: StatusMenu.appliesNextConnection, action: nil, keyEquivalent: "")
     private let virtualRemoveItem = NSMenuItem(title: "Remove Virtual Display Now", action: #selector(removeVirtual), keyEquivalent: "")
     private let virtualStatusItem = NSMenuItem()
     private let virtualKeepItem = NSMenuItem()
@@ -211,6 +213,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         virtualMainItem.indentationLevel = 2
         virtualMainItem.target = self
         virtualMenu.addItem(virtualMainItem)
+        virtualPendingItem.isEnabled = false
+        virtualPendingItem.indentationLevel = 1
+        virtualMenu.addItem(virtualPendingItem)
         virtualMenu.addItem(.separator())
         virtualAlwaysItem.target = self
         virtualMenu.addItem(virtualAlwaysItem)
@@ -409,6 +414,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         virtualMainItem.state = vc.wantsMain ? .on : .off
         virtualMainItem.isEnabled = vc.isEnabled && vc.monitorMode == .extend
         virtualMainItem.isHidden = vc.monitorMode != .extend
+        virtualPendingItem.isHidden = !(vc.isEnabled && (vd.monitorModePending || (vc.monitorMode == .extend && vd.makeMainPending)))
         virtualAlwaysItem.state = vc.alwaysOn ? .on : .off
         virtualAlwaysItem.isEnabled = vc.isEnabled
         virtualStatusItem.title = "Status: " + vd.statusLine
@@ -661,6 +667,10 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         case .extend: return "Add an extra virtual display alongside physical displays"
         }
     }
+
+    /// Shown with a virtual-display choice that differs from the connected viewer's session: the
+    /// session keeps the one it began with.
+    static let appliesNextConnection = "Applies from the next connection"
 
     /// What Automatic does (menu tooltip and Settings).
     static let automaticDescription = "Keep physical displays untouched; size virtual displays to the viewer."

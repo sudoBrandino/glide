@@ -16,7 +16,19 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Changed
+
+- Mac: **Make it the main display** (virtual display, "Add an extra virtual display") now applies
+  from the next connection, like the physical-display choice, so a connected session's windows
+  don't jump between displays when you change it. While either choice differs from the connected
+  session's, the menu bar and Settings say "Applies from the next connection".
+
 ### Fixed
+
+- Mac: messages from the viewer side of Glide (connecting, retries, connected, cloud sign-in) are
+  now written to `glide-host.log` as they happen, with timestamps and tagged `viewer:`, instead of
+  all at once, without timestamps, when Glide quits. Run from Terminal, those status lines now go to
+  stderr (with timestamps) rather than stdout.
 
 - Windows: the connection bar no longer shows an empty gap (`mac ·  (1/2)`) for a Mac display
   without a name; it says which display it is, such as **Display 2**.

@@ -350,6 +350,9 @@ if let v = takeValue("--allow-control") {  // Settings → This Computer, for sc
 }
 
 Instance.redirectLogIfNeeded()
+// Anything still printed (rather than logged) reaches the log a line at a time: stdout to a file
+// (redirected above, or launchd's StandardOutPath) is otherwise block-buffered until exit.
+setvbuf(stdout, nil, _IOLBF, 0)
 log("starting \(GlideVersion.banner("Glide")) (pid \(getpid()))\(Instance.launchdLabel.map { " by launchd (\($0))" } ?? "")")
 
 var hostOptions = HostLaunchOptions()
