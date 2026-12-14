@@ -301,9 +301,9 @@ only takes effect after the host restarts. The LaunchAgent restarts it on its ow
 | `tailscale` | `{"preferTailscale": true, "bindOnly": false}`. `preferTailscale` lists and dials Tailscale addresses first; `bindOnly: true` accepts connections only on this Mac's Tailscale addresses (`--tailscale-only`; see docs/TAILSCALE.md) |
 
 Every key is optional, and **Settings…** in the menu bar (⌘,) edits all of them except the v1
-leftovers. Display, virtual display and the login item apply at once; clipboard, audio, file
-transfer and the virtual display's `whenMonitorAttached` and `makeMain` from the next connection;
-`listen` after a restart.
+leftovers. Display mode, turning the virtual display on or off, and the login item apply at
+once; clipboard, audio, file transfer and the virtual display's `whenMonitorAttached` and
+`makeMain` apply from the next connection; `listen` after a restart.
 
 ```sh
 H=~/Applications/Glide\ Host.app/Contents/MacOS/glide-host
