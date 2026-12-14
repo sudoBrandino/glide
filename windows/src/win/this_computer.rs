@@ -2,9 +2,10 @@
 //!
 //! - **Allow this computer to be controlled**: starts / stops the host agent and the sign-in
 //!   entry (`glide_app::set_allow`). Greyed out when the AllowControl policy sets it.
-//! - The agent's status: listening address, Tailscale, a managed session.
-//! - **Paired devices** (host.json, read directly) with **Remove**, and **Pair New Mac…** (the
-//!   agent's two-minute pairing window, with its countdown).
+//! - The agent's status: listening address, Tailscale, a managed session, with **Copy address**
+//!   and **Copy key** (this PC's key fingerprint) once the agent knows them.
+//! - **Paired devices** (host.json, read directly): a Mac / Paired / Key table with **Remove**,
+//!   and **Pair New Mac…** (the agent's two-minute pairing window, with its countdown).
 //! - **Windows Firewall**: a read-only check of Glide.exe's rules (the agent's port, reverse
 //!   connect's while a saved computer uses it, the old programs' leftovers) and **Repair**: one
 //!   UAC prompt (`Glide.exe --repair-firewall`, see `win::firewall`).
@@ -19,10 +20,12 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, GetObjectW, HFONT, HGDIOBJ, LOGFONTW};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{CheckDlgButton, IsDlgButtonChecked, BCM_SETSHIELD, BST_CHECKED, BST_UNCHECKED};
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -38,7 +41,16 @@ const REFRESH: i32 = 1808;
 const REPAIR: i32 = 1809;
 const SIGNIN: i32 = 1810;
 const SIGNIN_NOTE: i32 = 1811;
+const HEADING: i32 = 1812;
+const COPY_ADDRESS: i32 = 1813;
+const COPY_KEY: i32 = 1814;
 const TIMER: usize = 1;
+/// Puts the Copy buttons' labels back after "Copied".
+const COPY_TIMER: usize = 2;
+const COPY_ADDRESS_LABEL: &str = "Copy a&ddress";
+const COPY_KEY_LABEL: &str = "Copy &key";
+/// The paired devices table: title and share of the width (percent) of each column.
+const PAIRED_COLUMNS: [(&str, i32); 3] = [("Mac", 42), ("Paired", 22), ("Key", 36)];
 
 /// The repair's exit code, the check, the agent's port and reverse connect's (when used).
 type Checked = (Option<Option<i32>>, Option<AppCheck>, u16, Option<u16>);
@@ -50,8 +62,14 @@ struct Dialog {
     pending: RefCell<Option<mpsc::Receiver<Checked>>>,
     repairable: Cell<bool>,
     window: Cell<HWND>,
-    /// The paired devices shown (host.json), to refresh the list only when it changes.
+    /// The paired devices shown (host.json), to refresh the list only when it changes. Each
+    /// table item's lParam is its index here (-1: the "No Mac paired yet" placeholder).
     shown: RefCell<Vec<crate::host::trust::PairedViewer>>,
+    /// Set while the table is rebuilt (its LVN_ITEMCHANGED storm is ignored).
+    refreshing: Cell<bool>,
+    /// The window's icons and heading font: the dialog owns them until it closes.
+    icons: RefCell<Vec<HICON>>,
+    heading: Cell<HFONT>,
 }
 
 thread_local! {
@@ -65,6 +83,14 @@ fn wide(s: &str) -> Vec<u16> {
 fn message(owner: Option<HWND>, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let t = wide(text);
     unsafe { MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("Glide"), flags) }
+}
+
+unsafe fn item(h: HWND, id: i32) -> HWND {
+    GetDlgItem(Some(h), id).unwrap_or_default()
+}
+
+unsafe fn send(w: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    SendMessageW(w, msg, Some(WPARAM(wp)), Some(LPARAM(lp))).0
 }
 
 unsafe fn set_text(h: HWND, id: i32, s: &str) {
@@ -116,10 +142,30 @@ pub fn show(owner: Option<HWND>) {
         return;
     }
     let Ok(exe) = std::env::current_exe() else { return };
-    let dialog = Rc::new(Dialog { exe, pending: RefCell::new(None), repairable: Cell::new(false), window: Cell::default(), shown: RefCell::new(Vec::new()) });
-    ACTIVE.with(|a| *a.borrow_mut() = Some(dialog));
+    init_common_controls();
+    let dialog = Rc::new(Dialog {
+        exe,
+        pending: RefCell::new(None),
+        repairable: Cell::new(false),
+        window: Cell::default(),
+        shown: RefCell::new(Vec::new()),
+        refreshing: Cell::new(false),
+        icons: RefCell::new(Vec::new()),
+        heading: Cell::default(),
+    });
+    ACTIVE.with(|a| *a.borrow_mut() = Some(dialog.clone()));
     let result = unsafe { DialogBoxParamW(GetModuleHandleW(None).ok().map(Into::into), PCWSTR(IDD_THIS_PC as *const u16), owner, Some(dialog_proc), LPARAM(0)) };
     ACTIVE.with(|a| *a.borrow_mut() = None);
+    // The dialog and its controls are gone: free what it showed.
+    unsafe {
+        for i in dialog.icons.borrow_mut().drain(..) {
+            let _ = DestroyIcon(i);
+        }
+        let font = dialog.heading.take();
+        if !font.is_invalid() {
+            let _ = DeleteObject(font.into());
+        }
+    }
     if result == -1 {
         crate::viewer_log!("This computer window unavailable: {}", windows::core::Error::from_thread());
         message(owner, "Could not open Glide's This computer window.", MB_ICONERROR);
@@ -167,15 +213,93 @@ fn pairing_text(v: &app::View, paired: usize) -> String {
         return "Pairing a new Mac is turned off by your organization.".into();
     }
     match s.pairing_left {
-        Some(left) => format!("Open for {}:{:02}. On the Mac choose Control a Windows PC, select this PC, then type the code it shows here.", left / 60, left % 60),
+        Some(left) => format!("Open for {}:{:02}. Open Glide on the Mac, select this PC, then type the code it shows here.", left / 60, left % 60),
         None if paired == 0 => "No Mac is paired yet. Choose Pair New Mac to allow pairing for two minutes.".into(),
         None => "Choose Pair New Mac to allow pairing for two minutes. Both screens must confirm the same code.".into(),
     }
 }
 
-fn paired_label(p: &crate::host::trust::PairedViewer) -> String {
+/// A paired device's Mac, Paired (the day) and Key (fingerprint) cells.
+fn paired_cells(p: &crate::host::trust::PairedViewer) -> [String; 3] {
     let day = p.paired.get(..10).unwrap_or(&p.paired);
-    format!("{}   —   paired {day}   —   {}", p.name, p.fingerprint())
+    [p.name.clone(), day.to_string(), p.fingerprint()]
+}
+
+/// What a Mac can type to reach this PC ("pc.tailnet.ts.net:7421", "192.168.1.50:7421"), when
+/// the agent listens and knows it. Tailscale first: it works away from home too.
+fn copy_address(v: &app::View) -> Option<String> {
+    let s = v.status.as_ref().filter(|s| v.allow && s.lan_allowed && !s.listening.is_empty())?;
+    if let Some(ts) = &s.tailscale {
+        // "pc.tailnet.ts.net:7421 (100.64.0.1)"
+        let name = ts.split(" (").next().unwrap_or(ts).trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    match s.local_address.trim().parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V4(ip) => Some(format!("{ip}:{}", s.port)),
+        std::net::IpAddr::V6(ip) => Some(format!("[{ip}]:{}", s.port)),
+    }
+}
+
+/// This PC's key fingerprint, as the Mac shows it when they pair.
+fn copy_key(v: &app::View) -> Option<String> {
+    v.status.as_ref().filter(|_| v.allow).map(|s| s.key.trim().to_string()).filter(|k| !k.is_empty())
+}
+
+fn init_common_controls() {
+    let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
+    unsafe {
+        let _ = InitCommonControlsEx(&icc);
+    }
+}
+
+unsafe fn set_icons(h: HWND, d: &Dialog) {
+    let dpi = GetDpiForWindow(h).max(96);
+    let big = GetSystemMetricsForDpi(SM_CXICON, dpi);
+    let small = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+    super::prompt::dialog_icons(h, big, small, &d.icons);
+}
+
+/// The heading in the dialog's font, a third larger and semibold (as the Computers window's).
+unsafe fn set_heading_font(h: HWND, d: &Dialog) {
+    let base = HGDIOBJ(send(h, WM_GETFONT, 0, 0) as *mut _);
+    if base.is_invalid() {
+        return;
+    }
+    let mut font = LOGFONTW::default();
+    if GetObjectW(base, std::mem::size_of::<LOGFONTW>() as i32, Some(&mut font as *mut LOGFONTW as *mut _)) == 0 {
+        return;
+    }
+    font.lfHeight = font.lfHeight * 4 / 3;
+    font.lfWeight = 600;
+    let heading = CreateFontIndirectW(&font);
+    if heading.is_invalid() {
+        return;
+    }
+    send(item(h, HEADING), WM_SETFONT, heading.0 as usize, 1);
+    let old = d.heading.replace(heading);
+    if !old.is_invalid() {
+        let _ = DeleteObject(old.into());
+    }
+}
+
+/// The paired devices table's columns, sized to its width (dialog units scale with the DPI).
+unsafe fn setup_paired(h: HWND) {
+    let lv = item(h, PAIRED);
+    let _ = SetWindowTheme(lv, w!("Explorer"), None);
+    let ex = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize;
+    send(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as usize, ex);
+    let mut rc = RECT::default();
+    let _ = GetClientRect(lv, &mut rc);
+    let dpi = GetDpiForWindow(h).max(96);
+    let width = (rc.right - rc.left - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi)).max(120);
+    for (i, (title, pct)) in PAIRED_COLUMNS.iter().enumerate() {
+        let mut t = wide(title);
+        let col =
+            LVCOLUMNW { mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT, fmt: LVCFMT_LEFT, cx: width * pct / 100, pszText: PWSTR(t.as_mut_ptr()), iSubItem: i as i32, ..Default::default() };
+        send(lv, LVM_INSERTCOLUMNW, i, &col as *const LVCOLUMNW as isize);
+    }
 }
 
 impl Dialog {
@@ -227,22 +351,61 @@ impl Dialog {
         });
     }
 
+    /// The selected paired device's index in `shown` (None: nothing, or the placeholder).
+    unsafe fn selected(&self, h: HWND) -> Option<usize> {
+        let lv = item(h, PAIRED);
+        let idx = send(lv, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+        if idx < 0 {
+            return None;
+        }
+        let mut it = LVITEMW { mask: LVIF_PARAM, iItem: idx as i32, ..Default::default() };
+        if send(lv, LVM_GETITEMW, 0, &mut it as *mut LVITEMW as isize) == 0 {
+            return None;
+        }
+        usize::try_from(it.lParam.0).ok().filter(|i| *i < self.shown.borrow().len())
+    }
+
+    /// Rebuild the table when host.json changed, keeping the selected Mac selected.
     unsafe fn update_paired(&self, h: HWND) {
         let list = trust().map(|t| t.list()).unwrap_or_default();
-        if *self.shown.borrow() == list {
+        if *self.shown.borrow() == list && send(item(h, PAIRED), LVM_GETITEMCOUNT, 0, 0) > 0 {
             return;
         }
-        let lb = GetDlgItem(Some(h), PAIRED).unwrap_or_default();
-        let keep = SendMessageW(lb, LB_GETCURSEL, None, None).0;
-        SendMessageW(lb, LB_RESETCONTENT, None, None);
-        for p in &list {
-            let t = wide(&paired_label(p));
-            SendMessageW(lb, LB_ADDSTRING, None, Some(LPARAM(t.as_ptr() as isize)));
+        let keep = self.selected(h).and_then(|i| self.shown.borrow().get(i).map(|p| p.key.clone()));
+        let lv = item(h, PAIRED);
+        self.refreshing.set(true);
+        send(lv, LVM_DELETEALLITEMS, 0, 0);
+        if list.is_empty() {
+            let mut t = wide("No Mac paired yet");
+            let it = LVITEMW { mask: LVIF_TEXT | LVIF_PARAM, pszText: PWSTR(t.as_mut_ptr()), lParam: LPARAM(-1), ..Default::default() };
+            send(lv, LVM_INSERTITEMW, 0, &it as *const LVITEMW as isize);
         }
-        if keep >= 0 && !list.is_empty() {
-            SendMessageW(lb, LB_SETCURSEL, Some(WPARAM((keep as usize).min(list.len() - 1))), None);
+        for (i, p) in list.iter().enumerate() {
+            let [name, day, key] = paired_cells(p);
+            let mut t = wide(&name);
+            let it = LVITEMW { mask: LVIF_TEXT | LVIF_PARAM, iItem: i as i32, pszText: PWSTR(t.as_mut_ptr()), lParam: LPARAM(i as isize), ..Default::default() };
+            let idx = send(lv, LVM_INSERTITEMW, 0, &it as *const LVITEMW as isize);
+            if idx < 0 {
+                continue;
+            }
+            for (sub, text) in [(1, day), (2, key)] {
+                let mut t = wide(&text);
+                let si = LVITEMW { iSubItem: sub, pszText: PWSTR(t.as_mut_ptr()), ..Default::default() };
+                send(lv, LVM_SETITEMTEXTW, idx as usize, &si as *const LVITEMW as isize);
+            }
+            if keep.as_deref() == Some(p.key.as_str()) {
+                let st = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+                let it = LVITEMW { stateMask: st, state: st, ..Default::default() };
+                send(lv, LVM_SETITEMSTATE, idx as usize, &it as *const LVITEMW as isize);
+            }
         }
         *self.shown.borrow_mut() = list;
+        self.refreshing.set(false);
+    }
+
+    /// Remove is for a selected paired Mac (not the placeholder).
+    unsafe fn sync_remove(&self, h: HWND) {
+        enable(h, REMOVE, self.selected(h).is_some());
     }
 
     unsafe fn update(&self, h: HWND) {
@@ -250,11 +413,11 @@ impl Dialog {
         check(h, ALLOW, v.allow);
         enable(h, ALLOW, !v.forced);
         set_text(h, STATUS, &status_text(&v));
+        enable(h, COPY_ADDRESS, copy_address(&v).is_some());
+        enable(h, COPY_KEY, copy_key(&v).is_some());
         self.update_paired(h);
         let paired = self.shown.borrow().len();
-        let lb = GetDlgItem(Some(h), PAIRED).unwrap_or_default();
-        let sel = SendMessageW(lb, LB_GETCURSEL, None, None).0;
-        enable(h, REMOVE, sel >= 0 && (sel as usize) < paired);
+        self.sync_remove(h);
         set_text(h, PAIRING, &pairing_text(&v, paired));
         let open = v.status.as_ref().is_some_and(|s| s.pairing_left.is_some());
         let can_pair = v.allow && v.status.as_ref().is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty());
@@ -299,9 +462,7 @@ impl Dialog {
     }
 
     unsafe fn remove(&self, h: HWND) {
-        let lb = GetDlgItem(Some(h), PAIRED).unwrap_or_default();
-        let sel = SendMessageW(lb, LB_GETCURSEL, None, None).0;
-        let Some(p) = usize::try_from(sel).ok().and_then(|i| self.shown.borrow().get(i).cloned()) else { return };
+        let Some(p) = self.selected(h).and_then(|i| self.shown.borrow().get(i).cloned()) else { return };
         let text = format!("Remove “{}”?\n\nIt can't control this PC any more until it pairs again, and a session from it ends now.", p.name);
         if message(Some(h), &text, MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK {
             return;
@@ -316,9 +477,20 @@ impl Dialog {
         self.shown.borrow_mut().clear();
         self.update(h);
     }
+
+    /// Copy the address or the key; the button says "Copied" for two seconds.
+    unsafe fn copy(&self, h: HWND, id: i32) {
+        let v = app::view();
+        let Some(text) = (if id == COPY_ADDRESS { copy_address(&v) } else { copy_key(&v) }) else { return };
+        let ok = super::settings::copy_text(h, &text);
+        set_text(h, COPY_ADDRESS, COPY_ADDRESS_LABEL);
+        set_text(h, COPY_KEY, COPY_KEY_LABEL);
+        set_text(h, id, if ok { "Copied" } else { "Not copied" });
+        SetTimer(Some(h), COPY_TIMER, 2000, None);
+    }
 }
 
-unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, _: LPARAM) -> isize {
+unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     let Some(d) = ACTIVE.with(|a| a.borrow().clone()) else { return 0 };
     match msg {
         WM_INITDIALOG => {
@@ -327,6 +499,12 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, _: LPARAM) 
                 SendMessageW(b, BCM_SETSHIELD, Some(WPARAM(0)), Some(LPARAM(1)));
             }
             let _ = SetWindowTextW(h, w!("Glide — This computer"));
+            set_icons(h, &d);
+            set_heading_font(h, &d);
+            // Texts with characters this ASCII-only .rc can't hold.
+            set_text(h, REMOVE, "&Remove…");
+            set_text(h, REPAIR, "R&epair firewall…");
+            setup_paired(h);
             d.scan(h, false);
             SetTimer(Some(h), TIMER, 500, None);
             let _ = SetForegroundWindow(h);
@@ -343,9 +521,8 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, _: LPARAM) 
                         d.scan(h, false);
                     }
                 }
-                PAIRED if code == LBN_SELCHANGE => {}
-                PAIRED => return 0,
                 REMOVE => d.remove(h),
+                COPY_ADDRESS | COPY_KEY if code == BN_CLICKED => d.copy(h, (wp.0 & 0xffff) as i32),
                 REFRESH => d.scan(h, false),
                 REPAIR => d.scan(h, true),
                 PAIR => {
@@ -359,15 +536,106 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, _: LPARAM) 
                 }
                 id if id == IDCANCEL.0 => {
                     let _ = KillTimer(Some(h), TIMER);
+                    let _ = KillTimer(Some(h), COPY_TIMER);
                     let _ = EndDialog(h, 0);
                     return 1;
                 }
                 _ => return 0,
             }
         }
+        WM_NOTIFY => {
+            let hdr = &*(lp.0 as *const NMHDR);
+            if hdr.idFrom == PAIRED as usize && hdr.code == LVN_ITEMCHANGED && !d.refreshing.get() {
+                let nm = &*(lp.0 as *const NMLISTVIEW);
+                if (nm.uChanged.0 & LVIF_STATE.0) != 0 && ((nm.uNewState ^ nm.uOldState) & LVIS_SELECTED.0) != 0 {
+                    d.sync_remove(h);
+                }
+            }
+            return 0;
+        }
+        WM_TIMER if wp.0 == COPY_TIMER => {
+            let _ = KillTimer(Some(h), COPY_TIMER);
+            set_text(h, COPY_ADDRESS, COPY_ADDRESS_LABEL);
+            set_text(h, COPY_KEY, COPY_KEY_LABEL);
+            return 1;
+        }
         WM_TIMER => {}
         _ => return 0,
     }
     d.update(h);
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::AgentStatus;
+
+    fn view(status: AgentStatus) -> app::View {
+        app::View { allow: true, forced: false, open_at_signin: false, machine_run: false, status: Some(status), agent_note: None, firewall: None }
+    }
+
+    fn listening() -> AgentStatus {
+        AgentStatus {
+            port: 7421,
+            lan_allowed: true,
+            pairing_allowed: true,
+            listening: vec!["0.0.0.0:7421".into()],
+            local_address: "192.168.1.50".into(),
+            name: "PC".into(),
+            key: "ab12 cd34 ef56 7890".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn copy_address_prefers_tailscale_then_the_lan_address() {
+        let mut s = listening();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("192.168.1.50:7421"));
+        s.tailscale = Some("pc.tailnet.ts.net:7421 (100.64.0.1)".into());
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("pc.tailnet.ts.net:7421"));
+        s.tailscale = None;
+        s.local_address = "fe80::1".into();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("[fe80::1]:7421"));
+        // Nothing a Mac could type: a name, "Tailscale only", not listening, LAN off, turned off.
+        for local in ["PC", "Tailscale only", ""] {
+            s.local_address = local.into();
+            assert_eq!(copy_address(&view(s.clone())), None, "{local}");
+        }
+        let mut s = listening();
+        s.listening.clear();
+        assert_eq!(copy_address(&view(s)), None);
+        let mut s = listening();
+        s.lan_allowed = false;
+        assert_eq!(copy_address(&view(s)), None);
+        let mut v = view(listening());
+        v.allow = false;
+        assert_eq!(copy_address(&v), None);
+    }
+
+    #[test]
+    fn copy_key_needs_a_known_key() {
+        assert_eq!(copy_key(&view(listening())).as_deref(), Some("ab12 cd34 ef56 7890"));
+        assert_eq!(copy_key(&view(AgentStatus { key: " ".into(), ..listening() })), None);
+        let mut v = view(listening());
+        v.allow = false;
+        assert_eq!(copy_key(&v), None);
+    }
+
+    #[test]
+    fn pairing_text_names_the_0_8_mac_app() {
+        let s = AgentStatus { pairing_left: Some(95), ..listening() };
+        let t = pairing_text(&view(s), 0);
+        assert_eq!(t, "Open for 1:35. Open Glide on the Mac, select this PC, then type the code it shows here.");
+        assert!(!t.contains("Control a Windows PC"));
+    }
+
+    #[test]
+    fn paired_cells_are_name_day_and_fingerprint() {
+        let p = crate::host::trust::PairedViewer { name: "Ada's Mac".into(), key: "00".repeat(32), paired: "2026-12-14T20:25:00Z".into() };
+        let [name, day, key] = paired_cells(&p);
+        assert_eq!((name.as_str(), day.as_str()), ("Ada's Mac", "2026-12-14"));
+        assert_eq!(key, p.fingerprint());
+        assert_eq!(key.len(), "0000 0000 0000 0000".len());
+    }
 }

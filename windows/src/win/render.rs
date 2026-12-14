@@ -9,6 +9,7 @@
 
 use super::d3d::Gpu;
 use super::decoder::FrameTex;
+use crate::panel_pixels::{self, PanelColors};
 use windows::core::{Interface, Owned, Result, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::*;
@@ -574,7 +575,7 @@ impl Renderer {
                     return Err(windows::core::Error::new(E_FAIL, "GdiFlush failed for the text panel"));
                 }
                 let cov = std::slice::from_raw_parts(bits, pixels);
-                let data = compose_panel(cov, w, h, (px as f32 * st.radius).min(h as f32 / 2.0), st);
+                let data = compose_panel(cov, w, h, (px as f32 * st.radius).min(h as f32 / 2.0), px, st);
                 self.upload_bgra(&data, w, h)
             })();
             let _ = DeleteDC(hdc);
@@ -915,6 +916,10 @@ pub struct PanelStyle {
     line_gap: f32,
     /// Extra space above the text (the bar draws this part above the window edge).
     pad_top: f32,
+    /// The hairline just inside the rounded edge (straight alpha), so the panel stands apart from
+    /// a dark Mac desktop too; `panel_pixels::border_width` sets its width from the font size.
+    border_rgb: [f32; 3],
+    border_alpha: f32,
 }
 
 impl PanelStyle {
@@ -928,6 +933,8 @@ impl PanelStyle {
         pad: (1.0, 0.5),
         line_gap: 0.2,
         pad_top: 0.0,
+        border_rgb: [1.0, 1.0, 1.0],
+        border_alpha: 0.16,
     };
     const HUD: PanelStyle = PanelStyle {
         face: windows::core::w!("Consolas"),
@@ -939,6 +946,8 @@ impl PanelStyle {
         pad: (0.75, 0.5),
         line_gap: 0.18,
         pad_top: 0.0,
+        border_rgb: [1.0, 1.0, 1.0],
+        border_alpha: 0.12,
     };
     pub(crate) const BAR: PanelStyle = PanelStyle {
         face: windows::core::w!("Segoe UI"),
@@ -950,6 +959,8 @@ impl PanelStyle {
         pad: (1.0, 0.4),
         line_gap: 0.2,
         pad_top: 0.6,
+        border_rgb: [1.0, 1.0, 1.0],
+        border_alpha: 0.16,
     };
     const TOAST: PanelStyle = PanelStyle {
         face: windows::core::w!("Segoe UI"),
@@ -961,28 +972,19 @@ impl PanelStyle {
         pad: (1.1, 0.55),
         line_gap: 0.2,
         pad_top: 0.0,
+        border_rgb: [1.0, 1.0, 1.0],
+        border_alpha: 0.18,
     };
 }
 
-/// Text coverage (GDI white-on-black, grayscale AA) → premultiplied BGRA rounded panel.
-fn compose_panel(cov: &[u32], w: u32, h: u32, radius: f32, st: &PanelStyle) -> Vec<u32> {
-    let (fw, fh) = (w as f32, h as f32);
-    let mut out = Vec::with_capacity(cov.len());
-    for y in 0..h {
-        for x in 0..w {
-            let c = cov[(y * w + x) as usize];
-            let a = ((c & 0xFF).max((c >> 8) & 0xFF).max((c >> 16) & 0xFF)) as f32 / 255.0;
-            // rounded-rect signed distance at the pixel center → 1px antialiased edge
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let qx = (px - fw / 2.0).abs() - (fw / 2.0 - radius);
-            let qy = (py - fh / 2.0).abs() - (fh / 2.0 - radius);
-            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius;
-            let m = (0.5 - d).clamp(0.0, 1.0);
-            let ba = st.bg_alpha * m * (1.0 - a);
-            let out_a = a * m + ba;
-            let ch = |i: usize| ((st.fg[i] * a * m + st.bg[i] * ba) * 255.0 + 0.5).min(255.0) as u32;
-            out.push(ch(2) | ch(1) << 8 | ch(0) << 16 | ((out_a * 255.0 + 0.5).min(255.0) as u32) << 24);
-        }
+impl PanelStyle {
+    fn colors(&self) -> PanelColors {
+        PanelColors { fg: self.fg, bg: self.bg, bg_alpha: self.bg_alpha, border_rgb: self.border_rgb, border_alpha: self.border_alpha }
     }
-    out
+}
+
+/// Text coverage (GDI white-on-black, grayscale AA) → premultiplied BGRA rounded panel with a
+/// hairline border scaled to the font's `px` (`crate::panel_pixels`, tested on any OS).
+fn compose_panel(cov: &[u32], w: u32, h: u32, radius: f32, px: i32, st: &PanelStyle) -> Vec<u32> {
+    panel_pixels::compose_panel(cov, w, h, radius, panel_pixels::border_width(px), &st.colors())
 }
