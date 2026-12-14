@@ -255,22 +255,22 @@ func virtualDisplayTests() throws {
     // "Make it the main display" is latched like the monitor mode: a change mid-session applies
     // from the next connection (no windows jumping between displays), and the menu and Settings
     // say so while the choice differs from the session's.
-    var mm = VirtualDisplayLifecycle(enabled: true)
-    check(!mm.monitorModePending(configured: .stream) && !mm.makeMainPending(configured: false) && mm.makeMain(configured: false) == false,
+    var mk = VirtualDisplayLifecycle(enabled: true)
+    check(!mk.monitorModePending(configured: .stream) && !mk.makeMainPending(configured: false) && mk.makeMain(configured: false) == false,
           "vd make main: no session -> the configured choice applies, nothing pending")
-    _ = mm.sessionBegan(wanted: true, monitorMode: .extend, makeMain: true); _ = mm.created(wanted: true)
-    check(mm.makeMain(configured: false) == true && mm.makeMainPending(configured: false) && !mm.makeMainPending(configured: true),
+    _ = mk.sessionBegan(wanted: true, monitorMode: .extend, makeMain: true); _ = mk.created(wanted: true)
+    check(mk.makeMain(configured: false) == true && mk.makeMainPending(configured: false) && !mk.makeMainPending(configured: true),
           "vd make main: turned off mid-session -> the session keeps it main, and it's pending")
-    check(VirtualDisplayTopology.choose(mode: mm.monitorMode(configured: .extend), makeMain: mm.makeMain(configured: false), virtual: 10,
+    check(VirtualDisplayTopology.choose(mode: mk.monitorMode(configured: .extend), makeMain: mk.makeMain(configured: false), virtual: 10,
                                         displays: [.init(id: 2), .init(id: 10)]) == .extend(main: true),
           "vd make main: ... the streaming arrangement stays main for the session")
-    check(mm.monitorModePending(configured: .stream) && !mm.monitorModePending(configured: .extend),
+    check(mk.monitorModePending(configured: .stream) && !mk.monitorModePending(configured: .extend),
           "vd make main: a monitor-mode change mid-session is pending too")
-    _ = mm.sessionEnded(now: 0, onlyDisplay: false, wanted: true)
-    check(mm.makeMain(configured: false) == false && !mm.makeMainPending(configured: false) && !mm.monitorModePending(configured: .stream),
+    _ = mk.sessionEnded(now: 0, onlyDisplay: false, wanted: true)
+    check(mk.makeMain(configured: false) == false && !mk.makeMainPending(configured: false) && !mk.monitorModePending(configured: .stream),
           "vd make main: ... disconnect -> the new choice applies, nothing pending")
-    _ = mm.sessionBegan(wanted: true, monitorMode: .extend, makeMain: false)
-    check(mm.makeMain(configured: true) == false && mm.makeMainPending(configured: true),
+    _ = mk.sessionBegan(wanted: true, monitorMode: .extend, makeMain: false)
+    check(mk.makeMain(configured: true) == false && mk.makeMainPending(configured: true),
           "vd make main: the next session latches the new choice (turned on mid-session -> not main until the next connection)")
 
     // Arrangement while streaming: never a mirror, and "stream" never rearranges anything.
