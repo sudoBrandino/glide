@@ -94,10 +94,23 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private let wantFullscreen: Bool
     /// Called once the window is closed.
     var onEnd: (() -> Void)?
+    /// The status card's "Back to Computers": show the computer list (the window closes too).
+    var onBackToComputers: (() -> Void)?
 
     let window: NSWindow
     private let video: VideoView
-    private let status: NSTextField
+    /// The status card over the video (connecting, waiting to retry, stopped) and the "keyboard
+    /// released" pill, drawn from `overlay`.
+    private let card = SessionCardView()
+    private let pill = KeyboardReleasedPill()
+    private var overlay = ViewerSessionOverlay()
+    /// Ticks the card's retry countdown; runs only while waiting to retry.
+    private var countdownTimer: Timer?
+    /// The toast sits under the pill while the pill is up, else near the top of the safe area.
+    private let toastAtTop: NSLayoutConstraint
+    private let toastBelowPill: NSLayoutConstraint
+    /// A stream started at least once in this window (the card then says "reconnecting").
+    private var hasStreamed = false
     private let keys: KeyCapture
 
     private let net = DispatchQueue(label: "glide.viewer.net", qos: .userInteractive)
@@ -163,32 +176,46 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let v = VideoView(frame: container.bounds)
         v.autoresizingMask = [.width, .height]
         container.addSubview(v)
-        let st = NSTextField(wrappingLabelWithString: "")
-        st.textColor = .white
-        st.alignment = .center
-        st.font = NSFont.systemFont(ofSize: 15)
-        st.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(st)
+        // Above the video: the card, the pill, then the (click-through) toast.
+        card.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(card)
+        let cardWidth = card.widthAnchor.constraint(equalToConstant: 420)
+        cardWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            st.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            st.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            st.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
+            card.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            card.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            cardWidth,
+            card.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
+        ])
+        // Under the safe area's top: clear of the notch (and the menu bar) in full screen.
+        let safe = container.safeAreaLayoutGuide
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(pill)
+        NSLayoutConstraint.activate([
+            pill.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            pill.topAnchor.constraint(equalTo: safe.topAnchor, constant: 12),
+            pill.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
         ])
         toast.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(toast)
+        let atTop = toast.topAnchor.constraint(equalTo: safe.topAnchor, constant: 24)
+        toastAtTop = atTop
+        toastBelowPill = toast.topAnchor.constraint(equalTo: pill.bottomAnchor, constant: 10)
         NSLayoutConstraint.activate([
             toast.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            toast.topAnchor.constraint(equalTo: container.topAnchor, constant: 24),
+            atTop,
             toast.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
         ])
         w.contentView = container
         window = w
         video = v
-        status = st
         super.init()
         window.delegate = self
         video.input = self
         keys.sink = self
+        card.onAction = { [weak self] a in self?.cardAction(a) }
+        pill.onClick = { [weak self] in self?.setKeyboardReleased(false) }
+        pill.toolTip = "Shortcuts stay on this Mac. Click here or in the session, or press \(ShortcutBindings.label(.releaseKeyboard)), to send keys to the PC again."
     }
 
     func start() {
@@ -202,6 +229,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(managedPolicyChanged(_:)),
                                                name: ManagedViewer.changed, object: nil)
+        overlay.freshStart()
         connect()
     }
 
@@ -228,12 +256,66 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         "Pairing is turned off by \(ManagedViewer.shared.orgName). Ask your administrator, or connect through your organization's list."
     }
 
-    // MARK: Status
+    // MARK: Status card
 
-    private func setStatus(_ text: String?) {
-        status.stringValue = text ?? ""
-        status.isHidden = text == nil
-        if let text { print(text) }
+    /// Connecting, pairing, authenticating or waiting for an approval: a spinner and Cancel.
+    private func showBusy(_ title: String, detail: String = "") {
+        print(detail.isEmpty ? title : "\(title) (\(detail))")
+        overlay.busy(title: title, detail: detail)
+        applyOverlay()
+    }
+
+    /// Draws `overlay`: the card, the dimmed kept frame, the pill. While the card is up the video
+    /// takes no input and shows the normal pointer, so the card's buttons can be seen and clicked
+    /// (keys aren't captured either: `capturingKeys` needs `.streaming`, so Return and Escape
+    /// reach the card's buttons).
+    private func applyOverlay() {
+        let cardWasVisible = !card.isHidden
+        card.render(overlay.card)
+        video.setDimmed(overlay.dimsLastFrame)
+        let pillUp = overlay.showsKeyboardPill
+        pill.setVisible(pillUp)
+        if toastBelowPill.isActive != pillUp {
+            // Deactivate first: both active at once would conflict.
+            let (off, on) = pillUp ? (toastAtTop, toastBelowPill) : (toastBelowPill, toastAtTop)
+            off.isActive = false
+            on.isActive = true
+        }
+        if overlay.card.isVisible {
+            if video.active {
+                video.active = false
+                video.resetHostCursor()
+            }
+        } else if cardWasVisible {
+            window.makeFirstResponder(video)
+        }
+    }
+
+    private func cardAction(_ a: SessionCardAction) {
+        print("status card: \(a.title)")
+        switch a {
+        case .reconnectNow, .reconnect:
+            reconnect(nil)
+        case .cancel, .backToComputers:
+            let back = onBackToComputers
+            close()
+            back?()
+        }
+    }
+
+    private func startCountdown() {
+        countdownTimer?.invalidate()
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.overlay.tick(now: ProcessInfo.processInfo.systemUptime) { self.applyOverlay() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        countdownTimer = t
+    }
+
+    private func stopCountdown() {
+        countdownTimer?.invalidate()
+        countdownTimer = nil
     }
 
     private func updateTitle() {
@@ -258,12 +340,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         guard !closing else { return }
         retryWork?.cancel()
         retryWork = nil
+        stopCountdown()
         generation += 1
         let gen = generation
         phase = .connecting
         pendingPair = nil
         pairConfirmed = false
         if let cloud {
+            showBusy(SessionCardText.connecting(label))  // until Glide Cloud says more
             connectCloud(cloud, gen: gen)
             return
         }
@@ -301,7 +385,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         candidateIndex = index
         let cand = dialCandidates[index]
         let viaTS = Tailscale.isTailscaleAddress(cand.host) && cand.host.lowercased() != target.host.lowercased()
-        setStatus(viaTS ? "Connecting to \(label) via Tailscale (\(cand.host))…" : "Connecting to \(label)…")
+        showBusy(SessionCardText.connecting(label), detail: viaTS ? "via Tailscale (\(cand.host))" : "")
         guard let port = NWEndpoint.Port(rawValue: cand.port) else { stop(message: "Bad port \(cand.port)"); return }
         let conn = NWConnection(host: NWEndpoint.Host(cand.host), port: port, using: SecureChannel.tcpParameters())
         attach(conn, gen: gen)
@@ -354,7 +438,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         arm(gen, seconds: 150, what: "waiting for the session")
         c.open(queue: net, status: { [weak self] text in
             guard let self, self.generation == gen, self.phase == .connecting else { return }
-            self.setStatus(text)
+            self.showBusy(text)
         }, completion: { [weak self] r in
             guard let self, self.generation == gen, self.phase == .connecting else {
                 if case let .success(conn) = r { conn.cancel() }
@@ -474,7 +558,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             if vc.pairing {
                 phase = .pairing
                 pendingPair = vc
-                setStatus("Pairing with \(label)…")
+                showBusy("Pairing with \(label)…")
             } else {
                 phase = .authenticating
                 sendHello(ch)
@@ -578,7 +662,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 forcePair = false
                 pendingPair = nil
                 phase = .authenticating
-                setStatus("Paired. Starting the stream…")
+                showBusy("Paired. Starting the stream…")
                 arm(gen, seconds: 5, what: "waiting for the host")
                 sendHello(ch)
                 return
@@ -615,12 +699,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 }
             }
             print("connected to '\(name)': \(cfg.width)x\(cfg.height) \(cfg.codec)")
-            setStatus(nil)
+            hasStreamed = true
             video.clearIfUnframed()
             video.resetHostCursor()
             cursorShapes.removeAll()
             cursorBytes = 0
             video.active = true
+            overlay.streamStarted()
+            applyOverlay()
             applyConfig(cfg)
             startPing()
             updateTitle()
@@ -716,7 +802,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         drop()
         let delay = retryAfter ?? backoff.next()
         phase = .idle
-        setStatus("\(message)\nRetrying in \(Int(delay.rounded())) s…")
+        print("\(message); retrying in \(delay) s")
+        let now = ProcessInfo.processInfo.systemUptime
+        overlay.retrying(title: SessionCardText.retrying(label, wasStreaming: hasStreamed), detail: message, until: now + delay, now: now)
+        applyOverlay()
+        startCountdown()
         let w = DispatchWorkItem { [weak self] in
             guard let self, self.phase == .idle else { return }
             self.connect()
@@ -741,17 +831,19 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         }
     }
 
-    /// Closes the current connection without reporting it.
-    private func drop() {
+    /// Closes the current connection without reporting it. `keepLastFrame`: the last frame
+    /// stays on screen, dimmed, behind the status card (not when the window is closing).
+    private func drop(keepLastFrame: Bool = true) {
         generation += 1
         deadlineWork?.cancel()
         deadlineWork = nil
         pingTimer?.invalidate()
         pingTimer = nil
+        stopCountdown()
         dismissPairingAlert()
         if phase == .streaming { channel?.send(ClientMessage.releaseAll.encoded) }
         gate.close()
-        video.endStream()
+        overlay.streamEnded(frameOnScreen: video.endStream(keepLastFrame: keepLastFrame))
         decoder?.invalidate()
         decoder = nil
         channel?.close()
@@ -762,17 +854,21 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         config = nil
         rttText = ""
         video.active = false
+        video.resetHostCursor()
         scroll.reset()
         updateTitle()
     }
 
-    /// Gives up (no reconnect) and shows `message`.
+    /// Gives up (no reconnect) and shows `message` on the card, with Reconnect and Back to
+    /// Computers.
     private func stop(message: String?) {
         drop()
         retryWork?.cancel()
         retryWork = nil
         phase = .stopped
-        setStatus(message.map { "\($0)\n\nUse Connection → Reconnect to try again, or Disconnect to go back to your connections." } ?? "Disconnected.")
+        if let message { print(message) }
+        overlay.stopped(title: SessionCardText.stopped(label, wasStreaming: hasStreamed), detail: message ?? "")
+        applyOverlay()
     }
 
     @objc func reconnect(_ sender: Any?) {
@@ -797,9 +893,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         guard released != keyboardReleased else { return }
         releaseAll()
         keyboardReleased = released
+        overlay.keyboardReleased = released
         updateTitle()
+        // While streaming, the pill says it for as long as it lasts (its tooltip has the details).
+        applyOverlay()
         if released {
-            toast.show("Keyboard released: shortcuts stay on this Mac. Click the session or press \(ShortcutBindings.label(.releaseKeyboard)) to send keys to the PC again.", seconds: 5)
+            if !overlay.showsKeyboardPill {
+                toast.show("Keyboard released: shortcuts stay on this Mac. Click the session or press \(ShortcutBindings.label(.releaseKeyboard)) to send keys to the PC again.", seconds: 5)
+            }
         } else {
             toast.show("Keys go to the PC again.", seconds: 2)
         }
@@ -821,7 +922,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     func close() {
         closing = true
         cloud?.close(byUser: phase == .streaming)
-        drop()
+        drop(keepLastFrame: false)
         retryWork?.cancel()
         phase = .stopped
         window.close()
@@ -855,7 +956,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             ch.send(ClientMessage.pairConfirm(ok).encoded)
             if ok {
                 self.pairConfirmed = true
-                self.setStatus("Waiting for the PC to confirm the code…")
+                self.showBusy("Waiting for the PC to confirm the code…")
             } else {
                 self.stop(message: "Pairing cancelled on this Mac.")
             }
@@ -965,7 +1066,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     fileprivate func windowClosing() {
         closing = true
         cloud?.close(byUser: phase == .streaming)
-        drop()
+        drop(keepLastFrame: false)
         retryWork?.cancel()
         retryWork = nil
         phase = .stopped

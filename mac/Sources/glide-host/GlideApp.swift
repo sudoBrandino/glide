@@ -248,6 +248,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             self.updatePresence()
         }
         s.sessionMenu = { [weak self] in self?.makeSessionMenu() }
+        s.onBackToComputers = { [weak self] in self?.showList() }
         sessions.add(s, key: key)
         windowOpened()
         s.start()
