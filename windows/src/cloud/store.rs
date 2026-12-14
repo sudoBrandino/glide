@@ -227,6 +227,30 @@ struct Txn<'a> {
     _process: std::sync::MutexGuard<'a, ()>,
 }
 
+/// Held while enrolling (`Store::enroll_lock`); dropping it releases the OS lock.
+pub struct EnrollLock {
+    _file: std::fs::File,
+}
+
+/// Opens (creating it 0600, and its directory) and exclusively locks a lock companion file
+/// (`LockFileEx` on Windows, `flock` elsewhere): blocks until no other handle holds it. The file is
+/// never deleted.
+fn lock_file(path: &Path) -> Result<std::fs::File, String> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    file.lock().map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    Ok(file)
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub path: PathBuf,
@@ -245,23 +269,28 @@ impl Store {
         PathBuf::from(p)
     }
 
+    /// The companion file whose OS lock serializes first-time enrollments between processes
+    /// (`Store::enroll_lock`).
+    pub fn enroll_lock_path(&self) -> PathBuf {
+        let mut p = self.path.clone().into_os_string();
+        p.push(".enroll.lock");
+        PathBuf::from(p)
+    }
+
     /// Starts a transaction (`Txn`): blocks until no other thread or process holds one.
     fn lock(&self) -> Result<Txn<'static>, String> {
         let process = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let lock_path = self.lock_path();
-        if let Some(d) = lock_path.parent() {
-            std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
-        }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(&lock_path).map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
-        file.lock().map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+        let file = lock_file(&self.lock_path())?;
         Ok(Txn { _file: file, _process: process })
+    }
+
+    /// Serializes enrollment (challenge, `/v1/enroll`, save) across threads and processes, so two
+    /// session processes enrolling at once don't both call the cloud and the slower one save its
+    /// device token over the newer one. Held across the network call, so it is its own file, never
+    /// the transaction's `.lock`: take it before any transaction (`.enroll.lock`, then `.lock`),
+    /// never inside one. Released when the returned guard is dropped.
+    pub fn enroll_lock(&self) -> Result<EnrollLock, String> {
+        lock_file(&self.enroll_lock_path()).map(|f| EnrollLock { _file: f })
     }
 
     /// Ok(None) = not enrolled. Err = the file exists but can't be read (kept, not replaced).

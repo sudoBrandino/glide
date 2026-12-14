@@ -54,7 +54,9 @@ if ! mb="$(git merge-base "$base" HEAD)"; then
   exit 2
 fi
 
-numstat="$(git diff --numstat --no-renames "$mb" HEAD)"
+# core.quotePath=false: non-ASCII paths verbatim, not octal-quoted in "...", so the map lists
+# them and the sensitive-path rules match them.
+numstat="$(git -c core.quotePath=false diff --numstat --no-renames "$mb" HEAD)"
 commits="$(git log --no-decorate --format='%h%x09%p%x09%s' "$mb..HEAD")"
 short_base="$(git rev-parse --short "$mb")"
 

@@ -95,31 +95,30 @@ impl std::fmt::Display for EnrollError {
 
 /// The stored enrollment if it is for `managed.cloud_url`; otherwise enrolls (replacing one for
 /// another cloud) and stores the result.
+///
+/// Enrolling holds `Store::enroll_lock` from the second look at the file through the save, so
+/// session processes starting together enroll once: the others wait, then find the new
+/// enrollment. A usable enrollment is returned without that lock.
 pub fn ensure(managed: &ManagedConfig, store: &Store, client: &CloudClient, facts: &DeviceFacts) -> Result<Enrollment, EnrollError> {
     // Revoked at this CloudURL: never enroll again until the CloudURL changes (§6.7).
     let usable = |e: Enrollment| if e.revoked { Err(EnrollError::Revoked) } else { Ok(e) };
-    let stale = match store.load_checked() {
-        Ok(Some(e)) if e.usable_cache_for(&managed.cloud_url) => return usable(e),
-        Ok(Some(e)) => {
-            if e.cloud_url == managed.cloud_url {
-                crate::host::log("cloud: stored enrollment has no usable device token; enrolling again");
-            } else {
-                crate::host::log(&format!("cloud: stored enrollment is for {} (now {}); enrolling again", e.cloud_url, managed.cloud_url));
-            }
+    if let Stored::Usable(e) = stored(managed, store)? {
+        return usable(*e);
+    }
+    // Lock order: `.enroll.lock` first, then the store's transactions (`wipe_unless_usable`,
+    // `save`, `mark_revoked`) take `.lock` inside it. Never the other way round.
+    let _enrolling = store.enroll_lock().map_err(EnrollError::Storage)?;
+    // Another process may have enrolled (or been told this device is revoked) while this one
+    // waited for the lock: use that, without asking the cloud again.
+    let stale = match stored(managed, store)? {
+        Stored::Usable(e) => return usable(*e),
+        Stored::Stale(why) => {
+            crate::host::log(&format!("cloud: {why}; enrolling again"));
             true
         }
-        Ok(None) => false,
-        // Locked by a scanner, a sharing violation: try again later; nothing is replaced.
-        Err(LoadError::Unreadable(e)) => return Err(EnrollError::Storage(e)),
-        // Will never decode (DPAPI key changed, damaged JSON): enroll again. The same key gets
-        // the same device and a fresh token, or `409 device_revoked` if it was revoked.
-        Err(LoadError::Damaged(e)) => {
-            crate::host::log(&format!("cloud: {e}; enrolling again"));
-            true
-        }
+        Stored::Missing => false,
     };
-    // Deleted only if still stale inside the transaction: another session process may have
-    // enrolled meanwhile.
+    // Deleted only if still stale inside the transaction.
     if stale {
         if let Some(e) = store.wipe_unless_usable(&managed.cloud_url).map_err(EnrollError::Storage)? {
             return usable(e);
@@ -162,6 +161,35 @@ pub fn ensure(managed: &ManagedConfig, store: &Store, client: &CloudClient, fact
     }
     store.save(&e).map_err(EnrollError::Storage)?;
     Ok(e)
+}
+
+/// What the enrollment file holds for this CloudURL.
+enum Stored {
+    /// A usable enrollment or a revocation record for it (`Enrollment::usable_cache_for`).
+    Usable(Box<Enrollment>),
+    /// Something to replace (why, for the log): another CloudURL's record, one without a usable
+    /// device token, or a file that will never decode (DPAPI key changed, damaged JSON: the same
+    /// key gets the same device and a fresh token, or `409 device_revoked` if it was revoked).
+    Stale(String),
+    Missing,
+}
+
+fn stored(managed: &ManagedConfig, store: &Store) -> Result<Stored, EnrollError> {
+    match store.load_checked() {
+        Ok(Some(e)) if e.usable_cache_for(&managed.cloud_url) => Ok(Stored::Usable(Box::new(e))),
+        Ok(Some(e)) => {
+            let e = Zeroizing::new(e);
+            Ok(Stored::Stale(if e.cloud_url == managed.cloud_url {
+                "stored enrollment has no usable device token".into()
+            } else {
+                format!("stored enrollment is for {} (now {})", e.cloud_url, managed.cloud_url)
+            }))
+        }
+        Ok(None) => Ok(Stored::Missing),
+        // Locked by a scanner, a sharing violation: try again later; nothing is replaced.
+        Err(LoadError::Unreadable(e)) => Err(EnrollError::Storage(e)),
+        Err(LoadError::Damaged(e)) => Ok(Stored::Stale(e)),
+    }
 }
 
 /// Challenge, prove, enroll. A proof the cloud refuses (`401 invalid_proof`: it expired, or a
@@ -531,6 +559,115 @@ mod tests {
         assert_eq!(http.count("POST /v1/enroll"), 1, "not retried with another challenge");
         assert_eq!(store.load(), Ok(None));
         assert!(store.revoked_for(&m.cloud_url).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const OK_OTHER: &str = r#"{"device_id":"dev_2","device_token":"gd_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","org":{"id":"org_1","slug":"acme","name":"Acme"}}"#;
+
+    /// Waits (bounded) until `cond` holds.
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Two callers enrolling for the first time at once (two session processes): the second
+    /// waits for the first's enrollment instead of calling `/v1/enroll` again and saving an older
+    /// device token over it. And the enrollment lock never deadlocks with the store's own.
+    #[test]
+    fn concurrent_first_enrollments_enroll_once() {
+        let (http, client, store, m, f, dir) = setup(Some("enr_x"));
+        http.on("POST /v1/enroll", 201, OK);
+        http.on("POST /v1/enroll", 201, OK_OTHER);
+        let gate = http.hold("POST /v1/enroll");
+        let spawn = || {
+            let (m, store, client, f) = (m.clone(), store.clone(), client.clone(), f.clone());
+            std::thread::spawn(move || ensure(&m, &store, &client, &f))
+        };
+        let first = spawn();
+        // The first is inside the network call, holding the enrollment lock.
+        wait_until("the first /v1/enroll", || http.count("POST /v1/enroll") == 1);
+        let second = spawn();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(http.count("POST /v1/enroll/challenge"), 1, "the second waits for the lock, not the cloud");
+        gate.release();
+        let (a, b) = (first.join().unwrap().unwrap(), second.join().unwrap().unwrap());
+        assert_eq!(http.count("POST /v1/enroll"), 1, "enrolled exactly once");
+        assert_eq!((a.device_id.as_str(), a.device_token.as_str()), ("dev_1", "gd_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        assert_eq!((b.device_id.as_str(), b.device_token.as_str()), (a.device_id.as_str(), a.device_token.as_str()));
+        assert_eq!(store.load().unwrap().unwrap().device_token, a.device_token);
+
+        // Revoked while the other waits: `mark_revoked` (the store's `.lock`) runs under the
+        // enrollment lock without deadlock, and the waiter returns Revoked without asking again.
+        store.wipe().unwrap();
+        reset(&http);
+        http.on("POST /v1/enroll", 409, r#"{"error":{"code":"device_revoked","message":"revoked"}}"#);
+        let gate = http.hold("POST /v1/enroll");
+        let before = http.count("POST /v1/enroll");
+        let first = spawn();
+        wait_until("the first /v1/enroll", || http.count("POST /v1/enroll") == before + 1);
+        let second = spawn();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        gate.release();
+        assert_eq!(first.join().unwrap(), Err(EnrollError::Revoked));
+        assert_eq!(second.join().unwrap(), Err(EnrollError::Revoked));
+        assert_eq!(http.count("POST /v1/enroll"), before + 1);
+        assert!(store.revoked_for(&m.cloud_url).is_some());
+
+        // Many at once, nothing held: still one enrollment, one token everywhere.
+        store.wipe().unwrap();
+        reset(&http);
+        http.on("POST /v1/enroll", 201, OK);
+        http.on("POST /v1/enroll", 201, OK_OTHER);
+        let before = http.count("POST /v1/enroll");
+        let all: Vec<_> = (0..8).map(|_| spawn()).collect();
+        let tokens: Vec<_> = all.into_iter().map(|t| t.join().unwrap().unwrap().device_token).collect();
+        assert_eq!(http.count("POST /v1/enroll"), before + 1);
+        assert!(tokens.iter().all(|t| *t == tokens[0]), "one device token for every caller");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same race between two processes (this test runs itself as the second one, as
+    /// `store::tests::interprocess_updates_of_different_fields_all_stick` does): the child,
+    /// started while the parent is enrolling, ends up with the parent's device token and never
+    /// calls `/v1/enroll` itself (it would get another token).
+    #[test]
+    fn interprocess_first_enrollments_enroll_once() {
+        if let Some(dir) = std::env::var_os("GLIDE_ENROLL_LOCK_CHILD") {
+            let (http, client, _, m, f, own) = setup(Some("enr_x"));
+            let _ = std::fs::remove_dir_all(own);
+            let store = Store::new(std::path::Path::new(&dir), Kind::Host.file(), Arc::new(Plain));
+            http.on("POST /v1/enroll", 201, OK_OTHER);
+            let e = ensure(&m, &store, &client, &f).unwrap();
+            let out = format!("{} {} {}", http.count("POST /v1/enroll"), e.device_id, e.device_token);
+            std::fs::write(std::path::Path::new(&dir).join("child.out"), out).unwrap();
+            return;
+        }
+        let (http, client, store, m, f, dir) = setup(Some("enr_x"));
+        http.on("POST /v1/enroll", 201, OK);
+        let gate = http.hold("POST /v1/enroll");
+        let first = {
+            let (m, store, client, f) = (m.clone(), store.clone(), client.clone(), f.clone());
+            std::thread::spawn(move || ensure(&m, &store, &client, &f))
+        };
+        wait_until("the parent's /v1/enroll", || http.count("POST /v1/enroll") == 1);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cloud::enroll::tests::interprocess_first_enrollments_enroll_once", "--test-threads=1", "--quiet"])
+            .env("GLIDE_ENROLL_LOCK_CHILD", &dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Long enough for the child to start and block on the enrollment lock (if it is slower,
+        // it finds the enrollment on its first look: the same outcome).
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        gate.release();
+        let a = first.join().unwrap().unwrap();
+        assert!(child.wait().unwrap().success(), "the second process failed");
+        let out = std::fs::read_to_string(dir.join("child.out")).unwrap();
+        assert_eq!(out, format!("0 {} {}", a.device_id, a.device_token), "the child reused the parent's enrollment");
+        assert_eq!(store.load().unwrap().unwrap().device_token, a.device_token);
         let _ = std::fs::remove_dir_all(dir);
     }
 
