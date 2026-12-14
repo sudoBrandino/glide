@@ -61,6 +61,17 @@ final class VideoView: NSView {
     /// Caps re-showing `lastFrame` after layer failures (a frame that itself fails would loop).
     /// Guarded by `formatLock`.
     private var restorePolicy = LayerRestorePolicy()
+    /// The last frame of an ended stream is kept on screen under `scrim` (reconnecting). Written
+    /// on the main thread with `formatLock` held; `show` reads it under the lock.
+    private var dimmed = false
+    /// Darkens a kept frame behind the session's status card (a sublayer: drawn over the video).
+    private let scrim: CALayer = {
+        let l = CALayer()
+        l.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
+        l.opacity = 0
+        l.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        return l
+    }()
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -72,6 +83,8 @@ final class VideoView: NSView {
         super.init(frame: frame)
         wantsLayer = true
         layerContentsRedrawPolicy = .never
+        scrim.frame = sampleLayer.bounds
+        sampleLayer.addSublayer(scrim)
         NotificationCenter.default.addObserver(self, selector: #selector(layerFailed), name: .AVSampleBufferDisplayLayerFailedToDecode, object: sampleLayer)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
     }
@@ -116,9 +129,15 @@ final class VideoView: NSView {
         lastFrame = pb
         restorePolicy.frameShown()
         enqueue(pb)
+        if dimmed {
+            // A new stream's frame replaces the kept one: lift the scrim (the session normally
+            // has already, when the stream started).
+            DispatchQueue.main.async { [weak self] in self?.setDimmed(false) }
+        }
     }
 
-    private func enqueue(_ pb: CVPixelBuffer) {
+    /// `isNew`: a frame of this stream (not the kept frame of an earlier one shown again).
+    private func enqueue(_ pb: CVPixelBuffer, isNew: Bool = true) {
         if sampleLayer.status == .failed { sampleLayer.flush() }
         guard sampleLayer.isReadyForMoreMediaData, let fd = formatDescription(for: pb) else { return }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
@@ -132,7 +151,7 @@ final class VideoView: NSView {
             CFDictionarySetValue(dict, Unmanaged.passUnretained(key).toOpaque(), Unmanaged.passUnretained(yes).toOpaque())
         }
         sampleLayer.enqueue(sb)
-        streamHasFrame = true
+        if isNew { streamHasFrame = true }
     }
 
     @objc private func layerFailed() {
@@ -152,23 +171,52 @@ final class VideoView: NSView {
         formatLock.withLock {
             guard let frame = lastFrame else { return }
             sampleLayer.flush()
-            enqueue(frame)
+            // Re-showing a kept frame (after sleep, say) doesn't make it the new stream's frame 1.
+            enqueue(frame, isNew: false)
         }
     }
 
-    func endStream() {
-        formatLock.withLock {
-            lastFrame = nil
+    /// The stream ended. `keepLastFrame`: leave its last frame on screen, dimmed, while the session
+    /// reconnects (rather than going flat black); else clear the picture. Returns true if a frame
+    /// was kept. Main thread.
+    @discardableResult
+    func endStream(keepLastFrame: Bool) -> Bool {
+        let kept = formatLock.withLock { () -> Bool in
             streamHasFrame = false
-            sampleLayer.flushAndRemoveImage()
+            guard keepLastFrame, lastFrame != nil else {
+                lastFrame = nil
+                sampleLayer.flushAndRemoveImage()
+                return false
+            }
+            return true
         }
+        setDimmed(kept)
+        return kept
     }
 
-    /// Drops a stale picture on `ServerHello` only if the new stream hasn't already displayed frame 1.
+    /// Dims (or un-dims) the picture behind the status card. Main thread.
+    func setDimmed(_ on: Bool) {
+        let changed = formatLock.withLock { () -> Bool in
+            defer { dimmed = on }
+            return dimmed != on
+        }
+        guard changed else { return }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(on ? 0.25 : 0.15)
+        scrim.opacity = on ? 1 : 0
+        CATransaction.commit()
+    }
+
+    /// Drops a stale picture on `ServerHello` only if the new stream hasn't already displayed
+    /// frame 1 (this also drops a frame kept from the previous stream). Main thread.
     func clearIfUnframed() {
-        formatLock.lock()
-        defer { formatLock.unlock() }
-        if !streamHasFrame { sampleLayer.flushAndRemoveImage() }
+        formatLock.withLock {
+            if !streamHasFrame {
+                lastFrame = nil
+                sampleLayer.flushAndRemoveImage()
+            }
+        }
+        setDimmed(false)
     }
 
     /// The rectangle the video occupies (view points).
@@ -257,6 +305,10 @@ final class VideoView: NSView {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        scrim.frame = sampleLayer.bounds
+        CATransaction.commit()
         updateCursorImage()
     }
 

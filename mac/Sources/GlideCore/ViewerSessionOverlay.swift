@@ -1,0 +1,199 @@
+import Foundation
+
+// What a Mac viewer session window shows over the video: the status card (connecting, waiting to
+// retry, stopped), whether the last frame of an earlier stream stays on screen (dimmed) behind
+// it, and the "keyboard released" pill. Pure state, no AppKit: the viewer
+// (Sources/glide-host/Viewer/SessionOverlay.swift) draws it.
+
+/// A button on the status card.
+public enum SessionCardAction: String, CaseIterable, Equatable, Sendable {
+    /// While connecting: give up and go back to the computer list.
+    case cancel
+    /// While waiting to retry: retry at once instead of waiting for the countdown.
+    case reconnectNow
+    /// After the session stopped: try again.
+    case reconnect
+    /// While waiting to retry or after the session stopped: close the session window.
+    case backToComputers
+
+    public var title: String {
+        switch self {
+        case .cancel: return "Cancel"
+        case .reconnectNow: return "Reconnect Now"
+        case .reconnect: return "Reconnect"
+        case .backToComputers: return "Back to Computers"
+        }
+    }
+
+    /// The default button (Return, drawn in the accent color).
+    public var isPrimary: Bool { self == .reconnectNow || self == .reconnect }
+
+    /// Return for the default button, Escape for the way out.
+    public var keyEquivalent: String {
+        switch self {
+        case .reconnectNow, .reconnect: return "\r"
+        case .cancel, .backToComputers: return "\u{1b}"
+        }
+    }
+}
+
+/// The status card over the session's video.
+public enum SessionCard: Equatable, Sendable {
+    /// Streaming: no card.
+    case hidden
+    /// Connecting, handshaking, authenticating, waiting for pairing or a cloud approval.
+    case busy(title: String, detail: String, showCancel: Bool)
+    /// Waiting `secondsRemaining` before the next automatic attempt.
+    case retrying(title: String, detail: String, secondsRemaining: Int)
+    /// Given up (a final failure, or disconnected): the user decides what's next.
+    case stopped(title: String, detail: String)
+
+    public var isVisible: Bool { self != .hidden }
+
+    /// A spinner while something is in progress.
+    public var showsSpinner: Bool {
+        if case .busy = self { return true }
+        return false
+    }
+
+    public var title: String {
+        switch self {
+        case .hidden: return ""
+        case let .busy(t, _, _), let .retrying(t, _, _), let .stopped(t, _): return t
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .hidden: return ""
+        case let .busy(_, d, _), let .retrying(_, d, _), let .stopped(_, d): return d
+        }
+    }
+
+    /// The live countdown line while waiting to retry, else nil.
+    public var countdownText: String? {
+        guard case let .retrying(_, _, s) = self else { return nil }
+        return SessionCard.countdownText(seconds: s)
+    }
+
+    /// The card's buttons, primary first.
+    public var actions: [SessionCardAction] {
+        switch self {
+        case .hidden: return []
+        case let .busy(_, _, cancel): return cancel ? [.cancel] : []
+        case .retrying: return [.reconnectNow, .backToComputers]
+        case .stopped: return [.reconnect, .backToComputers]
+        }
+    }
+
+    /// "Retrying in 5 seconds…", "Retrying in 1 second…", "Retrying now…".
+    public static func countdownText(seconds: Int) -> String {
+        switch seconds {
+        case ...0: return "Retrying now…"
+        case 1: return "Retrying in 1 second…"
+        default: return "Retrying in \(seconds) seconds…"
+        }
+    }
+
+    /// Whole seconds left until `deadline` (rounded up, so "1" shows until the retry fires),
+    /// never negative; a non-finite or absurd value is clamped (0, or a day).
+    public static func secondsRemaining(until deadline: TimeInterval, now: TimeInterval) -> Int {
+        let left = deadline - now
+        guard left.isFinite, left > 0 else { return 0 }
+        return Int(Swift.min(left.rounded(.up), 86_400))
+    }
+}
+
+/// The overlay's whole state for one session window. Main thread only (a value type: the viewer
+/// keeps one and re-renders after each change).
+public struct ViewerSessionOverlay: Equatable, Sendable {
+    public private(set) var card: SessionCard = .hidden
+    /// The session is streaming (ServerHello seen, the connection not dropped since).
+    public private(set) var streaming = false
+    /// A frame from an earlier stream is still on screen (it stays, dimmed, behind the card while
+    /// reconnecting, instead of the window going flat black).
+    public private(set) var lastFrameKept = false
+    /// ⌃⌥⇧K: keys stay on this Mac.
+    public var keyboardReleased = false
+    /// When the pending automatic retry fires (system uptime); meaningful while `.retrying`.
+    public private(set) var retryDeadline: TimeInterval = 0
+
+    public init() {}
+
+    /// A new session (or one explicitly started over): nothing from an earlier stream stays.
+    public mutating func freshStart() {
+        card = .hidden
+        streaming = false
+        lastFrameKept = false
+        retryDeadline = 0
+    }
+
+    /// The stream started: no card, and new frames replace any kept one.
+    public mutating func streamStarted() {
+        card = .hidden
+        streaming = true
+        lastFrameKept = false
+        retryDeadline = 0
+    }
+
+    /// The connection was dropped. `frameOnScreen`: the video view kept a frame (dimmed).
+    public mutating func streamEnded(frameOnScreen: Bool) {
+        streaming = false
+        lastFrameKept = frameOnScreen
+    }
+
+    /// Connecting (or handshaking, pairing, authenticating, waiting for an approval).
+    public mutating func busy(title: String, detail: String = "", showCancel: Bool = true) {
+        streaming = false
+        retryDeadline = 0
+        card = .busy(title: title, detail: detail, showCancel: showCancel)
+    }
+
+    /// Waiting to retry until `deadline` (system uptime).
+    public mutating func retrying(title: String, detail: String, until deadline: TimeInterval, now: TimeInterval) {
+        streaming = false
+        retryDeadline = deadline
+        card = .retrying(title: title, detail: detail,
+                         secondsRemaining: SessionCard.secondsRemaining(until: deadline, now: now))
+    }
+
+    /// One countdown tick: true if the card's text changed (redraw it).
+    @discardableResult
+    public mutating func tick(now: TimeInterval) -> Bool {
+        guard case let .retrying(t, d, s) = card else { return false }
+        let left = SessionCard.secondsRemaining(until: retryDeadline, now: now)
+        guard left != s else { return false }
+        card = .retrying(title: t, detail: d, secondsRemaining: left)
+        return true
+    }
+
+    /// Given up. Without a kept frame the window is plain black behind the card.
+    public mutating func stopped(title: String, detail: String) {
+        streaming = false
+        retryDeadline = 0
+        card = .stopped(title: title, detail: detail)
+    }
+
+    /// Dim the kept frame: only behind a card, and only if there is one.
+    public var dimsLastFrame: Bool { lastFrameKept && card.isVisible }
+
+    /// The "keyboard released" pill: only while streaming (the card covers everything else).
+    public var showsKeyboardPill: Bool { keyboardReleased && streaming && !card.isVisible }
+
+    public static let keyboardPillText = "Keyboard released — Click to resume"
+}
+
+/// The card's titles (the detail line carries the specific reason).
+public enum SessionCardText {
+    public static func connecting(_ label: String) -> String { "Connecting to \(label)…" }
+
+    /// Waiting to retry: after a stream was lost, or before one ever started.
+    public static func retrying(_ label: String, wasStreaming: Bool) -> String {
+        wasStreaming ? "Reconnecting to \(label)" : "Can't connect to \(label)"
+    }
+
+    /// Given up: after a stream, or before one ever started.
+    public static func stopped(_ label: String, wasStreaming: Bool) -> String {
+        wasStreaming ? "Disconnected from \(label)" : "Couldn't connect to \(label)"
+    }
+}
