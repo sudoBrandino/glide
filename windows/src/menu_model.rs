@@ -62,10 +62,14 @@ pub enum Cmd {
     ResolutionWindow,
     Resolution2560,
     Resolution1920,
+    /// Display submenu: stream the next Mac display to the right (= Ctrl+Alt+Shift+→).
+    NextDisplay,
+    /// Display submenu: stream the previous Mac display to the left (= Ctrl+Alt+Shift+←).
+    PrevDisplay,
 }
 
 // New commands go at the end: ids are positions in this list.
-const ALL: [Cmd; 41] = [
+const ALL: [Cmd; 43] = [
     Cmd::ModeFast,
     Cmd::ModeHybrid,
     Cmd::ModeSharp,
@@ -107,6 +111,8 @@ const ALL: [Cmd; 41] = [
     Cmd::ResolutionWindow,
     Cmd::Resolution2560,
     Cmd::Resolution1920,
+    Cmd::NextDisplay,
+    Cmd::PrevDisplay,
 ];
 
 /// Menu ids: 0x2000 + 16·index. Low nibble zero and below 0xF000, so the same ids work as
@@ -306,20 +312,27 @@ fn stream_resolution_items(s: &MenuState) -> Vec<Item> {
     ]
 }
 
-/// "Show Mac display" submenu: automatic + one radio item per Mac display (§3.5).
+/// "Display" submenu, which Mac display to show: automatic + one radio item per Mac display
+/// (§3.5), then next / previous (the Ctrl+Alt+Shift+→ / ← hotkeys) when there is more than one.
 fn display_picker_items(s: &MenuState) -> Vec<Item> {
     let Some(st) = s.displays.as_ref().filter(|_| s.connected) else {
         return vec![Item::Info(if s.connected { "Not supported by this host".into() } else { "Not connected".into() })];
     };
     let mut v = vec![Item::Info(format!("Showing: {}", st.name(st.streamed))), Item::Separator];
-    v.push(radio(Cmd::ShowDefaultDisplay, "&Automatic (the Mac's main display)", st.selected == 0, true));
+    v.push(radio(Cmd::ShowDefaultDisplay, "&Automatic (Mac's main display)", st.selected == 0, true));
     for (i, d) in st.displays.iter().enumerate().take(255) {
         let accel = if i < 9 { format!("&{}  ", i + 1) } else { String::new() };
         v.push(radio(Cmd::ShowDisplay(i as u8), &format!("{accel}{}", crate::displays::label(d).replace('&', "&&")), st.selected != 0 && st.streamed == d.id, true));
     }
+    let several = st.displays.len() >= 2;
     v.push(Item::Separator);
-    v.push(Item::Info("Next / previous: Ctrl+Alt+Shift+→ / ←".into()));
+    v.push(cmd(Cmd::NextDisplay, "&Next display\tCtrl+Alt+Shift+→", false, several));
+    v.push(cmd(Cmd::PrevDisplay, "&Previous display\tCtrl+Alt+Shift+←", false, several));
     v
+}
+
+fn display_picker(s: &MenuState) -> Item {
+    Item::Sub { label: "&Display".into(), enabled: true, items: display_picker_items(s) }
 }
 
 fn input_items(s: &MenuState) -> Vec<Item> {
@@ -341,11 +354,11 @@ pub fn build(s: &MenuState) -> Vec<Item> {
     })];
     display.push(Item::Separator);
     for (c, label) in [
-        (Cmd::DisplayAutomatic, "&Automatic"),
-        (Cmd::DisplayCrisp, "&Crisp (1:1 pixels)"),
-        (Cmd::DisplayRetina, "&Retina (HiDPI, 1:1 backing)"),
-        (Cmd::DisplaySmooth, "&Smooth (HiDPI, more space)"),
-        (Cmd::DisplayManual, "&Don't change"),
+        (Cmd::DisplayAutomatic, "&Automatic (keep Mac's resolution)"),
+        (Cmd::DisplayCrisp, "&Crisp (switch Mac to 1:1 pixels)"),
+        (Cmd::DisplayRetina, "&Retina (switch Mac to HiDPI 1:1)"),
+        (Cmd::DisplaySmooth, "&Smooth (switch Mac to HiDPI, more space)"),
+        (Cmd::DisplayManual, "&Don't change Mac's resolution"),
     ] {
         display.push(radio(c, label, dp.is_some() && dp == c.display_pref(), live && d.is_some()));
     }
@@ -360,10 +373,10 @@ pub fn build(s: &MenuState) -> Vec<Item> {
     let mut v = vec![
         Item::Info(if live { format!("Connected to {}", s.host_name) } else if s.paused { "Disconnected".into() } else { "Not connected".into() }),
         Item::Separator,
+        display_picker(s),
         Item::Sub { label: "Stream &mode".into(), enabled: true, items: stream_mode_items(s) },
         Item::Sub { label: "&Stream resolution".into(), enabled: true, items: stream_resolution_items(s) },
-        Item::Sub { label: "Mac &display".into(), enabled: true, items: display },
-        Item::Sub { label: "Show Mac displa&y".into(), enabled: true, items: display_picker_items(s) },
+        Item::Sub { label: "Mac displa&y mode".into(), enabled: true, items: display },
         Item::Sub { label: "Send to &Mac".into(), enabled: live, items: send },
         Item::Separator,
         cmd(Cmd::ToggleMute, "M&ute audio\tCtrl+Alt+Shift+A", s.audio_muted == Some(true), s.audio_muted.is_some()),
@@ -404,6 +417,7 @@ pub fn system_items(s: &MenuState) -> Vec<Item> {
     vec![
         Item::Separator,
         cmd(Cmd::OpenMenu, "&Glide menu…\tCtrl+Alt+Shift+Space", false, true),
+        display_picker(s),
         Item::Sub { label: "Stream &mode".into(), enabled: true, items: stream_mode_items(s) },
         Item::Sub { label: "&Stream resolution".into(), enabled: true, items: stream_resolution_items(s) },
         cmd(Cmd::ToggleMute, "M&ute audio\tCtrl+Alt+Shift+A", s.audio_muted == Some(true), s.audio_muted.is_some()),
@@ -524,7 +538,9 @@ mod tests {
         assert!(find(&m, Cmd::Disconnect).is_some() && find(&m, Cmd::Connect).is_none());
         let text = to_text(&m);
         assert!(text.contains("— Now: 1920×1080 Retina"), "{text}");
-        assert!(text.contains("(•) Retina (HiDPI, 1:1 backing)"), "{text}");
+        assert!(text.contains("(•) Retina (switch Mac to HiDPI 1:1)"), "{text}");
+        assert!(text.contains("( ) Automatic (keep Mac's resolution)"), "{text}");
+        assert!(text.contains("( ) Don't change Mac's resolution"), "{text}");
         assert!(text.contains("Mute audio    Ctrl+Alt+Shift+A"), "{text}");
     }
 
@@ -553,7 +569,23 @@ mod tests {
         let text = to_text(&m);
         assert!(text.contains("— Showing: Built-in"), "{text}");
         assert!(text.contains("( ) 2  DELL — 1920×1080 @ 60 Hz"), "{text}");
-        assert!(text.contains("Ctrl+Alt+Shift+→ / ←"), "{text}");
+        assert!(text.contains("Next display    Ctrl+Alt+Shift+→\n"), "{text}");
+        assert!(text.contains("Previous display    Ctrl+Alt+Shift+←\n"), "{text}");
+        // two displays: next / previous are live, in both the Glide menu and the system menu
+        for m in [&m, &system_items(&base)] {
+            assert_eq!(state(m, Cmd::NextDisplay), (false, true));
+            assert_eq!(state(m, Cmd::PrevDisplay), (false, true));
+            assert_eq!(state(m, Cmd::ShowDisplay(1)), (false, true));
+        }
+        // one display: nothing to cycle to
+        let mut one = st.clone();
+        one.apply_list(7, 0, vec![d(7, "Built-in", 1 | 2 | 8)]);
+        let single = MenuState { displays: Some(one), ..base.clone() };
+        for m in [build(&single), system_items(&single)] {
+            assert_eq!(state(&m, Cmd::NextDisplay), (false, false));
+            assert_eq!(state(&m, Cmd::PrevDisplay), (false, false));
+            assert_eq!(state(&m, Cmd::ShowDefaultDisplay), (true, true));
+        }
         st.apply_list(9, 9, st.displays.clone());
         let m = build(&MenuState { displays: Some(st), ..base.clone() });
         assert_eq!(state(&m, Cmd::ShowDisplay(1)), (true, true));
@@ -571,6 +603,42 @@ mod tests {
             assert_eq!(Cmd::from_name(&Cmd::ShowDisplay(i).name()), Some(Cmd::ShowDisplay(i)));
         }
         assert_eq!(Cmd::from_id(0xE001), None);
+    }
+
+    fn sub_labels(items: &[Item]) -> Vec<String> {
+        items.iter().filter_map(|it| if let Item::Sub { label, .. } = it { Some(label.clone()) } else { None }).collect()
+    }
+
+    #[test]
+    fn display_submenus_are_named_apart() {
+        let s = MenuState { connected: true, host_name: "mac".into(), ..Default::default() };
+        // the picker comes first, right under "Connected to …"; the mode switcher says what it does
+        let m = build(&s);
+        assert!(matches!(&m[2], Item::Sub { label, .. } if label == "&Display"), "{m:?}");
+        assert_eq!(sub_labels(&m), ["&Display", "Stream &mode", "&Stream resolution", "Mac displa&y mode", "Send to &Mac", "&Input"]);
+        let sys = system_items(&s);
+        assert_eq!(sub_labels(&sys), ["&Display", "Stream &mode", "&Stream resolution"]);
+        let text = to_text(&m);
+        assert!(text.contains("\nDisplay ▸\n"), "{text}");
+        assert!(text.contains("\nMac display mode ▸\n"), "{text}");
+        assert!(!text.contains("Show Mac display"), "{text}");
+        // no display list (old host): the picker explains instead of offering next / previous
+        assert!(find(&m, Cmd::NextDisplay).is_none() && find(&sys, Cmd::PrevDisplay).is_none());
+    }
+
+    #[test]
+    fn next_prev_display_ids_are_appended() {
+        // Appended after Resolution1920, so the ids of older commands keep their values.
+        assert_eq!(Cmd::Resolution1920.id(), ID_BASE + 16 * 40);
+        assert_eq!(Cmd::NextDisplay.id(), ID_BASE + 16 * 41);
+        assert_eq!(Cmd::PrevDisplay.id(), ID_BASE + 16 * 42);
+        for c in [Cmd::NextDisplay, Cmd::PrevDisplay] {
+            assert_eq!(Cmd::from_id(c.id()), Some(c));
+            assert_eq!(Cmd::from_name(&c.name()), Some(c));
+            assert!(c.id() < DISPLAY_ID_BASE, "clear of the ShowDisplay range");
+        }
+        assert_eq!(Cmd::from_name("nextdisplay"), Some(Cmd::NextDisplay));
+        assert_eq!(Cmd::from_name("prevdisplay"), Some(Cmd::PrevDisplay));
     }
 
     #[test]
