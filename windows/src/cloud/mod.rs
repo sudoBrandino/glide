@@ -38,7 +38,7 @@ pub mod viewer;
 #[cfg(windows)]
 pub mod winhttp;
 
-pub use api::{Direction, Permissions, Settings};
+pub use api::{Direction, Permissions, SecurityKeyGrant, Settings};
 
 /// Pin-store target of a managed session (`relay:<session_id>`, §6.3). Never saved.
 pub fn relay_target(session_id: &str) -> String {

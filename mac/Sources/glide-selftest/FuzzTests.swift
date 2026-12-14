@@ -145,6 +145,9 @@ func fuzzTests(vectorsDir docs: URL) {
     if let dv = loadJSON(docs.appendingPathComponent("display-vectors.json").path) {
         for m in dv["messages"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
     } else { check(false, "fuzz: load display-vectors.json") }
+    if let sv = loadJSON(docs.appendingPathComponent("sk-vectors.json").path) {
+        for m in sv["messages"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
+    } else { check(false, "fuzz: load sk-vectors.json") }
     // Reference encodings from PROTOCOL.md §3–5, plus one of every message type both sides send.
     let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13]) + Data("IHDR".utf8) + Data([0, 0, 0, 4, 0, 0, 0, 3, 8, 6, 0, 0, 0, 0, 0, 0, 0])
     let host: [HostMessage] = [
@@ -203,6 +206,10 @@ func fuzzTests(vectorsDir docs: URL) {
             if case let .clipboard(cd) = h, let p = cd.png { _ = ClipboardPNG.refusal(p) }
         }
         _ = try? FileMessage.decode(m)
+        if let k = try? SecurityKeyMessage.decode(m) {
+            decoded += 1
+            if (try? SecurityKeyMessage.decode(k.encoded)) == nil { reencodeOK = false; print("    security-key re-encode failed: \(m.hex)") }
+        }
     }
     check(decoded > iters, "fuzz: \(iters * 8) mutated messages, \(decoded) decoded, no trap")
     check(reencodeOK, "fuzz: every decoded message re-encodes to a decodable one; input floats finite and bounded")

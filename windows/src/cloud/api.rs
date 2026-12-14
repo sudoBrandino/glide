@@ -310,6 +310,44 @@ pub struct Permissions {
     pub clipboard: Direction,
     pub files: Direction,
     pub audio: bool,
+    /// Security-key forwarding (docs/PROTOCOL.md §7). A grant without it allows none.
+    #[serde(deserialize_with = "de_security_keys")]
+    pub security_keys: SecurityKeyGrant,
+}
+
+/// `"security_keys": {"webauthn", "ctap", "agents", "smartcard"}` (SECURITY_KEYS.md §7.4). Each is
+/// allowed only when it is `true`: a missing key, another type or a non-object means false.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SecurityKeyGrant {
+    pub webauthn: bool,
+    pub ctap: bool,
+    pub agents: bool,
+    pub smartcard: bool,
+}
+
+impl SecurityKeyGrant {
+    /// The §7 kinds this grant allows (`smartcard` has none yet: PIV forwarding isn't specified).
+    pub fn kinds(self) -> u32 {
+        use crate::seckey::{kind_bit, SK_KIND_CTAP, SK_KIND_SSH_AGENT, SK_KIND_WEBAUTHN_PROXY};
+        let mut k = 0;
+        if self.agents {
+            k |= kind_bit(SK_KIND_SSH_AGENT);
+        }
+        if self.webauthn {
+            k |= kind_bit(SK_KIND_WEBAUTHN_PROXY);
+        }
+        if self.ctap {
+            k |= kind_bit(SK_KIND_CTAP);
+        }
+        k
+    }
+}
+
+/// serde: `security_keys`, leniently (default deny; never fails the whole grant).
+fn de_security_keys<'de, D: Deserializer<'de>>(d: D) -> Result<SecurityKeyGrant, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let on = |k: &str| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    Ok(SecurityKeyGrant { webauthn: on("webauthn"), ctap: on("ctap"), agents: on("agents"), smartcard: on("smartcard") })
 }
 
 // ------------------------------------------------------------------ shared objects
@@ -1108,7 +1146,7 @@ mod tests {
     #[test]
     fn permissions_example() {
         let p: Permissions = rt(r#"{ "control": true, "clipboard": "both", "files": "both", "audio": true }"#);
-        assert_eq!(p, Permissions { control: true, clipboard: Direction::Both, files: Direction::Both, audio: true });
+        assert_eq!(p, Permissions { control: true, clipboard: Direction::Both, files: Direction::Both, audio: true, ..Default::default() });
         // From the §8 policy example.
         let p: Permissions = rt(r#"{ "control": true, "clipboard": "both", "files": "to_host", "audio": false }"#);
         assert_eq!((p.files, p.audio), (Direction::ToHost, false));
@@ -1118,6 +1156,16 @@ mod tests {
         assert_eq!(p.clipboard, Direction::Off);
         assert!(!p.control && !p.audio);
         assert_eq!(serde_json::to_value(Direction::ToViewer).unwrap(), json!("to_viewer"));
+        // security_keys (§6.3, SECURITY_KEYS.md §7.4): only `true` allows; anything else denies
+        // without failing the grant.
+        let p: Permissions = rt(r#"{ "control": true, "clipboard": "both", "files": "both", "audio": true,
+            "security_keys": { "webauthn": false, "ctap": false, "agents": true, "smartcard": false } }"#);
+        assert_eq!(p.security_keys, SecurityKeyGrant { agents: true, ..Default::default() });
+        assert_eq!(p.security_keys.kinds(), crate::seckey::kind_bit(crate::seckey::SK_KIND_SSH_AGENT));
+        for odd in [r#"true"#, r#""all""#, r#"null"#, r#"[1]"#, r#"{"agents":"yes","ctap":1}"#] {
+            let p: Permissions = serde_json::from_str(&format!(r#"{{"control":true,"audio":true,"security_keys":{odd}}}"#)).unwrap();
+            assert_eq!((p.security_keys, p.control, p.audio), (SecurityKeyGrant::default(), true, true), "{odd}");
+        }
     }
 
     #[test]

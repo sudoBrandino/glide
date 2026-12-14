@@ -579,6 +579,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         if args.bench.is_none() {
             caps |= protocol::CAP_INPUT_EXT;
         }
+        // Security keys (§7): the GUI viewer, with config `security_keys` on, once a kind is
+        // implemented (none yet: the bit stays clear). Managed sessions also filter it by grant.
+        if args.bench.is_none() {
+            caps = crate::seckey::viewer_caps(caps, store.config.security_keys, None);
+        }
     }
     let audio_on = args.audio.unwrap_or(store.config.audio);
     if audio_on {

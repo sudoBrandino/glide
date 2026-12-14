@@ -179,6 +179,46 @@ tags, public keys, last-seen times, IP addresses and countries. Clients also rep
 (direction, kind, size; never contents). All of it is in the organization's audit log
 ([ENTERPRISE.md §9](ENTERPRISE.md#9-audit-log)).
 
+## Security keys
+
+Security-key forwarding lets a client on the host (`ssh`, later a browser) use a key plugged into
+the viewer's PC ([SECURITY_KEYS.md](SECURITY_KEYS.md), wire format in
+[PROTOCOL.md](PROTOCOL.md) §7). Only the protocol and its policy exist so far; no kind is
+implemented, and both sides' switches are off by default. These are the rules every
+implementation follows (SECURITY_KEYS.md §7 has the full model):
+
+- **What changes.** The key never gives up its secrets, but **the host decides what gets
+  signed**. A compromised host (malware running as the Mac user, or a replaced host process) could
+  ask for a sign-in to one site while the user thinks they are signing in to another, probe which
+  accounts the key holds with silent requests, register credentials, or try to reset or
+  reconfigure the key. That is the main new risk.
+- **What doesn't.** A compromised PC already has the key in its USB port: forwarding gives it
+  nothing new. The network and the Glide Cloud relay see only message sizes and timing: the
+  channels travel inside the end-to-end encrypted session. Another paired viewer can't use the
+  key: requests go only to the viewer of the session that turned forwarding on.
+- **Off unless the PC's user turns it on.** Both the host (host.json `securityKeys`) and the viewer
+  (config `security_keys`) must allow it, and then the viewer's user switches it on for each
+  session: every session starts with nothing enabled. A Glide Cloud grant allows nothing unless its
+  `security_keys` permission says so, view only forces it off, and both apps enforce the grant on
+  what they send and accept (PROTOCOL.md §7.7).
+- **The PC confirms before the key sees anything.** The viewer shows a native dialog, outside the
+  video, naming the host, the operation and what it can verify (the relying party, or the SSH
+  destination's host key from `session-bind@openssh.com`, "unknown" when there is none). It
+  decides from the request itself, never from what the host labels it. Allow once, or for that
+  relying party for 5 minutes; silent requests are answered only inside such a window.
+- **User presence stays physical.** The PC never synthesizes a touch.
+- **No key management from the host.** The viewer passes only sign-in, registration and signing
+  operations: reset, PIN changes, credential management and configuration (CTAP, PIV, agent
+  `add`/`remove`/`lock`) are refused. They stay on the PC.
+- **Visible and bounded.** A key icon in the connection bar while it is on and a toast per request;
+  at most one pending confirmation, 10 per minute and 3 denials in a row before it turns itself off
+  for the session; disconnecting cancels everything in flight. On the wire: at most 8 channels,
+  16 KiB messages and a 256 KiB window per channel and direction (PROTOCOL.md §7.4–7.5), so a host
+  can't make the viewer buffer without bound.
+- **Residual.** The dialog can only show what the request carries: for raw CTAP (design A) the
+  relying-party id, while the page's origin can't be verified, and the dialog says so. A user who
+  allows a relying party for 5 minutes allows it for whatever the host asks of it in that time.
+
 ## Untrusted input, by side
 
 - **Host** (from any peer): handshake messages (≤ 1 KiB each), records (≤ 64 KiB until
@@ -188,7 +228,8 @@ tags, public keys, last-seen times, IP addresses and countries. Clients also rep
 - **Viewer** (from the host): the same record, clipboard and file rules (PNG decoding also skips
   colour-profile and text chunks), plus video bitstreams (passed to the Windows Media Foundation
   decoder), cursor images (at most 256×256, cache bounded), audio (format checked) and display
-  lists (bounded). The video decoder is the largest parsing surface that Glide
+  lists (bounded), and security-key channels once a kind ships (16 KiB messages, a 256 KiB window
+  per channel, 8 channels; the stream is filtered before it reaches a key). The video decoder is the largest parsing surface that Glide
   doesn't control. Its exposure is limited to a host the viewer has paired with.
 
 Both sides' decoders are fuzzed in CI: `cargo test` (`windows/src/fuzz_tests.rs`) and

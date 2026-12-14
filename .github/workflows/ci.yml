@@ -128,6 +128,8 @@ jobs:
           cmp "$RUNNER_TEMP/i.json" docs/input-vectors.json
           python3 tools/mock_host.py --file-vectors "$RUNNER_TEMP/f.json"     # §6 file messages + name rules
           cmp "$RUNNER_TEMP/f.json" docs/file-transfer-vectors.json
+          python3 tools/mock_host.py --sk-vectors "$RUNNER_TEMP/s.json"       # §7 security-key messages + policy
+          cmp "$RUNNER_TEMP/s.json" docs/sk-vectors.json
           python3 tools/mock_host.py --selftest                               # Python reference self-checks
       - name: Installers and packaging (shellcheck, parse the PowerShell, well-formed XML)
         run: |

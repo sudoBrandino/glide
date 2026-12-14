@@ -28,6 +28,10 @@ pub const CAP_DISPLAYS: u32 = 1 << 13;
 /// Input extensions (§3.6): the viewer understands InputCaps and sends Scroll/MouseDelta/KeyExtra.
 pub const CAP_INPUT_EXT: u32 = 1 << 12;
 
+/// Security-key forwarding (§7): the viewer understands SkCaps and the channel messages
+/// (`crate::seckey`). Not advertised yet: no kind is implemented.
+pub const CAP_SECURITY_KEYS: u32 = 1 << 17;
+
 /// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
 pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
 pub const CAP_KEYBOARD_ISO: u32 = 2 << 14;
@@ -152,6 +156,17 @@ pub const FILE_CAPS_RECEIVE: u32 = 1 << 0;
 pub const FILE_CAPS_SEND: u32 = 1 << 1;
 /// Host-chosen transfer ids have bit 31 set; viewer ids are 1..=0x7FFF_FFFF.
 pub const FILE_HOST_ID_BIT: u32 = 0x8000_0000;
+
+// Security keys (§7): 0x90-0x95, encoded and decoded by `crate::seckey::SkMsg`.
+/// H→C only.
+pub const MSG_SK_CAPS: u8 = 0x90;
+/// C→H only.
+pub const MSG_SK_ENABLE: u8 = 0x91;
+/// H→C only.
+pub const MSG_SK_OPEN: u8 = 0x92;
+pub const MSG_SK_DATA: u8 = 0x93;
+pub const MSG_SK_ACK: u8 = 0x94;
+pub const MSG_SK_CLOSE: u8 = 0x95;
 
 // AudioConfig codecs
 pub const AUDIO_CODEC_OFF: u8 = 0;

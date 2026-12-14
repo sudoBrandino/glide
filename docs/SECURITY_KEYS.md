@@ -1,6 +1,9 @@
 # Security keys over a Glide session (design)
 
-**Status: research and design only. Nothing here is implemented.** Written 2026-12-14.
+**Status: research and design. No forwarding is implemented yet.** Written 2026-12-14. The
+protocol and policy groundwork (phase 3 of [§9](#9-phased-plan)) is in place: the wire format is
+[PROTOCOL.md §7](PROTOCOL.md#7-security-keys-v18), and the Glide Cloud permission is honoured,
+default deny.
 
 The goal: plug a YubiKey into the Windows PC (the viewer) and use it on the Mac (the host) during
 a Glide session, the way it would work if the key were plugged into the Mac. A YubiKey is several
@@ -566,7 +569,13 @@ There are two technical families:
 
 ## 6. Protocol sketch (for the implementation PRs)
 
-Nothing here is normative yet. PROTOCOL.md gets the real section with the first PR.
+**Superseded by [PROTOCOL.md §7](PROTOCOL.md#7-security-keys-v18)**, which is normative. It keeps
+the negotiation below (caps bit 17, `SkCaps`, `SkEnable`, types `0x90–0x95`) but carries each
+client connection as an opaque byte-stream *channel* of one kind (`SkOpen`, `SkData`, `SkAck`,
+`SkClose`, with a per-channel window like file transfer's) instead of request/response
+messages: an agent connection is already a stream, and the confirmation, filtering and status a
+kind needs are read from or added to its stream on the PC. Kinds: 1 ssh-agent; 2 webauthn-proxy
+and 3 ctap reserved. The sketch as first written:
 
 - **Negotiation:**
   - The viewer sets `ClientHello.codec_caps` bit **17** (`SECURITY_KEYS`).
@@ -710,7 +719,10 @@ both sides like `clipboard` and `files`:
     `false`, like `audit_file_names`) decides whether it is reported.
 - The cloud never sees requests or responses: they travel inside the end-to-end session.
 
-THREAT_MODEL.md gets a "Security keys" section with the first implementation PR.
+THREAT_MODEL.md has the "Security keys" section. Implemented so far: the `security_keys`
+permission on both apps, as PROTOCOL.md §7.7 describes, default deny. Not yet: the org setting
+`security_keys_allowed` (the cloud should apply it when it builds a grant), `DisableSecurityKeys`
+and the `session.security_key` audit events, which come with the first kind.
 
 ---
 
@@ -733,7 +745,7 @@ Each phase is one small PR unless noted. The OTP test and the spikes come first.
    any troubleshooting notes to this page.
 2. **Spikes S1–S4**: throwaway test binaries, results recorded here. The owner checks the
    firmware version and decides on Apple Developer Program membership.
-3. **Protocol and policy groundwork:**
+3. **Protocol and policy groundwork** (done, except the Glide Cloud server side):
    - PROTOCOL.md §7 (caps bit 17, `0x90–0x95`) with vectors in `docs/sk-vectors.json` and
      `mock_host.py`.
    - The Glide Cloud `security_keys` permission and org setting, end to end, still with no

@@ -1064,7 +1064,7 @@ mod tests {
         let s = a.connect("dev_h", "Studio", true, &|_| {}).unwrap();
         let body: serde_json::Value = serde_json::from_slice(http.requests.lock().unwrap()[0].body.as_ref().unwrap()).unwrap();
         assert_eq!(body, serde_json::json!({"host_id":"dev_h","view_only":true}));
-        assert_eq!(s.permissions, Permissions { control: false, clipboard: crate::cloud::Direction::Off, files: crate::cloud::Direction::Off, audio: true });
+        assert_eq!(s.permissions, Permissions { control: false, clipboard: crate::cloud::Direction::Off, files: crate::cloud::Direction::Off, audio: true, ..Default::default() });
         s.bridge.close();
         // Ended by the host (or a failure): the cloud is still told; 404 is fine; not audited
         // as a local end.

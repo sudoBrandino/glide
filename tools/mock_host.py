@@ -42,6 +42,8 @@
   --latency-test mode can check its instrumentation against ground truth.
 - Input extensions (§3.6, client caps bit 12): sends InputCaps (0x44) and logs Scroll (0x17),
   MouseDelta (0x18) and KeyExtra (0x19). --input-vectors writes docs/input-vectors.json.
+- Security keys (§7, caps bit 17): codec and policy reference only (the mock never offers SkCaps);
+  --sk-vectors writes docs/sk-vectors.json and --selftest checks it.
 - Hybrid (mode 2, needs HEVC 4:4:4 cap): ServerHello + SharpLayerConfig, base 4:2:0 stream, a
   sharp-layer 4:4:4 IDR (flags bit2) each --hybrid-period frames, and rect-only base frames (bit3).
 - Audio (§3.2, client caps bit 9): AudioConfig + a continuous sine (default 440 Hz, -12 dBFS,
@@ -452,6 +454,7 @@ def selftest():
     file_selftest(check)
     display_selftest(check)
     input_selftest(check)
+    sk_selftest(check)
     check(crc8(b"123456789") == 0xF4, "CRC-8/SMBUS check value")
     check("".join(map(str, block_bits(0x12345678, 1, 5))) == BLOCK_REF, "block code reference bits (docs/LATENCY.md)")
     ft = frame_timing(7, 1_000_000, 1, 1_001_500, 1_001_600, 1_009_800, 1_009_900, 1_010_100)
@@ -1065,6 +1068,194 @@ def file_selftest(check):
     check(all(with_suffix(n, k, d) == o for n, k, d, o in SUFFIX_VECTORS), "collision suffix vectors")
     offer = file_vectors()[1][1]
     check(all(_raises(lambda n=n: file_decode(offer[:n])) for n in range(1, len(offer))), "FileOffer truncation rejected")
+
+
+# ---------------------------------------------------------------- security keys (§7)
+
+CAP_SECURITY_KEYS = 1 << 17
+SK_CAPS, SK_ENABLE, SK_OPEN, SK_DATA, SK_ACK, SK_CLOSE = 0x90, 0x91, 0x92, 0x93, 0x94, 0x95
+SK_KIND_SSH_AGENT, SK_KIND_WEBAUTHN_PROXY, SK_KIND_CTAP = 1, 2, 3
+SK_KINDS_DEFINED = (1 << SK_KIND_SSH_AGENT) | (1 << SK_KIND_WEBAUTHN_PROXY) | (1 << SK_KIND_CTAP)
+SK_DATA_MAX = 16 << 10
+SK_WINDOW = 256 << 10
+SK_MAX_CHANNELS = 8
+SK_TEXT_MAX = 255
+SK_CLOSED, SK_NOT_ENABLED, SK_POLICY, SK_UNAVAILABLE, SK_DENIED, SK_TOO_MANY, SK_PROTOCOL, SK_IO, SK_RATE_LIMITED = range(9)
+
+
+def _skstr(s):
+    """A label/detail as senders write it: at most SK_TEXT_MAX bytes, cut at a character boundary."""
+    b = s.encode()
+    if len(b) > SK_TEXT_MAX:
+        b = b[:SK_TEXT_MAX].decode("utf-8", "ignore").encode()
+    return struct.pack("<H", len(b)) + b
+
+
+def sk_caps(kinds):
+    return bytes([SK_CAPS]) + struct.pack("<I", kinds)
+
+
+def sk_enable(kinds):
+    return bytes([SK_ENABLE]) + struct.pack("<I", kinds)
+
+
+def sk_open(channel, kind, label=""):
+    return bytes([SK_OPEN]) + struct.pack("<IB", channel, kind) + _skstr(label)
+
+
+def sk_data(channel, data):
+    return bytes([SK_DATA]) + struct.pack("<I", channel) + data
+
+
+def sk_ack(channel, nbytes):
+    return bytes([SK_ACK]) + struct.pack("<IQ", channel, nbytes)
+
+
+def sk_close(channel, reason, detail=""):
+    return bytes([SK_CLOSE]) + struct.pack("<IB", channel, reason) + _skstr(detail)
+
+
+def sk_decode(m):
+    """§7 message (type byte included) -> dict. Structural only (truncation raises ValueError/struct.error);
+    bytes after the defined fields are ignored, SkData's payload is the rest of the message."""
+    t, b = m[0], m[1:]
+
+    def rstr(p):
+        (n,) = struct.unpack_from("<H", b, p)
+        if p + 2 + n > len(b):
+            raise ValueError("truncated str")
+        return b[p + 2:p + 2 + n].decode("utf-8", "replace")
+
+    if t == SK_CAPS:
+        return {"type": "caps", "kinds": struct.unpack_from("<I", b)[0]}
+    if t == SK_ENABLE:
+        return {"type": "enable", "kinds": struct.unpack_from("<I", b)[0]}
+    if t == SK_OPEN:
+        ch, kind = struct.unpack_from("<IB", b)
+        return {"type": "open", "channel": ch, "kind": kind, "label": rstr(5)}
+    if t == SK_DATA:
+        (ch,) = struct.unpack_from("<I", b)
+        return {"type": "data", "channel": ch, "data": b[4:].hex()}
+    if t == SK_ACK:
+        ch, n = struct.unpack_from("<IQ", b)
+        return {"type": "ack", "channel": ch, "bytes": n}
+    if t == SK_CLOSE:
+        ch, reason = struct.unpack_from("<IB", b)
+        return {"type": "close", "channel": ch, "reason": reason, "detail": rstr(5)}
+    raise ValueError(f"not a security-key message: {m[:1].hex()}")
+
+
+def sk_encode(f):
+    """Inverse of sk_decode."""
+    return {
+        "caps": lambda: sk_caps(f["kinds"]),
+        "enable": lambda: sk_enable(f["kinds"]),
+        "open": lambda: sk_open(f["channel"], f["kind"], f["label"]),
+        "data": lambda: sk_data(f["channel"], bytes.fromhex(f["data"])),
+        "ack": lambda: sk_ack(f["channel"], f["bytes"]),
+        "close": lambda: sk_close(f["channel"], f["reason"], f["detail"]),
+    }[f["type"]]()
+
+
+def sk_policy(setting, perms):
+    """Kinds a side may offer (host: SkCaps) or enable (viewer: SkEnable) before it applies what it
+    implements: its own switch (host.json securityKeys.enabled / viewer security_keys), and in a
+    managed session the grant's `security_keys` (ENTERPRISE.md §6.3). perms None = LAN session.
+    Default deny: a missing or malformed grant, view only, or any non-true value allows nothing."""
+    if setting is not True:
+        return 0
+    if perms is None:
+        return SK_KINDS_DEFINED
+    if not isinstance(perms, dict) or perms.get("control") is not True:
+        return 0
+    g = perms.get("security_keys")
+    if not isinstance(g, dict):
+        return 0
+    k = 0
+    if g.get("agents") is True:
+        k |= 1 << SK_KIND_SSH_AGENT
+    if g.get("webauthn") is True:
+        k |= 1 << SK_KIND_WEBAUTHN_PROXY
+    if g.get("ctap") is True:
+        k |= 1 << SK_KIND_CTAP
+    return k
+
+
+# An ssh-agent exchange: SSH_AGENTC_REQUEST_IDENTITIES (11) and SSH_AGENT_FAILURE (5), each a
+# u32 big-endian length + body (the agent protocol, carried opaquely).
+SK_AGENT_REQUEST = bytes.fromhex("000000010b")
+SK_AGENT_FAILURE = bytes.fromhex("0000000105")
+
+
+def sk_vectors():
+    """The shared reference encodings (docs/sk-vectors.json "messages")."""
+    return [
+        ("SkCaps", sk_caps(1 << SK_KIND_SSH_AGENT)),
+        ("SkCapsAllKinds", sk_caps(SK_KINDS_DEFINED)),
+        ("SkEnable", sk_enable(1 << SK_KIND_SSH_AGENT)),
+        ("SkEnableOff", sk_enable(0)),
+        ("SkOpen", sk_open(1, SK_KIND_SSH_AGENT, "ssh")),
+        ("SkOpenNoLabel", sk_open(0xFFFFFFFE, SK_KIND_CTAP)),
+        ("SkDataRequest", sk_data(1, SK_AGENT_REQUEST)),
+        ("SkDataAnswer", sk_data(1, SK_AGENT_FAILURE)),
+        ("SkAck", sk_ack(1, len(SK_AGENT_REQUEST))),
+        ("SkAckLarge", sk_ack(7, (1 << 32) + 5)),
+        ("SkClose", sk_close(1, SK_CLOSED)),
+        ("SkCloseRefused", sk_close(2, SK_UNAVAILABLE, "no agent")),
+        ("SkCloseUtf8", sk_close(3, SK_DENIED, "décliné")),
+    ]
+
+
+SK_POLICY_VECTORS = [
+    ("LAN, switch off", False, None, 0),
+    ("LAN, switch on", True, None, SK_KINDS_DEFINED),
+    ("managed, no security_keys", True, {"control": True, "clipboard": "both", "files": "both", "audio": True}, 0),
+    ("managed, agents only", True, {"control": True, "security_keys": {"agents": True}}, 1 << SK_KIND_SSH_AGENT),
+    ("managed, all four", True, {"control": True, "security_keys": {"webauthn": True, "ctap": True, "agents": True, "smartcard": True}},
+     SK_KINDS_DEFINED),
+    ("managed, smartcard has no kind yet", True, {"control": True, "security_keys": {"smartcard": True}}, 0),
+    ("managed, switch off wins", False, {"control": True, "security_keys": {"agents": True}}, 0),
+    ("managed, view only forces off", True, {"control": False, "security_keys": {"agents": True, "webauthn": True}}, 0),
+    ("managed, control missing", True, {"security_keys": {"agents": True}}, 0),
+    ("managed, not an object", True, {"control": True, "security_keys": True}, 0),
+    ("managed, non-bool values", True, {"control": True, "security_keys": {"agents": "yes", "webauthn": 1, "ctap": None}}, 0),
+    ("managed, unknown keys ignored", True, {"control": True, "security_keys": {"ctap": True, "gpg": True}}, 1 << SK_KIND_CTAP),
+]
+
+
+def sk_vectors_json():
+    import json
+    j = lambda v: json.dumps(v, ensure_ascii=True)
+    rows = lambda items: ",\n".join("  " + j(x) for x in items)
+    consts = {"cap_bit": 17, "kinds_defined": SK_KINDS_DEFINED, "data_max": SK_DATA_MAX, "window": SK_WINDOW,
+              "max_channels": SK_MAX_CHANNELS, "text_max": SK_TEXT_MAX}
+    return ("{\n" + ' "comment": ' + j("Generated by tools/mock_host.py --sk-vectors; checked by glide-selftest, cargo test "
+                                          "and mock_host.py --selftest (docs/PROTOCOL.md §7). messages: hex and decoded fields "
+                                          "(data as hex). policy: kinds a side may offer or enable for its switch and the session's "
+                                          "permissions (null = LAN session).") + ",\n"
+            ' "constants": ' + j(consts) + ",\n"
+            ' "messages": [\n' + rows({"name": n, "hex": b.hex(), "msg": sk_decode(b)} for n, b in sk_vectors()) + "\n ],\n"
+            ' "policy": [\n' + rows({"what": w, "setting": s, "permissions": p, "kinds": k} for w, s, p, k in SK_POLICY_VECTORS)
+            + "\n ]\n}\n")
+
+
+def sk_selftest(check):
+    try:
+        disk = open(os.path.join(HERE, "../docs/sk-vectors.json")).read()
+    except OSError:
+        disk = ""
+    check(disk == sk_vectors_json(), "docs/sk-vectors.json is up to date (--sk-vectors)")
+    for name, b in sk_vectors():
+        check(sk_encode(sk_decode(b)) == b, f"{name} decode/encode roundtrip")
+    check(all(_raises(lambda b=b, n=n: sk_decode(b[:n]))
+              for _, b in sk_vectors() for n in range(1, len(b)) if not (b[0] == SK_DATA and n >= 5)),
+          "security-key truncation rejected")
+    check(sk_decode(sk_caps(2) + b"\x01\x02")["kinds"] == 2, "trailing bytes after the fields are ignored")
+    cut = sk_decode(sk_close(1, SK_DENIED, "\u00e9" * 200))["detail"]
+    check(cut == "\u00e9" * 127, "SkClose detail cut to 255 bytes at a character boundary")
+    check(_raises(lambda: sk_decode(bytes([0x96, 0, 0, 0, 0]))), "0x96 is not a security-key message")
+    bad = [w for w, s, p, k in SK_POLICY_VECTORS if sk_policy(s, p) != k]
+    check(not bad, f"{len(SK_POLICY_VECTORS)} security-key policy vectors" + (f" (failed: {bad})" if bad else ""))
 
 
 # ---------------------------------------------------------------- session
@@ -2007,13 +2198,14 @@ def main():
     ap.add_argument("--clip-clear", action="store_true", help="push a clipboard clear instead of content (needs client caps bit 16)")
     ap.add_argument("--clip-save", metavar="DIR", help="save received clipboard PNGs here")
     ap.add_argument("--selftest", action="store_true",
-                    help="check the clipboard/latency/file/display/input codecs (PROTOCOL.md §5/§3.4/§6/§3.5/§3.6, docs/*-vectors.json) and exit")
+                    help="check the clipboard/latency/file/display/input/security-key codecs (PROTOCOL.md §5/§3.4/§6/§3.5/§3.6/§7, docs/*-vectors.json) and exit")
     ap.add_argument("--file-vectors", metavar="OUT", help="write docs/file-transfer-vectors.json to OUT and exit")
     ap.add_argument("--display-vectors", metavar="OUT", help="write docs/display-vectors.json to OUT and exit")
     ap.add_argument("--displays", type=int, default=2, help="number of Mac displays to pretend (§3.5, caps bit 13; 1-4)")
     ap.add_argument("--display-unplug-after", type=float, default=0, metavar="SECONDS",
                     help="unplug the selected external display after N s, plug it back N s later (§3.5 hot-plug)")
     ap.add_argument("--input-vectors", metavar="OUT", help="write docs/input-vectors.json to OUT and exit")
+    ap.add_argument("--sk-vectors", metavar="OUT", help="write docs/sk-vectors.json (security keys, §7) to OUT and exit")
     ap.add_argument("--no-files", action="store_true", help="don't negotiate file transfer (caps bit 11)")
     ap.add_argument("--file-recv", default=os.path.join(HERE, "../.dev/mock-recv"), help="save files from the viewer here")
     ap.add_argument("--file-send", nargs="+", metavar="PATH", help="offer these files/folders to the viewer ~2 s after connect")
@@ -2038,6 +2230,9 @@ def main():
         sys.exit(0)
     if args.input_vectors:
         open(args.input_vectors, "w").write(input_vectors_json())
+        sys.exit(0)
+    if args.sk_vectors:
+        open(args.sk_vectors, "w").write(sk_vectors_json())
         sys.exit(0)
 
     trust = Trust(args)

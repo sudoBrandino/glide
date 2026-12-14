@@ -12,6 +12,11 @@
 //! - `audio`: AudioConfig / AudioFrame (host → viewer), and the viewer's `AudioEnable(true)`.
 //! - View only also stops `SetDisplayPreference` (§6.7: the host never changes its display mode
 //!   for a view-only viewer; `ViewSize`, which only scales the stream, still flows).
+//! - `security_keys` (PROTOCOL.md §7, 0x90–0x95): nothing unless the grant allows some kind, and
+//!   never in view only. `SkCaps` / `SkOpen` only from the host and only for granted kinds,
+//!   `SkEnable` only from the viewer; channel data, acks and closes need some granted kind (a
+//!   close always passes: it only stops a channel). Which channel is which kind is the channel
+//!   owner's check.
 
 use super::api::{Direction, Permissions};
 use crate::protocol::*;
@@ -36,6 +41,7 @@ impl Permissions {
             clipboard: Direction::from_flags(false, self.clipboard.to_viewer()),
             files: Direction::from_flags(false, self.files.to_viewer()),
             audio: self.audio,
+            security_keys: Default::default(),
         }
     }
 
@@ -71,6 +77,9 @@ impl Permissions {
         }
         if !p.audio {
             c &= !(CAP_AUDIO_PCM | CAP_AUDIO_OPUS);
+        }
+        if p.security_keys.kinds() == 0 {
+            c &= !CAP_SECURITY_KEYS;
         }
         c
     }
@@ -117,6 +126,18 @@ impl Permissions {
                 }
             }
             MSG_FILE_PULL if viewer => p.files.to_viewer(),
+            MSG_SK_CAPS..=MSG_SK_CLOSE => {
+                let granted = p.security_keys.kinds();
+                match ty {
+                    MSG_SK_CAPS | MSG_SK_OPEN if viewer => false,
+                    MSG_SK_ENABLE if !viewer => false,
+                    // Asking for nothing (turning everything off) is always fine.
+                    MSG_SK_ENABLE => granted != 0 || pt.get(1..5) == Some(&[0, 0, 0, 0][..]),
+                    MSG_SK_OPEN => pt.get(5).is_some_and(|&k| granted & crate::seckey::kind_bit(k) != 0),
+                    MSG_SK_CLOSE => true,
+                    _ => granted != 0,
+                }
+            }
             MSG_FILE_PULL_RESULT if !viewer => p.files.to_viewer() || pt.get(1).is_some_and(|&s| s != 0),
             _ => true,
         }
@@ -136,7 +157,7 @@ mod tests {
     use crate::protocol::{ClientMsg, ClipboardData, FileMsg, HostMsg};
 
     fn p(control: bool, clipboard: Direction, files: Direction, audio: bool) -> Permissions {
-        Permissions { control, clipboard, files, audio }
+        Permissions { control, clipboard, files, audio, security_keys: Default::default() }
     }
 
     fn clip() -> ClipboardData {
@@ -253,5 +274,44 @@ mod tests {
             "view only; clipboard from this computer only; file transfer off; sound on"
         );
         assert_eq!(p(true, Direction::Both, Direction::ToHost, false).describe(), "can use the keyboard and mouse; clipboard both ways; file transfer to this computer only; sound off");
+    }
+
+    #[test]
+    fn security_keys_default_deny() {
+        use crate::cloud::SecurityKeyGrant;
+        use crate::seckey::{SkMsg, SK_CLOSE_CLOSED, SK_KIND_CTAP, SK_KIND_SSH_AGENT};
+        let full = p(true, Direction::Both, Direction::Both, true);
+        let agents = Permissions { security_keys: SecurityKeyGrant { agents: true, ..Default::default() }, ..full };
+        let view = Permissions { control: false, ..agents };
+        let caps = SkMsg::Caps { kinds: 2 }.encode();
+        let enable = SkMsg::Enable { kinds: 2 }.encode();
+        let off = SkMsg::Enable { kinds: 0 }.encode();
+        let open_agent = SkMsg::Open { channel: 1, kind: SK_KIND_SSH_AGENT, label: String::new() }.encode();
+        let open_ctap = SkMsg::Open { channel: 2, kind: SK_KIND_CTAP, label: String::new() }.encode();
+        let data = SkMsg::Data { channel: 1, data: vec![0, 0, 0, 1, 11] }.encode();
+        let ack = SkMsg::Ack { channel: 1, bytes: 5 }.encode();
+        let close = SkMsg::Close { channel: 1, reason: SK_CLOSE_CLOSED, detail: String::new() }.encode();
+        // A grant without security_keys (every existing one) and view only: nothing but closes
+        // and turning it off.
+        for none in [full, view] {
+            assert!(!none.allows(Flow::FromHost, &caps) && !none.allows(Flow::FromHost, &open_agent));
+            assert!(!none.allows(Flow::FromViewer, &enable) && none.allows(Flow::FromViewer, &off));
+            for f in [Flow::FromHost, Flow::FromViewer] {
+                assert!(!none.allows(f, &data) && !none.allows(f, &ack) && none.allows(f, &close));
+            }
+            assert_eq!(none.filter_caps(CAP_HEVC_420 | CAP_SECURITY_KEYS), CAP_HEVC_420);
+        }
+        assert_eq!(view.effective().security_keys, SecurityKeyGrant::default(), "view only forces it off");
+        // Granted: the right directions, granted kinds only.
+        assert!(agents.allows(Flow::FromHost, &caps) && !agents.allows(Flow::FromViewer, &caps));
+        assert!(agents.allows(Flow::FromViewer, &enable) && !agents.allows(Flow::FromHost, &enable));
+        assert!(agents.allows(Flow::FromHost, &open_agent) && !agents.allows(Flow::FromViewer, &open_agent));
+        assert!(!agents.allows(Flow::FromHost, &open_ctap), "kind not granted");
+        assert!(!agents.allows(Flow::FromHost, &open_agent[..5]), "truncated SkOpen");
+        assert!(!agents.allows(Flow::FromHost, &[MSG_SK_OPEN, 1, 0, 0, 0, 200]), "out-of-range kind");
+        for f in [Flow::FromHost, Flow::FromViewer] {
+            assert!(agents.allows(f, &data) && agents.allows(f, &ack) && agents.allows(f, &close));
+        }
+        assert_eq!(agents.filter_caps(CAP_HEVC_420 | CAP_SECURITY_KEYS), CAP_HEVC_420 | CAP_SECURITY_KEYS);
     }
 }

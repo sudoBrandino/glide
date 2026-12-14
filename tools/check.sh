@@ -114,6 +114,8 @@ vector_check() {
   cmp "$t/i.json" docs/input-vectors.json
   python3 tools/mock_host.py --file-vectors "$t/f.json" >/dev/null
   cmp "$t/f.json" docs/file-transfer-vectors.json
+  python3 tools/mock_host.py --sk-vectors "$t/s.json" >/dev/null
+  cmp "$t/s.json" docs/sk-vectors.json
   python3 tools/mock_host.py --selftest >/dev/null
   echo "vectors reproduce the committed files"
 }

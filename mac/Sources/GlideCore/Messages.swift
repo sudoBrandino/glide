@@ -37,6 +37,8 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let displays = CodecCaps(rawValue: 1 << 13)
     /// Input extensions: the viewer understands InputCaps and sends §3.6 messages.
     public static let inputExt = CodecCaps(rawValue: 1 << 12)
+    /// Security-key forwarding (§7): the viewer understands SkCaps and the channel messages.
+    public static let securityKeys = CodecCaps(rawValue: 1 << 17)
 }
 
 /// InputCaps flags (PROTOCOL.md §3.6): which input-extension messages the host accepts.
