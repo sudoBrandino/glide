@@ -38,7 +38,9 @@ done
 changed=""
 if [ "$all" = 0 ]; then
   if mb="$(git merge-base "$base" HEAD 2>/dev/null)"; then
-    changed="$({ git diff --name-only "$mb"; git ls-files --others --exclude-standard; } | sort -u)"
+    # core.quotePath=false: non-ASCII paths verbatim, not octal-quoted in "...", so the area rules
+    # and the greps below match them as ci.yml's pathspecs do.
+    changed="$({ git -c core.quotePath=false diff --name-only "$mb"; git -c core.quotePath=false ls-files --others --exclude-standard; } | sort -u)"
     if [ -z "$changed" ]; then
       echo "check: nothing changed against $base; running every gate (use --base to pick another base)"
       all=1
