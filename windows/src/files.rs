@@ -2525,7 +2525,7 @@ mod tests {
         wait_for(&arx, |n| matches!(n, Notice::Received { .. }));
         assert_eq!(fs::read(a_dir.join("big.bin")).unwrap(), big);
         wait_for(&brx, |n| matches!(n, Notice::Sent { .. }));
-        assert!(!a.busy() && !b.busy());
+        eventually("both sides idle after the transfer", || !a.busy() && !b.busy());
 
         // Cancel mid-transfer from the receiving side: partial file removed, sender told.
         let huge = pseudo_random(40 << 20, 3);
@@ -2536,7 +2536,8 @@ mod tests {
         wait_for(&brx, |n| matches!(n, Notice::Failed(m) if m.contains("stopped by the host") || m.contains("cancelled")));
         eventually("partial file removed", || walk_names(&a_dir).iter().all(|n| !n.ends_with(".part")));
         assert!(!a_dir.join("huge.bin").exists());
-        assert!(!a.busy());
+        // The receiver finishes tidying up the cancelled transfer on its own thread.
+        eventually("receiver idle after the cancel", || !a.busy());
         fs::remove_dir_all(&base).unwrap();
     }
 
