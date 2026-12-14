@@ -113,6 +113,7 @@ Next:
 - [x] **Reverse direction (preview):** a Mac viewer controlling a Windows host
   ([WINDOWS_HOST.md](WINDOWS_HOST.md)); not yet tested on real hardware
 - [ ] A self-hosted rendezvous or relay server for NAT traversal
+- [ ] **Security keys:** use a YubiKey plugged into the PC on the Mac (OTP works today; FIDO2, SSH/PIV and OpenPGP designs, blockers and plan in [SECURITY_KEYS.md](SECURITY_KEYS.md))
 
 ## Known issues
 
