@@ -144,12 +144,53 @@ pub fn bar_label(host: &str, state: Option<&DisplayState>) -> String {
     };
     let name = st.name(st.streamed);
     let name = name.trim();
-    let name = if name.chars().count() > BAR_NAME_MAX {
-        format!("{}…", name.chars().take(BAR_NAME_MAX - 1).collect::<String>().trim_end())
+    let name = if name.is_empty() {
+        // A display without an EDID name: say which one rather than leave a gap.
+        format!("Display {i}")
+    } else if name.chars().count() > BAR_NAME_MAX {
+        format!("{}…", cut_chars(name, BAR_NAME_MAX - 1).trim_end())
     } else {
         name.to_string()
     };
     format!("{host} · {name} ({i}/{n})")
+}
+
+/// The first `max` chars of `s`, backed off so the cut never separates a base char from what
+/// renders with it: combining marks, variation selectors, emoji skin tones and tags, a zero-width
+/// joiner sequence, or the second half of a flag. Not full grapheme segmentation (that needs
+/// unicode-segmentation), but it covers what display names contain.
+fn cut_chars(s: &str, max: usize) -> &str {
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    if chars.len() <= max {
+        return s;
+    }
+    let mut cut = max;
+    while cut > 0 {
+        let next = chars[cut].1;
+        let prev = chars[cut - 1].1;
+        let flag_half = is_regional(next) && chars[..cut].iter().rev().take_while(|(_, c)| is_regional(*c)).count() % 2 == 1;
+        if is_extend(next) || prev == '\u{200D}' || flag_half {
+            cut -= 1;
+        } else {
+            break;
+        }
+    }
+    // One giant cluster: a plain char cut beats showing nothing.
+    let cut = if cut == 0 { max } else { cut };
+    &s[..chars[cut].0]
+}
+
+/// Chars that attach to the one before them (Grapheme_Cluster_Break Extend/ZWJ, the common ranges).
+fn is_extend(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x0610..=0x061A | 0x064B..=0x065F
+        | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E
+        | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200C | 0x200D | 0x20D0..=0x20FF | 0x3099 | 0x309A
+        | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F | 0xE0100..=0xE01EF)
+}
+
+fn is_regional(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
 }
 
 /// What to send after a DisplayList: the remembered display, if it is listed and not already the
@@ -397,6 +438,53 @@ mod tests {
         s.displays[0].name = "Écran 日本 — twenty-eight chrs".into();
         assert_eq!(s.displays[0].name.chars().count(), 28);
         assert_eq!(bar_label("mac", Some(&s)), "mac · Écran 日本 — twenty-eight chrs (1/2)", "28 chars: kept whole");
+    }
+
+    #[test]
+    fn connection_bar_label_without_a_name() {
+        // no EDID name: say which display it is, never "mac ·  (1/2)"
+        let mut s = state(9, 0, &[1, 9]);
+        for blank in ["", "   "] {
+            s.displays[1].name = blank.into();
+            assert_eq!(bar_label("mac", Some(&s)), "mac · Display 2 (2/2)", "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn connection_bar_label_keeps_combined_chars_whole() {
+        let mut s = state(1, 0, &[1, 9]);
+        // decomposed "é" (e + U+0301) straddling the 27-char cut: both go, not just the accent
+        s.displays[0].name = "Twenty-six chars, then cafe\u{301} Display".into();
+        assert_eq!(bar_label("mac", Some(&s)), "mac · Twenty-six chars, then caf… (1/2)");
+        // two marks on the last char kept: the base and both marks go together
+        s.displays[0].name = "Twenty-seven chars, then e\u{301}\u{302} more".into();
+        assert_eq!(bar_label("mac", Some(&s)), "mac · Twenty-seven chars, then… (1/2)");
+        // precomposed accents are single chars and just count as one
+        s.displays[0].name = "Écran très très très très long".into();
+        assert_eq!(bar_label("mac", Some(&s)), "mac · Écran très très très très l… (1/2)");
+        // a ZWJ emoji family (man ZWJ woman ZWJ girl) is dropped whole, not left as a fragment
+        s.displays[0].name = "Display for the whole fam \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} etc".into();
+        assert_eq!(bar_label("mac", Some(&s)), "mac · Display for the whole fam… (1/2)");
+        // the cut never lands right after a ZWJ (man at 25, ZWJ at 26, woman at the cut)
+        s.displays[0].name = "abcdefghijklmnopqrstuvwxy\u{1F468}\u{200D}\u{1F469} tail".into();
+        assert_eq!(bar_label("mac", Some(&s)), "mac · abcdefghijklmnopqrstuvwxy… (1/2)");
+        // a skin-toned emoji keeps its modifier or loses both (the prefix is 25 chars)
+        s.displays[0].name = "Twenty-six chars here, ok\u{1F44D}\u{1F3FD} tail".into();
+        assert_eq!(bar_label("mac", Some(&s)), "mac · Twenty-six chars here, ok\u{1F44D}\u{1F3FD}… (1/2)");
+        s.displays[0].name = "Twenty-six chars here, ok!\u{1F44D}\u{1F3FD} tail".into();
+        assert_eq!(bar_label("mac", Some(&s)), "mac · Twenty-six chars here, ok!… (1/2)");
+        // a flag (two regional indicators) is never halved
+        s.displays[0].name = "Twenty-six chars here, ok \u{1F1EF}\u{1F1F5} tail".into();
+        assert_eq!(bar_label("mac", Some(&s)), "mac · Twenty-six chars here, ok… (1/2)");
+        // long runs of clusters: always cut between two of them
+        for name in ["e\u{301}".repeat(40), "\u{1F44D}\u{1F3FD}".repeat(30), "\u{1F1EF}\u{1F1F5}".repeat(30)] {
+            s.displays[0].name = name;
+            let l = bar_label("mac", Some(&s));
+            assert!(l.ends_with("… (1/2)"), "{l}");
+            assert!(!l.contains("…\u{301}") && !l.contains("…\u{1F3FD}"), "{l}");
+            assert!(!l.contains("e…") && !l.contains("\u{1F44D}…"), "base char kept without its mark: {l}");
+            assert_eq!(l.chars().filter(|&c| is_regional(c)).count() % 2, 0, "half a flag: {l}");
+        }
     }
 
     #[test]

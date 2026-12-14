@@ -236,10 +236,26 @@ fn copy_address(v: &app::View) -> Option<String> {
             return Some(name.to_string());
         }
     }
-    match s.local_address.trim().parse::<std::net::IpAddr>().ok()? {
-        std::net::IpAddr::V4(ip) => Some(format!("{ip}:{}", s.port)),
-        std::net::IpAddr::V6(ip) => Some(format!("[{ip}]:{}", s.port)),
+    // An IP address ("192.168.1.50"), or with an explicit bind the listening sockets
+    // ("192.168.1.50:7421, [fe80::1%12]:7421"): the first one a Mac could reach, preferring a
+    // routable address over a link-local one, whose Windows interface number means nothing there.
+    use std::net::{IpAddr, SocketAddr};
+    let link_local = |ip: IpAddr| match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
+    };
+    let usable: Vec<SocketAddr> = s
+        .local_address
+        .split(',')
+        .map(str::trim)
+        .filter_map(|a| a.parse::<SocketAddr>().ok().or_else(|| a.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, s.port))))
+        .filter(|a| !a.ip().is_unspecified() && !a.ip().is_loopback())
+        .collect();
+    let mut a = usable.iter().find(|a| !link_local(a.ip())).or(usable.first()).copied()?;
+    if let SocketAddr::V6(v6) = &mut a {
+        v6.set_scope_id(0);
     }
+    Some(a.to_string())
 }
 
 /// This PC's key fingerprint, as the Mac shows it when they pair.
@@ -597,6 +613,11 @@ mod tests {
         s.tailscale = None;
         s.local_address = "fe80::1".into();
         assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("[fe80::1]:7421"));
+        // A routable address wins over a link-local one; a link-local one loses its interface number.
+        s.local_address = "[fe80::1%12]:7500, 169.254.3.4:7500, 192.168.1.5:7500".into();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("192.168.1.5:7500"));
+        s.local_address = "[fe80::1%12]:7500".into();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("[fe80::1]:7500"));
         // Nothing a Mac could type: a name, "Tailscale only", not listening, LAN off, turned off.
         for local in ["PC", "Tailscale only", ""] {
             s.local_address = local.into();
@@ -611,6 +632,25 @@ mod tests {
         let mut v = view(listening());
         v.allow = false;
         assert_eq!(copy_address(&v), None);
+    }
+
+    #[test]
+    fn copy_address_works_with_an_explicit_bind() {
+        // the agent reports its bound sockets, with their own port
+        let mut s = listening();
+        s.local_address = "192.168.1.50:7500".into();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("192.168.1.50:7500"));
+        s.local_address = "192.168.1.50:7500, [fe80::1]:7500".into();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("192.168.1.50:7500"));
+        s.local_address = "[fd00::5]:7500, 10.0.0.2:7500".into();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("[fd00::5]:7500"));
+        // a wildcard or loopback bind isn't something a Mac can type: skip to the next, or none
+        s.local_address = "0.0.0.0:7500, 10.0.0.2:7500".into();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("10.0.0.2:7500"));
+        for local in ["0.0.0.0:7500", "[::]:7500", "127.0.0.1:7500", "0.0.0.0", "::1"] {
+            s.local_address = local.into();
+            assert_eq!(copy_address(&view(s.clone())), None, "{local}");
+        }
     }
 
     #[test]
