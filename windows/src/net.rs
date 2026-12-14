@@ -1264,7 +1264,7 @@ pub(crate) mod tests {
         let key = [9u8; 32];
         let buf = Shared::default();
         let s = Sender::with_writer(Box::new(buf.clone()), None, Sealer::new(&key));
-        let p = Permissions { control: false, clipboard: Direction::ToViewer, files: Direction::ToViewer, audio: true };
+        let p = Permissions { control: false, clipboard: Direction::ToViewer, files: Direction::ToViewer, audio: true, ..Default::default() };
         s.set_filter(perms::filter(p, perms::Flow::FromViewer));
         let e = s.send(&ClientMsg::Key { hid_usage: 4, down: true }).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
@@ -1272,7 +1272,7 @@ pub(crate) mod tests {
         s.send(&ClientMsg::Ping { client_time_us: 1 }).unwrap();
         // A host file offer the session refuses gets a decline, which the filter lets through.
         let offer = crate::protocol::HostMsg::File(crate::protocol::FileMsg::Offer { id: crate::protocol::FILE_HOST_ID_BIT | 3, total_bytes: 1, files: vec![] }).encode();
-        let p2 = Permissions { control: true, clipboard: Direction::Off, files: Direction::ToHost, audio: false };
+        let p2 = Permissions { control: true, clipboard: Direction::Off, files: Direction::ToHost, audio: false, ..Default::default() };
         assert!(!p2.allows(perms::Flow::FromHost, &offer));
         let s2 = Sender::with_writer(Box::new(buf.clone()), None, Sealer::new(&key));
         s2.set_filter(perms::filter(p2, perms::Flow::FromViewer));

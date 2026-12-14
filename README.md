@@ -299,9 +299,10 @@ only takes effect after the host restarts. The LaunchAgent restarts it on its ow
 | `virtualDisplay` | Virtual display settings (on by default; see *Virtual display* below) |
 | `files` | File transfer: `enabled`, `receive`, `downloadDir` (see *File transfer* below) |
 | `tailscale` | `{"preferTailscale": true, "bindOnly": false}`. `preferTailscale` lists and dials Tailscale addresses first; `bindOnly: true` accepts connections only on this Mac's Tailscale addresses (`--tailscale-only`; see docs/TAILSCALE.md) |
+| `securityKeys` | `{"enabled": false}`. Whether this Mac offers security-key forwarding to viewers at all (docs/PROTOCOL.md §7; off by default, no Settings switch yet, and nothing uses it until the first kind ships) |
 
 Every key is optional, and **Settings…** in the menu bar (⌘,) edits all of them except the v1
-leftovers. Display mode, turning the virtual display on or off, and the login item apply at
+leftovers and `securityKeys`. Display mode, turning the virtual display on or off, and the login item apply at
 once; clipboard, audio, file transfer and the virtual display's `whenMonitorAttached` and
 `makeMain` apply from the next connection; `listen` after a restart.
 

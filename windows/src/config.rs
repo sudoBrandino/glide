@@ -144,6 +144,10 @@ pub struct Config {
     /// Viewer sign-in entry, see `app_migrate`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_at_signin: Option<bool>,
+    /// Security-key forwarding (PROTOCOL.md §7, docs/SECURITY_KEYS.md): whether this PC lets a
+    /// session use its security keys at all. Off by default; nothing uses it until a kind ships
+    /// (`seckey::IMPLEMENTED_KINDS`). Absent in older configs, which aren't rewritten for it.
+    pub security_keys: bool,
     /// Reverse connect was reviewed once (`reverse::review`, Glide 0.8.1): absent in a config from
     /// 0.7 or 0.8.0, which turns it off for computers that had it on by 0.7's default. A config
     /// made by this version needs no review.
@@ -186,6 +190,7 @@ impl Default for Config {
             active_connection: None,
             prefer_tailscale: true,
             open_at_signin: None,
+            security_keys: false,
             reverse_connect_reviewed: true,
             extra: Map::new(),
         }
@@ -388,6 +393,12 @@ pub fn parse(text: &str) -> Loaded {
         None | Some(Value::Null) => {}
         Some(Value::Bool(b)) => c.open_at_signin = Some(b),
         Some(_) => bad.push("open_at_signin"),
+    }
+    // Optional (absent = off), so a config without it needn't be rewritten.
+    match obj.remove("security_keys") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => c.security_keys = b,
+        Some(_) => bad.push("security_keys"),
     }
     let reviewed = obj.remove("reverse_connect_reviewed");
     if c.mode.as_deref().is_some_and(|m| mode_from_str(m).is_none()) {
@@ -905,6 +916,18 @@ mod tests {
         assert!(old.file_transfer && old.file_receive && old.download_dir.is_none());
         assert_eq!((old.file_max_total_bytes, old.file_max_files), (8 << 30, 10_000));
         assert_eq!(parse(r#"{"version":1,"download_dir":"  "}"#).config.download_dir, None);
+        // Security keys: off unless switched on; an old config isn't rewritten just for it.
+        assert!(!old.security_keys && !Config::default().security_keys);
+        let mut full = parse(&to_json(&Config::default())).config;
+        assert!(!full.security_keys);
+        full.security_keys = true;
+        let back = parse(&to_json(&full));
+        assert!(back.config.security_keys && !back.needs_save && back.warning.is_none());
+        let mut obj: Map<String, Value> = serde_json::from_str(&to_json(&Config::default())).unwrap();
+        obj.remove("security_keys");
+        assert!(!parse(&Value::Object(obj).to_string()).needs_save, "absent security_keys needs no rewrite");
+        let bad = parse(r#"{"version":1,"security_keys":"yes"}"#);
+        assert!(!bad.config.security_keys && bad.warning.is_some_and(|w| w.contains("security_keys")));
     }
 
     #[test]

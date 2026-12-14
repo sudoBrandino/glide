@@ -40,6 +40,7 @@ pub mod noise;
 pub mod peers;
 pub mod protocol;
 pub mod reverse;
+pub mod seckey;
 #[cfg(any(windows, test))]
 mod panel_pixels;
 #[cfg(any(windows, test))]

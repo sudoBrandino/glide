@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn view_only_session_drops_input_on_the_host() {
         use crate::cloud::{Direction, Permissions};
-        let view = Permissions { control: false, clipboard: Direction::Both, files: Direction::Both, audio: true };
+        let view = Permissions { control: false, clipboard: Direction::Both, files: Direction::Both, audio: true, ..Default::default() };
         let key = ClientMsg::Key { hid_usage: 4, down: true }.encode();
         assert_eq!(dispatch_permitted(&key, Some(&view)), Ok(Action::Ignore("input (view-only session)")));
         assert_eq!(dispatch_permitted(&key, None), Ok(Action::Input(InputEvent::Key { usage: 4, down: true })));

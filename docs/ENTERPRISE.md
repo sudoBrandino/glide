@@ -268,6 +268,14 @@ The host's offer (§6.4) and the `POST /v1/sessions` response carry the same **p
   view (`to_host` = viewer → host). Each side enforces both what it sends and what it accepts, so
   a modified peer can't get around the other side's check.
 - `audio`: host → viewer system audio.
+- `security_keys` (optional): security-key forwarding, `{"webauthn": false, "ctap": false,
+  "agents": false, "smartcard": false}` ([SECURITY_KEYS.md](SECURITY_KEYS.md) §7.4,
+  [PROTOCOL.md](PROTOCOL.md) §7.7). Only `true` allows a use; a missing object or key, or any
+  other value, allows none without invalidating the grant, and `control: false` turns all of it
+  off. Both apps honour it today; the cloud doesn't send it yet. To offer it, the cloud adds the
+  object to policies' permissions, the host offer and the `POST /v1/sessions` response, caps it
+  with an org setting `security_keys_allowed` (default `false`), and never lets a request raise
+  it, like the other fields.
 
 The host keeps a grant `{session_id, viewer_key, viewer_name, user:{email,name}, permissions,
 expires_at}` in memory only and accepts exactly one Noise session from `viewer_key` while it is

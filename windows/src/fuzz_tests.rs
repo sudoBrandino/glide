@@ -249,7 +249,7 @@ fn tiny_png() -> Vec<u8> {
 /// One of every message either side sends, plus the reference encodings of PROTOCOL.md.
 fn message_corpus() -> Vec<Vec<u8>> {
     let mut v = transcripts().records;
-    for doc in [include_str!("../../docs/file-transfer-vectors.json"), include_str!("../../docs/display-vectors.json")] {
+    for doc in [include_str!("../../docs/file-transfer-vectors.json"), include_str!("../../docs/display-vectors.json"), include_str!("../../docs/sk-vectors.json")] {
         for m in json(doc)["messages"].as_array().unwrap() {
             v.push(unhex(m["hex"].as_str().unwrap()));
         }
@@ -348,6 +348,12 @@ fn fuzz_host_messages() {
             if let Ok(c) = ClientMsg::decode(&m) {
                 decoded += 1;
                 assert!(ClientMsg::decode(&c.encode()).is_ok(), "re-encoded {c:?} doesn't decode");
+            }
+        });
+        guard("SkMsg::decode", &m, || {
+            if let Ok(k) = crate::seckey::SkMsg::decode(&m) {
+                decoded += 1;
+                assert!(crate::seckey::SkMsg::decode(&k.encode()).is_ok(), "re-encoded {k:?} doesn't decode");
             }
         });
     }

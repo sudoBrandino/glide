@@ -123,11 +123,12 @@ public enum AppVersion {
 /// a managed session enforces on both sides what it sends and what it accepts.
 public enum ManagedPermissions {
     /// The rules as enforced (same as Windows `Permissions::effective`): view only also stops
-    /// everything the viewer would push (clipboard and files toward the host).
+    /// everything the viewer would push (clipboard and files toward the host) and security keys.
     public static func effective(_ p: CloudPermissions) -> CloudPermissions {
         guard !p.control else { return p }
         func toViewerOnly(_ d: DataDirection) -> DataDirection { d.toViewerAllowed ? .toViewer : .off }
-        return CloudPermissions(control: false, clipboard: toViewerOnly(p.clipboard), files: toViewerOnly(p.files), audio: p.audio)
+        return CloudPermissions(control: false, clipboard: toViewerOnly(p.clipboard), files: toViewerOnly(p.files), audio: p.audio,
+                                securityKeys: .off)
     }
 
     /// A file message, either way (same rule as Windows, PROTOCOL.md §6.2): it belongs to a
@@ -238,6 +239,8 @@ public enum ManagedPermissions {
         if !usable(p.clipboard) { c.remove(.clipboard); c.remove(.clipboardPrivacy) }  // privacy means nothing without clipboard
         if !usable(p.files) { c.remove(.files) }
         if !p.audio { c.remove(.audioPCM); c.remove(.audioOpus) }
+        // Bit 17 only for a granted kind this build implements (PROTOCOL.md §7.2 step 1).
+        if effective(p).securityKeys.kinds & SecurityKeyPolicy.implementedKinds == 0 { c.remove(.securityKeys) }
         return c
     }
 }

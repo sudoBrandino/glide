@@ -26,22 +26,64 @@ public enum DataDirection: String, Codable, Equatable, Sendable, CaseIterable {
     public var toViewerAllowed: Bool { self == .both || self == .toViewer }
 }
 
-/// `{ "control": true, "clipboard": "both", "files": "both", "audio": true }`. Missing fields are
-/// the most restrictive value (view only, off, no audio).
+/// `"security_keys": {"webauthn": false, "ctap": false, "agents": false, "smartcard": false}`
+/// (SECURITY_KEYS.md §7.4, PROTOCOL.md §7). Each is allowed only when it is `true`: a missing key,
+/// another type or a non-object means false.
+public struct CloudSecurityKeys: Codable, Equatable, Sendable {
+    public var webauthn: Bool
+    public var ctap: Bool
+    public var agents: Bool
+    public var smartcard: Bool
+
+    public init(webauthn: Bool = false, ctap: Bool = false, agents: Bool = false, smartcard: Bool = false) {
+        self.webauthn = webauthn; self.ctap = ctap; self.agents = agents; self.smartcard = smartcard
+    }
+
+    /// Nothing allowed (named `off`, not `none`, so `== .off` can't be read as Optional.none).
+    public static let off = CloudSecurityKeys()
+
+    enum CodingKeys: String, CodingKey { case webauthn, ctap, agents, smartcard }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        webauthn = (try? c.decodeIfPresent(Bool.self, forKey: .webauthn)) ?? false
+        ctap = (try? c.decodeIfPresent(Bool.self, forKey: .ctap)) ?? false
+        agents = (try? c.decodeIfPresent(Bool.self, forKey: .agents)) ?? false
+        smartcard = (try? c.decodeIfPresent(Bool.self, forKey: .smartcard)) ?? false
+    }
+
+    /// The §7 kinds this grant allows (`smartcard` has none yet: PIV forwarding isn't specified).
+    public var kinds: UInt32 {
+        var k: UInt32 = 0
+        if agents { k |= SecurityKeyMessage.kindBit(SecurityKeyMessage.kindSSHAgent) }
+        if webauthn { k |= SecurityKeyMessage.kindBit(SecurityKeyMessage.kindWebAuthnProxy) }
+        if ctap { k |= SecurityKeyMessage.kindBit(SecurityKeyMessage.kindCTAP) }
+        return k
+    }
+}
+
+/// `{ "control": true, "clipboard": "both", "files": "both", "audio": true }`, optionally with
+/// `"security_keys"`. Missing fields are the most restrictive value (view only, off, no audio, no
+/// security keys).
 public struct CloudPermissions: Codable, Equatable, Sendable {
     public var control: Bool
     public var clipboard: DataDirection
     public var files: DataDirection
     public var audio: Bool
+    public var securityKeys: CloudSecurityKeys
 
-    public init(control: Bool, clipboard: DataDirection, files: DataDirection, audio: Bool) {
+    public init(control: Bool, clipboard: DataDirection, files: DataDirection, audio: Bool, securityKeys: CloudSecurityKeys = .off) {
         self.control = control; self.clipboard = clipboard; self.files = files; self.audio = audio
+        self.securityKeys = securityKeys
     }
 
     public static let full = CloudPermissions(control: true, clipboard: .both, files: .both, audio: true)
     public static let none = CloudPermissions(control: false, clipboard: .off, files: .off, audio: false)
 
-    enum CodingKeys: String, CodingKey { case control, clipboard, files, audio }
+    enum CodingKeys: String, CodingKey {
+        case control, clipboard, files, audio
+        case securityKeys = "security_keys"
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -49,6 +91,7 @@ public struct CloudPermissions: Codable, Equatable, Sendable {
         clipboard = (try? c.decodeIfPresent(DataDirection.self, forKey: .clipboard)) ?? .off
         files = (try? c.decodeIfPresent(DataDirection.self, forKey: .files)) ?? .off
         audio = (try? c.decodeIfPresent(Bool.self, forKey: .audio)) ?? false
+        securityKeys = (try? c.decodeIfPresent(CloudSecurityKeys.self, forKey: .securityKeys)) ?? .off
     }
 
     /// "Full control · clipboard both ways · files to this Mac · audio" for menus and lists.

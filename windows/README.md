@@ -259,6 +259,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   "audio_muted": false,     // Ctrl+Alt+Shift+A
   "clipboard": true,        // clipboard sync with the host (false = --no-clipboard)
   "clipboard_sync_secrets": false, // also send clipboard items password managers mark private
+  "security_keys": false,   // let sessions use this PC's security keys (PROTOCOL.md §7; nothing uses it yet)
   "allowed_peers": [],      // listen mode: IPs/CIDRs allowed to connect; [] = pin the first host's IP
   "pinned_hosts": {         // host keys pinned by pairing, per target ("host:port" or "listen:PORT")
     "listen:7420": { "key": "5714…0c36", "name": "Mac mini", "paired": "2026-11-06T13:05:09Z" }
