@@ -36,7 +36,7 @@ use crate::host::video::{extract_parameter_sets, has_parameter_sets, is_keyframe
 use crate::protocol::Codec;
 #[path = "encoder_state.rs"]
 mod state;
-use state::{contains_picture, nv12_layout, InFlight, InFlightQueue};
+use state::{contains_picture, nv12_layout, InFlight, InFlightQueue, NotedOnce};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -373,7 +373,13 @@ impl Encoder {
                 set(&CODECAPI_AVLowLatencyMode, VARIANT::from(true), "low-latency mode");
                 set(&CODECAPI_AVEncCommonRateControlMode, VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32), "CBR");
                 set(&CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bitrate_kbps.saturating_mul(1000)), "bitrate");
-                set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32), "B-frame count 0");
+                // NVIDIA's HEVC MFT refuses this on every session: note it once per process.
+                static NO_BFRAME_COUNT: NotedOnce = NotedOnce::new();
+                if let Err(e) = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32)) {
+                    if NO_BFRAME_COUNT.first(&c.name) {
+                        log(&format!("encoder: {}: B-frame count 0 not supported ({}); not repeated for later sessions", c.name, hr(&e)));
+                    }
+                }
                 set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(fps.max(1) * 120), "GOP size");
             }
             // Output type first (encoders), then NV12 input.

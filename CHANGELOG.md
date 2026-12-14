@@ -24,6 +24,14 @@ changed for them, not how. Delete empty subsections when the release is cut.
   letter from its accent, or an emoji or flag in half.
 - Windows: **Copy address** in **This computer** now works when the host listens on specific
   addresses; it copies the first address a Mac can reach.
+- Windows: a Mac display without a name is now called **Display 2** (its place in the list) in the
+  **Display** menu and in the toasts when the display changes too, not just in the connection bar.
+- Windows host: **This computer** keeps showing the host's status when it listens on many
+  specific addresses; the list is shortened with "…" instead of the status going missing.
+- Windows host: the log no longer repeats "B-frame count 0 not supported" for every session on
+  PCs with an NVIDIA encoder; it is noted once.
+- Windows: quitting no longer waits up to 20 seconds while another Glide process is enrolling
+  this PC with Glide Cloud.
 
 ## [0.8.3] - 2026-12-14
 

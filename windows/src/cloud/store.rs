@@ -7,6 +7,7 @@
 //! only `{cloud_url, revoked: true, settings}` (and the org name), §6.7.
 
 use super::api::{Settings, User};
+use crate::util::StopFlag;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -236,6 +237,13 @@ pub struct EnrollLock {
 /// (`LockFileEx` on Windows, `flock` elsewhere): blocks until no other handle holds it. The file is
 /// never deleted.
 fn lock_file(path: &Path) -> Result<std::fs::File, String> {
+    let file = open_lock_file(path)?;
+    file.lock().map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    Ok(file)
+}
+
+/// Opens (creating it 0600, and its directory) a lock companion file, without locking it.
+fn open_lock_file(path: &Path) -> Result<std::fs::File, String> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
     }
@@ -246,10 +254,11 @@ fn lock_file(path: &Path) -> Result<std::fs::File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    file.lock().map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
-    Ok(file)
+    opts.open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))
 }
+
+/// How often a waiter for the enrollment lock looks again (it wakes at once on `stop`).
+const ENROLL_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(Clone)]
 pub struct Store {
@@ -289,8 +298,27 @@ impl Store {
     /// device token over the newer one. Held across the network call, so it is its own file, never
     /// the transaction's `.lock`: take it before any transaction (`.enroll.lock`, then `.lock`),
     /// never inside one. Released when the returned guard is dropped.
-    pub fn enroll_lock(&self) -> Result<EnrollLock, String> {
-        lock_file(&self.enroll_lock_path()).map(|f| EnrollLock { _file: f })
+    ///
+    /// Waits for another holder (whose network call can take the client's whole timeout) only
+    /// until `stop`: Ok(None) when it was stopped first, so quitting is never held up by another
+    /// process's enrollment.
+    pub fn enroll_lock(&self, stop: &StopFlag) -> Result<Option<EnrollLock>, String> {
+        let path = self.enroll_lock_path();
+        let file = open_lock_file(&path)?;
+        loop {
+            if stop.is_stopped() {
+                return Ok(None);
+            }
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(EnrollLock { _file: file })),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if !stop.sleep(ENROLL_LOCK_POLL) {
+                        return Ok(None);
+                    }
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(format!("cannot lock {}: {e}", path.display())),
+            }
+        }
     }
 
     /// Ok(None) = not enrolled. Err = the file exists but can't be read (kept, not replaced).

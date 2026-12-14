@@ -248,7 +248,7 @@ pub fn start(managed: ManagedConfig, store: Store, http: Arc<dyn Http>, facts: D
             let sleep = hub::sleeper(c.stop.clone());
             let mut backoff = Backoff::enrollment(); // 5 s doubling to 10 min (§6.7)
             let enrollment = loop {
-                match enroll::ensure(&managed, &store, &client0, &facts) {
+                match enroll::ensure(&managed, &store, &client0, &facts, &c.stop) {
                     Ok(e) => break e,
                     Err(EnrollError::Retry(e)) => {
                         c.set_status(&format!("Glide Cloud: can't enroll yet ({e}); retrying"));
@@ -275,6 +275,8 @@ pub fn start(managed: ManagedConfig, store: Store, http: Arc<dyn Http>, facts: D
                         c.set_status(&format!("Removed from {org}: this PC is no longer managed by Glide Cloud"));
                         return;
                     }
+                    // Quitting while another process enrolls: nothing to report.
+                    Err(EnrollError::Stopped) => return,
                     Err(e) => {
                         c.set_status(&format!("Glide Cloud: {e}"));
                         return;

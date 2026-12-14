@@ -4368,7 +4368,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                 };
                 crate::viewer_log!(
                     "mac displays: {} (streaming {}{})",
-                    st.displays.iter().map(|d| format!("{} {}", d.id, displays::label(d))).collect::<Vec<_>>().join("; "),
+                    st.displays.iter().enumerate().map(|(i, d)| format!("{} {}", d.id, displays::label(d, i + 1))).collect::<Vec<_>>().join("; "),
                     st.streamed,
                     if st.selected != 0 { ", selected" } else { "" }
                 );
