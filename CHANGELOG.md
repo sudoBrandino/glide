@@ -16,6 +16,18 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Mac host: changing **With a physical display attached** from "Add an extra virtual display" to
+  "Use physical displays" during a session no longer removes the connected viewer's virtual
+  display at the next display change; like the Settings note says, the choice applies from the
+  next connection (in both directions).
+- Mac host: picking Automatic (or Don't Change) mid-session no longer undoes a display mode you
+  changed by hand during the session; your mode is kept until disconnect. An explicit Crisp,
+  Retina or Smooth still switches again.
+- Docs: the virtual display is removed 0.5 s after a physical display comes back (lid opened,
+  monitor plugged in), not "at once".
+
 ## [0.8.2] - 2026-12-13
 
 ### Changed

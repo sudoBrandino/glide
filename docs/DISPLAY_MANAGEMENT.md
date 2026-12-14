@@ -84,6 +84,12 @@ The menu bar (**Virtual Display ▸ With a Physical Display Attached**) and Sett
 exactly these two choices: **Use physical displays (virtual display only when headless)** and
 **Add an extra virtual display alongside physical displays**. There is no mirror option.
 
+A change of this choice applies from the next connection. The connected viewer keeps the choice
+its session began with (`VirtualDisplayLifecycle.monitorMode(configured:)`): switching from
+`"extend"` to `"stream"` mid-session leaves its virtual display in place until it disconnects
+(later display changes don't remove it), and switching from `"stream"` to `"extend"` creates
+none before then. An idle display follows the new choice at once.
+
 `host.json` written by Glide 0.8.2 or earlier may still say `"whenMonitorAttached": "mirror"`. It
 is read as `"stream"`, and the host logs once at startup that mirroring is no longer supported. The
 file isn't rewritten; the next choice in the menu replaces the value.
@@ -110,6 +116,11 @@ Going back to Automatic mid-session after an explicit Crisp/Retina/Smooth switch
 display's own mode at once (with "restore on disconnect" on), instead of waiting for the
 disconnect.
 
+A mode changed by hand (System Settings) mid-session wins until disconnect: Glide stops switching
+the display and doesn't restore over it, now or at disconnect. Picking Automatic or Don't Change
+afterwards keeps that mode; only a new explicit Crisp, Retina or Smooth choice switches again
+(`DisplayModePolicy.manualOverride`, unit-tested).
+
 ### Lid close and lid open
 
 The virtual display lifecycle (`VirtualDisplayLifecycle`, GlideCore, unit-tested) follows the
@@ -125,7 +136,8 @@ physical displays:
    is back, so the new display is discarded (`.discard`) and the viewer streams the physical
    display.
 3. **The lid reopens (or a monitor is plugged in) mid-session.** With `"stream"`, the virtual
-   display is removed at once, even though a viewer is connected (`displaysChanged` returns
+   display is removed once the display changes have settled for `settleDelay` (0.5 s; a newer
+   change restarts the wait), even though a viewer is connected (`displaysChanged` returns
    `.destroy` in `.inUse` when it is no longer wanted). Releasing it clears `ActiveDisplay`'s
    virtual display, so the session re-captures the physical display in one step and sends an
    updated `DisplayList` / `DisplayChanged`. With `"extend"` the viewer keeps its virtual display.

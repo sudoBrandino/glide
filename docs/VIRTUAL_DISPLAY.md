@@ -47,8 +47,9 @@ kept when the viewer disconnects, because removing the Mac's only screen would l
 **The lid closes or opens during a session:** when the last physical display goes away, Glide
 waits 1.8 s for the change to settle, then creates the virtual display for that session. When a
 physical display comes back (lid reopened, monitor plugged in), the virtual display is removed
-at once, even mid-session, and the session streams the physical display again. A lid reopened
-while the display was still being created discards it. See
+once the change has settled for 0.5 s (a newer change restarts the wait), even mid-session, and
+the session streams the physical display again. A lid reopened while the display was still being
+created discards it. See
 [DISPLAY_MANAGEMENT.md](DISPLAY_MANAGEMENT.md), "Lid close and lid open".
 
 **With `"extend"`** (opt-in: **Add an extra virtual display alongside physical displays**): while a
