@@ -244,6 +244,10 @@ public struct VirtualDisplayLifecycle: Equatable, Sendable {
     /// an "extend" display keeps it when the choice becomes "stream" (the next display change must
     /// not remove it), and a viewer streaming a physical display gets none created for "extend".
     public private(set) var sessionMonitorMode: VirtualDisplayMonitorMode?
+    /// The "make it the main display" choice the connected viewer's session began with (nil: no
+    /// session). Latched like `sessionMonitorMode`: a change mid-session applies from the next
+    /// connection, so the viewer's windows don't jump between displays while it streams.
+    public private(set) var sessionMakeMain: Bool?
 
     /// Owed answers to connecting viewers can be given now: no create or resume is in flight
     /// (each answers them itself when it finishes).
@@ -260,6 +264,23 @@ public struct VirtualDisplayLifecycle: Equatable, Sendable {
         sessionMonitorMode ?? configured
     }
 
+    /// "Make it the main display" in force: the session's while a viewer is connected, else the
+    /// configured one.
+    public func makeMain(configured: Bool) -> Bool {
+        sessionMakeMain ?? configured
+    }
+
+    /// The configured monitor mode differs from the one the connected viewer's session began with:
+    /// the menu and Settings say it applies from the next connection.
+    public func monitorModePending(configured: VirtualDisplayMonitorMode) -> Bool {
+        sessionMonitorMode.map { $0 != configured } ?? false
+    }
+
+    /// The configured "make it the main display" differs from the connected session's.
+    public func makeMainPending(configured: Bool) -> Bool {
+        sessionMakeMain.map { $0 != configured } ?? false
+    }
+
     /// The host started.
     public mutating func launched(wanted: Bool = true) -> Action {
         guard enabled, alwaysOn, wanted, phase == .off else { return .none }
@@ -268,11 +289,12 @@ public struct VirtualDisplayLifecycle: Equatable, Sendable {
         return .create
     }
 
-    /// A viewer connected. `monitorMode`: the configured `whenMonitorAttached`, kept for this
-    /// session (`monitorMode(configured:)`).
-    public mutating func sessionBegan(wanted: Bool = true, monitorMode: VirtualDisplayMonitorMode? = nil) -> Action {
+    /// A viewer connected. `monitorMode` and `makeMain`: the configured `whenMonitorAttached` and
+    /// `makeMain`, kept for this session (`monitorMode(configured:)`, `makeMain(configured:)`).
+    public mutating func sessionBegan(wanted: Bool = true, monitorMode: VirtualDisplayMonitorMode? = nil, makeMain: Bool? = nil) -> Action {
         sessionActive = true
         sessionMonitorMode = monitorMode
+        sessionMakeMain = makeMain
         guard enabled else { return .none }
         guard wanted else { return off() }  // "stream" with a monitor: this session streams the monitor
         let wasOff = phase == .off
@@ -300,6 +322,7 @@ public struct VirtualDisplayLifecycle: Equatable, Sendable {
     public mutating func sessionEnded(now: Double, onlyDisplay: Bool, wanted: Bool = true) -> Action {
         sessionActive = false
         sessionMonitorMode = nil
+        sessionMakeMain = nil
         guard phase == .inUse else { return .none }
         if keepAlive > 0 {
             phase = .lingering(until: now + keepAlive)

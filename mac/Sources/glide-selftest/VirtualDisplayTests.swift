@@ -252,6 +252,27 @@ func virtualDisplayTests() throws {
     check(hl.displaysChanged(onlyDisplay: false, wanted: want) == .destroy,
           "vd mode switch: a \"stream\" session's headless display still goes when the lid opens")
 
+    // "Make it the main display" is latched like the monitor mode: a change mid-session applies
+    // from the next connection (no windows jumping between displays), and the menu and Settings
+    // say so while the choice differs from the session's.
+    var mm = VirtualDisplayLifecycle(enabled: true)
+    check(!mm.monitorModePending(configured: .stream) && !mm.makeMainPending(configured: false) && mm.makeMain(configured: false) == false,
+          "vd make main: no session -> the configured choice applies, nothing pending")
+    _ = mm.sessionBegan(wanted: true, monitorMode: .extend, makeMain: true); _ = mm.created(wanted: true)
+    check(mm.makeMain(configured: false) == true && mm.makeMainPending(configured: false) && !mm.makeMainPending(configured: true),
+          "vd make main: turned off mid-session -> the session keeps it main, and it's pending")
+    check(VirtualDisplayTopology.choose(mode: mm.monitorMode(configured: .extend), makeMain: mm.makeMain(configured: false), virtual: 10,
+                                        displays: [.init(id: 2), .init(id: 10)]) == .extend(main: true),
+          "vd make main: ... the streaming arrangement stays main for the session")
+    check(mm.monitorModePending(configured: .stream) && !mm.monitorModePending(configured: .extend),
+          "vd make main: a monitor-mode change mid-session is pending too")
+    _ = mm.sessionEnded(now: 0, onlyDisplay: false, wanted: true)
+    check(mm.makeMain(configured: false) == false && !mm.makeMainPending(configured: false) && !mm.monitorModePending(configured: .stream),
+          "vd make main: ... disconnect -> the new choice applies, nothing pending")
+    _ = mm.sessionBegan(wanted: true, monitorMode: .extend, makeMain: false)
+    check(mm.makeMain(configured: true) == false && mm.makeMainPending(configured: true),
+          "vd make main: the next session latches the new choice (turned on mid-session -> not main until the next connection)")
+
     // Arrangement while streaming: never a mirror, and "stream" never rearranges anything.
     typealias D = VirtualDisplayTopology.Display
     let V: UInt32 = 10, OMEN: UInt32 = 2, BUILTIN: UInt32 = 1

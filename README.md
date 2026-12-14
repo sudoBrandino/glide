@@ -301,8 +301,9 @@ only takes effect after the host restarts. The LaunchAgent restarts it on its ow
 | `tailscale` | `{"preferTailscale": true, "bindOnly": false}`. `preferTailscale` lists and dials Tailscale addresses first; `bindOnly: true` accepts connections only on this Mac's Tailscale addresses (`--tailscale-only`; see docs/TAILSCALE.md) |
 
 Every key is optional, and **Settings…** in the menu bar (⌘,) edits all of them except the v1
-leftovers. Display, virtual display and the login item apply at once; clipboard, audio and file
-transfer from the next connection; `listen` after a restart.
+leftovers. Display, virtual display and the login item apply at once; clipboard, audio, file
+transfer and the virtual display's `whenMonitorAttached` and `makeMain` from the next connection;
+`listen` after a restart.
 
 ```sh
 H=~/Applications/Glide\ Host.app/Contents/MacOS/glide-host
@@ -459,7 +460,7 @@ a panel that looks like 1920×1080 at HiDPI (3840×2160 px); a 1440p viewer gets
 **Display mode** policy above decides HiDPI or 1x.
 
 The lid closing mid-session creates the virtual display (after 1.8 s, so a brief close creates
-nothing); the lid opening again removes it at once and the session streams the built-in display.
+nothing); the lid opening again removes it half a second later and the session streams the built-in display.
 On a Mac without a monitor the virtual display is the only screen and is kept between sessions.
 `"whenMonitorAttached": "extend"` (menu: *Add an extra virtual display alongside physical
 displays*) adds one beside your monitors instead. A `"mirror"` left in host.json by 0.8.2 or
