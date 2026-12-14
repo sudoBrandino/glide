@@ -16,8 +16,46 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-14
+
+### Changed
+
+- **Mac host: Jump Desktop–style display management.** Glide no longer mirrors or rearranges
+  your Mac's physical displays, and **Automatic** leaves physical display resolutions untouched.
+  When any physical display is attached (built-in or external), Glide streams your physical
+  display(s) directly so you can pick and switch displays without screen flashes or windows
+  jumping between screens. A virtual display is created automatically only when the Mac is
+  headless (no physical displays online, such as a closed-lid MacBook with no external monitor)
+  or when you opt in to an extra virtual display (`extend`). Existing `host.json` files with
+  `"whenMonitorAttached": "mirror"` are treated as `"stream"`. Opt-in resolution switching
+  (**Crisp**, **Retina**, **Smooth**) restores the display's own mode on disconnect or when
+  switching back to **Automatic** (`docs/DISPLAY_MANAGEMENT.md`).
+- **Windows viewer: Display picker and connection bar.** When the Mac has two or more displays,
+  the connection bar now shows which display you are viewing (for example
+  `mac · DELL U2723QE (1/2)`). **Display** is now the first submenu in the Glide menu (and
+  available in the title-bar system menu) with clickable **Next display** and **Previous
+  display** items, and **Mac display mode** clearly labels **Automatic** as keeping the Mac's
+  resolution and **Crisp** / **Retina** / **Smooth** as opt-in resolution switches.
+- **Mac viewer: session status card and keyboard-released pill.** Connecting, reconnecting and
+  stopped sessions now show a frosted-glass status card with a spinner, live retry countdown and
+  **Reconnect** / **Cancel** / **Back to Computers** buttons. Reconnecting keeps the last video
+  frame dimmed under the card instead of flashing black, and releasing the keyboard (`⌃⌥⇧K`)
+  shows a notch-safe clickable pill to resume.
+- **Windows: This computer polish and session panel hairlines.** The **This computer** window
+  now lists paired Macs in a structured table (**Mac**, **Paired**, **Key**), adds **Copy
+  address** and **Copy key** buttons with brief "Copied" feedback, and adds subtle DPI-scaled
+  hairline borders to the Windows connection bar, HUD, status overlay and toasts.
+
 ### Fixed
 
+- **Mac host: lid close and lid open during a session.** Closing a MacBook lid now waits 1.8 s
+  before creating a headless virtual display and discards it if a physical display returns while
+  it is being created. Opening the lid mid-session now cleanly removes the headless virtual
+  display and returns capture to the physical display instead of leaving a phantom virtual
+  display or mirroring it.
+- **Windows:** the **This computer** window now shows the Glide icon in its title bar and
+  taskbar button, and remaining pre-0.8 "Glide Host" / "Control a Windows PC" wording in pairing
+  instructions, connection errors and managed-session prompts now refers to Glide.
 - Mac host: changing **With a physical display attached** from "Add an extra virtual display" to
   "Use physical displays" during a session no longer removes the connected viewer's virtual
   display at the next display change; like the Settings note says, the choice applies from the
@@ -926,7 +964,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.8.3...HEAD
+[0.8.3]: https://github.com/sudoBrandino/glide/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/sudoBrandino/glide/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/sudoBrandino/glide/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/sudoBrandino/glide/compare/v0.7.2...v0.8.0
