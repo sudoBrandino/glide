@@ -13,9 +13,13 @@ import GlideCore
 ///   within the generous 6K limits), removed only when idle and only while the displays are awake.
 ///   macOS defers a virtual display's removal while every display sleeps ("non-wake state"): it
 ///   then lingers, even past process exit, until the next display wake.
-/// - With a monitor attached the monitor mirrors the virtual display while a viewer is connected
-///   (`whenMonitorAttached`, default "mirror"): one desktop, every window visible to the viewer.
-///   The arrangement is restored on disconnect; every change is `.forSession`.
+/// - Physical displays are never mirrored (docs/DISPLAY_MANAGEMENT.md). With "stream" (the
+///   default `whenMonitorAttached`) a virtual display only exists while the Mac is headless (no
+///   physical display online: no monitor, or the lid closed): it is created when the last physical
+///   display goes away and removed as soon as one comes back, even mid-session. With "extend" it
+///   sits beside the physical displays (main if `makeMain`); that arrangement is restored on
+///   disconnect. Every change is `.forSession`. Mirrors left by Glide 0.8.2 or earlier are ended
+///   and the monitor's own mode restored (`VirtualDisplayLayout.reconcile`, `ModeRestore`).
 /// - Its mode is never switched with CGConfigureDisplayWithDisplayMode, only by re-applying its own
 ///   single-mode settings. The creating process gets no CoreGraphics mode for its own virtual
 ///   display (and AppKit doesn't list it), so Glide reads the result back from CGDisplayBounds and
@@ -39,9 +43,6 @@ final class VirtualDisplayManager: @unchecked Sendable {
 
     /// How the virtual display sits among the Mac's displays (GlideCore, unit-tested).
     typealias Arrangement = VirtualDisplayLayout
-    /// Display changes come in bursts (and Glide's own arrangement changes cause some): the idle
-    /// display is re-evaluated once they have settled.
-    static let reconcileDelay: TimeInterval = 0.5
 
     private(set) var config = VirtualDisplayConfig()
     private var loaded = false
@@ -58,7 +59,7 @@ final class VirtualDisplayManager: @unchecked Sendable {
     /// The connected viewer's monitor refresh rate (ClientHello max_fps; 0 = unknown).
     private var viewerHz: Int?
     private(set) var arrangement: Arrangement = .none
-    /// The monitor that mirrors the virtual display right now (streaming, "mirror").
+    /// The monitor that mirrors the virtual display right now (legacy; Glide no longer sets this up).
     var mirroredPhysical: CGDirectDisplayID? { arrangement.mirroring }
     /// Removed from service but not yet released: every display was asleep (macOS would defer the
     /// removal anyway); released at the next wake, or reused by the next session.
@@ -122,9 +123,11 @@ final class VirtualDisplayManager: @unchecked Sendable {
                 log("virtual display: off by default because --display pins display \(ActiveDisplay.pinned ?? 0) (set virtualDisplay.enabled to true to use both)")
             }
             guard active else { log("virtual display: off; Glide streams the physical display"); return }
+            if config.hadLegacyMirror {
+                log("virtual display: host.json whenMonitorAttached \"mirror\" is no longer supported (Glide never mirrors physical displays); using \"stream\" (pick \"extend\" in Settings for an extra virtual display)")
+            }
             log("virtual display: on (\(config.alwaysOn ? "always on" : "created per session, removed \(Int(config.keepAlive)) s after the viewer leaves")"
-                + ", with a monitor: \(config.monitorMode.rawValue)\(config.monitorMode == .extend && config.wantsMain ? " (main)" : "")"
-                + (config.explicitMonitorMode == nil ? "; a laptop's built-in display alone is streamed as it is" : "")
+                + ", with a physical display: \(config.monitorMode == .extend ? "extend\(config.wantsMain ? " (main)" : "")" : "stream it as it is (virtual display only when headless)")"
                 + ", \(config.refreshRate.map { "\(Int($0)) Hz" } ?? "viewer's refresh rate")\(config.fixedSize.map { ", fixed \($0.w)x\($0.h)" } ?? ""))")
             if let why = Self.unavailableReason { log("virtual display: UNAVAILABLE (\(why)); Glide will use the physical display") }
             let wanted = self.wanted
@@ -145,10 +148,10 @@ final class VirtualDisplayManager: @unchecked Sendable {
         let wanted = self.wanted
         let a = lifecycle.sessionBegan(wanted: wanted)
         if lifecycle.enabled && !wanted {
-            // "stream" with a monitor attached: no virtual display at all, even an always-on one.
+            // "stream" with a physical display online: no virtual display at all, even an always-on one.
             skippedReason = streamReason
             log("virtual display: not used for this viewer: \(streamReason)")
-            perform(a, reason: "\"stream\" with a monitor attached")
+            perform(a, reason: "\"stream\" with a physical display online")
             ready(false)
             return
         }
@@ -218,7 +221,7 @@ final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     /// Settings → Reset: every host.json `virtualDisplay` key back to its default (on, per session,
-    /// mirrored). A connected viewer keeps its display until it disconnects.
+    /// "stream": virtual display only when headless). A connected viewer keeps its display until it disconnects.
     func resetPreferences() {
         persist { $0 = VirtualDisplayConfig() }
         reconfigure(reason: "settings reset")
@@ -256,7 +259,7 @@ final class VirtualDisplayManager: @unchecked Sendable {
         var s = (m.hiDPI ? "Looks like \(m.width)×\(m.height) (HiDPI, \(m.pixelWidth)×\(m.pixelHeight) px)" : "\(m.width)×\(m.height) (1x)")
             + " @ \(Int(p.refreshRate.rounded())) Hz"
         switch arrangement {
-        case .mirror: s += ", monitor mirrors it"
+        case .mirror: s += ", a monitor still mirrors it"
         case .extendMain: s += ", main display"
         case .hidden: s += ", idle"
         case .none: break
@@ -327,24 +330,15 @@ final class VirtualDisplayManager: @unchecked Sendable {
 
     /// Why a connecting viewer gets the physical display when `wanted` is false.
     private var streamReason: String {
-        streamsBuiltInAsIs ? "the built-in display is the only screen (lid open): streaming it as it is, without changing it"
-            : "a monitor is attached and whenMonitorAttached is \"stream\""
+        "a physical display is online: streaming it as it is (a virtual display is only created while the Mac is headless, or with \"extend\")"
     }
 
-    /// Built-in panel or not, for each physical display online now.
-    private var physicalBuiltIn: [Bool] {
-        Self.physicalDisplays(excluding: displayID).map { CGDisplayIsBuiltin($0) != 0 }
-    }
+    /// The monitor mode in effect (GlideCore, unit-tested): "stream" unless host.json or the menu
+    /// chose "extend".
+    private var monitorMode: VirtualDisplayMonitorMode { config.monitorMode }
 
-    /// The monitor mode in effect with the displays online now (GlideCore, unit-tested): the
-    /// default mirror becomes "stream" on a laptop whose only screen is its built-in panel.
-    private var monitorMode: VirtualDisplayMonitorMode { config.monitorMode(physicalBuiltIn: physicalBuiltIn) }
-
-    /// The laptop default is in effect: the built-in panel is streamed as it is, and its mode must
-    /// not be switched to fit the viewer either (DisplayModeController).
-    var streamsBuiltInAsIs: Bool { active && config.streamsBuiltInAsIs(physicalBuiltIn: physicalBuiltIn) }
-
-    /// A virtual display is wanted with the displays online now: not with "stream" and a monitor.
+    /// A virtual display is wanted with the displays online now: not with "stream" and a physical
+    /// display online.
     private var wanted: Bool {
         VirtualDisplayTopology.wantsVirtual(mode: monitorMode, physicalDisplays: Self.physicalDisplays(excluding: displayID).count)
     }
@@ -390,7 +384,7 @@ final class VirtualDisplayManager: @unchecked Sendable {
             log("virtual display: reusing display \(d.displayID) (its removal was waiting for the displays to wake)")
             ActiveDisplay.setVirtual(d.displayID, mode: plan?.expected)
             restoreOnWake = nil  // it is used again; a mirror that never ended is taken over below
-            switch lifecycle.created() {
+            switch lifecycle.created(wanted: self.wanted) {
             case .streaming: lifecycle.resumeStarted(); resume(reason: reason)
             case .standby: standby(reason: "no viewer"); answerReady()
             case .keep: answerReady()
@@ -464,8 +458,9 @@ final class VirtualDisplayManager: @unchecked Sendable {
                     settle(d, p, gen: gen) { [self] _ in
                         guard gen == generation, display != nil else { answerReady(); return }
                         // Decided now, not when the creation started: a viewer that connected
-                        // meanwhile gets the streaming arrangement, and an idle display is hidden.
-                        let ready = lifecycle.created()
+                        // meanwhile gets the streaming arrangement, an idle display is hidden, and
+                        // a physical display that came back meanwhile (lid reopened) wins.
+                        let ready = lifecycle.created(wanted: self.wanted)
                         // Displays that changed meanwhile are handled now, with the displays online now.
                         defer { recheckDisplaysAfterCreate() }
                         switch ready {
@@ -744,20 +739,25 @@ final class VirtualDisplayManager: @unchecked Sendable {
 
     private func screenParametersChanged() {
         // The mode only changes when Glide re-applies settings (settle reads it). What does change:
-        // monitors come and go, the lid opens or closes. Re-evaluated once the burst settles.
+        // monitors come and go, the lid opens or closes. Re-evaluated once the burst settles
+        // (and Glide's own arrangement changes cause some); longer before a headless display is
+        // created (VirtualDisplayLifecycle.displaysChangedDelay), so a brief lid close creates nothing.
         reconcileWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.reconcileWork = nil
             self?.displaysChanged()
         }
         reconcileWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.reconcileDelay, execute: work)
+        let delay = VirtualDisplayLifecycle.displaysChangedDelay(virtualExists: exists,
+                                                                 physicalDisplays: Self.physicalDisplays(excluding: displayID).count)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// Brings the arrangement in line with the displays online now (VirtualDisplayLayout.reconcile)
-    /// and re-evaluates an idle display (VirtualDisplayLifecycle.displaysChanged): removed when it
-    /// is no longer the only display and isn't always-on (or "stream" no longer wants it), hidden
-    /// behind the new main monitor when always-on.
+    /// Brings the arrangement in line with the displays online now (VirtualDisplayLayout.reconcile:
+    /// no mirror with a physical display survives) and re-evaluates the display
+    /// (VirtualDisplayLifecycle.displaysChanged): removed when it is no longer the only display and
+    /// isn't always-on, or "stream" no longer wants it (a physical display came back, even
+    /// mid-session), hidden behind the new main monitor when always-on.
     private func displaysChanged() {
         guard started, active else { return }
         if lifecycle.creating {
@@ -772,7 +772,8 @@ final class VirtualDisplayManager: @unchecked Sendable {
             let streaming = lifecycle.phase == .inUse
             let online = Set(others.map(\.id))
             desktopBeforeArrangement = desktopBeforeArrangement?.filter { online.contains($0.key) }
-            for fix in VirtualDisplayLayout.reconcile(arrangement, virtual: v, streaming: streaming, mode: monitorMode, displays: others) {
+            for fix in VirtualDisplayLayout.reconcile(arrangement, virtual: v, virtualMirrorOf: CGDisplayMirrorsDisplay(v),
+                                                      streaming: streaming, displays: others) {
                 switch fix {
                 case let .forget(p):
                     let was = arrangement
@@ -793,17 +794,31 @@ final class VirtualDisplayManager: @unchecked Sendable {
                         note(action: "display \(p) went offline")
                     }
                 case let .unmirror(p):
-                    // Typically the built-in panel coming back (lid opened) still in the mirror set.
+                    // Typically the built-in panel coming back (lid opened) still in the mirror set,
+                    // or a mirror left by Glide 0.8.2 or earlier.
                     let ok = Self.configure { CGConfigureDisplayMirrorOfDisplay($0, p, kCGNullDirectDisplay) }
-                    note(action: "display \(p) came back mirroring the virtual display: \(ok ? "mirror ended" : "could not end the mirror")")
+                    note(action: "display \(p) mirrors the virtual display: \(ok ? "mirror ended" : "could not end the mirror")")
                     if ok { mirrorEnded(p) }
-                case let .adopt(p):
-                    arrangement = .mirror(physical: p)
-                    note(action: "display \(p) came back and mirrors the virtual display again")
+                case .unmirrorVirtual:
+                    // Streaming: the viewer must see the virtual display's own desktop, never a
+                    // physical display's.
+                    let master = CGDisplayMirrorsDisplay(v)
+                    let ok = Self.configure { CGConfigureDisplayMirrorOfDisplay($0, v, kCGNullDirectDisplay) }
+                    note(action: "the virtual display mirrored display \(master) while streamed: \(ok ? "mirror ended" : "could not end the mirror")")
+                    if ok, case .hidden = arrangement { arrangement = .none; desktopBeforeArrangement = nil }
                 }
             }
         }
-        perform(lifecycle.displaysChanged(onlyDisplay: isOnlyDisplay, wanted: wanted), reason: "displays changed")
+        let wantedNow = wanted
+        let a = lifecycle.displaysChanged(onlyDisplay: isOnlyDisplay, wanted: wantedNow)
+        if a == .destroy, lifecycle.sessionActive, !wantedNow {
+            // The lid opened (or a monitor was plugged in) mid-session: the viewer gets the
+            // physical display back. Releasing clears ActiveDisplay's virtual display, and the
+            // session re-captures the physical one (new DisplayList / DisplayChanged).
+            skippedReason = streamReason
+            log("virtual display: a physical display is back; the viewer streams it instead")
+        }
+        perform(a, reason: "displays changed")
     }
 
     /// Displays changed while the create that just finished was in flight: handle them now.
@@ -835,18 +850,11 @@ final class VirtualDisplayManager: @unchecked Sendable {
         // While hidden, the virtual display mirrors the monitor; plan as if it didn't.
         let main = mainPhysical() ?? CGMainDisplayID()
         let unhidden = displays.map { $0.id == v ? VirtualDisplayTopology.Display(id: v) : $0 }
-        switch VirtualDisplayTopology.choose(mode: monitorMode, makeMain: config.wantsMain, virtual: v, main: main, displays: unhidden) {
+        // Never a mirror; with "stream" never anything but `.none` (GlideCore, unit-tested).
+        switch VirtualDisplayTopology.choose(mode: monitorMode, makeMain: config.wantsMain, virtual: v, displays: unhidden) {
         case .alone: return .none
-        case let .mirror(p): return .mirror(physical: p)
         case let .extend(makeMain): return makeMain ? .extendMain(previousMain: main) : .none
         }
-    }
-
-    /// A mirror can be deferred until the previous display's mode is restored.
-    func retryStreamingMirror() {
-        guard exists, lifecycle.phase == .inUse, !lifecycle.creating, arrangement.mirroring == nil else { return }
-        let target = streamingArrangement()
-        if case .mirror = target { _ = setArrangement(target) }
     }
 
     /// Moves from the current arrangement to `target`. Mirror changes are one display-configuration

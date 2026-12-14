@@ -177,8 +177,12 @@ func virtualDisplayTests() throws {
     check(aoc.displaysChanged(onlyDisplay: false) == .none, "vd displays: ignored while it is being created")
     var use = VirtualDisplayLifecycle(enabled: true)
     _ = use.sessionBegan(); _ = use.created()
-    check(use.displaysChanged(onlyDisplay: false) == .none && use.displaysChanged(onlyDisplay: false, wanted: false) == .none,
-          "vd displays: a connected viewer keeps it")
+    check(use.displaysChanged(onlyDisplay: false) == .none && use.exists && use.phase == .inUse,
+          "vd displays: \"extend\" (wanted with a monitor) -> a connected viewer keeps it")
+    check(use.displaysChanged(onlyDisplay: false, wanted: false) == .destroy && !use.exists && use.sessionActive,
+          "vd displays: \"stream\", a physical display came back mid-session (lid opened) -> removed, the viewer streams the physical display")
+    check(use.sessionEnded(now: 0, onlyDisplay: false, wanted: false) == .none,
+          "vd displays: ... and the disconnect has nothing left to remove")
     var lin = VirtualDisplayLifecycle(enabled: true)
     _ = lin.sessionBegan(); _ = lin.created(); _ = lin.sessionEnded(now: 0, onlyDisplay: false)
     check(lin.displaysChanged(onlyDisplay: false) == .none && lin.exists, "vd displays: lingering -> the timer decides")
@@ -210,46 +214,54 @@ func virtualDisplayTests() throws {
     check(st6.configure(enabled: true, alwaysOn: true, keepAlive: 10, onlyDisplay: false, wanted: false) == .none && !st6.exists,
           "vd stream: always-on switched on in stream mode with a monitor -> nothing")
 
-    // Arrangement while streaming.
+    // Arrangement while streaming: never a mirror, and "stream" never rearranges anything.
     typealias D = VirtualDisplayTopology.Display
     let V: UInt32 = 10, OMEN: UInt32 = 2, BUILTIN: UInt32 = 1
-    check(VirtualDisplayTopology.choose(mode: .mirror, makeMain: true, virtual: V, main: V, displays: [D(id: V)]) == .alone, "vd topology: headless -> alone")
-    check(VirtualDisplayTopology.choose(mode: .mirror, makeMain: true, virtual: V, main: OMEN, displays: [D(id: OMEN), D(id: V)]) == .mirror(physical: OMEN),
-          "vd topology: a monitor -> it mirrors the virtual display (default)")
-    check(VirtualDisplayTopology.choose(mode: .mirror, makeMain: true, virtual: V, main: V, displays: [D(id: OMEN, mirrorOf: V), D(id: V)]) == .mirror(physical: OMEN),
-          "vd topology: reconnect keeps the monitor that mirrors it")
-    check(VirtualDisplayTopology.choose(mode: .mirror, makeMain: true, virtual: V, main: OMEN, displays: [D(id: BUILTIN), D(id: OMEN), D(id: V)]) == .mirror(physical: OMEN),
-          "vd topology: two monitors -> only the main one mirrors it")
-    check(VirtualDisplayTopology.choose(mode: .mirror, makeMain: true, virtual: V, main: OMEN, displays: [D(id: BUILTIN, mirrorOf: OMEN), D(id: OMEN), D(id: V)]) == .extend(main: true),
-          "vd topology: the user already mirrors displays -> extend instead (their setup wins)")
-    check(VirtualDisplayTopology.choose(mode: .extend, makeMain: true, virtual: V, main: OMEN, displays: [D(id: OMEN), D(id: V)]) == .extend(main: true)
-          && VirtualDisplayTopology.choose(mode: .extend, makeMain: false, virtual: V, main: OMEN, displays: [D(id: OMEN), D(id: V)]) == .extend(main: false),
+    check(VirtualDisplayTopology.choose(mode: .stream, makeMain: true, virtual: V, displays: [D(id: V)]) == .alone
+          && VirtualDisplayTopology.choose(mode: .extend, makeMain: true, virtual: V, displays: [D(id: V)]) == .alone, "vd topology: headless -> alone")
+    check(VirtualDisplayTopology.choose(mode: .stream, makeMain: true, virtual: V, displays: [D(id: OMEN), D(id: V)]) == .extend(main: false)
+          && VirtualDisplayTopology.choose(mode: .stream, makeMain: true, virtual: V, displays: [D(id: BUILTIN), D(id: OMEN, mirrorOf: V), D(id: V)]) == .extend(main: false),
+          "vd topology: \"stream\" with a physical display back (removal on the way) -> untouched, never mirrored or made main")
+    check(VirtualDisplayTopology.choose(mode: .extend, makeMain: true, virtual: V, displays: [D(id: OMEN), D(id: V)]) == .extend(main: true)
+          && VirtualDisplayTopology.choose(mode: .extend, makeMain: false, virtual: V, displays: [D(id: OMEN), D(id: V)]) == .extend(main: false),
           "vd topology: extend (main or not)")
-    check(!VirtualDisplayTopology.wantsVirtual(mode: .stream, physicalDisplays: 1) && VirtualDisplayTopology.wantsVirtual(mode: .stream, physicalDisplays: 0)
-          && VirtualDisplayTopology.wantsVirtual(mode: .mirror, physicalDisplays: 2), "vd topology: \"stream\" uses the monitor, the virtual display only headless")
+    check(!VirtualDisplayTopology.wantsVirtual(mode: .stream, physicalDisplays: 1) && !VirtualDisplayTopology.wantsVirtual(mode: .stream, physicalDisplays: 2)
+          && VirtualDisplayTopology.wantsVirtual(mode: .stream, physicalDisplays: 0)
+          && VirtualDisplayTopology.wantsVirtual(mode: .extend, physicalDisplays: 2), "vd topology: \"stream\" uses the physical displays, the virtual display only headless")
+    check(VirtualDisplayMonitorMode.allCases == [.stream, .extend] && VirtualDisplayMonitorMode(rawValue: "mirror") == nil,
+          "vd topology: mirroring is not a choice any more (stream, extend)")
 
     // Finding 4: the recorded arrangement follows displays that go offline or come back mirroring.
     let LID: UInt32 = 1
     typealias L = VirtualDisplayLayout
-    check(L.reconcile(.mirror(physical: LID), virtual: V, streaming: true, mode: .mirror, displays: [D(id: OMEN)]) == [.forget(LID)],
-          "vd reconcile: lid closed while the built-in panel mirrors it -> forget it (no transaction on the offline panel)")
-    check(L.reconcile(.mirror(physical: LID), virtual: V, streaming: true, mode: .mirror, displays: [D(id: OMEN), D(id: LID)]) == [.forget(LID)],
+    check(L.reconcile(.mirror(physical: LID), virtual: V, streaming: true, displays: [D(id: OMEN)]) == [.forget(LID)],
+          "vd reconcile: lid closed while the built-in panel mirrors it (legacy) -> forget it (no transaction on the offline panel)")
+    check(L.reconcile(.mirror(physical: LID), virtual: V, streaming: true, displays: [D(id: OMEN), D(id: LID)]) == [.forget(LID)],
           "vd reconcile: forget a mirror removed in System Settings")
-    check(L.reconcile(.hidden(behind: LID), virtual: V, streaming: false, mode: .mirror, displays: []) == [.forget(LID)],
+    check(L.reconcile(.hidden(behind: LID), virtual: V, streaming: false, displays: []) == [.forget(LID)],
           "vd reconcile: lid closed while idle and hidden behind the panel -> forget it")
-    check(L.reconcile(.none, virtual: V, streaming: false, mode: .mirror, displays: [D(id: LID, mirrorOf: V)]) == [.unmirror(LID)],
+    check(L.reconcile(.none, virtual: V, streaming: false, displays: [D(id: LID, mirrorOf: V)]) == [.unmirror(LID)],
           "vd reconcile: lid opened, panel came back still mirroring the idle display -> end that mirror")
-    check(L.reconcile(.hidden(behind: OMEN), virtual: V, streaming: false, mode: .mirror, displays: [D(id: OMEN), D(id: LID, mirrorOf: V)]) == [.unmirror(LID)],
-          "vd reconcile: stray mirror while hidden -> ended")
-    check(L.reconcile(.none, virtual: V, streaming: true, mode: .mirror, displays: [D(id: LID, mirrorOf: V)]) == [.adopt(LID)],
-          "vd reconcile: streaming (mirror), panel came back mirroring -> adopted as the streaming mirror")
-    check(L.reconcile(.extendMain(previousMain: OMEN), virtual: V, streaming: true, mode: .extend, displays: [D(id: OMEN), D(id: LID, mirrorOf: V)]) == [.unmirror(LID)],
+    check(L.reconcile(.hidden(behind: OMEN), virtual: V, virtualMirrorOf: OMEN, streaming: false, displays: [D(id: OMEN), D(id: LID, mirrorOf: V)]) == [.unmirror(LID)],
+          "vd reconcile: stray mirror while hidden -> ended; the idle hiding itself stays")
+    check(L.reconcile(.none, virtual: V, streaming: true, displays: [D(id: LID, mirrorOf: V)]) == [.unmirror(LID)],
+          "vd reconcile: streaming, panel came back mirroring -> un-mirrored, never adopted")
+    check(L.reconcile(.extendMain(previousMain: OMEN), virtual: V, streaming: true, displays: [D(id: OMEN), D(id: LID, mirrorOf: V)]) == [.unmirror(LID)],
           "vd reconcile: streaming (extend), a monitor mirrors it -> ended")
-    check(L.reconcile(.mirror(physical: OMEN), virtual: V, streaming: true, mode: .mirror, displays: [D(id: OMEN, mirrorOf: V), D(id: LID)]).isEmpty
-          && L.reconcile(.none, virtual: V, streaming: false, mode: .mirror, displays: [D(id: OMEN)]).isEmpty,
+    check(L.reconcile(.mirror(physical: OMEN), virtual: V, streaming: true, displays: [D(id: OMEN, mirrorOf: V), D(id: LID)]).isEmpty
+          && L.reconcile(.none, virtual: V, streaming: false, displays: [D(id: OMEN)]).isEmpty
+          && L.reconcile(.none, virtual: V, streaming: true, displays: [D(id: OMEN)]).isEmpty,
           "vd reconcile: nothing to fix -> nothing")
-    check(L.reconcile(.mirror(physical: LID), virtual: V, streaming: true, mode: .mirror, displays: [D(id: OMEN, mirrorOf: V)]) == [.forget(LID), .adopt(OMEN)],
-          "vd reconcile: mirror monitor swapped -> forget the old one, adopt the new one")
+    check(L.reconcile(.mirror(physical: LID), virtual: V, streaming: true, displays: [D(id: OMEN, mirrorOf: V)]) == [.forget(LID), .unmirror(OMEN)],
+          "vd reconcile: legacy mirror monitor swapped -> forget the old one, un-mirror the new one")
+    // The reverse: the virtual display mirrors a physical display while streamed.
+    check(L.reconcile(.none, virtual: V, virtualMirrorOf: OMEN, streaming: true, displays: [D(id: OMEN)]) == [.unmirrorVirtual]
+          && L.reconcile(.hidden(behind: OMEN), virtual: V, virtualMirrorOf: OMEN, streaming: true, displays: [D(id: OMEN)]) == [.unmirrorVirtual],
+          "vd reconcile: streaming, the virtual display mirrors a physical display -> that mirror is ended")
+    check(L.reconcile(.hidden(behind: OMEN), virtual: V, virtualMirrorOf: OMEN, streaming: false, displays: [D(id: OMEN)]).isEmpty,
+          "vd reconcile: idle and hidden behind a monitor (always-on) -> kept")
+    check(L.reconcile(.hidden(behind: LID), virtual: V, virtualMirrorOf: LID, streaming: true, displays: [D(id: OMEN)]) == [.forget(LID)],
+          "vd reconcile: hidden behind a panel that went offline -> forgetting it ends that mirror (once)")
     check(L.mirror(physical: OMEN).mirroring == OMEN && L.hidden(behind: OMEN).mirroring == nil && L.extendMain(previousMain: LID).physical == LID && L.none.physical == nil,
           "vd layout: accessors")
 
@@ -409,10 +421,11 @@ func virtualDisplayTests() throws {
           && VirtualDisplayLifecycle.standbyRetryDelay(attempt: 3) == 15 && VirtualDisplayLifecycle.standbyRetryDelay(attempt: 4) == nil
           && VirtualDisplayLifecycle.standbyRetryDelay(attempt: 0) == nil, "vd standby: hide retried after 2, 5, 15 s, then on the next display change")
 
-    // host.json parsing: defaults (on, mirror, viewer's refresh), clamps, unknown strings.
+    // host.json parsing: defaults (on, stream, viewer's refresh), clamps, unknown strings.
     let d = try JSONDecoder().decode(VirtualDisplayConfig.self, from: Data("{}".utf8))
-    check(d.isEnabled && !d.explicitlyEnabled && !d.alwaysOn && d.keepAlive == 10 && d.monitorMode == .mirror && d.wantsMain && d.fixedSize == nil,
-          "vd config: defaults (on, per session, 10 s, monitor mirrors it)")
+    check(d.isEnabled && !d.explicitlyEnabled && !d.alwaysOn && d.keepAlive == 10 && d.monitorMode == .stream && d.wantsMain && d.fixedSize == nil
+          && d.explicitMonitorMode == nil && !d.hadLegacyMirror,
+          "vd config: defaults (on, per session, 10 s, physical displays streamed as they are)")
     check(d.refreshRate(viewerHz: 144) == 144 && d.refreshRate(viewerHz: 60) == 60 && d.refreshRate(viewerHz: 0) == 120 && d.refreshRate(viewerHz: nil) == 120
           && d.refreshRate(viewerHz: 10) == 120 && d.refreshRate(viewerHz: 360) == 240, "vd config: refresh = viewer's monitor (max_fps), else 120 Hz, 24...240")
     let off = try JSONDecoder().decode(VirtualDisplayConfig.self, from: Data(#"{"enabled":false}"#.utf8))
@@ -421,37 +434,55 @@ func virtualDisplayTests() throws {
     check(c.isEnabled && c.explicitlyEnabled && c.alwaysOn && c.keepAlive == 0 && c.refreshRate(viewerHz: 60) == 240 && c.fixedSize == nil
           && c.monitorMode == .extend && !c.wantsMain, "vd config: clamps, case-insensitive, ignores unknown keys; host.json refresh beats the viewer's")
     let fx = try JSONDecoder().decode(VirtualDisplayConfig.self, from: Data(#"{"lifetime":"weekly","width":2560,"height":1440,"refreshRate":120,"whenMonitorAttached":"sideways"}"#.utf8))
-    check(!fx.alwaysOn && fx.fixedSize.map { $0 == (2560, 1440) } == true && fx.refreshRate(viewerHz: 60) == 120 && fx.monitorMode == .mirror,
+    check(!fx.alwaysOn && fx.fixedSize.map { $0 == (2560, 1440) } == true && fx.refreshRate(viewerHz: 60) == 120 && fx.monitorMode == .stream
+          && !fx.hadLegacyMirror,
           "vd config: fixed size; unknown lifetime/monitor mode -> defaults")
 
-    // A laptop with the lid open and no monitor: the default streams the built-in panel as it is.
-    check(d.monitorMode(physicalBuiltIn: [true]) == .stream && d.streamsBuiltInAsIs(physicalBuiltIn: [true])
-          && !VirtualDisplayTopology.wantsVirtual(mode: d.monitorMode(physicalBuiltIn: [true]), physicalDisplays: 1),
-          "vd laptop: lid open, no monitor -> stream the built-in display, no virtual display")
-    check(d.monitorMode(physicalBuiltIn: [false]) == .mirror && d.monitorMode(physicalBuiltIn: [true, false]) == .mirror
-          && !d.streamsBuiltInAsIs(physicalBuiltIn: [true, false]), "vd laptop: an external monitor attached -> it mirrors the virtual display as before")
-    check(d.monitorMode(physicalBuiltIn: []) == .mirror && !d.streamsBuiltInAsIs(physicalBuiltIn: [])
-          && VirtualDisplayTopology.wantsVirtual(mode: d.monitorMode(physicalBuiltIn: []), physicalDisplays: 0),
-          "vd laptop: lid closed, no monitor -> the virtual display alone")
-    let explicitMirror = VirtualDisplayConfig(whenMonitorAttached: "mirror")
-    check(explicitMirror.monitorMode(physicalBuiltIn: [true]) == .mirror && !explicitMirror.streamsBuiltInAsIs(physicalBuiltIn: [true])
-          && VirtualDisplayConfig(whenMonitorAttached: "extend").monitorMode(physicalBuiltIn: [true]) == .extend
-          && !VirtualDisplayConfig(whenMonitorAttached: "stream").streamsBuiltInAsIs(physicalBuiltIn: [true])
-          && fx.monitorMode(physicalBuiltIn: [true]) == .stream,
-          "vd laptop: an explicit whenMonitorAttached wins; an unknown one is the default")
-    check(VirtualDisplayLayout.reconcile(.none, virtual: V, streaming: true, mode: d.monitorMode(physicalBuiltIn: [true]),
-                                         displays: [D(id: BUILTIN, mirrorOf: V)]) == [.unmirror(BUILTIN)],
+    // Legacy "mirror" (the default up to 0.8.2): read as "stream", noted once at startup, host.json untouched.
+    let legacy = try JSONDecoder().decode(VirtualDisplayConfig.self, from: Data(#"{"whenMonitorAttached":"Mirror"}"#.utf8))
+    check(legacy.monitorMode == .stream && legacy.explicitMonitorMode == .stream && legacy.hadLegacyMirror && legacy.whenMonitorAttached == "Mirror"
+          && !VirtualDisplayTopology.wantsVirtual(mode: legacy.monitorMode, physicalDisplays: 1),
+          "vd config: legacy \"mirror\" -> \"stream\" (no virtual display with a physical display online), flagged for the migration note")
+    check(VirtualDisplayConfig(whenMonitorAttached: "stream").monitorMode == .stream && VirtualDisplayConfig(whenMonitorAttached: "extend").monitorMode == .extend
+          && !VirtualDisplayConfig(whenMonitorAttached: "stream").hadLegacyMirror,
+          "vd config: an explicit whenMonitorAttached wins")
+
+    // Built-in panels and external monitors alike: stream them, a virtual display only when headless.
+    check(!VirtualDisplayTopology.wantsVirtual(mode: d.monitorMode, physicalDisplays: 1)
+          && !VirtualDisplayTopology.wantsVirtual(mode: d.monitorMode, physicalDisplays: 2)
+          && VirtualDisplayTopology.wantsVirtual(mode: d.monitorMode, physicalDisplays: 0),
+          "vd laptop: lid open or a monitor attached -> stream it; lid closed and no monitor -> the virtual display alone")
+    check(VirtualDisplayLayout.reconcile(.none, virtual: V, streaming: true, displays: [D(id: BUILTIN, mirrorOf: V)]) == [.unmirror(BUILTIN)],
           "vd laptop: the lid opens mid-session still mirroring -> the panel is un-mirrored, not adopted")
     var lidClose = VirtualDisplayLifecycle(enabled: true)
     let lidCloseBegan = lidClose.sessionBegan(wanted: false)  // lid open: the panel is streamed
     check(lidCloseBegan == .none && !lidClose.exists && lidClose.sessionActive
           && lidClose.displaysChanged(onlyDisplay: true, wanted: true) == .create && lidClose.phase == .inUse && lidClose.creating
-          && lidClose.created() == .streaming,
+          && lidClose.created(wanted: true) == .streaming,
           "vd laptop: the lid closes mid-session -> a virtual display is created for the connected viewer")
+    check(lidClose.displaysChanged(onlyDisplay: false, wanted: false) == .destroy && !lidClose.exists && lidClose.sessionActive,
+          "vd laptop: the lid opens again mid-session -> the virtual display is removed, the panel streamed again")
+    check(lidClose.displaysChanged(onlyDisplay: true, wanted: true) == .create && lidClose.created(wanted: true) == .streaming,
+          "vd laptop: ... and closes again -> created again")
+    var lidBounce = VirtualDisplayLifecycle(enabled: true)
+    _ = lidBounce.sessionBegan(wanted: false)
+    _ = lidBounce.displaysChanged(onlyDisplay: true, wanted: true)
+    check(lidBounce.created(wanted: false) == .discard && !lidBounce.exists && !lidBounce.creating && lidBounce.sessionActive,
+          "vd laptop: the lid reopened while the headless display was created -> discarded, the panel streamed")
+    check(lidBounce.sessionEnded(now: 0, onlyDisplay: false, wanted: false) == .none, "vd laptop: ... nothing left to remove at disconnect")
+    var extendCreated = VirtualDisplayLifecycle(enabled: true)
+    _ = extendCreated.sessionBegan(wanted: true)
+    check(extendCreated.created(wanted: true) == .streaming, "vd laptop: \"extend\" (wanted with a monitor) -> streaming as before")
     var lidStays = VirtualDisplayLifecycle(enabled: true)
     _ = lidStays.sessionBegan(wanted: false)
     check(lidStays.displaysChanged(onlyDisplay: false, wanted: false) == .none && !lidStays.exists,
           "vd laptop: other display changes with the panel still online -> keep streaming it")
+    check(VirtualDisplayLifecycle.displaysChangedDelay(virtualExists: false, physicalDisplays: 0) == VirtualDisplayLifecycle.headlessCreateDelay
+          && VirtualDisplayLifecycle.headlessCreateDelay == 1.8
+          && VirtualDisplayLifecycle.displaysChangedDelay(virtualExists: false, physicalDisplays: 1) == 0.5
+          && VirtualDisplayLifecycle.displaysChangedDelay(virtualExists: true, physicalDisplays: 0) == 0.5
+          && VirtualDisplayLifecycle.displaysChangedDelay(virtualExists: true, physicalDisplays: 1) == 0.5,
+          "vd laptop: a headless display is created only after 1.8 s without a physical display (a brief lid close creates nothing)")
 
     // Read-back of the virtual display's mode from a child process (--list-display-modes).
     let listing = "display 10: main no, builtin no, bounds -1280,0 1280x720 pt\ncurrent: 1280x720 px=2560x1440 hz=120\nusable modes: 14\n"

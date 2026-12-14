@@ -404,23 +404,24 @@ network allows is enough. Below,
 
 See the [README](../README.md) for display modes, file transfer and the other features.
 
-### 4.4 The virtual display (on by default)
+### 4.4 Your Mac's displays and the virtual display
 
-When a viewer connects, the host creates a **virtual display** with exactly the viewer's pixel
-size and refresh rate and streams it 1:1, which gives the sharpest picture and the lowest latency.
-What you see on the Mac itself:
+Glide never mirrors, rearranges or re-modes your Mac's screens on its own
+([DISPLAY_MANAGEMENT.md](DISPLAY_MANAGEMENT.md)). What you see on the Mac itself:
 
-- **A laptop with the lid open and no external monitor:** nothing changes on the Mac. Glide
-  streams the built-in display as it is, scaled to fit the PC's window.
-- **With an external monitor attached**, the monitor **mirrors** the virtual display for
-  the length of the session, so it briefly changes resolution when you connect. Your windows,
-  menu bar and Dock stay where they are. About 10 seconds after the viewer disconnects, the
-  mirror ends and the monitor goes back to its own mode. If the monitor's current mode already
-  matches the viewer exactly, Glide streams the monitor directly and creates nothing.
-- **Headless Mac or lid closed:** the virtual display is the Mac's screen while you're connected.
+- **A monitor or the built-in display is on** (lid open, or an external monitor attached):
+  nothing changes on the Mac. Glide streams the display you pick in the viewer as it is, scaled
+  to fit the PC's window.
+- **Headless Mac, or lid closed with no monitor:** the host creates a **virtual display** with
+  exactly the viewer's pixel size and refresh rate and streams it 1:1. It is the Mac's screen
+  while you're connected. If you open the lid during the session, the virtual display goes away
+  and Glide streams the built-in display again; close it and the virtual display comes back after
+  about 2 seconds.
 
-Quitting or restarting Glide (or turning hosting off) ends the mirror, puts the monitor's mode back and removes the
-virtual display. Nothing Glide changes survives logging out.
+Display Mode **Automatic** never changes a physical display's resolution. Crisp, Retina and Smooth
+switch it to suit the viewer (opt-in) and put it back when the viewer disconnects. Quitting or
+restarting Glide (or turning hosting off) puts any changed mode back and removes the virtual
+display. Nothing Glide changes survives logging out.
 
 To turn it off: **Settings → Display**, or menu bar → **Virtual Display** → untick **Use a
 Virtual Display Sized to the Viewer**, or in
@@ -430,9 +431,9 @@ Virtual Display Sized to the Viewer**, or in
 "virtualDisplay": { "enabled": false }
 ```
 
-The menu also offers **Stream the Monitor Instead** (the pre-0.2 behavior: the host switches the
-monitor to a mode that suits the viewer) and **Extend: Place It Beside the Monitor** (the virtual
-display sits beside the monitor instead of being mirrored).
+The menu also offers **Add an extra virtual display alongside physical displays** (a virtual
+display at the viewer's size beside your monitors while you're connected); the default is **Use
+physical displays (virtual display only when headless)**.
 
 The virtual display uses macOS's `CGVirtualDisplay`, an undocumented API that a macOS update may
 change; if it's unavailable, Glide logs why and streams the monitor. To check it on your Mac

@@ -83,7 +83,8 @@ See the feature table below and [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is
 | [`docs/LATENCY.md`](docs/LATENCY.md) | Latency breakdown, glass-to-glass test, tuning results |
 | [`docs/WINDOWS_HOST.md`](docs/WINDOWS_HOST.md) | The reverse direction: controlling a Windows PC from a Mac (preview) |
 | [`docs/TAILSCALE.md`](docs/TAILSCALE.md) | Tailscale-native setup: MagicDNS, peer discovery, `--tailscale`, `--tailscale-only`, LAN fallback |
-| [`docs/VIRTUAL_DISPLAY.md`](docs/VIRTUAL_DISPLAY.md) | The virtual display Glide streams by default: behavior, measured macOS findings, opt-out, self-test |
+| [`docs/DISPLAY_MANAGEMENT.md`](docs/DISPLAY_MANAGEMENT.md) | How the Mac host treats its physical displays (never mirrored, modes untouched by default), headless virtual display, lid close/open, compared with Jump Desktop Fluid |
+| [`docs/VIRTUAL_DISPLAY.md`](docs/VIRTUAL_DISPLAY.md) | The virtual display used on a headless Mac (or beside your monitors, opt-in): behavior, measured macOS findings, opt-out, self-test |
 | [`windows/README.md`](windows/README.md) | Viewer reference: all flags, env vars, headless modes |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to build, test and send changes |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability |
@@ -158,7 +159,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the details.
 | Viewer UX | in progress |
 | Host UX: menu-bar item, automatic display mode, auth-gated session replacement | done |
 | Security v2: Noise XX, key pinning, pairing with a code confirmed on both screens | done (PROTOCOL.md §1–2) |
-| Virtual display matching the viewer (pixels and refresh rate), on by default; your monitor mirrors it during a session | done (needs a live-session check on real hardware) |
+| Virtual display matching the viewer (pixels and refresh rate) on a headless Mac (or beside your monitors, opt-in); physical displays never mirrored | done (needs a live-session check on real hardware) |
 | UDP transport; self-hosted rendezvous or relay for NAT traversal (managed mode already relays through Glide Cloud) | planned |
 
 ## Performance
@@ -433,33 +434,36 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
 
 **Display mode** (`"display"` in `~/Library/Application Support/Glide/host.json`, or the menu):
 
-| `mode` | picks (for the viewer's monitor size) |
-|---|---|
-| `automatic` (default) | `crisp` for normal viewers; for 4K-class viewers (≥ 3200×1800) `highDPIViewer`: `retina` (default, looks like 1920×1080) or `smooth` (looks like 2560×1440, downscaled) |
-| `crisp` | non-HiDPI mode matching the viewer 1:1 (1440p viewer → 2560×1440 @1x) |
-| `retina` | HiDPI mode whose pixels match the viewer 1:1 (4K → looks like 1920×1080) |
-| `smooth` | HiDPI mode that looks like ≤ 2/3 of the viewer, downscaled to fit |
-| `manual` | never touch the display mode |
+| `mode` | physical display | virtual display (for the viewer's monitor size) |
+|---|---|---|
+| `automatic` (default) | untouched: keep physical displays as they are, the viewer scales the picture | `crisp` for normal viewers; for 4K-class viewers (≥ 3200×1800) `highDPIViewer`: `retina` (default, looks like 1920×1080) or `smooth` (looks like 2560×1440, downscaled) |
+| `crisp` | opt-in: switched to a non-HiDPI mode matching the viewer 1:1 (1440p viewer → 2560×1440 @1x) | the same |
+| `retina` | opt-in: switched to a HiDPI mode whose pixels match the viewer 1:1 (4K → looks like 1920×1080) | the same |
+| `smooth` | opt-in: switched to a HiDPI mode that looks like ≤ 2/3 of the viewer, downscaled to fit | the same |
+| `manual` | never touch the display mode | first mode only, never changed |
 
-Otherwise the largest mode ≤ the viewer's size (same aspect preferred) wins. Switches are applied
-with `.forSession` scope before capture starts (mid-session: one re-capture → VideoConfig +
-keyframe), and the previous mode is restored 10 s after the viewer disconnects
-(`restoreOnDisconnect`, default true). Changing the mode yourself during a session pauses automatic
-switching until the next session (and that mode is kept).
+For the opt-in switches the largest mode ≤ the viewer's size (same aspect preferred) wins. Switches
+are applied with `.forSession` scope before capture starts (mid-session: one re-capture →
+VideoConfig + keyframe), and the previous mode is restored 10 s after the viewer disconnects
+(`restoreOnDisconnect`, default true), or at once when you go back to Automatic. Changing the mode
+yourself during a session pauses switching until the next session (and that mode is kept). See
+[`docs/DISPLAY_MANAGEMENT.md`](docs/DISPLAY_MANAGEMENT.md).
 
 **Virtual display** (on by default; `"virtualDisplay"` in host.json or the menu's *Virtual Display*
-submenu). When a viewer connects, Glide creates a virtual monitor with the viewer's exact pixels and
-monitor refresh rate (120/144 Hz viewers get a 120/144 Hz panel) and streams it 1:1. There is no
-downscaling of a 4608 px-wide Retina desktop, no mode switch of your monitor, and no dummy plug on a
-headless Mac. A 4K viewer gets a panel that looks like 1920×1080 at HiDPI (3840×2160 px); a 1440p
-viewer gets 2560×1440 at 1x. The **Display mode** policy above decides HiDPI or 1x.
+submenu). Glide never mirrors or rearranges your physical displays: with a monitor or the built-in
+panel online it streams them as they are (`"whenMonitorAttached": "stream"`, the default). When the
+Mac is headless (a Mac mini with no monitor, or a MacBook with the lid closed and no external
+monitor), Glide creates a virtual monitor with the viewer's exact pixels and monitor refresh rate
+(120/144 Hz viewers get a 120/144 Hz panel) and streams it 1:1, with no dummy plug. A 4K viewer gets
+a panel that looks like 1920×1080 at HiDPI (3840×2160 px); a 1440p viewer gets 2560×1440 at 1x. The
+**Display mode** policy above decides HiDPI or 1x.
 
-While the session lasts, your main monitor **mirrors** the virtual display. There is one desktop
-at the viewer's size, with every window on it. When the viewer has been gone 10 s, the mirror ends,
-your monitor's own mode comes back, and the virtual display is removed. On a Mac without a monitor
-it is the only screen and is kept. A laptop with the lid open and no monitor is left alone: Glide
-streams its built-in display as it is. `"whenMonitorAttached": "extend"` puts it beside your monitor
-instead, and `"stream"` streams the monitor as before. Opt out with `"enabled": false` or the menu.
+The lid closing mid-session creates the virtual display (after 1.8 s, so a brief close creates
+nothing); the lid opening again removes it at once and the session streams the built-in display.
+On a Mac without a monitor the virtual display is the only screen and is kept between sessions.
+`"whenMonitorAttached": "extend"` (menu: *Add an extra virtual display alongside physical
+displays*) adds one beside your monitors instead. A `"mirror"` left in host.json by 0.8.2 or
+earlier is read as `"stream"`. Opt out with `"enabled": false` or the menu.
 It uses a private CoreGraphics API and falls back to the physical display if that fails. Check it
 with `glide-host --virtual-display-selftest`. See
 [`docs/VIRTUAL_DISPLAY.md`](docs/VIRTUAL_DISPLAY.md).
@@ -541,7 +545,9 @@ the Mac.
 - **Blurry picture.** Glide never upscales on the Mac: it captures at most the viewer window's
   physical width and tells the host whenever that changes (`ViewSize`). The Windows viewer's
   **Stream resolution** setting (Match window, Up to 2560 wide, Up to 1920 wide) trades
-  sharpness on big monitors for lower latency. Pick the Mac display mode so the
+  sharpness on big monitors for lower latency. Automatic leaves the Mac's physical display in its
+  own mode and the viewer scales it; for a pixel-exact picture pick Crisp, Retina or Smooth (Glide
+  switches the display and restores it on disconnect), or set the Mac display mode yourself so the
   captured size equals the viewer monitor:
   - **1440p monitor:** native 2560×1440 at 1x ("crisp") is the sharpest. "Looks like 2560×1440"
     HiDPI renders at 5120×2880 and gets downscaled, which is smoother but softer.

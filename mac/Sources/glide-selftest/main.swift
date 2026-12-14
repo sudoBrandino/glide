@@ -90,6 +90,14 @@ func policyChecks() {
               DisplayModeInfo(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 120)]
     check(pick(.crisp, 2560, 1440, hz)?.refreshRate == 120, "policy: prefers higher refresh")
     check(pick(.crisp, 2560, 1440, current: hz[0], hz)?.refreshRate == 60, "policy: keeps current refresh when it matches")
+    // Physical displays (docs/DISPLAY_MANAGEMENT.md): Automatic and Don't Change never switch their
+    // mode (the viewer scales the picture); Crisp, Retina and Smooth are the explicit opt-in.
+    check(!DisplayModePolicy.switchesPhysicalDisplay(.automatic) && !DisplayModePolicy.switchesPhysicalDisplay(.manual),
+          "policy: automatic and Don't Change leave physical displays in their own mode")
+    check(DisplayModePolicy.switchesPhysicalDisplay(.crisp) && DisplayModePolicy.switchesPhysicalDisplay(.retina)
+          && DisplayModePolicy.switchesPhysicalDisplay(.smooth), "policy: crisp, retina and smooth are opt-in physical resolution switches")
+    check(DisplaySettings().preference == .automatic && !DisplayModePolicy.switchesPhysicalDisplay(DisplaySettings().preference),
+          "policy: the default never switches a physical display")
 }
 
 func registryChecks() {
