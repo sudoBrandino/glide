@@ -683,11 +683,11 @@ struct SettingsView: View {
     // MARK: Display
 
     private static let prefs: [(DisplayModePreference, String, String)] = [
-        (.automatic, "Automatic", "Crisp for most viewers; for 4K-class viewers, the choice below."),
-        (.crisp, "Crisp — native 1x", "A non-HiDPI mode matching the viewer pixel for pixel."),
-        (.retina, "Retina — HiDPI 1:1", "A HiDPI mode whose pixels match the viewer (4K looks like 1920×1080)."),
-        (.smooth, "Smooth — HiDPI scaled", "A HiDPI mode that looks like about two-thirds of the viewer, downscaled."),
-        (.manual, "Don't Change", "Never change the display mode."),
+        (.automatic, "Automatic", StatusMenu.automaticDescription + " The virtual display is Crisp for most viewers; for 4K-class viewers, the choice below."),
+        (.crisp, "Crisp — native 1x (switches resolution)", "Opt-in resolution switching: physical displays switch to a non-HiDPI mode matching the viewer pixel for pixel, restored on disconnect."),
+        (.retina, "Retina — HiDPI 1:1 (switches resolution)", "Opt-in resolution switching: physical displays switch to a HiDPI mode whose pixels match the viewer (4K looks like 1920×1080), restored on disconnect."),
+        (.smooth, "Smooth — HiDPI scaled (switches resolution)", "Opt-in resolution switching: physical displays switch to a HiDPI mode that looks like about two-thirds of the viewer, restored on disconnect."),
+        (.manual, "Don't Change", "Never change any display's mode."),
     ]
 
     private var displayTab: some View {
@@ -713,7 +713,7 @@ struct SettingsView: View {
                 if let why = VirtualDisplayManager.unavailableReason {
                     Text("Not available on this Mac: \(why)").font(.callout).foregroundStyle(.red)
                 }
-                Picker("With a monitor attached", selection: Binding(get: { m.virtual.monitorMode }, set: { m.setMonitorMode($0) })) {
+                Picker("With a physical display attached", selection: Binding(get: { m.virtual.monitorMode }, set: { m.setMonitorMode($0) })) {
                     ForEach(VirtualDisplayMonitorMode.allCases, id: \.self) { mode in Text(StatusMenu.monitorModeTitle(mode)).tag(mode) }
                 }
                 .disabled(!m.virtual.isEnabled)
@@ -726,7 +726,7 @@ struct SettingsView: View {
             } header: {
                 Text("Virtual display")
             } footer: {
-                note("Glide creates a monitor with the viewer's exact pixels and refresh rate and streams it 1:1 (docs/VIRTUAL_DISPLAY.md). Turning it on or off applies now when no viewer is connected; the monitor choice applies from the next connection.")
+                note("Glide never mirrors or rearranges your physical displays. By default it streams them as they are and creates a virtual display with the viewer's exact pixels and refresh rate only when this Mac is headless (no monitor, or the lid closed); it is removed as soon as a physical display is back. “Add an extra virtual display” puts one beside your displays instead (docs/DISPLAY_MANAGEMENT.md). Turning it on or off applies now when no viewer is connected; the physical-display choice applies from the next connection.")
             }
         }
         .formStyle(.grouped)

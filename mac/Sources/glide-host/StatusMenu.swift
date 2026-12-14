@@ -84,7 +84,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let virtualItem = NSMenuItem(title: "Virtual Display", action: nil, keyEquivalent: "")
     private let virtualMenu = NSMenu()
     private let virtualEnableItem = NSMenuItem(title: "Use a Virtual Display Sized to the Viewer", action: #selector(toggleVirtual), keyEquivalent: "")
-    private let virtualMonitorHeader = NSMenuItem(title: "With a Monitor Attached:", action: nil, keyEquivalent: "")
+    private let virtualMonitorHeader = NSMenuItem(title: "With a Physical Display Attached:", action: nil, keyEquivalent: "")
     private var virtualMonitorItems: [VirtualDisplayMonitorMode: NSMenuItem] = [:]
     private let virtualAlwaysItem = NSMenuItem(title: "Keep It When No Viewer Is Connected", action: #selector(toggleVirtualAlways), keyEquivalent: "")
     private let virtualMainItem = NSMenuItem(title: "Make It the Main Display", action: #selector(toggleVirtualMain), keyEquivalent: "")
@@ -161,16 +161,16 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(streamedItem)
 
         displayMenu.autoenablesItems = false
-        let prefs: [(DisplayModePreference, String)] = [
-            (.automatic, "Automatic"),
-            (.crisp, "Crisp — native 1x"),
-            (.smooth, "Smooth — HiDPI scaled"),
-            (.retina, "Retina — HiDPI 1:1"),
-            (.manual, "Don't Change"),
+        let prefs: [(DisplayModePreference, String, String)] = [
+            (.automatic, "Automatic", Self.automaticDescription),
+            (.crisp, "Crisp — native 1x (switches resolution)", "Opt-in: switches the physical display to a non-HiDPI mode matching the viewer; restored on disconnect."),
+            (.smooth, "Smooth — HiDPI scaled (switches resolution)", "Opt-in: switches the physical display to a HiDPI mode that looks like about two-thirds of the viewer; restored on disconnect."),
+            (.retina, "Retina — HiDPI 1:1 (switches resolution)", "Opt-in: switches the physical display to a HiDPI mode whose pixels match the viewer; restored on disconnect."),
+            (.manual, "Don't Change", "Never change any display's mode."),
         ]
-        for (p, title) in prefs {
+        for (p, title, tip) in prefs {
             let i = NSMenuItem(title: title, action: #selector(choosePreference(_:)), keyEquivalent: "")
-            i.target = self; i.representedObject = p.rawValue
+            i.target = self; i.representedObject = p.rawValue; i.toolTip = tip
             prefItems[p] = i
             displayMenu.addItem(i)
         }
@@ -657,11 +657,13 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     static func monitorModeTitle(_ m: VirtualDisplayMonitorMode) -> String {
         switch m {
-        case .mirror: return "Monitor Mirrors It (One Desktop)"
-        case .extend: return "Extend: Place It Beside the Monitor"
-        case .stream: return "Stream the Monitor Instead"
+        case .stream: return "Use physical displays (virtual display only when headless)"
+        case .extend: return "Add an extra virtual display alongside physical displays"
         }
     }
+
+    /// What Automatic does (menu tooltip and Settings).
+    static let automaticDescription = "Keep physical displays untouched; size virtual displays to the viewer."
 
     @objc private func toggleVirtualAlways() {
         let vd = VirtualDisplayManager.shared

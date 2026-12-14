@@ -28,7 +28,9 @@ public struct DisplayModeInfo: Equatable, Codable, Sendable, CustomStringConvert
 
 /// How the host should size its display for the viewer.
 public enum DisplayModePreference: String, CaseIterable, Sendable {
-    /// Crisp for ordinary viewers, `HighDPIViewerChoice` for 4K-class viewers.
+    /// Physical displays keep their own mode (the viewer scales the picture); Glide's virtual
+    /// display is sized to the viewer: crisp for ordinary viewers, `HighDPIViewerChoice` for
+    /// 4K-class viewers.
     case automatic
     /// Non-HiDPI mode whose pixels match the viewer 1:1 (largest that fits).
     case crisp
@@ -76,6 +78,17 @@ public enum DisplayModePolicy {
     /// Viewers at least this big count as high-DPI (4K-class) for `automatic` (3440x1440 ultrawides don't).
     public static let highDPIViewerWidth = 3200
     public static let highDPIViewerHeight = 1800
+
+    /// Whether Glide may switch a *physical* display's hardware mode (CGConfigureDisplayWithDisplayMode)
+    /// with this preference: only when Crisp, Retina or Smooth was picked explicitly (and the mode is
+    /// always restored). Automatic and Don't Change leave physical displays untouched; Automatic
+    /// still sizes Glide's virtual display to the viewer (docs/DISPLAY_MANAGEMENT.md).
+    public static func switchesPhysicalDisplay(_ preference: DisplayModePreference) -> Bool {
+        switch preference {
+        case .crisp, .retina, .smooth: return true
+        case .automatic, .manual: return false
+        }
+    }
 
     /// The concrete style `preference` means for this viewer (`manual` stays `manual`).
     public static func resolve(_ preference: DisplayModePreference, viewerW: Int, viewerH: Int, highDPIChoice: HighDPIViewerChoice) -> DisplayModePreference {

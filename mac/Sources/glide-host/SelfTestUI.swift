@@ -29,12 +29,19 @@ func runSelfTestUI(outDir: String?) -> Never {
     let vd = VirtualDisplayManager.shared
     vd.loadConfig()
     let physical = VirtualDisplayManager.physicalDisplays(excluding: nil)
-    print("virtual display: \(vd.active ? "on" : "off") (with a monitor: \(vd.config.monitorMode.rawValue), \(vd.config.alwaysOn ? "always" : "per session")), API \(VirtualDisplayManager.unavailableReason.map { "UNAVAILABLE: \($0)" } ?? "available"), \(physical.count) other display(s); would use:")
+    print("virtual display: \(vd.active ? "on" : "off") (with a physical display: \(vd.config.monitorMode.rawValue), \(vd.config.alwaysOn ? "always" : "per session")), API \(VirtualDisplayManager.unavailableReason.map { "UNAVAILABLE: \($0)" } ?? "available"), \(physical.count) other display(s); would use:")
     for (w, h, hz) in [(2560, 1440, 144), (3840, 2160, 120), (1920, 1080, 60), (3440, 1440, 0)] {
         let p = VirtualDisplayPlan.make(viewerW: w, viewerH: h, preference: dm.settings.preference, highDPIChoice: dm.settings.highDPIChoice, refreshRate: vd.config.refreshRate(viewerHz: hz))
         print("  viewer \(w)x\(h)@\(hz == 0 ? "?" : "\(hz)") Hz: \(p.map { "\($0)" } ?? "-")")
     }
-    check(VirtualDisplayConfig().isEnabled && VirtualDisplayConfig().monitorMode == .mirror, "virtual display on by default, monitor mirrors it")
+    check(VirtualDisplayConfig().isEnabled && VirtualDisplayConfig().monitorMode == .stream
+          && VirtualDisplayMonitorMode.allCases == [.stream, .extend]
+          && VirtualDisplayConfig(whenMonitorAttached: "mirror").monitorMode == .stream,
+          "virtual display on by default, only when headless: physical displays are streamed as they are, never mirrored")
+    check(StatusMenu.monitorModeTitle(.stream) == "Use physical displays (virtual display only when headless)"
+          && StatusMenu.monitorModeTitle(.extend) == "Add an extra virtual display alongside physical displays"
+          && StatusMenu.automaticDescription == "Keep physical displays untouched; size virtual displays to the viewer.",
+          "menu and Settings describe the physical-display choices and Automatic")
 
     let menu = StatusMenu(actions: .init(), showStatusItem: false)
     let dir = outDir.map { URL(fileURLWithPath: $0, isDirectory: true) }

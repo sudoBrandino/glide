@@ -46,6 +46,15 @@ func hostSettingsTests() throws {
                           virtualDisplay: VirtualDisplayConfig(enabled: false, whenMonitorAttached: "extend"), setupVersion: "0.3.1")
     check(try dec.decode(HostConfig.self, from: enc.encode(full)) == full, "write: every setting survives a round trip")
 
+    // Display management defaults (docs/DISPLAY_MANAGEMENT.md): physical displays untouched.
+    check(HostConfig().virtualDisplay == nil && VirtualDisplayConfig().monitorMode == .stream && VirtualDisplayConfig().isEnabled
+          && (HostConfig().display ?? DisplaySettings()).preference == .automatic,
+          "settings: default streams physical displays as they are (virtual display only when headless, automatic)")
+    let legacyMirror = try decode(#"{"virtualDisplay": {"whenMonitorAttached": "mirror", "makeMain": false}}"#)
+    check(legacyMirror.virtualDisplay?.monitorMode == .stream && legacyMirror.virtualDisplay?.hadLegacyMirror == true
+          && legacyMirror.virtualDisplay?.whenMonitorAttached == "mirror" && legacyMirror.virtualDisplay?.wantsMain == false,
+          "settings: a legacy \"mirror\" host.json loads as \"stream\", the stored value and the other keys kept")
+
     // Reset Settings: preferences go, viewers / v1 leftovers / setup / a pending display restore stay.
     var dirty = full
     dirty.salt = "s"; dirty.password = "p"

@@ -1,7 +1,11 @@
 # Virtual display
 
-Glide streams a **virtual display** by default. When a viewer connects, the Mac host creates a
-monitor whose pixel size and refresh rate match the viewer, and captures it 1:1. That gives:
+Glide uses a **virtual display** when the Mac is headless (no physical display online: a Mac mini
+without a monitor, or a laptop with its lid closed and no external monitor), and, as an opt-in
+(`whenMonitorAttached: "extend"`), beside your physical displays. With a physical display online
+Glide streams it as it is by default and never mirrors it ([DISPLAY_MANAGEMENT.md](DISPLAY_MANAGEMENT.md)).
+The virtual display is a monitor whose pixel size and refresh rate match the viewer, captured 1:1.
+That gives:
 
 - **No downscale.** The Mac renders exactly the pixels the viewer shows. Without it, a Mac driving
   a 4K monitor at "looks like 2304×1296" renders 4608 px wide, and ScreenCaptureKit downsamples
@@ -24,55 +28,51 @@ It uses a private macOS API. If the API is missing or fails, Glide logs why, sho
 (**Virtual Display ▸ Status**), and streams the physical display as before.
 
 **Opting out:** untick **Virtual Display ▸ Use a Virtual Display Sized to the Viewer** in the menu
-bar, or set `"virtualDisplay": {"enabled": false}` in host.json. Glide then streams the Mac's
-display and may switch its mode to fit the viewer (the **Display Mode** policy), as before.
+bar, or set `"virtualDisplay": {"enabled": false}` in host.json. Glide then always streams the
+Mac's physical display. Its mode changes only if you pick Crisp, Retina or Smooth under **Display
+Mode** (Automatic leaves physical displays untouched), and is restored on disconnect.
 
 ## What you see on the Mac
 
-**With a monitor attached** (the default, `whenMonitorAttached: "mirror"`): while a viewer is
-connected, your main monitor **mirrors** the virtual display. There is one desktop, at the viewer's
-size, and every window, the menu bar and the Dock are on it, so the viewer sees all of them. Your
-monitor shows the same picture, scaled; macOS gives it a matching mode while it mirrors. Windows
-larger than the viewer's desktop are shrunk to fit when the mirror starts, exactly as when Glide
-used to switch your monitor's mode. They are not moved to another screen.
+**With a physical display online** (an external monitor, the built-in panel, or both; the default
+`whenMonitorAttached: "stream"`): Glide creates no virtual display. It streams the display the
+viewer selects, as it is: no mirroring, no rearranging, and with Automatic no mode switch. The
+viewer scales the picture (a 16:10 panel shows with thin bars on a 16:9 viewer). Built-in panels
+and external monitors are treated alike.
 
-When the viewer disconnects, Glide waits `keepAliveSeconds` (10 s) in case it reconnects, then
-ends the mirror, gives your monitor its own mode back (same size **and refresh rate**), and removes
-the virtual display. Every arrangement change is made `.forSession`, so nothing survives logout.
+**Without a physical display** (headless, or a laptop with the lid closed and no external
+monitor): the virtual display is the Mac's only screen, so it is the main display by itself. It is
+kept when the viewer disconnects, because removing the Mac's only screen would leave it with none.
 
-**A laptop with the lid open and no external monitor** (the built-in panel is the only screen):
-Glide leaves the panel alone. It creates no virtual display, doesn't switch the panel's mode, and
-streams it as it is, scaled to the viewer (a 16:10 panel shows with thin bars on a 16:9 viewer).
-Mirroring would give the panel the viewer's size and shape, which looks wrong on a laptop. This is
-the default's laptop case; set `whenMonitorAttached` explicitly (for example to `"mirror"` in the
-menu or host.json) to use that mode with the lid open too. If the lid opens during a session that
-uses the virtual display, the panel comes back as its own screen and the session keeps the virtual
-display until the viewer leaves. If the lid closes during a session that streams the panel, Glide
-creates the virtual display for that session (the same happens with `"stream"` when the monitor is
-unplugged).
+**The lid closes or opens during a session:** when the last physical display goes away, Glide
+waits 1.8 s for the change to settle, then creates the virtual display for that session. When a
+physical display comes back (lid reopened, monitor plugged in), the virtual display is removed
+at once, even mid-session, and the session streams the physical display again. A lid reopened
+while the display was still being created discards it. See
+[DISPLAY_MANAGEMENT.md](DISPLAY_MANAGEMENT.md), "Lid close and lid open".
 
-**Without a monitor** (headless, or a laptop with the lid closed and no external display): the
-virtual display is the Mac's only screen, so it is the main display by itself. It is kept when the
-viewer disconnects, because removing the Mac's only screen would leave it with none. If a monitor
-is plugged in or the lid opens later, Glide removes the idle display (or, with `lifetime:
-"always"`, hides it behind the new main monitor); see "Display changes" below.
+**With `"extend"`** (opt-in: **Add an extra virtual display alongside physical displays**): while a
+viewer is connected, the virtual display sits beside your monitors and, with `makeMain` (the
+default), is the main display (menu bar, Dock, new windows). When the viewer disconnects, Glide
+waits `keepAliveSeconds` (10 s) in case it reconnects, then restores the arrangement and removes
+the display. Every arrangement change is made `.forSession`, so nothing survives logout.
 
-**If your main monitor already matches the viewer exactly** (same points and pixels, for example a
-4K monitor at "looks like 1920×1080" and a 4K viewer on Retina), Glide streams the monitor directly
-and creates nothing.
+**If your main monitor already matches the viewer exactly** with `"extend"` (same points and
+pixels, for example a 4K monitor at "looks like 1920×1080" and a 4K viewer on Retina), Glide
+streams the monitor directly and creates nothing.
 
-### Why mirroring is the default
+### Why physical displays are streamed as they are
 
 | Option | Remote viewer sees | Windows | Your monitor | Verdict |
 | --- | --- | --- | --- | --- |
-| **(b) Mirror** (default) | every window, menu bar, Dock | stay on the one desktop; shrunk only if larger than the viewer's desktop | shows the session, in a matching mode macOS picks; mode restored afterwards | the remote desktop works as expected |
-| (a) Extend + make main | an empty desktop with the menu bar and Dock; your windows stay on the monitor, which the viewer can't see | new windows open on the virtual display; old ones must be moved over blind | untouched | the viewer can't reach existing windows |
-| (c) Stream the monitor | everything | untouched | untouched, but captured at its own size (4608 px downscaled) or mode-switched | used automatically when it already matches; otherwise the old path |
+| **Stream the physical display** (default) | everything, at the monitor's own size, scaled by the viewer | untouched | untouched | nothing on the Mac flashes, moves or changes mode |
+| Extend (+ make main), opt-in | an extra desktop with the menu bar and Dock; your windows stay on the monitor | new windows open on the virtual display | untouched | useful for a second, pixel-exact workspace |
+| Mirror (the default up to 0.8.2, removed) | every window | shrunk to the viewer's desktop | mirrored, in a mode macOS picks | flashed screens and shuffled windows on connect and resize |
 
-Extend (`"extend"`, made main by default) and stream (`"stream"`) are available in the menu and
-in host.json. `"stream"` means no virtual display at all while a monitor is attached, even with
-`lifetime: "always"`: an idle always-on display is removed when you pick it (or when a monitor is
-plugged in), and created again when the Mac has no monitor.
+`host.json` from 0.8.2 or earlier may still say `"mirror"`: it is read as `"stream"` and the host
+logs that once at startup. `"stream"` means no virtual display at all while a physical display is
+online, even with `lifetime: "always"`: an idle always-on display is removed when you pick it (or
+when a physical display comes back), and created again when the Mac is headless.
 
 Sleep: a session keeps the displays awake (as before). When idle, the displays sleep normally.
 
@@ -91,9 +91,9 @@ Sleep: a session keeps the displays awake (as before). When idle, the displays s
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Master switch. `false` opts out. A `--display N` pin also turns the default off; set `true` explicitly to use both. |
-| `whenMonitorAttached` | unset | Unset: `"mirror"`, except that a laptop whose only screen is its built-in panel streams the panel as it is. `"mirror"`: the main monitor mirrors the virtual display while a viewer is connected. `"extend"`: the virtual display sits beside your monitors. `"stream"`: no virtual display while a monitor is attached, always-on included (the old behavior). |
+| `whenMonitorAttached` | `"stream"` | `"stream"`: physical displays are streamed as they are; a virtual display only while the Mac is headless, always-on included. `"extend"`: a virtual display beside your physical displays while a viewer is connected. The legacy `"mirror"` is read as `"stream"`. |
 | `makeMain` | `true` | `"extend"` only: make the virtual display the main display (menu bar, Dock, new windows) while it is streamed. |
-| `lifetime` | `"session"` | `"session"`: created when a viewer connects, removed `keepAliveSeconds` after it leaves (kept while it is the only display). `"always"`: created at launch and kept; when idle it hides behind your main monitor (it mirrors it), so it adds no invisible desktop area. Not with `"stream"` while a monitor is attached. |
+| `lifetime` | `"session"` | `"session"`: created when a viewer connects, removed `keepAliveSeconds` after it leaves (kept while it is the only display). `"always"`: created at launch and kept; when idle it hides behind your main monitor (the virtual display mirrors the monitor, which is untouched), so it adds no invisible desktop area. Not with `"stream"` while a physical display is online. |
 | `keepAliveSeconds` | `10` | After a disconnect, keep the streaming arrangement this long, so a quick reconnect changes nothing. `0` = at once. |
 | `refreshRate` | unset | Panel refresh rate in Hz (24–240). Unset: the viewer's monitor refresh rate (ClientHello `max_fps`, which the Windows viewer fills from its monitor), else 120 Hz. If macOS refuses the rate, Glide uses 60 Hz. |
 | `width`, `height` | unset | Fixed panel size in pixels instead of the viewer's size. |
@@ -104,14 +104,15 @@ refresh rate. The panel refresh cuts the compositor wait either way.
 HiDPI or 1x follows the **Display Mode** policy (`"display"` in host.json, the menu, or the
 viewer's per-session choice): Crisp gives a 1x panel at the viewer's size, Retina a HiDPI panel
 whose pixels match the viewer, Smooth a HiDPI panel that looks like two-thirds of the viewer, and
-Automatic picks Crisp, or the "Automatic on 4K Viewers" choice for 4K-class viewers. "Don't
+Automatic picks Crisp, or the "Automatic on 4K Viewers" choice for 4K-class viewers. On a
+physical display Automatic changes nothing; only Crisp, Retina and Smooth switch its mode. "Don't
 Change" gives a new display the Automatic mode once and never changes it afterwards. No protocol
 messages were added: ClientHello (`view_w`, `view_h`, `max_fps`), `ViewSize` and
 `SetDisplayPreference` drive it.
 
 The display picker (PROTOCOL.md §3.5) lists it as "Glide Virtual Display", and **Automatic** (the
 viewer's `SelectDisplay(0)`, the Mac menu's **Streamed Display ▸ Automatic**) means the virtual
-display. A monitor that mirrors it isn't listed, because it shows the same picture. Precedence, in
+display. Precedence, in
 `ActiveDisplay`: the session's explicit selection, then the virtual display while it is online,
 then the `--display` pin, then the main display.
 
@@ -147,7 +148,9 @@ What Glide does about it:
 - It is removed only when idle, and **only while a display is awake**. If every display is
   asleep at that moment, Glide takes it out of service (it is no longer streamed or listed) and
   releases it at the next display wake, or reuses it if a viewer connects first.
-- Before releasing, Glide always ends the mirror explicitly and restores your monitor's mode. That
+- Before releasing, Glide always ends any mirror explicitly (Glide no longer creates one, but a
+  host upgraded from 0.8.2 or earlier, or macOS itself, may leave one) and restores your monitor's
+  mode. That
   includes Quit, Restart, `SIGTERM` (`launchctl`, install scripts) and `SIGINT`: Glide ends the
   mirror and removes the display first, waits about 1.5 s for macOS to give the monitor a mode of
   its own (a restore before that is undone by macOS), restores the saved mode synchronously, and
@@ -203,8 +206,11 @@ If the child can't run, matching points mean the plan.
 
 ## Mirroring: what macOS really does
 
-Measured with two virtual displays standing in for a monitor. The self-test repeats this, and no
-physical display is touched:
+Glide no longer mirrors a physical display onto the virtual one (up to 0.8.2 that was the
+default). What follows still matters for cleaning up after such a mirror (a host upgraded
+mid-session, or macOS bringing the built-in panel back in a mirror set when the lid opens) and for
+the idle always-on display hiding behind the main monitor. Measured with two virtual displays
+standing in for a monitor. The self-test repeats this, and no physical display is touched:
 
 - Mirroring, un-mirroring and swapping master and slave each work as one display-configuration
   transaction.
@@ -242,25 +248,29 @@ physical display is touched:
 ## Display changes
 
 Glide re-evaluates the virtual display 0.5 s after a burst of display changes (monitor plugged or
-unplugged, lid opened or closed):
+unplugged, lid opened or closed), or 1.8 s when no physical display is online and no virtual
+display exists yet (`headlessCreateDelay`: the lid just closed), so a brief transition creates
+nothing:
 
-- **Idle, and no longer the only display** (a monitor was plugged in or the lid opened on a
-  headless Mac): a per-session display is removed; an always-on one is hidden behind the new main
-  monitor. With `"stream"`, an idle display is removed either way.
-- **A monitor in the arrangement went offline** (the lid closed while the built-in panel mirrored
-  the virtual display, or the idle display was hidden behind it): Glide forgets it without a
-  display-configuration transaction on the offline display (one would fail the whole transaction),
-  and restores its saved mode once it is back.
-- **A monitor comes back still mirroring the virtual display** (macOS can bring the built-in panel
-  back in its mirror set when the lid opens): while idle, Glide ends that mirror and restores the
-  monitor's mode; while streaming with `"mirror"`, it takes the monitor as the streaming mirror.
-- A connected viewer keeps the display; the changes above apply when it is idle.
+- **The last physical display went away** while a viewer is connected (lid closed, monitor
+  unplugged): a virtual display is created for the session. If a physical display is back by the
+  time the creation finishes, the new display is discarded.
+- **A physical display came back** (monitor plugged in, lid opened): with `"stream"`, the virtual
+  display is removed, also while a viewer uses it; the session re-captures the physical display.
+  With `"extend"`, a connected viewer keeps it; an idle per-session display is removed and an idle
+  always-on one is hidden behind the new main monitor.
+- **A monitor in the arrangement went offline** (the idle display was hidden behind it, or a
+  legacy mirror): Glide forgets it without a display-configuration transaction on the offline
+  display (one would fail the whole transaction), and restores its saved mode once it is back.
+- **A mirror involving the virtual display appears** (macOS can bring the built-in panel back in
+  its mirror set when the lid opens): Glide ends it and restores the monitor's mode. While a viewer
+  streams the virtual display, Glide also ends a mirror of the virtual display onto a physical
+  one. It never adopts a mirror.
 - **Changes while the display is being created** are recorded and handled once the creation
   finishes, with the displays online then. An always-on display with `"stream"` that was being
   created headless when a monitor was plugged in is removed, not left on standby.
-- If hiding the idle display behind the monitor is refused (`mirror` → `hidden`), Glide ends the
-  mirror instead (the monitor gets its mode back) and retries the hide after 2, 5 and 15 s, then
-  at the next display change.
+- If hiding the idle display behind the monitor is refused, Glide leaves it extended and retries
+  the hide after 2, 5 and 15 s, then at the next display change.
 
 ## How it fits in
 
@@ -270,11 +280,12 @@ unplugged, lid opened or closed):
     matches" check.
   - `VirtualDisplayLifecycle`: create, resume, standby and destroy; what a finished creation
     sets up (decided by the phase when it finishes, not when it started); display changes, and
-    those that arrive during a creation; "stream" with a monitor (`wanted`); when connecting
+    those that arrive during a creation; "stream" with a physical display online (`wanted`, also
+    re-checked when a creation finishes); the display-change settle delay; when connecting
     viewers may be answered (`mayAnswer`: no creation or resume in flight); the standby retry.
-  - `VirtualDisplayTopology`: mirror, extend or alone.
-  - `VirtualDisplayLayout`: the arrangement, and `reconcile` for displays that went offline or came
-    back mirroring.
+  - `VirtualDisplayTopology`: extend or alone (never a mirror).
+  - `VirtualDisplayLayout`: the arrangement, and `reconcile` for displays that went offline and
+    for any mirror involving the virtual display.
   - `ModeRestore` and `DisplaySettings`: which display a saved mode belongs to (by identity),
     whether a mirror may save one, the restore match (size and refresh rate), what a manual mode
     change does (`manualChange`), when a monitor is held by a mirror, and the exit wait.
@@ -287,24 +298,27 @@ unplugged, lid opened or closed):
 - `ActiveDisplay` prefers the virtual display while it is online. Everything that already follows
   `ActiveDisplay` therefore follows it: capture, input mapping, cursor scale, the multi-monitor
   list and `DisplayModeController`.
-- `DisplayModeController` hands the policy for the virtual display to `VirtualDisplayManager`. It
-  remembers and restores the mirroring monitor's mode, and never restores a mode on a monitor
-  while it mirrors.
+- `DisplayModeController` hands the policy for the virtual display to `VirtualDisplayManager`. On a
+  physical display it switches the mode only for an explicit Crisp, Retina or Smooth
+  (`DisplayModePolicy.switchesPhysicalDisplay`) and restores it afterwards. It still restores a
+  monitor left mirroring by 0.8.2 or earlier, and never restores a mode on a monitor while it
+  mirrors.
 
 Sequence on connect:
 
 1. The viewer authenticates. The session wakes the displays and keeps them awake.
 2. `DisplayModeController.sessionBegan` calls `VirtualDisplayManager.sessionBegan(viewerHz:)` with
    ClientHello's `max_fps`.
-3. Glide decides whether to use the virtual display at all: not with `"stream"` and a monitor, and
-   not if the main monitor already matches the viewer exactly.
+3. Glide decides whether to use the virtual display at all: not with `"stream"` and a physical
+   display online, and not if the main monitor already matches the viewer exactly.
 4. If a pending mode restore exists, the physical display gets its own mode back first.
 5. The display is created (or the kept one is reused). Glide waits until it is online, then reads
    its mode back.
-6. The streaming arrangement is set up: the monitor mirrors it, or it extends.
+6. The streaming arrangement is set up: alone, or (`"extend"`) beside the monitors, made main if
+   `makeMain`.
 7. `ActiveDisplay.current()` returns it, and capture starts.
 
-A kept (idle, hidden) display is resumed the same way: out of the hidden mirror, sized for the
+A kept (idle, hidden) display is resumed the same way: out of its idle hiding, sized for the
 viewer, its planned mode published to capture at once, the mode read back, then a
 screen-parameters notification so capture uses it. The viewer is answered only once that is done;
 a display change in the meantime doesn't answer it early.
@@ -386,8 +400,8 @@ notes that macOS 14 wants a non-zero vendor ID and a serial number. A stable ide
 - **It is private API.** It can change or disappear in any macOS update, and an App Store build
   could not use it (Glide is not on the App Store). Glide checks it at runtime and falls back to
   the physical display.
-- **Mirroring changes your monitor's mode for the session.** macOS does that, not Glide. Glide
-  restores the mode afterwards. Choose `"extend"` or `"stream"` if you don't want it.
+- **Physical displays are left alone.** Glide no longer mirrors them (mirroring made macOS change
+  the monitor's mode for the session), and Automatic never switches their mode.
 
 ## Permissions
 
@@ -443,13 +457,14 @@ stand-in's persisted mode instead of its previous one, which the test reports as
 - If a "Glide Virtual Display" ever lingers (only after a host exit while every display slept),
   wake the displays: move the mouse, or run `caffeinate -u -t 2`. Otherwise it goes at logout or
   reboot.
-- Arrangement changes are `.forSession` and end at logout. Your monitor's mode is restored when
-  the mirror ends, on Quit, Restart and termination signals, and at the next host start after a
-  crash.
+- Arrangement changes are `.forSession` and end at logout. A monitor mode Glide changed (an
+  explicit Crisp/Retina/Smooth, or a mirror left by 0.8.2 or earlier) is restored on disconnect, on
+  Quit, Restart and termination signals, and at the next host start after a crash.
 
 ### Checking the restore in the log
 
-The host log (the LaunchAgent's log file, else `~/Library/Logs/glide-host.log`) shows, at the end of a session:
+For a mirror left by 0.8.2 or earlier, the host log (the LaunchAgent's log file, else
+`~/Library/Logs/glide-host.log`) shows:
 
 ```
 virtual display: display 2 no longer mirrors it

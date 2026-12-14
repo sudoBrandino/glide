@@ -13,8 +13,13 @@ extension HostConfig {
     }
 }
 
-/// Switches the Mac's display mode to suit the viewer (CGConfigureDisplayWithDisplayMode) and restores
-/// it afterwards. All state lives on the main queue.
+/// Sizes the served display for the viewer and restores it afterwards. All state lives on the
+/// main queue.
+///
+/// Physical displays are left in their own mode unless the Mac user or the viewer explicitly picks
+/// Crisp, Retina or Smooth (`DisplayModePolicy.switchesPhysicalDisplay`; docs/DISPLAY_MANAGEMENT.md):
+/// Automatic sizes only Glide's virtual display, and the viewer scales the physical display's
+/// picture. An explicit switch (CGConfigureDisplayWithDisplayMode) is always restored.
 ///
 /// Sequencing: on connect the mode is switched *before* capture starts (one capture, one ServerHello).
 /// Mid-session (ViewSize, menu change) the switch fires NSApplication.didChangeScreenParameters and
@@ -51,7 +56,9 @@ final class DisplayModeController: @unchecked Sendable {
     /// re-entrantly, before CGCompleteDisplayConfiguration returns).
     private var notifiedSinceSwitch = false
     private var pendingRestore: DispatchWorkItem?
-    private var retryMirrorAfterRestore = false
+    /// The physical display "keeping it in its current mode" was last logged for (once per
+    /// display and session, not on every ViewSize).
+    private var keptPhysicalLogged: CGDirectDisplayID?
     /// A restore is waiting for its display to come back online (lid closed, unplugged).
     private var awaitingDisplay = false
     /// A restore is waiting for its display to stop mirroring a Glide display (heldByMirror).
@@ -122,7 +129,7 @@ final class DisplayModeController: @unchecked Sendable {
     func sessionBegan(id: Int, viewW: Int, viewH: Int, viewerHz: Int, then: @escaping () -> Void) {
         DispatchQueue.main.async { [self] in
             pendingRestore?.cancel(); pendingRestore = nil
-            retryMirrorAfterRestore = false
+            keptPhysicalLogged = nil
             viewDebounce?.cancel(); viewDebounce = nil
             owner = id
             sessionPreference = nil
@@ -143,9 +150,7 @@ final class DisplayModeController: @unchecked Sendable {
                 if settings.restore != nil, case let .display(rd) = restoreDestination(), rd != displayID {
                     // Left by a session that streamed another display (§3.5): that display isn't watched now.
                     // A mirror's saved mode is the monitor's own: restored regardless (after it settles).
-                    retryMirrorAfterRestore = true
                     if settings.restoreEnabled || fromMirror { restore(reason: "display \(rd) not streamed now") } else { setRestoreTarget(nil) }
-                    retryDeferredMirror()
                 }
                 if applyPolicy(reason: "viewer connected") { waitForSettle(then) } else { then() }
             }
@@ -179,7 +184,6 @@ final class DisplayModeController: @unchecked Sendable {
         DispatchQueue.main.async { [self] in
             guard owner == id else { return }
             owner = nil
-            retryMirrorAfterRestore = false
             sessionPreference = nil
             viewer = nil
             viewDebounce?.cancel(); viewDebounce = nil
@@ -268,6 +272,7 @@ final class DisplayModeController: @unchecked Sendable {
     func describeChoice() -> String? {
         guard let v = viewer else { return nil }
         if ActiveDisplay.isVirtual(displayID) { return VirtualDisplayManager.shared.plan.map { "virtual display \($0)" } }
+        if !DisplayModePolicy.switchesPhysicalDisplay(effectivePreference) { return "physical display kept in its own mode" }
         let style = DisplayModePolicy.resolve(effectivePreference, viewerW: v.w, viewerH: v.h, highDPIChoice: settings.highDPIChoice)
         guard let m = DisplayModePolicy.choose(preference: effectivePreference, viewerW: v.w, viewerH: v.h, modes: modes().map(\.info), current: currentMode(), highDPIChoice: settings.highDPIChoice) else { return nil }
         return "\(style.rawValue): \(m)"
@@ -287,11 +292,26 @@ final class DisplayModeController: @unchecked Sendable {
             if switched { lastAction = "virtual display: " + (VirtualDisplayManager.shared.lastAction ?? "reconfigured") }
             return switched
         }
-        if userOverride { log("display: not switching (\(reason)) — mode was changed manually this session"); return false }
-        // A laptop with the lid open and no monitor: its panel is streamed as it is (VirtualDisplay).
-        if CGDisplayIsBuiltin(served) != 0 && VirtualDisplayManager.shared.streamsBuiltInAsIs {
-            log("display: not switching the built-in display (\(reason)) — it is streamed as it is"); return false
+        // A physical display (external monitor or built-in panel) keeps its own mode unless Crisp,
+        // Retina or Smooth was picked explicitly: the viewer scales the picture instead.
+        if !DisplayModePolicy.switchesPhysicalDisplay(effectivePreference) {
+            // Back to Automatic after an explicit switch on this display (this session, or a run
+            // that ended mid-session): its own mode comes back now rather than at disconnect.
+            if effectivePreference == .automatic, settings.restore != nil, restoreTargetID() == served,
+               settings.restoreEnabled || fromMirror, !userOverride {
+                let before = currentMode(of: served)
+                if let back = restore(reason: "automatic leaves physical displays untouched") {
+                    return before.map { !$0.sameSize(back.mode) } ?? true
+                }
+            }
+            if keptPhysicalLogged != served {
+                keptPhysicalLogged = served
+                log("display: keeping physical display \(served) in its current mode (\(effectivePreference == .manual ? "Don't Change" : "automatic leaves physical displays untouched"))")
+            }
+            return false
         }
+        keptPhysicalLogged = nil
+        if userOverride { log("display: not switching (\(reason)) — mode was changed manually this session"); return false }
         let all = modes(of: served)
         let cur = currentMode(of: served)
         guard let target = DisplayModePolicy.choose(preference: effectivePreference, viewerW: v.w, viewerH: v.h,
@@ -523,15 +543,6 @@ final class DisplayModeController: @unchecked Sendable {
             $0.restoreFromMirror = nil; $0.restoreBootSession = nil
         }
         if !persist(clear) { clear(&settings) }
-        if retryMirrorAfterRestore {
-            DispatchQueue.main.async { [weak self] in self?.retryDeferredMirror() }
-        }
-    }
-
-    private func retryDeferredMirror() {
-        guard retryMirrorAfterRestore, !exiting, owner != nil, settings.restore == nil else { return }
-        retryMirrorAfterRestore = false
-        VirtualDisplayManager.shared.retryStreamingMirror()
     }
 
     private func discardRestoreFromEarlierBoot() {
