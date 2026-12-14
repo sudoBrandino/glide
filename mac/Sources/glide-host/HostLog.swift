@@ -116,3 +116,16 @@ final class HostLog: @unchecked Sendable {
 func log(_ message: String) {
     HostLog.shared.write(message)
 }
+
+/// The viewer side of Glide.app (computer list, viewer sessions, the viewer's Glide Cloud
+/// connection): the same timestamped, written-per-line log as the host, tagged "viewer:". Never
+/// `print`: launchd can point stdout at glide-host.log too, and stdout to a file is block-buffered,
+/// so those lines would land there untimestamped, all at once, when the app exits.
+/// Control characters (newlines included) become spaces, so text from a server or a peer can't
+/// fake an extra log line.
+func viewerLog(_ message: String) {
+    let oneLine = String(String.UnicodeScalarView(message.unicodeScalars.map {
+        CharacterSet.controlCharacters.contains($0) ? " " : $0
+    }))
+    HostLog.shared.write("viewer: \(oneLine)")
+}

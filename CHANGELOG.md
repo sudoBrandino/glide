@@ -16,8 +16,27 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Changed
+
+- Mac: **Make it the main display** (virtual display, "Add an extra virtual display") now applies
+  from the next connection, like the physical-display choice, so a connected session's windows
+  don't jump between displays when you change it. While either choice differs from the connected
+  session's, the menu bar and Settings say "Applies from the next connection".
+- Installers: `install.sh` and `install.ps1` check for a live session before they restart Glide
+  for an update. Run in a terminal, they say who is connected and ask "Upgrading now disconnects
+  this session. Continue?". Unattended (`--yes` / `-Yes`) they refuse with an error unless the
+  new `--force` / `-Force` is also given. Before, `install.ps1 -Yes` ended a Mac's session with
+  the PC without warning (#98). `install.ps1` run as a file (`.\install.ps1`, `powershell -File`)
+  now ends with exit code 1 when it stops on an error.
+
 ### Fixed
 
+- Mac: messages from the viewer side of Glide (connecting, retries, connected, cloud sign-in) are
+  now written to `glide-host.log` as they happen, with timestamps and tagged `viewer:`, instead of
+  all at once, without timestamps, when Glide quits. Run from Terminal, those status lines now go to
+  stderr (with timestamps) rather than stdout.
+- Windows: `install.ps1` no longer rewrites `%APPDATA%\Glide\config.json` when its settings
+  didn't change, and keeps the file's line endings when it does (it used to turn LF into CRLF).
 - Windows: the connection bar no longer shows an empty gap (`mac ·  (1/2)`) for a Mac display
   without a name; it says which display it is, such as **Display 2**.
 - Windows: shortening a long Mac display name in the connection bar no longer splits an accented

@@ -90,6 +90,12 @@ its session began with (`VirtualDisplayLifecycle.monitorMode(configured:)`): swi
 (later display changes don't remove it), and switching from `"stream"` to `"extend"` creates
 none before then (closing the lid still creates the headless display, as in any stream session). An idle display follows the new choice at once.
 
+**Make it the main display** (`makeMain`) is latched the same way
+(`VirtualDisplayLifecycle.makeMain(configured:)`): turning it on or off mid-session changes
+nothing until the viewer reconnects, so the session's windows, menu bar and Dock don't jump between
+displays while it streams. While either choice differs from the connected session's, the menu bar
+and Settings show "Applies from the next connection" under it.
+
 `host.json` written by Glide 0.8.2 or earlier may still say `"whenMonitorAttached": "mirror"`. It
 is read as `"stream"`, and the host logs once at startup that mirroring is no longer supported. The
 file isn't rewritten; the next choice in the menu replaces the value.

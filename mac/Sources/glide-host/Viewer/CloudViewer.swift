@@ -37,11 +37,11 @@ final class ManagedViewer: @unchecked Sendable {
 
     func prepare(identity: Curve25519.KeyAgreement.PrivateKey) {
         config = ManagedConfig.read()
-        for p in config.problems { print("cloud: managed settings: \(p)") }
+        for p in config.problems { viewerLog("cloud: managed settings: \(p)") }
         guard config.cloudURL != nil else { return }
         let d = CloudDevice(kind: .viewer, identity: identity,
                             store: EnrollmentStore.file(for: .viewer, in: ViewerPaths.directory), config: config)
-        d.log = { print($0) }
+        d.log = { viewerLog($0) }
         d.onStatus = { [weak self] st in DispatchQueue.main.async { self?.statusChanged(st) } }
         d.onRevoked = { [weak self] _ in DispatchQueue.main.async { self?.signedOutLocally() } }
         device = d
@@ -104,7 +104,7 @@ final class ManagedViewer: @unchecked Sendable {
             e.userTokenExpires = exp
             e.user = t.user
         }
-        print("cloud: signed in as \(t.user.logLabel)")
+        viewerLog("cloud: signed in as \(t.user.logLabel)")
         post()
         refreshHosts()
     }
@@ -115,7 +115,7 @@ final class ManagedViewer: @unchecked Sendable {
             Task { try? await c.send(req) }
         }
         signedOutLocally()
-        print("cloud: signed out")
+        viewerLog("cloud: signed out")
     }
 
     /// Forgets the user token (sign-out, expiry, a 401 on a user call).
@@ -189,7 +189,7 @@ final class ManagedViewer: @unchecked Sendable {
         for a in open { a.close(byUser: true) { sem.signal() } }
         for _ in open { _ = sem.wait(timeout: deadline) }
         let left = max(0.2, Double(deadline.uptimeNanoseconds &- min(deadline.uptimeNanoseconds, DispatchTime.now().uptimeNanoseconds)) / 1e9)
-        if let a = audit, !a.drain(timeout: left) { print("cloud: quitting with \(a.queuedCount) audit event(s) not sent") }
+        if let a = audit, !a.drain(timeout: left) { viewerLog("cloud: quitting with \(a.queuedCount) audit event(s) not sent") }
     }
 }
 
@@ -228,7 +228,7 @@ final class CloudConnector {
                     // its relay already, so end the session instead of leaving it waiting.
                     if case let .success(s) = r, let c = ManagedViewer.shared.client {
                         let sid = s.sessionId
-                        Task { do { try await c.endSession(sid, as: .user) } catch { print("cloud: ending session \(sid): \(error)") } }
+                        Task { do { try await c.endSession(sid, as: .user) } catch { viewerLog("cloud: ending session \(sid): \(error)") } }
                     }
                     return
                 }
@@ -246,7 +246,7 @@ final class CloudConnector {
             // The host may have accepted already: end the session so it doesn't wait for us.
             if CloudID.isValid(s.sessionId), let c = ManagedViewer.shared.client {
                 let sid = s.sessionId
-                Task { do { try await c.endSession(sid, as: .user) } catch { print("cloud: ending session \(sid): \(error)") } }
+                Task { do { try await c.endSession(sid, as: .user) } catch { viewerLog("cloud: ending session \(sid): \(error)") } }
             }
             completion(.failure(CloudFailure("Glide Cloud sent an invalid session (host key or relay address).")))
             return
@@ -257,7 +257,7 @@ final class CloudConnector {
         if viewOnly { p.control = false; p.clipboard = .off; p.files = .off }
         permissions = p
         sessionId = s.sessionId
-        print("cloud: session \(s.sessionId) with \(pin.hostName) (\(GlideHandshake.fingerprint(pin.hostKey))): \(p.summary)")
+        viewerLog("cloud: session \(s.sessionId) with \(pin.hostName) (\(GlideHandshake.fingerprint(pin.hostKey))): \(p.summary)")
         let b = RelayBridge(socket: URLSessionWebSocket(request: URLRequest(url: url, timeoutInterval: 30)))
         bridge = b
         var delivered = false
@@ -294,7 +294,7 @@ final class CloudConnector {
     }
 
     static func reportError(_ code: String, _ message: String, sessionId: String) {
-        print("cloud: session \(sessionId): \(code): \(message)")
+        viewerLog("cloud: session \(sessionId): \(code): \(message)")
         ManagedViewer.shared.audit?.error(code: code, message: message, sessionId: sessionId)
     }
 
@@ -312,7 +312,7 @@ final class CloudConnector {
             }
             if let c = ManagedViewer.shared.client {
                 Task {
-                    do { try await c.endSession(sid, as: .user) } catch { print("cloud: ending session \(sid): \(error)") }
+                    do { try await c.endSession(sid, as: .user) } catch { viewerLog("cloud: ending session \(sid): \(error)") }
                     ended?()
                 }
                 sessionId = nil

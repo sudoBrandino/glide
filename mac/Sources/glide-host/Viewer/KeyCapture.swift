@@ -85,7 +85,7 @@ final class KeyCapture {
     private func startTap() {
         guard tap == nil else { return }
         guard AXIsProcessTrusted() else {
-            print("Accessibility permission not granted: system shortcuts (⌘Tab, ⌘Space, …) stay with this Mac. "
+            viewerLog("Accessibility permission not granted: system shortcuts (⌘Tab, ⌘Space, …) stay with this Mac. "
                 + "Grant it in System Settings → Privacy & Security → Accessibility to send them to the PC.")
             return
         }
@@ -95,7 +95,7 @@ final class KeyCapture {
         let me = Unmanaged.passUnretained(self).toOpaque()
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask,
                                         callback: keyTapCallback, userInfo: me) else {
-            print("could not install the keyboard event tap; system shortcuts stay with this Mac")
+            viewerLog("could not install the keyboard event tap; system shortcuts stay with this Mac")
             return
         }
         let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
@@ -103,7 +103,7 @@ final class KeyCapture {
         CGEvent.tapEnable(tap: t, enable: true)
         tap = t
         tapSource = src
-        print("keyboard event tap installed: system shortcuts go to the PC while the viewer is focused")
+        viewerLog("keyboard event tap installed: system shortcuts go to the PC while the viewer is focused")
     }
 
     private var isISO: Bool {

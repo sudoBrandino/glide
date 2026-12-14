@@ -95,7 +95,8 @@ release_check() { tools/release.sh check; }
 
 shell_check() {
   local files=()
-  while IFS= read -r f; do files+=("$f"); done < <(git ls-files '*.sh' install.sh packaging/macos/scripts/host/postinstall | sort -u)
+  # NUL-separated so non-ASCII (or otherwise quoted) names reach shellcheck verbatim.
+  while IFS= read -r -d '' f; do files+=("$f"); done < <(git ls-files -z '*.sh' install.sh packaging/macos/scripts/host/postinstall | sort -zu)
   shellcheck -x -s bash "${files[@]}"
   for f in "${files[@]}"; do bash -n "$f"; done
 }

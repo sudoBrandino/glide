@@ -6,7 +6,8 @@
 #   install-host.sh            install/update app + agent, (re)start it
 #   install-host.sh --no-start install/update only
 #   install-host.sh --uninstall
-# Extra options are passed on to install.sh (for example --replace-other; see install.sh --help).
+# Extra options are passed on to install.sh (for example --replace-other, or --force to update
+# while a session is live; see install.sh --help).
 # The LaunchAgent label is the app's bundle identifier (GLIDE_BUNDLE_ID, see tools/build-env.sh).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

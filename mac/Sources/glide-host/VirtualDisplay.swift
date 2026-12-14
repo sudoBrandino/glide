@@ -16,9 +16,11 @@ import GlideCore
 /// - Physical displays are never mirrored (docs/DISPLAY_MANAGEMENT.md). With "stream" (the
 ///   default `whenMonitorAttached`) a virtual display only exists while the Mac is headless (no
 ///   physical display online: no monitor, or the lid closed): it is created when the last physical
-///   display goes away and removed as soon as one comes back, even mid-session. With "extend" it
-///   sits beside the physical displays (main if `makeMain`); that arrangement is restored on
-///   disconnect. Every change is `.forSession`. Mirrors left by Glide 0.8.2 or earlier are ended
+///   display goes away (after `headlessCreateDelay`) and removed once one has been back for
+///   `settleDelay` (0.5 s), even mid-session. With "extend" it sits beside the physical displays
+///   (main if `makeMain`); that arrangement is restored on disconnect. Both choices are latched
+///   when a viewer connects: a change mid-session applies from the next connection. Every change
+///   is `.forSession`. Mirrors left by Glide 0.8.2 or earlier are ended
 ///   and the monitor's own mode restored (`VirtualDisplayLayout.reconcile`, `ModeRestore`).
 /// - Its mode is never switched with CGConfigureDisplayWithDisplayMode, only by re-applying its own
 ///   single-mode settings. The creating process gets no CoreGraphics mode for its own virtual
@@ -147,7 +149,7 @@ final class VirtualDisplayManager: @unchecked Sendable {
         skippedReason = nil
         // The configured choice, not an earlier session's: this session keeps it until it ends.
         let wanted = wants(config.monitorMode)
-        let a = lifecycle.sessionBegan(wanted: wanted, monitorMode: config.monitorMode)
+        let a = lifecycle.sessionBegan(wanted: wanted, monitorMode: config.monitorMode, makeMain: config.wantsMain)
         if lifecycle.enabled && !wanted {
             // "stream" with a physical display online: no virtual display at all, even an always-on one.
             skippedReason = streamReason
@@ -220,9 +222,16 @@ final class VirtualDisplayManager: @unchecked Sendable {
     }
     func setMakeMain(_ on: Bool) {
         persist { $0.makeMain = on }
-        guard exists, lifecycle.phase == .inUse, monitorMode == .extend else { return }
-        if on { _ = setArrangement(streamingArrangement()) } else { _ = setArrangement(.none) }
+        // Like the monitor mode: a connected viewer keeps the arrangement its session began with
+        // (`lifecycle.makeMain`), so its windows don't jump between displays mid-session.
+        log("virtual display: make it the main display: \(on ? "on" : "off") (from the next connection)")
     }
+
+    /// The connected viewer's session began with another "with a physical display" choice: the
+    /// menu and Settings say the change applies from the next connection.
+    var monitorModePending: Bool { lifecycle.monitorModePending(configured: config.monitorMode) }
+    /// The same for "make it the main display".
+    var makeMainPending: Bool { lifecycle.makeMainPending(configured: config.wantsMain) }
 
     /// Settings → Reset: every host.json `virtualDisplay` key back to its default (on, per session,
     /// "stream": virtual display only when headless). A connected viewer keeps its display until it disconnects.
@@ -340,6 +349,9 @@ final class VirtualDisplayManager: @unchecked Sendable {
     /// The monitor mode in effect (GlideCore, unit-tested): "stream" unless host.json or the menu
     /// chose "extend"; while a viewer is connected, the one its session began with.
     private var monitorMode: VirtualDisplayMonitorMode { lifecycle.monitorMode(configured: config.monitorMode) }
+
+    /// "Make it the main display" in effect: while a viewer is connected, its session's.
+    private var makeMain: Bool { lifecycle.makeMain(configured: config.wantsMain) }
 
     /// A virtual display is wanted with the displays online now: not with "stream" and a physical
     /// display online.
@@ -857,7 +869,7 @@ final class VirtualDisplayManager: @unchecked Sendable {
         let main = mainPhysical() ?? CGMainDisplayID()
         let unhidden = displays.map { $0.id == v ? VirtualDisplayTopology.Display(id: v) : $0 }
         // Never a mirror; with "stream" never anything but `.none` (GlideCore, unit-tested).
-        switch VirtualDisplayTopology.choose(mode: monitorMode, makeMain: config.wantsMain, virtual: v, displays: unhidden) {
+        switch VirtualDisplayTopology.choose(mode: monitorMode, makeMain: makeMain, virtual: v, displays: unhidden) {
         case .alone: return .none
         case let .extend(makeMain): return makeMain ? .extendMain(previousMain: main) : .none
         }
