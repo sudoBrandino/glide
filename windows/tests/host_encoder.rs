@@ -4,7 +4,7 @@ mod state;
 
 use glide::{annexb, protocol};
 use protocol::Codec;
-use state::{contains_picture, nv12_layout, InFlight, InFlightQueue};
+use state::{contains_picture, nv12_layout, InFlight, InFlightQueue, NotedOnce};
 use std::time::Instant;
 
 fn entry(pts: i64) -> InFlight {
@@ -68,4 +68,19 @@ fn nv12_layout_checks_packed_length_and_mapped_offsets() {
         (65536, 65536, 65536), (2, usize::MAX - 1, 2), (2, 4, usize::MAX)] {
         assert_eq!(nv12_layout(w, h, pitch), None);
     }
+}
+
+#[test]
+fn notes_are_logged_once_per_encoder() {
+    static NOTED: NotedOnce = NotedOnce::new();
+    assert!(NOTED.first("NVIDIA HEVC Encoder MFT"));
+    assert!(!NOTED.first("NVIDIA HEVC Encoder MFT"), "not again next session");
+    assert!(NOTED.first("Intel Quick Sync Video H.264 Encoder MFT"), "another encoder is its own note");
+    for i in 0..100 {
+        NOTED.first(&format!("encoder {i}"));
+    }
+    // Past the bound nothing more is stored, but a new name still gets its note and a
+    // remembered one stays quiet.
+    assert!(NOTED.first("one too many"), "a new encoder past the bound is still noted");
+    assert!(!NOTED.first("NVIDIA HEVC Encoder MFT"), "remembered past the bound");
 }

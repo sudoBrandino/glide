@@ -85,9 +85,13 @@ impl DisplayState {
         self.displays.iter().find(|d| d.id == id)
     }
 
-    /// `“DELL U2723QE”`-style name for toasts, also for displays no longer listed.
+    /// `“DELL U2723QE”`-style name for toasts, also for displays no longer listed
+    /// (`display_name`: never blank).
     pub fn name(&self, id: u32) -> String {
-        self.by_id(id).map(|d| d.name.clone()).or_else(|| self.names.get(&id).cloned()).unwrap_or_else(|| format!("display {id}"))
+        if let Some(i) = self.displays.iter().position(|d| d.id == id) {
+            return display_name(&self.displays[i].name, Some(i + 1));
+        }
+        self.names.get(&id).map(|n| display_name(n, None)).unwrap_or_else(|| format!("display {id}"))
     }
 
     /// The next (`step` > 0) or previous display relative to the streamed one, wrapping around.
@@ -111,9 +115,21 @@ impl DisplayState {
     }
 }
 
-/// Menu label: `DELL U2723QE — 2560×1440 @ 59.94 Hz · main`.
-pub fn label(d: &MacDisplay) -> String {
-    let mut s = format!("{} — {}×{}", d.name, d.width, d.height);
+/// What to call a display: its name, trimmed, or for one without a name (no EDID name) its
+/// 1-based place in the list, `Display 2`, so the menu, toasts and connection bar never show an
+/// empty gap. `Unnamed display` when the place isn't known (it is no longer listed).
+pub fn display_name(name: &str, position: Option<usize>) -> String {
+    match (name.trim(), position) {
+        ("", Some(i)) => format!("Display {i}"),
+        ("", None) => "Unnamed display".into(),
+        (n, _) => n.to_string(),
+    }
+}
+
+/// Menu label: `DELL U2723QE — 2560×1440 @ 59.94 Hz · main`. `position` = 1-based place in the
+/// list (names a display without one).
+pub fn label(d: &MacDisplay, position: usize) -> String {
+    let mut s = format!("{} — {}×{}", display_name(&d.name, Some(position)), d.width, d.height);
     if d.flags & DISPLAY_FLAG_HIDPI != 0 {
         s.push_str(" HiDPI");
     }
@@ -142,16 +158,9 @@ pub fn bar_label(host: &str, state: Option<&DisplayState>) -> String {
     let Some((st, (i, n))) = state.filter(|s| s.displays.len() >= 2).and_then(|s| Some((s, s.position(s.streamed)?))) else {
         return host.to_string();
     };
+    // Never blank: a display without an EDID name is "Display 2".
     let name = st.name(st.streamed);
-    let name = name.trim();
-    let name = if name.is_empty() {
-        // A display without an EDID name: say which one rather than leave a gap.
-        format!("Display {i}")
-    } else if name.chars().count() > BAR_NAME_MAX {
-        format!("{}…", cut_chars(name, BAR_NAME_MAX - 1).trim_end())
-    } else {
-        name.to_string()
-    };
+    let name = if name.chars().count() > BAR_NAME_MAX { format!("{}…", cut_chars(&name, BAR_NAME_MAX - 1).trim_end()) } else { name };
     format!("{host} · {name} ({i}/{n})")
 }
 
@@ -402,8 +411,8 @@ mod tests {
     #[test]
     fn labels_and_toasts() {
         let list = match_list();
-        assert_eq!(label(&by(&list, 1)), "Built-in Retina Display — 1512×982 HiDPI @ 120 Hz · main");
-        assert_eq!(label(&by(&list, 6)), "DELL U2723QE — 2560×1440 @ 59.94 Hz");
+        assert_eq!(label(&by(&list, 1), 1), "Built-in Retina Display — 1512×982 HiDPI @ 120 Hz · main");
+        assert_eq!(label(&by(&list, 6), 4), "DELL U2723QE — 2560×1440 @ 59.94 Hz");
         let mut s = state(5, 5, &[1, 9, 5, 6]);
         assert_eq!(changed_toast(&s, 5, DISPLAY_REASON_SELECTED, 5, false), "Mac display: “DELL U2723QE” (3/4)");
         assert_eq!(changed_toast(&s, 5, DISPLAY_REASON_SELECTED, 5, true), "Showing “DELL U2723QE” (remembered)");
@@ -447,6 +456,32 @@ mod tests {
         for blank in ["", "   "] {
             s.displays[1].name = blank.into();
             assert_eq!(bar_label("mac", Some(&s)), "mac · Display 2 (2/2)", "{blank:?}");
+        }
+    }
+
+    /// A display without an EDID name is "Display N" (its place in the list) everywhere: the
+    /// Display menu, the change toasts and the connection bar share the fallback.
+    #[test]
+    fn unnamed_displays_are_named_by_position() {
+        assert_eq!(display_name("DELL U2723QE", Some(3)), "DELL U2723QE");
+        assert_eq!(display_name("  DELL  ", None), "DELL", "trimmed");
+        assert_eq!(display_name(" \t ", Some(2)), "Display 2");
+        assert_eq!(display_name("", None), "Unnamed display");
+        let list = match_list();
+        for blank in ["", "   "] {
+            let mut d = by(&list, 1);
+            d.name = blank.into();
+            assert_eq!(label(&d, 2), "Display 2 — 1512×982 HiDPI @ 120 Hz · main", "{blank:?}");
+            let mut s = state(9, 9, &[1, 9]);
+            s.displays[1].name = blank.into();
+            s.names.insert(9, blank.into());
+            assert_eq!(s.name(9), "Display 2");
+            assert_eq!(changed_toast(&s, 9, DISPLAY_REASON_SELECTED, 9, false), "Mac display: “Display 2” (2/2)");
+            assert_eq!(changed_toast(&s, 9, DISPLAY_REASON_HOST, 9, false), "Mac display: “Display 2” (chosen on the Mac)");
+            assert_eq!(bar_label("mac", Some(&s)), "mac · Display 2 (2/2)");
+            // gone from the list: its place is unknown, but the toast still has a name
+            s.apply_list(1, 0, vec![by(&list, 1)]);
+            assert_eq!(changed_toast(&s, 1, DISPLAY_REASON_FALLBACK, 9, false), "“Unnamed display” went away — showing “Built-in Retina Display”");
         }
     }
 

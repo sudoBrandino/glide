@@ -11,7 +11,7 @@ use super::client::{CloudClient, CloudError};
 use super::managed::ManagedConfig;
 use super::store::{Enrollment, LoadError, Store};
 use crate::identity::Identity;
-use crate::util::hex;
+use crate::util::{hex, StopFlag};
 use hkdf::hmac::{Hmac, KeyInit, Mac};
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -76,6 +76,8 @@ pub enum EnrollError {
     /// The enrollment file can't be read or written right now: retry later (fail closed
     /// meanwhile: no org settings are known, so LAN mode stays off).
     Storage(String),
+    /// `stop` was set while waiting for another process's enrollment: give up quietly.
+    Stopped,
 }
 
 impl std::fmt::Display for EnrollError {
@@ -89,6 +91,7 @@ impl std::fmt::Display for EnrollError {
             }
             EnrollError::Retry(e) => write!(f, "enrollment failed, will retry: {e}"),
             EnrollError::Storage(e) => write!(f, "{e}"),
+            EnrollError::Stopped => write!(f, "stopped while waiting to enroll"),
         }
     }
 }
@@ -98,8 +101,9 @@ impl std::fmt::Display for EnrollError {
 ///
 /// Enrolling holds `Store::enroll_lock` from the second look at the file through the save, so
 /// session processes starting together enroll once: the others wait, then find the new
-/// enrollment. A usable enrollment is returned without that lock.
-pub fn ensure(managed: &ManagedConfig, store: &Store, client: &CloudClient, facts: &DeviceFacts) -> Result<Enrollment, EnrollError> {
+/// enrollment. A usable enrollment is returned without that lock. Waiting for it ends early with
+/// `Stopped` once `stop` is set.
+pub fn ensure(managed: &ManagedConfig, store: &Store, client: &CloudClient, facts: &DeviceFacts, stop: &StopFlag) -> Result<Enrollment, EnrollError> {
     // Revoked at this CloudURL: never enroll again until the CloudURL changes (§6.7).
     let usable = |e: Enrollment| if e.revoked { Err(EnrollError::Revoked) } else { Ok(e) };
     if let Stored::Usable(e) = stored(managed, store)? {
@@ -107,7 +111,9 @@ pub fn ensure(managed: &ManagedConfig, store: &Store, client: &CloudClient, fact
     }
     // Lock order: `.enroll.lock` first, then the store's transactions (`wipe_unless_usable`,
     // `save`, `mark_revoked`) take `.lock` inside it. Never the other way round.
-    let _enrolling = store.enroll_lock().map_err(EnrollError::Storage)?;
+    let Some(_enrolling) = store.enroll_lock(stop).map_err(EnrollError::Storage)? else {
+        return Err(EnrollError::Stopped);
+    };
     // Another process may have enrolled (or been told this device is revoked) while this one
     // waited for the lock: use that, without asking the cloud again.
     let stale = match stored(managed, store)? {
@@ -325,6 +331,11 @@ mod tests {
     const VEC_DEVICE_PUBLIC: &str = "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c";
     const VEC_SERVER_PUBLIC: &str = "605a725d2a4adfeeb1a29e17edd621c1b7593ee8cdbc44ac6c4ab6e2f805d23c";
     const VEC_CHALLENGE: &str = "chl_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    /// `super::ensure` with a stop flag that is never set (what every test but the stop one needs).
+    fn ensure(m: &ManagedConfig, store: &Store, client: &CloudClient, f: &DeviceFacts) -> Result<Enrollment, EnrollError> {
+        super::ensure(m, store, client, f, &StopFlag::default())
+    }
 
     fn vec_identity() -> Identity {
         Identity::from_bytes(std::array::from_fn(|i| i as u8 + 1))
@@ -626,6 +637,40 @@ mod tests {
         let tokens: Vec<_> = all.into_iter().map(|t| t.join().unwrap().unwrap().device_token).collect();
         assert_eq!(http.count("POST /v1/enroll"), before + 1);
         assert!(tokens.iter().all(|t| *t == tokens[0]), "one device token for every caller");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A caller waiting for another's enrollment gives up as soon as it is stopped (quitting
+    /// isn't held up by the other's network call), and asks the cloud nothing.
+    #[test]
+    fn stop_ends_the_wait_for_the_enrollment_lock() {
+        let (http, client, store, m, f, dir) = setup(Some("enr_x"));
+        http.on("POST /v1/enroll", 201, OK);
+        let gate = http.hold("POST /v1/enroll");
+        let first = {
+            let (m, store, client, f) = (m.clone(), store.clone(), client.clone(), f.clone());
+            std::thread::spawn(move || ensure(&m, &store, &client, &f))
+        };
+        wait_until("the first /v1/enroll", || http.count("POST /v1/enroll") == 1);
+        let stop = StopFlag::new();
+        let second = {
+            let (m, store, client, f, stop) = (m.clone(), store.clone(), client.clone(), f.clone(), stop.clone());
+            std::thread::spawn(move || super::ensure(&m, &store, &client, &f, &stop))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!second.is_finished(), "waits while the first holds the lock");
+        let t = std::time::Instant::now();
+        stop.stop();
+        wait_until("the stopped waiter", || second.is_finished());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "gave up promptly: {:?}", t.elapsed());
+        assert_eq!(second.join().unwrap(), Err(EnrollError::Stopped));
+        assert_eq!(http.count("POST /v1/enroll/challenge"), 1, "the stopped one never asked the cloud");
+        gate.release();
+        assert_eq!(first.join().unwrap().unwrap().device_id, "dev_1");
+        // Already stopped: no wait at all, even with the lock free.
+        assert_eq!(super::ensure(&m, &store, &client, &f, &stop).map(|e| e.device_id), Ok("dev_1".into()), "a usable enrollment needs no lock");
+        store.wipe().unwrap();
+        assert_eq!(super::ensure(&m, &store, &client, &f, &stop), Err(EnrollError::Stopped));
         let _ = std::fs::remove_dir_all(dir);
     }
 

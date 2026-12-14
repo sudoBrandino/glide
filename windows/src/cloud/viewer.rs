@@ -121,7 +121,7 @@ impl ViewerAgent {
                 let client0 = CloudClient::new(&me.managed.cloud_url, me.http.clone());
                 let mut backoff = Backoff::enrollment(); // 5 s doubling to 10 min (§6.7)
                 let e = loop {
-                    match enroll::ensure(&me.managed, &me.store, &client0, &facts) {
+                    match enroll::ensure(&me.managed, &me.store, &client0, &facts, &me.stop) {
                         Ok(e) => break e,
                         Err(EnrollError::Retry(err)) => {
                             me.set_problem(Some(format!("Can't reach your organization's Glide service yet ({err})")));
@@ -157,6 +157,8 @@ impl ViewerAgent {
                             me.changed();
                             return;
                         }
+                        // Quitting while another process enrolls: nothing to report.
+                        Err(EnrollError::Stopped) => return,
                         Err(err) => {
                             me.set_problem(Some(err.to_string()));
                             return;

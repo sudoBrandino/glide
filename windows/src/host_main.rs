@@ -629,7 +629,7 @@ impl Late {
             port,
             lan_allowed: lan,
             pairing_allowed: lan && self.ctx.local_pairing_allowed(),
-            listening: self.lan.listening().iter().map(ToString::to_string).collect(),
+            listening: self.lan.listening().iter().take(crate::ipc::MAX_LIST).map(ToString::to_string).collect(),
             local_address: self.local_address.clone(),
             tailscale: if self.explicit_bind { None } else { self.lan.tailscale_address() },
             pairing_left: self.ctx.window.remaining(std::time::Instant::now()).map(|d| d.as_secs()),
@@ -1089,7 +1089,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     } else if tailscale_only {
         "Tailscale only".to_string()
     } else if explicit_bind {
-        join_addrs(&lan.listening())
+        // Bound to many sockets: cut to fit the status message (`AgentStatus` validation).
+        // Routable first, so a cut list still has the address Copy address should offer.
+        let mut socks = lan.listening();
+        crate::ipc::reachable_first(&mut socks);
+        crate::ipc::local_address_list(&socks)
     } else {
         crate::setup::local_ipv4_toward(None).map(|ip| ip.to_string()).unwrap_or_else(|| host_name.clone())
     };

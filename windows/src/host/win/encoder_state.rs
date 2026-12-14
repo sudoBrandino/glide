@@ -1,7 +1,8 @@
 //! Bookkeeping shared by the encoder and its platform-independent regression tests.
 
 use crate::{annexb::is_vcl, protocol::Codec};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::sync::Mutex;
 use std::time::Instant;
 
 pub(super) struct InFlight {
@@ -66,4 +67,27 @@ pub(super) fn nv12_layout(w: usize, h: usize, pitch: usize) -> Option<(usize, u3
         return None;
     }
     Some((rows, w.checked_mul(rows)?.try_into().ok()?))
+}
+
+/// Notes logged once per process per encoder, not every session: an MFT that refuses a setting
+/// refuses it each time (NVIDIA's HEVC encoder and the B-frame count), and every session creating
+/// an encoder would log it again.
+#[derive(Default)]
+pub(super) struct NotedOnce(Mutex<Option<HashSet<String>>>);
+
+impl NotedOnce {
+    pub const fn new() -> NotedOnce {
+        NotedOnce(Mutex::new(None))
+    }
+
+    /// True the first time `key` is seen.
+    pub fn first(&self, key: &str) -> bool {
+        let mut seen = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let seen = seen.get_or_insert_with(HashSet::new);
+        // A handful of encoders per PC; stay bounded whatever the names.
+        if seen.len() >= 64 {
+            return !seen.contains(key);
+        }
+        seen.insert(key.to_string())
+    }
 }

@@ -325,8 +325,8 @@ fn fuzz_host_messages() {
                         displays.apply_list(*streamed, *selected, list.clone());
                         let _ = (displays.cycle(1), displays.cycle(-1), displays.position(*streamed), displays.name(*selected));
                         let _ = crate::displays::restore_choice(remembered.as_ref(), &displays);
-                        for d in &displays.displays {
-                            let _ = crate::displays::label(d);
+                        for (i, d) in displays.displays.iter().enumerate() {
+                            let _ = crate::displays::label(d, i + 1);
                         }
                     }
                     HostMsg::DisplayChanged { display_id, reason, requested } => {

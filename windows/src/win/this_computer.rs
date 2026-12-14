@@ -651,6 +651,18 @@ mod tests {
             s.local_address = local.into();
             assert_eq!(copy_address(&view(s.clone())), None, "{local}");
         }
+        // bound to more sockets than the status has room for: the list is cut (", …") and the
+        // kept entries still work, the routable one preferred
+        let many: Vec<std::net::SocketAddr> =
+            (1..=40u16).map(|i| format!("[fe80::{i:x}%12]:7500").parse().unwrap()).chain(["10.0.0.2:7500".parse().unwrap()]).collect();
+        s.local_address = crate::ipc::local_address_list(&many);
+        assert!(s.local_address.ends_with(", …"), "{}", s.local_address);
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("[fe80::1]:7500"));
+        // the host agent lists routable sockets first, so the cut keeps the one a Mac can reach
+        let mut routable = many.clone();
+        crate::ipc::reachable_first(&mut routable);
+        s.local_address = crate::ipc::local_address_list(&routable);
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("10.0.0.2:7500"));
     }
 
     #[test]

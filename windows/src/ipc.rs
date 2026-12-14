@@ -29,7 +29,45 @@ pub const VERSION: u32 = 1;
 
 const MAX_NAME: usize = 256;
 const MAX_TEXT: usize = 4096;
-const MAX_LIST: usize = 64;
+/// Most entries in a list field (`AgentStatus::listening`).
+pub const MAX_LIST: usize = 64;
+
+/// `AgentStatus::local_address` for an explicit bind: the listening sockets, `a, b, c`, cut after
+/// the last whole entry that fits with `, …` so the status always passes [`Msg::validate`] however
+/// many sockets the host is bound to. Every entry shown parses back as a socket address.
+/// The order to list listening sockets in, so a cut list (`local_address_list`) keeps what a Mac
+/// can reach: routable addresses first, then link-local, then wildcard and loopback. Stable.
+pub fn reachable_first(addrs: &mut [std::net::SocketAddr]) {
+    use std::net::IpAddr;
+    addrs.sort_by_key(|a| match a.ip() {
+        ip if ip.is_unspecified() || ip.is_loopback() => 2,
+        IpAddr::V4(v4) if v4.is_link_local() => 1,
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => 1,
+        _ => 0,
+    });
+}
+
+pub fn local_address_list<T: ToString>(addrs: &[T]) -> String {
+    const MORE: &str = ", …";
+    let more = MORE.chars().count();
+    let mut out = String::new();
+    let mut len = 0;
+    for (k, a) in addrs.iter().enumerate() {
+        let a = a.to_string();
+        let sep = if out.is_empty() { 0 } else { 2 };
+        let room = if k + 1 == addrs.len() { MAX_NAME } else { MAX_NAME - more };
+        if len + sep + a.chars().count() > room {
+            out.push_str(if out.is_empty() { "…" } else { MORE });
+            break;
+        }
+        if sep > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&a);
+        len += sep + a.chars().count();
+    }
+    out
+}
 
 /// Who is on the other end of a connection.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +91,8 @@ pub struct AgentStatus {
     pub pairing_allowed: bool,
     /// What it listens on ("0.0.0.0:7421"); empty = not listening.
     pub listening: Vec<String>,
-    /// This PC's LAN address (or its name) for the status line.
+    /// This PC's LAN address (or its name) for the status line. With an explicit bind, its
+    /// listening sockets (`local_address_list`: cut to fit, ending `, …`).
     pub local_address: String,
     /// This PC's Tailscale address ("pc.tailnet.ts.net:7421 (100.64.0.1)"), when Tailscale runs.
     pub tailscale: Option<String>,
@@ -342,6 +381,43 @@ mod tests {
         assert!(!server_trusted(MEDIUM, HIGH));
         assert!(server_trusted(LOW, LOW));
         assert!(!server_trusted(MEDIUM + 0x100, MEDIUM + 0x101));
+    }
+
+    #[test]
+    fn reachable_first_orders_routable_then_link_local() {
+        use std::net::SocketAddr;
+        let mut a: Vec<SocketAddr> = ["0.0.0.0:1", "[fe80::1%3]:1", "169.254.0.9:1", "10.0.0.2:1", "127.0.0.1:1", "[fd00::5]:1"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        reachable_first(&mut a);
+        let s: Vec<String> = a.iter().map(|x| x.to_string()).collect();
+        assert_eq!(s, ["10.0.0.2:1", "[fd00::5]:1", "[fe80::1%3]:1", "169.254.0.9:1", "0.0.0.0:1", "127.0.0.1:1"]);
+    }
+
+    #[test]
+    fn local_address_list_always_fits() {
+        use std::net::SocketAddr;
+        let a: Vec<SocketAddr> = ["192.168.1.50:7421", "[fe80::1%12]:7421"].iter().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(local_address_list(&a), "192.168.1.50:7421, [fe80::1%12]:7421");
+        assert_eq!(local_address_list::<SocketAddr>(&[]), "");
+        // many long sockets: whole entries only, then ", …", and the status still validates
+        let many: Vec<SocketAddr> = (0..200u16).map(|i| format!("[fd12:3456:789a:bcde:f012:3456:789a:{i:04x}%4294967295]:65535").parse().unwrap()).collect();
+        for n in [1, 4, 5, 6, 7, 200] {
+            let l = local_address_list(&many[..n]);
+            assert!(l.chars().count() <= MAX_NAME, "{n}: {} chars", l.chars().count());
+            let status = AgentStatus { local_address: l.clone(), ..Default::default() };
+            assert_eq!(Msg::AgentStatus { status }.validate(), Ok(()), "{n}");
+            let (kept, cut) = l.strip_suffix(", …").map_or((l.as_str(), false), |k| (k, true));
+            let kept: Vec<SocketAddr> = kept.split(", ").map(|e| e.parse().unwrap()).collect();
+            assert_eq!(kept, many[..kept.len()], "{n}: a prefix of whole entries");
+            assert_eq!(cut, kept.len() < n, "{n}: \", …\" exactly when some were left out");
+        }
+        // exactly at the limit: the last entry doesn't need room for ", …"
+        let exact: Vec<String> = vec!["x".repeat(127), "y".repeat(127)];
+        assert_eq!(local_address_list(&exact).chars().count(), MAX_NAME);
+        // one entry too long on its own (never a real socket address): just "…"
+        assert_eq!(local_address_list(&["z".repeat(MAX_NAME + 1)]), "…");
     }
 
     #[test]
