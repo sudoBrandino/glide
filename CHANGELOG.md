@@ -16,6 +16,15 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: the connection bar no longer shows an empty gap (`mac ·  (1/2)`) for a Mac display
+  without a name; it says which display it is, such as **Display 2**.
+- Windows: shortening a long Mac display name in the connection bar no longer splits an accented
+  letter from its accent, or an emoji or flag in half.
+- Windows: **Copy address** in **This computer** now works when the host listens on specific
+  addresses; it copies the first address a Mac can reach.
+
 ## [0.8.3] - 2026-12-14
 
 ### Changed

@@ -236,10 +236,15 @@ fn copy_address(v: &app::View) -> Option<String> {
             return Some(name.to_string());
         }
     }
-    match s.local_address.trim().parse::<std::net::IpAddr>().ok()? {
-        std::net::IpAddr::V4(ip) => Some(format!("{ip}:{}", s.port)),
-        std::net::IpAddr::V6(ip) => Some(format!("[{ip}]:{}", s.port)),
-    }
+    // An IP address ("192.168.1.50"), or with an explicit bind the listening sockets
+    // ("192.168.1.50:7421, [fe80::1]:7421"): the first one a Mac could reach.
+    use std::net::{IpAddr, SocketAddr};
+    s.local_address
+        .split(',')
+        .map(str::trim)
+        .filter_map(|a| a.parse::<SocketAddr>().ok().or_else(|| a.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, s.port))))
+        .find(|a| !a.ip().is_unspecified() && !a.ip().is_loopback())
+        .map(|a| a.to_string())
 }
 
 /// This PC's key fingerprint, as the Mac shows it when they pair.
@@ -611,6 +616,25 @@ mod tests {
         let mut v = view(listening());
         v.allow = false;
         assert_eq!(copy_address(&v), None);
+    }
+
+    #[test]
+    fn copy_address_works_with_an_explicit_bind() {
+        // the agent reports its bound sockets, with their own port
+        let mut s = listening();
+        s.local_address = "192.168.1.50:7500".into();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("192.168.1.50:7500"));
+        s.local_address = "192.168.1.50:7500, [fe80::1]:7500".into();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("192.168.1.50:7500"));
+        s.local_address = "[fd00::5]:7500, 10.0.0.2:7500".into();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("[fd00::5]:7500"));
+        // a wildcard or loopback bind isn't something a Mac can type: skip to the next, or none
+        s.local_address = "0.0.0.0:7500, 10.0.0.2:7500".into();
+        assert_eq!(copy_address(&view(s.clone())).as_deref(), Some("10.0.0.2:7500"));
+        for local in ["0.0.0.0:7500", "[::]:7500", "127.0.0.1:7500", "0.0.0.0", "::1"] {
+            s.local_address = local.into();
+            assert_eq!(copy_address(&view(s.clone())), None, "{local}");
+        }
     }
 
     #[test]
