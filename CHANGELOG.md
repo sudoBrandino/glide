@@ -18,6 +18,16 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [0.8.4] - 2026-12-14
 
+Protocol version 2 is unchanged.
+
+### Added
+
+- Groundwork for forwarding security keys (such as a YubiKey) from the PC to the Mac
+  (`docs/SECURITY_KEYS.md`). Nothing uses it yet. Both new settings are off by default:
+  `"securityKeys": {"enabled": false}` in the Mac's `host.json` (no Settings switch yet), and
+  `"security_keys": false` in the PC's `%APPDATA%\Glide\config.json`, where it shows up the next
+  time Glide saves that file.
+
 ### Changed
 
 - Mac: **Make it the main display** (virtual display, "Add an extra virtual display") now applies
@@ -39,20 +49,20 @@ changed for them, not how. Delete empty subsections when the release is cut.
   stderr (with timestamps) rather than stdout.
 - Windows: `install.ps1` no longer rewrites `%APPDATA%\Glide\config.json` when its settings
   didn't change, and keeps the file's line endings when it does (it used to turn LF into CRLF).
-- Windows: the connection bar no longer shows an empty gap (`mac ·  (1/2)`) for a Mac display
-  without a name; it says which display it is, such as **Display 2**.
+- Windows: a Mac display without a name is now called **Display 2** (its place in the list) in
+  the connection bar, the **Display** menu and the toasts when the display changes. The
+  connection bar used to show an empty gap (`mac ·  (1/2)`).
 - Windows: shortening a long Mac display name in the connection bar no longer splits an accented
   letter from its accent, or an emoji or flag in half.
 - Windows: **Copy address** in **This computer** now works when the host listens on specific
   addresses; it copies the first address a Mac can reach.
-- Windows: a Mac display without a name is now called **Display 2** (its place in the list) in the
-  **Display** menu and in the toasts when the display changes too, not just in the connection bar.
 - Windows host: **This computer** keeps showing the host's status when it listens on many
   specific addresses; the list is shortened with "…" instead of the status going missing.
 - Windows host: the log no longer repeats "B-frame count 0 not supported" for every session on
   PCs with an NVIDIA encoder; it is noted once.
-- Windows: quitting no longer waits up to 20 seconds while another Glide process is enrolling
-  this PC with Glide Cloud.
+- Windows: when several Glide processes on a managed PC enroll it with Glide Cloud for the first
+  time at the same moment, the PC now enrolls once. Before, each could enroll, and the PC could
+  keep a device token Glide Cloud had already replaced.
 
 ## [0.8.3] - 2026-12-14
 
