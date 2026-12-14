@@ -95,7 +95,7 @@ pub fn approval_text(o: &SessionOffer) -> (String, String) {
     }
     (
         format!("Someone from your organization asks to {what}.\nAccept only if you expect this."),
-        format!("{who}From: “{viewer}”\nThis session: {}.\nEnd it any time from the Glide Host icon (End session).", o.permissions.describe()),
+        format!("{who}From: “{viewer}”\nThis session: {}.\nEnd it any time from the Glide icon (End session).", o.permissions.describe()),
     )
 }
 
@@ -1465,6 +1465,7 @@ pub(crate) mod tests {
         let (text, detail) = approval_text(&o);
         assert_eq!(text, "Someone from your organization asks to see and control this PC.\nAccept only if you expect this.");
         assert!(detail.starts_with("Name: Ada\nEmail: ada@example.com\nFrom: “Viewer PC”\nThis session: can use the keyboard and mouse;"), "{detail}");
+        assert!(detail.ends_with("End it any time from the Glide icon (End session)."), "{detail}");
         o.permissions.control = false;
         o.user = User { name: "\u{202e}moc.live\u{202c}".into(), email: "x@example.com\u{7}".into(), ..Default::default() };
         o.viewer.name = "Evil\u{2066}PC\u{2069}\n".into();

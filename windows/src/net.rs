@@ -529,10 +529,10 @@ impl ConnectError {
         use crate::protocol::*;
         match self {
             ConnectError::HostIsV1 => {
-                format!("{host} uses Glide v1. Update Glide Host on the Mac")
+                format!("{host} uses Glide v1. Update Glide on the Mac")
             }
             ConnectError::ClosedBeforeHandshake => {
-                format!("{host} closed the connection before the handshake. Check that Glide Host accepts LAN connections and that the address and port are correct")
+                format!("{host} closed the connection before the handshake. Check that Glide accepts LAN connections and that the address and port are correct")
             }
             ConnectError::Refused { status: 1, version } => {
                 format!("{host} speaks Glide protocol v{version}; this viewer speaks v{} — update the older side", crate::handshake::VERSION)
@@ -541,7 +541,7 @@ impl ConnectError {
             ConnectError::Refused { status: 3, .. } => format!("{host} is rate-limiting this PC after failed attempts; retrying"),
             ConnectError::Refused { status, .. } => format!("{host} refused the connection (status {status})"),
             ConnectError::HostKeyChanged { presented, .. } => format!(
-                "HOST KEY CHANGED for {host} (now {}). This could be an impersonation attempt. If you reset or reinstalled Glide Host, use the tray menu: Forget host (unpair), then pair again",
+                "HOST KEY CHANGED for {host} (now {}). This could be an impersonation attempt. If you reset or reinstalled Glide, use the tray menu: Forget host (unpair), then pair again",
                 crate::handshake::fingerprint(presented)
             ),
             ConnectError::Rejected(AUTH_UNKNOWN_VIEWER) => {
@@ -1509,6 +1509,7 @@ pub(crate) mod tests {
         let e = r.err().unwrap();
         assert!(matches!(e, ConnectError::HostKeyChanged { presented, .. } if presented == host.public()));
         assert!(e.user_message("mac").contains("HOST KEY CHANGED"));
+        assert!(e.user_message("mac").contains("If you reset or reinstalled Glide, use the tray menu"), "{}", e.user_message("mac"));
         assert!(matches!(out, Outcome::Closed(_)));
         // v1 host: reads 54 bytes and hangs up
         let mut cfg = HostCfg::new(host.clone());
@@ -1517,6 +1518,10 @@ pub(crate) mod tests {
         let e = r.err().unwrap();
         assert!(matches!(e, ConnectError::ClosedBeforeHandshake), "{e:?}");
         assert!(e.user_message("mac").contains("before the handshake"));
+        assert!(e.user_message("mac").contains("Check that Glide accepts LAN connections"), "{}", e.user_message("mac"));
+        // 0.8 has one app on the Mac: no "Glide Host" in what the user reads.
+        assert!(!ConnectError::HostIsV1.user_message("mac").contains("Glide Host"));
+        assert!(ConnectError::HostIsV1.user_message("mac").ends_with("Update Glide on the Mac"));
         // rate limited / paused
         for st in [crate::handshake::ST_RATE_LIMITED, crate::handshake::ST_PAUSED] {
             let mut cfg = HostCfg::new(host.clone());

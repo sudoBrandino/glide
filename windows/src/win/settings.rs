@@ -561,7 +561,7 @@ unsafe fn do_browse(h: HWND, ctx: &Ctx) {
 }
 
 /// Put `text` on the Windows clipboard (it then syncs to the Mac like anything copied).
-unsafe fn copy_text(h: HWND, text: &str) -> bool {
+pub(super) unsafe fn copy_text(h: HWND, text: &str) -> bool {
     const CF_UNICODETEXT: u32 = 13;
     let t: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     if OpenClipboard(Some(h)).is_err() {

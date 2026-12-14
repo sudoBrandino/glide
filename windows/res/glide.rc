@@ -119,27 +119,31 @@ BEGIN
     DEFPUSHBUTTON   "Cancel", IDCANCEL, 202, 146, 50, 14, WS_TABSTOP
 END
 
-// Settings -> This computer, in the Glide app (win/this_computer.rs). Texts are set at runtime.
-IDD_THIS_PC DIALOGEX 0, 0, 330, 300
+// Settings -> This computer, in the Glide app (win/this_computer.rs). Texts with ellipses,
+// dashes or quotes are set at runtime: keep this file ASCII. Tab order is the order below.
+IDD_THIS_PC DIALOGEX 0, 0, 340, 360
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | DS_SETFOREGROUND | WS_POPUP | WS_CAPTION | WS_SYSMENU
 EXSTYLE WS_EX_APPWINDOW
 CAPTION "Glide: This computer"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-    AUTOCHECKBOX    "&Allow this computer to be controlled", 1801, 10, 8, 310, 12, WS_TABSTOP | WS_GROUP
-    LTEXT           "", 1802, 22, 22, 298, 28, SS_NOPREFIX
-    GROUPBOX        "Paired devices", -1, 10, 54, 310, 112
-    LISTBOX         1803, 18, 66, 220, 62, LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER | WS_TABSTOP
-    PUSHBUTTON      "&Remove...", 1804, 244, 66, 68, 14, WS_TABSTOP
-    LTEXT           "", 1805, 18, 134, 220, 28, SS_NOPREFIX
-    PUSHBUTTON      "&Pair New Mac...", 1806, 244, 134, 68, 14, WS_TABSTOP
-    GROUPBOX        "Windows Firewall", -1, 10, 172, 310, 62
-    LTEXT           "", 1807, 18, 184, 294, 28, SS_NOPREFIX
-    PUSHBUTTON      "Check a&gain", 1808, 158, 214, 70, 14, WS_TABSTOP
-    PUSHBUTTON      "R&epair firewall...", 1809, 232, 214, 80, 14, WS_TABSTOP | WS_DISABLED
-    AUTOCHECKBOX    "&Open Glide when I sign in", 1810, 10, 242, 310, 12, WS_TABSTOP | WS_GROUP
-    LTEXT           "", 1811, 22, 256, 298, 18, SS_NOPREFIX
-    DEFPUSHBUTTON   "Close", IDCANCEL, 254, 279, 66, 15, WS_TABSTOP | WS_GROUP
+    LTEXT           "This computer", 1812, 12, 8, 316, 16, SS_NOPREFIX
+    AUTOCHECKBOX    "&Allow this computer to be controlled", 1801, 12, 30, 316, 12, WS_TABSTOP | WS_GROUP
+    LTEXT           "", 1802, 24, 44, 304, 30, SS_NOPREFIX
+    PUSHBUTTON      "Copy a&ddress", 1813, 24, 77, 66, 14, WS_TABSTOP | WS_GROUP | WS_DISABLED
+    PUSHBUTTON      "Copy &key", 1814, 94, 77, 66, 14, WS_TABSTOP | WS_DISABLED
+    GROUPBOX        "Paired devices", -1, 12, 100, 316, 122
+    CONTROL         "", 1803, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER | WS_BORDER | WS_TABSTOP | WS_GROUP, 20, 114, 228, 66
+    PUSHBUTTON      "&Remove...", 1804, 254, 114, 66, 14, WS_TABSTOP | WS_DISABLED
+    LTEXT           "", 1805, 20, 186, 228, 30, SS_NOPREFIX
+    PUSHBUTTON      "&Pair New Mac...", 1806, 254, 186, 66, 14, WS_TABSTOP
+    GROUPBOX        "Windows Firewall", -1, 12, 228, 316, 66
+    LTEXT           "", 1807, 20, 242, 300, 28, SS_NOPREFIX
+    PUSHBUTTON      "Check a&gain", 1808, 156, 274, 76, 14, WS_TABSTOP | WS_GROUP
+    PUSHBUTTON      "R&epair firewall...", 1809, 236, 274, 84, 14, WS_TABSTOP | WS_DISABLED
+    AUTOCHECKBOX    "&Open Glide when I sign in", 1810, 12, 302, 316, 12, WS_TABSTOP | WS_GROUP
+    LTEXT           "", 1811, 24, 316, 304, 18, SS_NOPREFIX
+    DEFPUSHBUTTON   "Close", IDCANCEL, 262, 338, 66, 15, WS_TABSTOP | WS_GROUP
 END
 
 // Computers. The report expands with the window. The empty state replaces it when needed.

@@ -41,6 +41,8 @@ pub mod peers;
 pub mod protocol;
 pub mod reverse;
 #[cfg(any(windows, test))]
+mod panel_pixels;
+#[cfg(any(windows, test))]
 mod render_queue;
 pub mod settings;
 pub mod setup;
