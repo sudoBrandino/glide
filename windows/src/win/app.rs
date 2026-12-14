@@ -126,6 +126,8 @@ const WM_APP_CONFIG_WARNING: u32 = WM_APP + 10;
 const WM_APP_PICK: u32 = WM_APP + 11;
 /// The app asks for this session window (Connect on its computer, `session_link`).
 const WM_APP_FOCUS: u32 = WM_APP + 12;
+/// DisplayList / DisplayChanged arrived (session thread): refresh the connection bar label.
+const WM_APP_DISPLAYS: u32 = WM_APP + 13;
 const TITLE_TIMER: usize = 1;
 const EXIT_TIMER: usize = 2;
 const VIEW_TIMER: usize = 3;
@@ -2543,6 +2545,13 @@ fn cycle_display(step: i32) {
     }
 }
 
+/// Connection bar label while connected: the host, plus the streamed Mac display when it has several.
+fn refresh_bar_label(hwnd: HWND) {
+    let host = ui().shared.host_name.lock().unwrap().clone();
+    let st = ui().shared.displays.lock().unwrap().clone();
+    cbar::set_label(hwnd, &displays::bar_label(&host, st.as_ref()));
+}
+
 /// Ask the host to stream display `id` (0 = its default).
 fn select_display(id: u32, st: &DisplayState) {
     crate::viewer_log!("display: SelectDisplay {id}");
@@ -2689,6 +2698,8 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
         Cmd::ReceiveFiles => do_action(hwnd, Action::PullFiles),
         Cmd::CancelFiles => do_action(hwnd, Action::CancelFiles),
         Cmd::OpenReceived => files::open_folder(),
+        Cmd::NextDisplay => cycle_display(1),
+        Cmd::PrevDisplay => cycle_display(-1),
         Cmd::ShowDefaultDisplay | Cmd::ShowDisplay(_) => {
             let Some(st) = ui().shared.displays.lock().unwrap().clone().filter(|_| connected()) else { return };
             match c {
@@ -3442,6 +3453,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             update_title(hwnd);
             LRESULT(0)
         }
+        WM_APP_DISPLAYS => {
+            // Not yet (or no longer) connected: WM_APP_CONNECTED sets it, or "— disconnected" stays.
+            if connected() {
+                refresh_bar_label(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_APP_FOCUS => {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -3483,8 +3501,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             check_view(hwnd);
             apply_cursor_if_inside(hwnd);
             update_title(hwnd);
+            refresh_bar_label(hwnd);
             let host = ui().shared.host_name.lock().unwrap().clone();
-            cbar::set_label(hwnd, &host);
             let paired = ui().shared.just_paired.lock().unwrap().take();
             match (paired, ui().shared.just_pinned.lock().unwrap().take()) {
                 (Some(fp), _) => toast(format!("Paired with {host} (key {fp}) — connected")),
@@ -4370,9 +4388,17 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                         None => {}
                     }
                 }
+                post(hwnd_raw, WM_APP_DISPLAYS);
             }
             NetEvent::Msg(HostMsg::DisplayChanged { display_id, reason, requested }) => {
-                let st = shared.displays.lock().unwrap().clone().unwrap_or_default();
+                // `display_id` is what's streamed now (§3.5); the list before it normally says so already.
+                let st = {
+                    let mut g = shared.displays.lock().unwrap();
+                    if let Some(st) = g.as_mut() {
+                        st.streamed = display_id;
+                    }
+                    g.clone().unwrap_or_default()
+                };
                 let restoring = {
                     let mut r = shared.display_restoring.lock().unwrap();
                     let was = *r == Some(requested) && reason == protocol::DISPLAY_REASON_SELECTED;
@@ -4396,6 +4422,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                 let t = displays::changed_toast(&st, display_id, reason, requested, restoring);
                 crate::viewer_log!("display: {t} (id {display_id}, reason {reason}, requested {requested})");
                 tx.send(RenderCmd::Toast(t));
+                post(hwnd_raw, WM_APP_DISPLAYS);
             }
             NetEvent::Msg(HostMsg::Clipboard(c)) => clipboard::incoming(c, protocol::ClipboardPrivacy::Ordinary),
             NetEvent::Msg(HostMsg::ClipboardWithPrivacy(c, privacy)) => clipboard::incoming(c, privacy),

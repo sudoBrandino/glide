@@ -382,7 +382,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   | Ctrl+Alt+Shift+V | paste files copied in Finder: asks the Mac (`FilePull`) and saves them to `download_dir` |
   | Ctrl+Alt+Shift+X | cancel the running file transfer(s) |
   | Ctrl+Alt+Shift+L | latency test on/off: read the host's test pattern (`glide-probe --pattern-only`) back from the picture; switching it off writes a JSON report to `%TEMP%` ([`docs/LATENCY.md`](../docs/LATENCY.md)) |
-  | Ctrl+Alt+Shift+→ / ← | show the next / previous Mac display (left to right), if the Mac has several. Also Glide menu → Show Mac display. The choice is remembered per host and re-selected on reconnect |
+  | Ctrl+Alt+Shift+→ / ← | show the next / previous Mac display (left to right), if the Mac has several. Also Glide menu → Display ▸ Next / Previous display (and the title-bar menu). The choice is remembered per host and re-selected on reconnect |
   | Ctrl+Alt+Shift+G | relative mouse for games and 3D apps: the pointer is hidden and held in the window, and raw mouse motion goes to the Mac as deltas (`MouseDelta`, PROTOCOL.md §3.6). Press again, or leave the window, to exit. Needs a host that sends `InputCaps` |
   | Ctrl+Alt+Shift+Space | open the Glide menu at the mouse pointer |
 
@@ -402,9 +402,10 @@ is created on first run and rewritten when settings change. Most of it is in the
   - While the mouse is over the tab, mouse input is not sent to the Mac. While a mouse button is held (a drag on the Mac), the bar neither appears nor captures input.
   - **Opening the menu:** click the tab and the native Glide menu opens below it. Ctrl+Alt+Shift+Space opens the same menu at the pointer. Menus use dark mode when Windows apps are in dark mode.
   - **Menu items:**
+    - Display ▸ which Mac display to show: Automatic (Mac's main display), one item per display, Next / Previous display. Also in the title-bar (system) menu. With several displays the bar's tab names the one shown, e.g. `mac · DELL U2723QE (2/3)`.
     - Stream mode ▸ Fast / Hybrid / Sharp.
     - Stream resolution ▸ Match window / Up to 2560 wide / Up to 1920 wide.
-    - Mac display ▸ Automatic / Crisp / Retina / Smooth / Don't change, plus a "Now: 1920×1080 Retina" line. This uses `SetDisplayPreference` / `DisplayInfo` (PROTOCOL.md §3.3), applies for the current session, and is disabled for hosts that don't send `DisplayInfo`.
+    - Mac display mode ▸ Automatic (keep Mac's resolution) / Crisp / Retina / Smooth (each switches the Mac's resolution for the session) / Don't change Mac's resolution, plus a "Now: 1920×1080 Retina" line. This uses `SetDisplayPreference` / `DisplayInfo` (PROTOCOL.md §3.3), applies for the current session, and is disabled for hosts that don't send `DisplayInfo`.
     - Send to Mac ▸ Spotlight (Cmd+Space), Mission Control (Ctrl+Up), App switcher (Cmd+Tab), Force Quit (Cmd+Opt+Esc), Lock screen (Ctrl+Cmd+Q), Screenshot (Cmd+Shift+5).
     - Toggles: Mute audio, Clipboard sync, Stats overlay, Fullscreen, Release keyboard, Pin connection bar.
     - Input ▸ Ctrl as Command (Win as Control), Natural scrolling, Relative mouse (games, 3D). The first two are saved

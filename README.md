@@ -325,7 +325,7 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
 - `--max-width PX` (default 3840)
 - `--display ID`: the default display to stream (a `CGDirectDisplayID`; the host logs the list at
   startup). Without it the host streams the current main display. A viewer can pick another
-  display for its session (Glide menu → Show Mac display, Ctrl+Alt+Shift+←/→), and so can the Mac's
+  display for its session (Glide menu → Display, Ctrl+Alt+Shift+←/→), and so can the Mac's
   menu bar (Streamed Display); see PROTOCOL.md §3.5.
 
 **For development**, without the app bundle:

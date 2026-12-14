@@ -133,6 +133,25 @@ pub fn label(d: &MacDisplay) -> String {
     s
 }
 
+/// Longest display name the connection bar shows (in chars, `…` included).
+const BAR_NAME_MAX: usize = 28;
+
+/// Connection bar label: `mac · DELL U2723QE (2/3)` while the Mac has several displays and the
+/// streamed one is listed, else just the host name. Long names are cut to keep the tab compact.
+pub fn bar_label(host: &str, state: Option<&DisplayState>) -> String {
+    let Some((st, (i, n))) = state.filter(|s| s.displays.len() >= 2).and_then(|s| Some((s, s.position(s.streamed)?))) else {
+        return host.to_string();
+    };
+    let name = st.name(st.streamed);
+    let name = name.trim();
+    let name = if name.chars().count() > BAR_NAME_MAX {
+        format!("{}…", name.chars().take(BAR_NAME_MAX - 1).collect::<String>().trim_end())
+    } else {
+        name.to_string()
+    };
+    format!("{host} · {name} ({i}/{n})")
+}
+
 /// What to send after a DisplayList: the remembered display, if it is listed and not already the
 /// session's selection (only once per connection; the caller tracks that).
 pub fn restore_choice(remembered: Option<&DisplayIdentity>, state: &DisplayState) -> Option<u32> {
@@ -356,6 +375,28 @@ mod tests {
         assert_eq!(changed_toast(&s, 9, DISPLAY_REASON_HOST, 9, false), "Mac display: “Glide Virtual Display” (chosen on the Mac)");
         assert_eq!(changed_toast(&s, 1, DISPLAY_REASON_DEFAULT, 0, false), "Mac display changed to “Built-in Retina Display”");
         assert_eq!(s.name(12345), "display 12345");
+    }
+
+    #[test]
+    fn connection_bar_label() {
+        // one display (or none, or no list from an old host): just the host
+        assert_eq!(bar_label("mac", None), "mac");
+        assert_eq!(bar_label("mac", Some(&state(1, 0, &[]))), "mac");
+        assert_eq!(bar_label("mac", Some(&state(1, 0, &[1]))), "mac");
+        // several: the streamed display and its position
+        assert_eq!(bar_label("mac", Some(&state(5, 5, &[1, 9, 5, 6]))), "mac · DELL U2723QE (3/4)");
+        assert_eq!(bar_label("mac", Some(&state(1, 0, &[1, 9]))), "mac · Built-in Retina Display (1/2)");
+        // the streamed display isn't listed (asleep): nothing to point at
+        assert_eq!(bar_label("mac", Some(&state(42, 0, &[1, 9]))), "mac");
+        // long names are cut to 28 chars with an ellipsis, no dangling space
+        let mut s = state(1, 0, &[1, 9]);
+        s.displays[0].name = "An Extremely Long Display Name From The EDID".into();
+        assert_eq!(bar_label("mac", Some(&s)), "mac · An Extremely Long Display N… (1/2)");
+        s.displays[0].name = "Twenty-seven chars, then X Y Z".into();
+        assert_eq!(bar_label("mac", Some(&s)), "mac · Twenty-seven chars, then X… (1/2)");
+        s.displays[0].name = "Écran 日本 — twenty-eight chrs".into();
+        assert_eq!(s.displays[0].name.chars().count(), 28);
+        assert_eq!(bar_label("mac", Some(&s)), "mac · Écran 日本 — twenty-eight chrs (1/2)", "28 chars: kept whole");
     }
 
     #[test]
