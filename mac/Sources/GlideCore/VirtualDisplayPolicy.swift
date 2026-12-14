@@ -239,6 +239,11 @@ public struct VirtualDisplayLifecycle: Equatable, Sendable {
     /// Displays changed while a create was in flight: re-evaluated once it finishes
     /// (`takeDisplaysChangedDuringCreate`), not dropped.
     public private(set) var displaysChangedDuringCreate = false
+    /// The `whenMonitorAttached` the connected viewer's session began with (nil: no session). A
+    /// change mid-session applies from the next connection (as Settings says): a viewer streaming
+    /// an "extend" display keeps it when the choice becomes "stream" (the next display change must
+    /// not remove it), and a viewer streaming a physical display gets none created for "extend".
+    public private(set) var sessionMonitorMode: VirtualDisplayMonitorMode?
 
     /// Owed answers to connecting viewers can be given now: no create or resume is in flight
     /// (each answers them itself when it finishes).
@@ -250,6 +255,11 @@ public struct VirtualDisplayLifecycle: Equatable, Sendable {
 
     public var exists: Bool { phase != .off }
 
+    /// The monitor mode in force: the session's while a viewer is connected, else the configured one.
+    public func monitorMode(configured: VirtualDisplayMonitorMode) -> VirtualDisplayMonitorMode {
+        sessionMonitorMode ?? configured
+    }
+
     /// The host started.
     public mutating func launched(wanted: Bool = true) -> Action {
         guard enabled, alwaysOn, wanted, phase == .off else { return .none }
@@ -258,8 +268,11 @@ public struct VirtualDisplayLifecycle: Equatable, Sendable {
         return .create
     }
 
-    public mutating func sessionBegan(wanted: Bool = true) -> Action {
+    /// A viewer connected. `monitorMode`: the configured `whenMonitorAttached`, kept for this
+    /// session (`monitorMode(configured:)`).
+    public mutating func sessionBegan(wanted: Bool = true, monitorMode: VirtualDisplayMonitorMode? = nil) -> Action {
         sessionActive = true
+        sessionMonitorMode = monitorMode
         guard enabled else { return .none }
         guard wanted else { return off() }  // "stream" with a monitor: this session streams the monitor
         let wasOff = phase == .off
@@ -286,6 +299,7 @@ public struct VirtualDisplayLifecycle: Equatable, Sendable {
 
     public mutating func sessionEnded(now: Double, onlyDisplay: Bool, wanted: Bool = true) -> Action {
         sessionActive = false
+        sessionMonitorMode = nil
         guard phase == .inUse else { return .none }
         if keepAlive > 0 {
             phase = .lingering(until: now + keepAlive)

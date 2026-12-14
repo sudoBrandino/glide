@@ -145,8 +145,9 @@ final class VirtualDisplayManager: @unchecked Sendable {
         loadConfig()
         viewerHz = hz > 0 ? hz : nil
         skippedReason = nil
-        let wanted = self.wanted
-        let a = lifecycle.sessionBegan(wanted: wanted)
+        // The configured choice, not an earlier session's: this session keeps it until it ends.
+        let wanted = wants(config.monitorMode)
+        let a = lifecycle.sessionBegan(wanted: wanted, monitorMode: config.monitorMode)
         if lifecycle.enabled && !wanted {
             // "stream" with a physical display online: no virtual display at all, even an always-on one.
             skippedReason = streamReason
@@ -166,7 +167,8 @@ final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     func sessionEnded() {
-        perform(lifecycle.sessionEnded(now: Self.now(), onlyDisplay: isOnlyDisplay, wanted: wanted), reason: "viewer disconnected")
+        // A choice changed mid-session applies now: e.g. "stream" no longer wants the display.
+        perform(lifecycle.sessionEnded(now: Self.now(), onlyDisplay: isOnlyDisplay, wanted: wants(config.monitorMode)), reason: "viewer disconnected")
     }
 
     func owns(_ id: CGDirectDisplayID) -> Bool { id != 0 && displayID == id }
@@ -211,12 +213,14 @@ final class VirtualDisplayManager: @unchecked Sendable {
     func setMonitorMode(_ m: VirtualDisplayMonitorMode) {
         persist { $0.whenMonitorAttached = m.rawValue }
         log("virtual display: with a monitor attached: \(m.rawValue) (from the next connection)")
-        // An idle display goes now if "stream" no longer wants one; a connected viewer keeps it.
+        // An idle display goes now if "stream" no longer wants one. A connected viewer keeps the
+        // mode its session began with (`lifecycle.monitorMode`), so its display is neither removed
+        // ("extend" -> "stream") nor created ("stream" -> "extend") before it disconnects.
         reconfigure(reason: "with a monitor: \(m.rawValue)")
     }
     func setMakeMain(_ on: Bool) {
         persist { $0.makeMain = on }
-        guard exists, lifecycle.phase == .inUse, config.monitorMode == .extend else { return }
+        guard exists, lifecycle.phase == .inUse, monitorMode == .extend else { return }
         if on { _ = setArrangement(streamingArrangement()) } else { _ = setArrangement(.none) }
     }
 
@@ -334,13 +338,15 @@ final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     /// The monitor mode in effect (GlideCore, unit-tested): "stream" unless host.json or the menu
-    /// chose "extend".
-    private var monitorMode: VirtualDisplayMonitorMode { config.monitorMode }
+    /// chose "extend"; while a viewer is connected, the one its session began with.
+    private var monitorMode: VirtualDisplayMonitorMode { lifecycle.monitorMode(configured: config.monitorMode) }
 
     /// A virtual display is wanted with the displays online now: not with "stream" and a physical
     /// display online.
-    private var wanted: Bool {
-        VirtualDisplayTopology.wantsVirtual(mode: monitorMode, physicalDisplays: Self.physicalDisplays(excluding: displayID).count)
+    private var wanted: Bool { wants(monitorMode) }
+
+    private func wants(_ mode: VirtualDisplayMonitorMode) -> Bool {
+        VirtualDisplayTopology.wantsVirtual(mode: mode, physicalDisplays: Self.physicalDisplays(excluding: displayID).count)
     }
 
     /// Why a connecting viewer should get the physical display instead (nil: use the virtual one).

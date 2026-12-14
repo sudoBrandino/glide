@@ -90,6 +90,15 @@ public enum DisplayModePolicy {
         }
     }
 
+    /// Whether a manual mode change made on the served physical display this session (System
+    /// Settings, not Glide) still stops Glide from switching or restoring it after the Mac user or
+    /// the viewer picks `preference`. Automatic and Don't Change never switch a physical display,
+    /// so picking them keeps the user's mode until disconnect (no restore now or then); only an
+    /// explicit Crisp, Retina or Smooth asks Glide to switch again (docs/DISPLAY_MANAGEMENT.md).
+    public static func manualOverride(_ current: Bool, afterPicking preference: DisplayModePreference) -> Bool {
+        current && !switchesPhysicalDisplay(preference)
+    }
+
     /// The concrete style `preference` means for this viewer (`manual` stays `manual`).
     public static func resolve(_ preference: DisplayModePreference, viewerW: Int, viewerH: Int, highDPIChoice: HighDPIViewerChoice) -> DisplayModePreference {
         guard preference == .automatic else { return preference }

@@ -214,6 +214,44 @@ func virtualDisplayTests() throws {
     check(st6.configure(enabled: true, alwaysOn: true, keepAlive: 10, onlyDisplay: false, wanted: false) == .none && !st6.exists,
           "vd stream: always-on switched on in stream mode with a monitor -> nothing")
 
+    // "When monitor attached" changed mid-session applies from the next connection: the connected
+    // viewer keeps the mode its session began with (`monitorMode(configured:)`, which the host's
+    // `wanted` uses).
+    func wants(_ l: VirtualDisplayLifecycle, _ configured: VirtualDisplayMonitorMode, physical: Int) -> Bool {
+        VirtualDisplayTopology.wantsVirtual(mode: l.monitorMode(configured: configured), physicalDisplays: physical)
+    }
+    var ex = VirtualDisplayLifecycle(enabled: true)
+    var want = wants(ex, .extend, physical: 1)
+    check(ex.sessionBegan(wanted: want, monitorMode: .extend) == .create && ex.created(wanted: want) == .streaming,
+          "vd mode switch: \"extend\" with a monitor -> the viewer streams a virtual display")
+    check(ex.monitorMode(configured: .stream) == .extend, "vd mode switch: switched to \"stream\" mid-session -> the session keeps \"extend\"")
+    want = wants(ex, .stream, physical: 1)
+    check(want && ex.configure(enabled: true, alwaysOn: false, keepAlive: 10, onlyDisplay: false, wanted: want) == .none && ex.phase == .inUse,
+          "vd mode switch: ... the menu change leaves the viewer's display")
+    check(ex.displaysChanged(onlyDisplay: false, wanted: want) == .none && ex.exists && ex.phase == .inUse,
+          "vd mode switch: ... and the next screen-parameters change doesn't remove it")
+    check(ex.sessionEnded(now: 0, onlyDisplay: false, wanted: VirtualDisplayTopology.wantsVirtual(mode: .stream, physicalDisplays: 1)) == .scheduleTimer(at: 10),
+          "vd mode switch: ... disconnect -> the display lingers as usual")
+    check(ex.monitorMode(configured: .stream) == .stream, "vd mode switch: ... and the new choice applies")
+    want = wants(ex, .stream, physical: 1)
+    check(!want && ex.timerFired(now: 10, onlyDisplay: false, wanted: want) == .destroy && !ex.exists,
+          "vd mode switch: ... the lingering display goes (\"stream\" with a monitor wants none)")
+    var sx = VirtualDisplayLifecycle(enabled: true)
+    want = wants(sx, .stream, physical: 1)
+    check(sx.sessionBegan(wanted: want, monitorMode: .stream) == .none && !sx.exists, "vd mode switch: \"stream\" with a monitor -> no virtual display")
+    want = wants(sx, .extend, physical: 1)
+    check(!want && sx.configure(enabled: true, alwaysOn: false, keepAlive: 10, onlyDisplay: false, wanted: want) == .none && !sx.exists,
+          "vd mode switch: switched to \"extend\" mid-session -> none created before the next connection")
+    want = wants(sx, .extend, physical: 0)
+    check(sx.displaysChanged(onlyDisplay: true, wanted: want) == .create,
+          "vd mode switch: ... the lid closes (headless) -> created for the viewer as usual")
+    var hl = VirtualDisplayLifecycle(enabled: true)
+    want = wants(hl, .stream, physical: 0)
+    _ = hl.sessionBegan(wanted: want, monitorMode: .stream); _ = hl.created(wanted: want)
+    want = wants(hl, .stream, physical: 1)
+    check(hl.displaysChanged(onlyDisplay: false, wanted: want) == .destroy,
+          "vd mode switch: a \"stream\" session's headless display still goes when the lid opens")
+
     // Arrangement while streaming: never a mirror, and "stream" never rearranges anything.
     typealias D = VirtualDisplayTopology.Display
     let V: UInt32 = 10, OMEN: UInt32 = 2, BUILTIN: UInt32 = 1

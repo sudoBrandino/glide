@@ -98,6 +98,16 @@ func policyChecks() {
           && DisplayModePolicy.switchesPhysicalDisplay(.smooth), "policy: crisp, retina and smooth are opt-in physical resolution switches")
     check(DisplaySettings().preference == .automatic && !DisplayModePolicy.switchesPhysicalDisplay(DisplaySettings().preference),
           "policy: the default never switches a physical display")
+    // A manual mode change mid-session (System Settings) wins until disconnect: picking Automatic or
+    // Don't Change afterwards keeps it (no restore over it, now or at disconnect); only an explicit
+    // Crisp, Retina or Smooth asks Glide to switch again.
+    check(DisplayModePolicy.manualOverride(true, afterPicking: .automatic) && DisplayModePolicy.manualOverride(true, afterPicking: .manual),
+          "policy: Automatic or Don't Change mid-session keeps the user's manual mode change")
+    check(!ModeRestore.onSessionEnd(restoreEnabled: true, userOverride: DisplayModePolicy.manualOverride(true, afterPicking: .automatic), restoreFromMirror: false),
+          "policy: ... and the disconnect doesn't restore over it")
+    check(!DisplayModePolicy.manualOverride(true, afterPicking: .crisp) && !DisplayModePolicy.manualOverride(true, afterPicking: .retina)
+          && !DisplayModePolicy.manualOverride(true, afterPicking: .smooth), "policy: an explicit Crisp, Retina or Smooth switches again after a manual change")
+    check(!DisplayModePolicy.manualOverride(false, afterPicking: .automatic), "policy: no manual change -> nothing to keep")
 }
 
 func registryChecks() {
