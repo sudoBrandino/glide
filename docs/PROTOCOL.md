@@ -1160,10 +1160,17 @@ to this section, not a new capability bit.
    every time that changes. Until its first `SkEnable` nothing is enabled: forwarding starts off in
    every session (SECURITY_KEYS.md §7.2, requirement 1). The viewer sends `SkEnable` only after it
    received `SkCaps`, and only with kinds from the latest `SkCaps`; the host ignores any other bit.
+   When a new `SkCaps` drops a kind the user had switched on, the viewer forgets that choice and
+   sends `SkEnable` again without it: if the host offers the kind again later, the user switches it
+   on again. A kind never comes back on without the user.
 5. The **enabled set** is the latest `SkCaps.kinds` ∩ the latest `SkEnable.kinds`. The host opens
    channels only of enabled kinds. When a kind leaves the enabled set (a new `SkEnable` or `SkCaps`
-   without it), each side closes its channels of that kind locally, at once, without sending
-   `SkClose`: both sides already know.
+   without it), each side closes its open channels of that kind at once and sends `SkClose`
+   (reason 1) for each. Both sides send it, because an `SkOpen` may cross the change: a viewer
+   that switched a kind off and on again can accept an `SkOpen` the host then closes when the
+   `SkEnable{0}` arrives, and only the host's `SkClose`, which follows its `SkOpen` on the same
+   stream, closes it on the viewer. The other side's copy is a stale message (§7.4) and is
+   ignored.
 
 ### 7.3 Messages
 
@@ -1180,16 +1187,19 @@ to this section, not a new capability bit.
   The viewer never decides anything from it, and never shows it as fact; whatever it shows the
   user (a relying party, a destination host key) it reads from the stream itself.
 - `label` and `detail` are at most **255** bytes: senders cut longer text at a character
-  boundary. Invalid UTF-8 is replaced (U+FFFD), never fatal.
+  boundary. Receivers accept up to the 65535 bytes a `str` can hold and never reject a longer one
+  (they cut it for display). Invalid UTF-8 is replaced (U+FFFD), never fatal.
 - Receivers ignore bytes after the fields defined here (room for later additions); `SkData`'s
   payload is everything after `channel`.
 
 ### 7.4 Channels
 
-- **Ids.** The host picks channel ids: nonzero, and each `SkOpen`'s id greater than the previous
-  one's in the session. Ids are never reused, so a message still in flight for a closed channel
-  can't be taken for a new one. The viewer ignores (and logs) an `SkOpen` whose id is 0 or not
-  greater than the last one; it sends nothing for it.
+- **Ids.** The host picks channel ids: nonzero, and each `SkOpen`'s id greater than every id it
+  sent before in the session, whether that channel was accepted or refused. Ids are never reused,
+  so a message still in flight for a closed channel (a refusal's `SkClose` included) can't be taken
+  for a new one. The viewer keeps the highest id of any `SkOpen` it accepted or refused, and
+  ignores (and logs) an `SkOpen` whose id is 0 or not greater than that; it sends nothing for it.
+  That id is the only state a closed channel leaves behind.
 - **Opening.** A channel is open on both sides from its `SkOpen`; there is no accept message. The
   host may send `SkData` right after `SkOpen`, within the window (§7.5): the viewer holds it while
   it connects its endpoint. The viewer refuses a channel with `SkClose` and the reason: kind not
@@ -1217,9 +1227,9 @@ The same scheme as file transfer (§6.4), per channel and per direction:
 - A sender counts the payload bytes it sent on a channel (`sent`) and the highest `SkAck.bytes` it
   received for it (`acked`). It sends `SkData` only while `sent − acked` stays at most
   **256 KiB** (`SK_WINDOW`), counting the message it is about to send.
-- A receiver acknowledges what it consumed: bytes it passed to its local endpoint, or discarded
-  (a refused or closed channel). `SkAck.bytes` is the running total for that channel, never
-  decreasing. It sends an `SkAck` once it has nothing more of that channel waiting, or once
+- A receiver acknowledges what it consumed: bytes it passed to its local endpoint. Nothing is
+  acknowledged, and no count is kept, for a channel that isn't open: its sender has stopped
+  sending on it. `SkAck.bytes` is the running total for that channel, never decreasing. It sends an `SkAck` once it has nothing more of that channel waiting, or once
   64 KiB (`SK_WINDOW / 4`) were consumed since its last `SkAck` for the channel, whichever comes
   first, so a sender never waits on an ack that isn't coming.
 - **Violations** close the channel (`SkClose`, reason 6) on the side that sees them: an `SkData`
@@ -1229,6 +1239,11 @@ The same scheme as file transfer (§6.4), per channel and per direction:
   direction, 8 channels): both sides queue them with control messages, ahead of file chunks and not
   behind the video backlog. Like a file chunk (§6.4), an `SkData` is written only when no input or
   control message is waiting, so an input event never waits behind more than one.
+- **Bounded replies.** What a side sends in answer to the other is bounded, so a peer that floods
+  and never reads can't make it buffer without limit (THREAT_MODEL.md). A side keeps at most one
+  `SkAck` queued per channel: a newer one replaces it, since acks are cumulative. The viewer keeps
+  at most `SK_MAX_CHANNELS` refusals (`SkClose` for an `SkOpen`) queued; an `SkOpen` that arrives
+  while that many are still waiting to be written is ignored without a reply.
 
 ### 7.6 Close reasons
 
@@ -1267,10 +1282,13 @@ A receiver closes the channel whatever the reason; an unknown value is logged as
   yet. A missing object, a missing key, any value other than `true`, or anything but an object
   allows nothing, without making the grant invalid; `control: false` (view only) forces all of it
   off. Both sides enforce it on what they send and what they accept, like `clipboard` and `files`:
-  the viewer clears bit 17 when nothing is granted and refuses `SkOpen` for a kind that isn't
-  (reason 2); the host offers only granted kinds; and at the transport both drop `SkCaps` and
-  `SkOpen` of kinds not granted, `SkEnable` other than `SkEnable{0}`, and `SkData` / `SkAck`
-  unless some kind is granted. `SkClose` always passes: it only ends a channel.
+  the viewer clears bit 17 unless a granted kind is also implemented and switched on (§7.2); the
+  host offers only granted kinds; and at the transport both drop `SkCaps` with any kind not
+  granted (`SkCaps{0}` passes), `SkOpen` of a kind not granted, `SkEnable` other than
+  `SkEnable{0}` when nothing is granted, and `SkData` / `SkAck` unless some kind is granted.
+  `SkClose` always passes: it only ends a channel. An `SkOpen` the transport drops gets no
+  `SkClose` back: only a host that ignores the grant sends one, and its channel waits until the
+  session ends.
 
 ### 7.8 Local switches
 

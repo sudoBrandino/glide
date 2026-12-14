@@ -116,9 +116,10 @@ func securityKeyTests(vectorsDir: URL) throws {
     let viewOnly = CloudPermissions(control: false, clipboard: .both, files: .both, audio: true, securityKeys: CloudSecurityKeys(webauthn: true, agents: true))
     check(ManagedPermissions.effective(viewOnly).securityKeys == .off, "grant: view only forces security keys off")
     let caps: CodecCaps = [.hevc420, .securityKeys]
-    check(ManagedPermissions.viewerCaps(caps, .full) == [.hevc420] && ManagedPermissions.viewerCaps(caps, granted) == caps
+    let grantedCaps: CodecCaps = granted.securityKeys.kinds & SecurityKeyPolicy.implementedKinds != 0 ? caps : [.hevc420]
+    check(ManagedPermissions.viewerCaps(caps, .full) == [.hevc420] && ManagedPermissions.viewerCaps(caps, granted) == grantedCaps
           && ManagedPermissions.viewerCaps(caps, viewOnly) == [.hevc420],
-          "grant: caps bit 17 only with a granted kind")
+          "grant: caps bit 17 only with a granted kind this build implements")
 
     // host.json switch: off by default, kept as written, reset by Reset Settings.
     check(!HostConfig().offersSecurityKeys && SecurityKeySettings().isEnabled == false, "host.json securityKeys: off by default")

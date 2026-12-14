@@ -78,7 +78,9 @@ impl Permissions {
         if !p.audio {
             c &= !(CAP_AUDIO_PCM | CAP_AUDIO_OPUS);
         }
-        if p.security_keys.kinds() == 0 {
+        // Bit 17 only for a granted kind this build implements (PROTOCOL.md §7.2 step 1); the
+        // viewer's own switch was applied before (seckey::viewer_caps).
+        if crate::seckey::implemented(p.security_keys.kinds()) == 0 {
             c &= !CAP_SECURITY_KEYS;
         }
         c
@@ -134,6 +136,10 @@ impl Permissions {
                     // Asking for nothing (turning everything off) is always fine.
                     MSG_SK_ENABLE => granted != 0 || pt.get(1..5) == Some(&[0, 0, 0, 0][..]),
                     MSG_SK_OPEN => pt.get(5).is_some_and(|&k| granted & crate::seckey::kind_bit(k) != 0),
+                    // An offer may name granted kinds only; SkCaps{0} (withdraw) always passes.
+                    MSG_SK_CAPS => pt.get(1..5).is_some_and(|b| {
+                        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & !granted == 0
+                    }),
                     MSG_SK_CLOSE => true,
                     _ => granted != 0,
                 }
@@ -304,6 +310,11 @@ mod tests {
         assert_eq!(view.effective().security_keys, SecurityKeyGrant::default(), "view only forces it off");
         // Granted: the right directions, granted kinds only.
         assert!(agents.allows(Flow::FromHost, &caps) && !agents.allows(Flow::FromViewer, &caps));
+        let wider = SkMsg::Caps { kinds: 0x0e }.encode();
+        let withdraw = SkMsg::Caps { kinds: 0 }.encode();
+        assert!(!agents.allows(Flow::FromHost, &wider), "an offer beyond the grant");
+        assert!(agents.allows(Flow::FromHost, &withdraw), "withdrawing always passes");
+        assert!(!agents.allows(Flow::FromHost, &caps[..4]), "truncated SkCaps");
         assert!(agents.allows(Flow::FromViewer, &enable) && !agents.allows(Flow::FromHost, &enable));
         assert!(agents.allows(Flow::FromHost, &open_agent) && !agents.allows(Flow::FromViewer, &open_agent));
         assert!(!agents.allows(Flow::FromHost, &open_ctap), "kind not granted");
@@ -312,6 +323,8 @@ mod tests {
         for f in [Flow::FromHost, Flow::FromViewer] {
             assert!(agents.allows(f, &data) && agents.allows(f, &ack) && agents.allows(f, &close));
         }
-        assert_eq!(agents.filter_caps(CAP_HEVC_420 | CAP_SECURITY_KEYS), CAP_HEVC_420 | CAP_SECURITY_KEYS);
+        // Granted but not implemented in this build: no bit (PROTOCOL.md §7.2 step 1).
+        let bit = if crate::seckey::implemented(agents.security_keys.kinds()) != 0 { CAP_SECURITY_KEYS } else { 0 };
+        assert_eq!(agents.filter_caps(CAP_HEVC_420 | CAP_SECURITY_KEYS), CAP_HEVC_420 | bit);
     }
 }

@@ -24,9 +24,14 @@ pub fn allowed_kinds(setting: bool, perms: Option<&Permissions>) -> u32 {
     }
 }
 
+/// `kinds` limited to what this build implements.
+pub fn implemented(kinds: u32) -> u32 {
+    kinds & IMPLEMENTED_KINDS
+}
+
 /// The kinds this side may actually use: `allowed_kinds` limited to what is implemented.
 pub fn usable_kinds(setting: bool, perms: Option<&Permissions>) -> u32 {
-    allowed_kinds(setting, perms) & IMPLEMENTED_KINDS
+    implemented(allowed_kinds(setting, perms))
 }
 
 /// The viewer's ClientHello caps with bit 17 set only when some kind is usable.

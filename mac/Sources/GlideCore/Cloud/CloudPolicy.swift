@@ -239,7 +239,8 @@ public enum ManagedPermissions {
         if !usable(p.clipboard) { c.remove(.clipboard); c.remove(.clipboardPrivacy) }  // privacy means nothing without clipboard
         if !usable(p.files) { c.remove(.files) }
         if !p.audio { c.remove(.audioPCM); c.remove(.audioOpus) }
-        if effective(p).securityKeys.kinds == 0 { c.remove(.securityKeys) }
+        // Bit 17 only for a granted kind this build implements (PROTOCOL.md §7.2 step 1).
+        if effective(p).securityKeys.kinds & SecurityKeyPolicy.implementedKinds == 0 { c.remove(.securityKeys) }
         return c
     }
 }
