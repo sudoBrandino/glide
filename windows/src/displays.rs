@@ -465,7 +465,10 @@ mod tests {
         // a ZWJ emoji family (man ZWJ woman ZWJ girl) is dropped whole, not left as a fragment
         s.displays[0].name = "Display for the whole fam \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} etc".into();
         assert_eq!(bar_label("mac", Some(&s)), "mac · Display for the whole fam… (1/2)");
-        // a skin-toned emoji keeps its modifier or loses both
+        // the cut never lands right after a ZWJ (man at 25, ZWJ at 26, woman at the cut)
+        s.displays[0].name = "abcdefghijklmnopqrstuvwxy\u{1F468}\u{200D}\u{1F469} tail".into();
+        assert_eq!(bar_label("mac", Some(&s)), "mac · abcdefghijklmnopqrstuvwxy… (1/2)");
+        // a skin-toned emoji keeps its modifier or loses both (the prefix is 25 chars)
         s.displays[0].name = "Twenty-six chars here, ok\u{1F44D}\u{1F3FD} tail".into();
         assert_eq!(bar_label("mac", Some(&s)), "mac · Twenty-six chars here, ok\u{1F44D}\u{1F3FD}… (1/2)");
         s.displays[0].name = "Twenty-six chars here, ok!\u{1F44D}\u{1F3FD} tail".into();
