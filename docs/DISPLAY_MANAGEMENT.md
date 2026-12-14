@@ -88,7 +88,7 @@ A change of this choice applies from the next connection. The connected viewer k
 its session began with (`VirtualDisplayLifecycle.monitorMode(configured:)`): switching from
 `"extend"` to `"stream"` mid-session leaves its virtual display in place until it disconnects
 (later display changes don't remove it), and switching from `"stream"` to `"extend"` creates
-none before then. An idle display follows the new choice at once.
+none before then (closing the lid still creates the headless display, as in any stream session). An idle display follows the new choice at once.
 
 `host.json` written by Glide 0.8.2 or earlier may still say `"whenMonitorAttached": "mirror"`. It
 is read as `"stream"`, and the host logs once at startup that mirroring is no longer supported. The
@@ -118,8 +118,8 @@ disconnect.
 
 A mode changed by hand (System Settings) mid-session wins until disconnect: Glide stops switching
 the display and doesn't restore over it, now or at disconnect. Picking Automatic or Don't Change
-afterwards keeps that mode; only a new explicit Crisp, Retina or Smooth choice switches again
-(`DisplayModePolicy.manualOverride`, unit-tested).
+afterwards keeps that mode, and so does changing the 4K-viewer option; only a new explicit Crisp,
+Retina or Smooth choice switches again (`DisplayModePolicy.manualOverride`, unit-tested).
 
 ### Lid close and lid open
 

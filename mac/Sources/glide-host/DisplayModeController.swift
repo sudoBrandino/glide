@@ -208,8 +208,9 @@ final class DisplayModeController: @unchecked Sendable {
     func setPreference(_ p: DisplayModePreference) {
         persist { $0.mode = p.rawValue }
         sessionPreference = nil  // the Mac user's explicit choice wins over the viewer's
-        // A manual change this session is kept unless the new choice switches physical displays.
-        userOverride = DisplayModePolicy.manualOverride(userOverride, afterPicking: effectivePreference)
+        // A manual change this session is kept unless the new choice switches physical displays;
+        // with no viewer connected there is nothing to keep.
+        userOverride = owner != nil && DisplayModePolicy.manualOverride(userOverride, afterPicking: effectivePreference)
         log("display: policy set to \(p.rawValue)")
         _ = applyPolicy(reason: "policy changed to \(p.rawValue)")
         NotificationCenter.default.post(name: Self.preferenceChanged, object: nil)
@@ -243,7 +244,7 @@ final class DisplayModeController: @unchecked Sendable {
 
     func setHighDPIChoice(_ c: HighDPIViewerChoice) {
         persist { $0.highDPIViewer = c.rawValue }
-        userOverride = DisplayModePolicy.manualOverride(userOverride, afterPicking: effectivePreference)
+        // Not a Crisp/Retina/Smooth choice: a manual change this session stays in force.
         log("display: 4K viewers -> \(c.rawValue)")
         _ = applyPolicy(reason: "4K choice changed to \(c.rawValue)")
         NotificationCenter.default.post(name: Self.preferenceChanged, object: nil)
@@ -256,7 +257,7 @@ final class DisplayModeController: @unchecked Sendable {
     func resetPreferences() {
         persist { $0.mode = nil; $0.highDPIViewer = nil; $0.restoreOnDisconnect = nil }
         sessionPreference = nil
-        userOverride = DisplayModePolicy.manualOverride(userOverride, afterPicking: effectivePreference)
+        userOverride = owner != nil && DisplayModePolicy.manualOverride(userOverride, afterPicking: effectivePreference)
         log("display: policy reset to defaults")
         _ = applyPolicy(reason: "settings reset")
         NotificationCenter.default.post(name: Self.preferenceChanged, object: nil)
