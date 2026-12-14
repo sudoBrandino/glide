@@ -28,7 +28,10 @@
 #                          (host.json "listen": false)
 #   --listen               forget the PC's address: the Mac only listens and the PC dials it
 #   --yes, -y              unattended: no questions, keep the current connection settings, skip
-#                          the permission and pairing steps
+#                          the permission and pairing steps. Refuses to update while a session
+#                          is live (a PC controlling this Mac, or this Mac controlling another
+#                          computer) unless --force is also given
+#   --force                with --yes: update even while a session is live (it disconnects)
 #   --no-start             install without starting it
 #   --replace-other        remove other Glide LaunchAgents (older bundle ids) without asking
 #   --uninstall [--purge]  remove the app and the LaunchAgent; --purge also removes the settings,
@@ -238,7 +241,7 @@ port_open() { /usr/bin/nc -z -G 3 "${1%:*}" "${1##*:}" >/dev/null 2>&1; }
 # Options
 
 OPT_VERSION="" OPT_APP="" OPT_DIR="" OPT_CONNECT="" OPT_LISTEN=0 OPT_NO_LISTEN=0 OPT_YES=0
-OPT_NO_START=0 OPT_REPLACE_OTHER=0 OPT_UNINSTALL=0 OPT_PURGE=0 OPT_LABEL=""
+OPT_NO_START=0 OPT_FORCE=0 OPT_REPLACE_OTHER=0 OPT_UNINSTALL=0 OPT_PURGE=0 OPT_LABEL=""
 
 usage() {
   if [[ -f "$0" ]]; then sed -n '2,/^# Environment/p' "$0" | sed -e 's/^# \{0,1\}//' -e '$d'
@@ -256,6 +259,7 @@ parse_args() {
       --listen) OPT_LISTEN=1 ;;
       --no-listen) OPT_NO_LISTEN=1 ;;
       -y|--yes) OPT_YES=1 ;;
+      --force) OPT_FORCE=1 ;;
       --no-start) OPT_NO_START=1 ;;
       --replace-other) OPT_REPLACE_OTHER=1 ;;
       --uninstall) OPT_UNINSTALL=1 ;;
@@ -472,18 +476,66 @@ inspect_app() {
   return 0
 }
 
-# Only one host can capture the screen. Agents under another label (an older bundle id, or a
-# developer build) must go.
-# Stopping or replacing Glide ends the sessions it runs (this Mac controlling another computer).
-# Ask first; without an answer (--yes, no terminal) nothing is changed.
-check_sessions() {
-  viewer_sessions_open || return 0
-  step "Glide is in use"
-  info "Glide is controlling another computer right now. Updating it quits Glide and ends that session."
-  if [[ $INTERACTIVE == 1 ]] && confirm "Quit Glide and end the session now?" n; then return 0; fi
-  die "not updating while a session is open. Close it (or quit Glide), then run this again."
+# Stopping or replacing Glide ends the sessions it runs: a PC controlling this Mac (a TCP
+# connection of the host on port 7420, or to the PC it dials) and this Mac controlling another
+# computer (the control socket's "viewer-sessions"). Prints one line per session found.
+session_pids() { # the processes of the Glide being replaced: its LaunchAgent and its app's binary
+  local l="" a=""
+  for l in "$LABEL" $LEGACY_LABELS; do agent_pid "$l" || true; done
+  for a in "$APP" "$REPLACED_APP"; do
+    [[ -n "$a" ]] && { pgrep -f "^$(regex_escape "$a")/Contents/MacOS/" 2>/dev/null || true; }
+  done
+}
+# The port of a "connect" value: host:port or [v6]:port, else the default (host, [v6], bare v6).
+port_of() {
+  local a="$1"
+  [[ -z "$a" ]] && return 0
+  if [[ "$a" == \[*\]:* ]]; then printf '%s' "${a##*]:}"
+  elif [[ "$a" == \[* || "$a" == *:*:* ]]; then printf '%s' "$DEFAULT_PORT"
+  elif [[ "$a" == *:* ]]; then printf '%s' "${a##*:}"
+  else printf '%s' "$DEFAULT_PORT"; fi
+}
+live_sessions() {
+  local pids="" dial_port="" line="" local_end="" remote=""
+  pids="$(session_pids | grep -E '^[0-9]+$' | sort -u | paste -sd, - || true)"
+  dial_port="$(config_get connect)"
+  dial_port="$(port_of "$dial_port")"
+  if [[ -n "$pids" ]]; then
+    # -F n: "n<local>-><remote>" per connection; ports stay numbers (-P), addresses too (-n).
+    while IFS= read -r line; do
+      [[ "$line" == n*'->'* ]] || continue
+      local_end="${line#n}"; local_end="${local_end%%->*}"; remote="${line#*->}"
+      if [[ "${local_end##*:}" == "$DEFAULT_PORT" ]]; then
+        printf 'a PC at %s is controlling this Mac\n' "$remote"
+      elif [[ -n "$dial_port" && "${remote##*:}" == "$dial_port" ]]; then
+        printf 'Glide on this Mac is connected to %s (it dialed it)\n' "$remote"
+      fi
+    done < <(lsof -nP -a -p "$pids" -iTCP -sTCP:ESTABLISHED -F n 2>/dev/null || true)
+  fi
+  if viewer_sessions_open; then printf 'this Mac is controlling another computer\n'; fi
+  return 0
 }
 
+# Ask first; without an answer (--yes, no terminal) nothing is changed unless --force says so.
+check_sessions() {
+  local found="" line=""
+  found="$(live_sessions | sort -u)"
+  [[ -n "$found" ]] || return 0
+  step "Glide is in use"
+  while IFS= read -r line; do info "$line"; done <<<"$found"
+  if [[ $INTERACTIVE == 1 ]]; then
+    confirm "Upgrading now disconnects this session. Continue?" n && return 0
+    die "not updating while a session is live. Run this again when it is over."
+  fi
+  if [[ $OPT_FORCE == 1 ]]; then
+    warn "--force: updating anyway; the session above ends now."
+    return 0
+  fi
+  die "not updating unattended (--yes, or no terminal to ask) while a session is live. Run this again when it is over, or add --force to end it."
+}
+
+# Only one host can capture the screen. Agents under another label (an older bundle id, or a
+# developer build) must go.
 remove_other_agents() {
   local others=() f="" other_label=""
   for f in "$HOME/Library/LaunchAgents/"*.glide.host.plist; do

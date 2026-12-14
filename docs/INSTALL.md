@@ -448,7 +448,11 @@ Details: [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md).
 ## 5. Update
 
 Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or
-`brew upgrade glide-host && glide-setup`. By hand:
+`brew upgrade glide-host && glide-setup`. An update restarts Glide, which ends any session it
+runs: a computer controlling this one, or this one controlling another. If a session is live,
+the installer says who is connected and asks before it goes on. Unattended (`install.sh --yes`,
+`install.ps1 -Yes`) it stops with an error instead (exit code 1; for `install.ps1`, when it runs
+as a file); add `--force` (Mac) or `-Force` (PC) to update anyway and end the session. By hand:
 
 1. Mac: unzip the new app and clear its quarantine flag ([2.1](#21-unzip-and-clear-the-quarantine-flag)).
    Quit Glide (menu bar → **Quit Glide**, which unloads the LaunchAgent until the next login),
