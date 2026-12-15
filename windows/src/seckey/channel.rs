@@ -224,7 +224,10 @@ impl ViewerChannels {
         self.max_id = channel;
         if self.enabled() & kind_bit(kind) == 0 {
             self.refuse(channel, SK_CLOSE_NOT_ENABLED, "kind not enabled");
-        } else if self.open.len() >= SK_MAX_CHANNELS {
+        } else if self.open.len() + self.closes.len() >= SK_MAX_CHANNELS {
+            // A channel whose SkClose isn't written yet is still open on the host's side, so it
+            // counts: this also keeps `closes` at most SK_MAX_CHANNELS (closing moves a channel
+            // from `open` to `closes`), whatever a host that never reads sends (§7.5).
             self.refuse(channel, SK_CLOSE_TOO_MANY, "too many channels");
         } else {
             self.open.insert(channel, Channel::new(kind));
@@ -439,6 +442,21 @@ mod tests {
         // Wrong direction: SkEnable from the host is ignored.
         v.receive(SkMsg::Enable { kinds: 0 });
         assert_eq!(v.enabled(), AGENT);
+    }
+
+    #[test]
+    fn open_then_close_churn_without_reading_stays_bounded() {
+        let mut v = enabled();
+        for id in 1..=10_000u32 {
+            v.receive(open(id));
+            v.receive(SkMsg::Data { channel: id, data: Vec::new() }); // reason 6 closes it
+            drain_events(&mut v);
+        }
+        let queued = drain_control(&mut v);
+        assert!(queued.len() <= 2 * SK_MAX_CHANNELS, "{} replies queued", queued.len());
+        // Once read, channels open again.
+        v.receive(open(20_000));
+        assert!(drain_events(&mut v).contains(&Event::Opened { channel: 20_000, kind: SK_KIND_SSH_AGENT, label: "ssh".into() }));
     }
 
     #[test]

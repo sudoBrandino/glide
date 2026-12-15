@@ -8,8 +8,10 @@
 //!   accepts it, for the dialog) and `query`.
 //! - **Answered here with `SSH_AGENT_FAILURE`**, never forwarded: add, remove and remove-all
 //!   identities, smartcard add/remove, lock and unlock, the protocol-1 messages, any other
-//!   extension, unknown types, and sign requests it can't parse or whose session id contradicts
-//!   the connection's last binding (OpenSSH's agent refuses those too).
+//!   extension, unknown types, and sign requests it can't parse. A login whose session id or
+//!   host key doesn't match the connection's last binding is not refused (OpenSSH's agent checks
+//!   that only for destination-constrained keys, and a jump host older than OpenSSH 8.9 sends no
+//!   `session-bind`): it is shown with an unknown destination and no allow window.
 //! - **Bounded:** a request over `AGENT_REQUEST_MAX` or an answer over `AGENT_ANSWER_MAX`
 //!   closes the channel; at most one request is with the agent or the user at a time (the next
 //!   one waits in the buffer), so the answers keep the requests' order.
@@ -226,8 +228,12 @@ impl AgentFilter {
 
     /// How many more bytes from the host the filter takes now (its buffer holds one request, plus
     /// what the next one has sent so far). The driver consumes the channel only this far, so the
-    /// host's window stalls while a request waits.
+    /// host's window stalls while a request waits, and while a reply the filter wrote itself
+    /// (`SSH_AGENT_FAILURE`) is still queued, so a flood of refused requests can't pile up replies.
     pub fn host_room(&self) -> usize {
+        if self.out.iter().any(|a| matches!(a, Action::ToHost(_))) {
+            return 0;
+        }
         match self.state {
             State::Closed => 0,
             _ => (4 + AGENT_REQUEST_MAX).saturating_sub(self.from_host.len()),
@@ -362,7 +368,8 @@ impl AgentFilter {
             }
             Expect::Sign => matches!(t, SSH_AGENT_SIGN_RESPONSE | SSH_AGENT_FAILURE),
             Expect::Bind(hop) => {
-                if t == SSH_AGENT_SUCCESS {
+                // OpenSSH accepts a repeated bind (same session and key) without recording it again.
+                if t == SSH_AGENT_SUCCESS && !self.hops.iter().any(|h| h.session_id == hop.session_id && h.host_key.blob == hop.host_key.blob) {
                     self.hops.push(hop);
                 }
                 matches!(t, SSH_AGENT_SUCCESS | SSH_AGENT_FAILURE | SSH_AGENT_EXTENSION_FAILURE)
@@ -390,8 +397,8 @@ impl AgentFilter {
     }
 
     /// Parse a `SIGN_REQUEST` body (string key blob, string data, uint32 flags). None (refused)
-    /// if it doesn't parse, or if it is a login whose session id or host key contradicts the
-    /// connection's last binding.
+    /// if it doesn't parse. A login is `bound` only when its session id (and host key, if it
+    /// names one) match the connection's last binding; otherwise its destination is unknown.
     fn sign_request(&self, body: &[u8]) -> Option<SignRequest> {
         let mut w = Wire::new(body);
         let key = KeyId::from_blob(w.string()?)?;
@@ -399,11 +406,9 @@ impl AgentFilter {
         let flags = w.u32()?;
         let purpose = match parse_userauth(data, &key) {
             Some((session_id, user, host_key)) => {
-                let bound = match self.hops.last() {
-                    None => false,
-                    Some(last) if last.session_id == session_id && host_key.as_ref().is_none_or(|k| k.blob == last.host_key.blob) => true,
-                    Some(_) => return None,
-                };
+                let bound = self.hops.last().is_some_and(|last| {
+                    last.session_id == session_id && host_key.as_ref().is_none_or(|k| k.blob == last.host_key.blob)
+                });
                 Purpose::Login { user, hostbound: host_key.is_some(), bound }
             }
             None => match parse_sshsig(data) {
@@ -703,13 +708,24 @@ pub(crate) mod tests {
             m
         };
         let mut f = AgentFilter::new();
-        for t in [SSH_AGENTC_ADD_SMARTCARD_KEY, SSH_AGENTC_REMOVE_SMARTCARD_KEY, SSH_AGENTC_ADD_ID_CONSTRAINED, SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED, 1, 99, 255] {
-            f.push_host(&[0, 0, 0, 1, t]);
+        let mut msgs: Vec<Vec<u8>> = [SSH_AGENTC_ADD_SMARTCARD_KEY, SSH_AGENTC_REMOVE_SMARTCARD_KEY, SSH_AGENTC_ADD_ID_CONSTRAINED, SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED, 1, 99, 255]
+            .iter()
+            .map(|&t| vec![0, 0, 0, 1, t])
+            .collect();
+        msgs.push(ext("restrict-destination-v00@openssh.com"));
+        msgs.push(ext(EXT_SESSION_BIND)); // too short to parse
+        msgs.push(vec![0, 0, 0, 1, SSH_AGENTC_EXTENSION]);
+        let mut replies = Vec::new();
+        for m in &msgs {
+            f.push_host(m);
+            replies.extend(drain(&mut f));
         }
-        f.push_host(&ext("restrict-destination-v00@openssh.com"));
-        f.push_host(&ext(EXT_SESSION_BIND)); // too short to parse
-        f.push_host(&[0, 0, 0, 1, SSH_AGENTC_EXTENSION]);
-        assert_eq!(drain(&mut f), vec![Action::ToHost(FAILURE.to_vec()); 10]);
+        assert_eq!(replies, vec![Action::ToHost(FAILURE.to_vec()); 10]);
+        // A reply the filter wrote itself holds the host back until it is taken.
+        f.push_host(&[0, 0, 0, 1, 99]);
+        assert_eq!(f.host_room(), 0, "a FAILURE is queued");
+        f.push_host(&[0, 0, 0, 1, 99]);
+        assert_eq!(drain(&mut f), vec![Action::ToHost(FAILURE.to_vec())], "the second push was not taken");
         f.push_host(&ext(EXT_QUERY));
         assert_eq!(drain(&mut f), vec![Action::ToAgent(ext(EXT_QUERY))]);
     }
@@ -739,7 +755,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn session_mismatch_is_refused_and_bindings_count_only_once_accepted() {
+    fn session_mismatch_is_an_unknown_destination_and_bindings_count_only_once_accepted() {
         let login = conversation("login");
         let mut f = AgentFilter::new();
         f.push_host(&login[0].1); // session-bind
@@ -756,14 +772,26 @@ pub(crate) mod tests {
         f.decide(false);
         drain(&mut f);
 
-        // Bound to another session: the sign request is refused without asking.
+        // Bound to another session (a jump host that sends no session-bind): asked, with an
+        // unknown destination, never refused outright.
         let fwd = conversation("login_via_forwarded_hop");
         let mut f = AgentFilter::new();
         f.push_host(&fwd[0].1);
         f.push_agent(&fwd[1].1);
         drain(&mut f);
         f.push_host(&login[4].1);
-        assert_eq!(drain(&mut f), vec![Action::ToHost(FAILURE.to_vec())]);
+        let [Action::Confirm(req)] = &drain(&mut f)[..] else { panic!() };
+        assert!(matches!(req.purpose, Purpose::Login { bound: false, .. }) && req.destination().is_none());
+        assert_eq!(req.via().len(), 1, "the forwarding hop is still shown");
+
+        // A repeated bind is recorded once.
+        let mut f = AgentFilter::new();
+        for _ in 0..2 {
+            f.push_host(&fwd[0].1);
+            f.push_agent(&fwd[1].1);
+            drain(&mut f);
+        }
+        assert_eq!(f.hops.len(), 1);
     }
 
     #[test]

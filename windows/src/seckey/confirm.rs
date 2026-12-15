@@ -223,7 +223,8 @@ impl ConfirmText {
         let comment = req.comment.as_deref().map(|c| format!(" \u{2014} {}", display_safe(c, 64))).unwrap_or_default();
         body.push(format!("Key: {} {}{comment}", display_safe(&req.key.key_type, 64), req.key.fingerprint()));
         for hop in req.via() {
-            body.push(format!("Through a forwarded agent on: {}", name_of(&hop.host_key)));
+            let how = if hop.forwarding { "Through a forwarded agent on" } else { "After a login to" };
+            body.push(format!("{how}: {}", name_of(&hop.host_key)));
         }
         if req.key.is_security_key() {
             body.push("Your security key will also ask for a touch.".into());
@@ -236,7 +237,14 @@ impl ConfirmText {
 /// included) and the bidirectional overrides and isolates that could reorder what is shown become
 /// U+FFFD, and it is cut to `max` characters with an ellipsis.
 pub fn display_safe(s: &str, max: usize) -> String {
-    let unsafe_char = |c: char| c.is_control() || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}');
+    // Controls (Cc), line and paragraph separators (Zl, Zp), bidi marks and other invisible
+    // format characters (Cf): each could fake a line or hide text in the dialog.
+    let unsafe_char = |c: char| {
+        c.is_control()
+            || matches!(c,
+                '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
+    };
     let mut out: String = s.chars().take(max).map(|c| if unsafe_char(c) { '\u{FFFD}' } else { c }).collect();
     if s.chars().nth(max).is_some() {
         out.push('\u{2026}');
@@ -396,5 +404,7 @@ mod tests {
         assert_eq!(display_safe("a\u{202E}gpj.exe\r\n", 20), "a\u{FFFD}gpj.exe\u{FFFD}\u{FFFD}");
         assert_eq!(display_safe("abcdef", 3), "abc\u{2026}");
         assert_eq!(display_safe("ééé", 3), "ééé");
+        assert_eq!(display_safe("x\u{2028}Server: github.com", 40), "x\u{FFFD}Server: github.com", "line separator");
+        assert_eq!(display_safe("root\u{200B}\u{2029}\u{FEFF}\u{2062}\u{E0041}", 20), "root\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}");
     }
 }
