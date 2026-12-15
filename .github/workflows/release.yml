@@ -44,6 +44,22 @@ on:
         description: "Optional decimal fuzz seed for reproduction"
         required: false
         type: string
+      msix_identity_name:
+        description: "Optional MSIX Package/Identity/@Name override (defaults to MSIX_IDENTITY_NAME var or placeholder)"
+        required: false
+        type: string
+      msix_publisher:
+        description: "Optional MSIX Package/Identity/@Publisher override (CN=...; defaults to MSIX_PUBLISHER var or placeholder)"
+        required: false
+        type: string
+      msix_publisher_display_name:
+        description: "Optional MSIX PublisherDisplayName override (defaults to MSIX_PUBLISHER_DISPLAY_NAME var or placeholder)"
+        required: false
+        type: string
+      msix_display_name:
+        description: "Optional MSIX DisplayName override (defaults to MSIX_DISPLAY_NAME var or Glide)"
+        required: false
+        type: string
   pull_request:
     paths:
       - VERSION
@@ -523,6 +539,51 @@ jobs:
     defaults: *windows-defaults
     env: *signing-env
     steps: *windows-steps
+
+  # Unsigned MSIX for Microsoft Store submission (Partner Center re-signs after certification).
+  # Uploaded as a separate workflow artifact, never attached to the GitHub Release (unsigned MSIX
+  # packages cannot be installed by users, and `publish` verifies the exact five GitHub Release files).
+  windows-msix:
+    permissions:
+      contents: read
+    name: Windows MSIX (Microsoft Store, unsigned)
+    needs: [check, windows-build]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      MSIX_IDENTITY_NAME: ${{ inputs.msix_identity_name || vars.MSIX_IDENTITY_NAME }}
+      MSIX_PUBLISHER: ${{ inputs.msix_publisher || vars.MSIX_PUBLISHER }}
+      MSIX_PUBLISHER_DISPLAY_NAME: ${{ inputs.msix_publisher_display_name || vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+      MSIX_DISPLAY_NAME: ${{ inputs.msix_display_name || vars.MSIX_DISPLAY_NAME }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-exes
+          path: out/windows
+      - name: Build, validate and sideload-test MSIX
+        shell: pwsh
+        run: packaging/windows/build-msix.ps1 -OutDir out -ExeDir out/windows -SideloadTest
+      - name: MSIX summary
+        shell: pwsh
+        run: |
+          $f = Get-Item -LiteralPath out/Glide_x64.msix
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash.ToLowerInvariant()
+          $ready = if ($env:MSIX_IDENTITY_NAME -and $env:MSIX_PUBLISHER -and $env:MSIX_PUBLISHER_DISPLAY_NAME) { 'Yes (Partner Center identity variables set)' } else { 'No (placeholder identity — set MSIX_* repository variables before Store submission)' }
+          @(
+            '### Windows MSIX (Microsoft Store)'
+            "- File: ``$($f.Name)`` ($($f.Length) bytes, unsigned)"
+            "- SHA-256: ``$sha``"
+            "- Store-ready: $ready"
+          ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-msix
+          path: out/Glide_x64.msix
+          if-no-files-found: error
+          retention-days: 30
 
   # Tag pushes only: has write/attestation permissions so pull requests and manual dry runs
   # (which run `publish-dry-run` with contents: read only) can never mint attestations or touch

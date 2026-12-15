@@ -145,18 +145,34 @@ pub(super) fn current_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from(EXE_NAME))
 }
 
+/// The package's startup task, read once for a Settings window (None: not packaged).
+pub(super) fn autostart_state() -> Option<crate::packaged::StartupState> {
+    super::packaged::is_packaged().then(super::packaged::startup_task_state)
+}
+
 /// "Open Glide when I sign in" is on (config `open_at_signin`), or the MSI's machine-wide entry
-/// starts Glide for everyone.
-pub(super) fn autostart_on() -> bool {
-    machine_signin() || crate::config::Store::open(crate::config::config_dir()).0.config.open_at_signin == Some(true)
+/// starts Glide for everyone. In the package (`startup`: `autostart_state`), what the user turned
+/// off in Task Manager or an organization set wins.
+pub(super) fn autostart_on(startup: Option<crate::packaged::StartupState>) -> bool {
+    use crate::packaged::StartupState as S;
+    match startup {
+        Some(S::EnabledByPolicy) => true,
+        Some(S::DisabledByUser | S::DisabledByPolicy) => false,
+        _ => machine_signin() || crate::config::Store::open(crate::config::config_dir()).0.config.open_at_signin == Some(true),
+    }
 }
 
-/// The user can turn it on and off: everywhere except with the MSI's machine-wide entry.
-pub(super) fn autostart_user_managed() -> bool {
-    !machine_signin()
+/// The user can turn it on and off: everywhere except with the MSI's machine-wide entry, and in
+/// the package when Windows decides (turned off in Task Manager, or by an organization).
+pub(super) fn autostart_user_managed(startup: Option<crate::packaged::StartupState>) -> bool {
+    !machine_signin() && startup.and_then(crate::packaged::startup_note).is_none()
 }
 
+/// The MSI's machine-wide entry, which starts another install (never the package).
 fn machine_signin() -> bool {
+    if super::packaged::is_packaged() {
+        return false;
+    }
     let name = wide(crate::app_migrate::RUN_VALUE);
     registry_string(HKEY_LOCAL_MACHINE, RUN_KEY, PCWSTR(name.as_ptr())).is_some()
 }

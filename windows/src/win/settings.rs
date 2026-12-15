@@ -43,6 +43,7 @@ const PAGE_SPAN: i32 = 20;
 
 // General
 const IDC_AUTOSTART: i32 = 1600;
+const IDC_AUTOSTART_NOTE: i32 = 1602;
 const IDC_BAR_PINNED: i32 = 1603;
 const IDC_HUD: i32 = 1604;
 // Picture
@@ -96,7 +97,8 @@ const RED: COLORREF = COLORREF(0x0000_20C0);
 pub fn show(hwnd: HWND) {
     init_common_controls();
     let store = super::app::store_snapshot();
-    let initial = Settings::from_config(&store.config, super::setup::autostart_on());
+    let startup = super::setup::autostart_state();
+    let initial = Settings::from_config(&store.config, super::setup::autostart_on(startup));
     let (running, has444) = super::app::settings_running();
     let ctx = Ctx {
         owner: hwnd,
@@ -113,6 +115,7 @@ pub fn show(hwnd: HWND) {
         error: Cell::new(None),
         restart: RefCell::new(Vec::new()),
         icons: RefCell::new(Vec::new()),
+        startup,
     };
     let r = unsafe {
         let Ok(hinst) = GetModuleHandleW(None) else { return };
@@ -186,6 +189,8 @@ struct Ctx {
     /// Saved changes that only a restart picks up.
     restart: RefCell<Vec<&'static str>>,
     icons: RefCell<Vec<HICON>>,
+    /// The Microsoft Store package's startup task as the window opened (None: not packaged).
+    startup: Option<crate::packaged::StartupState>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -373,7 +378,7 @@ unsafe fn sync(h: HWND, ctx: &Ctx) {
     let d = read(h, ctx);
     let v = &d.values;
     // The MSI's Autostart feature manages sign-in start itself; otherwise it's the user's choice.
-    enable(h, IDC_AUTOSTART, super::setup::autostart_user_managed());
+    enable(h, IDC_AUTOSTART, super::setup::autostart_user_managed(ctx.startup));
     set_text(h, IDC_MODE_HELP, &logic::mode_help(v.mode, ctx.has444));
     set_text(h, IDC_RESOLUTION_HELP, logic::stream_resolution_help(v.stream_resolution));
     let saved_displays = ctx.saved.borrow().remembered_displays;
@@ -682,6 +687,10 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             set_text(h, IDC_BROWSE, "&Browse…");
             set_text(h, IDC_OPEN_CONFIG, "&Open config file…");
             set_text(h, IDC_RESET, "&Reset to defaults…");
+            // The package: why "Open Glide when I sign in" is Windows' to change.
+            if let Some(note) = ctx.startup.and_then(crate::packaged::startup_note) {
+                set_text(h, IDC_AUTOSTART_NOTE, note);
+            }
             for (i, p) in Page::ALL.iter().enumerate() {
                 let t = wide(p.title());
                 send(item(h, IDC_PAGES), LB_ADDSTRING, 0, t.as_ptr() as isize);

@@ -202,7 +202,17 @@ impl HostCheck {
     }
 
     pub fn summary(self) -> String {
-        let status = if self.blocks_all {
+        let status = self.summary_status();
+        if self.rules.public {
+            format!("{status} A Public network is active. Repair excludes Public networks.")
+        } else {
+            status.into()
+        }
+    }
+
+    /// `summary` without what it says about Public networks.
+    fn summary_status(self) -> &'static str {
+        if self.blocks_all {
             "Windows Firewall blocks all incoming connections on this network. Turn off “Blocks all incoming connections” in Windows Security → Firewall & network protection."
         } else if self.custom {
             "A custom or managed firewall rule may block Glide Host. Ask your administrator to review it."
@@ -212,11 +222,6 @@ impl HostCheck {
             "No matching Private network rule. Choose Repair to allow this host on Private and Domain networks."
         } else {
             "Found a matching Private network rule. Test the connection from your Mac."
-        };
-        if self.rules.public {
-            format!("{status} A Public network is active. Repair excludes Public networks.")
-        } else {
-            status.into()
         }
     }
 }
@@ -421,6 +426,9 @@ pub struct AppCheck {
     /// `reverse` was checked). Without them only a Windows prompt rule may be letting Glide in,
     /// which Repair replaces with Glide's own.
     pub own: bool,
+    /// Glide runs from the Microsoft Store package: its manifest's rule lets Glide in
+    /// (`apply_packaged_manifest`), and there is no Repair (Windows owns a package's rules).
+    pub packaged: bool,
 }
 
 impl AppCheck {
@@ -429,11 +437,17 @@ impl AppCheck {
     }
 
     pub fn can_repair(self) -> bool {
+        if self.packaged {
+            return false;
+        }
         self.host.can_repair() || self.reverse.is_some_and(HostCheck::can_repair) || ((self.old > 0 || !self.own) && !self.host.blocks_all)
     }
 
     /// `reverse_port`: the viewer's listen port (7420).
     pub fn summary(self, reverse_port: u16) -> String {
+        if self.packaged {
+            return self.packaged_summary(reverse_port);
+        }
         let mut s = self.host.summary().replace("Glide Host", "Glide").replace("this host", "Glide");
         if let Some(r) = self.reverse.filter(|r| !r.rules.ok()) {
             s.push_str(&format!(
@@ -449,6 +463,40 @@ impl AppCheck {
         }
         s
     }
+
+    /// `summary` in the package: what to do in Windows Security, never Repair.
+    fn packaged_summary(self, reverse_port: u16) -> String {
+        let mut s = if self.host.blocks_all {
+            self.host.summary_status().to_string()
+        } else if self.host.rules.block > 0 {
+            "Windows Firewall blocks Glide. Allow Glide in Windows Security → Firewall & network protection (or ask your administrator).".to_string()
+        } else if self.host.rules.allow == 0 {
+            "No matching Private network rule for this custom port. Add an inbound TCP allow rule in Windows Security → Firewall & network protection.".to_string()
+        } else {
+            format!("Windows Firewall is configured by the Microsoft Store package (TCP {} on Private and Domain networks).", crate::packaged::MANIFEST_HOST_PORT)
+        };
+        if self.host.rules.public {
+            s.push_str(" A Public network is active. The Store rule excludes Public networks.");
+        }
+        if self.reverse.is_some_and(|r| !r.rules.ok()) {
+            s.push_str(&format!(" Reverse connect (TCP {reverse_port}) isn't allowed yet: allow it in Windows Security if your Mac connects to this PC."));
+        }
+        s
+    }
+}
+
+/// The check in the Microsoft Store package. The manifest's rule (TCP
+/// [`crate::packaged::MANIFEST_HOST_PORT`], Private and Domain networks) is Glide's own rule
+/// there, whether or not the check could see it, and is added and removed with the package: there
+/// are no old programs' rules to tidy and no Repair. Another port has no rule from the package.
+pub fn apply_packaged_manifest(mut check: AppCheck, host_port: u16) -> AppCheck {
+    check.packaged = true;
+    check.old = 0;
+    check.own = true;
+    if host_port == crate::packaged::MANIFEST_HOST_PORT {
+        check.host.rules.allow = check.host.rules.allow.max(1);
+    }
+    check
 }
 
 /// What the app says about Windows Firewall without being asked (a notification and a line in This
@@ -473,6 +521,13 @@ pub fn app_alert(check: AppCheck, allow: bool, port: u16, reverse: Option<u16>) 
     }
     let fix = if check.host.blocks_all {
         "Windows Firewall blocks all incoming connections on this network: turn that off in Windows Security → Firewall & network protection."
+    } else if check.packaged {
+        // The Store package has no Repair.
+        if check.host.custom || check.reverse.is_some_and(|r| r.custom) {
+            "A custom or managed firewall rule blocks it: ask your administrator."
+        } else {
+            "Allow it in Windows Security → Firewall & network protection."
+        }
     } else if check.can_repair() {
         "Open Glide → This computer and choose Repair."
     } else {
@@ -554,7 +609,7 @@ mod tests {
     fn app_check() {
         let ok = HostCheck { rules: FirewallStatus { allow: 1, block: 0, public: false }, custom: false, blocks_all: false };
         let missing = HostCheck { rules: FirewallStatus { allow: 0, block: 0, public: false }, ..ok };
-        let c = AppCheck { host: ok, reverse: None, old: 0, own: true };
+        let c = AppCheck { host: ok, reverse: None, old: 0, own: true, packaged: false };
         assert!(c.ok() && !c.can_repair());
         assert!(AppCheck { old: 2, ..c }.can_repair());
         assert!(AppCheck { old: 2, ..c }.summary(7420).contains("old Glide Viewer"));
@@ -562,7 +617,7 @@ mod tests {
         assert!(!r.ok() && r.can_repair());
         assert!(r.summary(7420).contains("Reverse connect (TCP 7420)"));
         let blocked = HostCheck { blocks_all: true, ..missing };
-        assert!(!AppCheck { host: blocked, reverse: None, old: 1, own: true }.can_repair());
+        assert!(!AppCheck { host: blocked, reverse: None, old: 1, own: true, packaged: false }.can_repair());
         assert!(!c.summary(7420).contains("Glide Host"));
     }
 
@@ -589,7 +644,7 @@ mod tests {
         assert_eq!(plan.add, vec![(APP_RULE, 7421), (REVERSE_RULE, 7420)]);
         // The check offers Repair and says why, though the Mac can connect.
         let host = host_check(&rules, GLIDE, 7421, false, false);
-        let c = AppCheck { host, reverse: None, old: 0, own: false };
+        let c = AppCheck { host, reverse: None, old: 0, own: false, packaged: false };
         assert!(c.ok() && c.can_repair());
         assert!(c.summary(7420).contains("Glide’s own rule"), "{}", c.summary(7420));
         assert_eq!(app_alert(c, true, 7421, None), None, "reachable: no notification");
@@ -604,7 +659,7 @@ mod tests {
         let plan = app_repair(&rules, GLIDE, 7421, Some(7420), false);
         assert_eq!(plan, AppRepair::default());
         assert_eq!(repair_result(&plan, 0), "Windows Firewall repair: done (nothing to change)");
-        let c = AppCheck { host: host_check(&rules, GLIDE, 7421, false, false), reverse: None, old: 0, own: true };
+        let c = AppCheck { host: host_check(&rules, GLIDE, 7421, false, false), reverse: None, old: 0, own: true, packaged: false };
         assert!(c.ok() && !c.can_repair());
     }
 
@@ -658,7 +713,7 @@ mod tests {
         // Block all incoming: refused, rules still put right.
         let plan = app_repair(&[], GLIDE, 7421, None, true);
         assert!(plan.refused && plan.add == vec![(APP_RULE, 7421)]);
-        let c = AppCheck { host: host_check(&[], GLIDE, 7421, false, true), reverse: None, old: 0, own: false };
+        let c = AppCheck { host: host_check(&[], GLIDE, 7421, false, true), reverse: None, old: 0, own: false, packaged: false };
         assert!(!c.can_repair());
     }
 
@@ -679,27 +734,118 @@ mod tests {
         let prompt_block = HostCheck { rules: FirewallStatus { allow: 1, block: 1, public: false }, ..ok };
         let custom = HostCheck { custom: true, ..prompt_block };
         // An update from 0.7: the old "Glide Host" rule names glide-host.exe, Glide.exe has none.
-        let upgraded = AppCheck { host: missing, reverse: None, old: 1, own: true };
+        let upgraded = AppCheck { host: missing, reverse: None, old: 1, own: true, packaged: false };
         let text = app_alert(upgraded, true, 7421, None).unwrap();
         assert!(text.contains("TCP 7421") && text.contains("This computer") && text.contains("Repair"), "{text}");
         // The switch off: the agent's port doesn't matter.
         assert_eq!(app_alert(upgraded, false, 7421, None), None);
         // Allowed: nothing to say (leftover old rules are This computer's business).
-        assert_eq!(app_alert(AppCheck { host: ok, reverse: None, old: 2, own: true }, true, 7421, None), None);
+        assert_eq!(app_alert(AppCheck { host: ok, reverse: None, old: 2, own: true, packaged: false }, true, 7421, None), None);
         // A Windows prompt block is repaired; a custom one isn't.
-        assert!(app_alert(AppCheck { host: prompt_block, reverse: None, old: 0, own: true }, true, 7421, None).unwrap().contains("Repair"));
-        assert!(app_alert(AppCheck { host: custom, reverse: None, old: 0, own: true }, true, 7421, None).unwrap().contains("administrator"));
+        assert!(app_alert(AppCheck { host: prompt_block, reverse: None, old: 0, own: true, packaged: false }, true, 7421, None).unwrap().contains("Repair"));
+        assert!(app_alert(AppCheck { host: custom, reverse: None, old: 0, own: true, packaged: false }, true, 7421, None).unwrap().contains("administrator"));
         let all = HostCheck { blocks_all: true, ..missing };
-        assert!(app_alert(AppCheck { host: all, reverse: None, old: 0, own: true }, true, 7421, None).unwrap().contains("blocks all incoming"));
+        assert!(app_alert(AppCheck { host: all, reverse: None, old: 0, own: true, packaged: false }, true, 7421, None).unwrap().contains("blocks all incoming"));
         // Reverse connect counts whether the switch is on or not.
-        let rev = AppCheck { host: missing, reverse: Some(missing), old: 0, own: true };
+        let rev = AppCheck { host: missing, reverse: Some(missing), old: 0, own: true, packaged: false };
         let text = app_alert(rev, false, 7421, Some(7420)).unwrap();
         assert!(text.contains("TCP 7420") && !text.contains("7421"), "{text}");
         let text = app_alert(rev, true, 7421, Some(7420)).unwrap();
         assert!(text.contains("TCP 7421 and TCP 7420"), "{text}");
-        assert_eq!(app_alert(AppCheck { host: ok, reverse: Some(ok), old: 0, own: true }, true, 7421, Some(7420)), None);
+        assert_eq!(app_alert(AppCheck { host: ok, reverse: Some(ok), old: 0, own: true, packaged: false }, true, 7421, Some(7420)), None);
         // Short enough for a notification (Windows cuts its text at 255 characters).
-        assert!(app_alert(AppCheck { host: all, reverse: Some(missing), old: 0, own: true }, true, 65535, Some(65534)).unwrap().chars().count() < 256);
+        assert!(app_alert(AppCheck { host: all, reverse: Some(missing), old: 0, own: true, packaged: false }, true, 65535, Some(65534)).unwrap().chars().count() < 256);
+    }
+
+    /// What `win::firewall::app_check` gives in the Microsoft Store package.
+    fn packaged(host: HostCheck, reverse: Option<HostCheck>, port: u16) -> AppCheck {
+        apply_packaged_manifest(AppCheck { host, reverse, old: 2, own: false, packaged: false }, port)
+    }
+
+    #[test]
+    fn packaged_manifest_rule() {
+        let none = HostCheck { rules: FirewallStatus { allow: 0, block: 0, public: false }, custom: false, blocks_all: false };
+        // The manifest's rule counts on its port (the check may not see it), and is Glide's own.
+        let c = packaged(none, None, crate::packaged::MANIFEST_HOST_PORT);
+        assert!(c.packaged && c.own && c.old == 0 && c.ok());
+        assert!(!c.can_repair());
+        assert_eq!(c.summary(7420), "Windows Firewall is configured by the Microsoft Store package (TCP 7421 on Private and Domain networks).");
+        assert_eq!(app_alert(c, true, 7421, None), None);
+        // A rule the check saw is kept as is.
+        let seen = HostCheck { rules: FirewallStatus { allow: 2, ..none.rules }, ..none };
+        assert_eq!(packaged(seen, None, 7421).host.rules.allow, 2);
+        // Unpackaged, the same check is untouched.
+        let plain = AppCheck { host: none, reverse: None, old: 2, own: false, packaged: false };
+        assert!(!plain.ok() && plain.can_repair() && plain.summary(7420).contains("Repair"));
+    }
+
+    #[test]
+    fn packaged_never_offers_repair() {
+        let none = HostCheck { rules: FirewallStatus { allow: 0, block: 0, public: false }, custom: false, blocks_all: false };
+        let ok = HostCheck { rules: FirewallStatus { allow: 1, ..none.rules }, ..none };
+        let prompt_block = HostCheck { rules: FirewallStatus { allow: 1, block: 1, public: false }, ..none };
+        let custom = HostCheck { custom: true, ..prompt_block };
+        let all = HostCheck { blocks_all: true, ..none };
+        let public = HostCheck { rules: FirewallStatus { public: true, ..none.rules }, ..none };
+        let cases = [
+            packaged(none, None, 7500),
+            packaged(none, None, 7421),
+            packaged(prompt_block, None, 7421),
+            packaged(custom, None, 7421),
+            packaged(all, None, 7421),
+            packaged(public, None, 7421),
+            packaged(ok, Some(none), 7421),
+            packaged(all, Some(none), 65535),
+        ];
+        for c in cases {
+            assert!(!c.can_repair(), "{c:?}");
+            let text = c.summary(7420);
+            assert!(!text.contains("Repair"), "{text}");
+            for (allow, port, reverse) in [(true, 65535, Some(65534)), (true, 7421, Some(7420)), (false, 7421, Some(7420)), (true, 7500, None)] {
+                if let Some(alert) = app_alert(c, allow, port, reverse) {
+                    assert!(!alert.contains("Repair"), "{alert}");
+                    assert!(alert.chars().count() < 256, "{alert}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packaged_summaries() {
+        let none = HostCheck { rules: FirewallStatus { allow: 0, block: 0, public: false }, custom: false, blocks_all: false };
+        let ok = HostCheck { rules: FirewallStatus { allow: 1, ..none.rules }, ..none };
+        // A custom port: the manifest's rule doesn't cover it.
+        let c = packaged(none, None, 7500);
+        assert!(!c.ok());
+        assert_eq!(
+            c.summary(7420),
+            "No matching Private network rule for this custom port. Add an inbound TCP allow rule in Windows Security → Firewall & network protection."
+        );
+        assert_eq!(app_alert(c, true, 7500, None).unwrap(), "Windows Firewall doesn't let your Mac reach Glide on TCP 7500. Allow it in Windows Security → Firewall & network protection.");
+        // A block.
+        let blocked = HostCheck { rules: FirewallStatus { allow: 1, block: 1, public: false }, ..none };
+        assert!(packaged(blocked, None, 7421).summary(7420).starts_with("Windows Firewall blocks Glide. Allow Glide in Windows Security"));
+        let custom = HostCheck { custom: true, ..blocked };
+        assert!(app_alert(packaged(custom, None, 7421), true, 7421, None).unwrap().contains("administrator"));
+        // Block all incoming is still reported.
+        let all = packaged(HostCheck { blocks_all: true, ..none }, None, 7421);
+        assert!(all.summary(7420).contains("blocks all incoming"), "{}", all.summary(7420));
+        // (As unpackaged, an alert needs a port without an Allow rule: here, a custom one.)
+        let all_custom = packaged(HostCheck { blocks_all: true, ..none }, None, 7500);
+        assert!(all_custom.summary(7420).contains("blocks all incoming"));
+        assert!(app_alert(all_custom, true, 7500, None).unwrap().contains("blocks all incoming"));
+        // A Public network.
+        let public = packaged(HostCheck { rules: FirewallStatus { public: true, ..none.rules }, ..none }, None, 7421);
+        assert!(public.summary(7420).ends_with(" A Public network is active. The Store rule excludes Public networks."), "{}", public.summary(7420));
+        // Reverse connect (TCP 7420) has no rule from the package.
+        let rev = packaged(ok, Some(none), 7421);
+        assert!(!rev.ok());
+        assert!(rev.summary(7420).ends_with(" Reverse connect (TCP 7420) isn't allowed yet: allow it in Windows Security if your Mac connects to this PC."), "{}", rev.summary(7420));
+        let text = app_alert(rev, true, 7421, Some(7420)).unwrap();
+        assert_eq!(text, "Windows Firewall doesn't let your Mac reach Glide on TCP 7420 (reverse connect). Allow it in Windows Security → Firewall & network protection.");
+        let custom_rev = HostCheck { custom: true, ..blocked };
+        assert!(app_alert(packaged(ok, Some(custom_rev), 7421), false, 7421, Some(7420)).unwrap().contains("administrator"));
+        assert_eq!(app_alert(packaged(ok, Some(ok), 7421), true, 7421, Some(7420)), None);
     }
 
     fn line(rules: &[Rule]) -> String {

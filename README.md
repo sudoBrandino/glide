@@ -90,6 +90,7 @@ See the feature table below and [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability |
 | [`docs/PRIVACY.md`](docs/PRIVACY.md) | Privacy policy: what Glide sends, to whom, and the system changes it makes |
 | [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md) | Code signing policy: how releases are built and signed, and who approves them |
+| [`docs/MICROSOFT_STORE.md`](docs/MICROSOFT_STORE.md) | Microsoft Store (MSIX) packaging, how it differs from the MSI, and the Partner Center submission |
 
 ## Architecture
 
@@ -236,7 +237,9 @@ curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh 
 irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex
 ```
 
-[`docs/INSTALL.md`](docs/INSTALL.md) has the details, and the same steps by hand.
+[`docs/INSTALL.md`](docs/INSTALL.md) has the details, and the same steps by hand. Packaging
+Glide for Windows as an MSIX for the Microsoft Store is documented in
+[`docs/MICROSOFT_STORE.md`](docs/MICROSOFT_STORE.md).
 
 To [control the PC from the Mac](docs/WINDOWS_HOST.md#set-up-both-directions), turn on **Allow
 this computer to be controlled** in Glide’s **This computer** on the PC (off by default) and add

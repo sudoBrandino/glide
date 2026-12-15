@@ -204,18 +204,21 @@ fn old_programs(exe: &Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Glide.exe's read-only check (This computer window): the host agent's `port`, `reverse` (the
-/// viewer's listen port) while reverse connect is on, and the old programs' rules.
+/// viewer's listen port) while reverse connect is on, and the old programs' rules. In the
+/// Microsoft Store package, its manifest's rule counts too (`firewall::apply_packaged_manifest`).
 pub fn app_check(exe: &Path, port: u16, reverse: Option<u16>) -> Result<logic::AppCheck, String> {
     let _com = Com::init();
     let s = snapshot_with(exe, logic::APP_RULE, &old_programs(exe))?;
     let path = exe.to_string_lossy();
-    Ok(logic::AppCheck {
+    let check = logic::AppCheck {
         host: logic::host_check(&s.rules, &path, port, s.public, s.blocks_all),
         reverse: reverse.map(|r| logic::host_check(&s.rules, &path, r, s.public, s.blocks_all)),
         old: logic::old_rules(&s.rules, &path).len(),
         own: logic::has_own_rule(&s.rules, &path, port, logic::APP_RULE)
             && reverse.is_none_or(|r| logic::has_own_rule(&s.rules, &path, r, logic::REVERSE_RULE)),
-    })
+        packaged: false,
+    };
+    Ok(if super::packaged::is_packaged() { logic::apply_packaged_manifest(check, port) } else { check })
 }
 
 /// Glide.exe's elevated repair (`firewall::app_repair`): removes the old programs' rules in its
@@ -402,6 +405,11 @@ pub fn repair_main(args: &[String]) -> i32 {
         "viewer.log"
     };
     crate::viewer_log::start_as(log, &format!("{} {}: Windows Firewall repair (administrator)", me.file_name().unwrap_or_default().to_string_lossy(), env!("CARGO_PKG_VERSION")));
+    // The package's rules are Windows' business (its manifest), and This computer offers no Repair there.
+    if super::packaged::is_packaged() {
+        crate::viewer_log!("firewall repair: not used in the Microsoft Store package");
+        return EXIT_REFUSED;
+    }
     match (port, reverse, program) {
         // A reverse port that isn't one.
         (_, Some(None), _) => EXIT_USAGE,
