@@ -15,6 +15,14 @@
 //! - **Bounded:** a request over `AGENT_REQUEST_MAX` or an answer over `AGENT_ANSWER_MAX`
 //!   closes the channel; at most one request is with the agent or the user at a time (the next
 //!   one waits in the buffer), so the answers keep the requests' order.
+//! - **The Windows OpenSSH agent** (OpenSSH_for_Windows 10.4p1, measured in SECURITY_KEYS.md
+//!   spike S4): it verifies `session-bind@openssh.com` (so a binding it accepted can be trusted
+//!   for the dialog), but answers it with a SUCCESS wrapped in a second length prefix
+//!   (`WRAPPED_SUCCESS`), which is taken as SUCCESS and passed on as a plain one; and on a binding
+//!   it rejects, an extension it doesn't know or `query` it sends no answer and closes the pipe
+//!   connection. The driver reports that with `agent_closed`: the request in flight gets
+//!   `SSH_AGENT_FAILURE`, and the bindings, which belonged to that pipe connection, are forgotten
+//!   before the driver connects a fresh one for the next request.
 //!
 //! What the confirmation shows comes only from the stream, never from the host's `SkOpen` label
 //! (PROTOCOL.md §7.3): the key (type, SHA-256 fingerprint, and the comment from this connection's
@@ -71,6 +79,12 @@ const MAX_IDENTITIES: usize = 256;
 
 /// The `SSH_AGENT_FAILURE` message, framed.
 pub const FAILURE: [u8; 5] = [0, 0, 0, 1, SSH_AGENT_FAILURE];
+/// The `SSH_AGENT_SUCCESS` message, framed.
+pub const SUCCESS: [u8; 5] = [0, 0, 0, 1, SSH_AGENT_SUCCESS];
+/// How the Windows OpenSSH agent (10.4p1) answers an accepted `session-bind@openssh.com`: a frame
+/// of length 5 holding a framed `SSH_AGENT_SUCCESS` (an extra uint32 length in front of it).
+/// Accepted as SUCCESS for a binding or `query`, and passed on to the host as plain `SUCCESS`.
+pub const WRAPPED_SUCCESS: [u8; 9] = [0, 0, 0, 5, 0, 0, 0, 1, SSH_AGENT_SUCCESS];
 
 /// A public key as the agent protocol carries it (the SSH wire blob).
 #[derive(Clone, PartialEq, Eq)]
@@ -275,6 +289,32 @@ impl AgentFilter {
         self.process();
     }
 
+    /// The local agent closed the connection (end of file or a broken pipe), or it can't be
+    /// written any more. The Windows OpenSSH agent does that instead of answering a binding it
+    /// rejects, an unknown extension or `query` (spike S4). A request in flight gets
+    /// `SSH_AGENT_FAILURE`, and a binding it carried is not recorded; the bindings the agent
+    /// accepted before are forgotten too, since they belonged to the closed connection (the next
+    /// one starts unbound, so a login is shown with an unknown destination). The driver connects
+    /// a fresh agent connection for the next request. Ignored once the filter is closed.
+    pub fn agent_closed(&mut self) {
+        match self.state {
+            State::Closed => return,
+            State::Agent(_) => {
+                self.state = State::Idle;
+                self.out.push_back(Action::ToHost(FAILURE.to_vec()));
+            }
+            State::Idle | State::Confirming(_) => {}
+        }
+        self.from_agent.clear();
+        self.hops.clear();
+        self.process();
+    }
+
+    /// A request is with the agent (forwarded, its answer not in yet).
+    pub fn with_agent(&self) -> bool {
+        matches!(self.state, State::Agent(_))
+    }
+
     /// A request is with the user or the agent.
     pub fn busy(&self) -> bool {
         matches!(self.state, State::Confirming(_) | State::Agent(_))
@@ -356,8 +396,11 @@ impl AgentFilter {
         self.out.push_back(Action::ToHost(FAILURE.to_vec()));
     }
 
-    fn on_answer(&mut self, frame: Vec<u8>) {
+    fn on_answer(&mut self, mut frame: Vec<u8>) {
         let State::Agent(expect) = std::mem::replace(&mut self.state, State::Idle) else { unreachable!() };
+        if matches!(expect, Expect::Bind(_)) && frame == WRAPPED_SUCCESS {
+            frame = SUCCESS.to_vec(); // the Windows agent's SUCCESS (spike S4), passed on plain
+        }
         let t = frame[4];
         let ok = match expect {
             Expect::Identities => {
@@ -792,6 +835,85 @@ pub(crate) mod tests {
             drain(&mut f);
         }
         assert_eq!(f.hops.len(), 1);
+    }
+
+    /// Spike S4 (OpenSSH_for_Windows 10.4p1, the owner's PC): the agent wraps its SUCCESS for an
+    /// accepted binding in a second length prefix, and closes the pipe connection instead of
+    /// answering a binding it rejects (or an unknown extension, or `query`).
+    #[test]
+    fn windows_agent_quirks() {
+        let login = conversation("login");
+        let wrapped = [0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x01, 0x06];
+        assert_eq!(WRAPPED_SUCCESS, wrapped);
+        // An accepted binding: the wrapped SUCCESS counts, and the host gets a plain one.
+        let mut f = AgentFilter::new();
+        f.push_host(&login[0].1);
+        assert_eq!(drain(&mut f), vec![Action::ToAgent(login[0].1.clone())]);
+        f.push_agent(&wrapped);
+        assert_eq!(drain(&mut f), vec![Action::ToHost(vec![0x00, 0x00, 0x00, 0x01, 0x06])]);
+        assert_eq!(f.hops.len(), 1, "recorded: the agent verified the binding");
+        f.push_host(&login[2].1);
+        f.push_agent(&login[3].1);
+        drain(&mut f);
+        f.push_host(&login[4].1);
+        let [Action::Confirm(req)] = &drain(&mut f)[..] else { panic!() };
+        assert!(req.destination().is_some(), "the login is shown with its verified server");
+        f.decide(false);
+        drain(&mut f);
+        // Only a binding may be answered so (S4 saw it only there): for `query` it is wrong.
+        let mut q = vec![0, 0, 0, 10, SSH_AGENTC_EXTENSION, 0, 0, 0, 5];
+        q.extend(b"query");
+        f.push_host(&q);
+        assert_eq!(drain(&mut f), vec![Action::ToAgent(q.clone())]);
+        f.push_agent(&wrapped);
+        assert!(matches!(f.poll(), Some(Action::Close { reason: SK_CLOSE_IO, .. })));
+        let mut f = AgentFilter::new();
+        // And for an identity list.
+        f.push_host(&[0, 0, 0, 1, SSH_AGENTC_REQUEST_IDENTITIES]);
+        drain(&mut f);
+        f.push_agent(&wrapped);
+        assert!(matches!(f.poll(), Some(Action::Close { reason: SK_CLOSE_IO, .. })));
+
+        // A rejected binding: no answer, the pipe closes. The host gets FAILURE, no hop is
+        // recorded, and the bindings of the old pipe connection are gone.
+        let fwd = conversation("login_via_forwarded_hop");
+        let mut f = AgentFilter::new();
+        f.push_host(&fwd[0].1);
+        f.push_agent(&wrapped);
+        drain(&mut f);
+        assert_eq!(f.hops.len(), 1);
+        f.push_host(&login[0].1);
+        assert_eq!(drain(&mut f), vec![Action::ToAgent(login[0].1.clone())]);
+        assert!(f.with_agent());
+        f.agent_closed();
+        assert_eq!(drain(&mut f), vec![Action::ToHost(FAILURE.to_vec())]);
+        assert!(f.hops.is_empty() && !f.busy());
+        // The client's next request goes on (to the fresh pipe connection the driver opens).
+        f.push_host(&login[4].1);
+        let [Action::Confirm(req)] = &drain(&mut f)[..] else { panic!() };
+        assert!(req.destination().is_none() && req.hops.is_empty(), "unbound now: unknown destination");
+        f.decide(true);
+        assert_eq!(drain(&mut f), vec![Action::ToAgent(login[4].1.clone())]);
+        // The agent going away during a signature: FAILURE for it too.
+        f.agent_closed();
+        assert_eq!(drain(&mut f), vec![Action::ToHost(FAILURE.to_vec())]);
+        // Closed while idle: nothing to answer.
+        f.agent_closed();
+        assert_eq!(f.poll(), None);
+        // With the client's next request waiting behind the one in flight: that one is answered
+        // FAILURE and the next goes on at once.
+        f.push_host(&[0, 0, 0, 1, SSH_AGENTC_REQUEST_IDENTITIES]);
+        assert_eq!(drain(&mut f), vec![Action::ToAgent(vec![0, 0, 0, 1, SSH_AGENTC_REQUEST_IDENTITIES])]);
+        let both = [[0, 0, 0, 1, SSH_AGENTC_REQUEST_IDENTITIES], [0, 0, 0, 1, SSH_AGENTC_REQUEST_IDENTITIES]].concat();
+        f.push_host(&both[..5]);
+        f.agent_closed();
+        assert_eq!(drain(&mut f), vec![Action::ToHost(FAILURE.to_vec()), Action::ToAgent(both[..5].to_vec())], "the waiting request is forwarded next");
+        // Once closed, nothing more happens.
+        let mut f = AgentFilter::new();
+        f.push_host(&[0, 0, 0, 0]);
+        drain(&mut f);
+        f.agent_closed();
+        assert_eq!(f.poll(), None);
     }
 
     #[test]

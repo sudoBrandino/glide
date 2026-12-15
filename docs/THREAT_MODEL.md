@@ -183,9 +183,11 @@ tags, public keys, last-seen times, IP addresses and countries. Clients also rep
 
 Security-key forwarding lets a client on the host (`ssh`, later a browser) use a key plugged into
 the viewer's PC ([SECURITY_KEYS.md](SECURITY_KEYS.md), wire format in
-[PROTOCOL.md](PROTOCOL.md) §7). The Mac host forwards the PC's SSH agent (experimental); both
-sides' switches are off by default. These are the rules every implementation follows
-(SECURITY_KEYS.md §7 has the full model):
+[PROTOCOL.md](PROTOCOL.md) §7). Both sides implement the ssh-agent kind (experimental,
+SECURITY_KEYS.md §9 phase 5): the Windows viewer lends the PC's SSH agent and the Mac host serves
+it on a local socket. Both sides' switches are off by default, nothing is forwarded unless both
+are on, and neither side offers it in a Glide Cloud session yet. These are the rules every
+implementation follows (SECURITY_KEYS.md §7 has the full model):
 
 - **What changes.** The key never gives up its secrets, but **the host decides what gets
   signed**. A compromised host (malware running as the Mac user, or a replaced host process) could
@@ -225,6 +227,12 @@ sides' switches are off by default. These are the rules every implementation fol
 - **Residual.** The dialog can only show what the request carries: for raw CTAP (design A) the
   relying-party id, while the page's origin can't be verified, and the dialog says so. A user who
   allows a relying party for 5 minutes allows it for whatever the host asks of it in that time.
+  For SSH, the destination is only as good as the PC's agent's check of `session-bind`: the
+  Windows OpenSSH agent verifies the server's signature (SECURITY_KEYS.md spike S4), and a login
+  without a binding is shown as "unknown destination" with no 5-minute option. The viewer talks to
+  whatever serves `\\.\pipe\openssh-ssh-agent`, as `ssh.exe` does, at identification level (the
+  server can't act as the user); a process on the PC that took that name first is a compromised
+  PC, out of scope above.
 
 ## Untrusted input, by side
 
@@ -235,8 +243,9 @@ sides' switches are off by default. These are the rules every implementation fol
 - **Viewer** (from the host): the same record, clipboard and file rules (PNG decoding also skips
   colour-profile and text chunks), plus video bitstreams (passed to the Windows Media Foundation
   decoder), cursor images (at most 256×256, cache bounded), audio (format checked) and display
-  lists (bounded), and security-key channels once a kind ships (16 KiB messages, a 256 KiB window
-  per channel, 8 channels; the stream is filtered before it reaches a key). The video decoder is the largest parsing surface that Glide
+  lists (bounded), and security-key channels (16 KiB messages, a 256 KiB window per channel, 8
+  channels; the stream is filtered before it reaches the agent or a key; ssh-agent requests at
+  most 64 KiB, the agent's answers at most 256 KiB, one request in flight per channel). The video decoder is the largest parsing surface that Glide
   doesn't control. Its exposure is limited to a host the viewer has paired with.
 
 Both sides' decoders are fuzzed in CI: `cargo test` (`windows/src/fuzz_tests.rs`) and

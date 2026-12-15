@@ -259,7 +259,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   "audio_muted": false,     // Ctrl+Alt+Shift+A
   "clipboard": true,        // clipboard sync with the host (false = --no-clipboard)
   "clipboard_sync_secrets": false, // also send clipboard items password managers mark private
-  "security_keys": false,   // let sessions use this PC's security keys (PROTOCOL.md §7; nothing uses it yet)
+  "security_keys": false,   // experimental: let sessions use this PC's SSH agent (PROTOCOL.md §7, SECURITY_KEYS.md)
   "allowed_peers": [],      // listen mode: IPs/CIDRs allowed to connect; [] = pin the first host's IP
   "pinned_hosts": {         // host keys pinned by pairing, per target ("host:port" or "listen:PORT")
     "listen:7420": { "key": "5714…0c36", "name": "Mac mini", "paired": "2026-11-06T13:05:09Z" }
@@ -473,6 +473,26 @@ is created on first run and rewritten when settings change. Most of it is in the
     *Open received files folder* does the same later).
   - Chunks go through `Sender::send_bulk`: they yield to every pending input/control message, so
     keys and mouse never wait behind more than one 256 KiB chunk.
+
+- **Security keys: SSH agent forwarding** (experimental, PROTOCOL.md §7, docs/SECURITY_KEYS.md;
+  off unless config `"security_keys": true`, and the Mac side ships separately). Lets `ssh` and
+  git signing on the Mac use the keys in this PC's SSH agent (the Windows OpenSSH Authentication
+  Agent, `\\.\pipe\openssh-ssh-agent`), including a YubiKey's `-sk` keys:
+  - Off at the start of every session. When the Mac offers it, the Glide menu shows *Use this PC's
+    security keys on <Mac>*; switching it on is for this session only. While on, the connection
+    bar and the title show a key.
+  - Every signature asks first, in a native dialog outside the video: who asks (the Mac as this
+    PC saved it), what is signed (an SSH login and its user, a git or other `SSHSIG` signature),
+    the key, and for a login the server's host key as the agent verified it through
+    `session-bind@openssh.com` (named from `%USERPROFILE%\.ssh\known_hosts`). *Allow once*, *Allow
+    for 5 minutes* (same key, operation and verified server) or *Deny* (the default; Esc, or 60 s
+    without an answer). The Allow buttons only work once the dialog has been in the foreground for
+    a second. A security key still needs its touch. Each allowed signature shows a toast.
+  - Only listing keys and signing reach the agent: adding, removing and locking keys from the Mac
+    are refused. One dialog at a time (a second request meanwhile fails); 10 dialogs a minute or 3
+    denials in a row turn forwarding off for the session.
+  - Test hook (`test-hooks` builds only): `GLIDE_SECKEY_CONFIRM=once|window|deny` answers the
+    dialog.
 
 The GUI command for the real host (run it in the interactive desktop session, e.g. from a shortcut):
 

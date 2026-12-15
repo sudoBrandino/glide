@@ -1118,10 +1118,11 @@ additive and negotiated: the wire version stays 2, and a peer that didn't negoti
 a `0x90–0x9F` message. Everything travels over the existing record layer, only inside an
 authenticated session.
 
-**Status:** specified, with reference vectors checked by all three implementations. The Mac host
-implements kind 1 (ssh-agent): it sends `SkCaps` to a viewer that sets bit 17 when host.json
-`securityKeys.enabled` is on. The Windows viewer's side is being wired up; until a viewer sets bit
-17, nothing in this section happens on the wire.
+**Status:** specified, with reference vectors checked by all three implementations. Both sides
+implement kind 1 (ssh-agent), experimental: the Windows viewer sets caps bit 17 only with config
+`"security_keys": true` (§7.8), and the Mac host sends `SkCaps` only to a viewer that sets bit 17,
+and only while host.json `securityKeys.enabled` is on. Unless both switches are on, nothing past
+the bit happens on the wire. Neither side offers it in a Glide Cloud session yet.
 
 **Model.** Each connection a client makes on the host's side (an `ssh` process connecting to the
 agent socket the host exposes, later a browser extension or a virtual device) becomes a

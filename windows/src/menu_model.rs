@@ -66,10 +66,12 @@ pub enum Cmd {
     NextDisplay,
     /// Display submenu: stream the previous Mac display to the left (= Ctrl+Alt+Shift+←).
     PrevDisplay,
+    /// "Use this PC's security keys on <host>" for this session (PROTOCOL.md §7, ssh-agent).
+    ToggleSecurityKeys,
 }
 
 // New commands go at the end: ids are positions in this list.
-const ALL: [Cmd; 43] = [
+const ALL: [Cmd; 44] = [
     Cmd::ModeFast,
     Cmd::ModeHybrid,
     Cmd::ModeSharp,
@@ -113,6 +115,7 @@ const ALL: [Cmd; 43] = [
     Cmd::Resolution1920,
     Cmd::NextDisplay,
     Cmd::PrevDisplay,
+    Cmd::ToggleSecurityKeys,
 ];
 
 /// Menu ids: 0x2000 + 16·index. Low nibble zero and below 0xF000, so the same ids work as
@@ -266,6 +269,10 @@ pub struct MenuState {
     pub natural_scrolling: bool,
     /// None = the connected host doesn't take relative motion (or not connected); Some(on).
     pub relative_mouse: Option<bool>,
+    /// Security-key forwarding (SECURITY_KEYS.md §7.2 requirement 1): None = the connected host
+    /// doesn't offer it (or this PC doesn't allow it): no item. Some((the host's name as this
+    /// viewer saved it, on for this session)).
+    pub security_keys: Option<(String, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -381,6 +388,12 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         Item::Separator,
         cmd(Cmd::ToggleMute, "M&ute audio\tCtrl+Alt+Shift+A", s.audio_muted == Some(true), s.audio_muted.is_some()),
         cmd(Cmd::ToggleClipboard, "&Clipboard sync", s.clipboard_on, true),
+    ];
+    if let Some((host, on)) = &s.security_keys {
+        let host = crate::seckey::confirm::display_safe(host, 40).replace('&', "&&");
+        v.push(cmd(Cmd::ToggleSecurityKeys, &format!("Use t&his PC's security keys on {host}"), *on, live));
+    }
+    v.extend([
         cmd(Cmd::ToggleHud, "S&tats overlay\tCtrl+Alt+Shift+H", s.hud, true),
         cmd(Cmd::LatencyTest, "&Latency test\tCtrl+Alt+Shift+L", s.latency_test, true),
         cmd(Cmd::ToggleFullscreen, "F&ullscreen\tCtrl+Alt+Shift+F", s.fullscreen, true),
@@ -390,7 +403,7 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         Item::Separator,
         cmd(Cmd::RefreshPicture, "Re&fresh picture\tCtrl+Alt+Shift+R", false, live),
         cmd(Cmd::Reconnect, "&Reconnect\tCtrl+Alt+Shift+D", false, !s.paused),
-    ];
+    ]);
     if s.paused {
         v.push(cmd(Cmd::Connect, "C&onnect", false, true));
     } else {
@@ -499,6 +512,26 @@ mod tests {
         assert_eq!(Cmd::from_id(ID_BASE + 1), None);
         assert_eq!(Cmd::from_id(0xF100), None);
         assert_eq!(Cmd::from_id(0), None);
+    }
+
+    /// SECURITY_KEYS.md §7.2 requirement 1: the switch shows only when the host offers forwarding,
+    /// names the host as this viewer saved it, and is off unless switched on.
+    #[test]
+    fn security_keys_switch() {
+        let mut s = MenuState { host_name: "evil-claims-to-be-github".into(), connected: true, ..Default::default() };
+        assert!(find(&build(&s), Cmd::ToggleSecurityKeys).is_none(), "not offered: no item");
+        s.security_keys = Some(("Studio & Mac".into(), false));
+        let m = build(&s);
+        assert_eq!(state(&m, Cmd::ToggleSecurityKeys), (false, true));
+        let Some(Item::Cmd { label, .. }) = find(&m, Cmd::ToggleSecurityKeys) else { panic!() };
+        assert_eq!(label, "Use t&his PC's security keys on Studio && Mac");
+        s.security_keys = Some(("Studio\u{202E}Mac".into(), true));
+        let m = build(&s);
+        assert_eq!(state(&m, Cmd::ToggleSecurityKeys), (true, true));
+        assert!(to_text(&m).contains("[x] Use this PC's security keys on Studio\u{FFFD}Mac"));
+        s.connected = false;
+        assert_eq!(state(&build(&s), Cmd::ToggleSecurityKeys), (true, false));
+        assert!(find(&system_items(&s), Cmd::ToggleSecurityKeys).is_none(), "the full menu only");
     }
 
     #[test]
