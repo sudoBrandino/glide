@@ -204,6 +204,10 @@ if ($SideloadTest) {
     # certificate goes in LocalMachine\TrustedPeople). The MSIX in $OutDir is not touched.
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if (-not $admin) { throw '-SideloadTest needs an administrator (it trusts a throwaway certificate machine-wide)' }
+    $existing = Get-AppxPackage -Name $IdentityName | Where-Object Publisher -eq $Publisher | Select-Object -First 1
+    if ($existing) {
+        throw "package $IdentityName ($Publisher) is already installed ($($existing.PackageFullName)); uninstall it before running -SideloadTest"
+    }
     $SignTool = Find-SdkTool 'signtool.exe'
     Write-Host "signtool: $SignTool"
     $unsignedHash = Get-Sha256 $Msix
@@ -211,6 +215,7 @@ if ($SideloadTest) {
     New-Item -ItemType Directory -Force -Path $Work | Out-Null
     $cert = $null
     $installed = $null
+    $weInstalled = $false
     try {
         $TestMsix = Join-Path $Work "Glide_$Arch-sideload-test.msix"
         Copy-Item -LiteralPath $Msix -Destination $TestMsix
@@ -229,6 +234,7 @@ if ($SideloadTest) {
 
         Write-Host '==> Add-AppxPackage'
         Add-AppxPackage -Path $TestMsix
+        $weInstalled = $true
         $installed = Get-AppxPackage -Name $IdentityName | Where-Object Publisher -eq $Publisher | Select-Object -First 1
         if (-not $installed) { throw "Get-AppxPackage finds no $IdentityName after Add-AppxPackage" }
         if ($installed.Version -ne $StoreVersion) { throw "installed version $($installed.Version), expected $StoreVersion" }
@@ -273,19 +279,27 @@ if ($SideloadTest) {
         }
         Write-Host 'sideload test passed'
     } finally {
-        if ($installed) {
-            Get-Process -Name Glide -ErrorAction SilentlyContinue |
-                Where-Object { $_.Path -and $_.Path.StartsWith($installed.InstallLocation, [StringComparison]::OrdinalIgnoreCase) } |
-                Stop-Process -Force -ErrorAction SilentlyContinue
-            Remove-AppxPackage -Package $installed.PackageFullName -ErrorAction Continue
-        }
-        if ($cert) {
-            foreach ($store in 'Cert:\CurrentUser\My', 'Cert:\LocalMachine\TrustedPeople') {
-                $path = Join-Path $store $cert.Thumbprint
-                if (Test-Path -LiteralPath $path) { Remove-Item -Force -ErrorAction Continue -LiteralPath $path }
+        if ($weInstalled) {
+            $toRemove = if ($installed) { $installed } else {
+                Get-AppxPackage -Name $IdentityName | Where-Object Publisher -eq $Publisher | Select-Object -First 1
+            }
+            if ($toRemove) {
+                Get-Process -Name Glide -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Path -and $_.Path.StartsWith($toRemove.InstallLocation, [StringComparison]::OrdinalIgnoreCase) } |
+                    Stop-Process -Force -ErrorAction SilentlyContinue
+                Remove-AppxPackage -Package $toRemove.PackageFullName -ErrorAction Continue
             }
         }
+        if ($cert) {
+            $myCert = Join-Path 'Cert:\CurrentUser\My' $cert.Thumbprint
+            if (Test-Path -LiteralPath $myCert) { Remove-Item -Force -DeleteKey -ErrorAction Continue -LiteralPath $myCert }
+            $trustedCert = Join-Path 'Cert:\LocalMachine\TrustedPeople' $cert.Thumbprint
+            if (Test-Path -LiteralPath $trustedCert) { Remove-Item -Force -ErrorAction Continue -LiteralPath $trustedCert }
+        }
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $Work
+    }
+    if (Get-AppxPackage -Name $IdentityName | Where-Object Publisher -eq $Publisher) {
+        throw "sideload test cleanup left $IdentityName ($Publisher) installed"
     }
     if ((Get-Sha256 $Msix) -ne $unsignedHash) { throw "the sideload test changed $Msix" }
     $global:LASTEXITCODE = 0

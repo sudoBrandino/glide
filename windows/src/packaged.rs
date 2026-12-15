@@ -19,6 +19,10 @@ pub const STARTUP_TASK_ID: &str = "GlideSignIn";
 /// The one port the manifest's firewall rule opens (`AppxManifest.xml.in`, `desktop2:FirewallRules`):
 /// the host agent's default, as the MSI's rule.
 pub const MANIFEST_HOST_PORT: u16 = 7421;
+/// Marker file in the package's virtualized `%LOCALAPPDATA%\Glide` folder: present after the
+/// Store install has saved its own initial choices, absent on a fresh install (even if an earlier
+/// unpackaged install left `host.json` or `config.json` in `%APPDATA%\Glide`).
+pub const STORE_INIT_MARKER: &str = "store-initialized";
 
 /// `Windows.ApplicationModel.StartupTaskState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,12 +132,21 @@ pub fn signin_ui(open_at_signin: bool, allow: bool, machine_run: bool, startup: 
     }
 }
 
-/// What the package keeps of what `win::glide_app::find` read: its own settings (host.json's
-/// switch, config.json's "Open Glide when I sign in") and the AllowControl policy. The MSI's
-/// installer markers, its machine-wide Run entry and 0.7's shortcuts and Run values belong to
-/// another install, so a Store install never turns the switch on from them.
-pub fn sanitize_found(f: Found) -> Found {
-    Found { allow_control: f.allow_control, policy: f.policy, open_at_signin: f.open_at_signin, ..Found::default() }
+/// What the package keeps of what `win::glide_app::find` read:
+/// - On a fresh Store install (`initialized == false`), only the `AllowControl` policy is kept:
+///   `host.json` / `config.json` may have come from an uninstalled MSI/zip via AppData read
+///   fallback, so hosting and sign-in start off until the user turns them on here.
+/// - Once this Store install has saved its initial choices (`initialized == true`), its own
+///   `allow_control` and `open_at_signin` are kept.
+///
+/// The MSI's installer markers, machine-wide Run entry and 0.7 shortcuts/Run values are always
+/// ignored.
+pub fn sanitize_found(f: Found, initialized: bool) -> Found {
+    if initialized {
+        Found { allow_control: f.allow_control, policy: f.policy, open_at_signin: f.open_at_signin, ..Found::default() }
+    } else {
+        Found { policy: f.policy, ..Found::default() }
+    }
 }
 
 #[cfg(test)]
@@ -262,27 +275,33 @@ mod tests {
 
     #[test]
     fn a_store_install_starts_with_the_switch_off() {
-        let f = sanitize_found(other_installs());
+        // Fresh Store install ignores both MSI/0.7 markers and leftover unpackaged host.json / config.json.
+        let leftover = Found { allow_control: Some(true), open_at_signin: Some(true), paired_viewers: 3, ..other_installs() };
+        let f = sanitize_found(leftover.clone(), false);
         assert_eq!(f, Found::default());
         let p = app_migrate::plan(&f);
         assert!(!p.allow_control && !p.open_at_signin && !p.signin_entry);
         assert_eq!((p.save_allow_control, p.save_open_at_signin), (Some(false), Some(false)));
         assert!(!p.remove_host_startup_link && !p.remove_host_run_user && !p.remove_viewer_run_user);
+        // Group Policy still applies on first launch.
+        let forced = sanitize_found(Found { policy: Some(true), ..leftover }, false);
+        let p = app_migrate::plan(&forced);
+        assert!(p.allow_control && p.forced && p.save_allow_control == Some(false));
         // Unsanitized, the same machine would have turned it on.
         assert!(app_migrate::plan(&other_installs()).allow_control);
     }
 
     #[test]
     fn a_store_install_keeps_its_own_settings_and_the_policy() {
-        let f = sanitize_found(Found { allow_control: Some(true), open_at_signin: Some(true), paired_viewers: 3, ..other_installs() });
+        let f = sanitize_found(Found { allow_control: Some(true), open_at_signin: Some(true), paired_viewers: 3, ..other_installs() }, true);
         assert_eq!(f, Found { allow_control: Some(true), open_at_signin: Some(true), ..Found::default() });
         let p = app_migrate::plan(&f);
         assert!(p.allow_control && p.open_at_signin && p.signin_entry);
         // The policy still decides.
-        let f = sanitize_found(Found { allow_control: Some(true), policy: Some(false), ..other_installs() });
+        let f = sanitize_found(Found { allow_control: Some(true), policy: Some(false), ..other_installs() }, true);
         let p = app_migrate::plan(&f);
         assert!(!p.allow_control && p.forced);
-        let f = sanitize_found(Found { policy: Some(true), ..other_installs() });
+        let f = sanitize_found(Found { policy: Some(true), ..other_installs() }, true);
         assert!(app_migrate::plan(&f).allow_control);
     }
 }

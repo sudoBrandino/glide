@@ -7,8 +7,8 @@
 //! operation is never joined on the UI thread (an STA), where it could deadlock.
 
 use crate::packaged::{StartupState, STARTUP_TASK_ID};
-use std::sync::{mpsc, OnceLock};
-use std::time::Duration;
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::ApplicationModel::Activation::ActivationKind;
 use windows::ApplicationModel::{AppInstance, StartupTask, StartupTaskState};
@@ -120,21 +120,75 @@ fn apply(wanted: bool) -> windows::core::Result<StartupState> {
     Ok(after)
 }
 
-/// [`apply`] in the background (the app's UI thread can't wait): `on_done` gets the state after.
-/// Nothing happens when not packaged.
+struct StartupSync {
+    desired: Option<(bool, Box<dyn FnOnce(StartupState) + Send>)>,
+    running: bool,
+}
+
+fn startup_sync() -> &'static (Mutex<StartupSync>, Condvar) {
+    static SYNC: OnceLock<(Mutex<StartupSync>, Condvar)> = OnceLock::new();
+    SYNC.get_or_init(|| (Mutex::new(StartupSync { desired: None, running: false }), Condvar::new()))
+}
+
+/// [`apply`] in the background (the app's UI thread can't wait): serialized so rapid toggles
+/// converge to the latest `wanted` value instead of racing out of order. `on_done` gets the state
+/// after each completed update. Nothing happens when not packaged.
 pub fn apply_startup_task_async(wanted: bool, on_done: impl FnOnce(StartupState) + Send + 'static) {
     if !is_packaged() {
         return;
     }
-    let spawned = std::thread::Builder::new().name("glide-startup-task".into()).spawn(move || {
-        let state = in_mta(|| apply(wanted)).unwrap_or_else(|e| {
+    let (lock, cvar) = startup_sync();
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    s.desired = Some((wanted, Box::new(on_done)));
+    if s.running {
+        return;
+    }
+    s.running = true;
+    drop(s);
+    let spawned = std::thread::Builder::new().name("glide-startup-task".into()).spawn(move || loop {
+        let next = {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            match s.desired.take() {
+                Some(item) => item,
+                None => {
+                    s.running = false;
+                    cvar.notify_all();
+                    return;
+                }
+            }
+        };
+        let (w, cb) = next;
+        let state = in_mta(|| apply(w)).unwrap_or_else(|e| {
             crate::viewer_log!("startup task: {e}");
             StartupState::Unknown
         });
-        on_done(state);
+        cb(state);
     });
     if let Err(e) = spawned {
         crate::viewer_log!("startup task: {e}");
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.desired = None;
+        s.running = false;
+        cvar.notify_all();
+    }
+}
+
+/// Waits up to `timeout` for any in-flight startup-task update to finish (used before app exit so
+/// a pending disable isn't cut off).
+pub fn wait_startup_task(timeout: Duration) {
+    if !is_packaged() {
+        return;
+    }
+    let (lock, cvar) = startup_sync();
+    let deadline = Instant::now() + timeout;
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while s.running {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let (guard, _) = cvar.wait_timeout(s, rem).unwrap_or_else(|e| e.into_inner());
+        s = guard;
     }
 }
 

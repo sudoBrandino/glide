@@ -226,6 +226,7 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
     let act = app_args::activation(l, true, plan.open_at_signin);
     if l.background && !act.show_main && !act.this_computer && !migrate::keep_running(plan.allow_control || plan.open_at_signin, false, 0) {
         crate::viewer_log!("started at sign-in with nothing to do: exiting");
+        super::packaged::wait_startup_task(Duration::from_secs(3));
         return ExitCode::SUCCESS;
     }
     if let Err(e) = pipe::serve(on_client) {
@@ -350,6 +351,24 @@ fn msi_installed(exe: &Path) -> bool {
         .is_some_and(|d| exe.parent().is_some_and(|p| crate::setup::same_path(Path::new(&d), p)))
 }
 
+/// Per-package marker under `%LOCALAPPDATA%\Glide` (redirected to the package's `LocalCache`):
+/// present after the Store install has saved its initial choices.
+fn store_init_marker() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()).map(|d| PathBuf::from(d).join("Glide").join(crate::packaged::STORE_INIT_MARKER))
+}
+
+fn store_initialized() -> bool {
+    store_init_marker().is_some_and(|p| p.is_file())
+}
+
+fn mark_store_initialized() -> Result<(), String> {
+    let Some(p) = store_init_marker() else { return Ok(()) };
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("can't create {}: {e}", d.display()))?;
+    }
+    std::fs::write(&p, b"1\n").map_err(|e| format!("can't write {}: {e}", p.display()))
+}
+
 fn find(exe: &Path) -> Found {
     use crate::cloud::managed::registry::RegSource;
     let host = host_json().and_then(|p| crate::host::trust::HostConfig::load(&p).ok()).unwrap_or_default();
@@ -370,9 +389,10 @@ fn find(exe: &Path) -> Found {
         viewer_run_user: viewer_link || run_get(HKEY_CURRENT_USER, migrate::OLD_VIEWER_RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, exe)),
         machine_run: machine_run(),
     };
-    // The package keeps its own settings only: another install's entries are not its own.
+    // The package keeps its own settings only: another install's entries (and leftover AppData on
+    // a fresh Store install) are not its own.
     if super::packaged::is_packaged() {
-        crate::packaged::sanitize_found(found)
+        crate::packaged::sanitize_found(found, store_initialized())
     } else {
         found
     }
@@ -391,12 +411,20 @@ fn migrate_now(exe: &Path, launched_by_task: bool) -> migrate::Plan {
             crate::viewer_log!("migration: {what}: {e}");
         }
     };
+    let mut saved_ok = true;
     if let (Some(on), Some(p)) = (plan.save_allow_control, host_json()) {
         crate::viewer_log!("migration: Allow this computer to be controlled = {on}");
-        log_err("host.json", crate::host::trust::set_allow_control(&p, on));
+        let r = crate::host::trust::set_allow_control(&p, on);
+        saved_ok &= r.is_ok();
+        log_err("host.json", r);
     }
     if let Some(on) = plan.save_open_at_signin {
-        log_err("config.json", config_store().try_update(|c| c.open_at_signin = Some(on)).map_err(|e| e.to_string()));
+        let r = config_store().try_update(|c| c.open_at_signin = Some(on)).map_err(|e| e.to_string());
+        saved_ok &= r.is_ok();
+        log_err("config.json", r);
+    }
+    if super::packaged::is_packaged() && saved_ok && !store_initialized() {
+        log_err("store marker", mark_store_initialized());
     }
     if plan.remove_host_startup_link {
         if let Some(d) = startup_dir() {
@@ -1208,6 +1236,7 @@ fn exit_if_idle() {
 
 fn quit_now() {
     stop_agent(Duration::from_secs(3));
+    super::packaged::wait_startup_task(Duration::from_secs(3));
     unsafe {
         PostQuitMessage(0);
     }

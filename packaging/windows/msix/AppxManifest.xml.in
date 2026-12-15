@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   Glide for Windows from the Microsoft Store: the MSIX package manifest. A template:
-  packaging/windows/build-msix.ps1 fills the @NAME@ placeholders (XML-escaped) and packs
+  packaging/windows/build-msix.ps1 fills the template placeholders (XML-escaped) and packs
   Glide.exe (the one-exe app; never glide-client.exe or glide-host.exe) with Assets\ and
   resources.pri. The Store signs the package; nothing here is signed.
 
-  @IDENTITY_NAME@, @PUBLISHER@ and @PUBLISHER_DISPLAY_NAME@ come from Partner Center
-  (Product identity). @VERSION@ is Major.Minor.Build.0: Glide's X.Y.Z as (X+1).Y.Z.0, since
+  Identity Name, Publisher and PublisherDisplayName come from Partner Center
+  (Product identity). Version is Major.Minor.Build.0: Glide's X.Y.Z as (X+1).Y.Z.0, since
   the Store rejects Major 0 and keeps Revision for itself.
 
   What the package declares, and nothing more:
