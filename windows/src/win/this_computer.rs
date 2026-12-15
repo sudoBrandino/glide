@@ -8,8 +8,10 @@
 //!   and **Pair New Mac…** (the agent's two-minute pairing window, with its countdown).
 //! - **Windows Firewall**: a read-only check of Glide.exe's rules (the agent's port, reverse
 //!   connect's while a saved computer uses it, the old programs' leftovers) and **Repair**: one
-//!   UAC prompt (`Glide.exe --repair-firewall`, see `win::firewall`).
-//! - **Open Glide when I sign in** (config `open_at_signin`).
+//!   UAC prompt (`Glide.exe --repair-firewall`, see `win::firewall`). Not in the Microsoft Store
+//!   package, whose manifest owns Glide's rule (`win::packaged`).
+//! - **Open Glide when I sign in** (config `open_at_signin`; in the package, its startup task,
+//!   which Windows may have turned off or an organization may set: `crate::packaged::signin_ui`).
 //!
 //! One window at a time, on the app's UI thread; it polls the app's state twice a second.
 
@@ -325,6 +327,9 @@ impl Dialog {
         }
         let (port, reverse) = app::firewall_ports();
         let proc = if repair {
+            if super::packaged::is_packaged() {
+                return;
+            }
             if !self.repairable.replace(false) {
                 return;
             }
@@ -465,16 +470,10 @@ impl Dialog {
         enable(h, REFRESH, self.pending.borrow().is_none());
         enable(h, REPAIR, self.repairable.get());
 
-        check(h, SIGNIN, v.open_at_signin || v.machine_run);
-        enable(h, SIGNIN, !v.machine_run);
-        let note = if v.machine_run {
-            "Your installer starts Glide for everyone at sign-in."
-        } else if v.allow {
-            "While this computer can be controlled, Glide always starts at sign-in, in the notification area."
-        } else {
-            ""
-        };
-        set_text(h, SIGNIN_NOTE, note);
+        let ui = crate::packaged::signin_ui(v.open_at_signin, v.allow, v.machine_run, v.startup_state);
+        check(h, SIGNIN, ui.checked);
+        enable(h, SIGNIN, ui.enabled);
+        set_text(h, SIGNIN_NOTE, &ui.note);
     }
 
     unsafe fn remove(&self, h: HWND) {
@@ -520,6 +519,9 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // Texts with characters this ASCII-only .rc can't hold.
             set_text(h, REMOVE, "&Remove…");
             set_text(h, REPAIR, "R&epair firewall…");
+            if super::packaged::is_packaged() {
+                let _ = ShowWindow(item(h, REPAIR), SW_HIDE);
+            }
             setup_paired(h);
             d.scan(h, false);
             SetTimer(Some(h), TIMER, 500, None);
@@ -588,7 +590,7 @@ mod tests {
     use crate::ipc::AgentStatus;
 
     fn view(status: AgentStatus) -> app::View {
-        app::View { allow: true, forced: false, open_at_signin: false, machine_run: false, status: Some(status), agent_note: None, firewall: None }
+        app::View { allow: true, forced: false, open_at_signin: false, machine_run: false, status: Some(status), agent_note: None, firewall: None, startup_state: None }
     }
 
     fn listening() -> AgentStatus {

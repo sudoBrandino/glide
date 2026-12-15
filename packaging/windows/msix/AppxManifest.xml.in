@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Glide for Windows from the Microsoft Store: the MSIX package manifest. A template:
+  packaging/windows/build-msix.ps1 fills the template placeholders (XML-escaped) and packs
+  Glide.exe (the one-exe app; never glide-client.exe or glide-host.exe) with Assets\ and
+  resources.pri. The Store signs the package; nothing here is signed.
+
+  Identity Name, Publisher and PublisherDisplayName come from Partner Center
+  (Product identity). Version is Major.Minor.Build.0: Glide's X.Y.Z as (X+1).Y.Z.0, since
+  the Store rejects Major 0 and keeps Revision for itself.
+
+  What the package declares, and nothing more:
+  - the startup task GlideSignIn (off until Glide turns it on; the user can turn it off in
+    Task Manager), which starts Glide in the background (uap10:Parameters), like the
+    MSI's HKCU Run entry;
+  - the firewall rule the MSI adds by default: TCP 7421 in, Private and Domain networks
+    (7420 for reverse connect stays opt-in, as in the MSI);
+  - runFullTrust (a desktop app), with network client/server capabilities.
+  No services, no elevation, no unvirtualized resources.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
+  IgnorableNamespaces="uap uap10 rescap desktop desktop2">
+
+  <Identity
+    Name="@IDENTITY_NAME@"
+    Publisher="@PUBLISHER@"
+    Version="@VERSION@"
+    ProcessorArchitecture="@ARCH@" />
+
+  <Properties>
+    <DisplayName>@DISPLAY_NAME@</DisplayName>
+    <PublisherDisplayName>@PUBLISHER_DISPLAY_NAME@</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-US" />
+  </Resources>
+
+  <Applications>
+    <Application Id="Glide" Executable="Glide.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="@DISPLAY_NAME@"
+        Description="Connect to your computers, and let a Mac control this PC"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile
+          Wide310x150Logo="Assets\Wide310x150Logo.png"
+          Square71x71Logo="Assets\Square71x71Logo.png"
+          Square310x310Logo="Assets\Square310x310Logo.png"
+          ShortName="Glide" />
+      </uap:VisualElements>
+      <Extensions>
+        <!-- TaskId is windows/src/packaged.rs STARTUP_TASK_ID. -->
+        <desktop:Extension
+          Category="windows.startupTask"
+          Executable="Glide.exe"
+          EntryPoint="Windows.FullTrustApplication"
+          uap10:Parameters="--background">
+          <desktop:StartupTask TaskId="GlideSignIn" Enabled="false" DisplayName="Glide" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <!-- Standard capabilities before restricted ones (the schema's order). -->
+    <Capability Name="internetClient" />
+    <Capability Name="privateNetworkClientServer" />
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+
+  <Extensions>
+    <!-- The port is windows/src/packaged.rs MANIFEST_HOST_PORT. -->
+    <desktop2:Extension Category="windows.firewallRules">
+      <desktop2:FirewallRules Executable="Glide.exe">
+        <desktop2:Rule Direction="in" IPProtocol="TCP" LocalPortMin="7421" LocalPortMax="7421" Profile="domainAndPrivate" />
+      </desktop2:FirewallRules>
+    </desktop2:Extension>
+  </Extensions>
+</Package>

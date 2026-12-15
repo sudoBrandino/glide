@@ -97,6 +97,12 @@ features = [
     "Win32_Security_Authorization",
     # Reverse connect: the app hands a Mac's accepted socket to the session it starts (win::reverse).
     "Win32_Networking_WinSock",
+    # The Microsoft Store package (win::packaged): GetCurrentPackageFullName, and its startup task
+    # (StartupTask) and activation (AppInstance::GetActivatedEventArgs) through WinRT.
+    "Win32_Storage_Packaging_Appx",
+    "ApplicationModel",
+    "ApplicationModel_Activation",
+    "Foundation",
 ]
 
 [features]

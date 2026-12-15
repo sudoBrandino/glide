@@ -4,7 +4,7 @@
 //! forwarders (`forwarder`).
 //!
 //! Platform-independent modules (`protocol`, `crypto`, `net`, `hid`, `annexb`, `bench`,
-//! `latency`, `blockcode`, `ipc`, `app_args`, `app_migrate`, `supervisor`)
+//! `latency`, `blockcode`, `ipc`, `app_args`, `app_migrate`, `packaged`, `supervisor`)
 //! build and test on any OS; the Windows-only decoder/renderer/UI live in `win`.
 
 pub mod annexb;
@@ -37,6 +37,7 @@ pub mod latency;
 pub mod menu_model;
 pub mod net;
 pub mod noise;
+pub mod packaged;
 pub mod peers;
 pub mod protocol;
 pub mod reverse;

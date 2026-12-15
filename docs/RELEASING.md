@@ -15,6 +15,7 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | `windows-build` | Ubuntu | `Glide.exe`, `glide-client.exe`, `glide-host.exe` (cargo test, MinGW cross-build) |
 | `mac` | macOS, `release` environment | `Glide-X.Y.Z-macos-arm64.{zip,dmg,pkg}` (one app, `Glide.app`; up to 0.7 these were `Glide-Host-*` and `Glide-Viewer-*`): the app signed with the Developer ID Application certificate (hardened runtime, secure timestamp), the pkg signed with the Developer ID Installer certificate, app, DMG and pkg notarized and stapled |
 | `windows` | Windows, `release` environment | the three exes signed (SignPath or Azure Artifact Signing), `Glide-X.Y.Z-windows-x64.zip`, `Glide-X.Y.Z-windows-x64.msi` (signed) |
+| `windows-msix` | Windows | `Glide_x64.msix` for the Microsoft Store, unsigned, as the separate workflow artifact `release-windows-msix`; not part of the GitHub Release ([Microsoft Store](#microsoft-store-msix)) |
 | `publish` | Ubuntu | downloads `release-mac` and `release-windows` by name and checks that they hold exactly the five packages of this version (`tools/release.sh verify`, nothing missing or extra), then `SHA256SUMS`, the Homebrew cask, release notes, the same check of the final set (`verify-final`), build provenance attestation, a **draft** GitHub Release |
 
 **Each tag release waits for the maintainer's approval.** `mac` and `windows` run in the protected
@@ -83,6 +84,16 @@ The `UpgradeCode` in `Glide.wxs` must never change: it is how every Glide MSI fi
 an earlier one (`MajorUpgrade`), and how admins' detection rules recognize it. MSI versions are
 numeric, so a pre-release suffix (`0.5.0-rc.1`) is dropped from the MSI's ProductVersion; the file
 name keeps it.
+
+## Microsoft Store (MSIX)
+
+`packaging/windows/build-msix.ps1` packs `Glide.exe` into `Glide_x64.msix` for the Microsoft
+Store. The `windows-msix` job uploads it as the workflow artifact `release-windows-msix`, not to
+the GitHub Release: it is unsigned, so users couldn't install it, and Partner Center signs it
+after certification. The package identity comes from the `MSIX_*` repository variables, and its
+version is `VERSION` with the major number plus one (`0.8.5` → `1.8.5.0`), because the Store
+rejects a major version of `0`. [MICROSOFT_STORE.md](MICROSOFT_STORE.md) covers the variables,
+local builds, how the packaged app differs from the MSI, and the Partner Center submission.
 
 ## Secrets
 

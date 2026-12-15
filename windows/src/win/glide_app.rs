@@ -18,6 +18,9 @@
 //!   automatically when this computer calls" opens without asking.
 //! - **Migration** from 0.7 (`crate::app_migrate`, every start, idempotent): the switch's first
 //!   value, the old sign-in entries and Start menu shortcuts, the HKCU Run "Glide" entry.
+//! - **The Microsoft Store package** (`win::packaged`, `crate::packaged`): no migration, Start
+//!   menu shortcut or Run entry (Windows owns those there); sign-in start is the package's startup
+//!   task, and a start from it is a sign-in start (`--background`).
 //!
 //! The app keeps running in the notification area while the switch is on (or "Open Glide when I
 //! sign in" is), or a session runs; otherwise it exits when its last window closes. Logs go to
@@ -26,6 +29,7 @@
 use crate::app_args::{self, Activation, AppLaunch};
 use crate::app_migrate::{self as migrate, Found};
 use crate::ipc::{self, AgentStatus, Msg, Role};
+use crate::packaged::{StartupAction, StartupState};
 use crate::supervisor::{self, Backoff, Exit, Permanent, Want};
 use crate::viewer_log;
 use std::collections::HashMap;
@@ -101,6 +105,8 @@ struct State {
     open_at_signin: bool,
     /// The MSI's machine-wide sign-in entry exists (HKLM Run "Glide").
     machine_run: bool,
+    /// The package's startup task (None: not packaged; the HKCU Run entry then).
+    startup_state: Option<StartupState>,
     /// The connected agent (ours, or one from before the app restarted).
     agent_conn: Option<Arc<Conn>>,
     status: Option<(AgentStatus, Instant)>,
@@ -175,9 +181,14 @@ fn config_store() -> crate::config::Store {
 // Entry
 
 /// `Glide.exe` [--background] [--this-computer] [--pair].
-pub fn main(l: AppLaunch) -> ExitCode {
+pub fn main(mut l: AppLaunch) -> ExitCode {
     viewer_log::start_as("app.log", &crate::version::banner());
     super::set_dpi_awareness();
+    // The package's startup task starts Glide without `--background`: it is a sign-in start.
+    let launched_by_task = super::packaged::launched_by_startup_task();
+    if launched_by_task {
+        l.background = true;
+    }
     let sid = match pipe::current_user_sid() {
         Ok(s) => s,
         Err(e) => {
@@ -196,11 +207,15 @@ pub fn main(l: AppLaunch) -> ExitCode {
         return hand_over(l);
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Glide.exe"));
-    crate::viewer_log!("Glide app {} ({})", crate::version::display(), exe.display());
+    if super::packaged::is_packaged() {
+        crate::viewer_log!("Glide app {} ({}, packaged{})", crate::version::display(), exe.display(), if launched_by_task { ", started by its startup task" } else { "" });
+    } else {
+        crate::viewer_log!("Glide app {} ({})", crate::version::display(), exe.display());
+    }
     let org = apply_policy();
     let _ = APP.set(App { exe: exe.clone(), org, state: Mutex::new(State::default()), hwnd: AtomicIsize::new(0) });
 
-    let plan = migrate_now(&exe);
+    let plan = migrate_now(&exe, launched_by_task);
     {
         let mut st = state();
         st.allow = plan.allow_control;
@@ -211,6 +226,7 @@ pub fn main(l: AppLaunch) -> ExitCode {
     let act = app_args::activation(l, true, plan.open_at_signin);
     if l.background && !act.show_main && !act.this_computer && !migrate::keep_running(plan.allow_control || plan.open_at_signin, false, 0) {
         crate::viewer_log!("started at sign-in with nothing to do: exiting");
+        super::packaged::wait_startup_task(Duration::from_secs(3));
         return ExitCode::SUCCESS;
     }
     if let Err(e) = pipe::serve(on_client) {
@@ -285,7 +301,13 @@ fn run_get(root: HKEY, name: &str) -> Option<String> {
     registry_string(root, RUN_KEY, PCWSTR(n.as_ptr()))
 }
 
+/// The package has no Run entries of its own (its startup task starts it).
+const NO_RUN_IN_PACKAGE: &str = "Run registry entries are not used in the Microsoft Store package.";
+
 fn run_delete(name: &str) -> Result<(), String> {
+    if super::packaged::is_packaged() {
+        return Err(NO_RUN_IN_PACKAGE.into());
+    }
     let n = wide(name);
     match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(n.as_ptr())) } {
         ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
@@ -294,6 +316,9 @@ fn run_delete(name: &str) -> Result<(), String> {
 }
 
 fn run_set(name: &str, value: &str) -> Result<(), String> {
+    if super::packaged::is_packaged() {
+        return Err(NO_RUN_IN_PACKAGE.into());
+    }
     let (n, v) = (wide(name), wide(value));
     let bytes = (v.len() * 2) as u32;
     match unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(n.as_ptr()), REG_SZ.0, Some(v.as_ptr().cast()), bytes) } {
@@ -302,8 +327,9 @@ fn run_set(name: &str, value: &str) -> Result<(), String> {
     }
 }
 
+/// The MSI's machine-wide entry, which starts another install (never the package).
 fn machine_run() -> bool {
-    run_get(HKEY_LOCAL_MACHINE, migrate::RUN_VALUE).is_some()
+    !super::packaged::is_packaged() && run_get(HKEY_LOCAL_MACHINE, migrate::RUN_VALUE).is_some()
 }
 
 fn startup_dir() -> Option<PathBuf> {
@@ -325,13 +351,31 @@ fn msi_installed(exe: &Path) -> bool {
         .is_some_and(|d| exe.parent().is_some_and(|p| crate::setup::same_path(Path::new(&d), p)))
 }
 
+/// Per-package marker under `%LOCALAPPDATA%\Glide` (redirected to the package's `LocalCache`):
+/// present after the Store install has saved its initial choices.
+fn store_init_marker() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()).map(|d| PathBuf::from(d).join("Glide").join(crate::packaged::STORE_INIT_MARKER))
+}
+
+fn store_initialized() -> bool {
+    store_init_marker().is_some_and(|p| p.is_file())
+}
+
+fn mark_store_initialized() -> Result<(), String> {
+    let Some(p) = store_init_marker() else { return Ok(()) };
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("can't create {}: {e}", d.display()))?;
+    }
+    std::fs::write(&p, b"1\n").map_err(|e| format!("can't write {}: {e}", p.display()))
+}
+
 fn find(exe: &Path) -> Found {
     use crate::cloud::managed::registry::RegSource;
     let host = host_json().and_then(|p| crate::host::trust::HostConfig::load(&p).ok()).unwrap_or_default();
     let cfg = config_store().config;
     let startup = startup_dir();
     let viewer_link = startup.as_ref().map(|d| d.join(crate::setup::SHORTCUT_NAME)).is_some_and(|l| link_is_ours(&l, exe));
-    Found {
+    let found = Found {
         allow_control: host.allow_control,
         policy: migrate::allow_control_policy(&[&RegSource::machine(), &RegSource::user()]),
         host_startup_link: startup.as_ref().map(|d| d.join(migrate::OLD_HOST_STARTUP_LINK)).is_some_and(|l| link_is_ours(&l, exe)),
@@ -344,14 +388,21 @@ fn find(exe: &Path) -> Found {
         msi_autostart: registry_dword(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Glide\Installer"), w!("Autostart")) == Some(1),
         viewer_run_user: viewer_link || run_get(HKEY_CURRENT_USER, migrate::OLD_VIEWER_RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, exe)),
         machine_run: machine_run(),
+    };
+    // The package keeps its own settings only: another install's entries (and leftover AppData on
+    // a fresh Store install) are not its own.
+    if super::packaged::is_packaged() {
+        crate::packaged::sanitize_found(found, store_initialized())
+    } else {
+        found
     }
 }
 
 /// Every start: decide (first run) and tidy up 0.7's entries. Failures are logged; nothing here
-/// stops Glide from starting.
-fn migrate_now(exe: &Path) -> migrate::Plan {
+/// stops Glide from starting. `launched_by_task`: the package's startup task started Glide.
+fn migrate_now(exe: &Path, launched_by_task: bool) -> migrate::Plan {
     let found = find(exe);
-    let plan = migrate::plan(&found);
+    let mut plan = migrate::plan(&found);
     if found != Found::default() {
         crate::viewer_log!("migration: found {found:?}");
     }
@@ -360,12 +411,20 @@ fn migrate_now(exe: &Path) -> migrate::Plan {
             crate::viewer_log!("migration: {what}: {e}");
         }
     };
+    let mut saved_ok = true;
     if let (Some(on), Some(p)) = (plan.save_allow_control, host_json()) {
         crate::viewer_log!("migration: Allow this computer to be controlled = {on}");
-        log_err("host.json", crate::host::trust::set_allow_control(&p, on));
+        let r = crate::host::trust::set_allow_control(&p, on);
+        saved_ok &= r.is_ok();
+        log_err("host.json", r);
     }
     if let Some(on) = plan.save_open_at_signin {
-        log_err("config.json", config_store().try_update(|c| c.open_at_signin = Some(on)).map_err(|e| e.to_string()));
+        let r = config_store().try_update(|c| c.open_at_signin = Some(on)).map_err(|e| e.to_string());
+        saved_ok &= r.is_ok();
+        log_err("config.json", r);
+    }
+    if super::packaged::is_packaged() && saved_ok && !store_initialized() {
+        log_err("store marker", mark_store_initialized());
     }
     if plan.remove_host_startup_link {
         if let Some(d) = startup_dir() {
@@ -383,14 +442,48 @@ fn migrate_now(exe: &Path) -> migrate::Plan {
             log_err("Startup shortcut", remove_shortcut(&l));
         }
     }
-    log_err("sign-in entry", sync_signin_with(exe, plan.signin_entry));
+    if super::packaged::is_packaged() {
+        startup_task_now(&mut plan, launched_by_task);
+    } else {
+        log_err("sign-in entry", sync_signin_with(exe, plan.signin_entry));
+    }
     start_menu(exe);
     plan
+}
+
+/// The package's sign-in start at app start: the startup task follows the plan, unless the user
+/// turned the task on in Task Manager and signed in, which turns "Open Glide when I sign in" on.
+fn startup_task_now(plan: &mut migrate::Plan, launched_by_task: bool) {
+    let task_state = super::packaged::startup_task_state();
+    crate::viewer_log!("startup task state: {task_state:?}");
+    state().startup_state = Some(task_state);
+    match crate::packaged::startup_action(plan.signin_entry, task_state, launched_by_task) {
+        StartupAction::AdoptOpenAtSignin => {
+            crate::viewer_log!("started by the startup task, turned on in Windows: Open Glide when I sign in = on");
+            if let Err(e) = config_store().try_update(|c| c.open_at_signin = Some(true)) {
+                crate::viewer_log!("migration: config.json: {e}");
+            }
+            plan.open_at_signin = true;
+            plan.signin_entry = true;
+        }
+        StartupAction::Enable | StartupAction::Disable => super::packaged::apply_startup_task_async(plan.signin_entry, startup_task_applied),
+        StartupAction::None => {}
+    }
+}
+
+/// The startup task's state after a change (any thread).
+fn startup_task_applied(s: StartupState) {
+    state().startup_state = Some(s);
+    post(WM_REFRESH);
 }
 
 /// One "Glide" shortcut in the Start menu (unless the MSI made its own); the 0.7 ones go when
 /// they start this install's exes.
 fn start_menu(exe: &Path) {
+    // The package's Start menu entry is Windows' (its manifest).
+    if super::packaged::is_packaged() {
+        return;
+    }
     let Some(dir) = programs_dir() else { return };
     for old in migrate::OLD_START_MENU_LINKS {
         let l = dir.join(old);
@@ -427,12 +520,17 @@ fn sync_signin_with(exe: &Path, wanted: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The HKCU Run "Glide" entry follows the switch and "Open Glide when I sign in".
+/// The HKCU Run "Glide" entry (in the package, its startup task) follows the switch and "Open
+/// Glide when I sign in".
 fn sync_signin() {
     let wanted = {
         let st = state();
         migrate::signin_wanted(st.allow, st.open_at_signin, st.machine_run)
     };
+    if super::packaged::is_packaged() {
+        super::packaged::apply_startup_task_async(wanted, startup_task_applied);
+        return;
+    }
     if let Err(e) = sync_signin_with(&app().exe, wanted) {
         crate::viewer_log!("sign-in entry: {e}");
     }
@@ -447,6 +545,8 @@ pub struct View {
     pub forced: bool,
     pub open_at_signin: bool,
     pub machine_run: bool,
+    /// The package's startup task (None: not packaged).
+    pub startup_state: Option<StartupState>,
     /// The agent's last status, with `pairing_left` counted down to now.
     pub status: Option<AgentStatus>,
     /// Why the agent isn't running ("Starting…", the back-off).
@@ -480,6 +580,7 @@ pub fn view() -> View {
         forced: st.forced,
         open_at_signin: st.open_at_signin,
         machine_run: st.machine_run,
+        startup_state: st.startup_state,
         status,
         agent_note,
         firewall: st.firewall.clone(),
@@ -536,6 +637,18 @@ pub fn save_open_at_signin(on: bool) -> Result<(), String> {
         }
         None => allow_control_now(),
     };
+    if super::packaged::is_packaged() {
+        let wanted = migrate::signin_wanted(allow, on, false);
+        // The app's UI thread can't wait for Windows; a session's Settings can (briefly). Turned
+        // off in Task Manager, or set by an organization: saved all the same, Windows decides.
+        return match APP.get() {
+            Some(_) => {
+                super::packaged::apply_startup_task_async(wanted, startup_task_applied);
+                Ok(())
+            }
+            None => super::packaged::apply_startup_task_sync(wanted).map(|_| ()),
+        };
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     sync_signin_with(&exe, migrate::signin_wanted(allow, on, machine_run()))
 }
@@ -548,10 +661,14 @@ fn allow_control_now() -> bool {
         .unwrap_or(false)
 }
 
-/// Picks up "Open Glide when I sign in" changed in a session window, and an AllowControl policy
-/// set or removed while Glide runs.
+/// Picks up "Open Glide when I sign in" changed in a session window, an AllowControl policy set
+/// or removed while Glide runs, and (in the package) the startup task turned on or off in Task
+/// Manager.
 fn reload_settings() {
     use crate::cloud::managed::registry::RegSource;
+    if super::packaged::is_packaged() {
+        refresh_startup_state();
+    }
     let on = config_store().config.open_at_signin.unwrap_or(false);
     let policy = migrate::allow_control_policy(&[&RegSource::machine(), &RegSource::user()]);
     let changed = {
@@ -582,6 +699,31 @@ fn reload_settings() {
         if on {
             check_firewall();
         }
+    }
+}
+
+/// Reads the startup task's state in the background (one read at a time: the UI thread never
+/// waits for Windows) and refreshes This computer when it changed.
+fn refresh_startup_state() {
+    static READING: AtomicBool = AtomicBool::new(false);
+    if READING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("glide-startup-state".into()).spawn(|| {
+        let now = super::packaged::startup_task_state();
+        READING.store(false, Ordering::SeqCst);
+        // Windows didn't say: keep what is known.
+        if now == StartupState::Unknown {
+            return;
+        }
+        let changed = state().startup_state.replace(now) != Some(now);
+        if changed {
+            crate::viewer_log!("startup task state: {now:?}");
+            post(WM_REFRESH);
+        }
+    });
+    if spawned.is_err() {
+        READING.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1094,6 +1236,7 @@ fn exit_if_idle() {
 
 fn quit_now() {
     stop_agent(Duration::from_secs(3));
+    super::packaged::wait_startup_task(Duration::from_secs(3));
     unsafe {
         PostQuitMessage(0);
     }
