@@ -488,13 +488,13 @@ Experimental, off by default on both sides. On the Mac:
    ```
    # ~/.ssh/config, at the top (ssh takes the first IdentityAgent it finds): the PC's agent while
    # a Glide session forwards it, your usual agent (a later `Host *` block) otherwise.
-   Match exec "/usr/bin/nc -zU '%d/Library/Application Support/Glide/agent/agent.sock' 2>/dev/null"
+   Match exec "test -S '%d/Library/Application Support/Glide/agent/agent.sock' && kill -0 $(cat '%d/Library/Application Support/Glide/agent/agent.pid' 2>/dev/null) 2>/dev/null"
        IdentityAgent "~/Library/Application Support/Glide/agent/agent.sock"
    ```
 
-   The `Match exec` test connects to the socket (and hangs up at once), so it holds only while a
-   Glide session serves it: a socket a crashed Glide left behind doesn't count, and Glide removes
-   such a leftover when it starts. For a path with a quote, a backslash or a line break, ssh_config
+   The `Match exec` test holds only while the socket exists and the Glide that wrote `agent.pid`
+   next to it is still running (it doesn't connect, so no channel opens for every `ssh`): a socket
+   a crashed Glide left behind doesn't count, and Glide removes such a leftover when it starts. For a path with a quote, a backslash or a line break, ssh_config
    can't quote it, and the setup lines give only the `export` line.
 
    To use it for some hosts only, put `Host github.com` (or a `Match host …`) in front of the

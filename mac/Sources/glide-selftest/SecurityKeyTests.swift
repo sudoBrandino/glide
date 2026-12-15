@@ -382,10 +382,10 @@ private func agentSocketTests() throws {
           && SSHAgentSetup.exportLine(path: #"/tmp/a"b$c/agent.sock"#, home: home) == #"export SSH_AUTH_SOCK="/tmp/a\"b\$c/agent.sock""#,
           "agent setup: SSH_AUTH_SOCK line, shell-quoted")
     check(SSHAgentSetup.sshConfig(path: p, home: home)
-          == "Match exec \"/usr/bin/nc -zU '%d/Library/Application Support/Glide/agent/agent.sock' 2>/dev/null\"\n    IdentityAgent \"~/Library/Application Support/Glide/agent/agent.sock\"",
+          == "Match exec \"test -S '%d/Library/Application Support/Glide/agent/agent.sock' && kill -0 $(cat '%d/Library/Application Support/Glide/agent/agent.pid' 2>/dev/null) 2>/dev/null\"\n    IdentityAgent \"~/Library/Application Support/Glide/agent/agent.sock\"",
           "agent setup: ssh_config lines (Match exec while the socket is live)")
     check(SSHAgentSetup.sshConfig(path: "/Users/me/100%/agent.sock", home: home)
-          == "Match exec \"/usr/bin/nc -zU '%d/100%%/agent.sock' 2>/dev/null\"\n    IdentityAgent \"~/100%%/agent.sock\"",
+          == "Match exec \"test -S '%d/100%%/agent.sock' && kill -0 $(cat '%d/100%%/agent.pid' 2>/dev/null) 2>/dev/null\"\n    IdentityAgent \"~/100%%/agent.sock\"",
           "agent setup: a % in the path is written %%")
     var unquotable = true
     for bad in ["/tmp/it's/agent.sock", "/tmp/a\"b/agent.sock", "/tmp/a\\b/agent.sock", "/tmp/a\nb/agent.sock"] {
@@ -474,14 +474,26 @@ private func agentSocketTests() throws {
     check(!AgentSocket.removeStale(path: path) && FileManager.default.fileExists(atPath: path), "agent socket: removeStale leaves a live socket")
     let liveStatus = liveExec.map { String($0) } ?? "didn't run"
     check(liveExec == 0, "agent setup: the Match exec test passes for a live socket (\(liveStatus))")
+    let pidFile = AgentSocket.pidPath(socketPath: path)
+    check((try? String(contentsOfFile: pidFile, encoding: .utf8)) == "\(getpid())\n", "agent socket: agent.pid names the serving process")
     again.stop()
+    check(!FileManager.default.fileExists(atPath: pidFile), "agent socket: agent.pid removed with the socket")
     let dead = socket(AF_UNIX, SOCK_STREAM, 0)
     let rc2 = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(dead, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
     close(dead)  // bound, never unlinked: what a crash leaves
     let deadExec = matchExec(path)
     let deadStatus = deadExec.map { String($0) } ?? "didn't run"
     check(rc2 == 0 && deadExec != nil && deadExec != 0, "agent setup: the Match exec test fails for a dead socket (\(deadStatus))")
-    check(rc2 == 0 && AgentSocket.removeStale(path: path) && !FileManager.default.fileExists(atPath: path), "agent socket: removeStale removes a dead socket")
+    // A crash leaves agent.pid too, naming a process that is gone.
+    let gone = Process()
+    gone.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+    try? gone.run()
+    gone.waitUntilExit()
+    FileManager.default.createFile(atPath: pidFile, contents: Data("\(gone.processIdentifier)\n".utf8))
+    let crashExec = matchExec(path)
+    check(rc2 == 0 && crashExec != nil && crashExec != 0, "agent setup: the Match exec test fails when agent.pid names a process that is gone")
+    check(rc2 == 0 && AgentSocket.removeStale(path: path) && !FileManager.default.fileExists(atPath: path)
+          && !FileManager.default.fileExists(atPath: pidFile), "agent socket: removeStale removes a dead socket and its agent.pid")
     check(matchExec(path).map { $0 != 0 } ?? false, "agent setup: the Match exec test fails without a socket")
     FileManager.default.createFile(atPath: path, contents: Data("x".utf8))
     check(!AgentSocket.removeStale(path: path) && FileManager.default.fileExists(atPath: path), "agent socket: removeStale leaves a file that isn't a socket")

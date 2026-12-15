@@ -17,6 +17,27 @@ public final class AgentSocket: @unchecked Sendable {
         configDir.appendingPathComponent("agent", isDirectory: true).appendingPathComponent("agent.sock").path
     }
 
+    /// `agent.pid` next to the socket: the pid of the Glide serving it, written once the socket
+    /// listens and removed with it. The setup lines' `Match exec` test checks that process is
+    /// alive (`kill -0`) without connecting, so a socket a crashed Glide left behind isn't used.
+    public static func pidPath(socketPath: String) -> String {
+        ((socketPath as NSString).deletingLastPathComponent as NSString).appendingPathComponent("agent.pid")
+    }
+
+    /// Writes `agent.pid` (0600, in our 0700 folder) atomically: a temp file renamed over it.
+    static func writePid(socketPath: String) {
+        let final = pidPath(socketPath: socketPath)
+        let tmp = final + ".tmp"
+        unlink(tmp)
+        let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        let bytes = Array("\(getpid())\n".utf8)
+        let n = bytes.withUnsafeBufferPointer { Darwin.write(fd, $0.baseAddress, $0.count) }
+        Darwin.close(fd)
+        if n == bytes.count, Darwin.rename(tmp, final) == 0 { return }
+        unlink(tmp)
+    }
+
     /// A connection: its fd (owned by the callee) and the client's pid, when the kernel says.
     public typealias Handler = (_ fd: Int32, _ pid: pid_t?) -> Void
 
@@ -79,6 +100,7 @@ public final class AgentSocket: @unchecked Sendable {
         state.boundIno = node.st_ino
         state.started = true
         ok = true
+        Self.writePid(socketPath: path)
         let st = state, h = handler
         Thread.detachNewThread { Self.acceptLoop(st, h) }
     }
@@ -92,6 +114,7 @@ public final class AgentSocket: @unchecked Sendable {
         var st = stat()
         guard lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFSOCK, st.st_uid == geteuid() else { return false }
         guard ControlServer.probe(path) == .stale else { return false }
+        unlink(pidPath(socketPath: path))
         return unlink(path) == 0
     }
 
@@ -102,7 +125,10 @@ public final class AgentSocket: @unchecked Sendable {
         guard state.started, !state.stopped else { state.lock.unlock(); return }
         state.stopped = true
         var b = stat()
-        if lstat(path, &b) == 0, b.st_dev == state.boundDev, b.st_ino == state.boundIno { unlink(path) }
+        if lstat(path, &b) == 0, b.st_dev == state.boundDev, b.st_ino == state.boundIno {
+            unlink(path)
+            unlink(Self.pidPath(socketPath: path))
+        }
         var one: UInt8 = 1
         _ = write(state.wakeWrite, &one, 1)
         state.lock.unlock()
@@ -208,10 +234,13 @@ public enum SSHAgentSetup {
         return "export SSH_AUTH_SOCK=\"\(esc(path))\""
     }
 
-    /// The command `Match exec` runs: true only while something accepts connections on the
-    /// socket (a session forwards the PC's agent), so a socket a crashed Glide left behind is
-    /// never used. `nc -z` connects and hangs up without sending anything.
-    public static let liveCheck = "/usr/bin/nc -zU"
+    /// The command `Match exec` runs (`sock` and `pid` already %-escaped): true only while the
+    /// socket exists and the Glide that wrote `agent.pid` next to it is running, so a socket a
+    /// crashed Glide left behind is never used. It doesn't connect (macOS's `nc -zU` can't be
+    /// relied on, and a connection would open a channel to the PC for every `ssh`).
+    static func liveCheck(sock: String, pid: String) -> String {
+        "test -S '\(sock)' && kill -0 $(cat '\(pid)' 2>/dev/null) 2>/dev/null"
+    }
 
     /// An ssh_config block that uses Glide's agent only while its socket is live (a session
     /// forwards the PC's agent), else whatever comes next in the file (the user's usual agent).
@@ -225,7 +254,9 @@ public enum SSHAgentSetup {
         func pct(_ s: String) -> String { s.replacingOccurrences(of: "%", with: "%%") }
         let agent = rel.map { "~" + pct($0) } ?? pct(path)
         let target = rel.map { "%d" + pct($0) } ?? pct(path)
-        return "Match exec \"\(liveCheck) '\(target)' 2>/dev/null\"\n    IdentityAgent \"\(agent)\""
+        let pidFile = AgentSocket.pidPath(socketPath: path)
+        let pidTarget = !h.isEmpty && pidFile.hasPrefix(h + "/") ? "%d" + pct(String(pidFile.dropFirst(h.count))) : pct(pidFile)
+        return "Match exec \"\(liveCheck(sock: target, pid: pidTarget))\"\n    IdentityAgent \"\(agent)\""
     }
 
     /// Both, with a line on where each goes (only the export line for a path `sshConfig` can't
