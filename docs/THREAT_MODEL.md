@@ -183,9 +183,9 @@ tags, public keys, last-seen times, IP addresses and countries. Clients also rep
 
 Security-key forwarding lets a client on the host (`ssh`, later a browser) use a key plugged into
 the viewer's PC ([SECURITY_KEYS.md](SECURITY_KEYS.md), wire format in
-[PROTOCOL.md](PROTOCOL.md) §7). Only the protocol and its policy exist so far; no kind is
-implemented, and both sides' switches are off by default. These are the rules every
-implementation follows (SECURITY_KEYS.md §7 has the full model):
+[PROTOCOL.md](PROTOCOL.md) §7). The Mac host forwards the PC's SSH agent (experimental); both
+sides' switches are off by default. These are the rules every implementation follows
+(SECURITY_KEYS.md §7 has the full model):
 
 - **What changes.** The key never gives up its secrets, but **the host decides what gets
   signed**. A compromised host (malware running as the Mac user, or a replaced host process) could
@@ -215,6 +215,13 @@ implementation follows (SECURITY_KEYS.md §7 has the full model):
   for the session; disconnecting cancels everything in flight. On the wire: at most 8 channels,
   16 KiB messages and a 256 KiB window per channel and direction (PROTOCOL.md §7.4–7.5), so a host
   can't make the viewer buffer without bound.
+- **The Mac's agent socket** (`~/Library/Application Support/Glide/agent/agent.sock`, 0600 in a
+  0700 folder) exists only while a session has the SSH agent switched on, and accepts only
+  processes of the same user (kernel-checked peer credentials). Any of them can ask for a
+  signature through it: same-user processes are inside the Mac's trust boundary, as with any SSH
+  agent, and the PC's confirmation is what stands between them and the key. The client's process
+  name and pid go to the PC as a label for its log only, never as proof. Glide doesn't set
+  `SSH_AUTH_SOCK` for anyone: `ssh` uses the socket only where the user configured it.
 - **Residual.** The dialog can only show what the request carries: for raw CTAP (design A) the
   relying-party id, while the page's origin can't be verified, and the dialog says so. A user who
   allows a relying party for 5 minutes allows it for whatever the host asks of it in that time.

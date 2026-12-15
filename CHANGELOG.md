@@ -16,6 +16,19 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- Mac, experimental and off by default: **SSH agent forwarding from the PC**. With Settings →
+  Sharing → *Let a connected PC lend its security keys (SSH)* on, and the PC's user turning it on
+  for the session, `ssh` and `git` on the Mac can sign with the keys of the PC's SSH agent (for
+  example a YubiKey plugged into the PC); the PC asks you to confirm what gets signed. The agent socket,
+  `~/Library/Application Support/Glide/agent/agent.sock`, exists only while it's on. Glide never
+  changes `SSH_AUTH_SOCK`: *Copy Setup Lines* in Settings (or `glide-host --ssh-agent-setup`)
+  gives the `export SSH_AUTH_SOCK=…` line and a `~/.ssh/config` block that uses Glide's agent only
+  while a session forwards it, so your usual agent (1Password, ssh-agent) stays the default. Needs
+  a Windows Glide that forwards the agent as well. Glide Cloud sessions allow it only when the
+  grant's `security_keys.agents` is true, and the approval prompt says so.
+
 ## [0.8.4] - 2026-12-14
 
 Protocol version 2 is unchanged.

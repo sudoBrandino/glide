@@ -1,0 +1,224 @@
+import Foundation
+
+/// The Unix socket `ssh` talks to when a Glide session forwards the PC's SSH agent (PROTOCOL.md
+/// §7, kind 1; docs/SECURITY_KEYS.md "Using it"). It exists only while forwarding is on in a
+/// session (SECURITY_KEYS.md §7.2, requirement 6): Glide binds it when the viewer switches the
+/// SSH agent on and removes it when that ends, so `ssh` falls back to its other identities, or
+/// (with the `Match exec` lines from `SSHAgentSetup`) to the user's usual agent.
+///
+/// Same-user only, like the control socket: the kernel-checked peer credentials (`getpeereid`)
+/// are the access control, and every accepted connection from another uid is closed unread. The
+/// socket's 0600 mode and its 0700 folder are a second layer. Each accepted connection is handed
+/// to `onConnection` (non-blocking, close-on-exec, SO_NOSIGPIPE), which owns the fd from then on.
+public final class AgentSocket: @unchecked Sendable {
+    /// `~/Library/Application Support/Glide/agent/agent.sock` (the host's config folder, so
+    /// $GLIDE_HOST_CONFIG_DIR moves it too).
+    public static func defaultPath(configDir: URL) -> String {
+        configDir.appendingPathComponent("agent", isDirectory: true).appendingPathComponent("agent.sock").path
+    }
+
+    /// A connection: its fd (owned by the callee) and the client's pid, when the kernel says.
+    public typealias Handler = (_ fd: Int32, _ pid: pid_t?) -> Void
+
+    public let path: String
+    private let handler: Handler
+    private let state = State()
+
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        var listenFd: Int32 = -1
+        var wakeRead: Int32 = -1
+        var wakeWrite: Int32 = -1
+        var boundDev: dev_t = 0
+        var boundIno: ino_t = 0
+        var started = false
+        var stopped = false
+        let loopDone = DispatchSemaphore(value: 0)
+    }
+
+    public init(path: String, handler: @escaping Handler) {
+        self.path = path
+        self.handler = handler
+    }
+
+    deinit { stop() }
+
+    /// Creates the folder (0700, ours) and binds the socket (0600), replacing a stale one. Throws
+    /// without touching the path when something still serves it.
+    public func start() throws {
+        state.lock.lock(); defer { state.lock.unlock() }
+        guard !state.started else { throw ControlError.inUse(path) }
+        var addr = try ControlServer.address(path)
+        try Self.privateDirectory((path as NSString).deletingLastPathComponent)
+        switch ControlServer.probe(path) {
+        case .live: throw ControlError.inUse(path)
+        case .failed(let e): throw ControlError.sys("probe \(path)", e)
+        case .stale: unlink(path)
+        }
+        let s = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard s >= 0 else { throw ControlError.sys("socket", errno) }
+        var ok = false
+        defer { if !ok { Darwin.close(s) } }
+        ControlServer.setCloexec(s)
+        // Inherited by accepted sockets: a write to a client that hung up can't SIGPIPE us.
+        guard ControlServer.setNoSigpipe(s) else { throw ControlError.sys("setsockopt SO_NOSIGPIPE", errno) }
+        let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        guard rc == 0 else { throw ControlError.sys("bind \(path)", errno) }
+        guard chmod(path, 0o600) == 0 else { let e = errno; unlink(path); throw ControlError.sys("chmod", e) }
+        var node = stat()
+        guard lstat(path, &node) == 0 else { let e = errno; unlink(path); throw ControlError.sys("lstat", e) }
+        guard listen(s, 16) == 0 else { let e = errno; unlink(path); throw ControlError.sys("listen", e) }
+        var p: [Int32] = [-1, -1]
+        guard pipe(&p) == 0 else { let e = errno; unlink(path); throw ControlError.sys("pipe", e) }
+        for f in p { ControlServer.setCloexec(f) }
+        _ = fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK)
+        state.listenFd = s
+        state.wakeRead = p[0]
+        state.wakeWrite = p[1]
+        state.boundDev = node.st_dev
+        state.boundIno = node.st_ino
+        state.started = true
+        ok = true
+        let st = state, h = handler
+        Thread.detachNewThread { Self.acceptLoop(st, h) }
+    }
+
+    /// Stops accepting and removes the socket (only the node this one bound), idempotent.
+    /// Connections already handed out stay with their owner.
+    public func stop() {
+        state.lock.lock()
+        guard state.started, !state.stopped else { state.lock.unlock(); return }
+        state.stopped = true
+        var b = stat()
+        if lstat(path, &b) == 0, b.st_dev == state.boundDev, b.st_ino == state.boundIno { unlink(path) }
+        var one: UInt8 = 1
+        _ = write(state.wakeWrite, &one, 1)
+        state.lock.unlock()
+        _ = state.loopDone.wait(timeout: .now() + 2)
+    }
+
+    private static func acceptLoop(_ st: State, _ handler: Handler) {
+        st.lock.lock(); let s = st.listenFd, w = st.wakeRead; st.lock.unlock()
+        defer {
+            st.lock.lock()
+            Darwin.close(s); Darwin.close(st.wakeRead); Darwin.close(st.wakeWrite)
+            st.listenFd = -1; st.wakeRead = -1; st.wakeWrite = -1
+            st.lock.unlock()
+            st.loopDone.signal()
+        }
+        while true {
+            var fds = [pollfd(fd: s, events: Int16(POLLIN), revents: 0), pollfd(fd: w, events: Int16(POLLIN), revents: 0)]
+            let r = poll(&fds, 2, -1)
+            if r < 0 { if errno == EINTR { continue }; return }
+            st.lock.lock(); let stopped = st.stopped; st.lock.unlock()
+            if stopped || fds[1].revents != 0 { return }
+            guard fds[0].revents & Int16(POLLIN) != 0 else {
+                if fds[0].revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 { return }
+                continue
+            }
+            let c = accept(s, nil, nil)
+            if c < 0 {
+                switch errno {
+                case EINTR, ECONNABORTED, EAGAIN: continue
+                case EMFILE, ENFILE, ENOBUFS, ENOMEM: usleep(50_000); continue  // pressure: don't spin
+                default: return
+                }
+            }
+            ControlServer.setCloexec(c)
+            guard ControlServer.peerIsSameUser(c), ControlServer.hasNoSigpipe(c),
+                  fcntl(c, F_SETFL, fcntl(c, F_GETFL) | O_NONBLOCK) == 0 else { Darwin.close(c); continue }
+            handler(c, peerPID(c))
+        }
+    }
+
+    /// Creates `dir` 0700 if missing; an existing one must be a folder of ours (not a link), and
+    /// is made 0700.
+    static func privateDirectory(_ dir: String) throws {
+        if mkdir(dir, 0o700) != 0 {
+            let e = errno
+            if e == ENOENT {
+                try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            } else if e != EEXIST {
+                throw ControlError.sys("mkdir \(dir)", e)
+            }
+        }
+        var st = stat()
+        guard lstat(dir, &st) == 0 else { throw ControlError.sys("lstat \(dir)", errno) }
+        guard st.st_mode & S_IFMT == S_IFDIR, st.st_uid == geteuid() else {
+            throw ControlError.sys("\(dir) (not a folder of this user)", EPERM)
+        }
+        if st.st_mode & 0o777 != 0o700, chmod(dir, 0o700) != 0 { throw ControlError.sys("chmod \(dir)", errno) }
+    }
+
+    /// The pid of the process on the other end (`LOCAL_PEERPID`), informational only: it may have
+    /// exited, or passed the connection on.
+    public static func peerPID(_ fd: Int32) -> pid_t? {
+        var pid: pid_t = 0
+        var len = socklen_t(MemoryLayout<pid_t>.size)
+        // SOL_LOCAL (0), LOCAL_PEERPID (0x002), <sys/un.h>.
+        guard getsockopt(fd, 0, 0x002, &pid, &len) == 0, pid > 0 else { return nil }
+        return pid
+    }
+
+    /// A process's short name (`p_comm`, at most 16 bytes), or nil.
+    public static func processName(_ pid: pid_t) -> String? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
+        let name = withUnsafeBytes(of: info.kp_proc.p_comm) { raw in String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self) }
+        return name.isEmpty ? nil : name
+    }
+
+    /// The SkOpen label for a client: "ssh (pid 4242)" (informational, PROTOCOL.md §7.3).
+    public static func label(pid: pid_t?) -> String {
+        guard let pid else { return "unknown client" }
+        return "\(processName(pid) ?? "process") (pid \(pid))"
+    }
+}
+
+/// The lines that point `ssh` at Glide's agent socket (Settings → Sharing → Copy Setup Lines,
+/// `glide-host --ssh-agent-setup`). Glide never sets `SSH_AUTH_SOCK` or launchd's environment on
+/// its own: the user's own agent (1Password, ssh-agent) stays the default.
+public enum SSHAgentSetup {
+    /// `path` under `home` as `$HOME/…`, quoted for a POSIX shell.
+    public static func exportLine(path: String, home: String) -> String {
+        func esc(_ s: String) -> String {
+            var o = ""
+            for ch in s {
+                if "\\\"$`".contains(ch) { o.append("\\") }
+                o.append(ch)
+            }
+            return o
+        }
+        let h = home.hasSuffix("/") ? String(home.dropLast()) : home
+        if !h.isEmpty, path.hasPrefix(h + "/") { return "export SSH_AUTH_SOCK=\"$HOME\(esc(String(path.dropFirst(h.count))))\"" }
+        return "export SSH_AUTH_SOCK=\"\(esc(path))\""
+    }
+
+    /// An ssh_config block that uses Glide's agent only while the socket exists (a session
+    /// forwards the PC's agent), else whatever comes next in the file (the user's usual agent).
+    /// Without `Match exec` (a path ssh_config can't quote safely): a plain `Host *` block.
+    public static func sshConfig(path: String, home: String) -> String {
+        let h = home.hasSuffix("/") ? String(home.dropLast()) : home
+        let rel = !h.isEmpty && path.hasPrefix(h + "/") ? String(path.dropFirst(h.count)) : nil
+        let agent = rel.map { "~" + $0 } ?? path
+        if path.contains(where: { "'\"%\\\n".contains($0) }) {
+            return "Host *\n    IdentityAgent \"\(agent)\""
+        }
+        let test = rel.map { "%d" + $0 } ?? path
+        return "Match exec \"test -S '\(test)'\"\n    IdentityAgent \"\(agent)\""
+    }
+
+    /// Both, with a line on where each goes.
+    public static func text(path: String, home: String) -> String {
+        """
+        # This terminal only (every key the PC's agent holds, while a Glide session forwards it):
+        \(exportLine(path: path, home: home))
+
+        # Or in ~/.ssh/config, at the top (ssh takes the first IdentityAgent it finds): the PC's
+        # agent while a Glide session forwards it, your usual agent otherwise.
+        \(sshConfig(path: path, home: home))
+        """
+    }
+}

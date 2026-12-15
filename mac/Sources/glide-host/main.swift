@@ -20,6 +20,8 @@ struct HostSettings {
     var audioEnabled = true
     /// host.json `files` (PROTOCOL.md §6).
     var files = HostFileConfig()
+    /// host.json `securityKeys.enabled` (PROTOCOL.md §7.8): offer the SSH agent kind to viewers.
+    var securityKeysEnabled = false
     /// Prefer Tailscale addresses when dialing out and displaying addresses (`tailscale.preferTailscale`).
     var preferTailscale = true
     /// Listen and accept inbound LAN connections only on Tailscale (`tailscale.bindOnly` / `--tailscale-only`).
@@ -31,6 +33,7 @@ struct HostSettings {
         clipboardSyncConcealed = c.clipboard?.syncsConcealed ?? false
         audioEnabled = c.audio?.isEnabled ?? true
         files = HostFileConfig(c.files)
+        securityKeysEnabled = c.offersSecurityKeys
     }
 
     mutating func applyTailscale(_ c: HostConfig) {
@@ -99,6 +102,10 @@ func usage() -> Never {
            glide-host --allow-control on|off|status (Settings → This Computer → "Allow this computer to be
                                              controlled"; in the running app when Glide runs)
            glide-host --tailscale-status    (print local Tailscale status and discovered peers)
+           glide-host --agent-socket-path   (print the SSH agent socket a session forwards the PC's agent on)
+           glide-host --ssh-agent-setup     (print the SSH_AUTH_SOCK line and the ~/.ssh/config lines that
+                                             use it; Glide never changes SSH_AUTH_SOCK itself. Settings →
+                                             Sharing → "Let a connected PC lend its security keys (SSH)")
            glide-host --pair                (open the 2-minute pairing window of the running host;
                                              in a terminal, wait for the viewer and type its code)
            glide-host --pair-code NNNNNN    (confirm the viewer that is waiting to pair, if the code
@@ -174,6 +181,9 @@ func takeValue(_ flag: String) -> String? {
 }
 if args.contains("-h") || args.contains("--help") { usage() }
 if args.contains("--version") || args.contains("-V") { print(GlideVersion.banner("glide-host")); exit(0) }
+// Security-key forwarding (PROTOCOL.md §7, docs/SECURITY_KEYS.md "Using it"): print only.
+if args.contains("--agent-socket-path") { print(SSHAgentForwarding.path); exit(0) }
+if args.contains("--ssh-agent-setup") { print(SSHAgentForwarding.setupText); exit(0) }
 if args.contains("--tailscale-status") {
     // LAN mode off (DisableLANMode, or the org's cached settings) turns Tailscale off too.
     let mc = ManagedConfig.read()

@@ -29,7 +29,7 @@ enum HostShutdown {
 
     static let real = Steps(
         armBackstop: { DispatchQueue.global().asyncAfter(deadline: .now() + backstop) { _exit(0) } },
-        unlinkSocket: { unlink(PairingController.socketPath) },
+        unlinkSocket: { unlink(PairingController.socketPath); SSHAgentForwarding.shared.shutdown() },
         restoreDisplays: { restoreDisplaysBeforeExit(reason: $0) },
         endManaged: { ManagedHost.shared.prepareToExit() },
         releaseInput: {

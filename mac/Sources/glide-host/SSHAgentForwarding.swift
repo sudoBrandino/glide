@@ -1,0 +1,359 @@
+import Foundation
+import GlideCore
+
+/// The agent socket of this Mac (GlideCore AgentSocket): bound while one session has the SSH
+/// agent kind enabled, removed when it isn't (or Glide quits). A connection accepted while no
+/// session wants it is closed at once, so `ssh` moves on to its other identities.
+final class SSHAgentForwarding: @unchecked Sendable {
+    static let shared = SSHAgentForwarding()
+
+    /// `~/Library/Application Support/Glide/agent/agent.sock` (moves with $GLIDE_HOST_CONFIG_DIR).
+    static let path = AgentSocket.defaultPath(configDir: HostConfig.dir)
+
+    /// The lines to point `ssh` at it (Settings → Sharing, `glide-host --ssh-agent-setup`).
+    static var setupText: String { SSHAgentSetup.text(path: path, home: FileManager.default.homeDirectoryForCurrentUser.path) }
+
+    private let lock = NSLock()
+    private var socket: AgentSocket?
+    private weak var owner: SessionSecurityKeys?
+    /// Glide is quitting: never bind again.
+    private var closed = false
+
+    /// `s` has the SSH agent enabled: route new connections to it, binding the socket if needed.
+    func activate(_ s: SessionSecurityKeys) {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed else { return }
+        owner = s
+        guard socket == nil else { return }
+        let sock = AgentSocket(path: Self.path) { [weak self] fd, pid in self?.accepted(fd, pid) }
+        do {
+            try sock.start()
+            socket = sock
+            log("ssh-agent: listening on \(Self.path)")
+        } catch {
+            log("ssh-agent: couldn't listen on \(Self.path): \(error)")
+            HostStatus.shared.note("SSH agent forwarding: couldn't create the agent socket (\(error))", warning: true)
+        }
+    }
+
+    /// `s` no longer has it enabled (or ended): remove the socket, unless another session took
+    /// it over meanwhile.
+    func deactivate(_ s: SessionSecurityKeys) {
+        lock.lock()
+        guard owner === s || owner == nil else { lock.unlock(); return }
+        owner = nil
+        let sock = socket
+        socket = nil
+        lock.unlock()
+        remove(sock)
+    }
+
+    /// Glide quits (HostShutdown): remove the socket for good.
+    func shutdown() {
+        lock.lock()
+        closed = true
+        owner = nil
+        let sock = socket
+        socket = nil
+        lock.unlock()
+        remove(sock)
+    }
+
+    /// Outside the lock: `stop` waits for the accept thread, which may be waiting for the lock.
+    private func remove(_ sock: AgentSocket?) {
+        guard let sock else { return }
+        sock.stop()
+        log("ssh-agent: stopped listening (\(Self.path) removed)")
+    }
+
+    /// On the accept thread.
+    private func accepted(_ fd: Int32, _ pid: pid_t?) {
+        lock.lock(); let o = owner; lock.unlock()
+        guard let o else {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+            return
+        }
+        o.adopt(fd: fd, label: AgentSocket.label(pid: pid))
+    }
+}
+
+/// One session's security-key channels (PROTOCOL.md §7): GlideCore's HostSecurityKeyChannels
+/// driven by the session and by the agent socket's connections. Everything runs on the session's
+/// queue.
+final class SessionSecurityKeys {
+    private let sessionId: Int
+    private let queue: DispatchQueue
+    private let sm: HostSecurityKeyChannels
+    private let write: (SecurityKeyMessage) -> Void
+    private var conns: [UInt32: AgentConnection] = [:]
+    private var stopped = false
+
+    /// `write`: hands a message to the session (which applies a managed session's filter).
+    init(sessionId: Int, queue: DispatchQueue, write: @escaping (SecurityKeyMessage) -> Void) {
+        self.sessionId = sessionId
+        self.queue = queue
+        self.sm = HostSecurityKeyChannels(negotiated: true)
+        self.write = write
+    }
+
+    /// What this host offers now (host.json switch ∩ the session's permissions ∩ implemented).
+    func setOffer(_ kinds: UInt32) {
+        guard !stopped else { return }
+        let before = sm.offer
+        sm.setOffer(kinds)
+        if sm.offer != before { log("session \(sessionId): security keys: offering \(Self.names(sm.offer))") }
+        process()
+    }
+
+    func receive(_ m: SecurityKeyMessage) {
+        guard !stopped else { return }
+        sm.receive(m)
+        process()
+    }
+
+    /// The session ended: every channel closes with it (§7.4 "Session end").
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        for (_, c) in conns { c.close() }
+        conns.removeAll()
+        SSHAgentForwarding.shared.deactivate(self)
+    }
+
+    /// A connection to the agent socket (any thread): a new ssh-agent channel, or closed at once
+    /// when forwarding is off or the channel limit is reached.
+    func adopt(fd: Int32, label: String) {
+        queue.async { [self] in
+            guard !stopped else { Self.refuse(fd); return }
+            switch sm.open(kind: SecurityKeyMessage.kindSSHAgent, label: label) {
+            case let .opened(ch):
+                log("session \(sessionId): ssh-agent: channel \(ch) opened for \(label)")
+                let c = AgentConnection(fd: fd, channel: ch, queue: queue)
+                c.onReadable = { [weak self, weak c] in if let self, let c { self.readClient(c) } }
+                c.onWritable = { [weak self, weak c] in if let self, let c { self.writeClient(c) } }
+                conns[ch] = c
+                c.startReading()
+            case .notEnabled:
+                log("session \(sessionId): ssh-agent: refused \(label): forwarding is off for this session")
+                Self.refuse(fd)
+            case .tooMany:
+                log("session \(sessionId): ssh-agent: refused \(label): \(SecurityKeyMessage.maxChannels) channels already open")
+                Self.refuse(fd)
+            }
+            process()
+        }
+    }
+
+    private static func refuse(_ fd: Int32) {
+        Darwin.shutdown(fd, SHUT_RDWR)
+        Darwin.close(fd)
+    }
+
+    /// The client wrote (or hung up).
+    private func readClient(_ c: AgentConnection) {
+        let room = sm.sendRoom(c.channel)
+        guard room > 0 else { c.stopReading(); return }  // resumed once the viewer acks (process)
+        switch c.read(max: min(room, SecurityKeyMessage.dataMax)) {
+        case let .data(d):
+            sm.send(c.channel, d)
+        case .wouldBlock:
+            return
+        case .eof:
+            sm.finish(c.channel)
+            drop(c, why: "closed by the client")
+        case let .error(e):
+            sm.close(c.channel, reason: SecurityKeyMessage.closeIO, detail: "client read error")
+            drop(c, why: "read error: \(String(cString: strerror(e)))")
+        }
+        process()
+    }
+
+    /// The client can take more.
+    private func writeClient(_ c: AgentConnection) {
+        pumpToClient(c)
+        process()
+    }
+
+    /// Hand the client what the viewer sent, as far as it takes it (the acks follow in `process`).
+    private func pumpToClient(_ c: AgentConnection) {
+        while true {
+            let d = sm.peek(c.channel, max: 64 * 1024)
+            if d.isEmpty { c.stopWriting(); break }
+            switch c.write(d) {
+            case let .wrote(n):
+                sm.consume(c.channel, n)
+                continue
+            case .wouldBlock:
+                c.startWriting()
+            case let .error(e):
+                sm.close(c.channel, reason: SecurityKeyMessage.closeIO, detail: "client write error")
+                drop(c, why: "write error: \(String(cString: strerror(e)))")
+            }
+            break
+        }
+    }
+
+    private func drop(_ c: AgentConnection, why: String) {
+        guard conns.removeValue(forKey: c.channel) != nil else { return }
+        c.close()
+        log("session \(sessionId): ssh-agent: channel \(c.channel) \(why)")
+    }
+
+    /// Act on the state machine's events, then write what it queued (control before data).
+    private func process() {
+        while let e = sm.pollEvent() {
+            switch e {
+            case let .enabledChanged(kinds):
+                let agent = kinds & SecurityKeyMessage.kindBit(SecurityKeyMessage.kindSSHAgent) != 0
+                log("session \(sessionId): security keys: \(agent ? "the viewer turned SSH agent forwarding on" : "SSH agent forwarding off")")
+                if agent { SSHAgentForwarding.shared.activate(self) } else { SSHAgentForwarding.shared.deactivate(self) }
+            case let .readable(ch):
+                if let c = conns[ch] { pumpToClient(c) }
+            case let .closed(ch, reason, detail, byViewer):
+                guard let c = conns.removeValue(forKey: ch) else { continue }
+                c.close()
+                let d = detail.isEmpty ? "" : " (\(detail))"
+                log("session \(sessionId): ssh-agent: channel \(ch) closed by the \(byViewer ? "viewer" : "host"): \(Self.reason(reason))\(d)")
+            }
+        }
+        // An ack may have opened a window: read the clients that were waiting for one.
+        for (ch, c) in conns where !c.reading && sm.sendRoom(ch) > 0 { c.startReading() }
+        var progress = true
+        while progress {
+            progress = false
+            while let m = sm.pollControl() { write(m); progress = true }
+            if let m = sm.pollData() { write(m); progress = true }
+        }
+    }
+
+    static func names(_ kinds: UInt32) -> String {
+        var n: [String] = []
+        if kinds & SecurityKeyMessage.kindBit(SecurityKeyMessage.kindSSHAgent) != 0 { n.append("SSH agent") }
+        if kinds & SecurityKeyMessage.kindBit(SecurityKeyMessage.kindWebAuthnProxy) != 0 { n.append("WebAuthn") }
+        if kinds & SecurityKeyMessage.kindBit(SecurityKeyMessage.kindCTAP) != 0 { n.append("CTAP") }
+        return n.isEmpty ? "nothing" : n.joined(separator: ", ")
+    }
+
+    /// PROTOCOL.md §7.6, for logs.
+    static func reason(_ r: UInt8) -> String {
+        switch r {
+        case SecurityKeyMessage.closeClosed: return "closed"
+        case SecurityKeyMessage.closeNotEnabled: return "not enabled"
+        case SecurityKeyMessage.closePolicy: return "not allowed"
+        case SecurityKeyMessage.closeUnavailable: return "no agent on the PC"
+        case SecurityKeyMessage.closeDenied: return "declined on the PC"
+        case SecurityKeyMessage.closeTooMany: return "too many channels"
+        case SecurityKeyMessage.closeProtocol: return "protocol error"
+        case SecurityKeyMessage.closeIO: return "I/O error"
+        case SecurityKeyMessage.closeRateLimited: return "rate limited"
+        default: return "reason \(r)"
+        }
+    }
+}
+
+/// One client of the agent socket: a non-blocking fd with dispatch sources created while there is
+/// something to wait for (reading while the window has room, writing while the client is slow).
+/// The fd closes once both sources are cancelled. Session queue only.
+final class AgentConnection {
+    enum ReadResult { case data(Data), wouldBlock, eof, error(Int32) }
+    enum WriteResult { case wrote(Int), wouldBlock, error(Int32) }
+
+    let fd: Int32
+    let channel: UInt32
+    private let queue: DispatchQueue
+    private var reader: DispatchSourceRead?
+    private var writer: DispatchSourceWrite?
+    /// Sources not cancelled yet (their cancel handlers haven't run).
+    private var liveSources = 0
+    private var closing = false
+    private var fdClosed = false
+    var onReadable: () -> Void = {}
+    var onWritable: () -> Void = {}
+
+    init(fd: Int32, channel: UInt32, queue: DispatchQueue) {
+        self.fd = fd
+        self.channel = channel
+        self.queue = queue
+    }
+
+    var reading: Bool { reader != nil }
+
+    func startReading() {
+        guard !closing, reader == nil else { return }
+        let s = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        s.setEventHandler { [weak self] in self?.onReadable() }
+        s.setCancelHandler { [self] in sourceCancelled() }
+        liveSources += 1
+        reader = s
+        s.resume()
+    }
+
+    func stopReading() {
+        reader?.cancel()
+        reader = nil
+    }
+
+    func startWriting() {
+        guard !closing, writer == nil else { return }
+        let s = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+        s.setEventHandler { [weak self] in self?.onWritable() }
+        s.setCancelHandler { [self] in sourceCancelled() }
+        liveSources += 1
+        writer = s
+        s.resume()
+    }
+
+    func stopWriting() {
+        writer?.cancel()
+        writer = nil
+    }
+
+    func read(max: Int) -> ReadResult {
+        var buf = [UInt8](repeating: 0, count: max)
+        while true {
+            let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if n > 0 { return .data(Data(buf[0..<n])) }
+            if n == 0 { return .eof }
+            switch errno {
+            case EINTR: continue
+            case EAGAIN: return .wouldBlock
+            case let e: return .error(e)
+            }
+        }
+    }
+
+    func write(_ d: Data) -> WriteResult {
+        while true {
+            let n = d.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+            if n > 0 { return .wrote(n) }
+            if n == 0 { return .wouldBlock }
+            switch errno {
+            case EINTR: continue
+            case EAGAIN: return .wouldBlock
+            case let e: return .error(e)
+            }
+        }
+    }
+
+    /// Ends the connection now (the client sees EOF at once); the fd closes once no source uses it.
+    func close() {
+        guard !closing else { return }
+        closing = true
+        Darwin.shutdown(fd, SHUT_RDWR)
+        stopReading()
+        stopWriting()
+        closeIfIdle()
+    }
+
+    private func sourceCancelled() {
+        liveSources -= 1
+        closeIfIdle()
+    }
+
+    private func closeIfIdle() {
+        guard closing, liveSources == 0, !fdClosed else { return }
+        fdClosed = true
+        Darwin.close(fd)
+    }
+}

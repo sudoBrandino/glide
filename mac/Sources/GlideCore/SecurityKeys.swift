@@ -1,10 +1,10 @@
 import Foundation
 
 // Security-key forwarding (PROTOCOL.md §7, design in docs/SECURITY_KEYS.md): the wire messages
-// (types 0x90–0x95) and which kinds a side may offer. Groundwork only: no kind is implemented yet
-// (`SecurityKeyPolicy.implementedKinds` is empty), so the host never sends SkCaps, and these
-// messages are not part of ClientMessage / HostMessage until the first kind ships. Same rules as
-// Windows `seckey` and tools/mock_host.py, checked against docs/sk-vectors.json.
+// (types 0x90–0x95, carried as ClientMessage / HostMessage `.securityKey`) and which kinds a side
+// may offer. The host implements ssh-agent (`SecurityKeyPolicy.implementedKinds`); its channels
+// are HostSecurityKeyChannels (SecurityKeyChannels.swift) and its socket AgentSocket.swift. Same
+// rules as Windows `seckey` and tools/mock_host.py, checked against docs/sk-vectors.json.
 
 /// One §7 message. Decoding is structural: it fails only on a truncated message; bytes after the
 /// defined fields are ignored, SkData's payload is the rest of the message, invalid UTF-8 is
@@ -116,8 +116,8 @@ public enum SecurityKeyMessage: Equatable, Sendable {
 }
 
 /// host.json `"securityKeys": {"enabled": false}`: whether this Mac offers security-key
-/// forwarding to viewers at all (PROTOCOL.md §7). Off by default; nothing uses it until a kind
-/// ships (`SecurityKeyPolicy.implementedKinds`).
+/// forwarding (today the SSH agent) to viewers at all (PROTOCOL.md §7.8). Off by default (Settings
+/// → Sharing → "Let a connected PC lend its security keys (SSH)").
 public struct SecurityKeySettings: Codable, Equatable, Sendable {
     public var enabled: Bool?
 
@@ -131,8 +131,9 @@ public struct SecurityKeySettings: Codable, Equatable, Sendable {
 /// everything unless it says otherwise. Same rule as Windows `seckey::allowed_kinds` and
 /// mock_host.py `sk_policy` (docs/sk-vectors.json "policy").
 public enum SecurityKeyPolicy {
-    /// Kinds this build implements. Empty until SECURITY_KEYS.md §9 phase 5 (ssh-agent).
-    public static let implementedKinds: UInt32 = 0
+    /// Kinds this build's host implements: ssh-agent (SECURITY_KEYS.md §9 phase 5). The Mac viewer
+    /// implements none and never sets caps bit 17.
+    public static let implementedKinds: UInt32 = SecurityKeyMessage.kindBit(SecurityKeyMessage.kindSSHAgent)
 
     /// `permissions` nil = a LAN session.
     public static func allowedKinds(setting: Bool, permissions: CloudPermissions?) -> UInt32 {
