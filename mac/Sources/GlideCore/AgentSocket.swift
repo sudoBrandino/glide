@@ -83,6 +83,18 @@ public final class AgentSocket: @unchecked Sendable {
         Thread.detachNewThread { Self.acceptLoop(st, h) }
     }
 
+    /// Removes a socket left at `path` by a Glide that didn't get to remove it (a crash, a
+    /// `kill -9`), so `ssh` with the setup lines doesn't pick a dead agent over the user's own:
+    /// only a socket of this user that nothing serves (connect refused). A live one, anything
+    /// that isn't a socket, or one of another user is left alone. Returns whether it removed one.
+    @discardableResult
+    public static func removeStale(path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFSOCK, st.st_uid == geteuid() else { return false }
+        guard ControlServer.probe(path) == .stale else { return false }
+        return unlink(path) == 0
+    }
+
     /// Stops accepting and removes the socket (only the node this one bound), idempotent.
     /// Connections already handed out stay with their owner.
     public func stop() {
@@ -196,29 +208,43 @@ public enum SSHAgentSetup {
         return "export SSH_AUTH_SOCK=\"\(esc(path))\""
     }
 
-    /// An ssh_config block that uses Glide's agent only while the socket exists (a session
+    /// The command `Match exec` runs: true only while something accepts connections on the
+    /// socket (a session forwards the PC's agent), so a socket a crashed Glide left behind is
+    /// never used. `nc -z` connects and hangs up without sending anything.
+    public static let liveCheck = "/usr/bin/nc -zU"
+
+    /// An ssh_config block that uses Glide's agent only while its socket is live (a session
     /// forwards the PC's agent), else whatever comes next in the file (the user's usual agent).
-    /// Without `Match exec` (a path ssh_config can't quote safely): a plain `Host *` block.
-    public static func sshConfig(path: String, home: String) -> String {
+    /// nil for a path ssh_config and the shell can't quote safely (a quote, a backslash or a line
+    /// break in it): then only the export line works.
+    public static func sshConfig(path: String, home: String) -> String? {
+        if path.contains(where: { "'\"\\\n\r".contains($0) }) { return nil }
         let h = home.hasSuffix("/") ? String(home.dropLast()) : home
         let rel = !h.isEmpty && path.hasPrefix(h + "/") ? String(path.dropFirst(h.count)) : nil
-        let agent = rel.map { "~" + $0 } ?? path
-        if path.contains(where: { "'\"%\\\n".contains($0) }) {
-            return "Host *\n    IdentityAgent \"\(agent)\""
-        }
-        let test = rel.map { "%d" + $0 } ?? path
-        return "Match exec \"test -S '\(test)'\"\n    IdentityAgent \"\(agent)\""
+        // ssh expands %-tokens in both lines (%d is the home folder): a literal % is %%.
+        func pct(_ s: String) -> String { s.replacingOccurrences(of: "%", with: "%%") }
+        let agent = rel.map { "~" + pct($0) } ?? pct(path)
+        let target = rel.map { "%d" + pct($0) } ?? pct(path)
+        return "Match exec \"\(liveCheck) '\(target)' 2>/dev/null\"\n    IdentityAgent \"\(agent)\""
     }
 
-    /// Both, with a line on where each goes.
+    /// Both, with a line on where each goes (only the export line for a path `sshConfig` can't
+    /// quote).
     public static func text(path: String, home: String) -> String {
-        """
+        let export = """
         # This terminal only (every key the PC's agent holds, while a Glide session forwards it):
         \(exportLine(path: path, home: home))
+        """
+        guard let config = sshConfig(path: path, home: home) else {
+            return export + "\n\n# No ~/.ssh/config block for this socket: its path has a quote, a backslash or a line\n"
+                + "# break, which ssh_config can't quote. Use the export line above."
+        }
+        return export + """
+
 
         # Or in ~/.ssh/config, at the top (ssh takes the first IdentityAgent it finds): the PC's
         # agent while a Glide session forwards it, your usual agent otherwise.
-        \(sshConfig(path: path, home: home))
+        \(config)
         """
     }
 }

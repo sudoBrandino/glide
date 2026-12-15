@@ -98,6 +98,13 @@ func securityKeyTests(vectorsDir: URL) throws {
           && SecurityKeyPolicy.usableKinds(setting: true, permissions: nil) == SecurityKeyPolicy.implementedKinds
           && SecurityKeyPolicy.usableKinds(setting: false, permissions: nil) == 0,
           "security keys: only implemented kinds are offered")
+    // Glide Cloud: nothing offered until the session.security_key audit events exist, even when
+    // the grant allows the agent (the policy and the transport filter still follow the grant).
+    let agentGrant = CloudPermissions(control: true, clipboard: .both, files: .both, audio: true, securityKeys: CloudSecurityKeys(agents: true))
+    check(SecurityKeyPolicy.allowedKinds(setting: true, permissions: agentGrant) == M.kindBit(M.kindSSHAgent)
+          && SecurityKeyPolicy.usableKinds(setting: true, permissions: agentGrant) == 0
+          && SecurityKeyPolicy.usableKinds(setting: true, permissions: .full) == 0,
+          "security keys: a Glide Cloud session is offered nothing yet, whatever the grant")
 
     // The grant: lenient, default deny, round-trips.
     let dec = JSONDecoder()
@@ -256,6 +263,13 @@ private func securityKeyHostTests() {
     v.receive(.close(channel: vc, reason: M.closeUnavailable, detail: "no agent"))
     check(drainEvents(v) == [.closed(channel: vc, reason: M.closeUnavailable, detail: "no agent", byViewer: true)]
           && drainControl(v).isEmpty && !v.isOpen(vc), "sk host: the viewer's SkClose closes the channel, nothing in reply")
+    // Its last reply, not consumed yet when its SkClose came, is handed to the driver for the client.
+    let (lv, lc) = hostWithChannel()
+    lv.receive(.data(channel: lc, data: Data([0, 0, 0, 1, 6, 9])))
+    lv.consume(lc, 2)
+    lv.receive(.close(channel: lc, reason: M.closeClosed, detail: ""))
+    check(drainEvents(lv) == [.readable(channel: lc), .closed(channel: lc, reason: M.closeClosed, detail: "", byViewer: true, leftover: Data([0, 1, 6, 9]))],
+          "sk host: bytes the client hadn't taken come with the viewer's SkClose")
 
     // Flow control toward the viewer (§7.5).
     let (d, dc) = hostWithChannel()
@@ -356,7 +370,7 @@ private func securityKeyPermissionTests() {
           && P.hostMaySend(.securityKey(.caps(kinds: agent)), agents) && !P.hostMaySend(.securityKey(.caps(kinds: agent)), .full)
           && P.viewerMaySend(.securityKey(close), .full) && !P.viewerAccepts(.securityKey(.open(channel: 1, kind: M.kindSSHAgent, label: "")), .full),
           "sk grant: hostAccepts / hostMaySend / viewerMaySend / viewerAccepts apply it (no fall-through)")
-    check(agents.summary == "Full control · clipboard both ways · files both ways · audio · security keys (SSH agent)"
+    check(agents.summary == "Full control · clipboard both ways · files both ways · audio · security keys (SSH agent; not yet forwarded)"
           && !viewOnly.summary.contains("security keys"), "sk grant: the approval summary names security keys when granted")
 }
 
@@ -368,9 +382,19 @@ private func agentSocketTests() throws {
           && SSHAgentSetup.exportLine(path: #"/tmp/a"b$c/agent.sock"#, home: home) == #"export SSH_AUTH_SOCK="/tmp/a\"b\$c/agent.sock""#,
           "agent setup: SSH_AUTH_SOCK line, shell-quoted")
     check(SSHAgentSetup.sshConfig(path: p, home: home)
-          == "Match exec \"test -S '%d/Library/Application Support/Glide/agent/agent.sock'\"\n    IdentityAgent \"~/Library/Application Support/Glide/agent/agent.sock\""
-          && SSHAgentSetup.sshConfig(path: "/tmp/it's/agent.sock", home: home) == "Host *\n    IdentityAgent \"/tmp/it's/agent.sock\"",
-          "agent setup: ssh_config lines (Match exec while the socket exists)")
+          == "Match exec \"/usr/bin/nc -zU '%d/Library/Application Support/Glide/agent/agent.sock' 2>/dev/null\"\n    IdentityAgent \"~/Library/Application Support/Glide/agent/agent.sock\"",
+          "agent setup: ssh_config lines (Match exec while the socket is live)")
+    check(SSHAgentSetup.sshConfig(path: "/Users/me/100%/agent.sock", home: home)
+          == "Match exec \"/usr/bin/nc -zU '%d/100%%/agent.sock' 2>/dev/null\"\n    IdentityAgent \"~/100%%/agent.sock\"",
+          "agent setup: a % in the path is written %%")
+    var unquotable = true
+    for bad in ["/tmp/it's/agent.sock", "/tmp/a\"b/agent.sock", "/tmp/a\\b/agent.sock", "/tmp/a\nb/agent.sock"] {
+        let t = SSHAgentSetup.text(path: bad, home: home)
+        if SSHAgentSetup.sshConfig(path: bad, home: home) != nil || t.contains("IdentityAgent") || !t.contains("export SSH_AUTH_SOCK=") { unquotable = false }
+    }
+    check(unquotable, "agent setup: a path ssh_config can't quote gets only the export line")
+    let full = SSHAgentSetup.text(path: p, home: home)
+    check(full.contains("export SSH_AUTH_SOCK=") && full.contains("Match exec") && !full.contains("Optional"), "agent setup: both forms")
     check(AgentSocket.defaultPath(configDir: URL(fileURLWithPath: "/x/Glide", isDirectory: true)) == "/x/Glide/agent/agent.sock",
           "agent setup: the socket lives in the config folder")
 
@@ -431,6 +455,35 @@ private func agentSocketTests() throws {
     var replaced = false
     if rc == 0 { do { try again.start(); replaced = FileManager.default.fileExists(atPath: path) } catch { print("    \(error)") } }
     check(rc == 0 && replaced, "agent socket: a stale socket file is replaced")
+
+    // At launch (removeStale): a live socket stays, a dead one goes, anything else stays.
+    // The setup lines' Match exec test, run the way ssh runs it, tells the two apart too.
+    func matchExec(_ path: String) -> Int32? {
+        guard let block = SSHAgentSetup.sshConfig(path: path, home: "/nonexistent-home"),
+              let head = block.range(of: "Match exec \""), let tail = block.range(of: "\"\n", range: head.upperBound..<block.endIndex)
+        else { return nil }
+        let cmd = String(block[head.upperBound..<tail.lowerBound]).replacingOccurrences(of: "%%", with: "%")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", cmd]
+        do { try p.run() } catch { print("    \(error)"); return nil }
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+    let liveExec = matchExec(path)
+    check(!AgentSocket.removeStale(path: path) && FileManager.default.fileExists(atPath: path), "agent socket: removeStale leaves a live socket")
+    let liveStatus = liveExec.map { String($0) } ?? "didn't run"
+    check(liveExec == 0, "agent setup: the Match exec test passes for a live socket (\(liveStatus))")
     again.stop()
+    let dead = socket(AF_UNIX, SOCK_STREAM, 0)
+    let rc2 = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(dead, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+    close(dead)  // bound, never unlinked: what a crash leaves
+    let deadExec = matchExec(path)
+    let deadStatus = deadExec.map { String($0) } ?? "didn't run"
+    check(rc2 == 0 && deadExec != nil && deadExec != 0, "agent setup: the Match exec test fails for a dead socket (\(deadStatus))")
+    check(rc2 == 0 && AgentSocket.removeStale(path: path) && !FileManager.default.fileExists(atPath: path), "agent socket: removeStale removes a dead socket")
+    check(matchExec(path).map { $0 != 0 } ?? false, "agent setup: the Match exec test fails without a socket")
+    FileManager.default.createFile(atPath: path, contents: Data("x".utf8))
+    check(!AgentSocket.removeStale(path: path) && FileManager.default.fileExists(atPath: path), "agent socket: removeStale leaves a file that isn't a socket")
     try? FileManager.default.removeItem(at: base)
 }

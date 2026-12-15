@@ -218,7 +218,9 @@ implementation follows (SECURITY_KEYS.md §7 has the full model):
   16 KiB messages and a 256 KiB window per channel and direction (PROTOCOL.md §7.4–7.5), so a host
   can't make the viewer buffer without bound.
 - **The Mac's agent socket** (`~/Library/Application Support/Glide/agent/agent.sock`, 0600 in a
-  0700 folder) exists only while a session has the SSH agent switched on, and accepts only
+  0700 folder) exists only while a session has the SSH agent switched on (a crash can leave the
+  file behind until Glide starts again and removes it; nothing answers on it, and the setup
+  lines' `Match exec` test skips it), and accepts only
   processes of the same user (kernel-checked peer credentials). Any of them can ask for a
   signature through it: same-user processes are inside the Mac's trust boundary, as with any SSH
   agent, and the PC's confirmation is what stands between them and the key. The client's process

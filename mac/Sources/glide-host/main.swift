@@ -414,6 +414,7 @@ if hostTestMode {
         Instance.handle(line, showSetup: {}, quit: { reason in log("instance: \(reason)"); shutdown(reason: reason) })
     }
     hosting.start(reason: "test mode")
+    SSHAgentForwarding.shared.removeStale()  // a socket a crashed Glide left (SSHAgentForwarding.swift)
     HostShutdown.installSignalHandlers()
     withExtendedLifetime(delegate) { app.run() }
     exit(0)
@@ -512,6 +513,9 @@ pairing.instanceCommand = { line in
     })
 }
 if hosting.state.on { hosting.start(reason: launchMode == .background ? "started at login" : "opened") }
+// An SSH agent socket a crashed (or killed) Glide left behind goes, unless something still serves
+// it; a viewer-only process leaves it to the Glide that hosts.
+if !viewerOnly { SSHAgentForwarding.shared.removeStale() }
 // Graceful signals: the usual exit steps (Shutdown.swift: control socket, displays back, managed
 // sessions ended and audit sent). A mirror set whose master vanishes is dissolved by macOS, which
 // can leave the monitor in another mode, so the displays are restored first. Deferred while this

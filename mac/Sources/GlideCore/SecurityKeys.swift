@@ -142,8 +142,14 @@ public enum SecurityKeyPolicy {
         return ManagedPermissions.effective(p).securityKeys.kinds
     }
 
-    /// What the host puts in SkCaps (0 = it doesn't send SkCaps).
+    /// What the host puts in SkCaps (0 = it doesn't send SkCaps). Nothing in a Glide Cloud
+    /// session for now, whatever the grant says: forwarding there waits for the
+    /// `session.security_key` audit events (SECURITY_KEYS.md §9 phase 5), and the Windows viewer
+    /// clears caps bit 17 in managed sessions until then too. `allowedKinds` (the shared policy
+    /// vectors) and the transport filter (`ManagedPermissions.securityKeyAllowed`) stay as
+    /// specified, so lifting this gate is the only change needed once the audit events exist.
     public static func usableKinds(setting: Bool, permissions: CloudPermissions?) -> UInt32 {
-        allowedKinds(setting: setting, permissions: permissions) & implementedKinds
+        guard permissions == nil else { return 0 }
+        return allowedKinds(setting: setting, permissions: permissions) & implementedKinds
     }
 }

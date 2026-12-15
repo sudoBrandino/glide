@@ -944,11 +944,10 @@ struct SettingsView: View {
                         Button("Copy Setup Lines") { m.copyAgentSetup() }
                     }
                 }
-                .disabled(!m.config.offersSecurityKeys)
             } header: {
                 Text("Security keys (experimental)")
             } footer: {
-                note("ssh on this Mac can sign with the keys of the PC's SSH agent (a YubiKey plugged into the PC) once the PC turns it on for the session; the PC asks you to confirm what gets signed. The socket exists only while it's on. Glide doesn't change SSH_AUTH_SOCK: point ssh at the socket with the setup lines. Applies at once.")
+                note("ssh on this Mac can sign with the keys of the PC's SSH agent (a YubiKey plugged into the PC) once the PC turns it on for the session; the PC asks you to confirm what gets signed. The socket exists only while it's on. Glide doesn't change SSH_AUTH_SOCK: point ssh at the socket with the setup lines. Applies at once. Not in Glide Cloud sessions yet.")
             }
         }
         .formStyle(.grouped)

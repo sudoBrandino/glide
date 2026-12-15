@@ -488,9 +488,14 @@ Experimental, off by default on both sides. On the Mac:
    ```
    # ~/.ssh/config, at the top (ssh takes the first IdentityAgent it finds): the PC's agent while
    # a Glide session forwards it, your usual agent (a later `Host *` block) otherwise.
-   Match exec "test -S '%d/Library/Application Support/Glide/agent/agent.sock'"
+   Match exec "/usr/bin/nc -zU '%d/Library/Application Support/Glide/agent/agent.sock' 2>/dev/null"
        IdentityAgent "~/Library/Application Support/Glide/agent/agent.sock"
    ```
+
+   The `Match exec` test connects to the socket (and hangs up at once), so it holds only while a
+   Glide session serves it: a socket a crashed Glide left behind doesn't count, and Glide removes
+   such a leftover when it starts. For a path with a quote, a backslash or a line break, ssh_config
+   can't quote it, and the setup lines give only the `export` line.
 
    To use it for some hosts only, put `Host github.com` (or a `Match host …`) in front of the
    `IdentityAgent` line instead of the `Match exec` line, and accept that `ssh` to those hosts
@@ -499,7 +504,9 @@ Experimental, off by default on both sides. On the Mac:
 The socket is `~/Library/Application Support/Glide/agent/agent.sock` (it moves with
 `$GLIDE_HOST_CONFIG_DIR`; `glide-host --agent-socket-path` prints it). It exists only while a
 session has the agent switched on, and goes when the PC switches it off, the session ends or Glide
-quits; a connection that arrives then is closed at once, and `ssh` carries on without the agent.
+quits (or, after a crash, when Glide starts again); a connection that arrives then is closed at
+once, and `ssh` carries on without the agent. Glide Cloud sessions don't offer it yet (until the
+`session.security_key` audit events exist), whatever the grant says.
 Only processes of the same user can connect. Each connection is one channel (at most 8 at once);
 the PC sees it labelled with the client's name and pid (`ssh (pid 4242)`), for its log only. The
 Mac's log (Glide → Open Log) has a line per channel opened and closed, never what it carried.

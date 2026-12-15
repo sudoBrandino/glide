@@ -52,11 +52,12 @@ public struct CloudSecurityKeys: Codable, Equatable, Sendable {
         smartcard = (try? c.decodeIfPresent(Bool.self, forKey: .smartcard)) ?? false
     }
 
-    /// "security keys (SSH agent, WebAuthn)" for the approval prompt and logs; nil when nothing is
-    /// allowed.
+    /// "security keys (SSH agent, WebAuthn; not yet forwarded)" for the approval prompt and logs;
+    /// nil when nothing is allowed. "Not yet forwarded": this host offers nothing in a Glide
+    /// Cloud session until the audit events exist (`SecurityKeyPolicy.usableKinds`).
     public var summary: String? {
         let names = [agents ? "SSH agent" : nil, webauthn ? "WebAuthn" : nil, ctap ? "CTAP" : nil, smartcard ? "smart card" : nil].compactMap { $0 }
-        return names.isEmpty ? nil : "security keys (\(names.joined(separator: ", ")))"
+        return names.isEmpty ? nil : "security keys (\(names.joined(separator: ", ")); not yet forwarded)"
     }
 
     /// The §7 kinds this grant allows (`smartcard` has none yet: PIV forwarding isn't specified).

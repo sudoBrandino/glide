@@ -19,7 +19,19 @@ final class SSHAgentForwarding: @unchecked Sendable {
     /// Glide is quitting: never bind again.
     private var closed = false
 
+    /// At launch, before any session: remove a socket a Glide that crashed (or was killed) left
+    /// behind, if nothing serves it. The setup lines' `Match exec` already skips a dead socket;
+    /// this keeps `SSH_AUTH_SOCK` users from a dead one too.
+    func removeStale() {
+        lock.lock(); defer { lock.unlock() }
+        guard socket == nil, !closed else { return }
+        if AgentSocket.removeStale(path: Self.path) { log("ssh-agent: removed a stale agent socket at \(Self.path)") }
+    }
+
     /// `s` has the SSH agent enabled: route new connections to it, binding the socket if needed.
+    /// The host serves one viewer at a time (a new connection replaces the session before it), so
+    /// the latest session to enable it takes the socket over; `deactivate` from the one it
+    /// replaced then leaves it alone.
     func activate(_ s: SessionSecurityKeys) {
         lock.lock(); defer { lock.unlock() }
         guard !closed else { return }
@@ -210,8 +222,13 @@ final class SessionSecurityKeys {
                 if agent { SSHAgentForwarding.shared.activate(self) } else { SSHAgentForwarding.shared.deactivate(self) }
             case let .readable(ch):
                 if let c = conns[ch] { pumpToClient(c) }
-            case let .closed(ch, reason, detail, byViewer):
+            case let .closed(ch, reason, detail, byViewer, leftover):
                 guard let c = conns.removeValue(forKey: ch) else { continue }
+                // The viewer's last bytes (its agent's reply, then SkClose) still go to the client
+                // if its socket takes them now; best effort, never waiting.
+                if !leftover.isEmpty, case let .wrote(n) = c.write(leftover), n < leftover.count {
+                    log("session \(sessionId): ssh-agent: channel \(ch): \(leftover.count - n) bytes the client didn't take before the close")
+                }
                 c.close()
                 let d = detail.isEmpty ? "" : " (\(detail))"
                 log("session \(sessionId): ssh-agent: channel \(ch) closed by the \(byViewer ? "viewer" : "host"): \(Self.reason(reason))\(d)")

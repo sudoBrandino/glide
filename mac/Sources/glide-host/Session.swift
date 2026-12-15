@@ -796,7 +796,7 @@ final class Session: @unchecked Sendable {
         securityKeysReady = true
         let kinds = SecurityKeyPolicy.usableKinds(setting: securityKeysSetting, permissions: permissions)
         if first && kinds == 0 {
-            let why = !securityKeysSetting ? "off on this host (Settings → Sharing)" : "not allowed for this managed session"
+            let why = !securityKeysSetting ? "off on this host (Settings → Sharing)" : "not forwarded in Glide Cloud sessions yet"
             log("session \(id): the viewer can forward security keys; \(why)")
         }
         sk.setOffer(kinds)

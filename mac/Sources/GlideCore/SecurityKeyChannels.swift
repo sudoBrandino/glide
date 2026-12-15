@@ -37,8 +37,10 @@ public final class HostSecurityKeyChannels {
         case readable(channel: UInt32)
         /// The channel is gone and its local end should close: the viewer closed or refused it
         /// (`byViewer`), or this side did on a protocol error (reason 6) or because its kind was
-        /// disabled (reason 1). Not sent for the driver's own `close` / `finish`.
-        case closed(channel: UInt32, reason: UInt8, detail: String, byViewer: Bool)
+        /// disabled (reason 1). Not sent for the driver's own `close` / `finish`. `leftover`: when
+        /// the viewer closed it, the stream bytes it sent that weren't consumed yet (its agent's
+        /// last reply), for the driver to hand the client before closing; empty otherwise.
+        case closed(channel: UInt32, reason: UInt8, detail: String, byViewer: Bool, leftover: Data = Data())
     }
 
     /// Why `open` gave no channel.
@@ -142,8 +144,8 @@ public final class HostSecurityKeyChannels {
         case let .ack(channel, bytes):
             onAck(channel, bytes)
         case let .close(channel, reason, detail):
-            if channels.removeValue(forKey: channel) != nil {
-                events.append(.closed(channel: channel, reason: reason, detail: detail, byViewer: true))
+            if let c = channels.removeValue(forKey: channel) {
+                events.append(.closed(channel: channel, reason: reason, detail: detail, byViewer: true, leftover: c.inbox))
             }
         }
     }
