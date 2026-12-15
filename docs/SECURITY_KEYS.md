@@ -3,7 +3,8 @@
 **Status: research and design. No forwarding is implemented yet.** Written 2026-12-14. The
 protocol and policy groundwork (phase 3 of [§9](#9-phased-plan)) is in place: the wire format is
 [PROTOCOL.md §7](PROTOCOL.md#7-security-keys-v18), and the Glide Cloud permission is honoured,
-default deny.
+default deny. The viewer's core for the SSH agent (phase 4) is written and unit-tested but not
+yet connected to a session.
 
 The goal: plug a YubiKey into the Windows PC (the viewer) and use it on the Mac (the host) during
 a Glide session, the way it would work if the key were plugged into the Mac. A YubiKey is several
@@ -753,6 +754,15 @@ Each phase is one small PR unless noted. The OTP test and the spikes come first.
    - THREAT_MODEL.md section.
 4. **Viewer confirmation UI and filter core** (Windows): the dialog, the per-RP allow window, rate
    limits, the CTAP/APDU/agent allowlists as pure, unit-tested Rust (`windows/src/seckey/`).
+   Done for what phase 5 needs, not yet on the wire: the channel state machine of PROTOCOL.md
+   §7.2–7.5 (`seckey::channel`), the agent allowlist and what the dialog shows, tested on captured
+   OpenSSH traffic (`seckey::agent`), the allow window and rate limits (`seckey::confirm`), and
+   the Task Dialog (`win::seckey_prompt`). Rate limits as built: a second request while a dialog
+   is open is refused (reason 8) without turning anything off; more than 10 dialogs a minute or 3
+   denials in a row (a 60 s timeout counts as one) turn forwarding off for the session until the
+   user turns it on again. An SSH request with no `session-bind` destination, or data that is
+   neither a login nor `SSHSIG`, gets no 5-minute option. The CTAP and APDU allowlists come with
+   their kinds (phases 7 and 9).
 5. **SSH agent forwarding**: Mac socket + `SSH_AUTH_SOCK`, viewer ↔ OpenSSH agent pipe,
    `session-bind` display. *The first feature users get.*
 6. **Design B, Mac side**: the Chromium extension + native messaging host in Glide.app, installed
