@@ -183,8 +183,27 @@ public enum ManagedPermissions {
             return hostAcceptsFile(f, p)
         case .audioEnable:
             return true  // the host only sends audio when `audio` allows it; muting is harmless
+        case let .securityKey(k):
+            return securityKeyAllowed(k, p, fromViewer: true)
         case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay:
             return true
+        }
+    }
+
+    /// A §7 message, either way (same rule as Windows `Permissions::allows`, PROTOCOL.md §7.7):
+    /// nothing unless the grant allows some kind (never in view only). SkCaps and SkOpen only from
+    /// the host and only for granted kinds (SkCaps{0}, withdrawing, always passes); SkEnable only
+    /// from the viewer, and only SkEnable{0} when nothing is granted; channel data and acks need
+    /// some granted kind; SkClose always passes (it only ends a channel). Which channel is which
+    /// kind is the channel owner's check.
+    public static func securityKeyAllowed(_ m: SecurityKeyMessage, _ perms: CloudPermissions, fromViewer: Bool) -> Bool {
+        let granted = effective(perms).securityKeys.kinds
+        switch m {
+        case let .caps(kinds): return !fromViewer && kinds & ~granted == 0
+        case let .enable(kinds): return fromViewer && (granted != 0 || kinds == 0)
+        case let .open(_, kind, _): return !fromViewer && granted & SecurityKeyMessage.kindBit(kind) != 0
+        case .data, .ack: return granted != 0
+        case .close: return true
         }
     }
 
@@ -216,6 +235,7 @@ public enum ManagedPermissions {
         case let .file(f): return fileAllowed(f, p, fromViewer: true)
         // No audio: the viewer never asks for it; turning it off is always fine (like Windows).
         case let .audioEnable(on): return p.audio || !on
+        case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: true)
         case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay:
             return true
         }
@@ -228,7 +248,10 @@ public enum ManagedPermissions {
         case .clipboardCaps: return effective(p).clipboard != .off  // what the host accepts, too (like Windows)
         case .audioConfig, .audioFrame: return p.audio
         case let .file(f): return fileAllowed(f, p, fromViewer: false)
-        default: return true
+        case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: false)
+        case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
+             .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps:
+            return true
         }
     }
 

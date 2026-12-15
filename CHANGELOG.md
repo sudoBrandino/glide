@@ -18,12 +18,22 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
+- Mac, experimental and off by default: **SSH agent forwarding from the PC**. With Settings →
+  Sharing → *Let a connected PC lend its security keys (SSH)* on, and the PC's user turning it on
+  for the session, `ssh` and `git` on the Mac can sign with the keys of the PC's SSH agent (for
+  example a YubiKey plugged into the PC); the PC asks you to confirm what gets signed. The agent socket,
+  `~/Library/Application Support/Glide/agent/agent.sock`, exists only while it's on. Glide never
+  changes `SSH_AUTH_SOCK`: *Copy Setup Lines* in Settings (or `glide-host --ssh-agent-setup`)
+  gives the `export SSH_AUTH_SOCK=…` line and a `~/.ssh/config` block that uses Glide's agent only
+  while a session forwards it, so your usual agent (1Password, ssh-agent) stays the default. Needs
+  the Windows viewer's side (below) as well: nothing is forwarded unless both switches are on.
+  Glide Cloud sessions keep it off for now, until Glide Cloud records security-key use in the
+  session's audit log.
 - Windows viewer, experimental and off by default: SSH agent forwarding, so `ssh` and git
   signing on the Mac can use the keys in the PC's SSH agent (the Windows OpenSSH Authentication
   Agent), including a YubiKey's `-sk` keys (`docs/SECURITY_KEYS.md`). It needs
   `"security_keys": true` in the PC's `%APPDATA%\Glide\config.json` and a Mac host that offers it
-  (not in Glide Cloud sessions yet),
-  which doesn't ship yet, so nothing changes in a session today. Once both are there, the Glide
+  (above; not in Glide Cloud sessions yet). Once both are there, the Glide
   menu shows **Use this PC's security keys on <Mac>**, off at the start of every session. While
   it is on, the connection bar and the window title show a key, and every signature first asks in
   a Windows dialog that names the Mac as you saved it, what is being signed and, for an SSH

@@ -402,6 +402,22 @@ final class SettingsModel: ObservableObject {
         saveSharing("the file transfer setting") { c in var s = c.files ?? FileSettings(); s.receive = on ? nil : false; c.files = s }
     }
 
+    /// host.json `securityKeys.enabled` (PROTOCOL.md §7.8). Unlike the rest of Sharing it applies
+    /// at once: a connected PC is offered (or loses) the SSH agent with SkCaps.
+    func setSecurityKeys(_ on: Bool) {
+        guard let c = save("the security keys setting", { $0.securityKeys = on ? SecurityKeySettings(enabled: true) : nil }) else { return }
+        actions.sharingChanged(c)
+        notice = on ? "Saved. A connected PC can now lend its SSH agent; it is turned on there, for each session."
+            : "Saved. Security-key forwarding is off, also for the connected PC."
+    }
+
+    /// The SSH_AUTH_SOCK and ~/.ssh/config lines (Glide never sets them itself).
+    func copyAgentSetup() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(SSHAgentForwarding.setupText + "\n", forType: .string)
+        notice = "Copied the SSH setup lines. Paste them in a terminal or at the top of ~/.ssh/config."
+    }
+
     var resolvedDownloadDir: URL { HostFileConfig(config.files).downloadDir }
 
     func chooseDownloadDir() {
@@ -445,7 +461,7 @@ final class SettingsModel: ObservableObject {
         let a = NSAlert()
         a.alertStyle = .warning
         a.messageText = "Reset Glide's settings?"
-        a.informativeText = "Every setting goes back to its default: the PC's address is removed and connecting out stops, the display mode is Automatic, the virtual display is on, and clipboard, audio and file transfer are on.\n\nYour paired viewers, this Mac's key and the login item are kept."
+        a.informativeText = "Every setting goes back to its default: the PC's address is removed and connecting out stops, the display mode is Automatic, the virtual display is on, clipboard, audio and file transfer are on, and security-key forwarding is off.\n\nYour paired viewers, this Mac's key and the login item are kept."
         a.addButton(withTitle: "Reset")
         a.addButton(withTitle: "Cancel")
         guard a.runModal() == .alertFirstButtonReturn else { return }
@@ -918,6 +934,20 @@ struct SettingsView: View {
                 Text("File transfer")
             } footer: {
                 note("Changes apply from the next connection.")
+            }
+            Section {
+                toggle("Let a connected PC lend its security keys (SSH)", m.config.offersSecurityKeys) { m.setSecurityKeys($0) }
+                LabeledContent("Agent socket") {
+                    HStack {
+                        Text(SSHAgentForwarding.path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~"))
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        Button("Copy Setup Lines") { m.copyAgentSetup() }
+                    }
+                }
+            } header: {
+                Text("Security keys (experimental)")
+            } footer: {
+                note("ssh on this Mac can sign with the keys of the PC's SSH agent (a YubiKey plugged into the PC) once the PC turns it on for the session; the PC asks you to confirm what gets signed. The socket exists only while it's on. Glide doesn't change SSH_AUTH_SOCK: point ssh at the socket with the setup lines. Applies at once. Not in Glide Cloud sessions yet.")
             }
         }
         .formStyle(.grouped)

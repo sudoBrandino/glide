@@ -355,10 +355,14 @@ public enum ClientMessage {
     case mouseDelta(dx: Int16, dy: Int16)
     /// §3.6 `0x19`.
     case keyExtra(KeyExtra)
+    /// §7 (0x90–0x95), only once negotiated; the host's `HostSecurityKeyChannels` ignores the
+    /// host-to-viewer types.
+    case securityKey(SecurityKeyMessage)
 
     public var encoded: Data {
         switch self {
         case let .file(m): return m.encoded
+        case let .securityKey(m): return m.encoded
         case let .clipboard(c):
             var w = ByteWriter(capacity: 1 + c.encodedSize)
             w.u8(0x50); c.write(&w)
@@ -451,6 +455,7 @@ public enum ClientMessage {
         case 0x62: return .audioEnable(try r.u8() != 0)
         case 0x0A: return .pairConfirm(try r.u8() != 0)
         case 0x70...0x79: return .file(try FileMessage.read(type: t, &r))
+        case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0x80: return .latencyEnable(flags: try r.u8())
         case 0x82:
             let n = try r.u16(), f = try r.u8()
@@ -503,6 +508,8 @@ public enum HostMessage {
     case displayChanged(id: UInt32, reason: UInt8, requested: UInt32)
     /// §3.6, only to viewers with caps bit 12, after ServerHello.
     case inputCaps(InputCaps)
+    /// §7 (0x90–0x95), only to viewers with caps bit 17.
+    case securityKey(SecurityKeyMessage)
 
     public var encoded: Data {
         switch self {
@@ -522,6 +529,8 @@ public enum HostMessage {
             w.u8(0x61); w.u32(seq); w.u64(t); w.bytes(pcm)
             return w.data
         case let .file(m):
+            return m.encoded
+        case let .securityKey(m):
             return m.encoded
         case let .cursorPos(x, y, vis):
             var w = ByteWriter(capacity: 10); w.u8(0x41); w.f32(x); w.f32(y); w.u8(vis ? 1 : 0); return w.data
@@ -603,6 +612,7 @@ public enum HostMessage {
         case 0x60: return .audioConfig(try AudioConfig.read(&r))
         case 0x61: return .audioFrame(seq: try r.u32(), captureTimeUs: try r.u64(), pcm: r.restSlice())
         case 0x70...0x79: return .file(try FileMessage.read(type: t, &r))
+        case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0x81: return .frameTiming(try FrameTiming.read(&r))
         case 0x05: return .displayInfo(preference: try r.u8(), modeW: try r.u16(), modeH: try r.u16(), hidpi: try r.u8() != 0)
         case 0x06:

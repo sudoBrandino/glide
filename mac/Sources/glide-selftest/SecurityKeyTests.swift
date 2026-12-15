@@ -98,6 +98,13 @@ func securityKeyTests(vectorsDir: URL) throws {
           && SecurityKeyPolicy.usableKinds(setting: true, permissions: nil) == SecurityKeyPolicy.implementedKinds
           && SecurityKeyPolicy.usableKinds(setting: false, permissions: nil) == 0,
           "security keys: only implemented kinds are offered")
+    // Glide Cloud: nothing offered until the session.security_key audit events exist, even when
+    // the grant allows the agent (the policy and the transport filter still follow the grant).
+    let agentGrant = CloudPermissions(control: true, clipboard: .both, files: .both, audio: true, securityKeys: CloudSecurityKeys(agents: true))
+    check(SecurityKeyPolicy.allowedKinds(setting: true, permissions: agentGrant) == M.kindBit(M.kindSSHAgent)
+          && SecurityKeyPolicy.usableKinds(setting: true, permissions: agentGrant) == 0
+          && SecurityKeyPolicy.usableKinds(setting: true, permissions: .full) == 0,
+          "security keys: a Glide Cloud session is offered nothing yet, whatever the grant")
 
     // The grant: lenient, default deny, round-trips.
     let dec = JSONDecoder()
@@ -126,4 +133,369 @@ func securityKeyTests(vectorsDir: URL) throws {
     let cfg = try dec.decode(HostConfig.self, from: Data(#"{"securityKeys":{"enabled":true}}"#.utf8))
     check(cfg.offersSecurityKeys && !cfg.resettingPreferences().offersSecurityKeys, "host.json securityKeys: read; Reset Settings turns it off")
     check(HostConfig.knownKeys.contains("securityKeys"), "host.json securityKeys is a known key")
+
+    securityKeyWireTests()
+    securityKeyHostTests()
+    securityKeyPermissionTests()
+    try agentSocketTests()
+}
+
+// MARK: - The host's side (phase 5: ssh-agent)
+
+private let agentBit = SecurityKeyMessage.kindBit(SecurityKeyMessage.kindSSHAgent)
+
+private func drainControl(_ h: HostSecurityKeyChannels) -> [SecurityKeyMessage] {
+    var out: [SecurityKeyMessage] = []
+    while let m = h.pollControl() { out.append(m) }
+    return out
+}
+
+private func drainEvents(_ h: HostSecurityKeyChannels) -> [HostSecurityKeyChannels.Event] {
+    var out: [HostSecurityKeyChannels.Event] = []
+    while let e = h.pollEvent() { out.append(e) }
+    return out
+}
+
+private func opened(_ r: HostSecurityKeyChannels.OpenResult) -> UInt32? {
+    if case let .opened(c) = r { return c }
+    return nil
+}
+
+/// ssh-agent offered and switched on by the viewer, queues drained.
+private func enabledHost() -> HostSecurityKeyChannels {
+    let h = HostSecurityKeyChannels(negotiated: true)
+    h.setOffer(agentBit)
+    h.receive(.enable(kinds: agentBit))
+    _ = drainControl(h)
+    _ = drainEvents(h)
+    return h
+}
+
+/// An enabled host with one channel open (its SkOpen drained).
+private func hostWithChannel() -> (HostSecurityKeyChannels, UInt32) {
+    let h = enabledHost()
+    let c = opened(h.open(kind: SecurityKeyMessage.kindSSHAgent, label: "ssh")) ?? 0
+    _ = drainControl(h)
+    return (h, c)
+}
+
+/// The messages travel as ClientMessage / HostMessage `.securityKey`.
+private func securityKeyWireTests() {
+    typealias M = SecurityKeyMessage
+    var ok = false
+    if case .securityKey(.enable(kinds: 2))? = try? ClientMessage.decode(Data([0x91, 2, 0, 0, 0])) { ok = true }
+    check(ok && ClientMessage.securityKey(.ack(channel: 1, bytes: 5)).encoded == M.ack(channel: 1, bytes: 5).encoded,
+          "sk: ClientMessage carries §7 messages")
+    ok = false
+    if case .securityKey(.open(channel: 1, kind: 1, label: "ssh"))? = try? HostMessage.decode(Data([0x92, 1, 0, 0, 0, 1, 3, 0]) + Data("ssh".utf8)) { ok = true }
+    check(ok && HostMessage.securityKey(.caps(kinds: 2)).encoded == Data([0x90, 2, 0, 0, 0]), "sk: HostMessage carries §7 messages")
+    check((try? ClientMessage.decode(Data([0x93, 1, 0, 0]))) == nil && (try? HostMessage.decode(Data([0x96]))) == nil,
+          "sk: truncated or unknown §7 types rejected")
+    check(SecurityKeyPolicy.implementedKinds == agentBit, "sk: the host implements ssh-agent")
+}
+
+private func securityKeyHostTests() {
+    typealias M = SecurityKeyMessage
+    typealias H = HostSecurityKeyChannels
+    let agent = agentBit
+
+    // Negotiation (§7.2, §7.7).
+    let off = H(negotiated: false)
+    off.setOffer(agent)
+    off.receive(.enable(kinds: agent))
+    check(drainControl(off).isEmpty && off.enabled == 0 && off.open(kind: M.kindSSHAgent, label: "ssh") == .notEnabled,
+          "sk host: nothing without caps bit 17")
+    let h = H(negotiated: true)
+    h.setOffer(0)
+    h.receive(.enable(kinds: agent))
+    check(drainControl(h).isEmpty && h.enabled == 0 && !h.offered, "sk host: no SkCaps{0} to start; SkEnable before SkCaps ignored")
+    h.setOffer(agent | 0x1_0000)
+    check(drainControl(h) == [.caps(kinds: agent)], "sk host: SkCaps with the defined kinds offered")
+    h.setOffer(agent)
+    check(drainControl(h).isEmpty, "sk host: SkCaps again only when the offer changes")
+    h.receive(.caps(kinds: agent))
+    h.receive(.open(channel: 5, kind: M.kindSSHAgent, label: "x"))
+    check(h.enabled == 0 && h.openChannels.isEmpty && drainControl(h).isEmpty && drainEvents(h).isEmpty,
+          "sk host: SkCaps / SkOpen from the viewer ignored")
+    check(h.open(kind: M.kindSSHAgent, label: "ssh") == .notEnabled, "sk host: no channel before the viewer's SkEnable")
+    h.receive(.enable(kinds: agent | M.kindBit(M.kindCTAP)))
+    check(h.enabled == agent && drainEvents(h) == [.enabledChanged(kinds: agent)], "sk host: enabled = offer ∩ SkEnable")
+    check(h.open(kind: M.kindCTAP, label: "x") == .notEnabled, "sk host: only enabled kinds open")
+
+    // Channels (§7.4): ids nonzero and increasing, never reused; at most 8.
+    var ids: [UInt32] = []
+    for _ in 0..<M.maxChannels { if let c = opened(h.open(kind: M.kindSSHAgent, label: "ssh (pid 1)")) { ids.append(c) } }
+    check(ids == Array(1...UInt32(M.maxChannels)) && h.open(kind: M.kindSSHAgent, label: "ssh") == .tooMany,
+          "sk host: channel ids 1, 2, …; at most \(M.maxChannels) open")
+    let opens = drainControl(h)
+    check(opens.count == M.maxChannels && opens.first == .open(channel: 1, kind: M.kindSSHAgent, label: "ssh (pid 1)"),
+          "sk host: an SkOpen per channel")
+    h.finish(3)
+    check(h.open(kind: M.kindSSHAgent, label: "ssh") == .tooMany, "sk host: a channel whose SkClose isn't written still counts")
+    check(drainControl(h) == [.close(channel: 3, reason: M.closeClosed, detail: "")], "sk host: the client's EOF closes with reason 0")
+    check(opened(h.open(kind: M.kindSSHAgent, label: "ssh")) == UInt32(M.maxChannels) + 1, "sk host: ids are never reused")
+    _ = drainControl(h)
+    // Disabled by the viewer: this side closes its channels too, reason 1 (§7.2 step 5).
+    h.receive(.enable(kinds: 0))
+    let closes = drainControl(h)
+    let evs = drainEvents(h)
+    let allReason1 = closes.allSatisfy { m in if case let .close(_, r, _) = m { return r == M.closeNotEnabled }; return false }
+    check(h.openChannels.isEmpty && closes.count == M.maxChannels && allReason1 && evs.count == M.maxChannels + 1
+          && evs.last == .enabledChanged(kinds: 0), "sk host: SkEnable{0} closes every channel with SkClose reason 1")
+
+    // Withdrawn by the host (Settings): SkCaps{0}, channels closed, the viewer's choice forgotten.
+    let (w, wc) = hostWithChannel()
+    w.setOffer(0)
+    check(drainControl(w) == [.caps(kinds: 0), .close(channel: wc, reason: M.closeNotEnabled, detail: "kind not enabled")]
+          && drainEvents(w).last == .enabledChanged(kinds: 0), "sk host: withdrawing sends SkCaps{0} and closes the channels")
+    w.setOffer(agent)
+    check(drainControl(w) == [.caps(kinds: agent)] && w.enabled == 0, "sk host: offered again, it stays off until a new SkEnable")
+
+    // Stale messages (§7.4): ignored, nothing sent.
+    let (st, _) = hostWithChannel()
+    st.receive(.data(channel: 9, data: Data([1])))
+    st.receive(.ack(channel: 9, bytes: 0))
+    st.receive(.close(channel: 9, reason: 0, detail: ""))
+    check(drainControl(st).isEmpty && drainEvents(st).isEmpty, "sk host: messages for a channel that isn't open are ignored")
+
+    // The viewer refuses or closes: no reply.
+    let (v, vc) = hostWithChannel()
+    v.receive(.close(channel: vc, reason: M.closeUnavailable, detail: "no agent"))
+    check(drainEvents(v) == [.closed(channel: vc, reason: M.closeUnavailable, detail: "no agent", byViewer: true)]
+          && drainControl(v).isEmpty && !v.isOpen(vc), "sk host: the viewer's SkClose closes the channel, nothing in reply")
+    // Its last reply, not consumed yet when its SkClose came, is handed to the driver for the client.
+    let (lv, lc) = hostWithChannel()
+    lv.receive(.data(channel: lc, data: Data([0, 0, 0, 1, 6, 9])))
+    lv.consume(lc, 2)
+    lv.receive(.close(channel: lc, reason: M.closeClosed, detail: ""))
+    check(drainEvents(lv) == [.readable(channel: lc), .closed(channel: lc, reason: M.closeClosed, detail: "", byViewer: true, leftover: Data([0, 1, 6, 9]))],
+          "sk host: bytes the client hadn't taken come with the viewer's SkClose")
+
+    // Flow control toward the viewer (§7.5).
+    let (d, dc) = hostWithChannel()
+    let big = Data(repeating: 0x5A, count: Int(M.window) + 1000)
+    check(d.send(dc, big) == Int(M.window) && d.sendRoom(dc) == 0, "sk host: the client is read only as far as the window")
+    var chunks: [Int] = []
+    while let m = d.pollData() { if case let .data(c, p) = m, c == dc { chunks.append(p.count) } }
+    check(chunks.allSatisfy { $0 >= 1 && $0 <= M.dataMax } && chunks.reduce(0, +) == Int(M.window),
+          "sk host: SkData of 1..16384 bytes, no more than the window unacked")
+    d.receive(.ack(channel: dc, bytes: UInt64(M.dataMax)))
+    check(d.sendRoom(dc) == M.dataMax && d.isOpen(dc), "sk host: an ack opens the window again")
+    d.receive(.ack(channel: dc, bytes: 10))
+    check(!d.isOpen(dc) && drainControl(d) == [.close(channel: dc, reason: M.closeProtocol, detail: "bad ack")],
+          "sk host: a decreasing ack closes the channel (reason 6)")
+    let (a, ac) = hostWithChannel()
+    a.receive(.ack(channel: ac, bytes: 1))
+    check(!a.isOpen(ac) && drainEvents(a) == [.closed(channel: ac, reason: M.closeProtocol, detail: "bad ack", byViewer: false)],
+          "sk host: an ack above what was sent closes the channel (reason 6)")
+    let (f, fc) = hostWithChannel()
+    f.send(fc, Data([1, 2, 3]))
+    f.finish(fc)
+    check(f.sendRoom(fc) == 0 && drainControl(f).isEmpty && f.pollData() == .data(channel: fc, data: Data([1, 2, 3]))
+          && drainControl(f) == [.close(channel: fc, reason: M.closeClosed, detail: "")], "sk host: on EOF what is queued goes first, then SkClose")
+
+    // Flow control from the viewer (§7.5).
+    let (r, rc) = hostWithChannel()
+    r.receive(.data(channel: rc, data: Data([0, 0, 0, 1, 11])))
+    check(drainEvents(r) == [.readable(channel: rc)] && r.peek(rc, max: 3) == Data([0, 0, 0]) && r.pending(rc) == 5,
+          "sk host: the viewer's data waits for the client")
+    r.consume(rc, 3)
+    check(drainControl(r).isEmpty, "sk host: no ack while input still waits (under window/4)")
+    r.consume(rc, 2)
+    check(drainControl(r) == [.ack(channel: rc, bytes: 5)], "sk host: an ack once the input is drained")
+    r.receive(.data(channel: rc, data: Data([1])))
+    r.consume(rc, 1)
+    r.receive(.data(channel: rc, data: Data([2])))
+    r.consume(rc, 1)
+    check(drainControl(r) == [.ack(channel: rc, bytes: 7)], "sk host: one ack queued per channel, the latest")
+    _ = drainEvents(r)
+    var flood = 0
+    while flood <= Int(M.window) { r.receive(.data(channel: rc, data: Data(count: M.dataMax))); flood += M.dataMax }
+    check(!r.isOpen(rc) && drainControl(r) == [.close(channel: rc, reason: M.closeProtocol, detail: "window exceeded")],
+          "sk host: data beyond the window closes the channel (reason 6)")
+    for bad in [Data(), Data(count: M.dataMax + 1)] {
+        let (z, zc) = hostWithChannel()
+        z.receive(.data(channel: zc, data: bad))
+        check(!z.isOpen(zc) && drainEvents(z) == [.closed(channel: zc, reason: M.closeProtocol, detail: "bad data size", byViewer: false)],
+              "sk host: SkData of \(bad.count) bytes closes the channel (reason 6)")
+    }
+
+    // Bounded replies: a viewer that floods (and never reads) leaves at most an SkOpen, one ack
+    // and one close per channel queued.
+    let b = enabledHost()
+    for _ in 0..<M.maxChannels { _ = b.open(kind: M.kindSSHAgent, label: "ssh") }
+    for i in 0..<5000 {
+        let c = UInt32(i % (M.maxChannels + 2)) + 1
+        b.receive(.data(channel: c, data: Data([1])))
+        b.consume(c, 1)
+        b.receive(.ack(channel: c, bytes: 0))
+    }
+    let backlog = drainControl(b).count
+    check(backlog <= 3 * M.maxChannels, "sk host: a flooding viewer leaves \(backlog) replies queued (bounded)")
+}
+
+/// Glide Cloud's `security_keys` at the transport (PROTOCOL.md §7.7), as Windows `Permissions::allows`.
+private func securityKeyPermissionTests() {
+    typealias M = SecurityKeyMessage
+    typealias P = ManagedPermissions
+    let agent = agentBit
+    let agents = CloudPermissions(control: true, clipboard: .both, files: .both, audio: true, securityKeys: CloudSecurityKeys(agents: true))
+    let viewOnly = CloudPermissions(control: false, clipboard: .both, files: .both, audio: true, securityKeys: CloudSecurityKeys(agents: true))
+    let data = M.data(channel: 1, data: Data([0, 0, 0, 1, 11])), ack = M.ack(channel: 1, bytes: 5)
+    let close = M.close(channel: 1, reason: M.closeClosed, detail: "")
+    var noneOK = true
+    for none in [CloudPermissions.full, viewOnly] {
+        noneOK = noneOK && !P.securityKeyAllowed(.caps(kinds: agent), none, fromViewer: false)
+            && !P.securityKeyAllowed(.open(channel: 1, kind: M.kindSSHAgent, label: ""), none, fromViewer: false)
+            && !P.securityKeyAllowed(.enable(kinds: agent), none, fromViewer: true) && P.securityKeyAllowed(.enable(kinds: 0), none, fromViewer: true)
+        for v in [false, true] {
+            noneOK = noneOK && !P.securityKeyAllowed(data, none, fromViewer: v) && !P.securityKeyAllowed(ack, none, fromViewer: v)
+                && P.securityKeyAllowed(close, none, fromViewer: v)
+        }
+    }
+    check(noneOK, "sk grant: without security_keys (or view only) nothing but SkClose and SkEnable{0} passes")
+    var grantedOK = P.securityKeyAllowed(.caps(kinds: agent), agents, fromViewer: false) && !P.securityKeyAllowed(.caps(kinds: agent), agents, fromViewer: true)
+        && !P.securityKeyAllowed(.caps(kinds: 0x0E), agents, fromViewer: false) && P.securityKeyAllowed(.caps(kinds: 0), agents, fromViewer: false)
+        && P.securityKeyAllowed(.enable(kinds: agent), agents, fromViewer: true) && !P.securityKeyAllowed(.enable(kinds: agent), agents, fromViewer: false)
+        && P.securityKeyAllowed(.open(channel: 1, kind: M.kindSSHAgent, label: ""), agents, fromViewer: false)
+        && !P.securityKeyAllowed(.open(channel: 1, kind: M.kindSSHAgent, label: ""), agents, fromViewer: true)
+        && !P.securityKeyAllowed(.open(channel: 2, kind: M.kindCTAP, label: ""), agents, fromViewer: false)
+        && !P.securityKeyAllowed(.open(channel: 3, kind: 200, label: ""), agents, fromViewer: false)
+    for v in [false, true] {
+        grantedOK = grantedOK && P.securityKeyAllowed(data, agents, fromViewer: v) && P.securityKeyAllowed(ack, agents, fromViewer: v)
+            && P.securityKeyAllowed(close, agents, fromViewer: v)
+    }
+    check(grantedOK, "sk grant: agents allows its kind, the right directions only")
+    check(P.hostAccepts(.securityKey(.enable(kinds: agent)), agents) && !P.hostAccepts(.securityKey(.enable(kinds: agent)), .full)
+          && P.hostMaySend(.securityKey(.caps(kinds: agent)), agents) && !P.hostMaySend(.securityKey(.caps(kinds: agent)), .full)
+          && P.viewerMaySend(.securityKey(close), .full) && !P.viewerAccepts(.securityKey(.open(channel: 1, kind: M.kindSSHAgent, label: "")), .full),
+          "sk grant: hostAccepts / hostMaySend / viewerMaySend / viewerAccepts apply it (no fall-through)")
+    check(agents.summary == "Full control · clipboard both ways · files both ways · audio · security keys (SSH agent; not yet forwarded)"
+          && !viewOnly.summary.contains("security keys"), "sk grant: the approval summary names security keys when granted")
+}
+
+/// The agent socket (a real Unix socket in a temporary folder) and the setup lines.
+private func agentSocketTests() throws {
+    let home = "/Users/me"
+    let p = "/Users/me/Library/Application Support/Glide/agent/agent.sock"
+    check(SSHAgentSetup.exportLine(path: p, home: home) == #"export SSH_AUTH_SOCK="$HOME/Library/Application Support/Glide/agent/agent.sock""#
+          && SSHAgentSetup.exportLine(path: #"/tmp/a"b$c/agent.sock"#, home: home) == #"export SSH_AUTH_SOCK="/tmp/a\"b\$c/agent.sock""#,
+          "agent setup: SSH_AUTH_SOCK line, shell-quoted")
+    check(SSHAgentSetup.sshConfig(path: p, home: home)
+          == "Match exec \"test -S '%d/Library/Application Support/Glide/agent/agent.sock' && kill -0 $(cat '%d/Library/Application Support/Glide/agent/agent.pid' 2>/dev/null) 2>/dev/null\"\n    IdentityAgent \"~/Library/Application Support/Glide/agent/agent.sock\"",
+          "agent setup: ssh_config lines (Match exec while the socket is live)")
+    check(SSHAgentSetup.sshConfig(path: "/Users/me/100%/agent.sock", home: home)
+          == "Match exec \"test -S '%d/100%%/agent.sock' && kill -0 $(cat '%d/100%%/agent.pid' 2>/dev/null) 2>/dev/null\"\n    IdentityAgent \"~/100%%/agent.sock\"",
+          "agent setup: a % in the path is written %%")
+    var unquotable = true
+    for bad in ["/tmp/it's/agent.sock", "/tmp/a\"b/agent.sock", "/tmp/a\\b/agent.sock", "/tmp/a\nb/agent.sock"] {
+        let t = SSHAgentSetup.text(path: bad, home: home)
+        if SSHAgentSetup.sshConfig(path: bad, home: home) != nil || t.contains("IdentityAgent") || !t.contains("export SSH_AUTH_SOCK=") { unquotable = false }
+    }
+    check(unquotable, "agent setup: a path ssh_config can't quote gets only the export line")
+    let full = SSHAgentSetup.text(path: p, home: home)
+    check(full.contains("export SSH_AUTH_SOCK=") && full.contains("Match exec") && !full.contains("Optional"), "agent setup: both forms")
+    check(AgentSocket.defaultPath(configDir: URL(fileURLWithPath: "/x/Glide", isDirectory: true)) == "/x/Glide/agent/agent.sock",
+          "agent setup: the socket lives in the config folder")
+
+    // Short: a Unix socket path has at most 103 bytes, and $TMPDIR alone takes ~50.
+    let base = URL(fileURLWithPath: "/tmp/glide-sk-\(getpid())", isDirectory: true)
+    try? FileManager.default.removeItem(at: base)
+    let dir = base.appendingPathComponent("agent", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+    let path = dir.appendingPathComponent("agent.sock").path
+    let handed = DispatchSemaphore(value: 0)
+    let lock = NSLock()
+    var peer: pid_t?
+    var line = ""
+    var nonBlocking = false
+    let sock = AgentSocket(path: path) { fd, pid in
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        _ = poll(&pfd, 1, 5000)
+        var buf = [UInt8](repeating: 0, count: 64)
+        let n = read(fd, &buf, buf.count)
+        let reply = Array("ok\n".utf8)
+        _ = reply.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        lock.lock()
+        peer = pid
+        line = n > 0 ? String(decoding: buf[0..<n], as: UTF8.self) : ""
+        nonBlocking = fcntl(fd, F_GETFL) & O_NONBLOCK != 0
+        lock.unlock()
+        close(fd)
+        handed.signal()
+    }
+    try sock.start()
+    var st = stat(), dst = stat()
+    check(lstat(path, &st) == 0 && st.st_mode & S_IFMT == S_IFSOCK && st.st_mode & 0o777 == 0o600
+          && lstat(dir.path, &dst) == 0 && dst.st_mode & 0o777 == 0o700, "agent socket: 0600, in a folder made 0700")
+    let c = try ControlClient(path: path)
+    c.send("hello")
+    let reply = c.readLine()
+    _ = handed.wait(timeout: .now() + 5)
+    lock.lock(); let gotPeer = peer, gotLine = line, gotNB = nonBlocking; lock.unlock()
+    check(gotLine == "hello\n" && reply == "ok" && gotPeer == getpid() && gotNB, "agent socket: a same-user client is handed over (non-blocking, with its pid)")
+    check(AgentSocket.label(pid: getpid()).hasSuffix("(pid \(getpid()))") && AgentSocket.label(pid: nil) == "unknown client",
+          "agent socket: the SkOpen label names the client process")
+    c.close()
+    let second = AgentSocket(path: path) { fd, _ in close(fd) }
+    var inUse = false
+    do { try second.start() } catch ControlError.inUse { inUse = true }
+    check(inUse && FileManager.default.fileExists(atPath: path), "agent socket: a live socket is never replaced")
+    sock.stop()
+    check(!FileManager.default.fileExists(atPath: path), "agent socket: removed when forwarding stops")
+    // A socket left behind (a crash) is replaced.
+    let stale = socket(AF_UNIX, SOCK_STREAM, 0)
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    withUnsafeMutableBytes(of: &addr.sun_path) { b in for (i, x) in bytes.enumerated() { b[i] = x }; b[bytes.count] = 0 }
+    let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(stale, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+    close(stale)
+    let again = AgentSocket(path: path) { fd, _ in close(fd) }
+    var replaced = false
+    if rc == 0 { do { try again.start(); replaced = FileManager.default.fileExists(atPath: path) } catch { print("    \(error)") } }
+    check(rc == 0 && replaced, "agent socket: a stale socket file is replaced")
+
+    // At launch (removeStale): a live socket stays, a dead one goes, anything else stays.
+    // The setup lines' Match exec test, run the way ssh runs it, tells the two apart too.
+    func matchExec(_ path: String) -> Int32? {
+        guard let block = SSHAgentSetup.sshConfig(path: path, home: "/nonexistent-home"),
+              let head = block.range(of: "Match exec \""), let tail = block.range(of: "\"\n", range: head.upperBound..<block.endIndex)
+        else { return nil }
+        let cmd = String(block[head.upperBound..<tail.lowerBound]).replacingOccurrences(of: "%%", with: "%")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", cmd]
+        do { try p.run() } catch { print("    \(error)"); return nil }
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+    let liveExec = matchExec(path)
+    check(!AgentSocket.removeStale(path: path) && FileManager.default.fileExists(atPath: path), "agent socket: removeStale leaves a live socket")
+    let liveStatus = liveExec.map { String($0) } ?? "didn't run"
+    check(liveExec == 0, "agent setup: the Match exec test passes for a live socket (\(liveStatus))")
+    let pidFile = AgentSocket.pidPath(socketPath: path)
+    check((try? String(contentsOfFile: pidFile, encoding: .utf8)) == "\(getpid())\n", "agent socket: agent.pid names the serving process")
+    again.stop()
+    check(!FileManager.default.fileExists(atPath: pidFile), "agent socket: agent.pid removed with the socket")
+    let dead = socket(AF_UNIX, SOCK_STREAM, 0)
+    let rc2 = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(dead, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+    close(dead)  // bound, never unlinked: what a crash leaves
+    let deadExec = matchExec(path)
+    let deadStatus = deadExec.map { String($0) } ?? "didn't run"
+    check(rc2 == 0 && deadExec != nil && deadExec != 0, "agent setup: the Match exec test fails for a dead socket (\(deadStatus))")
+    // A crash leaves agent.pid too, naming a process that is gone.
+    let gone = Process()
+    gone.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+    try? gone.run()
+    gone.waitUntilExit()
+    FileManager.default.createFile(atPath: pidFile, contents: Data("\(gone.processIdentifier)\n".utf8))
+    let crashExec = matchExec(path)
+    check(rc2 == 0 && crashExec != nil && crashExec != 0, "agent setup: the Match exec test fails when agent.pid names a process that is gone")
+    check(rc2 == 0 && AgentSocket.removeStale(path: path) && !FileManager.default.fileExists(atPath: path)
+          && !FileManager.default.fileExists(atPath: pidFile), "agent socket: removeStale removes a dead socket and its agent.pid")
+    check(matchExec(path).map { $0 != 0 } ?? false, "agent setup: the Match exec test fails without a socket")
+    FileManager.default.createFile(atPath: path, contents: Data("x".utf8))
+    check(!AgentSocket.removeStale(path: path) && FileManager.default.fileExists(atPath: path), "agent socket: removeStale leaves a file that isn't a socket")
+    try? FileManager.default.removeItem(at: base)
 }

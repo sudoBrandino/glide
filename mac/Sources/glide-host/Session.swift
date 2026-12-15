@@ -72,6 +72,13 @@ final class Session: @unchecked Sendable {
     }
     /// The viewer set caps bit 13: DisplayList / DisplayChanged / SelectDisplay (PROTOCOL.md §3.5).
     private var displaysEnabled = false
+    /// Security-key channels (PROTOCOL.md §7): created at auth if the viewer set caps bit 17;
+    /// SkCaps goes out after ServerHello and the other caps. Session queue only.
+    private var securityKeys: SessionSecurityKeys?
+    /// host.json `securityKeys.enabled` as this session sees it (Settings changes it live).
+    private var securityKeysSetting = false
+    /// ServerHello and the other caps went out: SkCaps may follow (and follow setting changes).
+    private var securityKeysReady = false
     private let displayLock = NSLock()
     /// The display the viewer was last told it sees; nil until the first capture.
     private var announcedDisplay: CGDirectDisplayID?
@@ -161,6 +168,7 @@ final class Session: @unchecked Sendable {
         q.setSpecific(key: Session.queueKey, value: id)
         self.channel = SecureChannel(connection: connection, queue: q)
         self.injector = InputInjector()
+        self.securityKeysSetting = settings.securityKeysEnabled
     }
 
     var peer: String { "\(channel.connection.endpoint)" }
@@ -526,6 +534,7 @@ final class Session: @unchecked Sendable {
         DispatchQueue.main.async { [self] in displayRestart?.cancel(); displayRestart = nil }  // set on main
         ActiveDisplay.clearSelection(owner: id)
         cursor.stop()
+        securityKeys?.stop(); securityKeys = nil  // every channel closes, the agent socket goes (§7.4)
         let (p, clip, f) = stateLock.withLock { () -> (VideoPipeline?, ClipboardSync?, SessionFiles?) in
             defer { pipelineValue = nil; clipboardValue = nil; filesValue = nil }
             return (pipelineValue, clipboardValue, filesValue)
@@ -675,6 +684,9 @@ final class Session: @unchecked Sendable {
                 HostStatus.shared.setFileProgress(sessionId: id) { f.engine.progress }
                 HostStatus.shared.files(id: id, filesSend)
             }
+            if caps.contains(.securityKeys) {
+                securityKeys = SessionSecurityKeys(sessionId: id, queue: channel.queue) { [weak self] m in self?.send(.securityKey(m)) }
+            }
             // Size the virtual display for this viewer (pixels and refresh rate; max_fps is the viewer
             // monitor's refresh), or switch the Mac's display mode if the policy says so, then capture once.
             // View only (ENTERPRISE.md §6.7): the viewer's size drives scaling only; this Mac's
@@ -759,6 +771,7 @@ final class Session: @unchecked Sendable {
             if audio != nil { HostStatus.shared.audio(id: id, on ? "on" : "muted") }
         case let .clipboard(c): clipboard?.apply(c)
         case let .file(m): files?.handle(m)  // nil unless negotiated in this authenticated session
+        case let .securityKey(m): securityKeys?.receive(m)  // nil unless the viewer set caps bit 17 (§7.7)
         case let .latencyEnable(f):
             let enabled = f & 1 != 0
             if !enabled { updateViewerLatency(nil) }
@@ -773,6 +786,29 @@ final class Session: @unchecked Sendable {
             DisplayModeController.shared.setSessionPreference(id: id, p) { [weak self] _ in self?.sendDisplayInfo() }
         case let .selectDisplay(d): selectDisplay(d, by: .selected)
         case .hello, .pairConfirm: break
+        }
+    }
+
+    /// SkCaps (PROTOCOL.md §7.2): what this host offers now, sent first after ServerHello and the
+    /// other caps (only if something is offered), then whenever the setting changes. Session queue.
+    private func offerSecurityKeys(first: Bool = false) {
+        guard !ended, let sk = securityKeys else { return }
+        securityKeysReady = true
+        let kinds = SecurityKeyPolicy.usableKinds(setting: securityKeysSetting, permissions: permissions)
+        if first && kinds == 0 {
+            let why = !securityKeysSetting ? "off on this host (Settings → Sharing)" : "not forwarded in Glide Cloud sessions yet"
+            log("session \(id): the viewer can forward security keys; \(why)")
+        }
+        sk.setOffer(kinds)
+    }
+
+    /// Settings → Sharing turned security-key forwarding on or off: offered (or withdrawn) at
+    /// once, with SkCaps (§7.2 step 3). Withdrawing closes the channels and removes the socket.
+    func securityKeysSettingChanged(_ on: Bool) {
+        channel.queue.async { [weak self] in
+            guard let self, !self.ended, self.securityKeysSetting != on else { return }
+            self.securityKeysSetting = on
+            if self.securityKeysReady { self.offerSecurityKeys() }
         }
     }
 
@@ -860,6 +896,8 @@ final class Session: @unchecked Sendable {
                 if let f = self.files { self.send(.file(f.caps)) }
                 // Only to viewers with caps bit 12 (PROTOCOL.md §3.6), after ServerHello.
                 if caps.contains(.inputExt) { self.send(.inputCaps(.all)) }
+                // Only to viewers with caps bit 17 (PROTOCOL.md §7.2), after the other caps.
+                if caps.contains(.securityKeys) { self.channel.queue.async { [weak self] in self?.offerSecurityKeys(first: true) } }
                 if self.audioOff { self.send(.audioConfig(.off)) }
                 self.audio?.arm()
                 self.helloSent = true

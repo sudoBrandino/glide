@@ -1,10 +1,13 @@
 # Security keys over a Glide session (design)
 
-**Status: design, with SSH agent forwarding being built.** Written 2026-12-14. The protocol and
-policy groundwork (phase 3 of [§9](#9-phased-plan)) is in place: the wire format is
+**Status: SSH agent forwarding is built on both sides, experimental and off by default (phase
+5); everything else is research and design.** Written 2026-12-14. The protocol and policy
+groundwork (phase 3 of [§9](#9-phased-plan)) is in place: the wire format is
 [PROTOCOL.md §7](PROTOCOL.md#7-security-keys-v18), and the Glide Cloud permission is honoured,
-default deny. The Windows viewer's side of SSH agent forwarding (phase 5a) is in, experimental
-and off by default; the Mac host's side (5b) isn't yet, so nothing is forwarded until it ships.
+default deny. Both sides of SSH agent forwarding are in: the Windows viewer (phase 5a) and the
+Mac host (5b: the channels and the agent socket, [§3.3](#using-ssh-agent-forwarding)). Nothing is
+forwarded unless both sides' switches are on, and Glide Cloud sessions keep it off until the
+`session.security_key` audit events exist.
 
 The goal: plug a YubiKey into the Windows PC (the viewer) and use it on the Mac (the host) during
 a Glide session, the way it would work if the key were plugged into the Mac. A YubiKey is several
@@ -441,9 +444,10 @@ token. Private-key operations come back to the PC as "sign this digest with slot
 For SSH, and for git commit signing with SSH keys, Glide doesn't need to forward the card at all.
 It can forward the *agent* instead, the same idea as `ssh -A`:
 
-- **Mac:** Glide.app listens on a per-session Unix socket (0600, in a 0700 directory) and sets it
-  as `SSH_AUTH_SOCK` for the user. A LaunchAgent `launchctl setenv`, or an `IdentityAgent` line
-  the user adds, does this.
+- **Mac:** Glide.app listens on a Unix socket (0600, in a 0700 directory) while a session
+  forwards the agent. It never sets `SSH_AUTH_SOCK` or `launchctl setenv` itself: an
+  `IdentityAgent` block or an `export` line the user adds points `ssh` at it
+  ([below](#using-ssh-agent-forwarding)).
 - **Session:** every agent message crosses it.
 - **PC:** the viewer connects to the Windows OpenSSH agent (`\\.\pipe\openssh-ssh-agent`), or to
   a PIV- or FIDO-aware agent the user runs.
@@ -462,6 +466,54 @@ It can forward the *agent* instead, the same idea as `ssh -A`:
   - Every signature still needs a touch when the key requires one.
 - **Effort:** about 1–2 weeks. It is the cheapest high-value piece of this whole page, and it
   needs nothing from Apple.
+
+#### Using SSH agent forwarding
+
+Experimental, off by default on both sides. On the Mac:
+
+1. **Settings → Sharing → Let a connected PC lend its security keys (SSH)** (host.json
+   `"securityKeys": {"enabled": true}`). It applies at once: a connected PC is offered the agent
+   (or loses it) without reconnecting.
+2. On the PC, turn security keys on in the viewer (config.json `"security_keys": true`), then for
+   the session in its menu. Every session starts with it off.
+3. Point `ssh` at the socket. Glide **never changes `SSH_AUTH_SOCK`** or launchd's environment,
+   so the agent you use today (1Password, `ssh-agent`) stays the default. **Copy Setup Lines** in
+   Settings, or `glide-host --ssh-agent-setup`, gives both forms for this Mac:
+
+   ```sh
+   # One terminal: every key of the PC's agent, while a Glide session forwards it.
+   export SSH_AUTH_SOCK="$HOME/Library/Application Support/Glide/agent/agent.sock"
+   ```
+
+   ```
+   # ~/.ssh/config, at the top (ssh takes the first IdentityAgent it finds): the PC's agent while
+   # a Glide session forwards it, your usual agent (a later `Host *` block) otherwise.
+   Match exec "test -S '%d/Library/Application Support/Glide/agent/agent.sock' && kill -0 $(cat '%d/Library/Application Support/Glide/agent/agent.pid' 2>/dev/null) 2>/dev/null"
+       IdentityAgent "~/Library/Application Support/Glide/agent/agent.sock"
+   ```
+
+   The `Match exec` test holds only while the socket exists and the Glide that wrote `agent.pid`
+   next to it is still running (it doesn't connect, so no channel opens for every `ssh`): a socket
+   a crashed Glide left behind doesn't count, and Glide removes such a leftover when it starts. For a path with a quote, a backslash or a line break, ssh_config
+   can't quote it, and the setup lines give only the `export` line.
+
+   To use it for some hosts only, put `Host github.com` (or a `Match host …`) in front of the
+   `IdentityAgent` line instead of the `Match exec` line, and accept that `ssh` to those hosts
+   finds no agent while no session forwards one.
+
+The socket is `~/Library/Application Support/Glide/agent/agent.sock` (it moves with
+`$GLIDE_HOST_CONFIG_DIR`; `glide-host --agent-socket-path` prints it). It exists only while a
+session has the agent switched on, and goes when the PC switches it off, the session ends or Glide
+quits (or, after a crash, when Glide starts again); a connection that arrives then is closed at
+once, and `ssh` carries on without the agent. Glide Cloud sessions don't offer it yet (until the
+`session.security_key` audit events exist), whatever the grant says.
+Only processes of the same user can connect. Each connection is one channel (at most 8 at once);
+the PC sees it labelled with the client's name and pid (`ssh (pid 4242)`), for its log only. The
+Mac's log (Glide → Open Log) has a line per channel opened and closed, never what it carried.
+
+Check it with `SSH_AUTH_SOCK=… ssh-add -l` (lists the PC agent's keys) or
+`ssh -T git@github.com`. Key management from the Mac (`ssh-add`, `ssh-add -d`, `-x`) is refused
+by the PC ([§7.3](#73-what-the-pc-allows)).
 
 ### 3.4 Option P3: a virtual USB CCID reader
 
@@ -759,8 +811,8 @@ gets `SSH_AGENT_FAILURE`, no hop is recorded, the connection's earlier bindings 
 (later logins on that channel show "unknown destination") and the next request goes to a fresh
 pipe connection.
 
-Still open in S4: signing with the owner's `-sk` key through the forwarded agent end to end (needs
-the Mac side, phase 5b), PIV keys, and Gpg4win.
+Still open in S4: signing with the owner's `-sk` key through the forwarded agent end to end (both
+sides are now in, phases 5a and 5b; not yet run on real hardware), PIV keys, and Gpg4win.
 
 ---
 
@@ -806,7 +858,13 @@ Each phase is one small PR unless noted. The OTP test and the spikes come first.
      buttons arm once it has been in the foreground for a second. The Windows agent's quirks
      (spike S4) are handled. Glide Cloud sessions keep it off (the viewer clears bit 17) until
      the `session.security_key` audit events exist.
-   - **5b, the Mac host**: the per-session socket, `SSH_AUTH_SOCK`, `SkCaps` and the channels.
+   - **5b, the Mac host** (done, experimental, untested on real hardware so far): the host's §7
+     state machine (`HostSecurityKeyChannels`, unit-tested in `glide-selftest`), `SkCaps` and the
+     channels, the Settings switch, and a fixed socket that exists only while a session forwards
+     the agent. `SSH_AUTH_SOCK` is never set: the user points `ssh` at the socket with the lines
+     from *Copy Setup Lines* or `--ssh-agent-setup` ([usage](#using-ssh-agent-forwarding)).
+     Like the viewer, the host offers nothing in a Glide Cloud session until the audit events
+     exist.
 6. **Design B, Mac side**: the Chromium extension + native messaging host in Glide.app, installed
    per user from the Glide menu.
 7. **Design B, PC side**: the `webauthn.dll` caller (JSON ⇄ structs, version 9 fields when

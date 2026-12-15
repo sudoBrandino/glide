@@ -299,10 +299,10 @@ only takes effect after the host restarts. The LaunchAgent restarts it on its ow
 | `virtualDisplay` | Virtual display settings (on by default; see *Virtual display* below) |
 | `files` | File transfer: `enabled`, `receive`, `downloadDir` (see *File transfer* below) |
 | `tailscale` | `{"preferTailscale": true, "bindOnly": false}`. `preferTailscale` lists and dials Tailscale addresses first; `bindOnly: true` accepts connections only on this Mac's Tailscale addresses (`--tailscale-only`; see docs/TAILSCALE.md) |
-| `securityKeys` | `{"enabled": false}`. Whether this Mac offers security-key forwarding to viewers at all (docs/PROTOCOL.md §7; off by default, no Settings switch yet, and nothing uses it until the first kind ships) |
+| `securityKeys` | `{"enabled": false}`. Experimental: `true` lets a connected PC lend this Mac its SSH agent (the keys of a YubiKey plugged into the PC), once the PC turns it on for the session. Settings → Sharing → *Let a connected PC lend its security keys (SSH)*; see docs/SECURITY_KEYS.md, *Using SSH agent forwarding* |
 
 Every key is optional, and **Settings…** in the menu bar (⌘,) edits all of them except the v1
-leftovers and `securityKeys`. Display mode, turning the virtual display on or off, and the login item apply at
+leftovers. Display mode, turning the virtual display on or off, `securityKeys` and the login item apply at
 once; clipboard, audio, file transfer and the virtual display's `whenMonitorAttached` and
 `makeMain` apply from the next connection; `listen` after a restart.
 
@@ -323,6 +323,8 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
 - `--allow-control on|off|status`: the *Allow this computer to be controlled* switch (tells a
   running Glide, or saves `allowControl` in `host.json`)
 - `--login-item on|off|unregister|status`: start the app at login (the switch does this itself)
+- `--agent-socket-path`, `--ssh-agent-setup`: print the SSH agent socket a session forwards the
+  PC's agent on, and the lines that point `ssh` at it (docs/SECURITY_KEYS.md)
 - `--fps N` (default 60)
 - `--bitrate-kbps N` (0 means automatic)
 - `--max-width PX` (default 3840)
