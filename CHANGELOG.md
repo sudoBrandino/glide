@@ -26,7 +26,8 @@ Protocol version 2 is unchanged.
   Sharing → *Let a connected PC lend its security keys (SSH)* on, and the PC's user turning it on
   for the session, `ssh` and `git` on the Mac can sign with the keys of the PC's SSH agent (for
   example a YubiKey plugged into the PC); the PC asks you to confirm what gets signed. The agent socket,
-  `~/Library/Application Support/Glide/agent/agent.sock`, exists only while it's on. Glide never
+  `~/Library/Application Support/Glide/agent/agent.sock` (with an `agent.pid` beside it), exists
+  only while it's on; `glide-host --agent-socket-path` prints its path. Glide never
   changes `SSH_AUTH_SOCK`: *Copy Setup Lines* in Settings (or `glide-host --ssh-agent-setup`)
   gives the `export SSH_AUTH_SOCK=…` line and a `~/.ssh/config` block that uses Glide's agent only
   while a session forwards it, so your usual agent (1Password, ssh-agent) stays the default. Needs
@@ -42,9 +43,10 @@ Protocol version 2 is unchanged.
   it is on, the connection bar and the window title show a key, and every signature first asks in
   a Windows dialog that names the Mac as you saved it, what is being signed and, for an SSH
   login, the server's host key as the agent verified it. **Allow once**, **Allow for 5 minutes**
-  or **Deny**; each allowed signature shows a toast. Adding, removing or locking keys from the
-  Mac is refused. Too many requests or three denials in a row turn it off for the session. The
-  viewer sets capability bit 17 only with the setting on.
+  (not offered when the server can't be verified) or **Deny** (the default; Esc or 60 s without
+  an answer also deny); each allowed signature shows a toast. Adding, removing or locking keys from the
+  Mac is refused. More than 10 prompts a minute or three denials in a row turn it off for the
+  session.
 
 ## [0.8.4] - 2026-12-14
 
