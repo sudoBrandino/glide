@@ -497,6 +497,66 @@ fn fuzz_media_parsers() {
 }
 
 #[test]
+fn fuzz_security_keys() {
+    // The viewer's security-key core (PROTOCOL.md §7, SECURITY_KEYS.md §9 phase 4) on host input:
+    // the ssh-agent filter on mutated agent traffic (`src/seckey/agent-fixtures.json`), and the
+    // channel state machine on mutated §7 messages, with its reply queues staying bounded.
+    use crate::seckey::agent::{Action, AgentFilter};
+    use crate::seckey::channel::ViewerChannels;
+    use crate::seckey::{kind_bit, SkMsg, SK_KIND_SSH_AGENT, SK_MAX_CHANNELS};
+    let fx = crate::seckey::agent::tests::fixtures();
+    let mut agent: Vec<Vec<u8>> = Vec::new();
+    for conv in fx["conversations"].as_object().unwrap().values() {
+        agent.extend(conv.as_array().unwrap().iter().map(|e| unhex(e["hex"].as_str().unwrap())));
+    }
+    let sk: Vec<Vec<u8>> = crate::seckey::proto::tests::vectors()["messages"].as_array().unwrap().iter().map(|m| unhex(m["hex"].as_str().unwrap())).collect();
+    let (mut rng, _seed) = fuzz_rng(4);
+    for _ in 0..iters() / 4 {
+        let mut f = AgentFilter::new();
+        for _ in 0..6 {
+            let m = mutate(&agent[rng.below(agent.len())], &mut rng, &agent);
+            guard("AgentFilter", &m, || {
+                if rng.below(2) == 0 {
+                    f.push_host(&m);
+                } else {
+                    f.push_agent(&m);
+                }
+                while let Some(a) = f.poll() {
+                    if let Action::Confirm(req) = a {
+                        let _ = crate::seckey::confirm::ConfirmText::for_sign("mac", &req, Some("h ssh-ed25519 AAAA"));
+                        f.decide(rng.below(2) == 0);
+                    }
+                }
+            });
+        }
+        let mut v = ViewerChannels::new(kind_bit(SK_KIND_SSH_AGENT));
+        v.receive(SkMsg::Caps { kinds: kind_bit(SK_KIND_SSH_AGENT) });
+        v.set_user_kinds(kind_bit(SK_KIND_SSH_AGENT));
+        for _ in 0..24 {
+            let m = mutate(&sk[rng.below(sk.len())], &mut rng, &sk);
+            guard("ViewerChannels", &m, || {
+                if let Ok(msg) = SkMsg::decode(&m) {
+                    v.receive(msg);
+                }
+                while let Some(e) = v.poll_event() {
+                    if let crate::seckey::channel::Event::Readable { channel } = e {
+                        let n = v.pending(channel);
+                        v.consume(channel, rng.below(n + 1));
+                        v.send(channel, &[0; 40]);
+                    }
+                }
+                // The session writes control messages as they come, SkData when it can.
+                let control = std::iter::from_fn(|| v.poll_control()).count();
+                assert!(control <= 1 + 3 * SK_MAX_CHANNELS, "{control} queued replies");
+                if rng.below(4) == 0 {
+                    while v.poll_data().is_some() {}
+                }
+            });
+        }
+    }
+}
+
+#[test]
 fn mutator_is_deterministic() {
     let corpus = message_corpus();
     let run = |s| {
