@@ -475,7 +475,7 @@ is created on first run and rewritten when settings change. Most of it is in the
     keys and mouse never wait behind more than one 256 KiB chunk.
 
 - **Security keys: SSH agent forwarding** (experimental, PROTOCOL.md §7, docs/SECURITY_KEYS.md;
-  off unless config `"security_keys": true`, and the Mac side ships separately). Lets `ssh` and
+  off unless config `"security_keys": true`, and the Mac host must offer it: Glide 0.8.5 or later). Lets `ssh` and
   git signing on the Mac use the keys in this PC's SSH agent (the Windows OpenSSH Authentication
   Agent, `\\.\pipe\openssh-ssh-agent`), including a YubiKey's `-sk` keys:
   - Off at the start of every session. When the Mac offers it, the Glide menu shows *Use this PC's
