@@ -23,6 +23,7 @@ pub mod prompt;
 pub mod render;
 pub mod reverse;
 pub mod scanout;
+pub mod seckey;
 pub mod seckey_prompt;
 pub mod session_link;
 pub mod settings;

@@ -29,7 +29,8 @@ pub const CAP_DISPLAYS: u32 = 1 << 13;
 pub const CAP_INPUT_EXT: u32 = 1 << 12;
 
 /// Security-key forwarding (§7): the viewer understands SkCaps and the channel messages
-/// (`crate::seckey`). Not advertised yet: no kind is implemented.
+/// (`crate::seckey`). Set only when a kind is usable (`seckey::viewer_caps`: config
+/// `security_keys` on, and in a Glide Cloud session the grant).
 pub const CAP_SECURITY_KEYS: u32 = 1 << 17;
 
 /// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
@@ -578,6 +579,8 @@ pub enum ClientMsg {
     SelectDisplay { display_id: u32 },
     /// §3.6: scroll in notches (like MouseWheel) with its source (`SCROLL_PRECISE`).
     Scroll { flags: u8, dx: f32, dy: f32 },
+    /// Security keys (§7): `SkEnable`, `SkData`, `SkAck`, `SkClose`.
+    Sk(crate::seckey::SkMsg),
     /// §3.6: relative motion in device counts (pointer-lock mode).
     MouseDelta { dx: i16, dy: i16 },
     /// §3.6 KeyExtra kind 0: lock-key state (`LOCK_*` bits).
@@ -667,6 +670,9 @@ pub enum HostMsg {
     DisplayChanged { display_id: u32, reason: u8, requested: u32 },
     /// §3.6: the input-extension messages this host accepts (`INPUT_CAPS_*`).
     InputCaps { flags: u32 },
+    /// Security keys (§7): `SkCaps`, `SkOpen`, `SkData`, `SkAck`, `SkClose`. A §7 message too
+    /// short for its fields decodes as `Unknown` (dropped, the session stays up, §7.7).
+    Sk(crate::seckey::SkMsg),
     /// Unknown message type: ignored for forward compatibility.
     Unknown { msg_type: u8 },
 }
@@ -886,6 +892,7 @@ impl ClientMsg {
                 .finish(),
             ClientMsg::SetDisplayPreference { mode } => Writer::new(MSG_SET_DISPLAY_PREFERENCE).u8(*mode).finish(),
             ClientMsg::SelectDisplay { display_id } => Writer::new(MSG_SELECT_DISPLAY).u32(*display_id).finish(),
+            ClientMsg::Sk(m) => m.encode(),
             ClientMsg::Scroll { flags, dx, dy } => Writer::new(MSG_SCROLL).u8(*flags).f32(*dx).f32(*dy).finish(),
             ClientMsg::MouseDelta { dx, dy } => Writer::new(MSG_MOUSE_DELTA).u16(*dx as u16).u16(*dy as u16).finish(),
             ClientMsg::LockState { locks } => Writer::new(MSG_KEY_EXTRA).u8(KEY_EXTRA_LOCKS).u8(*locks).finish(),
@@ -945,6 +952,7 @@ impl ClientMsg {
                 KEY_EXTRA_CONSUMER => ClientMsg::ConsumerKey { usage: r.u16()?, down: r.u8()? != 0 },
                 _ => return Err(DecodeError::BadLength(t)), // unknown kind: a host ignores it
             },
+            t if crate::seckey::SkMsg::is_sk_type(t) => ClientMsg::Sk(crate::seckey::SkMsg::decode(buf)?),
             _ => return Err(DecodeError::BadLength(t)),
         })
     }
@@ -1040,6 +1048,10 @@ impl HostMsg {
             }
             MSG_DISPLAY_CHANGED => HostMsg::DisplayChanged { display_id: r.u32()?, reason: r.u8()?, requested: r.u32()? },
             MSG_INPUT_CAPS => HostMsg::InputCaps { flags: r.u32()? },
+            t if crate::seckey::SkMsg::is_sk_type(t) => match crate::seckey::SkMsg::decode(buf) {
+                Ok(m) => HostMsg::Sk(m),
+                Err(_) => HostMsg::Unknown { msg_type: t }, // malformed: dropped (§7.7)
+            },
             other => HostMsg::Unknown { msg_type: other },
         };
         Ok(msg)
@@ -1144,6 +1156,7 @@ impl HostMsg {
                 Writer::new(MSG_DISPLAY_CHANGED).u32(*display_id).u8(*reason).u32(*requested).finish()
             }
             HostMsg::InputCaps { flags } => Writer::new(MSG_INPUT_CAPS).u32(*flags).finish(),
+            HostMsg::Sk(m) => m.encode(),
             HostMsg::Unknown { msg_type } => vec![*msg_type],
         }
     }
@@ -1249,6 +1262,21 @@ mod tests {
         }
         assert_eq!(HostMsg::decode(vec![0x9E, 1, 2]).unwrap(), HostMsg::Unknown { msg_type: 0x9E });
         assert!(HostMsg::decode(vec![]).is_err());
+    }
+
+    /// §7 messages travel as `HostMsg::Sk` / `ClientMsg::Sk`; a truncated one from the host is
+    /// dropped without ending the session (§7.7 "Malformed").
+    #[test]
+    fn security_key_messages() {
+        use crate::seckey::SkMsg;
+        let open = SkMsg::Open { channel: 1, kind: 1, label: "ssh".into() };
+        assert_eq!(HostMsg::decode(open.encode()).unwrap(), HostMsg::Sk(open.clone()));
+        assert_eq!(HostMsg::Sk(open.clone()).encode(), open.encode());
+        assert_eq!(HostMsg::decode(vec![MSG_SK_OPEN, 1, 0]).unwrap(), HostMsg::Unknown { msg_type: MSG_SK_OPEN });
+        assert_eq!(HostMsg::decode(vec![MSG_SK_CAPS]).unwrap(), HostMsg::Unknown { msg_type: MSG_SK_CAPS });
+        let ack = SkMsg::Ack { channel: 2, bytes: 5 };
+        assert_eq!(ClientMsg::decode(&ClientMsg::Sk(ack.clone()).encode()).unwrap(), ClientMsg::Sk(ack));
+        assert!(ClientMsg::decode(&[MSG_SK_ENABLE, 2]).is_err());
     }
 
     #[test]

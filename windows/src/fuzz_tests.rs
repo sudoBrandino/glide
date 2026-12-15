@@ -498,9 +498,10 @@ fn fuzz_media_parsers() {
 
 #[test]
 fn fuzz_security_keys() {
-    // The viewer's security-key core (PROTOCOL.md §7, SECURITY_KEYS.md §9 phase 4) on host input:
-    // the ssh-agent filter on mutated agent traffic (`src/seckey/agent-fixtures.json`), and the
-    // channel state machine on mutated §7 messages, with its reply queues staying bounded.
+    // The viewer's security-key core (PROTOCOL.md §7, SECURITY_KEYS.md §9 phases 4–5) on host
+    // input: the ssh-agent filter on mutated agent traffic (`src/seckey/agent-fixtures.json`), the
+    // channel state machine on mutated §7 messages, with its reply queues staying bounded, and the
+    // session driver on both.
     use crate::seckey::agent::{Action, AgentFilter};
     use crate::seckey::channel::ViewerChannels;
     use crate::seckey::{kind_bit, SkMsg, SK_KIND_SSH_AGENT, SK_MAX_CHANNELS};
@@ -550,6 +551,65 @@ fn fuzz_security_keys() {
                 assert!(control <= 1 + 3 * SK_MAX_CHANNELS, "{control} queued replies");
                 if rng.below(4) == 0 {
                     while v.poll_data().is_some() {}
+                }
+            });
+        }
+    }
+    // The session driver (phase 5) on mutated host messages and agent answers, with the agent
+    // closing connections and the user answering at random: no panic, bounded queues.
+    use crate::seckey::confirm::Answer;
+    use crate::seckey::driver::{Driver, Work};
+    let answers = [Answer::AllowOnce, Answer::AllowWindow, Answer::Deny, Answer::TimedOut, Answer::Cancelled];
+    for _ in 0..iters() / 8 {
+        let now = std::time::Instant::now();
+        let mut d = Driver::new(kind_bit(SK_KIND_SSH_AGENT), "mac", || Some("h ssh-ed25519 AAAA".into()));
+        d.host(SkMsg::Caps { kinds: kind_bit(SK_KIND_SSH_AGENT) }, now);
+        d.set_forwarding(true, now);
+        let mut next_id = 1u32;
+        for _ in 0..32 {
+            let op = rng.below(5);
+            let m = match op {
+                0 => mutate(&sk[rng.below(sk.len())], &mut rng, &sk),
+                _ => mutate(&agent[rng.below(agent.len())], &mut rng, &agent),
+            };
+            guard("Driver", &m, || {
+                match op {
+                    0 => {
+                        if let Ok(msg) = SkMsg::decode(&m) {
+                            d.host(msg, now);
+                        }
+                    }
+                    1 => {
+                        next_id += 1 + rng.below(2) as u32;
+                        d.host(SkMsg::Open { channel: next_id, kind: SK_KIND_SSH_AGENT, label: "ssh".into() }, now);
+                    }
+                    _ if !m.is_empty() && m.len() <= crate::seckey::SK_DATA_MAX => {
+                        d.host(SkMsg::Data { channel: 1 + rng.below(next_id as usize) as u32, data: m.clone() }, now);
+                    }
+                    _ => {}
+                }
+                for w in d.take_work() {
+                    match w {
+                        Work::Connect { channel } => d.connected(channel, rng.below(6) != 0, now),
+                        Work::Request { channel, .. } => match rng.below(4) {
+                            0 => d.agent_closed(channel, now),
+                            _ => d.agent_answer(channel, &mutate(&agent[rng.below(agent.len())], &mut rng, &agent), now),
+                        },
+                        Work::Ask { id, .. } => d.answered(id, answers[rng.below(answers.len())], now),
+                        Work::Disconnect { .. } | Work::CancelAsk { .. } => {}
+                    }
+                }
+                if rng.below(8) == 0 {
+                    d.set_forwarding(rng.below(2) == 0, now);
+                }
+                let control = std::iter::from_fn(|| d.poll_control()).count();
+                assert!(control <= 1 + 3 * SK_MAX_CHANNELS, "{control} queued replies");
+                assert!(d.take_notices().len() <= 32);
+                assert!(d.channels() <= SK_MAX_CHANNELS);
+                if rng.below(2) == 0 {
+                    while let Some(SkMsg::Data { channel, data }) = d.poll_data() {
+                        d.host(SkMsg::Ack { channel, bytes: data.len() as u64 }, now); // an ack that may be too low: closes (reason 6)
+                    }
                 }
             });
         }

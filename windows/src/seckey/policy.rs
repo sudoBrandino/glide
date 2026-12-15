@@ -2,13 +2,12 @@
 //! its own switch (off by default), and in a Glide Cloud session the grant's `security_keys`
 //! permission (docs/ENTERPRISE.md §6.3), which denies everything unless it says otherwise.
 
-use super::proto::SK_KINDS_DEFINED;
+use super::proto::{kind_bit, SK_KINDS_DEFINED, SK_KIND_SSH_AGENT};
 use crate::cloud::Permissions;
 use crate::protocol::CAP_SECURITY_KEYS;
 
-/// Kinds this build implements. Empty: the protocol and policy are in place, no kind is yet
-/// (SECURITY_KEYS.md §9 phase 5 adds `SK_KIND_SSH_AGENT`).
-pub const IMPLEMENTED_KINDS: u32 = 0;
+/// Kinds this build implements: ssh-agent (SECURITY_KEYS.md §9 phase 5, `seckey::driver`).
+pub const IMPLEMENTED_KINDS: u32 = kind_bit(SK_KIND_SSH_AGENT);
 
 /// The kinds `setting` (the viewer's config `security_keys`, the host's `securityKeys.enabled`)
 /// and the session allow, before `IMPLEMENTED_KINDS` is applied. `perms` None = a LAN session.
@@ -46,7 +45,6 @@ pub fn viewer_caps(caps: u32, setting: bool, perms: Option<&Permissions>) -> u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seckey::{kind_bit, SK_KIND_SSH_AGENT};
 
     /// docs/sk-vectors.json "policy" (also checked by glide-selftest and mock_host.py --selftest).
     #[test]
@@ -64,15 +62,19 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_advertised_until_a_kind_ships() {
-        assert_eq!(usable_kinds(true, None), IMPLEMENTED_KINDS, "only defined kinds are implemented");
+    fn ssh_agent_is_advertised_only_when_switched_on_and_allowed() {
+        assert_eq!(IMPLEMENTED_KINDS, kind_bit(SK_KIND_SSH_AGENT), "only ssh-agent is implemented");
+        assert_eq!(usable_kinds(true, None), kind_bit(SK_KIND_SSH_AGENT));
         assert_eq!(usable_kinds(false, None), 0);
         let caps = crate::protocol::CAP_HEVC_420 | crate::protocol::CAP_FILES;
         assert_eq!(viewer_caps(caps | CAP_SECURITY_KEYS, false, None), caps, "switch off clears the bit");
+        assert_eq!(viewer_caps(caps, true, None), caps | CAP_SECURITY_KEYS, "LAN session, switch on");
         let granted: Permissions = serde_json::from_str(r#"{"control":true,"security_keys":{"agents":true}}"#).unwrap();
         assert_eq!(allowed_kinds(true, Some(&granted)), kind_bit(SK_KIND_SSH_AGENT));
-        let expect = if usable_kinds(true, Some(&granted)) != 0 { caps | CAP_SECURITY_KEYS } else { caps };
-        assert_eq!(viewer_caps(caps, true, Some(&granted)), expect);
+        assert_eq!(viewer_caps(caps, true, Some(&granted)), caps | CAP_SECURITY_KEYS);
+        assert_eq!(viewer_caps(caps, false, Some(&granted)), caps, "the grant can't turn the switch on");
+        let webauthn_only: Permissions = serde_json::from_str(r#"{"control":true,"security_keys":{"webauthn":true}}"#).unwrap();
+        assert_eq!(viewer_caps(caps, true, Some(&webauthn_only)), caps, "granted but not implemented");
         assert_eq!(viewer_caps(caps, true, Some(&Permissions::default())), caps, "no grant, no bit");
     }
 }

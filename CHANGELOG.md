@@ -16,6 +16,22 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- Windows viewer, experimental and off by default: SSH agent forwarding, so `ssh` and git
+  signing on the Mac can use the keys in the PC's SSH agent (the Windows OpenSSH Authentication
+  Agent), including a YubiKey's `-sk` keys (`docs/SECURITY_KEYS.md`). It needs
+  `"security_keys": true` in the PC's `%APPDATA%\Glide\config.json` and a Mac host that offers it
+  (not in Glide Cloud sessions yet),
+  which doesn't ship yet, so nothing changes in a session today. Once both are there, the Glide
+  menu shows **Use this PC's security keys on <Mac>**, off at the start of every session. While
+  it is on, the connection bar and the window title show a key, and every signature first asks in
+  a Windows dialog that names the Mac as you saved it, what is being signed and, for an SSH
+  login, the server's host key as the agent verified it. **Allow once**, **Allow for 5 minutes**
+  or **Deny**; each allowed signature shows a toast. Adding, removing or locking keys from the
+  Mac is refused. Too many requests or three denials in a row turn it off for the session.
+  Protocol version 2 is unchanged (the viewer sets capability bit 17 only with the setting on).
+
 ## [0.8.4] - 2026-12-14
 
 Protocol version 2 is unchanged.

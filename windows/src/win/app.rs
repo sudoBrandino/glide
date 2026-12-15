@@ -17,7 +17,7 @@ use super::decoder::Decoder;
 use super::prompt::PairText;
 use super::render::{FrameStatsEvent, Readback, Renderer};
 use super::scanout::ScanoutClock;
-use super::{connbar as cbar, menu, placement, prompt, tray};
+use super::{connbar as cbar, menu, placement, prompt, seckey, tray};
 use crate::menu_model::{self, Cmd};
 use crate::config::{self, Store};
 use crate::displays::{self, DisplayState};
@@ -2239,6 +2239,10 @@ fn update_title(hwnd: HWND) {
     if kb_released && status.is_none() {
         t.push_str(" — keyboard released (Ctrl+Alt+Shift+K)");
     }
+    if status.is_none() && seckey::forwarding() {
+        t.insert_str(0, SECKEY_MARK);
+        t.push_str(" — security keys on");
+    }
     let changed = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let c = s.last_title != t;
@@ -2545,12 +2549,18 @@ fn cycle_display(step: i32) {
     }
 }
 
-/// Connection bar label while connected: the host, plus the streamed Mac display when it has several.
+/// Connection bar label while connected: the host, plus the streamed Mac display when it has
+/// several, behind a key while this PC's security keys are forwarded (SECURITY_KEYS.md §7.2
+/// requirement 6).
 fn refresh_bar_label(hwnd: HWND) {
     let host = ui().shared.host_name.lock().unwrap().clone();
     let st = ui().shared.displays.lock().unwrap().clone();
-    cbar::set_label(hwnd, &displays::bar_label(&host, st.as_ref()));
+    let key = if seckey::forwarding() { SECKEY_MARK } else { "" };
+    cbar::set_label(hwnd, &format!("{key}{}", displays::bar_label(&host, st.as_ref())));
 }
+
+/// In front of the connection bar's label and the window title while security keys are forwarded.
+const SECKEY_MARK: &str = "\u{1F511} ";
 
 /// Ask the host to stream display `id` (0 = its default).
 fn select_display(id: u32, st: &DisplayState) {
@@ -2615,6 +2625,7 @@ fn menu_state() -> menu_model::MenuState {
             ctrl_as_cmd: ui().ctrl_as_cmd.load(Ordering::Relaxed),
             natural_scrolling: ui().natural_scrolling.load(Ordering::Relaxed),
             relative_mouse: (connected() && sh.input_caps.load(Ordering::Relaxed) & protocol::INPUT_CAPS_RELATIVE != 0).then_some(s.relative),
+            security_keys: seckey::menu_item(),
         }
     })
 }
@@ -2711,6 +2722,12 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
             }
         }
         Cmd::ToggleRelativeMouse => do_action(hwnd, Action::ToggleRelativeMouse),
+        Cmd::ToggleSecurityKeys => {
+            // The indicator follows with the driver's `Notice::Changed`.
+            if let Some(t) = seckey::toggle() {
+                toast(t);
+            }
+        }
         Cmd::ToggleCtrlAsCmd => {
             let on = !ui().ctrl_as_cmd.load(Ordering::Relaxed);
             // Held keys were sent with the old mapping: release them before switching.
@@ -3400,6 +3417,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        seckey::WM_APP_SECKEY => {
+            use crate::seckey::driver::Notice;
+            for n in super::uimsg::take::<Vec<Notice>>(hwnd, seckey::WM_APP_SECKEY).unwrap_or_default() {
+                match n {
+                    Notice::Toast(t) => {
+                        crate::viewer_log!("security keys: {t}");
+                        toast(t);
+                    }
+                    Notice::Changed => {
+                        // The key indicator (SECURITY_KEYS.md §7.2 requirement 6).
+                        if connected() {
+                            refresh_bar_label(hwnd);
+                        }
+                        update_title(hwnd);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         files::WM_APP_FILES => {
             let tray = STATE.with(|s| s.borrow().tray.clone());
             for n in files::take_notices() {
@@ -3907,7 +3943,8 @@ fn session_thread(mut connector: Connector, shared: Arc<Shared>, tx: Arc<RenderQ
         record_last_use(&shared.pin_target);
         ever_connected = true;
         *last_refused.borrow_mut() = None;
-        let reason = run_connection(conn, &shared, &tx, hwnd_raw);
+        let sk = SkSetup { usable: sk_usable(&connector.hello, None), host_label: sk_host_label(&shared) };
+        let reason = run_connection(conn, &shared, &tx, hwnd_raw, sk);
         match reason {
             None => return, // quitting
             Some(r) => {
@@ -3964,7 +4001,9 @@ fn run_managed(
     let hello = match hello_for(&connector.hello, shared) {
         ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name } => {
             // Clipboard privacy (bit 16) is dropped with clipboard (bit 8) in filter_caps.
-            let codec_caps = permissions.filter_caps(codec_caps);
+            // Security keys stay off in Glide Cloud sessions until the `session.security_key`
+            // audit events exist (SECURITY_KEYS.md §7.4): no bit 17, so nothing is forwarded.
+            let codec_caps = permissions.filter_caps(codec_caps) & !protocol::CAP_SECURITY_KEYS;
             ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name }
         }
         other => other,
@@ -3987,7 +4026,9 @@ fn run_managed(
     conn.restrict(permissions);
     crate::viewer_log!("managed session {session_id} with {host_name}: {}", permissions_line(permissions));
     super::managed::set_active(Some(super::managed::Active { session_id: session_id.clone(), host_name: host_name.clone(), permissions }));
-    let reason = run_connection(conn, shared, tx, hwnd_raw);
+    // The dialog names the computer as Glide Cloud does, not as the host calls itself.
+    let sk = SkSetup { usable: sk_usable(&hello, Some(&permissions)), host_label: host_name.clone() };
+    let reason = run_connection(conn, shared, tx, hwnd_raw, sk);
     // `active` stays set until `managed::ended` below takes it: a quit meanwhile still finds the
     // session and reports its end (managed::shutdown).
     bridge.close();
@@ -4226,8 +4267,44 @@ fn short_error(e: &str) -> String {
     if e.chars().count() > 80 { e.chars().take(80).collect::<String>() + "…" } else { e.to_string() }
 }
 
+/// Security-key forwarding for one connection (`win::seckey`).
+struct SkSetup {
+    /// Kinds this connection may use (`sk_usable`).
+    usable: u32,
+    /// The host as this viewer knows it (`sk_host_label`, or Glide Cloud's name).
+    host_label: String,
+}
+
+/// The security-key kinds a connection may use (PROTOCOL.md §7.2, §7.7): none unless its
+/// ClientHello carried bit 17; then what config `security_keys` and the session's permissions
+/// (`perms`, None for a LAN session) allow, of what is implemented.
+fn sk_usable(hello: &ClientMsg, perms: Option<&crate::cloud::Permissions>) -> u32 {
+    match hello {
+        ClientMsg::ClientHello { codec_caps, .. } if codec_caps & protocol::CAP_SECURITY_KEYS != 0 => {
+            crate::seckey::usable_kinds(ui().store.lock().unwrap().config.security_keys, perms)
+        }
+        _ => 0,
+    }
+}
+
+/// The host as this viewer recorded it, for the security-key dialog's "Requested by" and the
+/// menu: the saved connection's name or the address dialed, else (listen mode) the name saved at
+/// pairing. Never what the host calls itself in this session.
+fn sk_host_label(shared: &Shared) -> String {
+    let label = shared.connect_label.trim();
+    if !label.is_empty() && !label.starts_with("listen:") {
+        return label.to_string();
+    }
+    let st = ui().store.lock().unwrap();
+    st.config
+        .pin_entry(&shared.pin_target, shared.pin_fallback.as_deref())
+        .map(|(_, p)| p.name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "the connected Mac".into())
+}
+
 /// Run one authenticated connection until it closes. Returns the close reason, or None on quit.
-fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQueue<RenderCmd>>, hwnd_raw: isize) -> Option<String> {
+fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQueue<RenderCmd>>, hwnd_raw: isize, sk: SkSetup) -> Option<String> {
     let cfg = conn.config;
     crate::viewer_log!(
         "connected to {} ({}x{} {} {}, scale {})",
@@ -4260,10 +4337,13 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
     shared.latency.lock().unwrap().reset();
 
     let (ended_tx, ended_rx) = mpsc::channel::<String>();
+    // Security keys (§7): off until the host offers them and the user switches them on.
+    let sk_link = seckey::connected(conn.sender.clone(), sk.usable, sk.host_label, hwnd_raw);
     {
         let shared = shared.clone();
         let tx = tx.clone();
         let sender = conn.sender.clone();
+        let sk_link = sk_link.clone();
         conn.spawn_receiver(move |ev| match ev {
             NetEvent::Msg(HostMsg::VideoFrame { frame_id, flags, rects, data, .. }) => {
                 if shared.latency_active() {
@@ -4427,6 +4507,12 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
             NetEvent::Msg(HostMsg::Clipboard(c)) => clipboard::incoming(c, protocol::ClipboardPrivacy::Ordinary),
             NetEvent::Msg(HostMsg::ClipboardWithPrivacy(c, privacy)) => clipboard::incoming(c, privacy),
             NetEvent::Msg(HostMsg::File(m)) => files::incoming(m),
+            // Ignored unless this connection negotiated them (bit 17, §7.7).
+            NetEvent::Msg(HostMsg::Sk(m)) => {
+                if let Some(l) = &sk_link {
+                    l.incoming(m);
+                }
+            }
             NetEvent::Msg(_) => {}
             NetEvent::Closed(reason) => {
                 let _ = ended_tx.send(reason);
@@ -4490,6 +4576,8 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
     *shared.clock.lock().unwrap() = None;
     clipboard::disable();
     files::disconnected();
+    seckey::disconnected();
+    drop(sk_link);
     if let Some(a) = &shared.audio {
         a.on_disconnected();
     }

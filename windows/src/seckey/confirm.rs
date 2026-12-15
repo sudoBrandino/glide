@@ -6,12 +6,14 @@
 //!   (`Scope`: the same key, operation and verified destination) earlier in this session. A
 //!   request whose destination isn't verified has no scope, so it always asks and the dialog
 //!   offers no window.
-//! - **Rate limits** (requirement 7): one confirmation at a time (another request that would need
-//!   one meanwhile is refused, reason 8, without turning anything off); at most 10 confirmations a
-//!   minute and 3 denials in a row (a timeout counts as a denial). Past either limit forwarding
-//!   turns itself off for the session: the driver closes the channel with reason 8, switches the
-//!   kinds off (`ViewerChannels::set_user_kinds(0)`) and tells the user. Turning it back on is the
-//!   user's choice and starts over (`reset`).
+//! - **Rate limits** (requirement 7): one confirmation at a time: another request that would need
+//!   one meanwhile is refused (`Decision::Busy`) without turning anything off. The driver answers
+//!   it `SSH_AGENT_FAILURE` itself and keeps the channel, so the client's agent connection stays
+//!   usable (an `ssh` trying its next key, a second `git` signature, simply fails that one
+//!   request). At most 10 confirmations a minute and 3 denials in a row (a timeout counts as a
+//!   denial): past either limit forwarding turns itself off for the session: the driver closes the
+//!   channel with reason 8, switches the kinds off (`ViewerChannels::set_user_kinds(0)`) and tells
+//!   the user. Turning it back on is the user's choice and starts over (`reset`).
 //! - **Off every session:** one `ConfirmPolicy` per session, created empty, like
 //!   `ViewerChannels`; nothing (windows, counts) carries over.
 
@@ -29,8 +31,9 @@ pub const MAX_CONFIRMATIONS_PER_MINUTE: usize = 10;
 pub const MAX_CONSECUTIVE_DENIALS: u32 = 3;
 /// A dialog left unanswered this long is a denial (the request's client is waiting).
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
-/// The dialog's Allow buttons stay disabled this long after it appears, so a keystroke meant for
-/// the session can't confirm it (as the pairing prompt, `win::prompt`).
+/// The dialog's Allow buttons stay disabled until it has been the foreground window this long
+/// (again after it loses the foreground), so a keystroke meant for the session can't confirm it
+/// (as the pairing prompt, `win::prompt`).
 pub const CONFIRM_ARM_DELAY: Duration = Duration::from_secs(1);
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -61,7 +64,8 @@ pub enum Decision {
     Allow,
     /// Show the dialog, then report the answer with `ConfirmPolicy::answer`.
     Ask,
-    /// Another confirmation is showing: refuse this one (reason 8). Nothing turns off.
+    /// Another confirmation is showing: refuse this request (`SSH_AGENT_FAILURE`, the channel
+    /// stays open). Nothing turns off.
     Busy,
     /// Forwarding is off for this session (rate limits): refuse (reason 8). `just_now` the first
     /// time, when the driver switches the kinds off and tells the user.
@@ -252,12 +256,13 @@ pub fn display_safe(s: &str, max: usize) -> String {
     out
 }
 
-/// The dialog, as the Phase 5 driver sees it (SECURITY_KEYS.md §7.2 requirement 2): a native
-/// window outside the video surface. `ask` blocks until the user answers, `CONFIRM_TIMEOUT`
-/// passes (`TimedOut`) or `cancel` is set (`Cancelled`), so the driver calls it on a thread of its
-/// own; `ConfirmPolicy` makes sure there is only ever one. Deny is the default button and the
-/// Allow buttons are armed only after `CONFIRM_ARM_DELAY`, so a keystroke meant for the session
-/// can't answer it; "Allow for 5 minutes" only when `text.offer_window`.
+/// The dialog, as the driver sees it (SECURITY_KEYS.md §7.2 requirement 2): a native window
+/// outside the video surface. `ask` blocks until the user answers, `CONFIRM_TIMEOUT` passes
+/// (`TimedOut`) or `cancel` is set (`Cancelled`), so the driver calls it on a thread of its own;
+/// `ConfirmPolicy` makes sure there is only ever one. Deny is the default button and the Allow
+/// buttons are armed only once the dialog has been in the foreground for `CONFIRM_ARM_DELAY`, so
+/// a keystroke meant for the session can't answer it; "Allow for 5 minutes" only when
+/// `text.offer_window`.
 pub trait Confirmer: Send + Sync {
     fn ask(&self, text: &ConfirmText, cancel: &AtomicBool) -> Answer;
 }
