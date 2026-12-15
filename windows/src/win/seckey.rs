@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
@@ -104,15 +104,36 @@ pub fn connected(sender: Sender, usable: u32, host_label: String, hwnd: isize) -
     }
     crate::viewer_log!("security keys: ssh-agent forwarding available in this session if the host offers it (off until switched on)");
     let (tx, rx) = mpsc::channel();
-    let link = Arc::new(Link { driver: Mutex::new(Driver::new(usable, host_label, read_known_hosts)), wake: Mutex::new(tx), poked: AtomicBool::new(false) });
+    // known_hosts is read once, on this session's own thread: the driver names host keys from
+    // the copy, so a dialog never reads a file under the driver lock (on the receive thread).
+    let known: Arc<OnceLock<Option<String>>> = Arc::new(OnceLock::new());
+    let names = known.clone();
+    let driver = Driver::new(usable, host_label, move || names.get().cloned().flatten());
+    let link = Arc::new(Link { driver: Mutex::new(driver), wake: Mutex::new(tx), poked: AtomicBool::new(false) });
     let l = link.clone();
-    let spawned = std::thread::Builder::new().name("glide-seckey".into()).spawn(move || run(l, rx, sender, hwnd));
+    let spawned = std::thread::Builder::new().name("glide-seckey".into()).spawn(move || {
+        let _ = known.set(read_known_hosts());
+        run(l, rx, sender, hwnd)
+    });
     if let Err(e) = spawned {
         crate::viewer_log!("security keys: can't start the session thread: {e}");
         return None;
     }
     *CURRENT.lock().unwrap() = Some(link.clone());
     Some(link)
+}
+
+/// Sends a dialog's answer when dropped, whatever happened on the dialog thread.
+struct Reply {
+    link: Arc<Link>,
+    id: u64,
+    answer: Answer,
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        self.link.send(Wake::Dialog { id: self.id, answer: self.answer });
+    }
 }
 
 /// The connection ended: everything stops (agent connections, the dialog), nothing carries over.
@@ -239,11 +260,14 @@ fn run(link: Arc<Link>, rx: mpsc::Receiver<Wake>, sender: Sender, hwnd: isize) {
                     dialogs.insert(id, cancel.clone());
                     let l = link.clone();
                     let spawned = std::thread::Builder::new().name("glide-sk-confirm".into()).spawn(move || {
-                        let answer = super::seckey_prompt::TaskDialogConfirmer { owner: hwnd }.ask(&text, &cancel);
-                        l.send(Wake::Dialog { id, answer });
+                        // The answer goes back even if the dialog panics (as Cancelled), so the
+                        // policy never stays stuck with a dialog that is gone.
+                        let mut reply = Reply { link: l, id, answer: Answer::Cancelled };
+                        reply.answer = super::seckey_prompt::TaskDialogConfirmer { owner: hwnd }.ask(&text, &cancel);
                     });
                     if spawned.is_err() {
-                        link.send(Wake::Dialog { id, answer: Answer::Deny });
+                        // No dialog was shown: not a denial (it mustn't count towards the limit).
+                        link.send(Wake::Dialog { id, answer: Answer::Cancelled });
                     }
                 }
                 Work::CancelAsk { id } => {

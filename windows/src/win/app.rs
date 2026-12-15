@@ -4001,7 +4001,9 @@ fn run_managed(
     let hello = match hello_for(&connector.hello, shared) {
         ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name } => {
             // Clipboard privacy (bit 16) is dropped with clipboard (bit 8) in filter_caps.
-            let codec_caps = permissions.filter_caps(codec_caps);
+            // Security keys stay off in Glide Cloud sessions until the `session.security_key`
+            // audit events exist (SECURITY_KEYS.md §7.4): no bit 17, so nothing is forwarded.
+            let codec_caps = permissions.filter_caps(codec_caps) & !protocol::CAP_SECURITY_KEYS;
             ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name }
         }
         other => other,

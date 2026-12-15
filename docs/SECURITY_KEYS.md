@@ -804,8 +804,8 @@ Each phase is one small PR unless noted. The OTP test and the spikes come first.
      each allowed signature makes a toast. The dialog's "Requested by" is the viewer's own record
      of the host (saved name or address; Glide Cloud's name in a managed session), and its Allow
      buttons arm once it has been in the foreground for a second. The Windows agent's quirks
-     (spike S4) are handled. Not yet: the `session.security_key` audit events for managed
-     sessions.
+     (spike S4) are handled. Glide Cloud sessions keep it off (the viewer clears bit 17) until
+     the `session.security_key` audit events exist.
    - **5b, the Mac host**: the per-session socket, `SSH_AUTH_SOCK`, `SkCaps` and the channels.
 6. **Design B, Mac side**: the Chromium extension + native messaging host in Glide.app, installed
    per user from the Glide menu.

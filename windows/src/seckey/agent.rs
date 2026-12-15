@@ -398,7 +398,7 @@ impl AgentFilter {
 
     fn on_answer(&mut self, mut frame: Vec<u8>) {
         let State::Agent(expect) = std::mem::replace(&mut self.state, State::Idle) else { unreachable!() };
-        if matches!(expect, Expect::Bind(_) | Expect::Query) && frame == WRAPPED_SUCCESS {
+        if matches!(expect, Expect::Bind(_)) && frame == WRAPPED_SUCCESS {
             frame = SUCCESS.to_vec(); // the Windows agent's SUCCESS (spike S4), passed on plain
         }
         let t = frame[4];
@@ -860,14 +860,15 @@ pub(crate) mod tests {
         assert!(req.destination().is_some(), "the login is shown with its verified server");
         f.decide(false);
         drain(&mut f);
-        // `query` answered the same way.
+        // Only a binding may be answered so (S4 saw it only there): for `query` it is wrong.
         let mut q = vec![0, 0, 0, 10, SSH_AGENTC_EXTENSION, 0, 0, 0, 5];
         q.extend(b"query");
         f.push_host(&q);
         assert_eq!(drain(&mut f), vec![Action::ToAgent(q.clone())]);
         f.push_agent(&wrapped);
-        assert_eq!(drain(&mut f), vec![Action::ToHost(SUCCESS.to_vec())]);
-        // Only a binding or `query` may be answered so: for an identity list it is wrong.
+        assert!(matches!(f.poll(), Some(Action::Close { reason: SK_CLOSE_IO, .. })));
+        let mut f = AgentFilter::new();
+        // And for an identity list.
         f.push_host(&[0, 0, 0, 1, SSH_AGENTC_REQUEST_IDENTITIES]);
         drain(&mut f);
         f.push_agent(&wrapped);
