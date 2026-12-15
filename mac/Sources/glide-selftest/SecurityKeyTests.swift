@@ -362,8 +362,8 @@ private func securityKeyPermissionTests() {
 
 /// The agent socket (a real Unix socket in a temporary folder) and the setup lines.
 private func agentSocketTests() throws {
-    let home = "/Users/b"
-    let p = "/Users/b/Library/Application Support/Glide/agent/agent.sock"
+    let home = "/Users/me"
+    let p = "/Users/me/Library/Application Support/Glide/agent/agent.sock"
     check(SSHAgentSetup.exportLine(path: p, home: home) == #"export SSH_AUTH_SOCK="$HOME/Library/Application Support/Glide/agent/agent.sock""#
           && SSHAgentSetup.exportLine(path: #"/tmp/a"b$c/agent.sock"#, home: home) == #"export SSH_AUTH_SOCK="/tmp/a\"b\$c/agent.sock""#,
           "agent setup: SSH_AUTH_SOCK line, shell-quoted")
