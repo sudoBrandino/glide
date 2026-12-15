@@ -16,6 +16,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-15
+
+Protocol version 2 is unchanged.
+
 ### Added
 
 - Mac, experimental and off by default: **SSH agent forwarding from the PC**. With Settings →
@@ -39,8 +43,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
   a Windows dialog that names the Mac as you saved it, what is being signed and, for an SSH
   login, the server's host key as the agent verified it. **Allow once**, **Allow for 5 minutes**
   or **Deny**; each allowed signature shows a toast. Adding, removing or locking keys from the
-  Mac is refused. Too many requests or three denials in a row turn it off for the session.
-  Protocol version 2 is unchanged (the viewer sets capability bit 17 only with the setting on).
+  Mac is refused. Too many requests or three denials in a row turn it off for the session. The
+  viewer sets capability bit 17 only with the setting on.
 
 ## [0.8.4] - 2026-12-14
 
@@ -1038,7 +1042,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.8.4...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.8.5...HEAD
+[0.8.5]: https://github.com/sudoBrandino/glide/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/sudoBrandino/glide/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/sudoBrandino/glide/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/sudoBrandino/glide/compare/v0.8.1...v0.8.2
