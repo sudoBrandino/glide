@@ -103,6 +103,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::Scroll { .. } | ClientMsg::MouseDelta { .. } | ClientMsg::LockState { .. } | ClientMsg::ConsumerKey { .. } => {
             Action::Ignore("input extension (no InputCaps sent)")
         }
+        ClientMsg::Sk(_) => Action::Ignore("security keys (this host offers none, PROTOCOL.md §7.7)"),
     })
 }
 

@@ -1,10 +1,10 @@
 # Security keys over a Glide session (design)
 
-**Status: research and design. No forwarding is implemented yet.** Written 2026-12-14. The
-protocol and policy groundwork (phase 3 of [§9](#9-phased-plan)) is in place: the wire format is
+**Status: design, with SSH agent forwarding being built.** Written 2026-12-14. The protocol and
+policy groundwork (phase 3 of [§9](#9-phased-plan)) is in place: the wire format is
 [PROTOCOL.md §7](PROTOCOL.md#7-security-keys-v18), and the Glide Cloud permission is honoured,
-default deny. The viewer's core for the SSH agent (phase 4) is written and unit-tested but not
-yet connected to a session.
+default deny. The Windows viewer's side of SSH agent forwarding (phase 5a) is in, experimental
+and off by default; the Mac host's side (5b) isn't yet, so nothing is forwarded until it ships.
 
 The goal: plug a YubiKey into the Windows PC (the viewer) and use it on the Mac (the host) during
 a Glide session, the way it would work if the key were plugged into the Mac. A YubiKey is several
@@ -736,6 +736,32 @@ and the `session.security_key` audit events, which come with the first kind.
 | S3 | Do Safari (system authenticator stack) and Chrome see a virtual `0xF1D0` HID device? | Test app with the entitlement on a VM with AMFI disabled, replaying a recorded CTAP exchange | Mac VM |
 | S4 | Does Win32-OpenSSH's agent sign with the owner's PIV and/or `-sk` keys unelevated, and does `session-bind` reach it through a forwarded socket? Plus the Gpg4win Assuan socket format | Manual test with `ssh -o IdentityAgent=` through a socat stand-in | Owner's PC + Mac |
 
+### S4 results so far (owner's PC, December 2026)
+
+Measured against the Windows agent itself: **OpenSSH_for_Windows 10.4p1**, the "OpenSSH Authentication Agent" service running
+`C:\Program Files\OpenSSH\ssh-agent.exe`, on `\\.\pipe\openssh-ssh-agent`.
+
+- **It supports `session-bind@openssh.com` and verifies it.** A binding with a good host-key
+  signature over the session id is accepted; one with an all-zero signature, or a signature over
+  other data, is rejected. So a binding the agent accepted can be trusted for the dialog's
+  destination, as on other platforms.
+- **It doesn't answer what it rejects.** On a rejected binding, an extension it doesn't know, or
+  `query`, it sends **no reply and closes the pipe connection**. Bindings recorded on that
+  connection are gone with it.
+- **Its SUCCESS for a binding is wrapped twice:** a frame of length 5 whose body is
+  `00 00 00 01 06`, i.e. an `SSH_AGENT_SUCCESS` with an extra uint32 length in front
+  (`00 00 00 05 00 00 00 01 06` on the pipe).
+
+What the viewer does about it (`seckey::agent`, `seckey::driver`, with unit tests on these exact
+bytes): the wrapped SUCCESS is accepted for a binding (and `query`) and passed to the host as a
+plain `00 00 00 01 06`; when the agent closes the connection with a request in flight, the host
+gets `SSH_AGENT_FAILURE`, no hop is recorded, the connection's earlier bindings are forgotten
+(later logins on that channel show "unknown destination") and the next request goes to a fresh
+pipe connection.
+
+Still open in S4: signing with the owner's `-sk` key through the forwarded agent end to end (needs
+the Mac side, phase 5b), PIV keys, and Gpg4win.
+
 ---
 
 ## 9. Phased plan
@@ -758,13 +784,29 @@ Each phase is one small PR unless noted. The OTP test and the spikes come first.
    §7.2–7.5 (`seckey::channel`), the agent allowlist and what the dialog shows, tested on captured
    OpenSSH traffic (`seckey::agent`), the allow window and rate limits (`seckey::confirm`), and
    the Task Dialog (`win::seckey_prompt`). Rate limits as built: a second request while a dialog
-   is open is refused (reason 8) without turning anything off; more than 10 dialogs a minute or 3
+   is open fails (`SSH_AGENT_FAILURE`; the channel stays open, phase 5 changed this from a reason 8
+   close) without turning anything off; more than 10 dialogs a minute or 3
    denials in a row (a 60 s timeout counts as one) turn forwarding off for the session until the
    user turns it on again. An SSH request with no `session-bind` destination, or data that is
    neither a login nor `SSHSIG`, gets no 5-minute option. The CTAP and APDU allowlists come with
    their kinds (phases 7 and 9).
 5. **SSH agent forwarding**: Mac socket + `SSH_AUTH_SOCK`, viewer ↔ OpenSSH agent pipe,
-   `session-bind` display. *The first feature users get.*
+   `session-bind` display. *The first feature users get.* Two PRs:
+   - **5a, the Windows viewer** (done, experimental, untested on real Windows so far):
+     `seckey::IMPLEMENTED_KINDS` is ssh-agent, so with config `"security_keys": true` the viewer
+     sets caps bit 17 (in a Glide Cloud session only if the grant allows `agents`).
+     `seckey::driver` runs a session's channels, filters and confirmation policy, sans-IO and
+     unit-tested; `win::seckey` connects each channel to `\\.\pipe\openssh-ssh-agent` (reason 3
+     when there is none), writes §7 messages with the control messages (`SkData` only when no
+     input or control waits), and shows the dialog on a thread of its own. The session menu gets
+     *Use this PC's security keys on <host>*, off at the start of every session and shown only
+     once the host offers ssh-agent; the connection bar and title show a key while it is on, and
+     each allowed signature makes a toast. The dialog's "Requested by" is the viewer's own record
+     of the host (saved name or address; Glide Cloud's name in a managed session), and its Allow
+     buttons arm once it has been in the foreground for a second. The Windows agent's quirks
+     (spike S4) are handled. Not yet: the `session.security_key` audit events for managed
+     sessions.
+   - **5b, the Mac host**: the per-session socket, `SSH_AUTH_SOCK`, `SkCaps` and the channels.
 6. **Design B, Mac side**: the Chromium extension + native messaging host in Glide.app, installed
    per user from the Glide menu.
 7. **Design B, PC side**: the `webauthn.dll` caller (JSON ⇄ structs, version 9 fields when

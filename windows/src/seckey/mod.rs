@@ -4,15 +4,17 @@
 //! (`agent`), and when and what the PC's user is asked (`confirm`; the Windows dialog is
 //! `win::seckey_prompt`).
 //!
-//! Not on the wire yet: no kind is implemented (`IMPLEMENTED_KINDS` is empty), so the viewer never
-//! sets caps bit 17, never sends `SkEnable` and nothing here runs in a session. Phase 5 wires the
-//! ssh-agent kind: the session feeds `channel::ViewerChannels`, each channel's bytes go through an
-//! `agent::AgentFilter` to the Windows OpenSSH agent, and its `Confirm` actions through
-//! `confirm::ConfirmPolicy` and a `confirm::Confirmer`.
+//! The ssh-agent kind is implemented (phase 5): `driver::Driver` runs one session's channels,
+//! each channel's bytes go through an `agent::AgentFilter` to the local agent (the Windows OpenSSH
+//! agent's pipe, `win::seckey`), and sign requests through `confirm::ConfirmPolicy` and a
+//! `confirm::Confirmer`. It is off unless config `security_keys` is on (and, in a Glide Cloud
+//! session, the grant allows `agents`), and then off at the start of every session until the user
+//! switches it on in the session menu.
 
 pub mod agent;
 pub mod channel;
 pub mod confirm;
+pub mod driver;
 mod policy;
 pub(crate) mod proto;
 

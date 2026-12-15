@@ -30,6 +30,7 @@ pub const TEST_HOOK_VARS: &[&str] = &[
     "GLIDE_DUMP_MENU",
     "GLIDE_TEST_ACTIONS",
     "GLIDE_TEST_SEND_FILES",
+    "GLIDE_SECKEY_CONFIRM",
 ];
 
 /// The value of test hook `name` (one of `TEST_HOOK_VARS`); always None without `test-hooks`.

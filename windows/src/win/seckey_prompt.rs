@@ -6,15 +6,20 @@
 //! As the pairing prompt (`win::prompt`), a stray keystroke must never confirm it: a request can
 //! arrive while the user is typing into the Mac through this viewer.
 //! - Deny is the default button, and Esc / the close box deny too;
-//! - "Allow once" and "Allow for 5 minutes" stay disabled for `CONFIRM_ARM_DELAY` after the
-//!   dialog appears;
+//! - "Allow once" and "Allow for 5 minutes" stay disabled until the dialog has been the foreground
+//!   window for `CONFIRM_ARM_DELAY`, and are disabled again whenever it loses the foreground (a
+//!   keystroke can't land on them right after Alt+Tab or a click brings it forward);
 //! - it doesn't force itself to the foreground: if it isn't in the foreground its taskbar button
 //!   flashes until the user switches to it.
 //!
 //! It closes by itself after `CONFIRM_TIMEOUT` (`TimedOut`, a denial) or when `cancel` is set
-//! (`Cancelled`: the request went away). Blocking: the caller runs it on a thread of its own.
+//! (`Cancelled`: the request went away). Blocking: `win::seckey` runs it on a thread of its own.
 //!
-//! Not wired yet (SECURITY_KEYS.md §9 phase 5 calls it): nothing in this build shows it.
+//! Test hook (session 0 / SSH, nobody to click; `test-hooks` builds only, see
+//! `util::test_hook`, never in a release build): `GLIDE_SECKEY_CONFIRM=once|window|deny` presses
+//! that button once the Allow buttons are armed, which then happens by time alone (`window`
+//! presses "Allow once" when the dialog doesn't offer the window); any other value leaves the
+//! dialog to time out.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +53,10 @@ struct Ctx<'a> {
     cancel: &'a AtomicBool,
     offer_window: bool,
     armed: Cell<bool>,
+    /// Since when (ms after creation) the dialog has been in the foreground, if it is.
+    fg_since: Cell<Option<u128>>,
+    /// `GLIDE_SECKEY_CONFIRM` (test-hooks builds): the button to press once armed.
+    hook: Cell<Option<i32>>,
     /// Set when the dialog closes itself: TimedOut or Cancelled.
     closed_as: Cell<Option<Answer>>,
 }
@@ -68,7 +77,7 @@ pub fn ask(owner: HWND, text: &ConfirmText, cancel: &AtomicBool) -> Answer {
         buttons.push(TASKDIALOG_BUTTON { nButtonID: ID_ALLOW_WINDOW, pszButtonText: PCWSTR(window.as_ptr()) });
     }
     buttons.push(TASKDIALOG_BUTTON { nButtonID: ID_DENY, pszButtonText: PCWSTR(deny.as_ptr()) });
-    let ctx = Ctx { cancel, offer_window: text.offer_window, armed: Cell::new(false), closed_as: Cell::new(None) };
+    let ctx = Ctx { cancel, offer_window: text.offer_window, armed: Cell::new(false), fg_since: Cell::new(None), hook: Cell::new(test_answer(text.offer_window)), closed_as: Cell::new(None) };
     let mut flags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER;
     if !owner.is_invalid() {
         flags |= TDF_POSITION_RELATIVE_TO_WINDOW;
@@ -101,6 +110,20 @@ pub fn ask(owner: HWND, text: &ConfirmText, cancel: &AtomicBool) -> Answer {
     }
 }
 
+/// The button `GLIDE_SECKEY_CONFIRM` presses (`test-hooks` builds only; None otherwise).
+fn test_answer(offer_window: bool) -> Option<i32> {
+    let v = crate::util::test_hook("GLIDE_SECKEY_CONFIRM")?;
+    let id = match v.trim().to_ascii_lowercase().as_str() {
+        "once" | "yes" | "y" | "1" => ID_ALLOW_ONCE,
+        "window" if offer_window => ID_ALLOW_WINDOW,
+        "window" => ID_ALLOW_ONCE,
+        "deny" | "no" | "n" | "0" => ID_DENY,
+        _ => return None,
+    };
+    crate::viewer_log!("seckey prompt: GLIDE_SECKEY_CONFIRM={v}: pressing button {id} once armed");
+    Some(id)
+}
+
 fn enable_allow(hwnd: HWND, ctx: &Ctx, on: bool) {
     for id in [Some(ID_ALLOW_ONCE), ctx.offer_window.then_some(ID_ALLOW_WINDOW)].into_iter().flatten() {
         // SAFETY: hwnd is the live task dialog (we are in its callback).
@@ -128,15 +151,35 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wparam: WPARAM, _lparam
             }
         }
         TDN_TIMER => {
-            // wparam: milliseconds since the dialog was created.
+            // wparam: milliseconds since the dialog was created (every ~200 ms).
             let ms = wparam.0 as u128;
             if ctx.cancel.load(Ordering::SeqCst) {
                 close_as(hwnd, ctx, Answer::Cancelled);
             } else if ms >= CONFIRM_TIMEOUT.as_millis() {
                 close_as(hwnd, ctx, Answer::TimedOut);
-            } else if !ctx.armed.get() && ms >= CONFIRM_ARM_DELAY.as_millis() {
-                ctx.armed.set(true);
-                enable_allow(hwnd, ctx, true);
+            } else {
+                // Armed once it has been in the foreground for CONFIRM_ARM_DELAY; disarmed when it
+                // loses it. The test hook arms by time alone (nobody brings it forward).
+                // SAFETY: plain query.
+                let foreground = unsafe { GetForegroundWindow() } == hwnd || ctx.hook.get().is_some();
+                if !foreground {
+                    ctx.fg_since.set(None);
+                    if ctx.armed.get() {
+                        ctx.armed.set(false);
+                        enable_allow(hwnd, ctx, false);
+                    }
+                } else if ctx.fg_since.get().is_none() {
+                    ctx.fg_since.set(Some(ms));
+                }
+                if !ctx.armed.get() && ctx.fg_since.get().is_some_and(|t| ms - t >= CONFIRM_ARM_DELAY.as_millis()) {
+                    ctx.armed.set(true);
+                    enable_allow(hwnd, ctx, true);
+                }
+                if let Some(id) = ctx.hook.get().filter(|_| ctx.armed.get()) {
+                    ctx.hook.set(None);
+                    // SAFETY: hwnd is the live task dialog (we are in its callback).
+                    unsafe { SendMessageW(hwnd, TDM_CLICK_BUTTON.0 as u32, Some(WPARAM(id as usize)), None) };
+                }
             }
         }
         TDN_BUTTON_CLICKED => {
