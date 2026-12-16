@@ -302,6 +302,16 @@ impl RuleStatus {
     }
 }
 
+/// `NET_FW_RULE_CATEGORY_FIREWALL`.
+const CATEGORY_FIREWALL: i32 = 2;
+
+/// Whether a product registered with Windows Security (`INetFwProducts`) with these rule
+/// categories may be the firewall in charge: only one registered for the firewall category.
+/// None (unreadable): assume it is.
+pub fn firewall_product(categories: Option<&[i32]>) -> bool {
+    categories.is_none_or(|c| c.contains(&CATEGORY_FIREWALL))
+}
+
 /// Are `rules` (every rule named `RULE_NAME`) in effect for usbipd at `usbipd_exe`?
 /// `firewall`: Windows Firewall's state. `wsl`: WSL's current subnet, if WSL runs. `keep_wsl`: the
 /// user chose "Keep WSL working" (a rule that blocks everything while WSL runs is then out of
@@ -458,6 +468,9 @@ mod tests {
         assert_eq!(check(&one(rule("*")), EXE, Firewall { third_party: true, ..Firewall::ON }, None, false), RuleStatus::CantCheck);
         assert!(!RuleStatus::CantCheck.ok() && bound_warning(1, &RuleStatus::CantCheck).is_some());
         assert!(!RuleStatus::CantCheck.repairable() && !RuleStatus::FirewallOff.repairable());
+        // Only a product registered for the firewall category (2) counts; unreadable: it does.
+        assert!(firewall_product(Some(&[0, 2])) && firewall_product(None));
+        assert!(!firewall_product(Some(&[0, 1, 3])) && !firewall_product(Some(&[])));
         assert!(RuleStatus::Missing.repairable() && RuleStatus::WslMoved.repairable() && RuleStatus::Effective.hint().is_none());
         // A property Windows couldn't report: the rule doesn't count.
         assert!(matches!(check(&one(RuleView { readable: false, ..rule("*") }), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));

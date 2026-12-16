@@ -401,11 +401,58 @@ fn firewall(policy: &INetFwPolicy2) -> Firewall {
         // NET_FW_MODIFY_STATE_INBOUND_BLOCKED ("block all incoming connections") blocks usbipd
         // too, so only the Group Policy override voids the rule.
         let gp_override = policy.LocalPolicyModifyState().map_or(true, |m| m == NET_FW_MODIFY_STATE_GP_OVERRIDE);
-        // Another firewall registered with Windows Security may be the one in charge. If the list
-        // can't be read, assume one is.
-        let third_party = CoCreateInstance::<_, INetFwProducts>(&NetFwProducts, None, CLSCTX_INPROC_SERVER).and_then(|p| p.Count()).map_or(true, |n| n > 0);
-        Firewall { on, gp_override, third_party }
+        Firewall { on, gp_override, third_party: third_party_firewall() }
     }
+}
+
+/// Whether another product registered with Windows Security for the firewall category may be the
+/// firewall in charge (`fwrule::firewall_product`). Products registered only for other
+/// categories (boot time, stealth mode, consec) don't count. Anything unreadable: assume one is.
+fn third_party_firewall() -> bool {
+    // SAFETY: COM calls on live objects; the SAFEARRAY is the VARIANT's own, read while it lives.
+    unsafe {
+        let Ok(products) = CoCreateInstance::<_, INetFwProducts>(&NetFwProducts, None, CLSCTX_INPROC_SERVER) else { return true };
+        let Ok(n) = products.Count() else { return true };
+        (0..n).any(|i| {
+            let cats = products.Item(i).and_then(|p| p.RuleCategories()).ok().and_then(|v| categories(&v));
+            fwrule::firewall_product(cats.as_deref())
+        })
+    }
+}
+
+/// The `NET_FW_RULE_CATEGORY` values in a product's `RuleCategories` (a SAFEARRAY of VARIANTs
+/// or of I4s), or None if it isn't one.
+unsafe fn categories(v: &VARIANT) -> Option<Vec<i32>> {
+    use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+    use windows::Win32::System::Variant::{VT_ARRAY, VT_I4, VT_VARIANT};
+    let vt = v.vt().0;
+    if vt & VT_ARRAY.0 == 0 {
+        return None;
+    }
+    // SAFETY (caller): a VT_ARRAY VARIANT holds a SAFEARRAY in parray.
+    let psa = unsafe { v.Anonymous.Anonymous.Anonymous.parray };
+    if psa.is_null() {
+        return None;
+    }
+    let (lo, hi) = unsafe { (SafeArrayGetLBound(psa, 1).ok()?, SafeArrayGetUBound(psa, 1).ok()?) };
+    let mut out = Vec::new();
+    for i in lo..=hi.min(lo.saturating_add(64)) {
+        let c = match vt & !VT_ARRAY.0 {
+            e if e == VT_VARIANT.0 => {
+                let mut x = VARIANT::default();
+                unsafe { SafeArrayGetElement(psa, &i, (&mut x as *mut VARIANT).cast()).ok()? };
+                i32::try_from(&x).ok()?
+            }
+            e if e == VT_I4.0 => {
+                let mut x = 0i32;
+                unsafe { SafeArrayGetElement(psa, &i, (&mut x as *mut i32).cast()).ok()? };
+                x
+            }
+            _ => return None,
+        };
+        out.push(c);
+    }
+    Some(out)
 }
 
 /// Whether Glide's rule keeps usbipd at `exe` local now (`fwrule::check`). `keep_wsl`: the user's
