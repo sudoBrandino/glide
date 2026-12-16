@@ -17,6 +17,10 @@
 //!   `SkEnable` only from the viewer; channel data, acks and closes need some granted kind (a
 //!   close always passes: it only stops a channel). Which channel is which kind is the channel
 //!   owner's check.
+//! - USB redirection (PROTOCOL.md §8.6, 0xA0–0xA4): grants carry no `usb` object yet (it comes
+//!   with the `session.usb` audit events, USB_REDIRECTION.md §8 phase U3), and a missing one
+//!   allows nothing: only `UsbDetach` and a withdrawing `UsbCaps` (`speeds` 0) pass, and only in
+//!   their own direction.
 
 use super::api::{Direction, Permissions};
 use crate::protocol::*;
@@ -144,6 +148,10 @@ impl Permissions {
                     _ => granted != 0,
                 }
             }
+            // Nothing is granted (§8.6): a detach only stops a device; a withdrawal only stops the feature.
+            MSG_USB_DETACH => true,
+            MSG_USB_CAPS => !viewer && pt.get(1..5) == Some(&[0, 0, 0, 0][..]),
+            MSG_USB_ATTACH..=MSG_USB_ACK => false,
             MSG_FILE_PULL_RESULT if !viewer => p.files.to_viewer() || pt.get(1).is_some_and(|&s| s != 0),
             _ => true,
         }
@@ -280,6 +288,27 @@ mod tests {
             "view only; clipboard from this computer only; file transfer off; sound on"
         );
         assert_eq!(p(true, Direction::Both, Direction::ToHost, false).describe(), "can use the keyboard and mouse; clipboard both ways; file transfer to this computer only; sound off");
+    }
+
+    #[test]
+    fn usb_default_deny() {
+        use crate::usb::{UsbDeviceInfo, UsbMsg, USB_DETACHED, USB_SPEEDS_V1};
+        let full: Permissions = serde_json::from_str(r#"{"control":true,"clipboard":"both","files":"both","audio":true,"security_keys":{"agents":true}}"#).unwrap();
+        let caps = UsbMsg::Caps { speeds: USB_SPEEDS_V1, max_devices: 8, categories: 5 }.encode();
+        let withdraw = UsbMsg::Caps { speeds: 0, max_devices: 0, categories: 0 }.encode();
+        let attach = UsbMsg::Attach { device: 1, info: UsbDeviceInfo::default() }.encode();
+        let data = UsbMsg::Data { device: 1, data: vec![0; 48] }.encode();
+        let ack = UsbMsg::Ack { device: 1, bytes: 48 }.encode();
+        let detach = UsbMsg::Detach { device: 1, reason: USB_DETACHED, detail: String::new() }.encode();
+        for flow in [Flow::FromHost, Flow::FromViewer] {
+            for m in [&caps, &attach, &data, &ack] {
+                assert!(!full.allows(flow, m), "{flow:?} {:#x}", m[0]);
+            }
+            assert!(full.allows(flow, &detach), "{flow:?} detach");
+        }
+        assert!(full.allows(Flow::FromHost, &withdraw) && !full.allows(Flow::FromViewer, &withdraw));
+        assert!(!full.allows(Flow::FromHost, &withdraw[..3]), "truncated");
+        assert_eq!(full.filter_caps(CAP_USB | CAP_FILES) & CAP_USB, CAP_USB, "the bit itself is the viewer's (usb::viewer_caps clears it)");
     }
 
     #[test]
