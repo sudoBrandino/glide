@@ -22,6 +22,8 @@ SDK's makepri and makeappx. Runs on Windows (CI's msix job; the Store submission
             Store rejects Major 0 and keeps Revision (the fourth part) for itself, X+1 keeps
             versions rising past Glide 1.0.0, and a release candidate sorts before its release,
             which installs over it.
+  -TestStoreVersions  check ConvertTo-StoreVersion against its table and exit (CI runs it; needs
+            nothing but PowerShell 7, on any OS).
   -SideloadTest  CI only (needs an administrator): install a copy, signed with a throwaway
             self-signed certificate for -Publisher, check it, and remove both. The MSIX in
             -OutDir stays unsigned and unchanged.
@@ -41,7 +43,8 @@ param(
     [ValidateSet('x64', 'arm64')]
     [string]$Arch = 'x64',
     [string]$StoreVersion,
-    [switch]$SideloadTest
+    [switch]$SideloadTest,
+    [switch]$TestStoreVersions
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -61,17 +64,48 @@ $PlaceholderPublisherDisplayName = 'Glide (Placeholder Publisher)'
 # into Build, since the Store keeps Revision: N for -rc.N, 99 for the release itself, so
 # 0.9.0-rc.1 < 0.9.0-rc.2 < 0.9.0 < 0.9.1-rc.1, and no two VERSIONs share a package version.
 function ConvertTo-StoreVersion([string]$v) {
-    if ($v -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$') { throw "VERSION '$v' is not X.Y.Z[-rc.N]" }
+    if ($v -cnotmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$') { throw "VERSION '$v' is not X.Y.Z[-rc.N]" }
     $x, $y, $z, $pre = [int]$Matches[1], [int]$Matches[2], [int]$Matches[3], $Matches[4]
     $n = 99
     if ($pre) {
-        if ($pre -notmatch '^rc\.?(\d{1,2})$' -or [int]$Matches[1] -lt 1 -or [int]$Matches[1] -gt 98) {
+        # Exactly rc.N, lower case, N 1-98 without a leading zero (99 is the release itself).
+        if ($pre -cnotmatch '^rc\.([1-9]\d?)$' -or [int]$Matches[1] -gt 98) {
             throw "VERSION '$v': the Store package takes only -rc.N (N 1-98) as a pre-release"
         }
         $n = [int]$Matches[1]
     }
     if ($z -gt 654) { throw "VERSION '$v': PATCH over 654 doesn't fit the package version" }
     '{0}.{1}.{2}.0' -f ($x + 1), $y, ($z * 100 + $n)
+}
+
+if ($TestStoreVersions) {
+    $ok = @{
+        '0.8.5' = '1.8.599.0'; '0.9.0-rc.1' = '1.9.1.0'; '0.9.0-rc.2' = '1.9.2.0'; '0.9.0-rc.10' = '1.9.10.0'
+        '0.9.0-rc.98' = '1.9.98.0'; '0.9.0' = '1.9.99.0'; '0.9.1-rc.1' = '1.9.101.0'; '1.0.0' = '2.0.99.0'
+        '1.2.3' = '2.2.399.0'; '0.10.654' = '1.10.65499.0'
+    }
+    $bad = @('0.9.0-rc.0', '0.9.0-rc.99', '0.9.0-rc.01', '0.9.0-rc1', '0.9.0-RC.1', '0.9.0-Rc.1', '0.9.0-beta.1',
+        '0.9.0-rc.1.1', '0.9.0-rc.', '0.9.655', '0.9', 'v0.9.0', '0.9.0 ', '')
+    $fail = 0
+    foreach ($k in $ok.Keys) {
+        $got = try { ConvertTo-StoreVersion $k } catch { "throws: $_" }
+        if ($got -cne $ok[$k]) { Write-Host "FAIL $k -> $got (want $($ok[$k]))"; $fail++ }
+    }
+    foreach ($k in $bad) {
+        $threw = $false
+        try { [void](ConvertTo-StoreVersion $k) } catch { $threw = $true }
+        if (-not $threw) { Write-Host "FAIL '$k' should be refused"; $fail++ }
+    }
+    # Each RC below its release, the release below the next patch's first RC.
+    $order = '0.9.0-rc.1', '0.9.0-rc.2', '0.9.0-rc.98', '0.9.0', '0.9.1-rc.1', '0.9.1', '0.10.0-rc.1', '1.0.0-rc.1', '1.0.0'
+    for ($i = 1; $i -lt $order.Count; $i++) {
+        if ([version](ConvertTo-StoreVersion $order[$i - 1]) -ge [version](ConvertTo-StoreVersion $order[$i])) {
+            Write-Host "FAIL $($order[$i - 1]) doesn't sort below $($order[$i])"; $fail++
+        }
+    }
+    if ($fail) { exit 1 }
+    Write-Host "ConvertTo-StoreVersion: $($ok.Count + $bad.Count) cases and the order ok"
+    exit 0
 }
 
 $Version = (Get-Content (Join-Path $Root 'VERSION') -Raw).Trim()

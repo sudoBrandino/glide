@@ -89,9 +89,11 @@ for a release candidate `-rc.N` (1–98) and `99` for the release itself:
 This keeps versions strictly increasing across `0.x` and `1.0+`, which the Store requires of
 every update, gives a release candidate and its release different package versions, and puts the
 release above its candidates, so the release installs over an RC someone sideloaded or got from a
-package flight. Any other pre-release suffix (`-beta.1`), `-rc.0`, `-rc.99` and up, or a `PATCH`
-over 654 (the third part stops at 65535) fails the build. Locally, `-StoreVersion` overrides the
-derived version if you ever need to.
+package flight. The suffix must be exactly `-rc.N`, lower case, `N` from 1 to 98 with no leading
+zero: anything else (`-beta.1`, `-RC.1`, `-rc1`, `-rc.01`, `-rc.0`, `-rc.99`), or a `PATCH` over
+654 (the third part stops at 65535), fails the build. CI checks the mapping against a table
+(`build-msix.ps1 -TestStoreVersions`). Locally, `-StoreVersion` overrides the derived version if
+you ever need to.
 
 ## Building locally on Windows
 
