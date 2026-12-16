@@ -129,6 +129,8 @@ pub struct Settings {
     pub remembered_displays: usize,
     /// `pinned_hosts` keys still paired (Unpair removes one).
     pub paired: Vec<String>,
+    /// Let the Mac use USB devices plugged into this PC (PROTOCOL.md §8).
+    pub usb_redirection: bool,
 }
 
 impl Settings {
@@ -156,6 +158,7 @@ impl Settings {
             allowed_peers: c.allowed_peers.clone(),
             remembered_displays: c.last_display.len(),
             paired: c.pinned_hosts.keys().cloned().collect(),
+            usb_redirection: c.usb_redirection,
         }
     }
 
@@ -333,6 +336,9 @@ pub enum Live {
     AudioMuted(bool),
     Clipboard(bool),
     ClipboardSecrets(bool),
+    /// USB redirection was turned off: devices attached now go back to Windows, and Glide offers
+    /// to stop sharing the ones it shared. (Turning it on applies from the next connection.)
+    UsbOff,
 }
 
 /// What the running viewer is doing, for `diff`.
@@ -372,6 +378,7 @@ pub fn diff(before: &Settings, after: &Settings, run: &Running) -> Changes {
     live(before.audio_muted != after.audio_muted && run.audio && after.audio, Live::AudioMuted(after.audio_muted));
     live(before.clipboard != after.clipboard, Live::Clipboard(after.clipboard));
     live(before.clipboard_sync_secrets != after.clipboard_sync_secrets, Live::ClipboardSecrets(after.clipboard_sync_secrets));
+    live(before.usb_redirection && !after.usb_redirection, Live::UsbOff);
 
     let mut restart = |cond: bool, what: &'static str| {
         if cond && !ch.restart.contains(&what) {
@@ -389,6 +396,7 @@ pub fn diff(before: &Settings, after: &Settings, run: &Running) -> Changes {
     );
     restart(before.listen_port != after.listen_port, "the listen port");
     restart(before.accept_incoming != after.accept_incoming, "letting the Mac connect");
+    restart(!before.usb_redirection && after.usb_redirection, "USB devices");
     let unpaired_running = before.paired.iter().any(|k| !after.paired.contains(k) && run.pins.contains(k));
     restart(unpaired_running, "unpairing the current Mac");
 
@@ -432,7 +440,8 @@ pub fn apply(c: &mut Config, before: &Settings, after: &Settings) {
         download_dir,
         file_max_total_bytes,
         file_max_files,
-        allowed_peers
+        allowed_peers,
+        usb_redirection
     );
     if before.mode != after.mode {
         c.mode = after.mode.map(|m| m.name().to_string());
@@ -510,6 +519,8 @@ pub fn to_text(d: &Draft, has444: bool) -> String {
         if d.allowed_peers.trim().is_empty() { "(first Mac that connects)".to_string() } else { d.allowed_peers.lines().collect::<Vec<_>>().join(", ") }
     ));
     line(format!("paired: {}", v.paired.join(", ")));
+    line(format!("[{}]", Page::Advanced.title()));
+    line(format!("USB devices: {}", b(v.usb_redirection)));
     out
 }
 
@@ -680,6 +691,13 @@ mod tests {
             allowed_peers: vec!["192.168.1.50".into()],
             ..s.clone()
         };
+        // USB: on needs a new connection, off applies at once.
+        let usb_on = Settings { usb_redirection: true, ..s.clone() };
+        assert_eq!(diff(&s, &usb_on, &run).restart, vec!["USB devices"]);
+        assert_eq!(diff(&usb_on, &s, &run).live, vec![Live::UsbOff]);
+        let mut c = base();
+        apply(&mut c, &s, &usb_on);
+        assert!(c.usb_redirection);
         let ch = diff(&s, &after, &run);
         assert!(ch.any);
         assert!(ch.restart.is_empty(), "{:?}", ch.restart);

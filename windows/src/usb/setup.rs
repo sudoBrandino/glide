@@ -1,0 +1,295 @@
+//! `Glide.exe --usb-setup …`, the elevated step (one UAC prompt naming Glide, USB_REDIRECTION.md
+//! §4.2 and §5), sans-IO: its command line and the order of its steps. `win::usb_setup` runs them.
+//!
+//! - `--rule block|keep-wsl` adds (or repairs) Glide's block rule for usbipd (`fwrule`).
+//! - `--bind BUSID` shares a device; only after the rule is in place in the same step. If the rule
+//!   can't be added, nothing is bound (exit `EXIT_NO_RULE`).
+//! - `--unbind BUSID` / `--unbind-guid GUID` / `--unbind-all` stops sharing (turning the feature
+//!   off; by GUID for a shared device that isn't plugged in).
+//!
+//! usbipd.exe runs by the absolute path its installer recorded in HKLM (or the Program Files known
+//! folder), never through `PATH` or an environment variable, and only if neither it nor the folders
+//! above it can be changed by anyone but administrators (`untrusted_writer`): the step runs as
+//! administrator after a UAC prompt that names Glide. The argument list is fixed; bus ids and GUIDs
+//! are checked (`usbipd::valid_busid`, `valid_guid`) before they reach it.
+
+use super::fwrule::WslChoice;
+use super::usbipd::valid_busid;
+
+pub const SETUP_FLAG: &str = "--usb-setup";
+
+pub const EXIT_OK: i32 = 0;
+/// A step failed (the log says which); the rule, if asked for, is in place.
+pub const EXIT_FAILED: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+/// The rule couldn't be added: nothing was bound.
+pub const EXIT_NO_RULE: i32 = 3;
+/// usbipd-win isn't installed.
+pub const EXIT_NO_USBIPD: i32 = 4;
+/// The Microsoft Store package: no elevated step there (USB_REDIRECTION.md Q4).
+pub const EXIT_PACKAGED: i32 = 5;
+/// usbipd.exe, or a folder above it, can be changed by someone other than an administrator:
+/// nothing was run.
+pub const EXIT_UNSAFE: i32 = 6;
+
+/// At most this many devices per step.
+pub const MAX_DEVICES: usize = 16;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetupArgs {
+    /// Add or repair the rule, with this WSL choice.
+    pub rule: Option<WslChoice>,
+    pub bind: Vec<String>,
+    pub unbind: Vec<String>,
+    /// Shared devices to stop sharing by usbipd's persisted GUID (plugged in or not).
+    pub unbind_guid: Vec<String>,
+    pub unbind_all: bool,
+}
+
+/// A GUID as usbipd writes `PersistedGuid` (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, no braces).
+pub fn valid_guid(s: &str) -> bool {
+    s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+/// Parses `--usb-setup …` (the flag included, as `app_args` hands it over).
+pub fn parse(argv: &[String]) -> Result<SetupArgs, String> {
+    let mut a = SetupArgs::default();
+    let mut it = argv.iter().map(String::as_str);
+    if it.next() != Some(SETUP_FLAG) {
+        return Err(format!("{SETUP_FLAG} must come first"));
+    }
+    while let Some(f) = it.next() {
+        match f {
+            "--rule" => {
+                let v = it.next().and_then(WslChoice::from_arg).ok_or("--rule takes block or keep-wsl")?;
+                a.rule = Some(v);
+            }
+            "--bind" | "--unbind" => {
+                let id = it.next().filter(|b| valid_busid(b)).ok_or_else(|| format!("{f} takes a bus id"))?;
+                let list = if f == "--bind" { &mut a.bind } else { &mut a.unbind };
+                if !list.iter().any(|b| b == id) {
+                    list.push(id.to_string());
+                }
+            }
+            "--unbind-guid" => {
+                let g = it.next().filter(|g| valid_guid(g)).ok_or("--unbind-guid takes a GUID")?;
+                if !a.unbind_guid.iter().any(|x| x.eq_ignore_ascii_case(g)) {
+                    a.unbind_guid.push(g.to_string());
+                }
+            }
+            "--unbind-all" => a.unbind_all = true,
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    if !a.bind.is_empty() && a.rule.is_none() {
+        return Err("--bind needs --rule: a device is never bound without Glide's firewall rule".into());
+    }
+    if a.bind.len() + a.unbind.len() + a.unbind_guid.len() > MAX_DEVICES {
+        return Err("too many devices".into());
+    }
+    if a.rule.is_none() && a.unbind.is_empty() && a.unbind_guid.is_empty() && !a.unbind_all {
+        return Err("nothing to do".into());
+    }
+    Ok(a)
+}
+
+impl SetupArgs {
+    /// The command line for `win::firewall::elevate` (bus ids are digits and a dash: no quoting).
+    pub fn command_line(&self) -> String {
+        let mut v = vec![SETUP_FLAG.to_string()];
+        if let Some(r) = self.rule {
+            v.extend(["--rule".into(), r.arg().into()]);
+        }
+        for b in &self.unbind {
+            v.extend(["--unbind".into(), b.clone()]);
+        }
+        for g in &self.unbind_guid {
+            v.extend(["--unbind-guid".into(), g.clone()]);
+        }
+        if self.unbind_all {
+            v.push("--unbind-all".into());
+        }
+        for b in &self.bind {
+            v.extend(["--bind".into(), b.clone()]);
+        }
+        v.join(" ")
+    }
+}
+
+/// One thing the elevated step does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Unbind(String),
+    UnbindGuid(String),
+    UnbindAll,
+    Rule(WslChoice),
+    Bind(String),
+}
+
+/// Runs the steps in order: unbinding first, then the rule, then binding, but only if the rule is
+/// in place. `exec` does one step. Returns the exit code.
+pub fn run(a: &SetupArgs, mut exec: impl FnMut(&Step) -> Result<(), String>, mut log: impl FnMut(String)) -> i32 {
+    let mut code = EXIT_OK;
+    let mut step = |s: Step, code: &mut i32| match exec(&s) {
+        Ok(()) => true,
+        Err(e) => {
+            log(format!("usb setup: {s:?} failed: {e}"));
+            *code = EXIT_FAILED;
+            false
+        }
+    };
+    if a.unbind_all {
+        step(Step::UnbindAll, &mut code);
+    }
+    for b in &a.unbind {
+        step(Step::Unbind(b.clone()), &mut code);
+    }
+    for g in &a.unbind_guid {
+        step(Step::UnbindGuid(g.clone()), &mut code);
+    }
+    if let Some(r) = a.rule {
+        if !step(Step::Rule(r), &mut code) {
+            return EXIT_NO_RULE;
+        }
+    }
+    for b in &a.bind {
+        step(Step::Bind(b.clone()), &mut code);
+    }
+    code
+}
+
+/// The usbipd.exe arguments for a step (None for the rule, which isn't usbipd's).
+pub fn usbipd_args(s: &Step) -> Option<Vec<String>> {
+    match s {
+        Step::Bind(b) => Some(vec!["bind".into(), "--busid".into(), b.clone()]),
+        Step::Unbind(b) => Some(vec!["unbind".into(), "--busid".into(), b.clone()]),
+        Step::UnbindGuid(g) => Some(vec!["unbind".into(), "--guid".into(), g.clone()]),
+        Step::UnbindAll => Some(vec!["unbind".into(), "--all".into()]),
+        Step::Rule(_) => None,
+    }
+}
+
+/// What the unelevated side tells the user about the step's exit code.
+pub fn exit_text(code: Option<i32>) -> &'static str {
+    match code {
+        Some(EXIT_OK) => "Done.",
+        Some(EXIT_NO_RULE) => "Glide couldn't add its firewall rule for usbipd, so nothing was shared.",
+        Some(EXIT_NO_USBIPD) => "usbipd-win isn't installed.",
+        Some(EXIT_PACKAGED) => "The Microsoft Store version of Glide can't change Windows Firewall or share devices yet. Use the installer (MSI) version for USB devices.",
+        Some(EXIT_USAGE) => "Glide's USB setup step didn't understand its options.",
+        Some(EXIT_UNSAFE) => "usbipd-win's folder can be changed without administrator rights, so Glide won't run it as administrator. Reinstall usbipd-win in Program Files.",
+        Some(_) => "Part of the USB setup failed (Glide's app.log has the details).",
+        None => "The USB setup step didn't finish.",
+    }
+}
+
+/// One access control entry of a file or folder, as `untrusted_writer` needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ace {
+    /// An allow entry (deny entries only take rights away).
+    pub allow: bool,
+    /// Applies only to what is created inside, not to this object.
+    pub inherit_only: bool,
+    pub mask: u32,
+    /// The account, as a string SID.
+    pub sid: String,
+}
+
+/// Rights that let an account replace or change a file, or what a folder holds: write and
+/// append data (add file, add subfolder), delete, delete child, write DAC, write owner, generic
+/// write and generic all.
+pub const WRITE_RIGHTS: u32 = 0x0002 | 0x0004 | 0x0040 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x4000_0000 | 0x1000_0000;
+
+/// Accounts that may change usbipd.exe and its folders: SYSTEM, Administrators and
+/// TrustedInstaller (an administrator could change them anyway).
+pub const TRUSTED_SIDS: [&str; 3] = ["S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"];
+
+/// Who other than an administrator can change an object with this owner and DACL entries, or
+/// None. `dacl` None is a null DACL: everyone can.
+pub fn untrusted_writer(owner: &str, dacl: Option<&[Ace]>) -> Option<String> {
+    if !TRUSTED_SIDS.contains(&owner) {
+        return Some(format!("owned by {owner}"));
+    }
+    let Some(dacl) = dacl else { return Some("no access control list".into()) };
+    dacl.iter().find(|a| a.allow && !a.inherit_only && a.mask & WRITE_RIGHTS != 0 && !TRUSTED_SIDS.contains(&a.sid.as_str())).map(|a| format!("{} may change it", a.sid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_and_command_line() {
+        let a = parse(&v(&["--usb-setup", "--rule", "keep-wsl", "--bind", "1-3", "--bind", "1-3", "--unbind", "2-1"])).unwrap();
+        assert_eq!(a, SetupArgs { rule: Some(WslChoice::KeepWsl), bind: v(&["1-3"]), unbind: v(&["2-1"]), ..Default::default() });
+        assert_eq!(a.command_line(), "--usb-setup --rule keep-wsl --unbind 2-1 --bind 1-3");
+        assert_eq!(parse(&v(&a.command_line().split(' ').collect::<Vec<_>>())).unwrap(), a);
+        assert!(parse(&v(&["--usb-setup", "--bind", "1-3"])).unwrap_err().contains("--rule"), "never a bind without the rule");
+        for bad in [&["--usb-setup"][..], &["--usb-setup", "--bind", "1-3 & calc", "--rule", "block"], &["--usb-setup", "--rule"], &["--usb-setup", "--rule", "open"], &["--usb-setup", "--x"], &["--bind", "1-1"]] {
+            assert!(parse(&v(bad)).is_err(), "{bad:?}");
+        }
+        assert!(parse(&v(&["--usb-setup", "--unbind-all"])).unwrap().unbind_all);
+        assert!(parse(&v(&["--usb-setup", "--rule", "block"])).is_ok(), "repair only");
+        let g = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+        let a = parse(&v(&["--usb-setup", "--unbind-guid", g])).unwrap();
+        assert_eq!(a.unbind_guid, v(&[g]));
+        assert_eq!(parse(&v(&a.command_line().split(' ').collect::<Vec<_>>())).unwrap(), a);
+        for bad in ["{0a1b2c3d-4e5f-6789-abcd-ef0123456789}", "0a1b2c3d-4e5f-6789-abcd-ef012345678", "0a1b2c3d-4e5f-6789-abcd-ef012345678x", "0a1b2c3d 4e5f-6789-abcd-ef0123456789"] {
+            assert!(!valid_guid(bad) && parse(&v(&["--usb-setup", "--unbind-guid", bad])).is_err(), "{bad}");
+        }
+        assert_eq!(usbipd_args(&Step::UnbindGuid(g.into())).unwrap(), v(&["unbind", "--guid", g]));
+    }
+
+    #[test]
+    fn only_administrators_may_change_usbipd() {
+        let ace = |allow, inherit_only, mask, sid: &str| Ace { allow, inherit_only, mask, sid: sid.into() };
+        let admins = "S-1-5-32-544";
+        let users = "S-1-5-32-545";
+        // Program Files as installed: users may read and execute; CREATOR OWNER's full control
+        // applies only to what is created inside.
+        let program_files = [ace(true, false, 0x001F_01FF, "S-1-5-18"), ace(true, false, 0x001F_01FF, admins), ace(true, false, 0x0012_00A9, users), ace(true, true, 0x1000_0000, "S-1-3-0")];
+        assert_eq!(untrusted_writer(admins, Some(&program_files)), None);
+        assert_eq!(untrusted_writer("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", Some(&program_files)), None);
+        assert!(untrusted_writer("S-1-5-21-1-2-3-1001", Some(&program_files)).unwrap().contains("owned by"));
+        assert!(untrusted_writer(admins, None).is_some(), "a null DACL lets everyone in");
+        // Users may add files (a folder under C:\ by default) or modify: refused.
+        for mask in [0x0002, 0x0004, 0x0001_0000, 0x0004_0000, 0x1000_0000, 0x4000_0000, 0x0013_01BF] {
+            let mut d = program_files.to_vec();
+            d.push(ace(true, false, mask, "S-1-5-11"));
+            assert!(untrusted_writer(admins, Some(&d)).is_some(), "{mask:#x}");
+        }
+        // A deny entry, or one for children only, adds nothing.
+        let mut d = program_files.to_vec();
+        d.extend([ace(false, false, 0x0002, users), ace(true, true, 0x0002, users)]);
+        assert_eq!(untrusted_writer(admins, Some(&d)), None);
+    }
+
+    #[test]
+    fn binds_only_after_the_rule() {
+        let a = parse(&v(&["--usb-setup", "--rule", "block", "--bind", "1-3", "--bind", "1-4", "--unbind", "2-1"])).unwrap();
+        let mut done = Vec::new();
+        assert_eq!(run(&a, |s| { done.push(s.clone()); Ok(()) }, |_| {}), EXIT_OK);
+        assert_eq!(done, vec![Step::Unbind("2-1".into()), Step::Rule(WslChoice::BlockAll), Step::Bind("1-3".into()), Step::Bind("1-4".into())]);
+        // The rule fails: nothing is bound.
+        let mut done = Vec::new();
+        let mut logged = Vec::new();
+        let code = run(&a, |s| {
+            done.push(s.clone());
+            if matches!(s, Step::Rule(_)) { Err("access denied".into()) } else { Ok(()) }
+        }, |l| logged.push(l));
+        assert_eq!(code, EXIT_NO_RULE);
+        assert!(!done.iter().any(|s| matches!(s, Step::Bind(_))));
+        assert!(logged[0].contains("access denied"));
+        // One bind fails: the others still run.
+        let code = run(&a, |s| if *s == Step::Bind("1-3".into()) { Err("no such device".into()) } else { Ok(()) }, |_| {});
+        assert_eq!(code, EXIT_FAILED);
+        assert_eq!(usbipd_args(&Step::Bind("1-3".into())).unwrap(), v(&["bind", "--busid", "1-3"]));
+        assert_eq!(usbipd_args(&Step::UnbindAll).unwrap(), v(&["unbind", "--all"]));
+        assert_eq!(usbipd_args(&Step::Rule(WslChoice::BlockAll)), None);
+        assert!(exit_text(Some(EXIT_NO_RULE)).contains("nothing was shared"));
+    }
+}

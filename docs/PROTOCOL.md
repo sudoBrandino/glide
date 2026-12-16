@@ -1336,7 +1336,8 @@ host controller, as if it were plugged in there ([USB_REDIRECTION.md](USB_REDIRE
 design and the security model). It is additive and negotiated like §7: the wire version stays 2,
 and a peer that didn't negotiate it never sees a `0xA0–0xAF` message.
 
-**Status:** specified, not implemented (USB_REDIRECTION.md §8, phases U1–U3). The reference codec,
+**Status:** specified; the Windows viewer implements it (U1, `windows/src/usb/`), the Mac host is
+in progress (USB_REDIRECTION.md §8, phases U1–U3). The reference codec,
 the two stream checks and the host's descriptor checks are in `tools/mock_host.py`, with vectors in
 `docs/usb-vectors.json`.
 

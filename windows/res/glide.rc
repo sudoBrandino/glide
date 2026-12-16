@@ -287,6 +287,8 @@ BEGIN
     LTEXT           "Changes made in the file apply when Glide restarts. Saving here before then overwrites them.", 1743, 118, 68, 286, 18
     PUSHBUTTON      "&Reset to defaults...", 1744, 118, 94, 100, 14, WS_TABSTOP
     LTEXT           "Resets the settings on every page. Saved connections, pairings and allowed addresses stay.", 1745, 118, 112, 286, 18
+    AUTOCHECKBOX    "Let the Mac use &USB devices plugged into this PC", 1746, 118, 136, 286, 12, WS_TABSTOP | WS_GROUP
+    LTEXT           "You pick each device from the Glide menu, once per session. Needs usbipd-win; Glide adds a firewall rule so only this PC can reach it.", 1747, 130, 150, 274, 28
 
     LTEXT           "", IDC_ST_STATUS, 108, 214, 304, 20, SS_NOPREFIX
     DEFPUSHBUTTON   "OK", IDOK, 254, 240, 50, 14, WS_TABSTOP | WS_GROUP

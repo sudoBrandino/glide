@@ -283,10 +283,15 @@ rules an implementation must follow:
   at launch whenever a device is bound and the rule isn't in effect (a bound device is exposed as
   long as it stays bound), connects only over loopback, and refuses to attach when it can't check.
   If WSL is installed, the user is told first that the rule stops `usbipd attach --wsl` and chooses
-  between excluding WSL's current subnet and blocking it too. Residual: other local accounts on the
-  PC can import a bound device while Glide isn't using it; a shared PC shouldn't bind devices.
+  between excluding WSL's current subnet and blocking it too. Residual (accepted): any local
+  process, in any account on the PC, can import a shared device over loopback whenever Glide
+  isn't holding it, for as long as it stays shared; that is usbipd's model, and a shared PC
+  shouldn't bind devices. The viewer imports only from usbipd's own process (checked by process
+  id), so another local program listening on usbipd's port doesn't get the device.
 - **Elevation on the PC** is one UAC prompt per device, for Glide's own `--usb-setup` step, which
-  runs `usbipd.exe` by its registered absolute path with fixed arguments. Glide never bundles or
+  runs `usbipd.exe` by an absolute path only administrators control (HKLM, the Program Files known
+  folder), with fixed arguments, and refuses when the file or its folders are writable by anyone
+  else. Glide never bundles or
   downloads usbipd-win itself.
 - **Bounded and checked on both sides.** At most 8 devices, 16 KiB messages, a 256 KiB window per
   device and direction, 1 MiB per transfer, no isochronous transfers; the viewer checks every USB/IP

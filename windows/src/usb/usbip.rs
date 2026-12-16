@@ -13,7 +13,7 @@
 //! pass on only bytes they have checked (`take_*`). Reference: `UsbGate`, `UsbReplyParser` in
 //! `tools/mock_host.py`, the `gate` and `replies` cases of `docs/usb-vectors.json`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::proto::*;
 
@@ -177,7 +177,16 @@ impl Stream {
 pub struct ReplyParser {
     s: Stream,
     close: Option<Close>,
+    /// Submits whose IN data is a configuration descriptor (`Gate` marks them).
+    watch: HashSet<u32>,
+    /// The configuration descriptor being received.
+    capture: Option<Vec<u8>>,
+    /// A configuration descriptor seen so far had a HID boot or mass-storage interface.
+    boot_or_storage: bool,
 }
+
+/// A configuration descriptor is captured up to this many bytes.
+const CAPTURE_MAX: usize = 4096;
 
 impl ReplyParser {
     pub fn new() -> ReplyParser {
@@ -192,7 +201,17 @@ impl ReplyParser {
         self.s.push(b);
         while self.close.is_none() {
             if self.s.body > 0 {
-                if !self.s.pass_body() {
+                let start = self.s.pos;
+                let done = self.s.pass_body();
+                if let Some(c) = self.capture.as_mut() {
+                    let got = &self.s.held[start..self.s.pos];
+                    c.extend_from_slice(&got[..got.len().min(CAPTURE_MAX.saturating_sub(c.len()))]);
+                    if done {
+                        let c = self.capture.take().unwrap_or_default();
+                        self.boot_or_storage |= super::devices::config_has_boot_or_storage(&c);
+                    }
+                }
+                if !done {
                     return;
                 }
                 continue;
@@ -206,6 +225,7 @@ impl ReplyParser {
                     return;
                 };
                 p.retire(target);
+                self.watch.remove(&target);
                 reply(Reply::Unlink { seqnum: seq, status });
                 self.s.pass(USBIP_HEADER);
                 continue;
@@ -224,6 +244,9 @@ impl ReplyParser {
             reply(Reply::Submit { seqnum: seq, status, actual });
             self.s.pass(USBIP_HEADER);
             self.s.body = if dir == Dir::In { actual } else { 0 };
+            if self.watch.remove(&seq) && self.s.body > 0 {
+                self.capture = Some(Vec::new());
+            }
         }
     }
 
@@ -244,6 +267,17 @@ impl ReplyParser {
     /// Bytes received and not checked yet (an incomplete header).
     pub fn held(&self) -> usize {
         self.s.unchecked()
+    }
+
+    /// Capture the IN data of the reply to submit `seq` (a configuration descriptor read).
+    pub fn watch(&mut self, seq: u32) {
+        self.watch.insert(seq);
+    }
+
+    /// A configuration descriptor read through this stream had a HID boot interface (keyboard,
+    /// mouse) or a mass-storage one.
+    pub fn saw_boot_or_storage(&self) -> bool {
+        self.boot_or_storage
     }
 }
 
@@ -336,6 +370,12 @@ impl Gate {
                 return;
             }
             let dir = if dir == 0 { Dir::Out } else { Dir::In };
+            // GET_DESCRIPTOR(configuration or other-speed configuration) on endpoint 0: watch
+            // what the device answers (the reconnect window leaves keyboards and disks out).
+            let setup = &h[40..48];
+            if ep == 0 && dir == Dir::In && setup[0] == 0x80 && setup[1] == 6 && matches!(setup[3], 2 | 7) {
+                self.replies.watch(seq);
+            }
             self.p.add_submit(seq, dir, len);
             self.commands += 1;
             self.s.pass(USBIP_HEADER);
@@ -387,6 +427,12 @@ impl Gate {
     /// usbipd reply bytes received and not checked yet.
     pub fn replies_held(&self) -> usize {
         self.replies.held()
+    }
+
+    /// The device's configuration descriptor, as usbipd answered a read of it, had a HID boot
+    /// interface (keyboard, mouse) or a mass-storage one.
+    pub fn saw_boot_or_storage(&self) -> bool {
+        self.replies.saw_boot_or_storage()
     }
 
     pub fn pending(&self) -> &Pending {

@@ -16,6 +16,18 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- Windows, experimental and off by default: **USB devices for the Mac** (the PC's half). With
+  Settings → Advanced → *Let the Mac use USB devices plugged into this PC* on, a Mac host that
+  offers it gets a *USB devices on <Mac>* submenu in the Glide menu: security keys and smart cards
+  first, everything else under *Show all devices*. Attaching a device asks once per session, and
+  the first time one UAC prompt adds a Windows Firewall rule that keeps usbipd-win local, then
+  shares the device. The connection bar and title show a plug while devices are attached; ending
+  the session gives them back to Windows. Needs [usbipd-win](https://github.com/dorssel/usbipd-win)
+  (Glide offers to install it with winget) and a Mac host that supports it (not released yet).
+  The Microsoft Store version can't run the setup step, and Glide Cloud sessions don't offer it.
+
 ### Changed
 
 - Mac, SSH agent forwarding: the log (Glide → Open Log) now has a line for each agent request

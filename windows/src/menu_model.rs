@@ -68,10 +68,17 @@ pub enum Cmd {
     PrevDisplay,
     /// "Use this PC's security keys on <host>" for this session (PROTOCOL.md §7, ssh-agent).
     ToggleSecurityKeys,
+    /// USB devices submenu: attach (or, when attached, detach) the PC device at this index of
+    /// `UsbMenu::devices` (PROTOCOL.md §8).
+    UsbDevice(u8),
+    /// USB devices submenu: install usbipd-win (winget, or the release page).
+    UsbInstall,
+    /// USB devices submenu: repair Glide's firewall rule for usbipd (one UAC prompt).
+    UsbRepair,
 }
 
 // New commands go at the end: ids are positions in this list.
-const ALL: [Cmd; 44] = [
+const ALL: [Cmd; 46] = [
     Cmd::ModeFast,
     Cmd::ModeHybrid,
     Cmd::ModeSharp,
@@ -116,6 +123,8 @@ const ALL: [Cmd; 44] = [
     Cmd::NextDisplay,
     Cmd::PrevDisplay,
     Cmd::ToggleSecurityKeys,
+    Cmd::UsbInstall,
+    Cmd::UsbRepair,
 ];
 
 /// Menu ids: 0x2000 + 16·index. Low nibble zero and below 0xF000, so the same ids work as
@@ -123,17 +132,27 @@ const ALL: [Cmd; 44] = [
 const ID_BASE: u32 = 0x2000;
 /// `ShowDisplay(i)`: 0xE000 + 16·i (≤ 0xEFF0, still below the system's SC_* range).
 const DISPLAY_ID_BASE: u32 = 0xE000;
+/// `UsbDevice(i)`: 0xD000 + 16·i, i < `USB_MENU_MAX`.
+const USB_ID_BASE: u32 = 0xD000;
+/// Devices the USB submenu lists at most.
+pub const USB_MENU_MAX: usize = 64;
 
 impl Cmd {
     pub fn id(self) -> u32 {
         if let Cmd::ShowDisplay(i) = self {
             return DISPLAY_ID_BASE + 16 * i as u32;
         }
+        if let Cmd::UsbDevice(i) = self {
+            return USB_ID_BASE + 16 * (i as u32 % USB_MENU_MAX as u32);
+        }
         ID_BASE + 16 * ALL.iter().position(|c| *c == self).unwrap() as u32
     }
     pub fn from_id(id: u32) -> Option<Cmd> {
         if (DISPLAY_ID_BASE..0xF000).contains(&id) {
             return id.is_multiple_of(16).then(|| Cmd::ShowDisplay(((id - DISPLAY_ID_BASE) / 16) as u8));
+        }
+        if (USB_ID_BASE..USB_ID_BASE + 16 * USB_MENU_MAX as u32).contains(&id) {
+            return id.is_multiple_of(16).then(|| Cmd::UsbDevice(((id - USB_ID_BASE) / 16) as u8));
         }
         let off = id.checked_sub(ID_BASE)?;
         if off % 16 != 0 {
@@ -149,6 +168,9 @@ impl Cmd {
         let s = s.trim().to_ascii_lowercase();
         if let Some(i) = s.strip_prefix("showdisplay(").and_then(|r| r.strip_suffix(')')).and_then(|n| n.parse().ok()) {
             return Some(Cmd::ShowDisplay(i));
+        }
+        if let Some(i) = s.strip_prefix("usbdevice(").and_then(|r| r.strip_suffix(')')).and_then(|n| n.parse().ok()) {
+            return Some(Cmd::UsbDevice(i));
         }
         ALL.iter().copied().find(|c| c.name() == s)
     }
@@ -273,6 +295,77 @@ pub struct MenuState {
     /// doesn't offer it (or this PC doesn't allow it): no item. Some((the host's name as this
     /// viewer saved it, on for this session)).
     pub security_keys: Option<(String, bool)>,
+    /// USB redirection (PROTOCOL.md §8): None = this PC's switch is off or not connected (no
+    /// item); else the submenu's contents.
+    pub usb: Option<UsbMenu>,
+}
+
+/// The "USB devices on <host>" submenu (USB_REDIRECTION.md §2.2): the picker's groups.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UsbMenu {
+    /// The host as this viewer saved it.
+    pub host: String,
+    /// Why nothing can be attached now (the Mac can't present devices, …), or None.
+    pub unavailable: Option<String>,
+    /// usbipd-win isn't installed: offer it.
+    pub needs_usbipd: bool,
+    /// Glide's firewall rule for usbipd isn't in effect: offer Repair.
+    pub needs_repair: bool,
+    /// The device list hasn't been read yet.
+    pub loading: bool,
+    /// `Cmd::UsbDevice(i)` is `devices[i]`.
+    pub devices: Vec<UsbMenuDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbMenuDevice {
+    pub label: String,
+    pub group: crate::usb::devices::Group,
+    /// None: not attached; Some(false): connecting; Some(true): attached.
+    pub attached: Option<bool>,
+    /// Why it can't be attached (greyed out), or None.
+    pub disabled: Option<String>,
+}
+
+fn usb_items(u: &UsbMenu, live: bool) -> Vec<Item> {
+    use crate::usb::devices::Group;
+    let mut v = Vec::new();
+    if let Some(why) = &u.unavailable {
+        v.push(Item::Info(why.clone()));
+    }
+    if u.needs_usbipd {
+        v.push(cmd(Cmd::UsbInstall, "&Install usbipd-win (USB sharing)…", false, true));
+    }
+    if u.needs_repair {
+        v.push(cmd(Cmd::UsbRepair, "&Repair USB sharing (firewall)…", false, true));
+    }
+    let usable = live && u.unavailable.is_none() && !u.needs_usbipd;
+    let entry = |i: usize, d: &UsbMenuDevice| {
+        let mut label = crate::seckey::confirm::display_safe(&d.label, 60).replace('&', "&&");
+        if d.attached == Some(false) {
+            label.push_str(" — connecting…");
+        } else if let Some(why) = d.disabled.as_ref().filter(|_| d.attached.is_none()) {
+            label.push_str(&format!(" — {why}"));
+        }
+        let enabled = usable && (d.attached.is_some() || d.disabled.is_none());
+        cmd(Cmd::UsbDevice(i as u8), &label, d.attached.is_some(), enabled)
+    };
+    let listed: Vec<(usize, &UsbMenuDevice)> = u.devices.iter().enumerate().take(USB_MENU_MAX).collect();
+    let first: Vec<Item> = listed.iter().filter(|(_, d)| matches!(d.group, Group::SecurityKey | Group::SmartCard)).map(|&(i, d)| entry(i, d)).collect();
+    let rest: Vec<Item> = listed.iter().filter(|(_, d)| !matches!(d.group, Group::SecurityKey | Group::SmartCard)).map(|&(i, d)| entry(i, d)).collect();
+    if !v.is_empty() && (!first.is_empty() || !rest.is_empty() || u.loading) {
+        v.push(Item::Separator);
+    }
+    if u.loading && u.devices.is_empty() {
+        v.push(Item::Info("Looking for USB devices…".into()));
+    } else if first.is_empty() {
+        v.push(Item::Info("No security keys or smart cards found".into()));
+    }
+    v.extend(first);
+    if !rest.is_empty() {
+        v.push(Item::Sub { label: "Show &all devices".into(), enabled: true, items: rest });
+    }
+    v
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -392,6 +485,10 @@ pub fn build(s: &MenuState) -> Vec<Item> {
     if let Some((host, on)) = &s.security_keys {
         let host = crate::seckey::confirm::display_safe(host, 40).replace('&', "&&");
         v.push(cmd(Cmd::ToggleSecurityKeys, &format!("Use t&his PC's security keys on {host}"), *on, live));
+    }
+    if let Some(u) = &s.usb {
+        let host = crate::seckey::confirm::display_safe(&u.host, 40).replace('&', "&&");
+        v.push(Item::Sub { label: format!("USB de&vices on {host}"), enabled: true, items: usb_items(u, live) });
     }
     v.extend([
         cmd(Cmd::ToggleHud, "S&tats overlay\tCtrl+Alt+Shift+H", s.hud, true),
@@ -532,6 +629,48 @@ mod tests {
         s.connected = false;
         assert_eq!(state(&build(&s), Cmd::ToggleSecurityKeys), (true, false));
         assert!(find(&system_items(&s), Cmd::ToggleSecurityKeys).is_none(), "the full menu only");
+    }
+
+    /// USB_REDIRECTION.md §2.2: security keys and smart cards first, the rest behind "Show all
+    /// devices", what can't be shared greyed out with the reason; attached ones checked.
+    #[test]
+    fn usb_submenu() {
+        use crate::usb::devices::Group;
+        for i in [0u8, 1, 63] {
+            assert_eq!(Cmd::from_id(Cmd::UsbDevice(i).id()), Some(Cmd::UsbDevice(i)));
+            assert_eq!(Cmd::from_name(&Cmd::UsbDevice(i).name()), Some(Cmd::UsbDevice(i)));
+        }
+        assert_eq!(Cmd::from_id(USB_ID_BASE + 16 * 64), None);
+        let mut s = MenuState { connected: true, ..Default::default() };
+        assert!(!to_text(&build(&s)).contains("USB"), "switch off: no item");
+        let dev = |label: &str, group, attached, disabled: Option<&str>| UsbMenuDevice { label: label.into(), group, attached, disabled: disabled.map(String::from) };
+        s.usb = Some(UsbMenu {
+            host: "Studio & Mac".into(),
+            devices: vec![
+                dev("Logi receiver", Group::NotByDefault, None, None),
+                dev("YubiKey OTP+FIDO+CCID", Group::SecurityKey, Some(true), None),
+                dev("Webcam", Group::CantShare, None, Some("can't be shared")),
+                dev("Reader", Group::SmartCard, Some(false), None),
+            ],
+            ..Default::default()
+        });
+        let m = build(&s);
+        let t = to_text(&m);
+        assert!(t.contains("USB devices on Studio  Mac ▸\n  [x] YubiKey OTP+FIDO+CCID\n  [x] Reader — connecting…\n  Show all devices ▸\n    Logi receiver\n    Webcam — can't be shared  (disabled)\n"), "{t}");
+        assert_eq!(state(&m, Cmd::UsbDevice(1)), (true, true), "click to detach");
+        // The Mac can't present devices yet / usbipd missing: said, and nothing attachable.
+        s.usb.as_mut().unwrap().unavailable = Some("This Mac's Glide can't present USB devices yet".into());
+        let m = build(&s);
+        assert!(to_text(&m).contains("— This Mac's Glide can't present USB devices yet"));
+        assert_eq!(state(&m, Cmd::UsbDevice(0)), (false, false));
+        let u = s.usb.as_mut().unwrap();
+        u.unavailable = None;
+        u.needs_usbipd = true;
+        u.devices.clear();
+        u.loading = true;
+        let m = build(&s);
+        assert_eq!(state(&m, Cmd::UsbInstall), (false, true));
+        assert!(to_text(&m).contains("Looking for USB devices…"));
     }
 
     #[test]
