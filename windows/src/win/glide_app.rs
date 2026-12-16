@@ -457,7 +457,14 @@ fn startup_task_now(plan: &mut migrate::Plan, launched_by_task: bool) {
     let task_state = super::packaged::startup_task_state();
     crate::viewer_log!("startup task state: {task_state:?}");
     state().startup_state = Some(task_state);
-    let off_by_user = config_store().config.open_at_signin_off_by_user;
+    let mut off_by_user = config_store().config.open_at_signin_off_by_user;
+    if crate::packaged::off_by_user_settled(off_by_user, task_state) {
+        crate::viewer_log!("startup task is off, as the user chose: a later Enabled is theirs");
+        match config_store().try_update(|c| c.open_at_signin_off_by_user = false) {
+            Ok(_) => off_by_user = false,
+            Err(e) => crate::viewer_log!("migration: config.json: {e}"),
+        }
+    }
     match crate::packaged::startup_action(plan.signin_entry, task_state, launched_by_task, off_by_user) {
         StartupAction::AdoptOpenAtSignin => {
             crate::viewer_log!("started by the startup task, turned on in Windows: Open Glide when I sign in = on");

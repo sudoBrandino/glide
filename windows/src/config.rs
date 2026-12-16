@@ -146,7 +146,8 @@ pub struct Config {
     pub open_at_signin: Option<bool>,
     /// The user turned "Open Glide when I sign in" off themselves (This computer or Settings),
     /// not a migration: the package's startup task is then turned off again at start, never
-    /// adopted as "on" (`packaged::startup_action`). Absent while false.
+    /// adopted as "on" (`packaged::startup_action`), until a start finds it off; then this goes
+    /// (`packaged::off_by_user_settled`). Absent while false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub open_at_signin_off_by_user: bool,
     /// Security-key forwarding (PROTOCOL.md §7, docs/SECURITY_KEYS.md): whether this PC lets a

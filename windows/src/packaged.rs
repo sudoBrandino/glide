@@ -86,6 +86,13 @@ pub fn startup_action(wanted: bool, state: StartupState, launched_by_task: bool,
     }
 }
 
+/// Whether a start that finds the task in `state` clears `open_at_signin_off_by_user`: once the
+/// task is seen off, the user's "off" has landed, and a later Enabled (turned on in Task Manager)
+/// is the user's own choice, adopted like any other.
+pub fn off_by_user_settled(off_by_user: bool, state: StartupState) -> bool {
+    off_by_user && matches!(state, StartupState::Disabled | StartupState::DisabledByUser)
+}
+
 /// "Open Glide when I sign in" in This computer: the box, whether it can be changed, the note
 /// below it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +196,9 @@ mod tests {
         assert_eq!(startup_action(false, S::Enabled, true, false), A::AdoptOpenAtSignin);
         // ...but never over the user's own "off" in Glide: turned off again.
         assert_eq!(startup_action(false, S::Enabled, true, true), A::Disable);
+        // Once a start sees the task off, the flag goes: a later Enabled is adopted.
+        assert!(off_by_user_settled(true, S::Disabled) && off_by_user_settled(true, S::DisabledByUser));
+        assert!(!off_by_user_settled(true, S::Enabled) && !off_by_user_settled(true, S::Unknown) && !off_by_user_settled(false, S::Disabled));
         // Already right.
         assert_eq!(startup_action(true, S::Enabled, true, false), A::None);
         assert_eq!(startup_action(true, S::Enabled, false, false), A::None);
