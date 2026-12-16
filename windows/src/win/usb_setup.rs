@@ -86,23 +86,26 @@ fn security(path: &Path) -> Result<(String, Option<Vec<logic::Ace>>), String> {
         return Err(format!("can't read the permissions of {}: error {}", path.display(), r.0));
     }
     let owner_s = sid_string(owner);
-    let aces = (!dacl.is_null()).then(|| {
-        // SAFETY: `dacl` points into the descriptor, valid until it is freed.
-        let n = unsafe { (*dacl).AceCount };
+    let aces = std::ptr::NonNull::new(dacl).map(|dacl_nn| {
+        // SAFETY: `dacl` is non-null and points into the descriptor, valid until it is freed.
+        let n = unsafe { dacl_nn.as_ref().AceCount };
         (0..u32::from(n))
             .map(|i| {
                 let mut ace = std::ptr::null_mut();
                 // SAFETY: i < AceCount; ACCESS_ALLOWED_ACE and ACCESS_DENIED_ACE (and their callback
                 // forms) are a header, the mask, then the SID.
                 unsafe {
-                    if GetAce(dacl, i, &mut ace).is_err() || ace.is_null() {
+                    if GetAce(dacl, i, &mut ace).is_err() {
                         return logic::Ace { allow: true, inherit_only: false, mask: u32::MAX, sid: "?".into() };
                     }
-                    let h = *(ace as *const ACE_HEADER);
-                    let mask = *((ace as *const u8).add(4) as *const u32);
+                    let Some(ace) = std::ptr::NonNull::new(ace.cast::<u8>()) else {
+                        return logic::Ace { allow: true, inherit_only: false, mask: u32::MAX, sid: "?".into() };
+                    };
+                    let h = ace.cast::<ACE_HEADER>().read_unaligned();
+                    let mask = ace.add(4).cast::<u32>().read_unaligned();
                     match h.AceType {
                         // Allowed, allowed callback.
-                        0 | 9 => logic::Ace { allow: true, inherit_only: h.AceFlags & INHERIT_ONLY_ACE != 0, mask, sid: sid_string(PSID((ace as *mut u8).add(8).cast())) },
+                        0 | 9 => logic::Ace { allow: true, inherit_only: h.AceFlags & INHERIT_ONLY_ACE != 0, mask, sid: sid_string(PSID(ace.add(8).as_ptr().cast())) },
                         // Denied, denied callback: they only take rights away.
                         1 | 10 => logic::Ace { allow: false, inherit_only: false, mask, sid: String::new() },
                         // Anything else isn't expected on a file: treat it as a stranger's write.
