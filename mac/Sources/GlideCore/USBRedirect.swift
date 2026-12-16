@@ -16,6 +16,12 @@ import Foundation
 /// submit pending there) or the transfer completes. A submit's endpoint is its `ep` with 0x80 for
 /// IN (usbipd's `RawEndpoint`). Same rule as tools/mock_host.py's `UsbPending` and the Windows
 /// viewer's `Pending`.
+///
+/// An abort is inferred, not seen: usbipd can lose a race (its reader queues the unlink, its
+/// writer answers -ECONNRESET before the reader looks the target up, and that unlink then never
+/// counts toward an abort). So what inferred aborts released stays in `unconfirmed` until a later
+/// RET_SUBMIT on that endpoint proves it gone, and past `USB.unconfirmedBytes` or
+/// `USB.unconfirmed` no abort is inferred: the cancelled submits count, and the gate holds back.
 public struct USBPending: Sendable {
     public struct Submit: Equatable, Sendable {
         public var isIn: Bool
@@ -49,6 +55,8 @@ public struct USBPending: Sendable {
     private var aborts: [UInt32: [UInt32]] = [:]
     /// Pending submits whose endpoint was aborted (usbipd freed their buffers).
     private var aborted: Set<UInt32> = []
+    /// What inferred aborts released, until a later RET_SUBMIT on its endpoint. Not counted.
+    private var unconfirmed: [Cancelled] = []
     private var order: UInt64 = 0
 
     /// A known state (the reply vectors start from one): no endpoint is known.
@@ -99,11 +107,22 @@ public struct USBPending: Sendable {
     public mutating func unlinkReply(_ seq: UInt32, status: Int32) -> (ended: UInt32?, known: Bool) {
         guard let target = unlinks.removeValue(forKey: seq) else { return (nil, false) }
         if let held = aborts.removeValue(forKey: seq), status == USBIP.econnreset {
-            for s in held {
-                if let c = cancelled.removeValue(forKey: s) {
-                    bytes -= UInt64(c.length)
-                } else if submits[s] != nil {
-                    aborted.insert(s)
+            // What of `held` the gate still counts: the abort releases it, within the caps.
+            let freed: [Cancelled] = held.compactMap { s in
+                if let c = cancelled[s] { return c }
+                guard let a = at[s], let p = submits[s] else { return nil }
+                return Cancelled(endpoint: a.endpoint, length: p.length, order: a.order)
+            }
+            let total = { (v: [Cancelled]) in v.reduce(UInt64(0)) { $0 + UInt64($1.length) } }
+            if !freed.isEmpty, unconfirmed.count + freed.count <= USB.unconfirmed,
+               total(unconfirmed) + total(freed) <= USB.unconfirmedBytes {
+                unconfirmed += freed
+                for s in held {
+                    if let c = cancelled.removeValue(forKey: s) {
+                        bytes -= UInt64(c.length)
+                    } else if submits[s] != nil {
+                        aborted.insert(s)
+                    }
                 }
             }
         }
@@ -118,9 +137,11 @@ public struct USBPending: Sendable {
     }
 
     /// A RET_SUBMIT for pending submit `seq`: transfers complete in order on an endpoint, so every
-    /// cancelled submit before it there is done too.
+    /// cancelled submit before it there is done too, and so is what an inferred abort there
+    /// released before it.
     public mutating func submitReply(_ seq: UInt32) {
         let (e, o) = endpoint(seq)
+        unconfirmed.removeAll { $0.endpoint == e && $0.order < o }
         for (s, c) in cancelled where c.endpoint == e && c.order < o {
             cancelled[s] = nil
             bytes -= UInt64(c.length)

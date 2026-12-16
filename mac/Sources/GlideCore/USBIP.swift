@@ -29,6 +29,11 @@ public enum USB {
     public static let maxPendingBytes: UInt64 = 4 << 20
     /// Completed request numbers remembered, for an unlink that crossed its reply.
     public static let recent = 64
+    /// Buffer bytes that inferred endpoint aborts may release per device before a later RET_SUBMIT
+    /// on the endpoint confirms them (§8.5 rule 7).
+    public static let unconfirmedBytes: UInt64 = 16 << 20
+    /// ... and requests.
+    public static let unconfirmed = 1024
     /// Seconds the viewer waits for anything about a device it attached.
     public static let attachTimeout = 10
     /// Seconds the viewer's gate may hold a submit back with no reply from usbipd (reason 6).

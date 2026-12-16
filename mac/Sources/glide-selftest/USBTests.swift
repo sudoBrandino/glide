@@ -42,6 +42,7 @@ private func usbConstantTests(_ c: [String: Any]) {
           && USB.window == UInt64(int(c["window"])) && USB.maxDevices == int(c["max_devices"]) && USB.textMax == int(c["text_max"])
           && USB.urbMax == u32(c["urb_max"]) && USB.maxPending == int(c["max_pending"])
           && USB.maxPendingBytes == UInt64(int(c["max_pending_bytes"])) && USB.recent == int(c["recent"])
+          && USB.unconfirmedBytes == UInt64(int(c["unconfirmed_bytes"])) && USB.unconfirmed == int(c["unconfirmed"])
           && USB.attachTimeout == int(c["attach_timeout_s"]) && USB.holdTimeout == int(c["hold_timeout_s"]) && USB.speedsV1 == u32(c["speeds_v1"])
           && USBCategories.defaultAllowed.rawValue == u32(c["categories_default"])
           && USBCategories.names.allSatisfy { USBCategories(names: [$0]).rawValue == u32(cats[$0]) },
