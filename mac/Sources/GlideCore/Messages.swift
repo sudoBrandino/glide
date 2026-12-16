@@ -39,6 +39,8 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let inputExt = CodecCaps(rawValue: 1 << 12)
     /// Security-key forwarding (§7): the viewer understands SkCaps and the channel messages.
     public static let securityKeys = CodecCaps(rawValue: 1 << 17)
+    /// USB redirection (§8): the viewer understands UsbCaps and the device-channel messages.
+    public static let usb = CodecCaps(rawValue: 1 << 18)
 }
 
 /// InputCaps flags (PROTOCOL.md §3.6): which input-extension messages the host accepts.
@@ -358,11 +360,14 @@ public enum ClientMessage {
     /// §7 (0x90–0x95), only once negotiated; the host's `HostSecurityKeyChannels` ignores the
     /// host-to-viewer types.
     case securityKey(SecurityKeyMessage)
+    /// §8 (0xA0–0xA4), only once negotiated; `HostUSBDevices` ignores the host-to-viewer types.
+    case usb(USBMessage)
 
     public var encoded: Data {
         switch self {
         case let .file(m): return m.encoded
         case let .securityKey(m): return m.encoded
+        case let .usb(m): return m.encoded
         case let .clipboard(c):
             var w = ByteWriter(capacity: 1 + c.encodedSize)
             w.u8(0x50); c.write(&w)
@@ -456,6 +461,7 @@ public enum ClientMessage {
         case 0x0A: return .pairConfirm(try r.u8() != 0)
         case 0x70...0x79: return .file(try FileMessage.read(type: t, &r))
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
+        case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
         case 0x80: return .latencyEnable(flags: try r.u8())
         case 0x82:
             let n = try r.u16(), f = try r.u8()
@@ -510,6 +516,8 @@ public enum HostMessage {
     case inputCaps(InputCaps)
     /// §7 (0x90–0x95), only to viewers with caps bit 17.
     case securityKey(SecurityKeyMessage)
+    /// §8 (0xA0–0xA4), only to viewers with caps bit 18.
+    case usb(USBMessage)
 
     public var encoded: Data {
         switch self {
@@ -531,6 +539,8 @@ public enum HostMessage {
         case let .file(m):
             return m.encoded
         case let .securityKey(m):
+            return m.encoded
+        case let .usb(m):
             return m.encoded
         case let .cursorPos(x, y, vis):
             var w = ByteWriter(capacity: 10); w.u8(0x41); w.f32(x); w.f32(y); w.u8(vis ? 1 : 0); return w.data
@@ -613,6 +623,7 @@ public enum HostMessage {
         case 0x61: return .audioFrame(seq: try r.u32(), captureTimeUs: try r.u64(), pcm: r.restSlice())
         case 0x70...0x79: return .file(try FileMessage.read(type: t, &r))
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
+        case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
         case 0x81: return .frameTiming(try FrameTiming.read(&r))
         case 0x05: return .displayInfo(preference: try r.u8(), modeW: try r.u16(), modeH: try r.u16(), hidpi: try r.u8() != 0)
         case 0x06:

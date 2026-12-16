@@ -772,6 +772,9 @@ final class Session: @unchecked Sendable {
         case let .clipboard(c): clipboard?.apply(c)
         case let .file(m): files?.handle(m)  // nil unless negotiated in this authenticated session
         case let .securityKey(m): securityKeys?.receive(m)  // nil unless the viewer set caps bit 17 (§7.7)
+        // §8: this host never sends UsbCaps until its virtual controller exists (USB_REDIRECTION.md
+        // §8, phase U2), and a viewer sends nothing before it, so there is nothing to do (§8.6).
+        case .usb: break
         case let .latencyEnable(f):
             let enabled = f & 1 != 0
             if !enabled { updateViewerLatency(nil) }

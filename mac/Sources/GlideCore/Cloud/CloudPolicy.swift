@@ -185,6 +185,8 @@ public enum ManagedPermissions {
             return true  // the host only sends audio when `audio` allows it; muting is harmless
         case let .securityKey(k):
             return securityKeyAllowed(k, p, fromViewer: true)
+        case let .usb(u):
+            return usbAllowed(u)
         case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay:
             return true
         }
@@ -204,6 +206,17 @@ public enum ManagedPermissions {
         case let .open(_, kind, _): return !fromViewer && granted & SecurityKeyMessage.kindBit(kind) != 0
         case .data, .ack: return granted != 0
         case .close: return true
+        }
+    }
+
+    /// A §8 message, either way (PROTOCOL.md §8.6). This build parses no grant `usb` object yet
+    /// (a Glide Cloud session gets no USB until the `session.usb` audit events exist), so nothing
+    /// is allowed: only UsbDetach, and a UsbCaps that withdraws (speeds 0), pass.
+    public static func usbAllowed(_ m: USBMessage) -> Bool {
+        switch m {
+        case let .caps(speeds, _, _): return speeds == 0
+        case .detach: return true
+        case .attach, .data, .ack: return false
         }
     }
 
@@ -236,6 +249,7 @@ public enum ManagedPermissions {
         // No audio: the viewer never asks for it; turning it off is always fine (like Windows).
         case let .audioEnable(on): return p.audio || !on
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: true)
+        case let .usb(u): return usbAllowed(u)
         case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay:
             return true
         }
@@ -249,6 +263,7 @@ public enum ManagedPermissions {
         case .audioConfig, .audioFrame: return p.audio
         case let .file(f): return fileAllowed(f, p, fromViewer: false)
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: false)
+        case let .usb(u): return usbAllowed(u)
         case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
              .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps:
             return true
@@ -264,6 +279,7 @@ public enum ManagedPermissions {
         if !p.audio { c.remove(.audioPCM); c.remove(.audioOpus) }
         // Bit 17 only for a granted kind this build implements (PROTOCOL.md §7.2 step 1).
         if effective(p).securityKeys.kinds & SecurityKeyPolicy.implementedKinds == 0 { c.remove(.securityKeys) }
+        c.remove(.usb)  // no grant allows USB yet (PROTOCOL.md §8.6, `usbAllowed`)
         return c
     }
 }

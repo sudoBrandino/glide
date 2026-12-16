@@ -50,7 +50,7 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
     /// Every key (the synthesized Codable uses this enum); ConfigFile keeps any other key as is.
     enum CodingKeys: String, CodingKey, CaseIterable {
         case salt, password, connect, connectAtLaunch, listen, display, clipboard, audio, pairedViewers, files
-        case virtualDisplay, tailscale, setupVersion, allowControl, securityKeys
+        case virtualDisplay, tailscale, setupVersion, allowControl, securityKeys, usb
     }
     public static var knownKeys: Set<String> { keys(CodingKeys.self) }
 
@@ -87,17 +87,19 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
     public var allowControl: Bool?
     /// Security-key forwarding (SecurityKeys.swift, PROTOCOL.md §7). Off by default.
     public var securityKeys: SecurityKeySettings?
+    /// USB redirection (USBRedirect.swift, PROTOCOL.md §8). Off by default.
+    public var usb: USBSettings?
 
     public init(salt: String? = nil, password: String? = nil, connect: String? = nil, connectAtLaunch: Bool? = nil,
                 listen: Bool? = nil, display: DisplaySettings? = nil, clipboard: ClipboardSettings? = nil,
                 audio: AudioSettings? = nil, pairedViewers: [PairedViewer]? = nil, files: FileSettings? = nil,
                 virtualDisplay: VirtualDisplayConfig? = nil, tailscale: TailscaleSettings? = nil, setupVersion: String? = nil,
-                allowControl: Bool? = nil, securityKeys: SecurityKeySettings? = nil) {
+                allowControl: Bool? = nil, securityKeys: SecurityKeySettings? = nil, usb: USBSettings? = nil) {
         self.salt = salt; self.password = password; self.connect = connect; self.connectAtLaunch = connectAtLaunch
         self.listen = listen; self.display = display; self.clipboard = clipboard; self.audio = audio
         self.pairedViewers = pairedViewers; self.files = files; self.virtualDisplay = virtualDisplay
         self.tailscale = tailscale; self.setupVersion = setupVersion; self.allowControl = allowControl
-        self.securityKeys = securityKeys
+        self.securityKeys = securityKeys; self.usb = usb
     }
 
     /// Prefer Tailscale addresses when showing this Mac's addresses and dialing out (default true).
@@ -108,6 +110,10 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
 
     /// Offer security-key forwarding to viewers (default false; PROTOCOL.md §7).
     public var offersSecurityKeys: Bool { securityKeys?.isEnabled ?? false }
+
+    /// Present a viewer's USB devices (default false; PROTOCOL.md §8). Even when on, the host
+    /// sends UsbCaps only with a working virtual controller (`USBPolicy.offer`).
+    public var offersUSB: Bool { usb?.isEnabled ?? false }
 
     /// Dial the saved PC when Glide Host starts (default true, today's behavior).
     public var dialsAtLaunch: Bool { connectAtLaunch ?? true }
