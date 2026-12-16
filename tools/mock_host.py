@@ -1642,7 +1642,9 @@ def usb_hid_report_category(rd):
 
 def usb_config_interfaces(cfg):
     """A full configuration (or other-speed configuration) descriptor -> every interface descriptor, alternate
-    settings included, as (number, alt, class, subclass, protocol). Raises ValueError if it is malformed: shorter
+    settings included, as (number, alt, class, subclass, protocol, isochronous): isochronous if an endpoint
+    descriptor after it has bmAttributes transfer type 1 (refused: the Mac's controller doesn't carry them). Raises
+    ValueError if it is malformed: shorter
     than its wTotalLength, a descriptor with bLength < 2 or running past wTotalLength, an interface descriptor
     shorter than 9 bytes."""
     if len(cfg) < 9 or cfg[0] < 9 or cfg[1] not in (2, 7):
@@ -1657,9 +1659,11 @@ def usb_config_interfaces(cfg):
         if cfg[p + 1] == 4:
             if cfg[p] < 9:
                 raise ValueError("short interface descriptor")
-            out.append(tuple(cfg[p + k] for k in (2, 3, 5, 6, 7)))
+            out.append([cfg[p + k] for k in (2, 3, 5, 6, 7)] + [False])
+        elif cfg[p + 1] == 5 and cfg[p] >= 7 and out and cfg[p + 3] & 3 == 1:
+            out[-1][5] = True
         p += cfg[p]
-    return out
+    return [tuple(i) for i in out]
 
 
 def usb_interface_category(cls, sub, proto, report=None):
@@ -1692,13 +1696,15 @@ def usb_check_device(vidpid, dev, configs, reports, allow):
             ifaces = usb_config_interfaces(cfg)
         except ValueError as e:
             return {"refuse": USB_NOT_ALLOWED, "why": f"malformed configuration: {e}"}
-        for num, _alt, cls, sub, proto in ifaces:
+        for num, _alt, cls, sub, proto, iso in ifaces:
             try:
                 c = usb_interface_category(cls, sub, proto, reports.get(num))
             except ValueError as e:
                 return {"refuse": USB_NOT_ALLOWED, "why": f"malformed report descriptor: {e}"}
             if c is None:
                 return {"refuse": USB_UNSUPPORTED, "why": f"class {cls:#04x}"}
+            if iso:
+                return {"refuse": USB_UNSUPPORTED, "why": "isochronous endpoint"}
             if c not in allow:
                 return {"refuse": USB_NOT_ALLOWED, "why": f"{c} not allowed"}
             cats.add(c)
@@ -1909,6 +1915,10 @@ def usb_descriptor_vectors():
          [_usb_config(_usb_iface(0, 0x0B)), _usb_config(_usb_iface(0, 0x03, extra=_usb_hid(len(USB_RD_KEYBOARD))), value=2)],
          {0: USB_RD_KEYBOARD}, USB_ALLOW_DEFAULT),
         ("no configuration", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406, configs=0), [], {}, USB_ALLOW_DEFAULT),
+        ("a vendor interface with an isochronous endpoint in an alternate setting", (0x1050, 0x0406),
+         _usb_dev_desc(0x1050, 0x0406),
+         [_usb_config(_usb_iface(0, 0x0B), _usb_iface(1, 0xFF), _usb_iface(1, 0xFF, alt=1)[:9] + bytes.fromhex("0705830140000a"))],
+         {}, ("hid", "smart_card", "other")),
     ]
 
 

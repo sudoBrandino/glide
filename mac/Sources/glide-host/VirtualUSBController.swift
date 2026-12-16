@@ -176,7 +176,10 @@ final class VirtualUSBController: USBCIDriver {
                 guard let d = deviceMachines[c.deviceAddress] else { return respondUnowned(c, status: status) }
                 try d.respond(toCommand: &raw, status: st)
             default:
-                guard let e = endpointMachines[USBCIEndpointRef(c)] else { return respondUnowned(c, status: status) }
+                let ref = USBCIEndpointRef(c)
+                guard let e = endpointMachines[ref] else { return respondUnowned(c, status: status) }
+                // The ring moves on (or starts over): passed-over NoResponse messages no longer count.
+                if c.type == USBCI.endpointReset || c.type == USBCI.endpointSetNextTransfer { cursors[ref] = nil }
                 try e.respond(toCommand: &raw, status: st)
             }
         } catch {
@@ -238,7 +241,7 @@ final class VirtualUSBController: USBCIDriver {
         }
     }
 
-    func destroyEndpoint(_ ep: USBCIEndpointRef) { endpointMachines[ep] = nil }
+    func destroyEndpoint(_ ep: USBCIEndpointRef) { endpointMachines[ep] = nil; cursors[ep] = nil }
 
     /// The descriptor the kernel's pointer names (data1): an endpoint descriptor, or a synthetic
     /// configuration descriptor holding it (at most 4 KiB read).
@@ -281,9 +284,35 @@ final class VirtualUSBController: USBCIDriver {
         }
     }
 
-    func currentTransfer(_ ep: USBCIEndpointRef) -> (id: UInt64, message: USBCIMessage)? {
+    /// Per endpoint, the message after the NoResponse ones this side passed over: the state
+    /// machine's `currentTransferMessage` stays on the first of them until a message that wants a
+    /// response is completed (`enqueueTransferCompletion` skips them itself, and refuses any other
+    /// message). With the bytes those messages moved, reported with that completion.
+    private var cursors: [USBCIEndpointRef: (message: UnsafePointer<IOUSBHostCIMessage>, length: Int)] = [:]
+
+    /// The ring message at `p`, following Link messages (their data1 is the next message's
+    /// address); nil for a null pointer or a link loop.
+    private static func resolve(_ start: UnsafePointer<IOUSBHostCIMessage>?) -> UnsafePointer<IOUSBHostCIMessage>? {
+        var p = start
+        for _ in 0..<64 {
+            guard let q = p else { return nil }
+            let m = q.pointee
+            guard m.control & USBCI.controlValid != 0, UInt8(m.control & 0x3F) == USBCI.link else { return q }
+            p = UnsafePointer(bitPattern: UInt(m.data1))
+        }
+        return nil
+    }
+
+    private func current(_ ep: USBCIEndpointRef) -> UnsafePointer<IOUSBHostCIMessage>? {
         guard let e = endpointMachines[ep], e.endpointState == IOUSBHostCIEndpointStateActive else { return nil }
-        let p = e.currentTransferMessage
+        if let c = cursors[ep] { return Self.resolve(c.message) }
+        // Imported without nullability: NULL when the endpoint has no ring.
+        let p: UnsafePointer<IOUSBHostCIMessage>? = e.currentTransferMessage
+        return Self.resolve(p)
+    }
+
+    func currentTransfer(_ ep: USBCIEndpointRef) -> (id: UInt64, message: USBCIMessage)? {
+        guard let p = current(ep) else { return nil }
         let m = p.pointee
         guard m.control & USBCI.controlValid != 0 else { return nil }
         return (UInt64(UInt(bitPattern: p)), Self.glide(m))
@@ -302,9 +331,29 @@ final class VirtualUSBController: USBCIDriver {
     }
 
     func completeCurrent(_ ep: USBCIEndpointRef, status: USBCI.Status, length: Int) -> Bool {
-        guard let e = endpointMachines[ep] else { return false }
+        guard let e = endpointMachines[ep], var p = current(ep) else { return false }
+        var total = (cursors[ep]?.length ?? 0) + length
+        // A NoResponse message isn't completed: pass over it (and, after an error, over every
+        // NoResponse message up to the one that ends the transfer, which reports the error).
+        while p.pointee.control & USBCI.controlNoResponse != 0 {
+            guard let next = Self.resolve(p + 1), next.pointee.control & USBCI.controlValid != 0 else {
+                if status != .success {
+                    logLine("usb: \(ep): an error on a NoResponse message with no message after it to report it")
+                    return false
+                }
+                cursors[ep] = (p + 1, total)
+                return true
+            }
+            if status == .success {
+                cursors[ep] = (next, total)
+                return true
+            }
+            p = next
+            total = 0
+        }
+        cursors[ep] = nil
         do {
-            try e.enqueueTransferCompletion(for: e.currentTransferMessage, status: Self.ciStatus(status), transferLength: length)
+            try e.enqueueTransferCompletion(for: p, status: Self.ciStatus(status), transferLength: total)
             return true
         } catch {
             failed("completion on \(ep)", error as NSError)
@@ -358,8 +407,8 @@ final class VirtualUSBController: USBCIDriver {
     }
 
     /// kUSBHostMessageControllerException (any exception means the interface must go) and
-    /// kIOMessageServiceIsTerminated. The refCon is matched against the registered interfaces when
-    /// it is one of them; otherwise every live controller is told (normally there is one).
+    /// kIOMessageServiceIsTerminated. The refCon is the interface object: a notification for one
+    /// that isn't registered here is ignored.
     private static let interest: IOServiceInterestCallback = { refCon, _, type, arg in
         let exception: UInt32 = 0xE000_5002, terminated: UInt32 = 0xE000_0010
         guard type == exception || type == terminated else { return }
@@ -367,8 +416,7 @@ final class VirtualUSBController: USBCIDriver {
         registryLock.lock()
         let all = registry.values.map { ($0.iface.toOpaque(), $0.owner.value) }
         registryLock.unlock()
-        let matched = all.filter { $0.0 == refCon }
-        for (_, owner) in matched.isEmpty ? all : matched {
+        for (iface, owner) in all where refCon != nil && iface == refCon {
             guard let c = owner else { continue }
             c.queue.async { c.core.fail(why); c.onFailure?(why) }
         }

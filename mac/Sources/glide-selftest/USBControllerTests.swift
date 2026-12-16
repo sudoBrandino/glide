@@ -12,7 +12,12 @@ import GlideCore
 final class FakeCIDriver: USBCIDriver {
     struct Ring {
         var messages: [(id: UInt64, m: USBCIMessage)] = []
+        /// The state machine's current message: the first not yet completed.
         var head = 0
+        /// Past the NoResponse messages the driver passed over (as the adapter's cursor), with
+        /// the bytes they moved.
+        var cursor: Int?
+        var carried = 0
         var active = false
         var halted = false
     }
@@ -48,8 +53,8 @@ final class FakeCIDriver: USBCIDriver {
         let ref = USBCIEndpointRef(c)
         switch c.type {
         case USBCI.endpointPause: rings[ref]?.active = false
-        case USBCI.endpointReset: rings[ref]?.halted = false; rings[ref]?.active = false
-        case USBCI.endpointSetNextTransfer: rings[ref]?.active = false
+        case USBCI.endpointReset: rings[ref]?.halted = false; rings[ref]?.active = false; rings[ref]?.cursor = nil
+        case USBCI.endpointSetNextTransfer: rings[ref]?.active = false; rings[ref]?.cursor = nil
         default: break
         }
     }
@@ -80,17 +85,37 @@ final class FakeCIDriver: USBCIDriver {
     }
 
     func currentTransfer(_ ep: USBCIEndpointRef) -> (id: UInt64, message: USBCIMessage)? {
-        guard let r = rings[ep], r.active, r.head < r.messages.count else { return nil }
-        return (r.messages[r.head].id, r.messages[r.head].m)
+        guard let r = rings[ep], r.active else { return nil }
+        let i = r.cursor ?? r.head
+        guard i < r.messages.count else { return nil }
+        return (r.messages[i].id, r.messages[i].m)
     }
 
     func readBuffer(_ m: USBCIMessage, count: Int) -> Data { Data((buffers[m.data1] ?? Data()).prefix(count)) }
     func writeBuffer(_ m: USBCIMessage, _ data: Data) { buffers[m.data1] = Data(data.prefix(m.transferLength)) }
 
+    /// As the adapter: a NoResponse message is passed over (the state machine would refuse its
+    /// completion), its length carried to the next message that wants a response; after an error
+    /// the NoResponse messages up to that one are passed over and it reports the error.
     func completeCurrent(_ ep: USBCIEndpointRef, status: USBCI.Status, length: Int) -> Bool {
-        guard var r = rings[ep], r.active, r.head < r.messages.count else { return false }
-        completions.append(Completion(ep: ep, id: r.messages[r.head].id, status: status, length: length))
-        r.head += 1
+        guard var r = rings[ep], r.active else { return false }
+        var i = r.cursor ?? r.head, total = r.carried + length
+        guard i < r.messages.count else { return false }
+        while r.messages[i].m.noResponse {
+            if status == .success || i + 1 >= r.messages.count {
+                guard status == .success else { return false }
+                r.cursor = i + 1
+                r.carried = total
+                rings[ep] = r
+                return true
+            }
+            i += 1
+            total = 0
+        }
+        completions.append(Completion(ep: ep, id: r.messages[i].id, status: status, length: total))
+        r.head = i + 1
+        r.cursor = nil
+        r.carried = 0
         if status != .success { r.active = false; r.halted = true }  // control, bulk, interrupt halt on an error
         rings[ep] = r
         return true
@@ -103,27 +128,29 @@ final class FakeCIDriver: USBCIDriver {
     private func id() -> UInt64 { nextId += 0x10; return nextId }
 
     @discardableResult
-    func append(_ ep: USBCIEndpointRef, _ type: UInt8, data0: UInt32 = 0, data1: UInt64 = 0) -> UInt64 {
+    func append(_ ep: USBCIEndpointRef, _ type: UInt8, data0: UInt32 = 0, data1: UInt64 = 0, noResponse: Bool = false) -> UInt64 {
         let i = id()
-        rings[ep, default: Ring()].messages.append((i, USBCIMessage(control: UInt32(type) | USBCI.controlValid, data0: data0, data1: data1)))
+        let control = UInt32(type) | USBCI.controlValid | (noResponse ? USBCI.controlNoResponse : 0)
+        rings[ep, default: Ring()].messages.append((i, USBCIMessage(control: control, data0: data0, data1: data1)))
         return i
     }
 
     /// A Normal message with its own buffer (OUT data, or room for IN data); returns the buffer key.
     @discardableResult
-    func normal(_ ep: USBCIEndpointRef, length: Int, out: Data? = nil) -> UInt64 {
+    func normal(_ ep: USBCIEndpointRef, length: Int, out: Data? = nil, noResponse: Bool = false) -> UInt64 {
         let key = id() << 8
         buffers[key] = out ?? Data()
-        append(ep, USBCI.normalTransfer, data0: UInt32(length), data1: key)
+        append(ep, USBCI.normalTransfer, data0: UInt32(length), data1: key, noResponse: noResponse)
         return key
     }
 
-    /// A control transfer: Setup, a data stage when wLength > 0, Status. Returns the data buffer key.
+    /// A control transfer: Setup, a data stage when wLength > 0, Status. Returns the data buffer
+    /// key. `noResponse`: Setup and the data stage are marked NoResponse (only Status is answered).
     @discardableResult
-    func control(_ ep: USBCIEndpointRef, _ setup: [UInt8], out: Data? = nil) -> UInt64? {
-        append(ep, USBCI.setupTransfer, data1: USBCIMessage.setup(setup))
+    func control(_ ep: USBCIEndpointRef, _ setup: [UInt8], out: Data? = nil, noResponse: Bool = false) -> UInt64? {
+        append(ep, USBCI.setupTransfer, data1: USBCIMessage.setup(setup), noResponse: noResponse)
         let wLength = Int(setup[6]) | Int(setup[7]) << 8
-        let key = wLength > 0 ? normal(ep, length: wLength, out: out) : nil
+        let key = wLength > 0 ? normal(ep, length: wLength, out: out, noResponse: noResponse) : nil
         append(ep, USBCI.statusTransfer)
         return key
     }
@@ -296,6 +323,45 @@ private func usbCIEnumerationTests(_ rec: USBRecording) {
     check(report.done.map(\.length) == [0, rlen, 0] && d.buffers[report.key] == Data(rec.fidoCCID.reports[0]!) && h.host.isPresented(1),
           "usb ci: the HID report descriptor is read (and checked by the host) without a detach")
 
+    // Setup and data stage marked NoResponse: only Status is completed, with the data's length.
+    let nR = d.completions.count, cR = h.commandsAtViewer
+    let nrKey = d.control(ep0, USBTransfer.getDescriptor(type: 1, index: 0, length: 18), noResponse: true)!
+    h.doorbell(ep0)
+    check(d.completions.count == nR + 1 && d.completions.last.map { $0.status == .success && $0.length == 18 } == true
+          && d.buffers[nrKey] == Data(rec.fidoCCID.device) && h.commandsAtViewer == cR + 1,
+          "usb ci: NoResponse Setup and data stage are passed over; Status completes with the data stage's length")
+    // A stall on a NoResponse data stage is reported on the Status message.
+    let nR2 = d.completions.count
+    d.control(ep0, [0x80, 6, 0, 0x0F, 0, 0, 5, 0], noResponse: true)  // BOS: the recording has none (the mock stalls)
+    h.doorbell(ep0)
+    check(d.completions.count == nR2 + 1 && d.completions.last?.status == .stallError && d.rings[ep0]?.halted == true,
+          "usb ci: an error on a NoResponse data stage completes the transfer's Status message with it")
+    h.endpointCommand(USBCI.endpointReset, ep0)
+    h.endpointCommand(USBCI.endpointSetNextTransfer, ep0)
+
+    // Two Normal messages in one control data stage: a fault, not a second submit.
+    let nD = d.completions.count, cD = h.commandsAtViewer
+    d.append(ep0, USBCI.setupTransfer, data1: USBCIMessage.setup(USBTransfer.getDescriptor(type: 1, index: 0, length: 18)))
+    d.normal(ep0, length: 18)
+    d.normal(ep0, length: 18)
+    d.append(ep0, USBCI.statusTransfer)
+    h.doorbell(ep0)
+    check(d.completions[nD...].map(\.status) == [.success, .success, .error] && h.commandsAtViewer == cD + 1,
+          "usb ci: a second data stage message in one control transfer faults")
+    h.endpointCommand(USBCI.endpointReset, ep0)
+    d.rings[ep0]!.head += 1  // past the Status of the faulted transfer
+    h.endpointCommand(USBCI.endpointSetNextTransfer, ep0)
+
+    // Isochronous endpoints are refused; a reset of an empty port succeeds.
+    let isoKey = UInt64(0xD0FF)
+    d.descriptors[isoKey] = [7, 5, 0x83, 1, 64, 0, 1]
+    h.endpointCommand(USBCI.endpointCreate, USBCIEndpointRef(device: 1, endpoint: 0x83), data1: isoKey)
+    check(!h.core.hasEndpoint(USBCIEndpointRef(device: 1, endpoint: 0x83))
+          && d.responses.last.map { $0.type == USBCI.endpointCreate && $0.status == .badArgument } == true,
+          "usb ci: an isochronous endpoint is refused at EndpointCreate")
+    h.command(USBCI.portReset, data0: 2)
+    check(d.responses.last.map { $0.type == USBCI.portReset && $0.status == .success } == true, "usb ci: PortReset on an empty port succeeds")
+
     // A port reset after enumeration stays local too.
     let c2 = h.commandsAtViewer
     h.command(USBCI.portReset, data0: 1)
@@ -372,7 +438,8 @@ private func usbCIAbortTests(_ rec: USBRecording) {
         check(d.completions.count == n0 + 1 && d.completions.last?.length == 64 && d.buffers[key] == answer && h.commandsAtViewer == c0,
               "usb ci: a result that beat the unlink completes its message when the endpoint resumes, without a resubmit")
     }
-    // usbipd-win aborts a whole endpoint: a transfer cancelled without this side asking goes again.
+    // A transfer cancelled without this side asking completes with an error: the endpoint halts
+    // and the kernel resets it (never an endless resubmit).
     do {
         let h = CIHarness(rec.fidoCCID), d = h.driver
         h.bringUp()
@@ -383,15 +450,9 @@ private func usbCIAbortTests(_ rec: USBRecording) {
         let seq = h.viewer.pendingIn.removeFirst()
         h.viewer.sendReplies(USBIP.retSubmit(seqnum: seq, status: USBIP.econnreset, actual: 0))
         h.run()
-        check(d.completions.count == n0 && h.commandsAtViewer == c0 + 1 && h.core.inFlight(inEP),
-              "usb ci: a transfer usbipd-win cancelled on its own is submitted again, not failed")
-        for _ in 0..<USBVirtualHostController.resubmitMax {
-            let s = h.viewer.pendingIn.removeFirst()
-            h.viewer.sendReplies(USBIP.retSubmit(seqnum: s, status: USBIP.econnreset, actual: 0))
-            h.run()
-        }
-        check(d.completions.last.map { $0.ep == inEP && $0.status == .endpointStopped } == true && h.commandsAtViewer == c0 + USBVirtualHostController.resubmitMax,
-              "usb ci: after \(USBVirtualHostController.resubmitMax) resubmits it completes as stopped")
+        check(d.completions.count == n0 + 1 && d.completions.last.map { $0.ep == inEP && $0.status == .error } == true
+              && h.commandsAtViewer == c0 && d.rings[inEP]?.halted == true && !h.core.inFlight(inEP),
+              "usb ci: a transfer usbipd-win cancelled on its own completes with an error and halts the endpoint")
     }
     // Pausing one direction of an endpoint number unlinks the other's transfer too (usbipd-win
     // waits for an unlink of every pending submit on it), and that one is submitted again.
@@ -408,6 +469,15 @@ private func usbCIAbortTests(_ rec: USBRecording) {
         h.endpointCommand(USBCI.endpointPause, bin)
         check(h.commandsAtViewer == c0 + 3 && h.viewer.outs.count == outs0 + 1 && h.core.inFlight(bout) && !h.core.inFlight(bin),
               "usb ci: pausing bulk IN 2 also unlinks bulk OUT 2, and the OUT is submitted again")
+        // Every pause resubmits the sibling again: this side's own unlinks spend no budget.
+        let n0 = d.completions.count
+        for k in 1...5 {
+            h.doorbell(bin)
+            h.endpointCommand(USBCI.endpointPause, bin)
+            _ = k
+        }
+        check(d.completions.count == n0 && h.core.inFlight(bout) && !h.core.inFlight(bin),
+              "usb ci: five more pauses of IN 2 resubmit OUT 2 each time, without failing it")
     }
     // SetNextTransfer drops the transfer: its result goes nowhere.
     do {

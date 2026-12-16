@@ -11,8 +11,11 @@ import Foundation
 // What this side decides, and what is still UNCONFIRMED until a controller runs (§8 U2):
 // - Control transfers: the Setup message completes at once (length 0); the data stage's Normal
 //   message carries the USB/IP submit (setup packet and data); the Status message completes at
-//   once after a data stage, else it carries a zero-length submit. Every message, NoResponse or
-//   not, is completed with `enqueueTransferCompletionForMessage` to advance the ring.
+//   once after a data stage, else it carries a zero-length submit. A second Normal message in one
+//   data stage is a fault. The logic completes every message; the driver passes over NoResponse
+//   ones (`enqueueTransferCompletionForMessage` takes only a message that wants a response, and
+//   skips the NoResponse ones before it; confirmed by disassembly) and reports their lengths with
+//   the next one that wants a response.
 // - One transfer per endpoint on the wire at a time (control, interrupt and bulk alike).
 // - Port reset, suspend, resume, disable and SET_ADDRESS stay here (usbipd-win has no reset path,
 //   PROTOCOL.md §8.4); DeviceCreate assigns the address.
@@ -21,8 +24,11 @@ import Foundation
 //   message is submitted again. EndpointSetNextTransfer, EndpointReset and EndpointDestroy drop it.
 // - usbipd-win aborts a whole endpoint, not one transfer (USB_REDIRECTION.md "Open follow-ups"):
 //   pausing one endpoint also unlinks what the other direction of the same endpoint number has on
-//   the wire, and a transfer that comes back cancelled without this side asking is submitted again
-//   (at most `resubmitMax` times).
+//   the wire, and that transfer is submitted again when it comes back cancelled. A transfer that
+//   comes back cancelled without this side asking completes with an error: the endpoint halts and
+//   the kernel resets it.
+// - Isochronous endpoints are refused at EndpointCreate (and devices with them before they are
+//   presented, §8.5).
 
 /// IOUSBHostCIMessage: 16 bytes, packed (control, data0, data1).
 public struct USBCIMessage: Equatable, Sendable {
@@ -213,8 +219,6 @@ public protocol USBCIDriver: AnyObject {
 /// commands and doorbells through `USBCIDriver`.
 public final class USBVirtualHostController: USBControllerBackend {
     public static let portCount = 8
-    /// Times a transfer cancelled without this side asking is submitted again.
-    public static let resubmitMax = 3
 
     public enum EndpointKind: Equatable, Sendable { case control, isochronous, bulk, interrupt }
 
@@ -260,7 +264,9 @@ public final class USBVirtualHostController: USBControllerBackend {
         var aborted = false
         /// Dropped (reset, next transfer, destroy): its result goes nowhere.
         var discard = false
-        var retries = 0
+        /// This side unlinked it because the other direction of its endpoint number was paused
+        /// (usbipd-win aborts the whole endpoint): submitted again when it comes back cancelled.
+        var sibling = false
     }
 
     struct Parked {
@@ -315,20 +321,23 @@ public final class USBVirtualHostController: USBControllerBackend {
             if !USBCI.cancelled(status) { e.parked = Parked(message: f.message, stage: f.stage, request: f.request, status: status, data: data) }
             return pump(e)
         }
-        if USBCI.cancelled(status) && f.retries < Self.resubmitMax {
-            // usbipd-win aborted the endpoint this transfer is on: send it again.
-            log("usb: \(ref): transfer cancelled by the other side; submitting it again")
-            if case let .pending(again) = submit(e, message: f.message, stage: f.stage, f.request, retries: f.retries + 1) {
+        var forced: USBCI.Status?
+        if USBCI.cancelled(status) {
+            if f.sibling, case let .pending(again) = submit(e, message: f.message, stage: f.stage, f.request) {
+                // Unlinked here for its sibling's pause: send it again.
                 e.inFlight = again
                 return
             }
-            // Couldn't be sent again: it completes as it came back (stopped).
+            // Cancelled without this side asking (or it couldn't go again): an error, so the
+            // endpoint halts and the kernel resets it rather than resubmitting forever.
+            if !f.sibling { log("usb: \(ref): transfer cancelled by the other side; failing it") }
+            forced = .error
         }
         guard let cur = driver.currentTransfer(ref), cur.id == f.message else {
             log("usb: \(ref): a result for a message that is no longer current, dropped")
             return pump(e)
         }
-        finish(e, cur.message, stage: f.stage, request: f.request, status: status, data: data)
+        finish(e, cur.message, stage: f.stage, request: f.request, status: status, data: data, forced: forced)
         pump(e)
     }
 
@@ -409,9 +418,9 @@ public final class USBVirtualHostController: USBControllerBackend {
             ports[i].connected = false
             driver.setPortPowered(p, false)
         case USBCI.portReset:
-            // Local (PROTOCOL.md §8.4): the device on the PC was reset when it was imported.
-            guard ports[i].connected else { return driver.respond(c, status: .offline) }
-            driver.updateLink(p, state: .u0, speed: ports[i].speed)
+            // Local (PROTOCOL.md §8.4): the device on the PC was reset when it was imported. An
+            // empty port has nothing to reset: done.
+            if ports[i].connected { driver.updateLink(p, state: .u0, speed: ports[i].speed) }
         case USBCI.portResume:
             if ports[i].connected { driver.updateLink(p, state: .u0, speed: ports[i].speed) }
         case USBCI.portSuspend:
@@ -467,7 +476,8 @@ public final class USBVirtualHostController: USBControllerBackend {
         let ref = USBCIEndpointRef(c)
         guard addresses[ref.device] != nil, endpoints[ref] == nil else { return driver.respondUnowned(c, status: .badArgument) }
         guard driver.createEndpoint(c) else { return driver.respondUnowned(c, status: .error) }
-        guard let info = Self.endpointInfo(ref.endpoint, driver.descriptor(c)) else {
+        guard let info = Self.endpointInfo(ref.endpoint, driver.descriptor(c)), info.kind != .isochronous else {
+            log("usb: \(ref): refused (no endpoint descriptor, or isochronous)")
             driver.respond(c, status: .badArgument)
             return driver.destroyEndpoint(ref)
         }
@@ -556,6 +566,7 @@ public final class USBVirtualHostController: USBControllerBackend {
                 continue
             case USBCI.normalTransfer where e.kind == .control:
                 guard let s = e.setup else { return fault(e, "a data stage without a setup message") }
+                guard !e.dataDone else { return fault(e, "a second data stage message") }
                 let isIn = s[0] & 0x80 != 0
                 let wLength = Int(s[6]) | Int(s[7]) << 8
                 let n = min(m.transferLength, wLength)
@@ -582,7 +593,7 @@ public final class USBVirtualHostController: USBControllerBackend {
                 // presented); the state machine follows links itself.
                 return fault(e, String(format: "message type 0x%02x", m.type))
             }
-            switch submit(e, message: mid, stage: stage, request, retries: 0) {
+            switch submit(e, message: mid, stage: stage, request) {
             case let .pending(f):
                 e.inFlight = f
                 return
@@ -594,7 +605,7 @@ public final class USBVirtualHostController: USBControllerBackend {
         }
     }
 
-    private func submit(_ e: Endpoint, message: UInt64, stage: Stage, _ t: USBTransfer, retries: Int) -> SubmitOutcome {
+    private func submit(_ e: Endpoint, message: UInt64, stage: Stage, _ t: USBTransfer) -> SubmitOutcome {
         guard let devs = devices, let glide = addresses[e.ref.device]?.glide else { return .refused("the device is gone") }
         let id = nextTransfer
         nextTransfer += 1
@@ -602,7 +613,7 @@ public final class USBVirtualHostController: USBControllerBackend {
         case .queued:
             transfers[id] = e.ref
             onWork?()
-            return .pending(InFlight(transfer: id, message: message, stage: stage, request: t, retries: retries))
+            return .pending(InFlight(transfer: id, message: message, stage: stage, request: t))
         case .local:
             return .done(0, Data())  // SET_ADDRESS (§8.4)
         case let .refused(why):
@@ -610,9 +621,10 @@ public final class USBVirtualHostController: USBControllerBackend {
         }
     }
 
-    /// A USB/IP result for the endpoint's current message.
-    private func finish(_ e: Endpoint, _ m: USBCIMessage, stage: Stage, request: USBTransfer, status: Int32, data: Data) {
-        let st = USBCI.status(usbip: status)
+    /// A USB/IP result for the endpoint's current message (`forced`: its completion status instead).
+    private func finish(_ e: Endpoint, _ m: USBCIMessage, stage: Stage, request: USBTransfer, status: Int32, data: Data,
+                        forced: USBCI.Status? = nil) {
+        let st = forced ?? USBCI.status(usbip: status)
         var length = 0
         if request.isIn {
             let d = data.prefix(Int(request.length))
@@ -645,7 +657,10 @@ public final class USBVirtualHostController: USBControllerBackend {
         e.inFlight = f
         abort(e, f)
         for o in endpoints.values where o !== e && o.ref.device == e.ref.device && o.number == e.number && o.number != 0 {
-            if let g = o.inFlight, !g.aborted, !g.discard { abort(o, g) }
+            guard var g = o.inFlight, !g.aborted, !g.discard, !g.sibling else { continue }
+            g.sibling = true
+            o.inFlight = g
+            abort(o, g)
         }
     }
 
