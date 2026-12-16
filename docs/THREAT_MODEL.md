@@ -256,8 +256,12 @@ entitlement and isn't released yet. These are the rules both follow:
   the requests it relays and keeps each device to 64 pending requests and 4 MiB of pending buffers,
   holding the next command back (the window then pushes back) rather than detaching. A submit an
   unlink cancelled keeps counting until usbipd has really let go of its buffer (usbipd-win frees it
-  only when the transfer completes or the endpoint is aborted), so "submit, unlink, repeat" can't
-  pile buffers up inside usbipd. Port reset and
+  only when the transfer completes or the endpoint is aborted). The gate infers an abort from the
+  unlinks it relays, and usbipd can lose a race that skips the abort, so a device's inferred aborts
+  may release at most 16 MiB (1024 buffers) until a completed transfer on the endpoint confirms
+  them. "Submit, unlink, repeat" is thus bounded at 20 MiB of usbipd's memory per device (16 MiB
+  unconfirmed plus the 4 MiB limit), then the gate holds back and detaches after 10 s; it isn't
+  zero. Port reset and
   `SET_ADDRESS` stay on the host's virtual controller. SSH stays better served by agent forwarding,
   which confirms each signature.
 - **What a viewer can now reach on the host.** A paired viewer could so far act only through

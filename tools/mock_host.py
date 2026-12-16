@@ -1280,6 +1280,8 @@ USB_MAX_PENDING_BYTES = 4 << 20  # sum of the pending submits' transfer_buffer_l
 USB_ATTACH_TIMEOUT = 10        # s: the viewer detaches (reason 3) a device the host hasn't answered
 USB_HOLD_TIMEOUT = 10          # s: ... and (reason 6) one whose gate held a submit this long with no usbipd reply
 USB_RECENT = 64                 # completed request numbers remembered, for an unlink that crossed its reply
+USB_UNCONFIRMED_BYTES = 16 << 20  # what inferred endpoint aborts may release per device before a RET_SUBMIT
+USB_UNCONFIRMED = 1024            # ... in requests (§8.5 rule 7)
 # USB/IP speed values (Linux enum usb_device_speed); UsbCaps.speeds bit n = speed n.
 USB_SPEED_LOW, USB_SPEED_FULL, USB_SPEED_HIGH, USB_SPEED_SUPER = 1, 2, 3, 5
 USB_SPEEDS_V1 = (1 << USB_SPEED_LOW) | (1 << USB_SPEED_FULL) | (1 << USB_SPEED_HIGH)
@@ -1419,7 +1421,12 @@ class UsbPending:
     stream, but usbipd-win can't cancel one transfer, so it keeps the buffer until the endpoint is aborted
     (its AttachedEndpoint.HandleUnlinkAsync: once it has had an unlink for every submit pending there) or the
     transfer completes. cancelled {seqnum: (endpoint, length, order)}. A submit's endpoint is its ep with
-    0x80 for IN (usbipd's RawEndpoint); `order` is the order the submits went through."""
+    0x80 for IN (usbipd's RawEndpoint); `order` is the order the submits went through.
+
+    An abort is inferred, not seen: usbipd can lose a race (its reader queues the unlink, its writer answers
+    -ECONNRESET before the reader looks the target up, and the unlink then never counts toward an abort). So
+    what inferred aborts released stays in `unconfirmed` [(endpoint, length, order)] until a later RET_SUBMIT
+    on that endpoint proves it gone, and past USB_UNCONFIRMED_BYTES or USB_UNCONFIRMED no abort is inferred."""
 
     def __init__(self, submits=None, unlinks=None, recent=()):
         self.submits = dict(submits or {})
@@ -1430,6 +1437,7 @@ class UsbPending:
         self.unlinked = set()  # pending submits an unlink has named
         self.aborts = {}       # unlink seqnum -> what its endpoint holds, if that unlink aborts the endpoint
         self.aborted = set()   # pending submits whose endpoint was aborted (their buffers are free)
+        self.unconfirmed = []  # what inferred aborts released: (endpoint, length, order), until a RET_SUBMIT
         self.order = 0
 
     def submit(self, seq, d, length, endpoint):
@@ -1456,7 +1464,10 @@ class UsbPending:
     def unlink_reply(self, seq, status):
         target = self.unlinks.pop(seq)
         held = self.aborts.pop(seq, None)
-        if held is not None and status == USBIP_ECONNRESET:
+        freed = self._held(held) if held is not None and status == USBIP_ECONNRESET else []
+        if freed and len(self.unconfirmed) + len(freed) <= USB_UNCONFIRMED and \
+                sum(u[1] for u in self.unconfirmed + freed) <= USB_UNCONFIRMED_BYTES:
+            self.unconfirmed += freed
             for s in held:
                 self.cancelled.pop(s, None)
                 if s in self.submits:
@@ -1468,13 +1479,24 @@ class UsbPending:
                 self.cancelled[target] = (e, length, order)
             self.retire(target)
 
+    def _held(self, held):
+        """What of `held` the gate still counts, as (endpoint, length, order): an inferred abort releases it."""
+        out = []
+        for s in held:
+            if s in self.cancelled:
+                out.append(self.cancelled[s])
+            elif s in self.submits and s in self.where:
+                out.append((self.where[s][0], self.submits[s][1], self.where[s][1]))
+        return out
+
     def submit_reply(self, seq):
         """A RET_SUBMIT: transfers complete in order on an endpoint, so every cancelled submit before it there is
-        done too."""
+        done too, and so is what an inferred abort there released before it."""
         e, order = self.where.get(seq, (None, 0))
         for s, (ce, _, co) in list(self.cancelled.items()):
             if ce == e and co < order:
                 del self.cancelled[s]
+        self.unconfirmed = [u for u in self.unconfirmed if not (u[0] == e and u[2] < order)]
         self.retire(seq)
 
     def retire(self, seq):
@@ -1921,6 +1943,12 @@ def usb_gate_vectors():
         ("a transfer on another endpoint completes: the cancelled ones still count",
          [c(usbip_submit(1, d, 1, 1, 8))] + cancel(10, 3) + [c(usbip_submit(2, d, 1, 2, 8)), r(usbip_ret_submit(2, 0, 0)),
                                                          c(ins(20, 1, USB_URB_MAX))]),
+        ("an abort usbipd may have missed (it lost a race): inferred ones release 16 MiB at most, then cancelled "
+         "buffers count again",
+         cancel(10, 20) + [c(usbip_submit(100, d, 1, 1, USB_URB_MAX))]),
+        ("a later transfer on the endpoint completes: what the inferred aborts released is gone, and they resume",
+         cancel(10, 17) + [c(usbip_submit(100, d, 1, 1, 8)), r(usbip_ret_submit(100, 0, 0))] + cancel(200, 16)
+         + [c(ins(300, 4, USB_URB_MAX))]),
     ]
 
 
@@ -2042,7 +2070,8 @@ def usb_vectors_json():
     rows = lambda items: ",\n".join("  " + j(x) for x in items)
     consts = {"cap_bit": 18, "data_max": USB_DATA_MAX, "window": USB_WINDOW, "max_devices": USB_MAX_DEVICES,
               "text_max": USB_TEXT_MAX, "urb_max": USB_URB_MAX, "max_pending": USB_MAX_PENDING,
-              "max_pending_bytes": USB_MAX_PENDING_BYTES, "recent": USB_RECENT, "attach_timeout_s": USB_ATTACH_TIMEOUT, "hold_timeout_s": USB_HOLD_TIMEOUT, "speeds_v1": USB_SPEEDS_V1,
+              "max_pending_bytes": USB_MAX_PENDING_BYTES, "recent": USB_RECENT,
+              "unconfirmed_bytes": USB_UNCONFIRMED_BYTES, "unconfirmed": USB_UNCONFIRMED, "attach_timeout_s": USB_ATTACH_TIMEOUT, "hold_timeout_s": USB_HOLD_TIMEOUT, "speeds_v1": USB_SPEEDS_V1,
               "categories": {k: v for k, v in USB_CAT.items()}, "categories_default": USB_CAT_DEFAULT}
     gate = ({"what": w, "devid": USB_EX_DEVID, "events": [[k, b.hex()] for k, b in ev], "result": usb_gate(ev, USB_EX_DEVID)}
             for w, ev in usb_gate_vectors())

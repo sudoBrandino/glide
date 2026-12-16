@@ -64,6 +64,12 @@ pub enum Reply {
 /// endpoint is aborted (`AttachedEndpoint.HandleUnlinkAsync`: once it has had an unlink for every
 /// submit pending there) or the transfer completes. A submit's endpoint is its `ep` with 0x80 for
 /// IN (usbipd's `RawEndpoint`).
+///
+/// An abort is inferred, not seen: usbipd can lose a race (its reader queues the unlink, its
+/// writer answers -ECONNRESET before the reader looks the target up, and that unlink then never
+/// counts toward an abort). So what inferred aborts released stays in `unconfirmed` until a later
+/// `RET_SUBMIT` on that endpoint proves it gone, and past `USB_UNCONFIRMED_BYTES` or
+/// `USB_UNCONFIRMED` no abort is inferred: the cancelled submits count, and the gate holds back.
 #[derive(Default, Debug)]
 pub struct Pending {
     /// Pending submits: seqnum → (direction, `transfer_buffer_length`).
@@ -84,6 +90,8 @@ pub struct Pending {
     aborts: HashMap<u32, Vec<u32>>,
     /// Pending submits whose endpoint was aborted (usbipd freed their buffers).
     aborted: HashSet<u32>,
+    /// What inferred aborts released, (endpoint, length, order), until a later `RET_SUBMIT` there.
+    unconfirmed: Vec<(Option<u8>, u32, u64)>,
     order: u64,
 }
 
@@ -143,11 +151,28 @@ impl Pending {
     /// The reply to unlink `seq`.
     fn unlink_reply(&mut self, seq: u32, target: u32, status: i32) {
         if let Some(held) = self.aborts.remove(&seq).filter(|_| status == USBIP_ECONNRESET) {
-            for s in held {
-                if let Some((_, len, _)) = self.cancelled.remove(&s) {
-                    self.bytes -= u64::from(len);
-                } else if self.submits.contains_key(&s) {
-                    self.aborted.insert(s);
+            // What of `held` the gate still counts: the abort releases it, within the caps.
+            let freed: Vec<(Option<u8>, u32, u64)> = held
+                .iter()
+                .filter_map(|s| {
+                    self.cancelled.get(s).copied().or_else(|| {
+                        let (e, order) = *self.at.get(s)?;
+                        Some((e, self.submits.get(s)?.1, order))
+                    })
+                })
+                .collect();
+            let total = |v: &[(Option<u8>, u32, u64)]| v.iter().map(|u| u64::from(u.1)).sum::<u64>();
+            if !freed.is_empty()
+                && self.unconfirmed.len() + freed.len() <= USB_UNCONFIRMED
+                && total(&self.unconfirmed) + total(&freed) <= USB_UNCONFIRMED_BYTES
+            {
+                self.unconfirmed.extend(freed);
+                for s in held {
+                    if let Some((_, len, _)) = self.cancelled.remove(&s) {
+                        self.bytes -= u64::from(len);
+                    } else if self.submits.contains_key(&s) {
+                        self.aborted.insert(s);
+                    }
                 }
             }
         }
@@ -162,9 +187,10 @@ impl Pending {
     }
 
     /// A `RET_SUBMIT`: transfers complete in order on an endpoint, so every cancelled submit
-    /// before it there is done too.
+    /// before it there is done too, and so is what an inferred abort there released before it.
     fn submit_reply(&mut self, seq: u32) {
         let (e, order) = self.endpoint(seq);
+        self.unconfirmed.retain(|u| !(u.0 == e && u.2 < order));
         let done: Vec<u32> = self.cancelled.iter().filter(|(_, c)| c.0 == e && c.2 < order).map(|(&s, _)| s).collect();
         for s in done {
             if let Some((_, len, _)) = self.cancelled.remove(&s) {

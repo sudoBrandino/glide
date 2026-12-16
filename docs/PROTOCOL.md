@@ -1511,6 +1511,18 @@ pending, detaches the device with reason **7**.
    Without this, a host could keep one submit pending and repeat "submit 1 MiB, unlink it", and
    usbipd, a SYSTEM service, would keep a MiB for every 96 bytes of the stream.
 
+   **An abort is inferred, so what it releases stays unconfirmed.** usbipd can lose a race: its
+   reader queues an unlink, and its writer may answer it `-ECONNRESET` before the reader looks the
+   submit up, in which case that unlink never counts toward an abort and the endpoint isn't
+   aborted. The `-ECONNRESET` looks the same either way. So every submit an inferred abort
+   releases (cancelled or pending) is kept, per device, as *unconfirmed*: its endpoint, length and
+   order. A `RET_SUBMIT` for a submit on that endpoint that went through after it removes it (the
+   same proof as the second rule; nothing else does). An inferred abort releases nothing, and its
+   submits stay counted as above, if afterwards the unconfirmed submits would come to more than
+   **16 MiB** (`USB_UNCONFIRMED_BYTES`) or more than **1024** (`USB_UNCONFIRMED`). Unconfirmed
+   submits don't count against the two limits. So what usbipd can hold for one device beyond what
+   the gate counts is at most 16 MiB in 1024 buffers, however often it loses the race.
+
    **The host keeps within both limits itself**, counting its own requests as pending until it
    receives their replies and counting cancelled submits as above (the viewer sees each reply
    first, so its count is never higher). The

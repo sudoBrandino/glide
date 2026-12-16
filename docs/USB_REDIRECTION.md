@@ -313,7 +313,10 @@ a different promise from SECURITY_KEYS.md:
   usbipd's other connections, and loses the device the moment the session or the device goes. It
   can't exhaust the usbipd service either: the gate caps what it keeps pending (§3.2), and counts a
   submit an unlink cancelled until usbipd has really freed its buffer (PROTOCOL.md §8.5 rule 7:
-  usbipd-win frees it only when the endpoint is aborted or the transfer completes).
+  usbipd-win frees it only when the endpoint is aborted or the transfer completes). The abort is
+  inferred, and a race inside usbipd can skip it, so this is a bound, not zero: per device, usbipd
+  holds at most 16 MiB (1024 buffers) beyond what the gate counts, released by inferred aborts no
+  completed transfer has confirmed yet, plus the 4 MiB the gate counts.
 - **Port reset stays on the Mac.** usbipd-win has no port-reset path, and USB/IP carries no port
   operations, so the Mac's virtual controller completes port resets and `SET_ADDRESS` itself and
   never sends them (PROTOCOL.md §8.4).
