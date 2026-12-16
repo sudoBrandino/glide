@@ -250,26 +250,49 @@ rules an implementation must follow:
   send any request the device accepts, including resets and management (a YubiKey's OTP slots,
   OATH, PIV and OpenPGP can be wiped without a touch; FIDO sign-ins still need one) and firmware
   updates on devices that take them over USB. It can't list the PC's devices, ask for one, or keep
-  one after a detach, an unplug or the end of the session. SSH stays better served by agent
-  forwarding, which confirms each signature.
+  one after a detach, an unplug or the end of the session. It can't exhaust usbipd, a SYSTEM
+  service that queues every request and allocates its whole buffer at once: the viewer's gate tracks
+  the requests it relays and keeps each device to 64 pending requests and 4 MiB of pending buffers,
+  holding the next command back (the window then pushes back) rather than detaching. Port reset and
+  `SET_ADDRESS` stay on the host's virtual controller. SSH stays better served by agent forwarding,
+  which confirms each signature.
 - **What a viewer can now reach on the host.** A paired viewer could so far act only through
   Glide's messages, as the Mac user. A redirected device is parsed by the Mac's kernel USB stack
-  and class drivers, and a redirected keyboard types outside Glide's input path (view only doesn't
-  stop it). So: off by default on the host (host.json `usb`), forced off by view only, only for a
-  paired viewer or a grant that allows it, HID and smart cards only unless the Mac's user allows
-  more, and the host checks each device's descriptors itself before its USB stack sees them.
+  and class drivers. So: off by default on the host (host.json `usb`), forced off by view only,
+  only for a paired viewer or a grant that allows it, HID and smart cards only unless the Mac's
+  user allows more. The viewer can fabricate any device, with any vendor and product ids, so ids
+  protect nothing: the host decides by the descriptors. It reads the device descriptor, every
+  configuration (every interface and alternate setting) and each HID report descriptor before it
+  presents the device, checks every later read of them (after a port reset, a full-length reread,
+  another configuration or the other-speed one) before its USB stack sees it, and detaches the
+  device if one is malformed (`bLength` under 2, past `wTotalLength`), is a hub or a class v1
+  doesn't carry, names a category it doesn't accept, or differs from the first full read.
+- **Keyboards and pointers are their own category.** A real HID keyboard or pointer on the Mac
+  types and clicks as hardware: outside Glide's input path (view only doesn't stop it) and past
+  macOS's limits on synthetic input (the Accessibility permission, security prompts that ignore
+  synthetic clicks). So the host's default `hid` category accepts only HID interfaces whose report
+  descriptors have no keyboard, keypad, mouse, pointer, joystick, consumer-control or digitizer
+  usages, and never a boot keyboard or mouse interface; FIDO keys (usage page 0xF1D0) pass.
+  Keyboards and pointers (`hid_input`) sit behind a separate host switch, off by default, and a
+  separate grant key. That includes a YubiKey's OTP interface, a boot keyboard: a default host
+  refuses a YubiKey with OTP on, and the owner either turns that switch on or turns OTP off on the
+  key (`ykman config usb --disable otp`).
 - **usbipd on the PC has no authentication** and listens on every interface, and its installer
-  allows the local subnet in. Glide adds an inbound block rule for usbipd's program, checks it (and
-  that Windows Firewall is on) before every attach, connects only over loopback, and refuses to
-  attach when it can't check. Residual: other local accounts on the PC can import a bound device
-  while Glide isn't using it; a shared PC shouldn't bind devices.
+  allows the local subnet in. Glide adds an inbound block rule for usbipd's program before it binds
+  any device, checks it (and that Windows Firewall is on) before every attach, warns in Settings and
+  at launch whenever a device is bound and the rule isn't in effect (a bound device is exposed as
+  long as it stays bound), connects only over loopback, and refuses to attach when it can't check.
+  If WSL is installed, the user is told first that the rule stops `usbipd attach --wsl` and chooses
+  between excluding WSL's current subnet and blocking it too. Residual: other local accounts on the
+  PC can import a bound device while Glide isn't using it; a shared PC shouldn't bind devices.
 - **Elevation on the PC** is one UAC prompt per device, for Glide's own `--usb-setup` step, which
   runs `usbipd.exe` by its registered absolute path with fixed arguments. Glide never bundles or
   downloads usbipd-win itself.
 - **Bounded and checked on both sides.** At most 8 devices, 16 KiB messages, a 256 KiB window per
   device and direction, 1 MiB per transfer, no isochronous transfers; the viewer checks every USB/IP
-  command before usbipd sees it, the host checks every reply against a pending request (PROTOCOL.md
-  §8.5).
+  command before usbipd sees it (no request number already in use, no unlink of a request that isn't
+  pending, the pending limits above), the host checks every reply against a pending request, and an
+  unlink reply ends its request whatever its status (PROTOCOL.md §8.5).
 - **Relay and cloud.** Device traffic is inside the end-to-end session: the relay sees sizes and
   timing, which for a redirected keyboard includes when keys are pressed. The grant's `usb`
   permission is default deny; clients report `session.usb` attach and detach events, never the
@@ -281,12 +304,21 @@ rules an implementation must follow:
   authenticated, ≤ 32 MiB after), input events (non-finite or absurd coordinates and wheel
   deltas are dropped), clipboard (≤ 16 MiB, PNG header checked before decoding, ≤ 64 Mpx), file
   offers (names per §6.3, ≤ 8 GiB and 10 000 files by default, never overwriting, quarantined).
+  Once USB redirection is built: USB/IP replies (each matched to a pending request, IN data at
+  most the request's length) and the descriptors a redirected device returns (device,
+  configurations, other-speed configurations, HID report descriptors; parsed and checked on every
+  read before macOS's USB stack sees them, PROTOCOL.md §8.5), and then whatever the allowed
+  classes' drivers parse.
 - **Viewer** (from the host): the same record, clipboard and file rules (PNG decoding also skips
   colour-profile and text chunks), plus video bitstreams (passed to the Windows Media Foundation
   decoder), cursor images (at most 256×256, cache bounded), audio (format checked) and display
   lists (bounded), and security-key channels (16 KiB messages, a 256 KiB window per channel, 8
   channels; the stream is filtered before it reaches the agent or a key; ssh-agent requests at
-  most 64 KiB, the agent's answers at most 256 KiB, one request in flight per channel). The video decoder is the largest parsing surface that Glide
+  most 64 KiB, the agent's answers at most 256 KiB, one request in flight per channel). Once USB
+  redirection is built: USB/IP commands (submit and unlink only, for the attached device, 1 MiB per
+  transfer, no isochronous, request numbers checked, at most 64 requests and 4 MiB pending per
+  device), checked before usbipd sees them; and usbipd's own replies, parsed to track what is
+  pending. The video decoder is the largest parsing surface that Glide
   doesn't control. Its exposure is limited to a host the viewer has paired with.
 
 Both sides' decoders are fuzzed in CI: `cargo test` (`windows/src/fuzz_tests.rs`) and

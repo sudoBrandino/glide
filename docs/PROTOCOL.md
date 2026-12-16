@@ -383,9 +383,9 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x62` | AudioEnable | `u8 enabled` — see §3.2 |
 | `0x70`–`0x79` | File transfer | see §6 (only after the host sent `FileCaps`) |
 | `0x80` | LatencyEnable | `u8 flags` — see §3.4 |
+| `0x82` | LatencyReport | viewer latency breakdown — see §3.4 |
 | `0x91`, `0x93`–`0x95` | Security keys | `SkEnable`, channel data/acks/closes, see §7 (only after the host sent `SkCaps`) |
 | `0xA1`–`0xA4` | USB redirection | `UsbAttach`, device data/acks/detaches, see §8 (only after the host sent `UsbCaps`; specified, not implemented) |
-| `0x82` | LatencyReport | viewer latency breakdown — see §3.4 |
 
 `codec_caps` bits (despite the name, a general capability mask): bits 0–7 are video codecs —
 `0` HEVC 4:2:0, `1` HEVC 4:4:4, `2` H.264 4:2:0; bits 8+ are non-video features — `8` clipboard
@@ -1336,8 +1336,9 @@ host controller, as if it were plugged in there ([USB_REDIRECTION.md](USB_REDIRE
 design and the security model). It is additive and negotiated like §7: the wire version stays 2,
 and a peer that didn't negotiate it never sees a `0xA0–0xAF` message.
 
-**Status:** specified, not implemented (USB_REDIRECTION.md §8, phases U1–U3). The reference codec
-and the two stream checks are in `tools/mock_host.py`, with vectors in `docs/usb-vectors.json`.
+**Status:** specified, not implemented (USB_REDIRECTION.md §8, phases U1–U3). The reference codec,
+the two stream checks and the host's descriptor checks are in `tools/mock_host.py`, with vectors in
+`docs/usb-vectors.json`.
 
 **Model.** The viewer's side runs usbipd-win, a USB/IP server, on its own machine. For each device
 its user picks, the viewer imports the device from usbipd over loopback (USB/IP `OP_REQ_IMPORT` to
@@ -1355,24 +1356,32 @@ Its fields are big-endian; Glide's own fields around them stay little-endian.
 ### 8.1 Negotiation
 
 1. The viewer sets `ClientHello.codec_caps` bit **18** (`USB`) if it implements this section, its
-   switch is on (§8.7) and the session's permissions allow some device (§8.6).
+   switch is on (§8.7) and the session's permissions allow some category (§8.6).
 2. If (and only if) bit 18 is set and the host can present devices (implemented, its switch on,
    allowed by the permissions, and its virtual controller works: on macOS that takes the
    `com.apple.developer.usb.host-controller-interface` entitlement), the host sends `UsbCaps` right
    after `ServerHello`, after the other capability messages it sends there (`SkCaps` included). A
-   host never sends `0xA0–0xAF` to a viewer without bit 18, and never starts a session with
-   `UsbCaps` whose `speeds` is 0.
-3. The host may send `UsbCaps` again at any time; the new one replaces the old. `speeds` 0
-   withdraws the feature: the host detaches every device (reason 1) and the viewer attaches none
-   until a later `UsbCaps` offers it again.
+   host never sends `0xA0–0xAF` to a viewer without bit 18, and never starts a session with a
+   `UsbCaps` whose `speeds`, `max_devices` or `categories` is 0.
+3. The host may send `UsbCaps` again at any time; the new one replaces the old, and the host itself
+   detaches, right after it, the attached devices the new one no longer covers (the viewer doesn't
+   detach on its own; it gets a `UsbDetach` for each):
+   - `speeds` 0 or `max_devices` 0 withdraws the feature, whatever the other fields: every device is
+     detached (reason 1), and the viewer attaches none until a later `UsbCaps` has both nonzero.
+   - Otherwise a device whose speed left `speeds` is detached with reason 1, and one with an
+     interface in a category left out of `categories` (§8.6) with reason 2.
+   - If more than `max_devices` devices remain, the most recently attached go (reason 5).
+
+   Reference: `usb_caps_effect` in `tools/mock_host.py`, the `caps` cases of `docs/usb-vectors.json`.
 4. The viewer sends `UsbAttach` only after it received `UsbCaps`, only for a device whose speed bit
-   is in `speeds`, and with at most `max_devices` attached at once.
+   is in `speeds`, and with at most `max_devices` attached at once. It may leave out a device whose
+   interfaces it knows fall outside `categories`; the host checks anyway (§8.5).
 
 ### 8.2 Messages
 
 | type | name | dir | payload |
 |----|----|----|----|
-| `0xA0` | UsbCaps | H→C | `u32 speeds` (bit *n*: the host can present a device of USB/IP speed *n*: 1 low, 2 full, 3 high, 5 super), `u8 max_devices` (at most 8; a viewer treats more as 8) |
+| `0xA0` | UsbCaps | H→C | `u32 speeds` (bit *n*: the host can present a device of USB/IP speed *n*: 1 low, 2 full, 3 high, 5 super), `u8 max_devices` (at most 8; a viewer treats more as 8), `u32 categories` (the interface categories the host presents, §8.6: bit 0 `hid`, 1 `hid_input`, 2 `smart_card`, 3 `other`; other bits are sent 0 and ignored) |
 | `0xA1` | UsbAttach | C→H | `u32 device`, `u32 devid`, `u8 speed`, `u16 vendor`, `u16 product`, `u16 bcd_device`, `u8 class`, `u8 subclass`, `u8 protocol`, `u8 configuration`, `u8 num_configurations`, `u8 num_interfaces`, `str name` — a new device channel (§8.3) |
 | `0xA2` | UsbData | either | `u32 device`, then 1..16384 bytes of the device's URB-phase stream (the rest of the message) |
 | `0xA3` | UsbAck | either | `u32 device`, `u64 bytes` — stream bytes of this device the sender of the ack has consumed so far (§8.4) |
@@ -1400,22 +1409,23 @@ Its fields are big-endian; Glide's own fields around them stay little-endian.
   `GET_DESCRIPTOR` on endpoint 0). The host refuses a device with `UsbDetach` and the reason: not
   enabled (1), not allowed by its policy or the permissions (2), its controller unavailable (3),
   too many devices (5), a speed it doesn't offer (8).
-- **Checked at enumeration.** The host reads the device and configuration descriptors as the
-  device returns them, before its USB stack sees them. If the vendor or product differs from
-  `UsbAttach`, or an interface of the configuration is of a class it doesn't allow (§8.6, §8.7),
-  it detaches the device (reason 2) instead of completing that transfer.
+- **Attach timeout.** Since an ignored `UsbAttach` gets no reply, the viewer detaches a device
+  (reason 3) if nothing arrives for it, neither `UsbData` nor `UsbDetach`, within **10 s** of its
+  `UsbAttach` (`USB_ATTACH_TIMEOUT`). The device goes back to Windows.
+- **Checked while attached.** The host checks the descriptors the device returns, every time one
+  is read, before its USB stack sees them (§8.5, "The host, on descriptors").
 - **Limits.** At most **8** devices are attached at once in a session (`USB_MAX_DEVICES`), and
   never more than the host's `max_devices`.
 - **Detaching.** Either side ends a device at any time with `UsbDetach`: the user detached it (0),
-  the device was unplugged from the PC (4), the local end failed (7: usbipd closed the connection,
-  the virtual port failed), a stream check failed (6, 8, 9). The receiver stops sending for that
-  device at once. The host removes the device from its virtual controller (its USB stack sees an
-  unplug, and every pending transfer fails); the viewer closes its usbipd connection, which gives
-  the device back to Windows. Nothing is sent in reply.
+  the device was unplugged from the PC (4), the local end failed (7: usbipd closed the connection or
+  its replies didn't parse, the virtual port failed), a stream check failed (2, 6, 8, 9). The
+  receiver stops sending for that device at once. The host removes the device from its virtual
+  controller (its USB stack sees an unplug, and every pending transfer fails); the viewer closes its
+  usbipd connection, which gives the device back to Windows. Nothing is sent in reply.
 - **Stale messages.** `UsbData`, `UsbAck` and `UsbDetach` for a device that isn't attached are
   ignored.
 - **Session end.** A disconnect detaches every device; nothing carries over. Attaching again after
-  a reconnect is the viewer's decision (USB_REDIRECTION.md §3.4), with a new id.
+  a reconnect is the viewer's decision (USB_REDIRECTION.md §2.5), with a new id.
 
 ### 8.4 Streams and flow control
 
@@ -1423,34 +1433,65 @@ Its fields are big-endian; Glide's own fields around them stay little-endian.
   as a USB/IP client writes them on the TCP connection after `OP_REP_IMPORT`: a 48-byte header,
   then a submit's OUT data. Every command's `devid` is `UsbAttach.devid`; `seqnum`s are the
   host's, per device.
+- **Transfer type.** usbipd-win doesn't read the endpoint descriptor: it takes a submit on endpoint
+  0 as a control transfer, one with `number_of_packets` > 0 as isochronous, one with `interval` 0 as
+  bulk and any other as interrupt. So the host sends `interval` **0** for a bulk endpoint and the
+  endpoint's `bInterval` (at least 1) for an interrupt endpoint.
+- **Handled on the host.** USB/IP carries no port operations and usbipd-win has no port-reset path;
+  on the PC the device keeps the address Windows gave it. The host's virtual controller therefore
+  completes port reset, enable, suspend and resume, and `SET_ADDRESS`, locally, and sends none of
+  them. `SET_CONFIGURATION`, `SET_INTERFACE` and `CLEAR_FEATURE(ENDPOINT_HALT)` go over the stream
+  like any control request: usbipd-win acts on them itself.
 - **Viewer → host:** the replies, `USBIP_RET_SUBMIT` (3) and `USBIP_RET_UNLINK` (4), exactly as
   usbipd writes them: a 48-byte header, then a submit's IN data.
 - **Flow control** is §7.5's, per device and direction, with `USB_DATA_MAX` = **16384**,
   `USB_WINDOW` = **256 KiB** and an ack once nothing more of that device waits or every 64 KiB.
-  Consumed means: on the viewer, written to the usbipd connection; on the host, taken into the
-  transfer buffers of its pending requests. Violations close the device with reason 6.
-- **Priority** is §7.5's too: queued with control messages, ahead of file chunks and not behind
-  the video backlog, and written only when no input or control message is waiting. One side keeps
-  at most one `UsbAck` queued per device, and the host at most `USB_MAX_DEVICES` refusals.
+  Consumed means: on the viewer, written to the usbipd connection; on the host, taken into the transfer buffers of its pending requests. Violations
+  close the device with reason 6. A held-back command is not consumed, so the window, not a
+  detach, is what stops a host that keeps too many requests pending.
+- **Priority.** A device whose interfaces are all `hid` or `smart_card` (a security key) is queued
+  with control messages, as in §7.5: ahead of file chunks and not behind the video backlog, and
+  written only when no input or control message is waiting. Any other device (`hid_input` or
+  `other` among its interfaces) is queued with file chunks (§6), so a storage-like device can't
+  crowd out input. One side keeps at most one `UsbAck` queued per device, and the host at most
+  `USB_MAX_DEVICES` refusals.
 
 ### 8.5 Stream checks (normative)
 
 Both sides parse the stream they receive; neither passes on bytes it hasn't checked. A failed check
-detaches the device with the reason given. Reference: `usb_gate` and `usb_replies` in
-`tools/mock_host.py`, with the `gate` and `replies` cases of `docs/usb-vectors.json`.
+detaches the device with the reason given. Reference: `UsbGate`, `usb_replies`,
+`usb_check_device` and `UsbDescriptorStore` in `tools/mock_host.py`, with the `gate`, `replies`,
+`descriptors`, `reports` and `rereads` cases of `docs/usb-vectors.json`.
 
-**The viewer, on the host's commands**, before any byte reaches usbipd:
+**The viewer, on the host's commands**, before any byte reaches usbipd. The viewer also reads the
+replies it relays from usbipd, to know which requests are pending: a request is pending from its
+command until its reply (a `RET_SUBMIT`, or a `RET_UNLINK` for an unlink and for the submit it
+named). A reply from usbipd that doesn't parse by the host's rules below, or answers nothing
+pending, detaches the device with reason **7**.
 
 1. `command` is 1 or 2, and `devid` is `UsbAttach.devid`. Otherwise reason **9**.
-2. A submit's `direction` is 0 (OUT) or 1 (IN) and its `ep` is 0–15. Otherwise **9**. (An unlink's
+2. The command's `seqnum` is not in use: not that of a pending submit or unlink, nor of one of the
+   last **64** submits that completed (`USB_RECENT`). Otherwise **9**.
+3. A submit's `direction` is 0 (OUT) or 1 (IN) and its `ep` is 0–15. Otherwise **9**. (An unlink's
    `direction` and `ep` aren't checked.)
-3. A submit's `number_of_packets` is `0xFFFFFFFF` or 0: not isochronous (the spec says
+4. A submit's `number_of_packets` is `0xFFFFFFFF` or 0: not isochronous (the spec says
    `0xFFFFFFFF`; Linux often sends 0). Anything else is an isochronous transfer, which v1 doesn't
    carry: reason **8**.
-4. A submit's `transfer_buffer_length` is at most **1 MiB** (`USB_URB_MAX`). Otherwise **9**. An OUT
+5. A submit's `transfer_buffer_length` is at most **1 MiB** (`USB_URB_MAX`). Otherwise **9**. An OUT
    submit is followed by exactly that many data bytes, an IN submit by none; an unlink is 48 bytes.
-5. Only an incomplete header is held back. A checked header goes to usbipd at once, and so does the
-   OUT data after it as it arrives: a request larger than the window still flows.
+6. An unlink's `unlink_seqnum` names a pending submit, or one of the last 64 that completed, and no
+   other pending unlink names it. Otherwise **9**. (A submit that just completed may still be
+   unlinked: the host may have sent the unlink before the reply reached it, the race the kernel
+   document describes. usbipd answers such an unlink with status 0.)
+7. **Limits.** usbipd-win queues every submit it is given and allocates its whole buffer at once,
+   so the gate keeps at most **64** requests pending (`USB_MAX_PENDING`, submits and unlinks) and at
+   most **4 MiB** in the buffers of pending submits (`USB_MAX_PENDING_BYTES`, the sum of their
+   `transfer_buffer_length`s). A submit that would go over either is not refused: its header is held
+   back, unconsumed, until replies bring the device under both limits, and the window then stops the
+   host (§8.4). An unlink is never held back.
+8. Only an incomplete header, or one held by rule 7, is held back. A checked header goes to usbipd
+   at once, and so does the OUT data after it as it arrives: a request larger than the window still
+   flows.
 
 Control requests on endpoint 0 (the 8 `setup` bytes) are not filtered: the user's choice of the
 device grants raw access to it (USB_REDIRECTION.md §4.1).
@@ -1461,10 +1502,39 @@ device grants raw access to it (USB_REDIRECTION.md §4.1).
 2. A `RET_SUBMIT`'s `seqnum` is that of a submit still pending; its `number_of_packets` is
    `0xFFFFFFFF` or 0; its `actual_length` is at most the submit's `transfer_buffer_length`, and it
    is followed by `actual_length` data bytes if the submit was IN, none if OUT. Otherwise **9**.
-3. A `RET_UNLINK`'s `seqnum` is that of an unlink still pending. Otherwise **9**. If its status is
-   `-ECONNRESET` (−104) the unlink won: the submit it named is retired and no `RET_SUBMIT` may follow
-   for it (one that does is **9**). If the status is 0 the submit had already completed.
+3. A `RET_UNLINK`'s `seqnum` is that of an unlink still pending. Otherwise **9**. It ends the submit
+   it named if that is still pending, whatever its status: `-ECONNRESET` (−104) means the unlink
+   won, 0 usually that the submit had completed, but Linux's server can also answer 0 for a submit
+   it then never answers, and Linux's client ends the request on any unlink reply. Either way, a
+   `RET_SUBMIT` for a submit that an unlink reply ended is **9**.
 4. The header's other fields (`devid`, `direction`, `ep`, `start_frame`, `error_count`) are ignored.
+
+**The host, on descriptors.** Before it presents a device, the host reads its device descriptor,
+every configuration descriptor in full (indexes 0 to `bNumConfigurations` − 1) and the report
+descriptor of each HID interface, and presents the device only if they pass. While the device is
+attached, it checks the same way every later reply to a `GET_DESCRIPTOR` for the device (type 1),
+a configuration (2), an other-speed configuration (7) or a HID report descriptor (0x22), whoever
+asked for it (its own USB stack after a port reset, a short read followed by the full one, another
+configuration), before that stack sees it. A failed check detaches the device with the reason
+given, without completing the transfer.
+
+1. **Device descriptor.** `bLength` 18, `bDescriptorType` 1, and vendor and product as in
+   `UsbAttach`. Otherwise **2**. A hub (`bDeviceClass` 0x09) is **8**.
+2. **Configurations.** A configuration or other-speed configuration read in full (as many bytes as
+   its `wTotalLength`) is well formed: a 9-byte or longer header of type 2 or 7, every descriptor in
+   it with `bLength` ≥ 2 and ending within `wTotalLength`, every interface descriptor at least 9
+   bytes. Otherwise **2**.
+3. **Interfaces.** Every interface descriptor, every alternate setting of every configuration
+   included, falls in a category (§8.6) the host presents (its `UsbCaps.categories`). Otherwise
+   **2**; a class v1 never carries is **8**.
+4. **HID report descriptors** parse (no truncated item, no reserved item type, no `Pop` without a
+   `Push`; otherwise **2**), and decide whether the interface is `hid` or `hid_input` (§8.6).
+5. **Same answer every time.** Each read of a descriptor (the device's; configuration *n*;
+   other-speed configuration *n*; the report descriptor of interface *n*) agrees with every earlier
+   read of it on their common length, and once a read of its full length is kept, none is longer.
+   Otherwise **2**. A changed descriptor is a different device, which the user didn't attach.
+
+String descriptors, class-specific requests and the data the device returns are not checked.
 
 ### 8.6 Receiver rules and managed sessions
 
@@ -1474,36 +1544,52 @@ device grants raw access to it (USB_REDIRECTION.md §4.1).
 - **Malformed.** A §8 message too short for its fixed fields is dropped and the session stays up.
   Violations inside a device's stream detach only that device.
 - **Nothing is trusted from the other side.** The host decides what it presents from the
-  descriptors the device returns (§8.3), never from `UsbAttach` alone; the viewer checks every
-  command (§8.5). The host can never ask for a device: only the viewer attaches.
-- **Classes.** Each interface of a device falls in one category by its `bInterfaceClass`: `hid`
-  (`0x03`), `smart_card` (`0x0B`) or `other` (any other class). Audio (`0x01`), video (`0x0E`),
-  audio/video (`0x10`) and hub (`0x09`) interfaces are never carried in v1: a device with one is
-  refused (reason 8), whatever the policy. A device is allowed when every interface of its active
-  configuration is in an allowed category.
+  descriptors the device returns (§8.5), never from `UsbAttach` alone; the viewer checks every
+  command (§8.5). The host can never ask for a device: only the viewer attaches. The viewer can
+  fabricate any device, so the host's checks rest on what a device *is*, by its descriptors, never
+  on its vendor and product ids.
+- **Categories.** Each interface falls in one category:
+  - `hid_input`: a HID interface (`0x03`) that can type or point. That is a boot keyboard or mouse
+    (subclass 1, protocol 1 or 2), or one whose report descriptor uses the Keyboard/Keypad (0x07),
+    Button (0x09), Consumer (0x0C) or Digitizer (0x0D) usage page, or the Generic Desktop usages
+    Pointer, Mouse, Joystick, Game Pad, Keyboard, Keypad, Multi-axis Controller or System Control.
+    A real HID keyboard or pointer on the Mac is a way around macOS's protections against synthetic
+    input (USB_REDIRECTION.md §4.1).
+  - `hid`: any other HID interface. FIDO security keys (usage page 0xF1D0) are `hid`. Until its
+    report descriptor is read, a HID interface that isn't a boot keyboard or mouse counts as `hid`;
+    the read decides (§8.5).
+  - `smart_card`: `0x0B` (CCID).
+  - `other`: any other class.
+
+  Audio (`0x01`), video (`0x0E`), audio/video (`0x10`) and hub (`0x09`) interfaces are never
+  carried in v1: a device with one, in any configuration or alternate setting, is refused (reason
+  8), whatever the policy. A device is allowed when every one of its interfaces is in an allowed
+  category.
 - **Glide Cloud sessions** ([ENTERPRISE.md](ENTERPRISE.md) §6.3). The grant's permissions carry an
   optional `usb` object:
 
   ```json
-  "usb": { "hid": false, "smart_card": false, "other": false, "devices": ["1050:*"] }
+  "usb": { "hid": false, "hid_input": false, "smart_card": false, "other": false, "devices": ["1050:*"] }
   ```
 
-  `hid`, `smart_card` and `other` allow those categories. `devices`, if present, is a list of
-  `"VVVV:PPPP"` (hex vendor and product ids; `PPPP` may be `*`) and the device must also match one
-  entry. A missing object, a missing key, any value other than `true`, a malformed `devices` (not a
-  list of such strings), or anything but an object allows nothing, without making the grant invalid;
-  `control: false` (view only) forces all of it off. Both sides enforce it on what they send and
-  accept: the viewer clears bit 18 unless some category is allowed, and attaches only allowed
-  devices; the host checks again at enumeration (§8.3); at the transport both drop `UsbCaps` with
+  `hid`, `hid_input`, `smart_card` and `other` allow those categories. `devices`, if present, is a
+  list of `"VVVV:PPPP"` (hex vendor and product ids; `PPPP` may be `*`) and the device must also
+  match one entry. A missing object, a missing key, any value other than `true`, a malformed
+  `devices` (not a list of such strings), or anything but an object allows nothing, without making
+  the grant invalid; `control: false` (view only) forces all of it off. Both sides enforce it on
+  what they send and accept: the viewer clears bit 18 unless some category is allowed, and
+  attaches only allowed devices; the host leaves the categories it doesn't allow out of `UsbCaps`
+  and checks again on every descriptor read (§8.5); at the transport both drop `UsbCaps` with
   nonzero `speeds`, `UsbAttach`, `UsbData` and `UsbAck` when nothing is allowed. `UsbDetach` always
-  passes.
+  passes. (`devices` only narrows what an honest viewer attaches: a viewer can claim any ids.)
 
 ### 8.7 Local switches
 
 Each side has its own switch, **off by default**:
 
 - **Host:** host.json `"usb": {"enabled": true}`, and `"allow"`, the categories it presents
-  (default `["hid", "smart_card"]`; `other` only if the Mac's user adds it).
+  (default `["hid", "smart_card"]`). `hid_input` (keyboards and pointers) is a separate switch in
+  Settings, off by default, and `other` is added only by the Mac's user.
 - **Viewer:** config.json `"usb_redirection": true`. Attaching a device is a separate choice, per
   device and session (USB_REDIRECTION.md §2).
 - **Managed configuration** can only make either stricter: `DisableUSBRedirection` (macOS
@@ -1515,14 +1601,14 @@ Each side has its own switch, **off by default**:
 | code | meaning |
 |----|----|
 | 0 | detached: the user detached it, or the device's local end closed normally |
-| 1 | not enabled: the feature is off or was withdrawn (§8.1) |
-| 2 | not allowed: the permissions, a local policy, or the class or identity check at enumeration (§8.3) |
-| 3 | unavailable: no virtual controller (host), or usbipd isn't there (viewer) |
+| 1 | not enabled: the feature is off or was withdrawn, or the device's speed was (§8.1) |
+| 2 | not allowed: the permissions, a local policy, a category no longer offered (§8.1), or a descriptor check (§8.5) |
+| 3 | unavailable: no virtual controller (host), usbipd isn't there, or no answer to `UsbAttach` within 10 s (viewer) |
 | 4 | unplugged from the PC |
-| 5 | too many devices (§8.3) |
+| 5 | too many devices (§8.1, §8.3) |
 | 6 | protocol error: window, payload size or ack (§8.4) |
-| 7 | I/O error on the local end (the usbipd connection, the virtual port) |
-| 8 | unsupported: an isochronous transfer, a speed or a class v1 doesn't carry |
+| 7 | I/O error on the local end (the usbipd connection or a reply from usbipd that doesn't parse, the virtual port) |
+| 8 | unsupported: an isochronous transfer, a speed, a class or a hub v1 doesn't carry |
 | 9 | invalid USB/IP stream (§8.5) |
 
 A receiver detaches the device whatever the reason; an unknown value is logged as a number, never
@@ -1534,7 +1620,8 @@ All in `docs/usb-vectors.json` (generated by `tools/mock_host.py --usb-vectors`;
 `mock_host.py --selftest`, and by `glide-selftest` and `cargo test` from phase U1), for example:
 
 ```
-UsbCaps   {low, full, high; 8 devices}         a0 0e000000 08
+UsbCaps   {low, full, high; 8 devices;         a0 0e000000 08 05000000
+           hid, smart_card}
 UsbAttach {device 1, devid 0x0001000f, full,   a1 01000000 0f000100 02 5010 0704 2605 00 00 00 01 01 03
            1050:0407, "YubiKey OTP+FIDO+CCID"}    1500 597562694b6579204f54502b4649444f2b43434944
 UsbAck    {device 1, 160 bytes}                a3 01000000 a000000000000000

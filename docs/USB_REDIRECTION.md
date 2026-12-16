@@ -5,12 +5,12 @@
 `docs/usb-vectors.json` (`tools/mock_host.py --usb-vectors`). The phased plan is [§8](#8-phased-plan).
 
 The goal: a USB device plugged into the Windows PC (the viewer) appears on the Mac (the host) as a
-real USB device for the length of a Glide session. The first target is the owner's YubiKey 5, so he
-can sign in to websites with it in Brave on the Mac. The design is general: any device whose
+real USB device for the length of a Glide session. The first target is the owner's YubiKey 5, so the
+owner can sign in to websites with it in Brave on the Mac. The design is general: any device whose
 transfers USB/IP can carry, within the limits in [§3.6](#36-device-classes-in-v1).
 
 Two decisions are already made by the owner: general USB redirection (not a FIDO-only path), and
-Apple Developer Program membership (Individual), which he takes out on Friday 2026-12-18.
+Apple Developer Program membership (Individual), which the owner takes out on Friday 2026-12-18.
 
 Claims are cited inline. **UNCONFIRMED** marks anything not confirmed from a primary source, or
 confirmed only by a third party, and "inference" marks a conclusion drawn from reading code. It
@@ -22,13 +22,13 @@ WebAuthn) with a confirmation on the PC for each request. This page forwards the
 | Question | Decision |
 |---|---|
 | PC side | [usbipd-win](https://github.com/dorssel/usbipd-win) (GPL-3.0, free), installed once with the official MSI or winget; Glide never bundles or downloads it itself ([§4.7](#47-usbipd-win-and-the-gpl)) |
-| Binding a device | One UAC prompt the first time a device is used: Glide's own elevated step runs `usbipd bind --busid` for that device and adds Glide's firewall rule. usbipd **policy rules** are left to organizations that pre-provision devices for standard users ([§5](#5-binding-bind-not-policy-rules)) |
-| usbipd's open port | usbipd listens on TCP 3240 on every interface with no authentication, and its installer allows the local subnet in. Glide adds a block rule for usbipd's program and only ever connects to it over loopback ([§4.2](#42-on-the-pc-usbipd-and-its-port)) |
-| On the wire | A new device channel, `0xA0–0xA4`, caps bit 18, viewer-opened. It carries USB/IP's URB phase only; the PC does the import itself, so the Mac can't list or name the PC's devices. Each side checks the other's USB/IP stream ([§3.2](#32-the-session-channel)) |
+| Binding a device | One UAC prompt the first time a device is used: Glide's own elevated step adds Glide's firewall rule, then runs `usbipd bind --busid` for that device. usbipd **policy rules** are left to organizations that pre-provision devices for standard users ([§5](#5-binding-bind-not-policy-rules)) |
+| usbipd's open port | usbipd listens on TCP 3240 on every interface with no authentication, and its installer allows the local subnet in. Glide adds a block rule for usbipd's program before it binds anything (warning first if WSL uses usbipd), warns whenever a device is bound without it, and only ever connects to usbipd over loopback ([§4.2](#42-on-the-pc-usbipd-and-its-port)) |
+| On the wire | A new device channel, `0xA0–0xA4`, caps bit 18, viewer-opened. It carries USB/IP's URB phase only; the PC does the import itself, so the Mac can't list or name the PC's devices. Each side checks the other's USB/IP stream; the PC limits what the Mac keeps pending, and the Mac checks every descriptor the device returns ([§3.2](#32-the-session-channel)) |
 | Mac side | A user-space USB/IP client in Glide that presents each device on an `IOUSBHostControllerInterface` virtual host controller. Needs the managed entitlement `com.apple.developer.usb.host-controller-interface`, requested through Feedback Assistant ([§6](#6-mac-side-the-virtual-host-controller), [Appendix A](#appendix-a-feedback-assistant-request-usb-host-controller-interface)) |
 | Before Apple answers | Build and test everything except the controller now (U1); prototype the controller in a macOS VM with SIP and AMFI off (U2); never on a real Mac's own OS ([§8](#8-phased-plan)) |
 | If Apple refuses | SECURITY_KEYS.md design A (virtual FIDO HID device, `com.apple.developer.hid.virtual.device`) and design B (Chromium `webAuthenticationProxy`, which covers Brave and needs nothing from Apple). No kexts ([§7](#7-if-apple-refuses)) |
-| v1 classes | HID and smart card (CCID) by default; other non-isochronous classes only when both users turn them on; no isochronous, hubs or SuperSpeed ([§3.6](#36-device-classes-in-v1)) |
+| v1 classes | HID without keyboard or pointer usages (security keys' FIDO) and smart card (CCID) by default; keyboards and pointers, a YubiKey's OTP interface included, only behind a separate Mac switch; other non-isochronous classes only when both users turn them on; no isochronous, hubs or SuperSpeed ([§3.6](#36-device-classes-in-v1)) |
 | Effort | U1 ~4 weeks, U2 ~3 weeks, U3 ~1–1.5 weeks after the grant, signing ~2 days. Apple's wait is unknown |
 
 ---
@@ -97,8 +97,10 @@ its release tells us about the entitlement.
    Either way the user sees one ordinary installer and one UAC prompt, never a PowerShell window.
    The viewer notices the service when it appears.
 3. **First use of a device: one UAC prompt naming Glide** ([§5](#5-binding-bind-not-policy-rules)).
-   It binds that device and adds Glide's firewall rule ([§4.2](#42-on-the-pc-usbipd-and-its-port)).
-   Binding persists, so the next session needs no prompt.
+   It adds Glide's firewall rule first, then binds that device
+   ([§4.2](#42-on-the-pc-usbipd-and-its-port)); if the rule can't be added, nothing is bound. If
+   WSL is installed, the viewer first says that the rule stops `usbipd attach --wsl` and asks how
+   to proceed (§4.2). Binding persists, so the next session needs no prompt.
 
 What the user doesn't do: open a terminal, type a bus id, or edit a firewall rule.
 
@@ -109,18 +111,25 @@ What the user doesn't do: open a terminal, type a bus id, or edit a firewall rul
   ("The Mac needs a newer Glide", "This Mac's Glide can't present USB devices yet").
 - It opens a picker with the PC's devices, grouped by the default policy of
   [§4.3](#43-consent-and-the-default-device-policy):
-  - **Security keys and smart cards** first, one click each: "YubiKey 5 (OTP + FIDO + CCID)".
+  - **Security keys and smart cards** first, one click each: "YubiKey 5 (OTP + FIDO + CCID)". A
+    key with a keyboard interface (a YubiKey's OTP) says so: "The Mac accepts this key only if
+    *Keyboards and pointers* is on there. To share only FIDO and the smart card, turn OTP off on the
+    key (`ykman config usb --disable otp`)." The viewer knows from `UsbCaps.categories` whether the
+    Mac would accept it ([§4.3](#43-consent-and-the-default-device-policy)).
   - **Other devices** behind *Show all devices*, each with a plain warning, for example "This is a
     keyboard: while the Mac uses it, it won't type on this PC."
   - **Can't be shared** greyed out with the reason: webcams and audio (isochronous), hubs, the PC's
     only keyboard or mouse.
 - Picking a device is the consent. The dialog says what it means, once per device and session:
-  "**The Mac gets full control of this device** until you detach it or the session ends. It can do
-  anything it could do if the device were plugged into the Mac, including resetting it. While it is
-  attached, this PC can't use it." Then **Attach** or **Cancel**.
+  "**The Mac gets full control of this device** until you detach it or the session ends. It can send
+  the device any command it could send if the device were plugged into the Mac, including ones that
+  change or erase what the device stores. While it is attached, this PC can't use it." Then
+  **Attach** or **Cancel**.
 - On Attach the viewer imports the device from usbipd and sends `UsbAttach`. The menu shows
   "Connecting…" until the Mac's first USB request arrives, then a check mark. The connection bar
-  shows a USB icon with the number of attached devices; each attach and detach makes a toast.
+  shows a USB icon with the number of attached devices; each attach and detach makes a toast. If
+  nothing comes back from the Mac within 10 seconds, the viewer detaches the device and says the Mac
+  didn't answer (PROTOCOL.md §8.3).
 
 ### 2.3 On the Mac
 
@@ -130,10 +139,11 @@ What the user doesn't do: open a terminal, type a bus id, or edit a firewall rul
 - Glide's menu-bar menu lists each attached device ("YubiKey OTP+FIDO+CCID, from <PC name>") with
   **Detach**. A notification announces each attach.
 - Settings → Sharing gets **Let a connected PC attach USB devices** (host.json `"usb": {"enabled":
-  true}`, off by default) and the classes it accepts (security keys and smart cards by default;
-  "other devices" is a separate switch).
+  true}`, off by default) and the classes it accepts: security keys and smart cards by default;
+  **Keyboards and pointers** (`hid_input`) and **Other devices** are separate switches, both off.
 - Expected first-time macOS prompts (UNCONFIRMED for a virtual controller, checked in U2): the
-  Keyboard Setup Assistant for the YubiKey's OTP keyboard interface (close it), and on Apple
+  Keyboard Setup Assistant for the YubiKey's OTP keyboard interface, only when *Keyboards and
+  pointers* is on (close it), and on Apple
   silicon laptops the "Allow accessory to connect?" prompt.
 
 ### 2.4 Detaching
@@ -145,7 +155,8 @@ A device is detached, and returned to Windows, when any of these happens:
 | The PC's user chooses **Detach** in the session menu, or the Mac's user in the menu-bar menu | `UsbDetach` (reason 0). The Mac sees an unplug; the viewer closes its usbipd connection, and Windows gets the device back |
 | The session ends, drops or is replaced | Every device detaches on both sides at once (no message needed) |
 | The device is unplugged from the PC | usbipd closes the connection; the viewer sends `UsbDetach` (reason 4) |
-| A policy or setting changes (host switch off, a new grant, MDM) | The side that changed detaches what is no longer allowed |
+| A policy or setting changes (host switch off, a new grant, MDM) | The side that changed detaches what is no longer allowed; on the Mac, a new `UsbCaps` and a `UsbDetach` for each device it no longer covers (PROTOCOL.md §8.1) |
+| The Mac doesn't answer an attach within 10 s | The viewer detaches it (reason 3) |
 | A stream check fails ([PROTOCOL.md §8.5](PROTOCOL.md#85-stream-checks-normative)) | That device only, with the reason; logged on both sides |
 
 ### 2.5 Reconnect
@@ -200,11 +211,23 @@ PROTOCOL.md §8 defines it; the choices, and why:
   never delays an input event by more than one message.
 - **Both sides check what they receive.** The viewer's gate allows only submit and unlink commands
   for the attached device's `devid`, endpoints 0–15, no isochronous transfers, at most 1 MiB per
-  transfer. The Mac checks every reply against a pending request, and the device's descriptors
-  against `UsbAttach` and its allowed classes before macOS sees them. The checks are pure functions
-  with shared vectors (`usb_gate` and `usb_replies` in `tools/mock_host.py`), and the vectors carry
-  the kernel document's own USB/IP example (a CTAPHID `INIT` to a FIDO key), so all three
+  transfer, no request number already in use and no unlink for a request that isn't pending. It
+  also reads usbipd's replies to know what is pending, and keeps the Mac to **64 pending requests
+  and 4 MiB of pending buffers** per device: usbipd-win queues every submit without a limit and
+  allocates its whole buffer at once (`new byte[urb.len]` in `AttachedEndpoint.HandleSubmitAsync`,
+  inference from the source), so a compromised Mac could otherwise make the SYSTEM service allocate
+  gigabytes with IN requests, which carry no payload for the window to count. At the limit the gate
+  holds the next header back and the window does the rest; it doesn't detach. The Mac checks every
+  reply against a pending request, and **every descriptor the device returns while attached**
+  (device, every configuration and alternate setting, other-speed configurations, HID report
+  descriptors) against `UsbAttach`, its allowed categories and the earlier reads, before macOS sees
+  them. The checks are pure functions with shared vectors (`UsbGate`, `usb_replies`,
+  `usb_check_device` and `UsbDescriptorStore` in `tools/mock_host.py`), and the vectors carry the
+  kernel document's own USB/IP example (a CTAPHID `INIT` to a FIDO key), so all three
   implementations are tested against bytes Glide didn't write.
+- **Priority by class.** Security keys and smart cards (every interface `hid` or `smart_card`) go
+  with control messages, so a sign-in isn't stuck behind a file transfer; every other device goes
+  with file chunks, so it can't crowd out input (PROTOCOL.md §8.4).
 - **No control-request filter in v1.** USB has no general notion of a "safe" request; a filter by
   device would be a second, weaker policy. [§4.1](#41-what-the-mac-gets) says what that means.
 
@@ -214,6 +237,10 @@ Up to **8** devices at once (`USB_MAX_DEVICES`, and never more than the host's `
 has its own usbipd connection on the PC, its own port on the Mac's virtual controller, its own
 device id, stream and window, so a busy device can't stall another. The host offers ports for low,
 full and high speed (`UsbCaps.speeds`); the viewer doesn't attach a device the host can't present.
+If the Mac sends `UsbCaps` again with less (its user turned a switch off, a grant changed), it
+detaches the devices the new one doesn't cover: a speed it dropped (reason 1), a category it no
+longer accepts (2), and past a smaller `max_devices` the most recently attached (5); `speeds` or
+`max_devices` 0 withdraws everything (PROTOCOL.md §8.1).
 
 ### 3.4 Reconnect and the session
 
@@ -244,13 +271,13 @@ the relay.
 
 | Class | v1 | Why |
 |---|---|---|
-| HID `0x03`: security keys (FIDO, OTP keyboard interface) | **Yes**, default on both sides | The first target. Interrupt transfers only |
+| HID `0x03` with no keyboard, keypad, mouse, pointer, joystick, consumer-control or digitizer usages: security keys' FIDO interface (usage page 0xF1D0) | **Yes**, default on both sides | The first target. Interrupt transfers only. The Mac reads each HID interface's report descriptor to decide |
 | Smart card / CCID `0x0B`: YubiKey PIV, OATH, OpenPGP; smart-card readers | **Yes**, default on both sides | Bulk and interrupt |
-| Other HID: keyboards, mice, game controllers, tablets | Only from *Show all devices* on the PC | Works the same way, but a keyboard on the Mac types outside Glide's input path, and the PC loses it |
+| HID keyboards and pointers (`hid_input`): keyboards, mice, game controllers, tablets, consumer-control keys, and a YubiKey's OTP interface (a boot keyboard) | Only when the Mac's **Keyboards and pointers** switch is on, and from *Show all devices* on the PC (a security key with OTP stays in its group, with a note) | Works the same way, but a keyboard or pointer on the Mac acts as hardware, outside Glide's input path and past macOS's limits on synthetic input ([§4.4](#44-on-the-mac-what-a-viewer-can-now-reach)), and the PC loses it |
 | Vendor-specific `0xFF`, CDC serial, printers, other non-isochronous classes | Only if the Mac allows "other devices" and the PC user picks them | No class-specific reason to refuse; less tested; more of the Mac's kernel drivers exposed ([§4.4](#44-on-the-mac-what-a-viewer-can-now-reach)) |
 | Mass storage `0x08` | Same as "other", and not a v1 target | Bulk-only storage should work; UAS bulk streams don't through `IOUSBHostControllerInterface` (karstx/usbip-macos README, UNCONFIRMED). A mounted file system is the largest kernel parsing surface a viewer could reach |
 | Audio `0x01`, video `0x0E`, audio/video `0x10` | **No** | Isochronous: the gate refuses it (reason 8), and the controller interface doesn't support it properly (same source, UNCONFIRMED) |
-| Hubs `0x09` | **No** | One device per channel |
+| Hubs `0x09` | **No** | One device per channel. The Mac refuses a hub by its device class or by any interface (reason 8) |
 | SuperSpeed (USB 3) devices | **No** in v1 | `UsbCaps` offers low, full and high speed only, until U2 shows the controller can present SuperSpeed ports (UNCONFIRMED) |
 
 ---
@@ -277,7 +304,11 @@ a different promise from SECURITY_KEYS.md:
   those, attaching one to a compromised Mac can change it for good. The consent dialog says "full
   control" for this reason.
 - **Nothing else on the PC.** The Mac can't list the PC's devices, can't ask for one, can't reach
-  usbipd's other connections, and loses the device the moment the session or the device goes.
+  usbipd's other connections, and loses the device the moment the session or the device goes. It
+  can't exhaust the usbipd service either: the gate caps what it keeps pending (§3.2).
+- **Port reset stays on the Mac.** usbipd-win has no port-reset path, and USB/IP carries no port
+  operations, so the Mac's virtual controller completes port resets and `SET_ADDRESS` itself and
+  never sends them (PROTOCOL.md §8.4).
 
 So the advice in the UI and here: for SSH, use agent forwarding (SECURITY_KEYS.md §3.3), which
 confirms each signature on the PC. Use USB redirection when you need the device itself, attach it
@@ -297,21 +328,38 @@ usbipd has no authentication of its own, and the defaults are open:
 
 So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules:
 
-1. **A block rule of Glide's own.** The elevated setup step adds an inbound **block** rule, "Glide:
-   keep usbipd local", for usbipd's program (`usbipd.exe` at the path its service is registered
+1. **A block rule of Glide's own, before any bind.** The elevated setup step adds an inbound
+   **block** rule, "Glide: keep usbipd local", for usbipd's program (`usbipd.exe` at the path its service is registered
    with), any local port, any remote address, all profiles. Windows Firewall applies block rules
    ahead of allow rules, so it overrides the `usbipd` allow rule, and it survives usbipd upgrades
    that re-create theirs (UNCONFIRMED from Microsoft's documentation; U1 tests it from another LAN
    machine). Loopback traffic isn't filtered by these rules (UNCONFIRMED; U1 tests it). Glide
-   doesn't edit or delete usbipd's rule.
+   doesn't edit or delete usbipd's rule. `--usb-setup` adds the rule first and binds only once the
+   rule is in place, so a device is never bound on an open port by Glide.
+   - **WSL.** With WSL 2's default NAT networking, `usbipd attach --wsl` makes the Linux VM connect
+     to usbipd over the virtual switch from the WSL subnet, not over loopback (inference from
+     usbipd's `attach --wsl` flow; Q3), so the block rule breaks it. Before adding the rule, the
+     setup step looks for WSL (`wsl.exe --status`, the `vEthernet (WSL)` adapter). If it finds it,
+     the viewer says so and offers: **Keep WSL working** (the rule blocks every remote address
+     except the WSL adapter's current subnet; the attach check below re-reads the subnet, which can
+     change at each boot, and offers **Repair** when it moved), or **Block everything** (the rule as
+     above; `usbipd attach --wsl` stops working until the rule is removed). Nothing is added before
+     the user chooses. With WSL's mirrored networking mode the VM may reach usbipd over loopback
+     instead (UNCONFIRMED; Q3).
 2. **Checked before every attach**, unelevated, through `INetFwPolicy2` (as the viewer's firewall
    check already does, `windows/src/win/firewall.rs`): the rule exists and is enabled, and Windows
    Firewall is on for the current network's profile. If not, the viewer refuses to attach and offers
    **Repair** (the same UAC step). With a third-party firewall in charge Glide can't check, so it
    refuses and says so.
-3. **Loopback only.** The viewer connects only to `127.0.0.1:3240` (or the configured port), never
+3. **Checked while anything is bound**, not just at attach. A bound device can be imported by any
+   client that reaches usbipd for as long as it stays bound, Glide running or not. So whenever the
+   viewer starts, and whenever Settings → *USB devices* is open, it reads `usbipd state`
+   (unelevated) and, if any device is bound and the rule isn't in effect (missing, disabled, the
+   firewall off for the current profile, or a third-party firewall Glide can't check), shows a
+   warning there and a notification once per launch, with **Repair** and **Stop sharing**.
+4. **Loopback only.** The viewer connects only to `127.0.0.1:3240` (or the configured port), never
    to another machine.
-4. **Elevated code stays small.** The elevated step (`Glide.exe --usb-setup`, like
+5. **Elevated code stays small.** The elevated step (`Glide.exe --usb-setup`, like
    `--repair-firewall`) runs `usbipd.exe` by the absolute path from the service's registration, not
    through `PATH`, with a fixed argument list, and changes nothing else.
 
@@ -340,15 +388,26 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
   | Security keys | Known vendor and product ids (Yubico `1050:*`, Google Titan, Feitian, SoloKeys, Nitrokey; the list lives in the viewer and is tested) whose interfaces are only HID and CCID | First, one click |
   | Smart cards | Every interface CCID (`0x0B`) | First, one click |
   | Other devices | Everything else non-isochronous | Behind *Show all devices*, with a warning per kind |
-  | Never by default | Keyboards and mice (HID boot protocol 1 and 2) and mass storage | Behind *Show all devices*, with a stronger warning, never auto-attached, never in "attach automatically" |
+  | Never by default | Keyboards and mice (HID boot protocol 1 and 2, or keyboard and pointer usages when Windows shows them) and mass storage | Behind *Show all devices*, with a stronger warning, never auto-attached, never in "attach automatically"; keyboards and pointers also need the Mac's switch |
   | Can't be shared | Isochronous classes, hubs; the device the viewer itself is using for input when Windows can tell | Greyed out |
 
-  Interface classes come from Windows (SetupAPI, unelevated) before the device is bound. A
-  YubiKey's OTP interface is a boot keyboard: the security-key rule accepts it as part of a known
-  key, and the dialog mentions it.
-- **Default policy on the Mac:** host.json `"usb": {"allow": ["hid", "smart_card"]}`; "other"
-  only when the Mac's user turns it on. Enforced on the real descriptors at enumeration
-  ([PROTOCOL.md §8.3](PROTOCOL.md#83-devices)).
+  Interface classes come from Windows (SetupAPI, unelevated) before the device is bound. These
+  groups only order the picker: they rest on ids and classes a device reports about itself.
+- **Default policy on the Mac:** host.json `"usb": {"allow": ["hid", "smart_card"]}`, where `hid`
+  means HID interfaces with no keyboard, keypad, mouse, pointer, joystick, consumer-control or
+  digitizer usages. Keyboards and pointers (`hid_input`) are a separate switch, **Keyboards and
+  pointers**, off by default; "other" only when the Mac's user turns it on. Enforced on the
+  descriptors the device returns, every time one is read
+  ([PROTOCOL.md §8.5](PROTOCOL.md#85-stream-checks-normative)). A vendor and product list would
+  protect nothing here: the viewer can fabricate any device with any ids, so the Mac decides by
+  what the descriptors say the device does.
+- **A YubiKey with OTP is refused by default.** Its OTP interface is a boot keyboard (it types
+  one-time codes), so a default Mac refuses the whole key (reason 2), and the PC's dialog says so
+  before attaching. The owner has two ways in: turn on *Keyboards and pointers* on the Mac, which
+  accepts every keyboard the viewer attaches; or turn OTP off on the key with `ykman config usb
+  --disable otp` (Yubico's YubiKey Manager; the key then shows FIDO and CCID only, as `1050:0406`),
+  which keeps the Mac's default. The second is the recommended one unless OTP codes are needed on
+  the Mac, and it changes the key everywhere, the PC included, until `--enable otp`.
 
 ### 4.4 On the Mac: what a viewer can now reach
 
@@ -356,17 +415,27 @@ Today a paired viewer has the Mac user's own powers (THREAT_MODEL.md, *Paired vi
 and click, inside what Glide's protocol lets it send. A USB device is different: its descriptors and
 data are parsed by **macOS's kernel USB stack and class drivers**, so a malicious or compromised
 viewer that attaches a crafted device reaches kernel code no Glide message reaches. A redirected
-keyboard also types outside Glide's input path, so Glide's view-only mode doesn't stop it.
+keyboard or pointer acts as hardware: it types and clicks outside Glide's input path, so Glide's
+view-only mode doesn't stop it, and macOS treats it as the user at the machine, where it limits
+synthetic input (posting events needs the Accessibility permission, and some security prompts
+ignore synthetic clicks; UNCONFIRMED in detail). Since the viewer can fabricate any device, an
+allowed vendor and product id would let it present a keyboard as a "security key"; so keyboards and
+pointers are their own category, recognized by their descriptors, behind their own switch.
 
 Controls:
 
 - Off by default on the Mac, and only for a paired viewer or a Glide Cloud grant that allows it.
   View only (`control: false`) forces it off.
-- Only allowed classes: HID and CCID by default. The Mac checks the device and configuration
-  descriptors itself, before its USB stack sees them, and detaches anything else (reason 2). Mass
-  storage, with a file system behind it, stays off unless the Mac's user turns "other devices" on.
+- Only allowed categories: HID without input usages and CCID by default. The Mac reads the device
+  descriptor, every configuration and each HID report descriptor itself before presenting the
+  device, checks every later read of them before its USB stack sees it (after a port reset, the
+  full-length read after a short one, another configuration or alternate setting), and detaches the
+  device if one is malformed, names a category it doesn't accept, or differs from an earlier read
+  (reason 2), or is a hub or another class v1 never carries (reason 8). Mass storage, with a file
+  system behind it, stays off unless the Mac's user turns "other devices" on.
 - Bounded input: §8's limits (16 KiB messages, a 256 KiB window per device, 8 devices, 1 MiB per
-  transfer, every reply matched to a request).
+  transfer, every reply matched to a request, an unlink reply ending its request whatever its
+  status).
 - Visible: a menu-bar entry and a notification per device; detaching is one click on either side.
 
 Residual: within the allowed classes, macOS's HID and CCID drivers parse what the viewer's device
@@ -376,7 +445,8 @@ should keep the switch off.
 ### 4.5 Organizations (Glide Cloud and MDM)
 
 - **Grant permission** `usb` ([PROTOCOL.md §8.6](PROTOCOL.md#86-receiver-rules-and-managed-sessions)):
-  `{"hid": false, "smart_card": false, "other": false, "devices": ["1050:*"]}`, default deny,
+  `{"hid": false, "hid_input": false, "smart_card": false, "other": false, "devices": ["1050:*"]}`,
+  default deny,
   forced off by view only, enforced by both apps on what they send and accept, like `clipboard`,
   `files` and `security_keys` ([ENTERPRISE.md §6.3](ENTERPRISE.md#63-session-grant-and-permissions)).
   When the apps implement it, ENTERPRISE.md §6.3 gets the field, and the cloud adds it to policies'
@@ -439,8 +509,9 @@ following commands with administrator privileges"). usbipd offers two ways:
 | Undo | `usbipd unbind` | `usbipd policy remove` |
 
 **Decision: Glide uses `bind`, for the device the user picked, in one UAC prompt naming Glide.**
-The prompt runs `Glide.exe --usb-setup --bind <busid>`, which binds that device and adds or repairs
-the firewall rule of [§4.2](#42-on-the-pc-usbipd-and-its-port) in the same step. Reasons:
+The prompt runs `Glide.exe --usb-setup --bind <busid>`, which adds or repairs the firewall rule of
+[§4.2](#42-on-the-pc-usbipd-and-its-port) and then, only if the rule is in place, binds that device,
+in the same step. Reasons:
 
 - It is the narrowest grant: the one device the user chose, not every key of that model anyone
   plugs into the PC.
@@ -570,12 +641,14 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 - Protocol §8 codecs in Rust and Swift, checked against `docs/usb-vectors.json` (both stream checks
   included), and fuzzed like the other messages: ~0.5 week.
 - Windows viewer (`windows/src/usb/`, sans-IO where possible, and `win::usb`): usbipd detection and
-  the install flow; `--usb-setup` (bind, firewall block rule, repair); the firewall check before
-  attach; the device list (`usbipd state` plus SetupAPI interface classes) and the picker with the
+  the install flow; `--usb-setup` (firewall block rule, then bind; repair; the WSL choice); the
+  firewall check before attach and the bound-without-rule warning; the gate's pending-request
+  limits; the 10 s attach timeout; the device list (`usbipd state` plus SetupAPI interface classes) and the picker with the
   default policy; the import over loopback; the relay with the gate; detach on unplug, user action
   and session end; the reconnect window; the menu, connection bar and toasts: ~2 weeks.
 - Mac host (`GlideCore/USBIP.swift`, `GlideCore/USBRedirect.swift`): the USB/IP client codec, the
-  reply check, the device-channel state machine and the descriptor check, all sans-IO, behind a
+  reply check, the device-channel state machine, the descriptor checks (configurations, alternate
+  settings, HID report descriptors, rereads), the `UsbCaps` re-send rules, all sans-IO, behind a
   `USBControllerBackend` protocol with a **mock controller** that plays a YubiKey's enumeration and
   a CTAPHID `INIT` against recorded traffic, run by `glide-selftest`: ~1.5 weeks.
 - `tools/mock_host.py --usb`: plays the host's side against the real viewer and a real usbipd on the
@@ -612,10 +685,28 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 |---|---|---|
 | Q1 | Does a non-root process with the entitlement get a working controller? | U2 |
 | Q2 | Does the Windows smart-card stack veto usbipd's import of a YubiKey whose CCID interface it holds (`ST_DEV_BUSY`, `CR_REMOVE_VETOED` in `ConnectedClient`)? | U1, owner's PC |
-| Q3 | Does Glide's block rule stop LAN clients while loopback still works, with usbipd's allow rule present? | U1, owner's PC and another machine |
+| Q3 | Does Glide's block rule stop LAN clients while loopback still works, with usbipd's allow rule present? Does it break `usbipd attach --wsl` under WSL 2's NAT networking, does excluding the WSL subnet fix that, and does mirrored networking go over loopback? | U1, owner's PC and another machine |
 | Q4 | Can the Microsoft Store (MSIX) build run the elevated `--usb-setup` step and winget? | U1 |
 | Q5 | Which first-attach prompts (Keyboard Setup Assistant, "Allow accessory to connect?") does macOS show for a device on a virtual controller? | U2 |
 | Q6 | Can the controller present SuperSpeed ports? | U2 (not needed for v1) |
+
+### Open follow-ups
+
+Not part of this design's checks yet; each becomes work in the phase named.
+
+- **Vectors fed in chunks.** The shared vectors give each stream whole; `--selftest` already feeds
+  them in pieces, but the Rust and Swift tests should too, so every implementation shows it holds
+  incomplete headers the same way (U1).
+- **usbipd's whole-endpoint abort.** usbipd-win can't cancel one transfer: it aborts the whole
+  endpoint once it has an unlink for every pending submit on it (`AttachedEndpoint.HandleUnlinkAsync`).
+  The Mac must tolerate the other transfers of that endpoint failing and resubmit them (U2).
+- **Unbind when the feature is turned off.** Turning off *Let the Mac use USB devices* should offer
+  to unbind every device Glide bound (one UAC prompt), so nothing stays shared on the port (U1).
+- **Fuzz the stream checks** (the gate, the reply check, the descriptor and report parsers) in U1,
+  like the other messages.
+- **Verify the karstx profile's CMS signature.** The claim that Apple granted the entitlement to an
+  individual team ([§6.1](#61-the-api-and-the-entitlement)) rests on a provisioning profile whose
+  signature wasn't checked (before Appendix A is filed).
 
 ---
 

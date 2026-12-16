@@ -47,12 +47,12 @@ build design A once it is granted.
 - **The entitlement requests** to Apple, under that account:
   `com.apple.developer.hid.virtual.device` (design A) and
   `com.apple.developer.usb.host-controller-interface` (general USB redirection, which the owner
-  chose on 2026-12-16; he enrols on 2026-12-18). The texts to submit, and how, are in
+  chose on 2026-12-16; the owner enrols on 2026-12-18). The texts to submit, and how, are in
   [USB_REDIRECTION.md](USB_REDIRECTION.md#appendix-a-feedback-assistant-request-usb-host-controller-interface)
   (Appendix A, Feedback Assistant; Appendix B, the Capability Request).
 - **The YubiKey's firmware version** (`ykman info`, or the Yubico Authenticator's About screen).
   5.8 or later lets the PC reach FIDO without admin rights ([§2.2](#windows-end-raw-ctap)).
-- **Which browser he signs in with on the Mac.** Design B covers Chrome, Edge and Brave only.
+- **Which browser the owner signs in with on the Mac.** Design B covers Chrome, Edge and Brave only.
 - **Admin consent on the PC**, only if the key is older than 5.8 and design A is wanted.
 
 ---
@@ -577,7 +577,7 @@ install, and its macOS 26 status is UNCONFIRMED. **Rejected.**
 
 1. Agent forwarding (§3.3) for SSH and git: soon.
 2. P1 (token) if the owner wants client certificates or code signing on the Mac.
-3. P3 (virtual reader) only if he needs smart-card login or `sudo` with the key, and only if Apple
+3. P3 (virtual reader) only if the owner needs smart-card login or `sudo` with the key, and only if Apple
    grants the entitlement.
 
 ---
