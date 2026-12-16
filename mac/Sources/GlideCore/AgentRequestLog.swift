@@ -318,8 +318,10 @@ public struct LineLimiter {
     private var windowStart = -TimeInterval.infinity
     private var inWindow = 0
     private var dropped = 0
+    /// What a line is, for the note ("request line", "ignored UsbAttach line").
+    private let noun: String
 
-    public init() {}
+    public init(noun: String = "request line") { self.noun = noun }
 
     /// The lines to write of `lines` at `now`, after a note for what an earlier window left out.
     public mutating func admit(_ lines: [String], now: TimeInterval) -> [String] {
@@ -344,11 +346,11 @@ public struct LineLimiter {
     public mutating func flush() -> [String] {
         guard dropped > 0 else { return [] }
         defer { dropped = 0 }
-        return [Self.suppressedLine(dropped)]
+        return [Self.suppressedLine(dropped, noun: noun)]
     }
 
-    public static func suppressedLine(_ n: Int) -> String {
-        "\(n) more request line\(n == 1 ? "" : "s") not logged (over \(perSecond) a second)"
+    public static func suppressedLine(_ n: Int, noun: String = "request line") -> String {
+        "\(n) more \(noun)\(n == 1 ? "" : "s") not logged (over \(perSecond) a second)"
     }
 }
 

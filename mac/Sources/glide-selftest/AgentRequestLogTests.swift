@@ -118,6 +118,13 @@ func agentRequestLogTests() {
     check(lim.flush() == ["5 more request lines not logged (over 20 a second)"] && lim.flush().isEmpty,
           "agent log: a channel's end reports what was left out, once")
     check(LineLimiter.suppressedLine(1) == "1 more request line not logged (over 20 a second)", "agent log: suppressed note, singular")
+    // Two channels each under their own limit still meet the session's (SSHAgentForwarding).
+    var a = LineLimiter(), b = LineLimiter(), session = LineLimiter(noun: "ignored UsbAttach line")
+    let fifteen = (0..<15).map { "r\($0)" }
+    let both = a.admit(fifteen, now: 50) + b.admit(fifteen, now: 50)
+    let kept = session.admit(both, now: 50)
+    check(both.count == 30 && kept.count == LineLimiter.perSecond && session.flush() == ["10 more ignored UsbAttach lines not logged (over 20 a second)"],
+          "line limiter: per-channel limits stacked under a session limit; the note names what was left out")
 
     // Flags, names, odd requests.
     check(T.flagsText(0) == "flags 0" && T.flagsText(2) == "flags 0x2 (rsa-sha2-256)" && T.flagsText(6) == "flags 0x6 (rsa-sha2-256, rsa-sha2-512)"

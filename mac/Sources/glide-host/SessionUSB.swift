@@ -24,6 +24,7 @@ final class SessionUSB {
     private var stopped = false
     private var flushing = false
     private var flushAgain = false
+    private var ignoredLimiter = LineLimiter(noun: "ignored UsbAttach line")
 
     /// `write`: hands a message to the session (whose managed-session filter applies too).
     init(sessionId: Int, queue: DispatchQueue, settings: USBSettings?, permissions: CloudPermissions?,
@@ -66,6 +67,7 @@ final class SessionUSB {
     func stop() {
         guard !stopped else { return }
         stopped = true
+        for l in ignoredLimiter.flush() { say(l) }
         devices = nil
         glue = nil
         controller?.stop()
@@ -156,7 +158,8 @@ final class SessionUSB {
         case let .removed(id, reason, detail, byViewer, _):
             say("device \(id) \(byViewer ? "detached by the viewer" : "removed") (reason \(reason)\(detail.isEmpty ? "" : ": \(detail)"))")
         case let .ignored(id, why):
-            say("UsbAttach \(id) ignored: \(why)")
+            // The viewer can send these as fast as it likes: at most LineLimiter.perSecond a second.
+            for l in ignoredLimiter.admit(["UsbAttach \(id) ignored: \(why)"], now: ProcessInfo.processInfo.systemUptime) { say(l) }
         case .complete:
             break
         }
