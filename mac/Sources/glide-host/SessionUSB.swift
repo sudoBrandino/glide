@@ -84,6 +84,7 @@ final class SessionUSB {
 
     private func update(first: Bool) {
         let (want, why) = wanted
+        if want { USBDriverScan.refreshIfStale() }
         if want && controller == nil && controllerFailure == nil { startController() }
         let offer = USBPolicy.offer(settings: settings, permissions: permissions, controller: controller?.core, managedOff: managedOff)
         if first && !offer.canStart {
@@ -93,6 +94,7 @@ final class SessionUSB {
             // Made only once something can be offered: before that the session sends nothing.
             guard offer.canStart, let c = controller else { return }
             let d = HostUSBDevices(negotiated: true)
+            d.driverMatch = { USBDriverScan.match(vendor: $0, product: $1) }
             devices = d
             c.core.devices = d
             glue = USBRedirectHost(devices: d, controller: c.core)
@@ -150,11 +152,35 @@ final class SessionUSB {
         } while flushAgain
     }
 
+    /// After presenting: look at what macOS bound to the device at 2, 5 and 15 s, and detach it
+    /// (reason 2) if a driver outside HID and CCID took it (USBBoundDrivers): the descriptor check
+    /// can't see drivers that match by IDs alone that USBDriverIndex missed.
+    private func watchDrivers(_ id: UInt32, vendor: UInt16, product: UInt16, delays: [Double] = [2, 5, 15], seen: Bool = false) {
+        guard let delay = delays.first else {
+            if !seen { say("device \(id): couldn't find it in the IORegistry to check its drivers") }
+            return
+        }
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.stopped, let d = self.devices, d.isPresented(id), let c = self.controller else { return }
+            let classes = c.boundClasses(vendor: vendor, product: product)
+            if let classes {
+                let bad = USBBoundDrivers.unexpected(classes)
+                if !bad.isEmpty {
+                    d.eject(id, reason: USB.notAllowed, detail: "macOS bound a driver outside HID and smart card: \(bad.prefix(4).joined(separator: ", "))")
+                    self.flush()
+                    return
+                }
+            }
+            self.watchDrivers(id, vendor: vendor, product: product, delays: Array(delays.dropFirst().map { $0 - delay }), seen: seen || classes != nil)
+        }
+    }
+
     private func logEvent(_ e: HostUSBDevices.Event) {
         switch e {
         case let .present(id, info):
             let a = info.attach
             say("device \(id) “\(a.name)” (\(String(format: "%04x:%04x", a.vendor, a.product)), \(info.categories.names.joined(separator: "+"))) presented")
+            watchDrivers(id, vendor: a.vendor, product: a.product)
         case let .removed(id, reason, detail, byViewer, _):
             say("device \(id) \(byViewer ? "detached by the viewer" : "removed") (reason \(reason)\(detail.isEmpty ? "" : ": \(detail)"))")
         case let .ignored(id, why):

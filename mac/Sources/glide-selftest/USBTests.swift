@@ -34,6 +34,7 @@ func usbTests(vectorsDir: URL) throws {
     usbControllerTests(rec)
     usbDescriptorCostTests()
     logTextTests()
+    usbDriverIndexTests()
     try usbSettingsTests()
 }
 
@@ -553,6 +554,17 @@ private func usbEndToEndTests(_ rec: USBRecording) {
         h.run()
         check(c.removed[1] == USB.detached && h.host.attached.isEmpty && h.detaches.isEmpty, "usb e2e: the viewer's UsbDetach removes it from the port, nothing sent back")
     }
+    // A driver outside HID and CCID bound to it: this side ejects it, the port is unplugged and
+    // the viewer told (reason 2).
+    do {
+        let h = USBHarness(rec.fidoCCID)
+        h.attach()
+        h.host.eject(1, reason: USB.notAllowed, detail: "macOS bound a driver outside HID and smart card: SomeDriver")
+        h.run()
+        check(h.controller.removed[1] == USB.notAllowed && h.host.attached.isEmpty
+              && h.detaches.map { "\($0.device) \($0.reason)" } == ["1 \(USB.notAllowed)"],
+              "usb e2e: an ejected device leaves the port and the viewer gets UsbDetach (reason 2)")
+    }
 
     // A YubiKey with OTP: its boot keyboard is refused by default, accepted with keyboards and pointers.
     var h = USBHarness(rec.withOTP)
@@ -737,6 +749,17 @@ private func usbHostRuleTests(_ rec: USBRecording) {
     h.host.receive(.detach(device: 99, reason: 0, detail: ""))
     h.run()
     check(h.detaches.count == 2 && h.host.attached == [1], "usb: UsbCaps from the viewer and stale messages are ignored")
+
+    // A macOS driver that matches by vendor and product whatever the class (USBDriverIndex).
+    let drv = HostUSBDevices(negotiated: true)
+    drv.setOffer(USBOffer(speeds: USB.speedsV1, maxDevices: 8, categories: .defaultAllowed))
+    drv.driverMatch = { v, p in v == yk.attach.vendor && p == yk.attach.product ? "com.example.driver: Fixture" : nil }
+    drv.receive(.attach(yk.attach))
+    var drvCtl: [USBMessage] = []
+    while let m = drv.pollControl() { drvCtl.append(m) }
+    check(drvCtl.contains { if case let .detach(1, r, why) = $0 { return r == USB.notAllowed && why.contains("com.example.driver: Fixture") } else { return false } }
+          && drv.attached.isEmpty,
+          "usb: a device whose IDs a macOS driver matches whatever its class is refused at UsbAttach (reason 2)")
 
     // Too many devices (5), and refusals bounded.
     let many = HostUSBDevices(negotiated: true)
@@ -996,4 +1019,78 @@ private func logTextTests() {
           "log: a line is cut at \(LogText.maxLine) characters with an ellipsis; one of exactly that length is kept whole")
     check(LogText.oneLine("usb: device 1050:0407 \"Security Key\" attached") == "usb: device 1050:0407 \"Security Key\" attached",
           "log: ordinary text is unchanged")
+}
+
+/// USBDriverIndex: which personalities count, product matching, the folder walk, and this Mac's
+/// own drivers.
+private func usbDriverIndexTests() {
+    func per(_ p: [String: Any]) -> [String: Any] { p.merging(["IOProviderClass": "IOUSBHostInterface", "IOClass": "SomeDriver"]) { a, _ in a } }
+    var i = USBDriverIndex()
+    i.add(personalities: [
+        "vendor only": per(["idVendor": 0x1111]),
+        "one product": per(["idVendor": 0x2222, "idProduct": 0x0001]),
+        "product array": per(["idVendor": 0x3333, "idProductArray": [0x0010, 0x0020]]),
+        "masked": per(["idVendor": 0x4444, "idProduct": 0x0100, "idProductMask": 0xFF00]),
+        "string ids": per(["idVendor": "0x5555", "idProduct": "17"]),
+        "vendor array": per(["idVendorArray": [0x6666, 0x7777], "idProduct": 2]),
+        "subclass only (no class key)": per(["idVendor": 0x8888, "bInterfaceSubClass": 1]),
+        "on the device": ["IOProviderClass": "IOUSBHostDevice", "IOClass": "X", "idVendor": 0x9999],
+        "legacy": ["IOProviderClass": "IOUSBDevice", "IOClass": "X", "idVendor": 0xAAAA],
+        // Not counted:
+        "with an interface class": per(["idVendor": 0xB001, "bInterfaceClass": 3]),
+        "with a device class": per(["idVendor": 0xB002, "bDeviceClass": 0xFF]),
+        "merge properties only": ["IOProviderClass": "IOUSBHostDevice", "IOClass": "AppleUSBHostMergeProperties", "idVendor": 0xB003],
+        "not USB": ["IOProviderClass": "IOPCIDevice", "IOClass": "X", "idVendor": 0xB004],
+        "no vendor": per(["bInterfaceClass": 0x0B]),
+        "not a dictionary": "x",
+    ], bundle: "com.example.fixture")
+    let cases: [(UInt16, UInt16, Bool)] = [
+        (0x1111, 0xABCD, true), (0x2222, 0x0001, true), (0x2222, 0x0002, false), (0x3333, 0x0020, true), (0x3333, 0x0030, false),
+        (0x4444, 0x01FF, true), (0x4444, 0x0200, false), (0x5555, 17, true), (0x6666, 2, true), (0x7777, 2, true), (0x7777, 3, false),
+        (0x8888, 5, true), (0x9999, 1, true), (0xAAAA, 1, true),
+        (0xB001, 1, false), (0xB002, 1, false), (0xB003, 1, false), (0xB004, 1, false), (0x1050, 0x0407, false),
+    ]
+    let wrong = cases.filter { (i.match(vendor: $0.0, product: $0.1) != nil) != $0.2 }
+    check(wrong.isEmpty && i.count == 10 && i.match(vendor: 0x2222, product: 1)?.name == "com.example.fixture: one product",
+          "usb drivers: vendor-only, product, array, mask and string IDs match; a class key, merge-only, non-USB and vendorless personalities don't (wrong: \(wrong.map { String(format: "%04x:%04x", $0.0, $0.1) }))")
+
+    // The folder walk: a kext, its plug-in, a dext, a system extension one folder down.
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("glide-drivers-\(getpid())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    func bundle(_ path: String, flat: Bool, id: String, vendor: Int) {
+        let dir = root.appendingPathComponent(path).appendingPathComponent(flat ? "" : "Contents")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let plist: [String: Any] = ["CFBundleIdentifier": id, "IOKitPersonalities": ["P": per(["idVendor": vendor])]]
+        try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: dir.appendingPathComponent("Info.plist"))
+    }
+    bundle("Extensions/A.kext", flat: false, id: "a", vendor: 0xC001)
+    bundle("Extensions/A.kext/Contents/PlugIns/B.kext", flat: false, id: "b", vendor: 0xC002)
+    bundle("DriverExtensions/C.dext", flat: true, id: "c", vendor: 0xC003)
+    bundle("SystemExtensions/0000-UUID/D.dext", flat: true, id: "d", vendor: 0xC004)
+    bundle("Extensions/NotABundle", flat: false, id: "e", vendor: 0xC005)
+    let walked = USBDriverIndex.scan(roots: ["Extensions", "DriverExtensions", "SystemExtensions", "Missing"].map { root.appendingPathComponent($0).path })
+    check(walked.count == 4 && (0xC001...0xC004).allSatisfy { walked.match(vendor: UInt16($0), product: 1) != nil }
+          && walked.match(vendor: 0xC005, product: 1) == nil,
+          "usb drivers: kexts, their plug-ins, dexts and system extensions are read; other folders and missing roots aren't")
+
+    // What bound to a presented device.
+    let fido = ["IOUSBHostInterface", "AppleUserUSBHostHIDDevice", "IOHIDInterface", "AppleUserHIDEventDriver", "IOHIDLibUserClient",
+                "IOUSBHostInterface", "IOUSBHostInterfaceUserClient", "AppleUSBHostCompositeDevice", "IOUSBHostDeviceUserClient"]
+    check(USBBoundDrivers.unexpected(fido).isEmpty && USBBoundDrivers.unexpected(fido + ["AppleUSBCDCACMData", "IOSerialBSDClient", "AppleUSBCDCACMData"])
+            == ["AppleUSBCDCACMData", "IOSerialBSDClient"],
+          "usb drivers: HID, USB host and user-client classes are expected; a serial driver isn't (each named once)")
+
+    // This Mac's own drivers (when there are any to read): Apple's match by vendor; a YubiKey's
+    // IDs match nothing.
+    let t0 = Date()
+    let here = USBDriverIndex.scan(roots: ["/System/Library/Extensions", "/Library/Extensions", "/System/Library/DriverExtensions",
+                                           "/Library/DriverExtensions", "/Library/SystemExtensions"])
+    let ms = Date().timeIntervalSince(t0) * 1000
+    if here.count == 0 {
+        print("  skip usb drivers: no driver personalities readable here")
+    } else {
+        check(here.byVendor[0x05AC]?.isEmpty == false && here.match(vendor: 0x1050, product: 0x0407) == nil
+              && here.match(vendor: 0x1050, product: 0x0406) == nil,
+              String(format: "usb drivers: this Mac: %d personalities match by vendor and product (read in %.0f ms); none for a YubiKey", here.count, ms))
+    }
 }

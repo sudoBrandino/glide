@@ -860,6 +860,11 @@ public final class HostUSBDevices {
 
     public init(negotiated: Bool) { self.negotiated = negotiated }
 
+    /// A macOS driver that matches a device by vendor and product whatever its class
+    /// (USBDriverIndex), by name; such a device is refused at UsbAttach (reason 2). nil: no check
+    /// (tests; glide-host always sets it).
+    public var driverMatch: ((_ vendor: UInt16, _ product: UInt16) -> String?)?
+
     public var attached: [UInt32] { order }
     public func isPresented(_ device: UInt32) -> Bool { devices[device]?.presented ?? false }
     public func categories(_ device: UInt32) -> USBCategories? { devices[device]?.categories }
@@ -916,6 +921,12 @@ public final class HostUSBDevices {
         control.append((.detach(device: device, reason: reason, detail: detail), false))
     }
 
+    /// This side takes a presented (or probing) device away: UsbDetach with `reason`, and a
+    /// `.removed` event, so the controller unplugs it (a driver outside HID and CCID bound to it).
+    public func eject(_ device: UInt32, reason: UInt8, detail: String) {
+        remove(device, reason, detail, byViewer: false)
+    }
+
     private func onAttach(_ a: USBAttach) {
         guard a.device != 0, a.device > lastId else {
             events.append(.ignored(device: a.device, why: a.device == 0 ? "id 0" : "id not greater than \(lastId)"))
@@ -931,6 +942,9 @@ public final class HostUSBDevices {
         if devices.count >= Int(offer.maxDevices) { return refuse(USB.tooMany, "too many devices") }
         if a.speed >= 32 || offer.speeds >> UInt32(a.speed) & 1 == 0 { return refuse(USB.unsupported, "speed \(a.speed) not offered") }
         if a.deviceClass == 0x09 { return refuse(USB.unsupported, "hub") }
+        if let m = driverMatch?(a.vendor, a.product) {
+            return refuse(USB.notAllowed, "a macOS driver matches \(String(format: "%04x:%04x", a.vendor, a.product)) by vendor and product, whatever its class (\(m))")
+        }
         let d = Device(a)
         devices[a.device] = d
         order.append(a.device)

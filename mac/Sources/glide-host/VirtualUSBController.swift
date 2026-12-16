@@ -424,6 +424,67 @@ final class VirtualUSBController: USBCIDriver {
 
     /// The controller died (on the session queue): the session withdraws the offer.
     var onFailure: ((String) -> Void)?
+
+    // MARK: what bound to a presented device (USBBoundDrivers)
+
+    /// The IORegistry classes under the IOUSBHostDevice with these IDs on this controller (its
+    /// interfaces, their drivers, user clients); nil if no such device is found (not enumerated
+    /// yet, or gone). This controller's devices are the ones below a registry entry that carries
+    /// its `uuid`. Unconfirmed on a VM with the entitlement: if the kernel names the UUID
+    /// differently, nothing is found and nothing is detached (the log says so).
+    func boundClasses(vendor: UInt16, product: UInt16) -> [String]? {
+        guard let uuid = iface?.uuid.uuidString else { return nil }
+        var it: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(it) }
+        while case let dev = IOIteratorNext(it), dev != 0 {
+            defer { IOObjectRelease(dev) }
+            guard Self.number(dev, "idVendor") == Int(vendor), Self.number(dev, "idProduct") == Int(product),
+                  Self.underController(dev, uuid: uuid) else { continue }
+            var names: [String] = []
+            Self.collect(dev, into: &names, depth: 0)
+            return names
+        }
+        return nil
+    }
+
+    private static func number(_ e: io_registry_entry_t, _ key: String) -> Int? {
+        (IORegistryEntryCreateCFProperty(e, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber)?.intValue
+    }
+
+    /// An ancestor (in the service plane, up to 8 levels) has a string property equal to `uuid`.
+    private static func underController(_ e: io_registry_entry_t, uuid: String) -> Bool {
+        var cur = e
+        IOObjectRetain(cur)
+        defer { IOObjectRelease(cur) }
+        for _ in 0..<8 {
+            var parent: io_registry_entry_t = 0
+            guard IORegistryEntryGetParentEntry(cur, kIOServicePlane, &parent) == KERN_SUCCESS else { return false }
+            IOObjectRelease(cur)
+            cur = parent
+            var props: Unmanaged<CFMutableDictionary>?
+            if IORegistryEntryCreateCFProperties(cur, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+               let d = props?.takeRetainedValue() as? [String: Any],
+               d.values.contains(where: { ($0 as? String)?.caseInsensitiveCompare(uuid) == .orderedSame }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The class names of `e`'s descendants in the service plane (depth-first, 6 levels at most).
+    private static func collect(_ e: io_registry_entry_t, into names: inout [String], depth: Int) {
+        guard depth < 6 else { return }
+        var it: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(e, kIOServicePlane, &it) == KERN_SUCCESS else { return }
+        defer { IOObjectRelease(it) }
+        while case let child = IOIteratorNext(it), child != 0 {
+            defer { IOObjectRelease(child) }
+            var buf = [CChar](repeating: 0, count: 128)
+            if IOObjectGetClass(child, &buf) == KERN_SUCCESS { names.append(String(cString: buf)) }
+            collect(child, into: &names, depth: depth + 1)
+        }
+    }
 }
 
 enum USBControllerError: Error, CustomStringConvertible {
