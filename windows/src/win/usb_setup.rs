@@ -122,16 +122,91 @@ fn security(path: &Path) -> Result<(String, Option<Vec<logic::Ace>>), String> {
     Ok((owner_s, aces))
 }
 
-/// usbipd.exe, its folder and the folder above that may be changed only by administrators (else
-/// anyone who can change them could get their program run by the elevated step).
-pub fn check_safe(exe: &Path) -> Result<(), String> {
-    for p in [Some(exe), exe.parent(), exe.parent().and_then(Path::parent)].into_iter().flatten() {
+/// At most this many files and folders in usbipd's folder are checked (an install has about a
+/// hundred); more is refused.
+const CHECK_MAX: usize = 4000;
+
+/// usbipd.exe, everything in its folder (the DLLs it loads, its runtime files) and the folder
+/// itself may be changed only by administrators, and no folder above it up to the volume's root
+/// may be moved or replaced by anyone else (else they could get their program run by the
+/// elevated step). Returns usbipd.exe opened without write or delete sharing: while the handle is
+/// held, nobody can change or replace the file that was checked.
+pub fn check_safe(exe: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let locked = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(exe).map_err(|e| format!("can't open {}: {e}", exe.display()))?;
+    let dir = exe.parent().ok_or("usbipd.exe has no folder")?;
+    let check = |p: &Path, rights: u32| -> Result<(), String> {
         let (owner, dacl) = security(p)?;
-        if let Some(why) = logic::untrusted_writer(&owner, dacl.as_deref()) {
-            return Err(format!("{}: {why}", p.display()));
+        match logic::untrusted_writer(&owner, dacl.as_deref(), rights) {
+            Some(why) => Err(format!("{}: {why}", p.display())),
+            None => Ok(()),
+        }
+    };
+    check(exe, logic::WRITE_RIGHTS)?;
+    check(dir, logic::WRITE_RIGHTS)?;
+    let mut todo = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).map_err(|e| format!("can't list {}: {e}", d.display()))? {
+            let e = e.map_err(|e| format!("can't list {}: {e}", d.display()))?;
+            seen += 1;
+            if seen > CHECK_MAX {
+                return Err(format!("{} holds too many files to check", dir.display()));
+            }
+            let p = e.path();
+            check(&p, logic::WRITE_RIGHTS)?;
+            // A link inside the folder isn't followed (its target could be anywhere).
+            let t = e.file_type().map_err(|e| e.to_string())?;
+            if t.is_symlink() {
+                return Err(format!("{}: a link", p.display()));
+            }
+            if t.is_dir() {
+                todo.push(p);
+            }
         }
     }
-    Ok(())
+    let mut up = dir.parent();
+    while let Some(p) = up {
+        check(p, logic::ANCESTOR_RIGHTS)?;
+        up = p.parent();
+    }
+    Ok(locked)
+}
+
+/// The program the usbipd service runs (its configuration, unelevated).
+pub fn service_exe() -> Result<PathBuf, String> {
+    use windows::Win32::System::Services::*;
+    let name: Vec<u16> = usbipd::SERVICE.encode_utf16().chain([0]).collect();
+    // SAFETY: handles are closed below; the buffer is sized by the first call and 8-aligned.
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), 0x0001 /* SC_MANAGER_CONNECT */).map_err(|e| format!("can't read services ({e})"))?;
+        let svc = OpenServiceW(scm, PCWSTR(name.as_ptr()), 0x0001 /* SERVICE_QUERY_CONFIG */);
+        let r = svc.as_ref().map_err(|e| format!("the USB sharing service isn't installed ({e})")).and_then(|&h| {
+            let mut need = 0u32;
+            let _ = QueryServiceConfigW(h, None, 0, &mut need);
+            let mut buf = vec![0u64; (need as usize).div_ceil(8).max(8)];
+            QueryServiceConfigW(h, Some(buf.as_mut_ptr().cast()), (buf.len() * 8) as u32, &mut need).map_err(|e| format!("can't read the USB sharing service ({e})"))?;
+            let cfg = &*buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+            let image = cfg.lpBinaryPathName.to_string().unwrap_or_default();
+            usbipd::service_binary(&expand(&image)).map(PathBuf::from).ok_or_else(|| format!("the USB sharing service runs {image}"))
+        });
+        if let Ok(h) = svc {
+            let _ = CloseServiceHandle(h);
+        }
+        let _ = CloseServiceHandle(scm);
+        r
+    }
+}
+
+/// The usbipd service runs `exe` (the program Glide's rule names and the setup step runs).
+fn same_as_service(exe: &Path) -> Result<(), String> {
+    let svc = service_exe()?;
+    if crate::setup::same_path(&svc, exe) {
+        Ok(())
+    } else {
+        Err(format!("the USB sharing service runs {}, not {}", svc.display(), exe.display()))
+    }
 }
 
 /// `winget.exe` (App Installer), if this user has it.
@@ -140,9 +215,35 @@ pub fn winget_exe() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+/// The Windows folder (`GetSystemWindowsDirectoryW`, not `%SystemRoot%`).
+fn windows_dir() -> PathBuf {
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut buf = [0u16; 260];
+    // SAFETY: the buffer's length is passed.
+    let n = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return PathBuf::from(r"C:\Windows");
+    }
+    PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+}
+
 /// Runs usbipd.exe (by its absolute path, no window) with `args`. Ok(stdout) when it exits 0.
+///
+/// With a fixed environment, not the caller's: usbipd is a .NET program, and variables such as
+/// `DOTNET_STARTUP_HOOKS` or `CORECLR_PROFILER*` would load code into it (as administrator, in
+/// the setup step). It starts in its own folder.
 pub fn run_usbipd(exe: &Path, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).output().map_err(|e| format!("can't run usbipd: {e}"))?;
+    let win = windows_dir();
+    let sys = win.join("System32");
+    let temp = win.join("Temp");
+    let drive = win.to_string_lossy().get(..2).unwrap_or("C:").to_string();
+    let path = format!("{};{};{}", sys.display(), win.display(), sys.join("Wbem").display());
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args).env_clear().env("SystemRoot", &win).env("windir", &win).env("SystemDrive", drive).env("TEMP", &temp).env("TMP", &temp).env("PATH", path);
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    let out = cmd.creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).output().map_err(|e| format!("can't run usbipd: {e}"))?;
     match out.status.code() {
         Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
         Some(usbipd::EXIT_ACCESS_DENIED) => Err("usbipd needs administrator rights for that".into()),
@@ -207,34 +308,61 @@ fn policy() -> Result<INetFwPolicy2, String> {
     unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }.map_err(|e| format!("Windows Firewall: {e}"))
 }
 
+/// The rule's properties. Any that Windows fails to report makes the rule unreadable (it
+/// doesn't count: `RuleView::readable`).
 fn read_rule(r: &INetFwRule) -> RuleView {
+    use std::cell::Cell;
+    let ok = Cell::new(true);
+    macro_rules! got {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    ok.set(false);
+                    None
+                }
+            }
+        };
+    }
     // SAFETY: plain property reads on a live rule.
     unsafe {
-        let s = |v: windows::core::Result<BSTR>| v.map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
-        let interfaces = r.Interfaces().is_ok_and(|mut v| {
+        let s = |v: windows::core::Result<BSTR>| got!(v).map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
+        let interfaces = got!(r.Interfaces()).is_none_or(|mut v| {
             let vt = v.Anonymous.Anonymous.vt;
             let _ = VariantClear(&mut v);
             vt != VT_EMPTY && vt != VT_NULL
         });
-        RuleView {
-            enabled: r.Enabled().is_ok_and(|b| b.as_bool()),
-            inbound: r.Direction().is_ok_and(|d| d == NET_FW_RULE_DIR_IN),
-            allow: r.Action().is_ok_and(|a| a == NET_FW_ACTION_ALLOW),
+        let view = RuleView {
+            enabled: got!(r.Enabled()).is_some_and(|b| b.as_bool()),
+            inbound: got!(r.Direction()).is_some_and(|d| d == NET_FW_RULE_DIR_IN),
+            allow: got!(r.Action()).is_none_or(|a| a == NET_FW_ACTION_ALLOW),
             app: expand(&s(r.ApplicationName())),
             service: s(r.ServiceName()),
-            protocol: r.Protocol().unwrap_or(-1),
+            protocol: got!(r.Protocol()).unwrap_or(-1),
             local_ports: s(r.LocalPorts()),
             local_addresses: s(r.LocalAddresses()),
             interface_types: s(r.InterfaceTypes()),
             interfaces,
-            profiles: r.Profiles().map(|p| p as u32).unwrap_or(0),
+            profiles: got!(r.Profiles()).map(|p| p as u32).unwrap_or(0),
             remote_addresses: s(r.RemoteAddresses()),
-        }
+            readable: true,
+        };
+        RuleView { readable: ok.get(), ..view }
     }
 }
 
 /// Every rule named `fwrule::RULE_NAME`, with its COM object.
 fn glide_rules(policy: &INetFwPolicy2) -> Result<Vec<(RuleView, INetFwRule)>, String> {
+    rules_named(policy, |n| n == fwrule::RULE_NAME)
+}
+
+/// A temporary name `add_rule` gives a rule it adds or removes.
+fn temp_name(n: &str) -> bool {
+    n.starts_with(&format!("{} (new ", fwrule::RULE_NAME)) || n.starts_with("Glide removal ")
+}
+
+/// Every rule whose name `want` accepts, with its COM object.
+fn rules_named(policy: &INetFwPolicy2, want: impl Fn(&str) -> bool) -> Result<Vec<(RuleView, INetFwRule)>, String> {
     let mut out = Vec::new();
     // SAFETY: enumerating the live rule collection; each VARIANT is cleared after use.
     unsafe {
@@ -250,7 +378,7 @@ fn glide_rules(policy: &INetFwPolicy2) -> Result<Vec<(RuleView, INetFwRule)>, St
             let rule = if inner.vt == VT_DISPATCH { inner.Anonymous.pdispVal.as_ref().and_then(|d| d.cast::<INetFwRule>().ok()) } else { None };
             let _ = VariantClear(&mut v[0]);
             if let Some(r) = rule {
-                if r.Name().is_ok_and(|n| String::from_utf16_lossy(&n) == fwrule::RULE_NAME) {
+                if r.Name().is_ok_and(|n| want(&String::from_utf16_lossy(&n))) {
                     out.push((read_rule(&r), r));
                 }
             }
@@ -273,16 +401,23 @@ fn firewall(policy: &INetFwPolicy2) -> Firewall {
         // NET_FW_MODIFY_STATE_INBOUND_BLOCKED ("block all incoming connections") blocks usbipd
         // too, so only the Group Policy override voids the rule.
         let gp_override = policy.LocalPolicyModifyState().map_or(true, |m| m == NET_FW_MODIFY_STATE_GP_OVERRIDE);
-        Firewall { on, gp_override }
+        // Another firewall registered with Windows Security may be the one in charge. If the list
+        // can't be read, assume one is.
+        let third_party = CoCreateInstance::<_, INetFwProducts>(&NetFwProducts, None, CLSCTX_INPROC_SERVER).and_then(|p| p.Count()).map_or(true, |n| n > 0);
+        Firewall { on, gp_override, third_party }
     }
 }
 
-/// Whether Glide's rule keeps usbipd at `exe` local now (`fwrule::check`).
-pub fn rule_status(exe: &Path) -> Result<RuleStatus, String> {
+/// Whether Glide's rule keeps usbipd at `exe` local now (`fwrule::check`). `keep_wsl`: the user's
+/// answer to "Keep WSL working?". The rule names `exe`, so the service must run `exe` too.
+pub fn rule_status(exe: &Path, keep_wsl: bool) -> Result<RuleStatus, String> {
+    if let Err(e) = same_as_service(exe) {
+        return Ok(RuleStatus::Wrong(e));
+    }
     let _com = Com::init();
     let policy = policy()?;
     let rules: Vec<RuleView> = glide_rules(&policy)?.into_iter().map(|(v, _)| v).collect();
-    Ok(fwrule::check(&rules, &exe.to_string_lossy(), firewall(&policy), wsl_subnet()))
+    Ok(fwrule::check(&rules, &exe.to_string_lossy(), firewall(&policy), wsl_subnet(), keep_wsl))
 }
 
 /// Replaces Glide's rule(s) with one for `exe`, then reads it back. Elevated only. The new rule is
@@ -307,6 +442,13 @@ fn add_rule(exe: &Path, choice: WslChoice) -> Result<(), String> {
     // SAFETY: COM calls on live objects.
     unsafe {
         let list = policy.Rules().map_err(|e| format!("Windows Firewall rules: {e}"))?;
+        // A run that stopped half-way may have left rules under a temporary name: remove them.
+        for (n, (_, o)) in rules_named(&policy, temp_name)?.into_iter().enumerate() {
+            let unique = BSTR::from(format!("Glide removal sweep {}-{n}", std::process::id()));
+            if let Err(e) = o.SetName(&unique).and_then(|_| list.Remove(&unique)) {
+                crate::viewer_log!("usb setup: can't remove a leftover rule: {e}");
+            }
+        }
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
         let temp = BSTR::from(format!("{} (new {}-{stamp})", fwrule::RULE_NAME, std::process::id()));
         let old = glide_rules(&policy)?;
@@ -324,19 +466,31 @@ fn add_rule(exe: &Path, choice: WslChoice) -> Result<(), String> {
             r.SetEnabled(VARIANT_TRUE)?;
             list.Add(&r)
         };
-        set().map_err(|e| format!("can't add the rule: {e}"))?;
+        // On a failure from here on, the rule added under the temporary name goes again (the
+        // old ones, if still there, keep protecting usbipd).
+        let drop_temp = || {
+            let _ = list.Remove(&temp);
+        };
+        if let Err(e) = set() {
+            drop_temp();
+            return Err(format!("can't add the rule: {e}"));
+        }
         // Renamed first so that Remove, which goes by name, takes exactly that rule.
         for (n, (_, o)) in old.into_iter().enumerate() {
             let unique = BSTR::from(format!("Glide removal {}-{stamp}-{n}", std::process::id()));
-            o.SetName(&unique).and_then(|_| list.Remove(&unique)).map_err(|e| format!("can't replace the old rule: {e}"))?;
+            if let Err(e) = o.SetName(&unique).and_then(|_| list.Remove(&unique)) {
+                drop_temp();
+                return Err(format!("can't replace the old rule: {e}"));
+            }
         }
-        r.SetName(&BSTR::from(fwrule::RULE_NAME)).map_err(|e| format!("can't name the rule: {e}"))?;
+        if let Err(e) = r.SetName(&BSTR::from(fwrule::RULE_NAME)) {
+            drop_temp();
+            return Err(format!("can't name the rule: {e}"));
+        }
     }
     let rules: Vec<RuleView> = glide_rules(&policy)?.into_iter().map(|(v, _)| v).collect();
-    match fwrule::check(&rules, &want.app, firewall(&policy), wsl) {
+    match fwrule::check(&rules, &want.app, firewall(&policy), wsl, choice == WslChoice::KeepWsl) {
         RuleStatus::Effective => Ok(()),
-        // The rule was made for no WSL; Repair once it runs.
-        RuleStatus::WslMoved if choice == WslChoice::KeepWsl && wsl.is_none() => Ok(()),
         s => Err(s.describe()),
     }
 }
@@ -447,15 +601,33 @@ pub fn setup_main(argv: &[String]) -> i32 {
         crate::viewer_log!("usb setup: usbipd-win isn't installed");
         return logic::EXIT_NO_USBIPD;
     };
-    if let Err(e) = check_safe(&exe) {
-        crate::viewer_log!("usb setup: won't run usbipd as administrator: {e}");
-        return logic::EXIT_UNSAFE;
+    if let Err(e) = same_as_service(&exe) {
+        crate::viewer_log!("usb setup: {e}");
+        return logic::EXIT_OTHER_SERVICE;
     }
+    // Held until the step ends: usbipd.exe can't be changed after it was checked.
+    let _locked = match check_safe(&exe) {
+        Ok(f) => f,
+        Err(e) => {
+            crate::viewer_log!("usb setup: won't run usbipd as administrator: {e}");
+            return logic::EXIT_UNSAFE;
+        }
+    };
     crate::viewer_log!("usb setup: {} (usbipd at {})", args.command_line(), exe.display());
     let code = logic::run(
         &args,
+        wsl_subnet().is_some(),
         |step| match step {
             Step::Rule(choice) => add_rule(&exe, *choice),
+            Step::Check(b) => {
+                let st = state(&exe)?;
+                let now = st.by_busid(b.busid()).filter(|d| d.present()).and_then(|d| d.vid_pid());
+                match now {
+                    Some(id) if id == (b.vid, b.pid) => Ok(()),
+                    Some((v, p)) => Err(format!("{v:04x}:{p:04x} is at {} now", b.busid())),
+                    None => Err(format!("nothing is plugged in at {}", b.busid())),
+                }
+            }
             s => {
                 let a = logic::usbipd_args(s).unwrap_or_default();
                 run_usbipd(&exe, &a.iter().map(String::as_str).collect::<Vec<_>>()).map(|_| ())
@@ -468,16 +640,17 @@ pub fn setup_main(argv: &[String]) -> i32 {
 }
 
 /// Runs `--usb-setup` with `args` elevated (one UAC prompt owned by `owner`) and waits for it, at
-/// most a minute (`Elevated::wait`; past that it reports that the step didn't finish). Ok(())
-/// when it succeeded, else what to tell the user. The Store package says why at once, with no
-/// prompt.
-pub fn elevate(owner: HWND, args: &SetupArgs) -> Result<(), String> {
+/// most a minute (`Elevated::wait`; past that it reports that the step didn't finish). Ok when it
+/// succeeded, with something to tell the user when it did with a caveat (WSL not running), else
+/// what to tell the user. The Store package says why at once, with no prompt.
+pub fn elevate(owner: HWND, args: &SetupArgs) -> Result<Option<String>, String> {
     if super::packaged::is_packaged() {
         return Err(logic::exit_text(Some(logic::EXIT_PACKAGED)).to_string());
     }
     let p = super::firewall::elevate(owner, &args.command_line()).map_err(|e| e.replace("firewall step", "USB setup step"))?;
     match p.wait() {
-        Some(logic::EXIT_OK) => Ok(()),
+        Some(logic::EXIT_OK) => Ok(None),
+        Some(logic::EXIT_WSL_NOT_RUNNING) => Ok(Some(logic::exit_text(Some(logic::EXIT_WSL_NOT_RUNNING)).to_string())),
         code => Err(logic::exit_text(code).to_string()),
     }
 }

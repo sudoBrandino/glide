@@ -1500,7 +1500,9 @@ pending, detaches the device with reason **7**.
      submit counted on the same endpoint (the submit's `ep`, with 0x80 for IN), pending or
      cancelled, has had an unlink, aborts the endpoint if it wins (its reply is `-ECONNRESET`).
      Its reply releases every submit counted there at the time the unlink went through: the
-     cancelled ones at once, the pending ones as their own replies arrive.
+     cancelled ones at once, the pending ones as their own replies arrive. Not on endpoint 0:
+     usbipd keys its IN and OUT halves apart, and whether aborting one frees the control pipe's
+     transfers isn't known, so cancelled control transfers wait for the next rule.
    - **A later transfer on the endpoint completes.** A `RET_SUBMIT` for a submit on the same
      endpoint that went through after the cancelled one releases it: an endpoint's transfers
      complete in order.

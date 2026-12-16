@@ -313,6 +313,9 @@ pub struct UsbMenu {
     pub needs_repair: bool,
     /// The device list hasn't been read yet.
     pub loading: bool,
+    /// The Microsoft Store package: it can't run the elevated setup step, so it offers neither
+    /// Install nor Repair, and says so.
+    pub packaged: bool,
     /// `Cmd::UsbDevice(i)` is `devices[i]`.
     pub devices: Vec<UsbMenuDevice>,
 }
@@ -333,10 +336,14 @@ fn usb_items(u: &UsbMenu, live: bool) -> Vec<Item> {
     if let Some(why) = &u.unavailable {
         v.push(Item::Info(why.clone()));
     }
-    if u.needs_usbipd {
+    if u.needs_usbipd && u.packaged {
+        v.push(Item::Info("usbipd-win isn't installed (the Microsoft Store version can't set up USB sharing)".into()));
+    } else if u.needs_usbipd {
         v.push(cmd(Cmd::UsbInstall, "&Install usbipd-win (USB sharing)…", false, true));
     }
-    if u.needs_repair {
+    if u.needs_repair && u.packaged {
+        v.push(Item::Info("Glide's firewall rule for usbipd isn't in effect (the Microsoft Store version can't repair it)".into()));
+    } else if u.needs_repair {
         v.push(cmd(Cmd::UsbRepair, "&Repair USB sharing (firewall)…", false, true));
     }
     let usable = live && u.unavailable.is_none() && !u.needs_usbipd;
@@ -671,6 +678,12 @@ mod tests {
         let m = build(&s);
         assert_eq!(state(&m, Cmd::UsbInstall), (false, true));
         assert!(to_text(&m).contains("Looking for USB devices…"));
+        // The Store package can't install or repair: it says so instead.
+        let u = s.usb.as_mut().unwrap();
+        u.packaged = true;
+        u.needs_repair = true;
+        let t = to_text(&build(&s));
+        assert!(!t.contains("Install usbipd") && !t.contains("Repair USB") && t.contains("Microsoft Store version can't"), "{t}");
     }
 
     #[test]

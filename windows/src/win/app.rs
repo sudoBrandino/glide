@@ -4642,7 +4642,8 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
     files::disconnected();
     seckey::disconnected();
     drop(sk_link);
-    usb::disconnected();
+    // Disconnect, Reconnect, Forget and quit are the user's: the devices don't come back.
+    usb::disconnected(shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) || shared.reconnect.load(Ordering::Relaxed));
     drop(usb_link);
     if let Some(a) = &shared.audio {
         a.on_disconnected();
@@ -4882,6 +4883,9 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     }
     menu::init_dark_mode();
     menu::refresh_system_menu(hwnd, &menu_model::system_items(&menu_state(false)));
+    // Devices Glide shared with usbipd-win and Glide's rule not in effect: say so now, not only
+    // when a session starts.
+    usb::check_shared(hwnd, true);
     {
         let tx = render_tx.clone();
         cbar::init(hwnd, opts_bar_pinned, "Glide — not connected", Box::new(move |t| {

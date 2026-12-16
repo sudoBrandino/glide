@@ -1446,6 +1446,8 @@ class UsbPending:
             return
         self.unlinked.add(target)
         e = self.where.get(target, (None, 0))[0]
+        if e is not None and e & 0x7F == 0:
+            return  # endpoint 0: whether aborting 0x00 or 0x80 frees the control pipe's transfers isn't known
         held = {s for s in self.submits if self.where.get(s, (None, 0))[0] == e} | \
             {s for s, (ce, _, _) in self.cancelled.items() if ce == e}
         if held <= self.unlinked | set(self.cancelled):
@@ -1910,6 +1912,12 @@ def usb_gate_vectors():
         ("a later transfer on the endpoint completes: the cancelled ones before it are done",
          [c(usbip_submit(1, d, 1, 1, 8))] + cancel(10, 3) + [c(usbip_submit(2, d, 1, 1, 8)), r(usbip_ret_submit(1, 0, 0)),
                                                          r(usbip_ret_submit(2, 0, 0)), c(ins(20, 4, USB_URB_MAX))]),
+        ("endpoint 0: unlinks for everything it holds don't release the cancelled ones",
+         [c(usbip_submit(1, d, 1, 0, 8, setup=USB_GET_DEV_DESC))]
+         + [e for k in range(3) for e in (c(usbip_submit(10 + 2 * k, d, 1, 0, USB_URB_MAX, setup=USB_GET_DEV_DESC)
+                                            + usbip_unlink(11 + 2 * k, d, 10 + 2 * k)),
+                                          r(usbip_ret_unlink(11 + 2 * k, USBIP_ECONNRESET)))]
+         + [c(usbip_unlink(2, d, 1)), r(usbip_ret_unlink(2, USBIP_ECONNRESET)), c(ins(20, 2, USB_URB_MAX))]),
         ("a transfer on another endpoint completes: the cancelled ones still count",
          [c(usbip_submit(1, d, 1, 1, 8))] + cancel(10, 3) + [c(usbip_submit(2, d, 1, 2, 8)), r(usbip_ret_submit(2, 0, 0)),
                                                          c(ins(20, 1, USB_URB_MAX))]),

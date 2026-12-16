@@ -129,6 +129,9 @@ impl Pending {
         }
         self.unlinked.insert(target);
         let (e, _) = self.endpoint(target);
+        if e.is_some_and(|e| e & 0x7F == 0) {
+            return; // endpoint 0: whether aborting 0x00 or 0x80 frees the control pipe's transfers isn't known
+        }
         let live: Vec<u32> = self.submits.keys().copied().filter(|&s| self.endpoint(s).0 == e).collect();
         if live.iter().all(|s| self.unlinked.contains(s)) {
             let mut held = live;
