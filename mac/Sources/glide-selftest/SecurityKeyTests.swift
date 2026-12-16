@@ -138,6 +138,7 @@ func securityKeyTests(vectorsDir: URL) throws {
     securityKeyHostTests()
     securityKeyPermissionTests()
     try agentSocketTests()
+    agentRequestLogTests()
 }
 
 // MARK: - The host's side (phase 5: ssh-agent)
