@@ -31,7 +31,7 @@ confirmed only by a forum answer, and "inference" marks a conclusion drawn from 
 | [FIDO2 everywhere on the Mac](#22-design-a-raw-ctap-tunnel-and-a-virtual-ctaphid-device) (design A: Safari, native apps, `ssh` sk keys) | **Feasible, blocked on Apple** | `com.apple.developer.hid.virtual.device` entitlement (Apple Developer Program + request); raw CTAP on the PC needs YubiKey firmware ≥ 5.8 or an admin-installed helper | ~5 weeks + Apple's wait |
 | [SSH and git signing](#33-ssh-and-git-signing-agent-forwarding-recommended) (agent forwarding) | **Feasible, nothing to request** | Windows agent support for the key type (spike S4) | ~1–2 weeks |
 | [PIV for keychain apps](#32-option-p1-a-cryptotokenkit-persistent-token) (CryptoTokenKit token) | Feasible, partial | macOS login and `sudo` with a persistent token UNCONFIRMED; extension signing | ~4 weeks |
-| [PIV as a real reader](#34-option-p3-a-virtual-usb-ccid-reader) (login window, `sudo`, any PC/SC app) | Feasible, blocked on Apple | `IOUSBHostControllerInterface` entitlement, granted case by case | ~5 weeks + Apple's wait |
+| [PIV as a real reader](#34-option-p3-a-virtual-usb-ccid-reader) (login window, `sudo`, any PC/SC app) | Feasible, blocked on Apple; now part of [USB redirection](USB_REDIRECTION.md) | `IOUSBHostControllerInterface` entitlement, granted case by case | ~5 weeks + Apple's wait |
 | [OATH (Yubico Authenticator)](#41-oath-yubico-authenticator) | Use the PC app today | Native needs the reader above | — |
 | [OpenPGP](#42-openpgp) | gpg-agent forwarding | Same as SSH | ~1 week after SSH |
 
@@ -45,8 +45,11 @@ build design A once it is granted.
   ([RELEASING.md](RELEASING.md#releasing-without-production-signing)). Every
   Apple-gated option here needs a provisioning profile, and so a team ID.
 - **The entitlement requests** to Apple, under that account:
-  `com.apple.developer.hid.virtual.device` (design A) and, only if P3 is wanted,
-  `com.apple.developer.usb.host-controller-interface`.
+  `com.apple.developer.hid.virtual.device` (design A) and
+  `com.apple.developer.usb.host-controller-interface` (general USB redirection, which the owner
+  chose on 2026-12-16; he enrols on 2026-12-18). The texts to submit, and how, are in
+  [USB_REDIRECTION.md](USB_REDIRECTION.md#appendix-a-feedback-assistant-request-usb-host-controller-interface)
+  (Appendix A, Feedback Assistant; Appendix B, the Capability Request).
 - **The YubiKey's firmware version** (`ykman info`, or the Yubico Authenticator's About screen).
   5.8 or later lets the PC reach FIDO without admin rights ([§2.2](#windows-end-raw-ctap)).
 - **Which browser he signs in with on the Mac.** Design B covers Chrome, Edge and Brave only.
@@ -211,12 +214,21 @@ between the Mac and the key, encrypted under a key both derive, so Glide only re
   The entitlement is documented for macOS 10.15+ as "whether the driver creates a virtual HID
   device" ([Apple](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.hid.virtual.device)),
   and CoreHID's virtual device needs the same one.
-- **How it is granted:** per Apple DTS on the developer forums, request it through the DriverKit
-  entitlement request form ([request form](https://developer.apple.com/contact/request/system-extension/),
-  [forum](https://developer.apple.com/forums/thread/764540)). There is no development-only variant.
-  Disabling AMFI works for local tests in a VM. Turnaround and the odds of approval are
-  UNCONFIRMED. It needs a team ID and a provisioning profile, so Apple Developer Program
-  membership comes first.
+- **How it is granted:** as a **Capability Request** on the App ID, in the developer account:
+  Certificates, Identifiers & Profiles → Identifiers → the App ID → *Capability Requests* →
+  *Request*, submitted by the Account Holder, with its status on the same tab
+  ([Apple: Capability Requests](https://developer.apple.com/help/account/capabilities/capability-requests/)).
+  That is where Apple takes requests for managed capabilities now. DTS's earlier answer pointed to
+  the DriverKit entitlement request form ([forum](https://developer.apple.com/forums/thread/764540),
+  [form](https://developer.apple.com/contact/request/system-extension/), which now asks for a
+  sign-in), and DriverKit entitlements now appear as Capability Requests in the portal (one
+  developer's account, [usbipd-mac](https://github.com/beriberikix/usbipd-mac/blob/main/Documentation/development/entitlement-validation.md),
+  UNCONFIRMED). That HID Virtual Device is in the list is UNCONFIRMED until the account exists; if
+  it isn't, use the form. The text to submit is in
+  [USB_REDIRECTION.md Appendix B](USB_REDIRECTION.md#appendix-b-capability-request-hid-virtual-device).
+  There is no development-only variant. Disabling AMFI works for local tests in a VM. Turnaround
+  and the odds of approval are UNCONFIRMED. It needs a team ID and a provisioning profile, so
+  Apple Developer Program membership comes first.
 - **Prompts:** per DTS, the Accessibility prompt for virtual devices is tied to keyboards, mice
   and touchpads, so a FIDO device shouldn't trigger it
   ([forum](https://developer.apple.com/forums/thread/822647), UNCONFIRMED in Apple docs).
@@ -374,6 +386,11 @@ itself), and the Windows Security dialog is trusted UI on the PC.
     inspect.
   - **Rejected for FIDO.** The same Mac API reappears for smart cards in
     [§3.4](#34-option-p3-a-virtual-usb-ccid-reader).
+  - **Update (2026-12-16):** the owner chose general USB redirection as a feature of its own,
+    [USB_REDIRECTION.md](USB_REDIRECTION.md). The PC side needs no driver of Glide's: usbipd-win
+    provides it (admin once, to install and to bind a device). It gives the Mac the whole device
+    with no per-request confirmation, so it doesn't replace designs A and B for FIDO; it adds
+    whole-device use for whoever accepts that trade.
 
 ### 2.5 Recommendation for FIDO2
 
@@ -535,6 +552,14 @@ everything works, including login, `sudo`, Yubico Authenticator and gpg.
   RESPONSE). On the LAN (~1 ms RTT) that is invisible. Over the Glide Cloud relay (~30–80 ms) it
   adds about 0.1–0.4 s, which is acceptable for a login or a signature.
 - **Effort:** about 5 weeks, plus Apple's wait.
+- **Now [USB_REDIRECTION.md](USB_REDIRECTION.md).** General USB redirection uses the same
+  controller to present the *real* YubiKey, CCID interface included, so the Mac's CCID driver sees
+  a real reader. It is not a filtered P3: the Mac gets raw access, with no APDU allowlist, and the
+  consent is the PC user's choice of the device (USB_REDIRECTION.md §4.1). A filtered P3, Glide
+  presenting its own CCID device and forwarding allowed APDUs, stays possible on the same
+  controller if it is wanted later. Approval is less uncertain than written above: a USB/IP client
+  for macOS ships a Developer ID provisioning profile with this entitlement
+  (USB_REDIRECTION.md §6.1).
 
 ### 3.5 Rejected: a vpcd-style ifd-handler
 
@@ -608,6 +633,9 @@ hit the same `webauthn.dll` wall described in §2.1.
 | **HP Anyware** | — | — | No: "Connecting USB devices to the Graphics Agent for macOS is not supported" ([guide](https://anyware.hp.com/components/software-client-for-macos/25.06/documentation/administrators-guide/usb-overview)) |
 | **VirtualHere** | Generic USB-over-IP; Mac client driver needs user approval ([client](https://virtualhere.com/usb_client_software)) | via USB | Possible; YubiKey failures reported ([forum](https://www.virtualhere.com/node/1527)) |
 | **Apple Screen Sharing, AnyDesk, RustDesk** | none found ([RustDesk #2027](https://github.com/rustdesk/rustdesk/issues/2027) is an open request) | — | No |
+
+Glide's own USB-level path into a Mac host, from a Windows viewer through usbipd-win and a
+virtual host controller on the Mac, is designed in [USB_REDIRECTION.md](USB_REDIRECTION.md).
 
 There are two technical families:
 
@@ -878,3 +906,10 @@ Each phase is one small PR unless noted. The OTP test and the spikes come first.
     keepalives, and a provisioning profile in the release signing.
 11. **P1 token extension** or **P3 virtual reader**: only if the owner needs PIV beyond SSH
     (client certificates and code signing → P1; login and `sudo` → P3, Apple permitting).
+
+General USB redirection, chosen by the owner on 2026-12-16, has its own plan:
+[USB_REDIRECTION.md §8](USB_REDIRECTION.md#8-phased-plan) (U1 the PC relay and the Mac codec, now;
+U2 the virtual controller in a VM; U3 real hardware once Apple grants
+`com.apple.developer.usb.host-controller-interface`). Once U3 ships it covers P3's uses (login,
+`sudo`, PC/SC apps) and FIDO in every Mac app, without per-request confirmation; designs A and B
+and agent forwarding stay the confirmed paths.

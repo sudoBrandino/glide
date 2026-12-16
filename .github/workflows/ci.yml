@@ -136,6 +136,8 @@ jobs:
           cmp "$RUNNER_TEMP/f.json" docs/file-transfer-vectors.json
           python3 tools/mock_host.py --sk-vectors "$RUNNER_TEMP/s.json"       # §7 security-key messages + policy
           cmp "$RUNNER_TEMP/s.json" docs/sk-vectors.json
+          python3 tools/mock_host.py --usb-vectors "$RUNNER_TEMP/u.json"      # §8 USB messages + USB/IP stream checks
+          cmp "$RUNNER_TEMP/u.json" docs/usb-vectors.json
           python3 tools/mock_host.py --selftest                               # Python reference self-checks
       - name: Installers and packaging (shellcheck, parse the PowerShell, well-formed XML)
         run: |

@@ -164,6 +164,8 @@ session's timing:
 - the plaintext preambles: that it is Glide, and which protocol versions both sides speak;
 - record sizes and timing in both directions: when the screen changes and roughly how much, and
   **when keys are pressed** (each key event is its own small record), not which keys;
+- once USB redirection exists (designed, not built), when a redirected device is busy, and for a
+  redirected keyboard, when its keys are pressed;
 - both ends' IP addresses, as Cloudflare sees them.
 
 It doesn't see the static keys (Noise XX encrypts both) or anything inside the records: screen,
@@ -235,6 +237,43 @@ implementation follows (SECURITY_KEYS.md §7 has the full model):
   whatever serves `\\.\pipe\openssh-ssh-agent`, as `ssh.exe` does, at identification level (the
   server can't act as the user); a process on the PC that took that name first is a compromised
   PC, out of scope above.
+
+## USB redirection (designed, not built)
+
+USB redirection would let the viewer's user attach a whole USB device plugged into the PC to the
+host for a session ([USB_REDIRECTION.md](USB_REDIRECTION.md), wire format in
+[PROTOCOL.md](PROTOCOL.md) §8). Unlike security keys, nothing inside the device's traffic is
+confirmed: the user's choice of the device is the consent. Nothing of it exists yet; these are the
+rules an implementation must follow:
+
+- **What the host gets: raw access to the chosen device, and nothing else.** A compromised host can
+  send any request the device accepts, including resets and management (a YubiKey's OTP slots,
+  OATH, PIV and OpenPGP can be wiped without a touch; FIDO sign-ins still need one) and firmware
+  updates on devices that take them over USB. It can't list the PC's devices, ask for one, or keep
+  one after a detach, an unplug or the end of the session. SSH stays better served by agent
+  forwarding, which confirms each signature.
+- **What a viewer can now reach on the host.** A paired viewer could so far act only through
+  Glide's messages, as the Mac user. A redirected device is parsed by the Mac's kernel USB stack
+  and class drivers, and a redirected keyboard types outside Glide's input path (view only doesn't
+  stop it). So: off by default on the host (host.json `usb`), forced off by view only, only for a
+  paired viewer or a grant that allows it, HID and smart cards only unless the Mac's user allows
+  more, and the host checks each device's descriptors itself before its USB stack sees them.
+- **usbipd on the PC has no authentication** and listens on every interface, and its installer
+  allows the local subnet in. Glide adds an inbound block rule for usbipd's program, checks it (and
+  that Windows Firewall is on) before every attach, connects only over loopback, and refuses to
+  attach when it can't check. Residual: other local accounts on the PC can import a bound device
+  while Glide isn't using it; a shared PC shouldn't bind devices.
+- **Elevation on the PC** is one UAC prompt per device, for Glide's own `--usb-setup` step, which
+  runs `usbipd.exe` by its registered absolute path with fixed arguments. Glide never bundles or
+  downloads usbipd-win itself.
+- **Bounded and checked on both sides.** At most 8 devices, 16 KiB messages, a 256 KiB window per
+  device and direction, 1 MiB per transfer, no isochronous transfers; the viewer checks every USB/IP
+  command before usbipd sees it, the host checks every reply against a pending request (PROTOCOL.md
+  §8.5).
+- **Relay and cloud.** Device traffic is inside the end-to-end session: the relay sees sizes and
+  timing, which for a redirected keyboard includes when keys are pressed. The grant's `usb`
+  permission is default deny; clients report `session.usb` attach and detach events, never the
+  traffic.
 
 ## Untrusted input, by side
 

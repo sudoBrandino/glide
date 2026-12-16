@@ -44,6 +44,8 @@
   MouseDelta (0x18) and KeyExtra (0x19). --input-vectors writes docs/input-vectors.json.
 - Security keys (§7, caps bit 17): codec and policy reference only (the mock never offers SkCaps);
   --sk-vectors writes docs/sk-vectors.json and --selftest checks it.
+- USB redirection (§8, caps bit 18; designed, not built): codec and USB/IP stream-check reference only
+  (the mock never offers UsbCaps); --usb-vectors writes docs/usb-vectors.json and --selftest checks it.
 - Hybrid (mode 2, needs HEVC 4:4:4 cap): ServerHello + SharpLayerConfig, base 4:2:0 stream, a
   sharp-layer 4:4:4 IDR (flags bit2) each --hybrid-period frames, and rect-only base frames (bit3).
 - Audio (§3.2, client caps bit 9): AudioConfig + a continuous sine (default 440 Hz, -12 dBFS,
@@ -455,6 +457,7 @@ def selftest():
     display_selftest(check)
     input_selftest(check)
     sk_selftest(check)
+    usb_selftest(check)
     check(crc8(b"123456789") == 0xF4, "CRC-8/SMBUS check value")
     check("".join(map(str, block_bits(0x12345678, 1, 5))) == BLOCK_REF, "block code reference bits (docs/LATENCY.md)")
     ft = frame_timing(7, 1_000_000, 1, 1_001_500, 1_001_600, 1_009_800, 1_009_900, 1_010_100)
@@ -1256,6 +1259,335 @@ def sk_selftest(check):
     check(_raises(lambda: sk_decode(bytes([0x96, 0, 0, 0, 0]))), "0x96 is not a security-key message")
     bad = [w for w, s, p, k in SK_POLICY_VECTORS if sk_policy(s, p) != k]
     check(not bad, f"{len(SK_POLICY_VECTORS)} security-key policy vectors" + (f" (failed: {bad})" if bad else ""))
+
+
+# ---------------------------------------------------------------- USB redirection (§8)
+#
+# Specified, not built (docs/USB_REDIRECTION.md): this is the reference for the codec and for the two
+# stream checks the implementations must agree on. Glide's own fields are little-endian; the USB/IP
+# bytes carried inside UsbData are USB/IP's own, big-endian (Linux Documentation/usb/usbip_protocol.rst).
+
+CAP_USB = 1 << 18
+USB_CAPS, USB_ATTACH, USB_DATA, USB_ACK, USB_DETACH = 0xA0, 0xA1, 0xA2, 0xA3, 0xA4
+USB_DATA_MAX = 16 << 10
+USB_WINDOW = 256 << 10
+USB_MAX_DEVICES = 8
+USB_TEXT_MAX = 255
+USB_URB_MAX = 1 << 20
+# USB/IP speed values (Linux enum usb_device_speed); UsbCaps.speeds bit n = speed n.
+USB_SPEED_LOW, USB_SPEED_FULL, USB_SPEED_HIGH, USB_SPEED_SUPER = 1, 2, 3, 5
+USB_SPEEDS_V1 = (1 << USB_SPEED_LOW) | (1 << USB_SPEED_FULL) | (1 << USB_SPEED_HIGH)
+(USB_DETACHED, USB_NOT_ENABLED, USB_NOT_ALLOWED, USB_UNAVAILABLE, USB_UNPLUGGED, USB_TOO_MANY, USB_PROTOCOL,
+ USB_IO, USB_UNSUPPORTED, USB_BAD_USBIP) = range(10)
+# USB/IP URB phase.
+USBIP_CMD_SUBMIT, USBIP_CMD_UNLINK, USBIP_RET_SUBMIT, USBIP_RET_UNLINK = 1, 2, 3, 4
+USBIP_HEADER = 48
+USBIP_NOT_ISO = (0, 0xFFFFFFFF)   # non-isochronous: 0xffffffff per the spec, 0 as Linux often sends
+USBIP_ECONNRESET = -104
+
+
+def _usbstr(s):
+    b = s.encode()
+    if len(b) > USB_TEXT_MAX:
+        b = b[:USB_TEXT_MAX].decode("utf-8", "ignore").encode()
+    return struct.pack("<H", len(b)) + b
+
+
+def usb_caps(speeds, max_devices):
+    return bytes([USB_CAPS]) + struct.pack("<IB", speeds, max_devices)
+
+
+def usb_attach(device, devid, speed, vendor, product, bcd_device, cls, subclass, protocol, configuration,
+               num_configurations, num_interfaces, name=""):
+    return (bytes([USB_ATTACH]) + struct.pack("<IIBHHHBBBBBB", device, devid, speed, vendor, product, bcd_device, cls,
+                                              subclass, protocol, configuration, num_configurations, num_interfaces)
+            + _usbstr(name))
+
+
+def usb_data(device, data):
+    return bytes([USB_DATA]) + struct.pack("<I", device) + data
+
+
+def usb_ack(device, nbytes):
+    return bytes([USB_ACK]) + struct.pack("<IQ", device, nbytes)
+
+
+def usb_detach(device, reason, detail=""):
+    return bytes([USB_DETACH]) + struct.pack("<IB", device, reason) + _usbstr(detail)
+
+
+USB_ATTACH_FIELDS = ("device", "devid", "speed", "vendor", "product", "bcd_device", "class", "subclass", "protocol",
+                     "configuration", "num_configurations", "num_interfaces")
+
+
+def usb_decode(m):
+    """§8 message (type byte included) -> dict. Structural only (truncation raises ValueError/struct.error);
+    bytes after the defined fields are ignored, UsbData's payload is the rest of the message."""
+    t, b = m[0], m[1:]
+
+    def rstr(p):
+        (n,) = struct.unpack_from("<H", b, p)
+        if p + 2 + n > len(b):
+            raise ValueError("truncated str")
+        return b[p + 2:p + 2 + n].decode("utf-8", "replace")
+
+    if t == USB_CAPS:
+        speeds, maxd = struct.unpack_from("<IB", b)
+        return {"type": "caps", "speeds": speeds, "max_devices": maxd}
+    if t == USB_ATTACH:
+        d = dict(zip(USB_ATTACH_FIELDS, struct.unpack_from("<IIBHHHBBBBBB", b)))
+        return {"type": "attach", **d, "name": rstr(struct.calcsize("<IIBHHHBBBBBB"))}
+    if t == USB_DATA:
+        (dev,) = struct.unpack_from("<I", b)
+        return {"type": "data", "device": dev, "data": b[4:].hex()}
+    if t == USB_ACK:
+        dev, n = struct.unpack_from("<IQ", b)
+        return {"type": "ack", "device": dev, "bytes": n}
+    if t == USB_DETACH:
+        dev, reason = struct.unpack_from("<IB", b)
+        return {"type": "detach", "device": dev, "reason": reason, "detail": rstr(5)}
+    raise ValueError(f"not a USB message: {m[:1].hex()}")
+
+
+def usb_encode(f):
+    """Inverse of usb_decode."""
+    return {
+        "caps": lambda: usb_caps(f["speeds"], f["max_devices"]),
+        "attach": lambda: usb_attach(*(f[k] for k in USB_ATTACH_FIELDS), f["name"]),
+        "data": lambda: usb_data(f["device"], bytes.fromhex(f["data"])),
+        "ack": lambda: usb_ack(f["device"], f["bytes"]),
+        "detach": lambda: usb_detach(f["device"], f["reason"], f["detail"]),
+    }[f["type"]]()
+
+
+# USB/IP URB-phase builders (big-endian, 48-byte headers).
+def usbip_submit(seqnum, devid, direction, ep, length, setup=b"\0" * 8, data=b"", flags=0, npackets=0xFFFFFFFF,
+                 interval=0, start=0):
+    return struct.pack(">IIIIIIIIII", USBIP_CMD_SUBMIT, seqnum, devid, direction, ep, flags, length, start, npackets,
+                       interval) + setup + data
+
+
+def usbip_unlink(seqnum, devid, unlink_seqnum, direction=0, ep=0):
+    return struct.pack(">IIIIII", USBIP_CMD_UNLINK, seqnum, devid, direction, ep, unlink_seqnum) + b"\0" * 24
+
+
+def usbip_ret_submit(seqnum, status, actual, data=b"", npackets=0xFFFFFFFF, start=0):
+    return struct.pack(">IIIIIiIIIi", USBIP_RET_SUBMIT, seqnum, 0, 0, 0, status, actual, start, npackets, 0) + b"\0" * 8 + data
+
+
+def usbip_ret_unlink(seqnum, status):
+    return struct.pack(">IIIIIi", USBIP_RET_UNLINK, seqnum, 0, 0, 0, status) + b"\0" * 24
+
+
+def usb_gate(stream, devid):
+    """The viewer's check of the host's command stream (§8.5), before any byte reaches usbipd.
+    -> {"commands": [complete commands], "forward": n, "held": h}: the first n bytes may go to usbipd (every
+       checked header, and the OUT payload that has arrived after one), the last h bytes are an incomplete
+       header, held back until it is whole. Or {"close": reason, "at": offset of the offending command}."""
+    out, p = [], 0
+    while len(stream) - p >= USBIP_HEADER:
+        cmd, seq, dev, direction, ep = struct.unpack_from(">IIIII", stream, p)
+        if cmd not in (USBIP_CMD_SUBMIT, USBIP_CMD_UNLINK) or dev != devid:
+            return {"close": USB_BAD_USBIP, "at": p}
+        if cmd == USBIP_CMD_UNLINK:
+            (target,) = struct.unpack_from(">I", stream, p + 20)
+            out.append({"cmd": "unlink", "seqnum": seq, "unlink_seqnum": target})
+            p += USBIP_HEADER
+            continue
+        if direction not in (0, 1) or ep > 15:
+            return {"close": USB_BAD_USBIP, "at": p}
+        flags, length, _start, npackets, _interval = struct.unpack_from(">IIIII", stream, p + 20)
+        if npackets not in USBIP_NOT_ISO:
+            return {"close": USB_UNSUPPORTED, "at": p}
+        if length > USB_URB_MAX:
+            return {"close": USB_BAD_USBIP, "at": p}
+        body = length if direction == 0 else 0
+        if len(stream) - p < USBIP_HEADER + body:
+            return {"commands": out, "forward": len(stream), "held": 0}
+        out.append({"cmd": "submit", "seqnum": seq, "dir": "out" if direction == 0 else "in", "ep": ep,
+                    "length": length, "setup": stream[p + 40:p + 48].hex()})
+        p += USBIP_HEADER + body
+    return {"commands": out, "forward": p, "held": len(stream) - p}
+
+
+def usb_replies(stream, submits, unlinks):
+    """The host's check of the viewer's reply stream (§8.5). submits: {seqnum: (dir, length)} outstanding
+    CMD_SUBMITs; unlinks: {seqnum: unlink_seqnum} outstanding CMD_UNLINKs. -> {"replies": [complete replies],
+    "consumed": n, "held": h}, like usb_gate's forward/held (IN data that has arrived after a checked header
+    goes into the submit's own buffer), or {"close": reason, "at": offset}. A successful unlink (-ECONNRESET)
+    retires its submit: no RET_SUBMIT follows."""
+    submits, unlinks = dict(submits), dict(unlinks)
+    out, p = [], 0
+    while len(stream) - p >= USBIP_HEADER:
+        cmd, seq = struct.unpack_from(">II", stream, p)
+        (status,) = struct.unpack_from(">i", stream, p + 20)
+        if cmd == USBIP_RET_UNLINK:
+            if seq not in unlinks:
+                return {"close": USB_BAD_USBIP, "at": p}
+            target = unlinks.pop(seq)
+            if status == USBIP_ECONNRESET:
+                submits.pop(target, None)
+            out.append({"ret": "unlink", "seqnum": seq, "status": status})
+            p += USBIP_HEADER
+            continue
+        if cmd != USBIP_RET_SUBMIT or seq not in submits:
+            return {"close": USB_BAD_USBIP, "at": p}
+        direction, length = submits[seq]
+        actual, _start, npackets = struct.unpack_from(">III", stream, p + 24)
+        if npackets not in USBIP_NOT_ISO or actual > length:
+            return {"close": USB_BAD_USBIP, "at": p}
+        body = actual if direction == "in" else 0
+        if len(stream) - p < USBIP_HEADER + body:
+            return {"replies": out, "consumed": len(stream), "held": 0}
+        del submits[seq]
+        out.append({"ret": "submit", "seqnum": seq, "status": status, "actual": actual})
+        p += USBIP_HEADER + body
+    return {"replies": out, "consumed": p, "held": len(stream) - p}
+
+
+# The kernel's own example (Documentation/usb/usbip_protocol.rst, "EXAMPLE"): an interrupt IN and an
+# interrupt OUT on endpoint 1 of devid 0x0001000f, the OUT carrying a CTAPHID INIT (channel ffffffff,
+# command 0x86, 8-byte nonce) to a FIDO key, and the server's replies. Like Linux, the example sets
+# start_frame 0xffffffff and number_of_packets 0 on non-isochronous transfers.
+USB_EX_DEVID = 0x0001000F
+USB_EX_NONCE = bytes.fromhex("a784ce5ae2123763")
+USB_EX_INIT = (bytes.fromhex("ffffffff860008") + USB_EX_NONCE).ljust(64, b"\0")
+USB_EX_INIT_REPLY = (bytes.fromhex("ffffffff860011") + USB_EX_NONCE + bytes.fromhex("612891b10201000004")).ljust(64, b"\0")
+USB_EX_CMD_IN = usbip_submit(0xD05, USB_EX_DEVID, 1, 1, 64, flags=0x200, interval=4, start=0xFFFFFFFF, npackets=0)
+USB_EX_CMD_OUT = usbip_submit(0xD06, USB_EX_DEVID, 0, 1, 64, interval=4, start=0xFFFFFFFF, npackets=0, data=USB_EX_INIT)
+USB_EX_RET_OUT = usbip_ret_submit(0xD06, 0, 64, start=0xFFFFFFFF, npackets=0)
+USB_EX_RET_IN = usbip_ret_submit(0xD05, 0, 64, start=0xFFFFFFFF, npackets=0, data=USB_EX_INIT_REPLY)
+# The same four, as printed in the kernel document (header words, then the 64-byte report).
+USB_EX_KERNEL = {
+    "CmdIntrIN": "00000001 00000d05 0001000f 00000001 00000001 00000200 00000040 ffffffff 00000000 00000004 00000000 00000000",
+    "CmdIntrOUT": "00000001 00000d06 0001000f 00000000 00000001 00000000 00000040 ffffffff 00000000 00000004 00000000 00000000"
+                  " ffffffff860008a784ce5ae2123763" + "00" * 49,
+    "RetIntrOut": "00000003 00000d06 00000000 00000000 00000000 00000000 00000040 ffffffff 00000000 00000000 00000000 00000000",
+    "RetIntrIn": "00000003 00000d05 00000000 00000000 00000000 00000000 00000040 ffffffff 00000000 00000000 00000000 00000000"
+                 " ffffffff860011a784ce5ae2123763612891b1020100000400" + "00" * 39,
+}
+# GET_DESCRIPTOR(DEVICE), 18 bytes, on endpoint 0, and a device descriptor in the shape a YubiKey 5
+# (1050:0407) returns (USB 2.0, 64-byte endpoint 0, one configuration; bcdDevice illustrative).
+USB_GET_DEV_DESC = bytes.fromhex("8006000100001200")
+USB_YK_DEV_DESC = bytes.fromhex("120100020000004050100704260501020001")
+
+
+def usb_vectors():
+    """The shared reference encodings (docs/usb-vectors.json "messages")."""
+    yk = usb_attach(1, USB_EX_DEVID, USB_SPEED_FULL, 0x1050, 0x0407, 0x0526, 0, 0, 0, 1, 1, 3, "YubiKey OTP+FIDO+CCID")
+    return [
+        ("UsbCaps", usb_caps(USB_SPEEDS_V1, USB_MAX_DEVICES)),
+        ("UsbCapsWithdraw", usb_caps(0, 0)),
+        ("UsbAttach", yk),
+        ("UsbAttachNoName", usb_attach(0xFFFFFFFE, 0x00020003, USB_SPEED_HIGH, 0x076B, 0x3031, 0x0100, 0, 0, 0, 1, 1, 1)),
+        ("UsbDataCommands", usb_data(1, USB_EX_CMD_IN + USB_EX_CMD_OUT)),
+        ("UsbDataReplies", usb_data(1, USB_EX_RET_OUT + USB_EX_RET_IN)),
+        ("UsbAck", usb_ack(1, len(USB_EX_CMD_IN + USB_EX_CMD_OUT))),
+        ("UsbAckLarge", usb_ack(7, (1 << 32) + 5)),
+        ("UsbDetach", usb_detach(1, USB_DETACHED)),
+        ("UsbDetachUnplugged", usb_detach(2, USB_UNPLUGGED, "unplugged")),
+        ("UsbDetachUtf8", usb_detach(3, USB_NOT_ALLOWED, "refusé")),
+    ]
+
+
+def usb_gate_vectors():
+    d = USB_EX_DEVID
+    get_desc = usbip_submit(1, d, 1, 0, 18, setup=USB_GET_DEV_DESC)
+    big_in = usbip_submit(5, d, 1, 2, USB_URB_MAX)
+    return [
+        ("kernel example: interrupt IN, interrupt OUT with a CTAPHID INIT", USB_EX_CMD_IN + USB_EX_CMD_OUT),
+        ("control GET_DESCRIPTOR(device) on endpoint 0", get_desc),
+        ("bulk OUT with its payload, then an unlink", usbip_submit(2, d, 0, 2, 10, data=bytes(range(10)))
+         + usbip_unlink(3, d, 2)),
+        ("non-isochronous as Linux often sends it (number_of_packets 0)", usbip_submit(4, d, 1, 1, 64, npackets=0)),
+        ("IN of exactly USB_URB_MAX", big_in),
+        ("unlink: direction and ep are not checked", usbip_unlink(6, d, 5, direction=7, ep=99)),
+        ("incomplete header held back", get_desc + get_desc[:30]),
+        ("OUT payload passed on as it arrives", usbip_submit(7, d, 0, 2, 10, data=bytes(4))),
+        ("return code from the host", USB_EX_RET_OUT),
+        ("another device's devid", usbip_submit(1, d + 1, 1, 0, 18, setup=USB_GET_DEV_DESC)),
+        ("isochronous (number_of_packets 1)", usbip_submit(8, d, 1, 3, 192, npackets=1)),
+        ("endpoint 16", usbip_submit(9, d, 1, 16, 8)),
+        ("direction 2", usbip_submit(10, d, 2, 1, 8)),
+        ("over USB_URB_MAX", get_desc + usbip_submit(11, d, 1, 2, USB_URB_MAX + 1)),
+    ]
+
+
+def usb_reply_vectors():
+    ex = {0xD05: ("in", 64), 0xD06: ("out", 64)}
+    return [
+        ("kernel example: both replies", ex, {}, USB_EX_RET_OUT + USB_EX_RET_IN),
+        ("short IN (actual_length 18 of 64)", {1: ("in", 64)}, {}, usbip_ret_submit(1, 0, 18, data=USB_YK_DEV_DESC)),
+        ("error status passes through (-EPIPE, a stall)", {1: ("in", 64)}, {}, usbip_ret_submit(1, -32, 0)),
+        ("unlink won: the submit is retired", {2: ("in", 64)}, {3: 2}, usbip_ret_unlink(3, USBIP_ECONNRESET)),
+        ("unlink lost: the submit completed first", {2: ("in", 64)}, {3: 2},
+         usbip_ret_submit(2, 0, 4, data=b"abcd") + usbip_ret_unlink(3, 0)),
+        ("IN payload taken as it arrives", {1: ("in", 64)}, {}, usbip_ret_submit(1, 0, 18, data=USB_YK_DEV_DESC[:5])),
+        ("unknown seqnum", {1: ("in", 64)}, {}, usbip_ret_submit(9, 0, 0)),
+        ("actual_length above the request", {1: ("in", 8)}, {}, usbip_ret_submit(1, 0, 18, data=USB_YK_DEV_DESC)),
+        ("a submit after its unlink won", {2: ("in", 64)}, {3: 2},
+         usbip_ret_unlink(3, USBIP_ECONNRESET) + usbip_ret_submit(2, 0, 0)),
+        ("isochronous reply", {1: ("in", 64)}, {}, usbip_ret_submit(1, 0, 0, npackets=1)),
+        ("a command from the viewer", {}, {}, usbip_submit(1, USB_EX_DEVID, 1, 0, 18, setup=USB_GET_DEV_DESC)),
+    ]
+
+
+def usb_vectors_json():
+    import json
+    j = lambda v: json.dumps(v, ensure_ascii=True)
+    rows = lambda items: ",\n".join("  " + j(x) for x in items)
+    consts = {"cap_bit": 18, "data_max": USB_DATA_MAX, "window": USB_WINDOW, "max_devices": USB_MAX_DEVICES,
+              "text_max": USB_TEXT_MAX, "urb_max": USB_URB_MAX, "speeds_v1": USB_SPEEDS_V1}
+    gate = ({"what": w, "devid": USB_EX_DEVID, "stream": s.hex(), "result": usb_gate(s, USB_EX_DEVID)}
+            for w, s in usb_gate_vectors())
+    replies = ({"what": w, "submits": [[k, v[0], v[1]] for k, v in sorted(sub.items())],
+                "unlinks": [[k, v] for k, v in sorted(unl.items())], "stream": s.hex(), "result": usb_replies(s, sub, unl)}
+               for w, sub, unl, s in usb_reply_vectors())
+    return ("{\n" + ' "comment": ' + j("Generated by tools/mock_host.py --usb-vectors; checked by mock_host.py --selftest, and by "
+                                          "glide-selftest and cargo test once phase U1 lands (docs/PROTOCOL.md §8). messages: hex "
+                                          "and decoded fields (data as hex). gate: the viewer's check of the host's USB/IP command "
+                                          "stream (§8.5). replies: the host's check of the viewer's reply stream, given the "
+                                          "outstanding submits [seqnum, dir, length] and unlinks [seqnum, unlink_seqnum].") + ",\n"
+            ' "constants": ' + j(consts) + ",\n"
+            ' "messages": [\n' + rows({"name": n, "hex": b.hex(), "msg": usb_decode(b)} for n, b in usb_vectors()) + "\n ],\n"
+            ' "gate": [\n' + rows(gate) + "\n ],\n"
+            ' "replies": [\n' + rows(replies) + "\n ]\n}\n")
+
+
+def usb_selftest(check):
+    try:
+        disk = open(os.path.join(HERE, "../docs/usb-vectors.json")).read()
+    except OSError:
+        disk = ""
+    check(disk == usb_vectors_json(), "docs/usb-vectors.json is up to date (--usb-vectors)")
+    for name, b in usb_vectors():
+        check(usb_encode(usb_decode(b)) == b, f"{name} decode/encode roundtrip")
+    check(all(_raises(lambda b=b, n=n: usb_decode(b[:n]))
+              for _, b in usb_vectors() for n in range(1, len(b)) if not (b[0] == USB_DATA and n >= 5)),
+          "USB message truncation rejected")
+    check(usb_decode(usb_caps(USB_SPEEDS_V1, 8) + b"\x01")["speeds"] == USB_SPEEDS_V1, "trailing bytes after the fields are ignored")
+    cut = usb_decode(usb_detach(1, USB_IO, "é" * 200))["detail"]
+    check(cut == "é" * 127, "UsbDetach detail cut to 255 bytes at a character boundary")
+    check(_raises(lambda: usb_decode(bytes([0xA5, 0, 0, 0, 0]))), "0xA5 is not a USB message")
+    # The gate is a stream check: fed in any pieces it accepts the same commands, and holds back the same tail.
+    pieces_ok = True
+    for _, s in usb_gate_vectors():
+        whole = usb_gate(s, USB_EX_DEVID)
+        for cut in range(0, len(s) + 1, 7):
+            first = usb_gate(s[:cut], USB_EX_DEVID)
+            if "close" in first:
+                pieces_ok &= "close" in whole and first == whole
+            elif "commands" in whole and first["commands"] != whole["commands"][:len(first["commands"])]:
+                pieces_ok = False
+    check(pieces_ok, f"{len(usb_gate_vectors())} gate vectors agree whether the stream comes whole or in pieces")
+    kernel = [USB_EX_CMD_IN, USB_EX_CMD_OUT, USB_EX_RET_OUT, USB_EX_RET_IN]
+    check([bytes.fromhex(h.replace(" ", "")) for h in USB_EX_KERNEL.values()] == kernel,
+          "URB builders reproduce the kernel document's example bytes")
+    ex = usb_gate(USB_EX_CMD_IN + USB_EX_CMD_OUT, USB_EX_DEVID)["commands"]
+    check([c["seqnum"] for c in ex] == [0xD05, 0xD06] and ex[1]["dir"] == "out",
+          "kernel example parses as interrupt IN 0xd05, OUT 0xd06")
+    check(usb_replies(USB_EX_RET_OUT + USB_EX_RET_IN, {0xD05: ("in", 64), 0xD06: ("out", 64)}, {})["held"] == 0,
+          "kernel example replies match their submits")
 
 
 # ---------------------------------------------------------------- session
@@ -2198,7 +2530,7 @@ def main():
     ap.add_argument("--clip-clear", action="store_true", help="push a clipboard clear instead of content (needs client caps bit 16)")
     ap.add_argument("--clip-save", metavar="DIR", help="save received clipboard PNGs here")
     ap.add_argument("--selftest", action="store_true",
-                    help="check the clipboard/latency/file/display/input/security-key codecs (PROTOCOL.md §5/§3.4/§6/§3.5/§3.6/§7, docs/*-vectors.json) and exit")
+                    help="check the clipboard/latency/file/display/input/security-key/USB codecs (PROTOCOL.md §5/§3.4/§6/§3.5/§3.6/§7/§8, docs/*-vectors.json) and exit")
     ap.add_argument("--file-vectors", metavar="OUT", help="write docs/file-transfer-vectors.json to OUT and exit")
     ap.add_argument("--display-vectors", metavar="OUT", help="write docs/display-vectors.json to OUT and exit")
     ap.add_argument("--displays", type=int, default=2, help="number of Mac displays to pretend (§3.5, caps bit 13; 1-4)")
@@ -2206,6 +2538,7 @@ def main():
                     help="unplug the selected external display after N s, plug it back N s later (§3.5 hot-plug)")
     ap.add_argument("--input-vectors", metavar="OUT", help="write docs/input-vectors.json to OUT and exit")
     ap.add_argument("--sk-vectors", metavar="OUT", help="write docs/sk-vectors.json (security keys, §7) to OUT and exit")
+    ap.add_argument("--usb-vectors", metavar="OUT", help="write docs/usb-vectors.json (USB redirection, §8) to OUT and exit")
     ap.add_argument("--no-files", action="store_true", help="don't negotiate file transfer (caps bit 11)")
     ap.add_argument("--file-recv", default=os.path.join(HERE, "../.dev/mock-recv"), help="save files from the viewer here")
     ap.add_argument("--file-send", nargs="+", metavar="PATH", help="offer these files/folders to the viewer ~2 s after connect")
@@ -2233,6 +2566,9 @@ def main():
         sys.exit(0)
     if args.sk_vectors:
         open(args.sk_vectors, "w").write(sk_vectors_json())
+        sys.exit(0)
+    if args.usb_vectors:
+        open(args.usb_vectors, "w").write(usb_vectors_json())
         sys.exit(0)
 
     trust = Trust(args)
