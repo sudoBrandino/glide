@@ -709,7 +709,7 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 
   | | How it was checked |
   |---|---|
-  | Command, port, device and endpoint handling, doorbells to submits, completions, SET_ADDRESS and port reset locally, pause → unlink, parked results, usbipd's whole-endpoint abort (collateral unlink, resubmit of transfers it cancelled), detach → port disconnect, controller failure → offer withdrawn | `glide-selftest` ("usb ci"): a fake driver with the rings in arrays, the real `HostUSBDevices` and the recorded YubiKey (enumeration, SET_CONFIGURATION, report descriptor, CTAPHID `INIT`, stall and reset). Mutating the collateral unlink, the resubmit, the parking, the reset speed or the data-stage rule makes checks fail |
+  | Command, port, device and endpoint handling, doorbells to submits, completions, SET_ADDRESS and port reset locally, pause → unlink, parked results, usbipd's whole-endpoint abort (collateral unlink and resubmit of the other direction; a transfer cancelled unasked fails with an error), NoResponse Setup and data stages, a second data stage refused, isochronous endpoints refused, detach → port disconnect, controller failure → offer withdrawn | `glide-selftest` ("usb ci"): a fake driver with the rings in arrays, the real `HostUSBDevices` and the recorded YubiKey (enumeration, SET_CONFIGURATION, report descriptor, CTAPHID `INIT`, stall and reset). Mutating the collateral unlink, the sibling resubmit, the parking, the reset speed or the data-stage rule makes checks fail |
   | The constants, message layout and capabilities against the SDK | `swift test` (`VirtualUSBControllerTests`) compares them with IOUSBHost's own definitions |
   | No entitlement → no controller, no `UsbCaps` | `swift test`: `start` returns `notEntitled` without trying; the real initializer, tried once by hand on macOS 27.4 unentitled, fails with `0xE00002CD` (§6.1) |
   | Settings, host.json `usb`, `DisableUSBRedirection` | `glide-selftest` |
@@ -771,8 +771,10 @@ Not part of this design's checks yet; each becomes work in the phase named.
   incomplete headers the same way (U1).
 - **usbipd's whole-endpoint abort.** Done in U2: usbipd-win aborts the whole endpoint once it has
   an unlink for every pending submit on it (`AttachedEndpoint.HandleUnlinkAsync`). Pausing one
-  direction of an endpoint also unlinks the other direction's transfer, and a transfer that comes
-  back cancelled without the Mac asking is submitted again (at most 3 times).
+  direction of an endpoint also unlinks the other direction's transfer, which is submitted again
+  (this side's own unlinks, so they spend no budget). A transfer that comes back cancelled without
+  the Mac asking completes with an error: the endpoint halts and macOS resets it, never an endless
+  resubmit.
 - **Unbind when the feature is turned off.** Done in U1: Glide records the devices it shared
   (config `usb_shared`), and turning the switch off offers to stop sharing them (one UAC prompt).
 - **usbipd-win's port.** Done in U1: the viewer finds the port usbipd's process listens on
@@ -787,9 +789,24 @@ Not part of this design's checks yet; each becomes work in the phase named.
   sizes a control transfer's buffer by `transfer_buffer_length` or by the setup packet's `wLength`;
   whether it frees a cancelled submit before it sends the `RET_UNLINK`; and that it never sends a
   `RET_SUBMIT` for a submit after the `RET_UNLINK` (−104) that ended it.
-- **Read the managed `DisableUSBRedirection` preference** on the Mac. Done in U2: read at session
-  start and on every Settings change; the MDM templates and `tools/fill-mdm-profiles.sh
-  --disable-usb` set it.
+- **Read the managed `DisableUSBRedirection` preference** on the Mac. Done in U2: read when a session
+  starts offering USB, on every Settings change and whenever it changes (a configuration profile
+  change, or within 5 s for ordinary preferences); a value that isn't a boolean counts as set, and
+  while it's set the Settings switches are disabled ("Turned off by your organization"). The MDM
+  templates and `tools/fill-mdm-profiles.sh --disable-usb` set it.
+- **Command timeouts share the session queue.** The controller answers commands on the session
+  queue, and a `respondFrame` that sleeps on it (a slow send) delays them; macOS's command timeout
+  (4 s for most) is fatal to the controller. A queue of its own for the controller would remove
+  the coupling (U3).
+- **Transfers over 1 MiB fail rather than split.** A Normal message longer than `USB_URB_MAX` is
+  completed with an error; splitting it into several submits would carry it (U3, if a device
+  needs it).
+- **`remove()` leaves messages in the ring.** Destroying a device doesn't complete the transfer
+  messages still queued on its endpoints; they are left for macOS to abort. The controller could
+  complete them as offline first (U3).
+- **BOS and string descriptors are passed through unchecked.** Only device, configuration and
+  report descriptors are checked (§8.5); a BOS descriptor's capabilities and string descriptors
+  reach macOS as the device sent them (hardening, if cheap).
 - **One transfer per endpoint.** The controller keeps one transfer on the wire per endpoint, so a
   bulk IN endpoint reads nothing ahead. Enough for HID and CCID; a mass-storage device would want
   several (U3, if measured too slow).

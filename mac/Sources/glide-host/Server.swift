@@ -48,6 +48,10 @@ final class Server: @unchecked Sendable {
 
     init(settings: HostSettings) throws {
         settingsValue = settings
+        ManagedUSBWatch.shared.onChange { [weak self] _ in
+            guard let self else { return }
+            for session in self.sessions.all { session.usbPolicyChanged() }
+        }
     }
 
     /// Last dial error logged, so an unreachable PC doesn't log the same line every 2 s.

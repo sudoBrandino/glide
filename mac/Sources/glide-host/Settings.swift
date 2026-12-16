@@ -78,6 +78,8 @@ final class SettingsModel: ObservableObject {
     /// "Allow this computer to be controlled" and whether it can be changed here.
     @Published private(set) var allowControl = Hosting.shared.state.on
     @Published private(set) var allowLocked = Hosting.shared.state.locked
+    /// DisableUSBRedirection is set (read every refresh): the USB switches are disabled.
+    @Published private(set) var usbManagedOff = ManagedConfig.usbRedirectionDisabled()
     @Published private(set) var screen: Check = .unknown
     /// Screen Recording is granted, but this process started before the grant.
     @Published private(set) var screenNeedsRestart = false
@@ -132,6 +134,8 @@ final class SettingsModel: ObservableObject {
         let st = Hosting.shared.state
         if st.on != allowControl { allowControl = st.on }
         if st.locked != allowLocked { allowLocked = st.locked }
+        let usbOff = ManagedConfig.usbRedirectionDisabled()
+        if usbOff != usbManagedOff { usbManagedOff = usbOff }
         if ManagedViewer.shared.isManaged != viewerManaged { viewerManaged = ManagedViewer.shared.isManaged }
         refreshViewer()
         refreshPermissions()
@@ -431,7 +435,7 @@ final class SettingsModel: ObservableObject {
 
     /// Settings → Sharing: whether this build can present USB devices (read when the tab draws).
     var usbStatus: String {
-        if ManagedConfig.usbRedirectionDisabled() { return "turned off by your organization (DisableUSBRedirection)" }
+        if usbManagedOff { return "Turned off by your organization" }
         return VirtualUSBController.status.summary
     }
 
@@ -975,9 +979,10 @@ struct SettingsView: View {
                 note("ssh on this Mac can sign with the keys of the PC's SSH agent (a YubiKey plugged into the PC) once the PC turns it on for the session; the PC asks you to confirm what gets signed. The socket exists only while it's on. Glide doesn't change SSH_AUTH_SOCK: point ssh at the socket with the setup lines. Applies at once. Not in Glide Cloud sessions yet.")
             }
             Section {
-                toggle("Let the PC share USB devices", usb.isEnabled) { m.setUSB($0) }
+                toggle("Let the PC share USB devices", usb.isEnabled && !m.usbManagedOff) { m.setUSB($0) }
+                    .disabled(m.usbManagedOff)
                 toggle("Keyboards and pointers", usb.allowsInput) { m.setUSBInput($0) }
-                    .disabled(!usb.isEnabled)
+                    .disabled(!usb.isEnabled || m.usbManagedOff)
                 LabeledContent("This Mac", value: m.usbStatus)
             } header: {
                 Text("USB devices (experimental)")

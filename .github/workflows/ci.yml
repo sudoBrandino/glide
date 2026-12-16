@@ -220,9 +220,9 @@ jobs:
           swiftc -O tools/compare.swift -o "$RUNNER_TEMP/glide-compare"
           for f in tools/*.sh install.sh packaging/macos/uninstall.sh packaging/macos/scripts/host/postinstall; do bash -n "$f"; done
           plutil -lint packaging/macos/*.plist packaging/macos/*.entitlements packaging/mdm/*.mobileconfig packaging/mdm/*.plist
-      - name: Signing (provisioning profiles, restricted-entitlement guard; signs ad hoc, runs nothing)
-        run: tools/test-mac-sign.sh
           python3 -m py_compile tools/mock_host.py tools/gen_vectors.py tools/glide_noise.py
+      - name: Signing (provisioning profiles, restricted-entitlement guard, launch check on stand-ins; signs ad hoc)
+        run: tools/test-mac-sign.sh
 
   # Rust viewer: platform-independent unit tests on Linux, plus the MinGW cross-build of the exe.
   rust:

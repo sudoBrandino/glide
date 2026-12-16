@@ -82,6 +82,8 @@ final class Session: @unchecked Sendable {
     /// USB redirection (PROTOCOL.md §8), when the viewer set caps bit 18. Sends nothing unless
     /// host.json `usb` is on and the virtual controller came up (SessionUSB.swift). Session queue only.
     private var usb: SessionUSB?
+    /// host.json `usb` as this session sees it (Settings changes it live, also before ClientHello).
+    private var usbSetting: USBSettings?
     private let displayLock = NSLock()
     /// The display the viewer was last told it sees; nil until the first capture.
     private var announcedDisplay: CGDirectDisplayID?
@@ -172,6 +174,7 @@ final class Session: @unchecked Sendable {
         self.channel = SecureChannel(connection: connection, queue: q)
         self.injector = InputInjector()
         self.securityKeysSetting = settings.securityKeysEnabled
+        self.usbSetting = settings.usb
     }
 
     var peer: String { "\(channel.connection.endpoint)" }
@@ -692,7 +695,7 @@ final class Session: @unchecked Sendable {
                 securityKeys = SessionSecurityKeys(sessionId: id, queue: channel.queue) { [weak self] m in self?.send(.securityKey(m)) }
             }
             if caps.contains(.usb) {
-                usb = SessionUSB(sessionId: id, queue: channel.queue, settings: settings.usb, permissions: perms) { [weak self] m in self?.send(.usb(m)) }
+                usb = SessionUSB(sessionId: id, queue: channel.queue, settings: usbSetting, permissions: perms) { [weak self] m in self?.send(.usb(m)) }
             }
             // Size the virtual display for this viewer (pixels and refresh rate; max_fps is the viewer
             // monitor's refresh), or switch the Mac's display mode if the policy says so, then capture once.
@@ -822,10 +825,20 @@ final class Session: @unchecked Sendable {
 
     /// Settings → Sharing changed USB redirection: offered, narrowed or withdrawn at once with a
     /// new UsbCaps (§8.1 step 3); devices already attached stay until the viewer detaches them.
+    /// Kept even before ClientHello, for the SessionUSB made then.
     func usbSettingChanged(_ s: USBSettings?) {
         channel.queue.async { [weak self] in
             guard let self, !self.ended else { return }
+            self.usbSetting = s
             self.usb?.settingsChanged(s)
+        }
+    }
+
+    /// DisableUSBRedirection changed: SessionUSB reads it again and sends a new UsbCaps.
+    func usbPolicyChanged() {
+        channel.queue.async { [weak self] in
+            guard let self, !self.ended else { return }
+            self.usb?.settingsChanged(self.usbSetting)
         }
     }
 

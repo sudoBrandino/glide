@@ -131,9 +131,11 @@ public struct ManagedConfig: Equatable, Sendable {
     }
 
     /// `DisableUSBRedirection`, read from anywhere (a configuration profile or ordinary
-    /// preferences): like DisableLANMode it can only turn something off.
+    /// preferences): like DisableLANMode it can only turn something off. Fails closed: a value
+    /// that isn't a boolean (a typo in a profile) counts as set.
     public static func usbRedirectionDisabled(_ source: ManagedConfigSource = PreferencesSource()) -> Bool {
-        boolValue(source.value(forKey: keys.disableUSBRedirection)) ?? false
+        guard let v = source.value(forKey: keys.disableUSBRedirection) else { return false }
+        return boolValue(v) ?? true
     }
 
     /// An origin (§6.7): `https://host[:port]`, no path (a lone `/` is allowed), query, fragment

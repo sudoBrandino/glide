@@ -291,6 +291,15 @@ jobs:
           export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
           echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
           tools/release.sh host
+      # AMFI checks restricted entitlements against the embedded profile when the app launches:
+      # one it would refuse fails here, before notarization. --version exits before doing anything.
+      - name: Launch the signed app (--version)
+        run: |
+          source tools/mac-sign.sh
+          D="$(mktemp -d)"
+          ditto -x -k "$(ls "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.zip | head -1)" "$D"
+          glide_smoke_launch "$D/Glide.app"
+          rm -rf "$D"
       # Apple requires a Developer ID, the hardened runtime and a secure timestamp
       # (GLIDE_HARDENED_RUNTIME=1, set with the Developer ID above).
       - name: Notarize and staple the app

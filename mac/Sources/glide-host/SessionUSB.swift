@@ -38,14 +38,17 @@ final class SessionUSB {
 
     private func say(_ s: String) { log("session \(sessionId): usb: \(s)") }
 
-    /// After ServerHello and the other caps (SkCaps included, §8.1 step 2).
+    /// After ServerHello and the other caps (SkCaps included, §8.1 step 2). DisableUSBRedirection
+    /// is read again: it may have changed since the session was made.
     func start() {
         guard !stopped, !ready else { return }
         ready = true
+        managedOff = ManagedConfig.usbRedirectionDisabled()
         update(first: true)
     }
 
-    /// Settings → Sharing changed (applies at once: a new UsbCaps, §8.1 step 3).
+    /// Settings → Sharing or DisableUSBRedirection changed (applies at once: a new UsbCaps, §8.1
+    /// step 3). DisableUSBRedirection is read again either way.
     func settingsChanged(_ s: USBSettings?) {
         guard !stopped else { return }
         settings = s
@@ -157,5 +160,43 @@ final class SessionUSB {
         case .complete:
             break
         }
+    }
+}
+
+/// Watches DisableUSBRedirection (a configuration profile or `defaults write`), so running
+/// sessions follow it: checked when a profile changes (the MCX notification) and every 5 s
+/// (ordinary preferences post nothing another process sees). `onChange` runs on the watch's
+/// queue with the new value.
+final class ManagedUSBWatch {
+    static let shared = ManagedUSBWatch()
+    private let queue = DispatchQueue(label: "glide.usb.policy", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private var observer: NSObjectProtocol?
+    private var last = false
+    private var handlers: [(Bool) -> Void] = []
+
+    /// Adds a handler and starts watching (once).
+    func onChange(_ f: @escaping (Bool) -> Void) {
+        queue.async { [self] in
+            handlers.append(f)
+            guard timer == nil else { return }
+            last = ManagedConfig.usbRedirectionDisabled()
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + 5, repeating: 5, leeway: .seconds(1))
+            t.setEventHandler { [weak self] in self?.check() }
+            t.resume()
+            timer = t
+            observer = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.apple.MCX._managementStatusChangedForDomains"), object: nil, queue: nil
+            ) { [weak self] _ in self?.queue.async { self?.check() } }
+        }
+    }
+
+    private func check() {
+        let now = ManagedConfig.usbRedirectionDisabled()
+        guard now != last else { return }
+        last = now
+        log("usb: DisableUSBRedirection is now \(now ? "set: USB redirection is off" : "unset")")
+        for h in handlers { h(now) }
     }
 }

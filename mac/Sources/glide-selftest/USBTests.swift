@@ -863,4 +863,7 @@ private func usbSettingsTests() throws {
           && !ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: false])) && !ManagedConfig.usbRedirectionDisabled(DictionarySource([:]))
           && ManagedConfig.read(DictionarySource([mk: true])).disableUSBRedirection && !ManagedConfig.read(DictionarySource([mk: true])).isManagedByPolicy,
           "DisableUSBRedirection: true (a profile or ordinary preferences) turns USB off; alone it doesn't make the Mac managed")
+    check(ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: "ture"])) && ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: ["x"]]))
+          && ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: Data()])) && !ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: "no"])),
+          "DisableUSBRedirection: a value that isn't a boolean fails closed (USB off)")
 }
