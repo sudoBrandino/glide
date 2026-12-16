@@ -688,7 +688,7 @@ fn fuzz_usb() {
     for _ in 0..iters() / 8 {
         let now = std::time::Instant::now();
         let mut d = ViewerDevices::new(true);
-        d.receive(UsbMsg::Caps { speeds: USB_SPEEDS_V1, max_devices: 8, categories: USB_CATS_DEFINED });
+        d.receive(UsbMsg::Caps { speeds: USB_SPEEDS_V1, max_devices: 8, categories: USB_CATS_DEFINED }, now);
         for _ in 0..32 {
             let op = rng.below(6);
             let m = match op {
@@ -699,7 +699,7 @@ fn fuzz_usb() {
                 match op {
                     0 | 1 => {
                         if let Ok(msg) = UsbMsg::decode(&m) {
-                            d.receive(msg);
+                            d.receive(msg, now);
                         }
                     }
                     2 => {
@@ -709,7 +709,7 @@ fn fuzz_usb() {
                     _ if !m.is_empty() && m.len() <= USB_DATA_MAX => {
                         let ids: Vec<u32> = d.devices().iter().map(|x| x.device).collect();
                         if let Some(&id) = ids.get(rng.below(ids.len() + 1)) {
-                            d.receive(UsbMsg::Data { device: id, data: m.clone() });
+                            d.receive(UsbMsg::Data { device: id, data: m.clone() }, now);
                         }
                     }
                     _ => {}
@@ -719,8 +719,8 @@ fn fuzz_usb() {
                         relayed += d.take_commands(device).len();
                         match rng.below(4) {
                             0 => d.detach(device, USB_UNPLUGGED, "unplugged"),
-                            1 => d.from_usbipd(device, &mutate(&reps[rng.below(reps.len())], &mut rng, &reps)),
-                            _ => d.from_usbipd(device, &build::ret_submit(rng.below(70) as u32, 0, 0, &[])),
+                            1 => d.from_usbipd(device, &mutate(&reps[rng.below(reps.len())], &mut rng, &reps), now),
+                            _ => d.from_usbipd(device, &build::ret_submit(rng.below(70) as u32, 0, 0, &[]), now),
                         }
                     }
                 }
@@ -730,7 +730,7 @@ fn fuzz_usb() {
                 assert!(d.devices().len() <= USB_MAX_DEVICES);
                 if rng.below(2) == 0 {
                     while let Some((UsbMsg::Data { device, data }, _)) = d.poll_data() {
-                        d.receive(UsbMsg::Ack { device, bytes: data.len() as u64 }); // may be too low: detaches (reason 6)
+                        d.receive(UsbMsg::Ack { device, bytes: data.len() as u64 }, now); // may be too low: detaches (reason 6)
                     }
                 }
             });

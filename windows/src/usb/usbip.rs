@@ -125,7 +125,9 @@ impl Pending {
 /// A checked stream's buffer: bytes not checked yet (`held`), and checked bytes not taken yet.
 #[derive(Default, Debug)]
 struct Stream {
+    /// Bytes received; those before `pos` are checked (and copied to `out`).
     held: Vec<u8>,
+    pos: usize,
     /// Checked bytes the caller hasn't taken.
     out: Vec<u8>,
     /// Bytes checked so far (taken or not).
@@ -135,23 +137,36 @@ struct Stream {
 }
 
 impl Stream {
-    /// Moves the first `n` held bytes to `out`.
+    /// Appends received bytes, first dropping those already checked (once per feed, not per
+    /// header: a stream of small requests isn't copied over and over).
+    fn push(&mut self, b: &[u8]) {
+        self.held.drain(..self.pos);
+        self.pos = 0;
+        self.held.extend_from_slice(b);
+    }
+
+    /// Bytes received and not checked yet.
+    fn unchecked(&self) -> usize {
+        self.held.len() - self.pos
+    }
+
+    /// Moves the next `n` held bytes to `out`.
     fn pass(&mut self, n: usize) {
-        self.out.extend_from_slice(&self.held[..n]);
-        self.held.drain(..n);
+        self.out.extend_from_slice(&self.held[self.pos..self.pos + n]);
+        self.pos += n;
         self.at += n as u64;
     }
 
     /// Passes as much of the current body as has arrived. True when the body is complete.
     fn pass_body(&mut self) -> bool {
-        let n = (self.body as usize).min(self.held.len());
+        let n = (self.body as usize).min(self.unchecked());
         self.pass(n);
         self.body -= n as u32;
         self.body == 0
     }
 
     fn header(&self) -> Option<&[u8]> {
-        self.held.get(..USBIP_HEADER)
+        self.held.get(self.pos..self.pos + USBIP_HEADER)
     }
 }
 
@@ -174,7 +189,7 @@ impl ReplyParser {
         if self.close.is_some() {
             return;
         }
-        self.s.held.extend_from_slice(b);
+        self.s.push(b);
         while self.close.is_none() {
             if self.s.body > 0 {
                 if !self.s.pass_body() {
@@ -228,7 +243,7 @@ impl ReplyParser {
 
     /// Bytes received and not checked yet (an incomplete header).
     pub fn held(&self) -> usize {
-        self.s.held.len()
+        self.s.unchecked()
     }
 }
 
@@ -255,7 +270,7 @@ impl Gate {
         if self.close.is_some() {
             return;
         }
-        self.s.held.extend_from_slice(b);
+        self.s.push(b);
         self.run();
     }
 
@@ -366,7 +381,7 @@ impl Gate {
     /// Command bytes received and not checked (an incomplete or held-back header, and what
     /// follows it).
     pub fn held(&self) -> usize {
-        self.s.held.len()
+        self.s.unchecked()
     }
 
     /// usbipd reply bytes received and not checked yet.

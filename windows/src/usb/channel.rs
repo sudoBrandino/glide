@@ -67,6 +67,8 @@ struct Device {
     sent: u64,
     /// The host's latest `UsbAck`.
     acked: u64,
+    /// The gate has held a submit back since then with no reply from usbipd (§8.5 rule 7).
+    blocked_since: Option<Instant>,
 }
 
 impl Device {
@@ -157,7 +159,7 @@ impl ViewerDevices {
         self.last_id = device;
         self.attaches.push_back(UsbMsg::Attach { device, info: info.clone() });
         let gate = Gate::new(info.devid);
-        self.open.insert(device, Device { info, categories, attached_at: now, answered: false, gate, received: 0, consumed: 0, ack_queued: None, ack_sent: 0, outbox: VecDeque::new(), sent: 0, acked: 0 });
+        self.open.insert(device, Device { info, categories, attached_at: now, answered: false, gate, received: 0, consumed: 0, ack_queued: None, ack_sent: 0, outbox: VecDeque::new(), sent: 0, acked: 0, blocked_since: None });
         Ok(device)
     }
 
@@ -169,7 +171,7 @@ impl ViewerDevices {
 
     /// One §8 message from the host. Messages in the wrong direction, before `UsbCaps`, or for a
     /// device that isn't attached are ignored (§8.3, §8.6).
-    pub fn receive(&mut self, msg: UsbMsg) {
+    pub fn receive(&mut self, msg: UsbMsg, now: Instant) {
         if !self.usable {
             return;
         }
@@ -183,7 +185,7 @@ impl ViewerDevices {
             }
             _ if self.offer.is_none() => {}
             UsbMsg::Attach { .. } => {} // C→H only
-            UsbMsg::Data { device, data } => self.on_data(device, &data),
+            UsbMsg::Data { device, data } => self.on_data(device, &data, now),
             UsbMsg::Ack { device, bytes } => self.on_ack(device, bytes),
             UsbMsg::Detach { device, reason, detail } => {
                 if self.open.remove(&device).is_some() {
@@ -193,7 +195,7 @@ impl ViewerDevices {
         }
     }
 
-    fn on_data(&mut self, device: u32, data: &[u8]) {
+    fn on_data(&mut self, device: u32, data: &[u8], now: Instant) {
         let Some(d) = self.open.get_mut(&device) else { return };
         if !d.answered {
             d.answered = true;
@@ -211,6 +213,11 @@ impl ViewerDevices {
         d.gate.feed_commands(data);
         if let Some(c) = d.gate.close() {
             return self.detach_with_event(device, c.reason, "USB stream check failed");
+        }
+        if !d.gate.blocked() {
+            d.blocked_since = None;
+        } else if d.blocked_since.is_none() {
+            d.blocked_since = Some(now);
         }
         if before == 0 && d.gate.commands_ready() > 0 {
             self.events.push_back(Event::Commands { device });
@@ -251,14 +258,25 @@ impl ViewerDevices {
         }
     }
 
-    /// Bytes usbipd answered for `device`. Checked (a bad reply detaches it with reason 7), then
-    /// queued for the host; a reply may also let a held-back submit through.
-    pub fn from_usbipd(&mut self, device: u32, bytes: &[u8]) {
+    /// Bytes usbipd answered for `device`, at most `reply_room` (more detaches it with reason 7:
+    /// the driver read past what it was allowed). Checked (a bad reply detaches it with reason 7),
+    /// then queued for the host; a reply may also let a held-back submit through.
+    pub fn from_usbipd(&mut self, device: u32, bytes: &[u8], now: Instant) {
+        if bytes.len() > self.reply_room(device) {
+            return self.detach_with_event(device, USB_IO, "read more of the USB sharing service's replies than the window allows");
+        }
         let Some(d) = self.open.get_mut(&device) else { return };
         let before = d.gate.commands_ready();
         d.gate.feed_replies(bytes);
         if let Some(c) = d.gate.close() {
-            return self.detach_with_event(device, c.reason, "the USB sharing service sent an invalid reply");
+            let detail = if c.reason == USB_IO { "the USB sharing service sent an invalid reply" } else { "USB stream check failed" };
+            return self.detach_with_event(device, c.reason, detail);
+        }
+        // Reply progress restarts the hold timer; a hold that ended stops it.
+        if !d.gate.blocked() {
+            d.blocked_since = None;
+        } else if !bytes.is_empty() {
+            d.blocked_since = Some(now);
         }
         let checked = d.gate.take_replies();
         d.outbox.extend(checked);
@@ -283,18 +301,27 @@ impl ViewerDevices {
         }
     }
 
-    /// The attach timeout (§8.3): devices the host hasn't answered within `USB_ATTACH_TIMEOUT`
-    /// are detached with reason 3.
+    /// The timers: the attach timeout (§8.3; devices the host hasn't answered within
+    /// `USB_ATTACH_TIMEOUT` are detached with reason 3), and the hold timeout (§8.5 rule 7; a
+    /// device whose gate has held a submit back for `USB_HOLD_TIMEOUT` with no reply from usbipd
+    /// meanwhile is detached with reason 6: the host broke the limits, and whatever it queued
+    /// behind the held submit, unlinks included, would never get through).
     pub fn tick(&mut self, now: Instant) {
         let late: Vec<u32> = self.open.iter().filter(|(_, d)| !d.answered && now.saturating_duration_since(d.attached_at) >= USB_ATTACH_TIMEOUT).map(|(&id, _)| id).collect();
         for device in late {
             self.detach_with_event(device, USB_UNAVAILABLE, "the Mac didn't answer");
         }
+        let stuck: Vec<u32> = self.open.iter().filter(|(_, d)| d.blocked_since.is_some_and(|t| now.saturating_duration_since(t) >= USB_HOLD_TIMEOUT)).map(|(&id, _)| id).collect();
+        for device in stuck {
+            self.detach_with_event(device, USB_PROTOCOL, "the Mac kept more USB requests pending than allowed");
+        }
     }
 
     /// When `tick` next has something to do.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.open.values().filter(|d| !d.answered).map(|d| d.attached_at + USB_ATTACH_TIMEOUT).min()
+        let attach = self.open.values().filter(|d| !d.answered).map(|d| d.attached_at + USB_ATTACH_TIMEOUT);
+        let hold = self.open.values().filter_map(|d| d.blocked_since).map(|t| t + USB_HOLD_TIMEOUT);
+        attach.chain(hold).min()
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
@@ -370,7 +397,7 @@ mod tests {
     /// A session with one key attached and its UsbAttach written.
     fn attached(now: Instant) -> (ViewerDevices, u32) {
         let mut v = ViewerDevices::new(true);
-        v.receive(caps(8));
+        v.receive(caps(8), Instant::now());
         drain_events(&mut v);
         let id = v.attach(key(USB_SPEED_FULL), USB_CAT_HID | USB_CAT_SMART_CARD, now).unwrap();
         assert!(matches!(drain_control(&mut v)[..], [UsbMsg::Attach { device, .. }] if device == id));
@@ -382,18 +409,18 @@ mod tests {
         let now = Instant::now();
         let mut v = ViewerDevices::new(true);
         assert_eq!(v.attach(key(USB_SPEED_FULL), USB_CAT_HID, now), Err(USB_NOT_ENABLED));
-        v.receive(UsbMsg::Data { device: 1, data: vec![1] });
+        v.receive(UsbMsg::Data { device: 1, data: vec![1] }, Instant::now());
         assert_eq!((v.poll_event(), v.poll_control(), v.available()), (None, None, false));
-        v.receive(caps(8));
+        v.receive(caps(8), Instant::now());
         assert_eq!(drain_events(&mut v), vec![Event::Offered(Offer { speeds: USB_SPEEDS_V1, max_devices: 8, categories: USB_CATS_DEFAULT })]);
-        v.receive(caps(8));
+        v.receive(caps(8), Instant::now());
         assert_eq!(v.poll_event(), None, "the same offer again changes nothing");
         // A viewer whose switch is off ignores everything.
         let mut off = ViewerDevices::new(false);
-        off.receive(caps(8));
+        off.receive(caps(8), Instant::now());
         assert_eq!((off.poll_event(), off.offer(), off.attach(key(USB_SPEED_FULL), USB_CAT_HID, now)), (None, None, Err(USB_NOT_ENABLED)));
         // Wrong direction: UsbAttach from the host is ignored.
-        v.receive(UsbMsg::Attach { device: 9, info: key(USB_SPEED_FULL) });
+        v.receive(UsbMsg::Attach { device: 9, info: key(USB_SPEED_FULL) }, Instant::now());
         assert_eq!((v.poll_event(), v.devices().len()), (None, 0));
     }
 
@@ -401,7 +428,7 @@ mod tests {
     fn attach_follows_the_offer_and_ids_only_go_up() {
         let now = Instant::now();
         let mut v = ViewerDevices::new(true);
-        v.receive(caps(2));
+        v.receive(caps(2), Instant::now());
         assert_eq!(v.attach(key(USB_SPEED_SUPER), USB_CAT_HID, now), Err(USB_UNSUPPORTED));
         assert_eq!(v.attach(key(USB_SPEED_FULL), USB_CAT_HID, now), Ok(1));
         assert_eq!(v.attach(key(USB_SPEED_HIGH), USB_CAT_HID, now), Ok(2));
@@ -413,7 +440,7 @@ mod tests {
         assert_eq!(ctl[2], UsbMsg::Detach { device: 1, reason: USB_DETACHED, detail: String::new() });
         assert_eq!(v.attach(key(USB_SPEED_LOW), USB_CAT_HID, now), Ok(3), "a new id, never 1 again");
         // Withdrawn: nothing until an offer with both fields nonzero.
-        v.receive(UsbMsg::Caps { speeds: USB_SPEEDS_V1, max_devices: 0, categories: USB_CATS_DEFAULT });
+        v.receive(UsbMsg::Caps { speeds: USB_SPEEDS_V1, max_devices: 0, categories: USB_CATS_DEFAULT }, Instant::now());
         assert!(!v.available());
         assert_eq!(v.attach(key(USB_SPEED_FULL), USB_CAT_HID, now), Err(USB_NOT_ENABLED));
         assert_eq!(v.devices().len(), 2, "the host detaches them, not the viewer");
@@ -425,26 +452,26 @@ mod tests {
         let now = Instant::now();
         let (mut v, id) = attached(now);
         let mut cmd = get_desc(1);
-        v.receive(UsbMsg::Data { device: id, data: cmd[..30].to_vec() });
+        v.receive(UsbMsg::Data { device: id, data: cmd[..30].to_vec() }, Instant::now());
         assert_eq!(drain_events(&mut v), vec![Event::Answered { device: id }]);
         assert_eq!((v.take_commands(id), v.poll_control()), (Vec::new(), None), "an incomplete header is held, unconsumed");
-        v.receive(UsbMsg::Data { device: id, data: cmd[30..].to_vec() });
+        v.receive(UsbMsg::Data { device: id, data: cmd[30..].to_vec() }, Instant::now());
         assert_eq!(drain_events(&mut v), vec![Event::Commands { device: id }]);
         assert_eq!(v.take_commands(id), cmd);
         assert_eq!(v.poll_control(), Some(UsbMsg::Ack { device: id, bytes: USBIP_HEADER as u64 }));
         // usbipd's reply goes back to the host once checked.
         let reply = build::ret_submit(1, 0, 18, &[0x12; 18]);
         assert!(v.reply_room(id) >= reply.len());
-        v.from_usbipd(id, &reply);
+        v.from_usbipd(id, &reply, Instant::now());
         assert_eq!(v.poll_data(), Some((UsbMsg::Data { device: id, data: reply.clone() }, true)), "a security key goes with control messages");
         // Another device's devid: detached with reason 9, and the host is told.
         cmd = build::submit(2, DEVID + 1, 1, 0, 8, [0; 8], &[], 0);
-        v.receive(UsbMsg::Data { device: id, data: cmd });
+        v.receive(UsbMsg::Data { device: id, data: cmd }, Instant::now());
         assert_eq!(drain_events(&mut v), vec![Event::Detached { device: id, reason: USB_BAD_USBIP, detail: "USB stream check failed".into(), by_host: false }]);
         assert!(matches!(v.poll_control(), Some(UsbMsg::Detach { reason: USB_BAD_USBIP, .. })));
         // Stale messages for it are ignored.
-        v.receive(UsbMsg::Data { device: id, data: get_desc(3) });
-        v.receive(UsbMsg::Detach { device: id, reason: 0, detail: String::new() });
+        v.receive(UsbMsg::Data { device: id, data: get_desc(3) }, Instant::now());
+        v.receive(UsbMsg::Detach { device: id, reason: 0, detail: String::new() }, Instant::now());
         assert_eq!((v.poll_event(), v.poll_control()), (None, None));
     }
 
@@ -452,10 +479,10 @@ mod tests {
     fn a_bad_usbipd_reply_detaches_with_reason_7() {
         let now = Instant::now();
         let (mut v, id) = attached(now);
-        v.receive(UsbMsg::Data { device: id, data: get_desc(1) });
+        v.receive(UsbMsg::Data { device: id, data: get_desc(1) }, Instant::now());
         v.take_commands(id);
         drain_events(&mut v);
-        v.from_usbipd(id, &build::ret_submit(9, 0, 0, &[]));
+        v.from_usbipd(id, &build::ret_submit(9, 0, 0, &[]), Instant::now());
         assert!(matches!(drain_events(&mut v)[..], [Event::Detached { reason: USB_IO, by_host: false, .. }]));
         assert_eq!(v.poll_data(), None, "nothing unchecked reaches the host");
     }
@@ -469,7 +496,7 @@ mod tests {
         assert_eq!(v.next_deadline(), Some(t0 + USB_ATTACH_TIMEOUT));
         v.tick(t0 + Duration::from_millis(9_999));
         assert_eq!(v.poll_event(), None);
-        v.receive(UsbMsg::Data { device: other, data: get_desc(1) });
+        v.receive(UsbMsg::Data { device: other, data: get_desc(1) }, Instant::now());
         drain_events(&mut v);
         v.tick(t0 + USB_ATTACH_TIMEOUT);
         assert_eq!(drain_events(&mut v), vec![Event::Detached { device: id, reason: USB_UNAVAILABLE, detail: "the Mac didn't answer".into(), by_host: false }]);
@@ -479,7 +506,7 @@ mod tests {
         assert!(v.is_attached(other));
         // A host's refusal counts as an answer too.
         let (mut v, id) = attached(t0);
-        v.receive(UsbMsg::Detach { device: id, reason: USB_NOT_ALLOWED, detail: "hid_input not allowed".into() });
+        v.receive(UsbMsg::Detach { device: id, reason: USB_NOT_ALLOWED, detail: "hid_input not allowed".into() }, Instant::now());
         assert!(matches!(drain_events(&mut v)[..], [Event::Detached { reason: USB_NOT_ALLOWED, by_host: true, .. }]));
         v.tick(t0 + Duration::from_secs(11));
         assert_eq!((v.poll_event(), v.poll_control()), (None, None), "nothing is sent in reply to UsbDetach");
@@ -491,29 +518,29 @@ mod tests {
         for bad in [UsbMsg::Data { device: 1, data: Vec::new() }, UsbMsg::Data { device: 1, data: vec![0; USB_DATA_MAX + 1] }, UsbMsg::Ack { device: 1, bytes: 1 }] {
             let (mut v, id) = attached(now);
             assert_eq!(id, 1);
-            v.receive(bad.clone());
+            v.receive(bad.clone(), Instant::now());
             assert!(matches!(v.poll_control(), Some(UsbMsg::Detach { device: 1, reason: USB_PROTOCOL, .. })), "{bad:?}");
         }
         // The host may be USB_WINDOW past the last ack, and no further: a long OUT whose bytes the
         // driver doesn't take stays unconsumed.
         let (mut v, id) = attached(now);
-        v.receive(UsbMsg::Data { device: id, data: build::submit(1, DEVID, 0, 2, USB_URB_MAX, [0; 8], &[], 0) });
+        v.receive(UsbMsg::Data { device: id, data: build::submit(1, DEVID, 0, 2, USB_URB_MAX, [0; 8], &[], 0) }, Instant::now());
         let mut total = USBIP_HEADER as u64;
         while total + USB_DATA_MAX as u64 <= USB_WINDOW {
-            v.receive(UsbMsg::Data { device: id, data: vec![1; USB_DATA_MAX] });
+            v.receive(UsbMsg::Data { device: id, data: vec![1; USB_DATA_MAX] }, Instant::now());
             total += USB_DATA_MAX as u64;
         }
         let room = (USB_WINDOW - total) as usize;
-        v.receive(UsbMsg::Data { device: id, data: vec![1; room] });
+        v.receive(UsbMsg::Data { device: id, data: vec![1; room] }, Instant::now());
         assert!(v.is_attached(id), "exactly USB_WINDOW is allowed");
         assert_eq!(v.take_commands(id).len() as u64, USB_WINDOW);
         assert_eq!(v.poll_control(), Some(UsbMsg::Ack { device: id, bytes: USB_WINDOW }));
-        v.receive(UsbMsg::Data { device: id, data: vec![1; USB_DATA_MAX] });
-        v.receive(UsbMsg::Data { device: id, data: vec![1; USB_DATA_MAX] });
+        v.receive(UsbMsg::Data { device: id, data: vec![1; USB_DATA_MAX] }, Instant::now());
+        v.receive(UsbMsg::Data { device: id, data: vec![1; USB_DATA_MAX] }, Instant::now());
         assert!(v.is_attached(id), "the ack opened the window again");
         let (mut v, id) = attached(now);
         for _ in 0..16 {
-            v.receive(UsbMsg::Data { device: id, data: vec![0; USB_DATA_MAX] }); // not USB/IP: closes at once
+            v.receive(UsbMsg::Data { device: id, data: vec![0; USB_DATA_MAX] }, Instant::now()); // not USB/IP: closes at once
         }
         assert!(!v.is_attached(id));
     }
@@ -528,19 +555,19 @@ mod tests {
             cmds.extend(build::submit(seq, DEVID, 1, 1, 8, [0; 8], &[], 4));
         }
         for chunk in cmds.chunks(USB_DATA_MAX) {
-            v.receive(UsbMsg::Data { device: id, data: chunk.to_vec() });
+            v.receive(UsbMsg::Data { device: id, data: chunk.to_vec() }, Instant::now());
         }
         assert_eq!(v.take_commands(id).len(), 64 * USBIP_HEADER);
         assert_eq!(v.poll_control(), Some(UsbMsg::Ack { device: id, bytes: (64 * USBIP_HEADER) as u64 }));
         // A reply lets it through.
-        v.from_usbipd(id, &build::ret_submit(1, 0, 0, &[]));
+        v.from_usbipd(id, &build::ret_submit(1, 0, 0, &[]), Instant::now());
         assert!(drain_events(&mut v).contains(&Event::Commands { device: id }));
         assert_eq!(v.take_commands(id).len(), USBIP_HEADER);
         // Replies only as far as the window: the driver reads usbipd up to reply_room.
         assert_eq!(v.reply_room(id), USB_WINDOW as usize - USBIP_HEADER);
         while v.poll_data().is_some() {}
         assert_eq!(v.reply_room(id), USB_WINDOW as usize - USBIP_HEADER, "sent but not acked");
-        v.receive(UsbMsg::Ack { device: id, bytes: USBIP_HEADER as u64 });
+        v.receive(UsbMsg::Ack { device: id, bytes: USBIP_HEADER as u64 }, Instant::now());
         assert_eq!(v.reply_room(id), USB_WINDOW as usize);
     }
 
@@ -548,7 +575,7 @@ mod tests {
     fn data_from_other_devices_goes_with_file_chunks_round_robin() {
         let now = Instant::now();
         let mut v = ViewerDevices::new(true);
-        v.receive(UsbMsg::Caps { speeds: USB_SPEEDS_V1, max_devices: 8, categories: USB_CATS_DEFINED });
+        v.receive(UsbMsg::Caps { speeds: USB_SPEEDS_V1, max_devices: 8, categories: USB_CATS_DEFINED }, Instant::now());
         let a = v.attach(key(USB_SPEED_FULL), USB_CAT_HID, now).unwrap();
         let b = v.attach(UsbDeviceInfo { devid: DEVID + 1, ..key(USB_SPEED_HIGH) }, USB_CAT_OTHER, now).unwrap();
         assert!(v.poll_data().is_none());
@@ -558,10 +585,10 @@ mod tests {
             for seq in 1..=40u32 {
                 c.extend(build::submit(seq, devid, 1, 2, 1024, [0; 8], &[], 0));
             }
-            v.receive(UsbMsg::Data { device: dev, data: c });
+            v.receive(UsbMsg::Data { device: dev, data: c }, Instant::now());
             v.take_commands(dev);
             for seq in 1..=40u32 {
-                v.from_usbipd(dev, &build::ret_submit(seq, 0, 1024, &[9; 1024]));
+                v.from_usbipd(dev, &build::ret_submit(seq, 0, 1024, &[9; 1024]), Instant::now());
             }
         }
         let order: Vec<(u32, usize, bool)> = std::iter::from_fn(|| v.poll_data()).map(|(m, urgent)| match m {
@@ -579,12 +606,55 @@ mod tests {
         let now = Instant::now();
         let (mut v, id) = attached(now);
         for seq in 1..=10_000u32 {
-            v.receive(UsbMsg::Data { device: id, data: build::submit(seq, DEVID, 1, 1, 8, [0; 8], &[], 4) });
+            v.receive(UsbMsg::Data { device: id, data: build::submit(seq, DEVID, 1, 1, 8, [0; 8], &[], 4) }, Instant::now());
             v.take_commands(id);
-            v.from_usbipd(id, &build::ret_submit(seq, 0, 0, &[]));
+            v.from_usbipd(id, &build::ret_submit(seq, 0, 0, &[]), Instant::now());
             while v.poll_data().is_some() {}
-            v.receive(UsbMsg::Ack { device: id, bytes: seq as u64 * USBIP_HEADER as u64 });
+            v.receive(UsbMsg::Ack { device: id, bytes: seq as u64 * USBIP_HEADER as u64 }, Instant::now());
         }
         assert_eq!(drain_control(&mut v).len(), 1, "one ack per device");
+    }
+
+    #[test]
+    fn a_hold_without_reply_progress_detaches_with_reason_6() {
+        let t0 = Instant::now();
+        let (mut v, id) = attached(t0);
+        // 4 MiB pending, then a submit the gate holds and an unlink stuck behind it.
+        let mut c: Vec<u8> = (1..=4u32).flat_map(|seq| build::submit(seq, DEVID, 1, 2, USB_URB_MAX, [0; 8], &[], 0)).collect();
+        c.extend(build::submit(5, DEVID, 1, 2, 1, [0; 8], &[], 0));
+        c.extend(build::unlink(6, DEVID, 1));
+        v.receive(UsbMsg::Data { device: id, data: c }, t0);
+        v.take_commands(id);
+        drain_events(&mut v);
+        assert_eq!(v.next_deadline(), Some(t0 + USB_HOLD_TIMEOUT));
+        v.tick(t0 + Duration::from_secs(9));
+        // Part of a reply is progress: the timer starts again.
+        v.from_usbipd(id, &build::ret_submit(1, 0, 0, &[])[..20], t0 + Duration::from_secs(9));
+        v.tick(t0 + Duration::from_secs(15));
+        assert!(v.is_attached(id));
+        assert_eq!(v.next_deadline(), Some(t0 + Duration::from_secs(9) + USB_HOLD_TIMEOUT));
+        v.tick(t0 + Duration::from_secs(19));
+        assert!(matches!(&drain_events(&mut v)[..], [Event::Detached { reason: USB_PROTOCOL, by_host: false, .. }]));
+        assert!(matches!(drain_control(&mut v)[..], [UsbMsg::Detach { reason: USB_PROTOCOL, .. }]));
+        // A hold that ends stops the timer.
+        let (mut v, id) = attached(t0);
+        let c: Vec<u8> = (1..=65u32).flat_map(|seq| build::submit(seq, DEVID, 1, 1, 8, [0; 8], &[], 4)).collect();
+        v.receive(UsbMsg::Data { device: id, data: c }, t0);
+        assert!(v.next_deadline().is_some());
+        v.take_commands(id);
+        v.from_usbipd(id, &build::ret_submit(1, 0, 0, &[]), t0);
+        assert_eq!(v.next_deadline(), None);
+    }
+
+    #[test]
+    fn reading_past_reply_room_detaches_with_reason_7() {
+        let now = Instant::now();
+        let (mut v, id) = attached(now);
+        v.receive(UsbMsg::Data { device: id, data: get_desc(1) }, now);
+        drain_events(&mut v);
+        let room = v.reply_room(id);
+        v.from_usbipd(id, &vec![0; room + 1], now);
+        assert!(matches!(&drain_events(&mut v)[..], [Event::Detached { reason: USB_IO, .. }]));
+        assert!(!v.is_attached(id));
     }
 }

@@ -25,6 +25,9 @@ pub const USB_MAX_PENDING_BYTES: u64 = 4 << 20;
 pub const USB_RECENT: usize = 64;
 /// The viewer detaches a device the host hasn't answered within this long (`USB_ATTACH_TIMEOUT`).
 pub const USB_ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The viewer detaches a device (reason 6) whose gate has held a submit back this long with no
+/// reply from usbipd meanwhile (§8.5 rule 7): a host within the limits is never held.
+pub const USB_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// USB/IP speeds (Linux `enum usb_device_speed`); `UsbCaps.speeds` bit n = speed n.
 pub const USB_SPEED_LOW: u8 = 1;
@@ -307,6 +310,7 @@ pub(crate) mod tests {
         assert_eq!(USB_MAX_PENDING_BYTES, n("max_pending_bytes"));
         assert_eq!(USB_RECENT as u64, n("recent"));
         assert_eq!(USB_ATTACH_TIMEOUT.as_secs(), n("attach_timeout_s"));
+        assert_eq!(USB_HOLD_TIMEOUT.as_secs(), n("hold_timeout_s"));
         assert_eq!(u64::from(USB_SPEEDS_V1), n("speeds_v1"));
         assert_eq!(u64::from(USB_CATS_DEFAULT), n("categories_default"));
         let cats = &c["categories"];

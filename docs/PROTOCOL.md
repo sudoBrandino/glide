@@ -1484,11 +1484,22 @@ pending, detaches the device with reason **7**.
    unlinked: the host may have sent the unlink before the reply reached it, the race the kernel
    document describes. usbipd answers such an unlink with status 0.)
 7. **Limits.** usbipd-win queues every submit it is given and allocates its whole buffer at once,
-   so the gate keeps at most **64** requests pending (`USB_MAX_PENDING`, submits and unlinks) and at
-   most **4 MiB** in the buffers of pending submits (`USB_MAX_PENDING_BYTES`, the sum of their
-   `transfer_buffer_length`s). A submit that would go over either is not refused: its header is held
-   back, unconsumed, until replies bring the device under both limits, and the window then stops the
-   host (§8.4). An unlink is never held back.
+   so a submit goes to usbipd only while fewer than **64** requests are pending (`USB_MAX_PENDING`,
+   submits and unlinks counted together) and the buffers of pending submits, its own included, come
+   to at most **4 MiB** (`USB_MAX_PENDING_BYTES`, the sum of their `transfer_buffer_length`s). The
+   limits apply when a submit is let through: unlinks (at most one per pending or recent submit,
+   rule 6) can add up to 128 more pending requests.
+
+   **The host keeps within both limits itself**, counting its own requests as pending until it
+   receives their replies (the viewer sees each reply first, so its count is never higher). The
+   gate's hold-back only catches a host that breaks the rule: a submit that would go over either
+   limit is not refused, its header is held back, unconsumed, until replies bring the device under
+   both, and the window stops the host meanwhile (§8.4). The stream is ordered, so whatever the host
+   sent after the held header waits too, unlinks included (an unlink is never held back on its own
+   account). A device whose gate has held a submit back for **10 s** (`USB_HOLD_TIMEOUT`) with no
+   reply from usbipd meanwhile is detached with reason **6**: usbipd-win aborts a whole endpoint
+   only once it has an unlink for every pending submit on it, so an unlink stuck behind the held
+   header could otherwise leave the device hung for good.
 8. Only an incomplete header, or one held by rule 7, is held back. A checked header goes to usbipd
    at once, and so does the OUT data after it as it arrives: a request larger than the window still
    flows.
@@ -1606,7 +1617,7 @@ Each side has its own switch, **off by default**:
 | 3 | unavailable: no virtual controller (host), usbipd isn't there, or no answer to `UsbAttach` within 10 s (viewer) |
 | 4 | unplugged from the PC |
 | 5 | too many devices (§8.1, §8.3) |
-| 6 | protocol error: window, payload size or ack (§8.4) |
+| 6 | protocol error: window, payload size or ack (§8.4), or a submit held back for 10 s (§8.5 rule 7) |
 | 7 | I/O error on the local end (the usbipd connection or a reply from usbipd that doesn't parse, the virtual port) |
 | 8 | unsupported: an isochronous transfer, a speed, a class or a hub v1 doesn't carry |
 | 9 | invalid USB/IP stream (§8.5) |
