@@ -148,6 +148,11 @@ pub struct Config {
     /// session use its security keys at all. Off by default; nothing uses it until a kind ships
     /// (`seckey::IMPLEMENTED_KINDS`). Absent in older configs, which aren't rewritten for it.
     pub security_keys: bool,
+    /// USB redirection (PROTOCOL.md §8, docs/USB_REDIRECTION.md): whether this PC lets a Mac use
+    /// USB devices plugged into it. Off by default; with it off the viewer doesn't advertise the
+    /// feature. Attaching a device is still a separate choice, per device and session. Absent in
+    /// older configs, which aren't rewritten for it.
+    pub usb_redirection: bool,
     /// Reverse connect was reviewed once (`reverse::review`, Glide 0.8.1): absent in a config from
     /// 0.7 or 0.8.0, which turns it off for computers that had it on by 0.7's default. A config
     /// made by this version needs no review.
@@ -191,6 +196,7 @@ impl Default for Config {
             prefer_tailscale: true,
             open_at_signin: None,
             security_keys: false,
+            usb_redirection: false,
             reverse_connect_reviewed: true,
             extra: Map::new(),
         }
@@ -399,6 +405,12 @@ pub fn parse(text: &str) -> Loaded {
         None | Some(Value::Null) => {}
         Some(Value::Bool(b)) => c.security_keys = b,
         Some(_) => bad.push("security_keys"),
+    }
+    // Optional (absent = off), so a config without it needn't be rewritten.
+    match obj.remove("usb_redirection") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => c.usb_redirection = b,
+        Some(_) => bad.push("usb_redirection"),
     }
     let reviewed = obj.remove("reverse_connect_reviewed");
     if c.mode.as_deref().is_some_and(|m| mode_from_str(m).is_none()) {
@@ -928,6 +940,17 @@ mod tests {
         assert!(!parse(&Value::Object(obj).to_string()).needs_save, "absent security_keys needs no rewrite");
         let bad = parse(r#"{"version":1,"security_keys":"yes"}"#);
         assert!(!bad.config.security_keys && bad.warning.is_some_and(|w| w.contains("security_keys")));
+        // USB redirection: the same rules.
+        assert!(!old.usb_redirection && !Config::default().usb_redirection);
+        let mut full = parse(&to_json(&Config::default())).config;
+        full.usb_redirection = true;
+        let back = parse(&to_json(&full));
+        assert!(back.config.usb_redirection && !back.needs_save && back.warning.is_none());
+        let mut obj: Map<String, Value> = serde_json::from_str(&to_json(&Config::default())).unwrap();
+        obj.remove("usb_redirection");
+        assert!(!parse(&Value::Object(obj).to_string()).needs_save, "absent usb_redirection needs no rewrite");
+        let bad = parse(r#"{"version":1,"usb_redirection":1}"#);
+        assert!(!bad.config.usb_redirection && bad.warning.is_some_and(|w| w.contains("usb_redirection")));
     }
 
     #[test]

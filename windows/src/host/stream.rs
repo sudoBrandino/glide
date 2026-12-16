@@ -104,6 +104,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
             Action::Ignore("input extension (no InputCaps sent)")
         }
         ClientMsg::Sk(_) => Action::Ignore("security keys (this host offers none, PROTOCOL.md §7.7)"),
+        ClientMsg::Usb(_) => Action::Ignore("USB redirection (this host offers none, PROTOCOL.md §8.6)"),
     })
 }
 

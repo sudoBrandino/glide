@@ -1278,6 +1278,7 @@ USB_URB_MAX = 1 << 20
 USB_MAX_PENDING = 64            # requests (submits + unlinks) pending per device, on the viewer's gate
 USB_MAX_PENDING_BYTES = 4 << 20  # sum of the pending submits' transfer_buffer_length per device
 USB_ATTACH_TIMEOUT = 10        # s: the viewer detaches (reason 3) a device the host hasn't answered
+USB_HOLD_TIMEOUT = 10          # s: ... and (reason 6) one whose gate held a submit this long with no usbipd reply
 USB_RECENT = 64                 # completed request numbers remembered, for an unlink that crossed its reply
 # USB/IP speed values (Linux enum usb_device_speed); UsbCaps.speeds bit n = speed n.
 USB_SPEED_LOW, USB_SPEED_FULL, USB_SPEED_HIGH, USB_SPEED_SUPER = 1, 2, 3, 5
@@ -1491,7 +1492,9 @@ class UsbGate:
     """The viewer's check of the host's command stream (§8.5), before any byte reaches usbipd. It also reads the
     replies it relays from usbipd, to know what is pending: at USB_MAX_PENDING requests or USB_MAX_PENDING_BYTES
     of submit buffers it holds the next submit's header back (the window then pushes back on the host) instead
-    of detaching. feed_commands / feed_replies; result() -> {"commands", "forward", "held", "blocked"} or
+    of detaching. The host is meant to stay within the limits itself; whatever it sent after a held header waits
+    too, unlinks included, and the viewer detaches (reason 6) after USB_HOLD_TIMEOUT with no reply from usbipd
+    (a timer, not part of this pure check). feed_commands / feed_replies; result() -> {"commands", "forward", "held", "blocked"} or
     {"close": reason, "at": offset in the command stream}."""
 
     def __init__(self, devid):
@@ -1799,6 +1802,8 @@ def usb_gate_vectors():
         ("a reply makes room for it", [c(ins(1, 65)), r(usbip_ret_submit(1, 0, 0))]),
         ("4 MiB of pending buffers: the next request waits", [c(ins(1, 4, USB_URB_MAX) + ins(5, 1, 1))]),
         ("an unlink is never held back", [c(ins(1, 64) + usbip_unlink(65, d, 1))]),
+        ("unlink behind a held submit stays held", [c(ins(1, 64) + usbip_submit(65, d, 1, 0, 18, setup=USB_GET_DEV_DESC)
+                                                      + usbip_unlink(66, d, 1))]),
         ("return code from the host", [c(USB_EX_RET_OUT)]),
         ("another device's devid", [c(usbip_submit(1, d + 1, 1, 0, 18, setup=USB_GET_DEV_DESC))]),
         ("isochronous (number_of_packets 1)", [c(usbip_submit(8, d, 1, 3, 192, npackets=1))]),
@@ -1921,7 +1926,7 @@ def usb_vectors_json():
     rows = lambda items: ",\n".join("  " + j(x) for x in items)
     consts = {"cap_bit": 18, "data_max": USB_DATA_MAX, "window": USB_WINDOW, "max_devices": USB_MAX_DEVICES,
               "text_max": USB_TEXT_MAX, "urb_max": USB_URB_MAX, "max_pending": USB_MAX_PENDING,
-              "max_pending_bytes": USB_MAX_PENDING_BYTES, "recent": USB_RECENT, "attach_timeout_s": USB_ATTACH_TIMEOUT, "speeds_v1": USB_SPEEDS_V1,
+              "max_pending_bytes": USB_MAX_PENDING_BYTES, "recent": USB_RECENT, "attach_timeout_s": USB_ATTACH_TIMEOUT, "hold_timeout_s": USB_HOLD_TIMEOUT, "speeds_v1": USB_SPEEDS_V1,
               "categories": {k: v for k, v in USB_CAT.items()}, "categories_default": USB_CAT_DEFAULT}
     gate = ({"what": w, "devid": USB_EX_DEVID, "events": [[k, b.hex()] for k, b in ev], "result": usb_gate(ev, USB_EX_DEVID)}
             for w, ev in usb_gate_vectors())

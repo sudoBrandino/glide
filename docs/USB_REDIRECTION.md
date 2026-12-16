@@ -213,11 +213,15 @@ PROTOCOL.md §8 defines it; the choices, and why:
   for the attached device's `devid`, endpoints 0–15, no isochronous transfers, at most 1 MiB per
   transfer, no request number already in use and no unlink for a request that isn't pending. It
   also reads usbipd's replies to know what is pending, and keeps the Mac to **64 pending requests
-  and 4 MiB of pending buffers** per device: usbipd-win queues every submit without a limit and
+  and 4 MiB of pending buffers** per device when it lets a submit through (unlinks can add up to
+  128 more): usbipd-win queues every submit without a limit and
   allocates its whole buffer at once (`new byte[urb.len]` in `AttachedEndpoint.HandleSubmitAsync`,
   inference from the source), so a compromised Mac could otherwise make the SYSTEM service allocate
-  gigabytes with IN requests, which carry no payload for the window to count. At the limit the gate
-  holds the next header back and the window does the rest; it doesn't detach. The Mac checks every
+  gigabytes with IN requests, which carry no payload for the window to count. The Mac keeps within
+  the limits itself, counting from its own replies; a Mac that doesn't is caught by the gate, which
+  holds the next header back (the window does the rest) and detaches the device (reason 6) if the
+  hold lasts 10 s with no reply from usbipd, since anything queued behind it, unlinks included,
+  waits too. The Mac checks every
   reply against a pending request, and **every descriptor the device returns while attached**
   (device, every configuration and alternate setting, other-speed configurations, HID report
   descriptors) against `UsbAttach`, its allowed categories and the earlier reads, before macOS sees
@@ -704,6 +708,10 @@ Not part of this design's checks yet; each becomes work in the phase named.
   to unbind every device Glide bound (one UAC prompt), so nothing stays shared on the port (U1).
 - **Fuzz the stream checks** (the gate, the reply check, the descriptor and report parsers) in U1,
   like the other messages.
+- **usbipd-win's handling of submits and unlinks**, to check on the owner's PC (U1): whether it
+  sizes a control transfer's buffer by `transfer_buffer_length` or by the setup packet's `wLength`;
+  whether it frees a cancelled submit before it sends the `RET_UNLINK`; and that it never sends a
+  `RET_SUBMIT` for a submit after the `RET_UNLINK` (−104) that ended it.
 - **Verify the karstx profile's CMS signature.** The claim that Apple granted the entitlement to an
   individual team ([§6.1](#61-the-api-and-the-entitlement)) rests on a provisioning profile whose
   signature wasn't checked (before Appendix A is filed).

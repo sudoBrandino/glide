@@ -51,6 +51,7 @@ pub mod setup;
 pub mod signin;
 pub mod supervisor;
 pub mod tailscale;
+pub mod usb;
 pub mod util;
 pub mod version;
 pub mod view_size;

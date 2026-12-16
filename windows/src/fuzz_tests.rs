@@ -249,7 +249,7 @@ fn tiny_png() -> Vec<u8> {
 /// One of every message either side sends, plus the reference encodings of PROTOCOL.md.
 fn message_corpus() -> Vec<Vec<u8>> {
     let mut v = transcripts().records;
-    for doc in [include_str!("../../docs/file-transfer-vectors.json"), include_str!("../../docs/display-vectors.json"), include_str!("../../docs/sk-vectors.json")] {
+    for doc in [include_str!("../../docs/file-transfer-vectors.json"), include_str!("../../docs/display-vectors.json"), include_str!("../../docs/sk-vectors.json"), include_str!("../../docs/usb-vectors.json")] {
         for m in json(doc)["messages"].as_array().unwrap() {
             v.push(unhex(m["hex"].as_str().unwrap()));
         }
@@ -354,6 +354,12 @@ fn fuzz_host_messages() {
             if let Ok(k) = crate::seckey::SkMsg::decode(&m) {
                 decoded += 1;
                 assert!(crate::seckey::SkMsg::decode(&k.encode()).is_ok(), "re-encoded {k:?} doesn't decode");
+            }
+        });
+        guard("UsbMsg::decode", &m, || {
+            if let Ok(u) = crate::usb::UsbMsg::decode(&m) {
+                decoded += 1;
+                assert!(crate::usb::UsbMsg::decode(&u.encode()).is_ok(), "re-encoded {u:?} doesn't decode");
             }
         });
     }
@@ -614,6 +620,123 @@ fn fuzz_security_keys() {
             });
         }
     }
+}
+
+#[test]
+fn fuzz_usb() {
+    // The viewer's USB redirection core (PROTOCOL.md §8, USB_REDIRECTION.md §8 phase U1) on host
+    // input: the gate on mutated USB/IP command streams and usbipd replies fed in random pieces,
+    // the reply check from random pending states, and the device-channel state machine on mutated
+    // §8 messages, with the gate's pending limits and every reply queue staying bounded.
+    use crate::usb::channel::{Event, ViewerDevices};
+    use crate::usb::usbip::{build, Dir, Gate, Pending, ReplyParser};
+    use crate::usb::*;
+    let v = json(include_str!("../../docs/usb-vectors.json"));
+    let msgs: Vec<Vec<u8>> = v["messages"].as_array().unwrap().iter().map(|m| unhex(m["hex"].as_str().unwrap())).collect();
+    let mut cmds: Vec<Vec<u8>> = Vec::new();
+    let mut reps: Vec<Vec<u8>> = Vec::new();
+    for c in v["gate"].as_array().unwrap() {
+        for e in c["events"].as_array().unwrap() {
+            let b = unhex(e[1].as_str().unwrap());
+            if b.len() <= 64 << 10 {
+                if e[0] == "c" { cmds.push(b) } else { reps.push(b) }
+            }
+        }
+    }
+    reps.extend(v["replies"].as_array().unwrap().iter().map(|c| unhex(c["stream"].as_str().unwrap())));
+    let devid = 0x0001_000F;
+    let (mut rng, _seed) = fuzz_rng(5);
+    let (mut relayed, mut passed) = (0usize, 0usize);
+    for _ in 0..iters() / 4 {
+        let mut g = Gate::new(devid);
+        let mut fed = 0usize;
+        for _ in 0..8 {
+            let from_host = rng.below(3) != 0;
+            let m = if from_host { mutate(&cmds[rng.below(cmds.len())], &mut rng, &cmds) } else { mutate(&reps[rng.below(reps.len())], &mut rng, &reps) };
+            guard("usb::Gate", &m, || {
+                for piece in m.chunks(1 + rng.below(64)) {
+                    if from_host {
+                        fed += piece.len();
+                        g.feed_commands(piece);
+                    } else {
+                        g.feed_replies(piece);
+                    }
+                }
+                passed += g.take_commands().len();
+                let _ = g.take_replies();
+                // The pending limits hold whatever the host sends (an unlink is never held back,
+                // but needs a pending or recent submit of its own); only checked bytes pass.
+                let p = g.pending();
+                assert!(p.submits() <= USB_MAX_PENDING && p.bytes() <= USB_MAX_PENDING_BYTES && p.requests() <= 3 * USB_MAX_PENDING);
+                assert!(g.forwarded() as usize + g.held() <= fed || g.close().is_some());
+                if let Some(c) = g.close() {
+                    assert!([USB_IO, USB_UNSUPPORTED, USB_BAD_USBIP].contains(&c.reason), "{c:?}");
+                }
+            });
+        }
+        let stream = mutate(&reps[rng.below(reps.len())], &mut rng, &reps);
+        guard("usb::ReplyParser", &stream, || {
+            let submits: Vec<(u32, Dir, u32)> = (0..rng.below(6)).map(|i| (i as u32 + rng.below(4) as u32, if rng.below(2) == 0 { Dir::In } else { Dir::Out }, rng.below(2048) as u32)).collect();
+            let mut p = Pending::with(&submits, &[(9, 1), (3, 2)], &[]);
+            let mut r = ReplyParser::new();
+            for piece in stream.chunks(1 + rng.below(64)) {
+                r.feed(&mut p, piece, |_| {});
+            }
+            assert!(r.take().len() as u64 == r.consumed() && r.held() < 48 + 2048);
+        });
+    }
+    for _ in 0..iters() / 8 {
+        let now = std::time::Instant::now();
+        let mut d = ViewerDevices::new(true);
+        d.receive(UsbMsg::Caps { speeds: USB_SPEEDS_V1, max_devices: 8, categories: USB_CATS_DEFINED }, now);
+        for _ in 0..32 {
+            let op = rng.below(6);
+            let m = match op {
+                0 | 1 => mutate(&msgs[rng.below(msgs.len())], &mut rng, &msgs),
+                _ => mutate(&cmds[rng.below(cmds.len())], &mut rng, &cmds),
+            };
+            guard("usb::ViewerDevices", &m, || {
+                match op {
+                    0 | 1 => {
+                        if let Ok(msg) = UsbMsg::decode(&m) {
+                            d.receive(msg, now);
+                        }
+                    }
+                    2 => {
+                        let info = UsbDeviceInfo { devid, speed: 1 + rng.below(5) as u8, ..Default::default() };
+                        let _ = d.attach(info, 1 << rng.below(4), now);
+                    }
+                    _ if !m.is_empty() && m.len() <= USB_DATA_MAX => {
+                        let ids: Vec<u32> = d.devices().iter().map(|x| x.device).collect();
+                        if let Some(&id) = ids.get(rng.below(ids.len() + 1)) {
+                            d.receive(UsbMsg::Data { device: id, data: m.clone() }, now);
+                        }
+                    }
+                    _ => {}
+                }
+                while let Some(e) = d.poll_event() {
+                    if let Event::Commands { device } = e {
+                        relayed += d.take_commands(device).len();
+                        match rng.below(4) {
+                            0 => d.detach(device, USB_UNPLUGGED, "unplugged"),
+                            1 => d.from_usbipd(device, &mutate(&reps[rng.below(reps.len())], &mut rng, &reps), now),
+                            _ => d.from_usbipd(device, &build::ret_submit(rng.below(70) as u32, 0, 0, &[]), now),
+                        }
+                    }
+                }
+                d.tick(now + std::time::Duration::from_secs(rng.below(12) as u64));
+                let control = std::iter::from_fn(|| d.poll_control()).count();
+                assert!(control <= 2 * USB_MAX_DEVICES + 1, "{control} queued replies");
+                assert!(d.devices().len() <= USB_MAX_DEVICES);
+                if rng.below(2) == 0 {
+                    while let Some((UsbMsg::Data { device, data }, _)) = d.poll_data() {
+                        d.receive(UsbMsg::Ack { device, bytes: data.len() as u64 }, now); // may be too low: detaches (reason 6)
+                    }
+                }
+            });
+        }
+    }
+    assert!(relayed > 0 && passed > 0, "nothing got through the gate ({relayed}, {passed}): corpus or mutator broken");
 }
 
 #[test]

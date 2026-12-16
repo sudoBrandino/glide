@@ -32,6 +32,9 @@ pub const CAP_INPUT_EXT: u32 = 1 << 12;
 /// (`crate::seckey`). Set only when a kind is usable (`seckey::viewer_caps`: config
 /// `security_keys` on, and in a Glide Cloud session the grant).
 pub const CAP_SECURITY_KEYS: u32 = 1 << 17;
+/// USB redirection (§8): the viewer understands UsbCaps and the device messages (`crate::usb`).
+/// Set only with config `usb_redirection` on, outside Glide Cloud sessions (`usb::viewer_caps`).
+pub const CAP_USB: u32 = 1 << 18;
 
 /// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
 pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
@@ -168,6 +171,15 @@ pub const MSG_SK_OPEN: u8 = 0x92;
 pub const MSG_SK_DATA: u8 = 0x93;
 pub const MSG_SK_ACK: u8 = 0x94;
 pub const MSG_SK_CLOSE: u8 = 0x95;
+
+// USB redirection (§8): 0xA0-0xA4, encoded and decoded by `crate::usb::UsbMsg`.
+/// H→C only.
+pub const MSG_USB_CAPS: u8 = 0xA0;
+/// C→H only.
+pub const MSG_USB_ATTACH: u8 = 0xA1;
+pub const MSG_USB_DATA: u8 = 0xA2;
+pub const MSG_USB_ACK: u8 = 0xA3;
+pub const MSG_USB_DETACH: u8 = 0xA4;
 
 // AudioConfig codecs
 pub const AUDIO_CODEC_OFF: u8 = 0;
@@ -581,6 +593,8 @@ pub enum ClientMsg {
     Scroll { flags: u8, dx: f32, dy: f32 },
     /// Security keys (§7): `SkEnable`, `SkData`, `SkAck`, `SkClose`.
     Sk(crate::seckey::SkMsg),
+    /// USB redirection (§8): `UsbAttach`, `UsbData`, `UsbAck`, `UsbDetach`.
+    Usb(crate::usb::UsbMsg),
     /// §3.6: relative motion in device counts (pointer-lock mode).
     MouseDelta { dx: i16, dy: i16 },
     /// §3.6 KeyExtra kind 0: lock-key state (`LOCK_*` bits).
@@ -673,6 +687,9 @@ pub enum HostMsg {
     /// Security keys (§7): `SkCaps`, `SkOpen`, `SkData`, `SkAck`, `SkClose`. A §7 message too
     /// short for its fields decodes as `Unknown` (dropped, the session stays up, §7.7).
     Sk(crate::seckey::SkMsg),
+    /// USB redirection (§8): `UsbCaps`, `UsbData`, `UsbAck`, `UsbDetach`. A §8 message too short
+    /// for its fields decodes as `Unknown` (dropped, the session stays up, §8.6).
+    Usb(crate::usb::UsbMsg),
     /// Unknown message type: ignored for forward compatibility.
     Unknown { msg_type: u8 },
 }
@@ -893,6 +910,7 @@ impl ClientMsg {
             ClientMsg::SetDisplayPreference { mode } => Writer::new(MSG_SET_DISPLAY_PREFERENCE).u8(*mode).finish(),
             ClientMsg::SelectDisplay { display_id } => Writer::new(MSG_SELECT_DISPLAY).u32(*display_id).finish(),
             ClientMsg::Sk(m) => m.encode(),
+            ClientMsg::Usb(m) => m.encode(),
             ClientMsg::Scroll { flags, dx, dy } => Writer::new(MSG_SCROLL).u8(*flags).f32(*dx).f32(*dy).finish(),
             ClientMsg::MouseDelta { dx, dy } => Writer::new(MSG_MOUSE_DELTA).u16(*dx as u16).u16(*dy as u16).finish(),
             ClientMsg::LockState { locks } => Writer::new(MSG_KEY_EXTRA).u8(KEY_EXTRA_LOCKS).u8(*locks).finish(),
@@ -953,6 +971,7 @@ impl ClientMsg {
                 _ => return Err(DecodeError::BadLength(t)), // unknown kind: a host ignores it
             },
             t if crate::seckey::SkMsg::is_sk_type(t) => ClientMsg::Sk(crate::seckey::SkMsg::decode(buf)?),
+            t if crate::usb::UsbMsg::is_usb_type(t) => ClientMsg::Usb(crate::usb::UsbMsg::decode(buf)?),
             _ => return Err(DecodeError::BadLength(t)),
         })
     }
@@ -1051,6 +1070,10 @@ impl HostMsg {
             t if crate::seckey::SkMsg::is_sk_type(t) => match crate::seckey::SkMsg::decode(buf) {
                 Ok(m) => HostMsg::Sk(m),
                 Err(_) => HostMsg::Unknown { msg_type: t }, // malformed: dropped (§7.7)
+            },
+            t if crate::usb::UsbMsg::is_usb_type(t) => match crate::usb::UsbMsg::decode(buf) {
+                Ok(m) => HostMsg::Usb(m),
+                Err(_) => HostMsg::Unknown { msg_type: t }, // malformed: dropped (§8.6)
             },
             other => HostMsg::Unknown { msg_type: other },
         };
@@ -1157,6 +1180,7 @@ impl HostMsg {
             }
             HostMsg::InputCaps { flags } => Writer::new(MSG_INPUT_CAPS).u32(*flags).finish(),
             HostMsg::Sk(m) => m.encode(),
+            HostMsg::Usb(m) => m.encode(),
             HostMsg::Unknown { msg_type } => vec![*msg_type],
         }
     }
@@ -1277,6 +1301,22 @@ mod tests {
         let ack = SkMsg::Ack { channel: 2, bytes: 5 };
         assert_eq!(ClientMsg::decode(&ClientMsg::Sk(ack.clone()).encode()).unwrap(), ClientMsg::Sk(ack));
         assert!(ClientMsg::decode(&[MSG_SK_ENABLE, 2]).is_err());
+    }
+
+    /// §8 messages travel as `HostMsg::Usb` / `ClientMsg::Usb`; a truncated one from the host is
+    /// dropped without ending the session (§8.6 "Malformed").
+    #[test]
+    fn usb_messages() {
+        use crate::usb::UsbMsg;
+        let caps = UsbMsg::Caps { speeds: 14, max_devices: 8, categories: 5 };
+        assert_eq!(HostMsg::decode(caps.encode()).unwrap(), HostMsg::Usb(caps.clone()));
+        assert_eq!(HostMsg::Usb(caps.clone()).encode(), caps.encode());
+        assert_eq!(HostMsg::decode(vec![MSG_USB_CAPS, 14, 0]).unwrap(), HostMsg::Unknown { msg_type: MSG_USB_CAPS });
+        assert_eq!(HostMsg::decode(vec![MSG_USB_DETACH, 1, 0, 0, 0]).unwrap(), HostMsg::Unknown { msg_type: MSG_USB_DETACH });
+        assert_eq!(HostMsg::decode(vec![0xA5, 1]).unwrap(), HostMsg::Unknown { msg_type: 0xA5 });
+        let ack = UsbMsg::Ack { device: 2, bytes: 5 };
+        assert_eq!(ClientMsg::decode(&ClientMsg::Usb(ack.clone()).encode()).unwrap(), ClientMsg::Usb(ack));
+        assert!(ClientMsg::decode(&[MSG_USB_ACK, 2]).is_err());
     }
 
     #[test]
