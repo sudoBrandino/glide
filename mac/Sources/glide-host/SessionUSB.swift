@@ -154,10 +154,14 @@ final class SessionUSB {
 
     /// After presenting: look at what macOS bound to the device at 2, 5 and 15 s, and detach it
     /// (reason 2) if a driver outside HID and CCID took it (USBBoundDrivers): the descriptor check
-    /// can't see drivers that match by IDs alone that USBDriverIndex missed.
+    /// can't see drivers that match by IDs alone that USBDriverIndex missed. Fails closed: a device
+    /// never found under this controller by the last look is detached too.
     private func watchDrivers(_ id: UInt32, vendor: UInt16, product: UInt16, delays: [Double] = [2, 5, 15], seen: Bool = false) {
         guard let delay = delays.first else {
-            if !seen { say("device \(id): couldn't find it in the IORegistry to check its drivers") }
+            if !seen, let d = devices, d.isPresented(id) {
+                d.eject(id, reason: USB.notAllowed, detail: "couldn't find it in the IORegistry to check its drivers")
+                flush()
+            }
             return
         }
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in

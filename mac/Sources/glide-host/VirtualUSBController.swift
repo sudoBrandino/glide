@@ -427,25 +427,27 @@ final class VirtualUSBController: USBCIDriver {
 
     // MARK: what bound to a presented device (USBBoundDrivers)
 
-    /// The IORegistry classes under the IOUSBHostDevice with these IDs on this controller (its
-    /// interfaces, their drivers, user clients); nil if no such device is found (not enumerated
-    /// yet, or gone). This controller's devices are the ones below a registry entry that carries
-    /// its `uuid`. Unconfirmed on a VM with the entitlement: if the kernel names the UUID
-    /// differently, nothing is found and nothing is detached (the log says so).
+    /// The IORegistry classes under every IOUSBHostDevice with these IDs on this controller (their
+    /// interfaces, drivers, user clients; two identical devices are checked together); nil if
+    /// none is found (not enumerated yet, or gone). This controller's devices are the ones below a
+    /// registry entry that carries its `uuid`. Unconfirmed on a VM with the entitlement: if the
+    /// kernel names the UUID differently, nothing is found and the session detaches the device
+    /// (it fails closed).
     func boundClasses(vendor: UInt16, product: UInt16) -> [String]? {
         guard let uuid = iface?.uuid.uuidString else { return nil }
         var it: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it) == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(it) }
+        var names: [String]?
         while case let dev = IOIteratorNext(it), dev != 0 {
             defer { IOObjectRelease(dev) }
             guard Self.number(dev, "idVendor") == Int(vendor), Self.number(dev, "idProduct") == Int(product),
                   Self.underController(dev, uuid: uuid) else { continue }
-            var names: [String] = []
-            Self.collect(dev, into: &names, depth: 0)
-            return names
+            var found: [String] = []
+            Self.collect(dev, into: &found, depth: 0)
+            names = (names ?? []) + found
         }
-        return nil
+        return names
     }
 
     private static func number(_ e: io_registry_entry_t, _ key: String) -> Int? {

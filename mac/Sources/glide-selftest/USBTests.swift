@@ -1036,8 +1036,10 @@ private func usbDriverIndexTests() {
         "subclass only (no class key)": per(["idVendor": 0x8888, "bInterfaceSubClass": 1]),
         "on the device": ["IOProviderClass": "IOUSBHostDevice", "IOClass": "X", "idVendor": 0x9999],
         "legacy": ["IOProviderClass": "IOUSBDevice", "IOClass": "X", "idVendor": 0xAAAA],
+        "a vendor's own HID driver": per(["idVendor": 0xB005, "bInterfaceClass": 3]),
+        "a vendor's own CCID driver on the device": ["IOProviderClass": "IOUSBHostDevice", "IOClass": "X", "idVendor": 0xB006, "bDeviceClass": 0],
         // Not counted:
-        "with an interface class": per(["idVendor": 0xB001, "bInterfaceClass": 3]),
+        "with an interface class an allowed device can't have": per(["idVendor": 0xB001, "bInterfaceClass": 8]),
         "with a device class": per(["idVendor": 0xB002, "bDeviceClass": 0xFF]),
         "merge properties only": ["IOProviderClass": "IOUSBHostDevice", "IOClass": "AppleUSBHostMergeProperties", "idVendor": 0xB003],
         "not USB": ["IOProviderClass": "IOPCIDevice", "IOClass": "X", "idVendor": 0xB004],
@@ -1048,11 +1050,11 @@ private func usbDriverIndexTests() {
         (0x1111, 0xABCD, true), (0x2222, 0x0001, true), (0x2222, 0x0002, false), (0x3333, 0x0020, true), (0x3333, 0x0030, false),
         (0x4444, 0x01FF, true), (0x4444, 0x0200, false), (0x5555, 17, true), (0x6666, 2, true), (0x7777, 2, true), (0x7777, 3, false),
         (0x8888, 5, true), (0x9999, 1, true), (0xAAAA, 1, true),
-        (0xB001, 1, false), (0xB002, 1, false), (0xB003, 1, false), (0xB004, 1, false), (0x1050, 0x0407, false),
+        (0xB005, 1, true), (0xB006, 1, true), (0xB001, 1, false), (0xB002, 1, false), (0xB003, 1, false), (0xB004, 1, false), (0x1050, 0x0407, false),
     ]
     let wrong = cases.filter { (i.match(vendor: $0.0, product: $0.1) != nil) != $0.2 }
-    check(wrong.isEmpty && i.count == 10 && i.match(vendor: 0x2222, product: 1)?.name == "com.example.fixture: one product",
-          "usb drivers: vendor-only, product, array, mask and string IDs match; a class key, merge-only, non-USB and vendorless personalities don't (wrong: \(wrong.map { String(format: "%04x:%04x", $0.0, $0.1) }))")
+    check(wrong.isEmpty && i.count == 12 && i.match(vendor: 0x2222, product: 1)?.name == "com.example.fixture: one product",
+          "usb drivers: vendor-only, product, array, mask and string IDs match; so do HID and CCID ones; another class, merge-only, non-USB and vendorless personalities don't (wrong: \(wrong.map { String(format: "%04x:%04x", $0.0, $0.1) }))")
 
     // The folder walk: a kext, its plug-in, a dext, a system extension one folder down.
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("glide-drivers-\(getpid())")

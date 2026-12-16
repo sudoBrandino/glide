@@ -4,7 +4,9 @@ import Foundation
 /// §4.4, PROTOCOL.md §8.5). The descriptor check only lets HID and CCID interfaces through, but a
 /// kext or dext personality on IOUSBHostDevice or IOUSBHostInterface that names idVendor (and
 /// optionally idProduct) and no bInterfaceClass or bDeviceClass binds to any device with those IDs:
-/// a viewer could pick IDs that reach it. The host refuses such devices at UsbAttach (reason 2).
+/// a viewer could pick IDs that reach it. So does one whose classes are all ones an allowed device
+/// can have (0, 0xEF, HID, CCID): a vendor's own HID or CCID driver, not the generic one. The host
+/// refuses such devices at UsbAttach (reason 2).
 ///
 /// Sans-IO: built from IOKitPersonalities dictionaries (glide-host reads the Info.plists).
 /// Conservative: bcdDevice, bcdDeviceRange, idProductBlackList, bInterfaceNumber,
@@ -30,6 +32,9 @@ public struct USBDriverIndex: Sendable, Equatable {
 
     static let providers: Set<String> = ["IOUSBHostDevice", "IOUSBHostInterface", "IOUSBDevice", "IOUSBInterface"]
     static let classKeys = ["bInterfaceClass", "bDeviceClass"]
+    /// Classes a device that passes the descriptor check can have (by default): a personality
+    /// naming only these still reaches it by its IDs.
+    static let reachableClasses: Set<UInt16> = [0x00, 0x03, 0x0B, 0xEF]
     static let bindsNothing: Set<String> = ["AppleUSBHostMergeProperties"]
 
     public private(set) var byVendor: [UInt16: [Entry]] = [:]
@@ -46,10 +51,12 @@ public struct USBDriverIndex: Sendable, Equatable {
     }
 
     /// The vendor-and-product entries of one personality (several with idVendorArray); none if it
-    /// isn't on a USB device or interface, names a class, or names no vendor.
+    /// isn't on a USB device or interface, names a class an allowed device can't have, or names no
+    /// vendor.
     public static func entries(_ p: [String: Any], name: String) -> [Entry] {
         guard let provider = p["IOProviderClass"] as? String, providers.contains(provider) else { return [] }
-        if classKeys.contains(where: { p[$0] != nil }) { return [] }
+        let classes = classKeys.compactMap { p[$0] }
+        if !classes.isEmpty && !classes.allSatisfy({ number($0).map(reachableClasses.contains) ?? false }) { return [] }
         if let c = p["IOClass"] as? String, bindsNothing.contains(c) { return [] }
         var vendors: [UInt16] = []
         if let v = p["idVendor"].flatMap(number) { vendors.append(v) }
