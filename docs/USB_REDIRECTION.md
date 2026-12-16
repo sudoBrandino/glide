@@ -774,6 +774,21 @@ Not part of this design's checks yet; each becomes work in the phase named.
   listener on `::` and IPv4-mapped rows from the IPv6 TCP table as IPv4. Confirm how usbipd's
   listener and the Mac's connection to it actually appear in both tables, so `usbipd_port` and
   `server_pid` match the real rows and never a row of another process.
+- **Change the WSL answer later.** `usb_keep_wsl` is asked once and kept; there is no UI to change
+  it afterwards (only editing config.json). Settings → *USB devices* should offer it, with Repair
+  to rewrite the rule (U1 follow-up).
+- **Live checks on a real PC** (U1, the owner's PC), none of which the tests here can do:
+  `usbipd state` and `usbipd bind` as the elevated step runs them, under its cleared environment;
+  `INetFwProducts` on a clean Windows install (expected: no firewall-category product) and with a
+  third-party security suite installed (expected: *can't check*); `check_safe` against a real
+  usbipd-win install (its folder, ancestors and DLLs pass); and a stress loop of submit/unlink
+  against usbipd to see whether its reader/writer race (§8.5 rule 7, unconfirmed aborts) happens
+  in practice, and how often.
+- **A model-based gate test in the repo.** The gate's rule 7 was checked against a model of
+  usbipd-win's `AttachedClient`/`AttachedEndpoint` (random scheduling, the reader/writer race, a
+  lagging decrement) outside the repo. That model should live in `tools/` and run in
+  `--selftest`, with the invariant that usbipd never holds more than the gate counts plus the
+  unconfirmed cap.
 - **Verify the karstx profile's CMS signature.** The claim that Apple granted the entitlement to an
   individual team ([§6.1](#61-the-api-and-the-entitlement)) rests on a provisioning profile whose
   signature wasn't checked (before Appendix A is filed).
