@@ -164,7 +164,7 @@ session's timing:
 - the plaintext preambles: that it is Glide, and which protocol versions both sides speak;
 - record sizes and timing in both directions: when the screen changes and roughly how much, and
   **when keys are pressed** (each key event is its own small record), not which keys;
-- once USB redirection exists (designed, not built), when a redirected device is busy, and for a
+- with USB redirection (once a Mac host offers it), when a redirected device is busy, and for a
   redirected keyboard, when its keys are pressed;
 - both ends' IP addresses, as Cloudflare sees them.
 
@@ -238,13 +238,14 @@ implementation follows (SECURITY_KEYS.md §7 has the full model):
   server can't act as the user); a process on the PC that took that name first is a compromised
   PC, out of scope above.
 
-## USB redirection (designed, not built)
+## USB redirection (PC side built, Mac host in progress)
 
 USB redirection would let the viewer's user attach a whole USB device plugged into the PC to the
 host for a session ([USB_REDIRECTION.md](USB_REDIRECTION.md), wire format in
 [PROTOCOL.md](PROTOCOL.md) §8). Unlike security keys, nothing inside the device's traffic is
-confirmed: the user's choice of the device is the consent. Nothing of it exists yet; these are the
-rules an implementation must follow:
+confirmed: the user's choice of the device is the consent. The PC's half ships in the Windows
+viewer, experimental and off by default; the Mac's virtual USB controller needs an Apple
+entitlement and isn't released yet. These are the rules both follow:
 
 - **What the host gets: raw access to the chosen device, and nothing else.** A compromised host can
   send any request the device accepts, including resets and management (a YubiKey's OTP slots,
@@ -253,7 +254,10 @@ rules an implementation must follow:
   one after a detach, an unplug or the end of the session. It can't exhaust usbipd, a SYSTEM
   service that queues every request and allocates its whole buffer at once: the viewer's gate tracks
   the requests it relays and keeps each device to 64 pending requests and 4 MiB of pending buffers,
-  holding the next command back (the window then pushes back) rather than detaching. Port reset and
+  holding the next command back (the window then pushes back) rather than detaching. A submit an
+  unlink cancelled keeps counting until usbipd has really let go of its buffer (usbipd-win frees it
+  only when the transfer completes or the endpoint is aborted), so "submit, unlink, repeat" can't
+  pile buffers up inside usbipd. Port reset and
   `SET_ADDRESS` stay on the host's virtual controller. SSH stays better served by agent forwarding,
   which confirms each signature.
 - **What a viewer can now reach on the host.** A paired viewer could so far act only through

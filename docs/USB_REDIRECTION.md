@@ -311,7 +311,9 @@ a different promise from SECURITY_KEYS.md:
   control" for this reason.
 - **Nothing else on the PC.** The Mac can't list the PC's devices, can't ask for one, can't reach
   usbipd's other connections, and loses the device the moment the session or the device goes. It
-  can't exhaust the usbipd service either: the gate caps what it keeps pending (§3.2).
+  can't exhaust the usbipd service either: the gate caps what it keeps pending (§3.2), and counts a
+  submit an unlink cancelled until usbipd has really freed its buffer (PROTOCOL.md §8.5 rule 7:
+  usbipd-win frees it only when the endpoint is aborted or the transfer completes).
 - **Port reset stays on the Mac.** usbipd-win has no port-reset path, and USB/IP carries no port
   operations, so the Mac's virtual controller completes port resets and `SET_ADDRESS` itself and
   never sends them (PROTOCOL.md §8.4).
@@ -741,9 +743,13 @@ Not part of this design's checks yet; each becomes work in the phase named.
 - **Fuzz the stream checks** (the gate, the reply check, the descriptor and report parsers) in U1,
   like the other messages.
 - **usbipd-win's handling of submits and unlinks**, to check on the owner's PC (U1): whether it
-  sizes a control transfer's buffer by `transfer_buffer_length` or by the setup packet's `wLength`;
-  whether it frees a cancelled submit before it sends the `RET_UNLINK`; and that it never sends a
-  `RET_SUBMIT` for a submit after the `RET_UNLINK` (−104) that ended it.
+  sizes a control transfer's buffer by `transfer_buffer_length` or by the setup packet's `wLength`.
+  Answered from its source (v5.3.0, `AttachedClient.cs`, `AttachedEndpoint.cs`): it does **not**
+  free a cancelled submit before it sends the `RET_UNLINK`. The buffer stays pinned until the
+  transfer completes or the endpoint is aborted, which happens only once usbipd has had an unlink
+  for every submit pending on that endpoint; the gate counts it until then (PROTOCOL.md §8.5
+  rule 7). It never sends a `RET_SUBMIT` for a submit after the `RET_UNLINK` (−104) that ended it:
+  its writer drops the reply of a submit an unlink won.
 - **Read the managed `DisableUSBRedirection` preference** on the Mac (`USBPolicy.offer` already
   takes it as `managedOff`) (U2).
 - **Record what macOS does with a redirected device**: which configuration its stack selects, and

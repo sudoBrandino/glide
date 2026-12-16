@@ -58,6 +58,12 @@ pub enum Reply {
 }
 
 /// One device's pending requests, as a side that tracks them sees them.
+///
+/// Cancelled submits (§8.5 rule 7) still count against both limits: an unlink reply ends a submit
+/// for the stream, but usbipd-win can't cancel one transfer, so it keeps the buffer until the
+/// endpoint is aborted (`AttachedEndpoint.HandleUnlinkAsync`: once it has had an unlink for every
+/// submit pending there) or the transfer completes. A submit's endpoint is its `ep` with 0x80 for
+/// IN (usbipd's `RawEndpoint`).
 #[derive(Default, Debug)]
 pub struct Pending {
     /// Pending submits: seqnum → (direction, `transfer_buffer_length`).
@@ -66,8 +72,19 @@ pub struct Pending {
     unlinks: HashMap<u32, u32>,
     /// The last `USB_RECENT` submits that completed, oldest first.
     recent: VecDeque<u32>,
-    /// Sum of the pending submits' lengths.
+    /// Sum of the pending and cancelled submits' lengths.
     bytes: u64,
+    /// Pending submits' endpoint and order (None: a known state given whole).
+    at: HashMap<u32, (Option<u8>, u64)>,
+    /// Cancelled submits: seqnum → (endpoint, length, order).
+    cancelled: HashMap<u32, (Option<u8>, u32, u64)>,
+    /// Pending submits an unlink has named.
+    unlinked: HashSet<u32>,
+    /// Unlink seqnum → what its endpoint held, when that unlink aborts the endpoint (if it wins).
+    aborts: HashMap<u32, Vec<u32>>,
+    /// Pending submits whose endpoint was aborted (usbipd freed their buffers).
+    aborted: HashSet<u32>,
+    order: u64,
 }
 
 impl Pending {
@@ -91,6 +108,69 @@ impl Pending {
         self.bytes += u64::from(len);
     }
 
+    /// A submit goes to usbipd on `endpoint`.
+    fn submit(&mut self, seq: u32, dir: Dir, len: u32, endpoint: u8) {
+        self.add_submit(seq, dir, len);
+        self.at.insert(seq, (Some(endpoint), self.order));
+        self.order += 1;
+    }
+
+    fn endpoint(&self, seq: u32) -> (Option<u8>, u64) {
+        self.at.get(&seq).copied().unwrap_or((None, 0))
+    }
+
+    /// An unlink goes to usbipd. If it names a pending submit and every submit its endpoint holds
+    /// (pending or cancelled) has now been named by an unlink, usbipd aborts the endpoint, provided
+    /// the unlink wins (its reply is -ECONNRESET: usbipd still had the submit when it read it).
+    fn unlink(&mut self, seq: u32, target: u32) {
+        self.unlinks.insert(seq, target);
+        if !self.submits.contains_key(&target) {
+            return;
+        }
+        self.unlinked.insert(target);
+        let (e, _) = self.endpoint(target);
+        let live: Vec<u32> = self.submits.keys().copied().filter(|&s| self.endpoint(s).0 == e).collect();
+        if live.iter().all(|s| self.unlinked.contains(s)) {
+            let mut held = live;
+            held.extend(self.cancelled.iter().filter(|(_, c)| c.0 == e).map(|(&s, _)| s));
+            self.aborts.insert(seq, held);
+        }
+    }
+
+    /// The reply to unlink `seq`.
+    fn unlink_reply(&mut self, seq: u32, target: u32, status: i32) {
+        if let Some(held) = self.aborts.remove(&seq).filter(|_| status == USBIP_ECONNRESET) {
+            for s in held {
+                if let Some((_, len, _)) = self.cancelled.remove(&s) {
+                    self.bytes -= u64::from(len);
+                } else if self.submits.contains_key(&s) {
+                    self.aborted.insert(s);
+                }
+            }
+        }
+        if let Some(&(_, len)) = self.submits.get(&target) {
+            if !self.aborted.contains(&target) {
+                let (e, order) = self.endpoint(target);
+                self.cancelled.insert(target, (e, len, order));
+                self.bytes += u64::from(len);
+            }
+            self.retire(target);
+        }
+    }
+
+    /// A `RET_SUBMIT`: transfers complete in order on an endpoint, so every cancelled submit
+    /// before it there is done too.
+    fn submit_reply(&mut self, seq: u32) {
+        let (e, order) = self.endpoint(seq);
+        let done: Vec<u32> = self.cancelled.iter().filter(|(_, c)| c.0 == e && c.2 < order).map(|(&s, _)| s).collect();
+        for s in done {
+            if let Some((_, len, _)) = self.cancelled.remove(&s) {
+                self.bytes -= u64::from(len);
+            }
+        }
+        self.retire(seq);
+    }
+
     fn push_recent(&mut self, seq: u32) {
         if self.recent.len() == USB_RECENT {
             self.recent.pop_front();
@@ -104,19 +184,28 @@ impl Pending {
             self.bytes -= u64::from(len);
             self.push_recent(seq);
         }
+        self.at.remove(&seq);
+        self.unlinked.remove(&seq);
+        self.aborted.remove(&seq);
     }
 
-    /// Requests pending (submits and unlinks).
+    /// Requests counted against `USB_MAX_PENDING`: pending submits and unlinks, and cancelled
+    /// submits.
     pub fn requests(&self) -> usize {
-        self.submits.len() + self.unlinks.len()
+        self.submits.len() + self.unlinks.len() + self.cancelled.len()
     }
 
-    /// Submits pending.
+    /// Submits pending or cancelled.
     pub fn submits(&self) -> usize {
-        self.submits.len()
+        self.submits.len() + self.cancelled.len()
     }
 
-    /// Sum of the pending submits' buffer lengths.
+    /// Cancelled submits usbipd may still hold.
+    pub fn cancelled(&self) -> usize {
+        self.cancelled.len()
+    }
+
+    /// Sum of the pending and cancelled submits' buffer lengths.
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -224,7 +313,7 @@ impl ReplyParser {
                     self.close = Some(Close { reason: USB_BAD_USBIP, at: self.s.at });
                     return;
                 };
-                p.retire(target);
+                p.unlink_reply(seq, target, status);
                 self.watch.remove(&target);
                 reply(Reply::Unlink { seqnum: seq, status });
                 self.s.pass(USBIP_HEADER);
@@ -240,7 +329,7 @@ impl ReplyParser {
                 self.close = Some(Close { reason: USB_BAD_USBIP, at: self.s.at });
                 return;
             }
-            p.retire(seq);
+            p.submit_reply(seq);
             reply(Reply::Submit { seqnum: seq, status, actual });
             self.s.pass(USBIP_HEADER);
             self.s.body = if dir == Dir::In { actual } else { 0 };
@@ -339,7 +428,7 @@ impl Gate {
             if !(cmd == USBIP_CMD_SUBMIT || cmd == USBIP_CMD_UNLINK) || dev != self.devid {
                 return self.fail(USB_BAD_USBIP);
             }
-            if self.p.submits.contains_key(&seq) || self.p.unlinks.contains_key(&seq) || self.p.recent.contains(&seq) {
+            if self.p.submits.contains_key(&seq) || self.p.unlinks.contains_key(&seq) || self.p.recent.contains(&seq) || self.p.cancelled.contains_key(&seq) {
                 return self.fail(USB_BAD_USBIP); // a request number already in use
             }
             if cmd == USBIP_CMD_UNLINK {
@@ -350,7 +439,7 @@ impl Gate {
                 if self.p.unlinks.values().any(|&t| t == target) {
                     return self.fail(USB_BAD_USBIP); // already being unlinked
                 }
-                self.p.unlinks.insert(seq, target);
+                self.p.unlink(seq, target);
                 self.commands += 1;
                 self.s.pass(USBIP_HEADER);
                 continue;
@@ -376,7 +465,7 @@ impl Gate {
             if ep == 0 && dir == Dir::In && setup[0] == 0x80 && setup[1] == 6 && matches!(setup[3], 2 | 7) {
                 self.replies.watch(seq);
             }
-            self.p.add_submit(seq, dir, len);
+            self.p.submit(seq, dir, len, ep as u8 | if dir == Dir::In { 0x80 } else { 0 });
             self.commands += 1;
             self.s.pass(USBIP_HEADER);
             self.s.body = if dir == Dir::Out { len } else { 0 };

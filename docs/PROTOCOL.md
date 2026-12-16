@@ -1491,8 +1491,27 @@ pending, detaches the device with reason **7**.
    limits apply when a submit is let through: unlinks (at most one per pending or recent submit,
    rule 6) can add up to 128 more pending requests.
 
+   **A cancelled submit still counts.** An unlink reply ends a submit for the stream (host rule 3),
+   but usbipd-win can't cancel one transfer: it keeps the submit's buffer until the transfer
+   completes or the endpoint is aborted, and it aborts an endpoint only once it has had an unlink
+   for every submit pending on it (`AttachedEndpoint.HandleUnlinkAsync`, v5.3.0). So a submit
+   whose unlink reply ended it stays counted against both limits, as *cancelled*, until one of:
+   - **The endpoint is aborted.** An unlink that names a pending submit, at a time when every
+     submit counted on the same endpoint (the submit's `ep`, with 0x80 for IN), pending or
+     cancelled, has had an unlink, aborts the endpoint if it wins (its reply is `-ECONNRESET`).
+     Its reply releases every submit counted there at the time the unlink went through: the
+     cancelled ones at once, the pending ones as their own replies arrive.
+   - **A later transfer on the endpoint completes.** A `RET_SUBMIT` for a submit on the same
+     endpoint that went through after the cancelled one releases it: an endpoint's transfers
+     complete in order.
+
+   Otherwise cancelled submits fill the limits, and the hold-back below (then reason 6) applies.
+   Without this, a host could keep one submit pending and repeat "submit 1 MiB, unlink it", and
+   usbipd, a SYSTEM service, would keep a MiB for every 96 bytes of the stream.
+
    **The host keeps within both limits itself**, counting its own requests as pending until it
-   receives their replies (the viewer sees each reply first, so its count is never higher). The
+   receives their replies and counting cancelled submits as above (the viewer sees each reply
+   first, so its count is never higher). The
    gate's hold-back only catches a host that breaks the rule: a submit that would go over either
    limit is not refused, its header is held back, unconsumed, until replies bring the device under
    both, and the window stops the host meanwhile (§8.4). The stream is ordered, so whatever the host
