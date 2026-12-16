@@ -1,0 +1,161 @@
+import Foundation
+import GlideCore
+
+/// One session's USB redirection (PROTOCOL.md §8, USB_REDIRECTION.md §6): HostUSBDevices, the
+/// virtual controller (VirtualUSBController.swift) and the glue between them, on the session
+/// queue. The session makes one when the viewer set caps bit 18. It sends nothing, and makes no
+/// HostUSBDevices, unless host.json `usb` is on, the session is a LAN session (Glide Cloud sessions
+/// wait for the grant's `usb` object, §4.5), the managed `DisableUSBRedirection` isn't set, and the
+/// controller came up, which today takes Apple's entitlement: until then no UsbCaps ever goes out.
+final class SessionUSB {
+    private let sessionId: Int
+    private let queue: DispatchQueue
+    private let permissions: CloudPermissions?
+    private let write: (USBMessage) -> Void
+    private var settings: USBSettings?
+    private var managedOff: Bool
+    private var controller: VirtualUSBController?
+    /// Why the last attempt to start a controller failed (not retried in this session).
+    private var controllerFailure: String?
+    private var devices: HostUSBDevices?
+    private var glue: USBRedirectHost?
+    /// ServerHello and the other caps went out: UsbCaps may follow.
+    private var ready = false
+    private var stopped = false
+    private var flushing = false
+    private var flushAgain = false
+
+    /// `write`: hands a message to the session (whose managed-session filter applies too).
+    init(sessionId: Int, queue: DispatchQueue, settings: USBSettings?, permissions: CloudPermissions?,
+         managedOff: Bool = ManagedConfig.usbRedirectionDisabled(), write: @escaping (USBMessage) -> Void) {
+        self.sessionId = sessionId
+        self.queue = queue
+        self.settings = settings
+        self.permissions = permissions
+        self.managedOff = managedOff
+        self.write = write
+    }
+
+    private func say(_ s: String) { log("session \(sessionId): usb: \(s)") }
+
+    /// After ServerHello and the other caps (SkCaps included, §8.1 step 2).
+    func start() {
+        guard !stopped, !ready else { return }
+        ready = true
+        update(first: true)
+    }
+
+    /// Settings → Sharing changed (applies at once: a new UsbCaps, §8.1 step 3).
+    func settingsChanged(_ s: USBSettings?) {
+        guard !stopped else { return }
+        settings = s
+        managedOff = ManagedConfig.usbRedirectionDisabled()
+        if ready { update(first: false) }
+    }
+
+    func receive(_ m: USBMessage) {
+        guard !stopped, let d = devices else { return }  // nothing is accepted before UsbCaps (§8.6)
+        d.receive(m)
+        flush()
+    }
+
+    /// The session ended: every device detaches with it (§8.3 "Session end"), the controller goes.
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        devices = nil
+        glue = nil
+        controller?.stop()
+        controller = nil
+    }
+
+    /// Whether this session would present devices now, and if not why (for the log).
+    private var wanted: (Bool, String) {
+        if settings?.isEnabled != true { return (false, "off on this Mac (Settings → Sharing)") }
+        if managedOff { return (false, "turned off by DisableUSBRedirection") }
+        if permissions != nil { return (false, "not in Glide Cloud sessions yet") }
+        return (true, "")
+    }
+
+    private func update(first: Bool) {
+        let (want, why) = wanted
+        if want && controller == nil && controllerFailure == nil { startController() }
+        let offer = USBPolicy.offer(settings: settings, permissions: permissions, controller: controller?.core, managedOff: managedOff)
+        if first && !offer.canStart {
+            say("the viewer can share USB devices; \(want ? "this Mac can't present them (\(controllerFailure ?? "no controller"))" : why)")
+        }
+        if devices == nil {
+            // Made only once something can be offered: before that the session sends nothing.
+            guard offer.canStart, let c = controller else { return }
+            let d = HostUSBDevices(negotiated: true)
+            devices = d
+            c.core.devices = d
+            glue = USBRedirectHost(devices: d, controller: c.core)
+        } else if let c = controller, let d = devices, glue?.controller !== c.core {
+            c.core.devices = d
+            glue = USBRedirectHost(devices: d, controller: c.core)
+        }
+        guard let d = devices else { return }
+        let before = d.offer
+        d.setOffer(offer)  // a narrower one detaches what it no longer covers (§8.1 step 3)
+        if d.offer != before {
+            say(offer.isOpen ? "offering \(offer.categories.names.joined(separator: ", ")), up to \(offer.maxDevices) devices" : "withdrawn (\(want ? controllerFailure ?? "controller stopped" : why))")
+        }
+        flush()  // the detaches reach the controller (its ports disconnect) before it goes
+        if controller != nil && (!want || controllerFailure != nil) { stopController() }
+    }
+
+    private func startController() {
+        switch VirtualUSBController.start(queue: queue, log: { [weak self] in self?.say($0) }) {
+        case let .success(c):
+            controller = c
+            c.core.onWork = { [weak self] in self?.flush() }
+            c.onFailure = { [weak self] why in
+                guard let self else { return }
+                self.controllerFailure = why
+                self.update(first: false)
+            }
+        case let .failure(e):
+            controllerFailure = e.description
+            say("controller unavailable: \(e)")
+        }
+    }
+
+    private func stopController() {
+        controller?.stop()
+        controller = nil
+        glue = nil
+    }
+
+    /// Deliver the device channels' events to the controller, then write what they hand back
+    /// (control messages first). Reentrant calls (a completion that submits) run once more after.
+    private func flush() {
+        if flushing { flushAgain = true; return }
+        flushing = true
+        defer { flushing = false }
+        repeat {
+            flushAgain = false
+            guard let d = devices else { return }
+            for e in glue?.pump() ?? [] { logEvent(e) }
+            while let m = d.pollControl() {
+                if case let .detach(id, reason, detail) = m { say("device \(id) detached (reason \(reason)\(detail.isEmpty ? "" : ": \(detail)"))") }
+                write(m)
+            }
+            while let m = d.pollData() { write(m) }
+        } while flushAgain
+    }
+
+    private func logEvent(_ e: HostUSBDevices.Event) {
+        switch e {
+        case let .present(id, info):
+            let a = info.attach
+            say("device \(id) “\(a.name)” (\(String(format: "%04x:%04x", a.vendor, a.product)), \(info.categories.names.joined(separator: "+"))) presented")
+        case let .removed(id, reason, detail, byViewer, _):
+            say("device \(id) \(byViewer ? "detached by the viewer" : "removed") (reason \(reason)\(detail.isEmpty ? "" : ": \(detail)"))")
+        case let .ignored(id, why):
+            say("UsbAttach \(id) ignored: \(why)")
+        case .complete:
+            break
+        }
+    }
+}

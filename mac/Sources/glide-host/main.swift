@@ -22,6 +22,8 @@ struct HostSettings {
     var files = HostFileConfig()
     /// host.json `securityKeys.enabled` (PROTOCOL.md §7.8): offer the SSH agent kind to viewers.
     var securityKeysEnabled = false
+    /// host.json `usb` (PROTOCOL.md §8): nil or off = no UsbCaps. Applies to running sessions too.
+    var usb: USBSettings?
     /// Prefer Tailscale addresses when dialing out and displaying addresses (`tailscale.preferTailscale`).
     var preferTailscale = true
     /// Listen and accept inbound LAN connections only on Tailscale (`tailscale.bindOnly` / `--tailscale-only`).
@@ -34,6 +36,7 @@ struct HostSettings {
         audioEnabled = c.audio?.isEnabled ?? true
         files = HostFileConfig(c.files)
         securityKeysEnabled = c.offersSecurityKeys
+        usb = c.usb
     }
 
     mutating func applyTailscale(_ c: HostConfig) {

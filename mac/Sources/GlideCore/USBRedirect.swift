@@ -532,6 +532,24 @@ public struct USBSettings: Codable, Equatable, Sendable {
     public var isEnabled: Bool { enabled ?? false }
     /// The categories `allow` names (unknown names ignored); security keys and smart cards if unset.
     public var categories: USBCategories { allow.map { USBCategories(names: $0) } ?? .defaultAllowed }
+    /// Keyboards and pointers (`hid_input`) are presented (Settings: "Keyboards and pointers").
+    public var allowsInput: Bool { categories.contains(.hidInput) }
+
+    /// Settings' switches, as host.json keeps them: `enabled` only when on, `allow` only when it
+    /// differs from the default. Nil: everything at its default (the key is left out).
+    public static func from(enabled: Bool, categories: USBCategories) -> USBSettings? {
+        let c = categories.intersection(.all)
+        let s = USBSettings(enabled: enabled ? true : nil, allow: c == .defaultAllowed ? nil : c.names)
+        return s == USBSettings() ? nil : s
+    }
+
+    /// The same settings with "Keyboards and pointers" on or off.
+    public func allowingInput(_ on: Bool) -> USBSettings? {
+        Self.from(enabled: isEnabled, categories: on ? categories.union(.hidInput) : categories.subtracting(.hidInput))
+    }
+
+    /// The same settings with the main switch on or off (the categories are kept).
+    public func enabling(_ on: Bool) -> USBSettings? { Self.from(enabled: on, categories: categories) }
 }
 
 /// What the host puts in UsbCaps (`.none`: it sends none).

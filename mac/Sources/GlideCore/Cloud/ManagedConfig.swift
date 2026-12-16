@@ -49,6 +49,9 @@ public struct ManagedConfig: Equatable, Sendable {
     public var tags: [String]
     /// Local override: LAN mode off whatever the org says (it can only be stricter, §7).
     public var disableLANMode: Bool
+    /// Local override: USB redirection off whatever host.json says (USB_REDIRECTION.md §4.5; it
+    /// can only be stricter).
+    public var disableUSBRedirection = false
     /// Why a value present in the domain was ignored (shown in logs and Settings).
     public var problems: [String]
     /// A configuration profile sets a CloudURL that can't be used: this Mac is meant to be
@@ -67,7 +70,7 @@ public struct ManagedConfig: Equatable, Sendable {
     }
 
     public static let keys = (cloudURL: "CloudURL", enrollmentToken: "EnrollmentToken", deviceName: "DeviceName", tags: "Tags",
-                              disableLANMode: "DisableLANMode")
+                              disableLANMode: "DisableLANMode", disableUSBRedirection: "DisableUSBRedirection")
 
     /// Enough to enroll (or to keep using a stored enrollment for this cloud).
     public var isCloudConfigured: Bool { cloudURL != nil && enrollmentToken != nil }
@@ -123,7 +126,14 @@ public struct ManagedConfig: Equatable, Sendable {
             }
         }
         c.disableLANMode = boolValue(source.value(forKey: keys.disableLANMode)) ?? false
+        c.disableUSBRedirection = usbRedirectionDisabled(source)
         return c
+    }
+
+    /// `DisableUSBRedirection`, read from anywhere (a configuration profile or ordinary
+    /// preferences): like DisableLANMode it can only turn something off.
+    public static func usbRedirectionDisabled(_ source: ManagedConfigSource = PreferencesSource()) -> Bool {
+        boolValue(source.value(forKey: keys.disableUSBRedirection)) ?? false
     }
 
     /// An origin (§6.7): `https://host[:port]`, no path (a lone `/` is allowed), query, fragment

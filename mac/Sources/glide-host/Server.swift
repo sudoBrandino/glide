@@ -553,9 +553,11 @@ final class Server: @unchecked Sendable {
     /// Settings window: clipboard, audio and file-transfer options for the next session.
     func updateSharing(_ c: HostConfig) {
         lock.lock(); settingsValue.applySharing(c); let s = settingsValue; lock.unlock()
-        log("settings: next session: clipboard \(s.clipboardEnabled ? "on" : "off")\(s.clipboardSyncConcealed ? " (concealed too)" : ""), audio \(s.audioEnabled ? "on" : "off"), files \(s.files.enabled ? "on" : "off") (receiving \(s.files.receive ? "on" : "off") into \(s.files.downloadDir.path)), security keys \(s.securityKeysEnabled ? "offered" : "off") (applies now)")
+        log("settings: next session: clipboard \(s.clipboardEnabled ? "on" : "off")\(s.clipboardSyncConcealed ? " (concealed too)" : ""), audio \(s.audioEnabled ? "on" : "off"), files \(s.files.enabled ? "on" : "off") (receiving \(s.files.receive ? "on" : "off") into \(s.files.downloadDir.path)), security keys \(s.securityKeysEnabled ? "offered" : "off"), USB devices \(s.usb?.isEnabled == true ? "on" : "off") (both apply now)")
         // Security keys apply to running sessions too: offered or withdrawn with SkCaps (§7.2).
         for session in sessions.all { session.securityKeysSettingChanged(s.securityKeysEnabled) }
+        // So does USB redirection: a new UsbCaps (§8.1 step 3).
+        for session in sessions.all { session.usbSettingChanged(s.usb) }
     }
 
     /// Whether the dialer has a PC to dial (setDialTarget with an address).

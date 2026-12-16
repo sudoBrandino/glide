@@ -411,6 +411,30 @@ final class SettingsModel: ObservableObject {
             : "Saved. Security-key forwarding is off, also for the connected PC."
     }
 
+    /// host.json `usb` (PROTOCOL.md §8.7). Applies at once, like security keys: a connected PC
+    /// gets a new UsbCaps, and a narrower one detaches what it no longer covers.
+    func setUSB(_ on: Bool) {
+        guard let c = save("the USB setting", { $0.usb = ($0.usb ?? USBSettings()).enabling(on) }) else { return }
+        actions.sharingChanged(c)
+        notice = !on ? "Saved. USB sharing is off, also for the connected PC."
+            : VirtualUSBController.status == .ready ? "Saved. A connected PC can now share its USB devices with this Mac."
+            : "Saved. This Mac can't present USB devices until Glide has Apple's approval."
+    }
+
+    /// host.json `usb.allow`: `hid_input` (keyboards and pointers) in or out.
+    func setUSBInput(_ on: Bool) {
+        guard let c = save("the USB setting", { $0.usb = ($0.usb ?? USBSettings()).allowingInput(on) }) else { return }
+        actions.sharingChanged(c)
+        notice = on ? "Saved. A PC can also share keyboards and mice: they type and click on this Mac."
+            : "Saved. Keyboards and mice from the PC are no longer presented."
+    }
+
+    /// Settings → Sharing: whether this build can present USB devices (read when the tab draws).
+    var usbStatus: String {
+        if ManagedConfig.usbRedirectionDisabled() { return "turned off by your organization (DisableUSBRedirection)" }
+        return VirtualUSBController.status.summary
+    }
+
     /// The SSH_AUTH_SOCK and ~/.ssh/config lines (Glide never sets them itself).
     func copyAgentSetup() {
         NSPasteboard.general.clearContents()
@@ -905,6 +929,7 @@ struct SettingsView: View {
     private var sharing: some View {
         let clip = m.config.clipboard ?? ClipboardSettings()
         let files = HostFileConfig(m.config.files)
+        let usb = m.config.usb ?? USBSettings()
         return Form {
             Section {
                 toggle("Sync the clipboard with the viewer", clip.isEnabled) { m.setClipboard($0) }
@@ -948,6 +973,16 @@ struct SettingsView: View {
                 Text("Security keys (experimental)")
             } footer: {
                 note("ssh on this Mac can sign with the keys of the PC's SSH agent (a YubiKey plugged into the PC) once the PC turns it on for the session; the PC asks you to confirm what gets signed. The socket exists only while it's on. Glide doesn't change SSH_AUTH_SOCK: point ssh at the socket with the setup lines. Applies at once. Not in Glide Cloud sessions yet.")
+            }
+            Section {
+                toggle("Let the PC share USB devices", usb.isEnabled) { m.setUSB($0) }
+                toggle("Keyboards and pointers", usb.allowsInput) { m.setUSBInput($0) }
+                    .disabled(!usb.isEnabled)
+                LabeledContent("This Mac", value: m.usbStatus)
+            } header: {
+                Text("USB devices (experimental)")
+            } footer: {
+                note("A USB device plugged into the PC (a security key, a smart card reader) appears on this Mac as if it were plugged in here, once the PC shares it for the session. Keyboards and pointers are off unless you turn them on: they type and click on this Mac. Applies at once. Not in Glide Cloud sessions yet.")
             }
         }
         .formStyle(.grouped)
