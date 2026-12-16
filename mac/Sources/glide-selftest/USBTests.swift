@@ -31,6 +31,7 @@ func usbTests(vectorsDir: URL) throws {
     let rec = try USBRecording(doc)
     usbEndToEndTests(rec)
     usbHostRuleTests(rec)
+    usbControllerTests(rec)
     try usbSettingsTests()
 }
 
