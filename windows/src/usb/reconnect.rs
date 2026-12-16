@@ -48,6 +48,12 @@ impl Reconnect {
         }
     }
 
+    /// The user ended the session (Disconnect, Reconnect, Forget, quit): nothing comes back. Only
+    /// a session that dropped on its own is remembered.
+    pub fn clear(&mut self) {
+        self.last = None;
+    }
+
     /// The user detached a device meanwhile, or picked again: forget it.
     pub fn forget(&mut self, instance_id: &str) {
         if let Some((_, d, _)) = &mut self.last {
@@ -78,6 +84,9 @@ mod tests {
         assert_eq!(r.take_for(b"mac", t + REATTACH_WINDOW + Duration::from_millis(1)), vec![]);
         r.dropped(b"mac", vec![], t);
         assert_eq!(r.take_for(b"mac", t), vec![]);
+        r.dropped(b"mac", vec![key("a")], t);
+        r.clear();
+        assert_eq!(r.take_for(b"mac", t), vec![], "the user ended the session");
     }
 
     #[test]

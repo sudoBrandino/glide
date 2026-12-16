@@ -91,8 +91,9 @@ name keeps it.
 Store. The `windows-msix` job uploads it as the workflow artifact `release-windows-msix`, not to
 the GitHub Release: it is unsigned, so users couldn't install it, and Partner Center signs it
 after certification. The package identity comes from the `MSIX_*` repository variables, and its
-version is `VERSION` with the major number plus one (`0.8.5` → `1.8.5.0`), because the Store
-rejects a major version of `0`. [MICROSOFT_STORE.md](MICROSOFT_STORE.md) covers the variables,
+version is `VERSION` with the major number plus one and the release candidate number in the
+third part (`0.9.0-rc.1` → `1.9.1.0`, `0.9.0` → `1.9.99.0`), because the Store rejects a major
+version of `0` and an RC and its release need different versions. [MICROSOFT_STORE.md](MICROSOFT_STORE.md) covers the variables,
 local builds, how the packaged app differs from the MSI, and the Partner Center submission.
 
 ## Secrets

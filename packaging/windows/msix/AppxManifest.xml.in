@@ -6,8 +6,9 @@
   resources.pri. The Store signs the package; nothing here is signed.
 
   Identity Name, Publisher and PublisherDisplayName come from Partner Center
-  (Product identity). Version is Major.Minor.Build.0: Glide's X.Y.Z as (X+1).Y.Z.0, since
-  the Store rejects Major 0 and keeps Revision for itself.
+  (Product identity). Version is Major.Minor.Build.0: Glide's X.Y.Z as (X+1).Y.(Z*100+99).0
+  and X.Y.Z-rc.N as (X+1).Y.(Z*100+N).0 (build-msix.ps1), since the Store rejects Major 0 and
+  keeps Revision for itself, and a release must sort above its release candidates.
 
   What the package declares, and nothing more:
   - the startup task GlideSignIn (off until Glide turns it on; the user can turn it off in

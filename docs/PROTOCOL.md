@@ -1491,8 +1491,41 @@ pending, detaches the device with reason **7**.
    limits apply when a submit is let through: unlinks (at most one per pending or recent submit,
    rule 6) can add up to 128 more pending requests.
 
+   **A cancelled submit still counts.** An unlink reply ends a submit for the stream (host rule 3),
+   but usbipd-win can't cancel one transfer: it keeps the submit's buffer until the transfer
+   completes or the endpoint is aborted, and it aborts an endpoint only once it has had an unlink
+   for every submit pending on it (`AttachedEndpoint.HandleUnlinkAsync`, v5.3.0). So a submit
+   whose unlink reply ended it stays counted against both limits, as *cancelled*, until one of:
+   - **The endpoint is aborted.** An unlink that names a pending submit, at a time when every
+     submit counted on the same endpoint (the submit's `ep`, with 0x80 for IN), pending or
+     cancelled, has had an unlink, aborts the endpoint if it wins (its reply is `-ECONNRESET`).
+     Its reply releases every submit counted there at the time the unlink went through: the
+     cancelled ones at once, the pending ones as their own replies arrive. Not on endpoint 0:
+     usbipd keys its IN and OUT halves apart, and whether aborting one frees the control pipe's
+     transfers isn't known, so cancelled control transfers wait for the next rule.
+   - **A later transfer on the endpoint completes.** A `RET_SUBMIT` for a submit on the same
+     endpoint that went through after the cancelled one releases it: an endpoint's transfers
+     complete in order.
+
+   Otherwise cancelled submits fill the limits, and the hold-back below (then reason 6) applies.
+   Without this, a host could keep one submit pending and repeat "submit 1 MiB, unlink it", and
+   usbipd, a SYSTEM service, would keep a MiB for every 96 bytes of the stream.
+
+   **An abort is inferred, so what it releases stays unconfirmed.** usbipd can lose a race: its
+   reader queues an unlink, and its writer may answer it `-ECONNRESET` before the reader looks the
+   submit up, in which case that unlink never counts toward an abort and the endpoint isn't
+   aborted. The `-ECONNRESET` looks the same either way. So every submit an inferred abort
+   releases (cancelled or pending) is kept, per device, as *unconfirmed*: its endpoint, length and
+   order. A `RET_SUBMIT` for a submit on that endpoint that went through after it removes it (the
+   same proof as the second rule; nothing else does). An inferred abort releases nothing, and its
+   submits stay counted as above, if afterwards the unconfirmed submits would come to more than
+   **16 MiB** (`USB_UNCONFIRMED_BYTES`) or more than **1024** (`USB_UNCONFIRMED`). Unconfirmed
+   submits don't count against the two limits. So what usbipd can hold for one device beyond what
+   the gate counts is at most 16 MiB in 1024 buffers, however often it loses the race.
+
    **The host keeps within both limits itself**, counting its own requests as pending until it
-   receives their replies (the viewer sees each reply first, so its count is never higher). The
+   receives their replies and counting cancelled submits as above (the viewer sees each reply
+   first, so its count is never higher). The
    gate's hold-back only catches a host that breaks the rule: a submit that would go over either
    limit is not refused, its header is held back, unconsumed, until replies bring the device under
    both, and the window stops the host meanwhile (§8.4). The stream is ordered, so whatever the host

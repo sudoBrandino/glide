@@ -297,7 +297,7 @@ func fuzzTests(vectorsDir docs: URL) {
         let gate = USBGate(devid: 0x0001_000F)
         var p = USBPending()
         for k in 0..<rng.below(4) { p.add(UInt32(k + 1), .init(isIn: rng.below(2) == 0, length: UInt32(rng.below(128)))) }
-        if rng.below(2) == 0 { p.unlinks[9] = 1 }
+        if rng.below(2) == 0 { p.addUnlink(9, target: 1) }
         let check = USBReplyCheck(p)
         var at = 0, fed = 0, forwarded = 0
         while at < stream.count {

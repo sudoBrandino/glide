@@ -327,6 +327,8 @@ unsafe fn load(h: HWND, ctx: &Ctx, d: &Draft) {
     check(h, IDC_CLIPBOARD, v.clipboard);
     check(h, IDC_SECRETS, v.clipboard_sync_secrets);
     check(h, IDC_USB, v.usb_redirection);
+    // The DisableUSBRedirection policy: the switch does nothing, so it is greyed out.
+    enable(h, IDC_USB, !super::usb::policy().disabled);
     check(h, IDC_FILES, v.file_transfer);
     check(h, IDC_RECEIVE, v.file_receive);
     set_text(h, IDC_DIR, &d.download_dir);
@@ -686,6 +688,9 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let ctx = &*(lp.0 as *const Ctx);
             let _ = SetWindowTextW(h, TITLE);
             set_icons(h, ctx);
+            // Devices Glide shared with usbipd-win while its rule isn't in effect: offer Repair
+            // and Stop sharing (checked on a thread of its own; a dialog only if needed).
+            super::usb::check_shared(h, false);
             // Texts with characters this ASCII-only .rc can't hold.
             set_text(h, IDC_BROWSE, "&Browse…");
             set_text(h, IDC_OPEN_CONFIG, "&Open config file…");

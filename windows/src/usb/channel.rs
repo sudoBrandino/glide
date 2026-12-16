@@ -109,13 +109,16 @@ pub struct ViewerDevices {
     /// `UsbAttach` messages not written yet.
     attaches: VecDeque<UsbMsg>,
     events: VecDeque<Event>,
+    /// An `Event::Offered` is queued: a changed offer updates it instead of queueing another (a
+    /// host repeating `UsbCaps` with alternating values queues one event, not one per message).
+    offered_queued: bool,
     /// The device `poll_data` served last (round robin).
     last_data: u32,
 }
 
 impl ViewerDevices {
     pub fn new(usable: bool) -> ViewerDevices {
-        ViewerDevices { usable, offer: None, last_id: 0, open: BTreeMap::new(), detaches: VecDeque::new(), attaches: VecDeque::new(), events: VecDeque::new(), last_data: 0 }
+        ViewerDevices { usable, offer: None, last_id: 0, open: BTreeMap::new(), detaches: VecDeque::new(), attaches: VecDeque::new(), events: VecDeque::new(), offered_queued: false, last_data: 0 }
     }
 
     /// The latest offer (None before `UsbCaps`, or when this session can't use USB).
@@ -183,7 +186,10 @@ impl ViewerDevices {
                 let o = Offer { speeds, max_devices, categories };
                 if self.offer != Some(o) {
                     self.offer = Some(o);
-                    self.events.push_back(Event::Offered(o));
+                    if !self.offered_queued {
+                        self.offered_queued = true;
+                        self.events.push_back(Event::Offered(o));
+                    }
                 }
             }
             _ if self.offer.is_none() => {}
@@ -328,7 +334,14 @@ impl ViewerDevices {
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
-        self.events.pop_front()
+        match self.events.pop_front()? {
+            // The offer as it is now, whatever changed since the event was queued.
+            Event::Offered(o) => {
+                self.offered_queued = false;
+                Some(Event::Offered(self.offer.unwrap_or(o)))
+            }
+            e => Some(e),
+        }
     }
 
     /// The next small message to write (`UsbAttach`, `UsbDetach`, `UsbAck`), with the control
@@ -685,5 +698,18 @@ mod tests {
         v.from_usbipd(id, &vec![0; room + 1], now);
         assert!(matches!(&drain_events(&mut v)[..], [Event::Detached { reason: USB_IO, .. }]));
         assert!(!v.is_attached(id));
+    }
+
+    #[test]
+    fn repeated_offers_queue_one_event() {
+        let mut v = ViewerDevices::new(true);
+        let t = Instant::now();
+        for k in 0..1000u32 {
+            let max_devices = if k % 2 == 0 { 8 } else { 4 };
+            v.receive(UsbMsg::Caps { speeds: USB_SPEEDS_V1, max_devices, categories: USB_CATS_DEFAULT }, t);
+        }
+        assert_eq!(drain_events(&mut v), vec![Event::Offered(Offer { speeds: USB_SPEEDS_V1, max_devices: 4, categories: USB_CATS_DEFAULT })], "one event, with the offer as it is now");
+        v.receive(UsbMsg::Caps { speeds: USB_SPEEDS_V1, max_devices: 8, categories: USB_CATS_DEFAULT }, t);
+        assert_eq!(drain_events(&mut v).len(), 1, "a later change queues one again");
     }
 }

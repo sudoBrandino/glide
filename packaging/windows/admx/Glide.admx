@@ -6,6 +6,8 @@
   apps read the machine values first; the enrollment values (CloudURL, EnrollmentToken, DeviceName,
   Tags) come as one set from the first scope that has a CloudURL, and DisableLANMode applies if
   either scope sets it. AllowControl: the first scope (machine, then user) that sets it decides.
+  DisableUSBRedirection applies if either scope sets it; USBAllowedDevices set in both scopes
+  means a device must match both lists.
 
   Install: copy Glide.admx to %SystemRoot%\PolicyDefinitions (or the domain's Central Store,
   \\<domain>\SYSVOL\<domain>\Policies\PolicyDefinitions) and en-US\Glide.adml to its en-US
@@ -23,6 +25,7 @@
     <definitions>
       <definition name="SUPPORTED_GlideManaged" displayName="$(string.SUPPORTED_GlideManaged)" />
       <definition name="SUPPORTED_Glide08" displayName="$(string.SUPPORTED_Glide08)" />
+      <definition name="SUPPORTED_GlideUsb" displayName="$(string.SUPPORTED_GlideUsb)" />
     </definitions>
   </supportedOn>
   <categories>
@@ -75,6 +78,21 @@
       <supportedOn ref="SUPPORTED_Glide08" />
       <enabledValue><decimal value="1" /></enabledValue>
       <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="DisableUSBRedirection" class="Both" displayName="$(string.DisableUSBRedirection)" explainText="$(string.DisableUSBRedirection_Help)"
+            key="SOFTWARE\Policies\Glide" valueName="DisableUSBRedirection">
+      <parentCategory ref="Glide" />
+      <supportedOn ref="SUPPORTED_GlideUsb" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="USBAllowedDevices" class="Both" displayName="$(string.USBAllowedDevices)" explainText="$(string.USBAllowedDevices_Help)"
+            presentation="$(presentation.USBAllowedDevices)" key="SOFTWARE\Policies\Glide">
+      <parentCategory ref="Glide" />
+      <supportedOn ref="SUPPORTED_GlideUsb" />
+      <elements>
+        <multiText id="USBAllowedDevices" valueName="USBAllowedDevices" required="true" maxLength="16" maxStrings="256" />
+      </elements>
     </policy>
   </policies>
 </policyDefinitions>

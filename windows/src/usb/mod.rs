@@ -4,7 +4,8 @@
 //! and when this viewer negotiates at all (`caps`), and the device-channel state machine
 //! (`channel`), usbipd-win's state and the import over loopback (`usbipd`), the picker's
 //! default policy (`devices`), Glide's firewall rule for usbipd (`fwrule`), the elevated
-//! `--usb-setup` step's plan (`setup`) and the reconnect window (`reconnect`). All of it is
+//! `--usb-setup` step's plan (`setup`), the reconnect window (`reconnect`) and the managed policy
+//! (`policy`). All of it is
 //! sans-IO and platform independent; `win::usb` and `win::usb_setup` run it on Windows.
 //!
 //! Off by default: config `usb_redirection` (§8.7), and nothing in Glide Cloud sessions yet.
@@ -13,6 +14,7 @@ pub mod caps;
 pub mod channel;
 pub mod devices;
 pub mod fwrule;
+pub mod policy;
 pub(crate) mod proto;
 pub mod reconnect;
 pub mod setup;
