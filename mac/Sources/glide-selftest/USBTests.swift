@@ -274,6 +274,8 @@ final class MockUSBViewer {
     /// From this device-descriptor read on, answer with `changedDevice` (a reread that differs).
     var changeDeviceAt: Int?
     var changedDevice: [UInt8] = []
+    /// Other-speed configurations, by index (GET_DESCRIPTOR type 7).
+    var otherSpeed: [[UInt8]] = []
     /// Don't answer interrupt OUTs (for unlink tests).
     var holdOut = false
     var outs: [Data] = []
@@ -321,6 +323,7 @@ final class MockUSBViewer {
                 deviceReads += 1
                 d = changeDeviceAt.map { deviceReads >= $0 } == true ? changedDevice : dev.device
             case 2: d = Int(s[2]) < dev.configs.count ? dev.configs[Int(s[2])] : nil
+            case 7: d = Int(s[2]) < otherSpeed.count ? otherSpeed[Int(s[2])] : nil
             case 0x22: d = dev.reports[s[4]]
             default: d = nil
             }
@@ -541,6 +544,57 @@ private func usbHostRuleTests(_ rec: USBRecording) {
           && h.detaches.last.map { $0.reason == USB.notAllowed && $0.detail.contains("differs") } == true,
           "usb: a device descriptor that differs from an earlier read detaches it (reason 2), the read never completes")
 
+    // Every configuration's HID interfaces are read before presenting, whatever UsbAttach names
+    // (the reviewer's repro): configuration 1 has a non-boot HID keyboard on interface 0,
+    // configuration 2 (the one UsbAttach names) is CCID only.
+    let kb = rec.withOTP.reports[0] ?? [], fido = yk.reports[0] ?? []
+    func le16(_ v: Int) -> [UInt8] { [UInt8(v & 0xFF), UInt8(v >> 8)] }
+    func devDesc(_ n: UInt8) -> [UInt8] { [18, 1, 0, 2, 0, 0, 0, 64] + le16(0x1050) + le16(0x0406) + le16(0x0526) + [1, 2, 0, n] }
+    func iface(_ n: UInt8, _ cls: UInt8, report: Int? = nil) -> [UInt8] {
+        [9, 4, n, 0, 1, cls, 0, 0, 0] + (report.map { [9, 0x21, 0x11, 0x01, 0, 1, 0x22] + le16($0) } ?? []) + [7, 5, 0x81, 3, 64, 0, 10]
+    }
+    func config(_ value: UInt8, _ body: [UInt8], kind: UInt8 = 2) -> [UInt8] { [9, kind] + le16(9 + body.count) + [1, value, 0, 0x80, 50] + body }
+    func device(_ cfgs: [[UInt8]], _ reports: [UInt8: [UInt8]], active: UInt8 = 1, n: UInt8? = nil) -> USBRecording.Device {
+        var a = yk.attach
+        a.configuration = active
+        return USBRecording.Device(attach: a, device: devDesc(n ?? UInt8(cfgs.count)), configs: cfgs, reports: reports)
+    }
+    let cfgKB = config(1, iface(0, 0x03, report: kb.count)), cfgCCID = config(2, iface(0, 0x0B))
+    h = USBHarness(device([cfgKB, cfgCCID], [0: kb], active: 2), script: [])
+    h.attach()
+    check(h.controller.presented.isEmpty && h.detaches.first.map { $0.reason == USB.notAllowed && $0.detail == "hid_input not allowed" } == true,
+          "usb: a keyboard on a configuration UsbAttach doesn't name is read and refused (reason 2) before presenting")
+    h = USBHarness(device([config(1, iface(0, 0x03, report: fido.count)), config(2, iface(0, 0x03, report: kb.count))], [0: fido]), script: [])
+    h.attach()
+    check(h.controller.presented.isEmpty && h.detaches.first?.detail == "interface 0 declares two report descriptors",
+          "usb: one interface number with two different report descriptors is refused (reason 2)")
+    h = USBHarness(device([], [:], n: 0), script: [])
+    h.attach()
+    check(h.controller.presented.isEmpty && h.detaches.first.map { $0.reason == USB.notAllowed && $0.detail == "no configuration" } == true,
+          "usb: a device with no configuration is refused (reason 2)")
+    // While attached: a report read for an interface that isn't HID anywhere, and a partial report
+    // read with no full one kept (interface 3 exists only in the other-speed configuration).
+    func gdReport(_ iface: UInt8, _ n: UInt16) -> MockUSBController.Step {
+        .init(name: "report\(iface)") { _ in .control(USBTransfer.getDescriptor(type: 0x22, index: 0, length: n, interface: iface)) }
+    }
+    let other = config(1, iface(0, 0x03, report: fido.count) + iface(3, 0x03, report: fido.count), kind: 7)
+    h = USBHarness(device([config(1, iface(0, 0x03, report: fido.count) + iface(1, 0x0B))], [0: fido, 1: kb]), script: [gdReport(1, 63)])
+    h.attach()
+    check(h.controller.removed[1] == USB.notAllowed && h.controller.results["report1"] == nil
+          && h.detaches.last?.detail == "report:1: not a HID interface in any configuration",
+          "usb: a report read for an interface that isn't HID in any configuration detaches (reason 2), unread")
+    h = USBHarness(device([config(1, iface(0, 0x03, report: fido.count))], [0: fido, 3: kb]),
+                   script: [.init(name: "other") { _ in .control(USBTransfer.getDescriptor(type: 7, index: 0, length: UInt16(other.count))) }, gdReport(3, 8)])
+    h.viewer.otherSpeed = [other]
+    h.attach()
+    check(h.controller.results["other"]?.data == Data(other) && h.controller.results["report3"] == nil && h.controller.removed[1] == USB.notAllowed
+          && h.detaches.last?.detail == "report:3: partial read before a full one",
+          "usb: a partial report read with no full one kept detaches (reason 2), unread")
+    h = USBHarness(yk, script: MockUSBController.yubiKeyScript(ctap: false) + [gdReport(0, 8)])
+    h.attach()
+    check(h.controller.results["report0"]?.data == Data(fido.prefix(8)) && h.detaches.isEmpty,
+          "usb: a partial report read that agrees with the full one kept passes")
+
     // The probe's own read differs from the UsbAttach claim: refused before presenting.
     var claimed = yk
     claimed.attach.product = 0x0407
@@ -608,6 +662,12 @@ private func usbHostRuleTests(_ rec: USBRecording) {
     var r = USBIPCommandReader()
     for m in h.toViewer { if case let .data(_, d) = m { for c in r.feed(d) ?? [] where c.header.ep != 0 { intervals.append(c.header.interval) } } }
     check(intervals == [1, 0], "usb: interrupt submits carry an interval of at least 1, bulk 0")
+
+    // Priority only once presented.
+    let pr = HostUSBDevices(negotiated: true)
+    pr.setOffer(USBOffer(speeds: USB.speedsV1, maxDevices: 8, categories: .defaultAllowed))
+    pr.receive(.attach(yk.attach))
+    check(pr.attached == [1] && !pr.isPriority(1), "usb: a device isn't priority until it is presented")
 
     // Attach rules.
     h = USBHarness(yk)

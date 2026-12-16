@@ -323,13 +323,15 @@ public struct USBIPCommandReader {
     private var q = ByteQueue()
     public init() {}
 
-    /// Commands completed by `d`. A header whose command isn't 1 or 2 ends the stream (nil).
+    /// Commands completed by `d`. A header whose command isn't 1 or 2, or a submit over
+    /// `USB.urbMax`, ends the stream (nil).
     public mutating func feed(_ d: Data) -> [Command]? {
         q.append(d)
         var out: [Command] = []
         while q.count >= USBIP.headerSize {
             guard let h = USBIPHeader(q.peek(USBIP.headerSize)) else { break }
-            guard h.command == USBIP.cmdSubmit || h.command == USBIP.cmdUnlink else { return nil }
+            guard h.command == USBIP.cmdSubmit || h.command == USBIP.cmdUnlink,
+                  h.command == USBIP.cmdUnlink || h.transferBufferLength <= USB.urbMax else { return nil }
             let body = h.command == USBIP.cmdSubmit && h.direction == USBIP.dirOut ? Int(h.transferBufferLength) : 0
             guard q.count >= USBIP.headerSize + body else { break }
             _ = q.take(USBIP.headerSize)
