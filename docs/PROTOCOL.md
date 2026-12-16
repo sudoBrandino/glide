@@ -1391,8 +1391,13 @@ Its fields are big-endian; Glide's own fields around them stay little-endian.
 - `UsbAttach`'s fields from `devid` to `num_interfaces` are the device fields of usbipd's
   `OP_REP_IMPORT`, converted to little-endian: `devid` = `busnum << 16 | devnum`, `speed` is
   USB/IP's (Linux `enum usb_device_speed`), and the rest are the device descriptor's and the active
-  configuration's values. They are the viewer's claim, for the host's first check and its UI; the
-  host checks them against the descriptors the device itself returns (§8.5).
+  configuration's values. They are the viewer's claim, for the host's first check and its UI. The
+  host uses exactly these: `vendor` and `product`, compared with the device descriptor the device
+  returns (§8.5) and, on macOS, refused when a driver matches them whatever the class (§8.6);
+  `speed`, refused if `UsbCaps.speeds` doesn't offer it; `class` 0x09 (a hub), refused at once; and
+  `devid`, which every command carries (§8.4). `bcd_device`, `subclass`, `protocol`,
+  `configuration`, `num_configurations` and `num_interfaces` are not compared with anything: the
+  descriptors decide.
 - `name` is informational (the product name the PC shows, "YubiKey OTP+FIDO+CCID"). `name` and
   `detail` follow §7.3's rules: senders cut them at 255 bytes on a character boundary, receivers
   accept up to 65535 and replace invalid UTF-8.
@@ -1408,8 +1413,9 @@ Its fields are big-endian; Glide's own fields around them stay little-endian.
   status 0. The device is attached on both sides from then on; there is no accept message. The host
   starts the stream: its first `UsbData` carries the first commands of enumeration (a
   `GET_DESCRIPTOR` on endpoint 0). The host refuses a device with `UsbDetach` and the reason: not
-  enabled (1), not allowed by its policy or the permissions (2), its controller unavailable (3),
-  too many devices (5), a speed it doesn't offer (8).
+  enabled (1), not allowed by its policy or the permissions, or ids a macOS driver matches
+  whatever the class (2, §8.6), its controller unavailable (3), too many devices (5), a speed it
+  doesn't offer or a hub (8).
 - **Attach timeout.** Since an ignored `UsbAttach` gets no reply, the viewer detaches a device
   (reason 3) if nothing arrives for it, neither `UsbData` nor `UsbDetach`, within **10 s** of its
   `UsbAttach` (`USB_ATTACH_TIMEOUT`). The device goes back to Windows.
@@ -1440,17 +1446,26 @@ Its fields are big-endian; Glide's own fields around them stay little-endian.
   endpoint's `bInterval` (at least 1) for an interrupt endpoint.
 - **Handled on the host.** USB/IP carries no port operations and usbipd-win has no port-reset path;
   on the PC the device keeps the address Windows gave it. The host's virtual controller therefore
-  completes port reset, enable, suspend and resume, and `SET_ADDRESS`, locally, and sends none of
-  them. `SET_CONFIGURATION`, `SET_INTERFACE` and `CLEAR_FEATURE(ENDPOINT_HALT)` go over the stream
+  completes port reset, enable, suspend and resume locally and sends none of them. The device's
+  address on the Mac is the one the controller gives in its answer to the kernel's DeviceCreate
+  command; a `SET_ADDRESS` request, should one reach endpoint 0, is completed locally and never
+  sent. `SET_CONFIGURATION`, `SET_INTERFACE` and `CLEAR_FEATURE(ENDPOINT_HALT)` go over the stream
   like any control request: usbipd-win acts on them itself.
 - **Viewer → host:** the replies, `USBIP_RET_SUBMIT` (3) and `USBIP_RET_UNLINK` (4), exactly as
   usbipd writes them: a 48-byte header, then a submit's IN data.
+- **Aborting.** When its USB stack aborts a transfer (pausing an endpoint, resetting it), the host
+  completes it at once, as cancelled, and sends `USBIP_CMD_UNLINK` for it. The submit stays pending
+  (a tombstone) until its `RET_SUBMIT` or the `RET_UNLINK` that ends it; the host checks that reply
+  like any other and drops its data, so nothing is written to a buffer after the abort. Until then
+  the host sends no submit on that endpoint number, in either direction: usbipd-win aborts the
+  whole endpoint once it has an unlink for every pending submit on it, which could take a new one
+  too.
 - **Flow control** is §7.5's, per device and direction, with `USB_DATA_MAX` = **16384**,
   `USB_WINDOW` = **256 KiB** and an ack once nothing more of that device waits or every 64 KiB.
   Consumed means: on the viewer, written to the usbipd connection; on the host, taken into the transfer buffers of its pending requests. Violations
   close the device with reason 6. A held-back command is not consumed, so the window, not a
   detach, is what stops a host that keeps too many requests pending.
-- **Priority.** A device whose interfaces are all `hid` or `smart_card` (a security key) is queued
+- **Priority.** A device with at least one category, all of them `hid` or `smart_card` (a security key), is queued
   with control messages, as in §7.5: ahead of file chunks and not behind the video backlog, and
   written only when no input or control message is waiting. Any other device (`hid_input` or
   `other` among its interfaces) is queued with file chunks (§6), so a storage-like device can't
@@ -1461,8 +1476,9 @@ Its fields are big-endian; Glide's own fields around them stay little-endian.
 
 Both sides parse the stream they receive; neither passes on bytes it hasn't checked. A failed check
 detaches the device with the reason given. Reference: `UsbGate`, `usb_replies`,
-`usb_check_device` and `UsbDescriptorStore` in `tools/mock_host.py`, with the `gate`, `replies`,
-`descriptors`, `reports` and `rereads` cases of `docs/usb-vectors.json`.
+`usb_check_device`, `usb_hid_interfaces`, `UsbDescriptorReads` and `usb_probe` in
+`tools/mock_host.py`, with the `gate`, `replies`, `descriptors`, `reports`, `rereads` and `probes`
+cases of `docs/usb-vectors.json`.
 
 **The viewer, on the host's commands**, before any byte reaches usbipd. The viewer also reads the
 replies it relays from usbipd, to know which requests are pending: a request is pending from its
@@ -1534,11 +1550,16 @@ given, without completing the transfer.
 
 1. **Device descriptor.** `bLength` 18, `bDescriptorType` 1, and vendor and product as in
    `UsbAttach`. Otherwise **2**. A hub (`bDeviceClass` 0x09) is **8**. A device with no
-   configuration (`bNumConfigurations` 0) is **2**.
+   configuration (`bNumConfigurations` 0) or more than **8** (`USB_MAX_CONFIGS`) is **2**.
+   `bDeviceClass` 0 (defined by the interfaces) and 0xEF (miscellaneous: interface associations)
+   defer to the interfaces; any other device class must itself map to a category the host presents,
+   as an interface class would (§8.6): otherwise **2**, or **8** for a class v1 never carries.
 2. **Configurations.** A configuration or other-speed configuration read in full (as many bytes as
    its `wTotalLength`) is well formed: a 9-byte or longer header of type 2 or 7, every descriptor in
    it with `bLength` ≥ 2 and ending within `wTotalLength`, every interface descriptor at least 9
-   bytes. Otherwise **2**.
+   bytes. Its `wTotalLength` is at most **4096** (`USB_CONFIG_MAX`), and it holds at least one and
+   at most **32** interface descriptors (`USB_MAX_INTERFACES`, alternate settings counted).
+   Otherwise **2**.
 3. **Interfaces.** Every interface descriptor, every alternate setting of every configuration
    included, falls in a category (§8.6) the host presents (its `UsbCaps.categories`). Otherwise
    **2**; a class v1 never carries is **8**, and so is an interface with an isochronous endpoint
@@ -1549,13 +1570,16 @@ given, without completing the transfer.
    two configurations or alternate settings) whose HID descriptors declare different report
    descriptor lengths are **2**. A report read for an interface number that is HID in no
    configuration is **2**, and so is a read of fewer bytes than the declared length (and than it
-   asked for) before a full read of that report descriptor was kept.
+   asked for) before a full read of that report descriptor was kept. A report descriptor over
+   **4096** bytes (`USB_REPORT_MAX`), declared or read, is **2**. Each report descriptor is
+   classified once, when its full read is kept.
 5. **Same answer every time.** Each read of a descriptor (the device's; configuration *n*;
    other-speed configuration *n*; the report descriptor of interface *n*) agrees with every earlier
    read of it on their common length, and once a read of its full length is kept, none is longer.
    Otherwise **2**. A changed descriptor is a different device, which the user didn't attach.
 
-String descriptors, class-specific requests and the data the device returns are not checked.
+String and BOS descriptors, class-specific requests and the data the device returns are not
+checked.
 
 ### 8.6 Receiver rules and managed sessions
 
@@ -1567,21 +1591,31 @@ String descriptors, class-specific requests and the data the device returns are 
 - **Nothing is trusted from the other side.** The host decides what it presents from the
   descriptors the device returns (§8.5), never from `UsbAttach` alone; the viewer checks every
   command (§8.5). The host can never ask for a device: only the viewer attaches. The viewer can
-  fabricate any device, so the host's checks rest on what a device *is*, by its descriptors, never
-  on its vendor and product ids.
+  fabricate any device, so the host never allows one for its vendor and product ids: it decides by
+  what the descriptors say the device is.
+- **Ids that reach a driver (macOS).** Ids still matter for refusing. A kext or dext personality
+  that matches `idVendor` (and optionally `idProduct`) on a USB device or interface, with no
+  `bDeviceClass` or `bInterfaceClass`, binds to any device with those ids, whatever its class: a
+  viewer could pick ids to reach it with a device that passes §8.5. One that names only classes a
+  device passing §8.5 can have (0, 0xEF, HID, CCID) reaches it the same way: a vendor's own HID or
+  CCID driver. So the Mac reads the installed drivers' personalities and refuses a `UsbAttach`
+  whose `vendor` and `product` one of those matches (reason **2**); and after presenting a device
+  it looks at what bound to it and detaches it (reason **2**) if a driver outside HID, CCID and the
+  USB host family did, or if it can't find the device to look.
 - **Categories.** Each interface falls in one category:
-  - `hid_input`: a HID interface (`0x03`) that can type or point. That is a boot keyboard or mouse
-    (subclass 1, protocol 1 or 2), or one whose report descriptor uses the Keyboard/Keypad (0x07),
-    Button (0x09), Consumer (0x0C) or Digitizer (0x0D) usage page, or the Generic Desktop usages
-    Pointer, Mouse, Joystick, Game Pad, Keyboard, Keypad, Multi-axis Controller or System Control.
-    A 4-byte usage counts with its own page; any other usage counts with the page in effect where it
-    is declared and with the page in effect at the next Main item (parsers differ). Usage Page
-    values are compared on their low 16 bits, and a Usage Maximum without a Usage Minimum is the
-    range 0 to it. A real HID keyboard or pointer on the Mac is a way around macOS's protections against synthetic
-    input (USB_REDIRECTION.md §4.1).
-  - `hid`: any other HID interface. FIDO security keys (usage page 0xF1D0) are `hid`. Until its
-    report descriptor is read, a HID interface that isn't a boot keyboard or mouse counts as `hid`;
-    the read decides (§8.5).
+  - `hid`: a HID interface (`0x03`) that isn't a boot keyboard or mouse (subclass 1, protocol 1 or
+    2) and whose report descriptor uses only the FIDO page (0xF1D0) and vendor-defined pages
+    (0xFF00–0xFFFF), an allowlist: every Usage Page item names one of them (a value above 0xFFFF
+    doesn't); a 4-byte usage's own page is one (page 0 there also counts the page in effect); and a
+    short Usage, Usage Minimum or Usage Maximum counts with the page in effect where it is declared
+    and with the page in effect at the next Main item (parsers differ), so one before any Usage
+    Page (page 0) is not `hid`. FIDO security keys are `hid`. Until its report descriptor is read,
+    a HID interface that isn't a boot keyboard or mouse counts as `hid`; the read decides (§8.5).
+  - `hid_input`: any other HID interface: a boot keyboard or mouse, or a report descriptor that
+    uses any other page (keyboards, pointers, buttons, consumer and system controls, game
+    controllers, digitizers, LEDs and every page HID may define later). A real HID keyboard or
+    pointer on the Mac is a way around macOS's protections against synthetic input
+    (USB_REDIRECTION.md §4.1).
   - `smart_card`: `0x0B` (CCID).
   - `other`: any other class.
 

@@ -61,7 +61,7 @@ PC (viewer)                                              Mac (host)
 - **Session.** One device channel per attached device ([§3.2](#32-the-session-channel)), inside the
   existing Noise-encrypted session, on the LAN or through the Glide Cloud relay.
 - **Mac.** Glide is the USB/IP client. It creates a virtual host controller with
-  `IOUSBHostControllerInterface` (IOUSBHost, macOS 10.15+;
+  `IOUSBHostControllerInterface` (IOUSBHost;
   [Apple](https://developer.apple.com/documentation/iousbhost/iousbhostcontrollerinterface)) and
   turns the transfers macOS queues on its virtual endpoints into USB/IP commands. macOS's own
   drivers then drive the device: IOHIDFamily for the YubiKey's FIDO and OTP interfaces, the CCID
@@ -316,8 +316,9 @@ a different promise from SECURITY_KEYS.md:
   usbipd's other connections, and loses the device the moment the session or the device goes. It
   can't exhaust the usbipd service either: the gate caps what it keeps pending (§3.2).
 - **Port reset stays on the Mac.** usbipd-win has no port-reset path, and USB/IP carries no port
-  operations, so the Mac's virtual controller completes port resets and `SET_ADDRESS` itself and
-  never sends them (PROTOCOL.md §8.4).
+  operations, so the Mac's virtual controller completes port resets itself and never sends them;
+  the device's address on the Mac is the one the controller gives in its answer to the kernel's
+  DeviceCreate command, and a `SET_ADDRESS` request is completed locally (PROTOCOL.md §8.4).
 
 So the advice in the UI and here: for SSH, use agent forwarding (SECURITY_KEYS.md §3.3), which
 confirms each signature on the PC. Use USB redirection when you need the device itself, attach it
@@ -418,9 +419,12 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
   digitizer usages. Keyboards and pointers (`hid_input`) are a separate switch, **Keyboards and
   pointers**, off by default; "other" only when the Mac's user turns it on. Enforced on the
   descriptors the device returns, every time one is read
-  ([PROTOCOL.md §8.5](PROTOCOL.md#85-stream-checks-normative)). A vendor and product list would
-  protect nothing here: the viewer can fabricate any device with any ids, so the Mac decides by
-  what the descriptors say the device does.
+  ([PROTOCOL.md §8.5](PROTOCOL.md#85-stream-checks-normative)). A vendor and product list can't
+  allow anything here: the viewer can fabricate any device with any ids, so the Mac decides by what
+  the descriptors say the device does. Ids do matter on macOS for refusing, though: a kext or dext
+  that matches by vendor and product, with no class, binds to any device with those ids, so the Mac
+  refuses ids an installed driver matches that way, and detaches a device if a driver outside HID
+  and CCID binds to it anyway ([PROTOCOL.md §8.6](PROTOCOL.md#86-receiver-rules-and-managed-sessions)).
 - **A YubiKey with OTP is refused by default.** Its OTP interface is a boot keyboard (it types
   one-time codes), so a default Mac refuses the whole key (reason 2), and the PC's dialog says so
   before attaching. The owner has two ways in: turn on *Keyboards and pointers* on the Mac, which
@@ -458,9 +462,19 @@ Controls:
   status).
 - Visible: a menu-bar entry and a notification per device; detaching is one click on either side.
 
+- Ids that reach a driver: the Mac refuses a `UsbAttach` whose vendor and product an installed kext
+  or dext matches without a class (it reads their personalities), and after presenting a device it
+  looks at what bound to it at 2, 5 and 15 s and detaches it (reason 2) if a driver outside HID,
+  CCID and the USB host family did, or if it never finds the device to look (fails closed). A
+  vendor's own HID or CCID driver (a personality naming the vendor and only those classes) counts
+  as matching by ids.
+
 Residual: within the allowed classes, macOS's HID and CCID drivers parse what the viewer's device
-sends, as they do for any device plugged into the Mac. A Mac that doesn't trust the PC that far
-should keep the switch off.
+sends, as they do for any device plugged into the Mac. The ids a device claims still select
+drivers: one matching by vendor and product that was installed after the host last read the
+drivers (it reads them again at most every 5 minutes), or that matches on keys the host doesn't
+read, is caught only by the check after presenting, once it has bound. A Mac that doesn't trust
+the PC that far should keep the switch off.
 
 ### 4.5 Organizations (Glide Cloud and MDM)
 
@@ -556,9 +570,9 @@ USB serial number), the picker shows it as not shared yet and asks once more.
 
 ### 6.1 The API and the entitlement
 
-- **API:** `IOUSBHostControllerInterface` (IOUSBHost; Apple's documentation lists macOS 10.15+ and
-  Mac Catalyst 14+, and an initializer that takes the controller's capabilities, a dispatch queue,
-  an interrupt rate, and command, doorbell and interest handlers;
+- **API:** `IOUSBHostControllerInterface` (IOUSBHost; an initializer that takes the controller's
+  capabilities, a dispatch queue, an interrupt rate, and command, doorbell and interest handlers;
+  the SDK header carries no availability annotation, and Glide's own minimum is macOS 14;
   [Apple](https://developer.apple.com/documentation/iousbhost/iousbhostcontrollerinterface)). Glide
   implements the controller, port, device and endpoint state machines it drives, in the host
   process. No DriverKit, no kext. Each session whose viewer set caps bit 18 creates its
@@ -686,9 +700,6 @@ Each phase is one or a few small PRs. Estimates are for one developer.
   settings, HID report descriptors, rereads), the `UsbCaps` re-send rules, all sans-IO, behind a
   `USBControllerBackend` protocol with a **mock controller** that plays a YubiKey's enumeration and
   a CTAPHID `INIT` against recorded traffic, run by `glide-selftest`: ~1.5 weeks.
-- `tools/mock_host.py --usb`: plays the host's side against the real viewer and a real usbipd on the
-  PC (enumerate the YubiKey, send a CTAPHID `INIT`, detach), so the PC side is tested on hardware
-  without a Mac.
 - Ships off by default on both sides; the host never sends `UsbCaps` without a working controller,
   so nothing reaches users.
 
@@ -709,7 +720,7 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 
   | | How it was checked |
   |---|---|
-  | Command, port, device and endpoint handling, doorbells to submits, completions, SET_ADDRESS and port reset locally, pause → unlink, parked results, usbipd's whole-endpoint abort (collateral unlink and resubmit of the other direction; a transfer cancelled unasked fails with an error), NoResponse Setup and data stages, a second data stage refused, isochronous endpoints refused, detach → port disconnect, controller failure → offer withdrawn | `glide-selftest` ("usb ci"): a fake driver with the rings in arrays, the real `HostUSBDevices` and the recorded YubiKey (enumeration, SET_CONFIGURATION, report descriptor, CTAPHID `INIT`, stall and reset). Mutating the collateral unlink, the sibling resubmit, the parking, the reset speed or the data-stage rule makes checks fail |
+  | Command, port, device and endpoint handling, doorbells to submits, completions, SET_ADDRESS and port reset locally, pause → unlink, an abort completed at once with its seqnum kept as a tombstone, usbipd's whole-endpoint abort (collateral unlink and resubmit of the other direction; a transfer cancelled unasked fails with an error), NoResponse Setup and data stages, a second data stage refused, isochronous endpoints refused, detach → port disconnect, controller failure → offer withdrawn | `glide-selftest` ("usb ci"): a fake driver with the rings in arrays, the real `HostUSBDevices` and the recorded YubiKey (enumeration, SET_CONFIGURATION, report descriptor, CTAPHID `INIT`, stall and reset). Mutating the collateral unlink, the sibling resubmit, the tombstone, the reset speed or the data-stage rule makes checks fail |
   | The constants, message layout and capabilities against the SDK | `swift test` (`VirtualUSBControllerTests`) compares them with IOUSBHost's own definitions |
   | No entitlement → no controller, no `UsbCaps` | `swift test`: `start` returns `notEntitled` without trying; the real initializer, tried once by hand on macOS 27.4 unentitled, fails with `0xE00002CD` (§6.1) |
   | Settings, host.json `usb`, `DisableUSBRedirection` | `glide-selftest` |
@@ -805,8 +816,28 @@ Not part of this design's checks yet; each becomes work in the phase named.
   messages still queued on its endpoints; they are left for macOS to abort. The controller could
   complete them as offline first (U3).
 - **BOS and string descriptors are passed through unchecked.** Only device, configuration and
-  report descriptors are checked (§8.5); a BOS descriptor's capabilities and string descriptors
-  reach macOS as the device sent them (hardening, if cheap).
+  report descriptors are checked (PROTOCOL.md §8.5); a BOS descriptor's capabilities and string
+  descriptors reach macOS as the device sent them. Checking their framing (lengths, types) would be
+  cheap; what macOS does with their contents is the question (U3).
+- **`mock_host.py --usb`**: play the host's side against the real viewer and a real usbipd on the
+  PC (enumerate the YubiKey, send a CTAPHID `INIT`, detach), so the PC side is tested on hardware
+  without a Mac. Not built (U3).
+- **Strictly serial completions per endpoint.** The controller keeps one transfer on the wire per
+  endpoint and completes in ring order; a device that answers out of order on one endpoint isn't
+  possible over USB/IP's per-endpoint queue, but nothing checks it (U3).
+- **Transfer lengths.** A completion's length is 28 bits in IOUSBHostCIMessage, so a transfer over
+  256 MiB couldn't be reported; moot while `USB_URB_MAX` is 1 MiB, and to revisit if that grows.
+- **A nonzero route in DeviceCreate** (a device behind a hub) is refused: v1 presents no hubs.
+  Done in U2.
+- **A failed completion halts the endpoint.** Every error completion halts it, as hardware would,
+  and macOS resets it; a device that errors often costs a reset each time (by design).
+- **Confirm on a VM with the entitlement**: the classes `USBBoundDrivers` expects under a
+  presented YubiKey (FIDO and CCID, with Safari and a Chromium browser using it), and that the
+  registry entry carrying the controller's UUID is where the adapter looks (if not, every device
+  is detached after 15 s: the check fails closed); and the HID allowlist
+  (FIDO and vendor pages only) against real security keys' report descriptors (Yubico, Google
+  Titan, Feitian, SoloKeys, Nitrokey), so none falls to `hid_input` by a usage the allowlist
+  missed.
 - **One transfer per endpoint.** The controller keeps one transfer on the wire per endpoint, so a
   bulk IN endpoint reads nothing ahead. Enough for HID and CCID; a mass-storage device would want
   several (U3, if measured too slow).
@@ -880,19 +911,22 @@ No kernel extension and no DriverKit driver. A virtual HID device alone
 other interfaces.
 
 Device classes
-HID (security keys) and smart card (CCID) by default. Other non-isochronous classes only if the
-Mac's user turns them on. No isochronous transfers, no hubs.
+HID (security keys) and smart card (CCID) by default. Keyboards and pointers are refused by
+default (a separate switch, off). Other non-isochronous classes only if the Mac's user turns them
+on. No isochronous transfers, no hubs. Glide requires macOS 14 or later.
 
 Security controls
 - Off by default on both computers. The PC's user picks each device for each session; the Mac
   cannot list or request the PC's devices.
 - Only inside an authenticated session with a paired PC (or one an organization's policy
   allows). Devices detach when the session ends, the device is unplugged, or either user
-  detaches it, and the controller exists only while a device is attached.
+  detaches it, and the controller exists only during a session that offers USB devices.
 - The Mac checks each device's descriptors before macOS sees them and refuses classes its user
-  hasn't allowed. Both ends validate the USB/IP stream.
-- A menu-bar entry and a notification for each attached device. Organizations can turn it off
-  by configuration profile, limit it to listed vendor and product IDs, and audit attaches.
+  hasn't allowed, and devices whose IDs a driver matches regardless of class. Both ends validate
+  the USB/IP stream.
+- Organizations can turn it off with a configuration profile (DisableUSBRedirection).
+- Planned: a menu-bar entry and a notification for each attached device; limiting it to listed
+  vendor and product IDs on the Mac, and auditing attaches, for organizations.
 
 Design: https://github.com/sudoBrandino/glide/blob/main/docs/USB_REDIRECTION.md
 

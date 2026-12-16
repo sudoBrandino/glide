@@ -44,7 +44,7 @@
   MouseDelta (0x18) and KeyExtra (0x19). --input-vectors writes docs/input-vectors.json.
 - Security keys (§7, caps bit 17): codec and policy reference only (the mock never offers SkCaps);
   --sk-vectors writes docs/sk-vectors.json and --selftest checks it.
-- USB redirection (§8, caps bit 18; designed, not built): codec and USB/IP stream-check reference only
+- USB redirection (§8, caps bit 18; the Windows viewer and the Mac host implement it): codec and USB/IP stream-check reference only
   (the mock never offers UsbCaps); --usb-vectors writes docs/usb-vectors.json and --selftest checks it.
 - Hybrid (mode 2, needs HEVC 4:4:4 cap): ServerHello + SharpLayerConfig, base 4:2:0 stream, a
   sharp-layer 4:4:4 IDR (flags bit2) each --hybrid-period frames, and rect-only base frames (bit3).

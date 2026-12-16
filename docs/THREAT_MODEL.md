@@ -238,13 +238,14 @@ implementation follows (SECURITY_KEYS.md §7 has the full model):
   server can't act as the user); a process on the PC that took that name first is a compromised
   PC, out of scope above.
 
-## USB redirection (designed, not built)
+## USB redirection
 
 USB redirection would let the viewer's user attach a whole USB device plugged into the PC to the
 host for a session ([USB_REDIRECTION.md](USB_REDIRECTION.md), wire format in
 [PROTOCOL.md](PROTOCOL.md) §8). Unlike security keys, nothing inside the device's traffic is
-confirmed: the user's choice of the device is the consent. Nothing of it exists yet; these are the
-rules an implementation must follow:
+confirmed: the user's choice of the device is the consent. The Windows half (U1) is built; the Mac
+half (U2) is built and waits for Apple's entitlement, so no Mac presents a device yet. The rules
+both follow:
 
 - **What the host gets: raw access to the chosen device, and nothing else.** A compromised host can
   send any request the device accepts, including resets and management (a YubiKey's OTP slots,
@@ -253,26 +254,33 @@ rules an implementation must follow:
   one after a detach, an unplug or the end of the session. It can't exhaust usbipd, a SYSTEM
   service that queues every request and allocates its whole buffer at once: the viewer's gate tracks
   the requests it relays and keeps each device to 64 pending requests and 4 MiB of pending buffers,
-  holding the next command back (the window then pushes back) rather than detaching. Port reset and
-  `SET_ADDRESS` stay on the host's virtual controller. SSH stays better served by agent forwarding,
+  holding the next command back (the window then pushes back) rather than detaching. Port reset
+  stays on the host's virtual controller, and so does the device's address (given in the
+  controller's answer to DeviceCreate). SSH stays better served by agent forwarding,
   which confirms each signature.
 - **What a viewer can now reach on the host.** A paired viewer could so far act only through
   Glide's messages, as the Mac user. A redirected device is parsed by the Mac's kernel USB stack
   and class drivers. So: off by default on the host (host.json `usb`), forced off by view only,
   only for a paired viewer or a grant that allows it, HID and smart cards only unless the Mac's
   user allows more. The viewer can fabricate any device, with any vendor and product ids, so ids
-  protect nothing: the host decides by the descriptors. It reads the device descriptor, every
+  allow nothing: the host decides by the descriptors. Ids still select drivers on macOS (a kext or
+  dext can match by vendor and product whatever the class), so the host refuses ids an installed
+  driver matches that way, and detaches a device if a driver outside HID and CCID binds to it
+  after presenting; a driver installed since the host last read them (at most every 5 minutes) or
+  matching on keys it doesn't read is caught only by that second check, once bound. It reads the device descriptor, every
   configuration (every interface and alternate setting) and each HID report descriptor before it
   presents the device, checks every later read of them (after a port reset, a full-length reread,
   another configuration or the other-speed one) before its USB stack sees it, and detaches the
-  device if one is malformed (`bLength` under 2, past `wTotalLength`), is a hub or a class v1
-  doesn't carry, names a category it doesn't accept, or differs from the first full read.
+  device if one is malformed (`bLength` under 2, past `wTotalLength`), over the caps (8
+  configurations, 4 KiB per configuration or report descriptor, 32 interfaces per configuration),
+  is a hub, a class v1 doesn't carry or has an isochronous endpoint, names a category it doesn't
+  accept, or differs from the first full read.
 - **Keyboards and pointers are their own category.** A real HID keyboard or pointer on the Mac
   types and clicks as hardware: outside Glide's input path (view only doesn't stop it) and past
   macOS's limits on synthetic input (the Accessibility permission, security prompts that ignore
-  synthetic clicks). So the host's default `hid` category accepts only HID interfaces whose report
-  descriptors have no keyboard, keypad, mouse, pointer, joystick, consumer-control or digitizer
-  usages, and never a boot keyboard or mouse interface; FIDO keys (usage page 0xF1D0) pass.
+  synthetic clicks). So the host's default `hid` category is an allowlist: HID interfaces whose
+  report descriptors use only the FIDO page (0xF1D0) and vendor-defined pages, never a boot keyboard
+  or mouse interface; any other usage page makes it `hid_input`.
   Keyboards and pointers (`hid_input`) sit behind a separate host switch, off by default, and a
   separate grant key. That includes a YubiKey's OTP interface, a boot keyboard: a default host
   refuses a YubiKey with OTP on, and the owner either turns that switch on or turns OTP off on the
@@ -309,7 +317,7 @@ rules an implementation must follow:
   authenticated, ≤ 32 MiB after), input events (non-finite or absurd coordinates and wheel
   deltas are dropped), clipboard (≤ 16 MiB, PNG header checked before decoding, ≤ 64 Mpx), file
   offers (names per §6.3, ≤ 8 GiB and 10 000 files by default, never overwriting, quarantined).
-  Once USB redirection is built: USB/IP replies (each matched to a pending request, IN data at
+  With USB redirection: USB/IP replies (each matched to a pending request, IN data at
   most the request's length) and the descriptors a redirected device returns (device,
   configurations, other-speed configurations, HID report descriptors; parsed and checked on every
   read before macOS's USB stack sees them, PROTOCOL.md §8.5), and then whatever the allowed
