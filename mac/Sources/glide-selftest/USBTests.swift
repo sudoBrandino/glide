@@ -32,6 +32,7 @@ func usbTests(vectorsDir: URL) throws {
     usbEndToEndTests(rec)
     usbHostRuleTests(rec)
     usbControllerTests(rec)
+    usbDescriptorCostTests()
     try usbSettingsTests()
 }
 
@@ -209,6 +210,30 @@ private func usbDescriptorVectorTests(_ doc: [String: Any]) {
         if got != (c["result"] as? [Int] ?? []) { bad.append("\(c["what"] ?? "?"): \(got)") }
     }
     check(rereads.count >= 6 && bad.isEmpty, "usb: \(rereads.count) reread vectors (failed: \(bad))")
+
+    bad = []
+    let probes = doc["probes"] as? [[String: Any]] ?? []
+    for c in probes {
+        let attach = c["attach"] as? [String] ?? []
+        let vid = UInt16(attach.first ?? "", radix: 16) ?? 0, pid = UInt16(attach.last ?? "", radix: 16) ?? 0
+        let allow = USBCategories(names: c["allow"] as? [String] ?? [])
+        var reads = USBDescriptorReads()
+        var got: [String] = []
+        for r in c["reads"] as? [[Any]] ?? [] {
+            var out = reads.read(setup: bytes(r[0]), data: bytes(r[1]))
+            if out == .full, case let .refuse(reason, why)? = reads.check(vendor: vid, product: pid, allow: allow) {
+                out = .refuse(reason: reason, why: why)
+            }
+            if case let .refuse(reason, why) = out { got.append("[\(reason), \(why)]"); break }
+            got.append("0")
+        }
+        let want = (c["result"] as? [Any] ?? []).map { x -> String in
+            if let a = x as? [Any] { return "[\(int(a[0])), \(a[1] as? String ?? "")]" }
+            return "0"
+        }
+        if got != want { bad.append("\(c["what"] ?? "?"): \(got)") }
+    }
+    check(probes.count >= 12 && bad.isEmpty, "usb: \(probes.count) descriptor probe vectors (failed: \(bad))")
 }
 
 private func usbCapsVectorTests(_ cases: [[String: Any]]) {
@@ -866,4 +891,82 @@ private func usbSettingsTests() throws {
     check(ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: "ture"])) && ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: ["x"]]))
           && ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: Data()])) && !ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: "no"])),
           "DisableUSBRedirection: a value that isn't a boolean fails closed (USB off)")
+}
+
+// MARK: - Descriptor cost (§8.5 caps)
+
+/// A viewer answering the host's descriptor reads with `configs` configurations of `interfaces`
+/// HID interfaces each (numbered across configurations when `distinct`), each naming a report
+/// descriptor of `reportLength` bytes on a vendor page. Returns the milliseconds the host spent and
+/// how the device ended.
+private func usbDescriptorCost(configs nCfg: Int, interfaces k: Int, distinct: Bool, reportLength: Int) -> (ms: Double, outcome: String) {
+    let h = HostUSBDevices(negotiated: true)
+    h.setOffer(USBOffer(speeds: USB.speedsV1, maxDevices: 8, categories: .defaultAllowed))
+    while h.pollControl() != nil {}
+    var dev = [UInt8](repeating: 0, count: 18)
+    dev[0] = 18; dev[1] = 1; dev[7] = 64; dev[8] = 0x50; dev[9] = 0x10; dev[10] = 0x06; dev[11] = 0x04; dev[17] = UInt8(min(nCfg, 255))
+    func config(_ c: Int) -> [UInt8] {
+        var cfg: [UInt8] = [9, 2, 0, 0, UInt8(min(k, 255)), UInt8(c + 1), 0, 0x80, 50]
+        for j in 0..<k {
+            let n = UInt8((distinct ? c * k + j : j) & 0xFF), alt = UInt8(distinct ? 0 : j & 0xFF)
+            cfg += [9, 4, n, alt, 0, 3, 0, 0, 0, 9, 0x21, 0x11, 0x01, 0, 1, 0x22, UInt8(reportLength & 0xFF), UInt8(reportLength >> 8)]
+        }
+        cfg[2] = UInt8(cfg.count & 0xFF); cfg[3] = UInt8((cfg.count >> 8) & 0xFF)
+        return cfg
+    }
+    var report: [UInt8] = [0x06, 0x00, 0xFF]
+    while report.count + 2 <= reportLength { report += [0x09, 0x01] }
+    while report.count < reportLength { report.append(0) }
+    h.receive(.attach(USBAttach(device: 1, devid: 0x10002, speed: USB.speedFull, vendor: 0x1050, product: 0x0406)))
+    var reader = USBIPCommandReader()
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    var outcome = "stalled"
+    loop: for _ in 0..<100_000 {
+        while let e = h.pollEvent() {
+            if case .present = e { outcome = "presented"; break loop }
+            if case let .removed(_, _, detail, _, _) = e { outcome = detail; break loop }
+        }
+        var reply = Data()
+        while let m = h.pollControl() { if case let .detach(_, _, detail) = m { outcome = detail; break loop } }
+        while let m = h.pollData() {
+            guard case let .data(_, d) = m, let cmds = reader.feed(d) else { continue }
+            for c in cmds {
+                let st = c.header.setup
+                var body: [UInt8] = []
+                switch st[3] {
+                case 1: body = dev
+                case 2: body = config(Int(st[2]))
+                case 0x22: body = report
+                default: break
+                }
+                body = Array(body.prefix(Int(c.header.transferBufferLength)))
+                reply.append(USBIP.retSubmit(seqnum: c.header.seqnum, status: 0, actual: UInt32(body.count), data: Data(body)))
+            }
+        }
+        if reply.isEmpty { break }
+        var off = 0
+        while off < reply.count {
+            let n = min(USB.dataMax, reply.count - off)
+            h.receive(.data(device: 1, data: reply.subdata(in: off..<off + n)))
+            off += n
+            while let m = h.pollControl() { if case let .detach(_, _, detail) = m { outcome = detail; break loop } }
+        }
+    }
+    return (Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6, outcome)
+}
+
+private func usbDescriptorCostTests() {
+    // The review's shape: 32 configurations of thousands of alternates and 64 KiB reports.
+    let attack = usbDescriptorCost(configs: 32, interfaces: 3640, distinct: false, reportLength: 65535)
+    check(attack.outcome == "more than 8 configurations" && attack.ms < 500,
+          "usb caps: 32 configurations are refused after the device descriptor (\(String(format: "%.1f", attack.ms)) ms; \(attack.outcome))")
+    let wide = usbDescriptorCost(configs: 1, interfaces: 3640, distinct: false, reportLength: 4096)
+    check(wide.outcome.hasPrefix("config:0: wTotalLength over") && wide.ms < 500,
+          "usb caps: a configuration over 4 KiB is refused from its first 9 bytes (\(String(format: "%.1f", wide.ms)) ms)")
+    let big = usbDescriptorCost(configs: 1, interfaces: 1, distinct: false, reportLength: 65535)
+    check(big.outcome.hasSuffix("over 4096 bytes") && big.ms < 500, "usb caps: a declared 64 KiB report descriptor is refused before it is read (\(big.outcome))")
+    // The most the caps allow: 8 configurations × 32 HID interfaces, 256 report descriptors of 4 KiB.
+    let most = usbDescriptorCost(configs: 8, interfaces: 32, distinct: true, reportLength: 4096)
+    check(most.outcome == "presented" && most.ms < 3000,
+          "usb caps: the largest device the caps allow (8 × 32 HID interfaces, 4 KiB reports) is checked in \(String(format: "%.0f", most.ms)) ms")
 }
