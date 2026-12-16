@@ -647,6 +647,9 @@ public struct USBTransfer: Equatable, Sendable {
 ///   or a partial report read before a full one was kept, is refused too. A failure detaches the
 ///   device without completing the transfer.
 /// - Replies (§8.5): every reply matched to a pending request (`USBReplyCheck`), reason 9 otherwise.
+/// - Limits (§8.5 rule 7): a submit goes out only while fewer than `USB.maxPending` requests are
+///   pending and the pending submits' buffers, its own included, stay within `USB.maxPendingBytes`;
+///   the rest wait here, in order, so the viewer's gate never has to hold one back.
 /// - Flow control (§8.4): `USB.window` per device and direction, `USB.dataMax` per UsbData, an ack
 ///   once the input is drained or every `USB.ackEvery`, violations detaching with reason 6.
 public final class HostUSBDevices {
@@ -699,6 +702,10 @@ public final class HostUSBDevices {
         var ackSent: UInt64 = 0
         // Host → viewer.
         var outbox = ByteQueue()
+        /// Transfers not yet on the wire: the host keeps within `USB.maxPending` requests and
+        /// `USB.maxPendingBytes` of submit buffers itself (§8.5 rule 7), in order.
+        var waiting: [(owner: Owner, transfer: USBTransfer)] = []
+        var waitingBytes = 0
         var sent: UInt64 = 0
         var acked: UInt64 = 0
 
@@ -909,12 +916,14 @@ public final class HostUSBDevices {
     /// among its pending transfers on the device).
     public func submit(_ device: UInt32, transfer: UInt64, _ t: USBTransfer) -> SubmitResult {
         guard let d = devices[device], d.presented else { return .refused("device not presented") }
-        guard d.seqOfTransfer[transfer] == nil else { return .refused("transfer id in use") }
+        guard d.seqOfTransfer[transfer] == nil, !d.waiting.contains(where: { $0.owner == .transfer(transfer) }) else {
+            return .refused("transfer id in use")
+        }
         guard t.endpoint <= 15 else { return .refused("endpoint \(t.endpoint)") }
         if t.kind == .isochronous { return .refused("isochronous transfers aren't carried") }
         guard t.length <= USB.urbMax else { return .refused("over \(USB.urbMax) bytes") }
         if t.kind == .control && t.setup.count == 8 && t.setup[0] == 0x00 && t.setup[1] == 0x05 { return .local }  // SET_ADDRESS (§8.4)
-        guard d.outbox.count <= Self.outboxMax else { return .refused("too much queued") }
+        guard d.outbox.count + d.waitingBytes <= Self.outboxMax else { return .refused("too much queued") }
         send(device, d, t, owner: .transfer(transfer))
         return .queued
     }
@@ -923,7 +932,15 @@ public final class HostUSBDevices {
     /// already being unlinked. Its `complete` (status `USBIP.econnreset`, or its own reply if that
     /// won) follows.
     public func abort(_ device: UInt32, transfer: UInt64) {
-        guard let d = devices[device], let seq = d.seqOfTransfer[transfer], d.replies.pending.submits[seq] != nil,
+        guard let d = devices[device] else { return }
+        if let i = d.waiting.firstIndex(where: { $0.owner == .transfer(transfer) }) {
+            // Never sent: nothing to unlink.
+            let w = d.waiting.remove(at: i)
+            if !w.transfer.isIn { d.waitingBytes -= w.transfer.data.count }
+            events.append(.complete(device: device, transfer: transfer, status: USBIP.econnreset, data: Data()))
+            return
+        }
+        guard let seq = d.seqOfTransfer[transfer], d.replies.pending.submits[seq] != nil,
               !d.replies.pending.unlinks.values.contains(seq) else { return }
         let u = d.allocSeq()
         d.replies.pending.unlinks[u] = seq
@@ -931,6 +948,30 @@ public final class HostUSBDevices {
     }
 
     private func send(_ id: UInt32, _ d: Device, _ t: USBTransfer, owner: Owner) {
+        if !d.waiting.isEmpty || !fits(d, t) {
+            d.waiting.append((owner, t))
+            if !t.isIn { d.waitingBytes += t.data.count }
+            return
+        }
+        wire(d, t, owner: owner)
+    }
+
+    /// Room on the viewer's gate for one more submit (§8.5 rule 7): fewer than `USB.maxPending`
+    /// requests pending, and its buffer within `USB.maxPendingBytes` with the others'.
+    private func fits(_ d: Device, _ t: USBTransfer) -> Bool {
+        d.replies.pending.count < USB.maxPending && d.replies.pending.bytes + UInt64(t.length) <= USB.maxPendingBytes
+    }
+
+    /// Sends what waits, in order, while it fits.
+    private func flushWaiting(_ d: Device) {
+        while let w = d.waiting.first, fits(d, w.transfer) {
+            d.waiting.removeFirst()
+            if !w.transfer.isIn { d.waitingBytes -= w.transfer.data.count }
+            wire(d, w.transfer, owner: w.owner)
+        }
+    }
+
+    private func wire(_ d: Device, _ t: USBTransfer, owner: Owner) {
         let seq = d.allocSeq()
         let interval: UInt32
         switch t.kind {
@@ -966,7 +1007,8 @@ public final class HostUSBDevices {
             onReply(id, d, r)
         }
         guard devices[id] === d else { return }
-        if let f = d.replies.failure { remove(id, f.reason, "reply at stream offset \(f.at) answers nothing pending", byViewer: false) }
+        if let f = d.replies.failure { return remove(id, f.reason, "reply at stream offset \(f.at) answers nothing pending", byViewer: false) }
+        flushWaiting(d)
     }
 
     private func onReply(_ id: UInt32, _ d: Device, _ r: USBReplyCheck.Reply) {

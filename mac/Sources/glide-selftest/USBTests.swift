@@ -42,7 +42,7 @@ private func usbConstantTests(_ c: [String: Any]) {
           && USB.window == UInt64(int(c["window"])) && USB.maxDevices == int(c["max_devices"]) && USB.textMax == int(c["text_max"])
           && USB.urbMax == u32(c["urb_max"]) && USB.maxPending == int(c["max_pending"])
           && USB.maxPendingBytes == UInt64(int(c["max_pending_bytes"])) && USB.recent == int(c["recent"])
-          && USB.attachTimeout == int(c["attach_timeout_s"]) && USB.speedsV1 == u32(c["speeds_v1"])
+          && USB.attachTimeout == int(c["attach_timeout_s"]) && USB.holdTimeout == int(c["hold_timeout_s"]) && USB.speedsV1 == u32(c["speeds_v1"])
           && USBCategories.defaultAllowed.rawValue == u32(c["categories_default"])
           && USBCategories.names.allSatisfy { USBCategories(names: [$0]).rawValue == u32(cats[$0]) },
           "usb: constants match usb-vectors.json")
@@ -779,6 +779,28 @@ private func usbHostRuleTests(_ rec: USBRecording) {
     let nextBytes = h.host.pollDataAll().reduce(0) { if case let .data(_, d) = $1 { return $0 + d.count } else { return $0 } }
     check(firstBytes == Int(USB.window) && firstWindow.allSatisfy { if case let .data(_, d) = $0 { return d.count <= USB.dataMax } else { return false } }
           && nextBytes == Int(USB.window), "usb: host → viewer at most 16 KiB per UsbData and a window until acked")
+
+    // §8.5 rule 7: the host keeps within the gate's limits itself.
+    func sentBytes(_ ms: [USBMessage]) -> Data { ms.reduce(into: Data()) { if case let .data(_, d) = $1 { $0 += d } } }
+    func seqnum(_ d: Data, _ i: Int) -> UInt32 { d.dropFirst(i * 48 + 4).prefix(4).reduce(0) { $0 << 8 | UInt32($1) } }
+    h = USBHarness(yk, script: MockUSBController.yubiKeyScript(ctap: false))
+    h.attach()
+    _ = h.host.pollDataAll()
+    while h.host.pollEvent() != nil {}
+    for i in 0..<70 { _ = h.host.submit(1, transfer: 1000 + UInt64(i), USBTransfer(endpoint: 2, isIn: true, kind: .bulk, length: 64)) }
+    let first = sentBytes(h.host.pollDataAll())
+    check(first.count == USB.maxPending * 48, "usb: the host sends at most 64 requests pending; the rest wait")
+    h.host.abort(1, transfer: 1069)
+    check(h.host.pollEvent() == .complete(device: 1, transfer: 1069, status: USBIP.econnreset, data: Data()) && h.host.pollDataAll().isEmpty,
+          "usb: aborting a transfer that waits completes it without an unlink")
+    h.host.receive(.data(device: 1, data: USBIP.retSubmit(seqnum: seqnum(first, 0), status: 0, actual: 0)))
+    let next = sentBytes(h.host.pollDataAll())
+    check(next.count == 48 && h.host.attached == [1], "usb: a reply lets the next waiting submit out")
+    h = USBHarness(yk, script: MockUSBController.yubiKeyScript(ctap: false))
+    h.attach()
+    _ = h.host.pollDataAll()
+    for i in 0..<5 { _ = h.host.submit(1, transfer: 2000 + UInt64(i), USBTransfer(endpoint: 2, isIn: true, kind: .bulk, length: USB.urbMax)) }
+    check(sentBytes(h.host.pollDataAll()).count == 4 * 48, "usb: the host keeps at most 4 MiB of submit buffers pending")
 }
 
 extension HostUSBDevices {

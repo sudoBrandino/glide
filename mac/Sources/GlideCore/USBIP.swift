@@ -29,6 +29,8 @@ public enum USB {
     public static let recent = 64
     /// Seconds the viewer waits for anything about a device it attached.
     public static let attachTimeout = 10
+    /// Seconds the viewer's gate may hold a submit back with no reply from usbipd (reason 6).
+    public static let holdTimeout = 10
 
     // USB/IP speeds (Linux enum usb_device_speed); UsbCaps.speeds bit n = speed n.
     public static let speedLow: UInt8 = 1, speedFull: UInt8 = 2, speedHigh: UInt8 = 3, speedSuper: UInt8 = 5
