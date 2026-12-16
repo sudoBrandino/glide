@@ -756,6 +756,15 @@ Not part of this design's checks yet; each becomes work in the phase named.
 - **Record what macOS does with a redirected device**: which configuration its stack selects, and
   whether its HID parser joins a usage to the page in effect where it is declared or at the next
   Main item (the host's classifier assumes either, §8.6) (U2).
+- **Group Policy firewall rules**, to test on a domain-joined PC (U1 follow-up): the check reads
+  rules through `INetFwPolicy2`, which lists the local store and may not show rules a GPO
+  delivers, and with **Apply local firewall rules** set to *No* (local policy merge off) Windows
+  ignores the rule the setup step adds while the check still sees it. Record what both show, and
+  whether the check must read the effective policy (or treat merge-off as *can't check*).
+- **Dual-stack listener rows**, to test on the owner's PC (U1 follow-up): `tcp_rows` reads a
+  listener on `::` and IPv4-mapped rows from the IPv6 TCP table as IPv4. Confirm how usbipd's
+  listener and the Mac's connection to it actually appear in both tables, so `usbipd_port` and
+  `server_pid` match the real rows and never a row of another process.
 - **Verify the karstx profile's CMS signature.** The claim that Apple granted the entitlement to an
   individual team ([§6.1](#61-the-api-and-the-entitlement)) rests on a provisioning profile whose
   signature wasn't checked (before Appendix A is filed).

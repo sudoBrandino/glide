@@ -169,6 +169,11 @@ in each other's way, and their settings drift apart because the Store build writ
 to its own `LocalCache`. Uninstall one before installing the other
 ([INSTALL.md](INSTALL.md#6-uninstall)).
 
+*Follow-up, not built:* nothing stops or warns about a side-by-side install yet. Each build could
+detect the other (the MSI's `UpgradeCode`, the package family name) and say so at start, and the
+host could tell which build holds TCP 7421 when it can't bind. Until then the paragraph above,
+and the install docs, are the only guard.
+
 ## Submitting in Partner Center
 
 Upload `Glide_x64.msix` under **Packages** of a new submission. The text below is ready to paste;

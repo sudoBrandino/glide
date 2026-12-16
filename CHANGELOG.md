@@ -27,6 +27,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
   the session gives them back to Windows. Needs [usbipd-win](https://github.com/dorssel/usbipd-win)
   (Glide offers to install it with winget) and a Mac host that supports it (not released yet).
   The Microsoft Store version can't run the setup step, and Glide Cloud sessions don't offer it.
+- Windows, managed PCs: the `DisableUSBRedirection` and `USBAllowedDevices` policies (ADMX
+  included) turn USB devices for the Mac off, or limit them to listed `VID` or `VID:PID` devices.
 
 ### Changed
 
@@ -35,6 +37,20 @@ changed for them, not how. Delete empty subsections when the release is cut.
   channel closed or timeout) and how long it took, plus the key's SHA256 hash and the
   signature flags for a signature, at most 20 lines a second per connection. Never keys, the data
   signed or signatures.
+
+### Fixed
+
+- Windows, USB devices for the Mac: the viewer now counts a transfer the Mac cancelled until
+  usbipd-win actually frees its buffer, so a host can't run usbipd's memory up by cancelling
+  transfers (protocol §8.5 rule 7). The firewall check notices a third-party firewall, a rule for
+  another usbipd and a rule Windows can't fully read, and Glide warns at start and in Settings
+  when a shared device has no rule, with **Repair** and **Stop sharing**. The setup step checks
+  usbipd's whole folder, runs it with a clean environment and refuses a device swapped during the
+  UAC prompt; each failure has its own message. Reconnecting after a dropped connection reattaches
+  devices, but not after you disconnected; the WSL choice is remembered.
+- Microsoft Store version: a startup task no longer turns *Open Glide when I sign in* back on
+  after you turned it off in Glide, and a release candidate and its release get different package
+  versions, so the release installs over the RC.
 
 ## [0.8.5] - 2026-12-15
 
