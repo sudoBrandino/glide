@@ -116,6 +116,17 @@ required (for Windows, Azure or SignPath).
 | `APPLE_API_KEY_ID` | the key's Key ID (10 characters) | `notarytool --key-id` |
 | `APPLE_API_ISSUER` | the Issuer ID shown above the keys list (a UUID) | `notarytool --issuer` |
 
+Optional, with the Developer ID only:
+
+| Secret | What | Used by |
+|---|---|---|
+| `MACOS_PROVISIONING_PROFILE` | base64 of a **Developer ID** provisioning profile for the release bundle id (`dev.brandino.glide.host`) that grants `com.apple.developer.usb.host-controller-interface` (USB redirection, [USB_REDIRECTION.md](USB_REDIRECTION.md) §8 U2; Apple grants it on request) | written to a 0600 file as `GLIDE_PROVISIONING_PROFILE`; `tools/mac-sign.sh` checks it (team, bundle id, expiry, Developer ID, the grant), embeds it as `Contents/embedded.provisionprofile` and claims the entitlement. Unset: Glide.app is signed as before, with no restricted entitlement, and never offers USB redirection |
+
+A restricted entitlement without its profile makes macOS kill the app at launch, so
+`tools/make-host-app.sh` refuses to finish a build whose signature claims one with no profile embedded
+(`tools/test-mac-sign.sh` covers both). After renewing the profile, update the secret before it
+expires: a release signed with an expired profile is refused.
+
 Used only under the `mac` [override](#releasing-without-production-signing), when there is no
 Developer ID Application certificate:
 

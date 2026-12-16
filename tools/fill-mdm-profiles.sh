@@ -17,6 +17,7 @@
 #   --device-name NAME    DeviceName (e.g. Jamf's $COMPUTERNAME); default: left empty
 #   --tag TAG             a tag added at enrollment (repeat for several)
 #   --disable-lan         DisableLANMode = true
+#   --disable-usb         DisableUSBRedirection = true
 #   --org NAME            PayloadOrganization (default: the name on the Developer ID certificate)
 #   --allow-unsigned      accept an app that isn't signed with a Developer ID (testing only: the
 #                         PPPC would then match only that exact build or certificate)
@@ -27,7 +28,7 @@ TEMPLATES="$ROOT/packaging/mdm"
 die() { echo "error: $*" >&2; exit 1; }
 usage() { sed -n '2,/^set -Eeuo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
-cloud_url="" token="" device_name="" org="" disable_lan=0 allow_unsigned=0 tags=() args=()
+cloud_url="" token="" device_name="" org="" disable_lan=0 disable_usb=0 allow_unsigned=0 tags=() args=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --cloud-url) cloud_url="${2:?--cloud-url needs a value}"; shift 2 ;;
@@ -35,6 +36,7 @@ while [[ $# -gt 0 ]]; do
     --device-name) device_name="${2:?--device-name needs a value}"; shift 2 ;;
     --tag) tags+=("${2:?--tag needs a value}"); shift 2 ;;
     --disable-lan) disable_lan=1; shift ;;
+    --disable-usb) disable_usb=1; shift ;;
     --org) org="${2:?--org needs a value}"; shift 2 ;;
     --allow-unsigned) allow_unsigned=1; shift ;;
     -h|--help) usage 0 ;;
@@ -128,6 +130,7 @@ fill_prefs() {
     for t in "${tags[@]}"; do plutil -insert "${p}Tags.$i" -string "$t" "$f"; i=$((i + 1)); done
   fi
   [[ $disable_lan == 1 ]] && plutil -replace "${p}DisableLANMode" -bool YES "$f"
+  [[ $disable_usb == 1 ]] && plutil -replace "${p}DisableUSBRedirection" -bool YES "$f"
   return 0
 }
 fill_prefs "$prefs" PayloadContent.0.

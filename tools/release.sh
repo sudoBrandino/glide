@@ -34,6 +34,9 @@
 #   GLIDE_HOST_ARCHS="arm64 x86_64"  universal host binary (default: arm64 only; see docs/INSTALL.md)
 #   GLIDE_SIGN_ID, GLIDE_BUNDLE_ID, GLIDE_HARDENED_RUNTIME,
 #   GLIDE_SIGN_KEYCHAIN: see tools/mac-sign.sh and tools/build-env.sh (.dev/build.env is read)
+#   GLIDE_PROVISIONING_PROFILE  optional Developer ID provisioning profile: embedded in Glide.app with
+#                             the restricted entitlements it grants (USB redirection; tools/mac-sign.sh).
+#                             Unset: the app is built exactly as before
 #   GLIDE_INSTALLER_SIGN_ID   "Developer ID Installer: …" identity for the .pkg (default: unsigned)
 #   GLIDE_MAC_NOTARIZED=1, GLIDE_WINDOWS_SIGNED=1   notes: say the downloads are notarized / signed;
 #                             without them the notes open with an "unsigned/self-signed build" notice

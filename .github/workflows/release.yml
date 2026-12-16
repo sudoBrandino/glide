@@ -23,6 +23,9 @@ name: Release
 #           APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER   App Store Connect API key (notary)
 #           MACOS_SELF_SIGN_P12, MACOS_SELF_SIGN_P12_PASSWORD      self-signed certificate, used only
 #                                                     without a Developer ID under the mac override
+#           MACOS_PROVISIONING_PROFILE (optional)        Developer ID provisioning profile (base64)
+#                                                     granting the USB host-controller entitlement;
+#                                                     used only with a Developer ID (tools/mac-sign.sh)
 #   Windows AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT,
 #           AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE      Azure Artifact Signing
 #   or      SIGNPATH_API_TOKEN (secret) with the repository variables SIGNPATH_ORGANIZATION_ID,
@@ -227,6 +230,20 @@ jobs:
             echo "GLIDE_SIGN_ID=$ID"
             echo "GLIDE_HARDENED_RUNTIME=1"
           } >> "$GITHUB_ENV"
+      # Optional: restricted entitlements (USB redirection) need a provisioning profile embedded.
+      # Without the secret nothing changes: the app claims no restricted entitlement.
+      - name: Provisioning profile (USB redirection)
+        if: env.HAS_DEVELOPER_ID == 'true'
+        env:
+          MACOS_PROVISIONING_PROFILE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_PROVISIONING_PROFILE || '' }}
+        run: |
+          if [ -z "$MACOS_PROVISIONING_PROFILE" ]; then
+            echo "No MACOS_PROVISIONING_PROFILE: Glide.app is signed without restricted entitlements (no USB redirection)."
+            exit 0
+          fi
+          umask 077
+          printf '%s' "$MACOS_PROVISIONING_PROFILE" | base64 --decode > "$RUNNER_TEMP/glide.provisionprofile"
+          echo "GLIDE_PROVISIONING_PROFILE=$RUNNER_TEMP/glide.provisionprofile" >> "$GITHUB_ENV"
       - name: Import the Developer ID Installer certificate
         if: env.HAS_INSTALLER_ID == 'true'
         env:

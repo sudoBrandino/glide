@@ -9,7 +9,7 @@
 #                                  glide-selftest and swift test (macOS only)
 #   tools/check.sh --base REF      compare against REF instead of origin/main
 #
-# Fast gates: tools/release.sh check, shellcheck + bash -n, the Python vector checks, cargo clippy
+# Fast gates: tools/release.sh check, shellcheck + bash -n, tools/test-mac-sign.sh (macOS), the Python vector checks, cargo clippy
 # (native and x86_64-pc-windows-gnu) and cargo test. Areas come from `tools/pr-map.sh --areas`,
 # the same rule that decides CI's jobs.
 #
@@ -164,6 +164,10 @@ gate "release.sh check" release_check
 if [ "$shell" = false ]; then skip shellcheck "no shell scripts changed"
 elif ! need shellcheck; then record FAIL shellcheck "shellcheck not installed (brew install shellcheck)"; failed=1
 else gate shellcheck shell_check; fi
+
+if [ "$shell" = false ]; then skip "mac signing (test-mac-sign.sh)" "no shell scripts changed"
+elif [ "$(uname -s)" != Darwin ]; then skip "mac signing (test-mac-sign.sh)" "needs macOS"
+else gate "mac signing (test-mac-sign.sh)" tools/test-mac-sign.sh; fi
 
 if [ "$vectors" = false ]; then skip "vectors (Python reference)" "no vectors or Python tools changed"
 elif ! python3 -I -c 'import cryptography' 2>/dev/null; then

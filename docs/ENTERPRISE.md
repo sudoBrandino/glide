@@ -566,6 +566,7 @@ Preference domain `dev.brandino.glide`, read with `CFPreferencesCopyAppValue` (w
 | `DeviceName` | string | optional; default the computer name |
 | `Tags` | array of strings | optional tags added at enrollment |
 | `DisableLANMode` | bool | local override; can only be stricter than the org setting |
+| `DisableUSBRedirection` | bool | `true`: the host never offers USB redirection, whatever host.json says ([USB_REDIRECTION.md](USB_REDIRECTION.md) §4.5); read from ordinary preferences too, since it can only turn something off |
 
 Bundle identifiers: `dev.brandino.glide.host` and `dev.brandino.glide.viewer`. A PPPC profile
 template (`packaging/mdm/`) grants Accessibility and lets standard users approve Screen Recording

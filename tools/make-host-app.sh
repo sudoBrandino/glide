@@ -14,6 +14,10 @@
 #   GLIDE_HARDENED_RUNTIME=1      sign with the hardened runtime and a secure timestamp, as
 #                                 notarization requires (needs a Developer ID GLIDE_SIGN_ID)
 #   GLIDE_SIGN_KEYCHAIN           keychain holding the identity (see tools/mac-sign.sh)
+#   GLIDE_PROVISIONING_PROFILE    a Developer ID provisioning profile granting the restricted
+#                                 entitlements in packaging/macos/glide-host-usb.entitlements:
+#                                 embedded, and those entitlements claimed (see tools/mac-sign.sh).
+#                                 Unset: neither, as before
 #   GLIDE_BUILD_COMMIT=SHA        commit recorded in Info.plist (default: git rev-parse HEAD)
 # The version comes from the VERSION file (tools/version.sh).
 set -euo pipefail
@@ -101,6 +105,17 @@ cat > "$OUT/Contents/Library/LaunchAgents/$GLIDE_BUNDLE_ID.plist" <<PLIST
 PLIST
 plutil -lint "$OUT/Contents/Library/LaunchAgents/$GLIDE_BUNDLE_ID.plist" >/dev/null
 # Hardened runtime entitlements: none are needed (packaging/macos/glide-host.entitlements says why).
+# Restricted ones (USB redirection's virtual controller) only with a provisioning profile that
+# grants them, embedded before signing so the signature seals it.
 # One executable: the symlinks are sealed by the bundle's signature like any other file.
-glide_sign_app "$OUT" "$GLIDE_BUNDLE_ID" "$ROOT/packaging/macos/glide-host.entitlements"
+ENTITLEMENTS="$ROOT/packaging/macos/glide-host.entitlements"
+if [[ -n "${GLIDE_PROVISIONING_PROFILE:-}" ]]; then
+  ENTITLEMENTS="$(mktemp -d)/glide-host.entitlements"
+  glide_profile_entitlements "$GLIDE_PROVISIONING_PROFILE" "$GLIDE_BUNDLE_ID" \
+    "$ROOT/packaging/macos/glide-host.entitlements" "$ROOT/packaging/macos/glide-host-usb.entitlements" "$ENTITLEMENTS"
+  cp "$GLIDE_PROVISIONING_PROFILE" "$OUT/Contents/embedded.provisionprofile"
+  echo "embedding $GLIDE_PROVISIONING_PROFILE (restricted entitlements: USB host controller)"
+fi
+glide_sign_app "$OUT" "$GLIDE_BUNDLE_ID" "$ENTITLEMENTS"
+glide_check_entitlements "$OUT"
 echo "built $OUT ($VERSION, $GLIDE_BUILD_COMMIT, $(lipo -archs "$OUT/Contents/MacOS/Glide"), $GLIDE_BUNDLE_ID)"

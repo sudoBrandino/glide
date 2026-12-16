@@ -7,7 +7,7 @@ this page covers the files and how each MDM takes them.
 | File | Payload | Purpose |
 |---|---|---|
 | `glide-pppc.mobileconfig` | `com.apple.TCC.configuration-profile-policy` | Glide may use **Accessibility** (remote keyboard and mouse); **Screen Recording** set to `AllowStandardUserToSetSystemService`, so a standard user can switch it on (Apple doesn't let an MDM grant screen recording) |
-| `glide-managed-preferences.mobileconfig` | `dev.brandino.glide` | `CloudURL`, `EnrollmentToken`, `DeviceName`, `Tags`, `DisableLANMode` ([ENTERPRISE.md §11.1](../../docs/ENTERPRISE.md#111-macos)); the app reads them |
+| `glide-managed-preferences.mobileconfig` | `dev.brandino.glide` | `CloudURL`, `EnrollmentToken`, `DeviceName`, `Tags`, `DisableLANMode`, `DisableUSBRedirection` ([ENTERPRISE.md §11.1](../../docs/ENTERPRISE.md#111-macos)); the app reads them |
 | `dev.brandino.glide.plist` | (plain preferences) | the same keys without the profile wrapper, for MDMs that build the profile themselves |
 | `glide-login-items.mobileconfig` | `com.apple.servicemanagement` | marks the host's LaunchAgent (label `dev.brandino.glide.host`) as a managed login item, so users can't switch it off and get no "background item added" notice |
 
