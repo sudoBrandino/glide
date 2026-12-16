@@ -474,7 +474,8 @@ It can forward the *agent* instead, the same idea as `ssh -A`:
     (UNCONFIRMED from official release notes; reported in
     [PowerShell/openssh-portable#541](https://github.com/PowerShell/openssh-portable/pull/541)
     and [Win32-OpenSSH issues](https://github.com/PowerShell/Win32-OpenSSH/issues/2408); spike
-    S4).
+    S4). Signing with an `ecdsa-sk` key through Glide was confirmed on the owner's hardware on
+    2026-12-15 ([§8](#s4-results-so-far-owners-pc-december-2026)).
 - **Security:**
   - With OpenSSH's agent restriction, the client sends `session-bind@openssh.com`, which binds
     each agent connection to the destination server's host key
@@ -526,7 +527,40 @@ once, and `ssh` carries on without the agent. Glide Cloud sessions don't offer i
 `session.security_key` audit events exist), whatever the grant says.
 Only processes of the same user can connect. Each connection is one channel (at most 8 at once);
 the PC sees it labelled with the client's name and pid (`ssh (pid 4242)`), for its log only. The
-Mac's log (Glide → Open Log) has a line per channel opened and closed, never what it carried.
+Mac's log (Glide → Open Log) has a line per channel opened and closed, and one per agent request
+when the client is handed its reply, when the channel closes first (a reply the PC sent along
+with its close counts as handed over), or when the request times out:
+
+```
+session 3: ssh-agent: channel 2: EXTENSION session-bind@openssh.com: success (SUCCESS), 12 ms
+session 3: ssh-agent: channel 2: SIGN_REQUEST sk-ecdsa-sha2-nistp256@openssh.com SHA256:… flags 0: success (SIGN_RESPONSE), 4.21 s
+```
+
+Each request line gives the request type (an extension by its name), the outcome and the time it
+took; a `SIGN_REQUEST` also gives the key's type, the SHA256 of the key blob it names and the
+signature flags. That hash is what the PC's dialog shows; for a plain key it is also the
+fingerprint `ssh-keygen -l` prints, but for a certificate (`*-cert-v01@openssh.com`) it is the
+hash of the whole certificate, not of its key. The outcomes:
+
+- **success**, with the reply type.
+- **agent failure**: the PC answered `SSH_AGENT_FAILURE` (or `EXTENSION_FAILURE`). The host can't
+  tell why. For a signature: a denial in the dialog (or its 60 s timeout), a second request while
+  a dialog is open, or the PC's agent refusing or dropping the request all look the same on the
+  wire. Any other request was refused by the viewer's allowlist ([§7.3](#73-what-the-pc-allows))
+  or by the PC's agent; the line words it by request type.
+- **channel closed**, with who closed it and the §7.6 reason, before a reply: e.g. `by the viewer:
+  rate limited` (the PC's rate limits close the channel with reason 8), `by the client`, `session
+  ended`.
+- **timeout**: no reply after 120 s. The channel stays open; a reply that comes later gets its own
+  line, marked late.
+
+The elapsed time and the timeout count only the time the Mac was awake. Each channel logs at most
+20 request lines a second; the rest are counted and reported in one line (`N more request lines
+not logged`) when the next second starts or the channel ends.
+
+Never key material, data to be signed, signatures or the session-bind payload: the host reads
+only those fields of a request, and of a reply only its type (`AgentRequestTracker`, tested in
+`glide-selftest`).
 
 Check it with `SSH_AUTH_SOCK=… ssh-add -l` (lists the PC agent's keys) or
 `ssh -T git@github.com`. Key management from the Mac (`ssh-add`, `ssh-add -d`, `-x`) is refused
@@ -839,8 +873,13 @@ gets `SSH_AGENT_FAILURE`, no hop is recorded, the connection's earlier bindings 
 (later logins on that channel show "unknown destination") and the next request goes to a fresh
 pipe connection.
 
-Still open in S4: signing with the owner's `-sk` key through the forwarded agent end to end (both
-sides are now in, phases 5a and 5b; not yet run on real hardware), PIV keys, and Gpg4win.
+**Confirmed end to end on real hardware (2026-12-15):** a Mac `ssh-keygen -Y sign` through
+Glide's agent socket → the PC's Windows OpenSSH agent 10.4 → a YubiKey 5 (firmware 5.7.4),
+touched → `ssh-keygen -Y check-novalidate` on the Mac: "Good signature". The key was an
+`ecdsa-sk` key, not resident. So `-sk` keys sign through the forwarded agent, with phases 5a and
+5b as shipped in 0.8.5.
+
+Still open in S4: PIV keys, and Gpg4win.
 
 ---
 
@@ -872,7 +911,8 @@ Each phase is one small PR unless noted. The OTP test and the spikes come first.
    their kinds (phases 7 and 9).
 5. **SSH agent forwarding**: Mac socket + `SSH_AUTH_SOCK`, viewer ↔ OpenSSH agent pipe,
    `session-bind` display. *The first feature users get.* Two PRs:
-   - **5a, the Windows viewer** (done, experimental, untested on real Windows so far):
+   - **5a, the Windows viewer** (done, experimental; confirmed end to end on real hardware with
+     5b on 2026-12-15, [§8](#s4-results-so-far-owners-pc-december-2026)):
      `seckey::IMPLEMENTED_KINDS` is ssh-agent, so with config `"security_keys": true` the viewer
      sets caps bit 17 (in a Glide Cloud session only if the grant allows `agents`).
      `seckey::driver` runs a session's channels, filters and confirmation policy, sans-IO and
@@ -886,7 +926,7 @@ Each phase is one small PR unless noted. The OTP test and the spikes come first.
      buttons arm once it has been in the foreground for a second. The Windows agent's quirks
      (spike S4) are handled. Glide Cloud sessions keep it off (the viewer clears bit 17) until
      the `session.security_key` audit events exist.
-   - **5b, the Mac host** (done, experimental, untested on real hardware so far): the host's §7
+   - **5b, the Mac host** (done, experimental; confirmed end to end with 5a, see above): the host's §7
      state machine (`HostSecurityKeyChannels`, unit-tested in `glide-selftest`), `SkCaps` and the
      channels, the Settings switch, and a fixed socket that exists only while a session forwards
      the agent. `SSH_AUTH_SOCK` is never set: the user points `ssh` at the socket with the lines

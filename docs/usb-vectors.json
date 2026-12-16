@@ -73,7 +73,9 @@
   {"what": "a descriptor with bLength 1", "attach": ["1050", "0406"], "device": "120100020000004050100604260501020001", "configs": ["09023200020100800f0904000001030000000121110100012222000705810340000a09040100010b0000000705810340000a"], "reports": {}, "allow": ["hid", "smart_card"], "result": {"refuse": 2, "why": "malformed configuration: descriptor length"}},
   {"what": "a descriptor running past wTotalLength", "attach": ["1050", "0406"], "device": "120100020000004050100604260501020001", "configs": ["09023200020100800f0904000001030000000921110100012222000705810340000a09040100010b0000001e05810340000a"], "reports": {}, "allow": ["hid", "smart_card"], "result": {"refuse": 2, "why": "malformed configuration: descriptor length"}},
   {"what": "a device descriptor with the wrong bLength", "attach": ["1050", "0407"], "device": "110100020000004050100704260501020001", "configs": [], "reports": {}, "allow": ["hid", "smart_card"], "result": {"refuse": 2, "why": "malformed device descriptor"}},
-  {"what": "a malformed report descriptor", "attach": ["1050", "0406"], "device": "120100020000004050100604260501020001", "configs": ["09023200020100800f0904000001030000000921110100012222000705810340000a09040100010b0000000705810340000a"], "reports": {"0": "06d0f10901a1010920150026ff007508954081020921150026ff007508954091"}, "allow": ["hid", "smart_card"], "result": {"refuse": 2, "why": "malformed report descriptor: reserved or truncated item"}}
+  {"what": "a malformed report descriptor", "attach": ["1050", "0406"], "device": "120100020000004050100604260501020001", "configs": ["09023200020100800f0904000001030000000921110100012222000705810340000a09040100010b0000000705810340000a"], "reports": {"0": "06d0f10901a1010920150026ff007508954081020921150026ff007508954091"}, "allow": ["hid", "smart_card"], "result": {"refuse": 2, "why": "malformed report descriptor: reserved or truncated item"}},
+  {"what": "a HID keyboard in a configuration that isn't the active one", "attach": ["1050", "0406"], "device": "120100020000004050100604260501020002", "configs": ["09021900010100800f09040000010b0000000705810340000a", "09022200010200800f090400000103000000092111010001223f000705810340000a"], "reports": {"0": "05010906a101050719e029e71500250175019508810295017508810195057501050819012905910295017503910195067508150025650507190029658100c0"}, "allow": ["hid", "smart_card"], "result": {"refuse": 2, "why": "hid_input not allowed"}},
+  {"what": "no configuration", "attach": ["1050", "0406"], "device": "120100020000004050100604260501020000", "configs": [], "reports": {}, "allow": ["hid", "smart_card"], "result": {"refuse": 2, "why": "no configuration"}}
  ],
  "reports": [
   {"what": "FIDO (usage page 0xF1D0)", "report": "06d0f10901a1010920150026ff007508954081020921150026ff00750895409102c0", "result": "hid"},
@@ -87,6 +89,10 @@
   {"what": "Generic Desktop restored by Pop, then Mouse", "report": "0501a40600ffb40902a101c0", "result": "hid_input"},
   {"what": "the same without the Pop: vendor usage 2", "report": "0501a40600ff0902a101c0", "result": "hid"},
   {"what": "a long item is skipped", "report": "fe0201abcd0600ff0901a101150026ff0075089540b102c0", "result": "hid"},
+  {"what": "Usage (Mouse) declared before its Usage Page", "report": "09020501a101093009311581257f750895028106c0", "result": "hid_input"},
+  {"what": "a 32-bit Usage Page 0x00010007 (Keyboard)", "report": "07070001001900296515002565750895068100", "result": "hid_input"},
+  {"what": "Usage Maximum without Usage Minimum (0 to Mouse)", "report": "05012902a101c0", "result": "hid_input"},
+  {"what": "Usage Minimum and Maximum around no input usage", "report": "050119302931a101c0", "result": "hid"},
   {"what": "truncated", "report": "06d0", "result": "malformed"},
   {"what": "reserved item type", "report": "0d000600ff0901a101150026ff0075089540b102c0", "result": "malformed"},
   {"what": "Pop without Push", "report": "b4", "result": "malformed"}

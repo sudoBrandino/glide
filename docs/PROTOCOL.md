@@ -1523,7 +1523,9 @@ device grants raw access to it (USB_REDIRECTION.md §4.1).
 
 **The host, on descriptors.** Before it presents a device, the host reads its device descriptor,
 every configuration descriptor in full (indexes 0 to `bNumConfigurations` − 1) and the report
-descriptor of each HID interface, and presents the device only if they pass. While the device is
+descriptor of each HID interface of every configuration and alternate setting, whichever
+configuration `UsbAttach` names (the host's stack may select any), and presents the device only if
+they pass. While the device is
 attached, it checks the same way every later reply to a `GET_DESCRIPTOR` for the device (type 1),
 a configuration (2), an other-speed configuration (7) or a HID report descriptor (0x22), whoever
 asked for it (its own USB stack after a port reset, a short read followed by the full one, another
@@ -1531,7 +1533,8 @@ configuration), before that stack sees it. A failed check detaches the device wi
 given, without completing the transfer.
 
 1. **Device descriptor.** `bLength` 18, `bDescriptorType` 1, and vendor and product as in
-   `UsbAttach`. Otherwise **2**. A hub (`bDeviceClass` 0x09) is **8**.
+   `UsbAttach`. Otherwise **2**. A hub (`bDeviceClass` 0x09) is **8**. A device with no
+   configuration (`bNumConfigurations` 0) is **2**.
 2. **Configurations.** A configuration or other-speed configuration read in full (as many bytes as
    its `wTotalLength`) is well formed: a 9-byte or longer header of type 2 or 7, every descriptor in
    it with `bLength` ≥ 2 and ending within `wTotalLength`, every interface descriptor at least 9
@@ -1540,7 +1543,12 @@ given, without completing the transfer.
    included, falls in a category (§8.6) the host presents (its `UsbCaps.categories`). Otherwise
    **2**; a class v1 never carries is **8**.
 4. **HID report descriptors** parse (no truncated item, no reserved item type, no `Pop` without a
-   `Push`; otherwise **2**), and decide whether the interface is `hid` or `hid_input` (§8.6).
+   `Push`; otherwise **2**), and decide whether the interface is `hid` or `hid_input` (§8.6). A
+   report descriptor is read by interface number, so two HID interfaces with the same number (in
+   two configurations or alternate settings) whose HID descriptors declare different report
+   descriptor lengths are **2**. A report read for an interface number that is HID in no
+   configuration is **2**, and so is a read of fewer bytes than the declared length (and than it
+   asked for) before a full read of that report descriptor was kept.
 5. **Same answer every time.** Each read of a descriptor (the device's; configuration *n*;
    other-speed configuration *n*; the report descriptor of interface *n*) agrees with every earlier
    read of it on their common length, and once a read of its full length is kept, none is longer.
@@ -1565,7 +1573,10 @@ String descriptors, class-specific requests and the data the device returns are 
     (subclass 1, protocol 1 or 2), or one whose report descriptor uses the Keyboard/Keypad (0x07),
     Button (0x09), Consumer (0x0C) or Digitizer (0x0D) usage page, or the Generic Desktop usages
     Pointer, Mouse, Joystick, Game Pad, Keyboard, Keypad, Multi-axis Controller or System Control.
-    A real HID keyboard or pointer on the Mac is a way around macOS's protections against synthetic
+    A 4-byte usage counts with its own page; any other usage counts with the page in effect where it
+    is declared and with the page in effect at the next Main item (parsers differ). Usage Page
+    values are compared on their low 16 bits, and a Usage Maximum without a Usage Minimum is the
+    range 0 to it. A real HID keyboard or pointer on the Mac is a way around macOS's protections against synthetic
     input (USB_REDIRECTION.md §4.1).
   - `hid`: any other HID interface. FIDO security keys (usage page 0xF1D0) are `hid`. Until its
     report descriptor is read, a HID interface that isn't a boot keyboard or mouse counts as `hid`;

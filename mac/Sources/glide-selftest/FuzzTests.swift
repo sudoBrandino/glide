@@ -148,6 +148,21 @@ func fuzzTests(vectorsDir docs: URL) {
     if let sv = loadJSON(docs.appendingPathComponent("sk-vectors.json").path) {
         for m in sv["messages"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
     } else { check(false, "fuzz: load sk-vectors.json") }
+    // USB (§8): the messages, and the URB-phase streams and descriptors the checks parse.
+    var usbStreams: [Data] = [], usbDescriptors: [Data] = []
+    if let uv = loadJSON(docs.appendingPathComponent("usb-vectors.json").path) {
+        for m in uv["messages"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
+        for g in uv["gate"] as? [[String: Any]] ?? [] {
+            for e in g["events"] as? [[Any]] ?? [] { if let h = e.last as? String, let d = Data(hex: h) { usbStreams.append(d) } }
+        }
+        for r in uv["replies"] as? [[String: Any]] ?? [] { if let h = r["stream"] as? String, let d = Data(hex: h) { usbStreams.append(d) } }
+        for c in uv["descriptors"] as? [[String: Any]] ?? [] {
+            for h in [c["device"] as? String ?? ""] + (c["configs"] as? [String] ?? []) + ((c["reports"] as? [String: String])?.values.map { $0 } ?? []) {
+                if let d = Data(hex: h), !d.isEmpty { usbDescriptors.append(d) }
+            }
+        }
+        for r in uv["reports"] as? [[String: Any]] ?? [] { if let h = r["report"] as? String, let d = Data(hex: h) { usbDescriptors.append(d) } }
+    } else { check(false, "fuzz: load usb-vectors.json") }
     // Reference encodings from PROTOCOL.md §3–5, plus one of every message type both sides send.
     let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13]) + Data("IHDR".utf8) + Data([0, 0, 0, 4, 0, 0, 0, 3, 8, 6, 0, 0, 0, 0, 0, 0, 0])
     let host: [HostMessage] = [
@@ -210,6 +225,10 @@ func fuzzTests(vectorsDir docs: URL) {
             decoded += 1
             if (try? SecurityKeyMessage.decode(k.encoded)) == nil { reencodeOK = false; print("    security-key re-encode failed: \(m.hex)") }
         }
+        if let u = try? USBMessage.decode(m) {
+            decoded += 1
+            if (try? USBMessage.decode(u.encoded)) == nil { reencodeOK = false; print("    usb re-encode failed: \(m.hex)") }
+        }
     }
     check(decoded > iters, "fuzz: \(iters * 8) mutated messages, \(decoded) decoded, no trap")
     check(reencodeOK, "fuzz: every decoded message re-encodes to a decodable one; input floats finite and bounded")
@@ -265,6 +284,54 @@ func fuzzTests(vectorsDir docs: URL) {
     }
     check(pathsOK, "fuzz: \(iters * 2) hostile paths sanitize to safe components")
     check(refusedTraversal, "fuzz: absolute, '.', '..' and empty components are always refused")
+
+    // MARK: USB stream checks (§8.5): the gate, the reply check and the descriptor parsers on
+    // mutated URB-phase streams fed in random pieces, and the host's device channels on mutated
+    // UsbData. Properties: no trap; what was taken plus what is held never exceeds what was fed;
+    // the gate never lets more than its limits be pending.
+    fuzzStage = UnsafePointer(strdup("usb"))
+    var usbOK = true
+    for i in 0..<(iters * 2) where !usbStreams.isEmpty {
+        fuzzIteration = i
+        let stream = mutate(usbStreams[rng.below(usbStreams.count)], &rng, corpus: usbStreams)
+        let gate = USBGate(devid: 0x0001_000F)
+        var p = USBPending()
+        for k in 0..<rng.below(4) { p.add(UInt32(k + 1), .init(isIn: rng.below(2) == 0, length: UInt32(rng.below(128)))) }
+        if rng.below(2) == 0 { p.unlinks[9] = 1 }
+        let check = USBReplyCheck(p)
+        var at = 0, fed = 0, forwarded = 0
+        while at < stream.count {
+            let n = 1 + rng.below(64), piece = stream.subdata(in: at ..< min(at + n, stream.count))
+            at += piece.count; fed += piece.count
+            forwarded += (rng.below(3) == 0 ? gate.feedReplies(piece).forward : gate.feedCommands(piece)).count
+            _ = check.feed(piece)
+        }
+        if Int(check.consumed) + check.held > fed || gate.replies.pending.count > USB.maxPending
+            || gate.replies.pending.bytes > USB.maxPendingBytes || forwarded != Int(gate.forwarded) { usbOK = false; print("    usb stream: \(stream.hex)") }
+    }
+    for i in 0..<(iters * 2) where !usbDescriptors.isEmpty {
+        fuzzIteration = i
+        let d = [UInt8](mutate(usbDescriptors[rng.below(usbDescriptors.count)], &rng, corpus: usbDescriptors))
+        _ = try? USBDescriptors.reportCategory(d)
+        _ = try? USBDescriptors.configInterfaces(d)
+        var dev = Array(d.prefix(18)); if dev.count < 18 { dev += [UInt8](repeating: 0, count: 18 - dev.count) }
+        _ = USBDescriptors.checkDevice(vendor: 0x1050, product: 0x0406, device: dev, configs: [d], reports: [0: d], allow: .all)
+    }
+    for i in 0..<iters where !usbStreams.isEmpty {
+        fuzzIteration = i
+        let h = HostUSBDevices(negotiated: true)
+        h.setOffer(USBOffer(speeds: USB.speedsV1, maxDevices: 8, categories: .all))
+        h.receive(.attach(USBAttach(device: 1, devid: 0x0001_000F, speed: USB.speedFull, vendor: 0x1050, product: 0x0406)))
+        for _ in 0..<(1 + rng.below(6)) {
+            let m = rng.below(4) == 0 ? mutate(records[rng.below(records.count)], &rng, corpus: records)
+                : USBMessage.data(device: 1, data: mutate(usbStreams[rng.below(usbStreams.count)], &rng, corpus: usbStreams).prefix(USB.dataMax)).encoded
+            if let u = try? USBMessage.decode(m) { h.receive(u) }
+            while h.pollControl() != nil {}
+            while h.pollData() != nil {}
+            while h.pollEvent() != nil {}
+        }
+    }
+    check(usbOK, "fuzz: \(iters * 2) mutated USB/IP streams, \(iters * 2) descriptors and \(iters) device channels, no trap, gate limits hold")
 
     // MARK: PNG headers (decompression-bomb check)
     fuzzStage = UnsafePointer(strdup("png"))

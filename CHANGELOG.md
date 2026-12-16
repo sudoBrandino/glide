@@ -28,6 +28,14 @@ changed for them, not how. Delete empty subsections when the release is cut.
   (Glide offers to install it with winget) and a Mac host that supports it (not released yet).
   The Microsoft Store version can't run the setup step, and Glide Cloud sessions don't offer it.
 
+### Changed
+
+- Mac, SSH agent forwarding: the log (Glide → Open Log) now has a line for each agent request
+  when its reply arrives or it fails: the request type, the outcome (success, agent failure,
+  channel closed or timeout) and how long it took, plus the key's SHA256 hash and the
+  signature flags for a signature, at most 20 lines a second per connection. Never keys, the data
+  signed or signatures.
+
 ## [0.8.5] - 2026-12-15
 
 Protocol version 2 is unchanged.

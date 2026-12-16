@@ -744,6 +744,11 @@ Not part of this design's checks yet; each becomes work in the phase named.
   sizes a control transfer's buffer by `transfer_buffer_length` or by the setup packet's `wLength`;
   whether it frees a cancelled submit before it sends the `RET_UNLINK`; and that it never sends a
   `RET_SUBMIT` for a submit after the `RET_UNLINK` (−104) that ended it.
+- **Read the managed `DisableUSBRedirection` preference** on the Mac (`USBPolicy.offer` already
+  takes it as `managedOff`) (U2).
+- **Record what macOS does with a redirected device**: which configuration its stack selects, and
+  whether its HID parser joins a usage to the page in effect where it is declared or at the next
+  Main item (the host's classifier assumes either, §8.6) (U2).
 - **Verify the karstx profile's CMS signature.** The claim that Apple granted the entitlement to an
   individual team ([§6.1](#61-the-api-and-the-entitlement)) rests on a provisioning profile whose
   signature wasn't checked (before Appendix A is filed).
