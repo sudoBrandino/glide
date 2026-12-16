@@ -21,9 +21,11 @@ public enum USB {
     public static let textMax = 255
     /// Largest `transfer_buffer_length` of one submit.
     public static let urbMax: UInt32 = 1 << 20
-    /// The viewer's gate: requests (submits and unlinks) pending per device.
+    /// The viewer's gate: requests (submits and unlinks) pending per device, cancelled submits
+    /// included (§8.5 rule 7).
     public static let maxPending = 64
-    /// The viewer's gate: sum of the pending submits' `transfer_buffer_length` per device.
+    /// The viewer's gate: sum of the pending and cancelled submits' `transfer_buffer_length` per
+    /// device.
     public static let maxPendingBytes: UInt64 = 4 << 20
     /// Completed request numbers remembered, for an unlink that crossed its reply.
     public static let recent = 64

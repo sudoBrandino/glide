@@ -9,6 +9,13 @@ import Foundation
 // MARK: - Pending requests
 
 /// One device's pending requests, as a side that tracks them sees them.
+///
+/// Cancelled submits (§8.5 rule 7) still count against both limits: an unlink reply ends a submit
+/// for the stream, but usbipd-win can't cancel one transfer, so it keeps the buffer until the
+/// endpoint is aborted (`AttachedEndpoint.HandleUnlinkAsync`: once it has had an unlink for every
+/// submit pending there) or the transfer completes. A submit's endpoint is its `ep` with 0x80 for
+/// IN (usbipd's `RawEndpoint`). Same rule as tools/mock_host.py's `UsbPending` and the Windows
+/// viewer's `Pending`.
 public struct USBPending: Sendable {
     public struct Submit: Equatable, Sendable {
         public var isIn: Bool
@@ -16,28 +23,117 @@ public struct USBPending: Sendable {
         public init(isIn: Bool, length: UInt32) { self.isIn = isIn; self.length = length }
     }
 
-    public var submits: [UInt32: Submit] = [:]
+    /// A submit an unlink reply ended that usbipd may still hold.
+    public struct Cancelled: Equatable, Sendable {
+        /// Its endpoint (nil: a submit of a known state given whole).
+        public var endpoint: UInt8?
+        public var length: UInt32
+        /// The order it went through among the device's submits.
+        public var order: UInt64
+    }
+
+    public private(set) var submits: [UInt32: Submit] = [:]
     /// Pending unlinks: their seqnum → the submit they name.
-    public var unlinks: [UInt32: UInt32] = [:]
+    public private(set) var unlinks: [UInt32: UInt32] = [:]
     /// The last `USB.recent` submits that completed (oldest first).
     public private(set) var recent: [UInt32] = []
-    /// Sum of the pending submits' lengths.
+    /// Cancelled submits: seqnum → where it was and how long.
+    public private(set) var cancelled: [UInt32: Cancelled] = [:]
+    /// Sum of the pending and cancelled submits' lengths.
     public private(set) var bytes: UInt64 = 0
+    /// Pending submits' endpoint and order (absent: a known state given whole).
+    private var at: [UInt32: (endpoint: UInt8, order: UInt64)] = [:]
+    /// Pending submits an unlink has named.
+    private var unlinked: Set<UInt32> = []
+    /// Unlink seqnum → what its endpoint held, when that unlink aborts the endpoint (if it wins).
+    private var aborts: [UInt32: [UInt32]] = [:]
+    /// Pending submits whose endpoint was aborted (usbipd freed their buffers).
+    private var aborted: Set<UInt32> = []
+    private var order: UInt64 = 0
 
+    /// A known state (the reply vectors start from one): no endpoint is known.
     public init(submits: [UInt32: Submit] = [:], unlinks: [UInt32: UInt32] = [:], recent: [UInt32] = []) {
         for (s, v) in submits { add(s, v) }
         self.unlinks = unlinks
         self.recent = Array(recent.suffix(USB.recent))
     }
 
+    /// A pending submit of a known state, endpoint unknown.
     public mutating func add(_ seq: UInt32, _ s: Submit) {
         if let old = submits.updateValue(s, forKey: seq) { bytes -= UInt64(old.length) }
         bytes += UInt64(s.length)
     }
 
+    /// A pending unlink of a known state.
+    public mutating func addUnlink(_ seq: UInt32, target: UInt32) { unlinks[seq] = target }
+
+    /// A submit goes to usbipd on `ep` (0–15), IN or OUT.
+    public mutating func submit(_ seq: UInt32, _ s: Submit, ep: UInt8) {
+        add(seq, s)
+        at[seq] = ((ep & 0x0F) | (s.isIn ? 0x80 : 0), order)
+        order += 1
+    }
+
+    private func endpoint(_ seq: UInt32) -> (endpoint: UInt8?, order: UInt64) {
+        at[seq].map { ($0.endpoint, $0.order) } ?? (nil, 0)
+    }
+
+    /// An unlink goes to usbipd. If it names a pending submit and every submit its endpoint holds
+    /// (pending or cancelled) has now been named by an unlink, usbipd aborts the endpoint, provided
+    /// the unlink wins (its reply is -ECONNRESET: usbipd still had the submit when it read it).
+    /// Never on endpoint 0: whether aborting 0x00 or 0x80 frees the control pipe's transfers
+    /// isn't known.
+    public mutating func unlink(_ seq: UInt32, target: UInt32) {
+        unlinks[seq] = target
+        guard submits[target] != nil else { return }
+        unlinked.insert(target)
+        let e = endpoint(target).endpoint
+        if let e, e & 0x7F == 0 { return }
+        let live = submits.keys.filter { endpoint($0).endpoint == e }
+        guard live.allSatisfy({ unlinked.contains($0) }) else { return }
+        aborts[seq] = live + cancelled.filter { $0.value.endpoint == e }.map(\.key)
+    }
+
+    /// The reply to pending unlink `seq`. Returns the submit it ended, if that was still pending
+    /// (it ends whatever the status); nil if `seq` isn't a pending unlink.
+    public mutating func unlinkReply(_ seq: UInt32, status: Int32) -> (ended: UInt32?, known: Bool) {
+        guard let target = unlinks.removeValue(forKey: seq) else { return (nil, false) }
+        if let held = aborts.removeValue(forKey: seq), status == USBIP.econnreset {
+            for s in held {
+                if let c = cancelled.removeValue(forKey: s) {
+                    bytes -= UInt64(c.length)
+                } else if submits[s] != nil {
+                    aborted.insert(s)
+                }
+            }
+        }
+        guard let s = submits[target] else { return (nil, true) }
+        if !aborted.contains(target) {
+            let (e, o) = endpoint(target)
+            cancelled[target] = Cancelled(endpoint: e, length: s.length, order: o)
+            bytes += UInt64(s.length)
+        }
+        retire(target)
+        return (target, true)
+    }
+
+    /// A RET_SUBMIT for pending submit `seq`: transfers complete in order on an endpoint, so every
+    /// cancelled submit before it there is done too.
+    public mutating func submitReply(_ seq: UInt32) {
+        let (e, o) = endpoint(seq)
+        for (s, c) in cancelled where c.endpoint == e && c.order < o {
+            cancelled[s] = nil
+            bytes -= UInt64(c.length)
+        }
+        retire(seq)
+    }
+
     /// The submit is done: it leaves the pending set for the recent list. False if it wasn't pending.
     @discardableResult
-    public mutating func retire(_ seq: UInt32) -> Bool {
+    private mutating func retire(_ seq: UInt32) -> Bool {
+        at[seq] = nil
+        unlinked.remove(seq)
+        aborted.remove(seq)
         guard let s = submits.removeValue(forKey: seq) else { return false }
         bytes -= UInt64(s.length)
         recent.append(seq)
@@ -45,10 +141,13 @@ public struct USBPending: Sendable {
         return true
     }
 
-    /// The seqnum is that of a pending request or a recently completed submit.
-    public func inUse(_ seq: UInt32) -> Bool { submits[seq] != nil || unlinks[seq] != nil || recent.contains(seq) }
+    /// The seqnum is that of a pending request, a cancelled submit or a recently completed submit.
+    public func inUse(_ seq: UInt32) -> Bool {
+        submits[seq] != nil || unlinks[seq] != nil || cancelled[seq] != nil || recent.contains(seq)
+    }
 
-    public var count: Int { submits.count + unlinks.count }
+    /// Requests counted against `USB.maxPending`: pending submits and unlinks, and cancelled submits.
+    public var count: Int { submits.count + unlinks.count + cancelled.count }
 }
 
 // MARK: - The reply check (§8.5 "The host, on the viewer's replies")
@@ -107,15 +206,15 @@ public final class USBReplyCheck {
             }
             guard q.count >= USBIP.headerSize, let h = USBIPHeader(q.peek(USBIP.headerSize)) else { break }
             if h.command == USBIP.retUnlink {
-                guard let target = pending.unlinks.removeValue(forKey: h.seqnum) else { fail(); break }
-                let ended = pending.retire(target)
+                let (ended, known) = pending.unlinkReply(h.seqnum, status: h.status)
+                guard known else { fail(); break }
                 take()
-                out.append(Reply(kind: .unlink, seqnum: h.seqnum, status: h.status, actual: 0, data: Data(), ended: ended ? target : nil))
+                out.append(Reply(kind: .unlink, seqnum: h.seqnum, status: h.status, actual: 0, data: Data(), ended: ended))
                 continue
             }
             guard h.command == USBIP.retSubmit, let s = pending.submits[h.seqnum],
                   USBIP.notIsochronous(h.numberOfPackets), h.actualLength <= s.length else { fail(); break }
-            pending.retire(h.seqnum)
+            pending.submitReply(h.seqnum)
             take()
             let r = Reply(kind: .submit, seqnum: h.seqnum, status: h.status, actual: h.actualLength, data: Data(), ended: nil)
             bodyLeft = s.isIn ? Int(h.actualLength) : 0
@@ -132,8 +231,8 @@ public final class USBReplyCheck {
 
 /// The viewer's check of the host's command stream, before any byte reaches usbipd. It reads the
 /// replies it relays from usbipd too, to know what is pending: at `USB.maxPending` requests or
-/// `USB.maxPendingBytes` of submit buffers it holds the next submit's header back instead of
-/// detaching. The Windows viewer has its own (windows/src/usb/); this one serves the selftest's
+/// `USB.maxPendingBytes` of submit buffers, cancelled submits included (`USBPending`), it holds
+/// the next submit's header back instead of detaching. The Windows viewer has its own (windows/src/usb/); this one serves the selftest's
 /// mock viewer and keeps the Swift side checked against every gate vector.
 public final class USBGate {
     public let devid: UInt32
@@ -186,7 +285,7 @@ public final class USBGate {
                 let target = h.unlinkSeqnum
                 guard replies.pending.submits[target] != nil || replies.pending.recent.contains(target),
                       !replies.pending.unlinks.values.contains(target) else { fail(USB.badUSBIP); break }
-                replies.pending.unlinks[h.seqnum] = target
+                replies.pending.unlink(h.seqnum, target: target)
                 out.append(contentsOf: q.take(USBIP.headerSize)); forwarded += UInt64(USBIP.headerSize); commands += 1
                 continue
             }
@@ -198,7 +297,7 @@ public final class USBGate {
                 blocked = true
                 break
             }
-            replies.pending.add(h.seqnum, .init(isIn: h.direction == USBIP.dirIn, length: length))
+            replies.pending.submit(h.seqnum, .init(isIn: h.direction == USBIP.dirIn, length: length), ep: UInt8(h.ep))
             out.append(contentsOf: q.take(USBIP.headerSize)); forwarded += UInt64(USBIP.headerSize); commands += 1
             bodyLeft = h.direction == USBIP.dirOut ? Int(length) : 0
         }
@@ -649,7 +748,10 @@ public struct USBTransfer: Equatable, Sendable {
 /// - Replies (§8.5): every reply matched to a pending request (`USBReplyCheck`), reason 9 otherwise.
 /// - Limits (§8.5 rule 7): a submit goes out only while fewer than `USB.maxPending` requests are
 ///   pending and the pending submits' buffers, its own included, stay within `USB.maxPendingBytes`;
-///   the rest wait here, in order, so the viewer's gate never has to hold one back.
+///   the rest wait here, in order, so the viewer's gate never has to hold one back. A submit this
+///   side unlinked still counts, as cancelled, after the unlink's reply ended it, until usbipd
+///   frees it (`USBPending`): an unlink that wins once every submit counted on its endpoint has
+///   had one (never endpoint 0), or a later transfer's reply on that endpoint.
 /// - Flow control (§8.4): `USB.window` per device and direction, `USB.dataMax` per UsbData, an ack
 ///   once the input is drained or every `USB.ackEvery`, violations detaching with reason 6.
 public final class HostUSBDevices {
@@ -703,7 +805,8 @@ public final class HostUSBDevices {
         // Host → viewer.
         var outbox = ByteQueue()
         /// Transfers not yet on the wire: the host keeps within `USB.maxPending` requests and
-        /// `USB.maxPendingBytes` of submit buffers itself (§8.5 rule 7), in order.
+        /// `USB.maxPendingBytes` of submit buffers itself (§8.5 rule 7), cancelled submits
+        /// included, in order.
         var waiting: [(owner: Owner, transfer: USBTransfer)] = []
         var waitingBytes = 0
         var sent: UInt64 = 0
@@ -943,7 +1046,7 @@ public final class HostUSBDevices {
         guard let seq = d.seqOfTransfer[transfer], d.replies.pending.submits[seq] != nil,
               !d.replies.pending.unlinks.values.contains(seq) else { return }
         let u = d.allocSeq()
-        d.replies.pending.unlinks[u] = seq
+        d.replies.pending.unlink(u, target: seq)
         d.outbox.append(USBIP.unlink(seqnum: u, devid: d.attach.devid, target: seq))
     }
 
@@ -957,7 +1060,7 @@ public final class HostUSBDevices {
     }
 
     /// Room on the viewer's gate for one more submit (§8.5 rule 7): fewer than `USB.maxPending`
-    /// requests pending, and its buffer within `USB.maxPendingBytes` with the others'.
+    /// requests pending or cancelled, and its buffer within `USB.maxPendingBytes` with theirs.
     private func fits(_ d: Device, _ t: USBTransfer) -> Bool {
         d.replies.pending.count < USB.maxPending && d.replies.pending.bytes + UInt64(t.length) <= USB.maxPendingBytes
     }
@@ -978,7 +1081,7 @@ public final class HostUSBDevices {
         case let .interrupt(i): interval = max(1, i)
         default: interval = 0  // control, bulk: usbipd-win reads interval 0 as bulk (§8.4)
         }
-        d.replies.pending.add(seq, .init(isIn: t.isIn, length: t.length))
+        d.replies.pending.submit(seq, .init(isIn: t.isIn, length: t.length), ep: t.endpoint)
         d.requests[seq] = Request(owner: owner, setup: t.kind == .control ? t.setup : nil,
                                   wLength: t.setup.count == 8 ? UInt16(t.setup[6]) | UInt16(t.setup[7]) << 8 : 0)
         if case let .transfer(x) = owner { d.seqOfTransfer[x] = seq }

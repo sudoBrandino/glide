@@ -48,6 +48,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
   usbipd's whole folder, runs it with a clean environment and refuses a device swapped during the
   UAC prompt; each failure has its own message. Reconnecting after a dropped connection reattaches
   devices, but not after you disconnected; the WSL choice is remembered.
+- Mac, USB devices from the PC: the host counts a transfer it cancelled the same way, until
+  usbipd-win frees it, so it keeps within the viewer's limits itself and the viewer never has to
+  hold its requests back (protocol §8.5 rule 7).
 - Microsoft Store version: a startup task no longer turns *Open Glide when I sign in* back on
   after you turned it off in Glide, and a release candidate and its release get different package
   versions, so the release installs over the RC.
