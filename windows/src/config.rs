@@ -144,6 +144,11 @@ pub struct Config {
     /// Viewer sign-in entry, see `app_migrate`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_at_signin: Option<bool>,
+    /// The user turned "Open Glide when I sign in" off themselves (This computer or Settings),
+    /// not a migration: the package's startup task is then turned off again at start, never
+    /// adopted as "on" (`packaged::startup_action`). Absent while false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub open_at_signin_off_by_user: bool,
     /// Security-key forwarding (PROTOCOL.md §7, docs/SECURITY_KEYS.md): whether this PC lets a
     /// session use its security keys at all. Off by default; nothing uses it until a kind ships
     /// (`seckey::IMPLEMENTED_KINDS`). Absent in older configs, which aren't rewritten for it.
@@ -204,6 +209,7 @@ impl Default for Config {
             active_connection: None,
             prefer_tailscale: true,
             open_at_signin: None,
+            open_at_signin_off_by_user: false,
             security_keys: false,
             usb_redirection: false,
             usb_shared: Vec::new(),
@@ -414,6 +420,12 @@ pub fn parse(text: &str) -> Loaded {
         None | Some(Value::Null) => {}
         Some(Value::Bool(b)) => c.open_at_signin = Some(b),
         Some(_) => bad.push("open_at_signin"),
+    }
+    // Optional (absent = false).
+    match obj.remove("open_at_signin_off_by_user") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => c.open_at_signin_off_by_user = b,
+        Some(_) => bad.push("open_at_signin_off_by_user"),
     }
     // Optional (absent = off), so a config without it needn't be rewritten.
     match obj.remove("security_keys") {
@@ -985,6 +997,10 @@ mod tests {
         let back = parse(&to_json(&shared));
         assert!(back.config.usb_shared == shared.usb_shared && !back.needs_save);
         assert!(!to_json(&Config::default()).contains("usb_keep_wsl"), "absent until asked");
+        assert!(!to_json(&Config::default()).contains("open_at_signin_off_by_user"), "absent while false");
+        let off = Config { open_at_signin: Some(false), open_at_signin_off_by_user: true, ..Default::default() };
+        let back = parse(&to_json(&off));
+        assert!(back.config.open_at_signin_off_by_user && !back.needs_save);
         let wsl = Config { usb_keep_wsl: Some(true), ..Default::default() };
         let back = parse(&to_json(&wsl));
         assert!(back.config.usb_keep_wsl == Some(true) && !back.needs_save);

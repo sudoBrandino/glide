@@ -69,10 +69,13 @@ pub enum StartupAction {
 }
 
 /// `wanted`: Glide should start at sign-in (`app_migrate::signin_wanted`). `launched_by_task`:
-/// this start came from the startup task. A task the user or an organization set is left alone:
-/// the app can't change it, and the user's own intent (config.json) isn't overwritten by it.
-pub fn startup_action(wanted: bool, state: StartupState, launched_by_task: bool) -> StartupAction {
-    if launched_by_task && !wanted && state == StartupState::Enabled {
+/// this start came from the startup task. `off_by_user`: the user turned "Open Glide when I sign
+/// in" off in Glide (config `open_at_signin_off_by_user`): a task still enabled (a Disable that
+/// didn't land, a race at sign-in) is turned off again, never adopted. A task the user or an
+/// organization set is left alone: the app can't change it, and the user's own intent
+/// (config.json) isn't overwritten by it.
+pub fn startup_action(wanted: bool, state: StartupState, launched_by_task: bool, off_by_user: bool) -> StartupAction {
+    if launched_by_task && !wanted && !off_by_user && state == StartupState::Enabled {
         StartupAction::AdoptOpenAtSignin
     } else if wanted && state == StartupState::Disabled {
         StartupAction::Enable
@@ -179,21 +182,23 @@ mod tests {
     fn startup_actions() {
         use StartupAction as A;
         use StartupState as S;
-        assert_eq!(startup_action(true, S::Disabled, false), A::Enable);
-        assert_eq!(startup_action(true, S::Disabled, true), A::Enable);
-        assert_eq!(startup_action(false, S::Enabled, false), A::Disable);
+        assert_eq!(startup_action(true, S::Disabled, false, false), A::Enable);
+        assert_eq!(startup_action(true, S::Disabled, true, false), A::Enable);
+        assert_eq!(startup_action(false, S::Enabled, false, false), A::Disable);
         // The user turned Glide on in Task Manager and signed in: adopted, not turned off.
-        assert_eq!(startup_action(false, S::Enabled, true), A::AdoptOpenAtSignin);
+        assert_eq!(startup_action(false, S::Enabled, true, false), A::AdoptOpenAtSignin);
+        // ...but never over the user's own "off" in Glide: turned off again.
+        assert_eq!(startup_action(false, S::Enabled, true, true), A::Disable);
         // Already right.
-        assert_eq!(startup_action(true, S::Enabled, true), A::None);
-        assert_eq!(startup_action(true, S::Enabled, false), A::None);
-        assert_eq!(startup_action(false, S::Disabled, false), A::None);
-        assert_eq!(startup_action(false, S::Disabled, true), A::None);
+        assert_eq!(startup_action(true, S::Enabled, true, false), A::None);
+        assert_eq!(startup_action(true, S::Enabled, false, false), A::None);
+        assert_eq!(startup_action(false, S::Disabled, false, false), A::None);
+        assert_eq!(startup_action(false, S::Disabled, true, false), A::None);
         // What the user or an organization set is never changed, whatever Glide wants.
         for s in [S::DisabledByUser, S::DisabledByPolicy, S::EnabledByPolicy, S::Unknown] {
             for wanted in [true, false] {
                 for by_task in [true, false] {
-                    assert_eq!(startup_action(wanted, s, by_task), A::None, "{s:?} wanted={wanted} by_task={by_task}");
+                    assert_eq!(startup_action(wanted, s, by_task, false), A::None, "{s:?} wanted={wanted} by_task={by_task}");
                 }
             }
         }
