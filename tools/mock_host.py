@@ -1585,8 +1585,15 @@ USB_HID_GD_INPUT = (0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x80)
 
 def usb_hid_report_category(rd):
     """A HID report descriptor -> "hid" or "hid_input". Raises ValueError if it doesn't parse (truncated item,
-    reserved item type, unbalanced Pop): the host refuses such an interface."""
-    i, page, stack, umin, found = 0, 0, [], None, False
+    reserved item type, unbalanced Pop): the host refuses such an interface. A usage counts with its own page
+    when it carries one (a 4-byte usage), otherwise with the page in effect where it is declared and with the
+    page in effect at the next Main item (a parser may join them either way). Usage Page values are compared
+    on their low 16 bits. A Usage Maximum without a Usage Minimum is the range 0 to it."""
+    i, page, stack, umin, found, deferred = 0, 0, [], None, False, []
+
+    def hit(pg, lo, hi):
+        return pg in USB_HID_INPUT_PAGES or (pg == 1 and any(lo <= x <= hi for x in USB_HID_GD_INPUT))
+
     while i < len(rd):
         p = rd[i]
         if p == 0xFE:                                   # long item: bDataSize, bLongItemTag, data
@@ -1600,8 +1607,11 @@ def usb_hid_report_category(rd):
             raise ValueError("reserved or truncated item")
         data = int.from_bytes(rd[i + 1:i + 1 + size], "little")
         i += 1 + size
-        if typ == 1 and tag == 0:                       # Usage Page
-            page = data
+        if typ == 0 and tag in (0x8, 0x9, 0xA, 0xB, 0xC):  # Main: Input, Output, Collection, Feature, End Collection
+            found |= any(hit(page, lo, hi) for lo, hi in deferred)
+            deferred, umin = [], None
+        elif typ == 1 and tag == 0:                     # Usage Page
+            page = data & 0xFFFF
             found |= page in USB_HID_INPUT_PAGES
         elif typ == 1 and tag == 0xA:                   # Push
             stack.append(page)
@@ -1609,15 +1619,24 @@ def usb_hid_report_category(rd):
             if not stack:
                 raise ValueError("Pop without Push")
             page = stack.pop()
-        elif typ == 2 and tag in (0, 1, 2):             # Usage, Usage Minimum, Usage Maximum
-            upage, u = (data >> 16, data & 0xFFFF) if size == 4 else (page, data)
-            found |= upage in USB_HID_INPUT_PAGES
-            if tag == 0:
-                found |= upage == 1 and u in USB_HID_GD_INPUT
-            elif tag == 1:
-                umin = (upage, u)
-            elif umin is not None and umin[0] == upage == 1:
-                found |= any(umin[1] <= x <= u for x in USB_HID_GD_INPUT)
+        elif typ == 2 and tag in (0, 1):                # Usage; Usage Minimum (checked alike, kept for the range)
+            if size == 4:
+                found |= hit(data >> 16, data & 0xFFFF, data & 0xFFFF)
+            else:
+                found |= hit(page, data, data)
+                deferred.append((data, data))
+            if tag == 1:
+                umin = (data >> 16, data & 0xFFFF) if size == 4 else (None, data)
+        elif typ == 2 and tag == 2:                     # Usage Maximum
+            if size == 4:
+                pg, hi = data >> 16, data & 0xFFFF
+                lo = umin[1] if umin is not None and umin[0] in (None, pg) else 0
+                found |= hit(pg, min(lo, hi), hi)
+            else:
+                lo = umin[1] if umin is not None and umin[0] is None else 0
+                found |= hit(page, min(lo, data), data)
+                deferred.append((min(lo, data), data))
+            umin = None
     return "hid_input" if found else "hid"
 
 
@@ -1665,6 +1684,8 @@ def usb_check_device(vidpid, dev, configs, reports, allow):
         return {"refuse": USB_NOT_ALLOWED, "why": "vendor or product differs from UsbAttach"}
     if dev[4] == 0x09:
         return {"refuse": USB_UNSUPPORTED, "why": "hub"}
+    if dev[17] == 0:
+        return {"refuse": USB_NOT_ALLOWED, "why": "no configuration"}
     cats = set()
     for cfg in configs:
         try:
@@ -1737,8 +1758,8 @@ USB_RD_CONSUMER = bytes.fromhex("050c0901a10109e909ea15002501750195028102c0")
 USB_RD_VENDOR = bytes.fromhex("0600ff0901a101150026ff0075089540b102c0")
 
 
-def _usb_dev_desc(vid, pid, cls=0):
-    return struct.pack("<BBHBBBBHHHBBBB", 18, 1, 0x0200, cls, 0, 0, 64, vid, pid, 0x0526, 1, 2, 0, 1)
+def _usb_dev_desc(vid, pid, cls=0, configs=1):
+    return struct.pack("<BBHBBBBHHHBBBB", 18, 1, 0x0200, cls, 0, 0, 64, vid, pid, 0x0526, 1, 2, 0, configs)
 
 
 def _usb_iface(num, cls, sub=0, proto=0, alt=0, extra=b""):
@@ -1881,6 +1902,13 @@ def usb_descriptor_vectors():
         ("a device descriptor with the wrong bLength", yk, b"\x11" + _usb_dev_desc(*yk)[1:], [], {}, USB_ALLOW_DEFAULT),
         ("a malformed report descriptor", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406), [cfg_fido_ccid],
          {0: USB_RD_FIDO[:-2]}, USB_ALLOW_DEFAULT),
+        # Every configuration is checked, not just the one UsbAttach names (the Mac's stack may select any):
+        # the active one (value 1) is CCID only, the second has a non-boot HID keyboard on interface 0.
+        ("a HID keyboard in a configuration that isn't the active one", (0x1050, 0x0406),
+         _usb_dev_desc(0x1050, 0x0406, configs=2),
+         [_usb_config(_usb_iface(0, 0x0B)), _usb_config(_usb_iface(0, 0x03, extra=_usb_hid(len(USB_RD_KEYBOARD))), value=2)],
+         {0: USB_RD_KEYBOARD}, USB_ALLOW_DEFAULT),
+        ("no configuration", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406, configs=0), [], {}, USB_ALLOW_DEFAULT),
     ]
 
 
@@ -1897,6 +1925,10 @@ def usb_report_vectors():
         ("Generic Desktop restored by Pop, then Mouse", bytes.fromhex("0501a40600ffb40902a101c0")),
         ("the same without the Pop: vendor usage 2", bytes.fromhex("0501a40600ff0902a101c0")),
         ("a long item is skipped", bytes.fromhex("fe0201abcd") + USB_RD_VENDOR),
+        ("Usage (Mouse) declared before its Usage Page", bytes.fromhex("09020501a10109300931158125" "7f750895028106c0")),
+        ("a 32-bit Usage Page 0x00010007 (Keyboard)", bytes.fromhex("0707000100190029651500256575089506" "8100")),
+        ("Usage Maximum without Usage Minimum (0 to Mouse)", bytes.fromhex("05012902a101c0")),
+        ("Usage Minimum and Maximum around no input usage", bytes.fromhex("050119302931a101c0")),
         ("truncated", USB_RD_FIDO[:2]),
         ("reserved item type", bytes.fromhex("0d00") + USB_RD_VENDOR),
         ("Pop without Push", bytes.fromhex("b4")),
