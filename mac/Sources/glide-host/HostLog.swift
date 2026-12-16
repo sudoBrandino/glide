@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import GlideCore
 
 final class HostLog: @unchecked Sendable {
     static let shared = HostLog()
@@ -39,10 +40,13 @@ final class HostLog: @unchecked Sendable {
         }
     }
 
+    /// One line: control characters become spaces and the text is capped (LogText), since many
+    /// messages carry text from a viewer, a server or a device.
     func write(_ message: String) {
+        let text = LogText.oneLine(message)
         lock.withLock {
             rotateStandardLog()
-            let line = "[\(timestamp.string(from: Date()))] \(message)\n"
+            let line = "[\(timestamp.string(from: Date()))] \(text)\n"
             try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
         }
     }
@@ -124,8 +128,5 @@ func log(_ message: String) {
 /// Control characters (newlines included) become spaces, so text from a server or a peer can't
 /// fake an extra log line.
 func viewerLog(_ message: String) {
-    let oneLine = String(String.UnicodeScalarView(message.unicodeScalars.map {
-        CharacterSet.controlCharacters.contains($0) ? " " : $0
-    }))
-    HostLog.shared.write("viewer: \(oneLine)")
+    HostLog.shared.write("viewer: \(message)")  // made one line by HostLog.write
 }

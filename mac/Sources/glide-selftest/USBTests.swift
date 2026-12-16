@@ -33,6 +33,7 @@ func usbTests(vectorsDir: URL) throws {
     usbHostRuleTests(rec)
     usbControllerTests(rec)
     usbDescriptorCostTests()
+    logTextTests()
     try usbSettingsTests()
 }
 
@@ -969,4 +970,19 @@ private func usbDescriptorCostTests() {
     let most = usbDescriptorCost(configs: 8, interfaces: 32, distinct: true, reportLength: 4096)
     check(most.outcome == "presented" && most.ms < 3000,
           "usb caps: the largest device the caps allow (8 × 32 HID interfaces, 4 KiB reports) is checked in \(String(format: "%.0f", most.ms)) ms")
+}
+
+/// HostLog.write's line rule (LogText): viewer-derived text can't add lines or fill the log.
+private func logTextTests() {
+    let fake = "YubiKey\n[2026-01-01T00:00:00.000Z] session 1: authenticated\r\u{1B}[2J\u{202E}gnp.exe\u{0}"
+    let one = LogText.oneLine(fake)
+    check(!one.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) } && one.hasPrefix("YubiKey [2026")
+          && one.unicodeScalars.count == fake.unicodeScalars.count,
+          "log: newlines, CR, escapes, bidi overrides and NUL become spaces (one line)")
+    let long = String(repeating: "A", count: 100_000)
+    let cut = LogText.oneLine(long)
+    check(cut.unicodeScalars.count == LogText.maxLine + 1 && cut.hasSuffix("…") && LogText.oneLine(String(repeating: "é", count: LogText.maxLine)).count == LogText.maxLine,
+          "log: a line is cut at \(LogText.maxLine) characters with an ellipsis; one of exactly that length is kept whole")
+    check(LogText.oneLine("usb: device 1050:0407 \"Security Key\" attached") == "usb: device 1050:0407 \"Security Key\" attached",
+          "log: ordinary text is unchanged")
 }
