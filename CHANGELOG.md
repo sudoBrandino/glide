@@ -20,8 +20,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Mac, SSH agent forwarding: the log (Glide → Open Log) now has a line for each agent request
   when its reply arrives or it fails: the request type, the outcome (success, agent failure,
-  channel closed or timeout) and how long it took, plus the key's SHA256 fingerprint and the
-  signature flags for a signature. Never keys, the data signed or signatures.
+  channel closed or timeout) and how long it took, plus the key's SHA256 hash and the
+  signature flags for a signature, at most 20 lines a second per connection. Never keys, the data
+  signed or signatures.
 
 ## [0.8.5] - 2026-12-15
 

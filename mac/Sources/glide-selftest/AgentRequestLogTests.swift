@@ -58,12 +58,14 @@ func agentRequestLogTests() {
 
     // Outcomes: agent failure, extension failure, channel closed, timeout (and a late reply).
     let f = T()
-    _ = f.clientBytes(sign + frame(T.extensionRequest, str("query")), now: 0)
-    let failed = f.viewerBytes(frame(T.failure) + frame(T.extensionFailure), now: 60).map(T.line)
+    _ = f.clientBytes(sign + frame(T.extensionRequest, str("query")) + bind + frame(T.requestIdentities), now: 0)
+    let failed = f.viewerBytes(frame(T.failure) + frame(T.extensionFailure) + frame(T.failure) + frame(T.failure), now: 60).map(T.line)
     check(failed == [
-        "SIGN_REQUEST ssh-ed25519 \(fp) flags 0: agent failure (declined, busy or rate limited on the PC, or its agent refused), 60.00 s",
+        "SIGN_REQUEST ssh-ed25519 \(fp) flags 0: agent failure (declined, timed out or busy in the PC's dialog, or its agent refused), 60.00 s",
         "EXTENSION query: agent failure (EXTENSION_FAILURE), 60.00 s",
-    ], "agent log: agent failures (\(failed))")
+        "EXTENSION session-bind@openssh.com: agent failure (refused by the PC or its agent), 60.00 s",
+        "REQUEST_IDENTITIES: agent failure (refused by the PC or its agent), 60.00 s",
+    ], "agent log: agent failures, worded by request type (\(failed))")
 
     let c = T()
     _ = c.clientBytes(frame(T.requestIdentities) + sign, now: 1)
@@ -74,7 +76,9 @@ func agentRequestLogTests() {
     ] && c.waiting == 0 && c.close("again", now: 3).isEmpty, "agent log: a close ends what is waiting, once (\(closed))")
 
     let o = T()
+    check(o.nextDeadline == nil, "agent log: no deadline with nothing waiting")
     _ = o.clientBytes(sign, now: 0)
+    check(o.nextDeadline == T.timeout, "agent log: deadline is the request's start + timeout")
     check(o.expire(now: T.timeout - 1).isEmpty, "agent log: no timeout before \(Int(T.timeout)) s")
     let timedOut = o.expire(now: T.timeout).map(T.line)
     check(timedOut == ["SIGN_REQUEST ssh-ed25519 \(fp) flags 0: timeout (no reply after 120 s), 120.00 s"] && o.expire(now: 500).isEmpty,
@@ -87,10 +91,39 @@ func agentRequestLogTests() {
     _ = o2.expire(now: 200)
     check(o2.close("by the client", now: 201).isEmpty, "agent log: a close doesn't log a timed-out request again")
 
+    // nextDeadline: the earliest request not timed out yet; one timer per connection follows it.
+    let d = T()
+    _ = d.clientBytes(frame(T.requestIdentities), now: 5)
+    _ = d.clientBytes(sign, now: 7)
+    _ = d.clientBytes(bind, now: 50)
+    check(d.nextDeadline == 5 + T.timeout, "agent log: deadline of the oldest request")
+    _ = d.viewerBytes(frame(12, u32(0)), now: 6)
+    check(d.nextDeadline == 7 + T.timeout, "agent log: a reply moves the deadline to the next request")
+    check(d.expire(now: 7 + T.timeout).count == 1 && d.nextDeadline == 50 + T.timeout,
+          "agent log: a timed-out request no longer sets the deadline")
+    check(d.expire(now: 50 + T.timeout).count == 1 && d.nextDeadline == nil && d.waiting == 2,
+          "agent log: no deadline once everything waiting has timed out")
+    _ = d.close("by the client", now: 400)
+    check(d.nextDeadline == nil, "agent log: no deadline after a close")
+
+    // Rate cap: 20 lines a second per channel, then one line for the rest.
+    var lim = LineLimiter()
+    let burst = (0..<25).map { "line \($0)" }
+    let first = lim.admit(burst, now: 100)
+    let more = lim.admit(["x"], now: 100.5)
+    let next = lim.admit(["line 25"], now: 101)
+    check(first == Array(burst.prefix(LineLimiter.perSecond)) && more.isEmpty
+          && next == ["6 more request lines not logged (over 20 a second)", "line 25"], "agent log: lines capped at 20 a second (\(next))")
+    _ = lim.admit(burst, now: 102)
+    check(lim.flush() == ["5 more request lines not logged (over 20 a second)"] && lim.flush().isEmpty,
+          "agent log: a channel's end reports what was left out, once")
+    check(LineLimiter.suppressedLine(1) == "1 more request line not logged (over 20 a second)", "agent log: suppressed note, singular")
+
     // Flags, names, odd requests.
     check(T.flagsText(0) == "flags 0" && T.flagsText(2) == "flags 0x2 (rsa-sha2-256)" && T.flagsText(6) == "flags 0x6 (rsa-sha2-256, rsa-sha2-512)"
           && T.flagsText(0x9) == "flags 0x9 (other bits)", "agent log: signature flags")
-    check(T.elapsed(0) == "0 ms" && T.elapsed(0.9994) == "999 ms" && T.elapsed(1) == "1.00 s" && T.elapsed(-1) == "0 ms",
+    check(T.elapsed(0) == "0 ms" && T.elapsed(0.9994) == "999 ms" && T.elapsed(0.9996) == "1.00 s" && T.elapsed(1) == "1.00 s"
+          && T.elapsed(-1) == "0 ms",
           "agent log: elapsed time")
     let odd = T()
     let hostile = frame(T.extensionRequest, str("evil\nFAKE LINE\u{1B}[31m@x") + [1, 2, 3])
@@ -104,14 +137,19 @@ func agentRequestLogTests() {
         "empty message",
         "ADD_IDENTITY",
     ], "agent log: client-chosen names filtered, malformed and empty requests named, other bodies unread (\(oddLines))")
-    check(T.describe(.reply(nil)) == "empty reply" && T.describe(.reply(99)) == "success (type 99)" && T.requestName(200) == "type 200",
+    let anyReq = T().clientBytes(frame(T.requestIdentities), now: 0).started[0]
+    check(T.describe(.reply(nil), of: anyReq) == "empty reply" && T.describe(.reply(99), of: anyReq) == "success (type 99)"
+          && T.requestName(200) == "type 200",
           "agent log: unknown types named by number")
 
-    // A sign request over OpenSSH's 256 KiB limit is named, not buffered whole.
+    // A sign request over the viewer's 64 KiB limit is named, not buffered whole; one at it is read.
     let big = T()
     let bigSign = frame(T.signRequest, str(blob) + str([UInt8](repeating: 0x41, count: T.frameMax)) + u32(0))
     let bigReq = big.clientBytes(bigSign, now: 0).started
     check(bigReq.map(T.describe) == ["SIGN_REQUEST (too large or malformed to read)"], "agent log: an oversized sign request")
+    let atMax = frame(T.signRequest, str(blob) + str([UInt8](repeating: 0x41, count: T.frameMax - 1 - (4 + blob.count) - 4 - 4)) + u32(2))
+    check(atMax.count == 4 + T.frameMax && T().clientBytes(atMax, now: 0).started.first?.flags == 2,
+          "agent log: a sign request of exactly frameMax is read")
 
     // A reply nobody asked for is ignored; too many requests in flight: gives up on the channel, once.
     let g = T()

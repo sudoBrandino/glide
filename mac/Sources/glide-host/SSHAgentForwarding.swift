@@ -129,7 +129,7 @@ final class SessionSecurityKeys {
         guard !stopped else { return }
         stopped = true
         for (_, c) in conns {
-            logRequests(c, c.requests.close("session ended", now: Self.now()))
+            logRequests(c, c.requests.close("session ended", now: Self.now()), flush: true)
             c.close()
         }
         conns.removeAll()
@@ -213,7 +213,7 @@ final class SessionSecurityKeys {
 
     private func drop(_ c: AgentConnection, why: String, requests: String) {
         guard conns.removeValue(forKey: c.channel) != nil else { return }
-        logRequests(c, c.requests.close(requests, now: Self.now()))
+        logRequests(c, c.requests.close(requests, now: Self.now()), flush: true)
         c.close()
         log("session \(sessionId): ssh-agent: channel \(c.channel) \(why)")
     }
@@ -228,19 +228,33 @@ final class SessionSecurityKeys {
         if gaveUp {
             log("session \(sessionId): ssh-agent: channel \(c.channel): over \(AgentRequestTracker.maxPending) requests waiting for a reply; not logging this channel's requests any more")
         }
-        for _ in started {
-            queue.asyncAfter(deadline: .now() + AgentRequestTracker.timeout) { [weak self, weak c] in
-                guard let self, let c, !self.stopped else { return }
-                self.logRequests(c, c.requests.expire(now: Self.now()))
-            }
+        if !started.isEmpty { armTimeout(c) }
+    }
+
+    /// One timer per connection, for its earliest request deadline (`nextDeadline`); when it fires
+    /// it logs what timed out and re-arms for the next one. Uptime and dispatch time both stop
+    /// while the Mac sleeps, so a request's timeout counts only time awake.
+    private func armTimeout(_ c: AgentConnection) {
+        guard !c.timerArmed, let due = c.requests.nextDeadline else { return }
+        c.timerArmed = true
+        queue.asyncAfter(deadline: .now() + max(0, due - Self.now())) { [weak self, weak c] in
+            guard let c else { return }
+            c.timerArmed = false
+            guard let self, !self.stopped, self.conns[c.channel] === c else { return }
+            self.logRequests(c, c.requests.expire(now: Self.now()))
+            self.armTimeout(c)
         }
     }
 
     /// One line per finished request: what it was, what came of it and how long it took. Never
     /// key material, data to be signed, signatures or the session-bind payload (AgentRequestTracker
     /// keeps none of them).
-    private func logRequests(_ c: AgentConnection, _ done: [AgentRequestTracker.Completion]) {
-        for x in done { log("session \(sessionId): ssh-agent: channel \(c.channel): \(AgentRequestTracker.line(x))") }
+    /// At most `LineLimiter.perSecond` a second per channel (then one line for the rest); `flush`
+    /// when the channel ends, so nothing left out goes unmentioned.
+    private func logRequests(_ c: AgentConnection, _ done: [AgentRequestTracker.Completion], flush: Bool = false) {
+        var lines = c.limiter.admit(done.map(AgentRequestTracker.line), now: Self.now())
+        if flush { lines += c.limiter.flush() }
+        for l in lines { log("session \(sessionId): ssh-agent: channel \(c.channel): \(l)") }
     }
 
     /// Act on the state machine's events, then write what it queued (control before data).
@@ -262,7 +276,7 @@ final class SessionSecurityKeys {
                 }
                 // The reply reached the Mac either way: requests answered in it end with their reply.
                 logRequests(c, c.requests.viewerBytes(leftover, now: Self.now()))
-                logRequests(c, c.requests.close("by the \(byViewer ? "viewer" : "host"): \(Self.reason(reason))", now: Self.now()))
+                logRequests(c, c.requests.close("by the \(byViewer ? "viewer" : "host"): \(Self.reason(reason))", now: Self.now()), flush: true)
                 c.close()
                 let d = detail.isEmpty ? "" : " (\(detail))"
                 log("session \(sessionId): ssh-agent: channel \(ch) closed by the \(byViewer ? "viewer" : "host"): \(Self.reason(reason))\(d)")
@@ -312,8 +326,11 @@ final class AgentConnection {
 
     let fd: Int32
     let channel: UInt32
-    /// Its requests and their outcomes, for the log.
+    /// Its requests and their outcomes, for the log, and the cap on how many lines they make.
     let requests = AgentRequestTracker()
+    var limiter = LineLimiter()
+    /// The session's timeout timer for `requests` is pending (one at a time).
+    var timerArmed = false
     private let queue: DispatchQueue
     private var reader: DispatchSourceRead?
     private var writer: DispatchSourceWrite?

@@ -528,7 +528,8 @@ once, and `ssh` carries on without the agent. Glide Cloud sessions don't offer i
 Only processes of the same user can connect. Each connection is one channel (at most 8 at once);
 the PC sees it labelled with the client's name and pid (`ssh (pid 4242)`), for its log only. The
 Mac's log (Glide → Open Log) has a line per channel opened and closed, and one per agent request
-when its reply arrives or it fails:
+when the client is handed its reply, when the channel closes first (a reply the PC sent along
+with its close counts as handed over), or when the request times out:
 
 ```
 session 3: ssh-agent: channel 2: EXTENSION session-bind@openssh.com: success (SUCCESS), 12 ms
@@ -536,18 +537,26 @@ session 3: ssh-agent: channel 2: SIGN_REQUEST sk-ecdsa-sha2-nistp256@openssh.com
 ```
 
 Each request line gives the request type (an extension by its name), the outcome and the time it
-took; a `SIGN_REQUEST` also gives the key's type, its SHA256 fingerprint and the signature flags.
-The outcomes:
+took; a `SIGN_REQUEST` also gives the key's type, the SHA256 of the key blob it names and the
+signature flags. That hash is what the PC's dialog shows; for a plain key it is also the
+fingerprint `ssh-keygen -l` prints, but for a certificate (`*-cert-v01@openssh.com`) it is the
+hash of the whole certificate, not of its key. The outcomes:
 
 - **success**, with the reply type.
 - **agent failure**: the PC answered `SSH_AGENT_FAILURE` (or `EXTENSION_FAILURE`). The host can't
-  tell why: a denial in the dialog (or its 60 s timeout), a second request while a dialog is open,
-  and the PC's agent refusing or dropping the request all look the same on the wire.
+  tell why. For a signature: a denial in the dialog (or its 60 s timeout), a second request while
+  a dialog is open, or the PC's agent refusing or dropping the request all look the same on the
+  wire. Any other request was refused by the viewer's allowlist ([§7.3](#73-what-the-pc-allows))
+  or by the PC's agent; the line words it by request type.
 - **channel closed**, with who closed it and the §7.6 reason, before a reply: e.g. `by the viewer:
   rate limited` (the PC's rate limits close the channel with reason 8), `by the client`, `session
   ended`.
 - **timeout**: no reply after 120 s. The channel stays open; a reply that comes later gets its own
   line, marked late.
+
+The elapsed time and the timeout count only the time the Mac was awake. Each channel logs at most
+20 request lines a second; the rest are counted and reported in one line (`N more request lines
+not logged`) when the next second starts or the channel ends.
 
 Never key material, data to be signed, signatures or the session-bind payload: the host reads
 only those fields of a request, and of a reply only its type (`AgentRequestTracker`, tested in

@@ -2,10 +2,12 @@ import CryptoKit
 import Foundation
 
 /// What happened to each request on one agent-socket connection, for the host's log
-/// (SECURITY_KEYS.md §3.3, "Using SSH agent forwarding"): one line per request when its reply
-/// reaches the Mac, its channel closes first, or it has waited `timeout`. Sans-IO: the driver feeds
-/// it the client's bytes (`clientBytes`), the viewer's (`viewerBytes`), the close (`close`) and the
-/// clock (`expire`), and logs the `line` of every `Completion` it gets back.
+/// (SECURITY_KEYS.md §3.3, "Using SSH agent forwarding"): one line per request when its reply is
+/// handed to the client, when its channel closes first (a reply the viewer sent with its close
+/// counts as handed over), or when it has waited `timeout`. Sans-IO: the driver feeds it the
+/// client's bytes (`clientBytes`), the viewer's bytes as the client takes them (`viewerBytes`),
+/// the close (`close`) and the clock (`expire`, due at `nextDeadline`), and logs the `line` of
+/// every `Completion` it gets back, through a `LineLimiter`.
 ///
 /// The agent protocol (draft-miller-ssh-agent) is a uint32 length and a type byte per message; a
 /// connection's replies come in the order of its requests, so they are matched first in, first out.
@@ -16,7 +18,7 @@ import Foundation
 /// payload and every other message body are skipped unread past the fields above. Names come from
 /// the client, so only `[A-Za-z0-9@._+-]` (64 at most) is kept of them.
 ///
-/// Bounded: a request body is buffered only up to `frameMax` (OpenSSH's own limit) and only for
+/// Bounded: a request body is buffered only up to `frameMax` (the viewer's own limit) and only for
 /// `SIGN_REQUEST` and `EXTENSION`; replies only up to their type byte. Past `maxPending` requests
 /// waiting for a reply the tracker gives up on the connection (says so once) and tracks nothing more.
 public final class AgentRequestTracker {
@@ -26,8 +28,9 @@ public final class AgentRequestTracker {
     public static let timeout: TimeInterval = 120
     /// Requests waiting for a reply on one connection before the tracker gives up on it.
     public static let maxPending = 64
-    /// OpenSSH's limit for one agent message (`AGENT_MAX_LEN`, 256 KiB).
-    public static let frameMax = 256 * 1024
+    /// The largest request (its length field) read for the log: the viewer's `AGENT_REQUEST_MAX`
+    /// (windows/src/seckey/agent.rs), past which it refuses the request anyway.
+    public static let frameMax = 64 * 1024
 
     // draft-miller-ssh-agent §5.1 (and the SSH1 numbers OpenSSH still recognises, to name them).
     public static let requestIdentities: UInt8 = 11
@@ -137,12 +140,19 @@ public final class AgentRequestTracker {
     /// Requests waiting for a reply.
     public var waiting: Int { pending.count }
 
+    /// When `expire` next has something to do: the earliest start plus `timeout` among the requests
+    /// not logged as a timeout yet; nil when there is none. The driver keeps one timer per
+    /// connection, armed for this.
+    public var nextDeadline: TimeInterval? {
+        pending.first { !$0.timedOut }.map { $0.request.start + Self.timeout }
+    }
+
     // MARK: Formatting
 
     /// The log line for `c`, without the session and channel prefix, e.g.
     /// `SIGN_REQUEST sk-ecdsa-sha2-nistp256@openssh.com SHA256:… flags 0: success (SIGN_RESPONSE), 4.21 s`.
     public static func line(_ c: Completion) -> String {
-        "\(describe(c.request)): \(describe(c.outcome)), \(elapsed(c.elapsed))\(c.late ? " (late: after its timeout line)" : "")"
+        "\(describe(c.request)): \(describe(c.outcome, of: c.request)), \(elapsed(c.elapsed))\(c.late ? " (late: after its timeout line)" : "")"
     }
 
     public static func describe(_ r: Request) -> String {
@@ -159,11 +169,17 @@ public final class AgentRequestTracker {
         return s
     }
 
-    public static func describe(_ o: Outcome) -> String {
+    /// The outcome of `r`. `SSH_AGENT_FAILURE` says nothing of why: for a signature the PC's dialog
+    /// may have been declined, timed out or busy with another request, or its agent refused; any
+    /// other request was refused by the viewer's allowlist or by the PC's agent.
+    public static func describe(_ o: Outcome, of r: Request) -> String {
         switch o {
         case let .reply(t):
             guard let t else { return "empty reply" }
-            if t == failure { return "agent failure (declined, busy or rate limited on the PC, or its agent refused)" }
+            if t == failure {
+                if r.type == signRequest { return "agent failure (declined, timed out or busy in the PC's dialog, or its agent refused)" }
+                return "agent failure (refused by the PC or its agent)"
+            }
             if t == extensionFailure { return "agent failure (EXTENSION_FAILURE)" }
             return "success (\(replyName(t)))"
         case let .closed(why):
@@ -176,7 +192,8 @@ public final class AgentRequestTracker {
     /// "38 ms" under a second, "4.21 s" above.
     public static func elapsed(_ t: TimeInterval) -> String {
         let t = max(0, t)
-        if t < 1 { return "\(Int((t * 1000).rounded())) ms" }
+        let ms = Int((t * 1000).rounded())
+        if ms < 1000 { return "\(ms) ms" }
         return String(format: "%.2f s", t)
     }
 
@@ -226,7 +243,9 @@ public final class AgentRequestTracker {
         return "flags 0x\(String(f, radix: 16)) (\(n.joined(separator: ", ")))"
     }
 
-    /// `SHA256:` and the unpadded base64 of the blob's SHA-256, as `ssh-keygen -l` prints it.
+    /// `SHA256:` and the unpadded base64 of the key blob's SHA-256: what the PC's dialog shows, and
+    /// what `ssh-keygen -l` prints for a plain key. For a certificate (`*-cert-v01@openssh.com`) the
+    /// blob is the whole certificate, so this is the certificate's hash, not its key's.
     public static func fingerprint(keyBlob: Data) -> String {
         var b = Data(SHA256.hash(data: keyBlob)).base64EncodedString()
         while b.hasSuffix("=") { b.removeLast() }
@@ -287,6 +306,49 @@ public final class AgentRequestTracker {
         }
 
         mutating func skipString() -> Bool { string() != nil }
+    }
+}
+
+/// Caps the request lines of one channel at `perSecond` in any one-second window; what is left
+/// out is counted and said in one line (`suppressedLine`) when the next window opens or the
+/// channel ends (`flush`). A local process sending cheap requests can't flood the log.
+public struct LineLimiter {
+    public static let perSecond = 20
+
+    private var windowStart = -TimeInterval.infinity
+    private var inWindow = 0
+    private var dropped = 0
+
+    public init() {}
+
+    /// The lines to write of `lines` at `now`, after a note for what an earlier window left out.
+    public mutating func admit(_ lines: [String], now: TimeInterval) -> [String] {
+        var out: [String] = []
+        if now - windowStart >= 1 {
+            out += flush()
+            windowStart = now
+            inWindow = 0
+        }
+        for l in lines {
+            if inWindow < Self.perSecond {
+                out.append(l)
+                inWindow += 1
+            } else {
+                dropped += 1
+            }
+        }
+        return out
+    }
+
+    /// The note for lines left out and not reported yet, if any.
+    public mutating func flush() -> [String] {
+        guard dropped > 0 else { return [] }
+        defer { dropped = 0 }
+        return [Self.suppressedLine(dropped)]
+    }
+
+    public static func suppressedLine(_ n: Int) -> String {
+        "\(n) more request line\(n == 1 ? "" : "s") not logged (over \(perSecond) a second)"
     }
 }
 
