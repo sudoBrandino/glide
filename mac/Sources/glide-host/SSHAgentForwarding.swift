@@ -128,7 +128,10 @@ final class SessionSecurityKeys {
     func stop() {
         guard !stopped else { return }
         stopped = true
-        for (_, c) in conns { c.close() }
+        for (_, c) in conns {
+            logRequests(c, c.requests.close("session ended", now: Self.now()))
+            c.close()
+        }
         conns.removeAll()
         SSHAgentForwarding.shared.deactivate(self)
     }
@@ -169,14 +172,15 @@ final class SessionSecurityKeys {
         switch c.read(max: min(room, SecurityKeyMessage.dataMax)) {
         case let .data(d):
             sm.send(c.channel, d)
+            trackRequests(c, d)
         case .wouldBlock:
             return
         case .eof:
             sm.finish(c.channel)
-            drop(c, why: "closed by the client")
+            drop(c, why: "closed by the client", requests: "by the client")
         case let .error(e):
             sm.close(c.channel, reason: SecurityKeyMessage.closeIO, detail: "client read error")
-            drop(c, why: "read error: \(String(cString: strerror(e)))")
+            drop(c, why: "read error: \(String(cString: strerror(e)))", requests: "client read error")
         }
         process()
     }
@@ -195,21 +199,48 @@ final class SessionSecurityKeys {
             switch c.write(d) {
             case let .wrote(n):
                 sm.consume(c.channel, n)
+                logRequests(c, c.requests.viewerBytes(d.prefix(n), now: Self.now()))
                 continue
             case .wouldBlock:
                 c.startWriting()
             case let .error(e):
                 sm.close(c.channel, reason: SecurityKeyMessage.closeIO, detail: "client write error")
-                drop(c, why: "write error: \(String(cString: strerror(e)))")
+                drop(c, why: "write error: \(String(cString: strerror(e)))", requests: "client write error")
             }
             break
         }
     }
 
-    private func drop(_ c: AgentConnection, why: String) {
+    private func drop(_ c: AgentConnection, why: String, requests: String) {
         guard conns.removeValue(forKey: c.channel) != nil else { return }
+        logRequests(c, c.requests.close(requests, now: Self.now()))
         c.close()
         log("session \(sessionId): ssh-agent: channel \(c.channel) \(why)")
+    }
+
+    /// The monotonic clock the request lines measure with.
+    private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// The client's bytes on their way to the viewer: note the requests they complete, each with a
+    /// timeout check (SECURITY_KEYS.md §3.3, a line per request).
+    private func trackRequests(_ c: AgentConnection, _ d: Data) {
+        let (started, gaveUp) = c.requests.clientBytes(d, now: Self.now())
+        if gaveUp {
+            log("session \(sessionId): ssh-agent: channel \(c.channel): over \(AgentRequestTracker.maxPending) requests waiting for a reply; not logging this channel's requests any more")
+        }
+        for _ in started {
+            queue.asyncAfter(deadline: .now() + AgentRequestTracker.timeout) { [weak self, weak c] in
+                guard let self, let c, !self.stopped else { return }
+                self.logRequests(c, c.requests.expire(now: Self.now()))
+            }
+        }
+    }
+
+    /// One line per finished request: what it was, what came of it and how long it took. Never
+    /// key material, data to be signed, signatures or the session-bind payload (AgentRequestTracker
+    /// keeps none of them).
+    private func logRequests(_ c: AgentConnection, _ done: [AgentRequestTracker.Completion]) {
+        for x in done { log("session \(sessionId): ssh-agent: channel \(c.channel): \(AgentRequestTracker.line(x))") }
     }
 
     /// Act on the state machine's events, then write what it queued (control before data).
@@ -229,6 +260,9 @@ final class SessionSecurityKeys {
                 if !leftover.isEmpty, case let .wrote(n) = c.write(leftover), n < leftover.count {
                     log("session \(sessionId): ssh-agent: channel \(ch): \(leftover.count - n) bytes the client didn't take before the close")
                 }
+                // The reply reached the Mac either way: requests answered in it end with their reply.
+                logRequests(c, c.requests.viewerBytes(leftover, now: Self.now()))
+                logRequests(c, c.requests.close("by the \(byViewer ? "viewer" : "host"): \(Self.reason(reason))", now: Self.now()))
                 c.close()
                 let d = detail.isEmpty ? "" : " (\(detail))"
                 log("session \(sessionId): ssh-agent: channel \(ch) closed by the \(byViewer ? "viewer" : "host"): \(Self.reason(reason))\(d)")
@@ -278,6 +312,8 @@ final class AgentConnection {
 
     let fd: Int32
     let channel: UInt32
+    /// Its requests and their outcomes, for the log.
+    let requests = AgentRequestTracker()
     private let queue: DispatchQueue
     private var reader: DispatchSourceRead?
     private var writer: DispatchSourceWrite?
