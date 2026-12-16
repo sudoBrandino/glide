@@ -84,6 +84,7 @@ const IDC_COPY: i32 = 1731;
 const IDC_CONFIG_PATH: i32 = 1741;
 const IDC_OPEN_CONFIG: i32 = 1742;
 const IDC_RESET: i32 = 1744;
+const IDC_USB: i32 = 1746;
 
 /// The Files page controls that only matter while file transfer is on.
 const FILE_DETAILS: [i32; 10] = [IDC_RECEIVE, 1702, IDC_DIR, IDC_BROWSE, IDC_DIR_DEFAULT, 1706, IDC_MAX_SIZE, 1708, IDC_MAX_FILES, 1710];
@@ -325,6 +326,7 @@ unsafe fn load(h: HWND, ctx: &Ctx, d: &Draft) {
     check(h, IDC_MUTED, v.audio_muted);
     check(h, IDC_CLIPBOARD, v.clipboard);
     check(h, IDC_SECRETS, v.clipboard_sync_secrets);
+    check(h, IDC_USB, v.usb_redirection);
     check(h, IDC_FILES, v.file_transfer);
     check(h, IDC_RECEIVE, v.file_receive);
     set_text(h, IDC_DIR, &d.download_dir);
@@ -355,6 +357,7 @@ unsafe fn read(h: HWND, ctx: &Ctx) -> Draft {
     v.audio_muted = checked(h, IDC_MUTED);
     v.clipboard = checked(h, IDC_CLIPBOARD);
     v.clipboard_sync_secrets = checked(h, IDC_SECRETS);
+    v.usb_redirection = checked(h, IDC_USB);
     v.file_transfer = checked(h, IDC_FILES);
     v.file_receive = checked(h, IDC_RECEIVE);
     // Listen-only (no Mac address): the box is always on and disabled; keep the saved value.

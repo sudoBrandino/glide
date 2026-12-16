@@ -39,10 +39,10 @@ const POLICY_RULES: PCWSTR = w!(r"SOFTWARE\Policies\Microsoft\WindowsFirewall\Fi
 
 /// COM on this thread for the guard's lifetime (multithreaded; a thread that already chose an
 /// apartment keeps it, and isn't uninitialized here).
-struct Com(bool);
+pub(crate) struct Com(bool);
 
 impl Com {
-    fn init() -> Com {
+    pub(crate) fn init() -> Com {
         Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
     }
 }
@@ -65,7 +65,7 @@ struct Snapshot {
     blocks_all: bool,
 }
 
-fn expand(s: &str) -> String {
+pub(crate) fn expand(s: &str) -> String {
     if !s.contains('%') {
         return s.to_string();
     }

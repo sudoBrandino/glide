@@ -153,6 +153,10 @@ pub struct Config {
     /// feature. Attaching a device is still a separate choice, per device and session. Absent in
     /// older configs, which aren't rewritten for it.
     pub usb_redirection: bool,
+    /// USB devices Glide shared with usbipd-win (Windows instance ids, `win::usb`): turning
+    /// `usb_redirection` off offers to stop sharing them. Absent while empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub usb_shared: Vec<String>,
     /// Reverse connect was reviewed once (`reverse::review`, Glide 0.8.1): absent in a config from
     /// 0.7 or 0.8.0, which turns it off for computers that had it on by 0.7's default. A config
     /// made by this version needs no review.
@@ -197,6 +201,7 @@ impl Default for Config {
             open_at_signin: None,
             security_keys: false,
             usb_redirection: false,
+            usb_shared: Vec::new(),
             reverse_connect_reviewed: true,
             extra: Map::new(),
         }
@@ -411,6 +416,14 @@ pub fn parse(text: &str) -> Loaded {
         None | Some(Value::Null) => {}
         Some(Value::Bool(b)) => c.usb_redirection = b,
         Some(_) => bad.push("usb_redirection"),
+    }
+    // Optional (absent = none): instance ids only, at most 64.
+    match obj.remove("usb_shared") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) if a.len() <= 64 && a.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 200)) => {
+            c.usb_shared = a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        }
+        Some(_) => bad.push("usb_shared"),
     }
     let reviewed = obj.remove("reverse_connect_reviewed");
     if c.mode.as_deref().is_some_and(|m| mode_from_str(m).is_none()) {
@@ -951,6 +964,12 @@ mod tests {
         assert!(!parse(&Value::Object(obj).to_string()).needs_save, "absent usb_redirection needs no rewrite");
         let bad = parse(r#"{"version":1,"usb_redirection":1}"#);
         assert!(!bad.config.usb_redirection && bad.warning.is_some_and(|w| w.contains("usb_redirection")));
+        assert!(!to_json(&Config::default()).contains("usb_shared"), "absent while empty");
+        let shared = Config { usb_shared: vec![r"USB\VID_1050&PID_0407\5&1A2B".into()], ..Default::default() };
+        let back = parse(&to_json(&shared));
+        assert!(back.config.usb_shared == shared.usb_shared && !back.needs_save);
+        let bad = parse(r#"{"version":1,"usb_shared":[1]}"#);
+        assert!(bad.config.usb_shared.is_empty() && bad.warning.is_some_and(|w| w.contains("usb_shared")));
     }
 
     #[test]

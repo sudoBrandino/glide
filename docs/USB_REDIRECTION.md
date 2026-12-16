@@ -1,6 +1,8 @@
 # USB redirection (design)
 
-**Status: design only; nothing is built.** Written 2026-12-16. The wire format is specified in
+**Status: phase U1 (Windows) built; the Mac half is in progress.** Written 2026-12-16. U1 on
+Windows: the §8 codec and gate (`windows/src/usb/`), usbipd-win, the firewall rule and the picker
+(`windows/src/win/usb.rs`, `win/usb_setup.rs`); not yet tried on real hardware. The wire format is specified in
 [PROTOCOL.md §8](PROTOCOL.md#8-usb-redirection-v19), with reference vectors in
 `docs/usb-vectors.json` (`tools/mock_host.py --usb-vectors`). The phased plan is [§8](#8-phased-plan).
 
@@ -690,9 +692,22 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 | Q1 | Does a non-root process with the entitlement get a working controller? | U2 |
 | Q2 | Does the Windows smart-card stack veto usbipd's import of a YubiKey whose CCID interface it holds (`ST_DEV_BUSY`, `CR_REMOVE_VETOED` in `ConnectedClient`)? | U1, owner's PC |
 | Q3 | Does Glide's block rule stop LAN clients while loopback still works, with usbipd's allow rule present? Does it break `usbipd attach --wsl` under WSL 2's NAT networking, does excluding the WSL subnet fix that, and does mirrored networking go over loopback? | U1, owner's PC and another machine |
-| Q4 | Can the Microsoft Store (MSIX) build run the elevated `--usb-setup` step and winget? | U1 |
+| Q4 | Can the Microsoft Store (MSIX) build run the elevated `--usb-setup` step and winget? | U1: not in the Store build (below) |
 | Q5 | Which first-attach prompts (Keyboard Setup Assistant, "Allow accessory to connect?") does macOS show for a device on a virtual controller? | U2 |
 | Q6 | Can the controller present SuperSpeed ports? | U2 (not needed for v1) |
+
+**Q4, what U1 found (documentation only, not tried).** Microsoft's packaging guidance says apps
+that need elevation for any part of their functionality aren't accepted into the Store, and the
+`allowElevation` capability is restricted (Windows 10 1809+) and approved only on strict criteria.
+Store policy 10.2.4 also generally doesn't allow a dependence on non-Microsoft drivers or NT
+services (usbipd-win is both). Glide's MSIX manifest declares no elevation, and its existing
+firewall repair already refuses in the packaged build. So U1 makes the Store build refuse the
+setup step (`--usb-setup` exits 5 with "use the installer (MSI) version") rather than ask. The
+rest still works there when a device is already shared and the rule is in place, both done outside
+Glide. Still UNCONFIRMED: whether a packaged app may start `ShellExecuteEx` `runas` at all, and
+whether it can run winget through its app execution alias. **Q2** is unchanged: it needs the owner's PC. The viewer shows
+usbipd's `ST_DEV_BUSY` refusal as "in use: another program attached it, or Windows wouldn't
+release it", which is what a veto would look like.
 
 ### Open follow-ups
 
@@ -704,8 +719,10 @@ Not part of this design's checks yet; each becomes work in the phase named.
 - **usbipd's whole-endpoint abort.** usbipd-win can't cancel one transfer: it aborts the whole
   endpoint once it has an unlink for every pending submit on it (`AttachedEndpoint.HandleUnlinkAsync`).
   The Mac must tolerate the other transfers of that endpoint failing and resubmit them (U2).
-- **Unbind when the feature is turned off.** Turning off *Let the Mac use USB devices* should offer
-  to unbind every device Glide bound (one UAC prompt), so nothing stays shared on the port (U1).
+- **Unbind when the feature is turned off.** Done in U1: Glide records the devices it shared
+  (config `usb_shared`), and turning the switch off offers to stop sharing them (one UAC prompt).
+- **usbipd-win's port.** The viewer imports from `127.0.0.1:3240`, usbipd's default. A port changed
+  through usbipd's `usbipd:Port` setting isn't read yet (U1 follow-up).
 - **Fuzz the stream checks** (the gate, the reply check, the descriptor and report parsers) in U1,
   like the other messages.
 - **usbipd-win's handling of submits and unlinks**, to check on the owner's PC (U1): whether it

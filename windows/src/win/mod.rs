@@ -31,6 +31,8 @@ pub mod settings;
 pub mod setup;
 pub mod this_computer;
 pub mod tray;
+pub mod usb;
+pub mod usb_setup;
 pub mod uimsg;
 
 use windows::Win32::Graphics::Gdi::*;

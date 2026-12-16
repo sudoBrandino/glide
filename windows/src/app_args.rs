@@ -10,6 +10,7 @@
 //! | `Glide.exe --host-agent [host options]` | The host core (lets other computers control this one), headless, started by the app while the switch is on. |
 //! | `Glide.exe --viewer [glide-client options]` | The old glide-client command line (what `glide-client.exe` forwards). |
 //! | `Glide.exe --repair-firewall …` | The elevated firewall step (one UAC prompt). |
+//! | `Glide.exe --usb-setup …` | The elevated USB sharing step (one UAC prompt, `usb::setup`). |
 
 /// One saved computer per process: `--session ID`.
 pub const SESSION_FLAG: &str = "--session";
@@ -49,6 +50,8 @@ pub enum Role {
     HostAgent(Vec<String>),
     /// All arguments, the flag included (what `win::firewall::repair_main` takes).
     RepairFirewall(Vec<String>),
+    /// All arguments, the flag included (what `win::usb_setup::setup_main` takes).
+    UsbSetup(Vec<String>),
     Version,
     Help,
 }
@@ -75,6 +78,7 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
     let Some(first) = argv.first().map(String::as_str) else { return Ok(Role::App(AppLaunch::default())) };
     match first {
         REPAIR_FIREWALL_FLAG => return Ok(Role::RepairFirewall(argv.to_vec())),
+        crate::usb::setup::SETUP_FLAG => return Ok(Role::UsbSetup(argv.to_vec())),
         SESSION_FLAG => return Ok(Role::Session(argv.to_vec())),
         VIEWER_FLAG => return Ok(Role::Viewer(argv[1..].to_vec())),
         HOST_AGENT_FLAG => return Ok(Role::HostAgent(argv[1..].to_vec())),
@@ -191,6 +195,7 @@ mod tests {
         assert_eq!(role(&v(&["--viewer", "mac.local"])).unwrap(), Role::Viewer(v(&["mac.local"])));
         assert_eq!(role(&v(&["--host-agent", "--paired"])).unwrap(), Role::HostAgent(v(&["--paired"])));
         assert_eq!(role(&v(&["--repair-firewall", "--port", "7421"])).unwrap(), Role::RepairFirewall(v(&["--repair-firewall", "--port", "7421"])));
+        assert_eq!(role(&v(&["--usb-setup", "--rule", "block"])).unwrap(), Role::UsbSetup(v(&["--usb-setup", "--rule", "block"])));
         assert_eq!(role(&v(&["--version"])).unwrap(), Role::Version);
         assert_eq!(role(&v(&["--help"])).unwrap(), Role::Help);
         assert!(role(&v(&["--nope"])).is_err());

@@ -17,7 +17,7 @@ use super::decoder::Decoder;
 use super::prompt::PairText;
 use super::render::{FrameStatsEvent, Readback, Renderer};
 use super::scanout::ScanoutClock;
-use super::{connbar as cbar, menu, placement, prompt, seckey, tray};
+use super::{connbar as cbar, menu, placement, prompt, seckey, tray, usb};
 use crate::menu_model::{self, Cmd};
 use crate::config::{self, Store};
 use crate::displays::{self, DisplayState};
@@ -503,6 +503,13 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
                 }
             }
             Live::ClipboardSecrets(on) => clipboard::set_sync_secrets(on),
+            Live::UsbOff => {
+                usb::turned_off(hwnd);
+                if connected() {
+                    refresh_bar_label(hwnd);
+                }
+                update_title(hwnd);
+            }
         }
     }
     if !changes.is_empty() {
@@ -2243,6 +2250,11 @@ fn update_title(hwnd: HWND) {
         t.insert_str(0, SECKEY_MARK);
         t.push_str(" — security keys on");
     }
+    let usb_n = if status.is_none() { usb::attached_count() } else { 0 };
+    if usb_n > 0 {
+        t.insert_str(0, USB_MARK);
+        t.push_str(&format!(" — {usb_n} USB device{} attached", if usb_n == 1 { "" } else { "s" }));
+    }
     let changed = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let c = s.last_title != t;
@@ -2556,11 +2568,19 @@ fn refresh_bar_label(hwnd: HWND) {
     let host = ui().shared.host_name.lock().unwrap().clone();
     let st = ui().shared.displays.lock().unwrap().clone();
     let key = if seckey::forwarding() { SECKEY_MARK } else { "" };
-    cbar::set_label(hwnd, &format!("{key}{}", displays::bar_label(&host, st.as_ref())));
+    // USB devices attached to the Mac (USB_REDIRECTION.md §2.2): a plug and how many.
+    let usb = match usb::attached_count() {
+        0 => String::new(),
+        1 => USB_MARK.to_string(),
+        n => format!("{}{n} ", USB_MARK),
+    };
+    cbar::set_label(hwnd, &format!("{usb}{key}{}", displays::bar_label(&host, st.as_ref())));
 }
 
 /// In front of the connection bar's label and the window title while security keys are forwarded.
 const SECKEY_MARK: &str = "\u{1F511} ";
+/// In front of them while this PC's USB devices are attached to the Mac.
+const USB_MARK: &str = "\u{1F50C} ";
 
 /// Ask the host to stream display `id` (0 = its default).
 fn select_display(id: u32, st: &DisplayState) {
@@ -2626,6 +2646,7 @@ fn menu_state() -> menu_model::MenuState {
             natural_scrolling: ui().natural_scrolling.load(Ordering::Relaxed),
             relative_mouse: (connected() && sh.input_caps.load(Ordering::Relaxed) & protocol::INPUT_CAPS_RELATIVE != 0).then_some(s.relative),
             security_keys: seckey::menu_item(),
+            usb: usb::menu(),
         }
     })
 }
@@ -2722,6 +2743,9 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
             }
         }
         Cmd::ToggleRelativeMouse => do_action(hwnd, Action::ToggleRelativeMouse),
+        Cmd::UsbDevice(i) => usb::select(i as usize),
+        Cmd::UsbInstall => usb::install(hwnd),
+        Cmd::UsbRepair => usb::repair(hwnd),
         Cmd::ToggleSecurityKeys => {
             // The indicator follows with the driver's `Notice::Changed`.
             if let Some(t) = seckey::toggle() {
@@ -3436,6 +3460,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        usb::WM_APP_USB => {
+            for n in super::uimsg::take::<Vec<usb::Notice>>(hwnd, usb::WM_APP_USB).unwrap_or_default() {
+                match n {
+                    usb::Notice::Toast(t) => toast(t),
+                    usb::Notice::Changed => {
+                        if connected() {
+                            refresh_bar_label(hwnd);
+                        }
+                        update_title(hwnd);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         files::WM_APP_FILES => {
             let tray = STATE.with(|s| s.borrow().tray.clone());
             for n in files::take_notices() {
@@ -3943,7 +3981,7 @@ fn session_thread(mut connector: Connector, shared: Arc<Shared>, tx: Arc<RenderQ
         record_last_use(&shared.pin_target);
         ever_connected = true;
         *last_refused.borrow_mut() = None;
-        let sk = SkSetup { usable: sk_usable(&connector.hello, None), host_label: sk_host_label(&shared) };
+        let sk = SkSetup { usable: sk_usable(&connector.hello, None), usb: usb_usable(&connector.hello, None), host_label: sk_host_label(&shared) };
         let reason = run_connection(conn, &shared, &tx, hwnd_raw, sk);
         match reason {
             None => return, // quitting
@@ -4003,7 +4041,8 @@ fn run_managed(
             // Clipboard privacy (bit 16) is dropped with clipboard (bit 8) in filter_caps.
             // Security keys stay off in Glide Cloud sessions until the `session.security_key`
             // audit events exist (SECURITY_KEYS.md §7.4): no bit 17, so nothing is forwarded.
-            let codec_caps = permissions.filter_caps(codec_caps) & !protocol::CAP_SECURITY_KEYS;
+            // USB redirection likewise (no bit 18 until the grant and audit events exist).
+            let codec_caps = permissions.filter_caps(codec_caps) & !protocol::CAP_SECURITY_KEYS & !protocol::CAP_USB;
             ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name }
         }
         other => other,
@@ -4027,7 +4066,7 @@ fn run_managed(
     crate::viewer_log!("managed session {session_id} with {host_name}: {}", permissions_line(permissions));
     super::managed::set_active(Some(super::managed::Active { session_id: session_id.clone(), host_name: host_name.clone(), permissions }));
     // The dialog names the computer as Glide Cloud does, not as the host calls itself.
-    let sk = SkSetup { usable: sk_usable(&hello, Some(&permissions)), host_label: host_name.clone() };
+    let sk = SkSetup { usable: sk_usable(&hello, Some(&permissions)), usb: usb_usable(&hello, Some(&permissions)), host_label: host_name.clone() };
     let reason = run_connection(conn, shared, tx, hwnd_raw, sk);
     // `active` stays set until `managed::ended` below takes it: a quit meanwhile still finds the
     // session and reports its end (managed::shutdown).
@@ -4267,10 +4306,12 @@ fn short_error(e: &str) -> String {
     if e.chars().count() > 80 { e.chars().take(80).collect::<String>() + "…" } else { e.to_string() }
 }
 
-/// Security-key forwarding for one connection (`win::seckey`).
+/// Security-key forwarding and USB redirection for one connection (`win::seckey`, `win::usb`).
 struct SkSetup {
     /// Kinds this connection may use (`sk_usable`).
     usable: u32,
+    /// USB redirection may run (`usb_usable`).
+    usb: bool,
     /// The host as this viewer knows it (`sk_host_label`, or Glide Cloud's name).
     host_label: String,
 }
@@ -4284,6 +4325,15 @@ fn sk_usable(hello: &ClientMsg, perms: Option<&crate::cloud::Permissions>) -> u3
             crate::seckey::usable_kinds(ui().store.lock().unwrap().config.security_keys, perms)
         }
         _ => 0,
+    }
+}
+
+/// USB redirection may run in a connection (PROTOCOL.md §8.6): its ClientHello carried bit 18
+/// (config `usb_redirection` on) and it isn't a Glide Cloud session (`perms`).
+fn usb_usable(hello: &ClientMsg, perms: Option<&crate::cloud::Permissions>) -> bool {
+    match hello {
+        ClientMsg::ClientHello { codec_caps, .. } => codec_caps & protocol::CAP_USB != 0 && crate::usb::usable(ui().store.lock().unwrap().config.usb_redirection, perms),
+        _ => false,
     }
 }
 
@@ -4338,12 +4388,15 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
 
     let (ended_tx, ended_rx) = mpsc::channel::<String>();
     // Security keys (§7): off until the host offers them and the user switches them on.
+    // USB devices (§8): nothing attached until the user picks one.
+    let usb_link = usb::connected(conn.sender.clone(), sk.usb, sk.host_label.clone(), conn.host_key.to_vec(), hwnd_raw);
     let sk_link = seckey::connected(conn.sender.clone(), sk.usable, sk.host_label, hwnd_raw);
     {
         let shared = shared.clone();
         let tx = tx.clone();
         let sender = conn.sender.clone();
         let sk_link = sk_link.clone();
+        let usb_link = usb_link.clone();
         conn.spawn_receiver(move |ev| match ev {
             NetEvent::Msg(HostMsg::VideoFrame { frame_id, flags, rects, data, .. }) => {
                 if shared.latency_active() {
@@ -4513,6 +4566,12 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                     l.incoming(m);
                 }
             }
+            // Ignored unless this connection negotiated them (bit 18, §8.6).
+            NetEvent::Msg(HostMsg::Usb(m)) => {
+                if let Some(l) = &usb_link {
+                    l.incoming(m);
+                }
+            }
             NetEvent::Msg(_) => {}
             NetEvent::Closed(reason) => {
                 let _ = ended_tx.send(reason);
@@ -4578,6 +4637,8 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
     files::disconnected();
     seckey::disconnected();
     drop(sk_link);
+    usb::disconnected();
+    drop(usb_link);
     if let Some(a) = &shared.audio {
         a.on_disconnected();
     }
