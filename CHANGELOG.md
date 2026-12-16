@@ -42,9 +42,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Windows, USB devices for the Mac: the viewer now counts a transfer the Mac cancelled until
   usbipd-win actually frees its buffer, so a host can't run usbipd's memory up by cancelling
-  transfers (protocol §8.5 rule 7). The firewall check notices a third-party firewall, a rule for
+  transfers: at most 16 MiB per device even if usbipd loses a race inside it (protocol §8.5
+  rule 7). The firewall check notices a third-party firewall, a rule for
   another usbipd and a rule Windows can't fully read, and Glide warns at start and in Settings
-  when a shared device has no rule, with **Repair** and **Stop sharing**. The setup step checks
+  when a shared device has no rule, with **Repair** and **Stop sharing** (only **Stop sharing**
+  when Windows Firewall is off or another firewall is in charge). A rule that blocks WSL too no
+  longer counts as unprotected: the menu says WSL can't reach usbipd until you Repair. The setup step checks
   usbipd's whole folder, runs it with a clean environment and refuses a device swapped during the
   UAC prompt; each failure has its own message. Reconnecting after a dropped connection reattaches
   devices, but not after you disconnected; the WSL choice is remembered.
