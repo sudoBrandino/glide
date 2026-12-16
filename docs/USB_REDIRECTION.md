@@ -474,7 +474,8 @@ should keep the switch off.
 - **Local policy, stricter only:** `DisableUSBRedirection` (macOS preference domain
   `dev.brandino.glide`; Windows `HKLM`/`HKCU\SOFTWARE\Policies\Glide`) and, on Windows,
   `USBAllowedDevices` (REG_MULTI_SZ of `VVVV:PPPP`, `*` allowed for the product). ADMX/ADML and the
-  MDM profile templates get both.
+  MDM profile templates get both. Windows reads both (`usb::policy`; ADMX in
+  `packaging/windows/admx`); the Mac's preference is a U2 follow-up.
 - **Standard users.** An organization whose users can't pass UAC pre-provisions with usbipd's
   policy rules in its deployment script (`usbipd policy add --effect Allow --operation AutoBind
   --hardware-id 1050:0407`; [§5](#5-binding-bind-not-policy-rules)) and deploys Glide's firewall

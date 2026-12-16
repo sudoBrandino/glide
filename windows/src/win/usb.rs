@@ -238,6 +238,12 @@ static RECONNECT: Mutex<Option<Reconnect>> = Mutex::new(None);
 /// The bound-without-rule warning shows once per launch.
 static WARNED: AtomicBool = AtomicBool::new(false);
 
+/// The managed USB policy (`usb::policy`), read now from HKLM and HKCU.
+pub fn policy() -> crate::usb::policy::Policy {
+    use crate::cloud::managed::registry::RegSource;
+    crate::usb::policy::read(&[&RegSource::machine(), &RegSource::user()])
+}
+
 fn current() -> Option<Arc<Link>> {
     CURRENT.lock().unwrap().clone()
 }
@@ -304,6 +310,7 @@ pub fn menu(record: bool) -> Option<UsbMenu> {
     let mut listed: Vec<PcDevice> = pc.devices.clone().unwrap_or_default();
     listed.sort_by(|a, b| a.class.group.cmp(&b.class.group).then_with(|| a.name.cmp(&b.name)));
     listed.truncate(crate::menu_model::USB_MENU_MAX);
+    let policy = policy();
     let devices = listed
         .iter()
         .map(|d| {
@@ -315,6 +322,8 @@ pub fn menu(record: bool) -> Option<UsbMenu> {
             };
             let disabled = if let Some(n) = d.class.note.as_ref().filter(|_| d.class.group == Group::CantShare) {
                 Some(n.clone())
+            } else if !policy.allows(d.vid, d.pid) {
+                Some("your organization doesn't allow this device".to_string())
             } else if d.elsewhere {
                 Some("in use by another computer or WSL".to_string())
             } else if !devices::host_accepts(offer.categories, d.class.categories) {
@@ -395,6 +404,10 @@ fn attach_flow(l: &Arc<Link>, d: PcDevice, again: bool) -> Result<(), String> {
     let offer = l.devices.lock().unwrap().offer().filter(|o| !o.withdrawn()).ok_or_else(|| fail(&format!("{} isn't accepting USB devices now", l.host())))?;
     if !devices::host_accepts(offer.categories, d.class.categories) {
         return Err(fail(&format!("{} doesn't accept this kind of device", l.host())));
+    }
+    // Checked again here: the reconnect window attaches without the menu.
+    if !policy().allows(d.vid, d.pid) {
+        return Err(fail("your organization doesn't allow this device (USBAllowedDevices)"));
     }
     if !again && !l.consented.lock().unwrap().contains(&d.instance_id) {
         let mut text = devices::consent_text(&name, &l.host());

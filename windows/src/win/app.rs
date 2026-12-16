@@ -4290,7 +4290,9 @@ fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
             let codec_caps = if clipboard::is_active() && *codec_caps & protocol::CAP_CLIPBOARD != 0 { *codec_caps | protocol::CAP_CLIPBOARD_PRIVACY } else { *codec_caps & !protocol::CAP_CLIPBOARD };
             // USB redirection (bit 18) as Settings has it now, not as it was at launch. A Glide
             // Cloud session drops the bit again (`run_managed`).
-            let codec_caps = crate::usb::viewer_caps(codec_caps, ui().store.lock().unwrap().config.usb_redirection, None);
+            // The DisableUSBRedirection policy turns it off whatever Settings say.
+            let usb_on = ui().store.lock().unwrap().config.usb_redirection && !usb::policy().disabled;
+            let codec_caps = crate::usb::viewer_caps(codec_caps, usb_on, None);
             ClientMsg::ClientHello {
                 version: *version,
                 codec_caps: codec_caps | keyboard_caps(HWND(shared.hwnd.load(Ordering::Relaxed) as *mut _)),
@@ -4337,7 +4339,10 @@ fn sk_usable(hello: &ClientMsg, perms: Option<&crate::cloud::Permissions>) -> u3
 /// (config `usb_redirection` on) and it isn't a Glide Cloud session (`perms`).
 fn usb_usable(hello: &ClientMsg, perms: Option<&crate::cloud::Permissions>) -> bool {
     match hello {
-        ClientMsg::ClientHello { codec_caps, .. } => codec_caps & protocol::CAP_USB != 0 && crate::usb::usable(ui().store.lock().unwrap().config.usb_redirection, perms),
+        ClientMsg::ClientHello { codec_caps, .. } => {
+            let usb_on = ui().store.lock().unwrap().config.usb_redirection && !usb::policy().disabled;
+            codec_caps & protocol::CAP_USB != 0 && crate::usb::usable(usb_on, perms)
+        }
         _ => false,
     }
 }

@@ -327,6 +327,8 @@ unsafe fn load(h: HWND, ctx: &Ctx, d: &Draft) {
     check(h, IDC_CLIPBOARD, v.clipboard);
     check(h, IDC_SECRETS, v.clipboard_sync_secrets);
     check(h, IDC_USB, v.usb_redirection);
+    // The DisableUSBRedirection policy: the switch does nothing, so it is greyed out.
+    enable(h, IDC_USB, !super::usb::policy().disabled);
     check(h, IDC_FILES, v.file_transfer);
     check(h, IDC_RECEIVE, v.file_receive);
     set_text(h, IDC_DIR, &d.download_dir);
