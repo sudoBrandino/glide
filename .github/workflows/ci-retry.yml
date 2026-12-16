@@ -1,0 +1,42 @@
+name: CI runner retry
+
+# GitHub's hosted macOS arm64 pool is capacity-constrained. A job no runner picks up within about
+# 15 minutes is cancelled ("The job was not acquired by Runner of type hosted even after multiple
+# attempts") before it runs a single step, and `CI OK` then fails. That is not a test result, so
+# this reruns the run's failed jobs, at most twice per run, and only when every non-passing job
+# is one that never got a runner. A real failure, a step that ran, or a job timeout is left alone.
+# It never checks out or runs code from the triggering run; it reads job metadata and calls the
+# rerun API.
+on:
+  workflow_run:
+    workflows: [CI, CodeQL]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Rerun jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" > jobs.json
+          # Never acquired: cancelled with no runner and no steps. `CI OK` only reports the others.
+          unacquired=$(jq '[.jobs[] | select(.conclusion == "cancelled" and (.runner_name // "") == "" and ((.steps // []) | length) == 0)] | length' jobs.json)
+          other=$(jq '[.jobs[] | select(.name != "CI OK")
+                               | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")
+                               | select(.conclusion != "cancelled" or (.runner_name // "") != "" or ((.steps // []) | length) > 0)] | length' jobs.json)
+          echo "run $RUN_ID attempt $ATTEMPT: $unacquired never acquired a runner, $other failed otherwise"
+          if [ "$unacquired" -gt 0 ] && [ "$other" -eq 0 ]; then
+            gh run rerun "$RUN_ID" --failed --repo "$REPO"
+            echo "Rerun requested."
+          fi
