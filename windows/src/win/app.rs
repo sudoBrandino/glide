@@ -2618,7 +2618,9 @@ fn switch_mode(hwnd: HWND, next: Mode, persist: bool) {
 
 // ------------------------------------------------------------------ context menu
 
-fn menu_state() -> menu_model::MenuState {
+/// The menu's state. `popup`: for the Glide menu about to open, the one build whose USB device
+/// indexes `Cmd::UsbDevice` refers to (other builds don't replace that list).
+fn menu_state(popup: bool) -> menu_model::MenuState {
     let sh = &ui().shared;
     STATE.with(|s| {
         let s = s.borrow();
@@ -2646,7 +2648,7 @@ fn menu_state() -> menu_model::MenuState {
             natural_scrolling: ui().natural_scrolling.load(Ordering::Relaxed),
             relative_mouse: (connected() && sh.input_caps.load(Ordering::Relaxed) & protocol::INPUT_CAPS_RELATIVE != 0).then_some(s.relative),
             security_keys: seckey::menu_item(),
-            usb: usb::menu(),
+            usb: usb::menu(popup),
         }
     })
 }
@@ -2660,7 +2662,7 @@ fn open_menu(hwnd: HWND, anchor: menu::Anchor) {
         send(ClientMsg::ReleaseAll);
     }
     cbar::hold(hwnd);
-    let items = menu_model::build(&menu_state());
+    let items = menu_model::build(&menu_state(true));
     MENU_OPEN.store(true, Ordering::Relaxed);
     let choice = menu::track(hwnd, &items, anchor);
     MENU_OPEN.store(false, Ordering::Relaxed);
@@ -3412,7 +3414,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_INITMENU => {
             // The system menu is about to open: refresh the Glide items' check marks.
-            menu::refresh_system_menu(hwnd, &menu_model::system_items(&menu_state()));
+            menu::refresh_system_menu(hwnd, &menu_model::system_items(&menu_state(false)));
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == cbar::BAR_TIMER => {
@@ -3489,7 +3491,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == EXIT_TIMER => {
             if crate::util::test_hook("GLIDE_DUMP_MENU").as_deref() == Some("1") {
                 // Test hook: the menu as text (session 0 can't show real menus).
-                let st = menu_state();
+                let st = menu_state(false);
                 crate::viewer_log!("context menu:\n{}", menu_model::to_text(&menu_model::build(&st)));
                 crate::viewer_log!("system menu additions:\n{}", menu_model::to_text(&menu_model::system_items(&st)));
             }
@@ -3981,7 +3983,7 @@ fn session_thread(mut connector: Connector, shared: Arc<Shared>, tx: Arc<RenderQ
         record_last_use(&shared.pin_target);
         ever_connected = true;
         *last_refused.borrow_mut() = None;
-        let sk = SkSetup { usable: sk_usable(&connector.hello, None), usb: usb_usable(&connector.hello, None), host_label: sk_host_label(&shared) };
+        let sk = SkSetup { usable: sk_usable(&connector.hello, None), usb: usb_usable(&hello, None), host_label: sk_host_label(&shared) };
         let reason = run_connection(conn, &shared, &tx, hwnd_raw, sk);
         match reason {
             None => return, // quitting
@@ -4286,6 +4288,9 @@ fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
             *shared.sent_view.lock().unwrap() = (w, h);
             // Clipboard sync is advertised only while the user switch is on (menu → Clipboard sync).
             let codec_caps = if clipboard::is_active() && *codec_caps & protocol::CAP_CLIPBOARD != 0 { *codec_caps | protocol::CAP_CLIPBOARD_PRIVACY } else { *codec_caps & !protocol::CAP_CLIPBOARD };
+            // USB redirection (bit 18) as Settings has it now, not as it was at launch. A Glide
+            // Cloud session drops the bit again (`run_managed`).
+            let codec_caps = crate::usb::viewer_caps(codec_caps, ui().store.lock().unwrap().config.usb_redirection, None);
             ClientMsg::ClientHello {
                 version: *version,
                 codec_caps: codec_caps | keyboard_caps(HWND(shared.hwnd.load(Ordering::Relaxed) as *mut _)),
@@ -4876,7 +4881,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         }
     }
     menu::init_dark_mode();
-    menu::refresh_system_menu(hwnd, &menu_model::system_items(&menu_state()));
+    menu::refresh_system_menu(hwnd, &menu_model::system_items(&menu_state(false)));
     {
         let tx = render_tx.clone();
         cbar::init(hwnd, opts_bar_pinned, "Glide — not connected", Box::new(move |t| {

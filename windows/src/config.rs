@@ -287,6 +287,10 @@ pub fn rfc3339_utc(t: std::time::SystemTime) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+/// Devices `usb_shared` records at most (a PC has far fewer; past it, Glide logs and stops
+/// recording rather than forget one that is still shared).
+pub const USB_SHARED_MAX: usize = 256;
+
 /// Result of loading a config file.
 #[derive(Debug, Default)]
 pub struct Loaded {
@@ -417,10 +421,10 @@ pub fn parse(text: &str) -> Loaded {
         Some(Value::Bool(b)) => c.usb_redirection = b,
         Some(_) => bad.push("usb_redirection"),
     }
-    // Optional (absent = none): instance ids only, at most 64.
+    // Optional (absent = none): instance ids only, at most `USB_SHARED_MAX`.
     match obj.remove("usb_shared") {
         None | Some(Value::Null) => {}
-        Some(Value::Array(a)) if a.len() <= 64 && a.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 200)) => {
+        Some(Value::Array(a)) if a.len() <= USB_SHARED_MAX && a.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 200)) => {
             c.usb_shared = a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
         }
         Some(_) => bad.push("usb_shared"),

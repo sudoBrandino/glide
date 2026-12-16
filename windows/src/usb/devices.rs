@@ -118,6 +118,16 @@ pub struct Classified {
 /// Group a device by the default policy (USB_REDIRECTION.md §4.3). `device_class` is the device
 /// descriptor's class (0 when the interfaces say); `ifaces` every interface Windows lists.
 pub fn classify(vid: u16, pid: u16, device_class: u8, ifaces: &[Iface]) -> Classified {
+    // Nothing known about its interfaces (Windows lists none, e.g. while usbipd holds it): it
+    // could be a keyboard or a disk, so it gets the stronger warning and is never attached again
+    // automatically.
+    if ifaces.is_empty() && (device_class == 0 || device_class == 0xEF || device_class == 0xFF) {
+        return Classified {
+            group: Group::NotByDefault,
+            categories: USB_CAT_OTHER,
+            note: Some("Glide can't tell what kind of device this is. It could be a keyboard or a storage device: while the Mac uses it, this PC can't.".into()),
+        };
+    }
     let all: Vec<Iface> = if ifaces.is_empty() { vec![Iface { class: device_class, subclass: 0, protocol: 0 }] } else { ifaces.to_vec() };
     let categories = all.iter().fold(0, |m, i| m | category(i));
     let has = |c: u8| all.iter().any(|i| i.class == c);
@@ -150,6 +160,26 @@ pub fn classify(vid: u16, pid: u16, device_class: u8, ifaces: &[Iface]) -> Class
         return Classified { group: Group::NotByDefault, categories, note: Some("This is a storage device: while the Mac uses it, this PC can't, and the Mac's file system code reads everything on it.".into()) };
     }
     Classified { group: Group::Other, categories, note: Some("While the Mac uses this device, this PC can't.".into()) }
+}
+
+/// A configuration descriptor (as read from the device, possibly cut short) has a HID boot
+/// interface (subclass 1: keyboard, mouse) or a mass-storage one. Malformed input stops the scan.
+pub fn config_has_boot_or_storage(d: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 1 < d.len() {
+        let len = d[i] as usize;
+        if len < 2 {
+            return false;
+        }
+        if d[i + 1] == 4 && len >= 9 && i + 7 < d.len() {
+            let (class, subclass) = (d[i + 5], d[i + 6]);
+            if (class == CLASS_HID && subclass == 1) || class == CLASS_STORAGE {
+                return true;
+            }
+        }
+        i += len;
+    }
+    false
 }
 
 /// Would a host offering `categories` (`UsbCaps.categories`) accept a device with these?
@@ -185,6 +215,20 @@ mod tests {
         assert_eq!(node_classes(&v(&[r"USB\Class_03&SubClass_01&Prot_01", r"USB\Class_03&SubClass_01", r"USB\Class_03"])), (None, Some(hid)));
         assert_eq!(node_classes(&v(&[r"USB\DevClass_09&SubClass_00&Prot_02", r"USB\Class_09&SubClass_00&Prot_02"])).0, Some(9));
         assert_eq!(node_classes(&[]), (None, None));
+    }
+
+    #[test]
+    fn config_descriptor_scan() {
+        let config = [9u8, 2, 0, 0, 2, 1, 0, 0x80, 50];
+        let iface = |class: u8, sub: u8, proto: u8| [9u8, 4, 0, 0, 1, class, sub, proto, 0];
+        let with = |ifs: &[[u8; 9]]| config.iter().chain(ifs.iter().flatten()).copied().collect::<Vec<u8>>();
+        // YubiKey: OTP keyboard (boot) + FIDO + CCID.
+        assert!(config_has_boot_or_storage(&with(&[iface(3, 1, 1), iface(3, 0, 0), iface(0x0B, 0, 0)])));
+        assert!(!config_has_boot_or_storage(&with(&[iface(3, 0, 0), iface(0x0B, 0, 0)])), "FIDO + CCID only");
+        assert!(config_has_boot_or_storage(&with(&[iface(8, 6, 0x50)])));
+        assert!(!config_has_boot_or_storage(&config), "the 9-byte header read");
+        assert!(!config_has_boot_or_storage(&[0, 4, 0, 0, 1, 8]), "malformed");
+        assert!(!config_has_boot_or_storage(&with(&[iface(8, 6, 0x50)])[..15]), "cut short");
     }
 
     #[test]
@@ -229,6 +273,11 @@ mod tests {
         let other = classify(0x0403, 0x6001, 0, &[i(0xFF, 0xFF, 0xFF)]);
         assert_eq!((other.group, other.categories), (Group::Other, USB_CAT_OTHER));
         assert_eq!(classify(0x1234, 1, 0x0B, &[]).group, Group::SmartCard);
+        // Interfaces unknown: never Other (nor attached again automatically).
+        for class in [0, 0xEF, 0xFF] {
+            let c = classify(0x1050, 0x0407, class, &[]);
+            assert!(c.group == Group::NotByDefault && c.note.is_some(), "{class:#x}");
+        }
         assert!(Group::SecurityKey < Group::SmartCard && Group::Other < Group::CantShare);
         assert!(!host_accepts(USB_CATS_DEFINED, 0), "no interfaces known: not accepted");
         assert!(consent_text("YubiKey", "Studio").starts_with("Studio gets full control of YubiKey"));

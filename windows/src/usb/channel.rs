@@ -91,6 +91,9 @@ pub struct DeviceView {
     pub product: u16,
     /// The host has answered (else "Connecting…").
     pub answered: bool,
+    /// Its configuration descriptor, as the gate saw usbipd return it, has a HID boot interface
+    /// (keyboard, mouse) or a mass-storage one: never attached again automatically.
+    pub boot_or_storage: bool,
 }
 
 /// The USB devices of one viewer session (see the module comment).
@@ -126,7 +129,7 @@ impl ViewerDevices {
     }
 
     pub fn devices(&self) -> Vec<DeviceView> {
-        self.open.iter().map(|(&device, d)| DeviceView { device, name: d.info.name.clone(), vendor: d.info.vendor, product: d.info.product, answered: d.answered }).collect()
+        self.open.iter().map(|(&device, d)| DeviceView { device, name: d.info.name.clone(), vendor: d.info.vendor, product: d.info.product, answered: d.answered, boot_or_storage: d.gate.saw_boot_or_storage() }).collect()
     }
 
     pub fn is_attached(&self, device: u32) -> bool {
@@ -644,6 +647,32 @@ mod tests {
         v.take_commands(id);
         v.from_usbipd(id, &build::ret_submit(1, 0, 0, &[]), t0);
         assert_eq!(v.next_deadline(), None);
+    }
+
+    #[test]
+    fn the_gate_notices_a_keyboard_in_the_configuration() {
+        let now = Instant::now();
+        let (mut v, id) = attached(now);
+        let config_read = |seq| build::submit(seq, DEVID, 1, 0, 255, [0x80, 6, 0, 2, 0, 0, 255, 0], &[], 0);
+        let mut config = vec![9u8, 2, 34, 0, 1, 1, 0, 0x80, 50];
+        config.extend([9, 4, 0, 0, 1, 3, 1, 1, 0]); // HID boot keyboard
+        // The 9-byte header read first, then the full one, the reply fed a byte at a time.
+        v.receive(UsbMsg::Data { device: id, data: config_read(1) }, now);
+        v.take_commands(id);
+        v.from_usbipd(id, &build::ret_submit(1, 0, 9, &config[..9]), now);
+        assert!(!v.devices()[0].boot_or_storage);
+        v.receive(UsbMsg::Data { device: id, data: config_read(2) }, now);
+        v.take_commands(id);
+        for b in build::ret_submit(2, 0, config.len() as u32, &config) {
+            v.from_usbipd(id, &[b], now);
+        }
+        assert!(v.devices()[0].boot_or_storage);
+        // Another read (not a configuration) with the same bytes: not looked at.
+        let (mut v, id) = attached(now);
+        v.receive(UsbMsg::Data { device: id, data: build::submit(1, DEVID, 1, 0, 255, [0x80, 6, 0, 1, 0, 0, 255, 0], &[], 0) }, now);
+        v.take_commands(id);
+        v.from_usbipd(id, &build::ret_submit(1, 0, config.len() as u32, &config), now);
+        assert!(!v.devices()[0].boot_or_storage);
     }
 
     #[test]

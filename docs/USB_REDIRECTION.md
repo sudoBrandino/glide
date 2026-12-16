@@ -363,11 +363,22 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
    (unelevated) and, if any device is bound and the rule isn't in effect (missing, disabled, the
    firewall off for the current profile, or a third-party firewall Glide can't check), shows a
    warning there and a notification once per launch, with **Repair** and **Stop sharing**.
-4. **Loopback only.** The viewer connects only to `127.0.0.1:3240` (or the configured port), never
-   to another machine.
+4. **Loopback only, and only to usbipd.** The viewer connects only to `127.0.0.1`, never to
+   another machine, on the port the usbipd service's own process listens on (its process id from
+   the Service Control Manager, its listeners from `GetExtendedTcpTable`; 3240 unless
+   `usbipd:Port` changed it). It refuses when another process listens on that port too, and after
+   connecting it checks that the far end of its connection belongs to usbipd's process before it
+   sends `OP_REQ_IMPORT`.
 5. **Elevated code stays small.** The elevated step (`Glide.exe --usb-setup`, like
-   `--repair-firewall`) runs `usbipd.exe` by the absolute path from the service's registration, not
-   through `PATH`, with a fixed argument list, and changes nothing else.
+   `--repair-firewall`) runs `usbipd.exe` by an absolute path only an administrator can change
+   (the installer's `APPLICATIONFOLDER` in HKLM, else the Program Files known folder; never an
+   environment variable or `PATH`), with a fixed argument list, and changes nothing else. It
+   refuses to run it when the file or the folders above it are owned by, or writable by, anyone
+   but SYSTEM, Administrators and TrustedInstaller. It writes no log file (stderr only): as
+   administrator, a file in the user's profile could be redirected by a link.
+6. **Group Policy.** When Group Policy keeps local firewall rules from applying
+   (`LocalPolicyModifyState`), Glide's rule doesn't count: the check fails. IPv6 must be blocked
+   as completely as IPv4.
 
 **What remains:**
 
@@ -721,8 +732,12 @@ Not part of this design's checks yet; each becomes work in the phase named.
   The Mac must tolerate the other transfers of that endpoint failing and resubmit them (U2).
 - **Unbind when the feature is turned off.** Done in U1: Glide records the devices it shared
   (config `usb_shared`), and turning the switch off offers to stop sharing them (one UAC prompt).
-- **usbipd-win's port.** The viewer imports from `127.0.0.1:3240`, usbipd's default. A port changed
-  through usbipd's `usbipd:Port` setting isn't read yet (U1 follow-up).
+- **usbipd-win's port.** Done in U1: the viewer finds the port usbipd's process listens on
+  (see §4.2, 4) instead of assuming 3240.
+- **Tie the WSL exemption to the vEthernet interface.** The rule's WSL exemption allows WSL's
+  subnet as a remote address range on any interface; a LAN that happens to use the same range
+  would be allowed too. Restricting the exemption to the `vEthernet (WSL…)` interface (an
+  interface-scoped rule) would close that (U1 follow-up).
 - **Fuzz the stream checks** (the gate, the reply check, the descriptor and report parsers) in U1,
   like the other messages.
 - **usbipd-win's handling of submits and unlinks**, to check on the owner's PC (U1): whether it

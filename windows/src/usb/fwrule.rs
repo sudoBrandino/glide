@@ -9,7 +9,7 @@
 //! that blocks every remote address except that subnet ("Keep WSL working"); the subnet can change
 //! at each boot, and the check says when it moved.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// The rule's name (Glide never edits or deletes usbipd's own `usbipd` rule).
 pub const RULE_NAME: &str = "Glide: keep usbipd local";
@@ -112,6 +112,51 @@ fn v4_ranges(remote: &str) -> Option<Vec<(u32, u32)>> {
     Some(out)
 }
 
+/// Whether a `RemoteAddresses` value covers every IPv6 address (`*`, `::/0`, the full range, or
+/// ranges that add up to it). A rule that blocks only IPv4 would leave usbipd's listener reachable
+/// over IPv6 (link-local included) if it listens on both.
+fn v6_full(remote: &str) -> bool {
+    let mut ranges: Vec<(u128, u128)> = Vec::new();
+    for part in remote.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if part == "*" || part.eq_ignore_ascii_case("any") {
+            return true;
+        }
+        if !part.contains(':') {
+            continue; // IPv4, or a keyword (v4_ranges refuses those)
+        }
+        let v6 = |a: &str| a.trim().parse::<Ipv6Addr>().ok().map(u128::from);
+        let r = if let Some((a, b)) = part.split_once('-') {
+            (v6(a), v6(b))
+        } else if let Some((a, p)) = part.split_once('/') {
+            match (v6(a), p.trim().parse::<u32>().ok().filter(|p| *p <= 128)) {
+                (Some(a), Some(p)) => {
+                    let m = if p == 0 { 0 } else { u128::MAX << (128 - p) };
+                    (Some(a & m), Some((a & m) | !m))
+                }
+                _ => (None, None),
+            }
+        } else {
+            (v6(part), v6(part))
+        };
+        match r {
+            (Some(a), Some(b)) if a <= b => ranges.push((a, b)),
+            _ => return false,
+        }
+    }
+    ranges.sort();
+    let mut next: u128 = 0;
+    for (a, b) in ranges {
+        if a > next {
+            return false;
+        }
+        if b == u128::MAX {
+            return true;
+        }
+        next = next.max(b + 1);
+    }
+    false
+}
+
 /// What a rule's `RemoteAddresses` leaves out of IPv4: None when it covers every address, else
 /// the one gap (first, last). `Err` for anything else (several gaps, an unreadable form).
 fn v4_gap(remote: &str) -> Result<Option<(u32, u32)>, ()> {
@@ -185,6 +230,20 @@ fn every(s: &str) -> bool {
     matches!(s.trim(), "" | "*")
 }
 
+/// Windows Firewall's state for the current network's profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Firewall {
+    /// On for every current profile.
+    pub on: bool,
+    /// Group Policy overrides local rules (`NET_FW_MODIFY_STATE_GP_OVERRIDE`): Glide's rule,
+    /// though present, isn't applied.
+    pub gp_override: bool,
+}
+
+impl Firewall {
+    pub const ON: Firewall = Firewall { on: true, gp_override: false };
+}
+
 /// Whether Glide's rule keeps usbipd local now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleStatus {
@@ -219,10 +278,13 @@ impl RuleStatus {
 }
 
 /// Are `rules` (every rule named `RULE_NAME`) in effect for usbipd at `usbipd_exe`?
-/// `firewall_on`: Windows Firewall is on for every current profile. `wsl`: WSL's current subnet,
+/// `firewall`: Windows Firewall's state. `wsl`: WSL's current subnet,
 /// if WSL runs. More than one rule by that name is wrong (Repair replaces them with one): a copy
 /// someone else made could look right while the one that counts doesn't.
-pub fn check(rules: &[RuleView], usbipd_exe: &str, firewall_on: bool, wsl: Option<(Ipv4Addr, u8)>) -> RuleStatus {
+pub fn check(rules: &[RuleView], usbipd_exe: &str, firewall: Firewall, wsl: Option<(Ipv4Addr, u8)>) -> RuleStatus {
+    if firewall.gp_override {
+        return RuleStatus::Wrong("Group Policy doesn't apply local firewall rules".into());
+    }
     let r = match rules {
         [] => return RuleStatus::Missing,
         [r] => r,
@@ -262,7 +324,10 @@ pub fn check(rules: &[RuleView], usbipd_exe: &str, firewall_on: bool, wsl: Optio
         }
         Err(()) => return RuleStatus::Wrong("it doesn't block every remote address".into()),
     }
-    if !firewall_on {
+    if !v6_full(&r.remote_addresses) {
+        return RuleStatus::Wrong("it doesn't block every IPv6 address".into());
+    }
+    if !firewall.on {
         return RuleStatus::FirewallOff;
     }
     RuleStatus::Effective
@@ -305,30 +370,30 @@ mod tests {
 
     #[test]
     fn rule_checks() {
-        assert_eq!(check(&[], EXE, true, None), RuleStatus::Missing);
-        assert_eq!(check(&one(rule("*")), EXE, true, None), RuleStatus::Effective);
-        assert_eq!(check(&one(rule("*")), &EXE.to_uppercase(), true, None), RuleStatus::Effective);
-        assert_eq!(check(&one(rule("*")), EXE, false, None), RuleStatus::FirewallOff);
-        assert!(matches!(check(&one(RuleView { enabled: false, ..rule("*") }), EXE, true, None), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(RuleView { allow: true, ..rule("*") }), EXE, true, None), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(RuleView { profiles: 3, ..rule("*") }), EXE, true, None), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(rule("*")), r"C:\other.exe", true, None), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(rule("LocalSubnet")), EXE, true, None), RuleStatus::Wrong(_)));
+        assert_eq!(check(&[], EXE, Firewall::ON, None), RuleStatus::Missing);
+        assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, None), RuleStatus::Effective);
+        assert_eq!(check(&one(rule("*")), &EXE.to_uppercase(), Firewall::ON, None), RuleStatus::Effective);
+        assert_eq!(check(&one(rule("*")), EXE, Firewall { on: false, gp_override: false }, None), RuleStatus::FirewallOff);
+        assert!(matches!(check(&one(RuleView { enabled: false, ..rule("*") }), EXE, Firewall::ON, None), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(RuleView { allow: true, ..rule("*") }), EXE, Firewall::ON, None), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(RuleView { profiles: 3, ..rule("*") }), EXE, Firewall::ON, None), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(rule("*")), r"C:\other.exe", Firewall::ON, None), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(rule("LocalSubnet")), EXE, Firewall::ON, None), RuleStatus::Wrong(_)));
         // Keep WSL working: in effect while the gap is WSL's current subnet; Windows may write
         // the ranges in another order or as a prefix.
         let wsl = (Ipv4Addr::new(172, 27, 80, 1), 20);
         let keep = remote_addresses(Remote::AllExcept(Ipv4Addr::new(172, 27, 80, 0), 20));
-        assert_eq!(check(&one(rule(&keep)), EXE, true, Some(wsl)), RuleStatus::Effective);
+        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, Some(wsl)), RuleStatus::Effective);
         let reordered = format!("{V6_ALL}, 172.27.96.0-255.255.255.255, 0.0.0.0/255.0.0.0, 1.0.0.0-172.27.79.255");
-        assert_eq!(check(&one(rule(&reordered)), EXE, true, Some(wsl)), RuleStatus::Effective);
-        assert_eq!(check(&one(rule(&keep)), EXE, true, Some((Ipv4Addr::new(172, 30, 0, 1), 20))), RuleStatus::WslMoved);
-        assert_eq!(check(&one(rule(&keep)), EXE, true, None), RuleStatus::WslMoved, "WSL not running: Repair when it is");
+        assert_eq!(check(&one(rule(&reordered)), EXE, Firewall::ON, Some(wsl)), RuleStatus::Effective);
+        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, Some((Ipv4Addr::new(172, 30, 0, 1), 20))), RuleStatus::WslMoved);
+        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, None), RuleStatus::WslMoved, "WSL not running: Repair when it is");
         // A gap that isn't one subnet, or two gaps: wrong.
-        assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.1-255.255.255.255")), EXE, true, None), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.0-11.255.255.255,13.0.0.0-255.255.255.255")), EXE, true, None), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(rule("10.0.0.1")), EXE, true, None), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.1-255.255.255.255")), EXE, Firewall::ON, None), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.0-11.255.255.255,13.0.0.0-255.255.255.255")), EXE, Firewall::ON, None), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(rule("10.0.0.1")), EXE, Firewall::ON, None), RuleStatus::Wrong(_)));
         // Anything that narrows the block: wrong.
-        assert_eq!(check(&one(RuleView { local_ports: String::new(), local_addresses: String::new(), ..rule("*") }), EXE, true, None), RuleStatus::Effective);
+        assert_eq!(check(&one(RuleView { local_ports: String::new(), local_addresses: String::new(), ..rule("*") }), EXE, Firewall::ON, None), RuleStatus::Effective);
         for narrowed in [
             RuleView { protocol: 6, ..rule("*") },
             RuleView { protocol: 6, local_ports: "3240".into(), ..rule("*") },
@@ -337,9 +402,25 @@ mod tests {
             RuleView { interfaces: true, ..rule("*") },
             RuleView { service: "other".into(), ..rule("*") },
         ] {
-            assert!(matches!(check(&one(narrowed.clone()), EXE, true, None), RuleStatus::Wrong(_)), "{narrowed:?}");
+            assert!(matches!(check(&one(narrowed.clone()), EXE, Firewall::ON, None), RuleStatus::Wrong(_)), "{narrowed:?}");
         }
-        assert!(matches!(check(&[rule("*"), rule("*")], EXE, true, None), RuleStatus::Wrong(_)), "two rules by the name");
+        assert!(matches!(check(&[rule("*"), rule("*")], EXE, Firewall::ON, None), RuleStatus::Wrong(_)), "two rules by the name");
+        // Group Policy overriding local rules: wrong, even with the rule in place.
+        assert!(matches!(check(&one(rule("*")), EXE, Firewall { on: true, gp_override: true }, None), RuleStatus::Wrong(w) if w.contains("Group Policy")));
+    }
+
+    #[test]
+    fn ipv6_must_be_blocked_too() {
+        let v4_all = "0.0.0.0-255.255.255.255";
+        let v6 = |r: &str| check(&one(rule(r)), EXE, Firewall::ON, None);
+        assert!(matches!(v6(v4_all), RuleStatus::Wrong(w) if w.contains("IPv6")), "IPv4 only");
+        assert!(matches!(v6("0.0.0.0/0"), RuleStatus::Wrong(_)));
+        for full in [format!("{v4_all},{V6_ALL}"), format!("{v4_all},::/0"), format!("{v4_all}, ::/1, 8000::/1"), format!("{v4_all},::-7fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,8000::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")] {
+            assert_eq!(v6(&full), RuleStatus::Effective, "{full}");
+        }
+        for partial in [format!("{v4_all},fe80::/10"), format!("{v4_all},::/1"), format!("{v4_all},::-fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff,fec0::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), format!("{v4_all},::/129"), format!("{v4_all},zz::/0")] {
+            assert!(matches!(v6(&partial), RuleStatus::Wrong(_)), "{partial}");
+        }
     }
 
     #[test]

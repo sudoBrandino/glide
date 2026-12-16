@@ -127,6 +127,34 @@ impl State {
     }
 }
 
+/// One IPv4 TCP table row (`GetExtendedTcpTable`, owner PIDs), ports in host order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpRow {
+    pub local: (std::net::Ipv4Addr, u16),
+    pub remote: (std::net::Ipv4Addr, u16),
+    pub pid: u32,
+    pub listening: bool,
+}
+
+/// Where the viewer can reach usbipd over loopback: the port the usbipd service's process (`pid`)
+/// listens on for 127.0.0.1 (itself or every address), preferring `USBIPD_PORT`. None if it
+/// listens on none, or if another process also listens on that port for loopback (it could
+/// answer instead).
+pub fn usbipd_port(rows: &[TcpRow], pid: u32) -> Option<u16> {
+    let loopback = |a: std::net::Ipv4Addr| a.is_loopback() || a.is_unspecified();
+    let mut ports: Vec<u16> = rows.iter().filter(|r| r.listening && r.pid == pid && loopback(r.local.0)).map(|r| r.local.1).collect();
+    ports.sort_by_key(|&p| (p != USBIPD_PORT, p));
+    let port = *ports.first()?;
+    let shared = rows.iter().any(|r| r.listening && r.pid != pid && r.local.1 == port && loopback(r.local.0));
+    (!shared).then_some(port)
+}
+
+/// The process at the far end of the viewer's loopback connection from `ours` (its local port)
+/// to `port`: the owner of the row 127.0.0.1:port → 127.0.0.1:ours.
+pub fn server_pid(rows: &[TcpRow], port: u16, ours: u16) -> Option<u32> {
+    rows.iter().find(|r| !r.listening && r.local == (std::net::Ipv4Addr::LOCALHOST, port) && r.remote == (std::net::Ipv4Addr::LOCALHOST, ours)).map(|r| r.pid)
+}
+
 // The USB/IP operation phase (usbip_protocol.rst): big-endian, version 1.1.1.
 pub const USBIP_VERSION: u16 = 0x0111;
 pub const OP_REQ_IMPORT: u16 = 0x8003;
@@ -316,6 +344,27 @@ mod tests {
         let mut big = rep;
         big[OP_HEADER + 288] = 1; // busnum ≥ 2^24
         assert!(parse_import_reply(&big, "1-3").is_err());
+    }
+
+    #[test]
+    fn listener_checks() {
+        use std::net::Ipv4Addr;
+        let lo = Ipv4Addr::LOCALHOST;
+        let any = Ipv4Addr::UNSPECIFIED;
+        let listen = |a, port, pid| TcpRow { local: (a, port), remote: (any, 0), pid, listening: true };
+        let usbipd = 4242;
+        assert_eq!(usbipd_port(&[listen(any, 3240, usbipd)], usbipd), Some(3240));
+        assert_eq!(usbipd_port(&[listen(any, 4000, usbipd)], usbipd), Some(4000), "usbipd:Port");
+        assert_eq!(usbipd_port(&[listen(any, 4000, usbipd), listen(any, 3240, usbipd)], usbipd), Some(3240));
+        assert_eq!(usbipd_port(&[listen(Ipv4Addr::new(192, 168, 1, 2), 3240, usbipd)], usbipd), None, "not on loopback");
+        assert_eq!(usbipd_port(&[listen(any, 3240, 99)], usbipd), None, "someone else's listener");
+        assert_eq!(usbipd_port(&[listen(any, 3240, usbipd), listen(lo, 3240, 99)], usbipd), None, "a more specific listener could answer");
+        assert_eq!(usbipd_port(&[], usbipd), None);
+        let conn = |l: (Ipv4Addr, u16), r: (Ipv4Addr, u16), pid| TcpRow { local: l, remote: r, pid, listening: false };
+        let rows = [listen(any, 3240, usbipd), conn((lo, 50000), (lo, 3240), 7), conn((lo, 3240), (lo, 50000), usbipd), conn((lo, 3240), (lo, 50001), 99)];
+        assert_eq!(server_pid(&rows, 3240, 50000), Some(usbipd));
+        assert_eq!(server_pid(&rows, 3240, 50001), Some(99));
+        assert_eq!(server_pid(&rows, 3240, 50002), None);
     }
 
     #[test]
