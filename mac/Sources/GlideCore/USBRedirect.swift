@@ -789,11 +789,14 @@ public final class HostUSBDevices {
         case refused(String)
     }
 
-    private enum Owner: Equatable { case probe, transfer(UInt64) }
+    /// `tombstone`: an aborted transfer, already completed on this side; its reply (RET_SUBMIT
+    /// or the RET_UNLINK that ends it) is still awaited, and its data discarded.
+    private enum Owner: Equatable { case probe, transfer(UInt64), tombstone }
 
     private struct Request {
         var owner: Owner
         var setup: [UInt8]?
+        var endpoint: UInt8
     }
 
     private final class Device {
@@ -1012,9 +1015,12 @@ public final class HostUSBDevices {
         return .queued
     }
 
-    /// The controller aborted a transfer: USBIP_CMD_UNLINK for it, if it is on the wire and not
-    /// already being unlinked. Its `complete` (status `USBIP.econnreset`, or its own reply if that
-    /// won) follows.
+    /// The controller aborted a transfer: it completes at once (status `USBIP.econnreset`), so
+    /// nothing is written to its buffer after the abort (a paused endpoint's, §8.4). If it is on
+    /// the wire, USBIP_CMD_UNLINK for it, and its seqnum stays as a tombstone: the reply that ends
+    /// it is still checked and consumed, its data discarded, and later transfers on the same
+    /// endpoint number wait for it (usbipd-win aborts the whole endpoint, which could take them
+    /// too).
     public func abort(_ device: UInt32, transfer: UInt64) {
         guard let d = devices[device] else { return }
         if let i = d.waiting.firstIndex(where: { $0.owner == .transfer(transfer) }) {
@@ -1024,8 +1030,10 @@ public final class HostUSBDevices {
             events.append(.complete(device: device, transfer: transfer, status: USBIP.econnreset, data: Data()))
             return
         }
-        guard let seq = d.seqOfTransfer[transfer], d.replies.pending.submits[seq] != nil,
-              !d.replies.pending.unlinks.values.contains(seq) else { return }
+        guard let seq = d.seqOfTransfer.removeValue(forKey: transfer), d.requests[seq] != nil else { return }
+        d.requests[seq]?.owner = .tombstone
+        events.append(.complete(device: device, transfer: transfer, status: USBIP.econnreset, data: Data()))
+        guard d.replies.pending.submits[seq] != nil, !d.replies.pending.unlinks.values.contains(seq) else { return }
         let u = d.allocSeq()
         d.replies.pending.unlinks[u] = seq
         d.outbox.append(USBIP.unlink(seqnum: u, devid: d.attach.devid, target: seq))
@@ -1041,9 +1049,11 @@ public final class HostUSBDevices {
     }
 
     /// Room on the viewer's gate for one more submit (§8.5 rule 7): fewer than `USB.maxPending`
-    /// requests pending, and its buffer within `USB.maxPendingBytes` with the others'.
+    /// requests pending, and its buffer within `USB.maxPendingBytes` with the others'; and no
+    /// aborted transfer on its endpoint number still awaiting its end.
     private func fits(_ d: Device, _ t: USBTransfer) -> Bool {
         d.replies.pending.count < USB.maxPending && d.replies.pending.bytes + UInt64(t.length) <= USB.maxPendingBytes
+            && !d.requests.values.contains { $0.owner == .tombstone && $0.endpoint == t.endpoint & 0x0F }
     }
 
     /// Sends what waits, in order, while it fits.
@@ -1063,7 +1073,7 @@ public final class HostUSBDevices {
         default: interval = 0  // control, bulk: usbipd-win reads interval 0 as bulk (§8.4)
         }
         d.replies.pending.add(seq, .init(isIn: t.isIn, length: t.length))
-        d.requests[seq] = Request(owner: owner, setup: t.kind == .control ? t.setup : nil)
+        d.requests[seq] = Request(owner: owner, setup: t.kind == .control ? t.setup : nil, endpoint: t.endpoint & 0x0F)
         if case let .transfer(x) = owner { d.seqOfTransfer[x] = seq }
         d.outbox.append(USBIP.submit(seqnum: seq, devid: d.attach.devid, direction: t.isIn ? USBIP.dirIn : USBIP.dirOut,
                                      ep: UInt32(t.endpoint), length: t.length, setup: t.kind == .control ? t.setup : [UInt8](repeating: 0, count: 8),
@@ -1105,6 +1115,7 @@ public final class HostUSBDevices {
             }
         case .submit:
             guard let req = d.requests.removeValue(forKey: r.seqnum) else { return }
+            if req.owner == .tombstone { return }  // completed at the abort: the late reply's data is discarded
             if let setup = req.setup, !checkDescriptor(id, d, setup, r.data) { return }
             switch req.owner {
             case .probe:
@@ -1115,6 +1126,7 @@ public final class HostUSBDevices {
             case let .transfer(x):
                 d.seqOfTransfer[x] = nil
                 events.append(.complete(device: id, transfer: x, status: r.status, data: r.data))
+            case .tombstone: break
             }
         }
     }

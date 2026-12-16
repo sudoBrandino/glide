@@ -305,6 +305,9 @@ final class MockUSBViewer {
     var otherSpeed: [[UInt8]] = []
     /// Don't answer interrupt OUTs (for unlink tests).
     var holdOut = false
+    /// Keep RET_UNLINKs until `releaseUnlinks` (for the abort tombstone tests).
+    var holdUnlinks = false
+    var heldUnlinks = Data()
     var outs: [Data] = []
     var forwardedAcked: UInt64 = 0
 
@@ -324,6 +327,12 @@ final class MockUSBViewer {
         sendReplies(replies)
     }
 
+    func releaseUnlinks() {
+        let r = heldUnlinks
+        heldUnlinks = Data()
+        if !r.isEmpty { sendReplies(r) }
+    }
+
     func sendReplies(_ replies: Data) {
         let (_, more) = gate.feedReplies(replies)
         for p in pieces(replies, chunk == 0 ? USB.dataMax : min(chunk, USB.dataMax)) { out.append(.data(device: dev.attach.device, data: p)) }
@@ -333,11 +342,13 @@ final class MockUSBViewer {
     private func answer(_ c: USBIPCommandReader.Command) -> Data {
         let h = c.header
         if h.command == USBIP.cmdUnlink {
+            var r = USBIP.retUnlink(seqnum: h.seqnum, status: 0)
             if let i = pendingIn.firstIndex(of: h.unlinkSeqnum) {
                 pendingIn.remove(at: i)
-                return USBIP.retUnlink(seqnum: h.seqnum, status: USBIP.econnreset)
+                r = USBIP.retUnlink(seqnum: h.seqnum, status: USBIP.econnreset)
             }
-            return USBIP.retUnlink(seqnum: h.seqnum, status: 0)
+            if holdUnlinks { heldUnlinks += r; return Data() }
+            return r
         }
         let len = Int(h.transferBufferLength)
         if h.ep == 0 {

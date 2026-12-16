@@ -421,7 +421,8 @@ private func usbCIAbortTests(_ rec: USBRecording) {
         check(h.commandsAtViewer == c0 + 2 && h.core.inFlight(inEP) && h.viewer.pendingIn.count == 1,
               "usb ci: the doorbell that resumes the endpoint submits the same message again")
     }
-    // The reply wins the race with the unlink: it is kept and given to the message on resume.
+    // The reply wins the race with the unlink: the abort already completed the transfer, so its
+    // data is dropped (nothing is written after the pause) and the resumed endpoint asks again.
     do {
         let h = CIHarness(rec.fidoCCID), d = h.driver
         h.bringUp()
@@ -434,9 +435,34 @@ private func usbCIAbortTests(_ rec: USBRecording) {
         h.viewer.sendReplies(USBIP.retSubmit(seqnum: seq, status: 0, actual: 64, data: answer))
         h.run()
         let c0 = h.commandsAtViewer, n0 = d.completions.count
+        check(d.buffers[key] == Data() && d.completions.count == n0, "usb ci: a reply that beat the unlink writes nothing into the paused endpoint's buffer")
         h.doorbell(inEP)
-        check(d.completions.count == n0 + 1 && d.completions.last?.length == 64 && d.buffers[key] == answer && h.commandsAtViewer == c0,
-              "usb ci: a result that beat the unlink completes its message when the endpoint resumes, without a resubmit")
+        check(d.completions.count == n0 && d.buffers[key] == Data() && h.commandsAtViewer == c0 + 1 && h.core.inFlight(inEP),
+              "usb ci: on resume the message is submitted again; the dropped reply is never given to it")
+    }
+    // The aborted seqnum stays a tombstone until its RET_UNLINK: a new submit on the same endpoint
+    // number waits for it, and a late RET_SUBMIT for it is consumed and dropped.
+    do {
+        let h = CIHarness(rec.fidoCCID), d = h.driver
+        h.bringUp()
+        let inEP = h.createEndpoint(0x81, type: 3)
+        let key = d.normal(inEP, length: 64)
+        h.doorbell(inEP)
+        let seq = h.viewer.pendingIn.first ?? 0
+        h.viewer.holdUnlinks = true
+        let c0 = h.commandsAtViewer
+        h.endpointCommand(USBCI.endpointPause, inEP)
+        h.doorbell(inEP)
+        check(h.commandsAtViewer == c0 + 1 && h.core.inFlight(inEP) && h.viewer.pendingIn.isEmpty,
+              "usb ci: resumed before its RET_UNLINK, the endpoint's new submit waits behind the tombstone")
+        h.viewer.releaseUnlinks()
+        h.run()
+        check(h.commandsAtViewer == c0 + 2 && h.viewer.pendingIn.count == 1 && h.viewer.pendingIn.first != seq,
+              "usb ci: the RET_UNLINK ends the tombstone and the waiting submit goes out")
+        h.viewer.sendReplies(USBIP.retSubmit(seqnum: h.viewer.pendingIn.removeFirst(), status: 0, actual: 64, data: Data(repeating: 0x5A, count: 64)))
+        h.run()
+        check(d.buffers[key] == Data(repeating: 0x5A, count: 64) && d.completions.last.map { $0.ep == inEP && $0.status == .success } == true,
+              "usb ci: the new submit's reply completes the message")
     }
     // A transfer cancelled without this side asking completes with an error: the endpoint halts
     // and the kernel resets it (never an endless resubmit).

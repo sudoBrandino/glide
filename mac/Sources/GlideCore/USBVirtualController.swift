@@ -269,20 +269,11 @@ public final class USBVirtualHostController: USBControllerBackend {
         var sibling = false
     }
 
-    struct Parked {
-        var message: UInt64
-        var stage: Stage
-        var request: USBTransfer
-        var status: Int32
-        var data: Data
-    }
-
     final class Endpoint {
         let ref: USBCIEndpointRef
         var kind: EndpointKind
         var interval: UInt32
         var inFlight: InFlight?
-        var parked: Parked?
         /// Control endpoints: the setup packet of the transfer in progress, and whether its data
         /// stage ran.
         var setup: [UInt8]?
@@ -318,7 +309,9 @@ public final class USBVirtualHostController: USBControllerBackend {
         e.inFlight = nil
         if f.discard { return pump(e) }
         if f.aborted {
-            if !USBCI.cancelled(status) { e.parked = Parked(message: f.message, stage: f.stage, request: f.request, status: status, data: data) }
+            // Paused: HostUSBDevices completes an abort at once, so this is that cancellation (or
+            // a reply already on its way, whose data is dropped: nothing is written after the
+            // pause). On resume the message goes again.
             return pump(e)
         }
         var forced: USBCI.Status?
@@ -356,7 +349,6 @@ public final class USBVirtualHostController: USBControllerBackend {
             for e in endpoints.values where e.ref.device == d.address {
                 if let f = e.inFlight { transfers[f.transfer] = nil }
                 e.inFlight = nil
-                e.parked = nil
             }
         }
     }
@@ -544,13 +536,6 @@ public final class USBVirtualHostController: USBControllerBackend {
         for _ in 0..<1024 {
             guard let cur = driver.currentTransfer(e.ref) else { return }
             let mid = cur.id, m = cur.message
-            if let p = e.parked {
-                e.parked = nil
-                if p.message == mid {
-                    finish(e, m, stage: p.stage, request: p.request, status: p.status, data: p.data)
-                    continue
-                }
-            }
             guard d.glide != nil else {
                 // The device left: fail fast until the kernel tears the endpoint down.
                 _ = driver.completeCurrent(e.ref, status: .offline, length: 0)
@@ -668,7 +653,6 @@ public final class USBVirtualHostController: USBControllerBackend {
     private func drop(_ e: Endpoint) {
         e.setup = nil
         e.dataDone = false
-        e.parked = nil
         guard var f = e.inFlight else { return }
         let wasAborted = f.aborted
         f.discard = true
