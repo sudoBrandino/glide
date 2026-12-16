@@ -341,7 +341,9 @@ pub fn menu(record: bool) -> Option<UsbMenu> {
         host: l.host_label.clone(),
         unavailable: offer.withdrawn().then(|| format!("{} isn't accepting USB devices now", l.host())),
         needs_usbipd: pc.usbipd_missing,
-        needs_repair: pc.shared > 0 && pc.rule.as_ref().is_some_and(|r| !r.ok()),
+        needs_repair: pc.shared > 0 && pc.rule.as_ref().is_some_and(|r| !r.ok() && r.repairable()),
+        stop_sharing: pc.rule.as_ref().filter(|r| pc.shared > 0 && !r.ok() && !r.repairable()).map(|r| r.describe()),
+        hint: pc.rule.as_ref().and_then(|r| r.hint()).map(str::to_string),
         loading: pc.devices.is_none(),
         packaged: super::packaged::is_packaged(),
         devices,
@@ -441,7 +443,7 @@ fn attach_flow(l: &Arc<Link>, d: PcDevice, again: bool) -> Result<(), String> {
         if again {
             return Err(fail(&status.describe()));
         }
-        if matches!(status, RuleStatus::FirewallOff | RuleStatus::CantCheck) {
+        if !status.repairable() {
             return Err(fail(&status.describe()));
         }
         let rule = wsl_choice(owner).ok_or_else(String::new)?;
@@ -1000,7 +1002,9 @@ pub fn check_shared(owner: HWND, once: bool) {
         if once && WARNED.swap(true, Ordering::SeqCst) {
             return;
         }
-        match choose(owner, "Shared USB devices aren't protected", &w, &[(ID_REPAIR, "&Repair"), (ID_STOP_SHARING, "&Stop sharing")]) {
+        // Repair can't help when Windows Firewall is off or another firewall is in charge.
+        let buttons: &[(i32, &str)] = if status.repairable() { &[(ID_REPAIR, "&Repair"), (ID_STOP_SHARING, "&Stop sharing")] } else { &[(ID_STOP_SHARING, "&Stop sharing")] };
+        match choose(owner, "Shared USB devices aren't protected", &w, buttons) {
             Some(ID_REPAIR) => repair_now(owner),
             Some(ID_STOP_SHARING) => stop_sharing(owner, false),
             _ => {}
@@ -1058,6 +1062,18 @@ pub fn turned_off(owner: HWND) {
     }
     let owner_raw = owner.0 as isize;
     let _ = std::thread::Builder::new().name("glide-usb-unbind".into()).spawn(move || stop_sharing(HWND(owner_raw as *mut _), true));
+}
+
+/// `Cmd::UsbStopSharing`: stop sharing the devices Glide shared, after asking.
+pub fn stop_sharing_cmd(owner: HWND) {
+    let owner_raw = owner.0 as isize;
+    let _ = std::thread::Builder::new().name("glide-usb-unbind".into()).spawn(move || {
+        let owner = HWND(owner_raw as *mut _);
+        stop_sharing(owner, true);
+        if let Some(l) = current() {
+            refresh(&l, true);
+        }
+    });
 }
 
 /// Stops sharing the devices Glide shared (config `usb_shared`), by persisted GUID (a device

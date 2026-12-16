@@ -75,10 +75,13 @@ pub enum Cmd {
     UsbInstall,
     /// USB devices submenu: repair Glide's firewall rule for usbipd (one UAC prompt).
     UsbRepair,
+    /// USB devices submenu: stop sharing the devices Glide shared (one UAC prompt), when Repair
+    /// can't help (Windows Firewall off, another firewall in charge).
+    UsbStopSharing,
 }
 
 // New commands go at the end: ids are positions in this list.
-const ALL: [Cmd; 46] = [
+const ALL: [Cmd; 47] = [
     Cmd::ModeFast,
     Cmd::ModeHybrid,
     Cmd::ModeSharp,
@@ -125,6 +128,7 @@ const ALL: [Cmd; 46] = [
     Cmd::ToggleSecurityKeys,
     Cmd::UsbInstall,
     Cmd::UsbRepair,
+    Cmd::UsbStopSharing,
 ];
 
 /// Menu ids: 0x2000 + 16·index. Low nibble zero and below 0xF000, so the same ids work as
@@ -311,6 +315,10 @@ pub struct UsbMenu {
     pub needs_usbipd: bool,
     /// Glide's firewall rule for usbipd isn't in effect: offer Repair.
     pub needs_repair: bool,
+    /// Devices are shared and Repair can't protect them (the reason): offer Stop sharing only.
+    pub stop_sharing: Option<String>,
+    /// A note that blocks nothing ("WSL can't reach usbipd until you Repair"): shown with Repair.
+    pub hint: Option<String>,
     /// The device list hasn't been read yet.
     pub loading: bool,
     /// The Microsoft Store package: it can't run the elevated setup step, so it offers neither
@@ -344,6 +352,14 @@ fn usb_items(u: &UsbMenu, live: bool) -> Vec<Item> {
     if u.needs_repair && u.packaged {
         v.push(Item::Info("Glide's firewall rule for usbipd isn't in effect (the Microsoft Store version can't repair it)".into()));
     } else if u.needs_repair {
+        v.push(cmd(Cmd::UsbRepair, "&Repair USB sharing (firewall)…", false, true));
+    }
+    if let Some(why) = u.stop_sharing.as_ref().filter(|_| !u.packaged) {
+        v.push(Item::Info(crate::seckey::confirm::display_safe(why, 120)));
+        v.push(cmd(Cmd::UsbStopSharing, "&Stop sharing USB devices…", false, true));
+    }
+    if let Some(hint) = u.hint.as_ref().filter(|_| !u.packaged && !u.needs_repair) {
+        v.push(Item::Info(hint.clone()));
         v.push(cmd(Cmd::UsbRepair, "&Repair USB sharing (firewall)…", false, true));
     }
     let usable = live && u.unavailable.is_none() && !u.needs_usbipd;
@@ -684,6 +700,21 @@ mod tests {
         u.needs_repair = true;
         let t = to_text(&build(&s));
         assert!(!t.contains("Install usbipd") && !t.contains("Repair USB") && t.contains("Microsoft Store version can't"), "{t}");
+        // Repair can't help (firewall off, another firewall): Stop sharing only.
+        let u = s.usb.as_mut().unwrap();
+        u.packaged = false;
+        u.needs_repair = false;
+        u.stop_sharing = Some("Windows Firewall is off for this network".into());
+        let m = build(&s);
+        assert_eq!(state(&m, Cmd::UsbStopSharing), (false, true));
+        assert!(!to_text(&m).contains("Repair USB"));
+        // A hint that blocks nothing comes with Repair.
+        let u = s.usb.as_mut().unwrap();
+        u.stop_sharing = None;
+        u.hint = Some("WSL can't reach usbipd until you Repair".into());
+        let m = build(&s);
+        assert_eq!(state(&m, Cmd::UsbRepair), (false, true));
+        assert!(to_text(&m).contains("WSL can't reach usbipd"));
     }
 
     #[test]

@@ -2748,6 +2748,7 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
         Cmd::UsbDevice(i) => usb::select(i as usize),
         Cmd::UsbInstall => usb::install(hwnd),
         Cmd::UsbRepair => usb::repair(hwnd),
+        Cmd::UsbStopSharing => usb::stop_sharing_cmd(hwnd),
         Cmd::ToggleSecurityKeys => {
             // The indicator follows with the driver's `Notice::Changed`.
             if let Some(t) = seckey::toggle() {

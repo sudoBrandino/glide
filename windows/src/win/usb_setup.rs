@@ -490,7 +490,7 @@ fn add_rule(exe: &Path, choice: WslChoice) -> Result<(), String> {
     }
     let rules: Vec<RuleView> = glide_rules(&policy)?.into_iter().map(|(v, _)| v).collect();
     match fwrule::check(&rules, &want.app, firewall(&policy), wsl, choice == WslChoice::KeepWsl) {
-        RuleStatus::Effective => Ok(()),
+        s if s.ok() => Ok(()),
         s => Err(s.describe()),
     }
 }

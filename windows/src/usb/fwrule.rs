@@ -260,8 +260,11 @@ pub enum RuleStatus {
     /// The rule is there but doesn't do its job (disabled, an allow rule, another program, not
     /// every profile, a gap that isn't WSL's subnet).
     Wrong(String),
-    /// "Keep WSL working", and WSL's subnet moved since the rule was made.
+    /// "Keep WSL working", and WSL runs on another subnet than the one the rule lets in.
     WslMoved,
+    /// "Keep WSL working", WSL runs, and the rule blocks everything (it was made while WSL
+    /// wasn't running): usbipd is protected, WSL just can't reach it until Repair.
+    WslBlocked,
     /// Windows Firewall is off for the current network's profile.
     FirewallOff,
     /// Another firewall product is registered: Glide can't check what it lets in.
@@ -269,8 +272,20 @@ pub enum RuleStatus {
 }
 
 impl RuleStatus {
+    /// The rule keeps usbipd local: attaching goes ahead and nothing warns.
     pub fn ok(&self) -> bool {
-        *self == RuleStatus::Effective
+        matches!(self, RuleStatus::Effective | RuleStatus::WslBlocked)
+    }
+
+    /// Whether Repair (re-adding the rule) can fix it: not when Windows Firewall is off or
+    /// another firewall is in charge, where the only fix Glide offers is to stop sharing.
+    pub fn repairable(&self) -> bool {
+        !matches!(self, RuleStatus::FirewallOff | RuleStatus::CantCheck)
+    }
+
+    /// A note that doesn't block anything, or None.
+    pub fn hint(&self) -> Option<&'static str> {
+        (*self == RuleStatus::WslBlocked).then_some("WSL can't reach usbipd until you Repair")
     }
 
     /// For the attach refusal and the warning.
@@ -280,6 +295,7 @@ impl RuleStatus {
             RuleStatus::Missing => "Glide's firewall rule for usbipd is missing, so other computers on the network can take a shared USB device".into(),
             RuleStatus::Wrong(why) => format!("Glide's firewall rule for usbipd doesn't protect it ({why})"),
             RuleStatus::WslMoved => "WSL's network changed since Glide's firewall rule for usbipd was made".into(),
+            RuleStatus::WslBlocked => "usbipd is reachable from this PC only; WSL can't reach it until you Repair".into(),
             RuleStatus::FirewallOff => "Windows Firewall is off for this network, so Glide can't keep usbipd local".into(),
             RuleStatus::CantCheck => "another firewall program is installed, and Glide can't check that it keeps usbipd local".into(),
         }
@@ -328,15 +344,23 @@ pub fn check(rules: &[RuleView], usbipd_exe: &str, firewall: Firewall, wsl: Opti
         return RuleStatus::Wrong("it doesn't cover every network interface and address".into());
     }
     match v4_gap(&r.remote_addresses) {
-        Ok(None) if keep_wsl && wsl.is_some() => return RuleStatus::WslMoved,
+        Ok(None) if keep_wsl && wsl.is_some() => {
+            if !v6_full(&r.remote_addresses) {
+                return RuleStatus::Wrong("it doesn't block every IPv6 address".into());
+            }
+            return if firewall.on { RuleStatus::WslBlocked } else { RuleStatus::FirewallOff };
+        }
         Ok(None) => {}
         Ok(Some((lo, hi))) => {
             let gap_prefix = 32 - (hi - lo).checked_add(1).map_or(32, |n| n.trailing_zeros()) as u8;
             let is_subnet = (hi - lo).wrapping_add(1).is_power_of_two() && lo & !mask(gap_prefix) == 0;
+            // WSL not running: the gap is the subnet it last had, as when it runs; not worth a
+            // prompt each time WSL stops. Running on another subnet: Repair.
             match wsl.map(|(a, p)| subnet(a, p)) {
                 _ if !is_subnet => return RuleStatus::Wrong("it lets in more than WSL's subnet".into()),
                 Some((net, p)) if u32::from(net) == lo && p == gap_prefix => {}
-                _ => return RuleStatus::WslMoved,
+                None => {}
+                Some(_) => return RuleStatus::WslMoved,
             }
         }
         Err(()) => return RuleStatus::Wrong("it doesn't block every remote address".into()),
@@ -356,7 +380,12 @@ pub fn bound_warning(shared: usize, status: &RuleStatus) -> Option<String> {
         return None;
     }
     let n = if shared == 1 { "A USB device is".to_string() } else { format!("{shared} USB devices are") };
-    Some(format!("{n} shared with usbipd on this PC, and {}. Repair, or stop sharing.", status.describe()))
+    let what = match status {
+        RuleStatus::FirewallOff => "Turn Windows Firewall on, or stop sharing.",
+        RuleStatus::CantCheck => "Stop sharing unless that firewall blocks usbipd from other computers.",
+        _ => "Repair, or stop sharing.",
+    };
+    Some(format!("{n} shared with usbipd on this PC, and {}. {what}", status.describe()))
 }
 
 #[cfg(test)]
@@ -404,7 +433,8 @@ mod tests {
         let reordered = format!("{V6_ALL}, 172.27.96.0-255.255.255.255, 0.0.0.0/255.0.0.0, 1.0.0.0-172.27.79.255");
         assert_eq!(check(&one(rule(&reordered)), EXE, Firewall::ON, Some(wsl), false), RuleStatus::Effective);
         assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, Some((Ipv4Addr::new(172, 30, 0, 1), 20)), true), RuleStatus::WslMoved);
-        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, None, false), RuleStatus::WslMoved, "WSL not running: Repair when it is");
+        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, None, true), RuleStatus::Effective, "WSL stopped: no prompt");
+        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, None, false), RuleStatus::Effective);
         // A gap that isn't one subnet, or two gaps: wrong.
         assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.1-255.255.255.255")), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
         assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.0-11.255.255.255,13.0.0.0-255.255.255.255")), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
@@ -427,11 +457,16 @@ mod tests {
         // Another firewall product: can't check, whatever the rules say.
         assert_eq!(check(&one(rule("*")), EXE, Firewall { third_party: true, ..Firewall::ON }, None, false), RuleStatus::CantCheck);
         assert!(!RuleStatus::CantCheck.ok() && bound_warning(1, &RuleStatus::CantCheck).is_some());
+        assert!(!RuleStatus::CantCheck.repairable() && !RuleStatus::FirewallOff.repairable());
+        assert!(RuleStatus::Missing.repairable() && RuleStatus::WslMoved.repairable() && RuleStatus::Effective.hint().is_none());
         // A property Windows couldn't report: the rule doesn't count.
         assert!(matches!(check(&one(RuleView { readable: false, ..rule("*") }), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
         // "Keep WSL working" with a block-everything rule (made while WSL wasn't running): out of
         // date once WSL runs; fine while it doesn't, or if the user chose to block WSL.
-        assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, Some(wsl), true), RuleStatus::WslMoved);
+        let blocked = check(&one(rule("*")), EXE, Firewall::ON, Some(wsl), true);
+        assert_eq!(blocked, RuleStatus::WslBlocked);
+        assert!(blocked.ok() && blocked.hint().is_some() && bound_warning(1, &blocked).is_none(), "protected: a hint, no warning");
+        assert_eq!(check(&one(rule("*")), EXE, Firewall { on: false, ..Firewall::ON }, Some(wsl), true), RuleStatus::FirewallOff);
         assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, None, true), RuleStatus::Effective);
         assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, Some(wsl), false), RuleStatus::Effective);
     }

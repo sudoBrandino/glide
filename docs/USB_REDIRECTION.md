@@ -353,21 +353,27 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
      setup step looks for WSL (`wsl.exe --status`, the `vEthernet (WSL)` adapter). If it finds it,
      the viewer says so and offers: **Keep WSL working** (the rule blocks every remote address
      except the WSL adapter's current subnet; the attach check below re-reads the subnet, which can
-     change at each boot, and offers **Repair** when it moved), or **Block everything** (the rule as
+     change at each boot, and offers **Repair** when WSL runs on another one; while WSL isn't
+     running the exempt subnet stands and nothing prompts), or **Block everything** (the rule as
      above; `usbipd attach --wsl` stops working until the rule is removed). Nothing is added before
-     the user chooses. With WSL's mirrored networking mode the VM may reach usbipd over loopback
-     instead (UNCONFIRMED; Q3).
+     the user chooses, and the answer is kept (config `usb_keep_wsl`). Chosen while WSL wasn't
+     running, Keep WSL working makes a rule that blocks everything; once WSL runs, that rule still
+     protects usbipd, so attaching goes on and nothing warns, and the menu shows "WSL can't reach
+     usbipd until you Repair" with **Repair**. With WSL's mirrored networking mode the VM may reach
+     usbipd over loopback instead (UNCONFIRMED; Q3).
 2. **Checked before every attach**, unelevated, through `INetFwPolicy2` (as the viewer's firewall
    check already does, `windows/src/win/firewall.rs`): the rule exists and is enabled, and Windows
    Firewall is on for the current network's profile. If not, the viewer refuses to attach and offers
-   **Repair** (the same UAC step). With a third-party firewall in charge Glide can't check, so it
-   refuses and says so.
+   **Repair** (the same UAC step). With a third-party firewall in charge (a product registered for
+   the firewall category) Glide can't check, so it refuses and says so; there, and with Windows
+   Firewall off, Repair can't help, so only **Stop sharing** is offered.
 3. **Checked while anything is bound**, not just at attach. A bound device can be imported by any
    client that reaches usbipd for as long as it stays bound, Glide running or not. So whenever the
    viewer starts, and whenever Settings → *USB devices* is open, it reads `usbipd state`
    (unelevated) and, if any device is bound and the rule isn't in effect (missing, disabled, the
    firewall off for the current profile, or a third-party firewall Glide can't check), shows a
-   warning there and a notification once per launch, with **Repair** and **Stop sharing**.
+   warning there and a notification once per launch, with **Repair** and **Stop sharing** (Stop
+   sharing only when Repair can't help, as in 2).
 4. **Loopback only, and only to usbipd.** The viewer connects only to `127.0.0.1`, never to
    another machine, on the port the usbipd service's own process listens on (its process id from
    the Service Control Manager, its listeners from `GetExtendedTcpTable`; 3240 unless
