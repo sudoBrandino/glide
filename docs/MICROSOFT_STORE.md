@@ -73,18 +73,24 @@ variables for that run.
 
 The Store needs a four-part version `MAJOR.MINOR.PATCH.0` (it keeps the fourth part for itself)
 and rejects a major version of `0`, so `0.8.5.0` can't be submitted. `build-msix.ps1` therefore
-derives the package version from `VERSION` as `(MAJOR+1).MINOR.PATCH.0`:
+derives the package version from `VERSION` as `(MAJOR+1).MINOR.(PATCH×100+n).0`, where `n` is `N`
+for a release candidate `-rc.N` (1–98) and `99` for the release itself:
 
 | `VERSION` | MSIX version |
 |---|---|
-| `0.8.5` | `1.8.5.0` |
-| `0.9.0` | `1.9.0.0` |
-| `1.0.0` | `2.0.0.0` |
-| `1.2.3` | `2.2.3.0` |
+| `0.8.5` | `1.8.599.0` |
+| `0.9.0-rc.1` | `1.9.1.0` |
+| `0.9.0-rc.2` | `1.9.2.0` |
+| `0.9.0` | `1.9.99.0` |
+| `0.9.1-rc.1` | `1.9.101.0` |
+| `1.0.0` | `2.0.99.0` |
+| `1.2.3` | `2.2.399.0` |
 
 This keeps versions strictly increasing across `0.x` and `1.0+`, which the Store requires of
-every update. A prerelease suffix (`0.9.0-rc.1`) is dropped, so a prerelease and its final release
-would get the same package version: submit final tags only. Locally, `-StoreVersion` overrides the
+every update, gives a release candidate and its release different package versions, and puts the
+release above its candidates, so the release installs over an RC someone sideloaded or got from a
+package flight. Any other pre-release suffix (`-beta.1`), `-rc.0`, `-rc.99` and up, or a `PATCH`
+over 654 (the third part stops at 65535) fails the build. Locally, `-StoreVersion` overrides the
 derived version if you ever need to.
 
 ## Building locally on Windows
@@ -300,6 +306,6 @@ at uninstall. [PRIVACY.md](PRIVACY.md#system-changes) lists every change.
 
 1. Tag the release as usual ([RELEASING.md](RELEASING.md)); the `windows-msix` job runs with it.
 2. Download `release-windows-msix` from the run and check the version inside matches the table
-   above (`1.8.5.0` for `0.8.5`).
+   above (`1.8.599.0` for `0.8.5`).
 3. In Partner Center, start a new submission from the last one, replace the package, update
    **What's new in this version** from [CHANGELOG.md](../CHANGELOG.md), and submit.
