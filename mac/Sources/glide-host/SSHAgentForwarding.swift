@@ -298,6 +298,8 @@ final class SessionSecurityKeys {
             self.logRequests(c, expired)
             if c.clientDone {
                 let halfCloseExpired = c.halfCloseDeadline.map { now >= $0 } ?? false
+                // Agent replies are strictly FIFO, so if the earliest request timed out any later
+                // pipelined request is stuck behind it too; close the half-closed channel now.
                 if !expired.isEmpty || halfCloseExpired {
                     self.sm.close(c.channel, reason: SecurityKeyMessage.closeClosed, detail: "")
                     self.drop(c, why: "closed after timeout (client already stopped writing)", requests: "timed out")
