@@ -303,7 +303,14 @@ entitlement and isn't released yet. These are the rules both follow:
   process, in any account on the PC, can import a shared device over loopback whenever Glide
   isn't holding it, for as long as it stays shared; that is usbipd's model, and a shared PC
   shouldn't bind devices. The viewer imports only from usbipd's own process (checked by process
-  id), so another local program listening on usbipd's port doesn't get the device.
+  id), so another local program listening on usbipd's port doesn't get the device. Residual
+  (accepted, remote): with *Keep WSL working*, the rule exempts WSL's subnet by address. While WSL
+  is stopped nothing on the PC owns that subnet, and while it runs the LAN may overlap it; a
+  computer on a network numbered over it (a corporate or hotel LAN in 172.16.0.0/12, a rogue DHCP
+  server) passes both the block rule and usbipd's local-subnet allow rule and could import a
+  shared device. Attaching isn't refused (WSL would lose usbipd each time it stopped); while a
+  device is shared and WSL is stopped, the USB devices menu says so and offers Repair. *Block
+  everything* avoids it ([USB_REDIRECTION.md §4.2](USB_REDIRECTION.md#42-on-the-pc-usbipd-and-its-port)).
 - **Elevation on the PC** is one UAC prompt per device, for Glide's own `--usb-setup` step, which
   runs `usbipd.exe` by an absolute path only administrators control (HKLM, the Program Files known
   folder), with fixed arguments, and refuses when the file or its folders are writable by anyone

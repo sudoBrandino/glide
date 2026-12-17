@@ -279,7 +279,9 @@ pub enum RuleStatus {
 }
 
 impl RuleStatus {
-    /// The rule keeps usbipd local: attaching goes ahead and nothing warns.
+    /// Attaching goes ahead and nothing warns. The rule keeps usbipd local, except for
+    /// `WslStopped`: WSL's unowned subnet still gets in, an accepted trade-off that only a hint
+    /// mentions (USB_REDIRECTION.md §4.2).
     pub fn ok(&self) -> bool {
         matches!(self, RuleStatus::Effective | RuleStatus::WslBlocked | RuleStatus::WslStopped)
     }
@@ -288,6 +290,12 @@ impl RuleStatus {
     /// another firewall is in charge, where the only fix Glide offers is to stop sharing.
     pub fn repairable(&self) -> bool {
         !matches!(self, RuleStatus::FirewallOff | RuleStatus::CantCheck)
+    }
+
+    /// The USB devices menu's hint (with Repair) when `shared` devices are bound: `WslStopped`
+    /// only matters while something is shared (nothing else is exposed through usbipd).
+    pub fn menu_hint(&self, shared: usize) -> Option<&'static str> {
+        self.hint().filter(|_| shared > 0 || *self != RuleStatus::WslStopped)
     }
 
     /// A note that doesn't block anything, or None.
@@ -468,7 +476,12 @@ mod tests {
             assert_eq!(stopped, RuleStatus::WslStopped, "keep_wsl {keep_wsl}");
             assert!(stopped.ok() && stopped.repairable() && bound_warning(1, &stopped).is_none());
             assert!(stopped.hint().is_some_and(|h| h.contains("Repair")), "{:?}", stopped.hint());
+            // In the menu only while something is shared; WslBlocked's hint shows regardless.
+            assert_eq!(stopped.menu_hint(0), None);
+            assert_eq!(stopped.menu_hint(1), stopped.hint());
         }
+        assert_eq!(RuleStatus::WslBlocked.menu_hint(0), RuleStatus::WslBlocked.hint());
+        assert_eq!(RuleStatus::Effective.menu_hint(3), None);
         assert_eq!(check(&one(rule(&keep)), EXE, Firewall { on: false, ..Firewall::ON }, None, true), RuleStatus::FirewallOff, "firewall off comes first");
         assert!(matches!(check(&one(rule(&keep.replace("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ffff::"))), EXE, Firewall::ON, None, true), RuleStatus::Wrong(_)), "IPv6 still checked");
         // A gap that isn't one subnet, or two gaps: wrong.

@@ -68,10 +68,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Windows: Repair in *This computer* (Windows Firewall) no longer writes Glide's log file while
   it runs as administrator. A program in your own account could have pointed that file somewhere
-  else and had it changed with administrator rights. Glide still logs how Repair went, without
-  administrator rights.
-- Windows, USB devices for the Mac: with *Keep WSL working*, the USB devices menu now says when
-  WSL isn't running but its network can still reach usbipd, and offers **Repair**. While WSL is
+  else and had it changed with administrator rights. Glide's log still says how Repair went, and
+  which firewall rules it found before and after, written without administrator rights.
+- Windows, USB devices for the Mac: with *Keep WSL working*, the USB devices menu now says when a
+  device is shared and WSL isn't running but its network can still reach usbipd, and offers
+  **Repair**. While WSL is
   stopped, another computer on a network that uses the same addresses could reach usbipd.
   Attaching still works; *Block everything* avoids this.
 

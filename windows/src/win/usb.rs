@@ -343,7 +343,7 @@ pub fn menu(record: bool) -> Option<UsbMenu> {
         needs_usbipd: pc.usbipd_missing,
         needs_repair: pc.shared > 0 && pc.rule.as_ref().is_some_and(|r| !r.ok() && r.repairable()),
         stop_sharing: pc.rule.as_ref().filter(|r| pc.shared > 0 && !r.ok() && !r.repairable()).map(|r| r.describe()),
-        hint: pc.rule.as_ref().and_then(|r| r.hint()).map(str::to_string),
+        hint: pc.rule.as_ref().and_then(|r| r.menu_hint(pc.shared)).map(str::to_string),
         loading: pc.devices.is_none(),
         packaged: super::packaged::is_packaged(),
         devices,

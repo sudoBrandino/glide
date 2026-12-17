@@ -372,8 +372,8 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
      local-subnet allow rule, and could import a shared device. The same exposure exists while
      WSL runs on a subnet that overlaps the LAN. Glide doesn't refuse to attach in this state
      (WSL would lose usbipd every time it stopped, and the exemption must be there the moment it
-     starts), but the menu shows "WSL isn't running, but its network can still reach usbipd until
-     you Repair" with **Repair**, whatever `usb_keep_wsl` says. Repair while WSL is stopped makes
+     starts), but while a device is shared the menu shows "WSL isn't running, but its network can
+     still reach usbipd until you Repair" with **Repair**, whatever `usb_keep_wsl` says. Repair while WSL is stopped makes
      a rule that blocks everything; once WSL runs again the menu offers Repair to let it back in
      ("WSL can't reach usbipd until you Repair"). Narrowing the exemption to the WSL adapter
      itself isn't possible with one rule (a rule can name interfaces to apply to, not ones to
@@ -406,7 +406,8 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
    refuses to run it when the file or the folders above it are owned by, or writable by, anyone
    but SYSTEM, Administrators and TrustedInstaller. It writes no log file (stderr only): as
    administrator, a file in the user's profile could be redirected by a link. The same holds for
-   `--repair-firewall`; for both, the unelevated side logs the exit code.
+   `--repair-firewall`; for both, the unelevated side logs the exit code (for Repair, also what it
+   means and its own firewall checks before and after).
 6. **Group Policy.** When Group Policy keeps local firewall rules from applying
    (`LocalPolicyModifyState`), Glide's rule doesn't count: the check fails. IPv6 must be blocked
    as completely as IPv4.

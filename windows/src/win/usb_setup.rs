@@ -630,8 +630,9 @@ pub fn tcp_rows() -> Vec<usbipd::TcpRow> {
 /// `Glide.exe --usb-setup …` (elevated). Returns the exit code (`usb::setup::EXIT_*`).
 ///
 /// It writes no log file: as administrator, opening or rotating a file in the user's own
-/// `%LOCALAPPDATA%` could be redirected by a link. What it logs goes to stderr only (a terminal
-/// that started it), and the unelevated side reports the exit code.
+/// `%LOCALAPPDATA%` could be redirected by a link. What it logs goes to stderr only, which is lost
+/// unless the caller redirected it (`dispatch::main` returns before `console::attach_parent`, so
+/// even a terminal shows nothing), and the unelevated side reports the exit code.
 pub fn setup_main(argv: &[String]) -> i32 {
     if super::packaged::is_packaged() {
         crate::viewer_log!("usb setup: not available in the Microsoft Store package");
