@@ -432,27 +432,30 @@ final class VirtualUSBController: USBCIDriver {
 
     // MARK: what bound to a presented device (USBBoundDrivers)
 
-    /// The IORegistry classes under every IOUSBHostDevice with these IDs on this controller (their
-    /// interfaces, drivers, user clients; two identical devices are checked together); nil if
-    /// none is found (not enumerated yet, or gone). This controller's devices are the ones below a
-    /// registry entry that carries its `uuid`. Unconfirmed on a VM with the entitlement: if the
-    /// kernel names the UUID differently, nothing is found and the session detaches the device
-    /// (it fails closed).
-    func boundClasses(vendor: UInt16, product: UInt16) -> [String]? {
+    /// Every IOUSBHostDevice with these IDs on this controller (two identical devices are checked
+    /// together): what is under it (interfaces, drivers, user clients, with the bundle that matched
+    /// each), its interfaces and whether IOKit is still matching in its subtree. Empty if none is
+    /// found (not enumerated yet, or gone); nil if the registry can't be read. This controller's
+    /// devices are the ones below a registry entry that carries its `uuid`. Unconfirmed on a VM
+    /// with the entitlement: if the kernel names the UUID differently, nothing is found and the
+    /// session detaches the device (USBBindWatch fails closed).
+    func boundDevices(vendor: UInt16, product: UInt16) -> [USBBoundDrivers.Device]? {
         guard let uuid = iface?.uuid.uuidString else { return nil }
         var it: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it) == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(it) }
-        var names: [String]?
+        var out: [USBBoundDrivers.Device] = []
         while case let dev = IOIteratorNext(it), dev != 0 {
             defer { IOObjectRelease(dev) }
             guard Self.number(dev, "idVendor") == Int(vendor), Self.number(dev, "idProduct") == Int(product),
                   Self.underController(dev, uuid: uuid) else { continue }
-            var found: [String] = []
-            Self.collect(dev, into: &found, depth: 0)
-            names = (names ?? []) + found
+            var busy: UInt32 = 0
+            let busyRead = IOServiceGetBusyState(dev, &busy) == KERN_SUCCESS
+            var d = USBBoundDrivers.Device(entries: [], interfaces: [], busy: !busyRead || busy != 0)
+            Self.collect(dev, into: &d, interface: nil, depth: 0)
+            out.append(d)
         }
-        return names
+        return out
     }
 
     private static func number(_ e: io_registry_entry_t, _ key: String) -> Int? {
@@ -479,8 +482,9 @@ final class VirtualUSBController: USBCIDriver {
         return false
     }
 
-    /// The class names of `e`'s descendants in the service plane (depth-first, 6 levels at most).
-    private static func collect(_ e: io_registry_entry_t, into names: inout [String], depth: Int) {
+    /// `e`'s descendants in the service plane (depth-first, 6 levels at most): each entry's class
+    /// and CFBundleIdentifier, and each IOUSBHostInterface with what is directly under it.
+    private static func collect(_ e: io_registry_entry_t, into d: inout USBBoundDrivers.Device, interface: Int?, depth: Int) {
         guard depth < 6 else { return }
         var it: io_iterator_t = 0
         guard IORegistryEntryGetChildIterator(e, kIOServicePlane, &it) == KERN_SUCCESS else { return }
@@ -488,8 +492,18 @@ final class VirtualUSBController: USBCIDriver {
         while case let child = IOIteratorNext(it), child != 0 {
             defer { IOObjectRelease(child) }
             var buf = [CChar](repeating: 0, count: 128)
-            if IOObjectGetClass(child, &buf) == KERN_SUCCESS { names.append(String(cString: buf)) }
-            collect(child, into: &names, depth: depth + 1)
+            let cls = IOObjectGetClass(child, &buf) == KERN_SUCCESS ? String(cString: buf) : "?"
+            let bundle = IORegistryEntryCreateCFProperty(child, "CFBundleIdentifier" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+            let entry = USBBoundDrivers.Entry(cls, bundle: bundle)
+            d.entries.append(entry)
+            if let i = interface { d.interfaces[i].bound.append(entry) }
+            if IOObjectConformsTo(child, "IOUSBHostInterface") != 0 {
+                d.interfaces.append(.init(config: number(child, "bConfigurationValue").flatMap(UInt8.init(exactly:)),
+                                          number: number(child, "bInterfaceNumber").flatMap(UInt8.init(exactly:)), bound: []))
+                collect(child, into: &d, interface: d.interfaces.count - 1, depth: depth + 1)
+            } else {
+                collect(child, into: &d, interface: nil, depth: depth + 1)
+            }
         }
     }
 }

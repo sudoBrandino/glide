@@ -237,7 +237,7 @@ private func usbDescriptorVectorTests(_ doc: [String: Any]) {
         }
         if got != want { bad.append("\(c["what"] ?? "?"): \(got)") }
     }
-    check(probes.count >= 12 && bad.isEmpty, "usb: \(probes.count) descriptor probe vectors (failed: \(bad))")
+    check(probes.count >= 13 && bad.isEmpty, "usb: \(probes.count) descriptor probe vectors (failed: \(bad))")
 }
 
 private func usbCapsVectorTests(_ cases: [[String: Any]]) {
@@ -763,9 +763,17 @@ private func usbHostRuleTests(_ rec: USBRecording) {
     drv.receive(.attach(yk.attach))
     var drvCtl: [USBMessage] = []
     while let m = drv.pollControl() { drvCtl.append(m) }
-    check(drvCtl.contains { if case let .detach(1, r, why) = $0 { return r == USB.notAllowed && why.contains("com.example.driver: Fixture") } else { return false } }
+    check(drvCtl.contains { if case let .detach(1, r, why) = $0 { return r == USB.notAllowed && why == "a macOS driver matches its vendor and product" } else { return false } }
           && drv.attached.isEmpty,
-          "usb: a device whose IDs a macOS driver matches whatever its class is refused at UsbAttach (reason 2)")
+          "usb: a device whose IDs a macOS driver matches whatever its class is refused at UsbAttach (reason 2), the driver unnamed")
+    let apple = HostUSBDevices(negotiated: true)
+    apple.setOffer(USBOffer(speeds: USB.speedsV1, maxDevices: 8, categories: .defaultAllowed))
+    var appleAttach = yk.attach
+    appleAttach.vendor = USBDriverIndex.appleVendor
+    _ = apple.pollControl()  // its UsbCaps
+    apple.receive(.attach(appleAttach))
+    check(apple.pollControl() == .detach(device: 1, reason: USB.notAllowed, detail: "Apple's vendor id") && apple.attached.isEmpty,
+          "usb: Apple's vendor id is refused at UsbAttach (reason 2), with no driver check needed")
 
     // Too many devices (5), and refusals bounded.
     let many = HostUSBDevices(negotiated: true)
@@ -1090,11 +1098,11 @@ private func usbDescriptorCostTests() {
 
 /// HostLog.write's line rule (LogText): viewer-derived text can't add lines or fill the log.
 private func logTextTests() {
-    let fake = "YubiKey\n[2026-01-01T00:00:00.000Z] session 1: authenticated\r\u{1B}[2J\u{202E}gnp.exe\u{0}"
+    let fake = "YubiKey\n[2026-01-01T00:00:00.000Z] session 1: authenticated\r\u{1B}[2J\u{202E}gnp.exe\u{0}\u{2028}[x]\u{2029}[y]\u{85}"
     let one = LogText.oneLine(fake)
-    check(!one.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) } && one.hasPrefix("YubiKey [2026")
+    check(!one.unicodeScalars.contains { CharacterSet.controlCharacters.union(.newlines).contains($0) } && one.hasPrefix("YubiKey [2026")
           && one.unicodeScalars.count == fake.unicodeScalars.count,
-          "log: newlines, CR, escapes, bidi overrides and NUL become spaces (one line)")
+          "log: newlines, U+2028/U+2029, NEL, CR, escapes, bidi overrides and NUL become spaces (one line)")
     let long = String(repeating: "A", count: 100_000)
     let cut = LogText.oneLine(long)
     check(cut.unicodeScalars.count == LogText.maxLine + 1 && cut.hasSuffix("…") && LogText.oneLine(String(repeating: "é", count: LogText.maxLine)).count == LogText.maxLine,
@@ -1120,6 +1128,13 @@ private func usbDriverIndexTests() {
         "legacy": ["IOProviderClass": "IOUSBDevice", "IOClass": "X", "idVendor": 0xAAAA],
         "a vendor's own HID driver": per(["idVendor": 0xB005, "bInterfaceClass": 3]),
         "a vendor's own CCID driver on the device": ["IOProviderClass": "IOUSBHostDevice", "IOClass": "X", "idVendor": 0xB006, "bDeviceClass": 0],
+        "HID layer, vendor only": ["IOProviderClass": "IOHIDInterface", "IOClass": "X", "VendorID": 0xD001],
+        "HID device, one product": ["IOProviderClass": "IOHIDDevice", "IOClass": "X", "VendorID": 0xD002, "ProductID": 5],
+        // Unreadable values count as matching:
+        "unreadable class": per(["idVendor": 0xD003, "bInterfaceClass": "eight"]),
+        "partly unreadable product array": per(["idVendor": 0xD004, "idProductArray": [1, "x"]]),
+        "unreadable mask": per(["idVendor": 0xD005, "idProduct": 1, "idProductMask": "zz"]),
+        "unreadable product": per(["idVendor": 0xD006, "idProduct": 0x1_0000]),
         // Not counted:
         "with an interface class an allowed device can't have": per(["idVendor": 0xB001, "bInterfaceClass": 8]),
         "with a device class": per(["idVendor": 0xB002, "bDeviceClass": 0xFF]),
@@ -1132,11 +1147,12 @@ private func usbDriverIndexTests() {
         (0x1111, 0xABCD, true), (0x2222, 0x0001, true), (0x2222, 0x0002, false), (0x3333, 0x0020, true), (0x3333, 0x0030, false),
         (0x4444, 0x01FF, true), (0x4444, 0x0200, false), (0x5555, 17, true), (0x6666, 2, true), (0x7777, 2, true), (0x7777, 3, false),
         (0x8888, 5, true), (0x9999, 1, true), (0xAAAA, 1, true),
-        (0xB005, 1, true), (0xB006, 1, true), (0xB001, 1, false), (0xB002, 1, false), (0xB003, 1, false), (0xB004, 1, false), (0x1050, 0x0407, false),
+        (0xB005, 1, true), (0xB006, 1, true), (0xD001, 9, true), (0xD002, 5, true), (0xD002, 6, false),
+        (0xD003, 1, true), (0xD004, 99, true), (0xD005, 2, true), (0xD006, 7, true), (0xB001, 1, false), (0xB002, 1, false), (0xB003, 1, false), (0xB004, 1, false), (0x1050, 0x0407, false),
     ]
     let wrong = cases.filter { (i.match(vendor: $0.0, product: $0.1) != nil) != $0.2 }
-    check(wrong.isEmpty && i.count == 12 && i.match(vendor: 0x2222, product: 1)?.name == "com.example.fixture: one product",
-          "usb drivers: vendor-only, product, array, mask and string IDs match; so do HID and CCID ones; another class, merge-only, non-USB and vendorless personalities don't (wrong: \(wrong.map { String(format: "%04x:%04x", $0.0, $0.1) }))")
+    check(wrong.isEmpty && i.count == 18 && i.match(vendor: 0x2222, product: 1)?.name == "com.example.fixture: one product",
+          "usb drivers: vendor-only, product, array, mask and string IDs match; so do HID and CCID ones, the HID layer's VendorID and ProductID, and values that can't be read; another class, merge-only, non-USB and vendorless personalities don't (wrong: \(wrong.map { String(format: "%04x:%04x", $0.0, $0.1) }))")
 
     // The folder walk: a kext, its plug-in, a dext, a system extension one folder down.
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("glide-drivers-\(getpid())")
@@ -1157,18 +1173,55 @@ private func usbDriverIndexTests() {
           && walked.match(vendor: 0xC005, product: 1) == nil,
           "usb drivers: kexts, their plug-ins, dexts and system extensions are read; other folders and missing roots aren't")
 
-    // What bound to a presented device.
-    let fido = ["IOUSBHostInterface", "AppleUserUSBHostHIDDevice", "IOHIDInterface", "AppleUserHIDEventDriver", "IOHIDLibUserClient",
-                "IOUSBHostInterface", "IOUSBHostInterfaceUserClient", "AppleUSBHostCompositeDevice", "IOUSBHostDeviceUserClient"]
-    check(USBBoundDrivers.unexpected(fido).isEmpty && USBBoundDrivers.unexpected(fido + ["AppleUSBCDCACMData", "IOSerialBSDClient", "AppleUSBCDCACMData"])
-            == ["AppleUSBCDCACMData", "IOSerialBSDClient"],
-          "usb drivers: HID, USB host and user-client classes are expected; a serial driver isn't (each named once)")
+    // What bound to a presented device: the classes and bundles seen under real HID devices on
+    // macOS 27.4 (ioreg -r -c IOUSBHostDevice -l).
+    typealias E = USBBoundDrivers.Entry
+    let seen: [E] = [E("AppleUSBHostCompositeDevice", bundle: "com.apple.driver.usb.AppleUSBHostCompositeDevice"), E("IOUSBHostInterface"),
+                     E("AppleUserHIDDevice", bundle: "com.apple.AppleUserHIDDrivers"), E("IOHIDInterface"),
+                     E("AppleUserHIDEventService", bundle: "com.apple.AppleUserHIDDrivers"), E("IOHIDEventServiceUserClient"), E("IOHIDLibUserClient"),
+                     E("AppleUSBHostDeviceUserClient"), E("IOUSBHostHIDDevice", bundle: "com.apple.driver.usb.IOUSBHostHIDDevice"),
+                     E("AppleUSBHostLegacyClient"), E("AppleUSBHostFrameworkInterfaceClient")]
+    let serial = [E("AppleUSBCDCACMData", bundle: "com.apple.driver.usb.cdc.acm"), E("IOSerialBSDClient"), E("AppleUSBCDCACMData", bundle: "com.apple.driver.usb.cdc.acm")]
+    check(USBBoundDrivers.unexpected(seen).isEmpty
+          && USBBoundDrivers.unexpected(seen + serial) == ["AppleUSBCDCACMData (com.apple.driver.usb.cdc.acm)", "IOSerialBSDClient"],
+          "usb drivers: HID, USB host and user-client classes from Apple's bundles are expected; a serial driver isn't (each named once)")
+    check(USBBoundDrivers.unexpected([E("AppleUserHIDEventService", bundle: "com.example.hid.dext")]) == ["AppleUserHIDEventService (com.example.hid.dext)"],
+          "usb drivers: a third party's dext on Apple's HID class is caught by its bundle id")
+
+    // When a look settles the device: its configuration's interfaces, matching done, a driver on one.
+    let cfg: [UInt8] = [9, 2, 27, 0, 2, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 3, 0, 0, 0, 9, 4, 1, 0, 2, 0x0B, 0, 0, 0]
+    func dev(_ ifaces: [(UInt8, [E])], busy: Bool = false, config: UInt8 = 1) -> USBBoundDrivers.Device {
+        let i = ifaces.map { USBBoundDrivers.Interface(config: config, number: $0.0, bound: $0.1) }
+        return .init(entries: i.flatMap { [E("IOUSBHostInterface")] + $0.bound }, interfaces: i, busy: busy)
+    }
+    let hidDriver = [E("AppleUserHIDDevice", bundle: "com.apple.AppleUserHIDDrivers")]
+    let good = dev([(0, hidDriver), (1, [])])
+    check(USBBoundDrivers.settled([good], configs: [cfg]) && !USBBoundDrivers.settled([], configs: [cfg])
+          && !USBBoundDrivers.settled([dev([(0, hidDriver)])], configs: [cfg])
+          && !USBBoundDrivers.settled([dev([(0, []), (1, [])])], configs: [cfg])
+          && !USBBoundDrivers.settled([dev([(0, hidDriver), (1, [])], busy: true)], configs: [cfg])
+          && !USBBoundDrivers.settled([dev([(0, hidDriver), (1, [])], config: 2)], configs: [cfg])
+          && !USBBoundDrivers.settled([good, dev([])], configs: [cfg]),
+          "usb drivers: a look settles only once the configuration's interfaces are all there, one has a driver, matching is done (and so for every device with its ids)")
+
+    // The watch: a bad driver at once; unsettled for 15 s, even after settling, detaches.
+    var w = USBBindWatch(now: 0)
+    let v1 = w.look([], configs: [cfg], now: 2), v2 = w.look(nil, configs: [cfg], now: 14.9), v3 = w.look([good], configs: [cfg], now: 16)
+    let v4 = w.look([dev([(0, hidDriver), (1, [])], busy: true)], configs: [cfg], now: 30.9), v5 = w.look([], configs: [cfg], now: 31)
+    var w2 = USBBindWatch(now: 0)
+    let v6 = w2.look([dev([(0, hidDriver + serial), (1, [])])], configs: [cfg], now: 2)
+    var w3 = USBBindWatch(now: 0)
+    let v7 = w3.look([dev([(0, [])])], configs: [cfg], now: 15)
+    check(v1 == .keep && v2 == .keep && v3 == .keep && v4 == .keep && w.settledOnce
+          && v5 == .eject(log: "couldn't confirm its drivers for 15 s (after they were): it isn't in the IORegistry under this controller")
+          && v6 == .eject(log: "macOS bound a driver outside HID and smart card: AppleUSBCDCACMData (com.apple.driver.usb.cdc.acm), IOSerialBSDClient")
+          && v7 == .eject(log: "couldn't confirm its drivers for 15 s: its interfaces didn't come up with a driver"),
+          "usb drivers: the watch detaches on a bad driver at once, and when no look settles it for 15 s, from the start or from the last one that did")
 
     // This Mac's own drivers (when there are any to read): Apple's match by vendor; a YubiKey's
     // IDs match nothing.
     let t0 = Date()
-    let here = USBDriverIndex.scan(roots: ["/System/Library/Extensions", "/Library/Extensions", "/System/Library/DriverExtensions",
-                                           "/Library/DriverExtensions", "/Library/SystemExtensions"])
+    let here = USBDriverIndex.scan(roots: USBDriverIndex.roots)
     let ms = Date().timeIntervalSince(t0) * 1000
     if here.count == 0 {
         print("  skip usb drivers: no driver personalities readable here")

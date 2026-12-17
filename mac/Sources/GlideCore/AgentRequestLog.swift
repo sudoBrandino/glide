@@ -325,28 +325,39 @@ public struct LineLimiter {
 
     /// The lines to write of `lines` at `now`, after a note for what an earlier window left out.
     public mutating func admit(_ lines: [String], now: TimeInterval) -> [String] {
-        var out: [String] = []
+        admitCounted(lines.map { ($0, 1) }, now: now).map(\.line)
+    }
+
+    /// As `admit`, for lines that each stand for `count` lines (another limiter's note, which
+    /// stands for what it left out): one is written while the window has room, and takes `count`
+    /// of it; one left out adds `count` to this limiter's note. Notes come back with their counts.
+    public mutating func admitCounted(_ lines: [(line: String, count: Int)], now: TimeInterval) -> [(line: String, count: Int)] {
+        var out: [(line: String, count: Int)] = []
         if now - windowStart >= 1 {
-            out += flush()
+            out += flushCounted()
             windowStart = now
             inWindow = 0
         }
         for l in lines {
+            let n = max(1, l.count)
             if inWindow < Self.perSecond {
-                out.append(l)
-                inWindow += 1
+                out.append((l.line, n))
+                inWindow += n
             } else {
-                dropped += 1
+                dropped += n
             }
         }
         return out
     }
 
     /// The note for lines left out and not reported yet, if any.
-    public mutating func flush() -> [String] {
+    public mutating func flush() -> [String] { flushCounted().map(\.line) }
+
+    /// As `flush`, with the number of lines the note stands for.
+    public mutating func flushCounted() -> [(line: String, count: Int)] {
         guard dropped > 0 else { return [] }
         defer { dropped = 0 }
-        return [Self.suppressedLine(dropped, noun: noun)]
+        return [(Self.suppressedLine(dropped, noun: noun), dropped)]
     }
 
     public static func suppressedLine(_ n: Int, noun: String = "request line") -> String {

@@ -125,6 +125,21 @@ func agentRequestLogTests() {
     let kept = session.admit(both, now: 50)
     check(both.count == 30 && kept.count == LineLimiter.perSecond && session.flush() == ["10 more ignored UsbAttach lines not logged (over 20 a second)"],
           "line limiter: per-channel limits stacked under a session limit; the note names what was left out")
+    // A channel's note counts as the lines it left out: past the session's window, they join its note.
+    var ch = LineLimiter(), s2 = LineLimiter()
+    _ = ch.admitCounted((0..<50).map { ("q\($0)", 1) }, now: 10)
+    let full = s2.admitCounted((0..<19).map { ("s\($0)", 1) }, now: 10)
+    let note = ch.flushCounted()
+    let passed = s2.admitCounted(note, now: 10.5)
+    let lateLine = s2.admitCounted([("t", 1)], now: 10.6)
+    check(full.count == 19 && note.first?.count == 30 && passed.count == 1 && lateLine.isEmpty
+          && s2.flushCounted().first.map { $0.count == 1 && $0.line.hasPrefix("1 more") } == true,
+          "line limiter: a note for 30 lines takes the session window's last slot and fills it")
+    var s3 = LineLimiter()
+    _ = s3.admit((0..<20).map { "u\($0)" }, now: 20)
+    _ = s3.admitCounted(note, now: 20.5)
+    check(s3.flush() == ["30 more request lines not logged (over 20 a second)"],
+          "line limiter: a note left out by a full window adds the 30 lines it stands for")
 
     // Flags, names, odd requests.
     check(T.flagsText(0) == "flags 0" && T.flagsText(2) == "flags 0x2 (rsa-sha2-256)" && T.flagsText(6) == "flags 0x6 (rsa-sha2-256, rsa-sha2-512)"

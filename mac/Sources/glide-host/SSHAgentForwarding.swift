@@ -251,14 +251,14 @@ final class SessionSecurityKeys {
     /// key material, data to be signed, signatures or the session-bind payload (AgentRequestTracker
     /// keeps none of them).
     /// At most `LineLimiter.perSecond` a second per channel (then one line for the rest), and as
-    /// many for the whole session, so many channels can't multiply it; `flush` when the channel
-    /// ends, so nothing left out goes unmentioned.
+    /// many for the whole session, so many channels can't multiply it (a channel's note counts as
+    /// the lines it stands for); `flush` when the channel ends, so nothing left out goes unmentioned.
     private func logRequests(_ c: AgentConnection, _ done: [AgentRequestTracker.Completion], flush: Bool = false) {
         let now = Self.now()
-        var lines = c.limiter.admit(done.map(AgentRequestTracker.line), now: now)
-        if flush { lines += c.limiter.flush() }
-        let tagged = lines.map { "channel \(c.channel): \($0)" }
-        for l in sessionLimiter.admit(tagged, now: now) { log("session \(sessionId): ssh-agent: \(l)") }
+        var lines = c.limiter.admitCounted(done.map { (AgentRequestTracker.line($0), 1) }, now: now)
+        if flush { lines += c.limiter.flushCounted() }
+        let tagged = lines.map { (line: "channel \(c.channel): \($0.line)", count: $0.count) }
+        for l in sessionLimiter.admitCounted(tagged, now: now) { log("session \(sessionId): ssh-agent: \(l.line)") }
     }
 
     /// Every channel's request lines together (logRequests).

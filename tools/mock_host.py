@@ -2241,6 +2241,7 @@ def usb_probe_vectors():
                       _usb_iface(0, 0x03, alt=1, extra=_usb_hid(len(USB_RD_FIDO) + 1)))
     ccid = _usb_config(_usb_iface(0, 0x0B))
     no_len = _usb_config(_usb_iface(0, 0x03, extra=struct.pack("<BBHBB", 6, 0x21, 0x0111, 0, 0)))
+    big_rd = _usb_config(_usb_iface(0, 0x03, extra=_usb_hid(USB_REPORT_MAX + 1)))
     start = [(gd(1, 0, 18), dev), (gd(2, 0, 9), cfg[:9]), (gd(2, 0, len(cfg)), cfg)]
     rep = lambda n, length, data: (gd(0x22, 0, length, interface=n), data)
     return [
@@ -2262,6 +2263,8 @@ def usb_probe_vectors():
          [(gd(1, 0, 18), dev), (gd(2, 0, 9), USB_CFG_BIG[:9])]),
         ("a report read over 4 KiB for an interface that declares no length", fido, USB_ALLOW_DEFAULT,
          [(gd(1, 0, 18), dev), (gd(2, 0, len(no_len)), no_len), rep(0, 8192, USB_RD_VENDOR + bytes(4097 - len(USB_RD_VENDOR)))]),
+        ("a HID descriptor declaring a report descriptor over 4 KiB: refused at a report read, whatever its length", fido,
+         USB_ALLOW_DEFAULT, [(gd(1, 0, 18), dev), (gd(2, 0, len(big_rd)), big_rd), rep(0, 64, USB_RD_FIDO)]),
         ("a keyboard report read after presenting: the device check refuses it", fido, USB_ALLOW_DEFAULT,
          [(gd(1, 0, 18), dev), (gd(2, 0, len(no_len)), no_len), rep(0, 4096, USB_RD_KEYBOARD)]),
         ("the device descriptor read again, different", fido, USB_ALLOW_DEFAULT,

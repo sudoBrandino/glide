@@ -270,10 +270,12 @@ entitlement and isn't released yet. These are the rules both follow:
   only for a paired viewer or a grant that allows it, HID and smart cards only unless the Mac's
   user allows more. The viewer can fabricate any device, with any vendor and product ids, so ids
   allow nothing: the host decides by the descriptors. Ids still select drivers on macOS (a kext or
-  dext can match by vendor and product whatever the class), so the host refuses ids an installed
-  driver matches that way, and detaches a device if a driver outside HID and CCID binds to it
-  after presenting; a driver installed since the host last read them (at most every 5 minutes) or
-  matching on keys it doesn't read is caught only by that second check, once bound. It reads the device descriptor, every
+  dext can match by vendor and product whatever the class, the HID layer by `VendorID`), so the
+  host refuses ids an installed driver matches that way and Apple's vendor id, and while a device
+  is presented it looks every 2 s and detaches it if a driver outside HID and CCID (or from a
+  bundle that isn't Apple's) binds to it, or if it can't confirm its drivers for 15 s; a driver
+  installed since the host last read them (at most every 5 minutes) or matching on keys it doesn't
+  read is caught only by that second check, once bound (up to 2 s later). It reads the device descriptor, every
   configuration (every interface and alternate setting) and each HID report descriptor before it
   presents the device, checks every later read of them (after a port reset, a full-length reread,
   another configuration or the other-speed one) before its USB stack sees it, and detaches the

@@ -1634,10 +1634,14 @@ checked.
   `bDeviceClass` or `bInterfaceClass`, binds to any device with those ids, whatever its class: a
   viewer could pick ids to reach it with a device that passes §8.5. One that names only classes a
   device passing §8.5 can have (0, 0xEF, HID, CCID) reaches it the same way: a vendor's own HID or
-  CCID driver. So the Mac reads the installed drivers' personalities and refuses a `UsbAttach`
-  whose `vendor` and `product` one of those matches (reason **2**); and after presenting a device
-  it looks at what bound to it and detaches it (reason **2**) if a driver outside HID, CCID and the
-  USB host family did, or if it can't find the device to look.
+  CCID driver; so does one on the HID layer above it (`IOHIDInterface`, `IOHIDDevice`) that names a
+  `VendorID`. So the Mac reads the installed drivers' personalities (a value it can't read counts
+  as matching) and refuses a `UsbAttach` whose `vendor` and `product` one of those matches, and any
+  with Apple's vendor id 0x05AC (reason **2**; the detail names no driver). For as long as a device
+  is presented it looks at what bound to it every 2 s and detaches it (reason **2**) if a driver
+  outside HID, CCID and the USB host family did (an entry from a bundle that isn't Apple's counts,
+  whatever its class: a dext's entry has Apple's class), or if no look in 15 s finds it settled:
+  its configuration's interfaces all there, IOKit done matching, something bound to one.
 - **Categories.** Each interface falls in one category:
   - `hid`: a HID interface (`0x03`) that isn't a boot keyboard or mouse (subclass 1, protocol 1 or
     2) and whose report descriptor uses only the FIDO page (0xF1D0) and vendor-defined pages

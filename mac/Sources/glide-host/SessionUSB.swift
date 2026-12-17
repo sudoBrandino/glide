@@ -25,6 +25,10 @@ final class SessionUSB {
     private var flushing = false
     private var flushAgain = false
     private var ignoredLimiter = LineLimiter(noun: "ignored UsbAttach line")
+    /// Detach and refusal lines: a viewer can have attaches refused as fast as it likes.
+    private var detachLimiter = LineLimiter(noun: "UsbDetach line")
+    /// The presented devices' driver watches (USBBindWatch), by device id.
+    private var watches: [UInt32: USBBindWatch] = [:]
 
     /// `write`: hands a message to the session (whose managed-session filter applies too).
     init(sessionId: Int, queue: DispatchQueue, settings: USBSettings?, permissions: CloudPermissions?,
@@ -67,7 +71,8 @@ final class SessionUSB {
     func stop() {
         guard !stopped else { return }
         stopped = true
-        for l in ignoredLimiter.flush() { say(l) }
+        for l in ignoredLimiter.flush() + detachLimiter.flush() { say(l) }
+        watches = [:]
         devices = nil
         glue = nil
         controller?.stop()
@@ -94,7 +99,14 @@ final class SessionUSB {
             // Made only once something can be offered: before that the session sends nothing.
             guard offer.canStart, let c = controller else { return }
             let d = HostUSBDevices(negotiated: true)
-            d.driverMatch = { USBDriverScan.match(vendor: $0, product: $1) }
+            d.driverMatch = { [weak self] v, p in
+                let m = USBDriverScan.match(vendor: v, product: p)
+                if let m, let self {
+                    // The viewer hears only that a driver matches; which one is for this log.
+                    self.sayDetach("UsbAttach for \(String(format: "%04x:%04x", v, p)) refused: the macOS driver \(m) matches it")
+                }
+                return m
+            }
             devices = d
             c.core.devices = d
             glue = USBRedirectHost(devices: d, controller: c.core)
@@ -145,48 +157,65 @@ final class SessionUSB {
             guard let d = devices else { return }
             for e in glue?.pump() ?? [] { logEvent(e) }
             while let m = d.pollControl() {
-                if case let .detach(id, reason, detail) = m { say("device \(id) detached (reason \(reason)\(detail.isEmpty ? "" : ": \(detail)"))") }
+                if case let .detach(id, reason, detail) = m {
+                    sayDetach("device \(id) detached (reason \(reason)\(detail.isEmpty ? "" : ": \(detail)"))")
+                }
                 write(m)
             }
             while let m = d.pollData() { write(m) }
         } while flushAgain
     }
 
-    /// After presenting: look at what macOS bound to the device at 2, 5 and 15 s, and detach it
-    /// (reason 2) if a driver outside HID and CCID took it (USBBoundDrivers): the descriptor check
-    /// can't see drivers that match by IDs alone that USBDriverIndex missed. Fails closed: a device
-    /// never found under this controller by the last look is detached too.
-    private func watchDrivers(_ id: UInt32, vendor: UInt16, product: UInt16, delays: [Double] = [2, 5, 15], seen: Bool = false) {
-        guard let delay = delays.first else {
-            if !seen, let d = devices, d.isPresented(id) {
-                d.eject(id, reason: USB.notAllowed, detail: "couldn't find it in the IORegistry to check its drivers")
-                flush()
+    /// A detach or refusal line, at most LineLimiter.perSecond a second.
+    private func sayDetach(_ line: String) {
+        for l in detachLimiter.admit([line], now: ProcessInfo.processInfo.systemUptime) { say(l) }
+    }
+
+    /// While a device is presented, look at what macOS bound to it every USBBindWatch.every
+    /// seconds and detach it (reason 2) if a driver outside HID and CCID took it (USBBoundDrivers),
+    /// or if no look settles it for USBBindWatch.deadline seconds (it fails closed): the descriptor
+    /// check can't see drivers that match by IDs alone that USBDriverIndex missed, or one
+    /// installed or matched later.
+    private func watchDrivers(_ id: UInt32, vendor: UInt16, product: UInt16, configs: [[UInt8]]) {
+        watches[id] = USBBindWatch(now: ProcessInfo.processInfo.systemUptime)
+        scheduleLook(id, vendor: vendor, product: product, configs: configs)
+    }
+
+    private func scheduleLook(_ id: UInt32, vendor: UInt16, product: UInt16, configs: [[UInt8]]) {
+        queue.asyncAfter(deadline: .now() + USBBindWatch.every) { [weak self] in
+            guard let self, !self.stopped, var w = self.watches[id] else { return }
+            guard let d = self.devices, d.isPresented(id), let c = self.controller else {
+                self.watches[id] = nil
+                return
             }
-            return
-        }
-        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, !self.stopped, let d = self.devices, d.isPresented(id), let c = self.controller else { return }
-            let classes = c.boundClasses(vendor: vendor, product: product)
-            if let classes {
-                let bad = USBBoundDrivers.unexpected(classes)
-                if !bad.isEmpty {
-                    d.eject(id, reason: USB.notAllowed, detail: "macOS bound a driver outside HID and smart card: \(bad.prefix(4).joined(separator: ", "))")
-                    self.flush()
-                    return
-                }
+            let look = c.boundDevices(vendor: vendor, product: product)
+            let verdict = w.look(look, configs: configs, now: ProcessInfo.processInfo.systemUptime)
+            self.watches[id] = w
+            switch verdict {
+            case .keep:
+                self.scheduleLook(id, vendor: vendor, product: product, configs: configs)
+            case let .eject(why):
+                self.watches[id] = nil
+                self.say("device \(id): \(why)")
+                d.eject(id, reason: USB.notAllowed, detail: "a macOS driver outside HID and smart card bound to it, or its drivers couldn't be checked")
+                self.flush()
             }
-            self.watchDrivers(id, vendor: vendor, product: product, delays: Array(delays.dropFirst().map { $0 - delay }), seen: seen || classes != nil)
         }
     }
+
 
     private func logEvent(_ e: HostUSBDevices.Event) {
         switch e {
         case let .present(id, info):
             let a = info.attach
             say("device \(id) “\(a.name)” (\(String(format: "%04x:%04x", a.vendor, a.product)), \(info.categories.names.joined(separator: "+"))) presented")
-            watchDrivers(id, vendor: a.vendor, product: a.product)
+            let configs = info.descriptors.compactMap { k, v -> (UInt8, [UInt8])? in
+                if case let .config(i) = k { return (i, v) } else { return nil }
+            }.sorted { $0.0 < $1.0 }.map(\.1)
+            watchDrivers(id, vendor: a.vendor, product: a.product, configs: configs)
         case let .removed(id, reason, detail, byViewer, _):
-            say("device \(id) \(byViewer ? "detached by the viewer" : "removed") (reason \(reason)\(detail.isEmpty ? "" : ": \(detail)"))")
+            watches[id] = nil
+            sayDetach("device \(id) \(byViewer ? "detached by the viewer" : "removed") (reason \(reason)\(detail.isEmpty ? "" : ": \(detail)"))")
         case let .ignored(id, why):
             // The viewer can send these as fast as it likes: at most LineLimiter.perSecond a second.
             for l in ignoredLimiter.admit(["UsbAttach \(id) ignored: \(why)"], now: ProcessInfo.processInfo.systemUptime) { say(l) }

@@ -6,8 +6,7 @@ import GlideCore
 /// background when a session starts offering USB and the last read is over 5 minutes old (a
 /// driver installed since is seen by the next session after that).
 enum USBDriverScan {
-    static let roots = ["/System/Library/Extensions", "/Library/Extensions", "/System/Library/DriverExtensions",
-                        "/Library/DriverExtensions", "/Library/SystemExtensions"]
+    static let roots = USBDriverIndex.roots
     private static let lock = NSLock()
     private static var cached: (index: USBDriverIndex, at: TimeInterval)?
     private static var refreshing = false

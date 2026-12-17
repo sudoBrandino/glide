@@ -474,17 +474,18 @@ Controls:
 - Visible: a menu-bar entry and a notification per device; detaching is one click on either side.
 
 - Ids that reach a driver: the Mac refuses a `UsbAttach` whose vendor and product an installed kext
-  or dext matches without a class (it reads their personalities), and after presenting a device it
-  looks at what bound to it at 2, 5 and 15 s and detaches it (reason 2) if a driver outside HID,
-  CCID and the USB host family did, or if it never finds the device to look (fails closed). A
-  vendor's own HID or CCID driver (a personality naming the vendor and only those classes) counts
-  as matching by ids.
+  or dext matches without a class (it reads their personalities, the HID layer's `VendorID` ones
+  too), and any with Apple's vendor id; while a device is presented it looks at what bound to it
+  every 2 s and detaches it (reason 2) if a driver outside HID, CCID and the USB host family did
+  (or any entry from a bundle that isn't Apple's), or if no look in 15 s finds it settled (fails
+  closed). A vendor's own HID or CCID driver (a personality naming the vendor and only those
+  classes) counts as matching by ids.
 
 Residual: within the allowed classes, macOS's HID and CCID drivers parse what the viewer's device
 sends, as they do for any device plugged into the Mac. The ids a device claims still select
 drivers: one matching by vendor and product that was installed after the host last read the
 drivers (it reads them again at most every 5 minutes), or that matches on keys the host doesn't
-read, is caught only by the check after presenting, once it has bound. A Mac that doesn't trust
+read, is caught only by the check after presenting, once it has bound (up to 2 s later). A Mac that doesn't trust
 the PC that far should keep the switch off.
 
 ### 4.5 Organizations (Glide Cloud and MDM)
@@ -772,7 +773,17 @@ Each phase is one or a few small PRs. Estimates are for one developer.
     kIOMessageServiceIsTerminated: the adapter expects the interface object, and with one
     controller fails it whatever the refCon.
   - The registry entry that carries the controller's UUID (USBBoundDrivers' walk) and the classes
-    bound under a YubiKey (hardening, PR #124).
+    bound under a YubiKey (hardening, PR #124). Seen on the owner's Mac (macOS 27.4) under real HID
+    devices with `ioreg -r -c IOUSBHostDevice -l` (no smart-card reader was plugged in):
+    AppleUSBHostCompositeDevice, IOUSBHostInterface, AppleUserHIDDevice (instance
+    AppleUserUSBHostHIDDevice, bundle com.apple.AppleUserHIDDrivers), IOUSBHostHIDDevice,
+    IOHIDInterface, AppleUserHIDEventService (instance AppleUserHIDEventDriver),
+    IOHIDEventServiceUserClient, IOHIDLibUserClient and AppleUSBHostDeviceUserClient (named by
+    process: airportd, SRRemoteUsbDaemon, browsers), plus hub classes. AppleUSBHostLegacyClient
+    and AppleUSBHostFrameworkInterfaceClient (the review's suspects) weren't there; they are
+    allowed by name. Check under a YubiKey: the CCID interface's entries (CryptoTokenKit's reader),
+    that a CCID-only key settles (something bound to one interface), and that no entry carries a
+    bundle id outside com.apple.
 
 **Total:** about 8–9 weeks of work, U1 and S now, U2 next, U3 whenever Apple answers.
 
@@ -873,7 +884,8 @@ Not part of this design's checks yet; each becomes work in the phase named.
 - **Confirm on a VM with the entitlement**: the classes `USBBoundDrivers` expects under a
   presented YubiKey (FIDO and CCID, with Safari and a Chromium browser using it), and that the
   registry entry carrying the controller's UUID is where the adapter looks (if not, every device
-  is detached after 15 s: the check fails closed); and the HID allowlist
+  is detached after 15 s: the check fails closed); that a settled look comes within 15 s (the
+  configuration's interfaces, IOKit not busy, something bound); and the HID allowlist
   (FIDO and vendor pages only) against real security keys' report descriptors (Yubico, Google
   Titan, Feitian, SoloKeys, Nitrokey), so none falls to `hid_input` by a usage the allowlist
   missed.

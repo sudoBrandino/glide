@@ -985,8 +985,10 @@ public final class HostUSBDevices {
     public init(negotiated: Bool) { self.negotiated = negotiated }
 
     /// A macOS driver that matches a device by vendor and product whatever its class
-    /// (USBDriverIndex), by name; such a device is refused at UsbAttach (reason 2). nil: no check
-    /// (tests; glide-host always sets it).
+    /// (USBDriverIndex), by name for the host's log; such a device is refused at UsbAttach (reason
+    /// 2), with a detail that names no driver (what is installed on the Mac isn't the viewer's to
+    /// know). nil: no check (tests; glide-host always sets it). Apple's vendor id is refused
+    /// whatever this says.
     public var driverMatch: ((_ vendor: UInt16, _ product: UInt16) -> String?)?
 
     public var attached: [UInt32] { order }
@@ -1066,8 +1068,9 @@ public final class HostUSBDevices {
         if devices.count >= Int(offer.maxDevices) { return refuse(USB.tooMany, "too many devices") }
         if a.speed >= 32 || offer.speeds >> UInt32(a.speed) & 1 == 0 { return refuse(USB.unsupported, "speed \(a.speed) not offered") }
         if a.deviceClass == 0x09 { return refuse(USB.unsupported, "hub") }
-        if let m = driverMatch?(a.vendor, a.product) {
-            return refuse(USB.notAllowed, "a macOS driver matches \(String(format: "%04x:%04x", a.vendor, a.product)) by vendor and product, whatever its class (\(m))")
+        if a.vendor == USBDriverIndex.appleVendor { return refuse(USB.notAllowed, "Apple's vendor id") }
+        if driverMatch?(a.vendor, a.product) != nil {
+            return refuse(USB.notAllowed, "a macOS driver matches its vendor and product")
         }
         let d = Device(a)
         devices[a.device] = d
