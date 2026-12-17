@@ -33,6 +33,10 @@ final class FakeCIDriver: USBCIDriver {
     var buffers: [UInt64: Data] = [:]
     var descriptors: [UInt64: [UInt8]] = [:]
     var completions: [Completion] = []
+    /// Messages whose completion is refused (as the state machine does when one doesn't match),
+    /// and how many times one was.
+    var refuse: Set<UInt64> = []
+    var refusals = 0
     var responses: [(type: UInt8, status: USBCI.Status)] = []
     var unowned: [(type: UInt8, status: USBCI.Status)] = []
     var addresses: [UInt8] = []
@@ -112,6 +116,7 @@ final class FakeCIDriver: USBCIDriver {
             i += 1
             total = 0
         }
+        if refuse.contains(r.messages[i].id) { refusals += 1; return false }  // nothing moves
         completions.append(Completion(ep: ep, id: r.messages[i].id, status: status, length: total))
         r.head = i + 1
         r.cursor = nil
@@ -339,6 +344,32 @@ private func usbCIEnumerationTests(_ rec: USBRecording) {
     h.endpointCommand(USBCI.endpointReset, ep0)
     h.endpointCommand(USBCI.endpointSetNextTransfer, ep0)
 
+    // The driver refuses the data stage's completion after its result came back: the endpoint
+    // stops; the message is still current, but the transfer is never submitted again.
+    let cRf = h.commandsAtViewer, nRf = d.completions.count
+    d.control(ep0, USBTransfer.getDescriptor(type: 1, index: 0, length: 18))
+    let ring = d.rings[ep0]!.messages
+    d.refuse = [ring[ring.count - 2].id]
+    h.doorbell(ep0)
+    check(h.commandsAtViewer == cRf + 1 && d.refusals == 1 && d.completions.count == nRf + 1,
+          "usb ci: a refused completion blocks the endpoint: one submit, one refused completion (Setup completed before it)")
+    h.core.complete(1, transfer: 0, status: 0, data: Data())  // unrelated work: nothing pumps the blocked endpoint
+    h.run()
+    check(h.commandsAtViewer == cRf + 1 && d.refusals == 1, "usb ci: other work doesn't pump a blocked endpoint")
+    h.doorbell(ep0)
+    check(h.commandsAtViewer == cRf + 1 && d.refusals == 2 && d.completions.count == nRf + 1,
+          "usb ci: a doorbell unblocks it, but its data stage already ran: it is failed, never sent again (and blocks again when refused)")
+    d.refuse = []
+    h.endpointCommand(USBCI.endpointReset, ep0)
+    d.rings[ep0]!.head = d.rings[ep0]!.messages.count
+    d.rings[ep0]!.cursor = nil
+    h.endpointCommand(USBCI.endpointSetNextTransfer, ep0)
+    let cRf2 = h.commandsAtViewer
+    d.control(ep0, USBTransfer.getDescriptor(type: 1, index: 0, length: 18))
+    h.doorbell(ep0)
+    check(h.commandsAtViewer == cRf2 + 1 && d.completions.last.map { $0.status == .success && $0.length == 0 } == true,
+          "usb ci: after a reset the endpoint works again")
+
     // Two Normal messages in one control data stage: a fault, not a second submit.
     let nD = d.completions.count, cD = h.commandsAtViewer
     d.append(ep0, USBCI.setupTransfer, data1: USBCIMessage.setup(USBTransfer.getDescriptor(type: 1, index: 0, length: 18)))
@@ -532,3 +563,15 @@ private func usbCIDetachTests(_ rec: USBRecording) {
     check(!h.core.isAvailable && !h.host.offer.isOpen && h.host.attached.isEmpty,
           "usb ci: a failed controller withdraws the offer and detaches what was attached")
 }
+
+/// Which controller an interest notification is for (VirtualUSBController's callback).
+func usbInterestTests() {
+    check(USBCI.interestTarget(refCon: 0x2000, registered: [0x1000, 0x2000]) == 1
+          && USBCI.interestTarget(refCon: 0x3000, registered: [0x1000]) == 0
+          && USBCI.interestTarget(refCon: 0, registered: [0x1000]) == 0
+          && USBCI.interestTarget(refCon: 0x3000, registered: [0x1000, 0x2000]) == nil
+          && USBCI.interestTarget(refCon: 0, registered: [0, 0x2000]) == nil
+          && USBCI.interestTarget(refCon: 0x1000, registered: []) == nil,
+          "usb ci: an interest notification fails the controller its refCon names; an unknown refCon fails the only one, or none when there are several")
+}
+
