@@ -178,6 +178,13 @@ func agentRequestLogTests() {
     check(g.viewerBytes(frame(T.success), now: 0).isEmpty, "agent log: unsolicited reply ignored")
     var gaveUp = 0
     for i in 0...T.maxPending { if g.clientBytes(frame(T.requestIdentities), now: Double(i)).gaveUp { gaveUp += 1 } }
-    check(gaveUp == 1 && g.gaveUp && g.waiting == 0 && g.viewerBytes(frame(12, u32(0)), now: 99).isEmpty
+    check(gaveUp == 1 && g.gaveUp && g.waiting == 0 && g.unexpiredWaiting == 0 && g.viewerBytes(frame(12, u32(0)), now: 99).isEmpty
           && !g.clientBytes(frame(T.requestIdentities), now: 100).gaveUp, "agent log: gives up past \(T.maxPending) waiting requests")
+
+    // unexpiredWaiting drops once a request times out, while waiting keeps counting it for a late reply.
+    let exp = T(timeout: 10)
+    _ = exp.clientBytes(frame(T.requestIdentities), now: 1)
+    check(exp.waiting == 1 && exp.unexpiredWaiting == 1 && exp.nextDeadline == 11, "agent log: custom timeout before expiry")
+    check(exp.expire(now: 11).count == 1 && exp.waiting == 1 && exp.unexpiredWaiting == 0 && exp.nextDeadline == nil,
+          "agent log: unexpiredWaiting drops to 0 after timeout")
 }

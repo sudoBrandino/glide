@@ -20,8 +20,9 @@ import Testing
         private(set) var sent: [M] = []  // session queue only
         var sk: SessionSecurityKeys!
         let client: Int32
+        private var clientClosed = false
 
-        init() throws {
+        init(requestTimeout: TimeInterval = AgentRequestTracker.timeout) throws {
             var fds: [Int32] = [0, 0]
             guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw POSIXError(.EIO) }
             client = fds[1]
@@ -30,7 +31,7 @@ import Testing
             _ = fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK)
             var tv = timeval(tv_sec: 3, tv_usec: 0)
             _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            sk = SessionSecurityKeys(sessionId: 1, queue: q, forwarding: nil) { [unowned self] m in sent.append(m) }
+            sk = SessionSecurityKeys(sessionId: 1, queue: q, forwarding: nil, requestTimeout: requestTimeout) { [unowned self] m in sent.append(m) }
             q.sync {
                 sk.setOffer(SSHAgentHalfCloseTests.agent)
                 sk.receive(.enable(kinds: SSHAgentHalfCloseTests.agent))
@@ -38,7 +39,13 @@ import Testing
             sk.adopt(fd: fds[0], label: "test")
         }
 
-        deinit { Darwin.close(client) }
+        deinit { if !clientClosed { Darwin.close(client) } }
+
+        func closeClient() {
+            guard !clientClosed else { return }
+            clientClosed = true
+            Darwin.close(client)
+        }
 
         var messages: [M] { q.sync { sent } }
 
@@ -101,5 +108,40 @@ import Testing
         r.q.sync { r.sk.receive(.data(channel: 1, data: Self.reply)) }
         #expect(r.wait { Self.closes($0) == [.close(channel: 1, reason: M.closeClosed, detail: "")] },
                 "a client that hung up altogether is closed by the client (reason 0), not an I/O error")
+    }
+
+    @Test func fullCloseWithRequestOwedClosesAtOnce() throws {
+        let r = try Rig()
+        defer { r.stop() }
+        r.send(Self.request)
+        #expect(r.wait { $0.contains(.data(channel: 1, data: Self.request)) }, "the request reaches the viewer")
+        r.closeClient()
+        #expect(r.wait { Self.closes($0) == [.close(channel: 1, reason: M.closeClosed, detail: "")] },
+                "a full close (Ctrl-C / exit) sends SkClose at once without waiting for a reply, so the PC cancels any open dialog")
+    }
+
+    @Test func halfCloseClosesOnTimeout() throws {
+        let r = try Rig(requestTimeout: 0.3)
+        defer { r.stop() }
+        r.send(Self.request)
+        Darwin.shutdown(r.client, SHUT_WR)
+        #expect(r.wait { $0.contains(.data(channel: 1, data: Self.request)) })
+        #expect(Self.closes(r.messages).isEmpty, "still open before the request times out")
+        #expect(r.wait { Self.closes($0) == [.close(channel: 1, reason: M.closeClosed, detail: "")] },
+                "a half-closed connection closes when its request times out, freeing the channel slot")
+        #expect(r.readToEOF() == Data())
+    }
+
+    @Test func halfCloseAfterRequestAlreadyTimedOutClosesAtOnce() throws {
+        let r = try Rig(requestTimeout: 0.05)
+        defer { r.stop() }
+        r.send(Self.request)
+        #expect(r.wait { $0.contains(.data(channel: 1, data: Self.request)) })
+        usleep(120_000)
+        #expect(Self.closes(r.messages).isEmpty, "an open client stays open past the request timeout")
+        Darwin.shutdown(r.client, SHUT_WR)
+        #expect(r.wait { Self.closes($0) == [.close(channel: 1, reason: M.closeClosed, detail: "")] },
+                "half-closing after the request already timed out closes at once instead of leaking the slot")
+        #expect(r.readToEOF() == Data())
     }
 }

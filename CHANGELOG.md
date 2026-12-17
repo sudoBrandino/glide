@@ -16,6 +16,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Mac host: SSH agent forwarding now tells a client that exited (Ctrl-C or full close) apart from
+  a half-close (`shutdown(SHUT_WR)`), closing the channel at once so the PC cancels any open
+  confirmation dialog; half-closed connections also close when their request times out instead of
+  holding a channel slot indefinitely.
+
 ## [0.8.6] - 2026-12-17
 
 Protocol version 2 is unchanged.
