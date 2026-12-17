@@ -528,10 +528,12 @@ once, and `ssh` carries on without the agent. Glide Cloud sessions don't offer i
 Only processes of the same user can connect. Each connection is one channel (at most 8 at once);
 the PC sees it labelled with the client's name and pid (`ssh (pid 4242)`), for its log only. A
 client that shuts down its write side after its request (`socat`, `nc -N`) still gets the replies
-it is waiting for; the channel closes once they are written, or when the PC closes it. The
-Mac's log (Glide → Open Log) has a line per channel opened and closed, and one per agent request
-when the client is handed its reply, when the channel closes first (a reply the PC sent along
-with its close counts as handed over), or when the request times out:
+it is waiting for; the channel closes once they are written, when a request times out, or when the
+PC closes it. If the client closes its socket completely (Ctrl-C or exit), the channel closes at
+once so the PC cancels any open confirmation dialog. The Mac's log (Glide → Open Log) has a line
+per channel opened and closed, and one per agent request when the client is handed its reply, when
+the channel closes first (a reply the PC sent along with its close counts as handed over), or when
+the request times out:
 
 ```
 session 3: ssh-agent: channel 2: EXTENSION session-bind@openssh.com: success (SUCCESS), 12 ms
@@ -553,8 +555,9 @@ hash of the whole certificate, not of its key. The outcomes:
 - **channel closed**, with who closed it and the §7.6 reason, before a reply: e.g. `by the viewer:
   rate limited` (the PC's rate limits close the channel with reason 8), `by the client`, `session
   ended`.
-- **timeout**: no reply after 120 s. The channel stays open; a reply that comes later gets its own
-  line, marked late.
+- **timeout**: no reply after 120 s. For an open client the channel stays open and a reply that
+  comes later gets its own line, marked late; for a half-closed client the channel closes instead
+  (`closed after timeout (client already stopped writing)`), freeing its channel slot.
 
 The elapsed time and the timeout count only the time the Mac was awake. Each channel logs at most
 20 request lines a second; the rest are counted and reported in one line (`N more request lines

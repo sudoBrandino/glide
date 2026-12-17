@@ -82,10 +82,14 @@ public final class AgentRequestTracker {
     }
     private var fromViewer = FrameReader { _ in 1 }
     private var pending: [Pending] = []
+    /// Timeout for a request before `expire` logs it (defaults to `Self.timeout`).
+    public let timeout: TimeInterval
     /// Too many requests in flight: nothing is tracked any more on this connection.
     public private(set) var gaveUp = false
 
-    public init() {}
+    public init(timeout: TimeInterval = AgentRequestTracker.timeout) {
+        self.timeout = timeout
+    }
 
     /// Bytes the client wrote (on their way to the viewer). Returns the requests they completed
     /// (for the driver to arm `expire`), and whether the tracker gave up just now.
@@ -121,7 +125,7 @@ public final class AgentRequestTracker {
     /// Requests waiting longer than `timeout`, logged once each (they stay queued for their reply).
     public func expire(now: TimeInterval) -> [Completion] {
         var done: [Completion] = []
-        for i in pending.indices where !pending[i].timedOut && now - pending[i].request.start >= Self.timeout {
+        for i in pending.indices where !pending[i].timedOut && now - pending[i].request.start >= timeout {
             pending[i].timedOut = true
             done.append(Completion(request: pending[i].request, outcome: .timeout, elapsed: now - pending[i].request.start, late: false))
         }
@@ -140,11 +144,14 @@ public final class AgentRequestTracker {
     /// Requests waiting for a reply.
     public var waiting: Int { pending.count }
 
+    /// Requests still waiting for a reply that have not timed out yet.
+    public var unexpiredWaiting: Int { pending.filter { !$0.timedOut }.count }
+
     /// When `expire` next has something to do: the earliest start plus `timeout` among the requests
     /// not logged as a timeout yet; nil when there is none. The driver keeps one timer per
     /// connection, armed for this.
     public var nextDeadline: TimeInterval? {
-        pending.first { !$0.timedOut }.map { $0.request.start + Self.timeout }
+        pending.first { !$0.timedOut }.map { $0.request.start + timeout }
     }
 
     // MARK: Formatting

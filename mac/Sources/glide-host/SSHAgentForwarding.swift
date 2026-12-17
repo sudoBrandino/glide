@@ -102,14 +102,18 @@ final class SessionSecurityKeys {
     private var stopped = false
     /// Binds and removes the agent socket as the viewer turns ssh-agent on and off; nil in tests.
     private let forwarding: SSHAgentForwarding?
+    /// Per-request timeout (also bounds a half-closed connection's wait); overridable in tests.
+    private let requestTimeout: TimeInterval
 
     /// `write`: hands a message to the session (which applies a managed session's filter).
     init(sessionId: Int, queue: DispatchQueue, forwarding: SSHAgentForwarding? = .shared,
+         requestTimeout: TimeInterval = AgentRequestTracker.timeout,
          write: @escaping (SecurityKeyMessage) -> Void) {
         self.sessionId = sessionId
         self.queue = queue
         self.sm = HostSecurityKeyChannels(negotiated: true)
         self.forwarding = forwarding
+        self.requestTimeout = requestTimeout
         self.write = write
     }
 
@@ -149,7 +153,7 @@ final class SessionSecurityKeys {
             switch sm.open(kind: SecurityKeyMessage.kindSSHAgent, label: label) {
             case let .opened(ch):
                 log("session \(sessionId): ssh-agent: channel \(ch) opened for \(label)")
-                let c = AgentConnection(fd: fd, channel: ch, queue: queue)
+                let c = AgentConnection(fd: fd, channel: ch, queue: queue, requestTimeout: requestTimeout)
                 c.onReadable = { [weak self, weak c] in if let self, let c { self.readClient(c) } }
                 c.onWritable = { [weak self, weak c] in if let self, let c { self.writeClient(c) } }
                 conns[ch] = c
@@ -181,13 +185,24 @@ final class SessionSecurityKeys {
         case .wouldBlock:
             return
         case .eof:
-            // A half-close (`shutdown(SHUT_WR)`, as `socat` or `nc -N` do) looks the same as a full
-            // close here. Stop reading; what the client sent still goes to the viewer, and the
-            // channel stays open until the replies it is waiting for are written (finishIfDone).
+            // A half-close (`shutdown(SHUT_WR)`, as `socat` or `nc -N` do) gives EOF here just like
+            // a full close or process exit. If the peer hung up completely, close the channel at
+            // once so the viewer cancels any open confirmation dialog and frees the channel slot;
+            // otherwise stop reading and wait until the replies it owes are written (or time out).
             c.stopReading()
             c.clientDone = true
-            if !finishIfDone(c) {
-                log("session \(sessionId): ssh-agent: channel \(c.channel): the client stopped writing; closing once the \(c.requests.waiting == 1 ? "reply" : "\(c.requests.waiting) replies") it waits for \(c.requests.waiting == 1 ? "is" : "are") written")
+            if c.peerHungUp() {
+                sm.close(c.channel, reason: SecurityKeyMessage.closeClosed, detail: "")
+                drop(c, why: "closed by the client", requests: "by the client")
+            } else if !finishIfDone(c) {
+                c.halfCloseDeadline = Self.now() + requestTimeout
+                armTimeout(c)
+                let waiting = c.requests.unexpiredWaiting
+                if waiting > 0 {
+                    log("session \(sessionId): ssh-agent: channel \(c.channel): the client stopped writing; closing once the \(waiting == 1 ? "reply" : "\(waiting) replies") it waits for \(waiting == 1 ? "is" : "are") written")
+                } else {
+                    log("session \(sessionId): ssh-agent: channel \(c.channel): the client stopped writing; closing once the queued reply bytes are written")
+                }
             }
         case let .error(e):
             sm.close(c.channel, reason: SecurityKeyMessage.closeIO, detail: "client read error")
@@ -226,13 +241,13 @@ final class SessionSecurityKeys {
         }
     }
 
-    /// After the client's EOF: once every reply it waits for is written (nothing from the viewer
-    /// left to hand it), send what is queued, then `SkClose` reason 0, and close. When the tracker
-    /// gave up counting (over `maxPending` requests in flight) it closes once nothing is waiting.
-    /// True if the connection is gone.
+    /// After the client's EOF: once every unexpired reply it waits for is written (nothing from
+    /// the viewer left to hand it), send what is queued, then `SkClose` reason 0, and close. When
+    /// the tracker gave up counting (over `maxPending` requests in flight) or every request already
+    /// timed out, it closes once nothing from the viewer is queued. True if the connection is gone.
     @discardableResult
     private func finishIfDone(_ c: AgentConnection) -> Bool {
-        guard c.clientDone, conns[c.channel] === c, c.requests.waiting == 0, sm.pending(c.channel) == 0 else { return false }
+        guard c.clientDone, conns[c.channel] === c, c.requests.unexpiredWaiting == 0, sm.pending(c.channel) == 0 else { return false }
         sm.finish(c.channel)
         drop(c, why: "closed by the client", requests: "by the client")
         return true
@@ -258,17 +273,44 @@ final class SessionSecurityKeys {
         if !started.isEmpty { armTimeout(c) }
     }
 
-    /// One timer per connection, for its earliest request deadline (`nextDeadline`); when it fires
-    /// it logs what timed out and re-arms for the next one. Uptime and dispatch time both stop
-    /// while the Mac sleeps, so a request's timeout counts only time awake.
+    private func nextDeadline(for c: AgentConnection) -> TimeInterval? {
+        switch (c.requests.nextDeadline, c.halfCloseDeadline) {
+        case let (a?, b?): return min(a, b)
+        case let (a?, nil): return a
+        case let (nil, b?): return b
+        case (nil, nil): return nil
+        }
+    }
+
+    /// One timer per connection, for its earliest request or half-close deadline; when it fires it
+    /// logs what timed out, closes a half-closed connection whose wait expired, and otherwise
+    /// re-arms for the next one. Uptime and dispatch time both stop while the Mac sleeps, so a
+    /// request's timeout counts only time awake.
     private func armTimeout(_ c: AgentConnection) {
-        guard !c.timerArmed, let due = c.requests.nextDeadline else { return }
+        guard !c.timerArmed, let due = nextDeadline(for: c) else { return }
         c.timerArmed = true
         queue.asyncAfter(deadline: .now() + max(0, due - Self.now())) { [weak self, weak c] in
             guard let c else { return }
             c.timerArmed = false
             guard let self, !self.stopped, self.conns[c.channel] === c else { return }
-            self.logRequests(c, c.requests.expire(now: Self.now()))
+            let now = Self.now()
+            let expired = c.requests.expire(now: now)
+            self.logRequests(c, expired)
+            if c.clientDone {
+                let halfCloseExpired = c.halfCloseDeadline.map { now >= $0 } ?? false
+                // Agent replies are strictly FIFO, so if the earliest request timed out any later
+                // pipelined request is stuck behind it too; close the half-closed channel now.
+                if !expired.isEmpty || halfCloseExpired {
+                    self.sm.close(c.channel, reason: SecurityKeyMessage.closeClosed, detail: "")
+                    self.drop(c, why: "closed after timeout (client already stopped writing)", requests: "timed out")
+                    self.process()
+                    return
+                }
+                if self.finishIfDone(c) {
+                    self.process()
+                    return
+                }
+            }
             self.armTimeout(c)
         }
     }
@@ -360,13 +402,16 @@ final class AgentConnection {
     let fd: Int32
     let channel: UInt32
     /// Its requests and their outcomes, for the log, and the cap on how many lines they make.
-    let requests = AgentRequestTracker()
+    let requests: AgentRequestTracker
     var limiter = LineLimiter()
-    /// The session's timeout timer for `requests` is pending (one at a time).
+    /// The session's timeout timer for `requests` / `halfCloseDeadline` is pending (one at a time).
     var timerArmed = false
     /// The client's read side gave EOF (it closed, or shut down its write side): never read again;
-    /// the connection closes once its replies are written.
+    /// the connection closes once its replies are written or its deadline fires.
     var clientDone = false
+    /// Upper bound for a half-closed connection even when no tracked request is left (e.g. queued
+    /// viewer bytes after the tracker gave up).
+    var halfCloseDeadline: TimeInterval?
     private let queue: DispatchQueue
     private var reader: DispatchSourceRead?
     private var writer: DispatchSourceWrite?
@@ -377,10 +422,26 @@ final class AgentConnection {
     var onReadable: () -> Void = {}
     var onWritable: () -> Void = {}
 
-    init(fd: Int32, channel: UInt32, queue: DispatchQueue) {
+    init(fd: Int32, channel: UInt32, queue: DispatchQueue, requestTimeout: TimeInterval = AgentRequestTracker.timeout) {
         self.fd = fd
         self.channel = channel
         self.queue = queue
+        self.requests = AgentRequestTracker(timeout: requestTimeout)
+    }
+
+    /// True when the peer has closed its read side too (a full `close()` / process exit), not just
+    /// `shutdown(SHUT_WR)`. On Darwin, `poll` with `POLLOUT` alone — never `POLLIN` (which reports
+    /// `POLLHUP` even on a half-close) and never `events = 0` (which reports nothing) — returns
+    /// `POLLHUP` when the peer is gone and `POLLOUT` (or 0 if the send buffer is full) when it can
+    /// still read.
+    func peerHungUp() -> Bool {
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        while true {
+            let r = Darwin.poll(&pfd, 1, 0)
+            if r < 0, errno == EINTR { continue }
+            guard r > 0 else { return false }
+            return (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0
+        }
     }
 
     var reading: Bool { reader != nil }

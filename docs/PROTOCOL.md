@@ -1462,8 +1462,8 @@ Its fields are big-endian; Glide's own fields around them stay little-endian.
   too. A transfer on the other direction of that number is unlinked as well but not completed at
   once: its own reply completes it (an OUT the device already took is never sent twice), and only
   one that comes back cancelled is submitted again. Its unlink holds the number the same way: no
-  submit goes on it while any request there has an unlink unanswered. The paused endpoint submits nothing until its
-  stack resumes it.
+  submit goes on it while any request there has an unlink unanswered. The paused endpoint submits
+  nothing until its stack resumes it.
 - **Flow control** is §7.5's, per device and direction, with `USB_DATA_MAX` = **16384**,
   `USB_WINDOW` = **256 KiB** and an ack once nothing more of that device waits or every 64 KiB.
   Consumed means: on the viewer, written to the usbipd connection; on the host, taken into the transfer buffers of its pending requests. Violations
