@@ -367,6 +367,10 @@ impl Dialog {
         set_text(h, RULES, if repair { "Updating Windows Firewall and checking again…" } else { "Checking Glide’s inbound rules…" });
         std::thread::spawn(move || {
             let repaired = proc.map(fw::Elevated::wait);
+            // The elevated step writes no log of its own (`fw::repair_main`): its outcome goes in ours.
+            if let Some(code) = repaired {
+                crate::viewer_log!("firewall repair (administrator step): {}", code.map_or("didn't finish".to_string(), |c| format!("exit {c}")));
+            }
             let result = fw::app_check(&exe, port, reverse).ok();
             let _ = tx.send((repaired, result, port, reverse));
         });

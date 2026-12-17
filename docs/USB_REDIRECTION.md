@@ -358,13 +358,28 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
      the viewer says so and offers: **Keep WSL working** (the rule blocks every remote address
      except the WSL adapter's current subnet; the attach check below re-reads the subnet, which can
      change at each boot, and offers **Repair** when WSL runs on another one; while WSL isn't
-     running the exempt subnet stands and nothing prompts), or **Block everything** (the rule as
+     running the exempt subnet stands, see below), or **Block everything** (the rule as
      above; `usbipd attach --wsl` stops working until the rule is removed). Nothing is added before
      the user chooses, and the answer is kept (config `usb_keep_wsl`). Chosen while WSL wasn't
      running, Keep WSL working makes a rule that blocks everything; once WSL runs, that rule still
      protects usbipd, so attaching goes on and nothing warns, and the menu shows "WSL can't reach
      usbipd until you Repair" with **Repair**. With WSL's mirrored networking mode the VM may reach
      usbipd over loopback instead (UNCONFIRMED; Q3).
+   - **WSL stopped: the trade-off.** The exemption is an address range, not an adapter. While WSL
+     runs, its virtual adapter owns that subnet; once WSL stops, nothing on the PC does, and a
+     network numbered over it (a corporate or hotel LAN in 172.16.0.0/12, or a rogue DHCP server)
+     puts other computers inside the hole: they pass Glide's block rule and usbipd's
+     local-subnet allow rule, and could import a shared device. The same exposure exists while
+     WSL runs on a subnet that overlaps the LAN. Glide doesn't refuse to attach in this state
+     (WSL would lose usbipd every time it stopped, and the exemption must be there the moment it
+     starts), but the menu shows "WSL isn't running, but its network can still reach usbipd until
+     you Repair" with **Repair**, whatever `usb_keep_wsl` says. Repair while WSL is stopped makes
+     a rule that blocks everything; once WSL runs again the menu offers Repair to let it back in
+     ("WSL can't reach usbipd until you Repair"). Narrowing the exemption to the WSL adapter
+     itself isn't possible with one rule (a rule can name interfaces to apply to, not ones to
+     skip), and the adapter is re-created when WSL starts, so a rule naming it would go stale at
+     each start; Glide keeps the address-range rule and the hint. **Block everything** avoids the
+     trade-off.
 2. **Checked before every attach**, unelevated, through `INetFwPolicy2` (as the viewer's firewall
    check already does, `windows/src/win/firewall.rs`): the rule exists and is enabled, and Windows
    Firewall is on for the current network's profile. If not, the viewer refuses to attach and offers
@@ -390,7 +405,8 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
    environment variable or `PATH`), with a fixed argument list, and changes nothing else. It
    refuses to run it when the file or the folders above it are owned by, or writable by, anyone
    but SYSTEM, Administrators and TrustedInstaller. It writes no log file (stderr only): as
-   administrator, a file in the user's profile could be redirected by a link.
+   administrator, a file in the user's profile could be redirected by a link. The same holds for
+   `--repair-firewall`; for both, the unelevated side logs the exit code.
 6. **Group Policy.** When Group Policy keeps local firewall rules from applying
    (`LocalPolicyModifyState`), Glide's rule doesn't count: the check fails. IPv6 must be blocked
    as completely as IPv4.

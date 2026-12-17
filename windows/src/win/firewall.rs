@@ -382,6 +382,10 @@ fn viewer_repair(exe: &Path) -> i32 {
 }
 
 /// `--repair-firewall …` (both exes, elevated by `elevate`). Returns the exit code.
+///
+/// It writes no log file, like `win::usb_setup::setup_main`: as administrator, opening or
+/// rotating a file in the user's own `%LOCALAPPDATA%` could be redirected by a link. What it logs
+/// goes to stderr only (a terminal that started it), and the unelevated side logs the exit code.
 pub fn repair_main(args: &[String]) -> i32 {
     let mut it = args.iter();
     let (mut port, mut reverse, mut program) = (None, None, None);
@@ -395,16 +399,7 @@ pub fn repair_main(args: &[String]) -> i32 {
         }
     }
     let Ok(me) = std::env::current_exe() else { return EXIT_FAILED };
-    // No console: what goes wrong is logged next to the calling program's own log.
     let is_app = me.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Glide.exe"));
-    let log = if is_app {
-        "app.log"
-    } else if port.is_some() {
-        "host.log"
-    } else {
-        "viewer.log"
-    };
-    crate::viewer_log::start_as(log, &format!("{} {}: Windows Firewall repair (administrator)", me.file_name().unwrap_or_default().to_string_lossy(), env!("CARGO_PKG_VERSION")));
     // The package's rules are Windows' business (its manifest), and This computer offers no Repair there.
     if super::packaged::is_packaged() {
         crate::viewer_log!("firewall repair: not used in the Microsoft Store package");
