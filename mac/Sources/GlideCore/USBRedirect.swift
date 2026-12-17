@@ -1153,24 +1153,31 @@ public final class HostUSBDevices {
         return .queued
     }
 
-    /// The controller aborted a transfer: it completes at once (status `USBIP.econnreset`), so
-    /// nothing is written to its buffer after the abort (a paused endpoint's, §8.4). If it is on
-    /// the wire, USBIP_CMD_UNLINK for it, and its seqnum stays as a tombstone: the reply that ends
-    /// it is still checked and consumed, its data discarded, and later transfers on the same
-    /// endpoint number wait for it (usbipd-win aborts the whole endpoint, which could take them
-    /// too).
-    public func abort(_ device: UInt32, transfer: UInt64) {
+    /// The controller aborted a transfer. `completeNow` (the kernel paused or dropped its
+    /// endpoint): it completes at once (status `USBIP.econnreset`), so nothing is written to its
+    /// buffer after the abort (§8.4); if it is on the wire, USBIP_CMD_UNLINK for it, and its seqnum
+    /// stays as a tombstone: the reply that ends it is still checked and consumed, its data
+    /// discarded, and later transfers on the same endpoint number wait for it (usbipd-win aborts
+    /// the whole endpoint, which could take them too). Otherwise (the other direction of a paused
+    /// endpoint number): only the unlink; its real result completes it, so an OUT the device
+    /// already took isn't sent twice. One still waiting here is left to wait (the tombstone holds
+    /// it back until the abort is over).
+    public func abort(_ device: UInt32, transfer: UInt64, completeNow: Bool = true) {
         guard let d = devices[device] else { return }
         if let i = d.waiting.firstIndex(where: { $0.owner == .transfer(transfer) }) {
             // Never sent: nothing to unlink.
+            guard completeNow else { return }
             let w = d.waiting.remove(at: i)
             if !w.transfer.isIn { d.waitingBytes -= w.transfer.data.count }
             events.append(.complete(device: device, transfer: transfer, status: USBIP.econnreset, data: Data()))
             return
         }
-        guard let seq = d.seqOfTransfer.removeValue(forKey: transfer), d.requests[seq] != nil else { return }
-        d.requests[seq]?.owner = .tombstone
-        events.append(.complete(device: device, transfer: transfer, status: USBIP.econnreset, data: Data()))
+        guard let seq = d.seqOfTransfer[transfer], d.requests[seq] != nil else { return }
+        if completeNow {
+            d.seqOfTransfer[transfer] = nil
+            d.requests[seq]?.owner = .tombstone
+            events.append(.complete(device: device, transfer: transfer, status: USBIP.econnreset, data: Data()))
+        }
         guard d.replies.pending.submits[seq] != nil, !d.replies.pending.unlinks.values.contains(seq) else { return }
         let u = d.allocSeq()
         d.replies.pending.unlink(u, target: seq)

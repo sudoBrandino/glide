@@ -271,12 +271,14 @@ public final class USBVirtualHostController: USBControllerBackend {
         var message: UInt64
         var stage: Stage
         var request: USBTransfer
-        /// This side unlinked it (a pause): its result is kept for the message, never forced in.
+        /// Its endpoint was paused: HostUSBDevices completed it at once (cancelled), and the
+        /// message goes again when the endpoint resumes.
         var aborted = false
         /// Dropped (reset, next transfer, destroy): its result goes nowhere.
         var discard = false
         /// This side unlinked it because the other direction of its endpoint number was paused
-        /// (usbipd-win aborts the whole endpoint): submitted again when it comes back cancelled.
+        /// (usbipd-win aborts the whole endpoint): its real result still comes back (an OUT the
+        /// device already took completes, never written twice); only a cancellation sends it again.
         var sibling = false
     }
 
@@ -292,6 +294,9 @@ public final class USBVirtualHostController: USBControllerBackend {
         /// The driver refused a completion: nothing more is done on this endpoint until a reset,
         /// SetNextTransfer or doorbell (pumping again would resubmit a message already sent).
         var blocked = false
+        /// EndpointPause or DevicePause: nothing is submitted until a doorbell (or DeviceStart)
+        /// resumes it, so the paused message isn't sent again from inside the pause.
+        var paused = false
         init(ref: USBCIEndpointRef, kind: EndpointKind, interval: UInt32) { self.ref = ref; self.kind = kind; self.interval = interval }
         var number: UInt8 { ref.endpoint & 0x0F }
         var isIn: Bool { ref.endpoint & 0x80 != 0 }
@@ -323,9 +328,9 @@ public final class USBVirtualHostController: USBControllerBackend {
         e.inFlight = nil
         if f.discard { return pump(e) }
         if f.aborted {
-            // Paused: HostUSBDevices completes an abort at once, so this is that cancellation (or
-            // a reply already on its way, whose data is dropped: nothing is written after the
-            // pause). On resume the message goes again.
+            // Paused: HostUSBDevices completed the abort at once, so this is that cancellation
+            // (a reply already on its way is dropped there: nothing is written after the pause).
+            // The message goes again when the endpoint resumes (pump waits while it is paused).
             return pump(e)
         }
         var forced: USBCI.Status?
@@ -471,7 +476,7 @@ public final class USBVirtualHostController: USBControllerBackend {
         case USBCI.deviceStart:
             d.paused = false
             driver.respond(c, status: .success)
-            for e in eps { pump(e) }
+            for e in eps { e.paused = false; pump(e) }
             return
         default: break  // DeviceUpdate: nothing in the controller depends on it
         }
@@ -539,6 +544,7 @@ public final class USBVirtualHostController: USBControllerBackend {
             guard let e = endpoints[ref] else { log("usb: doorbell for unknown endpoint \(ref)"); continue }
             guard driver.processDoorbell(ref, v) else { continue }
             e.blocked = false
+            e.paused = false
             pump(e)
         }
     }
@@ -547,7 +553,7 @@ public final class USBVirtualHostController: USBControllerBackend {
 
     /// Work through the endpoint's ring until a transfer has to wait for the device.
     func pump(_ e: Endpoint) {
-        guard e.inFlight == nil, !e.blocked, endpoints[e.ref] === e, let d = addresses[e.ref.device], !d.paused else { return }
+        guard e.inFlight == nil, !e.blocked, !e.paused, endpoints[e.ref] === e, let d = addresses[e.ref.device], !d.paused else { return }
         for _ in 0..<1024 {
             guard let cur = driver.currentTransfer(e.ref) else { return }
             let mid = cur.id, m = cur.message
@@ -657,18 +663,22 @@ public final class USBVirtualHostController: USBControllerBackend {
         _ = completeCurrent(e, status: .error, length: 0)
     }
 
-    /// EndpointPause / DevicePause: unlink what is on the wire, complete nothing; usbipd-win aborts
-    /// the whole endpoint, so the other direction of the same number goes too (and is resubmitted).
+    /// EndpointPause / DevicePause: the endpoint waits for its resume; what it has on the wire is
+    /// unlinked and completed at once on this side (cancelled), its message kept for the resume,
+    /// and nothing is completed to the kernel. usbipd-win aborts the whole endpoint number, so
+    /// the other direction's transfer is unlinked too, but it keeps its real result: an OUT the
+    /// device already took completes as done (never written twice), a cancelled one goes again.
     private func pause(_ e: Endpoint) {
+        e.paused = true
         guard var f = e.inFlight, !f.aborted, !f.discard else { return }
         f.aborted = true
         e.inFlight = f
-        abort(e, f)
+        abort(e, f, now: true)
         for o in endpoints.values where o !== e && o.ref.device == e.ref.device && o.number == e.number && o.number != 0 {
             guard var g = o.inFlight, !g.aborted, !g.discard, !g.sibling else { continue }
             g.sibling = true
             o.inFlight = g
-            abort(o, g)
+            abort(o, g, now: false)
         }
     }
 
@@ -681,12 +691,14 @@ public final class USBVirtualHostController: USBControllerBackend {
         let wasAborted = f.aborted
         f.discard = true
         e.inFlight = f
-        if !wasAborted { abort(e, f) }
+        if !wasAborted { abort(e, f, now: true) }
     }
 
-    private func abort(_ e: Endpoint, _ f: InFlight) {
+    /// `now`: complete it at once on this side (the kernel paused or dropped its endpoint);
+    /// otherwise only unlink it and wait for its real result (a sibling, `InFlight.sibling`).
+    private func abort(_ e: Endpoint, _ f: InFlight, now: Bool) {
         guard let glide = addresses[e.ref.device]?.glide else { return }
-        devices?.abort(glide, transfer: f.transfer)
+        devices?.abort(glide, transfer: f.transfer, completeNow: now)
         onWork?()
     }
 

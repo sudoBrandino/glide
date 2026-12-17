@@ -732,7 +732,7 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 
   | | How it was checked |
   |---|---|
-  | Command, port, device and endpoint handling, doorbells to submits, completions, SET_ADDRESS and port reset locally, pause → unlink, an abort completed at once with its seqnum kept as a tombstone, usbipd's whole-endpoint abort (collateral unlink and resubmit of the other direction; a transfer cancelled unasked fails with an error), NoResponse Setup and data stages, a refused completion blocks the endpoint (never a resubmit), a second data stage refused, isochronous endpoints refused, detach → port disconnect, controller failure → offer withdrawn | `glide-selftest` ("usb ci"): a fake driver with the rings in arrays, the real `HostUSBDevices` and the recorded YubiKey (enumeration, SET_CONFIGURATION, report descriptor, CTAPHID `INIT`, stall and reset). Mutating the collateral unlink, the sibling resubmit, the tombstone, the reset speed or the data-stage rule makes checks fail |
+  | Command, port, device and endpoint handling, doorbells to submits, completions, SET_ADDRESS and port reset locally, pause → unlink, an abort completed at once with its seqnum kept as a tombstone, a paused endpoint submits nothing until it resumes (the harness delivers completions inside the command, as the session does), usbipd's whole-endpoint abort (collateral unlink of the other direction, which keeps its real result and goes again only if cancelled; a transfer cancelled unasked fails with an error), more aborts than `USB_MAX_PENDING` on one endpoint with a transfer held on another, NoResponse Setup and data stages, a refused completion blocks the endpoint (never a resubmit), a second data stage refused, isochronous endpoints refused, detach → port disconnect, controller failure → offer withdrawn | `glide-selftest` ("usb ci"): a fake driver with the rings in arrays, the real `HostUSBDevices` and the recorded YubiKey (enumeration, SET_CONFIGURATION, report descriptor, CTAPHID `INIT`, stall and reset). Mutating the collateral unlink, the sibling resubmit, completing the sibling at once, the paused flag, the submit's endpoint in rule 7's count (`pending.add` instead of `submit(ep:)`), the tombstone, the reset speed or the data-stage rule makes checks fail |
   | The constants, message layout and capabilities against the SDK | `swift test` (`VirtualUSBControllerTests`) compares them with IOUSBHost's own definitions |
   | No entitlement → no controller, no `UsbCaps` | `swift test`: `start` returns `notEntitled` without trying; the real initializer, tried once by hand on macOS 27.4 unentitled, fails with `0xE00002CD` (§6.1) |
   | Settings, host.json `usb`, `DisableUSBRedirection` | `glide-selftest` |
@@ -809,10 +809,18 @@ Not part of this design's checks yet; each becomes work in the phase named.
   incomplete headers the same way (U1).
 - **usbipd's whole-endpoint abort.** Done in U2: usbipd-win aborts the whole endpoint once it has
   an unlink for every pending submit on it (`AttachedEndpoint.HandleUnlinkAsync`). Pausing one
-  direction of an endpoint also unlinks the other direction's transfer, which is submitted again
-  (this side's own unlinks, so they spend no budget). A transfer that comes back cancelled without
+  direction of an endpoint also unlinks the other direction's transfer; that one keeps its real
+  result (an OUT the device took completes, never written twice) and is submitted again only if it
+  comes back cancelled (this side's own unlinks, so they spend no budget). A transfer that comes back cancelled without
   the Mac asking completes with an error: the endpoint halts and macOS resets it, never an endless
   resubmit.
+- **Which direction usbipd-win aborts.** PROTOCOL.md §8.4 says usbipd-win aborts an endpoint
+  number in both directions (so the host unlinks the other direction too and holds new submits on
+  the number), while the gate's rule 7 (#120, `USBPending`) models one raw endpoint, `ep` with
+  0x80 for IN, as `AttachedEndpoint` keys it. If the abort really takes both directions, rule 7
+  under-counts what it frees for the other one (it would release less than usbipd does, which is
+  safe); if it takes one, the collateral unlink is unneeded. Settle it from usbipd-win's source
+  (`AttachedClient.HandleUnlinkAsync` and what `AbortPipe` is given) and make the two agree (U3).
 - **Unbind when the feature is turned off.** Done in U1: Glide records the devices it shared
   (config `usb_shared`), and turning the switch off offers to stop sharing them (one UAC prompt).
 - **usbipd-win's port.** Done in U1: the viewer finds the port usbipd's process listens on

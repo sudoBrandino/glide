@@ -306,8 +306,9 @@ final class MockUSBViewer {
     var changedDevice: [UInt8] = []
     /// Other-speed configurations, by index (GET_DESCRIPTOR type 7).
     var otherSpeed: [[UInt8]] = []
-    /// Don't answer interrupt OUTs (for unlink tests).
+    /// Don't answer OUTs (for unlink tests); their seqnums, until an unlink cancels one.
     var holdOut = false
+    var heldOuts: [UInt32] = []
     /// Keep RET_UNLINKs until `releaseUnlinks` (for the abort tombstone tests).
     var holdUnlinks = false
     var heldUnlinks = Data()
@@ -349,6 +350,9 @@ final class MockUSBViewer {
             if let i = pendingIn.firstIndex(of: h.unlinkSeqnum) {
                 pendingIn.remove(at: i)
                 r = USBIP.retUnlink(seqnum: h.seqnum, status: USBIP.econnreset)
+            } else if let i = heldOuts.firstIndex(of: h.unlinkSeqnum) {
+                heldOuts.remove(at: i)
+                r = USBIP.retUnlink(seqnum: h.seqnum, status: USBIP.econnreset)
             }
             if holdUnlinks { heldUnlinks += r; return Data() }
             return r
@@ -374,7 +378,7 @@ final class MockUSBViewer {
         }
         if h.direction == USBIP.dirOut {
             outs.append(c.data)
-            if holdOut { return Data() }
+            if holdOut { heldOuts.append(h.seqnum); return Data() }
             // The recorded exchange: the kernel example's INIT gets its recorded reply.
             if c.data == USBRecording.kernelInit { inQueue.append(USBRecording.kernelInitReply) }
             return USBIP.retSubmit(seqnum: h.seqnum, status: 0, actual: UInt32(c.data.count)) + flushIn()
