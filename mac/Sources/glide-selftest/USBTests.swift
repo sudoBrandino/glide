@@ -31,6 +31,8 @@ func usbTests(vectorsDir: URL) throws {
     let rec = try USBRecording(doc)
     usbEndToEndTests(rec)
     usbHostRuleTests(rec)
+    usbControllerTests(rec)
+    usbInterestTests()
     try usbSettingsTests()
 }
 
@@ -920,4 +922,26 @@ private func usbSettingsTests() throws {
           && !ManagedPermissions.hostAccepts(.usb(.attach(USBAttach(device: 1, devid: 1, speed: 2, vendor: 1, product: 1))), .full)
           && ManagedPermissions.viewerCaps([.hevc420, .usb], .full) == [.hevc420],
           "grant: no USB in Glide Cloud sessions yet (only UsbDetach and a withdrawing UsbCaps pass)")
+
+    // Settings → Sharing's switches, as host.json keeps them.
+    let enc = JSONEncoder(); enc.outputFormatting = .sortedKeys
+    func json(_ s: USBSettings?) -> String { s.flatMap { try? enc.encode($0) }.map { String(decoding: $0, as: UTF8.self) } ?? "nil" }
+    let turnedOn = USBSettings().enabling(true)
+    let withInput = turnedOn?.allowingInput(true)
+    check(json(turnedOn) == #"{"enabled":true}"# && json(withInput) == #"{"allow":["hid","hid_input","smart_card"],"enabled":true}"#
+          && withInput?.allowsInput == true && withInput?.enabling(false)?.isEnabled == false
+          && withInput?.enabling(false)?.allowsInput == true && json(withInput?.allowingInput(false)) == #"{"enabled":true}"#
+          && USBSettings().enabling(false) == nil && turnedOn?.enabling(false) == nil && !USBSettings().allowsInput,
+          "usb settings: the switches write enabled only when on and allow only when not the default; input off by default")
+    check(USBSettings(enabled: true, allow: ["smart_card"]).allowingInput(true)?.categories == [.smartCard, .hidInput],
+          "usb settings: turning input on keeps the other categories")
+    let mk = ManagedConfig.keys.disableUSBRedirection
+    check(mk == "DisableUSBRedirection" && ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: true]))
+          && ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: 1], forced: []))
+          && !ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: false])) && !ManagedConfig.usbRedirectionDisabled(DictionarySource([:]))
+          && ManagedConfig.read(DictionarySource([mk: true])).disableUSBRedirection && !ManagedConfig.read(DictionarySource([mk: true])).isManagedByPolicy,
+          "DisableUSBRedirection: true (a profile or ordinary preferences) turns USB off; alone it doesn't make the Mac managed")
+    check(ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: "ture"])) && ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: ["x"]]))
+          && ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: Data()])) && !ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: "no"])),
+          "DisableUSBRedirection: a value that isn't a boolean fails closed (USB off)")
 }

@@ -1574,7 +1574,8 @@ given, without completing the transfer.
    bytes. Otherwise **2**.
 3. **Interfaces.** Every interface descriptor, every alternate setting of every configuration
    included, falls in a category (§8.6) the host presents (its `UsbCaps.categories`). Otherwise
-   **2**; a class v1 never carries is **8**.
+   **2**; a class v1 never carries is **8**, and so is an interface with an isochronous endpoint
+   (an endpoint descriptor after it whose `bmAttributes` transfer type is 1), in any category.
 4. **HID report descriptors** parse (no truncated item, no reserved item type, no `Pop` without a
    `Push`; otherwise **2**), and decide whether the interface is `hid` or `hid_input` (§8.6). A
    report descriptor is read by interface number, so two HID interfaces with the same number (in

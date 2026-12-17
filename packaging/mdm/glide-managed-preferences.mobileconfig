@@ -12,6 +12,8 @@
     Tags             optional tags added at enrollment (empty array: none)
     DisableLANMode   true: no direct LAN connections, only Glide Cloud sessions (can only be
                      stricter than the org setting)
+    DisableUSBRedirection  true: the Mac never presents a PC's USB devices, whatever its own
+                     setting says (can only turn it off)
   The same keys without the payload wrapper are in dev.brandino.glide.plist, for MDMs that take a
   plain preference file (Jamf "Application & Custom Settings", Intune "Preference file").
 -->
@@ -39,6 +41,8 @@
       <key>Tags</key>
       <array/>
       <key>DisableLANMode</key>
+      <false/>
+      <key>DisableUSBRedirection</key>
       <false/>
     </dict>
   </array>

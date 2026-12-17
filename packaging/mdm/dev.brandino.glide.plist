@@ -12,5 +12,7 @@
   <array/>
   <key>DisableLANMode</key>
   <false/>
+  <key>DisableUSBRedirection</key>
+  <false/>
 </dict>
 </plist>

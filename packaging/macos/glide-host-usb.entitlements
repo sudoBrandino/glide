@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Restricted entitlements Glide.app claims only when it is signed with a provisioning profile that
+  grants them (GLIDE_PROVISIONING_PROFILE, tools/mac-sign.sh): they are merged into
+  glide-host.entitlements, with the profile's application and team identifiers, at signing time.
+  Without a profile the app is signed with glide-host.entitlements alone: a restricted
+  entitlement with no profile embedded makes macOS (AMFI) kill the app at launch.
+
+  - com.apple.developer.usb.host-controller-interface: IOUSBHostControllerInterface, the virtual
+    USB host controller that presents a PC's USB devices on this Mac (docs/USB_REDIRECTION.md §8
+    U2). Apple grants it on request; until then the host never offers USB (no UsbCaps).
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.developer.usb.host-controller-interface</key>
+  <true/>
+</dict>
+</plist>

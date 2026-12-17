@@ -79,6 +79,11 @@ final class Session: @unchecked Sendable {
     private var securityKeysSetting = false
     /// ServerHello and the other caps went out: SkCaps may follow (and follow setting changes).
     private var securityKeysReady = false
+    /// USB redirection (PROTOCOL.md §8), when the viewer set caps bit 18. Sends nothing unless
+    /// host.json `usb` is on and the virtual controller came up (SessionUSB.swift). Session queue only.
+    private var usb: SessionUSB?
+    /// host.json `usb` as this session sees it (Settings changes it live, also before ClientHello).
+    private var usbSetting: USBSettings?
     private let displayLock = NSLock()
     /// The display the viewer was last told it sees; nil until the first capture.
     private var announcedDisplay: CGDirectDisplayID?
@@ -169,6 +174,7 @@ final class Session: @unchecked Sendable {
         self.channel = SecureChannel(connection: connection, queue: q)
         self.injector = InputInjector()
         self.securityKeysSetting = settings.securityKeysEnabled
+        self.usbSetting = settings.usb
     }
 
     var peer: String { "\(channel.connection.endpoint)" }
@@ -535,6 +541,7 @@ final class Session: @unchecked Sendable {
         ActiveDisplay.clearSelection(owner: id)
         cursor.stop()
         securityKeys?.stop(); securityKeys = nil  // every channel closes, the agent socket goes (§7.4)
+        usb?.stop(); usb = nil  // every device detaches with the session (§8.3), the controller goes
         let (p, clip, f) = stateLock.withLock { () -> (VideoPipeline?, ClipboardSync?, SessionFiles?) in
             defer { pipelineValue = nil; clipboardValue = nil; filesValue = nil }
             return (pipelineValue, clipboardValue, filesValue)
@@ -687,6 +694,9 @@ final class Session: @unchecked Sendable {
             if caps.contains(.securityKeys) {
                 securityKeys = SessionSecurityKeys(sessionId: id, queue: channel.queue) { [weak self] m in self?.send(.securityKey(m)) }
             }
+            if caps.contains(.usb) {
+                usb = SessionUSB(sessionId: id, queue: channel.queue, settings: usbSetting, permissions: perms) { [weak self] m in self?.send(.usb(m)) }
+            }
             // Size the virtual display for this viewer (pixels and refresh rate; max_fps is the viewer
             // monitor's refresh), or switch the Mac's display mode if the policy says so, then capture once.
             // View only (ENTERPRISE.md §6.7): the viewer's size drives scaling only; this Mac's
@@ -772,9 +782,7 @@ final class Session: @unchecked Sendable {
         case let .clipboard(c): clipboard?.apply(c)
         case let .file(m): files?.handle(m)  // nil unless negotiated in this authenticated session
         case let .securityKey(m): securityKeys?.receive(m)  // nil unless the viewer set caps bit 17 (§7.7)
-        // §8: this host never sends UsbCaps until its virtual controller exists (USB_REDIRECTION.md
-        // §8, phase U2), and a viewer sends nothing before it, so there is nothing to do (§8.6).
-        case .usb: break
+        case let .usb(m): usb?.receive(m)  // nil unless the viewer set caps bit 18 (§8.1)
         case let .latencyEnable(f):
             let enabled = f & 1 != 0
             if !enabled { updateViewerLatency(nil) }
@@ -812,6 +820,25 @@ final class Session: @unchecked Sendable {
             guard let self, !self.ended, self.securityKeysSetting != on else { return }
             self.securityKeysSetting = on
             if self.securityKeysReady { self.offerSecurityKeys() }
+        }
+    }
+
+    /// Settings → Sharing changed USB redirection: offered, narrowed or withdrawn at once with a
+    /// new UsbCaps (§8.1 step 3); devices already attached stay until the viewer detaches them.
+    /// Kept even before ClientHello, for the SessionUSB made then.
+    func usbSettingChanged(_ s: USBSettings?) {
+        channel.queue.async { [weak self] in
+            guard let self, !self.ended else { return }
+            self.usbSetting = s
+            self.usb?.settingsChanged(s)
+        }
+    }
+
+    /// DisableUSBRedirection changed: SessionUSB reads it again and sends a new UsbCaps.
+    func usbPolicyChanged() {
+        channel.queue.async { [weak self] in
+            guard let self, !self.ended else { return }
+            self.usb?.settingsChanged(self.usbSetting)
         }
     }
 
@@ -901,6 +928,8 @@ final class Session: @unchecked Sendable {
                 if caps.contains(.inputExt) { self.send(.inputCaps(.all)) }
                 // Only to viewers with caps bit 17 (PROTOCOL.md §7.2), after the other caps.
                 if caps.contains(.securityKeys) { self.channel.queue.async { [weak self] in self?.offerSecurityKeys(first: true) } }
+                // Only to viewers with caps bit 18 (PROTOCOL.md §8.1), after SkCaps; none without a controller.
+                if caps.contains(.usb) { self.channel.queue.async { [weak self] in self?.usb?.start() } }
                 if self.audioOff { self.send(.audioConfig(.off)) }
                 self.audio?.arm()
                 self.helloSent = true

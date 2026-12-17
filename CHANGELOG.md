@@ -27,6 +27,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
   the session gives them back to Windows. Needs [usbipd-win](https://github.com/dorssel/usbipd-win)
   (Glide offers to install it with winget) and a Mac host that supports it (not released yet).
   The Microsoft Store version can't run the setup step, and Glide Cloud sessions don't offer it.
+- Mac, experimental and off by default: **USB devices from the PC** (the Mac's half). Settings →
+  Sharing → *USB devices* has *Let the PC share USB devices* and *Keyboards and pointers* (off
+  unless turned on), and shows whether this Mac can present them. It can't yet in any build: the
+  virtual USB controller needs an entitlement Apple hasn't granted Glide, so Settings says "needs
+  Apple's approval" and no PC is offered the feature. Organizations can turn it off with the
+  `DisableUSBRedirection` preference (in the MDM templates; `tools/fill-mdm-profiles.sh --disable-usb`).
 - Windows, managed PCs: the `DisableUSBRedirection` and `USBAllowedDevices` policies (ADMX
   included) turn USB devices for the Mac off, or limit them to listed `VID` or `VID:PID` devices.
 

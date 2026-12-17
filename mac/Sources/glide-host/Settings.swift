@@ -78,6 +78,8 @@ final class SettingsModel: ObservableObject {
     /// "Allow this computer to be controlled" and whether it can be changed here.
     @Published private(set) var allowControl = Hosting.shared.state.on
     @Published private(set) var allowLocked = Hosting.shared.state.locked
+    /// DisableUSBRedirection is set (read every refresh): the USB switches are disabled.
+    @Published private(set) var usbManagedOff = ManagedConfig.usbRedirectionDisabled()
     @Published private(set) var screen: Check = .unknown
     /// Screen Recording is granted, but this process started before the grant.
     @Published private(set) var screenNeedsRestart = false
@@ -132,6 +134,8 @@ final class SettingsModel: ObservableObject {
         let st = Hosting.shared.state
         if st.on != allowControl { allowControl = st.on }
         if st.locked != allowLocked { allowLocked = st.locked }
+        let usbOff = ManagedConfig.usbRedirectionDisabled()
+        if usbOff != usbManagedOff { usbManagedOff = usbOff }
         if ManagedViewer.shared.isManaged != viewerManaged { viewerManaged = ManagedViewer.shared.isManaged }
         refreshViewer()
         refreshPermissions()
@@ -409,6 +413,30 @@ final class SettingsModel: ObservableObject {
         actions.sharingChanged(c)
         notice = on ? "Saved. A connected PC can now lend its SSH agent; it is turned on there, for each session."
             : "Saved. Security-key forwarding is off, also for the connected PC."
+    }
+
+    /// host.json `usb` (PROTOCOL.md §8.7). Applies at once, like security keys: a connected PC
+    /// gets a new UsbCaps, and a narrower one detaches what it no longer covers.
+    func setUSB(_ on: Bool) {
+        guard let c = save("the USB setting", { $0.usb = ($0.usb ?? USBSettings()).enabling(on) }) else { return }
+        actions.sharingChanged(c)
+        notice = !on ? "Saved. USB sharing is off, also for the connected PC."
+            : VirtualUSBController.status == .ready ? "Saved. A connected PC can now share its USB devices with this Mac."
+            : "Saved. This Mac can't present USB devices until Glide has Apple's approval."
+    }
+
+    /// host.json `usb.allow`: `hid_input` (keyboards and pointers) in or out.
+    func setUSBInput(_ on: Bool) {
+        guard let c = save("the USB setting", { $0.usb = ($0.usb ?? USBSettings()).allowingInput(on) }) else { return }
+        actions.sharingChanged(c)
+        notice = on ? "Saved. A PC can also share keyboards and mice: they type and click on this Mac."
+            : "Saved. Keyboards and mice from the PC are no longer presented."
+    }
+
+    /// Settings → Sharing: whether this build can present USB devices (read when the tab draws).
+    var usbStatus: String {
+        if usbManagedOff { return "Turned off by your organization" }
+        return VirtualUSBController.status.summary
     }
 
     /// The SSH_AUTH_SOCK and ~/.ssh/config lines (Glide never sets them itself).
@@ -905,6 +933,7 @@ struct SettingsView: View {
     private var sharing: some View {
         let clip = m.config.clipboard ?? ClipboardSettings()
         let files = HostFileConfig(m.config.files)
+        let usb = m.config.usb ?? USBSettings()
         return Form {
             Section {
                 toggle("Sync the clipboard with the viewer", clip.isEnabled) { m.setClipboard($0) }
@@ -948,6 +977,17 @@ struct SettingsView: View {
                 Text("Security keys (experimental)")
             } footer: {
                 note("ssh on this Mac can sign with the keys of the PC's SSH agent (a YubiKey plugged into the PC) once the PC turns it on for the session; the PC asks you to confirm what gets signed. The socket exists only while it's on. Glide doesn't change SSH_AUTH_SOCK: point ssh at the socket with the setup lines. Applies at once. Not in Glide Cloud sessions yet.")
+            }
+            Section {
+                toggle("Let the PC share USB devices", usb.isEnabled && !m.usbManagedOff) { m.setUSB($0) }
+                    .disabled(m.usbManagedOff)
+                toggle("Keyboards and pointers", usb.allowsInput) { m.setUSBInput($0) }
+                    .disabled(!usb.isEnabled || m.usbManagedOff)
+                LabeledContent("This Mac", value: m.usbStatus)
+            } header: {
+                Text("USB devices (experimental)")
+            } footer: {
+                note("A USB device plugged into the PC (a security key, a smart card reader) appears on this Mac as if it were plugged in here, once the PC shares it for the session. Keyboards and pointers are off unless you turn them on: they type and click on this Mac. Applies at once. Not in Glide Cloud sessions yet.")
             }
         }
         .formStyle(.grouped)

@@ -1,8 +1,11 @@
 # USB redirection (design)
 
-**Status: phase U1 (Windows) built; the Mac half is in progress.** Written 2026-12-16. U1 on
-Windows: the §8 codec and gate (`windows/src/usb/`), usbipd-win, the firewall rule and the picker
-(`windows/src/win/usb.rs`, `win/usb_setup.rs`); not yet tried on real hardware. The wire format is specified in
+**Status: phase U1 built; U2's controller built and tested against a fake, not yet run.** Written
+2026-12-16. U1 on Windows: the §8 codec and gate (`windows/src/usb/`), usbipd-win, the firewall rule
+and the picker (`windows/src/win/usb.rs`, `win/usb_setup.rs`); not yet tried on real hardware. U2 on
+the Mac: the virtual controller (`GlideCore/USBVirtualController.swift`, `glide-host/VirtualUSBController.swift`),
+the session wiring, Settings and the signing plumbing, all off by default; without Apple's
+entitlement the controller can't start, so no host sends `UsbCaps` yet ([§8](#8-phased-plan), U2). The wire format is specified in
 [PROTOCOL.md §8](PROTOCOL.md#8-usb-redirection-v19), with reference vectors in
 `docs/usb-vectors.json` (`tools/mock_host.py --usb-vectors`). The phased plan is [§8](#8-phased-plan).
 
@@ -570,10 +573,12 @@ USB serial number), the picker shows it as not shared yet and asks once more.
   an interrupt rate, and command, doorbell and interest handlers;
   [Apple](https://developer.apple.com/documentation/iousbhost/iousbhostcontrollerinterface)). Glide
   implements the controller, port, device and endpoint state machines it drives, in the host
-  process. No DriverKit, no kext. The controller is created with the first attached device and
-  destroyed with the last. The host sends `UsbCaps` only when its own signature carries the
-  entitlement (`SecTaskCopyValueForEntitlement`), and a controller that still fails to start
-  refuses the device with reason 3.
+  process. No DriverKit, no kext. Each session whose viewer set caps bit 18 creates its
+  controller (8 empty ports) when it would offer USB, before `UsbCaps`, so that `UsbCaps` is sent
+  only once a controller really works; it is destroyed when the session ends or USB is turned off.
+  Without the entitlement in its own signature (`SecTaskCopyValueForEntitlement`) the host doesn't
+  even try. A controller that fails later withdraws the offer (`UsbCaps` with zeros: every device
+  detached, reason 1); a port that can't take a device refuses it with reason 3.
 - **Entitlement:** `com.apple.developer.usb.host-controller-interface`. The SDK names it
   (`kIOUSBHostControllerInterfaceEntitlement` in IOUSBHostFamilyDefinitions.h, as the generated
   [objc2-io-kit](https://docs.rs/objc2-io-kit/) bindings show). Apple's entitlement reference has
@@ -596,6 +601,12 @@ USB serial number), the picker shows it as not shared yet and asks once more.
   (README). Whether a non-root process with the entitlement can create the controller is
   **UNCONFIRMED** (U2 answers it). If root is needed, the controller moves into a small
   privileged helper (`SMAppService` daemon) that the host talks to over XPC: about 1.5 weeks more.
+  What U2 found without the grant (macOS 27.4, Apple silicon, an unentitled non-root process): the
+  initializer fails with `kIOReturnNotOpen` (`0xE00002CD`), "Unable to connect to the kernel". The
+  SDK headers (`IOUSBHostControllerInterface.h`, `IOUSBHostFamilyDefinitions.h`) name only the
+  entitlement as a requirement and say nothing of root, and the kernel side
+  (`AppleUSBUserHCI.kext`) gives nothing more on disk. So Q1 is still open: it needs the grant, or
+  a VM with AMFI off.
 
 ### 6.2 Signing and builds
 
@@ -606,11 +617,18 @@ USB serial number), the picker shows it as not shared yet and asks once more.
   `com.apple.developer.team-identifier`.
 - macOS refuses to launch an app that claims a managed entitlement without a matching profile
   (inference; the standard AMFI behaviour). So the entitlement goes into the signature only when the
-  release pipeline has the profile (a new `release` secret, `MACOS_PROVISIONING_PROFILE`), and
-  `tools/mac-sign.sh` adds it only then. Self-signed and development builds never claim it; their
-  Settings say "USB devices need the signed release of Glide", and the host never sends `UsbCaps`.
-- `packaging/macos/glide-host.entitlements` stays empty for every other build; its comment gets the
-  one exception.
+  release pipeline has the profile (the optional `release` secret `MACOS_PROVISIONING_PROFILE`,
+  decoded to `GLIDE_PROVISIONING_PROFILE`), and `tools/mac-sign.sh` adds it only then. Built in U2:
+  `glide_profile_entitlements` checks the profile (team, `com.apple.application-identifier` equal
+  to `<team>.<bundle id>`, not expired, `ProvisionsAllDevices`, and that it grants every key of
+  `packaging/macos/glide-host-usb.entitlements`), merges those keys and the two identifiers into
+  the entitlements, and `make-host-app.sh` embeds the profile before signing.
+  `glide_check_entitlements` then refuses a build that claims a restricted entitlement with no
+  profile embedded. `tools/test-mac-sign.sh` covers both with fabricated profiles. Self-signed and
+  development builds never claim it; Settings → Sharing says "needs Apple's approval", and the host
+  never sends `UsbCaps`.
+- `packaging/macos/glide-host.entitlements` stays empty for every build; the restricted key lives
+  in `glide-host-usb.entitlements`, used only with a profile.
 
 ### 6.3 Developing before the grant
 
@@ -691,6 +709,30 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 - `glide-host/VirtualUSBController.swift`: `IOUSBHostControllerInterface` with 8 ports (low, full,
   high speed), the controller, port, device and endpoint commands, doorbells to `USBIP_CMD_SUBMIT`,
   completions from the reply check, unlink on abort, port disconnect on detach: ~2 weeks.
+
+  **Built (2026-12-16), without the grant.** The logic is sans-IO in
+  `GlideCore/USBVirtualController.swift` behind a `USBCIDriver` seam; `VirtualUSBController` is the
+  thin IOUSBHost adapter (state machines, rings, frame updates every 100 ms, interest
+  notifications). `SessionUSB` creates `HostUSBDevices` only when host.json `usb` is on, the
+  session is on the LAN, `DisableUSBRedirection` isn't set and the controller came up; then it
+  sends `UsbCaps` after `SkCaps` and routes the §8 messages. Settings → Sharing has "Let the PC
+  share USB devices" and "Keyboards and pointers" (both off by default) and the controller's
+  status; both apply at once. What each part rests on:
+
+  | | How it was checked |
+  |---|---|
+  | Command, port, device and endpoint handling, doorbells to submits, completions, SET_ADDRESS and port reset locally, pause → unlink, parked results, usbipd's whole-endpoint abort (collateral unlink and resubmit of the other direction; a transfer cancelled unasked fails with an error), NoResponse Setup and data stages, a refused completion blocks the endpoint (never a resubmit), a second data stage refused, isochronous endpoints refused, detach → port disconnect, controller failure → offer withdrawn | `glide-selftest` ("usb ci"): a fake driver with the rings in arrays, the real `HostUSBDevices` and the recorded YubiKey (enumeration, SET_CONFIGURATION, report descriptor, CTAPHID `INIT`, stall and reset). Mutating the collateral unlink, the sibling resubmit, the parking, the reset speed or the data-stage rule makes checks fail |
+  | The constants, message layout and capabilities against the SDK | `swift test` (`VirtualUSBControllerTests`) compares them with IOUSBHost's own definitions |
+  | No entitlement → no controller, no `UsbCaps` | `swift test`: `start` returns `notEntitled` without trying; the real initializer, tried once by hand on macOS 27.4 unentitled, fails with `0xE00002CD` (§6.1) |
+  | Settings, host.json `usb`, `DisableUSBRedirection` | `glide-selftest` |
+  | Signing with a profile; refusing a restricted entitlement without one | `tools/test-mac-sign.sh` (fabricated profiles, ad hoc signatures, nothing launched) |
+  | The adapter (`VirtualUSBController`), the session wiring, the Settings section | compiled only: nothing can run them without a controller |
+
+  Still needs a VM with SIP and AMFI off, or the grant: that macOS accepts the capabilities and
+  drives the ports as assumed (the "UNCONFIRMED" list at the top of `USBVirtualController.swift`:
+  completing every message, the control-transfer stage rules, one transfer per endpoint, frame
+  updates); enumeration of a real device through usbipd-win; the end-to-end checks below; Q1, Q5
+  and Q6.
 - End to end in the VM: the PC's YubiKey on webauthn.io in Brave and Safari (register and sign in),
   PIV through CryptoTokenKit (`security list-smartcards`), Yubico Authenticator: ~1 week.
 - Answers: root or not ([§6.1](#61-the-api-and-the-entitlement)); which first-attach prompts macOS
@@ -699,12 +741,27 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 
 **U3: real hardware** (once Apple grants the entitlement):
 
-- The provisioning profile in the release pipeline (`MACOS_PROVISIONING_PROFILE`, `mac-sign.sh`),
-  and the Settings message for builds without it: ~0.5 week.
+- Add `MACOS_PROVISIONING_PROFILE` to the `release` environment (the pipeline and the Settings
+  message for builds without it were built in U2): ~½ day.
 - The owner's test: YubiKey on the PC, Brave on the Mac, a real site; then detach, unplug and
   reconnect cases. Glide Cloud stays off until the `session.usb` audit events exist (as security
   keys did): ~0.5–1 week with the audit events.
 - THREAT_MODEL.md and this page move from "design" to what was built.
+- Hardware checklist, what only a running controller shows (each was read from headers or
+  disassembly, not seen working):
+  - NoResponse messages: `-[IOUSBHostCIEndpointStateMachine
+    enqueueTransferCompletionForMessage:status:transferLength:error:]` passes over valid NoResponse
+    messages before the one it completes and fails ("does not match the current transfer") for a
+    message that isn't that one. Seen by the PR #119 review in an lldb disassembly of IOUSBHost on
+    the owner's Mac (macOS 27.4, build 26D5036g, installed on 2026-12-16), not on a running controller: check which
+    messages the kernel marks NoResponse in a control transfer, that the adapter's cursor walk
+    completes the right one, and that no completion is refused in normal use (a refusal blocks
+    the endpoint; the log says so).
+  - Which refCon the interest callback receives for kUSBHostMessageControllerException and
+    kIOMessageServiceIsTerminated: the adapter expects the interface object, and with one
+    controller fails it whatever the refCon.
+  - The registry entry that carries the controller's UUID (USBBoundDrivers' walk) and the classes
+    bound under a YubiKey (hardening, PR #124).
 
 **Total:** about 8–9 weeks of work, U1 and S now, U2 next, U3 whenever Apple answers.
 
@@ -712,11 +769,11 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 
 | # | Question | Answered in |
 |---|---|---|
-| Q1 | Does a non-root process with the entitlement get a working controller? | U2 |
+| Q1 | Does a non-root process with the entitlement get a working controller? | U2 in a VM, or the grant (unentitled: `0xE00002CD`; the headers mention no root requirement, §6.1) |
 | Q2 | Does the Windows smart-card stack veto usbipd's import of a YubiKey whose CCID interface it holds (`ST_DEV_BUSY`, `CR_REMOVE_VETOED` in `ConnectedClient`)? | U1, owner's PC |
 | Q3 | Does Glide's block rule stop LAN clients while loopback still works, with usbipd's allow rule present? Does it break `usbipd attach --wsl` under WSL 2's NAT networking, does excluding the WSL subnet fix that, and does mirrored networking go over loopback? | U1, owner's PC and another machine |
 | Q4 | Can the Microsoft Store (MSIX) build run the elevated `--usb-setup` step and winget? | U1: not in the Store build (below) |
-| Q5 | Which first-attach prompts (Keyboard Setup Assistant, "Allow accessory to connect?") does macOS show for a device on a virtual controller? | U2 |
+| Q5 | Which first-attach prompts (Keyboard Setup Assistant, "Allow accessory to connect?") does macOS show for a device on a virtual controller? | U2 in a VM, or the grant (needs a running controller) |
 | Q6 | Can the controller present SuperSpeed ports? | U2 (not needed for v1) |
 
 **Q4, what U1 found (documentation only, not tried).** Microsoft's packaging guidance says apps
@@ -739,9 +796,12 @@ Not part of this design's checks yet; each becomes work in the phase named.
 - **Vectors fed in chunks.** The shared vectors give each stream whole; `--selftest` already feeds
   them in pieces, but the Rust and Swift tests should too, so every implementation shows it holds
   incomplete headers the same way (U1).
-- **usbipd's whole-endpoint abort.** usbipd-win can't cancel one transfer: it aborts the whole
-  endpoint once it has an unlink for every pending submit on it (`AttachedEndpoint.HandleUnlinkAsync`).
-  The Mac must tolerate the other transfers of that endpoint failing and resubmit them (U2).
+- **usbipd's whole-endpoint abort.** Done in U2: usbipd-win aborts the whole endpoint once it has
+  an unlink for every pending submit on it (`AttachedEndpoint.HandleUnlinkAsync`). Pausing one
+  direction of an endpoint also unlinks the other direction's transfer, which is submitted again
+  (this side's own unlinks, so they spend no budget). A transfer that comes back cancelled without
+  the Mac asking completes with an error: the endpoint halts and macOS resets it, never an endless
+  resubmit.
 - **Unbind when the feature is turned off.** Done in U1: Glide records the devices it shared
   (config `usb_shared`), and turning the switch off offers to stop sharing them (one UAC prompt).
 - **usbipd-win's port.** Done in U1: the viewer finds the port usbipd's process listens on
@@ -760,8 +820,31 @@ Not part of this design's checks yet; each becomes work in the phase named.
   for every submit pending on that endpoint; the gate counts it until then (PROTOCOL.md §8.5
   rule 7). It never sends a `RET_SUBMIT` for a submit after the `RET_UNLINK` (−104) that ended it:
   its writer drops the reply of a submit an unlink won.
-- **Read the managed `DisableUSBRedirection` preference** on the Mac (`USBPolicy.offer` already
-  takes it as `managedOff`) (U2).
+- **Read the managed `DisableUSBRedirection` preference** on the Mac. Done in U2: read when a session
+  starts offering USB, on every Settings change and whenever it changes (a configuration profile
+  change, or within 5 s for ordinary preferences); a value that isn't a boolean counts as set, and
+  while it's set the Settings switches are disabled ("Turned off by your organization"). The MDM
+  templates and `tools/fill-mdm-profiles.sh --disable-usb` set it.
+- **Command timeouts share the session queue.** The controller answers commands on the session
+  queue, and a `respondFrame` that sleeps on it (a slow send) delays them; macOS's command timeout
+  (4 s for most) is fatal to the controller. A queue of its own for the controller would remove
+  the coupling (U3).
+- **Transfers over 1 MiB fail rather than split.** A Normal message longer than `USB_URB_MAX` is
+  completed with an error; splitting it into several submits would carry it (U3, if a device
+  needs it).
+- **`remove()` leaves messages in the ring.** Destroying a device doesn't complete the transfer
+  messages still queued on its endpoints; they are left for macOS to abort. The controller could
+  complete them as offline first (U3).
+- **BOS and string descriptors are passed through unchecked.** Only device, configuration and
+  report descriptors are checked (§8.5); a BOS descriptor's capabilities and string descriptors
+  reach macOS as the device sent them (hardening, if cheap).
+- **One transfer per endpoint.** The controller keeps one transfer on the wire per endpoint, so a
+  bulk IN endpoint reads nothing ahead. Enough for HID and CCID; a mass-storage device would want
+  several (U3, if measured too slow).
+- **Pace `UsbData` behind video.** The session writes the device channels' messages as they come;
+  bulk data isn't held back for video frames yet (U3, with the latency measurements).
+- **A device list and Detach on the Mac.** The menu bar doesn't list the PC's devices yet, and only
+  the PC can detach one (U3).
 - **Record what macOS does with a redirected device**: which configuration its stack selects, and
   whether its HID parser joins a usage to the page in effect where it is declared or at the next
   Main item (the host's classifier assumes either, §8.6) (U2).

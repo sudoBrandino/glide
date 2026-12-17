@@ -341,6 +341,8 @@ public enum USBDescriptors {
         public var number: UInt8, alternate: UInt8, cls: UInt8, subclass: UInt8, proto: UInt8
         /// wDescriptorLength of the report descriptor its HID descriptor names, if any.
         public var reportLength: UInt16?
+        /// One of its endpoint descriptors is isochronous (refused: the controller doesn't carry them).
+        public var isochronous = false
     }
 
     public enum Check: Equatable, Sendable {
@@ -433,7 +435,8 @@ public enum USBDescriptors {
     /// Every interface descriptor of a full configuration (or other-speed configuration),
     /// alternate settings included. Throws if it is malformed: shorter or longer than its
     /// wTotalLength, a descriptor with bLength < 2 or running past wTotalLength, an interface
-    /// descriptor shorter than 9 bytes.
+    /// descriptor shorter than 9 bytes. An endpoint descriptor marks the interface before it
+    /// isochronous if its bmAttributes say so.
     public static func configInterfaces<C: Collection>(_ cfg: C) throws -> [Interface] where C.Element == UInt8, C.Index == Int {
         let b = Array(cfg)
         guard b.count >= 9, b[0] >= 9, b[1] == 2 || b[1] == 7 else { throw Malformed(why: "not a configuration descriptor") }
@@ -453,6 +456,8 @@ public enum USBDescriptors {
                     if b[k] == 0x22 { out[last].reportLength = UInt16(b[k + 1]) | UInt16(b[k + 2]) << 8; break }
                     k += 3
                 }
+            } else if b[p + 1] == 5, len >= 7, let last = out.indices.last, b[p + 3] & 3 == 1 {
+                out[last].isochronous = true
             }
             p += len
         }
@@ -491,6 +496,7 @@ public enum USBDescriptors {
                     return .refuse(reason: USB.notAllowed, why: "malformed report descriptor: \(error)")
                 }
                 guard let c else { return .refuse(reason: USB.unsupported, why: String(format: "class 0x%02x", i.cls)) }
+                if i.isochronous { return .refuse(reason: USB.unsupported, why: "isochronous endpoint") }
                 guard allow.contains(c) else { return .refuse(reason: USB.notAllowed, why: "\(c.names.first ?? "?") not allowed") }
                 cats.formUnion(c)
             }
@@ -652,6 +658,24 @@ public struct USBSettings: Codable, Equatable, Sendable {
     public var isEnabled: Bool { enabled ?? false }
     /// The categories `allow` names (unknown names ignored); security keys and smart cards if unset.
     public var categories: USBCategories { allow.map { USBCategories(names: $0) } ?? .defaultAllowed }
+    /// Keyboards and pointers (`hid_input`) are presented (Settings: "Keyboards and pointers").
+    public var allowsInput: Bool { categories.contains(.hidInput) }
+
+    /// Settings' switches, as host.json keeps them: `enabled` only when on, `allow` only when it
+    /// differs from the default. Nil: everything at its default (the key is left out).
+    public static func from(enabled: Bool, categories: USBCategories) -> USBSettings? {
+        let c = categories.intersection(.all)
+        let s = USBSettings(enabled: enabled ? true : nil, allow: c == .defaultAllowed ? nil : c.names)
+        return s == USBSettings() ? nil : s
+    }
+
+    /// The same settings with "Keyboards and pointers" on or off.
+    public func allowingInput(_ on: Bool) -> USBSettings? {
+        Self.from(enabled: isEnabled, categories: on ? categories.union(.hidInput) : categories.subtracting(.hidInput))
+    }
+
+    /// The same settings with the main switch on or off (the categories are kept).
+    public func enabling(_ on: Bool) -> USBSettings? { Self.from(enabled: on, categories: categories) }
 }
 
 /// What the host puts in UsbCaps (`.none`: it sends none).
