@@ -7,7 +7,9 @@
 //!
 //! With WSL, `usbipd attach --wsl` connects from the WSL subnet, so the user may choose a rule
 //! that blocks every remote address except that subnet ("Keep WSL working"); the subnet can change
-//! at each boot, and the check says when it moved.
+//! at each boot, and the check says when it moved. While WSL is stopped nothing on this PC owns
+//! that subnet, so a network numbered over it could reach usbipd: the check says so (a hint, with
+//! Repair) but doesn't refuse, since WSL needs the exemption back the moment it starts.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -265,6 +267,11 @@ pub enum RuleStatus {
     /// "Keep WSL working", WSL runs, and the rule blocks everything (it was made while WSL
     /// wasn't running): usbipd is protected, WSL just can't reach it until Repair.
     WslBlocked,
+    /// The rule lets in one subnet (WSL's, when it was made) and WSL isn't running, so no adapter
+    /// on this PC owns it: a network that uses those addresses could reach usbipd. Attaching goes
+    /// on (a hint offers Repair, which blocks everything until WSL runs again); refusing would
+    /// break WSL users each time WSL stops.
+    WslStopped,
     /// Windows Firewall is off for the current network's profile.
     FirewallOff,
     /// Another firewall product is registered: Glide can't check what it lets in.
@@ -272,9 +279,11 @@ pub enum RuleStatus {
 }
 
 impl RuleStatus {
-    /// The rule keeps usbipd local: attaching goes ahead and nothing warns.
+    /// Attaching goes ahead and nothing warns. The rule keeps usbipd local, except for
+    /// `WslStopped`: WSL's unowned subnet still gets in, an accepted trade-off that only a hint
+    /// mentions (USB_REDIRECTION.md §4.2).
     pub fn ok(&self) -> bool {
-        matches!(self, RuleStatus::Effective | RuleStatus::WslBlocked)
+        matches!(self, RuleStatus::Effective | RuleStatus::WslBlocked | RuleStatus::WslStopped)
     }
 
     /// Whether Repair (re-adding the rule) can fix it: not when Windows Firewall is off or
@@ -283,9 +292,19 @@ impl RuleStatus {
         !matches!(self, RuleStatus::FirewallOff | RuleStatus::CantCheck)
     }
 
+    /// The USB devices menu's hint (with Repair) when `shared` devices are bound: `WslStopped`
+    /// only matters while something is shared (nothing else is exposed through usbipd).
+    pub fn menu_hint(&self, shared: usize) -> Option<&'static str> {
+        self.hint().filter(|_| shared > 0 || *self != RuleStatus::WslStopped)
+    }
+
     /// A note that doesn't block anything, or None.
     pub fn hint(&self) -> Option<&'static str> {
-        (*self == RuleStatus::WslBlocked).then_some("WSL can't reach usbipd until you Repair")
+        match self {
+            RuleStatus::WslBlocked => Some("WSL can't reach usbipd until you Repair"),
+            RuleStatus::WslStopped => Some("WSL isn't running, but its network can still reach usbipd until you Repair"),
+            _ => None,
+        }
     }
 
     /// For the attach refusal and the warning.
@@ -296,6 +315,7 @@ impl RuleStatus {
             RuleStatus::Wrong(why) => format!("Glide's firewall rule for usbipd doesn't protect it ({why})"),
             RuleStatus::WslMoved => "WSL's network changed since Glide's firewall rule for usbipd was made".into(),
             RuleStatus::WslBlocked => "usbipd is reachable from this PC only; WSL can't reach it until you Repair".into(),
+            RuleStatus::WslStopped => "WSL isn't running, but Glide's firewall rule for usbipd still lets in WSL's network, which another network could use until you Repair".into(),
             RuleStatus::FirewallOff => "Windows Firewall is off for this network, so Glide can't keep usbipd local".into(),
             RuleStatus::CantCheck => "another firewall program is installed, and Glide can't check that it keeps usbipd local".into(),
         }
@@ -353,6 +373,8 @@ pub fn check(rules: &[RuleView], usbipd_exe: &str, firewall: Firewall, wsl: Opti
     if !every(&r.local_addresses) || r.interfaces || !r.interface_types.trim().eq_ignore_ascii_case("All") {
         return RuleStatus::Wrong("it doesn't cover every network interface and address".into());
     }
+    // The rule lets in a subnet that no running WSL owns (WslStopped).
+    let mut unowned_gap = false;
     match v4_gap(&r.remote_addresses) {
         Ok(None) if keep_wsl && wsl.is_some() => {
             if !v6_full(&r.remote_addresses) {
@@ -364,12 +386,13 @@ pub fn check(rules: &[RuleView], usbipd_exe: &str, firewall: Firewall, wsl: Opti
         Ok(Some((lo, hi))) => {
             let gap_prefix = 32 - (hi - lo).checked_add(1).map_or(32, |n| n.trailing_zeros()) as u8;
             let is_subnet = (hi - lo).wrapping_add(1).is_power_of_two() && lo & !mask(gap_prefix) == 0;
-            // WSL not running: the gap is the subnet it last had, as when it runs; not worth a
-            // prompt each time WSL stops. Running on another subnet: Repair.
+            // WSL not running: the gap is the subnet it last had, and nothing on this PC owns it
+            // now. Not refused (WSL needs it back when it starts), but hinted (WslStopped).
+            // Running on another subnet: Repair.
             match wsl.map(|(a, p)| subnet(a, p)) {
                 _ if !is_subnet => return RuleStatus::Wrong("it lets in more than WSL's subnet".into()),
                 Some((net, p)) if u32::from(net) == lo && p == gap_prefix => {}
-                None => {}
+                None => unowned_gap = true,
                 Some(_) => return RuleStatus::WslMoved,
             }
         }
@@ -380,6 +403,9 @@ pub fn check(rules: &[RuleView], usbipd_exe: &str, firewall: Firewall, wsl: Opti
     }
     if !firewall.on {
         return RuleStatus::FirewallOff;
+    }
+    if unowned_gap {
+        return RuleStatus::WslStopped;
     }
     RuleStatus::Effective
 }
@@ -443,8 +469,21 @@ mod tests {
         let reordered = format!("{V6_ALL}, 172.27.96.0-255.255.255.255, 0.0.0.0/255.0.0.0, 1.0.0.0-172.27.79.255");
         assert_eq!(check(&one(rule(&reordered)), EXE, Firewall::ON, Some(wsl), false), RuleStatus::Effective);
         assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, Some((Ipv4Addr::new(172, 30, 0, 1), 20)), true), RuleStatus::WslMoved);
-        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, None, true), RuleStatus::Effective, "WSL stopped: no prompt");
-        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, None, false), RuleStatus::Effective);
+        // WSL stopped (#123): nothing on this PC owns the exempt subnet. Not refused, but hinted
+        // with Repair, whatever usb_keep_wsl says; no warning for shared devices.
+        for keep_wsl in [true, false] {
+            let stopped = check(&one(rule(&keep)), EXE, Firewall::ON, None, keep_wsl);
+            assert_eq!(stopped, RuleStatus::WslStopped, "keep_wsl {keep_wsl}");
+            assert!(stopped.ok() && stopped.repairable() && bound_warning(1, &stopped).is_none());
+            assert!(stopped.hint().is_some_and(|h| h.contains("Repair")), "{:?}", stopped.hint());
+            // In the menu only while something is shared; WslBlocked's hint shows regardless.
+            assert_eq!(stopped.menu_hint(0), None);
+            assert_eq!(stopped.menu_hint(1), stopped.hint());
+        }
+        assert_eq!(RuleStatus::WslBlocked.menu_hint(0), RuleStatus::WslBlocked.hint());
+        assert_eq!(RuleStatus::Effective.menu_hint(3), None);
+        assert_eq!(check(&one(rule(&keep)), EXE, Firewall { on: false, ..Firewall::ON }, None, true), RuleStatus::FirewallOff, "firewall off comes first");
+        assert!(matches!(check(&one(rule(&keep.replace("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ffff::"))), EXE, Firewall::ON, None, true), RuleStatus::Wrong(_)), "IPv6 still checked");
         // A gap that isn't one subnet, or two gaps: wrong.
         assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.1-255.255.255.255")), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
         assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.0-11.255.255.255,13.0.0.0-255.255.255.255")), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));

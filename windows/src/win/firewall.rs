@@ -27,12 +27,8 @@ pub const REPAIR_FLAG: &str = "--repair-firewall";
 /// Glide.exe: also allow reverse connect's port (`--repair-firewall --port 7421 --reverse-port 7420`).
 pub const REVERSE_PORT_FLAG: &str = "--reverse-port";
 
-/// The elevated repair's exit codes.
-pub const EXIT_OK: i32 = 0;
-pub const EXIT_FAILED: i32 = 1;
-pub const EXIT_USAGE: i32 = 2;
-/// glide-host: a custom, policy or Public block (or block-all) that the repair won't change.
-pub const EXIT_REFUSED: i32 = 3;
+/// The elevated repair's exit codes (`crate::firewall::repair_exit_text` says what they mean).
+pub use crate::firewall::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, EXIT_USAGE};
 
 const LOCAL_RULES: PCWSTR = w!(r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules");
 const POLICY_RULES: PCWSTR = w!(r"SOFTWARE\Policies\Microsoft\WindowsFirewall\FirewallRules");
@@ -207,6 +203,11 @@ fn old_programs(exe: &Path) -> Vec<std::path::PathBuf> {
 /// viewer's listen port) while reverse connect is on, and the old programs' rules. In the
 /// Microsoft Store package, its manifest's rule counts too (`firewall::apply_packaged_manifest`).
 pub fn app_check(exe: &Path, port: u16, reverse: Option<u16>) -> Result<logic::AppCheck, String> {
+    app_check_rules(exe, port, reverse).map(|(check, _)| check)
+}
+
+/// `app_check`, and the rules it was decided from (for the log around Repair).
+pub fn app_check_rules(exe: &Path, port: u16, reverse: Option<u16>) -> Result<(logic::AppCheck, Vec<Rule>), String> {
     let _com = Com::init();
     let s = snapshot_with(exe, logic::APP_RULE, &old_programs(exe))?;
     let path = exe.to_string_lossy();
@@ -218,13 +219,15 @@ pub fn app_check(exe: &Path, port: u16, reverse: Option<u16>) -> Result<logic::A
             && reverse.is_none_or(|r| logic::has_own_rule(&s.rules, &path, r, logic::REVERSE_RULE)),
         packaged: false,
     };
-    Ok(if super::packaged::is_packaged() { logic::apply_packaged_manifest(check, port) } else { check })
+    let check = if super::packaged::is_packaged() { logic::apply_packaged_manifest(check, port) } else { check };
+    Ok((check, s.rules))
 }
 
 /// Glide.exe's elevated repair (`firewall::app_repair`): removes the old programs' rules in its
 /// folder, disables Windows prompt blocks, and makes sure Glide's own rules are there: "Glide" for
 /// `port` and, when given, "Glide (reverse connect)" for `reverse`. Every change, and the result,
-/// goes to the log.
+/// goes to stderr (`repair_main`: no log file); This computer logs the exit code and its checks
+/// before and after.
 fn app_repair(exe: &Path, port: u16, reverse: Option<u16>) -> i32 {
     let _com = Com::init();
     let s = match snapshot_with(exe, logic::APP_RULE, &old_programs(exe)) {
@@ -382,6 +385,12 @@ fn viewer_repair(exe: &Path) -> i32 {
 }
 
 /// `--repair-firewall …` (both exes, elevated by `elevate`). Returns the exit code.
+///
+/// It writes no log file, like `win::usb_setup::setup_main`: as administrator, opening or
+/// rotating a file in the user's own `%LOCALAPPDATA%` could be redirected by a link. What it logs
+/// goes to stderr only, which is lost unless the caller redirected it: `dispatch::main` returns
+/// before `console::attach_parent`, so even a terminal shows nothing. The unelevated side (This
+/// computer) logs what the exit code means and its own firewall checks before and after.
 pub fn repair_main(args: &[String]) -> i32 {
     let mut it = args.iter();
     let (mut port, mut reverse, mut program) = (None, None, None);
@@ -395,16 +404,7 @@ pub fn repair_main(args: &[String]) -> i32 {
         }
     }
     let Ok(me) = std::env::current_exe() else { return EXIT_FAILED };
-    // No console: what goes wrong is logged next to the calling program's own log.
     let is_app = me.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Glide.exe"));
-    let log = if is_app {
-        "app.log"
-    } else if port.is_some() {
-        "host.log"
-    } else {
-        "viewer.log"
-    };
-    crate::viewer_log::start_as(log, &format!("{} {}: Windows Firewall repair (administrator)", me.file_name().unwrap_or_default().to_string_lossy(), env!("CARGO_PKG_VERSION")));
     // The package's rules are Windows' business (its manifest), and This computer offers no Repair there.
     if super::packaged::is_packaged() {
         crate::viewer_log!("firewall repair: not used in the Microsoft Store package");

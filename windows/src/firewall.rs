@@ -382,6 +382,42 @@ pub fn describe_rule(r: &Rule) -> String {
     )
 }
 
+/// The elevated repair's exit codes (`--repair-firewall`, `win::firewall::repair_main`).
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_FAILED: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+/// A custom, policy or Public block (or block-all) that the repair won't change.
+pub const EXIT_REFUSED: i32 = 3;
+
+/// What the elevated repair's exit code means, for the unelevated side's log (the elevated step
+/// writes no log file). None: it didn't finish (or couldn't be waited for).
+pub fn repair_exit_text(code: Option<i32>) -> String {
+    match code {
+        Some(EXIT_OK) => "done (exit 0)".into(),
+        Some(EXIT_FAILED) => "FAILED (exit 1): Windows Firewall couldn't read or change a rule".into(),
+        Some(EXIT_USAGE) => "FAILED (exit 2): the step didn't understand its options".into(),
+        Some(EXIT_REFUSED) => "done, but a block it won't change remains (exit 3): a custom, Group Policy or Public block rule, or Windows Firewall blocks all incoming connections".into(),
+        Some(c) => format!("FAILED (exit {c})"),
+        None => "didn't finish within a minute".into(),
+    }
+}
+
+/// The log lines for one firewall check of Glide.exe (`when`: "before Repair", "after Repair"):
+/// what This computer shows (`summary`), then each rule it was decided from.
+pub fn check_log(when: &str, result: &Result<(AppCheck, Vec<Rule>), String>, reverse_port: u16) -> Vec<String> {
+    match result {
+        Err(e) => vec![format!("firewall check {when}: can't read Windows Firewall: {e}")],
+        Ok((check, rules)) => {
+            let mut v = vec![format!("firewall check {when}: {}", check.summary(reverse_port))];
+            if rules.is_empty() {
+                v.push(format!("firewall check {when}: no rules for Glide"));
+            }
+            v.extend(rules.iter().map(|r| format!("firewall check {when}: found {}", describe_rule(r))));
+            v
+        }
+    }
+}
+
 /// The repair's last log line.
 pub fn repair_result(plan: &AppRepair, failed: usize) -> String {
     let what = format!("{} removed, {} disabled, {} added", plan.remove.len(), plan.disable.len(), plan.add.len());
@@ -661,6 +697,48 @@ mod tests {
         assert_eq!(repair_result(&plan, 0), "Windows Firewall repair: done (nothing to change)");
         let c = AppCheck { host: host_check(&rules, GLIDE, 7421, false, false), reverse: None, old: 0, own: true, packaged: false };
         assert!(c.ok() && !c.can_repair());
+    }
+
+    #[test]
+    fn repair_log_lines() {
+        // The unelevated side logs what the elevated step's exit code means (#118).
+        assert!(repair_exit_text(Some(EXIT_OK)).starts_with("done"));
+        assert!(repair_exit_text(Some(EXIT_FAILED)).contains("couldn't read or change a rule"));
+        assert!(repair_exit_text(Some(EXIT_REFUSED)).contains("won't change"));
+        assert!(repair_exit_text(Some(EXIT_USAGE)).contains("options"));
+        assert_eq!(repair_exit_text(Some(9)), "FAILED (exit 9)");
+        assert!(repair_exit_text(None).contains("didn't finish"));
+        // The re-check: This computer's summary, then each rule it was decided from.
+        let rules = vec![rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE | PROFILE_DOMAIN, GLIDE)];
+        let c = AppCheck { host: host_check(&rules, GLIDE, 7421, false, false), reverse: None, old: 0, own: true, packaged: false };
+        let lines = check_log("after Repair", &Ok((c, rules.clone())), 7420);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], format!("firewall check after Repair: {}", c.summary(7420)));
+        assert_eq!(lines[1], format!("firewall check after Repair: found {}", describe_rule(&rules[0])));
+        assert!(check_log("before Repair", &Ok((c, Vec::new())), 7420)[1].contains("no rules for Glide"));
+        assert_eq!(check_log("before Repair", &Err("access denied".into()), 7420), vec!["firewall check before Repair: can't read Windows Firewall: access denied".to_string()]);
+    }
+
+    /// The body of `pub fn name` in `src` (up to the closing brace at column 0).
+    fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let start = src.find(&format!("pub fn {name}(")).unwrap_or_else(|| panic!("no {name}"));
+        // The closing brace at column 0, whatever the checkout's line endings (CRLF on Windows).
+        let end = src[start..]
+            .match_indices("\n}")
+            .map(|(i, _)| i)
+            .find(|&i| matches!(src.as_bytes().get(start + i + 2), None | Some(b'\n' | b'\r')))
+            .expect("end of the function");
+        &src[start..start + end]
+    }
+
+    #[test]
+    fn elevated_steps_open_no_log_file() {
+        // As administrator, a log in the user's %LOCALAPPDATA% could be redirected by a link
+        // (#118): the elevated entry points log to stderr only.
+        for (src, name) in [(include_str!("win/firewall.rs"), "repair_main"), (include_str!("win/usb_setup.rs"), "setup_main")] {
+            let body = fn_body(src, name);
+            assert!(!body.contains("start_as") && !body.contains("viewer_log::start"), "{name} opens a log file");
+        }
     }
 
     #[test]

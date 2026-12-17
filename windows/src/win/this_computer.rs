@@ -54,8 +54,9 @@ const COPY_KEY_LABEL: &str = "Copy &key";
 /// The paired devices table: title and share of the width (percent) of each column.
 const PAIRED_COLUMNS: [(&str, i32); 3] = [("Mac", 42), ("Paired", 22), ("Key", 36)];
 
-/// The repair's exit code, the check, the agent's port and reverse connect's (when used).
-type Checked = (Option<Option<i32>>, Option<AppCheck>, u16, Option<u16>);
+/// The repair's exit code (Err: it didn't start, and why), the check, the agent's port and
+/// reverse connect's (when used).
+type Checked = (Option<Result<Option<i32>, &'static str>>, Option<AppCheck>, u16, Option<u16>);
 
 struct Dialog {
     exe: PathBuf,
@@ -326,7 +327,7 @@ impl Dialog {
             return;
         }
         let (port, reverse) = app::firewall_ports();
-        let proc = if repair {
+        let repair_args = if repair {
             if super::packaged::is_packaged() {
                 return;
             }
@@ -349,14 +350,7 @@ impl Dialog {
             if let Some(r) = reverse {
                 args.push_str(&format!(" {} {r}", fw::REVERSE_PORT_FLAG));
             }
-            match fw::elevate(h, &args) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    set_text(h, RULES, e);
-                    self.repairable.set(true);
-                    return;
-                }
-            }
+            Some(args)
         } else {
             None
         };
@@ -365,9 +359,31 @@ impl Dialog {
         self.pending.replace(Some(rx));
         self.repairable.set(false);
         set_text(h, RULES, if repair { "Updating Windows Firewall and checking again…" } else { "Checking Glide’s inbound rules…" });
+        let owner = h.0 as isize;
         std::thread::spawn(move || {
-            let repaired = proc.map(fw::Elevated::wait);
-            let result = fw::app_check(&exe, port, reverse).ok();
+            // The elevated step writes no log of its own (`fw::repair_main`): what it found and
+            // did shows in our checks before and after it, and what its exit code means.
+            let log = |when: &str| {
+                let checked = fw::app_check_rules(&exe, port, reverse);
+                for line in crate::firewall::check_log(when, &checked, reverse.unwrap_or(crate::protocol::DEFAULT_PORT)) {
+                    crate::viewer_log!("{line}");
+                }
+                checked.ok().map(|(c, _)| c)
+            };
+            let repaired = repair_args.map(|args| {
+                log("before Repair");
+                // This window owns the UAC prompt (closed meanwhile, the prompt just has no owner).
+                let p = fw::elevate(HWND(owner as *mut _), &args)?;
+                let code = p.wait();
+                crate::viewer_log!("firewall repair (administrator step): {}", crate::firewall::repair_exit_text(code));
+                Ok(code)
+            });
+            if let Some(Err(e)) = repaired {
+                crate::viewer_log!("firewall repair: {e}");
+                let _ = tx.send((repaired, None, port, reverse));
+                return;
+            }
+            let result = if repaired.is_some() { log("after Repair") } else { fw::app_check(&exe, port, reverse).ok() };
             let _ = tx.send((repaired, result, port, reverse));
         });
     }
@@ -450,7 +466,13 @@ impl Dialog {
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => Some((None, None, 0, None)),
         });
-        if let Some((repaired, result, port, reverse)) = result {
+        if let Some((Some(Err(e)), _, _, _)) = result {
+            // The elevated step didn't start (UAC cancelled): nothing changed, Repair stays.
+            self.pending.take();
+            set_text(h, RULES, e);
+            self.repairable.set(true);
+        } else if let Some((repaired, result, port, reverse)) = result {
+            let repaired = repaired.map(|r| r.unwrap_or(None));
             self.pending.take();
             // The app's note (status line, tray) follows what this window found.
             if let Some(r) = result {

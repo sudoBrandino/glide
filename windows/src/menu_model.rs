@@ -715,6 +715,16 @@ mod tests {
         let m = build(&s);
         assert_eq!(state(&m, Cmd::UsbRepair), (false, true));
         assert!(to_text(&m).contains("WSL can't reach usbipd"));
+        // WSL stopped while its subnet is exempt (#123): the hint, with Repair, blocks nothing.
+        let stopped = crate::usb::fwrule::RuleStatus::WslStopped;
+        s.usb.as_mut().unwrap().hint = stopped.menu_hint(1).map(str::to_string);
+        let m = build(&s);
+        let t = to_text(&m);
+        assert_eq!(state(&m, Cmd::UsbRepair), (false, true));
+        assert!(t.contains("WSL isn't running, but its network can still reach usbipd until you Repair"), "{t}");
+        // Nothing shared: no hint, so no Repair.
+        s.usb.as_mut().unwrap().hint = stopped.menu_hint(0).map(str::to_string);
+        assert!(!to_text(&build(&s)).contains("Repair USB"));
     }
 
     #[test]
