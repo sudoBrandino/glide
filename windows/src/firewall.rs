@@ -722,7 +722,12 @@ mod tests {
     /// The body of `pub fn name` in `src` (up to the closing brace at column 0).
     fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
         let start = src.find(&format!("pub fn {name}(")).unwrap_or_else(|| panic!("no {name}"));
-        let end = src[start..].find("\n}\n").expect("end of the function");
+        // The closing brace at column 0, whatever the checkout's line endings (CRLF on Windows).
+        let end = src[start..]
+            .match_indices("\n}")
+            .map(|(i, _)| i)
+            .find(|&i| matches!(src.as_bytes().get(start + i + 2), None | Some(b'\n' | b'\r')))
+            .expect("end of the function");
         &src[start..start + end]
     }
 
