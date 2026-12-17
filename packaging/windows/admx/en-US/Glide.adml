@@ -10,6 +10,7 @@
     <stringTable>
       <string id="SUPPORTED_GlideManaged">Glide releases with managed mode (Glide Cloud)</string>
       <string id="SUPPORTED_Glide08">Glide 0.8 and later (Windows)</string>
+      <string id="SUPPORTED_GlideUsb">Glide releases with USB redirection (Windows viewer)</string>
       <string id="Cat_Glide">Glide</string>
       <string id="Cat_Glide_Help">Connects the Glide viewer (glide-client.exe) and the Windows host (glide-host.exe) to your organization's Glide Cloud. Computer policies apply to everyone on the PC and take precedence over User policies.</string>
 
@@ -53,6 +54,20 @@ If enabled, the switch is on: Glide starts its host agent at sign-in, so a paire
 The Computer policy is used when set; otherwise the User policy. Pairing and LAN connections still follow your organization's Glide Cloud settings and the "Turn off LAN mode" policy.
 
 Registry: SOFTWARE\Policies\Glide, AllowControl (REG_DWORD, 1 = on, 0 = off).</string>
+      <string id="DisableUSBRedirection">Turn off USB redirection</string>
+      <string id="DisableUSBRedirection_Help">If enabled, the Glide viewer doesn't let a Mac use USB devices plugged into this PC, whatever its "Let the Mac use USB devices plugged into this PC" setting says (the setting is greyed out).
+
+This can only make Glide stricter: if either the Computer or the User policy enables it, USB redirection is off. If disabled or not configured, the user's setting decides (off by default).
+
+Registry: SOFTWARE\Policies\Glide, DisableUSBRedirection (REG_DWORD, 1 = off). A value of another type also turns it off.</string>
+      <string id="USBAllowedDevices">USB devices that may be redirected</string>
+      <string id="USBAllowedDevices_Help">The only USB devices the Glide viewer lets a Mac use, one per line as VVVV:PPPP: the vendor and product id in hex, for example 1050:0407. Use VVVV:* for every product of a vendor (1050:* is every YubiKey). Other devices are greyed out in the USB devices menu.
+
+If both the Computer and the User policy set a list, a device must be in both. An entry that isn't in this form makes the list allow nothing. If not configured, the user may pick any device (the Mac still decides which kinds it accepts).
+
+This narrows what the viewer attaches; the ids are the device's own, so treat it as a guard against mistakes, not against a hostile device.
+
+Registry: SOFTWARE\Policies\Glide, USBAllowedDevices (REG_MULTI_SZ).</string>
     </stringTable>
     <presentationTable>
       <presentation id="CloudURL">
@@ -74,6 +89,10 @@ Registry: SOFTWARE\Policies\Glide, AllowControl (REG_DWORD, 1 = on, 0 = off).</s
         <!-- PolicyDefinitions.xsd: multiTextBox has no content, so the prompt is a text element. -->
         <text>Tags (one per line):</text>
         <multiTextBox refId="Tags" />
+      </presentation>
+      <presentation id="USBAllowedDevices">
+        <text>Devices, one per line (VVVV:PPPP or VVVV:*):</text>
+        <multiTextBox refId="USBAllowedDevices" />
       </presentation>
     </presentationTable>
   </resources>

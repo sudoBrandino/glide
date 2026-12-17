@@ -314,7 +314,12 @@ a different promise from SECURITY_KEYS.md:
   control" for this reason.
 - **Nothing else on the PC.** The Mac can't list the PC's devices, can't ask for one, can't reach
   usbipd's other connections, and loses the device the moment the session or the device goes. It
-  can't exhaust the usbipd service either: the gate caps what it keeps pending (§3.2).
+  can't exhaust the usbipd service either: the gate caps what it keeps pending (§3.2), and counts a
+  submit an unlink cancelled until usbipd has really freed its buffer (PROTOCOL.md §8.5 rule 7:
+  usbipd-win frees it only when the endpoint is aborted or the transfer completes). The abort is
+  inferred, and a race inside usbipd can skip it, so this is a bound, not zero: per device, usbipd
+  holds at most 16 MiB (1024 buffers) beyond what the gate counts, released by inferred aborts no
+  completed transfer has confirmed yet, plus the 4 MiB the gate counts.
 - **Port reset stays on the Mac.** usbipd-win has no port-reset path, and USB/IP carries no port
   operations, so the Mac's virtual controller completes port resets itself and never sends them;
   the device's address on the Mac is the one the controller gives in its answer to the kernel's
@@ -352,21 +357,27 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
      setup step looks for WSL (`wsl.exe --status`, the `vEthernet (WSL)` adapter). If it finds it,
      the viewer says so and offers: **Keep WSL working** (the rule blocks every remote address
      except the WSL adapter's current subnet; the attach check below re-reads the subnet, which can
-     change at each boot, and offers **Repair** when it moved), or **Block everything** (the rule as
+     change at each boot, and offers **Repair** when WSL runs on another one; while WSL isn't
+     running the exempt subnet stands and nothing prompts), or **Block everything** (the rule as
      above; `usbipd attach --wsl` stops working until the rule is removed). Nothing is added before
-     the user chooses. With WSL's mirrored networking mode the VM may reach usbipd over loopback
-     instead (UNCONFIRMED; Q3).
+     the user chooses, and the answer is kept (config `usb_keep_wsl`). Chosen while WSL wasn't
+     running, Keep WSL working makes a rule that blocks everything; once WSL runs, that rule still
+     protects usbipd, so attaching goes on and nothing warns, and the menu shows "WSL can't reach
+     usbipd until you Repair" with **Repair**. With WSL's mirrored networking mode the VM may reach
+     usbipd over loopback instead (UNCONFIRMED; Q3).
 2. **Checked before every attach**, unelevated, through `INetFwPolicy2` (as the viewer's firewall
    check already does, `windows/src/win/firewall.rs`): the rule exists and is enabled, and Windows
    Firewall is on for the current network's profile. If not, the viewer refuses to attach and offers
-   **Repair** (the same UAC step). With a third-party firewall in charge Glide can't check, so it
-   refuses and says so.
+   **Repair** (the same UAC step). With a third-party firewall in charge (a product registered for
+   the firewall category) Glide can't check, so it refuses and says so; there, and with Windows
+   Firewall off, Repair can't help, so only **Stop sharing** is offered.
 3. **Checked while anything is bound**, not just at attach. A bound device can be imported by any
    client that reaches usbipd for as long as it stays bound, Glide running or not. So whenever the
    viewer starts, and whenever Settings → *USB devices* is open, it reads `usbipd state`
    (unelevated) and, if any device is bound and the rule isn't in effect (missing, disabled, the
    firewall off for the current profile, or a third-party firewall Glide can't check), shows a
-   warning there and a notification once per launch, with **Repair** and **Stop sharing**.
+   warning there and a notification once per launch, with **Repair** and **Stop sharing** (Stop
+   sharing only when Repair can't help, as in 2).
 4. **Loopback only, and only to usbipd.** The viewer connects only to `127.0.0.1`, never to
    another machine, on the port the usbipd service's own process listens on (its process id from
    the Service Control Manager, its listeners from `GetExtendedTcpTable`; 3240 unless
@@ -489,7 +500,8 @@ the PC that far should keep the switch off.
 - **Local policy, stricter only:** `DisableUSBRedirection` (macOS preference domain
   `dev.brandino.glide`; Windows `HKLM`/`HKCU\SOFTWARE\Policies\Glide`) and, on Windows,
   `USBAllowedDevices` (REG_MULTI_SZ of `VVVV:PPPP`, `*` allowed for the product). ADMX/ADML and the
-  MDM profile templates get both.
+  MDM profile templates get both. Windows reads both (`usb::policy`; ADMX in
+  `packaging/windows/admx`); the Mac's preference is a U2 follow-up.
 - **Standard users.** An organization whose users can't pass UAC pre-provisions with usbipd's
   policy rules in its deployment script (`usbipd policy add --effect Allow --operation AutoBind
   --hardware-id 1050:0407`; [§5](#5-binding-bind-not-policy-rules)) and deploys Glide's firewall
@@ -812,9 +824,13 @@ Not part of this design's checks yet; each becomes work in the phase named.
 - **Fuzz the stream checks** (the gate, the reply check, the descriptor and report parsers) in U1,
   like the other messages.
 - **usbipd-win's handling of submits and unlinks**, to check on the owner's PC (U1): whether it
-  sizes a control transfer's buffer by `transfer_buffer_length` or by the setup packet's `wLength`;
-  whether it frees a cancelled submit before it sends the `RET_UNLINK`; and that it never sends a
-  `RET_SUBMIT` for a submit after the `RET_UNLINK` (−104) that ended it.
+  sizes a control transfer's buffer by `transfer_buffer_length` or by the setup packet's `wLength`.
+  Answered from its source (v5.3.0, `AttachedClient.cs`, `AttachedEndpoint.cs`): it does **not**
+  free a cancelled submit before it sends the `RET_UNLINK`. The buffer stays pinned until the
+  transfer completes or the endpoint is aborted, which happens only once usbipd has had an unlink
+  for every submit pending on that endpoint; the gate counts it until then (PROTOCOL.md §8.5
+  rule 7). It never sends a `RET_SUBMIT` for a submit after the `RET_UNLINK` (−104) that ended it:
+  its writer drops the reply of a submit an unlink won.
 - **Read the managed `DisableUSBRedirection` preference** on the Mac. Done in U2: read when a session
   starts offering USB, on every Settings change and whenever it changes (a configuration profile
   change, or within 5 s for ordinary preferences); a value that isn't a boolean counts as set, and
@@ -863,6 +879,30 @@ Not part of this design's checks yet; each becomes work in the phase named.
 - **Record what macOS does with a redirected device**: which configuration its stack selects, and
   whether its HID parser joins a usage to the page in effect where it is declared or at the next
   Main item (the host's classifier assumes either, §8.6) (U2).
+- **Group Policy firewall rules**, to test on a domain-joined PC (U1 follow-up): the check reads
+  rules through `INetFwPolicy2`, which lists the local store and may not show rules a GPO
+  delivers, and with **Apply local firewall rules** set to *No* (local policy merge off) Windows
+  ignores the rule the setup step adds while the check still sees it. Record what both show, and
+  whether the check must read the effective policy (or treat merge-off as *can't check*).
+- **Dual-stack listener rows**, to test on the owner's PC (U1 follow-up): `tcp_rows` reads a
+  listener on `::` and IPv4-mapped rows from the IPv6 TCP table as IPv4. Confirm how usbipd's
+  listener and the Mac's connection to it actually appear in both tables, so `usbipd_port` and
+  `server_pid` match the real rows and never a row of another process.
+- **Change the WSL answer later.** `usb_keep_wsl` is asked once and kept; there is no UI to change
+  it afterwards (only editing config.json). Settings → *USB devices* should offer it, with Repair
+  to rewrite the rule (U1 follow-up).
+- **Live checks on a real PC** (U1, the owner's PC), none of which the tests here can do:
+  `usbipd state` and `usbipd bind` as the elevated step runs them, under its cleared environment;
+  `INetFwProducts` on a clean Windows install (expected: no firewall-category product) and with a
+  third-party security suite installed (expected: *can't check*); `check_safe` against a real
+  usbipd-win install (its folder, ancestors and DLLs pass); and a stress loop of submit/unlink
+  against usbipd to see whether its reader/writer race (§8.5 rule 7, unconfirmed aborts) happens
+  in practice, and how often.
+- **A model-based gate test in the repo.** The gate's rule 7 was checked against a model of
+  usbipd-win's `AttachedClient`/`AttachedEndpoint` (random scheduling, the reader/writer race, a
+  lagging decrement) outside the repo. That model should live in `tools/` and run in
+  `--selftest`, with the invariant that usbipd never holds more than the gate counts plus the
+  unconfirmed cap.
 - **Verify the karstx profile's CMS signature.** The claim that Apple granted the entitlement to an
   individual team ([§6.1](#61-the-api-and-the-entitlement)) rests on a provisioning profile whose
   signature wasn't checked (before Appendix A is filed).

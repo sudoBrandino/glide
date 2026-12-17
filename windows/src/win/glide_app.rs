@@ -457,7 +457,15 @@ fn startup_task_now(plan: &mut migrate::Plan, launched_by_task: bool) {
     let task_state = super::packaged::startup_task_state();
     crate::viewer_log!("startup task state: {task_state:?}");
     state().startup_state = Some(task_state);
-    match crate::packaged::startup_action(plan.signin_entry, task_state, launched_by_task) {
+    let mut off_by_user = config_store().config.open_at_signin_off_by_user;
+    if crate::packaged::off_by_user_settled(off_by_user, task_state) {
+        crate::viewer_log!("startup task is off, as the user chose: a later Enabled is theirs");
+        match config_store().try_update(|c| c.open_at_signin_off_by_user = false) {
+            Ok(_) => off_by_user = false,
+            Err(e) => crate::viewer_log!("migration: config.json: {e}"),
+        }
+    }
+    match crate::packaged::startup_action(plan.signin_entry, task_state, launched_by_task, off_by_user) {
         StartupAction::AdoptOpenAtSignin => {
             crate::viewer_log!("started by the startup task, turned on in Windows: Open Glide when I sign in = on");
             if let Err(e) = config_store().try_update(|c| c.open_at_signin = Some(true)) {
@@ -628,7 +636,12 @@ pub fn set_open_at_signin(on: bool) -> Result<(), String> {
 /// Saves "Open Glide when I sign in" and updates the sign-in entry. From any Glide process: the
 /// app, or a session window's Settings (the app picks the change up within a few seconds).
 pub fn save_open_at_signin(on: bool) -> Result<(), String> {
-    config_store().try_update(|c| c.open_at_signin = Some(on)).map_err(|e| e.to_string())?;
+    config_store()
+        .try_update(|c| {
+            c.open_at_signin = Some(on);
+            c.open_at_signin_off_by_user = !on;
+        })
+        .map_err(|e| e.to_string())?;
     let allow = match APP.get() {
         Some(_) => {
             let mut st = state();

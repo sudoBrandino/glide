@@ -127,6 +127,18 @@ impl State {
     }
 }
 
+/// The program a service's `ImagePath` (`lpBinaryPathName`) runs: the quoted path, or an
+/// unquoted one up to `.exe` (arguments may follow). None if it names no `.exe`.
+pub fn service_binary(image_path: &str) -> Option<String> {
+    let s = image_path.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        let p = &rest[..rest.find('"')?];
+        return p.to_ascii_lowercase().ends_with(".exe").then(|| p.to_string());
+    }
+    let end = s.to_ascii_lowercase().find(".exe")? + 4;
+    Some(s[..end].to_string())
+}
+
 /// One IPv4 TCP table row (`GetExtendedTcpTable`, owner PIDs), ports in host order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpRow {
@@ -365,6 +377,18 @@ mod tests {
         assert_eq!(server_pid(&rows, 3240, 50000), Some(usbipd));
         assert_eq!(server_pid(&rows, 3240, 50001), Some(99));
         assert_eq!(server_pid(&rows, 3240, 50002), None);
+    }
+
+    #[test]
+    fn service_binary_path() {
+        let exe = r"C:\Program Files\usbipd-win\usbipd.exe";
+        assert_eq!(service_binary(&format!("\"{exe}\" server")).as_deref(), Some(exe));
+        assert_eq!(service_binary(&format!("\"{exe}\"")).as_deref(), Some(exe));
+        assert_eq!(service_binary(&format!("{exe} server")).as_deref(), Some(exe), "unquoted, with arguments");
+        assert_eq!(service_binary(r"C:\Tools\USBIPD.EXE").as_deref(), Some(r"C:\Tools\USBIPD.EXE"));
+        assert_eq!(service_binary("\"C:\\x\\usbipd.dll\""), None);
+        assert_eq!(service_binary("\"C:\\x\\usbipd.exe"), None, "unterminated quote");
+        assert_eq!(service_binary(""), None);
     }
 
     #[test]
