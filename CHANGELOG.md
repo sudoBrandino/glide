@@ -33,6 +33,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
   virtual USB controller needs an entitlement Apple hasn't granted Glide, so Settings says "needs
   Apple's approval" and no PC is offered the feature. Organizations can turn it off with the
   `DisableUSBRedirection` preference (in the MDM templates; `tools/fill-mdm-profiles.sh --disable-usb`).
+- Windows, managed PCs: the `DisableUSBRedirection` and `USBAllowedDevices` policies (ADMX
+  included) turn USB devices for the Mac off, or limit them to listed `VID` or `VID:PID` devices.
 
 ### Changed
 
@@ -41,6 +43,26 @@ changed for them, not how. Delete empty subsections when the release is cut.
   channel closed or timeout) and how long it took, plus the key's SHA256 hash and the
   signature flags for a signature, at most 20 lines a second per connection. Never keys, the data
   signed or signatures.
+
+### Fixed
+
+- Windows, USB devices for the Mac: the viewer now counts a transfer the Mac cancelled until
+  usbipd-win actually frees its buffer, so a host can't run usbipd's memory up by cancelling
+  transfers: at most 16 MiB per device even if usbipd loses a race inside it (protocol §8.5
+  rule 7). The firewall check notices a third-party firewall, a rule for
+  another usbipd and a rule Windows can't fully read, and Glide warns at start and in Settings
+  when a shared device has no rule, with **Repair** and **Stop sharing** (only **Stop sharing**
+  when Windows Firewall is off or another firewall is in charge). A rule that blocks WSL too no
+  longer counts as unprotected: the menu says WSL can't reach usbipd until you Repair. The setup step checks
+  usbipd's whole folder, runs it with a clean environment and refuses a device swapped during the
+  UAC prompt; each failure has its own message. Reconnecting after a dropped connection reattaches
+  devices, but not after you disconnected; the WSL choice is remembered.
+- Mac, USB devices from the PC: the host counts a transfer it cancelled the same way, until
+  usbipd-win frees it, so it keeps within the viewer's limits itself and the viewer never has to
+  hold its requests back (protocol §8.5 rule 7).
+- Microsoft Store version: a startup task no longer turns *Open Glide when I sign in* back on
+  after you turned it off in Glide, and a release candidate and its release get different package
+  versions, so the release installs over the RC.
 
 ## [0.8.5] - 2026-12-15
 

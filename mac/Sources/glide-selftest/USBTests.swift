@@ -44,6 +44,7 @@ private func usbConstantTests(_ c: [String: Any]) {
           && USB.window == UInt64(int(c["window"])) && USB.maxDevices == int(c["max_devices"]) && USB.textMax == int(c["text_max"])
           && USB.urbMax == u32(c["urb_max"]) && USB.maxPending == int(c["max_pending"])
           && USB.maxPendingBytes == UInt64(int(c["max_pending_bytes"])) && USB.recent == int(c["recent"])
+          && USB.unconfirmedBytes == UInt64(int(c["unconfirmed_bytes"])) && USB.unconfirmed == int(c["unconfirmed"])
           && USB.attachTimeout == int(c["attach_timeout_s"]) && USB.holdTimeout == int(c["hold_timeout_s"]) && USB.speedsV1 == u32(c["speeds_v1"])
           && USBCategories.defaultAllowed.rawValue == u32(c["categories_default"])
           && USBCategories.names.allSatisfy { USBCategories(names: [$0]).rawValue == u32(cats[$0]) },
@@ -138,7 +139,7 @@ private func usbGateVectorTests(_ cases: [[String: Any]]) {
 private func replyResult(_ c: [String: Any], step: Int) -> [String: AnyHashable] {
     var p = USBPending()
     for s in c["submits"] as? [[Any]] ?? [] { p.add(u32(s[0]), .init(isIn: s[1] as? String == "in", length: u32(s[2]))) }
-    for u in c["unlinks"] as? [[Any]] ?? [] { p.unlinks[u32(u[0])] = u32(u[1]) }
+    for u in c["unlinks"] as? [[Any]] ?? [] { p.addUnlink(u32(u[0]), target: u32(u[1])) }
     let r = USBReplyCheck(p)
     var done: [USBReplyCheck.Reply] = []
     for piece in pieces(hex(c["stream"]), step) { done += r.feed(piece) }
@@ -803,6 +804,82 @@ private func usbHostRuleTests(_ rec: USBRecording) {
     _ = h.host.pollDataAll()
     for i in 0..<5 { _ = h.host.submit(1, transfer: 2000 + UInt64(i), USBTransfer(endpoint: 2, isIn: true, kind: .bulk, length: USB.urbMax)) }
     check(sentBytes(h.host.pollDataAll()).count == 4 * 48, "usb: the host keeps at most 4 MiB of submit buffers pending")
+
+    // §8.5 rule 7: a submit the host unlinked still counts, as cancelled, after the unlink's reply
+    // ended it: usbipd-win keeps its buffer until the endpoint is aborted or a later transfer
+    // there completes.
+    func headers(_ d: Data) -> [USBIPHeader] {
+        stride(from: 0, to: d.count, by: 48).compactMap { USBIPHeader(d.dropFirst($0).prefix(48)) }
+    }
+    func bulkIn(_ ep: UInt8, _ n: UInt32) -> USBTransfer { USBTransfer(endpoint: ep, isIn: true, kind: .bulk, length: n) }
+    /// A presented YubiKey with one 8-byte IN pending on endpoint 1 (transfer 3000) and three
+    /// 1 MiB INs there (3001–3003) aborted, each unlink winning: 3 MiB + 8 counted.
+    func cancelledThree() -> (USBHarness, small: UInt32) {
+        let h = USBHarness(yk, script: MockUSBController.yubiKeyScript(ctap: false))
+        h.attach()
+        _ = h.host.pollDataAll()
+        while h.host.pollEvent() != nil {}
+        _ = h.host.submit(1, transfer: 3000, bulkIn(1, 8))
+        for i in 1...3 { _ = h.host.submit(1, transfer: 3000 + UInt64(i), bulkIn(1, USB.urbMax)) }
+        let subs = headers(sentBytes(h.host.pollDataAll()))
+        for i in 1...3 {
+            h.host.abort(1, transfer: 3000 + UInt64(i))
+            guard let u = headers(sentBytes(h.host.pollDataAll())).first, u.command == USBIP.cmdUnlink, u.unlinkSeqnum == subs[i].seqnum else { continue }
+            h.host.receive(.data(device: 1, data: USBIP.retUnlink(seqnum: u.seqnum, status: USBIP.econnreset)))
+        }
+        return (h, subs.first?.seqnum ?? 0)
+    }
+    var (hc, small) = cancelledThree()
+    var ended = 0
+    while let e = hc.host.pollEvent() { if case let .complete(_, x, st, _) = e, (3001...3003).contains(x), st == USBIP.econnreset { ended += 1 } }
+    _ = hc.host.submit(1, transfer: 3010, bulkIn(1, USB.urbMax))
+    check(ended == 3 && sentBytes(hc.host.pollDataAll()).isEmpty && hc.host.attached == [1],
+          "usb: a submit the host unlinked still counts after its unlink reply: the next 1 MiB waits")
+    hc.host.abort(1, transfer: 3000)
+    let abortUnlink = headers(sentBytes(hc.host.pollDataAll()))
+    check(abortUnlink.count == 1 && abortUnlink[0].command == USBIP.cmdUnlink && abortUnlink[0].unlinkSeqnum == small,
+          "usb: unlinking the endpoint's last pending submit sends only the unlink while the 1 MiB waits")
+    hc.host.receive(.data(device: 1, data: USBIP.retUnlink(seqnum: abortUnlink.first?.seqnum ?? 0, status: USBIP.econnreset)))
+    var out = headers(sentBytes(hc.host.pollDataAll()))
+    check(out.count == 1 && out[0].command == USBIP.cmdSubmit && out[0].transferBufferLength == USB.urbMax && hc.host.attached == [1],
+          "usb: an unlink that wins once every submit on the endpoint had one releases the cancelled ones")
+
+    (hc, small) = cancelledThree()
+    _ = hc.host.submit(1, transfer: 3004, bulkIn(1, 8))
+    let later = headers(sentBytes(hc.host.pollDataAll())).first?.seqnum ?? 0
+    _ = hc.host.submit(1, transfer: 3010, bulkIn(1, USB.urbMax))
+    hc.host.receive(.data(device: 1, data: USBIP.retSubmit(seqnum: small, status: 0, actual: 0)))
+    let afterEarlier = sentBytes(hc.host.pollDataAll())
+    hc.host.receive(.data(device: 1, data: USBIP.retSubmit(seqnum: later, status: 0, actual: 0)))
+    out = headers(sentBytes(hc.host.pollDataAll()))
+    check(later != 0 && afterEarlier.isEmpty && out.count == 1 && out[0].transferBufferLength == USB.urbMax && hc.host.attached == [1],
+          "usb: a reply for a later submit on the endpoint releases the cancelled ones; an earlier one doesn't")
+
+    (hc, small) = cancelledThree()
+    _ = hc.host.submit(1, transfer: 3004, bulkIn(2, 8))
+    let otherEp = headers(sentBytes(hc.host.pollDataAll())).first?.seqnum ?? 0
+    _ = hc.host.submit(1, transfer: 3010, bulkIn(1, USB.urbMax))
+    hc.host.receive(.data(device: 1, data: USBIP.retSubmit(seqnum: otherEp, status: 0, actual: 0)))
+    check(otherEp != 0 && sentBytes(hc.host.pollDataAll()).isEmpty && hc.host.attached == [1],
+          "usb: a reply on another endpoint doesn't release the cancelled ones")
+
+    // Endpoint 0: an unlink for everything it holds doesn't release the cancelled control reads.
+    hc = USBHarness(yk, script: MockUSBController.yubiKeyScript(ctap: false))
+    hc.attach()
+    _ = hc.host.pollDataAll()
+    while hc.host.pollEvent() != nil {}
+    let read = USBTransfer.control(USBTransfer.getDescriptor(type: 1, index: 0, length: 0xFFFF))
+    for i in 0..<64 { _ = hc.host.submit(1, transfer: 4000 + UInt64(i), read) }
+    let reads = headers(sentBytes(hc.host.pollDataAll()))
+    for i in 0..<64 {
+        hc.host.abort(1, transfer: 4000 + UInt64(i))
+        if let u = headers(sentBytes(hc.host.pollDataAll())).first {
+            hc.host.receive(.data(device: 1, data: USBIP.retUnlink(seqnum: u.seqnum, status: USBIP.econnreset)))
+        }
+    }
+    _ = hc.host.submit(1, transfer: 4100, bulkIn(1, 8))
+    check(reads.count == 64 && sentBytes(hc.host.pollDataAll()).isEmpty && hc.host.attached == [1],
+          "usb: endpoint 0's cancelled control reads still count after unlinks for all of them")
 }
 
 extension HostUSBDevices {

@@ -23,6 +23,11 @@ pub const USB_MAX_PENDING: usize = 64;
 pub const USB_MAX_PENDING_BYTES: u64 = 4 << 20;
 /// Completed request numbers remembered, for an unlink that crossed its reply (`USB_RECENT`).
 pub const USB_RECENT: usize = 64;
+/// Buffer bytes that inferred endpoint aborts may release per device before a later `RET_SUBMIT` on
+/// the endpoint confirms them (§8.5 rule 7, `USB_UNCONFIRMED_BYTES`).
+pub const USB_UNCONFIRMED_BYTES: u64 = 16 << 20;
+/// ... and requests (`USB_UNCONFIRMED`).
+pub const USB_UNCONFIRMED: usize = 1024;
 /// The viewer detaches a device the host hasn't answered within this long (`USB_ATTACH_TIMEOUT`).
 pub const USB_ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The viewer detaches a device (reason 6) whose gate has held a submit back this long with no
@@ -309,6 +314,8 @@ pub(crate) mod tests {
         assert_eq!(USB_MAX_PENDING as u64, n("max_pending"));
         assert_eq!(USB_MAX_PENDING_BYTES, n("max_pending_bytes"));
         assert_eq!(USB_RECENT as u64, n("recent"));
+        assert_eq!(USB_UNCONFIRMED_BYTES, n("unconfirmed_bytes"));
+        assert_eq!(USB_UNCONFIRMED as u64, n("unconfirmed"));
         assert_eq!(USB_ATTACH_TIMEOUT.as_secs(), n("attach_timeout_s"));
         assert_eq!(USB_HOLD_TIMEOUT.as_secs(), n("hold_timeout_s"));
         assert_eq!(u64::from(USB_SPEEDS_V1), n("speeds_v1"));

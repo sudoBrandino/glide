@@ -46,7 +46,7 @@ use crate::usb::devices::{self, Classified, Group, Iface};
 use crate::usb::fwrule::{self, RuleStatus, WslChoice};
 use crate::usb::proto::*;
 use crate::usb::reconnect::{Reconnect, Remembered};
-use crate::usb::setup::SetupArgs;
+use crate::usb::setup::{Bind, SetupArgs};
 use crate::usb::usbipd::{self, Import, StateDevice};
 
 /// Posted to the viewer window with a `Vec<Notice>` (`uimsg`).
@@ -84,6 +84,9 @@ enum Wake {
 struct PcDevice {
     instance_id: String,
     name: String,
+    /// Vendor and product, from the instance id.
+    vid: u16,
+    pid: u16,
     /// Another client (WSL, another computer) has it attached.
     elsewhere: bool,
     class: Classified,
@@ -174,6 +177,9 @@ pub struct Link {
     poked: AtomicBool,
     /// Set when the session ends: it also cancels an open consent dialog.
     stopped: Arc<AtomicBool>,
+    /// The user ended the session (Disconnect, Reconnect, quit): the reconnect window forgets the
+    /// devices instead of attaching them again.
+    deliberate: AtomicBool,
     host_label: String,
     host_key: Vec<u8>,
     hwnd: isize,
@@ -191,6 +197,9 @@ pub struct Link {
 impl Link {
     /// A §8 message from the host (the receive thread).
     pub fn incoming(&self, msg: UsbMsg) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return; // the session is over: nothing reads what would queue up
+        }
         self.devices.lock().unwrap().receive(msg, Instant::now());
         self.poke();
     }
@@ -229,6 +238,12 @@ static RECONNECT: Mutex<Option<Reconnect>> = Mutex::new(None);
 /// The bound-without-rule warning shows once per launch.
 static WARNED: AtomicBool = AtomicBool::new(false);
 
+/// The managed USB policy (`usb::policy`), read now from HKLM and HKCU.
+pub fn policy() -> crate::usb::policy::Policy {
+    use crate::cloud::managed::registry::RegSource;
+    crate::usb::policy::read(&[&RegSource::machine(), &RegSource::user()])
+}
+
 fn current() -> Option<Arc<Link>> {
     CURRENT.lock().unwrap().clone()
 }
@@ -247,6 +262,7 @@ pub fn connected(sender: Sender, usable: bool, host_label: String, host_key: Vec
         wake: Mutex::new(tx),
         poked: AtomicBool::new(false),
         stopped: Arc::new(AtomicBool::new(false)),
+        deliberate: AtomicBool::new(false),
         host_label,
         host_key,
         hwnd,
@@ -265,9 +281,11 @@ pub fn connected(sender: Sender, usable: bool, host_label: String, host_key: Vec
     Some(link)
 }
 
-/// The connection ended: every device goes back to Windows.
-pub fn disconnected() {
+/// The connection ended: every device goes back to Windows. `deliberate`: the user ended it
+/// (only a session that dropped on its own attaches its devices again when it comes back).
+pub fn disconnected(deliberate: bool) {
     if let Some(l) = CURRENT.lock().unwrap().take() {
+        l.deliberate.store(deliberate, Ordering::SeqCst);
         l.stopped.store(true, Ordering::SeqCst);
         l.send(Wake::Stop);
     }
@@ -292,6 +310,7 @@ pub fn menu(record: bool) -> Option<UsbMenu> {
     let mut listed: Vec<PcDevice> = pc.devices.clone().unwrap_or_default();
     listed.sort_by(|a, b| a.class.group.cmp(&b.class.group).then_with(|| a.name.cmp(&b.name)));
     listed.truncate(crate::menu_model::USB_MENU_MAX);
+    let policy = policy();
     let devices = listed
         .iter()
         .map(|d| {
@@ -303,6 +322,8 @@ pub fn menu(record: bool) -> Option<UsbMenu> {
             };
             let disabled = if let Some(n) = d.class.note.as_ref().filter(|_| d.class.group == Group::CantShare) {
                 Some(n.clone())
+            } else if !policy.allows(d.vid, d.pid) {
+                Some("your organization doesn't allow this device".to_string())
             } else if d.elsewhere {
                 Some("in use by another computer or WSL".to_string())
             } else if !devices::host_accepts(offer.categories, d.class.categories) {
@@ -320,8 +341,11 @@ pub fn menu(record: bool) -> Option<UsbMenu> {
         host: l.host_label.clone(),
         unavailable: offer.withdrawn().then(|| format!("{} isn't accepting USB devices now", l.host())),
         needs_usbipd: pc.usbipd_missing,
-        needs_repair: pc.shared > 0 && pc.rule.as_ref().is_some_and(|r| !r.ok()),
+        needs_repair: pc.shared > 0 && pc.rule.as_ref().is_some_and(|r| !r.ok() && r.repairable()),
+        stop_sharing: pc.rule.as_ref().filter(|r| pc.shared > 0 && !r.ok() && !r.repairable()).map(|r| r.describe()),
+        hint: pc.rule.as_ref().and_then(|r| r.hint()).map(str::to_string),
         loading: pc.devices.is_none(),
+        packaged: super::packaged::is_packaged(),
         devices,
     })
 }
@@ -383,6 +407,10 @@ fn attach_flow(l: &Arc<Link>, d: PcDevice, again: bool) -> Result<(), String> {
     if !devices::host_accepts(offer.categories, d.class.categories) {
         return Err(fail(&format!("{} doesn't accept this kind of device", l.host())));
     }
+    // Checked again here: the reconnect window attaches without the menu.
+    if !policy().allows(d.vid, d.pid) {
+        return Err(fail("your organization doesn't allow this device (USBAllowedDevices)"));
+    }
     if !again && !l.consented.lock().unwrap().contains(&d.instance_id) {
         let mut text = devices::consent_text(&name, &l.host());
         if let Some(n) = &d.class.note {
@@ -408,23 +436,27 @@ fn attach_flow(l: &Arc<Link>, d: PcDevice, again: bool) -> Result<(), String> {
         return Err(String::new());
     }
     let exe = usb_setup::usbipd_exe().ok_or_else(|| fail("usbipd-win isn't installed (USB devices menu → Install usbipd-win)"))?;
-    let mut status = usb_setup::rule_status(&exe).map_err(|e| fail(&e))?;
+    let mut status = usb_setup::rule_status(&exe, keep_wsl()).map_err(|e| fail(&e))?;
     let mut st = usb_setup::state(&exe).map_err(|e| fail(&e))?;
     let mut dev = st.by_instance(&d.instance_id).filter(|x| x.present()).cloned().ok_or_else(|| fail("it isn't plugged in"))?;
     if !dev.shared() || !status.ok() {
         if again {
             return Err(fail(&status.describe()));
         }
-        if status == RuleStatus::FirewallOff {
+        if !status.repairable() {
             return Err(fail(&status.describe()));
         }
         let rule = wsl_choice(owner).ok_or_else(String::new)?;
-        let bind = if dev.shared() { Vec::new() } else { dev.bus_id.clone().into_iter().collect() };
-        usb_setup::elevate(owner, &SetupArgs { rule: Some(rule), bind: bind.clone(), ..Default::default() }).map_err(|e| fail(&e))?;
+        // The device the user picked, by vendor and product: the step checks that it is still
+        // the one at that bus id (another may have been plugged in during the UAC prompt).
+        let bind: Vec<Bind> = if dev.shared() { Vec::new() } else { dev.bus_id.as_deref().and_then(|b| Bind::new(b, d.vid, d.pid)).into_iter().collect() };
+        if let Some(note) = usb_setup::elevate(owner, &SetupArgs { rule: Some(rule), bind: bind.clone(), ..Default::default() }).map_err(|e| fail(&e))? {
+            l.toast(note);
+        }
         if !bind.is_empty() {
             remember_shared(&d.instance_id);
         }
-        status = usb_setup::rule_status(&exe).map_err(|e| fail(&e))?;
+        status = usb_setup::rule_status(&exe, keep_wsl()).map_err(|e| fail(&e))?;
         st = usb_setup::state(&exe).map_err(|e| fail(&e))?;
         dev = st.by_instance(&d.instance_id).filter(|x| x.present()).cloned().ok_or_else(|| fail("it isn't plugged in"))?;
     }
@@ -444,24 +476,41 @@ fn attach_flow(l: &Arc<Link>, d: PcDevice, again: bool) -> Result<(), String> {
         return Err(String::new());
     }
     let (stream, mut info) = import(&busid).map_err(|e| fail(&e))?;
+    if (info.vendor, info.product) != (d.vid, d.pid) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Err(fail(&format!("usbipd-win has {:04x}:{:04x} at that port now; pick the device again", info.vendor, info.product)));
+    }
     info.name = d.name.clone();
     l.send(Wake::Imported { stream, info, pc: d });
     Ok(())
 }
 
-/// "Keep WSL working?" when WSL runs; else block everything. None: cancelled.
+/// The user chose "Keep WSL working" (config `usb_keep_wsl`).
+fn keep_wsl() -> bool {
+    super::app::store_snapshot().config.usb_keep_wsl == Some(true)
+}
+
+/// The answer to "Keep WSL working?": as given before (config `usb_keep_wsl`), else asked now
+/// when WSL runs and kept; else block everything. None: cancelled.
 fn wsl_choice(owner: HWND) -> Option<WslChoice> {
+    match super::app::store_snapshot().config.usb_keep_wsl {
+        Some(true) => return Some(WslChoice::KeepWsl),
+        Some(false) => return Some(WslChoice::BlockAll),
+        None => {}
+    }
     if usb_setup::wsl_subnet().is_none() {
         return Some(WslChoice::BlockAll);
     }
     let text = "WSL is running on this PC. Glide is about to add a Windows Firewall rule so that other computers can't reach usbipd-win, the USB sharing service.\n\nKeep `usbipd attach --wsl` working? Choose Yes to let WSL's network reach usbipd, or No to block everything but this PC itself.";
     // SAFETY: plain modal message box.
     let r = unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), &HSTRING::from("Glide — USB sharing"), MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) };
-    match r {
-        IDYES => Some(WslChoice::KeepWsl),
-        IDNO => Some(WslChoice::BlockAll),
-        _ => None,
-    }
+    let choice = match r {
+        IDYES => WslChoice::KeepWsl,
+        IDNO => WslChoice::BlockAll,
+        _ => return None,
+    };
+    super::app::update_store(|c| c.usb_keep_wsl = Some(choice == WslChoice::KeepWsl));
+    Some(choice)
 }
 
 /// Remembers that Glide shared this device (turning the feature off offers to stop sharing it).
@@ -567,7 +616,7 @@ fn refresh(l: &Arc<Link>, force: bool) {
 fn read_pc() -> Result<(Vec<PcDevice>, Option<RuleStatus>, usize), Option<String>> {
     let exe = usb_setup::usbipd_exe().ok_or(None)?;
     let st = usb_setup::state(&exe).map_err(Some)?;
-    let rule = usb_setup::rule_status(&exe).ok();
+    let rule = usb_setup::rule_status(&exe, keep_wsl()).ok();
     let mine: Vec<String> = current().map(|l| l.attached.lock().unwrap().values().map(|p| p.instance_id.clone()).collect()).unwrap_or_default();
     let devices = st.devices.iter().filter(|d| d.present()).map(|d| pc_device(d, &mine)).collect();
     Ok((devices, rule, st.shared().count()))
@@ -581,6 +630,8 @@ fn pc_device(d: &StateDevice, mine: &[String]) -> PcDevice {
     PcDevice {
         instance_id: d.instance_id.clone(),
         name,
+        vid,
+        pid,
         elsewhere: d.attached() && !mine.iter().any(|m| m.eq_ignore_ascii_case(&d.instance_id)),
         class: devices::classify(vid, pid, device_class, &ifaces),
     }
@@ -650,7 +701,7 @@ fn run(link: Arc<Link>, rx: mpsc::Receiver<Wake>, sender: Sender) {
                 match r {
                     Ok(device) => match start_io(&link, device, stream, &pc.instance_id) {
                         Some(d) => {
-                            crate::viewer_log!("usb: attaching {} ({}) as device {device}", pc.name, pc.instance_id);
+                            crate::viewer_log!("usb: attaching {} ({:04x}:{:04x}) as device {device}", pc.name, pc.vid, pc.pid);
                             link.attached.lock().unwrap().insert(device, pc);
                             io.insert(device, d);
                             notices.push(Notice::Changed);
@@ -712,7 +763,7 @@ fn run(link: Arc<Link>, rx: mpsc::Receiver<Wake>, sender: Sender) {
                     if let Some(p) = link.attached.lock().unwrap().remove(&device) {
                         with_reconnect(|r| r.detached(&p.instance_id, reason));
                         let who = if by_host { link.host() } else { "Glide".into() };
-                        crate::viewer_log!("usb: device {device} detached by {who}: reason {reason} ({detail})");
+                        crate::viewer_log!("usb: device {device} detached by {who}: reason {reason} ({})", crate::seckey::confirm::display_safe(&detail, 80));
                         let name = crate::seckey::confirm::display_safe(&p.name, 40);
                         notices.push(Notice::Toast(if by_host && reason == USB_DETACHED {
                             format!("{name} is back on this PC")
@@ -775,7 +826,11 @@ fn run(link: Arc<Link>, rx: mpsc::Receiver<Wake>, sender: Sender) {
         .filter(|p| p.class.group != Group::NotByDefault)
         .map(|p| Remembered { instance_id: p.instance_id.clone(), name: p.name.clone() })
         .collect();
-    with_reconnect(|r| r.dropped(&link.host_key, keep, Instant::now()));
+    if link.deliberate.load(Ordering::SeqCst) {
+        with_reconnect(Reconnect::clear);
+    } else {
+        with_reconnect(|r| r.dropped(&link.host_key, keep, Instant::now()));
+    }
     for (_, x) in io.drain() {
         x.close();
     }
@@ -794,7 +849,7 @@ fn first_offer(link: &Arc<Link>) {
             Ok(s) => s,
             Err(e) => return crate::viewer_log!("usb: {e}"),
         };
-        if let Ok(status) = usb_setup::rule_status(&exe) {
+        if let Ok(status) = usb_setup::rule_status(&exe, keep_wsl()) {
             if let Some(w) = fwrule::bound_warning(st.shared().count(), &status) {
                 if !WARNED.swap(true, Ordering::SeqCst) {
                     l.toast(w);
@@ -865,6 +920,9 @@ fn start_io(link: &Arc<Link>, device: u32, stream: TcpStream, instance_id: &str)
 
 /// Menu: install usbipd-win (winget, else the release page), after saying what it is.
 pub fn install(owner: HWND) {
+    if super::packaged::is_packaged() {
+        return message(owner, crate::usb::setup::exit_text(Some(crate::usb::setup::EXIT_PACKAGED)));
+    }
     let text = format!("{}\n\nInstall it now?", usbipd::ABOUT);
     // SAFETY: plain modal message box.
     let r = unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), &HSTRING::from("Glide — USB sharing"), MB_OKCANCEL | MB_ICONINFORMATION) };
@@ -883,19 +941,105 @@ pub fn install(owner: HWND) {
     }
 }
 
+/// A plain modal message.
+fn message(owner: HWND, text: &str) {
+    // SAFETY: plain modal message box.
+    unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), &HSTRING::from("Glide — USB sharing"), MB_OK | MB_ICONINFORMATION) };
+}
+
+/// Tells the user: a toast while a session runs, else a message.
+fn report(owner: HWND, text: String) {
+    match current() {
+        Some(l) => l.toast(text),
+        None => {
+            crate::viewer_log!("usb: {text}");
+            message(owner, &text);
+        }
+    }
+}
+
 /// Menu: repair Glide's rule for usbipd (one UAC prompt).
 pub fn repair(owner: HWND) {
-    let Some(l) = current() else { return };
     let owner_raw = owner.0 as isize;
-    let _ = std::thread::Builder::new().name("glide-usb-repair".into()).spawn(move || {
-        let owner = HWND(owner_raw as *mut _);
-        let Some(rule) = wsl_choice(owner) else { return };
-        match usb_setup::elevate(owner, &SetupArgs { rule: Some(rule), ..Default::default() }) {
-            Ok(()) => l.toast("USB sharing repaired: usbipd is reachable from this PC only"),
-            Err(e) => l.toast(format!("USB sharing: {e}")),
-        }
+    let _ = std::thread::Builder::new().name("glide-usb-repair".into()).spawn(move || repair_now(HWND(owner_raw as *mut _)));
+}
+
+/// Repairs the rule now (this thread waits for the elevated step) and says how it went.
+fn repair_now(owner: HWND) {
+    let Some(rule) = wsl_choice(owner) else { return };
+    let text = match usb_setup::elevate(owner, &SetupArgs { rule: Some(rule), ..Default::default() }) {
+        Ok(None) => "USB sharing repaired: usbipd is reachable from this PC only".to_string(),
+        Ok(Some(note)) => format!("USB sharing repaired. {note}"),
+        Err(e) => format!("USB sharing: {e}"),
+    };
+    report(owner, text);
+    if let Some(l) = current() {
         refresh(&l, true);
+    }
+}
+
+/// Devices Glide shared and the rule isn't in effect (§4.2 rule 3): checked on a thread of its
+/// own when the app starts (`once`: at most one warning per launch, here and in a session) and
+/// each time Settings opens. Offers Repair and Stop sharing.
+pub fn check_shared(owner: HWND, once: bool) {
+    if super::packaged::is_packaged() || super::app::store_snapshot().config.usb_shared.is_empty() {
+        return;
+    }
+    let owner_raw = owner.0 as isize;
+    let _ = std::thread::Builder::new().name("glide-usb-warn".into()).spawn(move || {
+        let owner = HWND(owner_raw as *mut _);
+        let Some(exe) = usb_setup::usbipd_exe() else { return };
+        let st = match usb_setup::state(&exe) {
+            Ok(s) => s,
+            Err(e) => return crate::viewer_log!("usb: {e}"),
+        };
+        let status = match usb_setup::rule_status(&exe, keep_wsl()) {
+            Ok(s) => s,
+            Err(e) => RuleStatus::Wrong(e),
+        };
+        let Some(w) = fwrule::bound_warning(st.shared().count(), &status) else { return };
+        crate::viewer_log!("usb: {w}");
+        if once && WARNED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Repair can't help when Windows Firewall is off or another firewall is in charge.
+        let buttons: &[(i32, &str)] = if status.repairable() { &[(ID_REPAIR, "&Repair"), (ID_STOP_SHARING, "&Stop sharing")] } else { &[(ID_STOP_SHARING, "&Stop sharing")] };
+        match choose(owner, "Shared USB devices aren't protected", &w, buttons) {
+            Some(ID_REPAIR) => repair_now(owner),
+            Some(ID_STOP_SHARING) => stop_sharing(owner, false),
+            _ => {}
+        }
     });
+}
+
+const ID_REPAIR: i32 = 100;
+const ID_STOP_SHARING: i32 = 101;
+
+/// A warning with `buttons` and Not now. The button pressed, or None.
+fn choose(owner: HWND, heading: &str, body: &str, buttons: &[(i32, &str)]) -> Option<i32> {
+    use windows::Win32::UI::Controls::*;
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let (title, heading, body, later) = (wide("Glide — USB sharing"), wide(heading), wide(body), wide("&Not now"));
+    let labels: Vec<Vec<u16>> = buttons.iter().map(|(_, l)| wide(l)).collect();
+    let mut b: Vec<TASKDIALOG_BUTTON> = buttons.iter().zip(&labels).map(|((id, _), l)| TASKDIALOG_BUTTON { nButtonID: *id, pszButtonText: PCWSTR(l.as_ptr()) }).collect();
+    b.push(TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(later.as_ptr()) });
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: TD_WARNING_ICON },
+        pszMainInstruction: PCWSTR(heading.as_ptr()),
+        pszContent: PCWSTR(body.as_ptr()),
+        cButtons: b.len() as u32,
+        pButtons: b.as_ptr(),
+        nDefaultButton: IDCANCEL.0,
+        ..Default::default()
+    };
+    let mut pressed = 0i32;
+    // SAFETY: every pointer in `config` outlives the modal call.
+    unsafe { TaskDialogIndirect(&config, Some(&mut pressed), None, None) }.ok()?;
+    buttons.iter().any(|(id, _)| *id == pressed).then_some(pressed)
 }
 
 /// Settings turned USB redirection off: offer to stop sharing the devices Glide shared (one UAC
@@ -909,30 +1053,50 @@ pub fn turned_off(owner: HWND) {
         }
         l.attached.lock().unwrap().clear();
         l.poke();
+        l.deliberate.store(true, Ordering::SeqCst);
         l.stopped.store(true, Ordering::SeqCst);
         l.send(Wake::Stop);
     }
-    let shared = super::app::store_snapshot().config.usb_shared;
-    if shared.is_empty() {
+    if super::app::store_snapshot().config.usb_shared.is_empty() {
         return;
     }
     let owner_raw = owner.0 as isize;
+    let _ = std::thread::Builder::new().name("glide-usb-unbind".into()).spawn(move || stop_sharing(HWND(owner_raw as *mut _), true));
+}
+
+/// `Cmd::UsbStopSharing`: stop sharing the devices Glide shared, after asking.
+pub fn stop_sharing_cmd(owner: HWND) {
+    let owner_raw = owner.0 as isize;
     let _ = std::thread::Builder::new().name("glide-usb-unbind".into()).spawn(move || {
         let owner = HWND(owner_raw as *mut _);
-        let Some(exe) = usb_setup::usbipd_exe() else { return };
-        let Ok(st) = usb_setup::state(&exe) else { return };
-        // By persisted GUID: a device that's unplugged now is still shared, and has no bus id.
-        let still = |st: &usbipd::State, id: &str| st.by_instance(id).filter(|d| d.shared()).and_then(|d| d.persisted_guid.clone()).filter(|g| crate::usb::setup::valid_guid(g));
-        let mut guids: Vec<String> = shared.iter().filter_map(|i| still(&st, i)).collect();
-        // Forgets only what isn't shared any more (unbound, or never found).
-        let settle = |st: &usbipd::State| super::app::update_store(|c| c.usb_shared.retain(|i| still(st, i).is_some()));
-        if guids.is_empty() {
-            return settle(&st);
+        stop_sharing(owner, true);
+        if let Some(l) = current() {
+            refresh(&l, true);
         }
-        if guids.len() > crate::usb::setup::MAX_DEVICES {
-            crate::viewer_log!("usb: stop sharing: {} devices; the first {} now, the rest next time", guids.len(), crate::usb::setup::MAX_DEVICES);
-            guids.truncate(crate::usb::setup::MAX_DEVICES);
-        }
+    });
+}
+
+/// Stops sharing the devices Glide shared (config `usb_shared`), by persisted GUID (a device
+/// that's unplugged now is still shared, and has no bus id): one UAC prompt. `ask`: confirm first.
+/// Forgets only the ids usbipd no longer shares afterwards.
+fn stop_sharing(owner: HWND, ask: bool) {
+    if super::packaged::is_packaged() {
+        return report(owner, crate::usb::setup::exit_text(Some(crate::usb::setup::EXIT_PACKAGED)).to_string());
+    }
+    let shared = super::app::store_snapshot().config.usb_shared;
+    let Some(exe) = usb_setup::usbipd_exe() else { return };
+    let Ok(st) = usb_setup::state(&exe) else { return };
+    let still = |st: &usbipd::State, id: &str| st.by_instance(id).filter(|d| d.shared()).and_then(|d| d.persisted_guid.clone()).filter(|g| crate::usb::setup::valid_guid(g));
+    let mut guids: Vec<String> = shared.iter().filter_map(|i| still(&st, i)).collect();
+    let settle = |st: &usbipd::State| super::app::update_store(|c| c.usb_shared.retain(|i| still(st, i).is_some()));
+    if guids.is_empty() {
+        return settle(&st);
+    }
+    if guids.len() > crate::usb::setup::MAX_DEVICES {
+        crate::viewer_log!("usb: stop sharing: {} devices; the first {} now, the rest next time", guids.len(), crate::usb::setup::MAX_DEVICES);
+        guids.truncate(crate::usb::setup::MAX_DEVICES);
+    }
+    if ask {
         let n = guids.len();
         let text = format!("Glide shared {n} USB device{} with usbipd-win for the Mac. Stop sharing {} now?", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" });
         // SAFETY: plain modal message box.
@@ -940,13 +1104,13 @@ pub fn turned_off(owner: HWND) {
         if r != IDYES {
             return;
         }
-        if let Err(e) = usb_setup::elevate(owner, &SetupArgs { unbind_guid: guids, ..Default::default() }) {
-            crate::viewer_log!("usb: stop sharing: {e}");
-        }
-        // Whatever the step did: read usbipd again and keep every id it still shares.
-        match usb_setup::state(&exe) {
-            Ok(st) => settle(&st),
-            Err(e) => crate::viewer_log!("usb: stop sharing: {e}"),
-        }
-    });
+    }
+    if let Err(e) = usb_setup::elevate(owner, &SetupArgs { unbind_guid: guids, ..Default::default() }) {
+        report(owner, format!("USB sharing: {e}"));
+    }
+    // Whatever the step did: read usbipd again and keep every id it still shares.
+    match usb_setup::state(&exe) {
+        Ok(st) => settle(&st),
+        Err(e) => crate::viewer_log!("usb: stop sharing: {e}"),
+    }
 }

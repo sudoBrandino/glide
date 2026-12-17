@@ -2748,6 +2748,7 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
         Cmd::UsbDevice(i) => usb::select(i as usize),
         Cmd::UsbInstall => usb::install(hwnd),
         Cmd::UsbRepair => usb::repair(hwnd),
+        Cmd::UsbStopSharing => usb::stop_sharing_cmd(hwnd),
         Cmd::ToggleSecurityKeys => {
             // The indicator follows with the driver's `Notice::Changed`.
             if let Some(t) = seckey::toggle() {
@@ -4290,7 +4291,9 @@ fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
             let codec_caps = if clipboard::is_active() && *codec_caps & protocol::CAP_CLIPBOARD != 0 { *codec_caps | protocol::CAP_CLIPBOARD_PRIVACY } else { *codec_caps & !protocol::CAP_CLIPBOARD };
             // USB redirection (bit 18) as Settings has it now, not as it was at launch. A Glide
             // Cloud session drops the bit again (`run_managed`).
-            let codec_caps = crate::usb::viewer_caps(codec_caps, ui().store.lock().unwrap().config.usb_redirection, None);
+            // The DisableUSBRedirection policy turns it off whatever Settings say.
+            let usb_on = ui().store.lock().unwrap().config.usb_redirection && !usb::policy().disabled;
+            let codec_caps = crate::usb::viewer_caps(codec_caps, usb_on, None);
             ClientMsg::ClientHello {
                 version: *version,
                 codec_caps: codec_caps | keyboard_caps(HWND(shared.hwnd.load(Ordering::Relaxed) as *mut _)),
@@ -4337,7 +4340,10 @@ fn sk_usable(hello: &ClientMsg, perms: Option<&crate::cloud::Permissions>) -> u3
 /// (config `usb_redirection` on) and it isn't a Glide Cloud session (`perms`).
 fn usb_usable(hello: &ClientMsg, perms: Option<&crate::cloud::Permissions>) -> bool {
     match hello {
-        ClientMsg::ClientHello { codec_caps, .. } => codec_caps & protocol::CAP_USB != 0 && crate::usb::usable(ui().store.lock().unwrap().config.usb_redirection, perms),
+        ClientMsg::ClientHello { codec_caps, .. } => {
+            let usb_on = ui().store.lock().unwrap().config.usb_redirection && !usb::policy().disabled;
+            codec_caps & protocol::CAP_USB != 0 && crate::usb::usable(usb_on, perms)
+        }
         _ => false,
     }
 }
@@ -4642,7 +4648,8 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
     files::disconnected();
     seckey::disconnected();
     drop(sk_link);
-    usb::disconnected();
+    // Disconnect, Reconnect, Forget and quit are the user's: the devices don't come back.
+    usb::disconnected(shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) || shared.reconnect.load(Ordering::Relaxed));
     drop(usb_link);
     if let Some(a) = &shared.audio {
         a.on_disconnected();
@@ -4882,6 +4889,9 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     }
     menu::init_dark_mode();
     menu::refresh_system_menu(hwnd, &menu_model::system_items(&menu_state(false)));
+    // Devices Glide shared with usbipd-win and Glide's rule not in effect: say so now, not only
+    // when a session starts.
+    usb::check_shared(hwnd, true);
     {
         let tx = render_tx.clone();
         cbar::init(hwnd, opts_bar_pinned, "Glide — not connected", Box::new(move |t| {

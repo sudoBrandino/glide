@@ -587,7 +587,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         // USB redirection (§8): the GUI viewer, with config `usb_redirection` on. Glide Cloud
         // sessions clear the bit (`usb::usable`, and `win::app`'s managed hello).
         if args.bench.is_none() {
-            caps = crate::usb::viewer_caps(caps, store.config.usb_redirection, None);
+            caps = crate::usb::viewer_caps(caps, store.config.usb_redirection && !crate::win::usb::policy().disabled, None);
         }
     }
     let audio_on = args.audio.unwrap_or(store.config.audio);

@@ -143,6 +143,12 @@ first scope that has a `CloudURL`, `DisableLANMode` applies if either scope sets
 `AllowControl` comes from the first scope that sets it
 ([ENTERPRISE.md §11.2](ENTERPRISE.md#112-windows)).
 
+USB redirection has two policies of its own (ADMX, no MSI property), both stricter-only:
+`DisableUSBRedirection` (REG_DWORD 1: off, whatever the user's setting; either scope) and
+`USBAllowedDevices` (REG_MULTI_SZ of `VVVV:PPPP` or `VVVV:*`: only those devices can be attached;
+set in both scopes, a device must be in both; a malformed entry allows nothing)
+([PROTOCOL.md §8.7](PROTOCOL.md#87-local-switches)).
+
 ### 4.2 Intune
 
 1. **App:** Apps → Windows → Add → **Line-of-business app** → upload the MSI. Command-line
