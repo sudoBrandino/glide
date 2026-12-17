@@ -240,6 +240,11 @@ public final class USBVirtualHostController: USBControllerBackend {
     /// After this side queued USB/IP work (a submit or an unlink): the session pumps and writes.
     public var onWork: (() -> Void)?
     public var log: (String) -> Void = { _ in }
+    /// The clock the port lines' limit counts by (seconds; tests set it).
+    public var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// A device on or off a port, and its address: a viewer can attach and detach as fast as it
+    /// likes, so these lines are capped at `LineLimiter.perSecond` a second.
+    private var portLines = LineLimiter(noun: "USB port line")
 
     /// Why the controller stopped working (an exception from the kernel), nil while it works.
     public private(set) var failure: String?
@@ -318,7 +323,7 @@ public final class USBVirtualHostController: USBControllerBackend {
               let i = ports.firstIndex(where: { $0.device == nil }) else { return false }
         ports[i].device = device
         ports[i].speed = speed
-        log("usb: device \(device) on port \(i + 1) (\(speed))")
+        portLog("usb: device \(device) on port \(i + 1) (\(speed))")
         if ports[i].powered { connect(i) }
         return true
     }
@@ -355,7 +360,7 @@ public final class USBVirtualHostController: USBControllerBackend {
 
     public func remove(_ device: UInt32, reason: UInt8) {
         guard let i = ports.firstIndex(where: { $0.device == device }) else { return }
-        log("usb: device \(device) left port \(i + 1) (reason \(reason))")
+        portLog("usb: device \(device) left port \(i + 1) (reason \(reason))")
         ports[i].device = nil
         ports[i].speed = .none
         if ports[i].connected {
@@ -454,7 +459,7 @@ public final class USBVirtualHostController: USBControllerBackend {
         }
         guard driver.createDevice(c) else { return driver.respondUnowned(c, status: .error) }
         addresses[address] = Device(address: address, port: p, glide: glide)
-        log("usb: device \(glide) has address \(address)")
+        portLog("usb: device \(glide) has address \(address)")
         driver.respondDeviceCreate(c, status: .success, address: address)
     }
 
@@ -682,8 +687,12 @@ public final class USBVirtualHostController: USBControllerBackend {
         }
     }
 
-    /// EndpointReset, SetNextTransfer, Destroy: forget the endpoint's transfer and state.
+    /// EndpointReset, SetNextTransfer, Destroy: forget the endpoint's transfer and state. The
+    /// endpoint counts as paused from here (a doorbell resumes it after a reset or SetNextTransfer),
+    /// so the abort's completion can't submit its message again from inside the command: an
+    /// endpoint destroyed while still Active would otherwise send it once more and orphan it.
     private func drop(_ e: Endpoint) {
+        e.paused = true
         e.setup = nil
         e.dataDone = false
         e.blocked = false
@@ -700,6 +709,15 @@ public final class USBVirtualHostController: USBControllerBackend {
         guard let glide = addresses[e.ref.device]?.glide else { return }
         devices?.abort(glide, transfer: f.transfer, completeNow: now)
         onWork?()
+    }
+
+    private func portLog(_ line: String) {
+        for l in portLines.admit([line], now: now()) { log(l) }
+    }
+
+    /// Says what the port lines' limit left out, if anything (the controller stops).
+    public func flushLog() {
+        for l in portLines.flush() { log(l) }
     }
 
     private func connect(_ i: Int) {

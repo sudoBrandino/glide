@@ -607,6 +607,59 @@ private func usbCIAbortTests(_ rec: USBRecording) {
         check(d.buffers[key] == Data(repeating: 0x33, count: 64) && d.completions.last.map { $0.ep == inEP && $0.status == .success } == true,
               "usb ci: and its reply completes the message")
     }
+    // A sibling's unlink holds its endpoint number too (issue #126 P3-2): IN 2 is paused while
+    // OUT 2 is on the wire; IN 2's own unlink is answered first, but its resumed submit waits
+    // until OUT 2's unlink is answered (usbipd-win aborts the whole endpoint number).
+    do {
+        let h = CIHarness(rec.fidoCCID), d = h.driver
+        h.bringUp()
+        let bin = h.createEndpoint(0x82, type: 2), bout = h.createEndpoint(0x02, type: 2)
+        h.viewer.holdOut = true
+        d.normal(bin, length: 64)
+        h.doorbell(bin)
+        d.normal(bout, length: 10, out: Data(repeating: 7, count: 10))
+        h.doorbell(bout)
+        h.viewer.holdUnlinks = true
+        let c0 = h.commandsAtViewer
+        h.endpointCommand(USBCI.endpointPause, bin)
+        let one = USBIP.retUnlink(seqnum: 0, status: 0).count
+        check(h.commandsAtViewer == c0 + 2 && h.viewer.heldUnlinks.count == 2 * one,
+              "usb ci: pausing IN 2 with OUT 2 on the wire unlinks both")
+        // IN 2's RET_UNLINK (sent first) ends its tombstone; OUT 2's is still unanswered.
+        let first = h.viewer.heldUnlinks.prefix(one)
+        h.viewer.heldUnlinks = Data(h.viewer.heldUnlinks.dropFirst(one))
+        h.viewer.sendReplies(Data(first))
+        h.run()
+        h.doorbell(bin)
+        check(h.commandsAtViewer == c0 + 2 && h.viewer.pendingIn.isEmpty && h.core.inFlight(bin),
+              "usb ci: resumed while OUT 2's unlink is unanswered, IN 2's new submit waits")
+        h.viewer.releaseUnlinks()
+        h.run()
+        check(h.viewer.pendingIn.count == 1 && h.core.inFlight(bin) && h.core.inFlight(bout),
+              "usb ci: OUT 2's RET_UNLINK frees endpoint number 2: IN 2 goes out, OUT 2 is submitted again")
+    }
+    // EndpointDestroy of an active endpoint with an IN on the wire (issue #126 P3-1): only the
+    // unlink goes out; the message is never submitted again from inside the destroy.
+    for deviceDestroy in [false, true] {
+        let h = CIHarness(rec.fidoCCID), d = h.driver
+        h.bringUp()
+        let inEP = h.createEndpoint(0x81, type: 3)
+        d.normal(inEP, length: 64)
+        h.doorbell(inEP)
+        h.viewer.holdUnlinks = true
+        let c0 = h.commandsAtViewer, n0 = d.completions.count
+        if deviceDestroy {
+            h.command(USBCI.deviceDestroy, data0: 1)
+        } else {
+            h.endpointCommand(USBCI.endpointDestroy, inEP)
+        }
+        check(h.commandsAtViewer == c0 + 1 && h.viewer.pendingIn.isEmpty && d.completions.count == n0 && !h.core.hasEndpoint(inEP),
+              "usb ci: \(deviceDestroy ? "DeviceDestroy" : "EndpointDestroy") of an active endpoint with an IN in flight sends only its unlink")
+        h.viewer.releaseUnlinks()
+        h.run()
+        check(h.commandsAtViewer == c0 + 1 && h.viewer.pendingIn.isEmpty && d.completions.count == n0,
+              "usb ci: and nothing is submitted after its RET_UNLINK")
+    }
     // SetNextTransfer drops the transfer: its result goes nowhere.
     do {
         let h = CIHarness(rec.fidoCCID), d = h.driver
@@ -653,7 +706,30 @@ private func usbCIDetachTests(_ rec: USBRecording) {
         check(d.connected[1] == true, "usb ci: PortPowerOn connects it")
     }
 
-    // The kernel's exception: the controller is unavailable, the offer is withdrawn.
+    // Port lines are capped (issue #126): a viewer attaching and detaching as fast as it likes
+    // gets LineLimiter.perSecond of them a second, then one line for the rest.
+    do {
+        let h = CIHarness(rec.fidoCCID)
+        var t: TimeInterval = 0
+        h.core.now = { t }
+        h.bringUp()
+        let info = USBPresentedDevice(attach: h.viewer.dev.attach, categories: [], descriptors: [:])
+        for i in 0..<40 {
+            _ = h.core.present(100 + UInt32(i), info)
+            h.core.remove(100 + UInt32(i), reason: 0)
+        }
+        let portLine = { (l: String) in l.contains(" on port ") || l.contains(" left port ") || l.contains(" has address ") }
+        check(h.log.filter(portLine).count == LineLimiter.perSecond, "usb ci: at most \(LineLimiter.perSecond) port lines a second")
+        t = 2
+        _ = h.core.present(200, info)
+        let note = LineLimiter.suppressedLine(80 + 2 - LineLimiter.perSecond, noun: "USB port line")
+        check(h.log.suffix(2) == [note, "usb: device 200 on port 2 (\(USBCI.speed(usbip: h.viewer.dev.attach.speed)!))"],
+              "usb ci: the next second's first port line follows a note for those left out")
+        h.core.remove(200, reason: 0)
+        h.core.flushLog()
+        check(h.log.last?.contains("left port") == true, "usb ci: nothing left out, no note at the end")
+    }
+
     h.core.fail("test")
     h.host.controllerChanged(USBPolicy.offer(settings: USBSettings(enabled: true), permissions: nil, controller: h.core))
     h.run()

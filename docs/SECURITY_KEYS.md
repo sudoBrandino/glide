@@ -526,7 +526,9 @@ quits (or, after a crash, when Glide starts again); a connection that arrives th
 once, and `ssh` carries on without the agent. Glide Cloud sessions don't offer it yet (until the
 `session.security_key` audit events exist), whatever the grant says.
 Only processes of the same user can connect. Each connection is one channel (at most 8 at once);
-the PC sees it labelled with the client's name and pid (`ssh (pid 4242)`), for its log only. The
+the PC sees it labelled with the client's name and pid (`ssh (pid 4242)`), for its log only. A
+client that shuts down its write side after its request (`socat`, `nc -N`) still gets the replies
+it is waiting for; the channel closes once they are written, or when the PC closes it. The
 Mac's log (Glide → Open Log) has a line per channel opened and closed, and one per agent request
 when the client is handed its reply, when the channel closes first (a reply the PC sent along
 with its close counts as handed over), or when the request times out:

@@ -100,12 +100,16 @@ final class SessionSecurityKeys {
     private let write: (SecurityKeyMessage) -> Void
     private var conns: [UInt32: AgentConnection] = [:]
     private var stopped = false
+    /// Binds and removes the agent socket as the viewer turns ssh-agent on and off; nil in tests.
+    private let forwarding: SSHAgentForwarding?
 
     /// `write`: hands a message to the session (which applies a managed session's filter).
-    init(sessionId: Int, queue: DispatchQueue, write: @escaping (SecurityKeyMessage) -> Void) {
+    init(sessionId: Int, queue: DispatchQueue, forwarding: SSHAgentForwarding? = .shared,
+         write: @escaping (SecurityKeyMessage) -> Void) {
         self.sessionId = sessionId
         self.queue = queue
         self.sm = HostSecurityKeyChannels(negotiated: true)
+        self.forwarding = forwarding
         self.write = write
     }
 
@@ -134,7 +138,7 @@ final class SessionSecurityKeys {
         }
         conns.removeAll()
         for l in sessionLimiter.flush() { log("session \(sessionId): ssh-agent: \(l)") }
-        SSHAgentForwarding.shared.deactivate(self)
+        forwarding?.deactivate(self)
     }
 
     /// A connection to the agent socket (any thread): a new ssh-agent channel, or closed at once
@@ -177,8 +181,14 @@ final class SessionSecurityKeys {
         case .wouldBlock:
             return
         case .eof:
-            sm.finish(c.channel)
-            drop(c, why: "closed by the client", requests: "by the client")
+            // A half-close (`shutdown(SHUT_WR)`, as `socat` or `nc -N` do) looks the same as a full
+            // close here. Stop reading; what the client sent still goes to the viewer, and the
+            // channel stays open until the replies it is waiting for are written (finishIfDone).
+            c.stopReading()
+            c.clientDone = true
+            if !finishIfDone(c) {
+                log("session \(sessionId): ssh-agent: channel \(c.channel): the client stopped writing; closing once the \(c.requests.waiting == 1 ? "reply" : "\(c.requests.waiting) replies") it waits for \(c.requests.waiting == 1 ? "is" : "are") written")
+            }
         case let .error(e):
             sm.close(c.channel, reason: SecurityKeyMessage.closeIO, detail: "client read error")
             drop(c, why: "read error: \(String(cString: strerror(e)))", requests: "client read error")
@@ -196,7 +206,7 @@ final class SessionSecurityKeys {
     private func pumpToClient(_ c: AgentConnection) {
         while true {
             let d = sm.peek(c.channel, max: 64 * 1024)
-            if d.isEmpty { c.stopWriting(); break }
+            if d.isEmpty { c.stopWriting(); finishIfDone(c); break }
             switch c.write(d) {
             case let .wrote(n):
                 sm.consume(c.channel, n)
@@ -204,12 +214,28 @@ final class SessionSecurityKeys {
                 continue
             case .wouldBlock:
                 c.startWriting()
+            case let .error(e) where c.clientDone && (e == EPIPE || e == ECONNRESET):
+                // It stopped writing and then hung up altogether: closed by the client, not an error.
+                sm.finish(c.channel)
+                drop(c, why: "closed by the client", requests: "by the client")
             case let .error(e):
                 sm.close(c.channel, reason: SecurityKeyMessage.closeIO, detail: "client write error")
                 drop(c, why: "write error: \(String(cString: strerror(e)))", requests: "client write error")
             }
             break
         }
+    }
+
+    /// After the client's EOF: once every reply it waits for is written (nothing from the viewer
+    /// left to hand it), send what is queued, then `SkClose` reason 0, and close. When the tracker
+    /// gave up counting (over `maxPending` requests in flight) it closes once nothing is waiting.
+    /// True if the connection is gone.
+    @discardableResult
+    private func finishIfDone(_ c: AgentConnection) -> Bool {
+        guard c.clientDone, conns[c.channel] === c, c.requests.waiting == 0, sm.pending(c.channel) == 0 else { return false }
+        sm.finish(c.channel)
+        drop(c, why: "closed by the client", requests: "by the client")
+        return true
     }
 
     private func drop(_ c: AgentConnection, why: String, requests: String) {
@@ -271,7 +297,7 @@ final class SessionSecurityKeys {
             case let .enabledChanged(kinds):
                 let agent = kinds & SecurityKeyMessage.kindBit(SecurityKeyMessage.kindSSHAgent) != 0
                 log("session \(sessionId): security keys: \(agent ? "the viewer turned SSH agent forwarding on" : "SSH agent forwarding off")")
-                if agent { SSHAgentForwarding.shared.activate(self) } else { SSHAgentForwarding.shared.deactivate(self) }
+                if agent { forwarding?.activate(self) } else { forwarding?.deactivate(self) }
             case let .readable(ch):
                 if let c = conns[ch] { pumpToClient(c) }
             case let .closed(ch, reason, detail, byViewer, leftover):
@@ -290,7 +316,7 @@ final class SessionSecurityKeys {
             }
         }
         // An ack may have opened a window: read the clients that were waiting for one.
-        for (ch, c) in conns where !c.reading && sm.sendRoom(ch) > 0 { c.startReading() }
+        for (ch, c) in conns where !c.reading && !c.clientDone && sm.sendRoom(ch) > 0 { c.startReading() }
         var progress = true
         while progress {
             progress = false
@@ -338,6 +364,9 @@ final class AgentConnection {
     var limiter = LineLimiter()
     /// The session's timeout timer for `requests` is pending (one at a time).
     var timerArmed = false
+    /// The client's read side gave EOF (it closed, or shut down its write side): never read again;
+    /// the connection closes once its replies are written.
+    var clientDone = false
     private let queue: DispatchQueue
     private var reader: DispatchSourceRead?
     private var writer: DispatchSourceWrite?

@@ -46,6 +46,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Mac, SSH agent forwarding: a client that sends its request and then closes its writing side
+  (`socat`, `nc -N` and similar scripts) now gets the PC's reply before the connection closes.
+  It used to be cut off with nothing, and the log said the channel was closed by the client.
 - Windows, USB devices for the Mac: the viewer now counts a transfer the Mac cancelled until
   usbipd-win actually frees its buffer, so a host can't run usbipd's memory up by cancelling
   transfers: at most 16 MiB per device even if usbipd loses a race inside it (protocol §8.5

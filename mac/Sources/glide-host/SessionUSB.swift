@@ -27,6 +27,8 @@ final class SessionUSB {
     private var ignoredLimiter = LineLimiter(noun: "ignored UsbAttach line")
     /// Detach and refusal lines: a viewer can have attaches refused as fast as it likes.
     private var detachLimiter = LineLimiter(noun: "UsbDetach line")
+    /// "presented" lines: a viewer can attach and detach a device as fast as it likes.
+    private var presentLimiter = LineLimiter(noun: "presented line")
     /// The presented devices' driver watches (USBBindWatch), by device id.
     private var watches: [UInt32: USBBindWatch] = [:]
 
@@ -71,7 +73,7 @@ final class SessionUSB {
     func stop() {
         guard !stopped else { return }
         stopped = true
-        for l in ignoredLimiter.flush() + detachLimiter.flush() { say(l) }
+        for l in ignoredLimiter.flush() + detachLimiter.flush() + presentLimiter.flush() { say(l) }
         watches = [:]
         devices = nil
         glue = nil
@@ -208,7 +210,8 @@ final class SessionUSB {
         switch e {
         case let .present(id, info):
             let a = info.attach
-            say("device \(id) “\(a.name)” (\(String(format: "%04x:%04x", a.vendor, a.product)), \(info.categories.names.joined(separator: "+"))) presented")
+            let line = "device \(id) “\(a.name)” (\(String(format: "%04x:%04x", a.vendor, a.product)), \(info.categories.names.joined(separator: "+"))) presented"
+            for l in presentLimiter.admit([line], now: ProcessInfo.processInfo.systemUptime) { say(l) }
             let configs = info.descriptors.compactMap { k, v -> (UInt8, [UInt8])? in
                 if case let .config(i) = k { return (i, v) } else { return nil }
             }.sorted { $0.0 < $1.0 }.map(\.1)
