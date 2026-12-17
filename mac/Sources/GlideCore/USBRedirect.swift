@@ -795,6 +795,12 @@ public struct USBPresentedDevice: Equatable, Sendable {
     public var categories: USBCategories
     /// The descriptors read before presenting it (device, every configuration, the reports).
     public var descriptors: [USBDescriptorKey: [UInt8]]
+
+    public init(attach: USBAttach, categories: USBCategories, descriptors: [USBDescriptorKey: [UInt8]]) {
+        self.attach = attach
+        self.categories = categories
+        self.descriptors = descriptors
+    }
 }
 
 /// The virtual host controller (`IOUSBHostControllerInterface` in phase U2; a mock in the
@@ -1198,10 +1204,14 @@ public final class HostUSBDevices {
 
     /// Room on the viewer's gate for one more submit (§8.5 rule 7): fewer than `USB.maxPending`
     /// requests pending or cancelled, and its buffer within `USB.maxPendingBytes` with theirs; and
-    /// no aborted transfer on its endpoint number still awaiting its end.
+    /// nothing on its endpoint number still being aborted: no aborted transfer awaiting its end,
+    /// and no request with an unlink unanswered (a paused endpoint's sibling, in either direction:
+    /// usbipd-win may abort the whole number, which would cancel the new submit unasked).
     private func fits(_ d: Device, _ t: USBTransfer) -> Bool {
-        d.replies.pending.count < USB.maxPending && d.replies.pending.bytes + UInt64(t.length) <= USB.maxPendingBytes
-            && !d.requests.values.contains { $0.owner == .tombstone && $0.endpoint == t.endpoint & 0x0F }
+        guard d.replies.pending.count < USB.maxPending, d.replies.pending.bytes + UInt64(t.length) <= USB.maxPendingBytes else { return false }
+        let n = t.endpoint & 0x0F
+        let unlinking = d.replies.pending.unlinks.isEmpty ? [] : Set(d.replies.pending.unlinks.values)
+        return !d.requests.contains { seq, r in r.endpoint == n && (r.owner == .tombstone || unlinking.contains(seq)) }
     }
 
     /// Sends what waits, in order, while it fits.

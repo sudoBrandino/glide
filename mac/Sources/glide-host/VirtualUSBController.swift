@@ -108,6 +108,7 @@ final class VirtualUSBController: USBCIDriver {
 
     /// Ends the controller (the session ended): ports go away with it.
     func stop() {
+        core.flushLog()
         frameUpdates(false)
         if let i = iface { Self.unregister(i); i.destroy() }
         iface = nil

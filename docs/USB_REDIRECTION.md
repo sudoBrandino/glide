@@ -479,7 +479,12 @@ Controls:
   every 2 s and detaches it (reason 2) if a driver outside HID, CCID and the USB host family did
   (or any entry from a bundle that isn't Apple's), or if no look in 15 s finds it settled (fails
   closed). A vendor's own HID or CCID driver (a personality naming the vendor and only those
-  classes) counts as matching by ids.
+  classes) counts as matching by ids. The look finds a device by its vendor and product ids under
+  Glide's controller, so two attached devices with the same ids share one verdict: a driver bound
+  to either detaches both (right for this check), and both stay unsettled until both settle, so
+  one that never settles detaches the other too at 15 s. Telling them apart needs the registry's
+  port (`locationID`) mapped to the controller's port, which wants confirming on a VM with the
+  entitlement (U3).
 
 Residual: within the allowed classes, macOS's HID and CCID drivers parse what the viewer's device
 sends, as they do for any device plugged into the Mac. The ids a device claims still select
@@ -784,6 +789,13 @@ Each phase is one or a few small PRs. Estimates are for one developer.
     allowed by name. Check under a YubiKey: the CCID interface's entries (CryptoTokenKit's reader),
     that a CCID-only key settles (something bound to one interface), and that no entry carries a
     bundle id outside com.apple.
+  - Whether IOUSBHost.framework makes a device-level client (an `IOUSBHostDevice` opened from user
+    space) besides the interface one, `AppleUSBHostFrameworkInterfaceClient`. Its class would match
+    no allowed prefix, suffix or name, so a process opening a presented device that way would get
+    it detached: add it by name if it exists (issue #126).
+  - Whether a presented device's registry entry carries a `locationID` (or another property) that
+    names the controller's port, so two devices with the same ids get a settle verdict each
+    (§4.4).
 
 **Total:** about 8–9 weeks of work, U1 and S now, U2 next, U3 whenever Apple answers.
 
@@ -832,6 +844,9 @@ Not part of this design's checks yet; each becomes work in the phase named.
   under-counts what it frees for the other one (it would release less than usbipd does, which is
   safe); if it takes one, the collateral unlink is unneeded. Settle it from usbipd-win's source
   (`AttachedClient.HandleUnlinkAsync` and what `AbortPipe` is given) and make the two agree (U3).
+  Meanwhile the host holds an endpoint number, in both directions, while any request on it has an
+  unlink unanswered (the paused transfer's tombstone and its sibling's unlink alike), so a new
+  submit can't be taken by an abort of the other direction.
 - **Unbind when the feature is turned off.** Done in U1: Glide records the devices it shared
   (config `usb_shared`), and turning the switch off offers to stop sharing them (one UAC prompt).
 - **usbipd-win's port.** Done in U1: the viewer finds the port usbipd's process listens on
@@ -894,6 +909,14 @@ Not part of this design's checks yet; each becomes work in the phase named.
   several (U3, if measured too slow).
 - **Pace `UsbData` behind video.** The session writes the device channels' messages as they come;
   bulk data isn't held back for video frames yet (U3, with the latency measurements).
+- **A device-level IOUSBHost.framework client** (U3 checklist above): if macOS has one besides
+  `AppleUSBHostFrameworkInterfaceClient`, `USBBoundDrivers` would see it as unexpected and detach
+  the device; allow it by name once seen.
+- **Log rate limits for port and "presented" lines.** Done (issue #126): the controller's port
+  lines (a device on or off a port, its address) and the session's "presented" lines are capped at
+  20 a second each, then one line for the rest, as the request and detach lines already were.
+- **Per-device settle state** for two devices with the same ids (§4.4): they share one verdict
+  until the registry's port can be mapped to the controller's (U3).
 - **A device list and Detach on the Mac.** The menu bar doesn't list the PC's devices yet, and only
   the PC can detach one (U3).
 - **Record what macOS does with a redirected device**: which configuration its stack selects, and
