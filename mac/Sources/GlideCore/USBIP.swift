@@ -38,6 +38,15 @@ public enum USB {
     public static let attachTimeout = 10
     /// Seconds the viewer's gate may hold a submit back with no reply from usbipd (reason 6).
     public static let holdTimeout = 10
+    // Descriptor caps (§8.5): a device over any of them is refused (reason 2) before more is read.
+    /// bNumConfigurations.
+    public static let maxConfigs = 8
+    /// wTotalLength of a configuration or other-speed configuration.
+    public static let configMax = 4096
+    /// Interface descriptors (alternate settings included) in one configuration.
+    public static let maxInterfaces = 32
+    /// A HID report descriptor's length, declared or read.
+    public static let reportMax = 4096
 
     // USB/IP speeds (Linux enum usb_device_speed); UsbCaps.speeds bit n = speed n.
     public static let speedLow: UInt8 = 1, speedFull: UInt8 = 2, speedHigh: UInt8 = 3, speedSuper: UInt8 = 5

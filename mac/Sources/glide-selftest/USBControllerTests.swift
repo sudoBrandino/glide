@@ -170,6 +170,7 @@ final class CIHarness {
     let viewer: MockUSBViewer
     var log: [String] = []
     var work = 0
+    private var flushing = false, flushAgain = false
 
     static let ep0 = USBCIEndpointRef(device: 1, endpoint: 0)
 
@@ -178,9 +179,24 @@ final class CIHarness {
         glue = USBRedirectHost(devices: host, controller: core)
         viewer = MockUSBViewer(d)
         core.devices = host
-        core.onWork = { [unowned self] in self.work += 1 }
+        core.onWork = { [unowned self] in self.work += 1; self.flush() }
         core.log = { [unowned self] in self.log.append($0) }
         host.setOffer(USBPolicy.offer(settings: USBSettings(enabled: true), permissions: nil, controller: core))
+    }
+
+    /// What SessionUSB.flush does on the controller's onWork: deliver the events (completions
+    /// included, so they reach the controller inside the command that caused them) and write
+    /// what is queued; a reentrant call runs once more after.
+    func flush() {
+        if flushing { flushAgain = true; return }
+        flushing = true
+        defer { flushing = false }
+        repeat {
+            flushAgain = false
+            glue.pump()
+            while let m = host.pollControl() { viewer.receive(m) }
+            while let m = host.pollData() { viewer.receive(m) }
+        } while flushAgain
     }
 
     func run() {
@@ -452,7 +468,8 @@ private func usbCIAbortTests(_ rec: USBRecording) {
         check(h.commandsAtViewer == c0 + 2 && h.core.inFlight(inEP) && h.viewer.pendingIn.count == 1,
               "usb ci: the doorbell that resumes the endpoint submits the same message again")
     }
-    // The reply wins the race with the unlink: it is kept and given to the message on resume.
+    // The reply wins the race with the unlink: the abort already completed the transfer, so its
+    // data is dropped (nothing is written after the pause) and the resumed endpoint asks again.
     do {
         let h = CIHarness(rec.fidoCCID), d = h.driver
         h.bringUp()
@@ -461,13 +478,40 @@ private func usbCIAbortTests(_ rec: USBRecording) {
         h.doorbell(inEP)
         let seq = h.viewer.pendingIn.removeFirst()
         let answer = Data(repeating: 0xAB, count: 64)
+        h.viewer.holdUnlinks = true  // the RET_SUBMIT goes out before the RET_UNLINK
         h.core.handle(command: USBCIMessage(control: UInt32(USBCI.endpointPause) | USBCI.controlValid, data0: 1 | 0x81 << 8))
         h.viewer.sendReplies(USBIP.retSubmit(seqnum: seq, status: 0, actual: 64, data: answer))
+        h.viewer.releaseUnlinks()
         h.run()
         let c0 = h.commandsAtViewer, n0 = d.completions.count
+        check(d.buffers[key] == Data() && d.completions.count == n0, "usb ci: a reply that beat the unlink writes nothing into the paused endpoint's buffer")
         h.doorbell(inEP)
-        check(d.completions.count == n0 + 1 && d.completions.last?.length == 64 && d.buffers[key] == answer && h.commandsAtViewer == c0,
-              "usb ci: a result that beat the unlink completes its message when the endpoint resumes, without a resubmit")
+        check(d.completions.count == n0 && d.buffers[key] == Data() && h.commandsAtViewer == c0 + 1 && h.core.inFlight(inEP),
+              "usb ci: on resume the message is submitted again; the dropped reply is never given to it")
+    }
+    // The aborted seqnum stays a tombstone until its RET_UNLINK: a new submit on the same endpoint
+    // number waits for it, and a late RET_SUBMIT for it is consumed and dropped.
+    do {
+        let h = CIHarness(rec.fidoCCID), d = h.driver
+        h.bringUp()
+        let inEP = h.createEndpoint(0x81, type: 3)
+        let key = d.normal(inEP, length: 64)
+        h.doorbell(inEP)
+        let seq = h.viewer.pendingIn.first ?? 0
+        h.viewer.holdUnlinks = true
+        let c0 = h.commandsAtViewer
+        h.endpointCommand(USBCI.endpointPause, inEP)
+        h.doorbell(inEP)
+        check(h.commandsAtViewer == c0 + 1 && h.core.inFlight(inEP) && h.viewer.pendingIn.isEmpty,
+              "usb ci: resumed before its RET_UNLINK, the endpoint's new submit waits behind the tombstone")
+        h.viewer.releaseUnlinks()
+        h.run()
+        check(h.commandsAtViewer == c0 + 2 && h.viewer.pendingIn.count == 1 && h.viewer.pendingIn.first != seq,
+              "usb ci: the RET_UNLINK ends the tombstone and the waiting submit goes out")
+        h.viewer.sendReplies(USBIP.retSubmit(seqnum: h.viewer.pendingIn.removeFirst(), status: 0, actual: 64, data: Data(repeating: 0x5A, count: 64)))
+        h.run()
+        check(d.buffers[key] == Data(repeating: 0x5A, count: 64) && d.completions.last.map { $0.ep == inEP && $0.status == .success } == true,
+              "usb ci: the new submit's reply completes the message")
     }
     // A transfer cancelled without this side asking completes with an error: the endpoint halts
     // and the kernel resets it (never an endless resubmit).
@@ -509,6 +553,59 @@ private func usbCIAbortTests(_ rec: USBRecording) {
         }
         check(d.completions.count == n0 && h.core.inFlight(bout) && !h.core.inFlight(bin),
               "usb ci: five more pauses of IN 2 resubmit OUT 2 each time, without failing it")
+    }
+    // The sibling's real result is kept: an OUT the device already took when the other direction
+    // was paused completes as done and is never written twice.
+    do {
+        let h = CIHarness(rec.fidoCCID), d = h.driver
+        h.bringUp()
+        let bin = h.createEndpoint(0x82, type: 2), bout = h.createEndpoint(0x02, type: 2)
+        h.viewer.holdOut = true
+        d.normal(bin, length: 64)
+        h.doorbell(bin)
+        d.normal(bout, length: 10, out: Data(repeating: 7, count: 10))
+        h.doorbell(bout)
+        let outSeq = h.viewer.heldOuts.removeFirst()  // the device took it; its reply is on the way
+        h.viewer.holdUnlinks = true
+        let outs0 = h.viewer.outs.count, c0 = h.commandsAtViewer, n0 = d.completions.count
+        h.endpointCommand(USBCI.endpointPause, bin)
+        check(h.commandsAtViewer == c0 + 2 && h.core.inFlight(bout) && d.completions.count == n0,
+              "usb ci: pausing IN 2 unlinks both directions; OUT 2 waits for its own result")
+        h.viewer.sendReplies(USBIP.retSubmit(seqnum: outSeq, status: 0, actual: 10))
+        h.viewer.releaseUnlinks()
+        h.run()
+        check(h.viewer.outs.count == outs0 && h.commandsAtViewer == c0 + 2 && !h.core.inFlight(bout)
+              && d.completions.last.map { $0.ep == bout && $0.status == .success && $0.length == 10 } == true,
+              "usb ci: OUT 2's RET_SUBMIT completes it (10 bytes); it is not sent again")
+        h.doorbell(bin)
+        check(h.commandsAtViewer == c0 + 3 && h.core.inFlight(bin), "usb ci: the paused IN goes again on resume")
+    }
+    // More aborts than USB.maxPending, with a transfer held on another endpoint: each unlink that
+    // wins frees its endpoint's buffer (the submits carry their endpoint, §8.5 rule 7), so the
+    // device keeps working.
+    do {
+        let h = CIHarness(rec.fidoCCID), d = h.driver
+        h.bringUp()
+        let inEP = h.createEndpoint(0x81, type: 3), bout = h.createEndpoint(0x02, type: 2)
+        h.viewer.holdOut = true
+        d.normal(bout, length: 10, out: Data(repeating: 7, count: 10))
+        h.doorbell(bout)
+        let key = d.normal(inEP, length: 64)
+        let c0 = h.commandsAtViewer, rounds = USB.maxPending + 6
+        for _ in 0..<rounds {
+            h.doorbell(inEP)
+            h.endpointCommand(USBCI.endpointPause, inEP)
+        }
+        h.doorbell(inEP)
+        check(h.commandsAtViewer == c0 + 2 * rounds + 1 && h.core.inFlight(inEP) && h.viewer.pendingIn.count == 1,
+              "usb ci: after \(rounds) pauses of interrupt IN 1 (an OUT held on bulk 2), its submit still goes out")
+        if let seq = h.viewer.pendingIn.first {
+            h.viewer.pendingIn.removeFirst()
+            h.viewer.sendReplies(USBIP.retSubmit(seqnum: seq, status: 0, actual: 64, data: Data(repeating: 0x33, count: 64)))
+            h.run()
+        }
+        check(d.buffers[key] == Data(repeating: 0x33, count: 64) && d.completions.last.map { $0.ep == inEP && $0.status == .success } == true,
+              "usb ci: and its reply completes the message")
     }
     // SetNextTransfer drops the transfer: its result goes nowhere.
     do {

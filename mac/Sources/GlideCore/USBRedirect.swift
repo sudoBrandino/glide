@@ -352,29 +352,25 @@ public enum USBDescriptors {
 
     /// Classes v1 never carries: audio, hub, video, audio/video.
     public static let neverClasses: Set<UInt8> = [0x01, 0x09, 0x0E, 0x10]
-    /// HID usage pages that make an interface `hid_input`: keyboard/keypad, button, consumer, digitizer.
-    static let inputPages: Set<UInt32> = [0x07, 0x09, 0x0C, 0x0D]
-    /// Generic Desktop usages that do: pointer, mouse, joystick, game pad, keyboard, keypad,
-    /// multi-axis controller, system control.
-    static let desktopInputUsages: [UInt32] = [0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x80]
+    /// The only usage pages a `hid` report descriptor may use: FIDO Alliance (0xF1D0) and the
+    /// vendor-defined pages (0xFF00–0xFFFF). Everything else may type, point, scroll, wake or
+    /// sleep the Mac, dial, or drive a game controller: `hid_input` (§8.6).
+    public static func isHIDPage(_ page: UInt32) -> Bool { page == 0xF1D0 || (0xFF00...0xFFFF).contains(page) }
 
-    /// A HID report descriptor's category: `.hidInput` if it can type or point, else `.hid`.
-    /// Throws if it doesn't parse (truncated item, reserved item type, Pop without Push).
+    /// A HID report descriptor's category: `.hid` only if every page it uses is a FIDO or
+    /// vendor-defined page (`isHIDPage`), else `.hidInput`. Throws if it doesn't parse (truncated
+    /// item, reserved item type, Pop without Push).
     ///
-    /// A usage counts with its own page when it carries one (a 4-byte usage), otherwise with the
-    /// page in effect where it is declared and with the page in effect at the next Main item (a
-    /// parser may join them either way). Usage Page values are compared on their low 16 bits. A
-    /// Usage Maximum without a Usage Minimum is the range 0 to it.
+    /// An allowlist (§8.6): every Usage Page item must name such a page (a value above 0xFFFF
+    /// doesn't); a 4-byte usage's own page must be one, and a page 0 there counts as the page in
+    /// effect too; a short usage (Usage, Usage Minimum, Usage Maximum) counts with the page in
+    /// effect where it is declared and at the next Main item, so a usage before any Usage Page
+    /// (page 0) is `hid_input`.
     public static func reportCategory<C: Collection>(_ rd: C) throws -> USBCategories where C.Element == UInt8, C.Index == Int {
         let b = Array(rd)
-        var i = 0, page: UInt32 = 0, stack: [UInt32] = [], found = false
-        /// The pending Usage Minimum: its own page (4-byte) or nil, and its usage.
-        var usageMin: (page: UInt32?, usage: UInt32)?
-        /// Short usages and ranges declared since the last Main item, checked again there.
-        var deferred: [(lo: UInt32, hi: UInt32)] = []
-        func hit(_ pg: UInt32, _ lo: UInt32, _ hi: UInt32) -> Bool {
-            inputPages.contains(pg) || (pg == 1 && desktopInputUsages.contains { lo <= $0 && $0 <= hi })
-        }
+        var i = 0, page: UInt32 = 0, stack: [UInt32] = [], input = false
+        /// A short usage was declared since the last Main item: the page there counts too.
+        var pendingShort = false
         while i < b.count {
             let p = b[i]
             if p == 0xFE {  // long item: bDataSize, bLongItemTag, data
@@ -389,58 +385,40 @@ public enum USBDescriptors {
             i += 1 + size
             switch (type, tag) {
             case (0, 0x8), (0, 0x9), (0, 0xA), (0, 0xB), (0, 0xC):  // Main: Input, Output, Collection, Feature, End Collection
-                if deferred.contains(where: { hit(page, $0.lo, $0.hi) }) { found = true }
-                deferred = []
-                usageMin = nil
+                if pendingShort && !isHIDPage(page) { input = true }
+                pendingShort = false
             case (1, 0x0):  // Usage Page
-                page = data & 0xFFFF
-                if inputPages.contains(page) { found = true }
+                page = data
+                if !isHIDPage(page) { input = true }
             case (1, 0xA): stack.append(page)  // Push
             case (1, 0xB):  // Pop
                 guard let top = stack.popLast() else { throw Malformed(why: "Pop without Push") }
                 page = top
-            case (2, 0x0):  // Usage
+            case (2, 0x0), (2, 0x1), (2, 0x2):  // Usage, Usage Minimum, Usage Maximum
                 if size == 4 {
-                    if hit(data >> 16, data & 0xFFFF, data & 0xFFFF) { found = true }
+                    let own = data >> 16
+                    if !isHIDPage(own) || (own == 0 && !isHIDPage(page)) { input = true }
                 } else {
-                    if hit(page, data, data) { found = true }
-                    deferred.append((data, data))
+                    if !isHIDPage(page) { input = true }
+                    pendingShort = true
                 }
-            case (2, 0x1):  // Usage Minimum: checked like a Usage, and kept for the range
-                if size == 4 {
-                    usageMin = (data >> 16, data & 0xFFFF)
-                    if hit(data >> 16, data & 0xFFFF, data & 0xFFFF) { found = true }
-                } else {
-                    usageMin = (nil, data)
-                    if hit(page, data, data) { found = true }
-                    deferred.append((data, data))
-                }
-            case (2, 0x2):  // Usage Maximum
-                if size == 4 {
-                    let pg = data >> 16, hi = data & 0xFFFF
-                    let lo = usageMin.flatMap { m in m.page == nil || m.page == pg ? m.usage : nil } ?? 0
-                    if hit(pg, min(lo, hi), hi) { found = true }
-                } else {
-                    let lo = usageMin.flatMap { m in m.page == nil ? m.usage : nil } ?? 0
-                    if hit(page, min(lo, data), data) { found = true }
-                    deferred.append((min(lo, data), data))
-                }
-                usageMin = nil
             default: break
             }
         }
-        return found ? .hidInput : .hid
+        return input ? .hidInput : .hid
     }
 
     /// Every interface descriptor of a full configuration (or other-speed configuration),
     /// alternate settings included. Throws if it is malformed: shorter or longer than its
     /// wTotalLength, a descriptor with bLength < 2 or running past wTotalLength, an interface
-    /// descriptor shorter than 9 bytes. An endpoint descriptor marks the interface before it
-    /// isochronous if its bmAttributes say so.
+    /// descriptor shorter than 9 bytes; or over the caps: wTotalLength over `USB.configMax`, more
+    /// than `USB.maxInterfaces` interface descriptors. An endpoint descriptor marks the interface
+    /// before it isochronous if its bmAttributes say so.
     public static func configInterfaces<C: Collection>(_ cfg: C) throws -> [Interface] where C.Element == UInt8, C.Index == Int {
         let b = Array(cfg)
         guard b.count >= 9, b[0] >= 9, b[1] == 2 || b[1] == 7 else { throw Malformed(why: "not a configuration descriptor") }
         let total = Int(b[2]) | Int(b[3]) << 8
+        guard total <= USB.configMax else { throw Malformed(why: "wTotalLength over \(USB.configMax)") }
         guard total >= 9, total == b.count else { throw Malformed(why: "wTotalLength") }
         var out: [Interface] = [], p = 0
         while p < total {
@@ -448,6 +426,7 @@ public enum USBDescriptors {
             let len = Int(b[p])
             if b[p + 1] == 4 {
                 guard len >= 9 else { throw Malformed(why: "short interface descriptor") }
+                guard out.count < USB.maxInterfaces else { throw Malformed(why: "more than \(USB.maxInterfaces) interfaces") }
                 out.append(Interface(number: b[p + 2], alternate: b[p + 3], cls: b[p + 5], subclass: b[p + 6], proto: b[p + 7]))
             } else if b[p + 1] == 0x21, len >= 9, let last = out.indices.last, out[last].cls == 0x03, out[last].reportLength == nil {
                 // HID descriptor: bNumDescriptors, then (bDescriptorType, wDescriptorLength) pairs.
@@ -477,23 +456,61 @@ public enum USBDescriptors {
 
     /// The host's check of a device's descriptors against its UsbAttach and the categories it
     /// presents. `configs`: every configuration and other-speed configuration read in full;
-    /// `reports`: the report descriptors read so far, by interface number.
+    /// `reports`: the report descriptors read so far, by interface number (each classified once).
     public static func checkDevice(vendor: UInt16, product: UInt16, device: [UInt8], configs: [[UInt8]],
                                    reports: [UInt8: [UInt8]], allow: USBCategories) -> Check {
+        var cache: [UInt8: Result<USBCategories, Malformed>] = [:]
+        return checkDevice(vendor: vendor, product: product, device: device, configs: configs,
+                           reportLengths: reports.mapValues(\.count), allow: allow) { n in
+            if let c = cache[n] { return c }
+            guard let rd = reports[n] else { return nil }
+            let c: Result<USBCategories, Malformed>
+            do { c = .success(try reportCategory(rd)) } catch { c = .failure(error as? Malformed ?? Malformed(why: "\(error)")) }
+            cache[n] = c
+            return c
+        }
+    }
+
+    /// The same, with the report descriptors already classified (`USBDescriptorReads` does it once,
+    /// on each full read): `reportLengths` by interface number, and `category(n)` the category of
+    /// interface n's report descriptor, nil if none was read.
+    public static func checkDevice(vendor: UInt16, product: UInt16, device: [UInt8], configs: [[UInt8]],
+                                   reportLengths: [UInt8: Int], allow: USBCategories,
+                                   category: (UInt8) -> Result<USBCategories, Malformed>?) -> Check {
         guard device.count >= 18, device[0] == 18, device[1] == 1 else { return .refuse(reason: USB.notAllowed, why: "malformed device descriptor") }
         guard UInt16(device[8]) | UInt16(device[9]) << 8 == vendor, UInt16(device[10]) | UInt16(device[11]) << 8 == product else {
             return .refuse(reason: USB.notAllowed, why: "vendor or product differs from UsbAttach")
         }
         if device[4] == 0x09 { return .refuse(reason: USB.unsupported, why: "hub") }
         if device[17] == 0 { return .refuse(reason: USB.notAllowed, why: "no configuration") }
+        if device[17] > USB.maxConfigs { return .refuse(reason: USB.notAllowed, why: "more than \(USB.maxConfigs) configurations") }
         var cats: USBCategories = []
+        // bDeviceClass: 0 (per interface) and 0xEF (miscellaneous, interface associations) defer to
+        // the interfaces; any other class must itself be a category this host presents.
+        if device[4] != 0x00 && device[4] != 0xEF {
+            let cls = String(format: "device class 0x%02x", device[4])
+            guard let c = try? interfaceCategory(cls: device[4], subclass: 0, proto: 0, report: nil) else {
+                return .refuse(reason: USB.unsupported, why: cls)
+            }
+            guard allow.contains(c) else { return .refuse(reason: USB.notAllowed, why: "\(cls): \(c.names.first ?? "?") not allowed") }
+            cats.formUnion(c)
+        }
+        for (n, len) in reportLengths.sorted(by: { $0.key < $1.key }) where len > USB.reportMax {
+            return .refuse(reason: USB.notAllowed, why: "report descriptor of interface \(n) over \(USB.reportMax) bytes")
+        }
         for cfg in configs {
             let ifaces: [Interface]
             do { ifaces = try configInterfaces(cfg) } catch { return .refuse(reason: USB.notAllowed, why: "malformed configuration: \(error)") }
+            if ifaces.isEmpty { return .refuse(reason: USB.notAllowed, why: "a configuration with no interface") }
             for i in ifaces {
-                let c: USBCategories?
-                do { c = try interfaceCategory(cls: i.cls, subclass: i.subclass, proto: i.proto, report: reports[i.number]) } catch {
-                    return .refuse(reason: USB.notAllowed, why: "malformed report descriptor: \(error)")
+                var c: USBCategories?
+                if i.cls == 0x03 && !(i.subclass == 1 && (i.proto == 1 || i.proto == 2)), let r = category(i.number) {
+                    switch r {
+                    case let .success(x): c = x
+                    case let .failure(e): return .refuse(reason: USB.notAllowed, why: "malformed report descriptor: \(e)")
+                    }
+                } else {
+                    c = try? interfaceCategory(cls: i.cls, subclass: i.subclass, proto: i.proto, report: nil)
                 }
                 guard let c else { return .refuse(reason: USB.unsupported, why: String(format: "class 0x%02x", i.cls)) }
                 if i.isochronous { return .refuse(reason: USB.unsupported, why: "isochronous endpoint") }
@@ -507,14 +524,17 @@ public enum USBDescriptors {
     /// Every HID interface of `configs` (all alternate settings), by interface number, with the
     /// report descriptor length its HID descriptor declares (nil if none). A report descriptor is
     /// read by interface number, so two HID interfaces with the same number that declare different
-    /// lengths can't both be checked: `.failure` with that number. Configurations that don't parse
-    /// are skipped (the device check refuses them).
+    /// lengths can't both be checked, nor one over `USB.reportMax`: `.failure` with that number.
+    /// Configurations that don't parse are skipped (the device check refuses them).
     public static func hidInterfaces(_ configs: [[UInt8]]) -> Result<[UInt8: UInt16?], Malformed> {
         var out: [UInt8: UInt16?] = [:]
         for cfg in configs {
             for i in (try? configInterfaces(cfg)) ?? [] where i.cls == 0x03 {
                 if let old = out[i.number], old != i.reportLength {
                     return .failure(Malformed(why: "interface \(i.number) declares two report descriptors"))
+                }
+                if let n = i.reportLength, Int(n) > USB.reportMax {
+                    return .failure(Malformed(why: "interface \(i.number) declares a report descriptor over \(USB.reportMax) bytes"))
                 }
                 out[i.number] = i.reportLength
             }
@@ -602,6 +622,75 @@ public struct USBDescriptorStore: Sendable {
         var out: [UInt8: [UInt8]] = [:]
         for (k, v) in kept where v.full { if case let .report(n) = k { out[n] = v.data } }
         return out
+    }
+}
+
+/// The host's check of each GET_DESCRIPTOR reply while a device is attached (§8.5), before the
+/// controller sees it, with the descriptors kept. Each report descriptor is classified once, when
+/// its full read is kept. `usb_probe` / `UsbDescriptorReads` in tools/mock_host.py are the
+/// reference ("probes" in docs/usb-vectors.json).
+public struct USBDescriptorReads: Sendable {
+    public enum Outcome: Equatable, Sendable {
+        /// Not a GET_DESCRIPTOR the host checks, or empty.
+        case ignored
+        /// Kept, but not the whole descriptor.
+        case partial
+        /// The whole descriptor: run the device check (`check`).
+        case full
+        case refuse(reason: UInt8, why: String)
+    }
+
+    public private(set) var store = USBDescriptorStore()
+    private var categories: [UInt8: Result<USBCategories, USBDescriptors.Malformed>] = [:]
+
+    public init() {}
+
+    public mutating func read(setup: [UInt8], data: [UInt8]) -> Outcome {
+        guard !data.isEmpty, let key = USBDescriptorKey(setup: setup) else { return .ignored }
+        let b = data
+        let full: Bool
+        switch key {
+        case .device: full = b.count >= 18
+        case .config, .otherSpeed:
+            guard b.count >= 4 else { full = false; break }
+            let total = Int(b[2]) | Int(b[3]) << 8
+            if total > USB.configMax { return .refuse(reason: USB.notAllowed, why: "\(key): wTotalLength over \(USB.configMax)") }
+            if b.count > total { return .refuse(reason: USB.notAllowed, why: "\(key) longer than its wTotalLength") }
+            full = b.count == total
+        case let .report(n):
+            // Every configuration counts, not just the one the viewer named: the stack may select
+            // any of them.
+            let hids: [UInt8: UInt16?]
+            switch USBDescriptors.hidInterfaces(store.fullConfigs) {
+            case let .success(h): hids = h
+            case let .failure(e): return .refuse(reason: USB.notAllowed, why: e.why)
+            }
+            guard let declared = hids[n] else {
+                return .refuse(reason: USB.notAllowed, why: "\(key): not a HID interface in any configuration")
+            }
+            if b.count > USB.reportMax { return .refuse(reason: USB.notAllowed, why: "\(key): over \(USB.reportMax) bytes") }
+            let wLength = Int(setup[6]) | Int(setup[7]) << 8
+            full = b.count < wLength || declared.map { Int($0) == b.count } ?? false
+            // A partial read is checked only against a full one kept earlier (the reread rule).
+            if !full && store.full(key) == nil {
+                return .refuse(reason: USB.notAllowed, why: "\(key): partial read before a full one")
+            }
+        }
+        let wasFull = store.full(key) != nil
+        guard store.read(key, b, full: full) else { return .refuse(reason: USB.notAllowed, why: "\(key) differs from an earlier read") }
+        if case let .report(n) = key, full, !wasFull {
+            do { categories[n] = .success(try USBDescriptors.reportCategory(b)) } catch {
+                categories[n] = .failure(error as? USBDescriptors.Malformed ?? USBDescriptors.Malformed(why: "\(error)"))
+            }
+        }
+        return full ? .full : .partial
+    }
+
+    /// The device check over every full read kept; nil before the device descriptor is.
+    public func check(vendor: UInt16, product: UInt16, allow: USBCategories) -> USBDescriptors.Check? {
+        guard let dev = store.full(.device) else { return nil }
+        return USBDescriptors.checkDevice(vendor: vendor, product: product, device: dev, configs: store.fullConfigs,
+                                          reportLengths: store.fullReports.mapValues(\.count), allow: allow) { categories[$0] }
     }
 }
 
@@ -823,12 +912,14 @@ public final class HostUSBDevices {
         case refused(String)
     }
 
-    private enum Owner: Equatable { case probe, transfer(UInt64) }
+    /// `tombstone`: an aborted transfer, already completed on this side; its reply (RET_SUBMIT
+    /// or the RET_UNLINK that ends it) is still awaited, and its data discarded.
+    private enum Owner: Equatable { case probe, transfer(UInt64), tombstone }
 
     private struct Request {
         var owner: Owner
         var setup: [UInt8]?
-        var wLength: UInt16
+        var endpoint: UInt8
     }
 
     private final class Device {
@@ -836,7 +927,7 @@ public final class HostUSBDevices {
         var presented = false
         var categories: USBCategories = []
         let replies = USBReplyCheck()
-        var store = USBDescriptorStore()
+        var reads = USBDescriptorReads()
         var nextSeq: UInt32 = 1
         var requests: [UInt32: Request] = [:]
         var seqOfTransfer: [UInt64: UInt32] = [:]
@@ -869,7 +960,7 @@ public final class HostUSBDevices {
     }
 
     /// Fallback length for a report descriptor whose HID descriptor names none.
-    static let reportReadMax: UInt16 = 4096
+    static let reportReadMax = UInt16(USB.reportMax)
     /// Command bytes a device may have queued beyond what the window lets out.
     static let outboxMax = Int(USB.window) + Int(USB.urbMax)
 
@@ -893,14 +984,21 @@ public final class HostUSBDevices {
 
     public init(negotiated: Bool) { self.negotiated = negotiated }
 
+    /// A macOS driver that matches a device by vendor and product whatever its class
+    /// (USBDriverIndex), by name for the host's log; such a device is refused at UsbAttach (reason
+    /// 2), with a detail that names no driver (what is installed on the Mac isn't the viewer's to
+    /// know). nil: no check (tests; glide-host always sets it). Apple's vendor id is refused
+    /// whatever this says.
+    public var driverMatch: ((_ vendor: UInt16, _ product: UInt16) -> String?)?
+
     public var attached: [UInt32] { order }
     public func isPresented(_ device: UInt32) -> Bool { devices[device]?.presented ?? false }
     public func categories(_ device: UInt32) -> USBCategories? { devices[device]?.categories }
 
-    /// Every interface `hid` or `smart_card`: queued with control messages (§8.4 "Priority");
-    /// anything else goes with file chunks.
+    /// At least one category, every one `hid` or `smart_card`: queued with control messages (§8.4
+    /// "Priority"); anything else goes with file chunks.
     public func isPriority(_ device: UInt32) -> Bool {
-        guard let d = devices[device], d.presented else { return false }
+        guard let d = devices[device], d.presented, !d.categories.isEmpty else { return false }
         return d.categories.isSubset(of: [.hid, .smartCard])
     }
 
@@ -949,6 +1047,12 @@ public final class HostUSBDevices {
         control.append((.detach(device: device, reason: reason, detail: detail), false))
     }
 
+    /// This side takes a presented (or probing) device away: UsbDetach with `reason`, and a
+    /// `.removed` event, so the controller unplugs it (a driver outside HID and CCID bound to it).
+    public func eject(_ device: UInt32, reason: UInt8, detail: String) {
+        remove(device, reason, detail, byViewer: false)
+    }
+
     private func onAttach(_ a: USBAttach) {
         guard a.device != 0, a.device > lastId else {
             events.append(.ignored(device: a.device, why: a.device == 0 ? "id 0" : "id not greater than \(lastId)"))
@@ -964,6 +1068,10 @@ public final class HostUSBDevices {
         if devices.count >= Int(offer.maxDevices) { return refuse(USB.tooMany, "too many devices") }
         if a.speed >= 32 || offer.speeds >> UInt32(a.speed) & 1 == 0 { return refuse(USB.unsupported, "speed \(a.speed) not offered") }
         if a.deviceClass == 0x09 { return refuse(USB.unsupported, "hub") }
+        if a.vendor == USBDriverIndex.appleVendor { return refuse(USB.notAllowed, "Apple's vendor id") }
+        if driverMatch?(a.vendor, a.product) != nil {
+            return refuse(USB.notAllowed, "a macOS driver matches its vendor and product")
+        }
         let d = Device(a)
         devices[a.device] = d
         order.append(a.device)
@@ -983,23 +1091,23 @@ public final class HostUSBDevices {
             d.lastProbe = setup
             send(id, d, .control(setup), owner: .probe)
         }
-        guard let dev = d.store.full(.device) else { return read(1, 0, 18) }
+        guard let dev = d.reads.store.full(.device) else { return read(1, 0, 18) }
         for i in 0..<dev[17] {
-            guard let k = d.store.kept[.config(i)], k.data.count >= 4 else { return read(2, i, 9) }
+            guard let k = d.reads.store.kept[.config(i)], k.data.count >= 4 else { return read(2, i, 9) }
             if !k.full { return read(2, i, UInt16(k.data[2]) | UInt16(k.data[3]) << 8) }
         }
         let hids: [UInt8: UInt16?]
-        switch USBDescriptors.hidInterfaces((0..<dev[17]).compactMap { d.store.full(.config($0)) }) {
+        switch USBDescriptors.hidInterfaces((0..<dev[17]).compactMap { d.reads.store.full(.config($0)) }) {
         case let .success(h): hids = h
         case let .failure(e): return remove(id, USB.notAllowed, e.why, byViewer: false)
         }
-        for (n, len) in hids.sorted(by: { $0.key < $1.key }) where d.store.full(.report(n)) == nil {
+        for (n, len) in hids.sorted(by: { $0.key < $1.key }) where d.reads.store.full(.report(n)) == nil {
             return read(0x22, 0, len ?? Self.reportReadMax, interface: n)
         }
         d.probing = false
         guard recheck(id, d) else { return }
         let info = USBPresentedDevice(attach: d.attach, categories: d.categories,
-                                      descriptors: d.store.kept.compactMapValues { $0.full ? $0.data : nil })
+                                      descriptors: d.reads.store.kept.compactMapValues { $0.full ? $0.data : nil })
         d.presented = true
         events.append(.present(device: id, info: info))
     }
@@ -1007,9 +1115,8 @@ public final class HostUSBDevices {
     /// Run the device check over every full read kept; detach on failure. True if it passed.
     @discardableResult
     private func recheck(_ id: UInt32, _ d: Device) -> Bool {
-        guard let dev = d.store.full(.device) else { return true }
-        switch USBDescriptors.checkDevice(vendor: d.attach.vendor, product: d.attach.product, device: dev,
-                                           configs: d.store.fullConfigs, reports: d.store.fullReports, allow: offer.categories) {
+        switch d.reads.check(vendor: d.attach.vendor, product: d.attach.product, allow: offer.categories) {
+        case nil: return true
         case let .ok(c):
             d.categories = c
             return true
@@ -1019,43 +1126,16 @@ public final class HostUSBDevices {
         }
     }
 
-    /// A GET_DESCRIPTOR reply: the reread rule, then (for a full read) the device check. False if
-    /// the device was detached.
-    private func checkDescriptor(_ id: UInt32, _ d: Device, _ setup: [UInt8], wLength: UInt16, _ data: Data) -> Bool {
-        guard !data.isEmpty, let key = USBDescriptorKey(setup: setup) else { return true }
-        let b = [UInt8](data)
-        let full: Bool
-        switch key {
-        case .device: full = b.count >= 18
-        case .config, .otherSpeed:
-            guard b.count >= 4 else { full = false; break }
-            let total = Int(b[2]) | Int(b[3]) << 8
-            if b.count > total { remove(id, USB.notAllowed, "\(key) longer than its wTotalLength", byViewer: false); return false }
-            full = b.count == total
-        case let .report(n):
-            // Every configuration counts, not just the one the viewer named: the stack may select
-            // any of them.
-            let hids: [UInt8: UInt16?]
-            switch USBDescriptors.hidInterfaces(d.store.fullConfigs) {
-            case let .success(h): hids = h
-            case let .failure(e): remove(id, USB.notAllowed, e.why, byViewer: false); return false
-            }
-            guard let declared = hids[n] else {
-                remove(id, USB.notAllowed, "\(key): not a HID interface in any configuration", byViewer: false)
-                return false
-            }
-            full = b.count < Int(wLength) || declared.map { Int($0) == b.count } ?? false
-            // A partial read is checked only against a full one kept earlier (the reread rule).
-            if !full && d.store.full(key) == nil {
-                remove(id, USB.notAllowed, "\(key): partial read before a full one", byViewer: false)
-                return false
-            }
-        }
-        guard d.store.read(key, b, full: full) else {
-            remove(id, USB.notAllowed, "\(key) differs from an earlier read", byViewer: false)
+    /// A GET_DESCRIPTOR reply: the read checks (`USBDescriptorReads`), then (for a full read) the
+    /// device check. False if the device was detached.
+    private func checkDescriptor(_ id: UInt32, _ d: Device, _ setup: [UInt8], _ data: Data) -> Bool {
+        switch d.reads.read(setup: setup, data: [UInt8](data)) {
+        case .ignored, .partial: return true
+        case .full: return recheck(id, d)
+        case let .refuse(reason, why):
+            remove(id, reason, why, byViewer: false)
             return false
         }
-        return !full || recheck(id, d)
     }
 
     // MARK: the controller's transfers
@@ -1076,20 +1156,32 @@ public final class HostUSBDevices {
         return .queued
     }
 
-    /// The controller aborted a transfer: USBIP_CMD_UNLINK for it, if it is on the wire and not
-    /// already being unlinked. Its `complete` (status `USBIP.econnreset`, or its own reply if that
-    /// won) follows.
-    public func abort(_ device: UInt32, transfer: UInt64) {
+    /// The controller aborted a transfer. `completeNow` (the kernel paused or dropped its
+    /// endpoint): it completes at once (status `USBIP.econnreset`), so nothing is written to its
+    /// buffer after the abort (§8.4); if it is on the wire, USBIP_CMD_UNLINK for it, and its seqnum
+    /// stays as a tombstone: the reply that ends it is still checked and consumed, its data
+    /// discarded, and later transfers on the same endpoint number wait for it (usbipd-win aborts
+    /// the whole endpoint, which could take them too). Otherwise (the other direction of a paused
+    /// endpoint number): only the unlink; its real result completes it, so an OUT the device
+    /// already took isn't sent twice. One still waiting here is left to wait (the tombstone holds
+    /// it back until the abort is over).
+    public func abort(_ device: UInt32, transfer: UInt64, completeNow: Bool = true) {
         guard let d = devices[device] else { return }
         if let i = d.waiting.firstIndex(where: { $0.owner == .transfer(transfer) }) {
             // Never sent: nothing to unlink.
+            guard completeNow else { return }
             let w = d.waiting.remove(at: i)
             if !w.transfer.isIn { d.waitingBytes -= w.transfer.data.count }
             events.append(.complete(device: device, transfer: transfer, status: USBIP.econnreset, data: Data()))
             return
         }
-        guard let seq = d.seqOfTransfer[transfer], d.replies.pending.submits[seq] != nil,
-              !d.replies.pending.unlinks.values.contains(seq) else { return }
+        guard let seq = d.seqOfTransfer[transfer], d.requests[seq] != nil else { return }
+        if completeNow {
+            d.seqOfTransfer[transfer] = nil
+            d.requests[seq]?.owner = .tombstone
+            events.append(.complete(device: device, transfer: transfer, status: USBIP.econnreset, data: Data()))
+        }
+        guard d.replies.pending.submits[seq] != nil, !d.replies.pending.unlinks.values.contains(seq) else { return }
         let u = d.allocSeq()
         d.replies.pending.unlink(u, target: seq)
         d.outbox.append(USBIP.unlink(seqnum: u, devid: d.attach.devid, target: seq))
@@ -1105,9 +1197,11 @@ public final class HostUSBDevices {
     }
 
     /// Room on the viewer's gate for one more submit (§8.5 rule 7): fewer than `USB.maxPending`
-    /// requests pending or cancelled, and its buffer within `USB.maxPendingBytes` with theirs.
+    /// requests pending or cancelled, and its buffer within `USB.maxPendingBytes` with theirs; and
+    /// no aborted transfer on its endpoint number still awaiting its end.
     private func fits(_ d: Device, _ t: USBTransfer) -> Bool {
         d.replies.pending.count < USB.maxPending && d.replies.pending.bytes + UInt64(t.length) <= USB.maxPendingBytes
+            && !d.requests.values.contains { $0.owner == .tombstone && $0.endpoint == t.endpoint & 0x0F }
     }
 
     /// Sends what waits, in order, while it fits.
@@ -1127,8 +1221,7 @@ public final class HostUSBDevices {
         default: interval = 0  // control, bulk: usbipd-win reads interval 0 as bulk (§8.4)
         }
         d.replies.pending.submit(seq, .init(isIn: t.isIn, length: t.length), ep: t.endpoint)
-        d.requests[seq] = Request(owner: owner, setup: t.kind == .control ? t.setup : nil,
-                                  wLength: t.setup.count == 8 ? UInt16(t.setup[6]) | UInt16(t.setup[7]) << 8 : 0)
+        d.requests[seq] = Request(owner: owner, setup: t.kind == .control ? t.setup : nil, endpoint: t.endpoint & 0x0F)
         if case let .transfer(x) = owner { d.seqOfTransfer[x] = seq }
         d.outbox.append(USBIP.submit(seqnum: seq, devid: d.attach.devid, direction: t.isIn ? USBIP.dirIn : USBIP.dirOut,
                                      ep: UInt32(t.endpoint), length: t.length, setup: t.kind == .control ? t.setup : [UInt8](repeating: 0, count: 8),
@@ -1170,7 +1263,8 @@ public final class HostUSBDevices {
             }
         case .submit:
             guard let req = d.requests.removeValue(forKey: r.seqnum) else { return }
-            if let setup = req.setup, !checkDescriptor(id, d, setup, wLength: req.wLength, r.data) { return }
+            if req.owner == .tombstone { return }  // completed at the abort: the late reply's data is discarded
+            if let setup = req.setup, !checkDescriptor(id, d, setup, r.data) { return }
             switch req.owner {
             case .probe:
                 if r.status != 0 || r.data.isEmpty {
@@ -1180,6 +1274,7 @@ public final class HostUSBDevices {
             case let .transfer(x):
                 d.seqOfTransfer[x] = nil
                 events.append(.complete(device: id, transfer: x, status: r.status, data: r.data))
+            case .tombstone: break
             }
         }
     }

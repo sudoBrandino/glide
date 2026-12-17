@@ -32,6 +32,9 @@ func usbTests(vectorsDir: URL) throws {
     usbEndToEndTests(rec)
     usbHostRuleTests(rec)
     usbControllerTests(rec)
+    usbDescriptorCostTests()
+    logTextTests()
+    usbDriverIndexTests()
     usbInterestTests()
     try usbSettingsTests()
 }
@@ -211,6 +214,30 @@ private func usbDescriptorVectorTests(_ doc: [String: Any]) {
         if got != (c["result"] as? [Int] ?? []) { bad.append("\(c["what"] ?? "?"): \(got)") }
     }
     check(rereads.count >= 6 && bad.isEmpty, "usb: \(rereads.count) reread vectors (failed: \(bad))")
+
+    bad = []
+    let probes = doc["probes"] as? [[String: Any]] ?? []
+    for c in probes {
+        let attach = c["attach"] as? [String] ?? []
+        let vid = UInt16(attach.first ?? "", radix: 16) ?? 0, pid = UInt16(attach.last ?? "", radix: 16) ?? 0
+        let allow = USBCategories(names: c["allow"] as? [String] ?? [])
+        var reads = USBDescriptorReads()
+        var got: [String] = []
+        for r in c["reads"] as? [[Any]] ?? [] {
+            var out = reads.read(setup: bytes(r[0]), data: bytes(r[1]))
+            if out == .full, case let .refuse(reason, why)? = reads.check(vendor: vid, product: pid, allow: allow) {
+                out = .refuse(reason: reason, why: why)
+            }
+            if case let .refuse(reason, why) = out { got.append("[\(reason), \(why)]"); break }
+            got.append("0")
+        }
+        let want = (c["result"] as? [Any] ?? []).map { x -> String in
+            if let a = x as? [Any] { return "[\(int(a[0])), \(a[1] as? String ?? "")]" }
+            return "0"
+        }
+        if got != want { bad.append("\(c["what"] ?? "?"): \(got)") }
+    }
+    check(probes.count >= 13 && bad.isEmpty, "usb: \(probes.count) descriptor probe vectors (failed: \(bad))")
 }
 
 private func usbCapsVectorTests(_ cases: [[String: Any]]) {
@@ -279,8 +306,12 @@ final class MockUSBViewer {
     var changedDevice: [UInt8] = []
     /// Other-speed configurations, by index (GET_DESCRIPTOR type 7).
     var otherSpeed: [[UInt8]] = []
-    /// Don't answer interrupt OUTs (for unlink tests).
+    /// Don't answer OUTs (for unlink tests); their seqnums, until an unlink cancels one.
     var holdOut = false
+    var heldOuts: [UInt32] = []
+    /// Keep RET_UNLINKs until `releaseUnlinks` (for the abort tombstone tests).
+    var holdUnlinks = false
+    var heldUnlinks = Data()
     var outs: [Data] = []
     var forwardedAcked: UInt64 = 0
 
@@ -300,6 +331,12 @@ final class MockUSBViewer {
         sendReplies(replies)
     }
 
+    func releaseUnlinks() {
+        let r = heldUnlinks
+        heldUnlinks = Data()
+        if !r.isEmpty { sendReplies(r) }
+    }
+
     func sendReplies(_ replies: Data) {
         let (_, more) = gate.feedReplies(replies)
         for p in pieces(replies, chunk == 0 ? USB.dataMax : min(chunk, USB.dataMax)) { out.append(.data(device: dev.attach.device, data: p)) }
@@ -309,11 +346,16 @@ final class MockUSBViewer {
     private func answer(_ c: USBIPCommandReader.Command) -> Data {
         let h = c.header
         if h.command == USBIP.cmdUnlink {
+            var r = USBIP.retUnlink(seqnum: h.seqnum, status: 0)
             if let i = pendingIn.firstIndex(of: h.unlinkSeqnum) {
                 pendingIn.remove(at: i)
-                return USBIP.retUnlink(seqnum: h.seqnum, status: USBIP.econnreset)
+                r = USBIP.retUnlink(seqnum: h.seqnum, status: USBIP.econnreset)
+            } else if let i = heldOuts.firstIndex(of: h.unlinkSeqnum) {
+                heldOuts.remove(at: i)
+                r = USBIP.retUnlink(seqnum: h.seqnum, status: USBIP.econnreset)
             }
-            return USBIP.retUnlink(seqnum: h.seqnum, status: 0)
+            if holdUnlinks { heldUnlinks += r; return Data() }
+            return r
         }
         let len = Int(h.transferBufferLength)
         if h.ep == 0 {
@@ -336,7 +378,7 @@ final class MockUSBViewer {
         }
         if h.direction == USBIP.dirOut {
             outs.append(c.data)
-            if holdOut { return Data() }
+            if holdOut { heldOuts.append(h.seqnum); return Data() }
             // The recorded exchange: the kernel example's INIT gets its recorded reply.
             if c.data == USBRecording.kernelInit { inQueue.append(USBRecording.kernelInitReply) }
             return USBIP.retSubmit(seqnum: h.seqnum, status: 0, actual: UInt32(c.data.count)) + flushIn()
@@ -517,6 +559,17 @@ private func usbEndToEndTests(_ rec: USBRecording) {
         h.host.receive(.detach(device: 1, reason: USB.detached, detail: ""))
         h.run()
         check(c.removed[1] == USB.detached && h.host.attached.isEmpty && h.detaches.isEmpty, "usb e2e: the viewer's UsbDetach removes it from the port, nothing sent back")
+    }
+    // A driver outside HID and CCID bound to it: this side ejects it, the port is unplugged and
+    // the viewer told (reason 2).
+    do {
+        let h = USBHarness(rec.fidoCCID)
+        h.attach()
+        h.host.eject(1, reason: USB.notAllowed, detail: "macOS bound a driver outside HID and smart card: SomeDriver")
+        h.run()
+        check(h.controller.removed[1] == USB.notAllowed && h.host.attached.isEmpty
+              && h.detaches.map { "\($0.device) \($0.reason)" } == ["1 \(USB.notAllowed)"],
+              "usb e2e: an ejected device leaves the port and the viewer gets UsbDetach (reason 2)")
     }
 
     // A YubiKey with OTP: its boot keyboard is refused by default, accepted with keyboards and pointers.
@@ -702,6 +755,25 @@ private func usbHostRuleTests(_ rec: USBRecording) {
     h.host.receive(.detach(device: 99, reason: 0, detail: ""))
     h.run()
     check(h.detaches.count == 2 && h.host.attached == [1], "usb: UsbCaps from the viewer and stale messages are ignored")
+
+    // A macOS driver that matches by vendor and product whatever the class (USBDriverIndex).
+    let drv = HostUSBDevices(negotiated: true)
+    drv.setOffer(USBOffer(speeds: USB.speedsV1, maxDevices: 8, categories: .defaultAllowed))
+    drv.driverMatch = { v, p in v == yk.attach.vendor && p == yk.attach.product ? "com.example.driver: Fixture" : nil }
+    drv.receive(.attach(yk.attach))
+    var drvCtl: [USBMessage] = []
+    while let m = drv.pollControl() { drvCtl.append(m) }
+    check(drvCtl.contains { if case let .detach(1, r, why) = $0 { return r == USB.notAllowed && why == "a macOS driver matches its vendor and product" } else { return false } }
+          && drv.attached.isEmpty,
+          "usb: a device whose IDs a macOS driver matches whatever its class is refused at UsbAttach (reason 2), the driver unnamed")
+    let apple = HostUSBDevices(negotiated: true)
+    apple.setOffer(USBOffer(speeds: USB.speedsV1, maxDevices: 8, categories: .defaultAllowed))
+    var appleAttach = yk.attach
+    appleAttach.vendor = USBDriverIndex.appleVendor
+    _ = apple.pollControl()  // its UsbCaps
+    apple.receive(.attach(appleAttach))
+    check(apple.pollControl() == .detach(device: 1, reason: USB.notAllowed, detail: "Apple's vendor id") && apple.attached.isEmpty,
+          "usb: Apple's vendor id is refused at UsbAttach (reason 2), with no driver check needed")
 
     // Too many devices (5), and refusals bounded.
     let many = HostUSBDevices(negotiated: true)
@@ -944,4 +1016,218 @@ private func usbSettingsTests() throws {
     check(ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: "ture"])) && ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: ["x"]]))
           && ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: Data()])) && !ManagedConfig.usbRedirectionDisabled(DictionarySource([mk: "no"])),
           "DisableUSBRedirection: a value that isn't a boolean fails closed (USB off)")
+}
+
+// MARK: - Descriptor cost (§8.5 caps)
+
+/// A viewer answering the host's descriptor reads with `configs` configurations of `interfaces`
+/// HID interfaces each (numbered across configurations when `distinct`), each naming a report
+/// descriptor of `reportLength` bytes on a vendor page. Returns the milliseconds the host spent and
+/// how the device ended.
+private func usbDescriptorCost(configs nCfg: Int, interfaces k: Int, distinct: Bool, reportLength: Int) -> (ms: Double, outcome: String) {
+    let h = HostUSBDevices(negotiated: true)
+    h.setOffer(USBOffer(speeds: USB.speedsV1, maxDevices: 8, categories: .defaultAllowed))
+    while h.pollControl() != nil {}
+    var dev = [UInt8](repeating: 0, count: 18)
+    dev[0] = 18; dev[1] = 1; dev[7] = 64; dev[8] = 0x50; dev[9] = 0x10; dev[10] = 0x06; dev[11] = 0x04; dev[17] = UInt8(min(nCfg, 255))
+    func config(_ c: Int) -> [UInt8] {
+        var cfg: [UInt8] = [9, 2, 0, 0, UInt8(min(k, 255)), UInt8(c + 1), 0, 0x80, 50]
+        for j in 0..<k {
+            let n = UInt8((distinct ? c * k + j : j) & 0xFF), alt = UInt8(distinct ? 0 : j & 0xFF)
+            cfg += [9, 4, n, alt, 0, 3, 0, 0, 0, 9, 0x21, 0x11, 0x01, 0, 1, 0x22, UInt8(reportLength & 0xFF), UInt8(reportLength >> 8)]
+        }
+        cfg[2] = UInt8(cfg.count & 0xFF); cfg[3] = UInt8((cfg.count >> 8) & 0xFF)
+        return cfg
+    }
+    var report: [UInt8] = [0x06, 0x00, 0xFF]
+    while report.count + 2 <= reportLength { report += [0x09, 0x01] }
+    while report.count < reportLength { report.append(0) }
+    h.receive(.attach(USBAttach(device: 1, devid: 0x10002, speed: USB.speedFull, vendor: 0x1050, product: 0x0406)))
+    var reader = USBIPCommandReader()
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    var outcome = "stalled"
+    loop: for _ in 0..<100_000 {
+        while let e = h.pollEvent() {
+            if case .present = e { outcome = "presented"; break loop }
+            if case let .removed(_, _, detail, _, _) = e { outcome = detail; break loop }
+        }
+        var reply = Data()
+        while let m = h.pollControl() { if case let .detach(_, _, detail) = m { outcome = detail; break loop } }
+        while let m = h.pollData() {
+            guard case let .data(_, d) = m, let cmds = reader.feed(d) else { continue }
+            for c in cmds {
+                let st = c.header.setup
+                var body: [UInt8] = []
+                switch st[3] {
+                case 1: body = dev
+                case 2: body = config(Int(st[2]))
+                case 0x22: body = report
+                default: break
+                }
+                body = Array(body.prefix(Int(c.header.transferBufferLength)))
+                reply.append(USBIP.retSubmit(seqnum: c.header.seqnum, status: 0, actual: UInt32(body.count), data: Data(body)))
+            }
+        }
+        if reply.isEmpty { break }
+        var off = 0
+        while off < reply.count {
+            let n = min(USB.dataMax, reply.count - off)
+            h.receive(.data(device: 1, data: reply.subdata(in: off..<off + n)))
+            off += n
+            while let m = h.pollControl() { if case let .detach(_, _, detail) = m { outcome = detail; break loop } }
+        }
+    }
+    return (Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6, outcome)
+}
+
+private func usbDescriptorCostTests() {
+    // The review's shape: 32 configurations of thousands of alternates and 64 KiB reports.
+    let attack = usbDescriptorCost(configs: 32, interfaces: 3640, distinct: false, reportLength: 65535)
+    check(attack.outcome == "more than 8 configurations" && attack.ms < 500,
+          "usb caps: 32 configurations are refused after the device descriptor (\(String(format: "%.1f", attack.ms)) ms; \(attack.outcome))")
+    let wide = usbDescriptorCost(configs: 1, interfaces: 3640, distinct: false, reportLength: 4096)
+    check(wide.outcome.hasPrefix("config:0: wTotalLength over") && wide.ms < 500,
+          "usb caps: a configuration over 4 KiB is refused from its first 9 bytes (\(String(format: "%.1f", wide.ms)) ms)")
+    let big = usbDescriptorCost(configs: 1, interfaces: 1, distinct: false, reportLength: 65535)
+    check(big.outcome.hasSuffix("over 4096 bytes") && big.ms < 500, "usb caps: a declared 64 KiB report descriptor is refused before it is read (\(big.outcome))")
+    // The most the caps allow: 8 configurations × 32 HID interfaces, 256 report descriptors of 4 KiB.
+    let most = usbDescriptorCost(configs: 8, interfaces: 32, distinct: true, reportLength: 4096)
+    check(most.outcome == "presented" && most.ms < 3000,
+          "usb caps: the largest device the caps allow (8 × 32 HID interfaces, 4 KiB reports) is checked in \(String(format: "%.0f", most.ms)) ms")
+}
+
+/// HostLog.write's line rule (LogText): viewer-derived text can't add lines or fill the log.
+private func logTextTests() {
+    let fake = "YubiKey\n[2026-01-01T00:00:00.000Z] session 1: authenticated\r\u{1B}[2J\u{202E}gnp.exe\u{0}\u{2028}[x]\u{2029}[y]\u{85}"
+    let one = LogText.oneLine(fake)
+    check(!one.unicodeScalars.contains { CharacterSet.controlCharacters.union(.newlines).contains($0) } && one.hasPrefix("YubiKey [2026")
+          && one.unicodeScalars.count == fake.unicodeScalars.count,
+          "log: newlines, U+2028/U+2029, NEL, CR, escapes, bidi overrides and NUL become spaces (one line)")
+    let long = String(repeating: "A", count: 100_000)
+    let cut = LogText.oneLine(long)
+    check(cut.unicodeScalars.count == LogText.maxLine + 1 && cut.hasSuffix("…") && LogText.oneLine(String(repeating: "é", count: LogText.maxLine)).count == LogText.maxLine,
+          "log: a line is cut at \(LogText.maxLine) characters with an ellipsis; one of exactly that length is kept whole")
+    check(LogText.oneLine("usb: device 1050:0407 \"Security Key\" attached") == "usb: device 1050:0407 \"Security Key\" attached",
+          "log: ordinary text is unchanged")
+}
+
+/// USBDriverIndex: which personalities count, product matching, the folder walk, and this Mac's
+/// own drivers.
+private func usbDriverIndexTests() {
+    func per(_ p: [String: Any]) -> [String: Any] { p.merging(["IOProviderClass": "IOUSBHostInterface", "IOClass": "SomeDriver"]) { a, _ in a } }
+    var i = USBDriverIndex()
+    i.add(personalities: [
+        "vendor only": per(["idVendor": 0x1111]),
+        "one product": per(["idVendor": 0x2222, "idProduct": 0x0001]),
+        "product array": per(["idVendor": 0x3333, "idProductArray": [0x0010, 0x0020]]),
+        "masked": per(["idVendor": 0x4444, "idProduct": 0x0100, "idProductMask": 0xFF00]),
+        "string ids": per(["idVendor": "0x5555", "idProduct": "17"]),
+        "vendor array": per(["idVendorArray": [0x6666, 0x7777], "idProduct": 2]),
+        "subclass only (no class key)": per(["idVendor": 0x8888, "bInterfaceSubClass": 1]),
+        "on the device": ["IOProviderClass": "IOUSBHostDevice", "IOClass": "X", "idVendor": 0x9999],
+        "legacy": ["IOProviderClass": "IOUSBDevice", "IOClass": "X", "idVendor": 0xAAAA],
+        "a vendor's own HID driver": per(["idVendor": 0xB005, "bInterfaceClass": 3]),
+        "a vendor's own CCID driver on the device": ["IOProviderClass": "IOUSBHostDevice", "IOClass": "X", "idVendor": 0xB006, "bDeviceClass": 0],
+        "HID layer, vendor only": ["IOProviderClass": "IOHIDInterface", "IOClass": "X", "VendorID": 0xD001],
+        "HID device, one product": ["IOProviderClass": "IOHIDDevice", "IOClass": "X", "VendorID": 0xD002, "ProductID": 5],
+        // Unreadable values count as matching:
+        "unreadable class": per(["idVendor": 0xD003, "bInterfaceClass": "eight"]),
+        "partly unreadable product array": per(["idVendor": 0xD004, "idProductArray": [1, "x"]]),
+        "unreadable mask": per(["idVendor": 0xD005, "idProduct": 1, "idProductMask": "zz"]),
+        "unreadable product": per(["idVendor": 0xD006, "idProduct": 0x1_0000]),
+        // Not counted:
+        "with an interface class an allowed device can't have": per(["idVendor": 0xB001, "bInterfaceClass": 8]),
+        "with a device class": per(["idVendor": 0xB002, "bDeviceClass": 0xFF]),
+        "merge properties only": ["IOProviderClass": "IOUSBHostDevice", "IOClass": "AppleUSBHostMergeProperties", "idVendor": 0xB003],
+        "not USB": ["IOProviderClass": "IOPCIDevice", "IOClass": "X", "idVendor": 0xB004],
+        "no vendor": per(["bInterfaceClass": 0x0B]),
+        "not a dictionary": "x",
+    ], bundle: "com.example.fixture")
+    let cases: [(UInt16, UInt16, Bool)] = [
+        (0x1111, 0xABCD, true), (0x2222, 0x0001, true), (0x2222, 0x0002, false), (0x3333, 0x0020, true), (0x3333, 0x0030, false),
+        (0x4444, 0x01FF, true), (0x4444, 0x0200, false), (0x5555, 17, true), (0x6666, 2, true), (0x7777, 2, true), (0x7777, 3, false),
+        (0x8888, 5, true), (0x9999, 1, true), (0xAAAA, 1, true),
+        (0xB005, 1, true), (0xB006, 1, true), (0xD001, 9, true), (0xD002, 5, true), (0xD002, 6, false),
+        (0xD003, 1, true), (0xD004, 99, true), (0xD005, 2, true), (0xD006, 7, true), (0xB001, 1, false), (0xB002, 1, false), (0xB003, 1, false), (0xB004, 1, false), (0x1050, 0x0407, false),
+    ]
+    let wrong = cases.filter { (i.match(vendor: $0.0, product: $0.1) != nil) != $0.2 }
+    check(wrong.isEmpty && i.count == 18 && i.match(vendor: 0x2222, product: 1)?.name == "com.example.fixture: one product",
+          "usb drivers: vendor-only, product, array, mask and string IDs match; so do HID and CCID ones, the HID layer's VendorID and ProductID, and values that can't be read; another class, merge-only, non-USB and vendorless personalities don't (wrong: \(wrong.map { String(format: "%04x:%04x", $0.0, $0.1) }))")
+
+    // The folder walk: a kext, its plug-in, a dext, a system extension one folder down.
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("glide-drivers-\(getpid())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    func bundle(_ path: String, flat: Bool, id: String, vendor: Int) {
+        let dir = root.appendingPathComponent(path).appendingPathComponent(flat ? "" : "Contents")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let plist: [String: Any] = ["CFBundleIdentifier": id, "IOKitPersonalities": ["P": per(["idVendor": vendor])]]
+        try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: dir.appendingPathComponent("Info.plist"))
+    }
+    bundle("Extensions/A.kext", flat: false, id: "a", vendor: 0xC001)
+    bundle("Extensions/A.kext/Contents/PlugIns/B.kext", flat: false, id: "b", vendor: 0xC002)
+    bundle("DriverExtensions/C.dext", flat: true, id: "c", vendor: 0xC003)
+    bundle("SystemExtensions/0000-UUID/D.dext", flat: true, id: "d", vendor: 0xC004)
+    bundle("Extensions/NotABundle", flat: false, id: "e", vendor: 0xC005)
+    let walked = USBDriverIndex.scan(roots: ["Extensions", "DriverExtensions", "SystemExtensions", "Missing"].map { root.appendingPathComponent($0).path })
+    check(walked.count == 4 && (0xC001...0xC004).allSatisfy { walked.match(vendor: UInt16($0), product: 1) != nil }
+          && walked.match(vendor: 0xC005, product: 1) == nil,
+          "usb drivers: kexts, their plug-ins, dexts and system extensions are read; other folders and missing roots aren't")
+
+    // What bound to a presented device: the classes and bundles seen under real HID devices on
+    // macOS 27.4 (ioreg -r -c IOUSBHostDevice -l).
+    typealias E = USBBoundDrivers.Entry
+    let seen: [E] = [E("AppleUSBHostCompositeDevice", bundle: "com.apple.driver.usb.AppleUSBHostCompositeDevice"), E("IOUSBHostInterface"),
+                     E("AppleUserHIDDevice", bundle: "com.apple.AppleUserHIDDrivers"), E("IOHIDInterface"),
+                     E("AppleUserHIDEventService", bundle: "com.apple.AppleUserHIDDrivers"), E("IOHIDEventServiceUserClient"), E("IOHIDLibUserClient"),
+                     E("AppleUSBHostDeviceUserClient"), E("IOUSBHostHIDDevice", bundle: "com.apple.driver.usb.IOUSBHostHIDDevice"),
+                     E("AppleUSBHostLegacyClient"), E("AppleUSBHostFrameworkInterfaceClient")]
+    let serial = [E("AppleUSBCDCACMData", bundle: "com.apple.driver.usb.cdc.acm"), E("IOSerialBSDClient"), E("AppleUSBCDCACMData", bundle: "com.apple.driver.usb.cdc.acm")]
+    check(USBBoundDrivers.unexpected(seen).isEmpty
+          && USBBoundDrivers.unexpected(seen + serial) == ["AppleUSBCDCACMData (com.apple.driver.usb.cdc.acm)", "IOSerialBSDClient"],
+          "usb drivers: HID, USB host and user-client classes from Apple's bundles are expected; a serial driver isn't (each named once)")
+    check(USBBoundDrivers.unexpected([E("AppleUserHIDEventService", bundle: "com.example.hid.dext")]) == ["AppleUserHIDEventService (com.example.hid.dext)"],
+          "usb drivers: a third party's dext on Apple's HID class is caught by its bundle id")
+
+    // When a look settles the device: its configuration's interfaces, matching done, a driver on one.
+    let cfg: [UInt8] = [9, 2, 27, 0, 2, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 3, 0, 0, 0, 9, 4, 1, 0, 2, 0x0B, 0, 0, 0]
+    func dev(_ ifaces: [(UInt8, [E])], busy: Bool = false, config: UInt8 = 1) -> USBBoundDrivers.Device {
+        let i = ifaces.map { USBBoundDrivers.Interface(config: config, number: $0.0, bound: $0.1) }
+        return .init(entries: i.flatMap { [E("IOUSBHostInterface")] + $0.bound }, interfaces: i, busy: busy)
+    }
+    let hidDriver = [E("AppleUserHIDDevice", bundle: "com.apple.AppleUserHIDDrivers")]
+    let good = dev([(0, hidDriver), (1, [])])
+    check(USBBoundDrivers.settled([good], configs: [cfg]) && !USBBoundDrivers.settled([], configs: [cfg])
+          && !USBBoundDrivers.settled([dev([(0, hidDriver)])], configs: [cfg])
+          && !USBBoundDrivers.settled([dev([(0, []), (1, [])])], configs: [cfg])
+          && !USBBoundDrivers.settled([dev([(0, hidDriver), (1, [])], busy: true)], configs: [cfg])
+          && !USBBoundDrivers.settled([dev([(0, hidDriver), (1, [])], config: 2)], configs: [cfg])
+          && !USBBoundDrivers.settled([good, dev([])], configs: [cfg]),
+          "usb drivers: a look settles only once the configuration's interfaces are all there, one has a driver, matching is done (and so for every device with its ids)")
+
+    // The watch: a bad driver at once; unsettled for 15 s, even after settling, detaches.
+    var w = USBBindWatch(now: 0)
+    let v1 = w.look([], configs: [cfg], now: 2), v2 = w.look(nil, configs: [cfg], now: 14.9), v3 = w.look([good], configs: [cfg], now: 16)
+    let v4 = w.look([dev([(0, hidDriver), (1, [])], busy: true)], configs: [cfg], now: 30.9), v5 = w.look([], configs: [cfg], now: 31)
+    var w2 = USBBindWatch(now: 0)
+    let v6 = w2.look([dev([(0, hidDriver + serial), (1, [])])], configs: [cfg], now: 2)
+    var w3 = USBBindWatch(now: 0)
+    let v7 = w3.look([dev([(0, [])])], configs: [cfg], now: 15)
+    check(v1 == .keep && v2 == .keep && v3 == .keep && v4 == .keep && w.settledOnce
+          && v5 == .eject(log: "couldn't confirm its drivers for 15 s (after they were): it isn't in the IORegistry under this controller")
+          && v6 == .eject(log: "macOS bound a driver outside HID and smart card: AppleUSBCDCACMData (com.apple.driver.usb.cdc.acm), IOSerialBSDClient")
+          && v7 == .eject(log: "couldn't confirm its drivers for 15 s: its interfaces didn't come up with a driver"),
+          "usb drivers: the watch detaches on a bad driver at once, and when no look settles it for 15 s, from the start or from the last one that did")
+
+    // This Mac's own drivers (when there are any to read): Apple's match by vendor; a YubiKey's
+    // IDs match nothing.
+    let t0 = Date()
+    let here = USBDriverIndex.scan(roots: USBDriverIndex.roots)
+    let ms = Date().timeIntervalSince(t0) * 1000
+    if here.count == 0 {
+        print("  skip usb drivers: no driver personalities readable here")
+    } else {
+        check(here.byVendor[0x05AC]?.isEmpty == false && here.match(vendor: 0x1050, product: 0x0407) == nil
+              && here.match(vendor: 0x1050, product: 0x0406) == nil,
+              String(format: "usb drivers: this Mac: %d personalities match by vendor and product (read in %.0f ms); none for a YubiKey", here.count, ms))
+    }
 }

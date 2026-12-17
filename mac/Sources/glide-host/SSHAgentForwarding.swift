@@ -133,6 +133,7 @@ final class SessionSecurityKeys {
             c.close()
         }
         conns.removeAll()
+        for l in sessionLimiter.flush() { log("session \(sessionId): ssh-agent: \(l)") }
         SSHAgentForwarding.shared.deactivate(self)
     }
 
@@ -249,13 +250,19 @@ final class SessionSecurityKeys {
     /// One line per finished request: what it was, what came of it and how long it took. Never
     /// key material, data to be signed, signatures or the session-bind payload (AgentRequestTracker
     /// keeps none of them).
-    /// At most `LineLimiter.perSecond` a second per channel (then one line for the rest); `flush`
-    /// when the channel ends, so nothing left out goes unmentioned.
+    /// At most `LineLimiter.perSecond` a second per channel (then one line for the rest), and as
+    /// many for the whole session, so many channels can't multiply it (a channel's note counts as
+    /// the lines it stands for); `flush` when the channel ends, so nothing left out goes unmentioned.
     private func logRequests(_ c: AgentConnection, _ done: [AgentRequestTracker.Completion], flush: Bool = false) {
-        var lines = c.limiter.admit(done.map(AgentRequestTracker.line), now: Self.now())
-        if flush { lines += c.limiter.flush() }
-        for l in lines { log("session \(sessionId): ssh-agent: channel \(c.channel): \(l)") }
+        let now = Self.now()
+        var lines = c.limiter.admitCounted(done.map { (AgentRequestTracker.line($0), 1) }, now: now)
+        if flush { lines += c.limiter.flushCounted() }
+        let tagged = lines.map { (line: "channel \(c.channel): \($0.line)", count: $0.count) }
+        for l in sessionLimiter.admitCounted(tagged, now: now) { log("session \(sessionId): ssh-agent: \(l.line)") }
     }
+
+    /// Every channel's request lines together (logRequests).
+    private var sessionLimiter = LineLimiter()
 
     /// Act on the state machine's events, then write what it queued (control before data).
     private func process() {

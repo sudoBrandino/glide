@@ -44,7 +44,7 @@
   MouseDelta (0x18) and KeyExtra (0x19). --input-vectors writes docs/input-vectors.json.
 - Security keys (§7, caps bit 17): codec and policy reference only (the mock never offers SkCaps);
   --sk-vectors writes docs/sk-vectors.json and --selftest checks it.
-- USB redirection (§8, caps bit 18; designed, not built): codec and USB/IP stream-check reference only
+- USB redirection (§8, caps bit 18; the Windows viewer and the Mac host implement it): codec and USB/IP stream-check reference only
   (the mock never offers UsbCaps); --usb-vectors writes docs/usb-vectors.json and --selftest checks it.
 - Hybrid (mode 2, needs HEVC 4:4:4 cap): ServerHello + SharpLayerConfig, base 4:2:0 stream, a
   sharp-layer 4:4:4 IDR (flags bit2) each --hybrid-period frames, and rect-only base frames (bit3).
@@ -1280,6 +1280,11 @@ USB_MAX_PENDING_BYTES = 4 << 20  # sum of the pending submits' transfer_buffer_l
 USB_ATTACH_TIMEOUT = 10        # s: the viewer detaches (reason 3) a device the host hasn't answered
 USB_HOLD_TIMEOUT = 10          # s: ... and (reason 6) one whose gate held a submit this long with no usbipd reply
 USB_RECENT = 64                 # completed request numbers remembered, for an unlink that crossed its reply
+# Descriptor caps (§8.5): the host refuses (reason 2) a device over any of them before reading further.
+USB_MAX_CONFIGS = 8             # bNumConfigurations
+USB_CONFIG_MAX = 4096           # wTotalLength of a configuration or other-speed configuration
+USB_MAX_INTERFACES = 32         # interface descriptors (alternate settings included) in one configuration
+USB_REPORT_MAX = 4096           # a HID report descriptor's length, declared or read
 USB_UNCONFIRMED_BYTES = 16 << 20  # what inferred endpoint aborts may release per device before a RET_SUBMIT
 USB_UNCONFIRMED = 1024            # ... in requests (§8.5 rule 7)
 # USB/IP speed values (Linux enum usb_device_speed); UsbCaps.speeds bit n = speed n.
@@ -1662,23 +1667,19 @@ def usb_gate(events, devid):
 # ---- descriptors (§8.5, the host's descriptor checks)
 
 USB_NEVER_CLASSES = (0x01, 0x09, 0x0E, 0x10)   # audio, hub, video, audio/video: not carried in v1
-# HID usages that make an interface "hid_input": whole pages (keyboard/keypad, button, consumer, digitizer) and
-# Generic Desktop pointer, mouse, joystick, game pad, keyboard, keypad, multi-axis controller and system control.
-USB_HID_INPUT_PAGES = (0x07, 0x09, 0x0C, 0x0D)
-USB_HID_GD_INPUT = (0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x80)
+def usb_hid_page(page):
+    """The only usage pages a "hid" report descriptor may use: FIDO Alliance and vendor-defined."""
+    return page == 0xF1D0 or 0xFF00 <= page <= 0xFFFF
 
 
 def usb_hid_report_category(rd):
     """A HID report descriptor -> "hid" or "hid_input". Raises ValueError if it doesn't parse (truncated item,
-    reserved item type, unbalanced Pop): the host refuses such an interface. A usage counts with its own page
-    when it carries one (a 4-byte usage), otherwise with the page in effect where it is declared and with the
-    page in effect at the next Main item (a parser may join them either way). Usage Page values are compared
-    on their low 16 bits. A Usage Maximum without a Usage Minimum is the range 0 to it."""
-    i, page, stack, umin, found, deferred = 0, 0, [], None, False, []
-
-    def hit(pg, lo, hi):
-        return pg in USB_HID_INPUT_PAGES or (pg == 1 and any(lo <= x <= hi for x in USB_HID_GD_INPUT))
-
+    reserved item type, unbalanced Pop): the host refuses such an interface. An allowlist (§8.6): "hid" only if
+    every Usage Page item names a FIDO or vendor-defined page (usb_hid_page; a value above 0xFFFF doesn't),
+    every 4-byte usage's own page is one (and, when that page is 0, the page in effect too), and every short
+    usage (Usage, Usage Minimum, Usage Maximum) has one in effect where it is declared and at the next Main
+    item. A usage before any Usage Page is on page 0: "hid_input"."""
+    i, page, stack, inp, pending = 0, 0, [], False, False
     while i < len(rd):
         p = rd[i]
         if p == 0xFE:                                   # long item: bDataSize, bLongItemTag, data
@@ -1693,67 +1694,98 @@ def usb_hid_report_category(rd):
         data = int.from_bytes(rd[i + 1:i + 1 + size], "little")
         i += 1 + size
         if typ == 0 and tag in (0x8, 0x9, 0xA, 0xB, 0xC):  # Main: Input, Output, Collection, Feature, End Collection
-            found |= any(hit(page, lo, hi) for lo, hi in deferred)
-            deferred, umin = [], None
+            inp |= pending and not usb_hid_page(page)
+            pending = False
         elif typ == 1 and tag == 0:                     # Usage Page
-            page = data & 0xFFFF
-            found |= page in USB_HID_INPUT_PAGES
+            page = data
+            inp |= not usb_hid_page(page)
         elif typ == 1 and tag == 0xA:                   # Push
             stack.append(page)
         elif typ == 1 and tag == 0xB:                   # Pop
             if not stack:
                 raise ValueError("Pop without Push")
             page = stack.pop()
-        elif typ == 2 and tag in (0, 1):                # Usage; Usage Minimum (checked alike, kept for the range)
+        elif typ == 2 and tag in (0, 1, 2):             # Usage, Usage Minimum, Usage Maximum
             if size == 4:
-                found |= hit(data >> 16, data & 0xFFFF, data & 0xFFFF)
+                own = data >> 16
+                inp |= not usb_hid_page(own) or (own == 0 and not usb_hid_page(page))
             else:
-                found |= hit(page, data, data)
-                deferred.append((data, data))
-            if tag == 1:
-                umin = (data >> 16, data & 0xFFFF) if size == 4 else (None, data)
-        elif typ == 2 and tag == 2:                     # Usage Maximum
-            if size == 4:
-                pg, hi = data >> 16, data & 0xFFFF
-                lo = umin[1] if umin is not None and umin[0] in (None, pg) else 0
-                found |= hit(pg, min(lo, hi), hi)
-            else:
-                lo = umin[1] if umin is not None and umin[0] is None else 0
-                found |= hit(page, min(lo, data), data)
-                deferred.append((min(lo, data), data))
-            umin = None
-    return "hid_input" if found else "hid"
+                inp |= not usb_hid_page(page)
+                pending = True
+    return "hid_input" if inp else "hid"
 
 
-def usb_config_interfaces(cfg):
+def usb_config_walk(cfg):
     """A full configuration (or other-speed configuration) descriptor -> every interface descriptor, alternate
-    settings included, as (number, alt, class, subclass, protocol, isochronous): isochronous if an endpoint
-    descriptor after it has bmAttributes transfer type 1 (refused: the Mac's controller doesn't carry them). Raises
-    ValueError if it is malformed: shorter
-    than its wTotalLength, a descriptor with bLength < 2 or running past wTotalLength, an interface descriptor
-    shorter than 9 bytes."""
+    settings included, as dicts (num, alt, cls, sub, proto, report: the wDescriptorLength of the report
+    descriptor a HID interface's HID descriptor names, or None; iso: an endpoint descriptor after it has bmAttributes
+    transfer type 1, refused since the Mac's controller doesn't carry them). Raises ValueError if it is malformed: shorter
+    or longer than its wTotalLength, a descriptor with bLength < 2 or running past wTotalLength, an interface
+    descriptor shorter than 9 bytes; or over the caps: wTotalLength over USB_CONFIG_MAX, more than
+    USB_MAX_INTERFACES interface descriptors."""
     if len(cfg) < 9 or cfg[0] < 9 or cfg[1] not in (2, 7):
         raise ValueError("not a configuration descriptor")
     (total,) = struct.unpack_from("<H", cfg, 2)
+    if total > USB_CONFIG_MAX:
+        raise ValueError(f"wTotalLength over {USB_CONFIG_MAX}")
     if total < 9 or total != len(cfg):
         raise ValueError("wTotalLength")
     out, p = [], 0
     while p < total:
         if total - p < 2 or cfg[p] < 2 or p + cfg[p] > total:
             raise ValueError("descriptor length")
+        n = cfg[p]
         if cfg[p + 1] == 4:
-            if cfg[p] < 9:
+            if n < 9:
                 raise ValueError("short interface descriptor")
-            out.append([cfg[p + k] for k in (2, 3, 5, 6, 7)] + [False])
-        elif cfg[p + 1] == 5 and cfg[p] >= 7 and out and cfg[p + 3] & 3 == 1:
-            out[-1][5] = True
-        p += cfg[p]
-    return [tuple(i) for i in out]
+            if len(out) == USB_MAX_INTERFACES:
+                raise ValueError(f"more than {USB_MAX_INTERFACES} interfaces")
+            out.append({"num": cfg[p + 2], "alt": cfg[p + 3], "cls": cfg[p + 5], "sub": cfg[p + 6], "proto": cfg[p + 7],
+                        "report": None, "iso": False})
+        elif cfg[p + 1] == 0x21 and n >= 9 and out and out[-1]["cls"] == 0x03 and out[-1]["report"] is None:
+            k = p + 6                                   # bNumDescriptors, then (bDescriptorType, wDescriptorLength) pairs
+            while k + 3 <= p + n:
+                if cfg[k] == 0x22:
+                    out[-1]["report"] = cfg[k + 1] | cfg[k + 2] << 8
+                    break
+                k += 3
+        elif cfg[p + 1] == 5 and n >= 7 and out and cfg[p + 3] & 3 == 1:
+            out[-1]["iso"] = True
+        p += n
+    return out
+
+
+def usb_config_interfaces(cfg):
+    """usb_config_walk as (number, alt, class, subclass, protocol, isochronous) tuples."""
+    return [(i["num"], i["alt"], i["cls"], i["sub"], i["proto"], i["iso"]) for i in usb_config_walk(cfg)]
+
+
+def usb_hid_interfaces(configs):
+    """Every HID interface of configs (all alternate settings), by interface number -> the report descriptor
+    length its HID descriptor declares (None if none). Raises ValueError when one number declares two different
+    lengths (a report descriptor is read by interface number, so both can't be checked) or one over
+    USB_REPORT_MAX. Configurations that don't parse are skipped (the device check refuses them)."""
+    out = {}
+    for cfg in configs:
+        try:
+            ifaces = usb_config_walk(cfg)
+        except ValueError:
+            continue
+        for i in ifaces:
+            if i["cls"] != 0x03:
+                continue
+            n, length = i["num"], i["report"]
+            if n in out and out[n] != length:
+                raise ValueError(f"interface {n} declares two report descriptors")
+            if length is not None and length > USB_REPORT_MAX:
+                raise ValueError(f"interface {n} declares a report descriptor over {USB_REPORT_MAX} bytes")
+            out[n] = length
+    return out
 
 
 def usb_interface_category(cls, sub, proto, report=None):
     """-> a category name, or None for a class v1 never carries. A HID interface is hid_input if it is a boot
-    keyboard or mouse, or if its report descriptor (once read) has an input usage."""
+    keyboard or mouse, or if its report descriptor (once read) isn't on FIDO and vendor pages only."""
     if cls in USB_NEVER_CLASSES:
         return None
     if cls == 0x03:
@@ -1775,15 +1807,37 @@ def usb_check_device(vidpid, dev, configs, reports, allow):
         return {"refuse": USB_UNSUPPORTED, "why": "hub"}
     if dev[17] == 0:
         return {"refuse": USB_NOT_ALLOWED, "why": "no configuration"}
+    if dev[17] > USB_MAX_CONFIGS:
+        return {"refuse": USB_NOT_ALLOWED, "why": f"more than {USB_MAX_CONFIGS} configurations"}
     cats = set()
+    # bDeviceClass: 0 (per interface) and 0xEF (miscellaneous, interface associations) defer to the
+    # interfaces; any other class must itself be a category the host allows.
+    if dev[4] not in (0x00, 0xEF):
+        c = usb_interface_category(dev[4], 0, 0)
+        if c is None:
+            return {"refuse": USB_UNSUPPORTED, "why": f"device class {dev[4]:#04x}"}
+        if c not in allow:
+            return {"refuse": USB_NOT_ALLOWED, "why": f"device class {dev[4]:#04x}: {c} not allowed"}
+        cats.add(c)
+    for n, rd in sorted(reports.items()):
+        if len(rd) > USB_REPORT_MAX:
+            return {"refuse": USB_NOT_ALLOWED, "why": f"report descriptor of interface {n} over {USB_REPORT_MAX} bytes"}
+    classified = {}                                     # each report descriptor once, by interface number
     for cfg in configs:
         try:
             ifaces = usb_config_interfaces(cfg)
         except ValueError as e:
             return {"refuse": USB_NOT_ALLOWED, "why": f"malformed configuration: {e}"}
+        if not ifaces:
+            return {"refuse": USB_NOT_ALLOWED, "why": "a configuration with no interface"}
         for num, _alt, cls, sub, proto, iso in ifaces:
             try:
-                c = usb_interface_category(cls, sub, proto, reports.get(num))
+                if cls == 0x03 and not (sub == 1 and proto in (1, 2)) and num in reports:
+                    if num not in classified:
+                        classified[num] = usb_hid_report_category(reports[num])
+                    c = classified[num]
+                else:
+                    c = usb_interface_category(cls, sub, proto)
             except ValueError as e:
                 return {"refuse": USB_NOT_ALLOWED, "why": f"malformed report descriptor: {e}"}
             if c is None:
@@ -1812,6 +1866,68 @@ class UsbDescriptorStore:
         if len(data) > len(old) or (full and not old_full):
             self.kept[key] = (data, full)
         return None
+
+
+def usb_descriptor_key(setup):
+    """The descriptor a control setup packet reads, if it is a GET_DESCRIPTOR the host checks: "device",
+    "config:N", "other:N" or "report:N" (N: the interface)."""
+    if len(setup) != 8 or not setup[0] & 0x80 or setup[0] & 0x60 or setup[1] != 6:
+        return None
+    return {1: "device", 2: f"config:{setup[2]}", 7: f"other:{setup[2]}", 0x22: f"report:{setup[4]}"}.get(setup[3])
+
+
+class UsbDescriptorReads:
+    """The host's check of each GET_DESCRIPTOR reply while a device is attached (§8.5), before the controller sees
+    it, with the descriptors kept (UsbDescriptorStore). read() -> (None or (reason, why), whether the read was
+    full). A read that isn't a checked GET_DESCRIPTOR, or is empty, is (None, False)."""
+
+    def __init__(self):
+        self.store = UsbDescriptorStore()
+
+    def full(self, key):
+        data, full = self.store.kept.get(key, (b"", False))
+        return data if full else None
+
+    def full_configs(self):
+        keys = sorted((0 if k.startswith("config:") else 256) + int(k.split(":")[1])
+                      for k, (_, f) in self.store.kept.items() if f and k.startswith(("config:", "other:")))
+        return [self.full(("config:" if n < 256 else "other:") + str(n % 256)) for n in keys]
+
+    def full_reports(self):
+        return {int(k.split(":")[1]): d for k, (d, f) in self.store.kept.items() if f and k.startswith("report:")}
+
+    def read(self, setup, data):
+        key = usb_descriptor_key(setup)
+        if key is None or not data:
+            return None, False
+        (wlength,) = struct.unpack_from("<H", setup, 6)
+        if key == "device":
+            full = len(data) >= 18
+        elif key.startswith(("config:", "other:")):
+            full = False
+            if len(data) >= 4:
+                (total,) = struct.unpack_from("<H", data, 2)
+                if total > USB_CONFIG_MAX:
+                    return (USB_NOT_ALLOWED, f"{key}: wTotalLength over {USB_CONFIG_MAX}"), False
+                if len(data) > total:
+                    return (USB_NOT_ALLOWED, f"{key} longer than its wTotalLength"), False
+                full = len(data) == total
+        else:
+            n = int(key.split(":")[1])
+            try:
+                hids = usb_hid_interfaces(self.full_configs())
+            except ValueError as e:
+                return (USB_NOT_ALLOWED, str(e)), False
+            if n not in hids:
+                return (USB_NOT_ALLOWED, f"{key}: not a HID interface in any configuration"), False
+            if len(data) > USB_REPORT_MAX:
+                return (USB_NOT_ALLOWED, f"{key}: over {USB_REPORT_MAX} bytes"), False
+            full = len(data) < wlength or hids[n] == len(data)
+            if not full and self.full(key) is None:
+                return (USB_NOT_ALLOWED, f"{key}: partial read before a full one"), False
+        if self.store.read(key, bytes(data), full) is not None:
+            return (USB_NOT_ALLOWED, f"{key} differs from an earlier read"), False
+        return None, full
 
 
 # The kernel's own example (Documentation/usb/usbip_protocol.rst, "EXAMPLE"): an interrupt IN and an
@@ -1868,8 +1984,32 @@ def _usb_config(*ifaces, kind=2, value=1):
 
 
 USB_IF_OTP = _usb_iface(0, 0x03, 1, 1, extra=_usb_hid(len(USB_RD_KEYBOARD)))
+# A CCID interface followed by class-specific descriptors (type 0x24) up to wTotalLength 4097.
+USB_CFG_BIG = _usb_config(_usb_iface(0, 0x0B, extra=b"".join(bytes([255, 0x24]) + bytes(253) for _ in range(15))
+                                     + bytes([4097 - 9 - 16 - 15 * 255, 0x24]) + bytes(4097 - 9 - 16 - 15 * 255 - 2)))
 USB_IF_FIDO = _usb_iface(1, 0x03, extra=_usb_hid(len(USB_RD_FIDO)))
 USB_IF_CCID = _usb_iface(2, 0x0B, extra=bytes([0x36, 0x21]) + bytes(52))
+
+
+def usb_get_descriptor(dtype, index, length, interface=None):
+    """A GET_DESCRIPTOR setup packet (to the interface for a report descriptor)."""
+    return bytes([0x80 if interface is None else 0x81, 6, index, dtype]) + struct.pack("<HH", interface or 0, length)
+
+
+def usb_probe(vidpid, allow, reads):
+    """GET_DESCRIPTOR replies [(setup, data)] as the host checks them while a device is attached: each read, then,
+    after a full read once the device descriptor is kept, the device check. -> one result per read, 0 or
+    [reason, why], up to the first refusal."""
+    r, out = UsbDescriptorReads(), []
+    for setup, data in reads:
+        bad, full = r.read(setup, data)
+        if bad is None and full and r.full("device") is not None:
+            c = usb_check_device(vidpid, r.full("device"), r.full_configs(), r.full_reports(), allow)
+            bad = (c["refuse"], c["why"]) if "refuse" in c else None
+        out.append(list(bad) if bad else 0)
+        if bad:
+            break
+    return out
 
 
 def usb_vectors():
@@ -2027,6 +2167,27 @@ def usb_descriptor_vectors():
          [_usb_config(_usb_iface(0, 0x0B)), _usb_config(_usb_iface(0, 0x03, extra=_usb_hid(len(USB_RD_KEYBOARD))), value=2)],
          {0: USB_RD_KEYBOARD}, USB_ALLOW_DEFAULT),
         ("no configuration", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406, configs=0), [], {}, USB_ALLOW_DEFAULT),
+        ("more than 8 configurations", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406, configs=9), [], {}, USB_ALLOW_DEFAULT),
+        ("a configuration over 4 KiB", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406),
+         [USB_CFG_BIG], {}, USB_ALLOW_DEFAULT),
+        ("33 interface descriptors in one configuration", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406),
+         [_usb_config(*[_usb_iface(0, 0x0B, alt=a) for a in range(USB_MAX_INTERFACES + 1)])], {}, USB_ALLOW_DEFAULT),
+        ("32 interface descriptors in one configuration", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406),
+         [_usb_config(*[_usb_iface(0, 0x0B, alt=a) for a in range(USB_MAX_INTERFACES)])], {}, USB_ALLOW_DEFAULT),
+        ("a report descriptor over 4 KiB", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406), [cfg_fido_ccid],
+         {0: USB_RD_VENDOR + bytes(USB_REPORT_MAX + 1 - len(USB_RD_VENDOR))}, USB_ALLOW_DEFAULT),
+        ("a configuration with no interface", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406), [_usb_config()], {},
+         USB_ALLOW_DEFAULT),
+        ("a vendor-class (0xFF) device with no interface", (0x05AC, 0x1402), _usb_dev_desc(0x05AC, 0x1402, cls=0xFF),
+         [_usb_config()], {}, USB_ALLOW_DEFAULT),
+        ("a vendor-class (0xFF) device with a CCID interface", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406, cls=0xFF),
+         [_usb_config(_usb_iface(0, 0x0B))], {}, USB_ALLOW_DEFAULT),
+        ("device class 0xEF (interface associations) with FIDO + CCID", (0x1050, 0x0406),
+         _usb_dev_desc(0x1050, 0x0406, cls=0xEF), [cfg_fido_ccid], {0: USB_RD_FIDO}, USB_ALLOW_DEFAULT),
+        ("device class 0x0B (smart card) with a CCID interface", (0x1050, 0x0406), _usb_dev_desc(0x1050, 0x0406, cls=0x0B),
+         [_usb_config(_usb_iface(0, 0x0B))], {}, USB_ALLOW_DEFAULT),
+        ("device class 0x02 (communications) with a CCID interface", (0x1050, 0x0406),
+         _usb_dev_desc(0x1050, 0x0406, cls=0x02), [_usb_config(_usb_iface(0, 0x0B))], {}, USB_ALLOW_DEFAULT),
         ("a vendor interface with an isochronous endpoint in an alternate setting", (0x1050, 0x0406),
          _usb_dev_desc(0x1050, 0x0406),
          [_usb_config(_usb_iface(0, 0x0B), _usb_iface(1, 0xFF), _usb_iface(1, 0xFF, alt=1)[:9] + bytes.fromhex("0705830140000a"))],
@@ -2043,17 +2204,73 @@ def usb_report_vectors():
         ("vendor-defined", USB_RD_VENDOR),
         ("keyboard usage as a 4-byte usage under a vendor page", bytes.fromhex("0600ff0b06000100a101c0")),
         ("Generic Desktop usage range covering mouse", bytes.fromhex("0501190129080600ffa101c0")),
-        ("Generic Desktop X and Y only", bytes.fromhex("0501093009310600ffa101c0")),
+        ("Generic Desktop X and Y only: the page alone makes it hid_input", bytes.fromhex("0501093009310600ffa101c0")),
         ("Generic Desktop restored by Pop, then Mouse", bytes.fromhex("0501a40600ffb40902a101c0")),
-        ("the same without the Pop: vendor usage 2", bytes.fromhex("0501a40600ff0902a101c0")),
+        ("a Generic Desktop Usage Page, even if every usage is on a vendor page", bytes.fromhex("0501a40600ff0902a101c0")),
         ("a long item is skipped", bytes.fromhex("fe0201abcd") + USB_RD_VENDOR),
         ("Usage (Mouse) declared before its Usage Page", bytes.fromhex("09020501a10109300931158125" "7f750895028106c0")),
         ("a 32-bit Usage Page 0x00010007 (Keyboard)", bytes.fromhex("0707000100190029651500256575089506" "8100")),
+        ("a 32-bit Usage Page 0x0001F1D0 (above 0xFFFF)", bytes.fromhex("07d0f101000920a101c0")),
         ("Usage Maximum without Usage Minimum (0 to Mouse)", bytes.fromhex("05012902a101c0")),
-        ("Usage Minimum and Maximum around no input usage", bytes.fromhex("050119302931a101c0")),
+        ("Usage Minimum and Maximum on Generic Desktop, no pointer usage", bytes.fromhex("050119302931a101c0")),
+        ("a usage before any Usage Page (page 0)", bytes.fromhex("0901a101c0")),
+        ("4-byte FIDO usage under a vendor page", bytes.fromhex("0600ff0b0100d0f1a101c0")),
+        ("relative X/Y and wheel under a vendor collection (moves the pointer, scrolls)",
+         bytes.fromhex("0600ff0901a1010501093009311581257f750895028106" "09381581257f750895018106c0")),
+        ("Generic Desktop System Power Down, Sleep, Wake (0x81-0x83) under a vendor collection",
+         bytes.fromhex("0600ff0901a10105011981298315002501750195038102750595018101c0")),
+        ("Generic Desktop D-pad and System Menu keys (0x89-0x93)",
+         bytes.fromhex("0600ff0901a101050119892993150025017501950b8102c0")),
+        ("Telephony page (0x0B)", bytes.fromhex("050b0901a101092015002501750195018102c0")),
+        ("4-byte Usage with page 0 (0x00000006) under a global Generic Desktop page",
+         bytes.fromhex("05010b06000000a101c0")),
+        ("4-byte Usage with page 0 under a vendor page", bytes.fromhex("0600ff0b01000000a101c0")),
         ("truncated", USB_RD_FIDO[:2]),
         ("reserved item type", bytes.fromhex("0d00") + USB_RD_VENDOR),
         ("Pop without Push", bytes.fromhex("b4")),
+    ]
+
+
+def usb_probe_vectors():
+    """GET_DESCRIPTOR replies in the order the host reads them (usb_probe)."""
+    gd = usb_get_descriptor
+    fido = (0x1050, 0x0406)
+    dev = _usb_dev_desc(*fido)
+    cfg = _usb_config(_usb_iface(0, 0x03, extra=_usb_hid(len(USB_RD_FIDO))), _usb_iface(1, 0x0B))
+    two = _usb_config(_usb_iface(0, 0x03, extra=_usb_hid(len(USB_RD_FIDO))),
+                      _usb_iface(0, 0x03, alt=1, extra=_usb_hid(len(USB_RD_FIDO) + 1)))
+    ccid = _usb_config(_usb_iface(0, 0x0B))
+    no_len = _usb_config(_usb_iface(0, 0x03, extra=struct.pack("<BBHBB", 6, 0x21, 0x0111, 0, 0)))
+    big_rd = _usb_config(_usb_iface(0, 0x03, extra=_usb_hid(USB_REPORT_MAX + 1)))
+    start = [(gd(1, 0, 18), dev), (gd(2, 0, 9), cfg[:9]), (gd(2, 0, len(cfg)), cfg)]
+    rep = lambda n, length, data: (gd(0x22, 0, length, interface=n), data)
+    return [
+        ("FIDO + CCID read as the host probes it", fido, USB_ALLOW_DEFAULT,
+         start + [rep(0, len(USB_RD_FIDO), USB_RD_FIDO)]),
+        ("one interface number declaring two report lengths (alternate settings)", fido, USB_ALLOW_DEFAULT,
+         [(gd(1, 0, 18), dev), (gd(2, 0, len(two)), two), rep(0, len(USB_RD_FIDO), USB_RD_FIDO)]),
+        ("a report read for an interface that is HID in no configuration", fido, USB_ALLOW_DEFAULT,
+         [(gd(1, 0, 18), dev), (gd(2, 0, len(ccid)), ccid), rep(0, 64, USB_RD_VENDOR)]),
+        ("a partial report read before a full one", fido, USB_ALLOW_DEFAULT,
+         start + [rep(0, 8, USB_RD_FIDO[:8])]),
+        ("a partial report read after the full one", fido, USB_ALLOW_DEFAULT,
+         start + [rep(0, len(USB_RD_FIDO), USB_RD_FIDO), rep(0, 8, USB_RD_FIDO[:8])]),
+        ("a short report read (less than asked) counts as full", fido, USB_ALLOW_DEFAULT,
+         [(gd(1, 0, 18), dev), (gd(2, 0, len(no_len)), no_len), rep(0, 4096, USB_RD_FIDO)]),
+        ("a configuration longer than its wTotalLength", fido, USB_ALLOW_DEFAULT,
+         [(gd(1, 0, 18), dev), (gd(2, 0, 255), cfg + b"\0\0")]),
+        ("a configuration's first 9 bytes declaring wTotalLength over 4 KiB", fido, USB_ALLOW_DEFAULT,
+         [(gd(1, 0, 18), dev), (gd(2, 0, 9), USB_CFG_BIG[:9])]),
+        ("a report read over 4 KiB for an interface that declares no length", fido, USB_ALLOW_DEFAULT,
+         [(gd(1, 0, 18), dev), (gd(2, 0, len(no_len)), no_len), rep(0, 8192, USB_RD_VENDOR + bytes(4097 - len(USB_RD_VENDOR)))]),
+        ("a HID descriptor declaring a report descriptor over 4 KiB: refused at a report read, whatever its length", fido,
+         USB_ALLOW_DEFAULT, [(gd(1, 0, 18), dev), (gd(2, 0, len(big_rd)), big_rd), rep(0, 64, USB_RD_FIDO)]),
+        ("a keyboard report read after presenting: the device check refuses it", fido, USB_ALLOW_DEFAULT,
+         [(gd(1, 0, 18), dev), (gd(2, 0, len(no_len)), no_len), rep(0, 4096, USB_RD_KEYBOARD)]),
+        ("the device descriptor read again, different", fido, USB_ALLOW_DEFAULT,
+         [(gd(1, 0, 18), dev), (gd(1, 0, 18), dev[:16] + b"\x02\x01")]),
+        ("a request the host doesn't check (a string descriptor)", fido, USB_ALLOW_DEFAULT,
+         [(gd(3, 1, 255), b"\x04\x03Y\x00")]),
     ]
 
 
@@ -2082,6 +2299,8 @@ def usb_vectors_json():
               "text_max": USB_TEXT_MAX, "urb_max": USB_URB_MAX, "max_pending": USB_MAX_PENDING,
               "max_pending_bytes": USB_MAX_PENDING_BYTES, "recent": USB_RECENT,
               "unconfirmed_bytes": USB_UNCONFIRMED_BYTES, "unconfirmed": USB_UNCONFIRMED, "attach_timeout_s": USB_ATTACH_TIMEOUT, "hold_timeout_s": USB_HOLD_TIMEOUT, "speeds_v1": USB_SPEEDS_V1,
+              "max_configs": USB_MAX_CONFIGS, "config_max": USB_CONFIG_MAX, "max_interfaces": USB_MAX_INTERFACES,
+              "report_max": USB_REPORT_MAX,
               "categories": {k: v for k, v in USB_CAT.items()}, "categories_default": USB_CAT_DEFAULT}
     gate = ({"what": w, "devid": USB_EX_DEVID, "events": [[k, b.hex()] for k, b in ev], "result": usb_gate(ev, USB_EX_DEVID)}
             for w, ev in usb_gate_vectors())
@@ -2105,6 +2324,9 @@ def usb_vectors_json():
     reports = ({"what": w, "report": rd.hex(), "result": report_result(rd)} for w, rd in usb_report_vectors())
     rereads = ({"what": w, "reads": [[k, b.hex(), full] for k, b, full in reads], "result": reread_result(reads)}
                for w, reads in usb_reread_vectors())
+    probes = ({"what": w, "attach": [f"{a[0]:04x}", f"{a[1]:04x}"], "allow": list(allow),
+               "reads": [[st.hex(), d.hex()] for st, d in reads], "result": usb_probe(a, allow, reads)}
+              for w, a, allow, reads in usb_probe_vectors())
     caps = ({"what": w, "old": list(o), "new": list(n), "attached": [list(a) for a in att],
              "detach": {str(k): v for k, v in sorted(usb_caps_effect(o, n, att).items())}}
             for w, o, n, att in USB_CAPS_VECTORS)
@@ -2114,7 +2336,9 @@ def usb_vectors_json():
                                           "(c) with usbipd's replies (r) it relays, §8.5. replies: the host's check of the reply "
                                           "stream, given the pending submits [seqnum, dir, length] and unlinks [seqnum, target]. "
                                           "descriptors, reports, rereads: the host's descriptor checks (§8.5; reread result 0 = "
-                                          "ok). caps: which attached devices [id, speed, category mask] a repeated UsbCaps "
+                                          "ok). probes: GET_DESCRIPTOR replies [setup, data] in order, each 0 or "
+                                          "[reason, why], the device check run after every full read, up to the first "
+                                          "refusal. caps: which attached devices [id, speed, category mask] a repeated UsbCaps "
                                           "[speeds, max_devices, categories] detaches, with the reason.") + ",\n"
             ' "constants": ' + j(consts) + ",\n"
             ' "messages": [\n' + rows({"name": n, "hex": b.hex(), "msg": usb_decode(b)} for n, b in usb_vectors()) + "\n ],\n"
@@ -2123,6 +2347,7 @@ def usb_vectors_json():
             ' "descriptors": [\n' + rows(descs) + "\n ],\n"
             ' "reports": [\n' + rows(reports) + "\n ],\n"
             ' "rereads": [\n' + rows(rereads) + "\n ],\n"
+            ' "probes": [\n' + rows(probes) + "\n ],\n"
             ' "caps": [\n' + rows(caps) + "\n ]\n}\n")
 
 
