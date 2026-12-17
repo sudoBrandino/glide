@@ -14,14 +14,17 @@ import Foundation
 //   once after a data stage, else it carries a zero-length submit. A second Normal message in one
 //   data stage is a fault. The logic completes every message; the driver passes over NoResponse
 //   ones (`enqueueTransferCompletionForMessage` takes only a message that wants a response, and
-//   skips the NoResponse ones before it; confirmed by disassembly) and reports their lengths with
-//   the next one that wants a response.
+//   skips the NoResponse ones before it: seen in lldb disassembly of IOUSBHost on macOS 27.4,
+//   USB_REDIRECTION.md §8, U3's hardware checklist) and reports their lengths with the next one that wants a
+//   response. A completion the driver refuses blocks the endpoint until a reset, SetNextTransfer
+//   or doorbell: pumping on would submit a message again.
 // - One transfer per endpoint on the wire at a time (control, interrupt and bulk alike).
 // - Port reset, suspend, resume, disable and SET_ADDRESS stay here (usbipd-win has no reset path,
 //   PROTOCOL.md §8.4); DeviceCreate assigns the address.
-// - EndpointPause and DevicePause unlink what is on the wire and complete nothing; a result that
-//   still arrives is kept and given to the same message when the endpoint resumes, otherwise the
-//   message is submitted again. EndpointSetNextTransfer, EndpointReset and EndpointDestroy drop it.
+// - EndpointPause and DevicePause unlink what is on the wire and complete nothing; HostUSBDevices
+//   completes the abort at once and drops any result that still arrives, so nothing is written
+//   after the pause, and the message is submitted again when the endpoint resumes.
+//   EndpointSetNextTransfer, EndpointReset and EndpointDestroy drop it.
 // - usbipd-win aborts a whole endpoint, not one transfer (USB_REDIRECTION.md "Open follow-ups"):
 //   pausing one endpoint also unlinks what the other direction of the same endpoint number has on
 //   the wire, and that transfer is submitted again when it comes back cancelled. A transfer that
@@ -157,6 +160,14 @@ public enum USBCI {
 
     /// Whether a USB/IP status says the transfer was cancelled (unlinked or aborted).
     public static func cancelled(_ s: Int32) -> Bool { s == USBIP.econnreset || s == -2 }
+
+    /// Which registered controller an interest notification is for: the one whose interface
+    /// object is `refCon`; else, if only one is registered, that one (a notification with an
+    /// unexpected refCon must not leave a dead controller in use); else none (logged).
+    public static func interestTarget(refCon: UInt, registered: [UInt]) -> Int? {
+        if let i = registered.firstIndex(of: refCon), refCon != 0 { return i }
+        return registered.count == 1 ? 0 : nil
+    }
 }
 
 /// An endpoint, as commands and doorbells name it.
@@ -278,6 +289,9 @@ public final class USBVirtualHostController: USBControllerBackend {
         /// stage ran.
         var setup: [UInt8]?
         var dataDone = false
+        /// The driver refused a completion: nothing more is done on this endpoint until a reset,
+        /// SetNextTransfer or doorbell (pumping again would resubmit a message already sent).
+        var blocked = false
         init(ref: USBCIEndpointRef, kind: EndpointKind, interval: UInt32) { self.ref = ref; self.kind = kind; self.interval = interval }
         var number: UInt8 { ref.endpoint & 0x0F }
         var isIn: Bool { ref.endpoint & 0x80 != 0 }
@@ -524,6 +538,7 @@ public final class USBVirtualHostController: USBControllerBackend {
             let ref = USBCIEndpointRef(doorbell: v)
             guard let e = endpoints[ref] else { log("usb: doorbell for unknown endpoint \(ref)"); continue }
             guard driver.processDoorbell(ref, v) else { continue }
+            e.blocked = false
             pump(e)
         }
     }
@@ -532,13 +547,13 @@ public final class USBVirtualHostController: USBControllerBackend {
 
     /// Work through the endpoint's ring until a transfer has to wait for the device.
     func pump(_ e: Endpoint) {
-        guard e.inFlight == nil, endpoints[e.ref] === e, let d = addresses[e.ref.device], !d.paused else { return }
+        guard e.inFlight == nil, !e.blocked, endpoints[e.ref] === e, let d = addresses[e.ref.device], !d.paused else { return }
         for _ in 0..<1024 {
             guard let cur = driver.currentTransfer(e.ref) else { return }
             let mid = cur.id, m = cur.message
             guard d.glide != nil else {
                 // The device left: fail fast until the kernel tears the endpoint down.
-                _ = driver.completeCurrent(e.ref, status: .offline, length: 0)
+                _ = completeCurrent(e, status: .offline, length: 0)
                 return
             }
             let stage: Stage, request: USBTransfer
@@ -547,7 +562,7 @@ public final class USBVirtualHostController: USBControllerBackend {
                 guard e.kind == .control else { return fault(e, "a setup message on a \(e.kind) endpoint") }
                 e.setup = m.setupPacket
                 e.dataDone = false
-                guard driver.completeCurrent(e.ref, status: .success, length: 0) else { return }
+                guard completeCurrent(e, status: .success, length: 0) else { return }
                 continue
             case USBCI.normalTransfer where e.kind == .control:
                 guard let s = e.setup else { return fault(e, "a data stage without a setup message") }
@@ -568,7 +583,7 @@ public final class USBVirtualHostController: USBControllerBackend {
                 guard e.kind == .control, let s = e.setup else { return fault(e, "a status message without a setup message") }
                 if e.dataDone {
                     e.setup = nil
-                    guard driver.completeCurrent(e.ref, status: .success, length: 0) else { return }
+                    guard completeCurrent(e, status: .success, length: 0) else { return }
                     continue
                 }
                 stage = .status
@@ -624,14 +639,22 @@ public final class USBVirtualHostController: USBControllerBackend {
         case .normal: break
         }
         if st != .success { e.setup = nil }
-        _ = driver.completeCurrent(e.ref, status: st, length: length)
+        _ = completeCurrent(e, status: st, length: length)
+    }
+
+    /// Complete the endpoint's current message; if the driver refuses, block the endpoint.
+    private func completeCurrent(_ e: Endpoint, status: USBCI.Status, length: Int) -> Bool {
+        if driver.completeCurrent(e.ref, status: status, length: length) { return true }
+        if !e.blocked { log("usb: \(e.ref): a completion was refused; the endpoint waits for a reset or a doorbell") }
+        e.blocked = true
+        return false
     }
 
     /// Something this side can't carry: fail the message (the endpoint halts; the kernel resets it).
     private func fault(_ e: Endpoint, _ why: String) {
         log("usb: \(e.ref): \(why)")
         e.setup = nil
-        _ = driver.completeCurrent(e.ref, status: .error, length: 0)
+        _ = completeCurrent(e, status: .error, length: 0)
     }
 
     /// EndpointPause / DevicePause: unlink what is on the wire, complete nothing; usbipd-win aborts
@@ -653,6 +676,7 @@ public final class USBVirtualHostController: USBControllerBackend {
     private func drop(_ e: Endpoint) {
         e.setup = nil
         e.dataDone = false
+        e.blocked = false
         guard var f = e.inFlight else { return }
         let wasAborted = f.aborted
         f.discard = true

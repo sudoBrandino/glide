@@ -178,9 +178,10 @@ final class VirtualUSBController: USBCIDriver {
             default:
                 let ref = USBCIEndpointRef(c)
                 guard let e = endpointMachines[ref] else { return respondUnowned(c, status: status) }
-                // The ring moves on (or starts over): passed-over NoResponse messages no longer count.
-                if c.type == USBCI.endpointReset || c.type == USBCI.endpointSetNextTransfer { cursors[ref] = nil }
                 try e.respond(toCommand: &raw, status: st)
+                // The ring moved on (or starts over): passed-over NoResponse messages no longer
+                // count. Only once the command succeeded: an error leaves the ring where it was.
+                if status == .success && (c.type == USBCI.endpointReset || c.type == USBCI.endpointSetNextTransfer) { cursors[ref] = nil }
             }
         } catch {
             failed(String(format: "response to command 0x%02x", c.type), error as NSError)
@@ -306,9 +307,9 @@ final class VirtualUSBController: USBCIDriver {
     private func current(_ ep: USBCIEndpointRef) -> UnsafePointer<IOUSBHostCIMessage>? {
         guard let e = endpointMachines[ep], e.endpointState == IOUSBHostCIEndpointStateActive else { return nil }
         if let c = cursors[ep] { return Self.resolve(c.message) }
-        // Imported without nullability: NULL when the endpoint has no ring.
-        let p: UnsafePointer<IOUSBHostCIMessage>? = e.currentTransferMessage
-        return Self.resolve(p)
+        // Imported as non-optional (NS_ASSUME_NONNULL) but NULL when the endpoint has no ring: go
+        // through the address, so the nil check can't be optimised away.
+        return Self.resolve(UnsafePointer(bitPattern: UInt(bitPattern: e.currentTransferMessage)))
     }
 
     func currentTransfer(_ ep: USBCIEndpointRef) -> (id: UInt64, message: USBCIMessage)? {
@@ -351,9 +352,9 @@ final class VirtualUSBController: USBCIDriver {
             p = next
             total = 0
         }
-        cursors[ep] = nil
         do {
             try e.enqueueTransferCompletion(for: p, status: Self.ciStatus(status), transferLength: total)
+            cursors[ep] = nil  // only now: a refused completion leaves the cursor where it was
             return true
         } catch {
             failed("completion on \(ep)", error as NSError)
@@ -407,19 +408,23 @@ final class VirtualUSBController: USBCIDriver {
     }
 
     /// kUSBHostMessageControllerException (any exception means the interface must go) and
-    /// kIOMessageServiceIsTerminated. The refCon is the interface object: a notification for one
-    /// that isn't registered here is ignored.
+    /// kIOMessageServiceIsTerminated. The refCon should be the interface object (UNCONFIRMED until
+    /// a controller runs); one that matches none fails the only controller if there is one, and is
+    /// logged and ignored otherwise (USBCI.interestTarget).
     private static let interest: IOServiceInterestCallback = { refCon, _, type, arg in
         let exception: UInt32 = 0xE000_5002, terminated: UInt32 = 0xE000_0010
         guard type == exception || type == terminated else { return }
         let why = type == exception ? "controller exception \(UInt(bitPattern: arg))" : "the kernel service terminated"
         registryLock.lock()
-        let all = registry.values.map { ($0.iface.toOpaque(), $0.owner.value) }
+        let all = registry.values.map { (UInt(bitPattern: $0.iface.toOpaque()), $0.owner.value) }
         registryLock.unlock()
-        for (iface, owner) in all where refCon != nil && iface == refCon {
-            guard let c = owner else { continue }
-            c.queue.async { c.core.fail(why); c.onFailure?(why) }
+        let ref = UInt(bitPattern: refCon)
+        guard let i = USBCI.interestTarget(refCon: ref, registered: all.map(\.0)), let c = all[i].1 else {
+            log("usb: interest notification \(String(format: "0x%08x", type)) (\(why)) with refCon \(String(format: "0x%lx", ref)) matches no controller; ignored")
+            return
         }
+        if all[i].0 != ref { c.logLine(String(format: "usb: interest notification with refCon 0x%lx for the only controller", ref)) }
+        c.queue.async { c.core.fail(why); c.onFailure?(why) }
     }
 
     /// The controller died (on the session queue): the session withdraws the offer.

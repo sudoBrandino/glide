@@ -35,6 +35,7 @@ func usbTests(vectorsDir: URL) throws {
     usbDescriptorCostTests()
     logTextTests()
     usbDriverIndexTests()
+    usbInterestTests()
     try usbSettingsTests()
 }
 

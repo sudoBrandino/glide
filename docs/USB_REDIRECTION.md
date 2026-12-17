@@ -720,7 +720,7 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 
   | | How it was checked |
   |---|---|
-  | Command, port, device and endpoint handling, doorbells to submits, completions, SET_ADDRESS and port reset locally, pause → unlink, an abort completed at once with its seqnum kept as a tombstone, usbipd's whole-endpoint abort (collateral unlink and resubmit of the other direction; a transfer cancelled unasked fails with an error), NoResponse Setup and data stages, a second data stage refused, isochronous endpoints refused, detach → port disconnect, controller failure → offer withdrawn | `glide-selftest` ("usb ci"): a fake driver with the rings in arrays, the real `HostUSBDevices` and the recorded YubiKey (enumeration, SET_CONFIGURATION, report descriptor, CTAPHID `INIT`, stall and reset). Mutating the collateral unlink, the sibling resubmit, the tombstone, the reset speed or the data-stage rule makes checks fail |
+  | Command, port, device and endpoint handling, doorbells to submits, completions, SET_ADDRESS and port reset locally, pause → unlink, an abort completed at once with its seqnum kept as a tombstone, usbipd's whole-endpoint abort (collateral unlink and resubmit of the other direction; a transfer cancelled unasked fails with an error), NoResponse Setup and data stages, a refused completion blocks the endpoint (never a resubmit), a second data stage refused, isochronous endpoints refused, detach → port disconnect, controller failure → offer withdrawn | `glide-selftest` ("usb ci"): a fake driver with the rings in arrays, the real `HostUSBDevices` and the recorded YubiKey (enumeration, SET_CONFIGURATION, report descriptor, CTAPHID `INIT`, stall and reset). Mutating the collateral unlink, the sibling resubmit, the tombstone, the reset speed or the data-stage rule makes checks fail |
   | The constants, message layout and capabilities against the SDK | `swift test` (`VirtualUSBControllerTests`) compares them with IOUSBHost's own definitions |
   | No entitlement → no controller, no `UsbCaps` | `swift test`: `start` returns `notEntitled` without trying; the real initializer, tried once by hand on macOS 27.4 unentitled, fails with `0xE00002CD` (§6.1) |
   | Settings, host.json `usb`, `DisableUSBRedirection` | `glide-selftest` |
@@ -746,6 +746,21 @@ Each phase is one or a few small PRs. Estimates are for one developer.
   reconnect cases. Glide Cloud stays off until the `session.usb` audit events exist (as security
   keys did): ~0.5–1 week with the audit events.
 - THREAT_MODEL.md and this page move from "design" to what was built.
+- Hardware checklist, what only a running controller shows (each was read from headers or
+  disassembly, not seen working):
+  - NoResponse messages: `-[IOUSBHostCIEndpointStateMachine
+    enqueueTransferCompletionForMessage:status:transferLength:error:]` passes over valid NoResponse
+    messages before the one it completes and fails ("does not match the current transfer") for a
+    message that isn't that one. Seen by the PR #119 review in an lldb disassembly of IOUSBHost on
+    the owner's Mac (macOS 27.4, build 26D5036g, installed on 2026-12-16), not on a running controller: check which
+    messages the kernel marks NoResponse in a control transfer, that the adapter's cursor walk
+    completes the right one, and that no completion is refused in normal use (a refusal blocks
+    the endpoint; the log says so).
+  - Which refCon the interest callback receives for kUSBHostMessageControllerException and
+    kIOMessageServiceIsTerminated: the adapter expects the interface object, and with one
+    controller fails it whatever the refCon.
+  - The registry entry that carries the controller's UUID (USBBoundDrivers' walk) and the classes
+    bound under a YubiKey (hardening, PR #124).
 
 **Total:** about 8–9 weeks of work, U1 and S now, U2 next, U3 whenever Apple answers.
 
