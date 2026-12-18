@@ -3,13 +3,16 @@
 # after install.sh, Homebrew or the .dmg. Shipped inside the app as
 # Contents/Resources/glide-uninstall; MDM admins can run this file as a policy script.
 #
-#   sudo "/Applications/Glide.app/Contents/Resources/glide-uninstall" [--purge] [--keep-viewer]
+#   sudo "/Applications/Glide.app/Contents/Resources/glide-uninstall" [--purge] [--keep-viewer] [--force]
 #
 # Stops Glide in every GUI session, removes /Library/LaunchAgents/*.glide.host.plist and every
 # user's ~/Library/LaunchAgents/*.glide.host.plist, deletes Glide.app (and Glide Host.app and
 # Glide Viewer.app of earlier releases) from /Applications and forgets the package receipts.
+# Refuses when any logged-in user has a live session unless confirmed interactively or --force is
+# given.
 # --keep-viewer: only stop this Mac from being controlled, and keep Glide.app for controlling
 # other computers (and an old Glide Viewer.app).
+# --force: uninstall even while a remote session is live (it disconnects).
 # --purge also deletes every user's Glide settings, keys, pairings, cloud enrollment and log, and
 # resets the Screen Recording and Accessibility grants. Configuration profiles (PPPC, managed
 # preferences, login items) are removed through the MDM, not here.
@@ -67,7 +70,7 @@ uninstall_cask() {
     [[ -d "$prefix/Caskroom/glide-host" ]] || continue
     owner="$(stat -f %Su "$prefix/Caskroom" 2>/dev/null)"
     [[ -n "$owner" && "$owner" != root ]] || continue
-    if [[ -x "$prefix/bin/brew" ]] && sudo -n -u "$owner" env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 \
+    if [[ -x "$prefix/bin/brew" ]] && sudo -n -u "$owner" env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_GLIDE_FORCE_UPGRADE=1 \
         "$prefix/bin/brew" uninstall --cask --force glide-host </dev/null >/dev/null 2>&1; then
       say "removed the Homebrew cask glide-host ($prefix, $owner)"
       continue
@@ -80,19 +83,78 @@ uninstall_cask() {
   done
 }
 
+has_token() { [[ " $1 " == *" $2 "* ]]; }
+
+# Prints one line per live session for USER (queries control.sock as USER so getpeereid passes,
+# falling back to viewer-sessions + TCP port 7420 for Glide < 0.8.8).
+user_live_sessions() {
+  local uid="$1" user="$2" home="$3" sock="" reply="" pid="" l=""
+  sock="$home/Library/Application Support/Glide/control.sock"
+  if [[ -S "$sock" ]]; then
+    reply="$(printf 'sessions\n' | sudo -n -u "$user" /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
+    if [[ "$reply" == "sessions "* ]] &&
+       { has_token "$reply" host=none || has_token "$reply" host=direct || has_token "$reply" host=cloud; } &&
+       { has_token "$reply" viewer=none || has_token "$reply" viewer=open; }; then
+      if has_token "$reply" host=cloud; then
+        printf '%s: a Glide Cloud session is controlling this Mac\n' "$user"
+      elif has_token "$reply" host=direct; then
+        printf '%s: another computer is controlling this Mac\n' "$user"
+      fi
+      if has_token "$reply" viewer=open; then
+        printf '%s: this Mac is controlling another computer\n' "$user"
+      fi
+      return 0
+    fi
+    reply="$(printf 'viewer-sessions\n' | sudo -n -u "$user" /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
+    if [[ "$reply" == "viewer-sessions open" ]]; then
+      printf '%s: this Mac is controlling another computer\n' "$user"
+    fi
+  fi
+  for l in $LABELS; do
+    pid="$(launchctl print "gui/$uid/$l" 2>/dev/null | awk '$1 == "pid" { print $3; exit }')"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    if lsof -nP -a -p "$pid" -iTCP:7420 -sTCP:ESTABLISHED >/dev/null 2>&1; then
+      printf '%s: a computer is controlling this Mac\n' "$user"
+      break
+    fi
+  done
+}
+
 main() {
-  local purge=0 keep_viewer=0 failed=0 a=""
+  local purge=0 keep_viewer=0 force=0 failed=0 a=""
   for a in "$@"; do
     case "$a" in
       --purge) purge=1 ;;
       --keep-viewer) keep_viewer=1 ;;
-      -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      --force) force=1 ;;
+      -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
       *) echo "unknown option: $a" >&2; exit 2 ;;
     esac
   done
   [[ "$(id -u)" == 0 ]] || { echo "run this with sudo (it changes every user's setup)" >&2; exit 1; }
 
-  local uid="" l="" user="" home="" f="" id="" app=""
+  local uid="" l="" user="" home="" f="" id="" app="" live="" ans=""
+  if [[ $force != 1 ]]; then
+    for uid in $(gui_uids); do
+      user="$(id -un "$uid" 2>/dev/null)" || continue
+      home="$(home_of "$user")"
+      [[ -n "$home" && -d "$home" ]] || continue
+      live+="$(user_live_sessions "$uid" "$user" "$home")"$'\n'
+    done
+    live="$(printf '%s' "$live" | sed '/^$/d' | sort -u)"
+    if [[ -n "$live" ]]; then
+      say "Glide is in use:"
+      while IFS= read -r f; do say "  $f"; done <<<"$live"
+      if [[ -t 0 && -t 1 ]]; then
+        printf 'glide-uninstall: Uninstalling now disconnects this session. Continue? [y/N] '
+        read -r ans || ans=""
+        case "$ans" in [yY]|[yY][eE][sS]) ;; *) say "not uninstalling while a session is live"; exit 1 ;; esac
+      else
+        say "not uninstalling unattended while a session is live; re-run with --force to disconnect it"
+        exit 1
+      fi
+    fi
+  fi
   # The system-wide agent goes first: while it exists, hosts before 0.5 refuse to turn their
   # login item off (below). Its job is stopped with the others.
   for f in /Library/LaunchAgents/*.glide.host.plist; do

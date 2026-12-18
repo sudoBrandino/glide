@@ -20,6 +20,14 @@ func instanceRoleTests() {
     check(HostInstance.parse(r) == .init(version: token, agent: true, path: me), "instance reply round trip with a commit and a path with spaces")
     check(HostInstance.parse("error unknown command") == nil, "a host before 0.3 parses as unknown")
     check(HostInstance.parse("instance 0.2.0 x /a.app") == nil, "a malformed agent flag is rejected")
+    for s in [HostInstance.LiveSessions(host: .none, viewer: false),
+              HostInstance.LiveSessions(host: .direct, viewer: false),
+              HostInstance.LiveSessions(host: .cloud, viewer: true)] {
+        let rep = HostInstance.sessionsReply(s)
+        check(HostInstance.parseSessions(rep) == s, "sessions reply round trip (\(rep))")
+    }
+    check(!HostInstance.LiveSessions(host: .none, viewer: false).any && HostInstance.LiveSessions(host: .cloud, viewer: false).any, "LiveSessions.any")
+    check(HostInstance.parseSessions("error unknown command") == nil && HostInstance.parseSessions("sessions host=bogus viewer=none") == nil, "unknown or malformed sessions reply rejected")
 
     func decide(launchd: Bool = false, _ running: HostInstance.Info?, answered: Bool = true, path: String = me) -> HostInstance.Decision {
         HostInstance.decide(launchd: launchd, answered: answered, running: running, version: v, path: path)

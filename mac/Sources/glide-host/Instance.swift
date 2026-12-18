@@ -115,9 +115,20 @@ enum Instance {
     }
 
     /// Some Glide window is open / a viewer session runs (main thread writes, the control socket
-    /// reads: `handoff`).
+    /// reads: `handoff`, `sessions`, `viewer-sessions`).
     static let windowsOpen = AtomicBool()
     static let viewerSessionsOpen = AtomicBool()
+
+    /// Thread-safe provider for the running host's session state (control socket's `sessions`, #104).
+    private static let hostSessionLock = NSLock()
+    private static var _hostSessionProvider: () -> HostInstance.HostSession = { .none }
+    static func setHostSessionProvider(_ f: @escaping () -> HostInstance.HostSession) {
+        hostSessionLock.withLock { _hostSessionProvider = f }
+    }
+    static var hostSessionState: HostInstance.HostSession {
+        let f = hostSessionLock.withLock { _hostSessionProvider }
+        return f()
+    }
 
     /// The primary copy's answers (PairingController.instanceCommand). `showSetup`: the main
     /// window (`show-setup` is what earlier releases send).
@@ -125,6 +136,10 @@ enum Instance {
         switch line {
         case "instance":
             return HostInstance.reply(version: GlideVersion.display, agent: launchdLabel != nil, path: bundlePath)
+        case "sessions":
+            return HostInstance.sessionsReply(.init(host: hostSessionState, viewer: viewerSessionsOpen.isSet))
+        case "viewer-sessions":
+            return "viewer-sessions \(viewerSessionsOpen.isSet ? "open" : "none")"
         case "show-setup":
             DispatchQueue.main.async(execute: showSetup)
             return "ok"

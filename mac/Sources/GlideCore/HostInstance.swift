@@ -42,6 +42,43 @@ public enum HostInstance {
         return Info(version: p[1], agent: p[2] == "1", path: p[3])
     }
 
+    /// Live host session kind reported by the control socket's `sessions` command (#104).
+    public enum HostSession: String, Equatable, Sendable {
+        case none, direct, cloud
+    }
+
+    /// Live sessions reported by the running Glide on `control.sock` (`sessions`).
+    public struct LiveSessions: Equatable, Sendable {
+        public var host: HostSession
+        public var viewer: Bool
+        public init(host: HostSession, viewer: Bool) { self.host = host; self.viewer = viewer }
+        public var any: Bool { host != .none || viewer }
+    }
+
+    /// "sessions host=<none|direct|cloud> viewer=<none|open>"
+    public static func sessionsReply(_ s: LiveSessions) -> String {
+        "sessions host=\(s.host.rawValue) viewer=\(s.viewer ? "open" : "none")"
+    }
+
+    /// nil for anything else, e.g. "error unknown command" from hosts before 0.8.8.
+    public static func parseSessions(_ reply: String) -> LiveSessions? {
+        let p = reply.split(separator: " ")
+        guard p.count >= 3, p[0] == "sessions" else { return nil }
+        var host: HostSession?
+        var viewer: Bool?
+        for tok in p.dropFirst() {
+            if tok.hasPrefix("host=") {
+                host = HostSession(rawValue: String(tok.dropFirst(5)))
+            } else if tok == "viewer=open" {
+                viewer = true
+            } else if tok == "viewer=none" {
+                viewer = false
+            }
+        }
+        guard let h = host, let v = viewer else { return nil }
+        return LiveSessions(host: h, viewer: v)
+    }
+
     /// The same app: same version and the same bundle path.
     public static func isSameApp(_ i: Info, version: String, path: String) -> Bool {
         i.version == versionToken(version) && samePath(i.path, path)
