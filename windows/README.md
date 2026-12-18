@@ -714,6 +714,24 @@ python3 ../tools/mock_host.py --connect 192.168.1.60:7421 --once   # dial a `--l
 # --v1-host: behave like an old v1 host; key/paired list in tools/.mock-host-key, .mock-paired.json
 ```
 
+For [UDP video (§9)](../docs/PROTOCOL.md#9-udp-video-transport-v110), connect to the mock's LAN
+address with a viewer advertising caps bit 19. UDP is off by default. Loopback connections stay
+on TCP. The mock tries the same port for UDP and TCP, then offers an ephemeral UDP port if busy.
+
+```sh
+python3 ../tools/mock_host.py --udp --pair 300 --udp-loss 5 --udp-reorder 10 --udp-dup 2 --seed 42
+python3 ../tools/mock_host.py --udp --udp-block         # setup times out after 3 s, video stays on TCP
+python3 ../tools/mock_host.py --udp --udp-die-after 10  # cut UDP 10 s after setup, watch for TCP fallback
+python3 ../tools/mock_host.py --selftest               # includes UDP loopback, no streams or viewer needed
+```
+
+`--udp-loss PCT`, `--udp-reorder PCT` and `--udp-dup PCT` drop, delay by 3–8 ms, or duplicate
+outgoing datagrams, including probes and retransmissions. Percentages range from 0 to 100.
+`--seed INT` (default 1) seeds only the impairment choices. Look for `VideoPath(1)`, NACKs and
+retransmissions in the log. On fallback, `VideoPath(0)` precedes the current video configs and a
+base keyframe on TCP. Audio and control stay on TCP throughout. The mock logs network conditions
+while playing the fixed test streams.
+
 The mock host:
 - picks its stream from the client's caps and mode, and streams at 60 fps;
 - answers Ping with Pong and sends a synthetic cursor;
