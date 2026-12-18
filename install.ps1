@@ -1,4 +1,4 @@
-﻿<#
+<#
 Glide installer and setup assistant for Windows 10/11 (x64).
 
   irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex
@@ -563,15 +563,18 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
             $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
             $psi.EnvironmentVariables['GLIDE_NO_PARENT_CONSOLE'] = '1'
             $p = [Diagnostics.Process]::Start($psi)
             $outTask = $p.StandardOutput.ReadToEndAsync()
-            if (-not $p.WaitForExit(4000)) {
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(6000)) {
                 try { $p.Kill() } catch { }
                 return $null
             }
-            if ($p.ExitCode -ne 0) { return $null }
             $out = $outTask.GetAwaiter().GetResult()
+            $null = $errTask.GetAwaiter().GetResult()
+            if ($p.ExitCode -ne 0) { return $null }
             $line = ($out -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
             if ($line -and $line.Trim() -match '^sessions host=(none|direct|cloud) viewers=(\d+)$') {
                 return @{ Host = $Matches[1]; Viewers = [int]$Matches[2] }
@@ -581,8 +584,8 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     }
 
     # The sessions $Procs run, one line each: asks the running Glide app first (`--sessions`, which
-    # sees direct and Glide Cloud relayed sessions), falling back to TCP port + `--session` process
-    # inspection for older releases (or when only a standalone process runs).
+    # sees direct and Glide Cloud relayed host sessions), falling back to TCP port + `--session`
+    # process inspection for older releases (or when only a standalone process runs).
     function Get-LiveSessions([object[]]$Procs, [string]$Folder) {
         $ids = @($Procs | ForEach-Object { [int]$_.Id })
         if ($ids.Count -eq 0) { return }
@@ -599,28 +602,16 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             } | ForEach-Object { [int]$_.ProcessId })
         } catch { }
         $queried = Query-LiveSessions $Folder
-        if ($null -ne $queried) {
-            if ($queried.Host -eq 'cloud') {
-                'a Glide Cloud session is controlling this PC'
-            } elseif ($queried.Host -eq 'direct') {
-                $direct = @($conns | Where-Object { [int]$_.LocalPort -eq $hostPortNow -and $sessionIds -notcontains [int]$_.OwningProcess } | ForEach-Object {
-                    "a Mac at $($_.RemoteAddress) is controlling this PC"
-                })
-                if ($direct.Count -gt 0) { $direct } else { 'another computer is controlling this PC' }
-            }
-            if ($queried.Viewers -gt 0) {
-                $vlines = @()
-                foreach ($sessionId in $sessionIds) {
-                    $remote = @($conns | Where-Object { [int]$_.OwningProcess -eq $sessionId } | ForEach-Object { [string]$_.RemoteAddress } | Select-Object -Unique)
-                    if ($remote.Count -gt 0) { $vlines += "this PC is controlling the computer at $($remote -join ', ')" }
-                }
-                if ($vlines.Count -gt 0) { $vlines } else { 'this PC is controlling another computer' }
-            }
-            return
-        }
-        foreach ($c in $conns) {
-            if ([int]$c.LocalPort -eq $hostPortNow -and $sessionIds -notcontains [int]$c.OwningProcess) {
-                "a Mac at $($c.RemoteAddress) is controlling this PC"
+        if ($null -ne $queried -and $queried.Host -eq 'cloud') {
+            'a Glide Cloud session is controlling this PC'
+        } else {
+            $direct = @($conns | Where-Object { [int]$_.LocalPort -eq $hostPortNow -and $sessionIds -notcontains [int]$_.OwningProcess } | ForEach-Object {
+                "a Mac at $($_.RemoteAddress) is controlling this PC"
+            })
+            if ($direct.Count -gt 0) {
+                $direct
+            } elseif ($null -ne $queried -and $queried.Host -eq 'direct') {
+                'another computer is controlling this PC'
             }
         }
         foreach ($sessionId in $sessionIds) {
@@ -629,6 +620,9 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             # A window still trying to reach a computer (say, a Mac that's asleep) only stops a run
             # someone can answer; unattended updates go ahead.
             elseif ($Interactive) { 'a Glide window is connecting to a computer' }
+        }
+        if ($sessionIds.Count -eq 0 -and $null -ne $queried -and $queried.Viewers -gt 0 -and $Interactive) {
+            'a Glide window is connecting to a computer'
         }
     }
 
