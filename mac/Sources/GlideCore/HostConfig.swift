@@ -25,6 +25,16 @@ public struct AudioSettings: Codable, Equatable, Sendable {
     public var isEnabled: Bool { enabled ?? true }
 }
 
+/// host.json `"udp": {"enabled": true}` (PROTOCOL.md §9.9). `GLIDE_UDP=0` also turns it off.
+public struct UdpSettings: Codable, Equatable, Sendable {
+    /// Offer the UDP video path to direct viewers that support it. Default true.
+    public var enabled: Bool?
+
+    public init(enabled: Bool? = nil) { self.enabled = enabled }
+
+    public var isEnabled: Bool { enabled ?? true }
+}
+
 /// host.json `"files": {"enabled": true, "receive": true, "downloadDir": "~/Downloads/Glide",
 /// "maxTotalBytes": 8589934592, "maxFiles": 10000}` (PROTOCOL.md §6).
 public struct FileSettings: Codable, Equatable, Sendable {
@@ -50,7 +60,7 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
     /// Every key (the synthesized Codable uses this enum); ConfigFile keeps any other key as is.
     enum CodingKeys: String, CodingKey, CaseIterable {
         case salt, password, connect, connectAtLaunch, listen, display, clipboard, audio, pairedViewers, files
-        case virtualDisplay, tailscale, setupVersion, allowControl, securityKeys, usb
+        case virtualDisplay, tailscale, setupVersion, allowControl, securityKeys, usb, udp
     }
     public static var knownKeys: Set<String> { keys(CodingKeys.self) }
 
@@ -89,17 +99,19 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
     public var securityKeys: SecurityKeySettings?
     /// USB redirection (USBRedirect.swift, PROTOCOL.md §8). Off by default.
     public var usb: USBSettings?
+    /// The UDP video path (UdpVideo.swift, PROTOCOL.md §9). On by default.
+    public var udp: UdpSettings?
 
     public init(salt: String? = nil, password: String? = nil, connect: String? = nil, connectAtLaunch: Bool? = nil,
                 listen: Bool? = nil, display: DisplaySettings? = nil, clipboard: ClipboardSettings? = nil,
                 audio: AudioSettings? = nil, pairedViewers: [PairedViewer]? = nil, files: FileSettings? = nil,
                 virtualDisplay: VirtualDisplayConfig? = nil, tailscale: TailscaleSettings? = nil, setupVersion: String? = nil,
-                allowControl: Bool? = nil, securityKeys: SecurityKeySettings? = nil, usb: USBSettings? = nil) {
+                allowControl: Bool? = nil, securityKeys: SecurityKeySettings? = nil, usb: USBSettings? = nil, udp: UdpSettings? = nil) {
         self.salt = salt; self.password = password; self.connect = connect; self.connectAtLaunch = connectAtLaunch
         self.listen = listen; self.display = display; self.clipboard = clipboard; self.audio = audio
         self.pairedViewers = pairedViewers; self.files = files; self.virtualDisplay = virtualDisplay
         self.tailscale = tailscale; self.setupVersion = setupVersion; self.allowControl = allowControl
-        self.securityKeys = securityKeys; self.usb = usb
+        self.securityKeys = securityKeys; self.usb = usb; self.udp = udp
     }
 
     /// Prefer Tailscale addresses when showing this Mac's addresses and dialing out (default true).
@@ -114,6 +126,10 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
     /// Present a viewer's USB devices (default false; PROTOCOL.md §8). Even when on, the host
     /// sends UsbCaps only with a working virtual controller (`USBPolicy.offer`).
     public var offersUSB: Bool { usb?.isEnabled ?? false }
+
+    /// Offer the UDP video path (PROTOCOL.md §9.9): host.json `udp.enabled` (default true) and
+    /// not `GLIDE_UDP=0`.
+    public func offersUdpVideo(env: [String: String]) -> Bool { (udp?.isEnabled ?? true) && env["GLIDE_UDP"] != "0" }
 
     /// Dial the saved PC when Glide Host starts (default true, today's behavior).
     public var dialsAtLaunch: Bool { connectAtLaunch ?? true }

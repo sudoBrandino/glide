@@ -613,6 +613,10 @@ do {
     let vpath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json"
     try usbTests(vectorsDir: URL(fileURLWithPath: vpath).deletingLastPathComponent())
 } catch { failures += 1; print("  FAIL usb threw \(error)") }
+do {
+    let vpath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json"
+    try udpTests(vectorsDir: URL(fileURLWithPath: vpath).deletingLastPathComponent())
+} catch { failures += 1; print("  FAIL udp video threw \(error)") }
 inputValidationTests()
 fileHardeningTests()
 instanceRoleTests()

@@ -187,7 +187,8 @@ public enum ManagedPermissions {
             return securityKeyAllowed(k, p, fromViewer: true)
         case let .usb(u):
             return usbAllowed(u)
-        case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay:
+        // §9 path messages carry no user data (a relayed session is never offered the path anyway).
+        case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
         }
     }
@@ -250,7 +251,8 @@ public enum ManagedPermissions {
         case let .audioEnable(on): return p.audio || !on
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: true)
         case let .usb(u): return usbAllowed(u)
-        case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay:
+        // §9 path messages carry no user data (a relayed session is never offered the path anyway).
+        case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
         }
     }
@@ -265,7 +267,7 @@ public enum ManagedPermissions {
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: false)
         case let .usb(u): return usbAllowed(u)
         case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
-             .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps:
+             .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .udp:
             return true
         }
     }
