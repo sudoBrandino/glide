@@ -16,6 +16,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.8.8] - 2026-12-18
+
+Protocol version 2 is unchanged.
+
 ### Fixed
 
 - Windows installer (`install.ps1`): detect live direct and Glide Cloud relayed sessions via a new
@@ -1136,7 +1140,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.8.7...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.8.8...HEAD
+[0.8.8]: https://github.com/sudoBrandino/glide/compare/v0.8.7...v0.8.8
 [0.8.7]: https://github.com/sudoBrandino/glide/compare/v0.8.6...v0.8.7
 [0.8.6]: https://github.com/sudoBrandino/glide/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/sudoBrandino/glide/compare/v0.8.4...v0.8.5
