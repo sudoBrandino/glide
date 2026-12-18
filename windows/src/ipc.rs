@@ -79,6 +79,55 @@ pub enum Role {
     Launch,
 }
 
+/// What host session the agent is running right now (`AgentStatus::host_session`,
+/// `Msg::Sessions`, #104).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostSession {
+    #[default]
+    None,
+    Direct,
+    Cloud,
+}
+
+impl HostSession {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HostSession::None => "none",
+            HostSession::Direct => "direct",
+            HostSession::Cloud => "cloud",
+        }
+    }
+}
+
+/// One-line machine-readable summary printed by `Glide.exe --sessions` for `install.ps1` (#104).
+pub fn sessions_reply(host: HostSession, viewers: u32) -> String {
+    format!("sessions host={} viewers={viewers}", host.as_str())
+}
+
+/// Parses a `Glide.exe --sessions` line back into `(host, viewers)`.
+pub fn parse_sessions_reply(line: &str) -> Option<(HostSession, u32)> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "sessions" {
+        return None;
+    }
+    let mut host = None;
+    let mut viewers = None;
+    for tok in parts {
+        if let Some(v) = tok.strip_prefix("host=") {
+            host = match v {
+                "none" => Some(HostSession::None),
+                "direct" => Some(HostSession::Direct),
+                "cloud" => Some(HostSession::Cloud),
+                _ => return None,
+            };
+        } else if let Some(v) = tok.strip_prefix("viewers=") {
+            viewers = Some(v.parse::<u32>().ok()?);
+        }
+    }
+    Some((host?, viewers?))
+}
+
 /// What the agent reports for Settings → This computer and the tray menu.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -102,6 +151,9 @@ pub struct AgentStatus {
     pub cloud_status: Option<String>,
     /// The managed session running now ("Ada (ada@example.com) is connected").
     pub cloud_session: Option<String>,
+    /// Live host session kind (direct, Glide Cloud relayed/reserved, or none).
+    #[serde(default)]
+    pub host_session: HostSession,
     /// This PC's name as the other computer sees it.
     pub name: String,
     /// This PC's key fingerprint.
@@ -185,6 +237,15 @@ pub enum Msg {
     },
     /// App → session: bring the window forward.
     Focus {},
+    /// Launch (`Glide.exe --sessions`) → app: ask whether any host or viewer session is live (#104).
+    QuerySessions {},
+    /// App → launch: answer to `QuerySessions`.
+    Sessions {
+        host: HostSession,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloud_session: Option<String>,
+        viewers: u32,
+    },
 }
 
 fn text_ok(s: &str, max: usize) -> Result<(), String> {
@@ -271,6 +332,12 @@ impl Msg {
                 }
                 text_ok(text, MAX_TEXT)?;
                 text_ok(detail, MAX_TEXT)
+            }
+            Msg::Sessions { cloud_session, .. } => {
+                if let Some(t) = cloud_session {
+                    line_ok(t, MAX_NAME * 2)?;
+                }
+                Ok(())
             }
             Msg::PromptDone { seq } | Msg::PairAnswer { seq, .. } | Msg::CloudAnswer { seq, .. } if *seq == 0 => Err("seq 0".into()),
             _ => Ok(()),
@@ -437,6 +504,7 @@ mod tests {
                     pairing_left: Some(119),
                     cloud_status: None,
                     cloud_session: None,
+                    host_session: HostSession::Direct,
                     name: "Gaming PC".into(),
                     key: "ab12-cd34".into(),
                 },
@@ -452,12 +520,21 @@ mod tests {
             Msg::Quit {},
             Msg::OpenApp { this_computer: false },
             Msg::Focus {},
+            Msg::QuerySessions {},
+            Msg::Sessions { host: HostSession::Cloud, cloud_session: Some("Ada".into()), viewers: 2 },
+            Msg::Sessions { host: HostSession::None, cloud_session: None, viewers: 0 },
         ];
         for m in all {
             let line = m.encode();
             assert!(line.ends_with('\n') && !line[..line.len() - 1].contains('\n'), "{line}");
             assert_eq!(parse(line.trim_end()).unwrap(), m, "{line}");
         }
+        for (h, v) in [(HostSession::None, 0), (HostSession::Direct, 1), (HostSession::Cloud, 3)] {
+            let s = sessions_reply(h, v);
+            assert_eq!(parse_sessions_reply(&s), Some((h, v)), "{s}");
+        }
+        assert_eq!(parse_sessions_reply("sessions host=bogus viewers=0"), None);
+        assert_eq!(parse_sessions_reply("error unknown command"), None);
         assert_eq!(Msg::Quit {}.encode(), "{\"type\":\"quit\"}\n");
         assert_eq!(parse(r#"{"type":"pair_answer","seq":7,"ok":false}"#).unwrap(), Msg::PairAnswer { seq: 7, ok: false });
         assert_eq!(parse(r#"{"type":"activate"}"#).unwrap(), Msg::Activate { background: false, this_computer: false, pair: false });

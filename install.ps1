@@ -42,9 +42,10 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                    don't open Glide's window (Glide still starts in the background once, to take
                    over a 0.7 setup, unless -NoLaunch). Refuses to update while a session is live
                    (a Mac controlling this PC, or this PC controlling a Mac) unless -Force
-  -Force           with -Yes: update even while a session is live (it disconnects)
+  -Force           with -Yes or -Uninstall: act even while a session is live (it disconnects)
   -NoLaunch        don't start Glide at the end
-  -Uninstall       remove Glide, its shortcut and its sign-in entry (-Purge also removes the
+  -Uninstall       remove Glide, its shortcut and its sign-in entry; refuses while a session is
+                   live unless -Force is given or confirmed interactively (-Purge also removes the
                    settings, this PC's keys and the pairings in %APPDATA%\Glide)
 #>
 
@@ -549,11 +550,43 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         })
     }
 
-    # The sessions $Procs run, one line each: a Mac controlling this PC (a TCP connection of
-    # Glide's on the port it listens on for that, "port" in host.json, else 7421) and this PC
-    # controlling a Mac (a `Glide.exe --session` process: a window connected or connecting to a
-    # computer). Nothing when Windows can't say (no Get-NetTCPConnection or CIM).
-    function Get-LiveSessions([object[]]$Procs) {
+    # Asks the running Glide app for live sessions via `Glide.exe --sessions` (over its per-user
+    # named pipe, catching Glide Cloud relayed sessions too). Returns @{ Host; Viewers } when
+    # Glide 0.8.8+ answered, else $null (caller falls back to the TCP/process heuristic).
+    function Query-LiveSessions([string]$Folder) {
+        $exe = Join-Path $Folder 'Glide.exe'
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
+        try {
+            $psi = New-Object Diagnostics.ProcessStartInfo
+            $psi.FileName = $exe
+            $psi.Arguments = '--sessions'
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.EnvironmentVariables['GLIDE_NO_PARENT_CONSOLE'] = '1'
+            $p = [Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(6000)) {
+                try { $p.Kill() } catch { }
+                return $null
+            }
+            $out = $outTask.GetAwaiter().GetResult()
+            $null = $errTask.GetAwaiter().GetResult()
+            if ($p.ExitCode -ne 0) { return $null }
+            $line = ($out -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+            if ($line -and $line.Trim() -match '^sessions host=(none|direct|cloud) viewers=(\d+)$') {
+                return @{ Host = $Matches[1]; Viewers = [int]$Matches[2] }
+            }
+        } catch { }
+        return $null
+    }
+
+    # The sessions $Procs run, one line each: asks the running Glide app first (`--sessions`, which
+    # sees direct and Glide Cloud relayed host sessions), falling back to TCP port + `--session`
+    # process inspection for older releases (or when only a standalone process runs).
+    function Get-LiveSessions([object[]]$Procs, [string]$Folder) {
         $ids = @($Procs | ForEach-Object { [int]$_.Id })
         if ($ids.Count -eq 0) { return }
         $hostPortNow = Get-HostPort
@@ -568,9 +601,17 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 $ids -contains [int]$_.ProcessId -and ([string]$_.Name -eq 'Glide Viewer.exe' -or [string]$_.CommandLine -match '(^|\s)--session(\s|$)')
             } | ForEach-Object { [int]$_.ProcessId })
         } catch { }
-        foreach ($c in $conns) {
-            if ([int]$c.LocalPort -eq $hostPortNow -and $sessionIds -notcontains [int]$c.OwningProcess) {
-                "a Mac at $($c.RemoteAddress) is controlling this PC"
+        $queried = Query-LiveSessions $Folder
+        if ($null -ne $queried -and $queried.Host -eq 'cloud') {
+            'a Glide Cloud session is controlling this PC'
+        } else {
+            $direct = @($conns | Where-Object { [int]$_.LocalPort -eq $hostPortNow -and $sessionIds -notcontains [int]$_.OwningProcess } | ForEach-Object {
+                "a Mac at $($_.RemoteAddress) is controlling this PC"
+            })
+            if ($direct.Count -gt 0) {
+                $direct
+            } elseif ($null -ne $queried -and $queried.Host -eq 'direct') {
+                'another computer is controlling this PC'
             }
         }
         foreach ($sessionId in $sessionIds) {
@@ -580,28 +621,33 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             # someone can answer; unattended updates go ahead.
             elseif ($Interactive) { 'a Glide window is connecting to a computer' }
         }
+        if ($sessionIds.Count -eq 0 -and $null -ne $queried -and $queried.Viewers -gt 0 -and $Interactive) {
+            'a Glide window is connecting to a computer'
+        }
     }
 
-    # -CheckSessions (an update): a live session is reported first, and needs a yes (or -Yes -Force).
-    function Stop-Viewer([string]$Folder, [switch]$CheckSessions) {
+    # -CheckSessions (update or uninstall): a live session is reported first, and needs a yes (or -Yes -Force).
+    function Stop-Viewer([string]$Folder, [switch]$CheckSessions, [string]$Action = 'update') {
+        $verb = if ($Action -eq 'uninstall') { 'Uninstalling' } else { 'Upgrading' }
+        $gerund = if ($Action -eq 'uninstall') { 'uninstalling' } else { 'updating' }
         # Glide.exe (the app, its windows, the host agent) and the 0.7 programs.
         $procs = @(Get-GlideProcesses $Folder)
         # Started again after the update, so a Mac can still reach this PC.
         $script:GlideWasRunning = $procs.Count -gt 0
         if ($procs.Count -eq 0) { return $true }
         $live = @()
-        if ($CheckSessions) { $live = @(Get-LiveSessions $procs | Select-Object -Unique) }
+        if ($CheckSessions) { $live = @(Get-LiveSessions $procs $Folder | Select-Object -Unique) }
         if ($live.Count -gt 0) {
             Warn 'Glide is in use:'
             foreach ($line in $live) { Info "  $line" }
             if ($Interactive) {
-                if (-not (Confirm 'Upgrading now disconnects this session. Continue?' $false)) {
-                    throw 'not updating while a session is live. Run this again when it is over.'
+                if (-not (Confirm "$verb now disconnects this session. Continue?" $false)) {
+                    throw "not $gerund while a session is live. Run this again when it is over."
                 }
             } elseif ($Force) {
-                Warn '-Force: updating anyway; the session above ends now.'
+                Warn "-Force: $gerund anyway; the session above ends now."
             } else {
-                throw 'not updating unattended while a session is live. Run this again when it is over, or add -Force to end it.'
+                throw "not $gerund unattended while a session is live. Run this again when it is over, or add -Force to end it."
             }
         } else {
             Info 'Glide is running from this folder. It has to close to be replaced (its windows close too).'
@@ -1066,7 +1112,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             Show-MsiInstall $msiDir
             return
         }
-        if (-not (Stop-Viewer $target)) { throw 'Glide is still running' }
+        if (-not (Stop-Viewer $target -CheckSessions -Action 'uninstall')) { throw 'Glide is still running' }
         $exe = Join-Path $target $ExeName
         $legacyExes = @($LegacyExeNames | ForEach-Object { Join-Path $target $_ })
         $programs = @($exe) + $legacyExes
