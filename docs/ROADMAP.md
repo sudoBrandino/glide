@@ -93,7 +93,8 @@ Next:
   ([DISPLAY_MANAGEMENT.md](DISPLAY_MANAGEMENT.md), [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md)). The
   self-test passes on real hardware (macOS 27.3). It still needs a live session (lid close and
   open, restore and reconnect) before it can be marked done.
-- [ ] **UDP video transport with NACK/FEC**, because TCP head-of-line blocking hurts on loss
+- [ ] **UDP video transport with NACK/FEC**, because TCP head-of-line blocking hurts on loss. In
+  progress for 0.9 (NACK, pacing, rate control; FEC later): [design](design/UDP_VIDEO.md), PROTOCOL.md §9
 - [x] Multi-monitor support and a display picker (PROTOCOL.md §3.5; one display at a time, no spanning)
 - [ ] Glass-to-glass latency measurement on the real LAN
 - [ ] Clipboard: delayed-render virtual files on Windows paste (Explorer Ctrl+V of Mac files); big

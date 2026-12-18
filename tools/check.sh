@@ -119,6 +119,9 @@ vector_check() {
   cmp "$t/s.json" docs/sk-vectors.json
   python3 tools/mock_host.py --usb-vectors "$t/u.json" >/dev/null
   cmp "$t/u.json" docs/usb-vectors.json
+  python3 tools/glide_udp.py --vectors "$t/p.json"
+  cmp "$t/p.json" docs/udp-vectors.json
+  python3 tools/glide_udp.py --selftest >/dev/null
   python3 tools/mock_host.py --selftest >/dev/null
   echo "vectors reproduce the committed files"
 }
