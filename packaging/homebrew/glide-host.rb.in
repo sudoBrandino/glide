@@ -40,15 +40,16 @@ cask "glide-host" do
   end
 
   # Do not stop Glide during `brew upgrade` or `brew uninstall` while a remote session (direct or
-  # Glide Cloud relayed) is live, unless GLIDE_FORCE_UPGRADE=1 is set.
+  # Glide Cloud relayed) is live, unless HOMEBREW_GLIDE_FORCE_UPGRADE=1 is set (`brew` strips env
+  # vars that don't start with HOMEBREW_).
   uninstall_preflight do
-    next if ENV["GLIDE_FORCE_UPGRADE"] == "1"
+    next if ENV["HOMEBREW_GLIDE_FORCE_UPGRADE"] == "1"
 
     require "etc"
     require "socket"
 
     home = Etc.getpwuid(Process.uid)&.dir || Dir.home
-    sock = ENV.fetch("GLIDE_HOST_CONTROL_SOCKET", File.join(home, "Library/Application Support/Glide/control.sock"))
+    sock = File.join(home, "Library/Application Support/Glide/control.sock")
     next unless File.socket?(sock)
 
     query = lambda do |cmd|
@@ -62,16 +63,17 @@ cask "glide-host" do
     end
 
     reply = query.call("sessions")
-    busy = if reply&.start_with?("sessions ")
-      reply.include?("host=cloud") || reply.include?("host=direct") || reply.include?("viewer=open")
+    tokens = reply&.start_with?("sessions ") ? reply.split : []
+    busy = if tokens.first == "sessions"
+      tokens.include?("host=cloud") || tokens.include?("host=direct") || tokens.include?("viewer=open")
     else
       query.call("viewer-sessions") == "viewer-sessions open"
     end
     next unless busy
 
     raise <<~EOS
-      Glide has a live remote session (#{reply&.start_with?("sessions ") ? reply.delete_prefix("sessions ") : "viewer open"}).
-      End the session first, or re-run with GLIDE_FORCE_UPGRADE=1 to disconnect it and continue.
+      Glide has a live remote session (#{tokens.first == "sessions" ? tokens.drop(1).join(" ") : "viewer open"}).
+      End the session first, or re-run with HOMEBREW_GLIDE_FORCE_UPGRADE=1 to disconnect it and continue.
     EOS
   end
 

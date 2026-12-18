@@ -27,10 +27,12 @@ OLD_APPS="/Applications/Glide Host.app|$LABEL
 log() { echo "glide postinstall: $*"; }
 
 # Runs a command, killing it after $1 seconds (Installer must never hang on us).
+# Explicit `<&0` keeps piped stdin intact in macOS /bin/bash 3.2 (which otherwise redirects a
+# backgrounded command's stdin to /dev/null).
 with_timeout() {
   local secs="$1" pid="" watcher="" rc=0
   shift
-  "$@" &
+  "$@" <&0 &
   pid=$!
   # The watcher must not hold the caller's stdout: $(with_timeout …) would wait for its sleep.
   ( sleep "$secs"; kill "$pid" 2>/dev/null ) >/dev/null 2>&1 &
@@ -66,6 +68,8 @@ bootout_wait() { # bootout_wait UID LABEL: bootout is asynchronous
   log "launchd has not unloaded $2 for uid $1 yet"
 }
 
+has_token() { [[ " $1 " == *" $2 "* ]]; }
+
 # True when USER has a live host or viewer session (queries control.sock as USER so getpeereid
 # passes, falling back to viewer-sessions + TCP port 7420 for Glide < 0.8.8).
 user_has_live_session() {
@@ -73,14 +77,14 @@ user_has_live_session() {
   sock="$home/Library/Application Support/Glide/control.sock"
   if [[ -S "$sock" ]]; then
     reply="$(printf 'sessions\n' | with_timeout 3 sudo -n -u "$user" /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
-    case " $reply " in
-      *" sessions "*' host='*' viewer='*)
-        case " $reply " in
-          *" host=cloud "*|*" host=direct "*|*" viewer=open "*) return 0 ;;
-        esac
-        return 1
-        ;;
-    esac
+    if [[ "$reply" == "sessions "* ]] &&
+       { has_token "$reply" host=none || has_token "$reply" host=direct || has_token "$reply" host=cloud; } &&
+       { has_token "$reply" viewer=none || has_token "$reply" viewer=open; }; then
+      if has_token "$reply" host=cloud || has_token "$reply" host=direct || has_token "$reply" viewer=open; then
+        return 0
+      fi
+      return 1
+    fi
     reply="$(printf 'viewer-sessions\n' | with_timeout 3 sudo -n -u "$user" /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
     [[ "$reply" == "viewer-sessions open" ]] && return 0
   fi

@@ -195,13 +195,17 @@ is_glide_app() {
 # Glide 0.8.8+ answers `sessions` on control.sock with its authoritative host and viewer session
 # state (including Glide Cloud relayed sessions, which don't use port 7420). Older copies answer
 # "error unknown command" (non-zero return -> caller falls back to TCP + viewer-sessions).
+has_token() { [[ " $1 " == *" $2 "* ]]; }
 query_sessions() {
   local sock="${GLIDE_HOST_CONTROL_SOCKET:-$(config_dir)/control.sock}" reply=""
   [[ -S "$sock" ]] || return 1
   reply="$(printf 'sessions\n' | /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
-  case " $reply " in
-    *" sessions "*' host='*' viewer='*) printf '%s\n' "$reply"; return 0 ;;
-  esac
+  [[ "$reply" == "sessions "* ]] || return 1
+  if { has_token "$reply" host=none || has_token "$reply" host=direct || has_token "$reply" host=cloud; } &&
+     { has_token "$reply" viewer=none || has_token "$reply" viewer=open; }; then
+    printf '%s\n' "$reply"
+    return 0
+  fi
   return 1
 }
 
@@ -531,24 +535,19 @@ tcp_host_sessions() {
 live_sessions() {
   local reply="" tcp=""
   if reply="$(query_sessions)"; then
-    case " $reply " in
-      *" host=cloud "*)
-        printf 'a Glide Cloud session is controlling this Mac\n'
-        ;;
-      *" host=direct "*)
-        tcp="$(tcp_host_sessions)"
-        if [[ -n "$tcp" ]]; then
-          printf '%s\n' "$tcp"
-        else
-          printf 'another computer is controlling this Mac\n'
-        fi
-        ;;
-    esac
-    case " $reply " in
-      *" viewer=open "*)
-        printf 'this Mac is controlling another computer\n'
-        ;;
-    esac
+    if has_token "$reply" host=cloud; then
+      printf 'a Glide Cloud session is controlling this Mac\n'
+    elif has_token "$reply" host=direct; then
+      tcp="$(tcp_host_sessions)"
+      if [[ -n "$tcp" ]]; then
+        printf '%s\n' "$tcp"
+      else
+        printf 'another computer is controlling this Mac\n'
+      fi
+    fi
+    if has_token "$reply" viewer=open; then
+      printf 'this Mac is controlling another computer\n'
+    fi
     return 0
   fi
   tcp_host_sessions

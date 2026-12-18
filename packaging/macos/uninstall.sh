@@ -70,7 +70,7 @@ uninstall_cask() {
     [[ -d "$prefix/Caskroom/glide-host" ]] || continue
     owner="$(stat -f %Su "$prefix/Caskroom" 2>/dev/null)"
     [[ -n "$owner" && "$owner" != root ]] || continue
-    if [[ -x "$prefix/bin/brew" ]] && sudo -n -u "$owner" env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 GLIDE_FORCE_UPGRADE=1 \
+    if [[ -x "$prefix/bin/brew" ]] && sudo -n -u "$owner" env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_GLIDE_FORCE_UPGRADE=1 \
         "$prefix/bin/brew" uninstall --cask --force glide-host </dev/null >/dev/null 2>&1; then
       say "removed the Homebrew cask glide-host ($prefix, $owner)"
       continue
@@ -83,6 +83,8 @@ uninstall_cask() {
   done
 }
 
+has_token() { [[ " $1 " == *" $2 "* ]]; }
+
 # Prints one line per live session for USER (queries control.sock as USER so getpeereid passes,
 # falling back to viewer-sessions + TCP port 7420 for Glide < 0.8.8).
 user_live_sessions() {
@@ -90,18 +92,19 @@ user_live_sessions() {
   sock="$home/Library/Application Support/Glide/control.sock"
   if [[ -S "$sock" ]]; then
     reply="$(printf 'sessions\n' | sudo -n -u "$user" /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
-    case " $reply " in
-      *" sessions "*' host='*' viewer='*)
-        case " $reply " in
-          *" host=cloud "*) printf '%s: a Glide Cloud session is controlling this Mac\n' "$user" ;;
-          *" host=direct "*) printf '%s: another computer is controlling this Mac\n' "$user" ;;
-        esac
-        case " $reply " in
-          *" viewer=open "*) printf '%s: this Mac is controlling another computer\n' "$user" ;;
-        esac
-        return 0
-        ;;
-    esac
+    if [[ "$reply" == "sessions "* ]] &&
+       { has_token "$reply" host=none || has_token "$reply" host=direct || has_token "$reply" host=cloud; } &&
+       { has_token "$reply" viewer=none || has_token "$reply" viewer=open; }; then
+      if has_token "$reply" host=cloud; then
+        printf '%s: a Glide Cloud session is controlling this Mac\n' "$user"
+      elif has_token "$reply" host=direct; then
+        printf '%s: another computer is controlling this Mac\n' "$user"
+      fi
+      if has_token "$reply" viewer=open; then
+        printf '%s: this Mac is controlling another computer\n' "$user"
+      fi
+      return 0
+    fi
     reply="$(printf 'viewer-sessions\n' | sudo -n -u "$user" /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
     if [[ "$reply" == "viewer-sessions open" ]]; then
       printf '%s: this Mac is controlling another computer\n' "$user"
