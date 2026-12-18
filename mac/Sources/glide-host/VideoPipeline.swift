@@ -19,7 +19,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         var fps: Int
         var bitrateKbps: Int  // 0 = auto
         var maxWidth: Int
-        /// Fast mode: the width `CaptureSizeGovernor` capped the capture at because the encoder
+        /// Fast and hybrid modes: the width `CaptureSizeGovernor` capped the capture at because the encoder
         /// couldn't keep up at the native size (nil = native). Kept across restarts.
         var adaptiveCap: Int? = nil
 
@@ -285,8 +285,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // ViewSize used to make this 0x0, ViewSizeLimits).
         updateOptions { o in
             if o.mode == .hybrid && o.codec != .hevc { o.mode = .fast }
-            // The adaptive cap is for fast mode; sharp and hybrid keep the native size for text.
-            if o.mode != .fast || !Self.adaptiveWidthEnabled { o.adaptiveCap = nil }
+            // The adaptive cap is for fast and hybrid modes. Sharp mode (4:4:4 every frame) is the
+            // user's explicit choice of detail over frame rate: it keeps the native size.
+            if o.mode == .sharp || !Self.adaptiveWidthEnabled { o.adaptiveCap = nil }
         }
         let opts = options  // one consistent snapshot for this start
         let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: mode?.pixelHeight ?? display.height, maxWidth: opts.effectiveMaxWidth)
@@ -375,7 +376,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.ptsFps = fps
             self.running = true
             self.captureWidth = pw
-            if opts.mode == .fast && Self.adaptiveWidthEnabled {
+            if opts.mode != .sharp && Self.adaptiveWidthEnabled {
                 if self.governor?.fps != fps { self.governor = CaptureSizeGovernor(fps: fps, cap: opts.adaptiveCap) }
                 self.governor?.restarted(nowUs: hostTimeMicros())
                 self.startGovernorTimer()
@@ -402,7 +403,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // A stop() from here on waits for this start to return, then stops what it started.
         if wallclockPts { log("capture: encoder PTS = wall clock (GLIDE_PTS=wallclock)") }
         if queueDepth != 5 || nativeInterval { log("capture: SCK queueDepth \(queueDepth), minimumFrameInterval \(nativeInterval ? "native (none)" : "1/\(fps)")") }
-        if let cap = opts.adaptiveCap, cap < opts.maxWidth, cap < nativeW { log("capture: fast mode capped at \(cap) px wide (the encoder couldn't keep up at \(min(nativeW, opts.maxWidth)) px)") }
+        if let cap = opts.adaptiveCap, cap < opts.maxWidth, cap < nativeW { log("capture: capped at \(cap) px wide (the encoder couldn't keep up at \(min(nativeW, opts.maxWidth)) px)") }
         log("capture: display \(display.displayID) \(display.width)x\(display.height)pt (\(nativeW)px wide) -> \(pw)x\(ph)px, mode \(opts.mode), \(opts.codec) base \(baseChroma == .yuv444 ? "4:4:4" : "4:2:0")\(hybrid ? " + 4:4:4 sharp layer (on-demand)" : ""), \(fps)fps, \(bps / 1_000_000) Mbps")
     }
 
@@ -474,12 +475,12 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
-    // MARK: Adaptive capture size (fast mode)
+    // MARK: Adaptive capture size (fast and hybrid modes)
 
-    /// `GLIDE_ADAPTIVE_WIDTH=0` turns the fast-mode adaptive cap off.
+    /// `GLIDE_ADAPTIVE_WIDTH=0` turns the adaptive cap (fast and hybrid modes) off.
     static let adaptiveWidthEnabled = ProcessInfo.processInfo.environment["GLIDE_ADAPTIVE_WIDTH"] != "0"
     /// Queue-confined. Kept across restarts of the same mode and rate, so a cap that keeps
-    /// coming back stays (see `CaptureSizeGovernor.lifting`).
+    /// coming back needs longer stillness before the next lift (`CaptureSizeGovernor.relapses`).
     private var governor: CaptureSizeGovernor?
     private var governorTimer: DispatchSourceTimer?
     /// Encoded width of the current start (queue-confined).
@@ -494,7 +495,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             let lifted = g.idleCheck(nowUs: hostTimeMicros())
             self.governor = g
             if lifted {
-                log("capture: the screen has been still; lifting the fast-mode cap (re-capturing at the native width)")
+                log("capture: the screen has been still for \(g.idleUs / 1_000_000) s; lifting the capture-size cap (re-capturing at the native width)")
                 self.onAdaptiveCap?(0)
             }
         }

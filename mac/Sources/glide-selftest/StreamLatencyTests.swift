@@ -123,7 +123,7 @@ private func recaptureTests() {
 }
 
 private func governorTests() {
-    print("fast-mode capture size governor:")
+    print("capture size governor (fast and hybrid modes):")
     // 4K at 120 fps, two in flight: ~25% of frames skipped (the bench), sustained.
     var g = CaptureSizeGovernor(fps: 120)
     g.restarted(nowUs: 0)
@@ -167,8 +167,20 @@ private func governorTests() {
     now = liftedAt
     g.restarted(nowUs: now)
     cap = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
-    check(cap == 2560 && !g.lifting, "governor: struggling again within a minute of a lift -> cap 2560 and stop lifting")
-    check(!g.idleCheck(nowUs: now + 30_000_000) && g.cap == 2560, "governor: no more lifts this session")
+    check(cap == 2560 && g.relapses == 1 && g.idleUs == 20_000_000, "governor: struggling again within a minute of a lift -> cap 2560, next lift needs 20 s still")
+    check(!g.idleCheck(nowUs: now + 10_000_000) && g.cap == 2560, "governor: after a relapse, 10 s still is not enough")
+    check(g.idleCheck(nowUs: now + 20_000_000) && g.cap == nil, "governor: after a relapse, 20 s still lifts the cap (never capped for good)")
+    now += 20_000_000
+    g.restarted(nowUs: now)
+    cap = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
+    check(cap == 2560 && g.relapses == 2 && g.idleUs == 60_000_000, "governor: a second relapse -> next lift needs 60 s still")
+    now += 70_000_000
+    check(g.idleCheck(nowUs: now) && g.cap == nil, "governor: 60 s still lifts it again")
+    // A step-down long after a lift isn't a relapse.
+    now += 120_000_000
+    g.restarted(nowUs: now)
+    cap = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
+    check(cap == 2560 && g.relapses == 2 && g.idleUs == 60_000_000, "governor: struggling two minutes after a lift is not a relapse; the last step repeats")
     // Never below 1920.
     var low = CaptureSizeGovernor(fps: 120)
     low.restarted(nowUs: now)
