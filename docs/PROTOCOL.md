@@ -386,7 +386,7 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x82` | LatencyReport | viewer latency breakdown — see §3.4 |
 | `0x91`, `0x93`–`0x95` | Security keys | `SkEnable`, channel data/acks/closes, see §7 (only after the host sent `SkCaps`) |
 | `0xA1`–`0xA4` | USB redirection | `UsbAttach`, device data/acks/detaches, see §8 (only after the host sent `UsbCaps`; specified, not implemented) |
-| `0xB1` | UdpAnswer | UDP video path answer, see §9.1 (only after the host sent `UdpOffer`) |
+| `0xB1`, `0xB3` | UDP video | `UdpAnswer`, `UdpClose`, see §9 (only after the host sent `UdpOffer`) |
 
 `codec_caps` bits (despite the name, a general capability mask): bits 0–7 are video codecs —
 `0` HEVC 4:2:0, `1` HEVC 4:4:4, `2` H.264 4:2:0; bits 8+ are non-video features — `8` clipboard
@@ -1741,11 +1741,11 @@ so the codec is checked against bytes Glide didn't write.
 Message types `0xB0–0xBF` are reserved for the UDP video path. TCP has one weakness for video:
 **head-of-line blocking**. One lost segment holds back every byte behind it until it is
 retransmitted, so a single drop stalls the whole stream, input echoes and cursor included. This
-section moves the **video stream** to an encrypted UDP path with its own fragmentation, selective
-retransmission (NACK), pacing and rate control. Everything else (input, cursor, audio, clipboard,
-files, security keys, USB, timing) stays on the TCP session, which remains the control channel and
-the fallback. It is additive and negotiated like §7: the wire version stays 2, and a peer that
-didn't negotiate it never sees a `0xB0–0xBF` message.
+section moves the **video frames** to an encrypted UDP path with its own fragmentation, selective
+retransmission (NACK), pacing and rate control. Everything else (video configs, input, cursor,
+audio, clipboard, files, security keys, USB, timing) stays on the TCP session, which remains the
+control channel and the fallback. It is additive and negotiated like §7: the wire version stays 2,
+and a peer that didn't negotiate it never sees a `0xB0–0xBF` message.
 
 **Status:** specified. The Mac host (sender) and the Windows viewer (receiver) implement it in
 Glide 0.9. The Windows host and the Mac viewer don't set or answer the capability yet, so their
@@ -1754,44 +1754,52 @@ sessions stay on TCP. The reference codec is `tools/glide_udp.py`, with vectors 
 
 ### 9.1 Negotiation and path setup (TCP)
 
+A **path** is one `UdpOffer` with its `conn_id` and keys. A session has at most one path at a
+time; a retry (§9.7) is a new path with a new offer.
+
 1. The viewer sets `ClientHello.codec_caps` bit **19** (`UDP_VIDEO`) if it implements this
    section and its switch is on (§9.9).
-2. The host offers the path with `UdpOffer` only if the viewer set bit 19, its own switch is on,
-   it has a bound UDP socket, and the session is **direct**: not relayed by Glide Cloud
-   (ENTERPRISE.md) and not reached over a loopback peer address. It sends the offer after
-   `ServerHello` and the other caps messages. A host may offer once per session.
-3. The viewer answers with `UdpAnswer`. Status 0 accepts: the viewer has bound a UDP socket of the
-   same address family as the TCP connection, on any port, and reports that port. Status 1
-   declines; nothing else happens and the video stays on TCP.
+2. The host offers a path with `UdpOffer` only if the viewer set bit 19, its own switch is on, it
+   has a bound UDP socket, and the session is **direct**: not relayed by Glide Cloud
+   (ENTERPRISE.md) and not reached over a loopback peer address. The first offer follows
+   `ServerHello` and the other caps messages.
+3. The viewer answers every `UdpOffer` with a `UdpAnswer`. Status 0 accepts: the viewer has bound
+   a UDP socket of the same address family as the TCP connection, on any port, and reports that
+   port. Status 1 declines; the video stays on TCP. A viewer that accepts a new offer while it
+   still has a path drops the old path first (its keys, `conn_id` and socket state).
 4. Both sides then **probe** (§9.5). The viewer probes the TCP peer's address at the offered port.
    The host probes the TCP peer's address at the answered port. Probing in both directions at the
    same time opens stateful firewalls and NATs on either side: one direction blocked for new flows
    is enough to get through, as long as replies are allowed.
-5. The path is **up** for the host once it holds a `ProbeAck` for one of its own probes, which
-   proves host → viewer works, and it has received any authenticated datagram from the viewer,
-   which proves viewer → host works. The host then moves the video stream with `VideoPath` (§9.6).
-   If the path isn't up within **3 s** of `UdpAnswer`, the host stops probing and the session stays
-   on TCP (it logs why). It may retry after 60 s, at most 3 times per session.
+5. The path is **up** for the host once it holds a `ProbeAck` for one of its own probes (host →
+   viewer works) from a viewer whose datagrams it has authenticated (viewer → host works; a
+   `ProbeAck` is one). The host then moves the video frames with `VideoPath` (§9.6). If the path
+   isn't up within **3 s** of `UdpAnswer`, the host stops probing, drops the path and the session
+   stays on TCP (it logs why); it may retry (§9.7). The viewer considers the path up when it gets
+   `VideoPath(1)`.
 
 | dir | type | name | payload |
 |----|----|----|----|
 | H→C | `0xB0` | UdpOffer | `u8 version` (= 1), `u16 port`, `u32 conn_id`, `u16 max_datagram`, `[32] key_h2c`, `[32] key_c2h` |
 | C→H | `0xB1` | UdpAnswer | `u8 status` (0 accept, 1 decline), `u16 port` (the viewer's local UDP port; 0 when declining) |
-| H→C | `0xB2` | VideoPath | `u8 path` (0 TCP, 1 UDP), `u16 epoch`, `u32 first_seq` |
+| H→C | `0xB2` | VideoPath | `u8 path` (0 TCP, 1 UDP), `u16 epoch`, `u32 first_seq` (= 0) |
+| C→H | `0xB3` | UdpClose | `u16 epoch` (the current epoch, 0 if none), `u8 reason` (1 nothing received for 3 s, 2 no resync point for 2 s, 3 protocol error) |
 
-- `conn_id` is a random nonzero `u32` that names the session on the host's UDP socket. A host
-  serves every session from one socket and drops a datagram whose `conn_id` it doesn't know before
-  any crypto.
-- `key_h2c` and `key_c2h` are fresh 32-byte keys from the CSPRNG, one per direction and per
-  session. They travel inside the TCP session's records, so they're as secret and authentic as the
-  session itself. Neither depends on the Noise keys.
+- `conn_id` is a random nonzero `u32`, unique among the host's live paths, that names the path on
+  the host's UDP socket. A host serves every session from one socket and drops a datagram whose
+  `conn_id` it doesn't know before any crypto.
+- `key_h2c` and `key_c2h` are fresh 32-byte keys from the CSPRNG, one per direction and per path.
+  They travel inside the TCP session's records, so they're as secret and authentic as the session
+  itself. Neither depends on the Noise keys.
 - `max_datagram` is the largest UDP payload either side sends on the path, in bytes. Version 1
   hosts send **1200**: that fits the IPv6 minimum MTU (1280), and so Tailscale and other tunnels,
-  with no path MTU discovery. Viewers accept 576–1452 and close the session on anything else.
-- `version` ≠ 1, a zero `conn_id`, or an all-zero key is a protocol error: the viewer answers
-  status 1 and stays on TCP.
+  with no path MTU discovery.
+- The viewer **declines** (status 1, port 0) an offer with `version` ≠ 1, a zero `conn_id` or
+  `port`, a `max_datagram` outside 576–1452, or an all-zero key, and stays on TCP.
 - The host's UDP port defaults to its TCP listening port (7420 on the Mac), so one firewall rule
   covers both protocols. When that port can't be bound it uses an ephemeral port and offers that.
+  The host sends from the local address of the session's TCP connection, which is the address the
+  viewer sends to (a viewer may only accept datagrams from that address and port).
 
 ### 9.2 Datagrams
 
@@ -1806,11 +1814,12 @@ Every datagram on the path, in either direction, is:
 
 - Key: `key_h2c` for host → viewer, `key_c2h` for viewer → host. Nonce: `00 00 00 00` ‖ `u64 seq`
   little-endian. AAD: the 13 header bytes.
-- Each direction numbers its datagrams from **0**, one per datagram sent, retransmissions included,
-  and never reuses a number. A sender that would wrap stops using the path (falls back, §9.7).
+- Each direction numbers its datagrams from **0**, one per datagram sent, retransmissions included.
+  `seq` and the replay window belong to the path: they live exactly as long as its keys, across
+  every epoch, and are never reset. A sender that would wrap drops the path (§9.7).
 - Receivers keep a **replay window**: the 4096 numbers up to the highest authenticated `seq`. A
-  datagram below the window or already seen in it is dropped. The window updates
-  only after the tag verifies.
+  datagram below the window or already seen in it is dropped. The window updates only after the
+  tag verifies.
 - A datagram that's malformed, has an unknown marker or `conn_id`, fails to decrypt or is a replay
   is **dropped silently**. This is unlike TCP records, where any failure is fatal: anyone can send
   a UDP datagram. Implementations count drops for the log.
@@ -1824,29 +1833,30 @@ Every datagram on the path, in either direction, is:
 | `0x04` | Feedback | C→H | §9.4 |
 
   A receiver drops a payload of an unknown type or the wrong direction, or one with trailing bytes.
-- **Address.** The viewer sends only to the host's address and offered port. The host sends to the
-  TCP peer's address at the answered port until it authenticates a datagram from the viewer. From
-  then on it sends to the source address of the authenticated datagram with the highest `seq`, so
-  the path survives a NAT rebinding. Every datagram goes to an address the TCP handshake or this
-  path's keys have proven, so the path can't be aimed at a third party.
+- **Addresses.** The viewer sends everything, `ProbeAck`s included, to the host's TCP address at
+  the offered port. The host sends to the TCP peer's address at the answered port until it has
+  authenticated a datagram from the viewer, then to that datagram's source address. When an
+  authenticated datagram arrives from a **different** source address (a NAT rebinding, or an
+  attacker replaying a captured datagram from a spoofed source), that address is only a
+  candidate: the host sends it `Probe`s and nothing else, and moves to it only when a `ProbeAck`
+  for one of those probes arrives from it. Video therefore only goes to an address that has proven
+  it holds the path's keys.
 
-### 9.3 The ordered video stream
+### 9.3 The video frame stream
 
-While the path is UDP, the host sends exactly three message kinds over it, and only over it:
-`VideoConfig` (`0x03`), `SharpLayerConfig` (`0x04`) and `VideoFrame` (`0x40`). Each is the same
-plaintext as the TCP record would carry (`u8 type` ‖ payload). These messages form one ordered
-stream, numbered by `msg_seq`: contiguous, starting at `VideoPath.first_seq`, one per message. The
-viewer hands them to the same code that handles them from TCP, **in `msg_seq` order**.
+While the path carries video, the host sends `VideoFrame` (`0x40`) messages only on UDP, each with
+the same plaintext as the TCP record would carry (`u8 type` ‖ payload). `VideoConfig` and
+`SharpLayerConfig` always stay on TCP (§9.6). The frames of an **epoch** form one ordered stream,
+numbered by `msg_seq`: contiguous from 0, one per frame. The viewer hands them to the same code
+that handles `VideoFrame` from TCP, **in `msg_seq` order**. It must not infer loss from
+`VideoFrame.frame_id`.
 
-`VideoFrame.frame_id` stays the host's session-wide counter. On the UDP path it increases by one
-per frame sent, with no gaps.
-
-Each message is cut into fragments, one per datagram:
+Each frame is cut into fragments, one per datagram:
 
 | size | field |
 |----|----|
 | 1 | `u8 type` = `0x01` |
-| 1 | `u8 flags`: bit0 **required** (a config message: never abandoned), bit1 **resync point** (a base-layer keyframe), bit2 retransmission |
+| 1 | `u8 flags`: bit0 reserved (0), bit1 **resync point** (a base-layer keyframe), bit2 retransmission, bit3 **independent** (a sharp-layer frame, §3.1: no later frame depends on it) |
 | 2 | `u16 epoch` (from `VideoPath`) |
 | 4 | `u32 msg_seq` |
 | 4 | `u32 msg_len`: the whole message's length in bytes, 1 to 32 MiB |
@@ -1857,28 +1867,32 @@ Each message is cut into fragments, one per datagram:
 
 - `frag_size = max_datagram − 13 − 16 − 20` (1151 at 1200). Fragment `i` holds message bytes
   `[i·frag_size, min((i+1)·frag_size, msg_len))`. `frag_count = ceil(msg_len / frag_size)`.
-- The viewer drops a fragment whose fields disagree with each other or with an earlier fragment of
-  the same `msg_seq`: wrong count for the length, wrong byte count for its index, or a different
-  `msg_len`, `flags & 3` or `frag_count`. A message's first accepted fragment fixes those fields.
-  Bit2 may differ between copies.
-- Fragments for an epoch other than the current one are dropped. Fragments of an epoch the viewer
-  hasn't seen `VideoPath` for yet may arrive first, because UDP can beat the TCP record. The viewer
-  buffers them (at most 4 MiB, at most 1 s) and replays them when `VideoPath` arrives.
-- A viewer buffers at most **64 MiB** of incomplete or undelivered messages and at most 512
-  messages ahead of the next one to deliver. Past either limit it abandons (below) the oldest
-  abandonable messages, or drops new fragments if all are required.
-- **Abandoning.** A message that isn't complete by its deadline is abandoned:
-  `clamp(4 · srtt + 20 ms, 40 ms, 250 ms)` after its first fragment arrived, where `srtt` is the
-  viewer's smoothed RTT from its probes (40 ms until it has one). An abandoned message is skipped.
-  The viewer then delivers **nothing but required messages** until a resync point (a base-layer
-  keyframe) is complete, and asks for one with `RequestKeyframe` (`0x20`, on TCP), at most once
-  every 250 ms while it waits. A sharp-layer frame (§3.1) is never a resync point. Required
-  messages are never abandoned: if one is still missing after 2 s, the viewer treats the path as
-  failed (§9.7).
+- The viewer drops a fragment with bit0 set, or whose fields disagree with each other or with an
+  earlier fragment of the same `msg_seq`: wrong count for the length, wrong byte count for its
+  index, or a different `msg_len`, `flags & 0b1010` or `frag_count`. A message's first accepted
+  fragment fixes those fields. Bit2 may differ between copies.
+- Fragments of an epoch other than the current one are dropped, and so are fragments below the
+  viewer's `next_seq` (they still count in `rx_packets`). Fragments of a later epoch the viewer
+  hasn't seen `VideoPath` for yet may arrive first, because UDP can beat the TCP record: the viewer
+  buffers them (at most 4 MiB, at most 1 s) and replays them when that `VideoPath` arrives.
+- A viewer buffers at most **64 MiB** (counted by `msg_len`) of incomplete or undelivered messages
+  and at most 512 messages ahead of `next_seq`. Past either limit it abandons (below) the oldest.
+- **Abandoning.** Each undelivered message has a **deadline clock**. It starts at the earliest of:
+  the message's last fragment arriving; any fragment of a later message arriving (for a message
+  the viewer has seen nothing of, this is the only start); or, once it has a fragment, the moment
+  no fragment of any message has arrived for `max(srtt, 5 ms)`. The message is abandoned when it's still
+  incomplete `clamp(4 · srtt + 20 ms, 40 ms, 250 ms)` after its clock started. The clock never
+  starts while the message is still arriving in its first pass, so a large keyframe sent at the
+  pace rate is never abandoned for being large. `srtt` is the viewer's smoothed RTT from its
+  probes, 40 ms until it has one (for every rule in this section).
+- An abandoned message is skipped. If it was **independent** (bit3), delivery simply continues.
+  Otherwise, the viewer delivers nothing more of the epoch until a resync point (bit1) is complete,
+  and asks for one through `Feedback.resync_after` (§9.4). A viewer that has waited 2 s for a resync
+  point sends `UdpClose(epoch, 2)` (§9.7).
 - **Host retransmission buffer.** The host keeps each message's fragments until `Feedback`
-  acknowledges it (`next_seq` past it), and at most 1 s or 32 MiB of abandonable messages, the
-  oldest first. Required messages stay until they're acknowledged. A NACK for a message the host no
-  longer holds is ignored.
+  acknowledges it (`next_seq` past it), and at most 1 s or 32 MiB, the oldest first. A NACK for a
+  message or fragment the host no longer holds, or hasn't sent yet, is ignored. When the host drops
+  an unacknowledged message that isn't independent, its next frame is a resync point.
 
 ### 9.4 Feedback and retransmission
 
@@ -1889,35 +1903,45 @@ The viewer reports what it has with `Feedback`:
 | 1 | `u8 type` = `0x04` |
 | 2 | `u16 epoch` |
 | 4 | `u32 next_seq`: every message below this was delivered or abandoned |
-| 8 | `u64 highest_rx`: highest authenticated `seq` received from the host |
-| 4 | `u32 rx_packets`: authenticated host datagrams received on this path, wrapping |
+| 8 | `u64 highest_rx`: highest authenticated `seq` received from the host on this path |
+| 4 | `u32 rx_packets`: authenticated host datagrams received on this path (replays excluded), wrapping |
 | 4 | `u32 rx_bytes`: their total UDP payload bytes, wrapping |
 | 4 | `u32 queue_delay_us`: one-way queueing delay estimate (below), saturating |
+| 4 | `u32 resync_after`: `msg_seq` of the last abandoned message the viewer still needs a resync point after; `0xFFFFFFFF` = none |
 | 1 | `u8 n` (≤ 64), then `n` × NACK range: `u32 msg_seq`, `u16 first_frag`, `u16 count` (≥ 1) |
 
-- **When.** Every 10 ms while video fragments arrive or NACKs are due, and every 250 ms
-  otherwise, which also serves as the viewer's keepalive.
-- **Counters are cumulative**, so a lost `Feedback` costs nothing. The host derives loss over an
-  interval from the change in `rx_packets` against the number of datagrams it sent with
-  `seq ≤ highest_rx`.
+- **When.** At once when a NACK becomes due or `resync_after` changes, but at most one `Feedback`
+  every 2 ms; otherwise every 10 ms while fragments arrive, and every 250 ms when idle, which also
+  serves as the viewer's keepalive.
+- **Counters are cumulative** over the path, so a lost `Feedback` costs nothing. The host derives
+  loss over an interval from the change in `rx_packets` against the number of datagrams it sent
+  with `seq ≤ highest_rx`.
+- The host processes a `Feedback` only if its datagram `seq` is above the last processed
+  `Feedback`'s and its `epoch` is the current one (any epoch's `Feedback` still counts as
+  authenticated traffic for §9.7). It clamps NACK ranges to the message's `frag_count`.
 - **Queueing delay.** For each fragment the viewer computes `d = (recv_us − sent_us) mod 2³²` with
-  its own monotonic clock (low 32 bits). It keeps the minimum `d` over the last 2 s and reports the
-  latest `d` minus that minimum. The clocks' offset cancels out; only growth, which is queueing,
-  remains.
+  its own monotonic clock (low 32 bits), compared with serial arithmetic (as signed 32-bit
+  differences). It keeps the minimum `d` over the last 2 s and reports the smallest `d` seen since
+  its previous `Feedback` minus that minimum (0 when it saw no fragment). The clocks' offset
+  cancels out; only growth, which is queueing, remains.
 - **NACKs.** A fragment is **missing** once a later fragment of the same message, or any fragment
   of a later message, has arrived, and 2 ms have passed since then (fragments go out in order, so
-  this tolerates small reordering). A message that's incomplete when no fragment has arrived for
-  `max(srtt, 5 ms)` has all its holes treated as missing (tail loss). The viewer NACKs missing
-  fragments, and NACKs them again `max(1.25 · srtt, 5 ms)` after the last NACK until they arrive or
-  the message is abandoned. Ranges cover only fragments still missing. A message at or after
-  `next_seq` that the viewer has seen no fragment of, once a later message has arrived and 2 ms
-  have passed, is NACKed whole: `(msg_seq, 0, 65535)`. The host then resends every fragment of it.
-- **Retransmission.** The host resends each NACKed fragment it still holds, once per NACK and at
-  most once per `max(srtt, 2 ms)` for the same fragment. It sends it as a new datagram with a new
-  `seq`, bit2 set and a fresh `sent_us`. Retransmissions go ahead of new fragments in the pacer.
-- **Tail probe.** When the host's newest message is unacknowledged `max(2 · srtt, 20 ms)` after its
-  last fragment was sent, and no `Feedback` has acknowledged it since, the host resends that last
-  fragment once. If the whole message was lost, the probe tells the viewer it exists.
+  this tolerates small reordering). When no fragment of any message has arrived for
+  `max(srtt, 5 ms)`, every hole of every incomplete message is missing (tail loss). A message at or
+  after `next_seq` that the viewer has seen no fragment of, once a later message has arrived and
+  2 ms have passed, is missing whole: NACKed as `(msg_seq, 0, 65535)`, and the host resends every
+  fragment of it. The viewer NACKs missing fragments, oldest first, and NACKs them again
+  `max(1.25 · srtt, 5 ms)` after the last NACK until they arrive or the message is abandoned.
+  Ranges cover only fragments still missing; past 64 ranges, the oldest go first.
+- **Retransmission.** The host resends each NACKed fragment it still holds and has sent, at most
+  once per `max(srtt, 2 ms)` for the same fragment. It sends it as a new datagram with a new `seq`,
+  bit2 set and a fresh `sent_us`. Retransmissions go ahead of new fragments in the pacer.
+- **Resync.** While `resync_after` is set, the host makes its next frame a resync point unless it
+  has already sent one with a `msg_seq` above `resync_after`. The viewer keeps sending the same
+  value until a resync point above it is delivered, then sends `0xFFFFFFFF`.
+- **Tail probe.** While the host's newest message is unacknowledged, it resends that message's
+  last fragment `max(2 · srtt, 20 ms)` after the last one was sent, then at doubling intervals up
+  to 250 ms. If the whole message was lost, the probe tells the viewer it exists.
 - **RTT.** Each side measures RTT from `ProbeAck`s of its own probes and keeps
   `srtt = 7/8 · srtt + 1/8 · sample` (the first sample sets it). Once the path is up, each side
   sends a `Probe` every 1 s.
@@ -1925,68 +1949,88 @@ The viewer reports what it has with `Feedback`:
 ### 9.5 Probing
 
 - Before the path is up, each side sends a `Probe` every 20 ms, at most 150 in all.
-- Each side answers every authenticated `Probe` at once with a `ProbeAck` to the datagram's source.
+- Each side answers every authenticated `Probe` at once with a `ProbeAck` (the viewer to the
+  host's address, the host to the datagram's source).
 - `probe_id` is a per-sender counter. A `ProbeAck` for an id the side never sent is ignored.
 
-### 9.6 Moving the stream (`VideoPath`)
+### 9.6 Video configs and epochs (`VideoPath`)
 
-- **To UDP.** The host sends `VideoPath(1, epoch, first_seq)` on TCP, where `epoch` is one more
-  than the last epoch of the session (the first is 1). From then on it sends `VideoConfig`,
-  `SharpLayerConfig` and `VideoFrame` only on UDP. The first messages of the epoch are the current
-  `VideoConfig`, the current `SharpLayerConfig` in hybrid mode, and then a base-layer keyframe, so
-  the viewer starts from a clean decoder state. `first_seq` starts at 0 for every epoch.
-- **To TCP.** The host sends `VideoPath(0, epoch, 0)` (`epoch` = the epoch being left), then the
-  current `VideoConfig` and `SharpLayerConfig` and a keyframe, all on TCP. The viewer drops the
-  epoch's pending messages and every later fragment of it. TCP video messages before `VideoPath(1)`
-  or after `VideoPath(0)` are handled as always.
-- A viewer that gets a `VideoFrame` on TCP while the path is UDP, or a fragment while it's TCP,
-  drops it. Neither is fatal.
+`VideoConfig` and `SharpLayerConfig` always travel on TCP. Each new configuration while the path
+carries video starts a new **epoch**:
+
+- **To UDP, or a new configuration while on UDP.** The host sends on TCP the current
+  `VideoConfig`, then `SharpLayerConfig` in hybrid mode, then `VideoPath(1, epoch, 0)`, where
+  `epoch` is one more than the session's last epoch (the first is 1; epochs count across paths).
+  The epoch's frames go on UDP from `msg_seq` 0, and frame 0 is a resync point. A host starts a new
+  epoch the same way, with the same config, before `msg_seq` would wrap.
+- **The viewer**, on a TCP `VideoConfig` while it receives video on UDP, ends the current epoch:
+  it drops its pending messages and every later fragment of it, then handles the config as always.
+  On `VideoPath(1, e)` it starts delivering epoch `e` (replaying any early fragments of it).
+- **To TCP.** The host sends `VideoPath(0, epoch, 0)` (`epoch` = the current one), then the
+  current `VideoConfig`, `SharpLayerConfig` and a keyframe, all on TCP, and drops the path: both
+  sides forget its keys, `conn_id` and state. `VideoPath(0)` always ends the path.
+- A viewer that gets a `VideoFrame` on TCP while it receives video on UDP, or a fragment of no
+  current or announced epoch, drops it. `VideoPath(1)` with an epoch that isn't higher than every
+  earlier one, or with `first_seq` ≠ 0, and `VideoPath(0)` for an epoch that isn't the current one,
+  are protocol errors: the viewer sends `UdpClose(epoch, 3)` and ignores the message.
+- `FrameTiming` (§3.4) stays on TCP. For a frame sent on UDP, `enqueued` is when it entered the
+  pacer and `sent` when its last fragment was first sent. It may arrive before its frame or for an
+  abandoned frame: viewers match by `frame_id` and forget unmatched entries after 1 s.
 
 ### 9.7 Failure and fallback
 
-The host falls back to TCP (§9.6) when any of these happens:
+The host moves the video back to TCP (§9.6), dropping the path, when any of these happens:
 - it has authenticated nothing from the viewer for **3 s**;
 - it has sent at least 50 datagrams over the last 1 s and `Feedback` shows that none arrived
   (`highest_rx` hasn't moved);
 - loss stays above 20% for 2 s while the rate controller is at its floor;
-- a required message stays unacknowledged for 2 s;
+- it gets `UdpClose` from the viewer;
 - its send `seq` would wrap.
 
-After a fallback the host may probe again and move back after 10 s, then 30 s, then 90 s, in the
-same session. The viewer ends the path the same way: when it has authenticated nothing for 3 s,
-or a required message is missing for 2 s, it stops expecting UDP video and sends `RequestKeyframe`
-on TCP. The host sees the silence and falls back.
+The viewer sends `UdpClose(epoch, reason)` on TCP and stops expecting UDP video when it has
+authenticated nothing for 3 s (reason 1), has waited 2 s for a resync point (reason 2), or sees a
+protocol error (reason 3). It keeps the path's state until `VideoPath(0)` arrives, which the host
+sends at once on `UdpClose`.
+
+After a fallback, or a path that never came up, the host may retry with a **new offer** (fresh
+`conn_id` and keys, both sides probe again, §9.1) after 10 s, then 30 s, then 90 s. After the third
+retry the session stays on TCP.
 
 When the TCP session ends, the path ends with it. Both sides forget the keys and `conn_id`.
 
-### 9.8 Pacing and rate control
+### 9.8 Pacing and rate control (host policy)
 
-- **Pacing.** The host releases fragments through a token bucket at `pace = max(2 × bitrate,
-  20 Mbps)`, where `bitrate` is the encoder's current target, with a burst of 64 KiB. A large
-  keyframe therefore leaves at a steady rate instead of overflowing a switch or Wi-Fi buffer.
+The viewer's rules don't depend on this section; it describes what Glide's host does.
+
+- **Pacing.** The host releases fragments through a token bucket at
+  `pace = clamp(4 × bitrate, 8 Mbps, 1 Gbps)`, where `bitrate` is the encoder's current target,
+  with a burst of 64 KiB. A 1.5 MB keyframe at 4K's auto bitrate (about 200 Mbps) leaves in about
+  15 ms, at a steady rate instead of as one burst that overflows a switch or Wi-Fi buffer.
 - **Backpressure.** The host skips encoding a new frame (as it does for a slow TCP connection)
   while more than 50 ms of data at the pace rate, or more than 2 MiB, waits in the pacer.
-- **Rate control** (host, every `Feedback`, judged over the last 200 ms):
+- **Rate control** (every processed `Feedback`, judged over the last 200 ms, and only when that
+  window holds at least 100 sent datagrams):
   - *Decrease:* when loss is over 5% or `queue_delay_us` is over 25 ms, set
     `bitrate = max(0.8 × bitrate, floor)`, at most once per `max(2 · srtt, 100 ms)`.
   - *Increase:* when loss stays under 1% and queueing delay under 8 ms for a whole second, add 5%
     of the ceiling, up to the ceiling.
   - `floor` = 2 Mbps. `ceiling` = the bitrate the session would use on TCP (auto or the viewer's
-    `SetMode` bitrate). Retransmissions count toward loss only once.
-  - A `SetMode` or a new capture resets `bitrate` to the new ceiling.
+    `SetMode` bitrate). Loss counts each datagram once, whether or not it was a retransmission.
+  - A `SetMode` or a new capture sets `bitrate = min(bitrate, new ceiling)`.
 
 ### 9.9 Local switches
 
 - Mac host: host.json `"udp": {"enabled": false}` or `GLIDE_UDP=0` turns the offer off (default on).
 - Windows viewer: config `udp_video: false` or `--no-udp` clears bit 19 (default on).
-- Either side's switch off means the session runs entirely on TCP, as before this section.
+- Either side's switch off means the session runs entirely on TCP, as before this section. These
+  are for troubleshooting: the defaults adapt and fall back on their own.
 
 ### 9.10 Reference bytes
 
 All in `docs/udp-vectors.json` (generated by `tools/glide_udp.py --vectors`; checked by
 `glide_udp.py --selftest`, `glide-selftest` and `cargo test`). It holds the TCP messages, sealed
 datagrams for each payload type with fixed keys, a message fragmented at a small `frag_size`, and
-replay-window and NACK cases. For example:
+replay-window, NACK and deadline cases. For example:
 
 ```
 UdpOffer   {v1, port 7420, conn 0x11223344, 1200, key_h2c 00…1f, key_c2h 20…3f}
@@ -1994,4 +2038,5 @@ UdpOffer   {v1, port 7420, conn 0x11223344, 1200, key_h2c 00…1f, key_c2h 20…
 UdpAnswer  {accept, port 50000}     b1 00 50c3
 UdpAnswer  {decline}                b1 01 0000
 VideoPath  {udp, epoch 1, seq 0}    b2 01 0100 00000000
+UdpClose   {epoch 1, no resync}     b3 0100 02
 ```

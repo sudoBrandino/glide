@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 CAP_UDP_VIDEO = 1 << 19
-MSG_UDP_OFFER, MSG_UDP_ANSWER, MSG_VIDEO_PATH = 0xB0, 0xB1, 0xB2
+MSG_UDP_OFFER, MSG_UDP_ANSWER, MSG_VIDEO_PATH, MSG_UDP_CLOSE = 0xB0, 0xB1, 0xB2, 0xB3
 UDP_VERSION = 1
 MARKER = 0xC1
 HEADER_LEN = 13
@@ -27,7 +27,9 @@ MAX_NACK_RANGES = 64
 WHOLE_MESSAGE = 0xFFFF  # NACK count meaning "every fragment" (a message the viewer saw nothing of)
 
 T_FRAGMENT, T_PROBE, T_PROBE_ACK, T_FEEDBACK = 0x01, 0x02, 0x03, 0x04
-F_REQUIRED, F_RESYNC, F_RETRANSMIT = 1, 2, 4
+F_RESYNC, F_RETRANSMIT, F_INDEPENDENT = 2, 4, 8  # bit0 is reserved (0)
+NO_RESYNC = 0xFFFFFFFF
+CLOSE_SILENT, CLOSE_NO_RESYNC, CLOSE_PROTOCOL = 1, 2, 3
 PATH_TCP, PATH_UDP = 0, 1
 ANSWER_ACCEPT, ANSWER_DECLINE = 0, 1
 
@@ -38,7 +40,8 @@ RENACK_MIN_MS = 5
 DEADLINE_MIN_MS, DEADLINE_MAX_MS, DEADLINE_DEFAULT_SRTT_MS = 40, 250, 40
 FEEDBACK_ACTIVE_MS, FEEDBACK_IDLE_MS = 10, 250
 PROBE_SETUP_MS, PROBE_SETUP_MAX, PROBE_KEEPALIVE_MS = 20, 150, 1000
-SETUP_TIMEOUT_MS, DEAD_PATH_MS, REQUIRED_TIMEOUT_MS = 3000, 3000, 2000
+SETUP_TIMEOUT_MS, DEAD_PATH_MS, RESYNC_TIMEOUT_MS = 3000, 3000, 2000
+FEEDBACK_MIN_GAP_MS = 2
 KEYFRAME_REQUEST_MS = 250
 
 
@@ -96,6 +99,19 @@ def dec_video_path(b):
     if path not in (PATH_TCP, PATH_UDP) or epoch == 0:
         raise DecodeError("VideoPath path/epoch")
     return {"path": path, "epoch": epoch, "first_seq": first}
+
+
+def enc_udp_close(epoch, reason):
+    return struct.pack("<BHB", MSG_UDP_CLOSE, epoch, reason)
+
+
+def dec_udp_close(b):
+    if len(b) != 4 or b[0] != MSG_UDP_CLOSE:
+        raise DecodeError("UdpClose length")
+    _, epoch, reason = struct.unpack("<BHB", b)
+    if reason not in (CLOSE_SILENT, CLOSE_NO_RESYNC, CLOSE_PROTOCOL):
+        raise DecodeError("UdpClose reason")
+    return {"epoch": epoch, "reason": reason}
 
 
 # ------------------------------------------------------------------ datagrams (§9.2)
@@ -161,7 +177,7 @@ def dec_fragment(pt, fsize):
         raise DecodeError("fragment length")
     _, flags, epoch, msg_seq, msg_len, idx, count, sent = struct.unpack_from("<BBHIIHHI", pt)
     data = pt[FRAG_HEADER_LEN:]
-    if not 1 <= msg_len <= MAX_MSG_LEN or flags & ~7:
+    if not 1 <= msg_len <= MAX_MSG_LEN or flags & ~0b1110:
         raise DecodeError("fragment fields")
     if count != (msg_len + fsize - 1) // fsize or idx >= count:
         raise DecodeError("fragment count")
@@ -189,29 +205,32 @@ def dec_probe(pt):
     return {"ack": t == T_PROBE_ACK, "probe_id": pid, "sent_us": sent}
 
 
-def enc_feedback(epoch, next_seq, highest_rx, rx_packets, rx_bytes, queue_delay_us, nacks):
+FEEDBACK_HEADER_LEN = 32
+
+
+def enc_feedback(epoch, next_seq, highest_rx, rx_packets, rx_bytes, queue_delay_us, nacks, resync_after=NO_RESYNC):
     assert len(nacks) <= MAX_NACK_RANGES
-    b = struct.pack("<BHIQIIIB", T_FEEDBACK, epoch, next_seq, highest_rx, rx_packets & 0xFFFFFFFF,
-                    rx_bytes & 0xFFFFFFFF, min(queue_delay_us, 0xFFFFFFFF), len(nacks))
+    b = struct.pack("<BHIQIIIIB", T_FEEDBACK, epoch, next_seq, highest_rx, rx_packets & 0xFFFFFFFF,
+                    rx_bytes & 0xFFFFFFFF, min(queue_delay_us, 0xFFFFFFFF), resync_after, len(nacks))
     for seq, first, count in nacks:
         b += struct.pack("<IHH", seq, first, count)
     return b
 
 
 def dec_feedback(pt):
-    if len(pt) < 28 or pt[0] != T_FEEDBACK:
+    if len(pt) < FEEDBACK_HEADER_LEN or pt[0] != T_FEEDBACK:
         raise DecodeError("feedback length")
-    _, epoch, next_seq, highest, rxp, rxb, qd, n = struct.unpack_from("<BHIQIIIB", pt)
-    if n > MAX_NACK_RANGES or len(pt) != 28 + 8 * n:
+    _, epoch, next_seq, highest, rxp, rxb, qd, resync, n = struct.unpack_from("<BHIQIIIIB", pt)
+    if n > MAX_NACK_RANGES or len(pt) != FEEDBACK_HEADER_LEN + 8 * n:
         raise DecodeError("feedback ranges")
     nacks = []
     for i in range(n):
-        seq, first, count = struct.unpack_from("<IHH", pt, 28 + 8 * i)
+        seq, first, count = struct.unpack_from("<IHH", pt, FEEDBACK_HEADER_LEN + 8 * i)
         if count == 0:
             raise DecodeError("empty NACK range")
         nacks.append((seq, first, count))
     return {"epoch": epoch, "next_seq": next_seq, "highest_rx": highest, "rx_packets": rxp, "rx_bytes": rxb,
-            "queue_delay_us": qd, "nacks": nacks}
+            "queue_delay_us": qd, "resync_after": resync, "nacks": nacks}
 
 
 def dec_payload(pt, fsize, from_host):
@@ -235,6 +254,44 @@ def deadline_ms(srtt_ms):
     return min(max(4 * s + 20, DEADLINE_MIN_MS), DEADLINE_MAX_MS)
 
 
+def srtt_or_default(srtt_ms):
+    return DEADLINE_DEFAULT_SRTT_MS if srtt_ms is None else srtt_ms
+
+
+def abandoned(arrivals, now_ms, srtt_ms, next_seq=0):
+    """The msg_seqs abandoned by `now_ms` (§9.3), for a viewer that delivered nothing yet.
+
+    `arrivals`: (t_ms, msg_seq, frag_index, frag_count) in arrival order, one epoch. A message's
+    deadline clock starts at the earliest of: its last fragment (index count-1) arriving; any
+    fragment of a later message arriving; or, once it has a fragment, the moment no fragment of any
+    message has arrived for max(srtt, TAIL_MIN_MS). It is abandoned if still incomplete
+    deadline_ms(srtt) after that. Messages from `next_seq` up to the newest seen are considered,
+    including ones the viewer saw nothing of.
+    """
+    srtt = srtt_or_default(srtt_ms)
+    tail = max(srtt, TAIL_MIN_MS)
+    got, counts, start = {}, {}, {}
+    times = [a[0] for a in arrivals]
+    for k, (t, seq, idx, count) in enumerate(arrivals):
+        counts[seq] = count
+        got.setdefault(seq, set()).add(idx)
+        if idx == count - 1:
+            start[seq] = min(start.get(seq, t), t)
+        for s in range(next_seq, seq):
+            start[s] = min(start.get(s, t), t)
+        nxt = times[k + 1] if k + 1 < len(times) else None
+        if nxt is None or nxt - t > tail:
+            for s in got:
+                start[s] = min(start.get(s, t + tail), t + tail)
+    out = []
+    newest = max((a[1] for a in arrivals), default=next_seq - 1)
+    for s in range(next_seq, newest + 1):
+        complete = s in got and len(got[s]) == counts[s]
+        if not complete and s in start and now_ms - start[s] >= deadline_ms(srtt_ms):
+            out.append(s)
+    return out
+
+
 def missing_ranges(arrivals, now_ms, srtt_ms, next_seq=0):
     """The NACK ranges due at `now_ms` for a fresh viewer that never NACKed before.
 
@@ -249,6 +306,11 @@ def missing_ranges(arrivals, now_ms, srtt_ms, next_seq=0):
     got, counts, first_later = {}, {}, {}
     last_arrival = None
     for t, seq, idx, count in arrivals:
+        # If the first fragment arrives out of order, the later message already
+        # revealed every hole in this one, including its tail.
+        if seq not in got and (seq, None) in first_later:
+            for i in range(count):
+                first_later[(seq, i)] = first_later[(seq, None)]
         counts[seq] = count
         got.setdefault(seq, set()).add(idx)
         last_arrival = t if last_arrival is None else max(last_arrival, t)
@@ -261,8 +323,7 @@ def missing_ranges(arrivals, now_ms, srtt_ms, next_seq=0):
         for s in range(next_seq, seq):
             if s not in got:
                 first_later.setdefault((s, None), t)
-    tail = srtt_ms is not None and srtt_ms or 0
-    tail = max(tail, TAIL_MIN_MS)
+    tail = max(srtt_or_default(srtt_ms), TAIL_MIN_MS)
     missing = set()
     whole = set()
     for (s, i), t in first_later.items():
@@ -283,7 +344,7 @@ def missing_ranges(arrivals, now_ms, srtt_ms, next_seq=0):
         else:
             ranges.append((s, i, 1))
     ranges += [(s, 0, WHOLE_MESSAGE) for s in whole]
-    return sorted(ranges)
+    return sorted(ranges)[:MAX_NACK_RANGES]
 
 
 # ------------------------------------------------------------------ vectors
@@ -306,7 +367,8 @@ def vectors():
         "deadline_default_srtt_ms": DEADLINE_DEFAULT_SRTT_MS, "feedback_active_ms": FEEDBACK_ACTIVE_MS,
         "feedback_idle_ms": FEEDBACK_IDLE_MS, "probe_setup_ms": PROBE_SETUP_MS, "probe_setup_max": PROBE_SETUP_MAX,
         "probe_keepalive_ms": PROBE_KEEPALIVE_MS, "setup_timeout_ms": SETUP_TIMEOUT_MS,
-        "dead_path_ms": DEAD_PATH_MS, "required_timeout_ms": REQUIRED_TIMEOUT_MS,
+        "dead_path_ms": DEAD_PATH_MS, "resync_timeout_ms": RESYNC_TIMEOUT_MS,
+        "feedback_min_gap_ms": FEEDBACK_MIN_GAP_MS, "no_resync": NO_RESYNC,
         "keyframe_request_ms": KEYFRAME_REQUEST_MS,
     }
     out["messages"] = [
@@ -329,6 +391,11 @@ def vectors():
         {"name": "UdpAnswer", "fields": {"status": 1, "port": 0}, "bytes": h(enc_udp_answer(1, 0))},
         {"name": "VideoPath", "fields": {"path": 1, "epoch": 1, "first_seq": 0}, "bytes": h(enc_video_path(1, 1, 0))},
         {"name": "VideoPath", "fields": {"path": 0, "epoch": 1, "first_seq": 0}, "bytes": h(enc_video_path(0, 1, 0))},
+        {"name": "UdpOffer", "fields": {"version": 1, "port": 0, "conn_id": CONN, "max_datagram": 1200,
+                                         "key_h2c": h(KEY_H2C), "key_c2h": h(KEY_C2H)},
+         "bytes": h(enc_udp_offer(0, CONN, 1200, KEY_H2C, KEY_C2H)), "acceptable": False},
+        {"name": "UdpClose", "fields": {"epoch": 1, "reason": CLOSE_NO_RESYNC}, "bytes": h(enc_udp_close(1, CLOSE_NO_RESYNC))},
+        {"name": "UdpClose", "fields": {"epoch": 0, "reason": CLOSE_SILENT}, "bytes": h(enc_udp_close(0, CLOSE_SILENT))},
     ]
     out["bad_messages"] = [
         {"name": "UdpOffer", "bytes": h(enc_udp_offer(7420, CONN, 1200, KEY_H2C, KEY_C2H)[:-1]), "why": "short"},
@@ -338,6 +405,9 @@ def vectors():
         {"name": "VideoPath", "bytes": h(enc_video_path(2, 1, 0)), "why": "unknown path"},
         {"name": "VideoPath", "bytes": h(enc_video_path(1, 0, 0)), "why": "epoch 0"},
         {"name": "VideoPath", "bytes": h(enc_video_path(1, 1, 0) + b"\0"), "why": "trailing byte"},
+        {"name": "UdpClose", "bytes": h(enc_udp_close(1, 0)), "why": "reason 0"},
+        {"name": "UdpClose", "bytes": h(enc_udp_close(1, 4)), "why": "unknown reason"},
+        {"name": "UdpClose", "bytes": h(enc_udp_close(1, 1)[:-1]), "why": "short"},
     ]
     # A tiny VideoFrame message (the §3 plaintext: type 0x40 + payload) fragmented at frag_size 16.
     frame = bytes([0x40]) + struct.pack("<IQB", 7, 1_000_000, 1) + bytes([0, 0, 0, 1, 0x40, 0x01]) + bytes(range(20))
@@ -352,6 +422,8 @@ def vectors():
         "probe_ack": enc_probe(1, 123456789, ack=True),
         "feedback": enc_feedback(1, 3, 41, 40, 46000, 1500, [(3, 1, 2), (4, 0, 1)]),
         "feedback_empty": enc_feedback(1, 0, 0, 0, 0, 0, []),
+        "feedback_resync": enc_feedback(2, 9, 700, 690, 790000, 0, [], resync_after=7),
+        "fragment_independent": fragment(frame, 16, F_INDEPENDENT | F_RETRANSMIT, 2, 5, 1)[2],
     }
     out["payloads"] = {k: h(v) for k, v in pay.items()}
     out["datagrams"] = [
@@ -378,7 +450,8 @@ def vectors():
         {"from_host": True, "frag_size": 16, "bytes": h(frags[0][:-1]), "why": "fragment short of frag_size"},
         {"from_host": True, "frag_size": 16, "bytes": h(enc_fragment(0, 1, 0, 33, 0, 2, 0, bytes(16))), "why": "count disagrees with length"},
         {"from_host": True, "frag_size": 16, "bytes": h(enc_fragment(0, 1, 0, 33, 3, 3, 0, bytes(1))), "why": "index past count"},
-        {"from_host": True, "frag_size": 16, "bytes": h(enc_fragment(8, 1, 0, 16, 0, 1, 0, bytes(16))), "why": "unknown flag"},
+        {"from_host": True, "frag_size": 16, "bytes": h(enc_fragment(1, 1, 0, 16, 0, 1, 0, bytes(16))), "why": "reserved bit0 set"},
+        {"from_host": True, "frag_size": 16, "bytes": h(enc_fragment(16, 1, 0, 16, 0, 1, 0, bytes(16))), "why": "unknown flag"},
         {"from_host": True, "frag_size": 16, "bytes": h(enc_fragment(0, 1, 0, 0, 0, 0, 0, b"")), "why": "empty message"},
         {"from_host": False, "frag_size": 16, "bytes": h(frags[0]), "why": "fragment from the viewer"},
         {"from_host": True, "frag_size": 16, "bytes": h(pay["feedback"]), "why": "feedback from the host"},
@@ -402,6 +475,7 @@ def vectors():
         ("hole inside a message, within the reorder delay", [(0, 0, 0, 4), (0, 0, 2, 4)], 1, 4),
         ("hole inside a message, past the reorder delay", [(0, 0, 0, 4), (0, 0, 2, 4), (1, 0, 3, 4)], 2, 40),
         ("a later message reveals the earlier one's tail", [(0, 0, 0, 3), (1, 1, 0, 2)], 3, 40),
+        ("later message arrives before the earlier one", [(0, 1, 0, 1), (1, 0, 0, 3)], 2, 40),
         ("tail loss after max(srtt, 5 ms) of silence", [(0, 0, 0, 3), (0, 0, 1, 3)], 5, 4),
         ("tail loss waits for srtt", [(0, 0, 0, 3), (0, 0, 1, 3)], 5, 8),
         ("tail loss with srtt", [(0, 0, 0, 3), (0, 0, 1, 3)], 8, 8),
@@ -409,6 +483,24 @@ def vectors():
     ]
     out["nack"] = [{"name": n, "arrivals": [list(a) for a in arr], "now_ms": now, "srtt_ms": srtt,
                     "ranges": [list(r) for r in missing_ranges(arr, now, srtt)]} for n, arr, now, srtt in cases]
+    # Abandon rule cases (§9.3): arrivals -> msg_seqs abandoned at now (deadline 40 ms at srtt 4).
+    paced = [(i, 0, i, 300) for i in range(300)]                # a 300-fragment keyframe over 300 ms
+    holed = [(i, 0, i, 300) for i in range(300) if i != 150]    # the same, fragment 150 lost
+    ab = [
+        ("a large paced message is never abandoned while it arrives", paced[:250], 249, 4),
+        ("complete messages are never abandoned", paced, 1000, 4),
+        ("the clock starts at the last fragment, not the first", holed, 338, 4),
+        ("abandoned deadline_ms after the last fragment", holed, 339, 4),
+        ("a later message starts the clock", [(0, 0, 0, 3), (3, 1, 0, 1)], 42, 4),
+        ("a later message starts the clock (due)", [(0, 0, 0, 3), (3, 1, 0, 1)], 43, 4),
+        ("silence starts the clock (tail)", [(0, 0, 0, 3)], 44, 4),
+        ("silence starts the clock (tail, due)", [(0, 0, 0, 3)], 45, 4),
+        ("an unseen message is abandoned too", [(0, 0, 0, 1), (5, 2, 0, 1)], 45, 4),
+        ("no rtt sample: srtt 40 ms", [(0, 0, 0, 3)], 219, None),
+        ("no rtt sample: srtt 40 ms (due)", [(0, 0, 0, 3)], 220, None),
+    ]
+    out["abandon"] = [{"name": n, "arrivals": [list(a) for a in arr], "now_ms": now, "srtt_ms": srtt,
+                       "abandoned": abandoned(arr, now, srtt)} for n, arr, now, srtt in ab]
     out["deadline"] = [{"srtt_ms": s, "deadline_ms": deadline_ms(s)} for s in (None, 1, 5, 20, 100)]
     return out
 
@@ -436,10 +528,13 @@ def selftest():
             check(offer_acceptable(o) == m["acceptable"], f"UdpOffer acceptable={m['acceptable']}")
         elif m["name"] == "UdpAnswer":
             check(dec_udp_answer(b) == m["fields"], "UdpAnswer roundtrip")
+        elif m["name"] == "UdpClose":
+            check(dec_udp_close(b) == m["fields"], "UdpClose roundtrip")
         else:
             check(dec_video_path(b) == m["fields"], "VideoPath roundtrip")
     for m in v["bad_messages"]:
-        dec = {"UdpOffer": dec_udp_offer, "UdpAnswer": dec_udp_answer, "VideoPath": dec_video_path}[m["name"]]
+        dec = {"UdpOffer": dec_udp_offer, "UdpAnswer": dec_udp_answer, "VideoPath": dec_video_path,
+               "UdpClose": dec_udp_close}[m["name"]]
         try:
             dec(bytes.fromhex(m["bytes"]))
             check(False, f"bad {m['name']} rejected: {m['why']}")
@@ -467,7 +562,16 @@ def selftest():
     check(v["replay"]["accepted"] == [True, True, False, True, False, True, False, True, True, False, True, False],
           "replay window cases")
     fb = dec_feedback(bytes.fromhex(v["payloads"]["feedback"]))
-    check(fb["nacks"] == [(3, 1, 2), (4, 0, 1)] and fb["next_seq"] == 3, "feedback roundtrip")
+    check(fb["nacks"] == [(3, 1, 2), (4, 0, 1)] and fb["next_seq"] == 3 and fb["resync_after"] == NO_RESYNC, "feedback roundtrip")
+    check(dec_feedback(bytes.fromhex(v["payloads"]["feedback_resync"]))["resync_after"] == 7, "feedback resync_after")
+    check(dec_fragment(bytes.fromhex(v["payloads"]["fragment_independent"]), 16)["flags"] == F_INDEPENDENT | F_RETRANSMIT, "independent flag")
+    expect = {"a large paced message is never abandoned while it arrives": [], "complete messages are never abandoned": [],
+              "the clock starts at the last fragment, not the first": [], "abandoned deadline_ms after the last fragment": [0],
+              "a later message starts the clock": [], "a later message starts the clock (due)": [0],
+              "silence starts the clock (tail)": [], "silence starts the clock (tail, due)": [0],
+              "an unseen message is abandoned too": [1], "no rtt sample: srtt 40 ms": [], "no rtt sample: srtt 40 ms (due)": [0]}
+    for c in v["abandon"]:
+        check(c["abandoned"] == expect[c["name"]], f"abandon: {c['name']}")
     try:
         disk = open(os.path.join(HERE, "../docs/udp-vectors.json")).read()
         check(disk == vectors_json(), "docs/udp-vectors.json is up to date (--vectors)")
