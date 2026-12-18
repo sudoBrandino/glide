@@ -26,6 +26,8 @@ final class HostStatus: @unchecked Sendable {
         var audio: String?
         /// The viewer negotiated file transfer (§6).
         var files = false
+        /// Which transport carries the video (PROTOCOL.md §9): "UDP" or "TCP".
+        var videoPath = "TCP"
         /// Managed session (ENTERPRISE.md): who is connected, the cloud session and its permissions.
         var cloudUser: CloudUser?
         var cloudSessionId: String?
@@ -178,6 +180,7 @@ final class HostStatus: @unchecked Sendable {
     func viewSize(id: Int, w: Int, h: Int) { updateViewer(id) { $0.viewW = w; $0.viewH = h } }
     func video(id: Int, config: VideoConfig, hybrid: Bool) { updateViewer(id) { $0.video = config; $0.hybrid = hybrid } }
     func audio(id: Int, _ state: String?) { updateViewer(id) { $0.audio = state } }
+    func videoPath(id: Int, udp: Bool) { updateViewer(id) { $0.videoPath = udp ? "UDP" : "TCP" } }
     func captureError(id: Int, _ e: String?) { updateViewer(id) { $0.captureError = e } }
     func files(id: Int, _ on: Bool) { updateViewer(id) { $0.files = on } }
     func addTransfer(_ t: Transfer) { update { s in s.transfers.insert(t, at: 0); if s.transfers.count > 8 { s.transfers.removeLast() } } }

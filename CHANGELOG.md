@@ -16,6 +16,17 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- Mac host: video can travel over UDP (protocol §9) to viewers that support it, on direct LAN and
+  Tailscale sessions. With a lossy link a lost packet no longer stalls every frame behind it: the
+  host resends only what is missing, paces its sending and lowers the bitrate when the link
+  congests. Video moves back to TCP by itself when UDP stops working (a firewall, a VPN that drops
+  UDP) and tries UDP again later. Glide Cloud relayed sessions stay on TCP. The host uses its TCP
+  port (7420) for UDP too, so a network firewall between the PC and the Mac must allow UDP 7420. The status menu shows
+  "Video: UDP" or "Video: TCP". Turn it off with `"udp": {"enabled": false}` in `host.json` or
+  `GLIDE_UDP=0`.
+
 ### Fixed
 
 - Mac host: hybrid mode (the default) now lowers the capture size while the encoder can't keep up

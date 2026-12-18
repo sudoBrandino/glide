@@ -83,6 +83,16 @@ does the following:
   has been still for 5 s; each time it falls behind again within a minute of a lift, the next
   lift waits longer (20 s, then 60 s). Sharp mode keeps the native size.
   `GLIDE_ADAPTIVE_WIDTH=0` turns it off.
+- **UDP video path ([PROTOCOL.md §9](PROTOCOL.md#9-udp-video-transport-v110)):** for a direct viewer with caps
+  bit 19 the host offers an encrypted UDP path after the other caps. `Server` keeps one UDP socket
+  per local address a session arrived on (bound at the TCP port, else ephemeral), demuxing
+  datagrams by `conn_id`. `SessionUdp` wraps one path (its own `conn_id`, keys and pacer timer)
+  around GlideCore's `UdpVideoSender`, a pure state machine with injected time that handles
+  probing, fragmentation, NACK retransmission, tail probes, the token-bucket pacer and the
+  loss/delay rate controller. Once the path is up, `Session` sends the configs and `VideoPath(1)`
+  on TCP and routes `VideoFrame`s to the pacer; `canSend` then watches the pacer's backlog instead
+  of the TCP checks, and the controller's bitrate goes to the live encoder. On a §9.7 trigger the
+  video goes back to TCP and a new path is offered after 10, 30 and 90 s.
 - **Display changes:** a display reconfiguration re-captures only if the captured display, its
   mode or the capture size changed (`GLIDE_RECAPTURE_ALWAYS=1` restores the old behavior).
 - **Idle frames:** the host sends nothing while the screen is idle. In fast mode, an idle timer
