@@ -26,7 +26,7 @@ In 0.9:
 
 - **Mac host → Windows viewer** (the main use): the Mac host sends and the Windows viewer
   receives. Negotiated with caps bit 19, so every other pairing keeps working on TCP.
-- Only `VideoConfig`, `SharpLayerConfig` and `VideoFrame` move to UDP. Input, cursor, audio,
+- Only `VideoFrame` moves to UDP. Video configs, input, cursor, audio,
   clipboard, files, security keys, USB and timing stay on TCP.
 - Per-session random keys sent over TCP; ChaCha20-Poly1305 per datagram, with a replay window.
 - Fragmentation into 1200-byte datagrams (safe through Tailscale without MTU discovery), NACK
