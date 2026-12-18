@@ -635,6 +635,13 @@ impl Late {
             pairing_left: self.ctx.window.remaining(std::time::Instant::now()).map(|d| d.as_secs()),
             cloud_status: self.cloud.as_ref().map(|c| c.status()),
             cloud_session: self.cloud.as_ref().and_then(|c| c.active()).map(|a| a.label()),
+            host_session: if self.slot.managed_busy() || self.cloud.as_ref().is_some_and(|c| c.active().is_some()) {
+                crate::ipc::HostSession::Cloud
+            } else if self.slot.busy() {
+                crate::ipc::HostSession::Direct
+            } else {
+                crate::ipc::HostSession::None
+            },
             name: host_name.to_string(),
             key: self.fingerprint.clone(),
         }

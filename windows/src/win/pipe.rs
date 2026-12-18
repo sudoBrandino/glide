@@ -212,6 +212,50 @@ impl Conn {
         Ok(())
     }
 
+    /// Reads one message, failing after `timeout_ms` or when the peer closes.
+    pub fn read_one(&self, timeout_ms: u32) -> Result<Msg, String> {
+        let mut lines = LineReader::default();
+        let mut buf = vec![0u8; 4096];
+        let ev = Event::new()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err("closed".into());
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                self.close();
+                return Err("timed out".into());
+            }
+            unsafe {
+                let _ = windows::Win32::System::Threading::ResetEvent(ev.0);
+            }
+            let mut ov = OVERLAPPED { hEvent: ev.0, ..Default::default() };
+            let wait = left.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+            let n = unsafe {
+                let started = ReadFile(self.h, Some(&mut buf), None, Some(&mut ov));
+                finish(self.h, &mut ov, started, wait.max(1))
+            };
+            let n = match n {
+                Ok(0) => continue,
+                Ok(n) => n as usize,
+                Err(e) => {
+                    self.close();
+                    return Err(e);
+                }
+            };
+            let msgs = lines.push(&buf[..n]).and_then(|ls| ls.iter().map(|l| ipc::parse(l)).collect::<Result<Vec<_>, _>>());
+            match msgs {
+                Ok(mut v) if !v.is_empty() => return Ok(v.remove(0)),
+                Ok(_) => continue,
+                Err(e) => {
+                    self.close();
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     /// Reads messages until the peer goes away (Ok) or sends something invalid (Err; the
     /// connection is closed then). `on` gets each one.
     pub fn read_loop(&self, mut on: impl FnMut(Msg)) -> Result<(), String> {

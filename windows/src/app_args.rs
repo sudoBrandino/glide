@@ -26,6 +26,8 @@ pub const THIS_COMPUTER_FLAG: &str = "--this-computer";
 pub const PAIR_FLAG: &str = "--pair";
 /// The elevated firewall step (`win::firewall::REPAIR_FLAG`).
 pub const REPAIR_FIREWALL_FLAG: &str = "--repair-firewall";
+/// Ask the running Glide app for live sessions (`install.ps1`, #104).
+pub const SESSIONS_FLAG: &str = "--sessions";
 
 /// What a launch of the app asks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,6 +54,8 @@ pub enum Role {
     RepairFirewall(Vec<String>),
     /// All arguments, the flag included (what `win::usb_setup::setup_main` takes).
     UsbSetup(Vec<String>),
+    /// Ask the running app whether any host or viewer session is live.
+    Sessions,
     Version,
     Help,
 }
@@ -82,6 +86,8 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
         SESSION_FLAG => return Ok(Role::Session(argv.to_vec())),
         VIEWER_FLAG => return Ok(Role::Viewer(argv[1..].to_vec())),
         HOST_AGENT_FLAG => return Ok(Role::HostAgent(argv[1..].to_vec())),
+        SESSIONS_FLAG if argv.len() == 1 => return Ok(Role::Sessions),
+        SESSIONS_FLAG => return Err(format!("{SESSIONS_FLAG} takes no other options")),
         _ => {}
     }
     let mut l = AppLaunch::default();
@@ -97,7 +103,7 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
             "--after-setup" | "--setup" => {}
             "--version" | "-V" => return Ok(Role::Version),
             "--help" | "-h" | "/?" => return Ok(Role::Help),
-            SESSION_FLAG | VIEWER_FLAG | HOST_AGENT_FLAG | REPAIR_FIREWALL_FLAG => return Err(format!("{a} must come first")),
+            SESSION_FLAG | VIEWER_FLAG | HOST_AGENT_FLAG | REPAIR_FIREWALL_FLAG | SESSIONS_FLAG => return Err(format!("{a} must come first")),
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -196,6 +202,9 @@ mod tests {
         assert_eq!(role(&v(&["--host-agent", "--paired"])).unwrap(), Role::HostAgent(v(&["--paired"])));
         assert_eq!(role(&v(&["--repair-firewall", "--port", "7421"])).unwrap(), Role::RepairFirewall(v(&["--repair-firewall", "--port", "7421"])));
         assert_eq!(role(&v(&["--usb-setup", "--rule", "block"])).unwrap(), Role::UsbSetup(v(&["--usb-setup", "--rule", "block"])));
+        assert_eq!(role(&v(&["--sessions"])).unwrap(), Role::Sessions);
+        assert!(role(&v(&["--sessions", "--background"])).is_err());
+        assert!(role(&v(&["--background", "--sessions"])).is_err());
         assert_eq!(role(&v(&["--version"])).unwrap(), Role::Version);
         assert_eq!(role(&v(&["--help"])).unwrap(), Role::Help);
         assert!(role(&v(&["--nope"])).is_err());

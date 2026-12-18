@@ -267,6 +267,24 @@ fn hand_over(l: AppLaunch) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// `Glide.exe --sessions`: asks the running app for live host and viewer sessions over its pipe,
+/// printing `sessions host=<none|direct|cloud> viewers=<N>` and exiting 0. Exits 1 when no app
+/// answers (not running, or an older Glide without `QuerySessions`).
+pub fn query_sessions() -> ExitCode {
+    let Ok(c) = pipe::connect(2000) else { return ExitCode::FAILURE };
+    let hello = Msg::Hello { v: ipc::VERSION, role: Role::Launch, pid: std::process::id(), id: None, version: env!("CARGO_PKG_VERSION").into() };
+    if c.send(&hello).and_then(|_| c.send(&Msg::QuerySessions {})).is_err() {
+        return ExitCode::FAILURE;
+    }
+    match c.read_one(2000) {
+        Ok(Msg::Sessions { host, viewers, .. }) => {
+            println!("{}", ipc::sessions_reply(host, viewers));
+            ExitCode::SUCCESS
+        }
+        _ => ExitCode::FAILURE,
+    }
+}
+
 /// Managed mode for the app: LAN connections and pairing within the policy and the
 /// organization's cached settings (`refresh_policy`), and whether the organization's computers
 /// can be listed (a `--session org` window enrolls and signs in).
@@ -907,6 +925,26 @@ fn on_client(c: Arc<Conn>) {
                 let l = AppLaunch { background, this_computer, pair };
                 let open_at_signin = state().open_at_signin;
                 activate(app_args::activation(l, false, open_at_signin));
+            }
+            (Some(Role::Launch), Msg::QuerySessions {}) => {
+                let (host, cloud_session, viewers) = {
+                    let st = state();
+                    let (host, cloud) = match (&st.agent_conn, &st.status) {
+                        (Some(_), Some((s, _))) => {
+                            let h = if s.host_session == ipc::HostSession::Cloud || s.cloud_session.is_some() {
+                                ipc::HostSession::Cloud
+                            } else if s.host_session == ipc::HostSession::Direct {
+                                ipc::HostSession::Direct
+                            } else {
+                                ipc::HostSession::None
+                            };
+                            (h, s.cloud_session.clone())
+                        }
+                        _ => (ipc::HostSession::None, None),
+                    };
+                    (host, cloud, st.sessions.len() as u32)
+                };
+                let _ = c.send(&Msg::Sessions { host, cloud_session, viewers });
             }
             (Some(Role::Agent), m) => from_agent(&c, m),
             (Some(Role::Session), Msg::OpenApp { this_computer }) => activate(Activation { show_main: !this_computer, this_computer, pair: false }),

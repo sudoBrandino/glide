@@ -34,9 +34,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         Ok(Role::Session(a) | Role::Viewer(a)) => crate::viewer_main::main(a),
         Ok(Role::HostAgent(a)) => crate::host_main::main(a),
         #[cfg(windows)]
+        Ok(Role::Sessions) => crate::win::glide_app::query_sessions(),
+        #[cfg(windows)]
         Ok(Role::App(l)) => crate::win::glide_app::main(l),
         #[cfg(not(windows))]
-        Ok(Role::App(_) | Role::RepairFirewall(_) | Role::UsbSetup(_)) => {
+        Ok(Role::App(_) | Role::Sessions | Role::RepairFirewall(_) | Role::UsbSetup(_)) => {
             eprintln!("Glide: the app is only available on Windows (try --viewer --bench, or --host-agent --test-mode)");
             ExitCode::from(1)
         }

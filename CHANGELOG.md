@@ -18,6 +18,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Windows installer (`install.ps1`): detect live direct and Glide Cloud relayed sessions via a new
+  `Glide.exe --sessions` IPC query (falling back to TCP/process checks for older releases), and
+  check for live sessions on `-Uninstall` as well as updates.
 - Mac installers (`install.sh`, `glide-uninstall`, `.pkg` postinstall and the Homebrew cask):
   detect live Glide Cloud relayed sessions (not just direct TCP port 7420 connections) via a new
   `sessions` control-socket query, with fallback to TCP/`viewer-sessions` for older releases, and
