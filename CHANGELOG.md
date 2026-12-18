@@ -18,6 +18,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Windows USB redirection: the usbipd firewall check now refuses to attach (and warns on shared
+  devices, with Repair falling back to blocking everything) whenever another active network adapter
+  on the PC overlaps the WSL-exempt subnet, whether WSL is running or stopped, and rejects any
+  exempt range wider than `/16`.
 - Mac host: SSH agent forwarding now tells a client that exited (Ctrl-C or full close) apart from
   a half-close (`shutdown(SHUT_WR)`), closing the channel at once so the PC cancels any open
   confirmation dialog; half-closed connections also close when their request times out instead of
