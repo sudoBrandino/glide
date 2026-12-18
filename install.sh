@@ -31,11 +31,12 @@
 #                          the permission and pairing steps. Refuses to update while a session
 #                          is live (a PC controlling this Mac, or this Mac controlling another
 #                          computer) unless --force is also given
-#   --force                with --yes: update even while a session is live (it disconnects)
+#   --force                with --yes or --uninstall: act even while a session is live (it disconnects)
 #   --no-start             install without starting it
 #   --replace-other        remove other Glide LaunchAgents (older bundle ids) without asking
-#   --uninstall [--purge]  remove the app and the LaunchAgent; --purge also removes the settings,
-#                          the pairings, the log and the privacy grants
+#   --uninstall [--purge]  remove the app and the LaunchAgent; refuses while a session is live
+#                          unless --force is given (or confirmed interactively). --purge also
+#                          removes the settings, the pairings, the log and the privacy grants
 #   --label ID             LaunchAgent label for --uninstall when the app is already gone
 #   -h, --help
 #
@@ -191,9 +192,21 @@ is_glide_app() {
   [[ "$id" == "${2:-$LABEL}" || "$id" == "$DEFAULT_LABEL" ]] || is_legacy_label "$id"
 }
 
+# Glide 0.8.8+ answers `sessions` on control.sock with its authoritative host and viewer session
+# state (including Glide Cloud relayed sessions, which don't use port 7420). Older copies answer
+# "error unknown command" (non-zero return -> caller falls back to TCP + viewer-sessions).
+query_sessions() {
+  local sock="${GLIDE_HOST_CONTROL_SOCKET:-$(config_dir)/control.sock}" reply=""
+  [[ -S "$sock" ]] || return 1
+  reply="$(printf 'sessions\n' | /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
+  case " $reply " in
+    *" sessions "*' host='*' viewer='*) printf '%s\n' "$reply"; return 0 ;;
+  esac
+  return 1
+}
+
 # Glide.app runs this Mac's sessions controlling other computers in the same process as the host,
-# so stopping or replacing it ends them. True when the running Glide says one is open (a Glide
-# Host before 0.8 has none: it answers "error unknown command").
+# so stopping or replacing it ends them. Fallback for Glide 0.8.0–0.8.7 (before `sessions`).
 viewer_sessions_open() {
   local sock="${GLIDE_HOST_CONTROL_SOCKET:-$(config_dir)/control.sock}" reply=""
   [[ -S "$sock" ]] || return 1
@@ -495,43 +508,72 @@ port_of() {
   elif [[ "$a" == *:* ]]; then printf '%s' "${a##*:}"
   else printf '%s' "$DEFAULT_PORT"; fi
 }
-live_sessions() {
+# Direct TCP host sessions found via lsof (fallback for Glide < 0.8.8, and peer IP detail for
+# direct sessions reported by `sessions`).
+tcp_host_sessions() {
   local pids="" dial_port="" line="" local_end="" remote=""
   pids="$(session_pids | grep -E '^[0-9]+$' | sort -u | paste -sd, - || true)"
   dial_port="$(config_get connect)"
   dial_port="$(port_of "$dial_port")"
-  if [[ -n "$pids" ]]; then
-    # -F n: "n<local>-><remote>" per connection; ports stay numbers (-P), addresses too (-n).
-    while IFS= read -r line; do
-      [[ "$line" == n*'->'* ]] || continue
-      local_end="${line#n}"; local_end="${local_end%%->*}"; remote="${line#*->}"
-      if [[ "${local_end##*:}" == "$DEFAULT_PORT" ]]; then
-        printf 'a PC at %s is controlling this Mac\n' "$remote"
-      elif [[ -n "$dial_port" && "${remote##*:}" == "$dial_port" ]]; then
-        printf 'Glide on this Mac is connected to %s (it dialed it)\n' "$remote"
-      fi
-    done < <(lsof -nP -a -p "$pids" -iTCP -sTCP:ESTABLISHED -F n 2>/dev/null || true)
+  [[ -n "$pids" ]] || return 0
+  # -F n: "n<local>-><remote>" per connection; ports stay numbers (-P), addresses too (-n).
+  while IFS= read -r line; do
+    [[ "$line" == n*'->'* ]] || continue
+    local_end="${line#n}"; local_end="${local_end%%->*}"; remote="${line#*->}"
+    if [[ "${local_end##*:}" == "$DEFAULT_PORT" ]]; then
+      printf 'a PC at %s is controlling this Mac\n' "$remote"
+    elif [[ -n "$dial_port" && "${remote##*:}" == "$dial_port" ]]; then
+      printf 'Glide on this Mac is connected to %s (it dialed it)\n' "$remote"
+    fi
+  done < <(lsof -nP -a -p "$pids" -iTCP -sTCP:ESTABLISHED -F n 2>/dev/null || true)
+}
+
+live_sessions() {
+  local reply="" tcp=""
+  if reply="$(query_sessions)"; then
+    case " $reply " in
+      *" host=cloud "*)
+        printf 'a Glide Cloud session is controlling this Mac\n'
+        ;;
+      *" host=direct "*)
+        tcp="$(tcp_host_sessions)"
+        if [[ -n "$tcp" ]]; then
+          printf '%s\n' "$tcp"
+        else
+          printf 'another computer is controlling this Mac\n'
+        fi
+        ;;
+    esac
+    case " $reply " in
+      *" viewer=open "*)
+        printf 'this Mac is controlling another computer\n'
+        ;;
+    esac
+    return 0
   fi
+  tcp_host_sessions
   if viewer_sessions_open; then printf 'this Mac is controlling another computer\n'; fi
   return 0
 }
 
 # Ask first; without an answer (--yes, no terminal) nothing is changed unless --force says so.
+# check_sessions [update|uninstall]
 check_sessions() {
-  local found="" line=""
+  local action="${1:-update}" verb="Upgrading" gerund="updating" found="" line=""
+  if [[ "$action" == "uninstall" ]]; then verb="Uninstalling"; gerund="uninstalling"; fi
   found="$(live_sessions | sort -u)"
   [[ -n "$found" ]] || return 0
   step "Glide is in use"
   while IFS= read -r line; do info "$line"; done <<<"$found"
   if [[ $INTERACTIVE == 1 ]]; then
-    confirm "Upgrading now disconnects this session. Continue?" n && return 0
-    die "not updating while a session is live. Run this again when it is over."
+    confirm "$verb now disconnects this session. Continue?" n && return 0
+    die "not $gerund while a session is live. Run this again when it is over."
   fi
   if [[ $OPT_FORCE == 1 ]]; then
-    warn "--force: updating anyway; the session above ends now."
+    warn "--force: $gerund anyway; the session above ends now."
     return 0
   fi
-  die "not updating unattended (--yes, or no terminal to ask) while a session is live. Run this again when it is over, or add --force to end it."
+  die "not $gerund unattended (--yes, or no terminal to ask) while a session is live. Run this again when it is over, or add --force to end it."
 }
 
 # Only one host can capture the screen. Agents under another label (an older bundle id, or a
@@ -983,6 +1025,8 @@ managed_check() {
 
 uninstall() {
   managed_check
+  LABEL="${OPT_LABEL:-$DEFAULT_LABEL}"
+  check_sessions uninstall
   local labels=() f="" l="" app="" cand=""
   if [[ -n "$OPT_LABEL" ]]; then
     labels=("$OPT_LABEL")

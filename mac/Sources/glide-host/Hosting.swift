@@ -227,6 +227,12 @@ final class Hosting {
             return false
         }
         self.server = server
+        Instance.setHostSessionProvider { [weak server] in
+            guard let server else { return .none }
+            if server.sessions.managedBusy { return .cloud }
+            if server.current != nil { return .direct }
+            return .none
+        }
         if !testMode { DisplayModeController.shared.start(); VirtualDisplayManager.shared.start() }
         ActiveDisplay.refreshNames()
         if !testMode {

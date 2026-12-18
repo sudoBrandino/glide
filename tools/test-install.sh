@@ -243,22 +243,50 @@ check "an earlier bundle id's LaunchAgent is migrated" run --yes --no-start --ap
 check "  its plist removed" test ! -e "$HOME/Library/LaunchAgents/$LEGACY.plist"
 check "  its grants reset (test id)" grep -qx "tccutil reset ScreenCapture $LEGACY" "$T/tcc.log"
 
-# A live session (a stand-in control socket that says a viewer session is open): an unattended
-# update is refused, --force goes ahead.
+# Live sessions via control.sock (`sessions` for 0.8.8+, plus legacy `viewer-sessions` fallback):
+# an unattended update or uninstall is refused; --force goes ahead.
 SOCK="$T/ctl.sock"
-python3 -I -c 'import socket, sys
-s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(4)
+start_mock_sock() {
+  rm -f "$SOCK"
+  python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8)
+sessions_reply, legacy_reply = sys.argv[2], sys.argv[3]
 while True:
-    c, _ = s.accept(); c.recv(256); c.sendall(b"viewer-sessions open\n"); c.close()' "$SOCK" &
-SOCK_PID=$!
-for _ in $(seq 1 50); do [[ -S "$SOCK" ]] && break; sleep 0.1; done
-check "a live session stops an unattended update" \
+    c, _ = s.accept()
+    req = c.recv(256).decode("utf-8", "replace").strip()
+    rep = sessions_reply if req == "sessions" else legacy_reply
+    c.sendall((rep + "\n").encode())
+    c.close()' "$SOCK" "$1" "$2" &
+  SOCK_PID=$!
+  for _ in $(seq 1 50); do [[ -S "$SOCK" ]] && break; sleep 0.1; done
+}
+stop_mock_sock() { kill "${SOCK_PID:-}" 2>/dev/null || true; wait "${SOCK_PID:-}" 2>/dev/null || true; rm -f "$SOCK"; }
+
+# 1. Glide Cloud relayed host session (no port 7420 TCP socket, caught via `sessions`).
+start_mock_sock "sessions host=cloud viewer=none" "viewer-sessions none"
+check "a Glide Cloud host session stops an unattended update" \
   bash -c '! GLIDE_HOST_CONTROL_SOCKET="$0" "$1" --yes --no-start --app "$2" >"$3" 2>&1' "$SOCK" "$ROOT/install.sh" "$SRC" "$T/out"
-check "  says what is connected" grep -q "controlling another computer" "$T/out"
+check "  says Glide Cloud session" grep -q "Glide Cloud session" "$T/out"
 check "  points at --force" grep -q -- "--force" "$T/out"
+check "a live session stops an unattended --uninstall" \
+  bash -c '! GLIDE_HOST_CONTROL_SOCKET="$0" "$1" --yes --uninstall >"$2" 2>&1' "$SOCK" "$ROOT/install.sh" "$T/out"
+check "  says not uninstalling" grep -q "not uninstalling" "$T/out"
 check "  --yes --force updates anyway" \
   bash -c 'GLIDE_HOST_CONTROL_SOCKET="$0" "$1" --yes --force --no-start --app "$2" >"$3" 2>&1' "$SOCK" "$ROOT/install.sh" "$SRC" "$T/out"
-kill "$SOCK_PID" 2>/dev/null || true
+stop_mock_sock
+
+# 2. Authoritative idle (`sessions host=none viewer=none`) allows unattended update.
+start_mock_sock "sessions host=none viewer=none" "viewer-sessions none"
+check "idle sessions reply allows unattended update" \
+  bash -c 'GLIDE_HOST_CONTROL_SOCKET="$0" "$1" --yes --no-start --app "$2" >"$3" 2>&1' "$SOCK" "$ROOT/install.sh" "$SRC" "$T/out"
+stop_mock_sock
+
+# 3. Older Glide (< 0.8.8): `sessions` returns unknown command -> falls back to `viewer-sessions`.
+start_mock_sock "error unknown command" "viewer-sessions open"
+check "older host falls back to viewer-sessions" \
+  bash -c '! GLIDE_HOST_CONTROL_SOCKET="$0" "$1" --yes --no-start --app "$2" >"$3" 2>&1' "$SOCK" "$ROOT/install.sh" "$SRC" "$T/out"
+check "  says what is connected" grep -q "controlling another computer" "$T/out"
+stop_mock_sock
 
 check "uninstall --purge" run --uninstall --purge
 check "  app removed" test ! -e "$APP"

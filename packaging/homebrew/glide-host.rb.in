@@ -39,6 +39,42 @@ cask "glide-host" do
     run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Glide.app"], must_succeed: false
   end
 
+  # Do not stop Glide during `brew upgrade` or `brew uninstall` while a remote session (direct or
+  # Glide Cloud relayed) is live, unless GLIDE_FORCE_UPGRADE=1 is set.
+  uninstall_preflight do
+    next if ENV["GLIDE_FORCE_UPGRADE"] == "1"
+
+    require "etc"
+    require "socket"
+
+    home = Etc.getpwuid(Process.uid)&.dir || Dir.home
+    sock = ENV.fetch("GLIDE_HOST_CONTROL_SOCKET", File.join(home, "Library/Application Support/Glide/control.sock"))
+    next unless File.socket?(sock)
+
+    query = lambda do |cmd|
+      UNIXSocket.open(sock) do |s|
+        s.write("#{cmd}\n")
+        s.flush
+        IO.select([s], nil, nil, 2) ? s.gets&.strip : nil
+      end
+    rescue StandardError
+      nil
+    end
+
+    reply = query.call("sessions")
+    busy = if reply&.start_with?("sessions ")
+      reply.include?("host=cloud") || reply.include?("host=direct") || reply.include?("viewer=open")
+    else
+      query.call("viewer-sessions") == "viewer-sessions open"
+    end
+    next unless busy
+
+    raise <<~EOS
+      Glide has a live remote session (#{reply&.start_with?("sessions ") ? reply.delete_prefix("sessions ") : "viewer open"}).
+      End the session first, or re-run with GLIDE_FORCE_UPGRADE=1 to disconnect it and continue.
+    EOS
+  end
+
   # The current bundle id and the one releases up to 0.4.x used (an upgrade from those moves the
   # host to the new id; glide-setup then asks for the permissions once more).
   uninstall launchctl: [

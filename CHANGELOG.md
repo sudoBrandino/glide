@@ -16,6 +16,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Mac installers (`install.sh`, `glide-uninstall`, `.pkg` postinstall and the Homebrew cask):
+  detect live Glide Cloud relayed sessions (not just direct TCP port 7420 connections) via a new
+  `sessions` control-socket query, with fallback to TCP/`viewer-sessions` for older releases, and
+  check for live sessions on uninstall as well as upgrade.
+
 ## [0.8.7] - 2026-12-18
 
 Protocol version 2 is unchanged.

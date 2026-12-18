@@ -66,6 +66,32 @@ bootout_wait() { # bootout_wait UID LABEL: bootout is asynchronous
   log "launchd has not unloaded $2 for uid $1 yet"
 }
 
+# True when USER has a live host or viewer session (queries control.sock as USER so getpeereid
+# passes, falling back to viewer-sessions + TCP port 7420 for Glide < 0.8.8).
+user_has_live_session() {
+  local uid="$1" user="$2" home="$3" sock="" reply="" pid="" l=""
+  sock="$home/Library/Application Support/Glide/control.sock"
+  if [[ -S "$sock" ]]; then
+    reply="$(printf 'sessions\n' | with_timeout 3 sudo -n -u "$user" /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
+    case " $reply " in
+      *" sessions "*' host='*' viewer='*)
+        case " $reply " in
+          *" host=cloud "*|*" host=direct "*|*" viewer=open "*) return 0 ;;
+        esac
+        return 1
+        ;;
+    esac
+    reply="$(printf 'viewer-sessions\n' | with_timeout 3 sudo -n -u "$user" /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
+    [[ "$reply" == "viewer-sessions open" ]] && return 0
+  fi
+  for l in "$LABEL" $LEGACY_LABELS; do
+    pid="$(launchctl print "gui/$uid/$l" 2>/dev/null | awk '$1 == "pid" { print $3; exit }')"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    lsof -nP -a -p "$pid" -iTCP:7420 -sTCP:ESTABLISHED >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
 main() {
   if [[ "${3:-/}" != "/" ]]; then
     log "installed on $3, not the startup volume: nothing to start"
@@ -129,6 +155,11 @@ main() {
   fi
   for uid in $uids; do
     user="$(id -un "$uid" 2>/dev/null)" || continue
+    home="$(home_of "$user")"
+    if [[ -n "$home" && -d "$home" ]] && user_has_live_session "$uid" "$user" "$home"; then
+      log "Glide has a live session for $user; leaving the running copy alone so it isn't disconnected (the updated app starts when it restarts or at next login)"
+      continue
+    fi
     for l in $LEGACY_LABELS; do bootout_wait "$uid" "$l"; done
     # The setup window's Start at Login (SMAppService) registers a job with this same label.
     # This build reports it as app-login-item= even next to the system-wide agent (the first line

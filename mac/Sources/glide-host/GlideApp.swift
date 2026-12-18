@@ -389,10 +389,6 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             }
             return problem.map { "error \($0)" } ?? "ok allow-control \(on ? "on" : "off")"
         }
-        // install.sh / glide-setup: quitting Glide now would end these (it asks first).
-        if line == "viewer-sessions" {
-            return "viewer-sessions \(Instance.viewerSessionsOpen.isSet ? "open" : "none")"
-        }
         if line == "allow-control" {
             return "allow-control \(Hosting.shared.state.on ? "on" : "off")"
         }
