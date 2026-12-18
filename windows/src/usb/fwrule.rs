@@ -18,6 +18,10 @@ pub const RULE_NAME: &str = "Glide: keep usbipd local";
 pub const RULE_DESCRIPTION: &str = "Added by Glide: stops other computers from reaching usbipd-win's USB sharing port. This PC's own programs (Glide included) still reach it over loopback.";
 /// Every IPv6 address, as a `RemoteAddresses` range.
 const V6_ALL: &str = "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+/// Widest IPv4 subnet a WSL exemption may leave open (`/16`, 65,536 addresses; Hyper-V's WSL
+/// switch allocates `/20` by default). Anything wider (e.g. `/1` or `/8`) is refused even if it
+/// looks like one aligned subnet.
+pub const MIN_EXEMPT_PREFIX: u8 = 16;
 
 /// Which remote addresses the rule blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +69,91 @@ fn mask(prefix: u8) -> u32 {
 /// The subnet an address with this prefix length is on.
 pub fn subnet(addr: Ipv4Addr, prefix: u8) -> (Ipv4Addr, u8) {
     (Ipv4Addr::from(u32::from(addr) & mask(prefix)), prefix.min(32))
+}
+
+/// Inclusive `(first, last)` IPv4 range of an adapter's `(addr, prefix)`. Prefix 0 or > 32
+/// (unspecified `OnLinkPrefixLength` on some tunnel adapters) is treated as `/32`, so it checks
+/// the adapter's own address without matching every IPv4 address.
+fn adapter_range(addr: Ipv4Addr, prefix: u8) -> (u32, u32) {
+    let p = if (1..=32).contains(&prefix) { prefix } else { 32 };
+    let m = mask(p);
+    let lo = u32::from(addr) & m;
+    (lo, lo | !m)
+}
+
+/// True when any adapter subnet in `others` shares at least one IPv4 address with `[lo, hi]`.
+pub fn range_overlaps(lo: u32, hi: u32, others: &[(Ipv4Addr, u8)]) -> bool {
+    others.iter().any(|&(a, p)| {
+        let (olo, ohi) = adapter_range(a, p);
+        lo <= ohi && olo <= hi
+    })
+}
+
+/// True when any adapter subnet in `others` overlaps `(net, prefix)`.
+pub fn subnet_overlaps(net: Ipv4Addr, prefix: u8, others: &[(Ipv4Addr, u8)]) -> bool {
+    let m = mask(prefix);
+    let lo = u32::from(net) & m;
+    range_overlaps(lo, lo | !m, others)
+}
+
+/// Whether WSL's current subnet may safely be exempted in Glide's block rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WslExempt {
+    /// WSL is running on a subnet narrow enough (`>= MIN_EXEMPT_PREFIX`) and disjoint from other
+    /// active adapters on this PC.
+    Subnet(Ipv4Addr, u8),
+    /// WSL isn't running (no `vEthernet (WSL…)` adapter).
+    NotRunning,
+    /// WSL's subnet overlaps another active network on this PC (or is wider than `MIN_EXEMPT_PREFIX`).
+    Overlaps,
+    /// Windows couldn't report the adapter list (`GetAdaptersAddresses` failed).
+    Unreadable,
+}
+
+/// This PC's IPv4 adapter subnets, split into WSL's adapter and active non-WSL, non-loopback
+/// adapters (`win::usb_setup::adapters`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adapters {
+    /// WSL's current IPv4 address and prefix (`vEthernet (WSL…)`), if WSL runs.
+    pub wsl: Option<(Ipv4Addr, u8)>,
+    /// Active non-WSL, non-loopback IPv4 adapter subnets on this PC.
+    pub others: Vec<(Ipv4Addr, u8)>,
+    /// False when Windows couldn't report the adapter list: a block-everything rule is still fine,
+    /// but an exempt gap can't be checked for overlap.
+    pub readable: bool,
+}
+
+impl Adapters {
+    pub fn none() -> Adapters {
+        Adapters { wsl: None, others: Vec::new(), readable: true }
+    }
+
+    pub fn wsl(addr: Ipv4Addr, prefix: u8) -> Adapters {
+        Adapters { wsl: Some((addr, prefix)), others: Vec::new(), readable: true }
+    }
+
+    pub fn unreadable() -> Adapters {
+        Adapters { wsl: None, others: Vec::new(), readable: false }
+    }
+
+    pub fn with_others(mut self, others: Vec<(Ipv4Addr, u8)>) -> Adapters {
+        self.others = others;
+        self
+    }
+
+    pub fn wsl_exempt(&self) -> WslExempt {
+        if !self.readable {
+            return WslExempt::Unreadable;
+        }
+        let Some((a, p)) = self.wsl else {
+            return WslExempt::NotRunning;
+        };
+        if !(MIN_EXEMPT_PREFIX..=32).contains(&p) || subnet_overlaps(a, p, &self.others) {
+            return WslExempt::Overlaps;
+        }
+        let (net, p) = subnet(a, p);
+        WslExempt::Subnet(net, p)
+    }
 }
 
 /// The rule's `RemoteAddresses` value.
@@ -269,9 +358,14 @@ pub enum RuleStatus {
     WslBlocked,
     /// The rule lets in one subnet (WSL's, when it was made) and WSL isn't running, so no adapter
     /// on this PC owns it: a network that uses those addresses could reach usbipd. Attaching goes
-    /// on (a hint offers Repair, which blocks everything until WSL runs again); refusing would
-    /// break WSL users each time WSL stops.
+    /// on (a hint offers Repair, which blocks everything until WSL runs again) as long as no active
+    /// adapter on this PC overlaps it; refusing would break WSL users each time WSL stops.
     WslStopped,
+    /// Another active network adapter on this PC overlaps the subnet the rule lets in for WSL
+    /// (whether WSL is running or stopped): hosts on that network can reach usbipd right now.
+    /// Attaching is refused and shared devices warn, with Repair (which blocks everything while
+    /// the overlap exists).
+    WslOverlap,
     /// Windows Firewall is off for the current network's profile.
     FirewallOff,
     /// Another firewall product is registered: Glide can't check what it lets in.
@@ -316,6 +410,7 @@ impl RuleStatus {
             RuleStatus::WslMoved => "WSL's network changed since Glide's firewall rule for usbipd was made".into(),
             RuleStatus::WslBlocked => "usbipd is reachable from this PC only; WSL can't reach it until you Repair".into(),
             RuleStatus::WslStopped => "WSL isn't running, but Glide's firewall rule for usbipd still lets in WSL's network, which another network could use until you Repair".into(),
+            RuleStatus::WslOverlap => "another network on this PC overlaps the subnet Glide's firewall rule lets in for WSL".into(),
             RuleStatus::FirewallOff => "Windows Firewall is off for this network, so Glide can't keep usbipd local".into(),
             RuleStatus::CantCheck => "another firewall program is installed, and Glide can't check that it keeps usbipd local".into(),
         }
@@ -333,11 +428,12 @@ pub fn firewall_product(categories: Option<&[i32]>) -> bool {
 }
 
 /// Are `rules` (every rule named `RULE_NAME`) in effect for usbipd at `usbipd_exe`?
-/// `firewall`: Windows Firewall's state. `wsl`: WSL's current subnet, if WSL runs. `keep_wsl`: the
-/// user chose "Keep WSL working" (a rule that blocks everything while WSL runs is then out of
-/// date). More than one rule by that name is wrong (Repair replaces them with one): a copy
-/// someone else made could look right while the one that counts doesn't.
-pub fn check(rules: &[RuleView], usbipd_exe: &str, firewall: Firewall, wsl: Option<(Ipv4Addr, u8)>, keep_wsl: bool) -> RuleStatus {
+/// `firewall`: Windows Firewall's state. `adapters`: WSL's current subnet (if WSL runs) and other
+/// active non-loopback adapters on this PC. `keep_wsl`: the user chose "Keep WSL working" (a rule
+/// that blocks everything while WSL runs on a non-overlapping subnet is then out of date). More
+/// than one rule by that name is wrong (Repair replaces them with one): a copy someone else made
+/// could look right while the one that counts doesn't.
+pub fn check(rules: &[RuleView], usbipd_exe: &str, firewall: Firewall, adapters: &Adapters, keep_wsl: bool) -> RuleStatus {
     if firewall.third_party {
         return RuleStatus::CantCheck;
     }
@@ -373,27 +469,49 @@ pub fn check(rules: &[RuleView], usbipd_exe: &str, firewall: Firewall, wsl: Opti
     if !every(&r.local_addresses) || r.interfaces || !r.interface_types.trim().eq_ignore_ascii_case("All") {
         return RuleStatus::Wrong("it doesn't cover every network interface and address".into());
     }
-    // The rule lets in a subnet that no running WSL owns (WslStopped).
+    // The rule lets in a subnet that no running WSL owns (WslStopped), or that overlaps another
+    // active adapter on this PC (WslOverlap).
     let mut unowned_gap = false;
+    let mut overlap_gap = false;
     match v4_gap(&r.remote_addresses) {
-        Ok(None) if keep_wsl && wsl.is_some() => {
+        Ok(None) if keep_wsl && adapters.wsl.is_some() => {
             if !v6_full(&r.remote_addresses) {
                 return RuleStatus::Wrong("it doesn't block every IPv6 address".into());
             }
-            return if firewall.on { RuleStatus::WslBlocked } else { RuleStatus::FirewallOff };
+            if !firewall.on {
+                return RuleStatus::FirewallOff;
+            }
+            // Only offer Repair to re-open WSL when WSL's subnet can actually be exempted safely.
+            return if matches!(adapters.wsl_exempt(), WslExempt::Subnet(_, _)) {
+                RuleStatus::WslBlocked
+            } else {
+                RuleStatus::Effective
+            };
         }
         Ok(None) => {}
         Ok(Some((lo, hi))) => {
             let gap_prefix = 32 - (hi - lo).checked_add(1).map_or(32, |n| n.trailing_zeros()) as u8;
             let is_subnet = (hi - lo).wrapping_add(1).is_power_of_two() && lo & !mask(gap_prefix) == 0;
-            // WSL not running: the gap is the subnet it last had, and nothing on this PC owns it
-            // now. Not refused (WSL needs it back when it starts), but hinted (WslStopped).
-            // Running on another subnet: Repair.
-            match wsl.map(|(a, p)| subnet(a, p)) {
-                _ if !is_subnet => return RuleStatus::Wrong("it lets in more than WSL's subnet".into()),
-                Some((net, p)) if u32::from(net) == lo && p == gap_prefix => {}
-                None => unowned_gap = true,
-                Some(_) => return RuleStatus::WslMoved,
+            if !is_subnet {
+                return RuleStatus::Wrong("it lets in more than WSL's subnet".into());
+            }
+            if gap_prefix < MIN_EXEMPT_PREFIX {
+                return RuleStatus::Wrong("its exempt subnet is too wide".into());
+            }
+            if !adapters.readable {
+                return RuleStatus::Wrong("couldn't check this PC's network adapters".into());
+            }
+            if range_overlaps(lo, hi, &adapters.others) {
+                overlap_gap = true;
+            } else {
+                // WSL not running: the gap is the subnet it last had, and nothing on this PC owns it
+                // now. Not refused (WSL needs it back when it starts), but hinted (WslStopped).
+                // Running on another subnet: Repair.
+                match adapters.wsl.map(|(a, p)| subnet(a, p)) {
+                    Some((net, p)) if u32::from(net) == lo && p == gap_prefix => {}
+                    None => unowned_gap = true,
+                    Some(_) => return RuleStatus::WslMoved,
+                }
             }
         }
         Err(()) => return RuleStatus::Wrong("it doesn't block every remote address".into()),
@@ -403,6 +521,9 @@ pub fn check(rules: &[RuleView], usbipd_exe: &str, firewall: Firewall, wsl: Opti
     }
     if !firewall.on {
         return RuleStatus::FirewallOff;
+    }
+    if overlap_gap {
+        return RuleStatus::WslOverlap;
     }
     if unowned_gap {
         return RuleStatus::WslStopped;
@@ -452,27 +573,36 @@ mod tests {
 
     #[test]
     fn rule_checks() {
-        assert_eq!(check(&[], EXE, Firewall::ON, None, false), RuleStatus::Missing);
-        assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, None, false), RuleStatus::Effective);
-        assert_eq!(check(&one(rule("*")), &EXE.to_uppercase(), Firewall::ON, None, false), RuleStatus::Effective);
-        assert_eq!(check(&one(rule("*")), EXE, Firewall { on: false, ..Firewall::ON }, None, false), RuleStatus::FirewallOff);
-        assert!(matches!(check(&one(RuleView { enabled: false, ..rule("*") }), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(RuleView { allow: true, ..rule("*") }), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(RuleView { profiles: 3, ..rule("*") }), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(rule("*")), r"C:\other.exe", Firewall::ON, None, false), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(rule("LocalSubnet")), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
+        let no_net = Adapters::none();
+        assert_eq!(check(&[], EXE, Firewall::ON, &no_net, false), RuleStatus::Missing);
+        assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, &no_net, false), RuleStatus::Effective);
+        assert_eq!(check(&one(rule("*")), &EXE.to_uppercase(), Firewall::ON, &no_net, false), RuleStatus::Effective);
+        assert_eq!(check(&one(rule("*")), EXE, Firewall { on: false, ..Firewall::ON }, &no_net, false), RuleStatus::FirewallOff);
+        assert!(matches!(check(&one(RuleView { enabled: false, ..rule("*") }), EXE, Firewall::ON, &no_net, false), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(RuleView { allow: true, ..rule("*") }), EXE, Firewall::ON, &no_net, false), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(RuleView { profiles: 3, ..rule("*") }), EXE, Firewall::ON, &no_net, false), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(rule("*")), r"C:\other.exe", Firewall::ON, &no_net, false), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(rule("LocalSubnet")), EXE, Firewall::ON, &no_net, false), RuleStatus::Wrong(_)));
         // Keep WSL working: in effect while the gap is WSL's current subnet; Windows may write
         // the ranges in another order or as a prefix.
-        let wsl = (Ipv4Addr::new(172, 27, 80, 1), 20);
+        let wsl_addr = Ipv4Addr::new(172, 27, 80, 1);
+        let wsl = Adapters::wsl(wsl_addr, 20).with_others(vec![(Ipv4Addr::new(192, 168, 1, 5), 24)]);
         let keep = remote_addresses(Remote::AllExcept(Ipv4Addr::new(172, 27, 80, 0), 20));
-        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, Some(wsl), false), RuleStatus::Effective);
+        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, &wsl, false), RuleStatus::Effective);
         let reordered = format!("{V6_ALL}, 172.27.96.0-255.255.255.255, 0.0.0.0/255.0.0.0, 1.0.0.0-172.27.79.255");
-        assert_eq!(check(&one(rule(&reordered)), EXE, Firewall::ON, Some(wsl), false), RuleStatus::Effective);
-        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, Some((Ipv4Addr::new(172, 30, 0, 1), 20)), true), RuleStatus::WslMoved);
-        // WSL stopped (#123): nothing on this PC owns the exempt subnet. Not refused, but hinted
-        // with Repair, whatever usb_keep_wsl says; no warning for shared devices.
+        assert_eq!(check(&one(rule(&reordered)), EXE, Firewall::ON, &wsl, false), RuleStatus::Effective);
+        assert_eq!(check(&one(rule(&keep)), EXE, Firewall::ON, &Adapters::wsl(Ipv4Addr::new(172, 30, 0, 1), 20), true), RuleStatus::WslMoved);
+        // WSL stopped (#123): nothing on this PC owns the exempt subnet, and no active adapter
+        // overlaps it. Not refused, but hinted with Repair, whatever usb_keep_wsl says; no warning
+        // for shared devices.
+        let disjoint = Adapters::none().with_others(vec![
+            (Ipv4Addr::new(192, 168, 1, 5), 24),
+            (Ipv4Addr::new(172, 27, 96, 1), 20), // adjacent above
+            (Ipv4Addr::new(172, 27, 79, 255), 24), // adjacent below
+            (Ipv4Addr::new(100, 64, 1, 2), 0), // bogus /0 treated as /32
+        ]);
         for keep_wsl in [true, false] {
-            let stopped = check(&one(rule(&keep)), EXE, Firewall::ON, None, keep_wsl);
+            let stopped = check(&one(rule(&keep)), EXE, Firewall::ON, &disjoint, keep_wsl);
             assert_eq!(stopped, RuleStatus::WslStopped, "keep_wsl {keep_wsl}");
             assert!(stopped.ok() && stopped.repairable() && bound_warning(1, &stopped).is_none());
             assert!(stopped.hint().is_some_and(|h| h.contains("Repair")), "{:?}", stopped.hint());
@@ -482,14 +612,14 @@ mod tests {
         }
         assert_eq!(RuleStatus::WslBlocked.menu_hint(0), RuleStatus::WslBlocked.hint());
         assert_eq!(RuleStatus::Effective.menu_hint(3), None);
-        assert_eq!(check(&one(rule(&keep)), EXE, Firewall { on: false, ..Firewall::ON }, None, true), RuleStatus::FirewallOff, "firewall off comes first");
-        assert!(matches!(check(&one(rule(&keep.replace("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ffff::"))), EXE, Firewall::ON, None, true), RuleStatus::Wrong(_)), "IPv6 still checked");
+        assert_eq!(check(&one(rule(&keep)), EXE, Firewall { on: false, ..Firewall::ON }, &no_net, true), RuleStatus::FirewallOff, "firewall off comes first");
+        assert!(matches!(check(&one(rule(&keep.replace("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ffff::"))), EXE, Firewall::ON, &no_net, true), RuleStatus::Wrong(_)), "IPv6 still checked");
         // A gap that isn't one subnet, or two gaps: wrong.
-        assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.1-255.255.255.255")), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.0-11.255.255.255,13.0.0.0-255.255.255.255")), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
-        assert!(matches!(check(&one(rule("10.0.0.1")), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.1-255.255.255.255")), EXE, Firewall::ON, &no_net, false), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(rule("0.0.0.0-9.255.255.255,11.0.0.0-11.255.255.255,13.0.0.0-255.255.255.255")), EXE, Firewall::ON, &no_net, false), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(rule("10.0.0.1")), EXE, Firewall::ON, &no_net, false), RuleStatus::Wrong(_)));
         // Anything that narrows the block: wrong.
-        assert_eq!(check(&one(RuleView { local_ports: String::new(), local_addresses: String::new(), ..rule("*") }), EXE, Firewall::ON, None, false), RuleStatus::Effective);
+        assert_eq!(check(&one(RuleView { local_ports: String::new(), local_addresses: String::new(), ..rule("*") }), EXE, Firewall::ON, &no_net, false), RuleStatus::Effective);
         for narrowed in [
             RuleView { protocol: 6, ..rule("*") },
             RuleView { protocol: 6, local_ports: "3240".into(), ..rule("*") },
@@ -498,13 +628,13 @@ mod tests {
             RuleView { interfaces: true, ..rule("*") },
             RuleView { service: "other".into(), ..rule("*") },
         ] {
-            assert!(matches!(check(&one(narrowed.clone()), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)), "{narrowed:?}");
+            assert!(matches!(check(&one(narrowed.clone()), EXE, Firewall::ON, &no_net, false), RuleStatus::Wrong(_)), "{narrowed:?}");
         }
-        assert!(matches!(check(&[rule("*"), rule("*")], EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)), "two rules by the name");
+        assert!(matches!(check(&[rule("*"), rule("*")], EXE, Firewall::ON, &no_net, false), RuleStatus::Wrong(_)), "two rules by the name");
         // Group Policy overriding local rules: wrong, even with the rule in place.
-        assert!(matches!(check(&one(rule("*")), EXE, Firewall { gp_override: true, ..Firewall::ON }, None, false), RuleStatus::Wrong(w) if w.contains("Group Policy")));
+        assert!(matches!(check(&one(rule("*")), EXE, Firewall { gp_override: true, ..Firewall::ON }, &no_net, false), RuleStatus::Wrong(w) if w.contains("Group Policy")));
         // Another firewall product: can't check, whatever the rules say.
-        assert_eq!(check(&one(rule("*")), EXE, Firewall { third_party: true, ..Firewall::ON }, None, false), RuleStatus::CantCheck);
+        assert_eq!(check(&one(rule("*")), EXE, Firewall { third_party: true, ..Firewall::ON }, &no_net, false), RuleStatus::CantCheck);
         assert!(!RuleStatus::CantCheck.ok() && bound_warning(1, &RuleStatus::CantCheck).is_some());
         assert!(!RuleStatus::CantCheck.repairable() && !RuleStatus::FirewallOff.repairable());
         // Only a product registered for the firewall category (2) counts; unreadable: it does.
@@ -512,21 +642,67 @@ mod tests {
         assert!(!firewall_product(Some(&[0, 1, 3])) && !firewall_product(Some(&[])));
         assert!(RuleStatus::Missing.repairable() && RuleStatus::WslMoved.repairable() && RuleStatus::Effective.hint().is_none());
         // A property Windows couldn't report: the rule doesn't count.
-        assert!(matches!(check(&one(RuleView { readable: false, ..rule("*") }), EXE, Firewall::ON, None, false), RuleStatus::Wrong(_)));
+        assert!(matches!(check(&one(RuleView { readable: false, ..rule("*") }), EXE, Firewall::ON, &no_net, false), RuleStatus::Wrong(_)));
         // "Keep WSL working" with a block-everything rule (made while WSL wasn't running): out of
         // date once WSL runs; fine while it doesn't, or if the user chose to block WSL.
-        let blocked = check(&one(rule("*")), EXE, Firewall::ON, Some(wsl), true);
+        let blocked = check(&one(rule("*")), EXE, Firewall::ON, &wsl, true);
         assert_eq!(blocked, RuleStatus::WslBlocked);
         assert!(blocked.ok() && blocked.hint().is_some() && bound_warning(1, &blocked).is_none(), "protected: a hint, no warning");
-        assert_eq!(check(&one(rule("*")), EXE, Firewall { on: false, ..Firewall::ON }, Some(wsl), true), RuleStatus::FirewallOff);
-        assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, None, true), RuleStatus::Effective);
-        assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, Some(wsl), false), RuleStatus::Effective);
+        assert_eq!(check(&one(rule("*")), EXE, Firewall { on: false, ..Firewall::ON }, &wsl, true), RuleStatus::FirewallOff);
+        assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, &no_net, true), RuleStatus::Effective);
+        assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, &wsl, false), RuleStatus::Effective);
+    }
+
+    #[test]
+    fn overlap_and_exempt_cap() {
+        let wsl_addr = Ipv4Addr::new(172, 27, 80, 1);
+        let keep = remote_addresses(Remote::AllExcept(Ipv4Addr::new(172, 27, 80, 0), 20));
+        // Live overlap (#128): refuses attach and warns, whether WSL is stopped or running, and
+        // for exact match, subset, superset, or /32 (and bogus /0) inside the exempt subnet.
+        for other in [
+            (Ipv4Addr::new(172, 27, 80, 42), 20), // exact subnet
+            (Ipv4Addr::new(172, 27, 85, 10), 24), // subset
+            (Ipv4Addr::new(172, 27, 0, 5), 16),   // superset
+            (Ipv4Addr::new(172, 27, 95, 254), 32), // /32 at top edge
+            (Ipv4Addr::new(172, 27, 80, 5), 0),   // unspecified prefix, host inside gap
+        ] {
+            for net in [
+                Adapters::none().with_others(vec![other]),
+                Adapters::wsl(wsl_addr, 20).with_others(vec![other]),
+                Adapters::wsl(Ipv4Addr::new(172, 30, 0, 1), 20).with_others(vec![other]),
+            ] {
+                let s = check(&one(rule(&keep)), EXE, Firewall::ON, &net, true);
+                assert_eq!(s, RuleStatus::WslOverlap, "other {other:?}, wsl {:?}", net.wsl);
+                assert!(!s.ok() && s.repairable() && bound_warning(1, &s).is_some());
+            }
+        }
+        // Firewall off still beats WslOverlap (Repair can't turn Windows Firewall on).
+        let overlap_net = Adapters::none().with_others(vec![(Ipv4Addr::new(172, 27, 85, 10), 24)]);
+        assert_eq!(check(&one(rule(&keep)), EXE, Firewall { on: false, ..Firewall::ON }, &overlap_net, true), RuleStatus::FirewallOff);
+        // After Repair wrote `*` while WSL overlaps another adapter: Effective (no Repair loop).
+        let running_overlap = Adapters::wsl(wsl_addr, 20).with_others(vec![(Ipv4Addr::new(172, 27, 85, 10), 24)]);
+        assert_eq!(running_overlap.wsl_exempt(), WslExempt::Overlaps);
+        assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, &running_overlap, true), RuleStatus::Effective);
+        // Unreadable adapter list: `*` is still Effective, an exempt gap fails closed.
+        let bad = Adapters::unreadable();
+        assert_eq!(bad.wsl_exempt(), WslExempt::Unreadable);
+        assert_eq!(check(&one(rule("*")), EXE, Firewall::ON, &bad, true), RuleStatus::Effective);
+        assert!(matches!(check(&one(rule(&keep)), EXE, Firewall::ON, &bad, true), RuleStatus::Wrong(w) if w.contains("adapters")));
+        // Exempt subnet size cap (#128): wider than /16 is refused, /16 itself is allowed.
+        let half = format!("128.0.0.0-255.255.255.255,{V6_ALL}");
+        assert!(matches!(check(&one(rule(&half)), EXE, Firewall::ON, &Adapters::none(), false), RuleStatus::Wrong(w) if w.contains("wide")));
+        let slash12 = remote_addresses(Remote::AllExcept(Ipv4Addr::new(172, 16, 0, 0), 12));
+        assert!(matches!(check(&one(rule(&slash12)), EXE, Firewall::ON, &Adapters::wsl(Ipv4Addr::new(172, 16, 0, 1), 12), true), RuleStatus::Wrong(w) if w.contains("wide")));
+        assert_eq!(Adapters::wsl(Ipv4Addr::new(172, 16, 0, 1), 12).wsl_exempt(), WslExempt::Overlaps);
+        let slash16 = remote_addresses(Remote::AllExcept(Ipv4Addr::new(172, 27, 0, 0), 16));
+        assert_eq!(check(&one(rule(&slash16)), EXE, Firewall::ON, &Adapters::wsl(Ipv4Addr::new(172, 27, 0, 1), 16), true), RuleStatus::Effective);
     }
 
     #[test]
     fn ipv6_must_be_blocked_too() {
         let v4_all = "0.0.0.0-255.255.255.255";
-        let v6 = |r: &str| check(&one(rule(r)), EXE, Firewall::ON, None, false);
+        let no_net = Adapters::none();
+        let v6 = |r: &str| check(&one(rule(r)), EXE, Firewall::ON, &no_net, false);
         assert!(matches!(v6(v4_all), RuleStatus::Wrong(w) if w.contains("IPv6")), "IPv4 only");
         assert!(matches!(v6("0.0.0.0/0"), RuleStatus::Wrong(_)));
         for full in [format!("{v4_all},{V6_ALL}"), format!("{v4_all},::/0"), format!("{v4_all}, ::/1, 8000::/1"), format!("{v4_all},::-7fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,8000::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")] {

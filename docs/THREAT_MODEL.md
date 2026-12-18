@@ -304,13 +304,13 @@ entitlement and isn't released yet. These are the rules both follow:
   isn't holding it, for as long as it stays shared; that is usbipd's model, and a shared PC
   shouldn't bind devices. The viewer imports only from usbipd's own process (checked by process
   id), so another local program listening on usbipd's port doesn't get the device. Residual
-  (accepted, remote): with *Keep WSL working*, the rule exempts WSL's subnet by address. While WSL
-  is stopped nothing on the PC owns that subnet, and while it runs the LAN may overlap it; a
-  computer on a network numbered over it (a corporate or hotel LAN in 172.16.0.0/12, a rogue DHCP
-  server) passes both the block rule and usbipd's local-subnet allow rule and could import a
-  shared device. Attaching isn't refused (WSL would lose usbipd each time it stopped); while a
-  device is shared and WSL is stopped, the USB devices menu says so and offers Repair. *Block
-  everything* avoids it ([USB_REDIRECTION.md §4.2](USB_REDIRECTION.md#42-on-the-pc-usbipd-and-its-port)).
+  (accepted, remote): with *Keep WSL working*, the rule exempts WSL's subnet (at most a `/16`) by
+  address. Glide checks all other active non-loopback IPv4 adapters against the exempt range and
+  refuses to attach (and warns on shared devices, with Repair falling back to blocking everything)
+  whenever a live overlap exists, whether WSL is running or stopped. While WSL is stopped with no
+  active overlap, attaching isn't refused (WSL would lose usbipd each time it stopped), and while a
+  device is shared the USB devices menu says so and offers Repair. *Block everything* avoids it
+  ([USB_REDIRECTION.md §4.2](USB_REDIRECTION.md#42-on-the-pc-usbipd-and-its-port)).
 - **Elevation on the PC** is one UAC prompt per device, for Glide's own `--usb-setup` step, which
   runs `usbipd.exe` by an absolute path only administrators control (HKLM, the Program Files known
   folder), with fixed arguments, and refuses when the file or its folders are writable by anyone

@@ -23,7 +23,7 @@ use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_DISPATCH, VT_EMPTY, VT_NULL};
 
 use super::firewall::{expand, Com};
-use crate::usb::fwrule::{self, Firewall, Remote, RuleStatus, RuleView, WslChoice};
+use crate::usb::fwrule::{self, Adapters, Firewall, Remote, RuleStatus, RuleView, WslChoice, WslExempt};
 use crate::usb::setup::{self as logic, SetupArgs, Step};
 use crate::usb::usbipd;
 
@@ -260,10 +260,12 @@ pub fn state(exe: &Path) -> Result<usbipd::State, String> {
     usbipd::parse_state(&run_usbipd(exe, &["state"])?)
 }
 
-/// WSL's subnet: the first IPv4 address of the `vEthernet (WSL…)` adapter and its prefix. None
-/// when WSL isn't running (the adapter comes and goes with it) or uses mirrored networking.
-pub fn wsl_subnet() -> Option<(Ipv4Addr, u8)> {
+/// This PC's IPv4 adapters: WSL's subnet (`vEthernet (WSL…)`), plus every other active
+/// non-loopback adapter's IPv4 subnets (so `fwrule::check` can detect a live overlap with an
+/// exempt WSL subnet). Returns `Adapters::unreadable()` if `GetAdaptersAddresses` fails.
+pub fn adapters() -> Adapters {
     use windows::Win32::NetworkManagement::IpHelper::*;
+    use windows::Win32::NetworkManagement::Ndis::{IfOperStatusDown, IfOperStatusLowerLayerDown, IfOperStatusNotPresent};
     use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size = 16 * 1024u32;
@@ -277,20 +279,36 @@ pub fn wsl_subnet() -> Option<(Ipv4Addr, u8)> {
             continue;
         }
         if r != ERROR_SUCCESS.0 {
-            return None;
+            return Adapters::unreadable();
         }
+        let mut out = Adapters::none();
         // SAFETY: on success the list lives in `buf`, linked by `Next`, ending in null.
         unsafe {
             let mut a = first;
             while !a.is_null() {
                 let name = (*a).FriendlyName.to_string().unwrap_or_default();
-                if name.starts_with("vEthernet (WSL") {
+                let is_wsl = name.starts_with("vEthernet (WSL");
+                let st = (*a).OperStatus;
+                let skip_other = !is_wsl
+                    && ((*a).IfType == IF_TYPE_SOFTWARE_LOOPBACK
+                        || st == IfOperStatusDown
+                        || st == IfOperStatusNotPresent
+                        || st == IfOperStatusLowerLayerDown);
+                if !skip_other {
                     let mut u = (*a).FirstUnicastAddress;
                     while !u.is_null() {
                         let sa = (*u).Address.lpSockaddr;
                         if !sa.is_null() && (*sa).sa_family == AF_INET {
                             let b = (*sa.cast::<SOCKADDR_IN>()).sin_addr.S_un.S_un_b;
-                            return Some((Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4), (*u).OnLinkPrefixLength));
+                            let addr = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+                            let prefix = (*u).OnLinkPrefixLength;
+                            if is_wsl {
+                                if out.wsl.is_none() {
+                                    out.wsl = Some((addr, prefix));
+                                }
+                            } else if !addr.is_loopback() {
+                                out.others.push((addr, prefix));
+                            }
                         }
                         u = (*u).Next;
                     }
@@ -298,9 +316,15 @@ pub fn wsl_subnet() -> Option<(Ipv4Addr, u8)> {
                 a = (*a).Next;
             }
         }
-        return None;
+        return out;
     }
-    None
+    Adapters::unreadable()
+}
+
+/// WSL's subnet: the first IPv4 address of the `vEthernet (WSL…)` adapter and its prefix. None
+/// when WSL isn't running (the adapter comes and goes with it) or uses mirrored networking.
+pub fn wsl_subnet() -> Option<(Ipv4Addr, u8)> {
+    adapters().wsl
 }
 
 fn policy() -> Result<INetFwPolicy2, String> {
@@ -464,22 +488,22 @@ pub fn rule_status(exe: &Path, keep_wsl: bool) -> Result<RuleStatus, String> {
     let _com = Com::init();
     let policy = policy()?;
     let rules: Vec<RuleView> = glide_rules(&policy)?.into_iter().map(|(v, _)| v).collect();
-    Ok(fwrule::check(&rules, &exe.to_string_lossy(), firewall(&policy), wsl_subnet(), keep_wsl))
+    Ok(fwrule::check(&rules, &exe.to_string_lossy(), firewall(&policy), &adapters(), keep_wsl))
 }
 
 /// Replaces Glide's rule(s) with one for `exe`, then reads it back. Elevated only. The new rule is
 /// added (under a temporary name) before the old ones are removed, so usbipd is never left
 /// without a block rule meanwhile.
-fn add_rule(exe: &Path, choice: WslChoice) -> Result<(), String> {
+fn add_rule(exe: &Path, choice: WslChoice, wsl: WslExempt) -> Result<(), String> {
     let _com = Com::init();
     let policy = policy()?;
-    let wsl = wsl_subnet();
     let remote = match (choice, wsl) {
-        (WslChoice::KeepWsl, Some((a, p))) => {
-            let (net, p) = fwrule::subnet(a, p);
-            Remote::AllExcept(net, p)
+        (WslChoice::KeepWsl, WslExempt::Subnet(net, p)) => Remote::AllExcept(net, p),
+        (WslChoice::KeepWsl, WslExempt::Overlaps) => {
+            crate::viewer_log!("usb setup: WSL's network overlaps another network on this PC (or is wider than /{}), so the rule blocks everything", fwrule::MIN_EXEMPT_PREFIX);
+            Remote::All
         }
-        (WslChoice::KeepWsl, None) => {
+        (WslChoice::KeepWsl, WslExempt::NotRunning | WslExempt::Unreadable) => {
             crate::viewer_log!("usb setup: WSL isn't running, so the rule blocks everything (Repair once it runs to keep it working)");
             Remote::All
         }
@@ -536,7 +560,7 @@ fn add_rule(exe: &Path, choice: WslChoice) -> Result<(), String> {
         }
     }
     let rules: Vec<RuleView> = glide_rules(&policy)?.into_iter().map(|(v, _)| v).collect();
-    match fwrule::check(&rules, &want.app, firewall(&policy), wsl, choice == WslChoice::KeepWsl) {
+    match fwrule::check(&rules, &want.app, firewall(&policy), &adapters(), choice == WslChoice::KeepWsl) {
         s if s.ok() => Ok(()),
         s => Err(s.describe()),
     }
@@ -662,11 +686,12 @@ pub fn setup_main(argv: &[String]) -> i32 {
         }
     };
     crate::viewer_log!("usb setup: {} (usbipd at {})", args.command_line(), exe.display());
+    let wsl = adapters().wsl_exempt();
     let code = logic::run(
         &args,
-        wsl_subnet().is_some(),
+        wsl,
         |step| match step {
-            Step::Rule(choice) => add_rule(&exe, *choice),
+            Step::Rule(choice) => add_rule(&exe, *choice, wsl),
             Step::Check(b) => {
                 let st = state(&exe)?;
                 let now = st.by_busid(b.busid()).filter(|d| d.present()).and_then(|d| d.vid_pid());
@@ -699,6 +724,7 @@ pub fn elevate(owner: HWND, args: &SetupArgs) -> Result<Option<String>, String> 
     match p.wait() {
         Some(logic::EXIT_OK) => Ok(None),
         Some(logic::EXIT_WSL_NOT_RUNNING) => Ok(Some(logic::exit_text(Some(logic::EXIT_WSL_NOT_RUNNING)).to_string())),
+        Some(logic::EXIT_WSL_OVERLAPS) => Ok(Some(logic::exit_text(Some(logic::EXIT_WSL_OVERLAPS)).to_string())),
         code => Err(logic::exit_text(code).to_string()),
     }
 }
