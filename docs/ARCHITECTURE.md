@@ -78,10 +78,11 @@ does the following:
   the newest one. Encoded frames wait in the session's `VideoSendQueue` until the channel takes
   them; a base keyframe or a capture restart drops the stale ones still waiting there, and a
   viewer's keyframe request is ignored while a keyframe is already on its way.
-- **Capture size (fast mode):** when the encoder skips more than 15% of the frames during
-  sustained motion for 2 s, the capture width is capped (2560, then 1920) until the screen has
-  been still for 5 s; if it falls behind again within a minute the cap stays for the session.
-  Sharp and hybrid modes keep the native size. `GLIDE_ADAPTIVE_WIDTH=0` turns it off.
+- **Capture size (fast and hybrid modes):** when the encoder skips more than 15% of the frames
+  during sustained motion for 2 s, the capture width is capped (2560, then 1920) until the screen
+  has been still for 5 s; each time it falls behind again within a minute of a lift, the next
+  lift waits longer (20 s, then 60 s). Sharp mode keeps the native size.
+  `GLIDE_ADAPTIVE_WIDTH=0` turns it off.
 - **Display changes:** a display reconfiguration re-captures only if the captured display, its
   mode or the capture size changed (`GLIDE_RECAPTURE_ALWAYS=1` restores the old behavior).
 - **Idle frames:** the host sends nothing while the screen is idle. In fast mode, an idle timer

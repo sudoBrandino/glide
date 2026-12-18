@@ -16,6 +16,14 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Mac host: hybrid mode (the default) now lowers the capture size while the encoder can't keep up
+  with motion, as fast mode already did. At 4K it used to fall to about 70 of 120 fps with a
+  28 ms encode during motion. The native size comes back once the screen is still, so text stays
+  crisp. A host that keeps falling behind now waits longer before going back to the native size,
+  instead of staying at the lower size for the rest of the session.
+
 ## [0.8.8] - 2026-12-18
 
 Protocol version 2 is unchanged.
