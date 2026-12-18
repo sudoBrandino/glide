@@ -35,6 +35,8 @@ pub const CAP_SECURITY_KEYS: u32 = 1 << 17;
 /// USB redirection (§8): the viewer understands UsbCaps and the device messages (`crate::usb`).
 /// Set only with config `usb_redirection` on, outside Glide Cloud sessions (`usb::viewer_caps`).
 pub const CAP_USB: u32 = 1 << 18;
+/// Encrypted UDP video with TCP fallback (§9).
+pub const CAP_UDP_VIDEO: u32 = 1 << 19;
 
 /// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
 pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
@@ -521,9 +523,9 @@ pub struct FrameTiming {
     pub submit: u32,
     /// Encoder output callback.
     pub encoded: u32,
-    /// Queued on the connection (record sealed, `send` called).
+    /// Queued on TCP (record sealed, `send` called) or entered the UDP pacer.
     pub enqueued: u32,
-    /// The network stack accepted the whole record (send completion).
+    /// TCP send completion or the first send of the last UDP fragment.
     pub sent: u32,
 }
 

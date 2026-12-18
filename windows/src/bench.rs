@@ -238,7 +238,7 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
                 }
                 audio_last_rx = Some(rx_us);
             }
-            NetEvent::Msg(_) => {}
+            NetEvent::VideoPath(_) | NetEvent::Msg(_) => {}
         }
     }
     let elapsed = start.elapsed().as_secs_f64();

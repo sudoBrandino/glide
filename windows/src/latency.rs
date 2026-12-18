@@ -32,6 +32,8 @@ use std::collections::{HashMap, VecDeque};
 pub const SCANOUT_WAIT_US: u64 = 300_000;
 /// Records that never complete (frame skipped, timing lost) are dropped after this.
 pub const EXPIRE_US: u64 = 3_000_000;
+/// A TCP FrameTiming may lead its UDP frame, or the frame may never arrive (§9.6).
+const MATCH_US: u64 = 1_000_000;
 /// HUD / LatencyReport window.
 pub const WINDOW_US: u64 = 2_000_000;
 
@@ -47,6 +49,12 @@ struct Pending {
     present_id: Option<u64>,
     scanout: Option<u64>,
     born: u64,
+}
+
+impl Pending {
+    fn unmatched_expired(&self, now: u64) -> bool {
+        (self.host.is_none() || self.recv.is_none()) && now.saturating_sub(self.born) >= MATCH_US
+    }
 }
 
 /// Stage durations of one finished frame, in ms. None = not measured.
@@ -126,8 +134,8 @@ pub struct Tracker {
     presents: bool,
     pending: HashMap<u32, Pending>,
     pending_gt: Vec<PendingGt>,
-    /// Recent (frame_id, capture_us), for ground-truth comparisons after records finished.
-    recent_capture: VecDeque<(u32, u64)>,
+    /// Recent (frame_id, capture_us, arrival_us), for ground-truth comparisons after records finished.
+    recent_capture: VecDeque<(u32, u64, u64)>,
     window: VecDeque<Sample>,
     gt_window: VecDeque<GroundTruth>,
     /// Keep every finished sample (latency-test / bench reports).
@@ -182,6 +190,11 @@ impl Tracker {
             self.pending.clear();
             self.dropped += n;
         }
+        // Enforce the match window even between periodic ticks.
+        if self.pending.get(&id).is_some_and(|r| r.unmatched_expired(now)) {
+            self.pending.remove(&id);
+            self.dropped += 1;
+        }
         self.pending.entry(id).or_insert_with(|| Pending { born: now, ..Default::default() })
     }
 
@@ -193,7 +206,7 @@ impl Tracker {
 
     pub fn on_timing(&mut self, ft: FrameTiming, now: u64) {
         self.host_timing_seen = true;
-        self.recent_capture.push_back((ft.frame_id, ft.capture_us));
+        self.recent_capture.push_back((ft.frame_id, ft.capture_us, now));
         if self.recent_capture.len() > 256 {
             self.recent_capture.pop_front();
         }
@@ -264,7 +277,7 @@ impl Tracker {
             if ready {
                 done.push((id, r.clone()));
                 false
-            } else if now.saturating_sub(r.born) > EXPIRE_US {
+            } else if r.unmatched_expired(now) || now.saturating_sub(r.born) > EXPIRE_US {
                 expired += 1;
                 false
             } else {
@@ -285,6 +298,7 @@ impl Tracker {
                 self.window.push_back(s);
             }
         }
+        self.recent_capture.retain(|&(_, _, t)| now.saturating_sub(t) < MATCH_US);
         // Ground truth.
         let mut keep = Vec::new();
         for g in std::mem::take(&mut self.pending_gt) {
@@ -298,7 +312,7 @@ impl Tracker {
             let instrumented = g
                 .last_frame
                 .and_then(|f| self.recent_capture.iter().rev().find(|x| x.0 == f))
-                .and_then(|&(_, cap)| c.host_to_client_us(cap))
+                .and_then(|&(_, cap, _)| c.host_to_client_us(cap))
                 .map(|cap_c| ms_i(cap_c, g.present));
             let gt = GroundTruth {
                 t: now,
@@ -481,6 +495,22 @@ mod tests {
 
     fn timing(id: u32, cap: u64) -> FrameTiming {
         FrameTiming { frame_id: id, capture_us: cap, flags: 0, callback: 2_000, submit: 2_100, encoded: 12_100, enqueued: 12_300, sent: 12_500 }
+    }
+
+    #[test]
+    fn timing_can_lead_udp_video_by_less_than_one_second() {
+        let mut t = Tracker::new(false);
+        t.on_timing(timing(1, 0), 10);
+        t.on_timing(timing(2, 0), 10);
+        t.on_recv(1, 0, 10 + MATCH_US - 1);
+        t.on_recv(2, 0, 10 + MATCH_US);
+        assert!(t.pending[&1].host.is_some());
+        assert!(t.pending[&2].host.is_none());
+        t.on_timing(timing(3, 0), 10 + MATCH_US);
+        t.tick(10 + 2 * MATCH_US, None);
+        assert!(t.pending.contains_key(&1));
+        assert!(!t.pending.contains_key(&3));
+        assert!(t.recent_capture.is_empty());
     }
 
     #[test]

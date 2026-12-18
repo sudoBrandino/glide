@@ -245,6 +245,7 @@ dependencies = [
  "embed-resource",
  "getrandom",
  "hkdf",
+ "libc",
  "png",
  "serde",
  "serde_json",

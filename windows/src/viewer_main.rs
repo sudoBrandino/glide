@@ -51,6 +51,7 @@ pub struct Args {
     clipboard_sync_secrets: bool,
     /// Audio playback. None = config ("audio", default on); --no-audio.
     audio: Option<bool>,
+    no_udp: bool,
     /// Headless WASAPI check (plays digital silence only), seconds.
     audio_selftest: Option<f64>,
     /// Use this saved connection (id, name or address) and make it the active one.
@@ -104,6 +105,7 @@ const USAGE: &str = "usage: Glide.exe --viewer [host[:port] [--no-listen] | --li
                      connection pairs again; the Mac must be in \"Pair New Viewer…\" mode)
   --identity         print this viewer's key fingerprint (shown on the Mac while pairing) and exit
   --version          print the version and protocol version, then exit
+  --no-udp           keep video on TCP (config udp_video)
   --no-audio         don't stream the Mac's sound (config \"audio\"; Ctrl+Alt+Shift+A mutes)
   --audio-selftest [SECONDS]
                      headless: open the default output device and run the audio path on
@@ -159,6 +161,7 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
             "--setup" => a.setup = true,
             "--after-setup" => a.after_setup = true,
             "--latency-test" => a.latency_test = true,
+            "--no-udp" => a.no_udp = true,
             "--no-audio" => a.audio = Some(false),
             "--audio-selftest" => {
                 let secs = match it.peek() {
@@ -590,6 +593,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             caps = crate::usb::viewer_caps(caps, store.config.usb_redirection && !crate::win::usb::policy().disabled, None);
         }
     }
+    if store.config.udp_video && !args.no_udp {
+        caps |= protocol::CAP_UDP_VIDEO;
+    }
     let audio_on = args.audio.unwrap_or(store.config.audio);
     if audio_on {
         caps |= protocol::CAP_AUDIO_PCM;
@@ -837,9 +843,10 @@ mod tests {
         let a = p(&["--listen", "7421", "--password", "x"]).unwrap();
         assert_eq!(a.listen, Some(7421), "v1 --password is accepted and ignored");
         assert!(p(&["--identity"]).unwrap().identity);
-        let a = p(&["mac.local:7420", "--ctrl-as-cmd", "--forget-host", "--no-clipboard", "--no-audio"]).unwrap();
+        let a = p(&["mac.local:7420", "--ctrl-as-cmd", "--forget-host", "--no-clipboard", "--no-audio", "--no-udp"]).unwrap();
         assert_eq!(a.clipboard, Some(false));
         assert_eq!(a.audio, Some(false));
+        assert!(a.no_udp);
         assert_eq!(p(&["--audio-selftest"]).unwrap().audio_selftest, Some(3.0));
         assert_eq!(p(&["--audio-selftest", "5"]).unwrap().audio_selftest, Some(5.0));
         assert_eq!(a.host.as_deref(), Some("mac.local:7420"));

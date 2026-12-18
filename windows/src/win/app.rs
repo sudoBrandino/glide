@@ -178,6 +178,7 @@ struct CursorState {
 
 #[derive(Default)]
 struct Stats {
+    udp_video: AtomicBool,
     decoded: AtomicU64,
     presented: AtomicU64,
     bytes: AtomicU64,
@@ -2291,6 +2292,7 @@ fn update_hud(sh: &Shared, host_name: &str, status: &Option<String>, kb_released
         host_name: host_name.to_string(),
         status: status.clone(),
         video: (cfg.width, cfg.height),
+        udp_video: sh.stats.udp_video.load(Ordering::Relaxed),
         codec: cfg.codec.name().to_string(),
         chroma: cfg.chroma_name().to_string(),
         decoder: sh.decoder_desc.lock().unwrap().clone(),
@@ -4366,6 +4368,7 @@ fn sk_host_label(shared: &Shared) -> String {
 
 /// Run one authenticated connection until it closes. Returns the close reason, or None on quit.
 fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQueue<RenderCmd>>, hwnd_raw: isize, sk: SkSetup) -> Option<String> {
+    shared.stats.udp_video.store(false, Ordering::Relaxed);
     let cfg = conn.config;
     crate::viewer_log!(
         "connected to {} ({}x{} {} {}, scale {})",
@@ -4397,7 +4400,11 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
     tx.send(RenderCmd::Config(cfg));
     shared.latency.lock().unwrap().reset();
 
-    let (ended_tx, ended_rx) = mpsc::channel::<String>();
+    enum SessionEvent {
+        RequestKeyframe,
+        Closed(String),
+    }
+    let (ended_tx, ended_rx) = mpsc::channel::<SessionEvent>();
     // Security keys (§7): off until the host offers them and the user switches them on.
     // USB devices (§8): nothing attached until the user picks one.
     let usb_link = usb::connected(conn.sender.clone(), sk.usb, sk.host_label.clone(), conn.host_key.to_vec(), hwnd_raw);
@@ -4409,6 +4416,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
         let sk_link = sk_link.clone();
         let usb_link = usb_link.clone();
         conn.spawn_receiver(move |ev| match ev {
+            NetEvent::VideoPath(on) => shared.stats.udp_video.store(on, Ordering::Relaxed),
             NetEvent::Msg(HostMsg::VideoFrame { frame_id, flags, rects, data, .. }) => {
                 if shared.latency_active() {
                     shared.latency.lock().unwrap().on_recv(frame_id, flags, now_us());
@@ -4431,7 +4439,8 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                     crate::viewer_log!("video queue overflow #{n}: dropped the decode backlog; {next}");
                 }
                 if sent.request_keyframe {
-                    let _ = sender.send(&ClientMsg::RequestKeyframe);
+                    // Keep TCP writes off the UDP receive thread.
+                    let _ = ended_tx.send(SessionEvent::RequestKeyframe);
                 }
             }
             NetEvent::Msg(HostMsg::SharpLayerConfig(c)) => {
@@ -4585,7 +4594,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
             }
             NetEvent::Msg(_) => {}
             NetEvent::Closed(reason) => {
-                let _ = ended_tx.send(reason);
+                let _ = ended_tx.send(SessionEvent::Closed(reason));
             }
         });
     }
@@ -4620,7 +4629,10 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
 
     let reason = loop {
         match ended_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(r) => break Some(r),
+            Ok(SessionEvent::Closed(r)) => break Some(r),
+            Ok(SessionEvent::RequestKeyframe) => {
+                let _ = conn.sender.send(&ClientMsg::RequestKeyframe);
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break Some("receiver ended".into()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if shared.quit.load(Ordering::Relaxed) {
@@ -4636,7 +4648,10 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                 // don't wait for the receive thread, which on Windows can stay blocked in recv()
                 // on a dead link until TCP gives up. It stays silent once `conn.stop()` ran.
                 if conn.sender.is_closed() {
-                    let r = ended_rx.recv_timeout(Duration::from_millis(200)).ok();
+                    let r = match ended_rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(SessionEvent::Closed(r)) => Some(r),
+                        _ => None,
+                    };
                     break Some(r.or_else(|| conn.sender.close_reason()).unwrap_or_else(|| "closed by the viewer".into()));
                 }
             }
