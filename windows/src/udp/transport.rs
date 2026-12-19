@@ -18,11 +18,112 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 
-struct Active(Arc<AtomicBool>);
+// Datagrams read per pass before the worker ticks, so feedback and NACKs keep their timing
+// while a backlog is read.
+pub(super) const BATCH: usize = 64;
+// Consecutive receive errors, with no datagram between them, that end the path.
+const ERRORS: u32 = 64;
+
+pub(super) struct Active {
+    on: Arc<AtomicBool>,
+    orphaned: Arc<AtomicBool>,
+}
+
+impl Active {
+    pub fn new(on: Arc<AtomicBool>, orphaned: Arc<AtomicBool>) -> Self {
+        Self { on, orphaned }
+    }
+}
 
 impl Drop for Active {
+    // A worker that ends with UDP shown (a panic) never sent `VideoPath(false)`: the next
+    // change on the TCP reader does.
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if self.on.swap(false, Ordering::AcqRel) {
+            self.orphaned.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// The host's own datagrams: IP and port only. An IPv6 source never carries the flow label or
+/// scope id of the TCP peer address it is compared with.
+pub(super) fn from_peer(source: SocketAddr, peer: SocketAddr) -> bool {
+    source.ip() == peer.ip() && source.port() == peer.port()
+}
+
+// An ICMP error for an earlier send (Windows reports port unreachable on recv) or a datagram
+// larger than the buffer: the datagram is lost, but the socket is fine.
+fn dropped(e: &io::Error) -> bool {
+    #[cfg(windows)]
+    const RESETS: [i32; 2] = [10040, 10052]; // WSAEMSGSIZE, WSAENETRESET
+    #[cfg(unix)]
+    const RESETS: [i32; 2] = [libc::EMSGSIZE, libc::ENETRESET];
+    matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused)
+        || e.raw_os_error().is_some_and(|code| RESETS.contains(&code))
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Pass {
+    /// The socket is empty: the worker may wait.
+    Drained,
+    /// `BATCH` datagrams read: the socket may hold more.
+    More,
+    /// The socket keeps failing.
+    Failed,
+}
+
+pub(super) struct Reader {
+    peer: SocketAddr,
+    errors: u32,
+    unexpected: bool,
+    // One extra byte detects truncation even on platforms where recv returns the buffer length.
+    buf: [u8; 1453],
+}
+
+impl Reader {
+    pub fn new(peer: SocketAddr) -> Self {
+        Self { peer, errors: 0, unexpected: false, buf: [0; 1453] }
+    }
+
+    /// Read what the socket holds, up to `BATCH` datagrams, before the worker runs any timer.
+    /// After a stall (the handler lock, preemption) the queue holds fragments that arrived
+    /// before `now`, and expiring first would abandon a frame they complete.
+    pub fn pass(
+        &mut self,
+        receiver: &mut Receiver,
+        mut recv: impl FnMut(&mut [u8]) -> io::Result<(usize, SocketAddr)>,
+        now: impl Fn() -> u64,
+    ) -> Pass {
+        let mut read = 0;
+        while read < BATCH {
+            match recv(&mut self.buf) {
+                Ok((n, source)) => {
+                    read += 1;
+                    self.errors = 0;
+                    if from_peer(source, self.peer) {
+                        receiver.receive(&mut self.buf[..n], now());
+                    } else if !self.unexpected {
+                        crate::viewer_log!("UDP video: ignoring packets outside the offered endpoint");
+                        self.unexpected = true;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Pass::Drained,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if dropped(&e) => {
+                    read += 1;
+                    receiver.drops += 1;
+                }
+                Err(e) => {
+                    read += 1;
+                    self.errors += 1;
+                    if self.errors >= ERRORS {
+                        crate::viewer_log!("UDP video: receive keeps failing: {e}");
+                        return Pass::Failed;
+                    }
+                }
+            }
+        }
+        Pass::More
     }
 }
 
@@ -35,6 +136,8 @@ pub(crate) enum Change {
 pub(crate) struct Path {
     changes: mpsc::Sender<(Change, mpsc::Sender<(u16, bool)>)>,
     active: Arc<AtomicBool>,
+    orphaned: Arc<AtomicBool>,
+    handle: Arc<dyn Fn(NetEvent) + Send + Sync>,
     stop: Arc<AtomicBool>,
     wake: Arc<Wake>,
     worker: Option<JoinHandle<()>>,
@@ -48,8 +151,9 @@ impl Path {
         last_epoch: u16,
         sender: Sender,
         filter: Option<PlainFilter>,
-        handle: impl Fn(NetEvent) + Send + 'static,
+        handle: impl Fn(NetEvent) + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        let handle: Arc<dyn Fn(NetEvent) + Send + Sync> = Arc::new(handle);
         peer.set_port(offer.port);
         let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, None)?;
         if let Err(e) = socket.set_recv_buffer_size(8 << 20) {
@@ -62,11 +166,17 @@ impl Path {
         socket.bind(&local.into())?;
         socket.set_nonblocking(true)?;
         let socket = UdpSocket::from(socket);
+        #[cfg(windows)]
+        if let Err(e) = crate::win::udp_wait::ignore_icmp_resets(&socket) {
+            crate::viewer_log!("UDP video: can't turn off ICMP resets: {e}");
+        }
         let (wait, wake) = Wait::new(&socket)?;
         let port = socket.local_addr()?.port();
         let (changes, rx) = mpsc::channel::<(Change, mpsc::Sender<(u16, bool)>)>();
         let active = Arc::new(AtomicBool::new(false));
-        let worker_active = active.clone();
+        let orphaned = Arc::new(AtomicBool::new(false));
+        let worker_active = Active::new(active.clone(), orphaned.clone());
+        let worker_handle = handle.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         // One possible Close per offer. A blocked TCP writer must never hold up
@@ -81,17 +191,48 @@ impl Path {
         let (start, answer) = mpsc::channel();
         let worker_sender = sender.clone();
         let worker = thread::Builder::new().name("glide-udp".into()).spawn(move || {
-            let udp = Active(worker_active);
+            let udp = worker_active;
+            let handle = worker_handle;
             let sender = worker_sender;
             if answer.recv().is_err() {
                 return;
             }
             let mut receiver = Receiver::new(&offer, filter, last_epoch, now_us());
             drop(offer);
-            let mut unexpected = false;
-            // One extra byte detects truncation even on platforms where recv returns the buffer length.
-            let mut buf = [0u8; 1453];
+            let mut reader = Reader::new(peer);
+            // Hands the receiver's events on. False when the path is being torn down.
+            let dispatch = |receiver: &mut Receiver| {
+                for event in receiver.events.drain(..) {
+                    if done.load(Ordering::Acquire) || sender.is_closed() {
+                        return false;
+                    }
+                    match event {
+                        Event::Send(data) => {
+                            let _ = socket.send_to(&data, peer);
+                        }
+                        Event::Video(msg) => handle(NetEvent::Msg(msg)),
+                        Event::Path(on) => {
+                            udp.on.store(on, Ordering::Release);
+                            crate::viewer_log!("video path: {}", if on { "UDP" } else { "TCP" });
+                            handle(NetEvent::VideoPath(on));
+                        }
+                        Event::Close { epoch, reason } => {
+                            crate::viewer_log!("closing UDP video epoch {epoch}, reason {reason}");
+                            let _ = close_tx.send(Control::Close { epoch, reason });
+                        }
+                    }
+                }
+                true
+            };
             while !done.load(Ordering::Acquire) && !sender.is_closed() {
+                // Read first: a change's frames and the timers both see the whole backlog.
+                let pass = reader.pass(&mut receiver, |buf| socket.recv_from(buf), now_us);
+                let now = now_us();
+                match pass {
+                    Pass::Drained => receiver.tick(now),
+                    Pass::More => receiver.tick_backlog(now),
+                    Pass::Failed => receiver.fail(3),
+                }
                 let change = rx.try_recv().ok();
                 let ended = match &change {
                     Some((Change::Path(path), _)) => receiver.path(*path, now_us()),
@@ -105,26 +246,8 @@ impl Path {
                     }
                     None => false,
                 };
-                receiver.tick(now_us());
-                for event in receiver.events.drain(..) {
-                    if done.load(Ordering::Acquire) || sender.is_closed() {
-                        return;
-                    }
-                    match event {
-                        Event::Send(data) => {
-                            let _ = socket.send_to(&data, peer);
-                        }
-                        Event::Video(msg) => handle(NetEvent::Msg(msg)),
-                        Event::Path(on) => {
-                            udp.0.store(on, Ordering::Release);
-                            crate::viewer_log!("video path: {}", if on { "UDP" } else { "TCP" });
-                            handle(NetEvent::VideoPath(on));
-                        }
-                        Event::Close { epoch, reason } => {
-                            crate::viewer_log!("closing UDP video epoch {epoch}, reason {reason}");
-                            let _ = close_tx.send(Control::Close { epoch, reason });
-                        }
-                    }
+                if !dispatch(&mut receiver) {
+                    return;
                 }
                 if let Some((_, ack)) = change {
                     let _ = ack.send((receiver.last_epoch, ended));
@@ -132,32 +255,25 @@ impl Path {
                         break;
                     }
                 }
-                match socket.recv_from(&mut buf) {
-                    Ok((n, source)) if source == peer => receiver.receive(&mut buf[..n], now_us()),
-                    Ok(_) => {
-                        if !unexpected {
-                            crate::viewer_log!("UDP video: ignoring packets outside the offered endpoint");
-                            unexpected = true;
+                if pass == Pass::Failed {
+                    // The host falls back to TCP and its VideoPath(0) finds this worker gone.
+                    break;
+                }
+                if pass == Pass::Drained {
+                    let ms = receiver.wait_ms(now_us());
+                    if ms != 0 {
+                        if let Err(e) = wait.wait(&socket, ms) {
+                            crate::viewer_log!("UDP video wait failed: {e}");
+                            receiver.fail(3);
+                            dispatch(&mut receiver);
+                            break;
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        let ms = receiver.wait_ms(now_us());
-                        if ms != 0 {
-                            if let Err(e) = wait.wait(&socket, ms) {
-                                crate::viewer_log!("UDP video wait failed: {e}");
-                                let _ = close_tx.send(Control::Close { epoch: receiver.epoch(), reason: 3 });
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    // Winsock reports asynchronous ICMP errors on recv.
-                    Err(_) => thread::sleep(std::time::Duration::from_millis(1)),
                 }
             }
             crate::viewer_log!("UDP video stopped, {} datagrams dropped", receiver.drops);
         })?;
-        let path = Self { changes, active, stop, wake, worker: Some(worker), control: Some(control) };
+        let path = Self { changes, active, orphaned, handle, stop, wake, worker: Some(worker), control: Some(control) };
         if sender.send_plaintext(&Control::Answer(port).encode()).is_ok() {
             let _ = start.send(());
         }
@@ -174,11 +290,21 @@ impl Path {
                 return ended;
             }
         }
+        // The worker is gone. If it went while showing UDP, the overlay must hear it.
+        if self.orphaned.swap(false, Ordering::AcqRel) {
+            crate::viewer_log!("video path: TCP (UDP worker ended)");
+            (self.handle)(NetEvent::VideoPath(false));
+        }
         true
     }
 
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    /// The overlay still shows UDP: the path is active, or its worker ended without saying so.
+    pub fn shown(&self) -> bool {
+        self.active() || self.orphaned.load(Ordering::Acquire)
     }
 }
 

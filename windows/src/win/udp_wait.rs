@@ -36,6 +36,33 @@ impl Drop for Wake {
     }
 }
 
+/// Winsock otherwise fails the next recv with WSAECONNRESET (or WSAENETRESET) when an ICMP
+/// port-unreachable (or TTL-expired) answers one of our sends: an error for every stray probe.
+pub(crate) fn ignore_icmp_resets(socket: &UdpSocket) -> io::Result<()> {
+    let off: u32 = 0;
+    for code in [SIO_UDP_CONNRESET, SIO_UDP_NETRESET] {
+        let mut returned = 0u32;
+        // `off` outlives the synchronous call; no output buffer, no overlapped I/O.
+        let result = unsafe {
+            WSAIoctl(
+                SOCKET(socket.as_raw_socket() as usize),
+                code,
+                Some(&off as *const u32 as *const _),
+                std::mem::size_of::<u32>() as u32,
+                None,
+                0,
+                &mut returned,
+                None,
+                None,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }.0));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct Wait {
     wake: Arc<Wake>,
     readable: Wake,

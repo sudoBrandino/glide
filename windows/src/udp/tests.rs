@@ -1,6 +1,7 @@
 use super::crypto::{Key, Replay};
 use super::receiver::{Event, Receiver};
 use super::stream::{deadline, Stream};
+use super::transport::{from_peer, Change, Pass, Path, Reader};
 use super::wire::*;
 use crate::protocol::{ClientMsg, HostMsg, CAP_UDP_VIDEO, FRAME_FLAG_KEYFRAME, FRAME_FLAG_SHARP};
 use crate::util::unhex;
@@ -656,4 +657,222 @@ fn queue_delay_uses_interval_minimum_across_wrap() {
     }
     r.tick(270000);
     assert_eq!(reports(&r).iter().map(|f| f.delay).collect::<Vec<_>>(), [0, 6000, 0]);
+}
+
+// A receiver on epoch 1 with a 1 ms smoothed RTT: the shortest LAN deadline, 40 ms.
+fn lan_receiver() -> Receiver {
+    let mut r = Receiver::new(&offer(), None, 0, 0);
+    r.tick(0);
+    send(&mut r, 0, &Payload::Probe { ack: true, id: 0, sent: 0 }.encode(), 1000);
+    r.path(path(true, 1), 1000);
+    r.events.clear();
+    r
+}
+
+fn tail_nacks(r: &Receiver) -> Vec<Vec<Range>> {
+    reports(r).into_iter().map(|f| f.nacks).filter(|n| !n.is_empty()).collect()
+}
+
+#[test]
+fn receiver_one_gap_in_a_paced_keyframe_neither_abandons_nor_renacks_it() {
+    // #145 at the Receiver: timer ticks between fragments, and one 6 ms gap at a 1 ms RTT.
+    let mut r = lan_receiver();
+    let message = frame(47, FRAME_FLAG_KEYFRAME, 1_500_000);
+    let parts = fragments(0, RESYNC, &message);
+    let count = parts.len() as u16;
+    let mut at = 2000;
+    for (i, p) in parts.iter().enumerate() {
+        let next = at + if i == 200 { 6000 } else { 100 };
+        send(&mut r, i as u64 + 1, p, at);
+        // The worker's timer wakes in between: every 50 µs, and through the gap.
+        let mut t = at + 50;
+        while t < next {
+            r.tick(t);
+            t += 50;
+        }
+        at = next;
+    }
+    assert!(r.abandoned().is_empty());
+    assert_eq!(ids(&r), [47]);
+    assert_eq!(tail_nacks(&r), [vec![(0, 201, count - 201)]], "the silence NACKs the unsent tail once");
+}
+
+// Datagrams queued in a simulated socket: (arrival time, sealed bytes).
+struct Queue(std::collections::VecDeque<(u64, Vec<u8>)>);
+
+impl Queue {
+    fn pass(&mut self, reader: &mut Reader, r: &mut Receiver, now: u64) -> Pass {
+        let peer = "127.0.0.1:7420".parse().unwrap();
+        let pass = reader.pass(
+            r,
+            |buf| match self.0.front() {
+                Some((t, dg)) if *t <= now => {
+                    let (_, dg) = self.0.pop_front().unwrap();
+                    buf[..dg.len()].copy_from_slice(&dg);
+                    Ok((dg.len(), peer))
+                }
+                _ => Err(std::io::ErrorKind::WouldBlock.into()),
+            },
+            || now,
+        );
+        match pass {
+            Pass::More => r.tick_backlog(now),
+            _ => r.tick(now),
+        }
+        pass
+    }
+}
+
+#[test]
+fn a_stalled_worker_reads_its_backlog_before_expiring() {
+    // About 600 KB paced at 92 Mbit/s. The worker keeps up for 10 ms, then stalls for 50 ms
+    // (the handler lock) while the rest of the keyframe queues in the socket.
+    let message = frame(48, FRAME_FLAG_KEYFRAME, 600_000);
+    let key = Key::new(&offer().h2c, 42);
+    let queued = || {
+        Queue(
+            fragments(0, RESYNC, &message)
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (2000 + i as u64 * 100, key.seal(i as u64 + 1, p)))
+                .collect(),
+        )
+    };
+    let peer = "127.0.0.1:7420".parse().unwrap();
+
+    // The old order: timers first, at the read time, abandon a keyframe whose rest is queued.
+    let mut old = lan_receiver();
+    let mut q = queued();
+    for now in (2000..12_000).step_by(100).chain([62_000]) {
+        old.tick(now);
+        q.pass(&mut Reader::new(peer), &mut old, now);
+    }
+    assert_eq!(old.abandoned(), [0]);
+
+    let mut r = lan_receiver();
+    let mut q = queued();
+    let mut reader = Reader::new(peer);
+    for now in (2000..12_000).step_by(100) {
+        assert_eq!(q.pass(&mut reader, &mut r, now), Pass::Drained);
+    }
+    let mut now = 62_000;
+    let mut passes = 0;
+    while q.pass(&mut reader, &mut r, now) == Pass::More {
+        passes += 1;
+        now += 100;
+    }
+    assert!(passes >= 6, "the backlog took {passes} passes");
+    for now in (now..now + 200_000).step_by(1000) {
+        q.pass(&mut reader, &mut r, now);
+    }
+    assert!(r.abandoned().is_empty());
+    assert_eq!(r.drops, 0);
+    assert_eq!(ids(&r), [48]);
+    // Feedback kept going while the backlog was read.
+    assert!(reports(&r).iter().any(|f| f.packets > 100 && f.packets < 500));
+}
+
+#[test]
+fn backlog_defers_expiry_only_briefly() {
+    let mut r = lan_receiver();
+    // Frame 0 is missing a fragment and frame 1 has arrived: its clock starts at 2 ms, so it
+    // is abandoned at 42 ms.
+    let a = fragments(0, RESYNC, &frame(1, FRAME_FLAG_KEYFRAME, 2500));
+    send(&mut r, 1, &a[0], 2000);
+    send(&mut r, 2, &fragments(1, 0, &frame(2, 0, 1))[0], 2000);
+    r.tick_backlog(50_000);
+    r.tick_backlog(69_999);
+    assert!(r.abandoned().is_empty(), "a backlog may still hold the repair");
+    r.tick_backlog(70_000);
+    assert_eq!(r.abandoned(), [0]);
+}
+
+#[test]
+fn receive_errors_are_drops_until_they_persist() {
+    use std::io::{Error, ErrorKind};
+    let peer: std::net::SocketAddr = "127.0.0.1:7420".parse().unwrap();
+    let mut r = lan_receiver();
+    let mut reader = Reader::new(peer);
+    #[cfg(unix)]
+    let msgsize = Error::from_raw_os_error(libc::EMSGSIZE);
+    #[cfg(windows)]
+    let msgsize = Error::from_raw_os_error(10040);
+    let probe = Key::new(&offer().h2c, 42).seal(1, &Payload::Probe { ack: false, id: 5, sent: 1 }.encode());
+    let mut script = vec![
+        Err(Error::from(ErrorKind::ConnectionReset)),
+        Err(msgsize),
+        Err(Error::from(ErrorKind::ConnectionRefused)),
+        Err(Error::from(ErrorKind::Interrupted)),
+        Ok(probe),
+        Err(Error::from(ErrorKind::WouldBlock)),
+    ]
+    .into_iter();
+    let pass = reader.pass(
+        &mut r,
+        |buf| {
+            script.next().unwrap().map(|dg| {
+                buf[..dg.len()].copy_from_slice(&dg);
+                (dg.len(), peer)
+            })
+        },
+        || 2000,
+    );
+    assert_eq!(pass, Pass::Drained);
+    assert_eq!(r.drops, 3);
+    r.tick(2000);
+    assert_eq!(r.events.len(), 1, "the probe was answered");
+
+    // A failure that isn't about one datagram: a pass gives up after 64 in a row, and a
+    // datagram in between starts the count again.
+    let mut calls = 0;
+    let pass = reader.pass(
+        &mut r,
+        |_| {
+            calls += 1;
+            if calls == 40 {
+                Ok((0, "127.0.0.2:7420".parse().unwrap()))
+            } else {
+                Err(Error::other("socket gone"))
+            }
+        },
+        || 3000,
+    );
+    assert_eq!(pass, Pass::More);
+    let pass = reader.pass(&mut r, |_| Err(Error::other("socket gone")), || 3000);
+    assert_eq!(pass, Pass::Failed);
+}
+
+#[test]
+fn the_host_is_matched_by_ip_and_port() {
+    use std::net::{SocketAddr, SocketAddrV6};
+    let ip = "fd7a:115c:a1e0::1".parse().unwrap();
+    let peer = SocketAddr::V6(SocketAddrV6::new(ip, 7420, 0, 0));
+    assert!(from_peer(SocketAddr::V6(SocketAddrV6::new(ip, 7420, 0x12345, 3)), peer));
+    assert!(!from_peer(SocketAddr::V6(SocketAddrV6::new(ip, 7421, 0, 0)), peer));
+    assert!(!from_peer("[fd7a:115c:a1e0::2]:7420".parse().unwrap(), peer));
+    assert!(from_peer("10.0.10.5:9".parse().unwrap(), "10.0.10.5:9".parse().unwrap()));
+}
+
+#[test]
+fn a_worker_that_dies_showing_udp_turns_the_overlay_back_to_tcp() {
+    use crate::crypto::Sealer;
+    use crate::net::{NetEvent, Sender};
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut o = offer();
+    o.port = host.local_addr().unwrap().port();
+    let sender = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&[7; 32]));
+    let (tx, rx) = mpsc::channel();
+    let start = Path::start(host.local_addr().unwrap(), o, 0, sender, None, move |ev| {
+        // A handler that panics on UDP takes the worker down with it.
+        assert!(!matches!(ev, NetEvent::VideoPath(true)), "handler failure");
+        tx.send(ev).unwrap();
+    });
+    let udp = start.unwrap();
+    let mut last_epoch = 0;
+    assert!(udp.change(Change::Path(path(true, 1)), &mut last_epoch), "the worker is gone");
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(NetEvent::VideoPath(false))));
+    assert!(!udp.shown());
+    // Only once.
+    assert!(udp.change(Change::Path(path(false, 1)), &mut last_epoch));
+    assert!(rx.try_recv().is_err());
 }
