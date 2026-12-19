@@ -2033,7 +2033,9 @@ The viewer's rules don't depend on this section; it describes what Glide's host 
   holding fewer than 20 datagrams (an idle screen's keepalives) never lowers the bitrate and doesn't
   count toward the floor-loss fallback (§9.7); it can still count toward an increase:
   - *Decrease:* when loss is over 5% or `queue_delay_us` is over 25 ms, set
-    `bitrate = max(0.8 × bitrate, floor)`, at most once per `max(2 · srtt, 100 ms)`.
+    `bitrate = max(0.8 × bitrate, floor)`, at most once per `max(2 · srtt, 100 ms)`. The next
+    window starts at the decrease, so the loss behind one decrease never causes another (a light
+    stream's 2 s window would otherwise be judged again at every `Feedback`).
   - *Increase:* when loss stays under 1% and queueing delay under 8 ms for a whole second, add 5%
     of the ceiling, up to the ceiling.
   - `floor` = 2 Mbps. `ceiling` = the bitrate the session would use on TCP (auto or the viewer's
