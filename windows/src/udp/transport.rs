@@ -21,8 +21,10 @@ use std::thread::{self, JoinHandle};
 // Datagrams read per pass before the worker ticks, so feedback and NACKs keep their timing
 // while a backlog is read.
 pub(super) const BATCH: usize = 64;
-// Consecutive receive errors, with no datagram between them, that end the path.
+// Consecutive receive errors, with no datagram between them, that end the path once they have
+// also lasted `ERROR_US` (an adapter blip can repeat an error 64 times in well under 1 ms).
 const ERRORS: u32 = 64;
+const ERROR_US: u64 = 100_000;
 
 pub(super) struct Active {
     on: Arc<AtomicBool>,
@@ -75,6 +77,7 @@ pub(super) enum Pass {
 pub(super) struct Reader {
     peer: SocketAddr,
     errors: u32,
+    first_error: u64,
     unexpected: bool,
     // One extra byte detects truncation even on platforms where recv returns the buffer length.
     buf: [u8; 1453],
@@ -82,7 +85,7 @@ pub(super) struct Reader {
 
 impl Reader {
     pub fn new(peer: SocketAddr) -> Self {
-        Self { peer, errors: 0, unexpected: false, buf: [0; 1453] }
+        Self { peer, errors: 0, first_error: 0, unexpected: false, buf: [0; 1453] }
     }
 
     /// Read what the socket holds, up to `BATCH` datagrams, before the worker runs any timer.
@@ -115,8 +118,12 @@ impl Reader {
                 }
                 Err(e) => {
                     read += 1;
-                    self.errors += 1;
-                    if self.errors >= ERRORS {
+                    let t = now();
+                    if self.errors == 0 {
+                        self.first_error = t;
+                    }
+                    self.errors = self.errors.saturating_add(1);
+                    if self.errors >= ERRORS && t.saturating_sub(self.first_error) >= ERROR_US {
                         crate::viewer_log!("UDP video: receive keeps failing: {e}");
                         return Pass::Failed;
                     }
@@ -290,7 +297,13 @@ impl Path {
                 return ended;
             }
         }
-        // The worker is gone. If it went while showing UDP, the overlay must hear it.
+        // The worker is gone. Unwinding drops the ack sender before the `Active` guard sets
+        // `orphaned`, so wait (bounded) for the thread to finish before reading it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while self.worker.as_ref().is_some_and(|w| !w.is_finished()) && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        // If it went while showing UDP, the overlay must hear it.
         if self.orphaned.swap(false, Ordering::AcqRel) {
             crate::viewer_log!("video path: TCP (UDP worker ended)");
             (self.handle)(NetEvent::VideoPath(false));

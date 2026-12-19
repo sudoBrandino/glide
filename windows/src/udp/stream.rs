@@ -116,6 +116,7 @@ impl Stream {
         self.drain(now);
     }
 
+    #[cfg(test)]
     pub fn add(&mut self, f: Fragment, size: usize, now: u64, srtt: Option<u64>) -> bool {
         self.expire(now, srtt);
         self.insert(f, size, now, srtt)

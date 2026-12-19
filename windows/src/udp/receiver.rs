@@ -251,8 +251,10 @@ impl Receiver {
         true
     }
 
+    // Early fragments replay in read order; the `tick` that ends `path()` runs expiry once, so a
+    // stall between their reads can't abandon a frame the rest of them complete.
     fn fragment(&mut self, f: Fragment, now: u64) {
-        self.dirty |= self.stream.add(f, self.size(), now, self.srtt);
+        self.dirty |= self.stream.insert(f, self.size(), now, self.srtt);
     }
 
     pub fn fail(&mut self, reason: u8) {

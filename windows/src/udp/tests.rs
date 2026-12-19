@@ -118,6 +118,20 @@ fn loss_vectors() {
         s.expire(number(&case["now_ms"]) * 1000, srtt);
         assert_eq!(serde_json::json!(s.abandoned), case["abandoned"], "{}", case["name"]);
     }
+    for case in list(&v["abandon"]) {
+        let mut s = Stream::default();
+        // Production order: insert as read, expire on the worker's next tick.
+        let srtt = case["srtt_ms"].as_u64().map(|t| t * 1000);
+        for a in list(&case["arrivals"]) {
+            // An optional fifth element marks a retransmission (bit2).
+            let flags = if a.get(4).and_then(|r| r.as_u64()) == Some(1) { RETRANSMIT } else { 0 };
+            let f = Fragment { flags, ..part(number(&a[1]) as u32, number(&a[2]) as u16, number(&a[3]) as u16) };
+            s.insert(f, 1, number(&a[0]) * 1000, srtt);
+            s.expire(number(&a[0]) * 1000, srtt);
+        }
+        s.expire(number(&case["now_ms"]) * 1000, srtt);
+        assert_eq!(serde_json::json!(s.abandoned), case["abandoned"], "{}", case["name"]);
+    }
     for case in list(&v["nack"]) {
         let mut s = Stream::default();
         let srtt = Some(number(&case["srtt_ms"]) * 1000);
@@ -822,8 +836,8 @@ fn receive_errors_are_drops_until_they_persist() {
     r.tick(2000);
     assert_eq!(r.events.len(), 1, "the probe was answered");
 
-    // A failure that isn't about one datagram: a pass gives up after 64 in a row, and a
-    // datagram in between starts the count again.
+    // A failure that isn't about one datagram: a pass gives up after 64 in a row that also last
+    // 100 ms, and a datagram in between starts the count again.
     let mut calls = 0;
     let pass = reader.pass(
         &mut r,
@@ -839,6 +853,10 @@ fn receive_errors_are_drops_until_they_persist() {
     );
     assert_eq!(pass, Pass::More);
     let pass = reader.pass(&mut r, |_| Err(Error::other("socket gone")), || 3000);
+    assert_eq!(pass, Pass::More, "64 errors within a millisecond are a blip, not a dead socket");
+    let pass = reader.pass(&mut r, |_| Err(Error::other("socket gone")), || 102_999);
+    assert_eq!(pass, Pass::More);
+    let pass = reader.pass(&mut r, |_| Err(Error::other("socket gone")), || 103_000);
     assert_eq!(pass, Pass::Failed);
 }
 
@@ -853,6 +871,8 @@ fn the_host_is_matched_by_ip_and_port() {
     assert!(from_peer("10.0.10.5:9".parse().unwrap(), "10.0.10.5:9".parse().unwrap()));
 }
 
+// The handler panics here to stand in for a panic in the worker's own code. A panic in the real
+// handler would poison its mutex, and the TCP reader would end the session on its next lock.
 #[test]
 fn a_worker_that_dies_showing_udp_turns_the_overlay_back_to_tcp() {
     use crate::crypto::Sealer;

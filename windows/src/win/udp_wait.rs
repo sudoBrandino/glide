@@ -57,7 +57,9 @@ pub(crate) fn ignore_icmp_resets(socket: &UdpSocket) -> io::Result<()> {
             )
         };
         if result != 0 {
-            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }.0));
+            let e = io::Error::from_raw_os_error(unsafe { WSAGetLastError() }.0);
+            let name = if code == SIO_UDP_CONNRESET { "SIO_UDP_CONNRESET" } else { "SIO_UDP_NETRESET" };
+            return Err(io::Error::new(e.kind(), format!("{name}: {e}")));
         }
     }
     Ok(())
