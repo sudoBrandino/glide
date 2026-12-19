@@ -465,7 +465,7 @@ public enum ClientMessage {
         case 0x70...0x79: return .file(try FileMessage.read(type: t, &r))
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
-        case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d))
+        case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d, anyCloseReason: true))
         case 0x80: return .latencyEnable(flags: try r.u8())
         case 0x82:
             let n = try r.u16(), f = try r.u8()

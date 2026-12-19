@@ -44,9 +44,11 @@ public struct UdpPacer: Sendable {
 /// queueing delay and slowly back up when clean.
 public struct UdpRateController: Sendable {
     public static let floorBps = 2_000_000
+    /// The judging window spans at least `windowUs` and `minWindowPackets` sent datagrams,
+    /// widening up to `maxWindowUs`; a window that long is judged however few it holds (§9.8).
     public static let windowUs: UInt64 = 200_000
-    /// Fewer datagrams than this in the window: nothing is judged.
     public static let minWindowPackets: UInt64 = 100
+    public static let maxWindowUs: UInt64 = 2_000_000
 
     public private(set) var ceiling: Int
     public private(set) var bitrate: Int
@@ -76,11 +78,16 @@ public struct UdpRateController: Sendable {
     @discardableResult
     public mutating func feedback(nowUs: UInt64, highestRx: UInt64, rxPackets: UInt32, queueDelayUs qd: UInt32, srttUs: Double?) -> Bool {
         samples.append((nowUs, highestRx, rxPackets))
-        // Keep one sample at or before the window's start as the baseline.
-        while samples.count > 2, samples[1].us + Self.windowUs <= nowUs { samples.removeFirst() }
+        // The baseline is the newest sample that still leaves a window of 200 ms and 100 datagrams,
+        // and never older than 2 s.
+        while samples.count > 1, samples[1].us + Self.maxWindowUs <= nowUs
+                || (samples[1].us + Self.windowUs <= nowUs && highestRx >= samples[1].highestRx + Self.minWindowPackets) {
+            samples.removeFirst()
+        }
         queueDelayUs = qd
         let base = samples[0]
-        guard highestRx > base.highestRx, highestRx - base.highestRx >= Self.minWindowPackets else { return false }
+        guard highestRx > base.highestRx, nowUs >= base.us + Self.windowUs,
+              highestRx - base.highestRx >= Self.minWindowPackets || nowUs >= base.us + Self.maxWindowUs else { return false }
         let sent = Double(highestRx - base.highestRx)
         let rx = Double(rxPackets &- base.rxPackets)
         let l = max(0, min(1, 1 - rx / sent))
@@ -188,6 +195,8 @@ public final class UdpVideoSender {
         let enqueuedUs: UInt64
         var nextNew = 0
         var lastSentUs: UInt64 = 0
+        /// When the last fragment was first sent: retention's 1 s counts from here (§9.3).
+        var doneUs: UInt64?
         var lastResend: [Int: UInt64] = [:]
         var resendPending = Set<Int>()
         var fullySent: Bool { nextNew >= fragCount }
@@ -233,9 +242,6 @@ public final class UdpVideoSender {
     private var retx: [(seq: UInt32, frag: Int)] = []
     private var retxHead = 0
     private var pendingBytes = 0
-    private var streamStartUs: UInt64 = 0
-    private var lastHighestRx: UInt64?
-    private var highestRxMovedUs: UInt64 = 0
     private var lastFeedbackUs: UInt64?
     private var lastFeedbackSeq: UInt64?
     /// msg_seq of the newest resync point queued in this epoch; a resync was asked for and not
@@ -246,8 +252,11 @@ public final class UdpVideoSender {
     private var tailSeq: UInt32?
     private var tailDueUs: UInt64 = 0
     private var tailIntervalUs: UInt64 = 0
-    /// Datagrams sent per 100 ms bucket over the last second (fallback trigger 2).
-    private var sentBuckets = [(bucket: UInt64, count: Int)](repeating: (UInt64.max, 0), count: 10)
+    /// (send time, seq) of the last 512 datagrams (fallback trigger 2, §9.7).
+    private var sentRing = [(us: UInt64, seq: UInt64)](repeating: (0, 0), count: 512)
+    private var sentRingCount = 0
+    /// The time of the poll or receive in progress (stamps `sentRing`).
+    private var clockUs: UInt64 = 0
     private var outbox: [(Data, UdpPeer)] = []
     private var pendingEvents: [UdpSenderEvent] = []
 
@@ -289,10 +298,7 @@ public final class UdpVideoSender {
         }
         clearStream()
         phase = .streaming(epoch: epoch)
-        streamStartUs = nowUs
-        highestRxMovedUs = nowUs
         lastFeedbackUs = nil
-        lastHighestRx = nil
         return true
     }
 
@@ -379,11 +385,14 @@ public final class UdpVideoSender {
     // MARK: Receiving (§9.2, §9.4)
 
     /// One datagram from the socket with this path's conn_id. Drops (and counts) anything that
-    /// isn't authentic, is a replay, or doesn't decode. Call `poll` afterwards.
-    public func receive(_ dg: Data, from: UdpPeer, nowUs: UInt64) {
+    /// isn't authentic, is a replay, or doesn't decode. Returns whether it authenticated; only then
+    /// is there anything for `poll` to do.
+    @discardableResult
+    public func receive(_ dg: Data, from: UdpPeer, nowUs: UInt64) -> Bool {
         guard phase != .dead, let (conn, seq) = UdpDatagram.header(dg), conn == connId, replay.check(seq),
-              let (_, _, pt) = UdpDatagram.open(key: keyC2H, dg) else { stats.rxDropped += 1; return }
+              let (_, _, pt) = UdpDatagram.open(key: keyC2H, dg) else { stats.rxDropped += 1; return false }
         replay.update(seq)
+        clockUs = nowUs
         lastRxUs = nowUs
         // A new source (NAT rebinding, roaming, or a replay from elsewhere) is only a candidate
         // until it answers a probe sent to it (§9.2).
@@ -393,17 +402,17 @@ public final class UdpVideoSender {
             candidateProbesSent = 0
             lastCandidateProbeUs = nil
         }
-        guard let p = try? UdpPayload.decode(pt, fragSize: fragSize, fromHost: false) else { stats.rxDropped += 1; return }
+        guard let p = try? UdpPayload.decode(pt, fragSize: fragSize, fromHost: false) else { stats.rxDropped += 1; return true }
         switch p {
         case let .probe(id, sent):
             // Answered at once, to the datagram's source (§9.5): a ProbeAck is as small as the probe.
             if let d = seal(.probeAck(id: id, sentUs: sent)) { outbox.append((d, from)) }
         case let .probeAck(id, _):
             // Only an answer from where the probe went proves the viewer holds the keys there.
-            guard let probe = outstandingProbes[id], probe.to == from else { return }
+            guard let probe = outstandingProbes[id], probe.to == from else { return true }
             outstandingProbes.removeValue(forKey: id)
             if from != destination {
-                guard from == candidate else { return }
+                guard from == candidate else { return true }
                 destination = from
                 candidate = nil
                 candidateProbes.removeAll()
@@ -418,17 +427,22 @@ public final class UdpVideoSender {
         case .fragment:
             stats.rxDropped += 1
         }
+        return true
     }
 
     private func feedback(_ f: UdpFeedback, seq: UInt64, nowUs: UInt64) {
         // Only a newer Feedback of the current epoch counts (§9.4).
-        guard case let .streaming(epoch) = phase, f.epoch == epoch, lastFeedbackSeq.map({ seq > $0 }) ?? true else { return }
+        // highest_rx at or past our next seq reports datagrams never sent: not a real Feedback.
+        guard case let .streaming(epoch) = phase, f.epoch == epoch, lastFeedbackSeq.map({ seq > $0 }) ?? true, f.highestRx < txSeq else { return }
         lastFeedbackSeq = seq
         stats.feedbacks += 1
         lastFeedbackUs = nowUs
-        if lastHighestRx.map({ f.highestRx > $0 }) ?? true {
-            if lastHighestRx != nil { highestRxMovedUs = nowUs }
-            lastHighestRx = f.highestRx
+        // §9.7: of the datagrams sent long enough ago for a Feedback to report them, the newest 50
+        // all lie above highest_rx: none arrived.
+        let settledBefore = nowUs >= UInt64(max(2 * (srttUs ?? 0), 300_000)) ? nowUs - UInt64(max(2 * (srttUs ?? 0), 300_000)) : 0
+        if let fiftieth = settledSent(before: settledBefore, nth: 50), fiftieth > f.highestRx {
+            fail("the viewer's Feedback shows none of the last 50 datagrams sent arrived")
+            return
         }
         // Acknowledged: every message below next_seq was delivered or abandoned.
         let acked = min(f.nextSeq, nextMsgSeq)
@@ -493,6 +507,8 @@ public final class UdpVideoSender {
             return nil
         }
         let d = UdpDatagram.seal(key: keyH2C, connId: connId, seq: txSeq, payload: payload)
+        sentRing[sentRingCount % sentRing.count] = (clockUs, txSeq)
+        sentRingCount += 1
         txSeq += 1
         stats.datagrams += 1
         stats.bytes += d.count
@@ -502,20 +518,23 @@ public final class UdpVideoSender {
     /// The next seq this path will use (tests).
     public var nextSendSeq: UInt64 { txSeq }
     /// Test support: continue numbering from `seq` (to reach the wrap).
-    public func testSetNextSendSeq(_ seq: UInt64) { txSeq = seq }
+    @_spi(Testing) public func testSetNextSendSeq(_ seq: UInt64) { txSeq = seq }
     /// Test support: continue the epoch's msg_seq from `seq` (to reach its end).
-    public func testSetNextMsgSeq(_ seq: UInt32) { nextMsgSeq = seq }
+    @_spi(Testing) public func testSetNextMsgSeq(_ seq: UInt32) { nextMsgSeq = seq }
 
-    private func countSent(nowUs: UInt64) {
-        let bucket = nowUs / 100_000
-        let slot = Int(bucket % 10)
-        if sentBuckets[slot].bucket != bucket { sentBuckets[slot] = (bucket, 0) }
-        sentBuckets[slot].count += 1
-    }
-
-    private func sentLastSecond(nowUs: UInt64) -> Int {
-        let bucket = nowUs / 100_000
-        return sentBuckets.reduce(0) { $0 + (bucket >= $1.bucket && bucket - $1.bucket < 10 ? $1.count : 0) }
+    /// The seq of the `nth` newest datagram sent at or before `before` (µs), from the ring.
+    private func settledSent(before: UInt64, nth: Int) -> UInt64? {
+        var found = 0
+        var k = sentRingCount - 1
+        while k >= 0, k >= sentRingCount - sentRing.count {
+            let e = sentRing[k % sentRing.count]
+            if e.us <= before {
+                found += 1
+                if found == nth { return e.seq }
+            }
+            k -= 1
+        }
+        return nil
     }
 
     private func sendProbe(to peer: UdpPeer, nowUs: UInt64) -> UInt64? {
@@ -539,6 +558,7 @@ public final class UdpVideoSender {
     /// triggers, tail probes, and the fragments the token bucket lets out now (retransmissions first).
     public func poll(nowUs: UInt64) -> UdpSendOutput {
         var out = UdpSendOutput()
+        clockUs = nowUs
         switch phase {
         case .dead: break
         case .probing:
@@ -563,8 +583,7 @@ public final class UdpVideoSender {
                 _ = sendProbe(to: destination, nowUs: nowUs)
             }
         }
-        if let c = candidate, phase != .dead, candidateProbesSent < limits.candidateProbeMax,
-           lastCandidateProbeUs.map({ nowUs >= $0 + limits.probeSetupUs }) ?? true {
+        if let c = candidate, phase != .dead, lastCandidateProbeUs.map({ nowUs >= $0 + candidateProbeGapUs }) ?? true {
             candidateProbesSent += 1
             lastCandidateProbeUs = nowUs
             if let id = sendProbe(to: c, nowUs: nowUs) { candidateProbes.insert(id) }
@@ -573,18 +592,16 @@ public final class UdpVideoSender {
         if isStreaming { release(nowUs: nowUs, into: &out) }
         out.datagrams.append(contentsOf: outbox.map { (data: $0.0, to: $0.1) })
         outbox.removeAll()
-        for _ in out.datagrams { countSent(nowUs: nowUs) }
         out.events = pendingEvents
         pendingEvents.removeAll()
         return out
     }
 
+    /// A candidate is probed every 20 ms for its first 50 probes, then once a second for as long as
+    /// it keeps being one (it may answer late).
+    private var candidateProbeGapUs: UInt64 { candidateProbesSent < limits.candidateProbeMax ? limits.probeSetupUs : limits.probeKeepaliveUs }
+
     private func streamChecks(nowUs: UInt64) {
-        if nowUs >= highestRxMovedUs + 1_000_000, nowUs >= streamStartUs + 1_000_000, let fb = lastFeedbackUs, nowUs < fb + 300_000,
-           sentLastSecond(nowUs: nowUs) >= 50 {
-            fail("\(sentLastSecond(nowUs: nowUs)) datagrams in the last second and the viewer's feedback shows none arrived")
-            return
-        }
         if rate.lossyAtFloor(nowUs: nowUs) {
             fail(String(format: "loss stayed above 20%% for 2 s at the %.0f Mbps floor", Double(rate.floor) / 1e6))
             return
@@ -595,7 +612,7 @@ public final class UdpVideoSender {
         // get a keyframe for every frame dropped).
         var bytes = messages.reduce(0) { $0 + $1.data.count }
         var dropped = false
-        while let m = messages.first, m.fullySent, nowUs >= m.enqueuedUs + limits.retainUs || bytes > limits.retainBytes {
+        while let m = messages.first, m.doneUs.map({ nowUs >= $0 + limits.retainUs }) ?? false || bytes > limits.retainBytes {
             bytes -= m.data.count
             messages.removeFirst()
             dropped = true
@@ -661,7 +678,10 @@ public final class UdpVideoSender {
             pacer.spend(d.count)
             stats.fragments += 1
             out.datagrams.append((d, destination))
-            if m.fullySent, let tag = m.tag { out.sent.append((tag, nowUs)) }
+            if m.fullySent {
+                messages[i].doneUs = nowUs
+                if let tag = m.tag { out.sent.append((tag, nowUs)) }
+            }
         }
     }
 
@@ -677,9 +697,7 @@ public final class UdpVideoSender {
             t = min(t, (lastProbeUs ?? nowUs) + limits.probeKeepaliveUs, nowUs + 50_000)
             if let r = lastRxUs { t = min(t, r + limits.deadPathUs) }
         }
-        if candidate != nil, candidateProbesSent < limits.candidateProbeMax {
-            t = min(t, (lastCandidateProbeUs ?? nowUs) + limits.probeSetupUs)
-        }
+        if candidate != nil { t = min(t, (lastCandidateProbeUs ?? nowUs) + candidateProbeGapUs) }
         if isStreaming {
             if pendingBytes > 0 { t = min(t, nowUs + max(pacer.waitUs, 500)) }
             if let m = messages.last, m.fullySent {

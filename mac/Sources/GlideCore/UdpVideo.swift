@@ -72,7 +72,9 @@ public enum UdpPathMessage: Equatable, Sendable {
 
     /// Decodes one whole message: wrong length (trailing bytes included) or a field out of range
     /// is malformed. An offer's acceptability is `offerAcceptable` (that one is answered, not fatal).
-    public static func decode(_ d: Data) throws -> UdpPathMessage {
+    /// `anyCloseReason`: a UdpClose with a reason this side doesn't know still decodes (the host
+    /// falls back on any close; a newer viewer's reason must not end the TCP session).
+    public static func decode(_ d: Data, anyCloseReason: Bool = false) throws -> UdpPathMessage {
         var r = ByteReader(d)
         let t = try r.u8()
         let m: UdpPathMessage
@@ -90,7 +92,7 @@ public enum UdpPathMessage: Equatable, Sendable {
             m = .videoPath(path: path, epoch: epoch, firstSeq: first)
         case 0xB3:
             let epoch = try r.u16(), reason = try r.u8()
-            guard (closeSilent...closeProtocol).contains(reason) else { throw WireError.malformed("UdpClose reason \(reason)") }
+            guard anyCloseReason || (closeSilent...closeProtocol).contains(reason) else { throw WireError.malformed("UdpClose reason \(reason)") }
             m = .close(epoch: epoch, reason: reason)
         default: throw WireError.unknownMessage(t)
         }

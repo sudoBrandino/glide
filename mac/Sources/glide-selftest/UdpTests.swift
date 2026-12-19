@@ -1,7 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
-import GlideCore
+@_spi(Testing) import GlideCore
 
 // UDP video transport (docs/PROTOCOL.md §9): every entry of docs/udp-vectors.json, then the
 // host's sender in a scripted loopback against a fake viewer (simulated time), then the socket.
@@ -217,9 +217,9 @@ private final class FakeViewer {
         }
     }
 
-    func feedback(nowMs: Int, srttMs: Int?, nacks: [UdpNack]? = nil, nextSeq ack: UInt32? = nil) -> Data {
+    func feedback(nowMs: Int, srttMs: Int?, nacks: [UdpNack]? = nil, nextSeq ack: UInt32? = nil, highestRx hi: UInt64? = nil, rxPackets rp: UInt32? = nil) -> Data {
         let n = nacks ?? FakeViewer.missingRanges(arrivals, nowMs: nowMs, srttMs: srttMs, nextSeq: nextSeq)
-        return seal(.feedback(UdpFeedback(epoch: epoch, nextSeq: ack ?? nextSeq, highestRx: highestRx, rxPackets: rxPackets, rxBytes: rxBytes,
+        return seal(.feedback(UdpFeedback(epoch: epoch, nextSeq: ack ?? nextSeq, highestRx: hi ?? highestRx, rxPackets: rp ?? rxPackets, rxBytes: rxBytes,
                                           queueDelayUs: queueDelayUs, resyncAfter: resyncAfter, nacks: Array(n.prefix(UdpVideo.maxNackRanges)))))
     }
 
@@ -419,6 +419,24 @@ private func udpSenderTests() {
         } else { check(false, "udp roaming: the candidate is probed again (\(probes.count))") }
     }
 
+    // A candidate keeps being probed (once a second) after its first 50 probes.
+    do {
+        var t: UInt64 = 8_000_000
+        let (s, v) = streamingPair(at: &t)
+        let b = UdpPeer.make(ip: "198.51.100.30", port: 40001, family: AF_INET6)!
+        s.receive(v.seal(.probe(id: 80, sentUs: 0)), from: b, nowUs: t)
+        var toB = 0
+        let start = t
+        while t < start + 2_600_000 {
+            for d in s.poll(nowUs: t).datagrams {
+                if d.to == b { toB += 1 }
+                else { for r in v.receive(d.data, nowMs: Int(t / 1000)) { s.receive(r, from: v.peer, nowUs: t) } }
+            }
+            t += 1000
+        }
+        check(toB >= 52 && toB <= 54 && s.candidate == b, "udp roaming: 50 fast probes to a candidate, then one a second (\(toB) datagrams to it)")
+    }
+
     // Loss -> NACK -> retransmission.
     do {
         var t: UInt64 = 10_000_000
@@ -507,14 +525,42 @@ private func udpSenderTests() {
         lim.retainUs = 100_000
         let (s, _) = streamingPair(limits: lim, at: &t)
         _ = s.enqueue(Data(repeating: 1, count: 500), resync: false, independent: false, nowUs: t)
+        var ev = s.poll(nowUs: t).events
         _ = s.enqueue(Data(repeating: 2, count: 500), resync: true, independent: false, nowUs: t + 20_000)
-        var ev: [UdpSenderEvent] = []
-        var tt = t
+        var tt = t + 20_000
         while tt <= t + 110_000 { ev += s.poll(nowUs: tt).events; tt += 5000 }
         check(s.heldMessages == 1 && !ev.contains(.resyncNeeded), "udp retention: no resync request when a resync point already followed the dropped message")
         _ = s.enqueue(Data(repeating: 3, count: 500), resync: false, independent: false, nowUs: tt)
         while tt <= t + 300_000 { ev += s.poll(nowUs: tt).events; tt += 5000 }
         check(s.heldMessages == 0 && ev.filter { $0 == .resyncNeeded }.count == 1, "udp retention: a dependent message after the last resync point asks once")
+    }
+    // Retention counts from the last fragment's first send: a large message paced out slowly
+    // isn't expired while it's still going out; the byte cap applies whatever the age.
+    do {
+        var t: UInt64 = 19_000_000
+        let (s, v) = streamingPair(ceiling: 2_000_000, at: &t)  // 8 Mbps pace: 1 MB a second
+        _ = s.enqueue(Data(repeating: 1, count: 2_500_000), resync: true, independent: false, nowUs: t)
+        var ev: [UdpSenderEvent] = []
+        let start = t
+        var sentAt: UInt64?
+        while t < start + 4_500_000 {
+            let o = s.poll(nowUs: t)
+            ev += o.events
+            // The viewer answers keepalives but never acknowledges the message.
+            for d in o.datagrams { for r in v.receive(d.data, nowMs: Int(t / 1000)) { s.receive(r, from: v.peer, nowUs: t) } }
+            if sentAt == nil, !s.keyframeUnsent { sentAt = t }
+            if t == start + 2_000_000 { check(s.heldMessages == 1 && s.keyframeUnsent, "udp retention: a message still being paced after 2 s is kept") }
+            t += 1000
+        }
+        check(sentAt.map { $0 > start + 2_000_000 } == true && s.heldMessages == 0 && ev.contains(.resyncNeeded),
+              "udp retention: ... and expires 1 s after its last fragment went out")
+        var lim = UdpVideoSender.Limits()
+        lim.retainBytes = 100_000
+        var t2: UInt64 = 19_500_000
+        let (c, _) = streamingPair(ceiling: 2_000_000, limits: lim, at: &t2)
+        for _ in 0..<3 { _ = c.enqueue(Data(repeating: 2, count: 60_000), resync: false, independent: false, nowUs: t2) }
+        _ = c.poll(nowUs: t2)
+        check(c.heldMessages == 1, "udp retention: the byte cap drops the oldest messages, sent or not (\(c.heldMessages) held)")
     }
     for independent in [false, true] {
         var t: UInt64 = 18_000_000
@@ -583,7 +629,7 @@ private func udpSenderTests() {
         check(next.first.map { $0.flags & UdpFragment.retransmit != 0 && $0.fragIndex == 0 } == true, "udp pacer: retransmissions go ahead of new fragments")
     }
 
-    // Rate control decisions (§9.8).
+    // Rate control decisions (§9.8): judged over ≥ 200 ms and ≥ 100 datagrams, widening up to 2 s.
     do {
         var r = UdpRateController(ceiling: 50_000_000)
         var hi: UInt64 = 0, rx: UInt32 = 0
@@ -591,13 +637,14 @@ private func udpSenderTests() {
             hi += sent; rx &+= got
             return r.feedback(nowUs: t, highestRx: hi, rxPackets: rx, queueDelayUs: qd, srttUs: 5_000)
         }
-        _ = fb(0, sent: 100, got: 100)
-        check(fb(50_000, sent: 100, got: 90) && r.bitrate == 40_000_000, "udp rate: 10% loss -> 0.8 × bitrate (\(r.bitrate))")
-        check(!fb(60_000, sent: 100, got: 80) && r.bitrate == 40_000_000, "udp rate: at most one decrease per max(2·srtt, 100 ms)")
-        check(fb(160_000, sent: 100, got: 80) && r.bitrate == 32_000_000, "udp rate: decreases again after 100 ms")
-        check(fb(400_000, sent: 100, got: 100, qd: 30_000) && r.bitrate == 25_600_000, "udp rate: queue delay over 25 ms -> decrease")
-        var t: UInt64 = 600_000
-        for _ in 0..<22 { _ = fb(t, sent: 100, got: 100); t += 50_000 }
+        _ = fb(0, sent: 0, got: 0)
+        check(!fb(100_000, sent: 50, got: 45) && r.loss == nil, "udp rate: a window under 200 ms isn't judged")
+        check(fb(200_000, sent: 50, got: 45) && r.bitrate == 40_000_000, "udp rate: 10% loss over 200 ms -> 0.8 × bitrate (\(r.bitrate))")
+        check(!fb(260_000, sent: 100, got: 80) && r.bitrate == 40_000_000, "udp rate: at most one decrease per max(2·srtt, 100 ms)")
+        check(fb(310_000, sent: 100, got: 80) && r.bitrate == 32_000_000, "udp rate: decreases again after 100 ms")
+        check(fb(600_000, sent: 100, got: 100, qd: 30_000) && r.bitrate == 25_600_000, "udp rate: queue delay over 25 ms -> decrease")
+        var t: UInt64 = 650_000
+        for _ in 0..<21 { _ = fb(t, sent: 100, got: 100); t += 50_000 }
         check(r.bitrate == 25_600_000 + 2_500_000, "udp rate: clean for a second -> +5% of the ceiling (\(r.bitrate))")
         var floorHit = r
         var tt = t
@@ -605,7 +652,7 @@ private func udpSenderTests() {
         check(floorHit.bitrate == UdpRateController.floorBps, "udp rate: never below the 2 Mbps floor")
         var lossy = UdpRateController(ceiling: 2_000_000)
         var h2: UInt64 = 0, r2: UInt32 = 0, t2: UInt64 = 0
-        while t2 <= 2_100_000 { h2 += 100; r2 &+= 50; lossy.feedback(nowUs: t2, highestRx: h2, rxPackets: r2, queueDelayUs: 0, srttUs: nil); t2 += 50_000 }
+        while t2 <= 2_300_000 { h2 += 100; r2 &+= 50; lossy.feedback(nowUs: t2, highestRx: h2, rxPackets: r2, queueDelayUs: 0, srttUs: nil); t2 += 50_000 }
         check(lossy.lossyAtFloor(nowUs: t2), "udp rate: 50% loss at the floor for 2 s -> fallback trigger")
         let b = r.bitrate
         r.newCeiling(30_000_000)
@@ -614,12 +661,38 @@ private func udpSenderTests() {
         check(r.bitrate == 10_000_000, "udp rate: a new ceiling caps the bitrate: min(bitrate, ceiling)")
         var small = UdpRateController(ceiling: 1_000_000)
         small.feedback(nowUs: 0, highestRx: 0, rxPackets: 0, queueDelayUs: 0, srttUs: nil)
-        small.feedback(nowUs: 50_000, highestRx: 100, rxPackets: 100, queueDelayUs: 30_000, srttUs: nil)
-        check(small.bitrate == 1_000_000, "udp rate: a ceiling below 2 Mbps is its own floor")
+        small.feedback(nowUs: 250_000, highestRx: 100, rxPackets: 100, queueDelayUs: 30_000, srttUs: nil)
+        check(small.bitrate == 1_000_000 && small.loss == 0, "udp rate: a ceiling below 2 Mbps is its own floor")
         var thin = UdpRateController(ceiling: 50_000_000)
         thin.feedback(nowUs: 0, highestRx: 0, rxPackets: 0, queueDelayUs: 0, srttUs: nil)
-        check(!thin.feedback(nowUs: 100_000, highestRx: 99, rxPackets: 10, queueDelayUs: 40_000, srttUs: nil) && thin.loss == nil && thin.bitrate == 50_000_000,
-              "udp rate: fewer than 100 datagrams in the window -> nothing judged")
+        check(!thin.feedback(nowUs: 300_000, highestRx: 99, rxPackets: 10, queueDelayUs: 40_000, srttUs: nil) && thin.loss == nil && thin.bitrate == 50_000_000,
+              "udp rate: under 100 datagrams and under 2 s -> nothing judged")
+        check(thin.feedback(nowUs: 2_000_000, highestRx: 120, rxPackets: 12, queueDelayUs: 0, srttUs: nil) && (thin.loss ?? 0) > 0.8 && thin.bitrate == 40_000_000,
+              "udp rate: a 2 s window is judged however few datagrams it holds")
+    }
+    // Recovery from the floor at 1-3 Mbps: few datagrams per 200 ms, so the window widens.
+    for (ceiling, floorStart) in [(20_000_000, 2_000_000), (3_000_000, 2_000_000)] {
+        var r = UdpRateController(ceiling: ceiling)
+        var hi: UInt64 = 0, rx: UInt32 = 0, t: UInt64 = 0, carry = 0.0
+        // Down to the floor with heavy loss, then a clean link at the rate the encoder sends.
+        while r.bitrate > floorStart { hi += 200; rx &+= 20; r.feedback(nowUs: t, highestRx: hi, rxPackets: rx, queueDelayUs: 0, srttUs: 2_000); t += 50_000 }
+        let low = r.bitrate
+        let start = t
+        while t < start + 20_000_000 {
+            carry += Double(r.bitrate) * 0.05 / 8 / 1200  // datagrams per 50 ms at the current bitrate
+            let n = UInt64(carry); carry -= Double(n)
+            hi += n; rx &+= UInt32(n)
+            r.feedback(nowUs: t, highestRx: hi, rxPackets: rx, queueDelayUs: 1_000, srttUs: 2_000)
+            t += 50_000
+        }
+        check(low <= 2_000_000 && r.bitrate >= min(ceiling, 10_000_000), "udp rate: recovers from \(low / 1000) kbps at a clean low rate (ceiling \(ceiling / 1_000_000) Mbps -> \(r.bitrate / 1000) kbps)")
+    }
+    // At the floor with very few datagrams, loss is still measured (2 s windows).
+    do {
+        var r = UdpRateController(ceiling: 2_000_000)
+        var hi: UInt64 = 0, rx: UInt32 = 0, t: UInt64 = 0
+        while t <= 4_500_000 { hi += 2; rx &+= 1; r.feedback(nowUs: t, highestRx: hi, rxPackets: rx, queueDelayUs: 0, srttUs: nil); t += 50_000 }
+        check(r.lossyAtFloor(nowUs: t) && (r.loss ?? 0) > 0.4, "udp rate: 40 datagrams/s at 50% loss at the floor -> measured, fallback trigger")
     }
     // The sender applies the controller and reports a new bitrate.
     do {
@@ -627,12 +700,17 @@ private func udpSenderTests() {
         let (s, v) = streamingPair(ceiling: 50_000_000, at: &t)
         s.receive(v.feedback(nowMs: 0, srttMs: 1, nacks: []), from: v.peer, nowUs: t + 1000)
         _ = s.poll(nowUs: t + 1000)
-        v.highestRx += 150; v.rxPackets &+= 150
+        for _ in 0..<150 { _ = s.enqueue(Data(repeating: 7, count: 100), resync: false, independent: false, nowUs: t + 2000) }
+        for d in s.poll(nowUs: t + 2000).datagrams { v.receive(d.data, nowMs: 0) }
         v.queueDelayUs = 40_000
-        s.receive(v.feedback(nowMs: 0, srttMs: 1, nacks: []), from: v.peer, nowUs: t + 50_000)
-        let ev = s.poll(nowUs: t + 50_000).events
-        check(ev == [.bitrate(40_000_000)] && s.pacer.rateBps == 160_000_000, "udp sender: queueing delay -> bitrate event, pace follows (\(ev))")
+        s.receive(v.feedback(nowMs: 0, srttMs: 1, nacks: []), from: v.peer, nowUs: t + 250_000)
+        let ev = s.poll(nowUs: t + 250_000).events
+        check(ev.contains(.bitrate(40_000_000)) && s.pacer.rateBps == 160_000_000, "udp sender: queueing delay -> bitrate event, pace follows (\(ev))")
         check(s.newCeiling(20_000_000) == 20_000_000 && s.pacer.rateBps == 80_000_000, "udp sender: a new ceiling caps the bitrate and the pace")
+        // A Feedback claiming datagrams never sent is ignored.
+        let before = s.stats.feedbacks
+        s.receive(v.feedback(nowMs: 0, srttMs: 1, nacks: [], highestRx: s.nextSendSeq), from: v.peer, nowUs: t + 260_000)
+        check(s.stats.feedbacks == before, "udp sender: a Feedback with highest_rx at or past the next send seq is ignored")
     }
 
     // Fallback triggers (§9.7).
@@ -657,7 +735,27 @@ private func udpSenderTests() {
             if step % 10 == 0 { s.receive(v.feedback(nowMs: 0, srttMs: 1, nacks: []), from: v.peer, nowUs: t) }  // highest_rx never moves
             failed = failure(s.poll(nowUs: t).events)
         }
-        check(failed?.contains("none arrived") == true, "udp sender: 50+ datagrams a second and none arrived -> fall back (\(failed ?? "none"))")
+        check(failed?.contains("none of the last 50") == true && step >= 60 && step <= 100,
+              "udp sender: none of the last 50 settled datagrams arrived -> fall back at +\(step * 10) ms (\(failed ?? "none"))")
+    }
+    // A lossless path whose Feedback runs 250 ms behind never falls back.
+    do {
+        var t: UInt64 = 85_000_000
+        let (s, v) = streamingPair(ceiling: 50_000_000, at: &t)
+        var history: [(t: UInt64, hi: UInt64, rx: UInt32)] = []
+        var failed: String?
+        let start = t
+        while failed == nil && t < start + 3_000_000 {
+            t += 1000
+            _ = s.enqueue(Data(repeating: 5, count: 1151), resync: false, independent: false, nowUs: t)
+            for d in s.poll(nowUs: t).datagrams { for r in v.receive(d.data, nowMs: Int(t / 1000)) { s.receive(r, from: v.peer, nowUs: t) } }
+            history.append((t, v.highestRx, v.rxPackets))
+            if (t - start) % 10_000 == 0, let old = history.last(where: { $0.t + 250_000 <= t }) {
+                s.receive(v.feedback(nowMs: Int(t / 1000), srttMs: 1, nacks: [], highestRx: old.hi, rxPackets: old.rx), from: v.peer, nowUs: t)
+                failed = failure(s.poll(nowUs: t).events)
+            }
+        }
+        check(failed == nil && s.phase != .dead && s.stats.datagrams > 2500, "udp sender: a lossless path with Feedback 250 ms late keeps going (\(failed ?? "no fallback"), \(s.stats.datagrams) sent)")
     }
     do {
         var t: UInt64 = 90_000_000
@@ -717,6 +815,17 @@ private func udpSocketTests() throws {
     defer { second.close() }
     check(second.port != host.port && second.port != 0, "udp socket: a taken port falls back to an ephemeral port")
     check((try? UdpSocket(ip: "127.0.0.1", port: host.port, fallbackEphemeral: false)) == nil, "udp socket: ... unless told not to")
+    // Failed sends are reported for the log, rate-limited.
+    var reports: [String] = []
+    host.onSendError = { reports.append($0) }
+    let tooBig = Data(repeating: 0, count: 70_000)
+    check(!host.send(tooBig, to: to) && !host.send(tooBig, to: to) && host.sendErrors == 2 && reports.count == 1,
+          "udp socket: failed sends counted, reported once per 10 s (\(reports.first ?? "none"))")
+    // UdpClose with a reason this host doesn't know still reaches the session (not a fatal decode).
+    let close9 = Data(hex: "b3010009")!
+    if case .udp(.close(1, 9))? = try? ClientMessage.decode(close9) {
+        check((try? UdpPathMessage.decode(close9)) == nil, "udp: the host takes UdpClose with any reason; the strict codec still rejects it")
+    } else { check(false, "udp: the host takes UdpClose with any reason") }
 }
 
 private func udpConfigTests() {

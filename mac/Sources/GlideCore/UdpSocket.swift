@@ -111,6 +111,14 @@ public final class UdpSocket: @unchecked Sendable {
     /// Datagrams dropped before any crypto (malformed header, unknown conn_id), and failed sends.
     public private(set) var droppedUnknown = 0
     public private(set) var sendErrors = 0
+    /// Reports failed sends, at most once per 10 s (with how many failed since), for the log.
+    public var onSendError: ((String) -> Void)? {
+        get { lock.withLock { onSendErrorValue } }
+        set { lock.withLock { onSendErrorValue = newValue } }
+    }
+    private var onSendErrorValue: ((String) -> Void)?
+    private var lastErrorReportNs: UInt64?
+    private var unreportedErrors = 0
 
     public enum Failure: Error, CustomStringConvertible {
         case socket(String)
@@ -220,7 +228,19 @@ public final class UdpSocket: @unchecked Sendable {
                 sendto(fd, b.baseAddress, b.count, 0, a.baseAddress!.assumingMemoryBound(to: sockaddr.self), socklen_t(peer.raw.count))
             }
         }
-        if n != d.count { lock.withLock { sendErrors += 1 }; return false }
+        if n != d.count {
+            let err = n < 0 ? String(cString: strerror(errno)) : "short send (\(n) of \(d.count) bytes)"
+            let now = DispatchTime.now().uptimeNanoseconds
+            let report = lock.withLock { () -> (String, ((String) -> Void))? in
+                sendErrors += 1
+                unreportedErrors += 1
+                guard let h = onSendErrorValue, lastErrorReportNs.map({ now >= $0 + 10_000_000_000 }) ?? true else { return nil }
+                defer { lastErrorReportNs = now; unreportedErrors = 0 }
+                return ("\(unreportedErrors) send(s) failed (to \(peer)): \(err)", h)
+            }
+            if let (line, h) = report { h(line) }
+            return false
+        }
         return true
     }
 

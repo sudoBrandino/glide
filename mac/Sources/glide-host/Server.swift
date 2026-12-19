@@ -72,24 +72,25 @@ final class Server: @unchecked Sendable {
     private var lastTailscaleLine: String?
 
     /// The UDP video sockets (PROTOCOL.md §9), one per local address a session's TCP connection
-    /// arrived on (the host sends from that address, §9.2), shared by the sessions on it.
-    private var udpSockets: [String: UdpSocket] = [:]
+    /// arrived on (the host sends from that address, §9.2), shared by the paths on it: each path
+    /// holds a lease, and the socket closes when the last one is released.
+    private var udpSockets: [String: (socket: UdpSocket, leases: Int)] = [:]
 
-    /// The UDP socket for a session's UdpOffer, bound to the TCP connection's local address
+    /// Leases the UDP socket for a path's UdpOffer, bound to the TCP connection's local address
     /// `localIP` at the TCP port (one firewall rule for both), or an ephemeral port when that is
-    /// taken. Sockets no path uses any more are closed. nil when none can be bound.
-    func udpSocket(localIP: String) -> UdpSocket? {
+    /// taken. nil when none can be bound. Give it back with `releaseUdpSocket`.
+    func leaseUdpSocket(localIP: String) -> UdpSocket? {
         lock.lock(); defer { lock.unlock() }
-        let port = settingsValue.port
-        for (ip, u) in udpSockets where ip != localIP && (u.isClosed || u.registeredCount == 0) {
-            u.close()
-            udpSockets.removeValue(forKey: ip)
+        if let e = udpSockets[localIP], !e.socket.isClosed {
+            udpSockets[localIP] = (e.socket, e.leases + 1)
+            return e.socket
         }
-        if let u = udpSockets[localIP], !u.isClosed { return u }
+        let port = settingsValue.port
         do {
             let u = try UdpSocket(ip: localIP, port: port)
+            u.onSendError = { line in log("server: UDP video socket on \(localIP): \(line)") }
             log("server: UDP video socket on \(localIP) port \(u.port)\(u.port != port ? " (port \(port) is taken)" : "")")
-            udpSockets[localIP] = u
+            udpSockets[localIP] = (u, 1)
             return u
         } catch {
             log("server: can't bind a UDP video socket on \(localIP): \(error); video stays on TCP")
@@ -97,8 +98,22 @@ final class Server: @unchecked Sendable {
         }
     }
 
+    /// A path is done with `socket`: closed once no path uses it.
+    func releaseUdpSocket(_ socket: UdpSocket) {
+        lock.lock()
+        guard let (ip, e) = udpSockets.first(where: { $0.value.socket === socket }) else { lock.unlock(); socket.close(); return }
+        let last = e.leases <= 1
+        if last { udpSockets.removeValue(forKey: ip) } else { udpSockets[ip] = (socket, e.leases - 1) }
+        lock.unlock()
+        if last {
+            socket.close()
+            log("server: UDP video socket on \(ip) closed (no path uses it)")
+        }
+    }
+
+    /// LAN mode off: every socket closes now (their paths fail and the video stays on TCP).
     private func closeUdpSockets() {
-        lock.lock(); let all = Array(udpSockets.values); udpSockets = [:]; lock.unlock()
+        lock.lock(); let all = udpSockets.values.map(\.socket); udpSockets = [:]; lock.unlock()
         for u in all { u.close() }
     }
 
@@ -526,7 +541,8 @@ final class Server: @unchecked Sendable {
             return
         }
         s.lanAllowed = { [weak self] in self?.isLANAllowed ?? false }
-        s.udpSocket = { [weak self] ip in self?.udpSocket(localIP: ip) }
+        s.udpSocket = { [weak self] ip in self?.leaseUdpSocket(localIP: ip) }
+        s.releaseUdpSocket = { [weak self] u in if let self { self.releaseUdpSocket(u) } else { u.close() } }
         s.managedBusy = { [weak self] in self?.sessions.managedBusy ?? false }
         // A paused host still answers the handshake preamble (status 2) so the viewer can say why.
         s.isPaused = { [weak self] in

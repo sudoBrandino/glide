@@ -36,6 +36,8 @@ final class SessionUdp: @unchecked Sendable {
     var onSent: (([(tag: UInt64, atUs: UInt64)]) -> Void)?
     /// The pipeline's current ceiling, read when the sender is made.
     var ceilingBps: () -> Int = { 20_000_000 }
+    /// Gives the socket lease back (Server), once, when the path stops.
+    var releaseSocket: ((UdpSocket) -> Void)?
 
     init(sessionId: Int, socket: UdpSocket, peerIP: String) {
         self.sessionId = sessionId
@@ -57,6 +59,8 @@ final class SessionUdp: @unchecked Sendable {
 
     /// The viewer accepted the offer: it holds the path's state until VideoPath(0) (§9.7).
     var accepted: Bool { lock.withLock { acceptedValue } }
+    /// A UdpAnswer arrived (either way).
+    var wasAnswered: Bool { lock.withLock { answered } }
     private var acceptedValue = false
 
     /// The viewer's UdpAnswer. Returns a line for the log and whether probing started (false:
@@ -79,13 +83,16 @@ final class SessionUdp: @unchecked Sendable {
     /// Drops the path (VideoPath(0) sent, a failure, or the session ended): the keys and conn_id
     /// are forgotten (§9.6, §9.7).
     func stop() {
-        lock.withLock {
-            stopped = true
+        let first = lock.withLock { () -> Bool in
+            defer { stopped = true }
             sender?.close()
             sender = nil
+            timer.cancel()
+            return !stopped
         }
+        guard first else { return }
         socket.unregister(connId: connId)
-        timer.cancel()
+        releaseSocket?(socket)
     }
 
     // MARK: The frame stream (Session, under its video lock)
@@ -130,8 +137,8 @@ final class SessionUdp: @unchecked Sendable {
     // MARK: I/O
 
     private func received(_ dg: Data, from: UdpPeer) {
-        lock.withLock { sender?.receive(dg, from: from, nowUs: hostTimeMicros()) }
-        pump()
+        // Only an authenticated datagram can change anything: a forged one costs no pump.
+        if lock.withLock({ sender?.receive(dg, from: from, nowUs: hostTimeMicros()) ?? false }) { pump() }
     }
 
     /// Polls the sender, sends what it releases, rearms the timer, then reports.
@@ -143,9 +150,10 @@ final class SessionUdp: @unchecked Sendable {
         for d in out.datagrams { socket.send(d.data, to: d.to) }
         let next = s.nextWakeUs(nowUs: hostTimeMicros())
         let srtt = s.srttUs
-        lock.unlock()
+        // Rearmed under the lock, so a pump with an older deadline can't overwrite a newer one.
         let delay = next > now ? next - now : 0
         timer.schedule(deadline: .now() + .microseconds(Int(min(delay, 1_000_000))), leeway: .microseconds(200))
+        lock.unlock()
         if !out.sent.isEmpty { onSent?(out.sent) }
         for e in out.events {
             switch e {
