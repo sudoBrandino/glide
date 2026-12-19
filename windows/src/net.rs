@@ -1113,7 +1113,7 @@ impl Connection {
                     match buf.first().copied() {
                         Some(wire::OFFER) if can_offer => {
                             if let Some(old) = udp.take() {
-                                let was_udp = old.active();
+                                let was_udp = old.shown();
                                 drop(old);
                                 if was_udp {
                                     crate::viewer_log!("video path: TCP (new offer)");
