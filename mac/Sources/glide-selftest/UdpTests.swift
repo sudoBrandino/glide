@@ -390,8 +390,8 @@ private func udpSenderTests() {
         _ = s.enqueue(Data(repeating: 4, count: 3000), resync: true, independent: false, nowUs: t)
         let out = s.poll(nowUs: t).datagrams
         let toB = out.filter { $0.to == b }, toOld = out.filter { $0.to == v.peer }
-        check(toOld.count == 3 && toB.count == 2 && toB.allSatisfy { $0.data.count < 100 },
-              "udp roaming: video still goes to the old address; the candidate gets a ProbeAck and a probe (\(toOld.count)/\(toB.count))")
+        check(toOld.count == 3 && toB.count == 1 && toB.allSatisfy { $0.data.count < 100 },
+              "udp roaming: video still goes to the old address; the candidate gets only a probe, its own Probe unanswered (\(toOld.count)/\(toB.count))")
         // The viewer's answer to that probe, relayed from a third address first, moves nothing.
         let probeToB = toB.compactMap { d -> Data? in
             guard let o = UdpDatagram.open(key: v.keyH2C, d.data), case .probe? = try? UdpPayload.decode(o.payload, fragSize: 1151, fromHost: true) else { return nil }
@@ -434,7 +434,7 @@ private func udpSenderTests() {
             }
             t += 1000
         }
-        check(toB >= 52 && toB <= 54 && s.candidate == b, "udp roaming: 50 fast probes to a candidate, then one a second (\(toB) datagrams to it)")
+        check(toB >= 51 && toB <= 53 && s.candidate == b, "udp roaming: 50 fast probes to a candidate, then one a second (\(toB) datagrams to it)")
         // It keeps being probed only while it keeps sending: renewed by a datagram, then forgotten.
         s.receive(v.seal(.probe(id: 81, sentUs: 0)), from: b, nowUs: t)
         let renewed = t
@@ -448,6 +448,62 @@ private func udpSenderTests() {
         }
         check(s.candidate == nil && late == 0 && s.destination == v.peer,
               "udp roaming: a candidate silent for 3 s is forgotten, no more probes to it (\(late) late)")
+    }
+
+    // A candidate's own traffic is ignored until it is validated, and only the answer to a probe
+    // sent to it since it became the candidate, echoing that probe's sent_us, validates it.
+    do {
+        var t: UInt64 = 9_000_000
+        let (s, v) = streamingPair(at: &t)
+        let a = v.peer
+        let b = UdpPeer.make(ip: "198.51.100.40", port: 40002, family: AF_INET6)!
+        func probes(_ dgs: [(data: Data, to: UdpPeer)], to peer: UdpPeer) -> [(data: Data, id: UInt64, sent: UInt64)] {
+            dgs.filter { $0.to == peer }.compactMap { d in
+                guard let o = UdpDatagram.open(key: v.keyH2C, d.data),
+                      case let .probe(id, sent)? = try? UdpPayload.decode(o.payload, fragSize: 1151, fromHost: true) else { return nil }
+                return (d.data, id, sent)
+            }
+        }
+        // A keepalive probe to A, whose answer is held back.
+        t += 1_000_000
+        let keep = probes(s.poll(nowUs: t).datagrams, to: a)
+        let heldAck = keep.first.flatMap { v.receive($0.data, nowMs: Int(t / 1000)).first }
+        check(heldAck != nil, "udp roaming: a keepalive probe to the destination")
+        // A Feedback and a Probe from candidate B: neither counts, and B gets only probes.
+        let feedbacks = s.stats.feedbacks
+        s.receive(v.feedback(nowMs: 0, srttMs: 2, nacks: []), from: b, nowUs: t + 100)
+        s.receive(v.seal(.probe(id: 90, sentUs: 0)), from: b, nowUs: t + 200)
+        let outB = s.poll(nowUs: t + 200).datagrams.filter { $0.to == b }
+        let toB = probes(outB, to: b)
+        check(s.candidate == b && s.stats.feedbacks == feedbacks && outB.count == 1 && toB.count == 1,
+              "udp roaming: a candidate's Feedback and Probes are ignored; it only gets probes (\(outB.count))")
+        if let p = toB.first {
+            s.receive(v.seal(.probeAck(id: p.id, sentUs: p.sent &+ 1)), from: b, nowUs: t + 300)
+            check(s.destination == a && s.candidate == b, "udp roaming: a ProbeAck with the wrong sent_us moves nothing")
+            s.receive(v.seal(.probeAck(id: p.id, sentUs: p.sent)), from: b, nowUs: t + 400)
+            check(s.destination == b && s.stats.roams == 1, "udp roaming: the right echo from the candidate moves the destination")
+        } else { check(false, "udp roaming: the candidate was probed") }
+        // A comes back as a candidate; the held answer to the probe sent to A before moves nothing.
+        s.receive(v.seal(.probe(id: 91, sentUs: 0)), from: a, nowUs: t + 500)
+        if let heldAck { s.receive(heldAck, from: a, nowUs: t + 600) }
+        check(s.destination == b && s.candidate == a && s.stats.roams == 1,
+              "udp roaming: an old ProbeAck from a former destination doesn't move the path back")
+    }
+    // A Feedback reporting messages never sent (next_seq or resync_after past them) is no Feedback.
+    do {
+        var t: UInt64 = 9_500_000
+        let (s, v) = streamingPair(at: &t)
+        _ = s.enqueue(Data(repeating: 1, count: 300), resync: true, independent: false, nowUs: t)
+        for d in s.poll(nowUs: t).datagrams { v.receive(d.data, nowMs: 0) }
+        let n = s.stats.feedbacks, r = s.stats.resyncRequests
+        s.receive(v.feedback(nowMs: 0, srttMs: 2, nacks: [], nextSeq: 2), from: v.peer, nowUs: t + 1000)
+        check(s.stats.feedbacks == n && s.heldMessages == 1, "udp sender: a Feedback with next_seq past the messages sent is rejected")
+        v.resyncAfter = 1
+        s.receive(v.feedback(nowMs: 0, srttMs: 2, nacks: [], nextSeq: 0), from: v.peer, nowUs: t + 2000)
+        check(s.stats.feedbacks == n && s.stats.resyncRequests == r, "udp sender: a Feedback with resync_after past the messages sent is rejected")
+        v.resyncAfter = UdpVideo.noResync
+        s.receive(v.feedback(nowMs: 0, srttMs: 2, nacks: [], nextSeq: 1), from: v.peer, nowUs: t + 3000)
+        check(s.stats.feedbacks == n + 1 && s.heldMessages == 0, "udp sender: next_seq up to the next msg_seq is accepted")
     }
 
     // Loss -> NACK -> retransmission.
@@ -612,6 +668,20 @@ private func udpSenderTests() {
         check(at == [20, 60, 140, 300, 550, 800], "udp tail: backoff from max(2·srtt, 20 ms), doubling up to 250 ms (\(at))")
     }
 
+    // A tail probe doesn't resend a fragment a NACK just had resent (max(srtt, 2 ms)).
+    do {
+        var t: UInt64 = 21_000_000
+        let (s, v) = streamingPair(at: &t)
+        _ = s.enqueue(Data(repeating: 3, count: 200), resync: true, independent: false, nowUs: t)
+        _ = s.poll(nowUs: t)  // lost
+        _ = s.poll(nowUs: t + 1000)  // its tail probe is due at t + 20 ms
+        s.receive(v.feedback(nowMs: 0, srttMs: 2, nacks: [UdpNack(msgSeq: 0, first: 0, count: 1)]), from: v.peer, nowUs: t + 19_500)
+        let nacked = fragments(s.poll(nowUs: t + 19_500).datagrams, v).count
+        let early = fragments(s.poll(nowUs: t + 20_500).datagrams, v).count
+        let later = fragments(s.poll(nowUs: t + 21_600).datagrams, v).count
+        check(nacked == 1 && early == 0 && later == 1, "udp tail: no tail probe within max(srtt, 2 ms) of a NACK resend (\(nacked)/\(early)/\(later))")
+    }
+
     // Pacing: pace = clamp(4 × bitrate, 8 Mbps, 1 Gbps), burst 64 KiB, retransmissions first.
     do {
         check(UdpPacer.paceBps(bitrate: 1_000_000) == 8_000_000 && UdpPacer.paceBps(bitrate: 10_000_000) == 40_000_000
@@ -653,11 +723,11 @@ private func udpSenderTests() {
         _ = fb(0, sent: 0, got: 0)
         check(!fb(100_000, sent: 50, got: 45) && r.loss == nil, "udp rate: a window under 200 ms isn't judged")
         check(fb(200_000, sent: 50, got: 45) && r.bitrate == 40_000_000, "udp rate: 10% loss over 200 ms -> 0.8 × bitrate (\(r.bitrate))")
-        check(!fb(260_000, sent: 100, got: 80) && r.bitrate == 40_000_000, "udp rate: at most one decrease per max(2·srtt, 100 ms)")
-        check(fb(310_000, sent: 100, got: 80) && r.bitrate == 32_000_000, "udp rate: decreases again after 100 ms")
+        check(!fb(260_000, sent: 100, got: 80) && r.bitrate == 40_000_000, "udp rate: the next window starts at the decrease (60 ms isn't judged)")
+        check(fb(400_000, sent: 100, got: 80) && r.bitrate == 32_000_000, "udp rate: a new 200 ms window of loss decreases again")
         check(fb(600_000, sent: 100, got: 100, qd: 30_000) && r.bitrate == 25_600_000, "udp rate: queue delay over 25 ms -> decrease")
         var t: UInt64 = 650_000
-        for _ in 0..<21 { _ = fb(t, sent: 100, got: 100); t += 50_000 }
+        for _ in 0..<25 { _ = fb(t, sent: 100, got: 100); t += 50_000 }  // judged from 200 ms after the decrease
         check(r.bitrate == 25_600_000 + 2_500_000, "udp rate: clean for a second -> +5% of the ceiling (\(r.bitrate))")
         var floorHit = r
         var tt = t
@@ -682,6 +752,18 @@ private func udpSenderTests() {
               "udp rate: under 100 datagrams and under 2 s -> nothing judged")
         check(thin.feedback(nowUs: 2_000_000, highestRx: 120, rxPackets: 12, queueDelayUs: 0, srttUs: nil) && (thin.loss ?? 0) > 0.8 && thin.bitrate == 40_000_000,
               "udp rate: a 2 s window is judged however few datagrams it holds")
+    }
+    // A light stream (17 datagrams/s) losing two datagrams 300 ms apart, Feedback about every 235 ms:
+    // one decrease, not a run of them (the next window starts at the decrease).
+    do {
+        var r = UdpRateController(ceiling: 20_000_000)
+        let before = r.bitrate
+        var rx: UInt32 = 0
+        for k in 0..<(17 * 4) {
+            if k != 20 && k != 25 { rx &+= 1 }
+            if k % 4 == 3 { r.feedback(nowUs: UInt64(k) * 1_000_000 / 17 + 1000, highestRx: UInt64(k), rxPackets: rx, queueDelayUs: 0, srttUs: 2_000) }
+        }
+        check(r.bitrate >= before * 8 / 10 && r.bitrate < before, "udp rate: two lost datagrams on a light stream cost one decrease (\(before / 1000) -> \(r.bitrate / 1000) kbps)")
     }
     // Recovery from the floor at 1-3 Mbps: few datagrams per 200 ms, so the window widens.
     for (ceiling, floorStart) in [(20_000_000, 2_000_000), (3_000_000, 2_000_000)] {
@@ -829,6 +911,17 @@ private func udpSenderTests() {
         check(s.beginEpoch(2, nowUs: t) && !s.epochExhausted && s.enqueue(Data([3]), resync: true, independent: false, nowUs: t) == 0,
               "udp sender: a new epoch (same config) continues the stream")
     }
+    // UdpAnswers to timed-out offers (§9.1, §9.7).
+    do {
+        var late = UdpLateAnswers()
+        check(late.mayOffer && late.answer(status: UdpPathMessage.accept) == .current, "udp offer: with no timed-out offer, an answer is the current offer's")
+        late.timedOut()
+        check(!late.mayOffer, "udp offer: no new offer while a timed-out one's answer may still come")
+        check(late.answer(status: UdpPathMessage.accept) == .late(reply: .videoPath(path: UdpPathMessage.pathTCP, epoch: 0, firstSeq: 0)) && late.mayOffer,
+              "udp offer: a late accepting UdpAnswer gets VideoPath(0, 0, 0)")
+        late.timedOut()
+        check(late.answer(status: UdpPathMessage.decline) == .late(reply: nil), "udp offer: a late declining UdpAnswer gets nothing")
+    }
     do {
         var sched = UdpRetrySchedule()
         check([sched.next(), sched.next(), sched.next(), sched.next()] == [10, 30, 90, nil], "udp retry: a new offer after 10, 30, 90 s, then never")
@@ -870,6 +963,17 @@ private func udpSocketTests() throws {
     defer { second.close() }
     check(second.port != host.port && second.port != 0, "udp socket: a taken port falls back to an ephemeral port")
     check((try? UdpSocket(ip: "127.0.0.1", port: host.port, fallbackEphemeral: false)) == nil, "udp socket: ... unless told not to")
+    // Closed, then the same port bound again at once, 50 times: the fd is gone when close returns.
+    let probe = try UdpSocket(ip: "127.0.0.1", port: 0, fallbackEphemeral: false)
+    let rebind = probe.port
+    probe.close()
+    var same = 0
+    for _ in 0..<50 {
+        guard let u = try? UdpSocket(ip: "127.0.0.1", port: rebind, fallbackEphemeral: false) else { continue }
+        if u.port == rebind { same += 1 }
+        u.close()
+    }
+    check(rebind != 0 && rebind != 7420 && same == 50, "udp socket: closed and bound again on the same port, 50 times (\(same))")
     // Failed sends are reported for the log, rate-limited.
     var reports: [String] = []
     host.onSendError = { reports.append($0) }

@@ -56,7 +56,7 @@ final class Session: @unchecked Sendable {
     /// Session queue: when a failed or fallen-back path is offered again (§9.7).
     private var udpRetry = UdpRetrySchedule()
     /// Session queue: offers that timed out whose UdpAnswer may still come.
-    private var udpLateAnswers = 0
+    private var udpLateAnswers = UdpLateAnswers()
     /// Leases the server's UDP socket on a local address (nil: none bound), and gives a lease
     /// back. Set before `start()`.
     var udpSocket: (_ localIP: String) -> UdpSocket? = { _ in nil }
@@ -814,12 +814,11 @@ final class Session: @unchecked Sendable {
         case let .securityKey(m): securityKeys?.receive(m)  // nil unless the viewer set caps bit 17 (§7.7)
         case let .usb(m): usb?.receive(m)  // nil unless the viewer set caps bit 18 (§8.1)
         case let .udp(.answer(st, port)):
-            if udpLateAnswers > 0 {
-                // The answer to an offer that timed out (answers come in offer order): an accepting
-                // viewer made path state, which VideoPath(0, 0, 0) ends (§9.7).
-                udpLateAnswers -= 1
-                if st == UdpPathMessage.accept { send(.udp(.videoPath(path: UdpPathMessage.pathTCP, epoch: 0, firstSeq: 0))) }
-                log("session \(id): udp: a late UdpAnswer (\(st == UdpPathMessage.accept ? "accepted; path ended" : "declined")); video stays on TCP")
+            if case let .late(reply) = udpLateAnswers.answer(status: st) {
+                // The answer to an offer that timed out: an accepting viewer made path state, which
+                // VideoPath(0, 0, 0) ends (§9.7).
+                if let reply { send(.udp(reply)) }
+                log("session \(id): udp: a late UdpAnswer (\(reply != nil ? "accepted; path ended" : "declined")); video stays on TCP")
                 return
             }
             guard let u = udp else { peerLog("session \(id): ignoring a UdpAnswer nothing was offered for"); return }
@@ -1126,6 +1125,14 @@ final class Session: @unchecked Sendable {
     /// the TCP connection's local address (§9.1 step 2, §9.2).
     private func offerUdp() {
         guard !ended, udp == nil, !testMode else { return }
+        // Answers are matched to offers by order, which holds only while no offer follows one that
+        // timed out (a timeout schedules no retry). Any change that retries after a timeout must
+        // first give UdpAnswer a per-offer match (§9.1).
+        assert(udpLateAnswers.mayOffer, "a UDP offer after a timed-out one: its answers can't be told apart")
+        guard udpLateAnswers.mayOffer else {
+            log("session \(id): udp: not offered: an answer to a timed-out offer may still come")
+            return
+        }
         let why: String?
         let peerIP = Self.hostString(channel.connection.endpoint)
         let localIP = channel.connection.currentPath?.localEndpoint.flatMap(Self.hostString)
@@ -1164,7 +1171,7 @@ final class Session: @unchecked Sendable {
             guard let self, let u, !self.ended, self.udp === u, !u.wasAnswered else { return }
             u.stop()
             self.udp = nil
-            self.udpLateAnswers += 1
+            self.udpLateAnswers.timedOut()
             log("session \(self.id): udp: no UdpAnswer in \(Int(Self.udpAnswerTimeout)) s; video stays on TCP")
         }
         log("session \(id): udp: offered UDP video from \(socket.address) port \(socket.port) (conn \(String(format: "%08x", u.connId)))")

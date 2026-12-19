@@ -109,6 +109,8 @@ public struct UdpRateController: Sendable {
             if lastDecreaseUs.map({ nowUs >= $0 + gap }) ?? true {
                 bitrate = max(Int(Double(bitrate) * 0.8), floor)
                 lastDecreaseUs = nowUs
+                // The next window starts here, so the loss behind one decrease never causes another.
+                samples = [(nowUs, highestRx, rxPackets)]
             }
         } else if l < 0.01 && qd < 8_000 {
             if let g = goodSinceUs {
@@ -423,21 +425,28 @@ public final class UdpVideoSender {
             lastCandidateProbeUs = nil
         }
         guard let p = try? UdpPayload.decode(pt, fragSize: fragSize, fromHost: false) else { stats.rxDropped += 1; return true }
+        // Only an answer from where the probe went, echoing what it carried, proves the viewer holds
+        // the keys there. A candidate needs an answer to a probe sent to it since it became one.
+        var ack: (us: UInt64, to: UdpPeer)?
+        if case let .probeAck(id, sent) = p, let probe = outstandingProbes[id], probe.to == from, probe.us == sent,
+           from == destination || candidateProbes.contains(id) {
+            ack = probe
+            outstandingProbes.removeValue(forKey: id)
+        }
+        if from != destination {
+            // Anything else from a candidate (Feedback, Probes) is ignored until it is validated.
+            guard ack != nil else { return true }
+            destination = from
+            candidate = nil
+            candidateProbes.removeAll()
+            stats.roams += 1
+        }
         switch p {
         case let .probe(id, sent):
             // Answered at once, to the datagram's source (§9.5): a ProbeAck is as small as the probe.
             if let d = seal(.probeAck(id: id, sentUs: sent)) { outbox.append((d, from)) }
-        case let .probeAck(id, _):
-            // Only an answer from where the probe went proves the viewer holds the keys there.
-            guard let probe = outstandingProbes[id], probe.to == from else { return true }
-            outstandingProbes.removeValue(forKey: id)
-            if from != destination {
-                guard from == candidate else { return true }
-                destination = from
-                candidate = nil
-                candidateProbes.removeAll()
-                stats.roams += 1
-            }
+        case .probeAck:
+            guard let probe = ack else { return true }
             let sentAt = probe.us
             let sample = Double(nowUs >= sentAt ? nowUs - sentAt : 0)
             srttUs = srttUs.map { 0.875 * $0 + 0.125 * sample } ?? sample
@@ -453,7 +462,9 @@ public final class UdpVideoSender {
     private func feedback(_ f: UdpFeedback, seq: UInt64, nowUs: UInt64) {
         // Only a newer Feedback of the current epoch counts (§9.4).
         // highest_rx at or past our next seq reports datagrams never sent: not a real Feedback.
-        guard case let .streaming(epoch) = phase, f.epoch == epoch, lastFeedbackSeq.map({ seq > $0 }) ?? true, f.highestRx < txSeq else { return }
+        guard case let .streaming(epoch) = phase, f.epoch == epoch, lastFeedbackSeq.map({ seq > $0 }) ?? true, f.highestRx < txSeq,
+              // next_seq or resync_after past the messages sent: not a real Feedback either.
+              f.nextSeq <= nextMsgSeq, f.resyncAfter == UdpVideo.noResync || f.resyncAfter < nextMsgSeq else { return }
         lastFeedbackSeq = seq
         stats.feedbacks += 1
         lastFeedbackUs = nowUs
@@ -465,9 +476,8 @@ public final class UdpVideoSender {
             return
         }
         // Acknowledged: every message below next_seq was delivered or abandoned.
-        let acked = min(f.nextSeq, nextMsgSeq)
         var dropped = false
-        while let m = messages.first, m.seq < acked {
+        while let m = messages.first, m.seq < f.nextSeq {
             messages.removeFirst()
             dropped = true
         }
@@ -486,16 +496,14 @@ public final class UdpVideoSender {
             let first = whole ? 0 : Int(n.first)
             let end = whole ? count : min(count, Int(n.first) + Int(n.count))  // clamped to frag_count
             guard first < end else { continue }
-            var m = messages[i]
             for k in first..<end {
                 // Not sent yet, already queued again, or resent too recently: ignored.
-                guard k < m.nextNew, !m.resendPending.contains(k) else { continue }
-                if let last = m.lastResend[k], nowUs < last + gap { continue }
-                m.resendPending.insert(k)
+                guard k < messages[i].nextNew, !messages[i].resendPending.contains(k) else { continue }
+                if let last = messages[i].lastResend[k], nowUs < last + gap { continue }
+                messages[i].resendPending.insert(k)
                 retx.append((n.msgSeq, k))
-                pendingBytes += fragBytes(m, k) + overhead
+                pendingBytes += fragBytes(messages[i], k) + overhead
             }
-            messages[i] = m
         }
     }
 
@@ -645,19 +653,19 @@ public final class UdpVideoSender {
         // Tail probe (§9.4): while the newest message is unacknowledged, resend its last fragment
         // max(2·srtt, 20 ms) after the last one was sent, then at doubling intervals up to 250 ms.
         if let last = messages.indices.last, messages[last].fullySent {
-            var m = messages[last]
             let first = UInt64(max(2 * (srttUs ?? 0), 20_000))
-            if tailSeq != m.seq {
-                tailSeq = m.seq
+            if tailSeq != messages[last].seq {
+                tailSeq = messages[last].seq
                 tailIntervalUs = first
-                tailDueUs = m.lastSentUs + first
+                tailDueUs = messages[last].lastSentUs + first
             }
-            let k = m.fragCount - 1
-            if nowUs >= tailDueUs, !m.resendPending.contains(k) {
-                m.resendPending.insert(k)
-                messages[last] = m
-                retx.append((m.seq, k))
-                pendingBytes += fragBytes(m, k) + overhead
+            let k = messages[last].fragCount - 1
+            // Like a NACK, a probe never resends the fragment within max(srtt, 2 ms) of its last resend.
+            let recent = messages[last].lastResend[k].map { nowUs < $0 + UInt64(max(srttUs ?? 0, 2_000)) } ?? false
+            if nowUs >= tailDueUs, !messages[last].resendPending.contains(k), !recent {
+                messages[last].resendPending.insert(k)
+                retx.append((messages[last].seq, k))
+                pendingBytes += fragBytes(messages[last], k) + overhead
                 stats.tailProbes += 1
                 tailIntervalUs = min(tailIntervalUs * 2, limits.tailMaxUs)
                 tailDueUs = nowUs + tailIntervalUs
@@ -675,14 +683,13 @@ public final class UdpVideoSender {
                 retxHead += 1
                 if retxHead > 1024 && retxHead * 2 > retx.count { retx.removeFirst(retxHead); retxHead = 0 }
                 guard let i = index(of: r.seq) else { continue }
-                var m = messages[i]
-                m.resendPending.remove(r.frag)
-                m.lastResend[r.frag] = nowUs
-                m.lastSentUs = nowUs
-                messages[i] = m
-                pendingBytes -= fragBytes(m, r.frag) + overhead
-                let p = UdpFragment.encode(message: m.data, fragSize: fragSize, index: r.frag, flags: m.flags | UdpFragment.retransmit,
-                                           epoch: epoch, msgSeq: m.seq, sentUs: sentUs)
+                messages[i].resendPending.remove(r.frag)
+                messages[i].lastResend[r.frag] = nowUs
+                messages[i].lastSentUs = nowUs
+                pendingBytes -= fragBytes(messages[i], r.frag) + overhead
+                let p = UdpFragment.encode(message: messages[i].data, fragSize: fragSize, index: r.frag,
+                                           flags: messages[i].flags | UdpFragment.retransmit,
+                                           epoch: epoch, msgSeq: messages[i].seq, sentUs: sentUs)
                 guard let d = sealRaw(p) else { return }
                 pacer.spend(d.count)
                 stats.retransmits += 1
@@ -690,20 +697,19 @@ public final class UdpVideoSender {
                 continue
             }
             guard let i = messages.firstIndex(where: { !$0.fullySent }) else { break }
-            var m = messages[i]
-            let k = m.nextNew
-            let p = UdpFragment.encode(message: m.data, fragSize: fragSize, index: k, flags: m.flags, epoch: epoch, msgSeq: m.seq, sentUs: sentUs)
+            let k = messages[i].nextNew
+            let p = UdpFragment.encode(message: messages[i].data, fragSize: fragSize, index: k, flags: messages[i].flags,
+                                       epoch: epoch, msgSeq: messages[i].seq, sentUs: sentUs)
             guard let d = sealRaw(p) else { return }
-            m.nextNew += 1
-            m.lastSentUs = nowUs
-            messages[i] = m
-            pendingBytes -= fragBytes(m, k) + overhead
+            messages[i].nextNew += 1
+            messages[i].lastSentUs = nowUs
+            pendingBytes -= fragBytes(messages[i], k) + overhead
             pacer.spend(d.count)
             stats.fragments += 1
             out.datagrams.append((d, destination))
-            if m.fullySent {
+            if messages[i].fullySent {
                 messages[i].doneUs = nowUs
-                if let tag = m.tag { out.sent.append((tag, nowUs)) }
+                if let tag = messages[i].tag { out.sent.append((tag, nowUs)) }
             }
         }
     }
@@ -739,6 +745,33 @@ public final class UdpVideoSender {
 
 /// When to offer a new path after one failed or never came up (PROTOCOL.md §9.7): after 10 s,
 /// 30 s, then 90 s; after the third retry the session stays on TCP.
+/// UdpAnswers to offers that timed out (§9.1). Answers are matched to offers by order, so this is
+/// only sound while no new offer follows a timed-out one (`mayOffer`).
+public struct UdpLateAnswers: Sendable {
+    public enum Answer: Equatable, Sendable {
+        /// It answers the current offer.
+        case current
+        /// It answers a timed-out offer: send `reply` if any (VideoPath(0, 0, 0) ends the path an
+        /// accepting viewer made, §9.7), and nothing else changes.
+        case late(reply: UdpPathMessage?)
+    }
+
+    public private(set) var pending = 0
+    public init() {}
+
+    /// An offer got no UdpAnswer in time.
+    public mutating func timedOut() { pending += 1 }
+
+    /// Whether a new offer may go out: not while an answer to a timed-out one may still arrive.
+    public var mayOffer: Bool { pending == 0 }
+
+    public mutating func answer(status: UInt8) -> Answer {
+        guard pending > 0 else { return .current }
+        pending -= 1
+        return .late(reply: status == UdpPathMessage.accept ? .videoPath(path: UdpPathMessage.pathTCP, epoch: 0, firstSeq: 0) : nil)
+    }
+}
+
 public struct UdpRetrySchedule: Sendable {
     public private(set) var retries = 0
     public init() {}
