@@ -2749,8 +2749,11 @@ class UdpVideo:
                 log(f"{self.name}: UDP probe acknowledged, RTT {rtt * 1000:.2f} ms")
 
     def on_close(self, epoch, reason, now):
-        """UdpClose from the TCP thread. False if it names an epoch this path never carried."""
-        if epoch != self.epoch and not (self.first_epoch and self.first_epoch <= epoch < self.epoch):
+        """UdpClose from the TCP thread. False if it names an epoch this path never carried.
+
+        Epoch 0 is accepted: a viewer that failed before the first VideoPath(1) reached it sends 0,
+        and §9.7 only lets a host ignore a close when it has no path."""
+        if epoch != self.epoch and epoch != 0 and not (self.first_epoch and self.first_epoch <= epoch < self.epoch):
             log(f"{self.name}: UdpClose for epoch {epoch} ignored, this path is on epoch {self.epoch}")
             return False
         crossed = "" if epoch == self.epoch else f" (it crossed VideoPath(1) for epoch {self.epoch})"
@@ -2760,6 +2763,11 @@ class UdpVideo:
             if reason == gu.CLOSE_SILENT and after >= UDP_CUT_EARLY:
                 self.passed(f"--udp-die-after: viewer sent UdpClose(epoch {epoch}, reason 1) "
                             f"{after:.1f} s after UDP stopped")
+            elif reason == gu.CLOSE_NO_RESYNC and after >= UDP_RESYNC_EARLY and self.buffer:
+                # The cut left a frame incomplete: abandoning it and closing after 2 s without a
+                # resync point is what §9.3 asks for, so this is no verdict either way.
+                log(f"{self.name}: --udp-die-after: no verdict; the cut left {len(self.buffer)} message(s) "
+                    f"unacknowledged and the viewer closed with reason 2 after {after:.1f} s, as §9.3 allows")
             else:
                 self.warn(f"--udp-die-after: viewer sent UdpClose reason {reason} {after:.1f} s after UDP "
                           f"stopped; expected reason 1 after 3 s without UDP")
