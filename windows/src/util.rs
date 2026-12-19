@@ -66,6 +66,17 @@ pub fn now_us() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
+/// The first message `pick` accepts within `timeout`, discarding any others that come first.
+pub fn recv_within<T, R>(rx: &std::sync::mpsc::Receiver<T>, timeout: Duration, mut pick: impl FnMut(T) -> Option<R>) -> Option<R> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let msg = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
+        if let Some(r) = pick(msg) {
+            return Some(r);
+        }
+    }
+}
+
 /// Nearest-rank percentile over an unsorted slice (`p` in 0..=100).
 pub fn percentile(values: &[f64], p: f64) -> Option<f64> {
     if values.is_empty() {
@@ -193,6 +204,21 @@ mod tests {
         assert!(!flag.sleep(Duration::from_secs(10)), "already-stopped flag returns immediately");
         let fresh = StopFlag::new();
         assert!(fresh.sleep(Duration::from_millis(10)), "unstopped sleep completes normally");
+    }
+    #[test]
+    fn recv_within_skips_other_messages() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for m in [None, None, Some("closed"), Some("later")] {
+            tx.send(m).unwrap();
+        }
+        assert_eq!(recv_within(&rx, Duration::from_millis(200), |m| m), Some("closed"));
+        assert_eq!(recv_within(&rx, Duration::from_millis(200), |m| m), Some("later"));
+        let t0 = Instant::now();
+        tx.send(None).unwrap();
+        assert_eq!(recv_within(&rx, Duration::from_millis(50), |m| m), None);
+        assert!(t0.elapsed() >= Duration::from_millis(50));
+        drop(tx);
+        assert_eq!(recv_within(&rx, Duration::from_secs(10), |m| m), None);
     }
     #[test]
     fn present_rect_prefers_1to1() {

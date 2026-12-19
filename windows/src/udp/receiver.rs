@@ -7,6 +7,9 @@ use std::collections::VecDeque;
 
 const EARLY_BYTES: usize = 4 << 20;
 const SECOND: u64 = 1_000_000;
+// How long expiry may wait for a socket backlog to be read. Reading 64 datagrams takes well
+// under a millisecond, so only a worker that can't keep up with the stream reaches it.
+const BACKLOG_GRACE: u64 = 20_000;
 
 #[derive(Default)]
 struct Delay {
@@ -76,6 +79,8 @@ pub(super) struct Receiver {
     probe_id: u64,
     pending: VecDeque<(u64, u64)>,
     srtt: Option<u64>,
+    // When the worker first ticked with datagrams still queued in the socket.
+    backlog_since: Option<u64>,
     pub events: Vec<Event>,
 }
 
@@ -109,6 +114,7 @@ impl Receiver {
             probe_id: 0,
             pending: VecDeque::new(),
             srtt: None,
+            backlog_since: None,
             events: Vec::new(),
         }
     }
@@ -187,9 +193,10 @@ impl Receiver {
         false
     }
 
+    /// A datagram read from the socket's queue. It may have arrived long before `now` (a stalled
+    /// worker), so nothing expires before it is inserted: the worker reads its backlog first and
+    /// then calls `tick` or `tick_backlog`.
     pub fn receive(&mut self, buf: &mut [u8], now: u64) {
-        // Check before insertion too. A late last fragment must not rescue an expired frame.
-        self.check_timeout(now);
         if !self.accept(buf, now) {
             self.drops += 1;
         }
@@ -228,7 +235,7 @@ impl Receiver {
                 self.srtt = Some(self.srtt.map_or(sample, |r| (7 * r + sample) / 8));
             }
             Some(Payload::Fragment(f)) if self.active && f.epoch == self.epoch => {
-                self.fragment(f, now);
+                self.dirty |= self.stream.insert(f, self.size(), now, self.srtt);
             }
             Some(Payload::Fragment(f)) if f.epoch > self.last_epoch => {
                 self.forget_old(now);
@@ -244,8 +251,10 @@ impl Receiver {
         true
     }
 
+    // Early fragments replay in read order; the `tick` that ends `path()` runs expiry once, so a
+    // stall between their reads can't abandon a frame the rest of them complete.
     fn fragment(&mut self, f: Fragment, now: u64) {
-        self.dirty |= self.stream.add(f, self.size(), now, self.srtt);
+        self.dirty |= self.stream.insert(f, self.size(), now, self.srtt);
     }
 
     pub fn fail(&mut self, reason: u8) {
@@ -276,10 +285,6 @@ impl Receiver {
         }
     }
 
-    pub fn epoch(&self) -> u16 {
-        self.epoch
-    }
-
     pub fn wait_ms(&mut self, now: u64) -> u32 {
         // Also poll the TCP shutdown flag when idle. Path changes and Drop signal the wait.
         if self.failed {
@@ -304,8 +309,28 @@ impl Receiver {
     }
 
     pub fn tick(&mut self, now: u64) {
+        self.backlog_since = None;
+        self.step(now, true);
+    }
+
+    /// `tick` while the socket may still hold datagrams the worker hasn't read: feedback, NACKs
+    /// and probes go out as usual, but expiry waits for the backlog (up to `BACKLOG_GRACE`), since
+    /// a queued fragment may complete a frame whose deadline passed while the worker was busy.
+    pub fn tick_backlog(&mut self, now: u64) {
+        let since = *self.backlog_since.get_or_insert(now);
+        self.step(now, now.saturating_sub(since) >= BACKLOG_GRACE);
+    }
+
+    #[cfg(test)]
+    pub fn abandoned(&self) -> &[u32] {
+        &self.stream.abandoned
+    }
+
+    fn step(&mut self, now: u64, expire: bool) {
         self.forget_old(now);
-        self.check_timeout(now);
+        if expire {
+            self.check_timeout(now);
+        }
         if self.failed {
             return;
         }

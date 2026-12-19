@@ -58,9 +58,12 @@
   outgoing datagrams (including retransmits), --udp-reorder PCT delays them 3–8 ms and
   --udp-dup PCT sends two copies. --seed INT seeds those choices (default 1). --udp-block
   suppresses all UDP output so setup times out on TCP. --udp-die-after SECS cuts UDP output
-  after setup to exercise fallback. --udp-abandon drops one fragment of the first delta
-  frame in each epoch, including repairs, to force a resync. Failed paths retry with fresh
-  offers after 10, 30 and 90 s. --selftest includes an impaired UDP loopback.
+  after setup and logs PASS or WARN for whether the viewer sends UdpClose reason 1.
+  --udp-abandon drops one fragment of the first delta frame in each epoch, including repairs,
+  and logs PASS or WARN for whether the viewer abandons it and asks for a resync point.
+  --udp-ignore-resync (implies --udp-abandon) then ignores that request and logs PASS or WARN
+  for whether the viewer sends UdpClose reason 2. Failed paths retry with fresh offers after
+  10, 30 and 90 s. --selftest includes an impaired UDP loopback.
 
 Usage:
   python3 tools/mock_host.py [--port 7421 | --connect HOST:PORT [--once]] [--fps 60]
@@ -71,7 +74,7 @@ Usage:
       [--no-audio] [--audio-freq HZ] [--audio-right-freq HZ] [--audio-db DBFS] [--audio-burst FRAMES]
       [--audio-drift-ppm PPM] [--audio-jitter-ms MS] [--audio-pattern ON_MS:OFF_MS]
       [--latency-pattern [--pattern-size 1280x720] [--pattern-cell 8]]
-      [--udp [--udp-loss PCT] [--udp-reorder PCT] [--udp-dup PCT] [--udp-block] [--udp-abandon] [--udp-die-after SECS] [--seed INT]]
+      [--udp [--udp-loss PCT] [--udp-reorder PCT] [--udp-dup PCT] [--udp-block] [--udp-abandon] [--udp-ignore-resync] [--udp-die-after SECS] [--seed INT]]
   python3 tools/mock_host.py --selftest
 Generate streams first with tools/make_streams.sh.
 """
@@ -2531,6 +2534,21 @@ def udp_listener(args, tcp):
     return None
 
 
+UDP_ANSWER_TIMEOUT = 5.0  # s to wait for UdpAnswer before dropping the offer
+UDP_CUT_GRACE = 5.0  # s after the --udp-die-after cut with the host's own failure detection paused
+UDP_CUT_EARLY = 2.8  # s: a reason 1 close sooner than this after the cut came before 3 s of silence
+UDP_ABANDON_VERDICT = 0.5  # s for the viewer to move past the --udp-abandon message
+UDP_RESYNC_EARLY = 1.8  # s: a reason 2 close sooner than this came before 2 s without a resync point
+UDP_RESYNC_CLOSE = (gu.RESYNC_TIMEOUT_MS + 2000) / 1000  # s to wait for UdpClose(epoch, 2)
+CLOSE_REASONS = {gu.CLOSE_SILENT: "nothing received for 3 s", gu.CLOSE_NO_RESYNC: "no resync point for 2 s",
+                 gu.CLOSE_PROTOCOL: "protocol error"}
+
+
+def udp_name(addr):
+    host, port = addr[:2]
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 class UdpFrame:
     """Keep the plaintext once. Fragment headers and timestamps are fresh on every send."""
 
@@ -2539,6 +2557,7 @@ class UdpFrame:
         self.created = time.monotonic()
         self.count = (len(msg) + UDP_CHUNK - 1) // UDP_CHUNK
         self.sent = 0
+        self.done = None  # when the last fragment was first sent; retention counts from here
         self.last_repair = {}
 
 
@@ -2547,6 +2566,7 @@ class UdpVideo:
 
     def __init__(self, listener, peer, args, local=None):
         self.listener, self.peer, self.args = listener, peer, args
+        self.name = udp_name(peer)
         self.source = []
         if listener.wildcard:
             # Linux in_pktinfo.ipi_spec_dst selects the session's local TCP address.
@@ -2557,6 +2577,7 @@ class UdpVideo:
         self.rng = random.Random(args.seed)
         self.replay = gu.ReplayWindow()
         self.drops = self.packet = self.probe_id = 0
+        self.setup_probes = self.challenges = 0  # separate budgets before the path is up (§9.5)
         self.last_feedback = -1
         self.candidate = None
         self.challenge_at = 0
@@ -2564,32 +2585,70 @@ class UdpVideo:
         self.delayed = []
         self.probes = {}
         self.answer = self.dest = self.up = self.failure = None
+        self.offered = time.monotonic()
         self.srtt = None
         self.next_probe = 0
+        self.die_at = math.inf
+        self.cut = False
+        self.verdicts = []  # PASS and WARN lines, for the selftest
+        self.counts = collections.Counter()  # repair activity, logged once a second
+        self.summary_at = 0
+        self.first_epoch = 0
+        self.abandon_state = self.ignore_from = None
         self.start_epoch(0)
         self.tokens = 65536
         self.refill = time.monotonic()
+        self.enqueued = collections.deque()  # (time, bytes) of the last second's frames
+        self.enqueued_bytes = 0
         self.set_rate(0)
-        self.sent = collections.deque(maxlen=50)
+        self.sent = collections.deque(maxlen=512)  # (time, packet number) of recent datagrams
         self.highest = -1
         self.samples = collections.deque()
         self.last_log = 0
 
     def start_epoch(self, epoch):
         # Packet numbering, authentication, RTT and rate samples belong to the path.
+        self.end_verdicts("the epoch ended")
         self.epoch = epoch
+        self.first_epoch = self.first_epoch or epoch
         self.msg_seq = self.frame_bytes = 0
         self.last_resync = -1
         self.need_resync = bool(epoch)
-        self.abandon = None
+        self.abandon = self.abandon_done = None  # --udp-abandon: msg_seq, and when its first pass ended
+        self.abandon_state = None  # "pending", then "late" (warned) or "done"
+        self.abandon_requested = False
+        self.ignore_from = None  # --udp-ignore-resync: when the first ignored request arrived
+        self.ignore_over = False
         self.buffer = {}  # msg_seq -> UdpFrame
         self.pending = collections.deque()
         self.repairs = collections.OrderedDict()
         self.tail = None
 
+    def warn(self, text):
+        self.verdicts.append("WARN " + text)
+        log(f"{self.name}: WARN {text}")
+
+    def passed(self, text):
+        self.verdicts.append("PASS " + text)
+        log(f"{self.name}: PASS {text}")
+
+    def end_verdicts(self, why):
+        if self.abandon_state == "pending":
+            log(f"{self.name}: --udp-abandon: no verdict on epoch {self.epoch} message {self.abandon}, {why}")
+        if self.ignore_from is not None:
+            log(f"{self.name}: --udp-ignore-resync: no UdpClose verdict for epoch {self.epoch}, {why}")
+        self.abandon_state = self.ignore_from = None
+
+    def stream_kbps(self, now):
+        while self.enqueued and self.enqueued[0][0] <= now - 1:
+            self.enqueued_bytes -= self.enqueued.popleft()[1]
+        return self.enqueued_bytes * 8 / 1000
+
     @property
     def rate(self):
-        return min(1_000_000_000, max(8_000_000, 4 * self.target * 1000)) / 8
+        # The fixed stream files can't follow the simulated target, so pace for the larger of the two.
+        kbps = max(self.target, self.stream_kbps(time.monotonic()))
+        return min(1_000_000_000, max(8_000_000, 4 * kbps * 1000)) / 8
 
     def set_rate(self, kbps):
         # make_streams.sh targets up to 25 Mbps. Model §9.8 without changing the encoded files.
@@ -2602,9 +2661,10 @@ class UdpVideo:
         return gu.enc_udp_offer(self.listener.port, self.cid, UDP_MTU, self.tx, self.rx)
 
     def close(self):
+        self.end_verdicts("the path ended")
         self.listener.remove(self.cid)
         if self.drops:
-            log(f"{self.peer}: UDP dropped {self.drops} invalid or replayed datagrams")
+            log(f"{self.name}: UDP dropped {self.drops} invalid or replayed datagrams")
 
     def sendto(self, dg, dest):
         try:
@@ -2621,7 +2681,7 @@ class UdpVideo:
             return
         dg = gu.seal(self.tx, self.cid, self.packet, payload)
         self.packet += 1
-        self.sent.append(now)
+        self.sent.append((now, self.packet - 1))
         if drop or self.args.udp_block or (self.up and now >= self.die_at):
             return
         if self.rng.random() * 100 < self.args.udp_loss:
@@ -2636,7 +2696,8 @@ class UdpVideo:
 
     def probe(self, now, dest):
         sent = mono_us()
-        self.probes.pop(self.probe_id - gu.PROBE_SETUP_MAX, None)
+        # Setup probes and roaming challenges may both be outstanding.
+        self.probes.pop(self.probe_id - 2 * gu.PROBE_SETUP_MAX, None)
         self.probes[self.probe_id] = sent, dest
         self.emit(gu.enc_probe(self.probe_id, sent), now, dest)
         self.probe_id += 1
@@ -2658,11 +2719,14 @@ class UdpVideo:
         if src != self.dest:
             # A valid tag alone cannot authorize a move (a packet may have been forwarded).
             if src == self.candidate and valid:
-                log(f"{self.peer}: UDP validated new destination {src}")
+                log(f"{self.name}: UDP validated new destination {udp_name(src)}")
                 self.dest, self.candidate = src, None
+                self.challenges = 0
                 self.delayed.clear()
             else:
-                if now >= self.challenge_at and (self.up or self.probe_id < gu.PROBE_SETUP_MAX):
+                # Challenges have their own budget, so they never use up the setup probes.
+                if now >= self.challenge_at and (self.up or self.challenges < gu.PROBE_SETUP_MAX):
+                    self.challenges += 1
                     self.candidate = src
                     self.probe(now, src)
                     self.challenge_at = now + gu.PROBE_SETUP_MS / 1000
@@ -2683,19 +2747,63 @@ class UdpVideo:
                 self.up = self.progress = now
                 self.die_at = now + self.args.udp_die_after
                 self.next_probe = now + gu.PROBE_KEEPALIVE_MS / 1000
-                log(f"{self.peer}: UDP probe acknowledged, RTT {rtt * 1000:.2f} ms")
+                log(f"{self.name}: UDP probe acknowledged, RTT {rtt * 1000:.2f} ms")
+
+    def on_close(self, epoch, reason, now):
+        """UdpClose from the TCP thread. False if it names an epoch this path never carried.
+
+        Epoch 0 is accepted: a viewer that failed before the first VideoPath(1) reached it sends 0,
+        and §9.7 only lets a host ignore a close when it has no path."""
+        if epoch != self.epoch and epoch != 0 and not (self.first_epoch and self.first_epoch <= epoch < self.epoch):
+            log(f"{self.name}: UdpClose for epoch {epoch} ignored, this path is on epoch {self.epoch}")
+            return False
+        crossed = "" if epoch == self.epoch else f" (it crossed VideoPath(1) for epoch {self.epoch})"
+        log(f"{self.name}: UdpClose epoch {epoch}, reason {reason}: {CLOSE_REASONS.get(reason, 'unknown')}{crossed}")
+        if self.up and now >= self.die_at:
+            after = now - self.die_at
+            if reason == gu.CLOSE_SILENT and after >= UDP_CUT_EARLY:
+                self.passed(f"--udp-die-after: viewer sent UdpClose(epoch {epoch}, reason 1) "
+                            f"{after:.1f} s after UDP stopped")
+            elif reason == gu.CLOSE_NO_RESYNC and after >= UDP_RESYNC_EARLY and self.buffer:
+                # The cut left a frame incomplete: abandoning it and closing after 2 s without a
+                # resync point is what §9.3 asks for, so this is no verdict either way.
+                log(f"{self.name}: --udp-die-after: no verdict; the cut left {len(self.buffer)} message(s) "
+                    f"unacknowledged and the viewer closed with reason 2 after {after:.1f} s, as §9.3 allows")
+            else:
+                self.warn(f"--udp-die-after: viewer sent UdpClose reason {reason} {after:.1f} s after UDP "
+                          f"stopped; expected reason 1 after 3 s without UDP")
+        ignored = self.ignore_from
+        if ignored is not None:
+            self.ignore_from = None
+            after = now - ignored
+            if reason == gu.CLOSE_NO_RESYNC and epoch == self.epoch and after >= UDP_RESYNC_EARLY:
+                self.passed(f"--udp-ignore-resync: viewer sent UdpClose(epoch {epoch}, reason 2) "
+                            f"{after:.1f} s after its first unanswered resync request")
+            else:
+                self.warn(f"--udp-ignore-resync: viewer sent UdpClose(epoch {epoch}, reason {reason}) "
+                          f"{after:.1f} s after its first unanswered resync request; expected "
+                          f"UdpClose(epoch {self.epoch}, reason 2) after 2 s")
+        self.close_reason = reason
+        return True
 
     def enqueue(self, msg, flags, on_sent=None):
         seq = self.msg_seq
+        if flags & gu.F_RESYNC and self.ignore_from is not None:
+            flags &= ~gu.F_RESYNC
+            log(f"{self.name}: --udp-ignore-resync: keyframe {seq} sent without the resync point flag")
         self.msg_seq += 1
         frame = self.buffer[seq] = UdpFrame(msg, flags, on_sent)
         self.frame_bytes += len(msg)
+        self.enqueued.append((frame.created, len(msg)))
+        self.enqueued_bytes += len(msg)
         if flags & gu.F_RESYNC:
             self.last_resync = seq
             self.need_resync = False
         elif not flags and self.args.udp_abandon and self.abandon is None:
             self.abandon = seq
-            log(f"{self.peer}: --udp-abandon suppressing {seq}/0 including retransmissions")
+            self.abandon_state = "pending"
+            log(f"{self.name}: --udp-abandon withholding fragment 0 of epoch {self.epoch} message {seq} "
+                f"and every repair of it; the viewer should abandon it and ask for a resync point")
         self.pending.extend((seq, i) for i in range(frame.count))
         self.tail = None
 
@@ -2704,10 +2812,18 @@ class UdpVideo:
             seq = next(iter(self.buffer))
             frame = self.buffer[seq]
             if seq >= ack:
-                if now - frame.created < 1 and self.frame_bytes <= 32 << 20:
+                # §9.3: 1 s from the last fragment's first send; a message still being paced is young.
+                age = 0 if frame.done is None else now - frame.done
+                if age < 1 and self.frame_bytes <= 32 << 20:
                     break
-                if not frame.flags & gu.F_INDEPENDENT:
+                self.counts["expired"] += 1
+                # §9.3: only without a later resync point, so a viewer that never acknowledges
+                # gets about one per second instead of a run of keyframes.
+                if (not frame.flags & gu.F_INDEPENDENT and self.last_resync <= seq
+                        and not self.need_resync and self.ignore_from is None):
                     self.need_resync = True
+                    why = f"after {age:.1f} s" if age >= 1 else "with 32 MiB buffered"
+                    log(f"{self.name}: UDP dropped unacknowledged message {seq} {why}, requesting a resync point")
             self.frame_bytes -= len(frame.msg)
             del self.buffer[seq]
 
@@ -2716,33 +2832,103 @@ class UdpVideo:
         if now - last >= max(self.srtt, .002):
             self.repairs[seq, i] = None
 
+    def judge_abandon(self, f, now):
+        seq = self.abandon
+        if self.abandon_state not in ("pending", "late"):
+            return
+        after = f["resync_after"]
+        if after != gu.NO_RESYNC and after >= seq:
+            self.abandon_requested = True
+        if f["next_seq"] <= seq:
+            return
+        late = self.abandon_state == "late"
+        self.abandon_state = "done"
+        if self.abandon_requested:
+            if late:
+                log(f"{self.name}: --udp-abandon: viewer abandoned message {seq} and asked for a resync "
+                    f"point, {now - self.abandon_done:.2f} s after its last fragment")
+            else:
+                self.passed(f"--udp-abandon: viewer abandoned epoch {self.epoch} message {seq} and asked for "
+                            f"a resync point")
+        elif self.last_resync > seq:
+            log(f"{self.name}: --udp-abandon: viewer passed message {seq} without asking for a resync point, "
+                f"but resync point {self.last_resync} followed it; no verdict")
+        else:
+            self.warn(f"--udp-abandon: viewer skipped dependent message {seq} without asking for a resync "
+                      f"point (resync_after unset, and no newer resync point was sent)")
+
+    def judge(self, now):
+        if (self.abandon_state == "pending" and self.abandon_done is not None
+                and now - self.abandon_done >= UDP_ABANDON_VERDICT):
+            self.abandon_state = "late"
+            self.warn(f"--udp-abandon: nothing acknowledged epoch {self.epoch} message {self.abandon} within "
+                      f"{UDP_ABANDON_VERDICT * 1000:.0f} ms of its last fragment; the viewer never abandoned it")
+        ignored = self.ignore_from  # on_close may clear it from the TCP thread
+        if ignored is not None and now - ignored >= UDP_RESYNC_CLOSE:
+            self.warn(f"--udp-ignore-resync: no UdpClose(epoch {self.epoch}, reason 2) {UDP_RESYNC_CLOSE:.0f} s "
+                      f"after the first ignored resync request; sending a resync point")
+            self.ignore_from = None
+            self.ignore_over = self.need_resync = True
+
+    def summarize(self, now):
+        if now < self.summary_at:
+            return
+        self.summary_at = now + 1
+        c, self.counts = self.counts, collections.Counter()
+        parts = []
+        if c["nacked"]:
+            parts.append(f"NACKs for {c['nacked']} fragments")
+        if c["retransmitted"]:
+            parts.append(f"{c['retransmitted']} retransmitted")
+        if c["withheld"]:
+            parts.append(f"{c['withheld']} repairs withheld by --udp-abandon")
+        if c["tail probes"]:
+            parts.append(f"{c['tail probes']} tail probes")
+        if c["expired"]:
+            parts.append(f"{c['expired']} unacknowledged messages expired")
+        if parts:
+            log(f"{self.name}: UDP last second: " + ", ".join(parts))
+
     def feedback(self, f, now):
         self.expire(now, f["next_seq"])
         after = f["resync_after"]
         if after != gu.NO_RESYNC and self.last_resync <= after < self.msg_seq:
-            if not self.need_resync:
-                log(f"{self.peer}: UDP resync requested after {after}")
-            self.need_resync = True
-        if f["nacks"]:
-            log(f"{self.peer}: UDP NACK {f['nacks']}")
+            if self.args.udp_ignore_resync and not self.ignore_over:
+                if self.ignore_from is None:
+                    self.ignore_from = now
+                    log(f"{self.name}: --udp-ignore-resync ignoring the request for a resync point after {after}; "
+                        f"expecting UdpClose(epoch {self.epoch}, reason 2) in about 2 s")
+            else:
+                if not self.need_resync:
+                    log(f"{self.name}: UDP resync requested after {after}")
+                self.need_resync = True
+        self.judge_abandon(f, now)
         for seq, first, count in f["nacks"]:
             if seq in self.buffer:
-                for i in range(first, min(first + count, self.buffer[seq].sent)):
+                last = min(first + count, self.buffer[seq].sent)
+                self.counts["nacked"] += max(0, last - first)
+                for i in range(first, last):
                     self.repair(seq, i, now)
 
-        # Cumulative counters tolerate missed feedback.
+        # Cumulative counters tolerate missed feedback. --udp-die-after pauses the host's own
+        # failure detection, so the viewer's UdpClose gets a chance.
+        detect = now < self.die_at
         high = f["highest_rx"]
         if high < self.highest:
             return
         if high > self.highest:
             self.progress, self.highest = now, high
-        elif len(self.sent) == 50 and self.sent[0] >= now - 1 and now - self.progress >= 1:
-            self.failure = "no delivery progress for 1 s"
+        # §9.7: 50 datagrams sent long enough ago for Feedback to report them, none of them seen.
+        settled = [n for t, n in self.sent if t <= now - max(2 * self.srtt, .3)]
+        if detect and len(settled) >= 50 and settled[-50] > high:
+            self.failure = "50 datagrams sent and the viewer's Feedback shows none arrived"
+        # §9.8: judge loss over at least 200 ms and 100 datagrams, widening up to 2 s for low rates.
         self.samples.append((now, high, f["rx_packets"]))
-        while len(self.samples) > 1 and self.samples[1][0] <= now - .2:
+        while len(self.samples) > 1 and (self.samples[1][0] <= now - 2
+                                         or (self.samples[1][0] <= now - .2 and high - self.samples[1][1] >= 100)):
             self.samples.popleft()
         start, prev, packets = self.samples[0]
-        if high - prev >= 100 and now - start >= .2:
+        if high > prev and now - start >= .2 and (high - prev >= 100 or now - start >= 2):
             loss = max(0, 1 - ((f["rx_packets"] - packets) & 0xffffffff) / (high - prev))
             delay = f["queue_delay_us"]
             if (loss > .05 or delay > 25000) and now - self.decreased >= max(2 * self.srtt, .1):
@@ -2753,22 +2939,23 @@ class UdpVideo:
                 self.target = min(self.ceiling, self.target + .05 * self.ceiling)
                 self.clean = now
             self.high_loss = (self.high_loss or now) if loss > .2 and self.target == 2000 else None
-            if self.high_loss and now - self.high_loss >= 2:
+            if detect and self.high_loss and now - self.high_loss >= 2:
                 self.failure = "loss above 20% for 2 s at the bitrate floor"
             if now - self.last_log >= 1:
                 self.last_log = now
-                log(f"{self.peer}: UDP loss {loss:.1%}, queue {delay/1000:.1f} ms, "
-                    f"simulated target {self.target:.0f} kbps (fixed stream)")
+                log(f"{self.name}: UDP loss {loss:.1%}, queue {delay/1000:.1f} ms, simulated target "
+                    f"{self.target:.0f} kbps; pacing {self.rate * 8 / 1e6:.0f} Mbps for the stream's "
+                    f"{self.stream_kbps(now):.0f} kbps")
 
     def pace(self, now):
-        # The prerecorded encoder cannot change its bitrate, but the pacer can.
+        # The prerecorded encoder can't change its bitrate, so the target only sets the pace.
         self.tokens = min(65536, self.tokens + (now - self.refill) * self.rate)
         self.refill = now
         if self.tail and now >= self.tail[0]:
             _, seq, i, interval = self.tail
             self.tail = None
             if seq in self.buffer:
-                log(f"{self.peer}: UDP tail probe {seq}/{i}")
+                self.counts["tail probes"] += 1
                 self.repair(seq, i, now)
                 interval = min(2 * interval, .250)
                 self.tail = (now + interval, seq, i, interval)
@@ -2782,28 +2969,37 @@ class UdpVideo:
             data = msg[i * UDP_CHUNK:(i + 1) * UDP_CHUNK]
             self.tokens -= UDP_MTU - UDP_CHUNK + len(data)
             now = time.monotonic()
+            withheld = seq == self.abandon and i == 0
             if retry:
                 flags |= gu.F_RETRANSMIT
                 frame.last_repair[i] = now
-                log(f"{self.peer}: UDP retransmit {seq}/{i}")
+                self.counts["withheld" if withheld else "retransmitted"] += 1
             else:
                 frame.sent = i + 1
                 if seq == self.msg_seq - 1 and i == count - 1:
                     interval = max(2 * self.srtt, .020)
                     self.tail = (now + interval, seq, i, interval)
+                if seq == self.abandon and i == count - 1:
+                    self.abandon_done = now
+                if i == count - 1:
+                    frame.done = now
             pt = gu.enc_fragment(flags, self.epoch, seq, len(msg), i, count, mono_us(), data)
-            self.emit(pt, now, drop=(seq == self.abandon and i == 0))
+            self.emit(pt, now, drop=withheld)
             if not retry and i == count - 1 and frame.on_sent:
                 frame.on_sent(mono_us())
                 frame.on_sent = None
 
     def poll(self):
+        if self.failure:
+            return
+        now = time.monotonic()
         if self.close_reason:
             self.failure = f"UdpClose reason {self.close_reason}"
             return
-        now = time.monotonic()
         if self.dest is None:
             if self.answer is None:
+                if now - self.offered >= UDP_ANSWER_TIMEOUT:
+                    self.failure = f"no UdpAnswer within {UDP_ANSWER_TIMEOUT:.0f} s"
                 return
             started, port = self.answer
             if not port:
@@ -2823,21 +3019,28 @@ class UdpVideo:
         now = time.monotonic()
         if self.up:
             if now >= self.die_at:
-                if self.die_at > self.refill:
-                    log(f"{self.peer}: --udp-die-after stopping UDP output")
+                if not self.cut:
+                    self.cut = True
+                    log(f"{self.name}: --udp-die-after stopping UDP output, host failure detection paused "
+                        f"for {UDP_CUT_GRACE:.0f} s; expecting UdpClose(epoch {self.epoch}, reason 1) after 3 s")
                 self.delayed.clear()
-                if now >= self.die_at + gu.DEAD_PATH_MS / 1000:
+                if now >= self.die_at + UDP_CUT_GRACE:
+                    self.warn(f"--udp-die-after: no UdpClose {UDP_CUT_GRACE:.0f} s after UDP stopped; expected "
+                              f"reason 1 after 3 s without UDP")
                     self.failure = "simulated UDP outage"
-            if now - self.last_rx >= gu.DEAD_PATH_MS / 1000:
+            elif now - self.last_rx >= gu.DEAD_PATH_MS / 1000:
                 self.failure = "no authenticated UDP for 3 s"
             self.expire(now)
+            self.judge(now)
+            self.summarize(now)
         if self.failure:
             return
         while self.delayed and self.delayed[0][0] <= now:
             _, dg, dest, copies = heapq.heappop(self.delayed)
             for _ in range(copies):
                 self.sendto(dg, dest)
-        if now >= self.next_probe and (self.up or self.probe_id < gu.PROBE_SETUP_MAX):
+        if now >= self.next_probe and (self.up or self.setup_probes < gu.PROBE_SETUP_MAX):
+            self.setup_probes += not self.up
             self.probe(now, self.dest)
             self.next_probe = now + (gu.PROBE_KEEPALIVE_MS if self.up else gu.PROBE_SETUP_MS) / 1000
         if self.up:
@@ -2847,8 +3050,8 @@ class UdpVideo:
 def udp_selftest(check):
     """Loop a real UDP socket pair through the sender and a small, ordered viewer."""
     local = ("127.0.0.1", 0)
-    args = argparse.Namespace(seed=629, udp_loss=5, udp_reorder=20, udp_dup=10,
-                              udp_block=False, udp_abandon=False, udp_die_after=math.inf)
+    args = argparse.Namespace(seed=1, udp_loss=5, udp_reorder=20, udp_dup=10, udp_block=False,
+                              udp_abandon=False, udp_ignore_resync=False, udp_die_after=math.inf)
     listener = UdpListener(socket.AF_INET, local)
     with listener.sock, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as viewer:
         viewer.bind(local)
@@ -2920,6 +3123,7 @@ def udp_selftest(check):
         check(bool(udp.up), "UDP authenticated probe round trip")
         if not udp.up:
             return
+        udp.next_probe = math.inf  # no keepalive Probe among the datagrams read below
         base = argparse.Namespace(w=640, h=360, codec=1, chroma=0)
         sharp = argparse.Namespace(w=640, h=360, codec=1, chroma=1)
         session = Session(viewer, "loopback", args, {"hevc444": sharp}, None, listener)
@@ -2928,7 +3132,9 @@ def udp_selftest(check):
         session.video_path(base)
         configs = [b"\x03" + session.config_body(base), b"\x04" + session.config_body(sharp)]
         expected = []
-        # Seed 629 drops the first single-fragment frame entirely. The sharp IDR must not be a resync point.
+        # However many setup Probes went out, seed 31 drops the first single-fragment frame entirely.
+        # The sharp IDR must not be a resync point.
+        udp.rng.seed(31)
         for i in range(12):
             flags = 1 if i == 0 else 5 if i == 6 else 0
             data = bytes([i]) * (100 if i == 0 else UDP_CHUNK * 9 + 100)
@@ -2980,9 +3186,12 @@ def udp_selftest(check):
               gu.abandoned([(0, 1, 1, 2)], 50, 2, 1) == [1], "forced abandonment suppresses first fragment and repair")
         feedback(tx + 4, 2, 2, after=1)
         check(session.video_path(base), "resync_after requests the next base IDR")
+        check(udp.verdicts[-1].startswith("PASS --udp-abandon"), "--udp-abandon passes a viewer that asks for resync")
         session.send_frame(15, 15, 1, b"idr", 15, 15, 15)
         feedback(tx + 5, 2, 2, after=1)
         check(not session.video_path(base), "coalesce resync requests")
+        udp.poll()  # send it: retention counts from the last fragment's first send
+        viewer.recv(UDP_MTU)
         udp.expire(time.monotonic() + 2)
         check(udp.need_resync, "evicting an unacknowledged base frame requests resync")
         udp.need_resync = False
@@ -3002,12 +3211,18 @@ def udp_selftest(check):
             roam(tx + 7, gu.enc_probe(challenge["probe_id"], challenge["sent_us"], ack=True))
             check(udp.dest == other.getsockname(), "matching ProbeAck validates rebinding")
 
+        check(not udp.on_close(3, gu.CLOSE_SILENT, time.monotonic()) and udp.close_reason is None,
+              "ignore UdpClose for an epoch the path never carried")
         udp.die_at = time.monotonic() - 3
+        udp.poll()
+        check(not udp.failure, "--udp-die-after pauses the host's own failure detection")
+        check(udp.on_close(1, gu.CLOSE_SILENT, time.monotonic()) and udp.verdicts[-1].startswith("PASS --udp-die-after"),
+              "UdpClose reason 1 after the cut passes, even crossing a later epoch")
         udp.poll()
         session.video_path(base)
         session.send_frame(13, 13, 1, b"idr", 13, 13, 13)
         check(tcp[-4:] == [gu.enc_video_path(0, 2, 0)] + configs + [b"\x40" + struct.pack("<IQB", 13, 13, 1) + b"idr"],
-              "UDP outage switches back to TCP with both configs and keyframe")
+              "UdpClose switches back to TCP with both configs and keyframe")
         args.udp_block = True
         for delay in (10, 30, 90):
             check(delay - 1 < session.retry_at - time.monotonic() <= delay, f"UDP retry scheduled in {delay} s")
@@ -3019,12 +3234,94 @@ def udp_selftest(check):
             retry.up = time.monotonic()
             session.video_path(base)
             check(retry.epoch == session.epoch == session.retries + 2, "epochs continue across retries")
-            retry.close_reason = gu.CLOSE_SILENT
+            retry.on_close(retry.epoch, gu.CLOSE_SILENT, time.monotonic())
             retry.poll()
             session.video_path(base)
             check(tcp[-3:] == [gu.enc_video_path(0, session.epoch, 0)] + configs, "UdpClose ends path")
             udp = retry
         check(session.retry_at == math.inf and not listener.clients, "no fourth retry")
+        session.retry_at = time.monotonic()
+        session.video_path(base)
+        session.udp.offered -= UDP_ANSWER_TIMEOUT
+        session.udp.poll()
+        session.video_path(base)
+        check(session.udp is None and tcp[-1] == gu.enc_video_path(0, 0, 0) and session.retry_at == math.inf,
+              "no UdpAnswer within 5 s: drop the offer and end the path with VideoPath(0, 0, 0)")
+        sent = len(tcp)
+        session.on_udp_close(gu.enc_udp_close(0, gu.CLOSE_SILENT))
+        check(len(tcp) == sent and session.udp is None, "ignore UdpClose without a path")
+
+        def fresh():
+            v = UdpVideo(listener, viewer.getsockname(), args)
+            v.up = v.last_rx = v.progress = time.monotonic()
+            v.srtt = .001
+            v.start_epoch(1)
+            return v
+
+        def acknowledge(v, next_seq, after=gu.NO_RESYNC):
+            pt = gu.enc_feedback(v.epoch, next_seq, 0, 0, 0, 0, [], after)
+            v.feedback(gu.dec_payload(pt, UDP_CHUNK, from_host=False)[1], time.monotonic())
+
+        key, delta = (b"\x40" + bytes(13), gu.F_RESYNC), (b"\x40" + bytes(13), 0)
+        args.udp_block, args.udp_abandon = False, False
+        v = fresh()
+        start, resyncs = time.monotonic(), 0
+        for k in range(180):  # 3 s at 60 fps from a viewer that never acknowledges
+            now = start + k / 60
+            resyncs += v.need_resync
+            v.enqueue(*(key if v.need_resync else delta))
+            v.buffer[v.msg_seq - 1].done = now
+            v.expire(now)
+        check(resyncs == 3, "expiring unacknowledged messages requests one resync point a second, not a storm")
+        v.close()
+        v = fresh()
+        v.target = 2000
+        slow = v.rate
+        v.enqueue(bytes(25_000_000 // 8), 0)
+        check(slow == 1e6 and abs(v.rate - 12.5e6) < 1e3, "pace for the stream's real bitrate above the simulated target")
+        v.close()
+
+        args.udp_abandon = True
+        v = fresh()
+        v.enqueue(*key)
+        v.enqueue(*delta)
+        acknowledge(v, 2)
+        check(v.verdicts[-1].startswith("WARN --udp-abandon: viewer skipped"), "--udp-abandon warns of a skip without resync")
+        v.start_epoch(2)
+        v.enqueue(*key)
+        v.enqueue(*delta)
+        v.abandon_done = time.monotonic() - UDP_ABANDON_VERDICT
+        v.judge(time.monotonic())
+        check(v.verdicts[-1].startswith("WARN --udp-abandon: nothing acknowledged"), "--udp-abandon warns if never abandoned")
+        v.close()
+
+        args.udp_ignore_resync = True
+        v, w = fresh(), fresh()
+        for x in (v, w):
+            x.enqueue(*key)
+            x.enqueue(*delta)
+            acknowledge(x, 2, after=1)
+        v.enqueue(*key)
+        check(v.ignore_from and not v.need_resync and v.buffer[2].flags == 0, "--udp-ignore-resync sends no resync point")
+        v.ignore_from -= 2
+        check(v.on_close(1, gu.CLOSE_NO_RESYNC, time.monotonic()) and v.verdicts[-1].startswith("PASS --udp-ignore"),
+              "--udp-ignore-resync passes UdpClose reason 2")
+        w.ignore_from -= UDP_RESYNC_CLOSE
+        w.judge(time.monotonic())
+        check(w.verdicts[-1].startswith("WARN --udp-ignore") and w.need_resync and not w.ignore_from,
+              "--udp-ignore-resync warns without UdpClose, then sends a resync point")
+        args.udp_ignore_resync = args.udp_abandon = False
+        v.close()
+        w.close()
+
+        cut = fresh()
+        cut.answer = time.monotonic(), viewer.getsockname()[1]
+        cut.die_at = time.monotonic() - UDP_CUT_GRACE
+        cut.poll()
+        check(cut.failure == "simulated UDP outage" and cut.verdicts[-1].startswith("WARN --udp-die-after"),
+              "--udp-die-after warns when the viewer never sends UdpClose")
+        cut.close()
+        args.udp_block = True
         blocked = UdpVideo(listener, viewer.getsockname(), args)
         blocked.answer = time.monotonic(), viewer.getsockname()[1]
         blocked.poll()
@@ -3283,6 +3580,15 @@ class Session:
                 extra += f", {self.stats['audio_frames']} audio frames"
             log(f"{self.addr}: session ended; sent {self.stats['frames']} frames{extra}, {self.stats['bytes'] / 1e6:.1f} MB")
 
+    def on_udp_close(self, m):
+        close = gu.dec_udp_close(m)
+        udp = self.udp
+        if udp:
+            udp.on_close(close["epoch"], close["reason"], time.monotonic())
+        else:
+            # §9.7: a close that crossed the end of a path must not start an exchange of errors.
+            log(f"{self.addr}: UdpClose epoch {close['epoch']}, reason {close['reason']} ignored, no UDP path")
+
     def offer_udp(self):
         self.retry_at = math.inf
         self.udp = UdpVideo(self.listener, self.sock.getpeername(), self.args, self.sock.getsockname()[0])
@@ -3313,6 +3619,10 @@ class Session:
                 self.send_msg(gu.enc_video_path(gu.PATH_TCP, self.epoch, 0))
                 log(f"{self.addr}: VideoPath(0) epoch {self.epoch}")
                 switched = True
+            elif not udp.answer or udp.answer[1]:
+                # §9.7: the viewer may hold state for a path that never carried an epoch.
+                self.send_msg(gu.enc_video_path(gu.PATH_TCP, 0, 0))
+                log(f"{self.addr}: VideoPath(0) epoch 0 (the path carried no epoch)")
             udp = None
         if switched:
             self.send_msg(b"\x03" + self.config_body(st))
@@ -3945,11 +4255,7 @@ class Session:
                     udp.answer = time.monotonic(), answer["port"]
                     log(f"{self.addr}: UdpAnswer port {answer['port']}")
             elif t == gu.MSG_UDP_CLOSE:
-                udp = self.udp
-                if udp:
-                    close = gu.dec_udp_close(m)
-                    udp.close_reason = close["reason"]
-                    log(f"{self.addr}: UdpClose epoch {close['epoch']}, reason {close['reason']}")
+                self.on_udp_close(m)
             elif t == 0x20:
                 log(f"{self.addr}: RequestKeyframe -> restarting stream at first keyframe")
                 self.restart.set()
@@ -3993,7 +4299,10 @@ def main():
     ap.add_argument("--udp-dup", type=float, default=0, metavar="PCT", help="duplicate outgoing datagrams")
     ap.add_argument("--udp-abandon", action="store_true", help="force abandonment of the first delta frame per epoch")
     ap.add_argument("--udp-block", action="store_true", help="never transmit UDP, including probe replies")
-    ap.add_argument("--udp-die-after", type=float, default=math.inf, metavar="SECS", help="stop UDP this long after setup")
+    ap.add_argument("--udp-die-after", type=float, default=math.inf, metavar="SECS",
+                    help="stop UDP this long after setup and check that the viewer sends UdpClose reason 1")
+    ap.add_argument("--udp-ignore-resync", action="store_true",
+                    help="with --udp-abandon, ignore resync requests and check that the viewer sends UdpClose reason 2")
     ap.add_argument("--seed", type=int, default=1, help="seed for UDP impairments (default 1)")
     ap.add_argument("--fps", type=float, default=60.0)
     ap.add_argument("--name", default="mock-host")
@@ -4057,6 +4366,7 @@ def main():
         ap.error("UDP impairment percentages must be between 0 and 100")
     if not args.udp_die_after >= 0:
         ap.error("--udp-die-after must be nonnegative")
+    args.udp_abandon |= args.udp_ignore_resync
     if args.selftest:
         sys.exit(0 if selftest() else 1)
     if args.file_vectors:

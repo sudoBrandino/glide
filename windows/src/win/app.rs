@@ -4648,10 +4648,11 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                 // don't wait for the receive thread, which on Windows can stay blocked in recv()
                 // on a dead link until TCP gives up. It stays silent once `conn.stop()` ran.
                 if conn.sender.is_closed() {
-                    let r = match ended_rx.recv_timeout(Duration::from_millis(200)) {
-                        Ok(SessionEvent::Closed(r)) => Some(r),
-                        _ => None,
-                    };
+                    // A queued keyframe request may come first: wait for the reason itself.
+                    let r = crate::util::recv_within(&ended_rx, Duration::from_millis(200), |ev| match ev {
+                        SessionEvent::Closed(r) => Some(r),
+                        SessionEvent::RequestKeyframe => None,
+                    });
                     break Some(r.or_else(|| conn.sender.close_reason()).unwrap_or_else(|| "closed by the viewer".into()));
                 }
             }

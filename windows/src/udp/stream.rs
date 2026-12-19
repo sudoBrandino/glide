@@ -116,8 +116,17 @@ impl Stream {
         self.drain(now);
     }
 
+    #[cfg(test)]
     pub fn add(&mut self, f: Fragment, size: usize, now: u64, srtt: Option<u64>) -> bool {
         self.expire(now, srtt);
+        self.insert(f, size, now, srtt)
+    }
+
+    /// `add` without abandoning anything first: for a datagram that was already queued in the
+    /// socket, which may have arrived well before `now` (a stalled worker). A silence is still
+    /// recorded; first-pass progress withdraws it as usual.
+    pub fn insert(&mut self, f: Fragment, size: usize, now: u64, srtt: Option<u64>) -> bool {
+        self.note_silence(now, srtt);
         if f.seq < self.next || f.seq == u32::MAX {
             return false;
         }
@@ -205,15 +214,19 @@ impl Stream {
         }
     }
 
-    pub fn expire(&mut self, now: u64, srtt: Option<u64>) {
-        // Only the newest frame can still be on its first pass. Record a silence
-        // even if new data arrives before the deadline elapses.
+    // Only the newest frame can still be on its first pass. Record a silence
+    // even if new data arrives before the deadline elapses.
+    fn note_silence(&mut self, now: u64, srtt: Option<u64>) {
         let silent = self.last_fragment + rtt(srtt).max(5000);
         if now >= silent {
             if let Some(last) = self.slots.back_mut() {
                 last.quiet.get_or_insert(silent);
             }
         }
+    }
+
+    pub fn expire(&mut self, now: u64, srtt: Option<u64>) {
+        self.note_silence(now, srtt);
         // Clocks start in stream order: any later frame starts all earlier clocks.
         while let Some(start) = self.slots.front().and_then(Slot::clock) {
             let end = start + deadline(srtt);
