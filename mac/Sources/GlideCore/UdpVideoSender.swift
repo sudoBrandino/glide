@@ -61,6 +61,8 @@ public struct UdpRateController: Sendable {
     private var lastDecreaseUs: UInt64?
     private var goodSinceUs: UInt64?
     private var highLossAtFloorSinceUs: UInt64?
+    /// The newest judged window over 20% loss at the floor (the run started at `highLossAtFloorSinceUs`).
+    private var lastLossyAtFloorUs: UInt64?
     private var samples: [(us: UInt64, highestRx: UInt64, rxPackets: UInt32)] = []
 
     public init(ceiling: Int) {
@@ -101,6 +103,7 @@ public struct UdpRateController: Sendable {
             // No decrease and nothing toward the floor trigger; it still isn't a clean window.
             goodSinceUs = nil
             highLossAtFloorSinceUs = nil
+            lastLossyAtFloorUs = nil
             return false
         }
         if l > 0.05 || qd > 25_000 {
@@ -126,15 +129,20 @@ public struct UdpRateController: Sendable {
         }
         if l > 0.2 && bitrate <= floor && !sparse {
             if highLossAtFloorSinceUs == nil { highLossAtFloorSinceUs = nowUs }
+            lastLossyAtFloorUs = nowUs
         } else {
             highLossAtFloorSinceUs = nil
+            lastLossyAtFloorUs = nil
         }
         return bitrate != before
     }
 
-    /// Loss has stayed above 20% for `forUs` while at the floor (a fallback trigger, §9.7).
+    /// Loss has stayed above 20% for `forUs` while at the floor (a fallback trigger, §9.7): judged
+    /// windows show it, the newest at least `forUs` after the first. Time alone proves nothing (a
+    /// light stream's next window can be 2 s away), so one lossy window never triggers it.
     public func lossyAtFloor(nowUs: UInt64, forUs: UInt64 = 2_000_000) -> Bool {
-        highLossAtFloorSinceUs.map { nowUs >= $0 + forUs } ?? false
+        guard let since = highLossAtFloorSinceUs, let last = lastLossyAtFloorUs else { return false }
+        return last >= since + forUs
     }
 }
 
@@ -184,8 +192,10 @@ public final class UdpVideoSender {
         public var backlogMaxBytes = 2 * 1024 * 1024
         /// Tail probes back off up to this interval (§9.4).
         public var tailMaxUs: UInt64 = 250_000
-        /// Probes to a candidate address (roaming, §9.2): every probeSetupUs, at most this many.
+        /// Probes to a candidate address (roaming, §9.2): every probeSetupUs, at most this many,
+        /// then every candidateProbeSlowUs while it keeps sending.
         public var candidateProbeMax = 50
+        public var candidateProbeSlowUs: UInt64 = 250_000
         public init() {}
     }
 
@@ -628,9 +638,11 @@ public final class UdpVideoSender {
         return out
     }
 
-    /// A candidate is probed every 20 ms for its first 50 probes, then once a second while it keeps
-    /// sending (it may answer late).
-    private var candidateProbeGapUs: UInt64 { candidateProbesSent < limits.candidateProbeMax ? limits.probeSetupUs : limits.probeKeepaliveUs }
+    /// A candidate is probed every 20 ms for its first 50 probes, then every 250 ms while it keeps
+    /// sending (a new path dark for its first second still moves soon after it lights up). It is
+    /// bounded: only while authenticated datagrams keep coming from it (forgotten after 3 s of
+    /// silence), at most 4 small probes a second.
+    private var candidateProbeGapUs: UInt64 { candidateProbesSent < limits.candidateProbeMax ? limits.probeSetupUs : limits.candidateProbeSlowUs }
 
     private func streamChecks(nowUs: UInt64) {
         if rate.lossyAtFloor(nowUs: nowUs) {
@@ -661,8 +673,9 @@ public final class UdpVideoSender {
             }
             let k = messages[last].fragCount - 1
             // Like a NACK, a probe never resends the fragment within max(srtt, 2 ms) of its last resend.
-            let recent = messages[last].lastResend[k].map { nowUs < $0 + UInt64(max(srttUs ?? 0, 2_000)) } ?? false
-            if nowUs >= tailDueUs, !messages[last].resendPending.contains(k), !recent {
+            let resentUntil = messages[last].lastResend[k].map { $0 + UInt64(max(srttUs ?? 0, 2_000)) } ?? 0
+            if nowUs >= tailDueUs, nowUs < resentUntil { tailDueUs = resentUntil }  // sleep until then
+            if nowUs >= tailDueUs, !messages[last].resendPending.contains(k) {
                 messages[last].resendPending.insert(k)
                 retx.append((messages[last].seq, k))
                 pendingBytes += fragBytes(messages[last], k) + overhead

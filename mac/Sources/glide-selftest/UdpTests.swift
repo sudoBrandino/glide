@@ -434,7 +434,7 @@ private func udpSenderTests() {
             }
             t += 1000
         }
-        check(toB >= 51 && toB <= 53 && s.candidate == b, "udp roaming: 50 fast probes to a candidate, then one a second (\(toB) datagrams to it)")
+        check(toB >= 55 && toB <= 57 && s.candidate == b, "udp roaming: 50 fast probes to a candidate, then one every 250 ms (\(toB) datagrams to it)")
         // It keeps being probed only while it keeps sending: renewed by a datagram, then forgotten.
         s.receive(v.seal(.probe(id: 81, sentUs: 0)), from: b, nowUs: t)
         let renewed = t
@@ -450,6 +450,25 @@ private func udpSenderTests() {
               "udp roaming: a candidate silent for 3 s is forgotten, no more probes to it (\(late) late)")
     }
 
+    // A new path dark for its first second or more (after a roam): the candidate keeps being probed
+    // every 250 ms past its 50 fast probes, so the move follows soon after the path lights up.
+    for darkUs in [1_200_000, 2_500_000] as [UInt64] {
+        var t: UInt64 = 8_500_000
+        let (s, v) = streamingPair(at: &t)
+        let b = UdpPeer.make(ip: "198.51.100.31", port: 40003, family: AF_INET6)!
+        let start = t
+        var moved: UInt64?, id: UInt64 = 500
+        while t < start + 3_500_000, moved == nil {
+            if (t - start) % 10_000 == 0 { s.receive(v.seal(.probe(id: id, sentUs: t)), from: b, nowUs: t); id += 1 }  // the viewer, now at B
+            for d in s.poll(nowUs: t).datagrams where d.to == b && t >= start + darkUs {
+                for r in v.receive(d.data, nowMs: Int(t / 1000)) { s.receive(r, from: b, nowUs: t) }
+            }
+            if s.destination == b { moved = t - start }
+            t += 1000
+        }
+        check(moved.map { $0 <= darkUs + 300_000 } == true && s.phase != .dead,
+              "udp roaming: a path dark for \(darkUs / 1000) ms after the roam moves soon after (+\(moved.map { "\($0 / 1000)" } ?? "never") ms)")
+    }
     // A candidate's own traffic is ignored until it is validated, and only the answer to a probe
     // sent to it since it became the candidate, echoing that probe's sent_us, validates it.
     do {
@@ -678,8 +697,10 @@ private func udpSenderTests() {
         s.receive(v.feedback(nowMs: 0, srttMs: 2, nacks: [UdpNack(msgSeq: 0, first: 0, count: 1)]), from: v.peer, nowUs: t + 19_500)
         let nacked = fragments(s.poll(nowUs: t + 19_500).datagrams, v).count
         let early = fragments(s.poll(nowUs: t + 20_500).datagrams, v).count
+        let wake = s.nextWakeUs(nowUs: t + 20_500)
         let later = fragments(s.poll(nowUs: t + 21_600).datagrams, v).count
         check(nacked == 1 && early == 0 && later == 1, "udp tail: no tail probe within max(srtt, 2 ms) of a NACK resend (\(nacked)/\(early)/\(later))")
+        check(wake == t + 21_500, "udp tail: ... and the sender sleeps until then, no spinning (wakes +\(Int(wake) - Int(t + 20_500)) µs)")
     }
 
     // Pacing: pace = clamp(4 × bitrate, 8 Mbps, 1 Gbps), burst 64 KiB, retransmissions first.
@@ -725,6 +746,18 @@ private func udpSenderTests() {
         check(fb(200_000, sent: 50, got: 45) && r.bitrate == 40_000_000, "udp rate: 10% loss over 200 ms -> 0.8 × bitrate (\(r.bitrate))")
         check(!fb(260_000, sent: 100, got: 80) && r.bitrate == 40_000_000, "udp rate: the next window starts at the decrease (60 ms isn't judged)")
         check(fb(400_000, sent: 100, got: 80) && r.bitrate == 32_000_000, "udp rate: a new 200 ms window of loss decreases again")
+        // The decrease gap is max(2·srtt, 100 ms): at srtt 150 ms, 300 ms.
+        var slow = UdpRateController(ceiling: 50_000_000)
+        var sh: UInt64 = 0, sr: UInt32 = 0
+        func lossy(_ t: UInt64) { sh += 100; sr &+= 80; slow.feedback(nowUs: t, highestRx: sh, rxPackets: sr, queueDelayUs: 0, srttUs: 150_000) }
+        slow.feedback(nowUs: 0, highestRx: 0, rxPackets: 0, queueDelayUs: 0, srttUs: 150_000)
+        lossy(200_000)
+        let one = slow.bitrate
+        lossy(400_000); lossy(450_000)
+        let held = slow.bitrate
+        lossy(500_000)
+        check(one == 40_000_000 && held == one && slow.bitrate == 32_000_000,
+              "udp rate: at srtt 150 ms a second decrease waits 300 ms, not 100 ms (\(one / 1000) / \(held / 1000) / \(slow.bitrate / 1000) kbps)")
         check(fb(600_000, sent: 100, got: 100, qd: 30_000) && r.bitrate == 25_600_000, "udp rate: queue delay over 25 ms -> decrease")
         var t: UInt64 = 650_000
         for _ in 0..<25 { _ = fb(t, sent: 100, got: 100); t += 50_000 }  // judged from 200 ms after the decrease
@@ -737,6 +770,34 @@ private func udpSenderTests() {
         var h2: UInt64 = 0, r2: UInt32 = 0, t2: UInt64 = 0
         while t2 <= 2_300_000 { h2 += 100; r2 &+= 50; lossy.feedback(nowUs: t2, highestRx: h2, rxPackets: r2, queueDelayUs: 0, srttUs: nil); t2 += 50_000 }
         check(lossy.lossyAtFloor(nowUs: t2), "udp rate: 50% loss at the floor for 2 s -> fallback trigger")
+        // A light stream at the floor (20 datagrams/s): one burst of 12 lost makes one lossy window,
+        // and the clean one 2 s later ends it; sustained 30% loss still triggers (§9.7 "stays").
+        for burst in [true, false] {
+            var f = UdpRateController(ceiling: 2_000_000)
+            var hi: UInt64 = 0, rx: UInt32 = 0, tt: UInt64 = 0, firstLossy: UInt64?, fired: UInt64?
+            var k = 0
+            while tt <= 8_000_000 {
+                if tt % 50_000 == 0 {
+                    hi += 1
+                    let lost = burst ? (k >= 20 && k < 32) : k % 10 < 3
+                    if !lost { rx &+= 1 }
+                    k += 1
+                }
+                // The sender's timer may poll just before a Feedback is processed.
+                if fired == nil, f.lossyAtFloor(nowUs: tt) { fired = tt }
+                if tt % 100_000 == 0 {
+                    f.feedback(nowUs: tt, highestRx: hi, rxPackets: rx, queueDelayUs: 0, srttUs: 2_000)
+                    if firstLossy == nil, (f.loss ?? 0) > 0.2 { firstLossy = tt }
+                }
+                tt += 10_000
+            }
+            if burst {
+                check(firstLossy != nil && fired == nil, "udp rate: one loss burst at the floor on a light stream, then a clean window: no fallback")
+            } else {
+                check(firstLossy.map { s in fired.map { $0 >= s + 2_000_000 && $0 <= s + 4_100_000 } ?? false } == true,
+                      "udp rate: 30% loss sustained at the floor on a light stream -> fallback trigger 2-4 s after the first lossy window (\(firstLossy ?? 0) -> \(fired ?? 0) µs)")
+            }
+        }
         let b = r.bitrate
         r.newCeiling(30_000_000)
         check(r.bitrate == b && r.ceiling == 30_000_000, "udp rate: a higher new ceiling keeps the bitrate")
