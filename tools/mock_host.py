@@ -2942,6 +2942,8 @@ class UdpVideo:
                     and now - self.decreased >= max(2 * self.srtt, .1)):
                 self.target = max(2000, self.target * .8)
                 self.decreased = now
+                # §9.8: the loss that caused a decrease is judged once; the next window starts here.
+                self.samples = collections.deque([(now, high, f["rx_packets"])])
             self.clean = (self.clean or now) if loss < .01 and delay < 8000 else None
             if self.clean and now - self.clean >= 1:
                 self.target = min(self.ceiling, self.target + .05 * self.ceiling)
@@ -3304,6 +3306,17 @@ def udp_selftest(check):
             v.emit(b"x", t0 + .5 * k)
         fb(v, 3, 3, t0 + 2.1)
         check(v.target == before and not v.failure, "one lost keepalive in a sparse window doesn't lower the bitrate")
+        v.close()
+        v = fresh()
+        t0, before, sent, rx = time.monotonic(), v.target, 0, 0
+        for k in range(17 * 4):  # 4 s of a light stream, 17 datagrams/s, two lost 300 ms apart
+            now = t0 + k / 17
+            v.emit(b"x", now)
+            rx += k not in (20, 25)
+            if k % 4 == 3:  # Feedback about every 235 ms
+                fb(v, k, rx, now + .001)
+        check(v.target >= .8 * before - 1, f"two lost datagrams on a light stream cost one decrease, not a run of them "
+              f"({before:.0f} -> {v.target:.0f} kbps)")
         v.close()
         args.udp_block = False
         v = fresh()
