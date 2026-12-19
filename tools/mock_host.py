@@ -53,6 +53,14 @@
   pure tone. --audio-burst 1024 mimics ScreenCaptureKit's buffer size, --audio-drift-ppm a host
   clock running fast/slow, --audio-jitter-ms random send delay, --audio-pattern 2000:1000 sends
   nothing for 1 s out of every 3 (like the Mac while silent). AudioEnable(0/1) stops/resumes.
+- UDP video (§9, off by default): --udp offers direct, non-loopback viewers with caps bit 19
+  a paced, encrypted UDP video stream. Control and audio stay on TCP. --udp-loss PCT drops
+  outgoing datagrams (including retransmits), --udp-reorder PCT delays them 3–8 ms and
+  --udp-dup PCT sends two copies. --seed INT seeds those choices (default 1). --udp-block
+  suppresses all UDP output so setup times out on TCP. --udp-die-after SECS cuts UDP output
+  after setup to exercise fallback. --udp-abandon drops one fragment of the first delta
+  frame in each epoch, including repairs, to force a resync. Failed paths retry with fresh
+  offers after 10, 30 and 90 s. --selftest includes an impaired UDP loopback.
 
 Usage:
   python3 tools/mock_host.py [--port 7421 | --connect HOST:PORT [--once]] [--fps 60]
@@ -63,16 +71,18 @@ Usage:
       [--no-audio] [--audio-freq HZ] [--audio-right-freq HZ] [--audio-db DBFS] [--audio-burst FRAMES]
       [--audio-drift-ppm PPM] [--audio-jitter-ms MS] [--audio-pattern ON_MS:OFF_MS]
       [--latency-pattern [--pattern-size 1280x720] [--pattern-cell 8]]
+      [--udp [--udp-loss PCT] [--udp-reorder PCT] [--udp-dup PCT] [--udp-block] [--udp-abandon] [--udp-die-after SECS] [--seed INT]]
   python3 tools/mock_host.py --selftest
 Generate streams first with tools/make_streams.sh.
 """
-import argparse, array, collections, datetime, hashlib, json, math, os, random, select, socket, struct, subprocess, sys, threading, time
+import argparse, array, collections, datetime, hashlib, heapq, ipaddress, json, math, os, queue, random, select, socket, struct, subprocess, sys, threading, time
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import glide_noise as gn  # noqa: E402
+import glide_udp as gu  # noqa: E402
 T0 = time.monotonic_ns()
 
 
@@ -458,6 +468,7 @@ def selftest():
     input_selftest(check)
     sk_selftest(check)
     usb_selftest(check)
+    udp_selftest(check)
     check(crc8(b"123456789") == 0xF4, "CRC-8/SMBUS check value")
     check("".join(map(str, block_bits(0x12345678, 1, 5))) == BLOCK_REF, "block code reference bits (docs/LATENCY.md)")
     ft = frame_timing(7, 1_000_000, 1, 1_001_500, 1_001_600, 1_009_800, 1_009_900, 1_010_100)
@@ -2458,8 +2469,578 @@ class Trust:
         return mode != "no"
 
 
+# ---------------------------------------------------------------- UDP video (§9)
+
+UDP_MTU = gu.DEFAULT_MAX_DATAGRAM
+UDP_CHUNK = gu.frag_size(UDP_MTU)
+
+
+class UdpListener:
+    """One socket for all viewers. Only the video thread touches its session's sender state."""
+
+    def __init__(self, family, address):
+        self.sock = socket.socket(family, socket.SOCK_DGRAM)
+        try:
+            self.sock.bind(address)
+        except OSError:
+            try:
+                self.sock.bind((address[0], 0))
+            except OSError:
+                self.sock.close()
+                raise
+        self.port = self.sock.getsockname()[1]
+        self.wildcard = address[0] == "0.0.0.0"
+        self.lock = threading.Lock()
+        self.clients = {}
+        self.sock.settimeout(0.2)
+        threading.Thread(target=self.receive, daemon=True).start()
+
+    def register(self, inbox):
+        with self.lock:
+            while True:
+                cid = int.from_bytes(os.urandom(4), "little")
+                if cid and cid not in self.clients:
+                    self.clients[cid] = inbox
+                    return cid
+
+    def remove(self, cid):
+        with self.lock:
+            self.clients.pop(cid, None)
+
+    def receive(self):
+        while self.sock.fileno() >= 0:
+            try:
+                dg, src = self.sock.recvfrom(UDP_MTU + 1)
+                if len(dg) > UDP_MTU:
+                    continue
+                cid, _ = gu.open_header(dg)
+                with self.lock:
+                    inbox = self.clients.get(cid)
+                if inbox is not None:
+                    inbox.put_nowait((dg, src))
+            except (OSError, gu.DecodeError, queue.Full):
+                continue
+
+
+def udp_listener(args, tcp):
+    if args.udp:
+        try:
+            return UdpListener(tcp.family, tcp.getsockname())
+        except OSError as e:
+            log(f"UDP bind failed ({e}), staying on TCP")
+    return None
+
+
+class UdpFrame:
+    """Keep the plaintext once. Fragment headers and timestamps are fresh on every send."""
+
+    def __init__(self, msg, flags, on_sent):
+        self.msg, self.flags, self.on_sent = msg, flags, on_sent
+        self.created = time.monotonic()
+        self.count = (len(msg) + UDP_CHUNK - 1) // UDP_CHUNK
+        self.sent = 0
+        self.last_repair = {}
+
+
+class UdpVideo:
+    """One offer and key pair. Only the video thread changes epochs or runs the pacer."""
+
+    def __init__(self, listener, peer, args, local=None):
+        self.listener, self.peer, self.args = listener, peer, args
+        self.source = []
+        if listener.wildcard:
+            # Linux in_pktinfo.ipi_spec_dst selects the session's local TCP address.
+            self.source = [(socket.IPPROTO_IP, socket.IP_PKTINFO, struct.pack("=I4s4x", 0, socket.inet_aton(local)))]
+        self.inbox = queue.Queue(256)
+        self.cid = listener.register(self.inbox)
+        self.tx, self.rx = os.urandom(32), os.urandom(32)
+        self.rng = random.Random(args.seed)
+        self.replay = gu.ReplayWindow()
+        self.drops = self.packet = self.probe_id = 0
+        self.last_feedback = -1
+        self.candidate = None
+        self.challenge_at = 0
+        self.close_reason = None
+        self.delayed = []
+        self.probes = {}
+        self.answer = self.dest = self.up = self.failure = None
+        self.srtt = None
+        self.next_probe = 0
+        self.start_epoch(0)
+        self.tokens = 65536
+        self.refill = time.monotonic()
+        self.set_rate(0)
+        self.sent = collections.deque(maxlen=50)
+        self.highest = -1
+        self.samples = collections.deque()
+        self.last_log = 0
+
+    def start_epoch(self, epoch):
+        # Packet numbering, authentication, RTT and rate samples belong to the path.
+        self.epoch = epoch
+        self.msg_seq = self.frame_bytes = 0
+        self.last_resync = -1
+        self.need_resync = bool(epoch)
+        self.abandon = None
+        self.buffer = {}  # msg_seq -> UdpFrame
+        self.pending = collections.deque()
+        self.repairs = collections.OrderedDict()
+        self.tail = None
+
+    @property
+    def rate(self):
+        return min(1_000_000_000, max(8_000_000, 4 * self.target * 1000)) / 8
+
+    def set_rate(self, kbps):
+        # make_streams.sh targets up to 25 Mbps. Model §9.8 without changing the encoded files.
+        self.ceiling = max(2000, kbps or 25000)
+        self.target = min(getattr(self, "target", self.ceiling), self.ceiling)
+        self.high_loss = self.clean = None
+        self.decreased = -math.inf
+
+    def offer(self):
+        return gu.enc_udp_offer(self.listener.port, self.cid, UDP_MTU, self.tx, self.rx)
+
+    def close(self):
+        self.listener.remove(self.cid)
+        if self.drops:
+            log(f"{self.peer}: UDP dropped {self.drops} invalid or replayed datagrams")
+
+    def sendto(self, dg, dest):
+        try:
+            if self.source:
+                self.listener.sock.sendmsg([dg], self.source, 0, dest)
+            else:
+                self.listener.sock.sendto(dg, dest)
+        except OSError:
+            pass  # treat socket errors like packet loss
+
+    def emit(self, payload, now, dest=None, drop=False):
+        if self.packet >= 1 << 64:
+            self.failure = "packet number exhausted"
+            return
+        dg = gu.seal(self.tx, self.cid, self.packet, payload)
+        self.packet += 1
+        self.sent.append(now)
+        if drop or self.args.udp_block or (self.up and now >= self.die_at):
+            return
+        if self.rng.random() * 100 < self.args.udp_loss:
+            return
+        copies = 2 if self.rng.random() * 100 < self.args.udp_dup else 1
+        dest = dest or self.dest
+        if self.rng.random() * 100 < self.args.udp_reorder:
+            heapq.heappush(self.delayed, (now + self.rng.uniform(.003, .008), dg, dest, copies))
+        else:
+            for _ in range(copies):
+                self.sendto(dg, dest)
+
+    def probe(self, now, dest):
+        sent = mono_us()
+        self.probes.pop(self.probe_id - gu.PROBE_SETUP_MAX, None)
+        self.probes[self.probe_id] = sent, dest
+        self.emit(gu.enc_probe(self.probe_id, sent), now, dest)
+        self.probe_id += 1
+
+    def receive(self, dg, src, now):
+        try:
+            _, seq = gu.open_header(dg)  # listener already checked conn_id
+            if not self.replay.check(seq):
+                raise gu.DecodeError("replay")
+            _, _, pt = gu.open_datagram(self.rx, dg)
+            self.replay.update(seq)
+            kind, f = gu.dec_payload(pt, UDP_CHUNK, from_host=False)
+        except gu.DecodeError:
+            self.drops += 1
+            return
+        self.last_rx = now
+        ack = kind == "probe" and f["ack"]
+        valid = ack and self.probes.get(f["probe_id"]) == (f["sent_us"], src)
+        if src != self.dest:
+            # A valid tag alone cannot authorize a move (a packet may have been forwarded).
+            if src == self.candidate and valid:
+                log(f"{self.peer}: UDP validated new destination {src}")
+                self.dest, self.candidate = src, None
+                self.delayed.clear()
+            else:
+                if now >= self.challenge_at and (self.up or self.probe_id < gu.PROBE_SETUP_MAX):
+                    self.candidate = src
+                    self.probe(now, src)
+                    self.challenge_at = now + gu.PROBE_SETUP_MS / 1000
+                return
+        if kind == "feedback":
+            if (self.epoch and f["epoch"] == self.epoch and seq > self.last_feedback
+                    and f["next_seq"] <= self.msg_seq and f["highest_rx"] < self.packet):
+                self.last_feedback = seq
+                self.feedback(f, now)
+        elif not ack:
+            self.emit(gu.enc_probe(f["probe_id"], f["sent_us"], ack=True), now, src)
+        elif valid:
+            sent, _ = self.probes.pop(f["probe_id"])
+            rtt = (mono_us() - sent) / 1e6
+            self.srtt = rtt if self.srtt is None else (7 * self.srtt + rtt) / 8
+            if self.up is None:
+                # This authenticated echo proves both directions (§9.1 step 5).
+                self.up = self.progress = now
+                self.die_at = now + self.args.udp_die_after
+                self.next_probe = now + gu.PROBE_KEEPALIVE_MS / 1000
+                log(f"{self.peer}: UDP probe acknowledged, RTT {rtt * 1000:.2f} ms")
+
+    def enqueue(self, msg, flags, on_sent=None):
+        seq = self.msg_seq
+        self.msg_seq += 1
+        frame = self.buffer[seq] = UdpFrame(msg, flags, on_sent)
+        self.frame_bytes += len(msg)
+        if flags & gu.F_RESYNC:
+            self.last_resync = seq
+            self.need_resync = False
+        elif not flags and self.args.udp_abandon and self.abandon is None:
+            self.abandon = seq
+            log(f"{self.peer}: --udp-abandon suppressing {seq}/0 including retransmissions")
+        self.pending.extend((seq, i) for i in range(frame.count))
+        self.tail = None
+
+    def expire(self, now, ack=0):
+        while self.buffer:
+            seq = next(iter(self.buffer))
+            frame = self.buffer[seq]
+            if seq >= ack:
+                if now - frame.created < 1 and self.frame_bytes <= 32 << 20:
+                    break
+                if not frame.flags & gu.F_INDEPENDENT:
+                    self.need_resync = True
+            self.frame_bytes -= len(frame.msg)
+            del self.buffer[seq]
+
+    def repair(self, seq, i, now):
+        last = self.buffer[seq].last_repair.get(i, -math.inf)
+        if now - last >= max(self.srtt, .002):
+            self.repairs[seq, i] = None
+
+    def feedback(self, f, now):
+        self.expire(now, f["next_seq"])
+        after = f["resync_after"]
+        if after != gu.NO_RESYNC and self.last_resync <= after < self.msg_seq:
+            if not self.need_resync:
+                log(f"{self.peer}: UDP resync requested after {after}")
+            self.need_resync = True
+        if f["nacks"]:
+            log(f"{self.peer}: UDP NACK {f['nacks']}")
+        for seq, first, count in f["nacks"]:
+            if seq in self.buffer:
+                for i in range(first, min(first + count, self.buffer[seq].sent)):
+                    self.repair(seq, i, now)
+
+        # Cumulative counters tolerate missed feedback.
+        high = f["highest_rx"]
+        if high < self.highest:
+            return
+        if high > self.highest:
+            self.progress, self.highest = now, high
+        elif len(self.sent) == 50 and self.sent[0] >= now - 1 and now - self.progress >= 1:
+            self.failure = "no delivery progress for 1 s"
+        self.samples.append((now, high, f["rx_packets"]))
+        while len(self.samples) > 1 and self.samples[1][0] <= now - .2:
+            self.samples.popleft()
+        start, prev, packets = self.samples[0]
+        if high - prev >= 100 and now - start >= .2:
+            loss = max(0, 1 - ((f["rx_packets"] - packets) & 0xffffffff) / (high - prev))
+            delay = f["queue_delay_us"]
+            if (loss > .05 or delay > 25000) and now - self.decreased >= max(2 * self.srtt, .1):
+                self.target = max(2000, self.target * .8)
+                self.decreased = now
+            self.clean = (self.clean or now) if loss < .01 and delay < 8000 else None
+            if self.clean and now - self.clean >= 1:
+                self.target = min(self.ceiling, self.target + .05 * self.ceiling)
+                self.clean = now
+            self.high_loss = (self.high_loss or now) if loss > .2 and self.target == 2000 else None
+            if self.high_loss and now - self.high_loss >= 2:
+                self.failure = "loss above 20% for 2 s at the bitrate floor"
+            if now - self.last_log >= 1:
+                self.last_log = now
+                log(f"{self.peer}: UDP loss {loss:.1%}, queue {delay/1000:.1f} ms, "
+                    f"simulated target {self.target:.0f} kbps (fixed stream)")
+
+    def pace(self, now):
+        # The prerecorded encoder cannot change its bitrate, but the pacer can.
+        self.tokens = min(65536, self.tokens + (now - self.refill) * self.rate)
+        self.refill = now
+        if self.tail and now >= self.tail[0]:
+            _, seq, i, interval = self.tail
+            self.tail = None
+            if seq in self.buffer:
+                log(f"{self.peer}: UDP tail probe {seq}/{i}")
+                self.repair(seq, i, now)
+                interval = min(2 * interval, .250)
+                self.tail = (now + interval, seq, i, interval)
+        while self.tokens >= UDP_MTU and (self.repairs or self.pending):
+            retry = bool(self.repairs)
+            seq, i = self.repairs.popitem(last=False)[0] if retry else self.pending.popleft()
+            if seq not in self.buffer:
+                continue
+            frame = self.buffer[seq]
+            msg, flags, count = frame.msg, frame.flags, frame.count
+            data = msg[i * UDP_CHUNK:(i + 1) * UDP_CHUNK]
+            self.tokens -= UDP_MTU - UDP_CHUNK + len(data)
+            now = time.monotonic()
+            if retry:
+                flags |= gu.F_RETRANSMIT
+                frame.last_repair[i] = now
+                log(f"{self.peer}: UDP retransmit {seq}/{i}")
+            else:
+                frame.sent = i + 1
+                if seq == self.msg_seq - 1 and i == count - 1:
+                    interval = max(2 * self.srtt, .020)
+                    self.tail = (now + interval, seq, i, interval)
+            pt = gu.enc_fragment(flags, self.epoch, seq, len(msg), i, count, mono_us(), data)
+            self.emit(pt, now, drop=(seq == self.abandon and i == 0))
+            if not retry and i == count - 1 and frame.on_sent:
+                frame.on_sent(mono_us())
+                frame.on_sent = None
+
+    def poll(self):
+        if self.close_reason:
+            self.failure = f"UdpClose reason {self.close_reason}"
+            return
+        now = time.monotonic()
+        if self.dest is None:
+            if self.answer is None:
+                return
+            started, port = self.answer
+            if not port:
+                self.failure = "viewer declined"
+                return
+            self.dest = (self.peer[0], port, *self.peer[2:])
+            self.deadline = started + gu.SETUP_TIMEOUT_MS / 1000
+        if not self.up and now >= self.deadline:
+            self.failure = "probe timed out after 3 s"
+            return
+        for _ in range(64):
+            try:
+                dg, src = self.inbox.get_nowait()
+            except queue.Empty:
+                break
+            self.receive(dg, src, time.monotonic())
+        now = time.monotonic()
+        if self.up:
+            if now >= self.die_at:
+                if self.die_at > self.refill:
+                    log(f"{self.peer}: --udp-die-after stopping UDP output")
+                self.delayed.clear()
+                if now >= self.die_at + gu.DEAD_PATH_MS / 1000:
+                    self.failure = "simulated UDP outage"
+            if now - self.last_rx >= gu.DEAD_PATH_MS / 1000:
+                self.failure = "no authenticated UDP for 3 s"
+            self.expire(now)
+        if self.failure:
+            return
+        while self.delayed and self.delayed[0][0] <= now:
+            _, dg, dest, copies = heapq.heappop(self.delayed)
+            for _ in range(copies):
+                self.sendto(dg, dest)
+        if now >= self.next_probe and (self.up or self.probe_id < gu.PROBE_SETUP_MAX):
+            self.probe(now, self.dest)
+            self.next_probe = now + (gu.PROBE_KEEPALIVE_MS if self.up else gu.PROBE_SETUP_MS) / 1000
+        if self.up:
+            self.pace(now)
+
+
+def udp_selftest(check):
+    """Loop a real UDP socket pair through the sender and a small, ordered viewer."""
+    local = ("127.0.0.1", 0)
+    args = argparse.Namespace(seed=629, udp_loss=5, udp_reorder=20, udp_dup=10,
+                              udp_block=False, udp_abandon=False, udp_die_after=math.inf)
+    listener = UdpListener(socket.AF_INET, local)
+    with listener.sock, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as viewer:
+        viewer.bind(local)
+        viewer.setblocking(False)
+        udp = UdpVideo(listener, viewer.getsockname(), args)
+        offer = gu.dec_udp_offer(udp.offer())
+        check(gu.offer_acceptable(offer) and offer["max_datagram"] == 1200, "UDP offer")
+        viewer.connect((local[0], offer["port"]))
+        udp.answer = time.monotonic(), viewer.getsockname()[1]
+        replay = gu.ReplayWindow()
+        tx = packets = nbytes = 0
+        arrivals, partial, delivered = [], {}, []
+        whole = reordered = duplicate = repaired = False
+
+        def send(pt):
+            nonlocal tx
+            viewer.send(gu.seal(offer["key_c2h"], offer["conn_id"], tx, pt))
+            tx += 1
+
+        def receive():
+            nonlocal packets, nbytes, reordered, duplicate, repaired
+            while True:
+                try:
+                    dg = viewer.recv(UDP_MTU + 1)
+                except BlockingIOError:
+                    return
+                cid, seq, pt = gu.open_datagram(offer["key_h2c"], dg)
+                assert cid == offer["conn_id"] and len(dg) <= UDP_MTU
+                if not replay.check(seq):
+                    duplicate = True
+                    continue
+                reordered |= replay.highest is not None and seq < replay.highest
+                replay.update(seq)
+                packets += 1
+                nbytes += len(dg)
+                kind, f = gu.dec_payload(pt, UDP_CHUNK, from_host=True)
+                if kind == "probe":
+                    if not f["ack"]:
+                        send(gu.enc_probe(f["probe_id"], f["sent_us"], ack=True))
+                    continue
+                s, i, count = f["msg_seq"], f["frag_index"], f["frag_count"]
+                assert f["epoch"] == 1
+                assert f["flags"] & 10 == (gu.F_RESYNC if s == 0 else gu.F_INDEPENDENT if s == 6 else 0)
+                repaired |= bool(f["flags"] & gu.F_RETRANSMIT)
+                if s < len(delivered):
+                    continue
+                parts = partial.setdefault(s, [None] * count)
+                parts[i] = f["data"]
+                arrivals.append((mono_us() / 1000, s, i, count))
+                while len(delivered) in partial and all(partial[len(delivered)]):
+                    delivered.append(b"".join(partial.pop(len(delivered))))
+                arrivals[:] = [a for a in arrivals if a[1] >= len(delivered)]
+
+        def pump(done):
+            nonlocal whole
+            end = time.monotonic() + 1.5
+            feedback_at = time.monotonic() + .010
+            while not done() and not udp.failure and time.monotonic() < end:
+                udp.poll()
+                receive()
+                if udp.up and time.monotonic() >= feedback_at:
+                    nacks = gu.missing_ranges(arrivals, mono_us() / 1000, 2, len(delivered))
+                    whole |= any(n == gu.WHOLE_MESSAGE for _, _, n in nacks)
+                    send(gu.enc_feedback(1, len(delivered), replay.highest, packets, nbytes, 0, nacks))
+                    feedback_at = time.monotonic() + .010
+                time.sleep(.001)
+
+        pump(lambda: udp.up)
+        check(bool(udp.up), "UDP authenticated probe round trip")
+        if not udp.up:
+            return
+        base = argparse.Namespace(w=640, h=360, codec=1, chroma=0)
+        sharp = argparse.Namespace(w=640, h=360, codec=1, chroma=1)
+        session = Session(viewer, "loopback", args, {"hevc444": sharp}, None, listener)
+        tcp = []
+        session.udp, session.hybrid, session.send_msg = udp, True, tcp.append
+        session.video_path(base)
+        configs = [b"\x03" + session.config_body(base), b"\x04" + session.config_body(sharp)]
+        expected = []
+        # Seed 629 drops the first single-fragment frame entirely. The sharp IDR must not be a resync point.
+        for i in range(12):
+            flags = 1 if i == 0 else 5 if i == 6 else 0
+            data = bytes([i]) * (100 if i == 0 else UDP_CHUNK * 9 + 100)
+            expected.append(b"\x40" + struct.pack("<IQB", i, i, flags) + data)
+            session.send_frame(i, i, flags, data, i, i, i)
+        pump(lambda: not udp.buffer)
+        check(tcp == configs + [gu.enc_video_path(1, 1, 0)] and delivered == expected and not udp.buffer,
+              "UDP ordered hybrid stream intact after 5% loss and reordering, all messages acknowledged")
+        check(whole and repaired and reordered and duplicate, "UDP whole NACK, retransmission, reordering and replay")
+
+        # Lose the newest message completely. No later packet can reveal this hole.
+        args.udp_loss = 100
+        before = udp.packet
+        udp.enqueue(b"\x40" + bytes(13), 0)
+        pump(lambda: udp.packet >= before + 2)  # also lose the first tail probe
+        args.udp_loss = args.udp_reorder = args.udp_dup = 0
+        pump(lambda: not udp.buffer)
+        check(delivered == expected + [b"\x40" + bytes(13)] and not udp.buffer and udp.packet >= before + 3,
+              "UDP repeated tail probe recovers last message")
+
+        # A new epoch keeps the path keys and datagram counters. Only frames use UDP.
+        before = udp.packet
+        args.udp_abandon = True
+        check(session.video_path(base, switched=True) and tcp[-3:] == configs + [gu.enc_video_path(1, 2, 0)]
+              and udp.packet == before and udp.msg_seq == 0, "TCP configs precede new epoch, packet numbers continue")
+        session.timing = True
+        session.send_frame(13, 13, 1, b"idr", 13, 13, 13)
+        session.timing = False
+        session.send_frame(14, 14, 0, bytes(UDP_CHUNK), 14, 14, 14)
+        nack = [(1, 0, gu.WHOLE_MESSAGE)]
+
+        def feedback(seq, epoch, next_seq=0, ranges=(), after=gu.NO_RESYNC):
+            pt = gu.enc_feedback(epoch, next_seq, udp.packet - 1, packets, nbytes, 0, ranges, after)
+            udp.receive(gu.seal(udp.rx, udp.cid, seq, pt), udp.dest, time.monotonic())
+
+        feedback(tx + 1, 2, ranges=nack)
+        check(not udp.repairs and tcp[-1][0] == gu.MSG_VIDEO_PATH, "no NACK for unsent data or premature FrameTiming")
+        udp.poll()
+        feedback(tx, 2, next_seq=2)
+        feedback(tx + 2, 1, next_seq=2)
+        check(len(udp.buffer) == 2 and tcp[-1][0] == 0x81, "ignore stale and old-epoch feedback, time last fragment")
+        feedback(tx + 3, 2, ranges=nack)
+        udp.poll()
+        viewer.settimeout(.2)
+        fragments = [gu.dec_fragment(gu.open_datagram(udp.tx, viewer.recv(UDP_MTU))[2], UDP_CHUNK)
+                     for _ in range(3)]
+        check([(f["msg_seq"], f["frag_index"], f["flags"]) for f in fragments] ==
+              [(0, 0, gu.F_RESYNC), (1, 1, 0), (1, 1, gu.F_RETRANSMIT)] and
+              gu.abandoned([(0, 1, 1, 2)], 50, 2, 1) == [1], "forced abandonment suppresses first fragment and repair")
+        feedback(tx + 4, 2, 2, after=1)
+        check(session.video_path(base), "resync_after requests the next base IDR")
+        session.send_frame(15, 15, 1, b"idr", 15, 15, 15)
+        feedback(tx + 5, 2, 2, after=1)
+        check(not session.video_path(base), "coalesce resync requests")
+        udp.expire(time.monotonic() + 2)
+        check(udp.need_resync, "evicting an unacknowledged base frame requests resync")
+        udp.need_resync = False
+        udp.enqueue(b"\x40" + bytes(13), gu.F_INDEPENDENT)
+        udp.expire(time.monotonic() + 2)
+        check(not udp.need_resync, "losing an independent frame does not force resync")
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:
+            other.bind(local)
+            other.settimeout(.2)
+            old = udp.dest
+            def roam(seq, pt):
+                udp.receive(gu.seal(udp.rx, udp.cid, seq, pt), other.getsockname(), time.monotonic())
+            roam(tx + 6, gu.enc_probe(100, 123))
+            challenge = gu.dec_probe(gu.open_datagram(udp.tx, other.recv(UDP_MTU))[2])
+            check(not challenge["ack"] and udp.dest == old, "roaming candidate receives only a challenge")
+            roam(tx + 7, gu.enc_probe(challenge["probe_id"], challenge["sent_us"], ack=True))
+            check(udp.dest == other.getsockname(), "matching ProbeAck validates rebinding")
+
+        udp.die_at = time.monotonic() - 3
+        udp.poll()
+        session.video_path(base)
+        session.send_frame(13, 13, 1, b"idr", 13, 13, 13)
+        check(tcp[-4:] == [gu.enc_video_path(0, 2, 0)] + configs + [b"\x40" + struct.pack("<IQB", 13, 13, 1) + b"idr"],
+              "UDP outage switches back to TCP with both configs and keyframe")
+        args.udp_block = True
+        for delay in (10, 30, 90):
+            check(delay - 1 < session.retry_at - time.monotonic() <= delay, f"UDP retry scheduled in {delay} s")
+            session.retry_at = time.monotonic()
+            session.video_path(base)
+            retry = session.udp
+            check(retry.cid != udp.cid and retry.tx != udp.tx and retry.rx != udp.rx and retry.packet == 0,
+                  "fresh offer and keys on retry")
+            retry.up = time.monotonic()
+            session.video_path(base)
+            check(retry.epoch == session.epoch == session.retries + 2, "epochs continue across retries")
+            retry.close_reason = gu.CLOSE_SILENT
+            retry.poll()
+            session.video_path(base)
+            check(tcp[-3:] == [gu.enc_video_path(0, session.epoch, 0)] + configs, "UdpClose ends path")
+            udp = retry
+        check(session.retry_at == math.inf and not listener.clients, "no fourth retry")
+        blocked = UdpVideo(listener, viewer.getsockname(), args)
+        blocked.answer = time.monotonic(), viewer.getsockname()[1]
+        blocked.poll()
+        blocked.deadline = time.monotonic()
+        blocked.poll()
+        check(blocked.failure and not blocked.up and not select.select([viewer], [], [], .01)[0],
+              "blocked UDP probe times out on TCP")
+        blocked.close()
+
+
 class Session:
-    def __init__(self, sock, addr, args, streams, trust):
+    def __init__(self, sock, addr, args, streams, trust, listener=None):
+        self.listener = listener
+        self.udp = None
+        self.epoch = self.retries = self.kbps = 0
+        self.retry_at = math.inf
         self.sock, self.addr, self.args, self.streams = sock, addr, args, streams
         self.trust = trust
         self.lock = threading.Lock()
@@ -2672,9 +3253,11 @@ class Session:
                 log(f"{self.addr}: display selection negotiated (caps bit 13): {len(self.mock_displays)} displays")
                 if self.args.display_unplug_after > 0:
                     threading.Thread(target=self.display_hotplug_loop, daemon=True).start()
+            if self.listener and caps & gu.CAP_UDP_VIDEO and not ipaddress.ip_address(self.sock.getpeername()[0]).is_loopback:
+                self.offer_udp()
             self.send_cursor()
             if self.args.latency_pattern:
-                t = threading.Thread(target=self.pattern_loop, daemon=True)
+                t = threading.Thread(target=self.pattern_loop, args=(st,), daemon=True)
             else:
                 t = threading.Thread(target=self.video_loop, args=(st,), daemon=True)
             t.start()
@@ -2687,6 +3270,8 @@ class Session:
             log(f"{self.addr}: error: {type(e).__name__}: {e}")
         finally:
             self.alive = False
+            if self.udp:
+                self.udp.close()
             try:
                 self.sock.close()
             except OSError:
@@ -2698,12 +3283,69 @@ class Session:
                 extra += f", {self.stats['audio_frames']} audio frames"
             log(f"{self.addr}: session ended; sent {self.stats['frames']} frames{extra}, {self.stats['bytes'] / 1e6:.1f} MB")
 
+    def offer_udp(self):
+        self.retry_at = math.inf
+        self.udp = UdpVideo(self.listener, self.sock.getpeername(), self.args, self.sock.getsockname()[0])
+        self.udp.set_rate(self.kbps)
+        self.send_msg(self.udp.offer())
+        log(f"{self.addr}: UdpOffer port {self.listener.port}, attempt {self.retries + 1}")
+
+    def video_path(self, st, switched=False):
+        """Serialize TCP configs and path changes with the frames at a frame boundary."""
+        if time.monotonic() >= self.retry_at:
+            self.offer_udp()
+        udp = self.udp
+        # Allow room for both the sharp and base frame in a hybrid iteration.
+        if udp and udp.up and not udp.failure:
+            switched |= not udp.epoch or udp.msg_seq >= 0xfffffffe
+            if switched and self.epoch == 0xffff:
+                udp.failure = "epoch space exhausted"
+        if udp and udp.failure:
+            log(f"{self.addr}: {udp.failure}, {'falling back to' if udp.epoch else 'staying on'} TCP")
+            udp.close()
+            self.udp = None
+            if self.retries < 3 and self.epoch < 0xffff:
+                delay = (10, 30, 90)[self.retries]
+                self.retry_at = time.monotonic() + delay
+                self.retries += 1
+                log(f"{self.addr}: retry UDP in {delay} s")
+            if udp.epoch:
+                self.send_msg(gu.enc_video_path(gu.PATH_TCP, self.epoch, 0))
+                log(f"{self.addr}: VideoPath(0) epoch {self.epoch}")
+                switched = True
+            udp = None
+        if switched:
+            self.send_msg(b"\x03" + self.config_body(st))
+            if self.hybrid:
+                self.send_msg(b"\x04" + self.config_body(self.streams["hevc444"]))
+            if udp and udp.up:
+                self.epoch += 1
+                udp.start_epoch(self.epoch)
+                self.send_msg(gu.enc_video_path(gu.PATH_UDP, self.epoch, 0))
+                log(f"{self.addr}: VideoPath(1) epoch {self.epoch}")
+        return switched or bool(udp and udp.need_resync)
+
+    def wait_frame(self, due):
+        # Service the UDP path during the frame interval and pause playback under backpressure.
+        while self.alive:
+            udp = self.udp
+            if udp:
+                udp.poll()
+            delay = due - time.monotonic()
+            if not udp or udp.failure:
+                if delay > 0 and not udp:
+                    time.sleep(delay)
+                return
+            queued = (len(udp.pending) + len(udp.repairs)) * UDP_MTU
+            if delay <= 0 and queued <= min(.05 * udp.rate, 2 << 20):
+                return
+            time.sleep(min(.001, delay) if delay > 0 else .001)
+
     def video_loop(self, st):
         period = 1.0 / self.args.fps
         idx, frame_id = 0, 0
         nxt = time.monotonic()
         last_switch = time.monotonic()
-        alt = None
         try:
             while self.alive:
                 if self.args.switch_every and time.monotonic() - last_switch > self.args.switch_every:
@@ -2714,14 +3356,13 @@ class Session:
                         (s.codec == 2 and self.caps & 4))]
                     if opts:
                         self.switch_to = opts[0]
-                if self.switch_to is not None:
+                switched = self.switch_to is not None
+                if switched:
                     st, self.switch_to = self.switch_to, None
-                    self.send_msg(bytes([0x03]) + self.config_body(st))
-                    log(f"{self.addr}: VideoConfig -> {os.path.basename(st.path)}")
-                    idx = 0
-                if self.restart.is_set():
+                reset = self.video_path(st, switched) or self.restart.is_set()
+                if reset:
                     self.restart.clear()
-                    idx = 0
+                    idx = next((i for i, (_, key) in enumerate(st.aus) if key), 0)
                 data, key = st.aus[idx]
                 flags, rects = (1 if key else 0), b""
                 if getattr(self, "hybrid", False):
@@ -2729,7 +3370,7 @@ class Session:
                     # then base frames limited to small rects (blinking caret / clock).
                     P = self.args.hybrid_period
                     c = frame_id % P
-                    if c == (2 * P) // 3:
+                    if not reset and c == (2 * P) // 3:
                         sd = self.sharp_idrs[(frame_id // P) % len(self.sharp_idrs)]
                         cap = mono_us()
                         self.send_frame(frame_id, cap, 1 | 4, sd, cap, cap, cap)
@@ -2752,22 +3393,27 @@ class Session:
                 self.stats["bytes"] += len(data)
                 frame_id += 1
                 idx = (idx + 1) % len(st.aus)
-                nxt += period
-                d = nxt - time.monotonic()
-                if d > 0:
-                    time.sleep(d)
-                else:
-                    nxt = time.monotonic()
+                nxt = max(nxt + period, time.monotonic())
+                self.wait_frame(nxt)
         except (OSError, EOFError):
             self.alive = False
 
     def send_frame(self, frame_id, cap, flags, payload, callback, submit, encoded):
         enq = mono_us()
-        self.send_msg(bytes([0x40]) + struct.pack("<IQB", frame_id, cap, flags) + payload)
-        if self.timing:
-            self.send_msg(frame_timing(frame_id, cap, flags, callback, submit, encoded, enq, mono_us()))
+        msg = b"\x40" + struct.pack("<IQB", frame_id, cap, flags) + payload
 
-    def pattern_loop(self):
+        def timing(sent):
+            self.send_msg(frame_timing(frame_id, cap, flags, callback, submit, encoded, enq, sent))
+
+        if self.udp and self.udp.epoch:
+            kind = gu.F_INDEPENDENT if flags & 4 else gu.F_RESYNC if flags & 1 else 0
+            self.udp.enqueue(msg, kind, timing if self.timing else None)
+        else:
+            self.send_msg(msg)
+            if self.timing:
+                timing(mono_us())
+
+    def pattern_loop(self, st):
         a = self.args
         pw, ph = (int(v) for v in a.pattern_size.split("x"))
         enc = PatternEncoder(pw, ph, a.fps, a.pattern_cell)
@@ -2775,10 +3421,18 @@ class Session:
         frame_id = 0
         try:
             while self.alive:
-                f = enc.next()
+                if self.udp:
+                    self.wait_frame(time.monotonic())
+                f = enc.next(timeout=.001 if self.udp else 1)
                 if f is None:
                     continue
                 au, key, gen, sub, done = f
+                if self.video_path(st):
+                    self.restart.set()
+                if self.restart.is_set():
+                    if not key:
+                        continue
+                    self.restart.clear()
                 self.send_frame(frame_id, gen, 1 if key else 0, au, gen, sub, done)
                 self.stats["frames"] += 1
                 self.stats["bytes"] += len(au)
@@ -3284,6 +3938,18 @@ class Session:
                     self.on_select_display(struct.unpack_from("<I", m, 1)[0])
                 else:
                     log(f"{self.addr}: SelectDisplay ignored (no DisplayList sent)")
+            elif t == gu.MSG_UDP_ANSWER:
+                udp = self.udp
+                if udp and udp.answer is None:
+                    answer = gu.dec_udp_answer(m)
+                    udp.answer = time.monotonic(), answer["port"]
+                    log(f"{self.addr}: UdpAnswer port {answer['port']}")
+            elif t == gu.MSG_UDP_CLOSE:
+                udp = self.udp
+                if udp:
+                    close = gu.dec_udp_close(m)
+                    udp.close_reason = close["reason"]
+                    log(f"{self.addr}: UdpClose epoch {close['epoch']}, reason {close['reason']}")
             elif t == 0x20:
                 log(f"{self.addr}: RequestKeyframe -> restarting stream at first keyframe")
                 self.restart.set()
@@ -3305,6 +3971,10 @@ class Session:
             elif t == 0x21:
                 mode, kbps, fps = struct.unpack("<BIB", m[1:7])
                 log(f"{self.addr}: SetMode mode={mode} bitrate={kbps} max_fps={fps}")
+                self.kbps = kbps
+                udp = self.udp
+                if udp:
+                    udp.set_rate(kbps)
                 try:
                     self.switch_to = self.pick_stream(self.caps, mode)
                 except ValueError as e:
@@ -3317,6 +3987,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bind", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=7421)
+    ap.add_argument("--udp", action="store_true", help="offer UDP video to direct viewers with caps bit 19")
+    ap.add_argument("--udp-loss", type=float, default=0, metavar="PCT", help="drop outgoing UDP datagrams")
+    ap.add_argument("--udp-reorder", type=float, default=0, metavar="PCT", help="delay outgoing datagrams by 3–8 ms")
+    ap.add_argument("--udp-dup", type=float, default=0, metavar="PCT", help="duplicate outgoing datagrams")
+    ap.add_argument("--udp-abandon", action="store_true", help="force abandonment of the first delta frame per epoch")
+    ap.add_argument("--udp-block", action="store_true", help="never transmit UDP, including probe replies")
+    ap.add_argument("--udp-die-after", type=float, default=math.inf, metavar="SECS", help="stop UDP this long after setup")
+    ap.add_argument("--seed", type=int, default=1, help="seed for UDP impairments (default 1)")
     ap.add_argument("--fps", type=float, default=60.0)
     ap.add_argument("--name", default="mock-host")
     ap.add_argument("--hevc", default=os.path.join(HERE, "streams/hevc420_1440p.h265"))
@@ -3352,7 +4030,7 @@ def main():
     ap.add_argument("--clip-clear", action="store_true", help="push a clipboard clear instead of content (needs client caps bit 16)")
     ap.add_argument("--clip-save", metavar="DIR", help="save received clipboard PNGs here")
     ap.add_argument("--selftest", action="store_true",
-                    help="check the clipboard/latency/file/display/input/security-key/USB codecs (PROTOCOL.md §5/§3.4/§6/§3.5/§3.6/§7/§8, docs/*-vectors.json) and exit")
+                    help="check codecs and vectors, run the impaired UDP loopback and exit")
     ap.add_argument("--file-vectors", metavar="OUT", help="write docs/file-transfer-vectors.json to OUT and exit")
     ap.add_argument("--display-vectors", metavar="OUT", help="write docs/display-vectors.json to OUT and exit")
     ap.add_argument("--displays", type=int, default=2, help="number of Mac displays to pretend (§3.5, caps bit 13; 1-4)")
@@ -3375,6 +4053,10 @@ def main():
     ap.add_argument("--pattern-size", default="1280x720", help="--latency-pattern frame size (default 1280x720)")
     ap.add_argument("--pattern-cell", type=int, default=8, help="--latency-pattern cell size in px (default 8)")
     args = ap.parse_args()
+    if not all(0 <= v <= 100 for v in (args.udp_loss, args.udp_reorder, args.udp_dup)):
+        ap.error("UDP impairment percentages must be between 0 and 100")
+    if not args.udp_die_after >= 0:
+        ap.error("--udp-die-after must be nonnegative")
     if args.selftest:
         sys.exit(0 if selftest() else 1)
     if args.file_vectors:
@@ -3414,7 +4096,12 @@ def main():
                 continue
             a = f"{h}:{p}"
             log(f"{a}: connected (outbound)")
-            Session(s, a, args, streams, trust).run()
+            listener = udp_listener(args, s)
+            try:
+                Session(s, a, args, streams, trust, listener).run()
+            finally:
+                if listener:
+                    listener.sock.close()
             if args.once:
                 return
             time.sleep(1)
@@ -3423,12 +4110,23 @@ def main():
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((args.bind, args.port))
     srv.listen(4)
+    # If the platform has no IPv4 source-address control, share one bound socket per
+    # local address instead. This also pins the source on multihomed hosts.
+    pktinfo = sys.platform.startswith("linux") and hasattr(socket, "IP_PKTINFO")
+    bind_local = args.udp and srv.getsockname()[0] == "0.0.0.0" and not pktinfo
+    listeners = {}
+    listener = None if bind_local else udp_listener(args, srv)
     log(f"mock host listening on {args.bind}:{args.port} ({args.fps:g} fps)")
     while True:
         s, addr = srv.accept()
+        if bind_local:
+            local = s.getsockname()[0]
+            if local not in listeners:
+                listeners[local] = udp_listener(args, s)
+            listener = listeners[local]
         a = f"{addr[0]}:{addr[1]}"
         log(f"{a}: connected")
-        threading.Thread(target=Session(s, a, args, streams, trust).run, daemon=True).start()
+        threading.Thread(target=Session(s, a, args, streams, trust, listener).run, daemon=True).start()
 
 
 if __name__ == "__main__":

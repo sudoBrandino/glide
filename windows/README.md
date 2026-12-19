@@ -714,6 +714,30 @@ python3 ../tools/mock_host.py --connect 192.168.1.60:7421 --once   # dial a `--l
 # --v1-host: behave like an old v1 host; key/paired list in tools/.mock-host-key, .mock-paired.json
 ```
 
+For [UDP video (§9)](../docs/PROTOCOL.md#9-udp-video-transport-v110), connect to the mock's LAN
+address with a viewer advertising caps bit 19. UDP is off by default. Loopback connections stay
+on TCP. The mock tries the same port for UDP and TCP, then offers an ephemeral UDP port if busy.
+
+```sh
+python3 ../tools/mock_host.py --udp --pair 300 --udp-loss 5 --udp-reorder 10 --udp-dup 2 --seed 42
+python3 ../tools/mock_host.py --udp --udp-abandon       # force a missing delta frame and watch for resync
+python3 ../tools/mock_host.py --udp --udp-block         # setup times out after 3 s, video stays on TCP
+python3 ../tools/mock_host.py --udp --udp-die-after 10  # cut UDP 10 s after setup, watch for TCP fallback
+python3 ../tools/mock_host.py --selftest               # includes UDP loopback, no streams or viewer needed
+```
+
+`--udp-loss PCT`, `--udp-reorder PCT` and `--udp-dup PCT` drop, delay by 3–8 ms, or duplicate
+outgoing datagrams, including probes and retransmissions. Percentages range from 0 to 100.
+`--seed INT` (default 1) seeds only the impairment choices. To exercise abandonment,
+`--udp-abandon` drops fragment 0 of the first delta frame in each epoch, including every repair.
+Look for NACKs followed by a resync request and a base keyframe.
+
+Only video frames move to UDP. On each configuration change the mock sends the configs and
+`VideoPath(1)` over TCP, then starts the new UDP epoch with a base keyframe. On fallback,
+`VideoPath(0)` precedes the current configs and a base keyframe on TCP. After a failed setup
+or fallback, the mock retries with fresh keys after 10, 30 and 90 seconds. The mock logs the
+simulated bitrate target and adjusts pacing while playing fixed test streams.
+
 The mock host:
 - picks its stream from the client's caps and mode, and streams at 60 fps;
 - answers Ping with Pong and sends a synthetic cursor;
