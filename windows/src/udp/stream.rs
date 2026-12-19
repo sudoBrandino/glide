@@ -1,5 +1,5 @@
 //! Ordered frames within one epoch. Times throughout the receiver are monotonic microseconds.
-use super::wire::{Fragment, Range, INDEPENDENT, MAX_RANGES, RESYNC};
+use super::wire::{Fragment, Range, INDEPENDENT, MAX_RANGES, RESYNC, RETRANSMIT};
 use crate::protocol::{HostMsg, FRAME_FLAG_KEYFRAME, FRAME_FLAG_SHARP, MSG_VIDEO_FRAME};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -29,29 +29,36 @@ struct Message {
     bytes: Vec<u8>,
     count: u16,
     holes: BTreeMap<u16, Hole>,
+    // Highest index received so far: a first-pass fragment above it is forward progress.
+    top: Option<u16>,
 }
 
 impl Message {
-    fn add(&mut self, f: Fragment, size: usize, now: u64) -> bool {
+    // Returns whether the fragment was new, and whether it was first-pass forward progress.
+    // `overtaken`: a later message already arrived, so this message's first pass is over.
+    fn add(&mut self, f: Fragment, size: usize, now: u64, overtaken: bool) -> Option<bool> {
         if self.flags != f.flags & (RESYNC | INDEPENDENT) || self.bytes.len() != f.len || self.count != f.count {
-            return false;
+            return None;
         }
-        let Some((&first, &hole)) = self.holes.range(..=f.index).next_back() else {
-            return false;
-        };
+        let (&first, &hole) = self.holes.range(..=f.index).next_back()?;
         if f.index >= hole.end {
-            return false;
+            return None;
         }
+        let progress = !overtaken && f.flags & RETRANSMIT == 0 && self.top.is_none_or(|top| f.index > top);
         self.holes.remove(&first);
         if first < f.index {
             self.holes.insert(first, Hole { end: f.index, later: hole.later.or(Some(now)), ..hole });
         }
         if f.index + 1 < hole.end {
-            self.holes.insert(f.index + 1, hole);
+            // The unsent rest of a first pass isn't missing, even if a silence NACKed it
+            // (§9.4): it stops being NACKed until a rule makes it missing anew.
+            let rest = if progress && hole.end == self.count { Hole { end: hole.end, later: None, nack: None } } else { hole };
+            self.holes.insert(f.index + 1, rest);
         }
+        self.top = self.top.max(Some(f.index));
         let start = usize::from(f.index) * size;
         self.bytes[start..start + f.data.len()].copy_from_slice(f.data);
-        true
+        Some(progress)
     }
 }
 
@@ -59,9 +66,17 @@ impl Message {
 struct Slot {
     // A missing whole frame starts its deadline when a later frame reveals the gap.
     start: Option<u64>,
+    // A deadline started only by silence; first-pass progress withdraws it (§9.3).
+    quiet: Option<u64>,
     later: Option<u64>,
     nack: Option<u64>,
     message: Option<Message>,
+}
+
+impl Slot {
+    fn clock(&self) -> Option<u64> {
+        self.start.into_iter().chain(self.quiet).min()
+    }
 }
 
 #[derive(Default)]
@@ -143,11 +158,16 @@ impl Stream {
                 bytes: vec![0; f.len],
                 count: f.count,
                 holes: BTreeMap::from([(0, Hole { end: f.count, later: slot.later, nack: slot.nack })]),
+                top: None,
             });
         }
         let slot = &mut self.slots[(f.seq - self.next) as usize];
-        if !slot.message.as_mut().unwrap().add(f, size, now) {
+        let overtaken = slot.later.is_some();
+        let Some(progress) = slot.message.as_mut().unwrap().add(f, size, now, overtaken) else {
             return false;
+        };
+        if progress {
+            slot.quiet = None;
         }
         if f.index + 1 == f.count {
             slot.start.get_or_insert(now);
@@ -191,11 +211,11 @@ impl Stream {
         let silent = self.last_fragment + rtt(srtt).max(5000);
         if now >= silent {
             if let Some(last) = self.slots.back_mut() {
-                last.start.get_or_insert(silent);
+                last.quiet.get_or_insert(silent);
             }
         }
         // Clocks start in stream order: any later frame starts all earlier clocks.
-        while let Some(start) = self.slots.front().and_then(|s| s.start) {
+        while let Some(start) = self.slots.front().and_then(Slot::clock) {
             let end = start + deadline(srtt);
             if now < end {
                 break;
@@ -206,7 +226,7 @@ impl Stream {
 
     pub fn expires_at(&self, srtt: Option<u64>) -> Option<u64> {
         let first = self.slots.front()?;
-        Some(first.start.unwrap_or(self.last_fragment + rtt(srtt).max(5000)) + deadline(srtt))
+        Some(first.clock().unwrap_or(self.last_fragment + rtt(srtt).max(5000)) + deadline(srtt))
     }
 
     // Query the next alarm and build feedback using the very same due times.

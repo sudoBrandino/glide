@@ -1880,11 +1880,14 @@ Each frame is cut into fragments, one per datagram:
 - **Abandoning.** Each undelivered message has a **deadline clock**. It starts at the earliest of:
   the message's last fragment arriving; any fragment of a later message arriving (for a message
   the viewer has seen nothing of, this is the only start); or, once it has a fragment, the moment
-  no fragment of any message has arrived for `max(srtt, 5 ms)`. The message is abandoned when it's still
-  incomplete `clamp(4 · srtt + 20 ms, 40 ms, 250 ms)` after its clock started. The clock never
-  starts while the message is still arriving in its first pass, so a large keyframe sent at the
-  pace rate is never abandoned for being large. `srtt` is the viewer's smoothed RTT from its
-  probes, 40 ms until it has one (for every rule in this section).
+  no fragment of any message has arrived for `max(srtt, 5 ms)`. A clock started only by that
+  silence is withdrawn when a fragment of the message with bit2 clear arrives with an index above
+  every index received for it before: its first pass is still under way, and a later silence starts
+  the clock again. Retransmissions (bit2 set) never withdraw it. The message is abandoned when it's
+  still incomplete `clamp(4 · srtt + 20 ms, 40 ms, 250 ms)` after its clock started; abandoning is
+  final. So a large keyframe sent at the pace rate is never abandoned for being large, nor for one
+  gap in arrivals while it is still coming. `srtt` is the viewer's smoothed RTT from its probes,
+  40 ms until it has one (for every rule in this section).
 - An abandoned message is skipped. If it was **independent** (bit3), delivery simply continues.
   Otherwise, the viewer delivers nothing more of the epoch until a resync point (bit1) is complete,
   and asks for one through `Feedback.resync_after` (§9.4). A viewer that has waited 2 s for a resync
@@ -1892,7 +1895,9 @@ Each frame is cut into fragments, one per datagram:
 - **Host retransmission buffer.** The host keeps each message's fragments until `Feedback`
   acknowledges it (`next_seq` past it), and at most 1 s or 32 MiB, the oldest first. A NACK for a
   message or fragment the host no longer holds, or hasn't sent yet, is ignored. When the host drops
-  an unacknowledged message that isn't independent, its next frame is a resync point.
+  an unacknowledged message that isn't independent, its next frame is a resync point, unless it has
+  already sent one after that message (so a viewer that stops acknowledging doesn't get a run of
+  keyframes).
 
 ### 9.4 Feedback and retransmission
 
@@ -1927,7 +1932,10 @@ The viewer reports what it has with `Feedback`:
 - **NACKs.** A fragment is **missing** once a later fragment of the same message, or any fragment
   of a later message, has arrived, and 2 ms have passed since then (fragments go out in order, so
   this tolerates small reordering). When no fragment of any message has arrived for
-  `max(srtt, 5 ms)`, every hole of every incomplete message is missing (tail loss). A message at or
+  `max(srtt, 5 ms)`, every hole of every incomplete message is missing (tail loss). If a fragment
+  of such a message with bit2 clear then arrives above every index received for it before, the
+  holes above that fragment stop being missing: they are still to come in its first pass, and are
+  not NACKed again unless another rule here makes them missing. A message at or
   after `next_seq` that the viewer has seen no fragment of, once a later message has arrived and
   2 ms have passed, is missing whole: NACKed as `(msg_seq, 0, 65535)`, and the host resends every
   fragment of it. The viewer NACKs missing fragments, oldest first, and NACKs them again
@@ -1971,8 +1979,9 @@ carries video starts a new **epoch**:
   sides forget its keys, `conn_id` and state. `VideoPath(0)` always ends the path.
 - A viewer that gets a `VideoFrame` on TCP while it receives video on UDP, or a fragment of no
   current or announced epoch, drops it. `VideoPath(1)` with an epoch that isn't higher than every
-  earlier one, or with `first_seq` ≠ 0, and `VideoPath(0)` for an epoch that isn't the current one,
-  are protocol errors: the viewer sends `UdpClose(epoch, 3)` and ignores the message.
+  earlier one, or with `first_seq` ≠ 0, and `VideoPath(0)` for an epoch that isn't the current one
+  (0 while the path has carried no epoch), are protocol errors, except as §9.7 allows: the viewer
+  sends `UdpClose(epoch, 3)` and ignores the message.
 - `FrameTiming` (§3.4) stays on TCP. For a frame sent on UDP, `enqueued` is when it entered the
   pacer and `sent` when its last fragment was first sent. It may arrive before its frame or for an
   abandoned frame: viewers match by `frame_id` and forget unmatched entries after 1 s.
@@ -1990,7 +1999,10 @@ The host moves the video back to TCP (§9.6), dropping the path, when any of the
 The viewer sends `UdpClose(epoch, reason)` on TCP and stops expecting UDP video when it has
 authenticated nothing for 3 s (reason 1), has waited 2 s for a resync point (reason 2), or sees a
 protocol error (reason 3). It keeps the path's state until `VideoPath(0)` arrives, which the host
-sends at once on `UdpClose`.
+sends at once on `UdpClose`. Once the viewer has sent `UdpClose`, any `VideoPath(0)` ends the path,
+whatever its epoch: the host's own fallback may cross the close. For a path that hasn't carried an
+epoch yet, the host sends `VideoPath(0, 0, 0)` (0 is never a real epoch). A host that has no path
+ignores `UdpClose`, so a close that crosses the end of a path can't start an exchange of errors.
 
 After a fallback, or a path that never came up, the host may retry with a **new offer** (fresh
 `conn_id` and keys, both sides probe again, §9.1) after 10 s, then 30 s, then 90 s. After the third

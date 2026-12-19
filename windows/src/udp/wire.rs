@@ -8,6 +8,7 @@ pub const MAX_RANGES: usize = 64;
 const CLOSE: u8 = 0xb3;
 pub const INDEPENDENT: u8 = 8;
 pub const RESYNC: u8 = 2;
+pub const RETRANSMIT: u8 = 4;
 pub const FRAGMENT_HEADER: usize = 20;
 
 pub struct Offer {

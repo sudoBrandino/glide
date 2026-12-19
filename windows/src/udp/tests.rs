@@ -109,7 +109,9 @@ fn loss_vectors() {
         let mut s = Stream::default();
         let srtt = case["srtt_ms"].as_u64().map(|t| t * 1000);
         for a in list(&case["arrivals"]) {
-            let f = part(number(&a[1]) as u32, number(&a[2]) as u16, number(&a[3]) as u16);
+            // An optional fifth element marks a retransmission (bit2).
+            let flags = if a.get(4).and_then(|r| r.as_u64()) == Some(1) { RETRANSMIT } else { 0 };
+            let f = Fragment { flags, ..part(number(&a[1]) as u32, number(&a[2]) as u16, number(&a[3]) as u16) };
             s.add(f, 1, number(&a[0]) * 1000, srtt);
         }
         s.expire(number(&case["now_ms"]) * 1000, srtt);
@@ -328,6 +330,20 @@ fn early_buffer_expiry_retries_and_dead_paths() {
     r.events.clear();
     r.tick(2_180_100);
     assert!(matches!(r.events.as_slice(), [Event::Close { epoch: 1, reason: 2 }, Event::Path(false)]));
+}
+
+#[test]
+fn any_video_path_off_ends_a_closed_path() {
+    let mut r = Receiver::new(&offer(), None, 0, 0);
+    r.path(path(true, 1), 0);
+    r.fail(2);
+    r.events.clear();
+    // The host's fallback for a newer epoch crossed the viewer's UdpClose (§9.7).
+    assert!(r.path(path(false, 2), 1));
+    assert!(r.events.is_empty());
+    // A path that never carried an epoch ends with VideoPath(0, 0, 0).
+    let mut r = Receiver::new(&offer(), None, 0, 0);
+    assert!(r.path(path(false, 0), 0));
 }
 
 #[test]
@@ -566,6 +582,30 @@ fn paced_large_keyframe_survives_a_short_lan_deadline() {
         let f = Fragment { flags: RESYNC, len: message.len(), data, ..part(0, i as u16, count) };
         assert!(s.add(f, 1151, i as u64 * 100, Some(1000)));
     }
+    assert!(s.abandoned.is_empty());
+    assert_eq!(s.ready.len(), 1);
+    assert_eq!(s.ready[0].encode(), message);
+}
+
+#[test]
+fn one_gap_in_a_paced_keyframe_neither_abandons_nor_renacks_it() {
+    // §9.3/§9.4: a 6 ms gap at a 1 ms RTT is a silence, so the unsent tail is NACKed once. When
+    // the first pass resumes, the silence clock is withdrawn and the tail isn't NACKed again.
+    let mut s = Stream::default();
+    let message = frame(47, FRAME_FLAG_KEYFRAME, 1_500_000);
+    let count = message.len().div_ceil(1151) as u16;
+    let mut tail_nacks = 0;
+    for (i, data) in message.chunks(1151).enumerate() {
+        let at = i as u64 * 100 + if i >= 200 { 6000 } else { 0 };
+        if i == 200 {
+            let gap = s.nacks(at - 100, Some(1000));
+            assert_eq!(gap, vec![(0, 200, count - 200)], "silence NACKs the unsent tail once");
+        }
+        let f = Fragment { flags: RESYNC, len: message.len(), data, ..part(0, i as u16, count) };
+        assert!(s.add(f, 1151, at, Some(1000)));
+        tail_nacks += s.nacks(at, Some(1000)).len();
+    }
+    assert_eq!(tail_nacks, 0, "no NACKs once the first pass resumed");
     assert!(s.abandoned.is_empty());
     assert_eq!(s.ready.len(), 1);
     assert_eq!(s.ready[0].encode(), message);

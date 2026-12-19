@@ -141,9 +141,13 @@ impl Receiver {
 
     /// True ends the worker and releases the path's socket and keys.
     pub fn path(&mut self, path: VideoPath, now: u64) -> bool {
-        if path.first_seq != 0
-            || (path.udp && (path.epoch <= self.last_epoch || self.active))
-            || (!path.udp && path.epoch != self.epoch)
+        // After `UdpClose`, any `VideoPath(0)` ends the path: the host's own fallback for another
+        // epoch may have crossed the close (§9.7).
+        let crossed = !path.udp && path.first_seq == 0 && self.failed;
+        if !crossed
+            && (path.first_seq != 0
+                || (path.udp && (path.epoch <= self.last_epoch || self.active))
+                || (!path.udp && path.epoch != self.epoch))
         {
             self.fail(3);
             return false;
