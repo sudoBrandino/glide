@@ -720,23 +720,37 @@ on TCP. The mock tries the same port for UDP and TCP, then offers an ephemeral U
 
 ```sh
 python3 ../tools/mock_host.py --udp --pair 300 --udp-loss 5 --udp-reorder 10 --udp-dup 2 --seed 42
-python3 ../tools/mock_host.py --udp --udp-abandon       # force a missing delta frame and watch for resync
+python3 ../tools/mock_host.py --udp --udp-abandon       # force a missing delta frame; PASS/WARN on the resync request
+python3 ../tools/mock_host.py --udp --udp-ignore-resync # ...then never resync; PASS/WARN on UdpClose reason 2
 python3 ../tools/mock_host.py --udp --udp-block         # setup times out after 3 s, video stays on TCP
-python3 ../tools/mock_host.py --udp --udp-die-after 10  # cut UDP 10 s after setup, watch for TCP fallback
+python3 ../tools/mock_host.py --udp --udp-die-after 10  # cut UDP 10 s after setup; PASS/WARN on UdpClose reason 1
 python3 ../tools/mock_host.py --selftest               # includes UDP loopback, no streams or viewer needed
 ```
 
 `--udp-loss PCT`, `--udp-reorder PCT` and `--udp-dup PCT` drop, delay by 3–8 ms, or duplicate
 outgoing datagrams, including probes and retransmissions. Percentages range from 0 to 100.
-`--seed INT` (default 1) seeds only the impairment choices. To exercise abandonment,
-`--udp-abandon` drops fragment 0 of the first delta frame in each epoch, including every repair.
-Look for NACKs followed by a resync request and a base keyframe.
+`--seed INT` (default 1) seeds only the impairment choices.
+
+The fault modes check the viewer and log a `PASS` or `WARN` line:
+- `--udp-abandon` withholds fragment 0 of the first delta frame in each epoch, including every
+  repair. The viewer must abandon that frame within 500 ms and ask for a resync point
+  (`resync_after`). The mock warns if nothing moves past the frame in time, or if the viewer
+  skips it without asking.
+- `--udp-ignore-resync` does the same, then ignores the request and sends no resync point. The
+  viewer must send `UdpClose(epoch, 2)` after 2 s. Without it, the mock warns after 4 s and sends a
+  resync point.
+- `--udp-die-after SECS` stops all UDP output SECS seconds after setup and pauses the mock's own
+  failure detection for 5 s. The viewer must send `UdpClose(epoch, 1)` after 3 s without UDP.
+  Without it, the mock warns and falls back to TCP itself.
 
 Only video frames move to UDP. On each configuration change the mock sends the configs and
 `VideoPath(1)` over TCP, then starts the new UDP epoch with a base keyframe. On fallback,
 `VideoPath(0)` precedes the current configs and a base keyframe on TCP. After a failed setup
 or fallback, the mock retries with fresh keys after 10, 30 and 90 seconds. The mock logs the
-simulated bitrate target and adjusts pacing while playing fixed test streams.
+simulated bitrate target from its rate controller. The test streams are fixed files at 20–25 Mbps,
+so the mock paces for whichever is larger: the target or the stream's measured bitrate. Loss can
+lower the target to its 2 Mbps floor, but the stream still plays at full speed. Repair activity
+(NACKs, retransmissions, tail probes, expired messages) is summarised once a second.
 
 The mock host:
 - picks its stream from the client's caps and mode, and streams at 60 fps;
