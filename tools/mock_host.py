@@ -2601,7 +2601,9 @@ class UdpVideo:
         self.enqueued = collections.deque()  # (time, bytes) of the last second's frames
         self.enqueued_bytes = 0
         self.set_rate(0)
-        self.sent = collections.deque(maxlen=512)  # (time, packet number) of recent datagrams
+        # (time, last packet number sent by then), one checkpoint per 10 ms: packet numbers are
+        # contiguous, so ~5 s of history costs 512 entries at any rate.
+        self.sent = collections.deque(maxlen=512)
         self.highest = -1
         self.samples = collections.deque()
         self.last_log = 0
@@ -2681,7 +2683,8 @@ class UdpVideo:
             return
         dg = gu.seal(self.tx, self.cid, self.packet, payload)
         self.packet += 1
-        self.sent.append((now, self.packet - 1))
+        if not self.sent or now - self.sent[-1][0] >= .01:
+            self.sent.append((now, self.packet - 1))
         if drop or self.args.udp_block or (self.up and now >= self.die_at):
             return
         if self.rng.random() * 100 < self.args.udp_loss:
@@ -2919,8 +2922,9 @@ class UdpVideo:
         if high > self.highest:
             self.progress, self.highest = now, high
         # §9.7: 50 datagrams sent long enough ago for Feedback to report them, none of them seen.
-        settled = [n for t, n in self.sent if t <= now - max(2 * self.srtt, .3)]
-        if detect and len(settled) >= 50 and settled[-50] > high:
+        cutoff = now - max(2 * self.srtt, .3)
+        settled = next((n for t, n in reversed(self.sent) if t <= cutoff), None)
+        if detect and settled is not None and settled >= 49 and settled - 49 > high:
             self.failure = "50 datagrams sent and the viewer's Feedback shows none arrived"
         # §9.8: judge loss over at least 200 ms and 100 datagrams, widening up to 2 s for low rates.
         self.samples.append((now, high, f["rx_packets"]))
@@ -2931,14 +2935,18 @@ class UdpVideo:
         if high > prev and now - start >= .2 and (high - prev >= 100 or now - start >= 2):
             loss = max(0, 1 - ((f["rx_packets"] - packets) & 0xffffffff) / (high - prev))
             delay = f["queue_delay_us"]
-            if (loss > .05 or delay > 25000) and now - self.decreased >= max(2 * self.srtt, .1):
+            # A sparse window (an idle screen's keepalives) never lowers the rate: one lost
+            # datagram in four isn't congestion.
+            sparse = high - prev < 20
+            if (not sparse and (loss > .05 or delay > 25000)
+                    and now - self.decreased >= max(2 * self.srtt, .1)):
                 self.target = max(2000, self.target * .8)
                 self.decreased = now
             self.clean = (self.clean or now) if loss < .01 and delay < 8000 else None
             if self.clean and now - self.clean >= 1:
                 self.target = min(self.ceiling, self.target + .05 * self.ceiling)
                 self.clean = now
-            self.high_loss = (self.high_loss or now) if loss > .2 and self.target == 2000 else None
+            self.high_loss = (self.high_loss or now) if loss > .2 and self.target == 2000 and not sparse else None
             if detect and self.high_loss and now - self.high_loss >= 2:
                 self.failure = "loss above 20% for 2 s at the bitrate floor"
             if now - self.last_log >= 1:
@@ -3274,6 +3282,30 @@ def udp_selftest(check):
             v.expire(now)
         check(resyncs == 3, "expiring unacknowledged messages requests one resync point a second, not a storm")
         v.close()
+
+        def fb(v, high, rx, now):
+            pt = gu.enc_feedback(v.epoch, v.msg_seq, high, rx, 0, 0, [])
+            v.feedback(gu.dec_payload(pt, UDP_CHUNK, from_host=False)[1], now)
+
+        args.udp_block = True  # emit numbers and records datagrams without sending them
+        for lossless in (False, True):
+            v = fresh()
+            t0 = time.monotonic()
+            for k in range(2000):  # 1 s at 2,000 datagrams/s (about 20 Mbps)
+                v.emit(b"x", t0 + k / 2000)
+            fb(v, 1900 if lossless else 100, 1901 if lossless else 101, t0 + 1)
+            check(bool(v.failure) != lossless, "a lossless path at 2,000 datagrams/s with Feedback 50 ms behind doesn't fall back" if lossless else "a blackhole at 2,000 datagrams/s falls back within 1 s")
+            v.close()
+        v = fresh()
+        t0, before = time.monotonic(), v.target
+        v.emit(b"x", t0)
+        fb(v, 0, 1, t0 + .01)
+        for k in range(1, 4):  # an idle screen's keepalives, one of four lost
+            v.emit(b"x", t0 + .5 * k)
+        fb(v, 3, 3, t0 + 2.1)
+        check(v.target == before and not v.failure, "one lost keepalive in a sparse window doesn't lower the bitrate")
+        v.close()
+        args.udp_block = False
         v = fresh()
         v.target = 2000
         slow = v.rate
@@ -3581,7 +3613,14 @@ class Session:
             log(f"{self.addr}: session ended; sent {self.stats['frames']} frames{extra}, {self.stats['bytes'] / 1e6:.1f} MB")
 
     def on_udp_close(self, m):
-        close = gu.dec_udp_close(m)
+        try:
+            close = gu.dec_udp_close(m)
+        except gu.DecodeError:
+            # §9.7: any reason is a close; a newer viewer's new reason must not end the session.
+            if len(m) != 4:
+                raise
+            _, epoch, reason = struct.unpack("<BHB", m)
+            close = {"epoch": epoch, "reason": reason}
         udp = self.udp
         if udp:
             udp.on_close(close["epoch"], close["reason"], time.monotonic())
