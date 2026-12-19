@@ -16,6 +16,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- The Windows viewer can receive encrypted UDP video from compatible hosts on direct connections.
+  The stats overlay shows UDP or TCP. Video falls back to TCP automatically. Use `--no-udp` or
+  set `"udp_video": false` to keep video on TCP.
+
 ### Fixed
 
 - Mac host: hybrid mode (the default) now lowers the capture size while the encoder can't keep up

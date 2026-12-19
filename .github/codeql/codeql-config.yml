@@ -4,5 +4,8 @@ name: Glide CodeQL config
 # windows/src/fuzz_tests.rs is a #[cfg(test)] module (see windows/src/lib.rs) whose fixed
 # salts and keys make the fuzz cases deterministic; they never reach a release build, but
 # rust/hard-coded-cryptographic-value flags each one.
+# windows/src/udp/tests.rs is also #[cfg(test)] (see windows/src/udp/mod.rs). Its fixed
+# keys reproduce authenticated datagrams for the scripted sender and loopback tests.
 paths-ignore:
   - windows/src/fuzz_tests.rs
+  - windows/src/udp/tests.rs

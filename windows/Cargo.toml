@@ -41,6 +41,9 @@ serde_json = "1"
 png = "0.18.1"
 socket2 = "0.6"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2" # poll a UDP socket and a wake descriptor in headless builds
+
 [build-dependencies]
 # MSVC targets only: compiles res/glide.rc with rc.exe (the GNU target uses MinGW windres directly).
 embed-resource = "3"

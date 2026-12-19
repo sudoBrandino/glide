@@ -284,12 +284,19 @@ log and menu bar, and a block-code test pattern provides ground truth. See
 
 ## Transport and security
 
-The transport is TCP with `TCP_NODELAY`. Each record is a 4-byte length plus ChaCha20-Poly1305
+The session uses TCP with `TCP_NODELAY`. Each record is a 4-byte length plus ChaCha20-Poly1305
 ciphertext, with per-direction keys and counters. The details are in PROTOCOL.md §1–2.
 
 - **Writes:** the viewer shares one encrypted writer across threads, which keeps a single send
   counter.
 - **Backpressure:** the host tracks bytes in flight per connection for backpressure.
+
+On direct connections the Windows viewer can receive video over encrypted UDP
+([PROTOCOL.md §9](PROTOCOL.md#9-udp-video-transport-v110)). TCP carries the offer, per-direction
+keys, path changes and video configs. Only video frames, probes and feedback move to UDP.
+The worker in `windows/src/udp/` rejects replays, reassembles frames in order, requests missing
+fragments and reports lost base frames in feedback.
+Both paths feed the same video handler. If UDP fails, the host switches video back to TCP.
 
 **Security v2:** a Noise_XX_25519_ChaChaPoly_SHA256 handshake between long-term keys, key pinning
 on both sides, and a one-time pairing confirmed by a 6-digit code on both screens (with a host

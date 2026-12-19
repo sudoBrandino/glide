@@ -1,0 +1,84 @@
+//! A readable UDP socket and TCP path changes share one wait. SO_RCVTIMEO can
+//! round a short NACK deadline up to a Windows scheduler tick.
+use std::io;
+use std::net::UdpSocket;
+use std::os::windows::io::AsRawSocket;
+use std::sync::Arc;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::Networking::WinSock::*;
+use windows::Win32::System::Threading::WaitForMultipleObjects;
+
+pub(crate) struct Wake(WSAEVENT);
+
+impl Wake {
+    fn new() -> io::Result<Self> {
+        unsafe { WSACreateEvent().map(Self).map_err(io::Error::other) }
+    }
+
+    pub fn signal(&self) {
+        unsafe {
+            let _ = WSASetEvent(self.0);
+        }
+    }
+
+    fn handle(&self) -> HANDLE {
+        let WSAEVENT(event) = self.0;
+        HANDLE(event as *mut _)
+    }
+}
+
+impl Drop for Wake {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = WSACloseEvent(self.0);
+        }
+    }
+}
+
+pub(crate) struct Wait {
+    wake: Arc<Wake>,
+    readable: Wake,
+    timer: bool,
+}
+
+impl Wait {
+    pub fn new(socket: &UdpSocket) -> io::Result<(Self, Arc<Wake>)> {
+        let wake = Arc::new(Wake::new()?);
+        let readable = Wake::new()?;
+        unsafe {
+            if WSAEventSelect(SOCKET(socket.as_raw_socket() as usize), Some(readable.0), FD_READ as i32) != 0 {
+                return Err(io::Error::from_raw_os_error(WSAGetLastError().0));
+            }
+            let timer = timeBeginPeriod(1) == 0;
+            Ok((Self { wake: wake.clone(), readable, timer }, wake))
+        }
+    }
+
+    pub fn wait(&self, socket: &UdpSocket, timeout_ms: u32) -> io::Result<()> {
+        unsafe {
+            let result = WaitForMultipleObjects(&[self.wake.handle(), self.readable.handle()], false, timeout_ms);
+            if result == WAIT_OBJECT_0 {
+                WSAResetEvent(self.wake.0).map_err(io::Error::other)?;
+            } else if result.0 == WAIT_OBJECT_0.0 + 1 {
+                let mut events = WSANETWORKEVENTS::default();
+                if WSAEnumNetworkEvents(SOCKET(socket.as_raw_socket() as usize), self.readable.0, &mut events) != 0 {
+                    return Err(io::Error::from_raw_os_error(WSAGetLastError().0));
+                }
+            } else if result != WAIT_TIMEOUT {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        if self.timer {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}

@@ -103,6 +103,8 @@ pub struct Config {
     pub bar_pinned: bool,
     /// Play the Mac's audio (`--no-audio` overrides to off).
     pub audio: bool,
+    /// Offer UDP video on direct connections unless --no-udp is set.
+    pub udp_video: bool,
     /// Audio muted (Ctrl+Alt+Shift+A / tray / window menu); persists across restarts.
     pub audio_muted: bool,
     /// Clipboard sync with the host (`--no-clipboard` overrides to off).
@@ -193,6 +195,7 @@ impl Default for Config {
             hud: false,
             bar_pinned: false,
             audio: true,
+            udp_video: true,
             audio_muted: false,
             clipboard: true,
             clipboard_sync_secrets: false,
@@ -439,6 +442,11 @@ pub fn parse(text: &str) -> Loaded {
         None | Some(Value::Null) => {}
         Some(Value::Bool(b)) => c.usb_redirection = b,
         Some(_) => bad.push("usb_redirection"),
+    }
+    match obj.remove("udp_video") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => c.udp_video = b,
+        Some(_) => bad.push("udp_video"),
     }
     // Optional (absent = none): instance ids only, at most `USB_SHARED_MAX`.
     match obj.remove("usb_shared") {
@@ -982,6 +990,8 @@ mod tests {
         assert!(!parse(&Value::Object(obj).to_string()).needs_save, "absent security_keys needs no rewrite");
         let bad = parse(r#"{"version":1,"security_keys":"yes"}"#);
         assert!(!bad.config.security_keys && bad.warning.is_some_and(|w| w.contains("security_keys")));
+        assert!(old.udp_video && Config::default().udp_video);
+        assert!(!parse(r#"{"version":1,"udp_video":false}"#).config.udp_video);
         // USB redirection: the same rules.
         assert!(!old.usb_redirection && !Config::default().usb_redirection);
         let mut full = parse(&to_json(&Config::default())).config;

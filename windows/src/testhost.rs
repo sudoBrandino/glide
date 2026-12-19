@@ -70,7 +70,11 @@ fn frame_in(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(m)
 }
 
-pub fn serve(mut s: TcpStream, cfg: &HostCfg) -> Outcome {
+pub fn serve(s: TcpStream, cfg: &HostCfg) -> Outcome {
+    serve_with(s, cfg, |_, _, _| {})
+}
+
+pub fn serve_with(mut s: TcpStream, cfg: &HostCfg, stream: impl FnOnce(TcpStream, Sealer, Opener)) -> Outcome {
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     if cfg.v1 {
         let mut b = [0u8; V1_CLIENT_HS_LEN];
@@ -163,5 +167,6 @@ pub fn serve(mut s: TcpStream, cfg: &HostCfg) -> Outcome {
     }
     let cfgv = VideoConfig { width: 64, height: 64, codec: Codec::Hevc, chroma: 0, color: 0, scale: 1.0 };
     send(&mut s, HostMsg::ServerHello { version: crate::protocol::PROTOCOL_VERSION, host_name: "fake".into(), config: cfgv });
+    stream(s, seal, open);
     Outcome::Streaming { viewer_key: vkey, name: info.name, paired_now }
 }

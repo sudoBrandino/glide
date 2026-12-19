@@ -71,6 +71,7 @@ pub struct HudInfo {
     /// Some while not connected (status line).
     pub status: Option<String>,
     pub video: (u16, u16),
+    pub udp_video: bool,
     pub codec: String,
     pub chroma: String,
     pub decoder: String,
@@ -138,7 +139,8 @@ pub fn lines(i: &HudInfo) -> Vec<String> {
     let dec = i.rates.decode_ms.map_or("–".to_string(), |d| format!("{d:.1} ms"));
     let rtt = i.rtt_ms.map_or("–".to_string(), |r| format!("{r:.1} ms"));
     v.push(format!("{:>3.0} fps   decode {dec}   rtt {rtt}", i.rates.fps));
-    v.push(format!("{:.1} Mbps   {}x{} {} {}", i.rates.mbps, i.video.0, i.video.1, i.codec, i.chroma));
+    let path = if i.udp_video { "UDP" } else { "TCP" };
+    v.push(format!("{:.1} Mbps {path}   {}x{} {} {}", i.rates.mbps, i.video.0, i.video.1, i.codec, i.chroma));
     let layer = match i.mode {
         Some(Mode::Hybrid) => {
             if i.showing_sharp {
@@ -229,7 +231,9 @@ mod tests {
         let l = lines(&i);
         assert_eq!(l[0], "Glide · Example-Mac");
         assert_eq!(l[1], " 60 fps   decode 1.8 ms   rtt 2.5 ms");
-        assert_eq!(l[2], "12.3 Mbps   3072x1728 HEVC 4:2:0");
+        assert_eq!(l[2], "12.3 Mbps TCP   3072x1728 HEVC 4:2:0");
+        i.udp_video = true;
+        assert!(lines(&i)[2].contains("Mbps UDP"));
         assert_eq!(l[3], "mode hybrid [4:4:4]   sharp 12   rects 340");
         assert_eq!(l[4], "view 3072x1728   hw NV12 + AYUV");
         i.mac_display = Some("1920×1080 Retina (automatic)".into());

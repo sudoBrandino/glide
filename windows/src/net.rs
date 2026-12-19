@@ -365,6 +365,7 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub enum NetEvent {
+    VideoPath(bool),
     Msg(HostMsg),
     Closed(String),
 }
@@ -475,6 +476,7 @@ pub struct Connection {
     pub host_key: [u8; 32],
     /// This connection completed a pairing: the caller pins `host_key` for the target.
     pub paired: bool,
+    udp_video: bool,
     reader: Option<(BufReader<TcpStream>, Opener)>,
     stop: Arc<StopFlag>,
     /// Managed session: which host records are accepted (`cloud::perms`); None = all.
@@ -1049,6 +1051,7 @@ impl Connection {
             clock: Arc::new(Mutex::new(ClockSync::default())),
             host_key,
             paired: pairing,
+            udp_video: matches!(hello, ClientMsg::ClientHello { codec_caps, .. } if codec_caps & crate::protocol::CAP_UDP_VIDEO != 0),
             reader: Some((reader, opener)),
             stop: StopFlag::new(),
             inbound_filter: None,
@@ -1064,8 +1067,8 @@ impl Connection {
     }
 
     /// Start the receive thread. Pongs are folded into `self.clock` before being
-    /// passed on. The handler runs on the receive thread; it must be quick or hand off.
-    pub fn spawn_receiver<F>(&mut self, mut handler: F) -> JoinHandle<()>
+    /// passed on. TCP and UDP calls to the handler are serialized. It must be quick or hand off.
+    pub fn spawn_receiver<F>(&mut self, handler: F) -> JoinHandle<()>
     where
         F: FnMut(NetEvent) + Send + 'static,
     {
@@ -1074,9 +1077,15 @@ impl Connection {
         let stop = self.stop.clone();
         let sender = self.sender.clone();
         let inbound = self.inbound_filter.clone();
+        let can_offer = self.udp_video;
+        let handler = Arc::new(Mutex::new(handler));
         thread::Builder::new()
             .name("glide-recv".into())
             .spawn(move || {
+                use crate::udp::{wire, Change, Path};
+                use crate::protocol::{MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME};
+                let mut last_epoch = 0;
+                let mut udp: Option<Path> = None;
                 let mut buf = Vec::with_capacity(1 << 20);
                 loop {
                     let r = opener.read_record_into(&mut reader, &mut buf);
@@ -1092,7 +1101,8 @@ impl Connection {
                             }
                             _ => e.to_string(),
                         };
-                        handler(NetEvent::Closed(why));
+                        drop(udp);
+                        handler.lock().unwrap()(NetEvent::Closed(why));
                         sender.shutdown();
                         return;
                     }
@@ -1100,15 +1110,67 @@ impl Connection {
                         refused_inbound(&buf, &sender);
                         continue;
                     }
+                    match buf.first().copied() {
+                        Some(wire::OFFER) if can_offer => {
+                            if let Some(old) = udp.take() {
+                                let was_udp = old.active();
+                                drop(old);
+                                if was_udp {
+                                    crate::viewer_log!("video path: TCP (new offer)");
+                                    handler.lock().unwrap()(NetEvent::VideoPath(false));
+                                }
+                            }
+                            let offer = wire::Control::decode(&buf);
+                            use zeroize::Zeroize;
+                            buf.zeroize();
+                            if let Some(wire::Control::Offer(o)) = offer {
+                                if o.acceptable() {
+                                    let h = handler.clone();
+                                    match reader.get_ref().peer_addr().and_then(|peer| {
+                                        Path::start(peer, o, last_epoch, sender.clone(), inbound.clone(), move |ev| h.lock().unwrap()(ev))
+                                    }) {
+                                        Ok(path) => udp = Some(path),
+                                        Err(e) => crate::viewer_log!("UDP setup failed: {e}"),
+                                    }
+                                }
+                            }
+                            if udp.is_none() {
+                                let _ = sender.send_plaintext(&wire::Control::Answer(0).encode());
+                            }
+                            continue;
+                        }
+                        Some(wire::PATH) if can_offer => {
+                            if let Some(worker) = &udp {
+                                let change = match wire::Control::decode(&buf) {
+                                    Some(wire::Control::Path(path)) => Change::Path(path),
+                                    _ => Change::ProtocolError,
+                                };
+                                if worker.change(change, &mut last_epoch) {
+                                    udp = None;
+                                }
+                            } else {
+                                let _ = sender.send_plaintext(&wire::Control::Close { epoch: 0, reason: 3 }.encode());
+                            }
+                            continue;
+                        }
+                        Some(MSG_VIDEO_CONFIG) => {
+                            if let Some(worker) = &udp {
+                                worker.change(Change::Config, &mut last_epoch);
+                            }
+                        }
+                        Some(MSG_VIDEO_FRAME) if udp.as_ref().is_some_and(Path::active) => continue,
+                        _ => {}
+                    }
                     match HostMsg::decode_slice(&buf) {
                         Ok(msg) => {
                             if let HostMsg::Pong { client_time_us, host_time_us } = msg {
                                 clock.lock().unwrap().on_pong(client_time_us, host_time_us, now_us());
                             }
-                            handler(NetEvent::Msg(msg));
+                            handler.lock().unwrap()(NetEvent::Msg(msg));
                         }
                         Err(e) => {
-                            handler(NetEvent::Closed(format!("protocol error: {e}")));
+                            drop(udp);
+                            handler.lock().unwrap()(NetEvent::Closed(format!("protocol error: {e}")));
                             sender.shutdown();
                             return;
                         }
