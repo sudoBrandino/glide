@@ -71,6 +71,58 @@ final class Server: @unchecked Sendable {
     private let tailscaleQueue = DispatchQueue(label: "glide.tailscale", qos: .utility)
     private var lastTailscaleLine: String?
 
+    /// The UDP video sockets (PROTOCOL.md §9), one per local address a session's TCP connection
+    /// arrived on (the host sends from that address, §9.2), shared by the paths on it: each path
+    /// holds a lease, and the socket closes when the last one is released.
+    private var udpSockets: [String: (socket: UdpSocket, leases: Int)] = [:]
+
+    /// Leases the UDP socket for a path's UdpOffer, bound to the TCP connection's local address
+    /// `localIP` at the TCP port (one firewall rule for both), or an ephemeral port when that is
+    /// taken. nil when none can be bound. Give it back with `releaseUdpSocket`.
+    func leaseUdpSocket(localIP: String) -> UdpSocket? {
+        lock.lock(); defer { lock.unlock() }
+        // Hosting off or LAN mode off: no new sockets (closeUdpSockets closed the old ones).
+        guard enabled, lanAllowed else { return nil }
+        if let e = udpSockets[localIP], !e.socket.isClosed {
+            udpSockets[localIP] = (e.socket, e.leases + 1)
+            return e.socket
+        }
+        let port = settingsValue.port
+        do {
+            let u = try UdpSocket(ip: localIP, port: port)
+            u.onSendError = { line in log("server: UDP video socket on \(localIP): \(line)") }
+            log("server: UDP video socket on \(localIP) port \(u.port)\(u.port != port ? " (port \(port) is taken)" : "")")
+            udpSockets[localIP] = (u, 1)
+            return u
+        } catch {
+            log("server: can't bind a UDP video socket on \(localIP): \(error); video stays on TCP")
+            return nil
+        }
+    }
+
+    /// A path is done with `socket`: closed once no path uses it.
+    func releaseUdpSocket(_ socket: UdpSocket) {
+        lock.lock()
+        guard let (ip, e) = udpSockets.first(where: { $0.value.socket === socket }) else { lock.unlock(); socket.close(); return }
+        let last = e.leases <= 1
+        if last {
+            // Closed (fd included) before the entry goes, under the lock: a lease that follows
+            // binds the same address and port again instead of racing the old fd.
+            socket.close()
+            udpSockets.removeValue(forKey: ip)
+        } else {
+            udpSockets[ip] = (socket, e.leases - 1)
+        }
+        lock.unlock()
+        if last { log("server: UDP video socket on \(ip) closed (no path uses it)") }
+    }
+
+    /// Hosting or LAN mode off: every socket closes now (their paths fail and the video stays on TCP).
+    private func closeUdpSockets() {
+        lock.lock(); let all = udpSockets.values.map(\.socket); udpSockets = [:]; lock.unlock()
+        for u in all { u.close() }
+    }
+
     /// This Mac's Tailscale address in tailscale-only mode: IPv4, else IPv6 (as glide-host.exe).
     private static func bindIP(_ st: TailscaleStatus?) -> String? {
         guard let st, st.isRunning else { return nil }
@@ -495,6 +547,8 @@ final class Server: @unchecked Sendable {
             return
         }
         s.lanAllowed = { [weak self] in self?.isLANAllowed ?? false }
+        s.udpSocket = { [weak self] ip in self?.leaseUdpSocket(localIP: ip) }
+        s.releaseUdpSocket = { [weak self] u in if let self { self.releaseUdpSocket(u) } else { u.close() } }
         s.managedBusy = { [weak self] in self?.sessions.managedBusy ?? false }
         // A paused host still answers the handshake preamble (status 2) so the viewer can say why.
         s.isPaused = { [weak self] in
@@ -628,6 +682,7 @@ final class Server: @unchecked Sendable {
         log("server: hosting \(on ? "on" : "off")")
         guard !on else { return }
         stopListening()
+        closeUdpSockets()
         HostStatus.shared.update { $0.dialTarget = nil; $0.dialDetail = nil; $0.listenPort = nil; $0.serverError = nil }
         let endAll = { [self] in
             ManagedHost.shared.pausedByHostUser()
@@ -657,6 +712,7 @@ final class Server: @unchecked Sendable {
         } else {
             log("server: LAN mode turned off by the organization: not listening or dialing; managed sessions only")
             stopListening()
+            closeUdpSockets()
             lock.lock()
             dialTargetBeforeLANOff = .some(current.map { "\($0.host):\($0.port)" })
             dialGeneration += 1

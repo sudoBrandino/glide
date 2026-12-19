@@ -362,12 +362,15 @@ public enum ClientMessage {
     case securityKey(SecurityKeyMessage)
     /// §8 (0xA0–0xA4), only once negotiated; `HostUSBDevices` ignores the host-to-viewer types.
     case usb(USBMessage)
+    /// §9 (0xB0–0xB3): the viewer's UdpAnswer and UdpClose (the host ignores the other types from a viewer).
+    case udp(UdpPathMessage)
 
     public var encoded: Data {
         switch self {
         case let .file(m): return m.encoded
         case let .securityKey(m): return m.encoded
         case let .usb(m): return m.encoded
+        case let .udp(m): return m.encoded
         case let .clipboard(c):
             var w = ByteWriter(capacity: 1 + c.encodedSize)
             w.u8(0x50); c.write(&w)
@@ -462,6 +465,7 @@ public enum ClientMessage {
         case 0x70...0x79: return .file(try FileMessage.read(type: t, &r))
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
+        case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d, anyCloseReason: true))
         case 0x80: return .latencyEnable(flags: try r.u8())
         case 0x82:
             let n = try r.u16(), f = try r.u8()
@@ -518,6 +522,8 @@ public enum HostMessage {
     case securityKey(SecurityKeyMessage)
     /// §8 (0xA0–0xA4), only to viewers with caps bit 18.
     case usb(USBMessage)
+    /// §9 (UdpOffer, VideoPath), only to viewers with caps bit 19.
+    case udp(UdpPathMessage)
 
     public var encoded: Data {
         switch self {
@@ -541,6 +547,8 @@ public enum HostMessage {
         case let .securityKey(m):
             return m.encoded
         case let .usb(m):
+            return m.encoded
+        case let .udp(m):
             return m.encoded
         case let .cursorPos(x, y, vis):
             var w = ByteWriter(capacity: 10); w.u8(0x41); w.f32(x); w.f32(y); w.u8(vis ? 1 : 0); return w.data
@@ -624,6 +632,7 @@ public enum HostMessage {
         case 0x70...0x79: return .file(try FileMessage.read(type: t, &r))
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
+        case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d))
         case 0x81: return .frameTiming(try FrameTiming.read(&r))
         case 0x05: return .displayInfo(preference: try r.u8(), modeW: try r.u16(), modeH: try r.u16(), hidpi: try r.u8() != 0)
         case 0x06:

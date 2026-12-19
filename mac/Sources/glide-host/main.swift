@@ -24,6 +24,8 @@ struct HostSettings {
     var securityKeysEnabled = false
     /// host.json `usb` (PROTOCOL.md §8): nil or off = no UsbCaps. Applies to running sessions too.
     var usb: USBSettings?
+    /// host.json `udp.enabled` and not `GLIDE_UDP=0` (PROTOCOL.md §9.9): offer the UDP video path.
+    var udpEnabled = true
     /// Prefer Tailscale addresses when dialing out and displaying addresses (`tailscale.preferTailscale`).
     var preferTailscale = true
     /// Listen and accept inbound LAN connections only on Tailscale (`tailscale.bindOnly` / `--tailscale-only`).
@@ -37,6 +39,7 @@ struct HostSettings {
         files = HostFileConfig(c.files)
         securityKeysEnabled = c.offersSecurityKeys
         usb = c.usb
+        udpEnabled = c.offersUdpVideo(env: ProcessInfo.processInfo.environment)
     }
 
     mutating func applyTailscale(_ c: HostConfig) {

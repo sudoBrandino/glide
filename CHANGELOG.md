@@ -18,9 +18,16 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
-- The Windows viewer can receive encrypted UDP video from compatible hosts on direct connections.
-  The stats overlay shows UDP or TCP. Video falls back to TCP automatically. Use `--no-udp` or
-  set `"udp_video": false` to keep video on TCP.
+- Video over UDP, automatically: on direct connections (LAN or Tailscale), the Mac host and the
+  Windows viewer now send video over encrypted UDP instead of TCP. On a link that loses packets,
+  one lost packet no longer holds up every frame behind it: only what's missing is sent again, and
+  the host lowers the bitrate when the network congests. Nothing to set up. If UDP doesn't get
+  through (a firewall or VPN that blocks it), video stays on or goes back to TCP by itself, and the
+  host tries UDP again later. Glide Cloud relayed sessions stay on TCP. The host uses its TCP port
+  (7420) for UDP too, so a firewall between the PC and the Mac must also allow UDP 7420. The Mac's
+  status menu and the viewer's stats overlay show "UDP" or "TCP". To keep video on TCP, set
+  `"udp": {"enabled": false}` in the Mac's `host.json` (or `GLIDE_UDP=0`), or start the viewer
+  with `--no-udp` (or `"udp_video": false`).
 
 ### Fixed
 

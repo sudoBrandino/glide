@@ -1,4 +1,5 @@
 import CoreMedia
+import VideoToolbox
 import Foundation
 import GlideCore
 @preconcurrency import ScreenCaptureKit
@@ -83,6 +84,18 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
     private var encoder: VideoEncoder?
     private var sharpEncoder: VideoEncoder?
+    /// The base encoder's bitrate as this capture started it (bits/s): auto or the viewer's
+    /// SetMode rate. The UDP rate controller's ceiling (PROTOCOL.md §9.8). `optionsLock`.
+    private var ceilingBpsValue = 0
+    var ceilingBps: Int { optionsLock.withLock { ceilingBpsValue } }
+
+    /// Sets the running base encoder's target bitrate (the UDP rate controller). A new capture
+    /// starts again at `ceilingBps`.
+    func setLiveBitrate(_ bps: Int) {
+        queue.async { [weak self] in
+            self?.encoder?.setProperty(kVTCompressionPropertyKey_AverageBitRate, bps as CFNumber)
+        }
+    }
     private(set) var config: VideoConfig?
     /// Configs of the current start not yet passed to `onConfig`: announced once capture is running
     /// (or before its first frame, whichever comes first), never for a start that failed.
@@ -298,6 +311,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let fps = max(1, min(opts.fps, 240))
         let autoBps = Int(Double(pw * ph * fps) * (baseChroma == .yuv444 ? 0.25 : 0.2))
         let bps = opts.bitrateKbps > 0 ? opts.bitrateKbps * 1000 : min(autoBps, 250_000_000)
+        optionsLock.withLock { ceilingBpsValue = bps }
 
         // Latency tuning knobs (docs/LATENCY.md hypothesis a): SCK's queue depth and frame-rate cap.
         let env = ProcessInfo.processInfo.environment

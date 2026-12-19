@@ -34,6 +34,35 @@ final class Session: @unchecked Sendable {
     private var videoQueue = VideoSendQueue<VideoPipeline.Frame>()
     /// The socket's share of the backlog (`videoLock`).
     private var linkBacklog = LinkBacklog()
+    /// The UDP video path (PROTOCOL.md §9), when offered: made after ServerHello for a direct
+    /// viewer with caps bit 19. Set on the session queue, read under `videoLock` too.
+    private var udpValue: SessionUdp?
+    private var udp: SessionUdp? {
+        get { stateLock.withLock { udpValue } }
+        set { stateLock.withLock { udpValue = newValue } }
+    }
+    /// `videoLock`: the stream runs on UDP (between VideoPath(1) and VideoPath(0)), the session's
+    /// last epoch (epochs count across paths), and the current configs (sent on TCP before every
+    /// VideoPath, §9.6).
+    private var videoOnUdp = false
+    private var udpEpoch: UInt16 = 0
+    private var currentConfig: (base: VideoConfig, sharp: VideoConfig?)?
+    /// `videoLock`: frames before the next base keyframe are dropped: after a move (the viewer
+    /// starts from a clean decoder state), at a new epoch (frame 0 is a resync point) and when the
+    /// viewer asks for a resync point (§9.4, §9.6).
+    private var awaitingKeyframe = false
+    /// `videoLock`: FrameTiming of frames on UDP, sent once their last fragment left the pacer.
+    private var udpTimings: [UInt64: FrameTiming] = [:]
+    /// Session queue: when a failed or fallen-back path is offered again (§9.7).
+    private var udpRetry = UdpRetrySchedule()
+    /// Session queue: offers that timed out whose UdpAnswer may still come.
+    private var udpLateAnswers = UdpLateAnswers()
+    /// Leases the server's UDP socket on a local address (nil: none bound), and gives a lease
+    /// back. Set before `start()`.
+    var udpSocket: (_ localIP: String) -> UdpSocket? = { _ in nil }
+    var releaseUdpSocket: (UdpSocket) -> Void = { $0.close() }
+    /// How long a UdpOffer waits for its UdpAnswer before the session stays on TCP.
+    private static let udpAnswerTimeout: TimeInterval = 5
     private var authed = false
     private var displayAssertion: IOPMAssertionID?
     private var statsTimer: DispatchSourceTimer?
@@ -542,6 +571,7 @@ final class Session: @unchecked Sendable {
         cursor.stop()
         securityKeys?.stop(); securityKeys = nil  // every channel closes, the agent socket goes (§7.4)
         usb?.stop(); usb = nil  // every device detaches with the session (§8.3), the controller goes
+        udp?.stop(); udp = nil  // the path ends with the session: keys and conn_id forgotten (§9.7)
         let (p, clip, f) = stateLock.withLock { () -> (VideoPipeline?, ClipboardSync?, SessionFiles?) in
             defer { pipelineValue = nil; clipboardValue = nil; filesValue = nil }
             return (pipelineValue, clipboardValue, filesValue)
@@ -739,7 +769,7 @@ final class Session: @unchecked Sendable {
             // answers this request; the pipeline checks the ones it is encoding.
             pipeline?.requestKeyframe(alreadyCovered: { [weak self] in
                 guard let self else { return false }
-                return self.videoLock.withLock { self.videoQueue.keyframeUnsent }
+                return self.videoLock.withLock { self.videoQueue.keyframeUnsent || (self.videoOnUdp && self.udp?.keyframeUnsent == true) }
             })
         case let .viewSize(rawW, rawH):
             guard let view = ViewSizeLimits.clamp(Int(rawW), Int(rawH)) else {
@@ -783,6 +813,22 @@ final class Session: @unchecked Sendable {
         case let .file(m): files?.handle(m)  // nil unless negotiated in this authenticated session
         case let .securityKey(m): securityKeys?.receive(m)  // nil unless the viewer set caps bit 17 (§7.7)
         case let .usb(m): usb?.receive(m)  // nil unless the viewer set caps bit 18 (§8.1)
+        case let .udp(.answer(st, port)):
+            if case let .late(reply) = udpLateAnswers.answer(status: st) {
+                // The answer to an offer that timed out: an accepting viewer made path state, which
+                // VideoPath(0, 0, 0) ends (§9.7).
+                if let reply { send(.udp(reply)) }
+                log("session \(id): udp: a late UdpAnswer (\(reply != nil ? "accepted; path ended" : "declined")); video stays on TCP")
+                return
+            }
+            guard let u = udp else { peerLog("session \(id): ignoring a UdpAnswer nothing was offered for"); return }
+            let (line, probing) = u.answer(status: st, port: port)
+            log("session \(id): udp: " + line)
+            if !probing { u.stop(); udp = nil }  // declined: the viewer chose TCP, no retry
+        case let .udp(.close(epoch, reason)):
+            guard let u = udp else { peerLog("session \(id): ignoring a UdpClose with no UDP path"); return }
+            udpPathFailed(u, "the viewer closed the path (epoch \(epoch): \(UdpPathMessage.closeReasonText(reason)))", setup: false)
+        case .udp: peerLog("session \(id): ignoring a host-to-viewer UDP path message from the viewer")
         case let .latencyEnable(f):
             let enabled = f & 1 != 0
             if !enabled { updateViewerLatency(nil) }
@@ -889,6 +935,8 @@ final class Session: @unchecked Sendable {
             let unacked = self.channel.socketUnackedBytes
             let now = hostTimeMicros()
             return self.videoLock.withLock {
+                // On UDP the pacer is the link (§9.8): its backlog replaces the TCP checks.
+                if self.videoOnUdp, let u = self.udp { return self.videoQueue.isEmpty && !u.backedUp }
                 self.linkBacklog.sample(nowUs: now, processedTotal: processed, unacked: unacked)
                 return self.videoQueue.canEncode(nowUs: now, channelBytesInFlight: inFlight)
                     && !self.linkBacklog.backedUp(pending: unacked + inFlight + self.videoQueue.queuedBytes)
@@ -911,8 +959,13 @@ final class Session: @unchecked Sendable {
             guard let self, let p else { return }
             // A new capture: queued frames belong to the old one (and its config), and the new
             // one starts with a keyframe. Dropped before the new config goes out.
-            let stale = self.videoLock.withLock { self.videoQueue.dropAll() }
+            let stale = self.videoLock.withLock { () -> Int in
+                self.currentConfig = (cfg, sharpCfg)
+                return self.videoQueue.dropAll()
+            }
             if stale > 0 { log("session \(self.id): capture restarted; dropped \(stale) queued video frame(s) instead of sending them") }
+            // A new capture (or SetMode): the UDP bitrate is capped by its new ceiling (§9.8).
+            if let u = self.udp, let bps = u.newCeiling(p.ceilingBps), self.videoLock.withLock({ self.videoOnUdp }) { p.setLiveBitrate(bps) }
             if !sentHello {
                 sentHello = true
                 self.send(.serverHello(version: GlideHandshake.version, hostName: Host.current().localizedName ?? "Mac", config: cfg))
@@ -930,13 +983,23 @@ final class Session: @unchecked Sendable {
                 if caps.contains(.securityKeys) { self.channel.queue.async { [weak self] in self?.offerSecurityKeys(first: true) } }
                 // Only to viewers with caps bit 18 (PROTOCOL.md §8.1), after SkCaps; none without a controller.
                 if caps.contains(.usb) { self.channel.queue.async { [weak self] in self?.usb?.start() } }
+                // Only to viewers with caps bit 19 (PROTOCOL.md §9.1), after the other caps.
+                if caps.contains(.udpVideo) { self.channel.queue.async { [weak self] in self?.offerUdp() } }
                 if self.audioOff { self.send(.audioConfig(.off)) }
                 self.audio?.arm()
                 self.helloSent = true
                 self.sendDisplayInfo()
             } else {
-                self.send(.videoConfig(cfg))
-                if let sharpCfg { self.send(.sharpLayerConfig(sharpCfg)) }
+                // Configs always go on TCP; on UDP each one starts a new epoch (§9.6).
+                let lost = self.videoLock.withLock { () -> SessionUdp? in
+                    guard self.videoOnUdp, let u = self.udp else {
+                        self.send(.videoConfig(cfg))
+                        if let sharpCfg { self.send(.sharpLayerConfig(sharpCfg)) }
+                        return nil
+                    }
+                    return self.startUdpEpochLocked(u, newCapture: true) ? nil : u
+                }
+                if let lost { self.channel.queue.async { [weak self] in self?.udpPathFailed(lost, "the path is no longer up", setup: false) } }
             }
             // Still on the pipeline queue, so this goes out before the first frame of the capture.
             self.displayCaptured(p.options.displayID)
@@ -982,6 +1045,17 @@ final class Session: @unchecked Sendable {
     /// with `videoLock` held, when a frame is queued and when the network stack took one.
     private func drainVideo() {
         while let (f, token) = videoQueue.next(nowUs: hostTimeMicros()) {
+            if awaitingKeyframe {
+                // After a path move nothing goes out before a base keyframe (§9.6); frame ids stay
+                // contiguous because only frames actually sent take one.
+                guard f.keyframe && !f.sharp else { videoQueue.processed(token); continue }
+                awaitingKeyframe = false
+            }
+            if videoOnUdp, let u = udp {
+                sendVideoFrameUdp(f, u)
+                videoQueue.processed(token)  // the pacer took it; `canSend` watches the pacer
+                continue
+            }
             sendVideoFrame(f) { [weak self] in
                 guard let self else { return }
                 self.videoLock.withLock {
@@ -1012,6 +1086,211 @@ final class Session: @unchecked Sendable {
                                                submit: FrameTiming.delta(f.submitUs, from: c), encoded: FrameTiming.delta(f.encodedUs, from: c),
                                                enqueued: FrameTiming.delta(enqueued, from: c), sent: FrameTiming.delta(sent, from: c))))
         }
+    }
+
+    /// `sendVideoFrame` on the UDP path (§9.3), with `videoLock` held. Only frames the pacer
+    /// takes get a frame id. FrameTiming stays on TCP: `enqueued` is when the frame entered the
+    /// pacer, `sent` when its last fragment was first sent (§9.6).
+    private func sendVideoFrameUdp(_ f: VideoPipeline.Frame, _ u: SessionUdp) {
+        let baseKeyframe = f.keyframe && !f.sharp
+        if u.epochExhausted {
+            // A new epoch, same config, before msg_seq would wrap; its frame 0 is a resync point.
+            guard startUdpEpochLocked(u) else { return }
+            guard baseKeyframe else { requestUdpResyncLocked(); return }
+            awaitingKeyframe = false
+        }
+        let id = frameId &+ 1
+        let msg = HostMessage.videoFrame(frameId: id, captureTimeUs: f.captureUs, keyframe: f.keyframe, refresh: f.refresh, sharp: f.sharp, rects: f.rects, data: f.data)
+        // The timing entry goes in first: `enqueue` may send the whole frame (and report it sent)
+        // before it returns.
+        if timingEnabled {
+            let c = f.captureUs
+            let flags: UInt8 = (f.keyframe ? 1 : 0) | (f.refresh ? 2 : 0) | (f.sharp ? 4 : 0) | (f.rects != nil ? 8 : 0)
+            udpTimings[UInt64(id)] = FrameTiming(frameId: id, captureUs: c, flags: flags, callback: FrameTiming.delta(f.callbackUs, from: c),
+                                                 submit: FrameTiming.delta(f.submitUs, from: c), encoded: FrameTiming.delta(f.encodedUs, from: c),
+                                                 enqueued: FrameTiming.delta(hostTimeMicros(), from: c))
+            if udpTimings.count > 512, let oldest = udpTimings.keys.min() { udpTimings.removeValue(forKey: oldest) }
+        }
+        guard u.enqueue(msg.encoded, resync: baseKeyframe, independent: f.sharp, tag: timingEnabled ? UInt64(id) : nil) else {
+            udpTimings.removeValue(forKey: UInt64(id))
+            return
+        }
+        frameId = id
+    }
+
+    // MARK: UDP video path (PROTOCOL.md §9)
+
+    /// After ServerHello and the other caps, and for each retry (session queue): UdpOffer if the
+    /// viewer set bit 19, the host's switch is on, the session is direct and a socket is bound on
+    /// the TCP connection's local address (§9.1 step 2, §9.2).
+    private func offerUdp() {
+        guard !ended, udp == nil, !testMode else { return }
+        // Answers are matched to offers by order, which holds only while no offer follows one that
+        // timed out (a timeout schedules no retry). Any change that retries after a timeout must
+        // first give UdpAnswer a per-offer match (§9.1).
+        assert(udpLateAnswers.mayOffer, "a UDP offer after a timed-out one: its answers can't be told apart")
+        guard udpLateAnswers.mayOffer else {
+            log("session \(id): udp: not offered: an answer to a timed-out offer may still come")
+            return
+        }
+        let why: String?
+        let peerIP = Self.hostString(channel.connection.endpoint)
+        let localIP = channel.connection.currentPath?.localEndpoint.flatMap(Self.hostString)
+        var socket: UdpSocket?
+        if !settings.udpEnabled { why = "off on this host (host.json udp.enabled or GLIDE_UDP=0)" }
+        else if videoLock.withLock({ udpEpochsUsedUp }) { why = "the session used up its 65535 epochs" }
+        else if relaySessionId != nil { why = "the session is relayed by Glide Cloud" }
+        else if UdpPeer.isLoopback(address) { why = "the viewer is on a loopback address" }
+        else if peerIP == nil { why = "the viewer's address is unknown" }
+        else if localIP == nil { why = "the session's local address is unknown" }
+        else if let s = udpSocket(localIP!) { socket = s; why = UdpPeer.make(ip: peerIP!, port: 1, family: s.family) == nil ? "the UDP socket on \(localIP!) can't reach \(peerIP!)" : nil }
+        else { why = "no UDP socket could be bound on \(localIP!)" }
+        guard let socket, let peerIP, why == nil else {
+            if let socket { releaseUdpSocket(socket) }  // leased, then found unusable
+            log("session \(id): udp: the viewer can take video over UDP; not offered: \(why ?? "?")")
+            return
+        }
+        let u = SessionUdp(sessionId: id, socket: socket, peerIP: peerIP)
+        u.ceilingBps = { [weak self] in self?.pipeline?.ceilingBps ?? 20_000_000 }
+        u.onPathUp = { [weak self, weak u] in self?.channel.queue.async { if let u { self?.moveVideoToUdp(u) } } }
+        u.onFailed = { [weak self, weak u] why, setup in self?.channel.queue.async { if let u { self?.udpPathFailed(u, why, setup: setup) } } }
+        u.onBitrate = { [weak self] bps in
+            guard let self, self.videoLock.withLock({ self.videoOnUdp }) else { return }
+            self.pipeline?.setLiveBitrate(bps)
+        }
+        u.onResyncNeeded = { [weak self] in
+            guard let self else { return }
+            self.videoLock.withLock { if self.videoOnUdp { self.requestUdpResyncLocked() } }
+        }
+        u.onSent = { [weak self] sent in self?.udpFramesSent(sent) }
+        u.releaseSocket = { [weak self] s in if let self { self.releaseUdpSocket(s) } else { s.close() } }
+        udp = u
+        send(.udp(u.offer))
+        // A viewer answers every offer (§9.1); one that doesn't stays on TCP.
+        channel.queue.asyncAfter(deadline: .now() + Self.udpAnswerTimeout) { [weak self, weak u] in
+            guard let self, let u, !self.ended, self.udp === u, !u.wasAnswered else { return }
+            u.stop()
+            self.udp = nil
+            self.udpLateAnswers.timedOut()
+            log("session \(self.id): udp: no UdpAnswer in \(Int(Self.udpAnswerTimeout)) s; video stays on TCP")
+        }
+        log("session \(id): udp: offered UDP video from \(socket.address) port \(socket.port) (conn \(String(format: "%08x", u.connId)))")
+    }
+
+    /// An endpoint's host as a numeric address with its zone ("fe80::1%en0"), nil for a name. An
+    /// IPv4-mapped IPv6 address comes back as IPv4.
+    private static func hostString(_ e: NWEndpoint) -> String? {
+        guard case let .hostPort(host, _) = e else { return nil }
+        switch host {
+        case let .ipv4(a): return "\(a)"
+        case let .ipv6(a):
+            let s = "\(a)"
+            if s.lowercased().hasPrefix("::ffff:"), s.contains(".") { return String(s.dropFirst(7)) }
+            return s
+        default: return nil
+        }
+    }
+
+    /// `videoLock`: epochs count up across paths and never wrap (§9.6); after 65535 the session
+    /// stays on TCP.
+    private var udpEpochsUsedUp: Bool { udpEpoch == UInt16.max }
+
+    /// `videoLock` held, on UDP or moving to it: the current configs on TCP, then VideoPath(1)
+    /// for a new epoch whose frame 0 is a resync point (§9.6). False if the path isn't up or the
+    /// epochs are used up. `newCapture`: the configs are a new capture's, whose first frame is a
+    /// keyframe anyway (no extra request).
+    private func startUdpEpochLocked(_ u: SessionUdp, newCapture: Bool = false) -> Bool {
+        guard let cfg = currentConfig, !udpEpochsUsedUp else { return false }
+        let epoch = udpEpoch + 1
+        guard u.beginEpoch(epoch) else { return false }
+        udpEpoch = epoch
+        channel.send(HostMessage.videoConfig(cfg.base).encoded)
+        if let sharp = cfg.sharp { channel.send(HostMessage.sharpLayerConfig(sharp).encoded) }
+        channel.send(HostMessage.udp(.videoPath(path: UdpPathMessage.pathUDP, epoch: epoch, firstSeq: 0)).encoded)
+        if newCapture { awaitingKeyframe = true } else { requestUdpResyncLocked() }
+        return true
+    }
+
+    /// `videoLock` held: drop frames until a base keyframe and ask the encoder for one, once:
+    /// while one is awaited, further requests are covered by it.
+    private func requestUdpResyncLocked() {
+        guard !awaitingKeyframe else { return }
+        awaitingKeyframe = true
+        pipeline?.requestKeyframe()
+    }
+
+    /// The path is up (session queue): configs and VideoPath(1) on TCP, then the epoch's frames
+    /// on UDP from a fresh base keyframe (§9.6).
+    private func moveVideoToUdp(_ u: SessionUdp) {
+        guard !ended, udp === u else { return }
+        enum Move { case moved, already, failed }
+        let move = videoLock.withLock { () -> Move in
+            guard !videoOnUdp else { return .already }
+            guard currentConfig != nil, !udpEpochsUsedUp else { return .failed }
+            // The epoch begins first, so a failure leaves the TCP stream as it was. A keyframe
+            // awaited so far may be among the dropped frames: request a fresh one.
+            let awaiting = awaitingKeyframe
+            awaitingKeyframe = false
+            guard startUdpEpochLocked(u) else { awaitingKeyframe = awaiting; return .failed }
+            videoQueue.dropAll()
+            videoOnUdp = true
+            return .moved
+        }
+        if move == .failed { udpPathFailed(u, "couldn't start an epoch on the path", setup: false) }
+        guard move == .moved else { return }
+        log("session \(id): udp: video moved to UDP (epoch \(videoLock.withLock { udpEpoch }))")
+        HostStatus.shared.videoPath(id: id, udp: true)
+    }
+
+    /// The path failed, never came up, or the viewer closed it (session queue): video back on TCP
+    /// if it was on UDP, the path dropped, and a new offer later (§9.7).
+    private func udpPathFailed(_ u: SessionUdp, _ why: String, setup: Bool) {
+        guard !ended, udp === u else { return }
+        let wasOnUdp = videoLock.withLock { () -> Bool in
+            guard videoOnUdp else { return false }
+            videoOnUdp = false
+            udpTimings.removeAll()
+            channel.send(HostMessage.udp(.videoPath(path: UdpPathMessage.pathTCP, epoch: udpEpoch, firstSeq: 0)).encoded)
+            if let cfg = currentConfig {
+                send(.videoConfig(cfg.base))
+                if let sharp = cfg.sharp { send(.sharpLayerConfig(sharp)) }
+            }
+            videoQueue.dropAll()
+            awaitingKeyframe = false  // an awaited keyframe may have been dropped: ask again
+            requestUdpResyncLocked()
+            return true
+        }
+        // A path that never carried an epoch ends with VideoPath(0, 0, 0), so a viewer that
+        // accepted it forgets it too (§9.7).
+        if !wasOnUdp, u.accepted { channel.send(HostMessage.udp(.videoPath(path: UdpPathMessage.pathTCP, epoch: 0, firstSeq: 0)).encoded) }
+        if let line = u.summary { log("session \(id): last of the path: " + line) }
+        u.stop()
+        udp = nil
+        if wasOnUdp {
+            if let p = pipeline { p.setLiveBitrate(p.ceilingBps) }
+            log("session \(id): udp: video moved back to TCP (\(why))")
+            HostStatus.shared.videoPath(id: id, udp: false)
+        } else {
+            log("session \(id): udp: \(setup ? "the path never came up" : "path dropped") (\(why))")
+        }
+        guard !videoLock.withLock({ udpEpochsUsedUp }), let delay = udpRetry.next() else {
+            log("session \(id): udp: no more retries; video stays on TCP")
+            return
+        }
+        log("session \(id): udp: offering a new path in \(Int(delay)) s")
+        channel.queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.offerUdp() }
+    }
+
+    /// FrameTiming for UDP frames whose last fragment was first sent (any thread).
+    private func udpFramesSent(_ sent: [(tag: UInt64, atUs: UInt64)]) {
+        let timings = videoLock.withLock { () -> [FrameTiming] in
+            sent.compactMap { s -> FrameTiming? in
+                guard var t = udpTimings.removeValue(forKey: s.tag) else { return nil }
+                t.sent = FrameTiming.delta(s.atUs, from: t.captureUs)
+                return t
+            }
+        }
+        for t in timings { send(.frameTiming(t)) }
     }
 
     /// System audio for viewers that advertise it (§3.2). host.json `audio.enabled: false` or
@@ -1279,6 +1558,7 @@ final class Session: @unchecked Sendable {
                     log(String(format: "latency: capture->callback p50 %.1fms p95 %.1fms, callback->encode p50 %.1fms, encode p50 %.1fms p95 %.1fms", capMed, capP95, waitMed ?? 0, med, p95)
                         + (self.viewerLatency.map { "; viewer " + $0.summary } ?? ""))
                 }
+                if let line = self.udp?.summary { log("session \(self.id): " + line) }
                 log(String(format: "stats: sent %.1f fps, %.1f Mbps, encode p50 %.1fms p95 %.1fms, captured %d, keyframes %d, rect frames %d (avg %.1f rects), sharp %d sent/%d dropped (p50 %.1fms), diff p50 %.2fms, identical %d, skipped busy %d / net %d, in-flight %d KB, queued %d KB, stale dropped %d, keyframe requests coalesced %d",
                            Double(s.encoded) / 5, Double(s.bytes) * 8 / 5 / 1e6, med, p95, s.captured, s.keyframes, s.rectFrames, s.rectFrames > 0 ? Double(s.rectCount) / Double(s.rectFrames) : 0, s.sharpSent, s.sharpDropped, sharpMed, diffMed, s.identical, s.skippedBusy, s.skippedNet, self.channel.bytesInFlight / 1024,
                            queuedKB, stale + s.discarded, s.keyframeRequestsCoalesced))
