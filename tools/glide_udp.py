@@ -162,8 +162,10 @@ class ReplayWindow:
         if self.highest is None or seq > self.highest:
             self.highest = seq
         self.seen.add(seq)
-        lo = self.highest - REPLAY_WINDOW + 1
-        self.seen = {s for s in self.seen if s >= lo}
+        # Prune only once the set has doubled, so an update costs O(1) amortised.
+        if len(self.seen) > 2 * REPLAY_WINDOW:
+            lo = self.highest - REPLAY_WINDOW + 1
+            self.seen = {s for s in self.seen if s >= lo}
 
 
 # ------------------------------------------------------------------ payloads
@@ -261,35 +263,62 @@ def srtt_or_default(srtt_ms):
 def abandoned(arrivals, now_ms, srtt_ms, next_seq=0):
     """The msg_seqs abandoned by `now_ms` (§9.3), for a viewer that delivered nothing yet.
 
-    `arrivals`: (t_ms, msg_seq, frag_index, frag_count) in arrival order, one epoch. A message's
-    deadline clock starts at the earliest of: its last fragment (index count-1) arriving; any
-    fragment of a later message arriving; or, once it has a fragment, the moment no fragment of any
-    message has arrived for max(srtt, TAIL_MIN_MS). It is abandoned if still incomplete
-    deadline_ms(srtt) after that. Messages from `next_seq` up to the newest seen are considered,
-    including ones the viewer saw nothing of.
+    `arrivals`: (t_ms, msg_seq, frag_index, frag_count[, retransmit]) in arrival order, one epoch;
+    `retransmit` (bit2) defaults to 0. A message's deadline clock starts at the earliest of: its
+    last fragment (index count-1) arriving; any fragment of a later message arriving; or, once it
+    has a fragment, the moment no fragment of any message has arrived for max(srtt, TAIL_MIN_MS).
+    A clock started only by silence is withdrawn when a first-pass fragment (bit2 clear) of the
+    message arrives above every index received for it before (its first pass is still under way);
+    a later silence starts it again. A message is abandoned once it is still incomplete
+    deadline_ms(srtt) after its clock started; that is final. Messages from `next_seq` up to the
+    newest seen are considered, including ones the viewer saw nothing of.
     """
     srtt = srtt_or_default(srtt_ms)
     tail = max(srtt, TAIL_MIN_MS)
-    got, counts, start = {}, {}, {}
-    times = [a[0] for a in arrivals]
-    for k, (t, seq, idx, count) in enumerate(arrivals):
+    dl = deadline_ms(srtt_ms)
+    got, counts, hard, quiet, dead = {}, {}, {}, {}, set()
+
+    def due(s):
+        starts = [x for x in (hard.get(s), quiet.get(s)) if x is not None]
+        return min(starts) + dl if starts else None
+
+    def complete(s):
+        return s in got and len(got[s]) == counts[s]
+
+    def expire(t):
+        for s in set(hard) | set(quiet):
+            d = due(s)
+            if s not in dead and not complete(s) and d is not None and d <= t:
+                dead.add(s)
+
+    last = None
+    for a in arrivals:
+        t, seq, idx, count = a[:4]
+        retransmit = a[4] if len(a) > 4 else 0
+        if last is not None and t - last > tail:        # silence after the previous arrival
+            for s in got:
+                if s not in quiet:
+                    quiet[s] = last + tail
+        expire(t)
+        if seq in dead:
+            last = t
+            continue
+        if not retransmit and seq in got and idx > max(got[seq]):
+            quiet.pop(seq, None)                        # its first pass is still arriving
         counts[seq] = count
         got.setdefault(seq, set()).add(idx)
         if idx == count - 1:
-            start[seq] = min(start.get(seq, t), t)
+            hard[seq] = min(hard.get(seq, t), t)
         for s in range(next_seq, seq):
-            start[s] = min(start.get(s, t), t)
-        nxt = times[k + 1] if k + 1 < len(times) else None
-        if nxt is None or nxt - t > tail:
-            for s in got:
-                start[s] = min(start.get(s, t + tail), t + tail)
-    out = []
+            hard[s] = min(hard.get(s, t), t)
+        last = t
+    if last is not None and now_ms - last >= tail:
+        for s in got:
+            if s not in quiet:
+                quiet[s] = last + tail
+    expire(now_ms)
     newest = max((a[1] for a in arrivals), default=next_seq - 1)
-    for s in range(next_seq, newest + 1):
-        complete = s in got and len(got[s]) == counts[s]
-        if not complete and s in start and now_ms - start[s] >= deadline_ms(srtt_ms):
-            out.append(s)
-    return out
+    return [s for s in range(next_seq, newest + 1) if s in dead]
 
 
 def missing_ranges(arrivals, now_ms, srtt_ms, next_seq=0):
@@ -483,9 +512,12 @@ def vectors():
     ]
     out["nack"] = [{"name": n, "arrivals": [list(a) for a in arr], "now_ms": now, "srtt_ms": srtt,
                     "ranges": [list(r) for r in missing_ranges(arr, now, srtt)]} for n, arr, now, srtt in cases]
-    # Abandon rule cases (§9.3): arrivals -> msg_seqs abandoned at now (deadline 40 ms at srtt 4).
+    # Abandon rule cases (§9.3): arrivals (t_ms, msg_seq, frag_index, frag_count[, retransmit]) -> msg_seqs
+    # abandoned at now (deadline 40 ms at srtt 4 and at srtt 1).
     paced = [(i, 0, i, 300) for i in range(300)]                # a 300-fragment keyframe over 300 ms
     holed = [(i, 0, i, 300) for i in range(300) if i != 150]    # the same, fragment 150 lost
+    # srtt 1 ms: silence after 5 ms, deadline 40 ms. A 6 ms gap after fragment 39, then the rest.
+    gapped = [(i if i < 40 else i + 6, 0, i, 120) for i in range(120)]
     ab = [
         ("a large paced message is never abandoned while it arrives", paced[:250], 249, 4),
         ("complete messages are never abandoned", paced, 1000, 4),
@@ -498,6 +530,11 @@ def vectors():
         ("an unseen message is abandoned too", [(0, 0, 0, 1), (5, 2, 0, 1)], 45, 4),
         ("no rtt sample: srtt 40 ms", [(0, 0, 0, 3)], 219, None),
         ("no rtt sample: srtt 40 ms (due)", [(0, 0, 0, 3)], 220, None),
+        ("a gap while a keyframe arrives doesn't abandon it", gapped, 126, 1),
+        ("a gap, then the tail is really lost", gapped[:40], 83, 1),
+        ("a gap, then the tail is really lost (due)", gapped[:40], 84, 1),
+        ("a retransmit doesn't withdraw the silence clock", gapped[:40] + [(60, 0, 119, 120, 1)], 84, 1),
+        ("a first-pass fragment withdraws it", gapped[:40] + [(60, 0, 119, 120)], 84, 1),
     ]
     out["abandon"] = [{"name": n, "arrivals": [list(a) for a in arr], "now_ms": now, "srtt_ms": srtt,
                        "abandoned": abandoned(arr, now, srtt)} for n, arr, now, srtt in ab]
@@ -569,7 +606,10 @@ def selftest():
               "the clock starts at the last fragment, not the first": [], "abandoned deadline_ms after the last fragment": [0],
               "a later message starts the clock": [], "a later message starts the clock (due)": [0],
               "silence starts the clock (tail)": [], "silence starts the clock (tail, due)": [0],
-              "an unseen message is abandoned too": [1], "no rtt sample: srtt 40 ms": [], "no rtt sample: srtt 40 ms (due)": [0]}
+              "an unseen message is abandoned too": [1], "no rtt sample: srtt 40 ms": [], "no rtt sample: srtt 40 ms (due)": [0],
+              "a gap while a keyframe arrives doesn't abandon it": [], "a gap, then the tail is really lost": [],
+              "a gap, then the tail is really lost (due)": [0], "a retransmit doesn't withdraw the silence clock": [0],
+              "a first-pass fragment withdraws it": []}
     for c in v["abandon"]:
         check(c["abandoned"] == expect[c["name"]], f"abandon: {c['name']}")
     try:
