@@ -2557,6 +2557,7 @@ class UdpFrame:
         self.created = time.monotonic()
         self.count = (len(msg) + UDP_CHUNK - 1) // UDP_CHUNK
         self.sent = 0
+        self.done = None  # when the last fragment was first sent; retention counts from here
         self.last_repair = {}
 
 
@@ -2600,7 +2601,7 @@ class UdpVideo:
         self.enqueued = collections.deque()  # (time, bytes) of the last second's frames
         self.enqueued_bytes = 0
         self.set_rate(0)
-        self.sent = collections.deque(maxlen=50)
+        self.sent = collections.deque(maxlen=512)  # (time, packet number) of recent datagrams
         self.highest = -1
         self.samples = collections.deque()
         self.last_log = 0
@@ -2680,7 +2681,7 @@ class UdpVideo:
             return
         dg = gu.seal(self.tx, self.cid, self.packet, payload)
         self.packet += 1
-        self.sent.append(now)
+        self.sent.append((now, self.packet - 1))
         if drop or self.args.udp_block or (self.up and now >= self.die_at):
             return
         if self.rng.random() * 100 < self.args.udp_loss:
@@ -2811,7 +2812,8 @@ class UdpVideo:
             seq = next(iter(self.buffer))
             frame = self.buffer[seq]
             if seq >= ack:
-                age = now - frame.created
+                # §9.3: 1 s from the last fragment's first send; a message still being paced is young.
+                age = 0 if frame.done is None else now - frame.done
                 if age < 1 and self.frame_bytes <= 32 << 20:
                     break
                 self.counts["expired"] += 1
@@ -2916,13 +2918,17 @@ class UdpVideo:
             return
         if high > self.highest:
             self.progress, self.highest = now, high
-        elif detect and len(self.sent) == 50 and self.sent[0] >= now - 1 and now - self.progress >= 1:
-            self.failure = "no delivery progress for 1 s"
+        # §9.7: 50 datagrams sent long enough ago for Feedback to report them, none of them seen.
+        settled = [n for t, n in self.sent if t <= now - max(2 * self.srtt, .3)]
+        if detect and len(settled) >= 50 and settled[-50] > high:
+            self.failure = "50 datagrams sent and the viewer's Feedback shows none arrived"
+        # §9.8: judge loss over at least 200 ms and 100 datagrams, widening up to 2 s for low rates.
         self.samples.append((now, high, f["rx_packets"]))
-        while len(self.samples) > 1 and self.samples[1][0] <= now - .2:
+        while len(self.samples) > 1 and (self.samples[1][0] <= now - 2
+                                         or (self.samples[1][0] <= now - .2 and high - self.samples[1][1] >= 100)):
             self.samples.popleft()
         start, prev, packets = self.samples[0]
-        if high - prev >= 100 and now - start >= .2:
+        if high > prev and now - start >= .2 and (high - prev >= 100 or now - start >= 2):
             loss = max(0, 1 - ((f["rx_packets"] - packets) & 0xffffffff) / (high - prev))
             delay = f["queue_delay_us"]
             if (loss > .05 or delay > 25000) and now - self.decreased >= max(2 * self.srtt, .1):
@@ -2975,6 +2981,8 @@ class UdpVideo:
                     self.tail = (now + interval, seq, i, interval)
                 if seq == self.abandon and i == count - 1:
                     self.abandon_done = now
+                if i == count - 1:
+                    frame.done = now
             pt = gu.enc_fragment(flags, self.epoch, seq, len(msg), i, count, mono_us(), data)
             self.emit(pt, now, drop=withheld)
             if not retry and i == count - 1 and frame.on_sent:
@@ -3182,6 +3190,8 @@ def udp_selftest(check):
         session.send_frame(15, 15, 1, b"idr", 15, 15, 15)
         feedback(tx + 5, 2, 2, after=1)
         check(not session.video_path(base), "coalesce resync requests")
+        udp.poll()  # send it: retention counts from the last fragment's first send
+        viewer.recv(UDP_MTU)
         udp.expire(time.monotonic() + 2)
         check(udp.need_resync, "evicting an unacknowledged base frame requests resync")
         udp.need_resync = False
@@ -3260,7 +3270,7 @@ def udp_selftest(check):
             now = start + k / 60
             resyncs += v.need_resync
             v.enqueue(*(key if v.need_resync else delta))
-            v.buffer[v.msg_seq - 1].created = now
+            v.buffer[v.msg_seq - 1].done = now
             v.expire(now)
         check(resyncs == 3, "expiring unacknowledged messages requests one resync point a second, not a storm")
         v.close()
