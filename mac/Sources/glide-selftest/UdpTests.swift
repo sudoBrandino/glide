@@ -435,6 +435,19 @@ private func udpSenderTests() {
             t += 1000
         }
         check(toB >= 52 && toB <= 54 && s.candidate == b, "udp roaming: 50 fast probes to a candidate, then one a second (\(toB) datagrams to it)")
+        // It keeps being probed only while it keeps sending: renewed by a datagram, then forgotten.
+        s.receive(v.seal(.probe(id: 81, sentUs: 0)), from: b, nowUs: t)
+        let renewed = t
+        var late = 0
+        while t < renewed + 6_000_000 {
+            for d in s.poll(nowUs: t).datagrams {
+                if d.to == b { if t > renewed + 3_000_000 { late += 1 } }
+                else { for r in v.receive(d.data, nowMs: Int(t / 1000)) { s.receive(r, from: v.peer, nowUs: t) } }
+            }
+            t += 1000
+        }
+        check(s.candidate == nil && late == 0 && s.destination == v.peer,
+              "udp roaming: a candidate silent for 3 s is forgotten, no more probes to it (\(late) late)")
     }
 
     // Loss -> NACK -> retransmission.

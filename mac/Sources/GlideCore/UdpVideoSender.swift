@@ -220,6 +220,10 @@ public final class UdpVideoSender {
     private var candidateProbes = Set<UInt64>()
     private var candidateProbesSent = 0
     private var lastCandidateProbeUs: UInt64?
+    /// When the candidate last sent an authenticated datagram: it is probed only while it keeps
+    /// sending, and forgotten after `deadPathUs` of silence (no endless probes to an address that
+    /// a replayed datagram named once).
+    private var candidateLastRxUs: UInt64 = 0
     public private(set) var srttUs: Double?
     public private(set) var rate: UdpRateController
     public private(set) var pacer: UdpPacer
@@ -396,8 +400,11 @@ public final class UdpVideoSender {
         lastRxUs = nowUs
         // A new source (NAT rebinding, roaming, or a replay from elsewhere) is only a candidate
         // until it answers a probe sent to it (§9.2).
-        if from != destination, from != candidate {
+        if from == candidate {
+            candidateLastRxUs = nowUs
+        } else if from != destination {
             candidate = from
+            candidateLastRxUs = nowUs
             candidateProbes.removeAll()
             candidateProbesSent = 0
             lastCandidateProbeUs = nil
@@ -583,6 +590,10 @@ public final class UdpVideoSender {
                 _ = sendProbe(to: destination, nowUs: nowUs)
             }
         }
+        if candidate != nil, nowUs >= candidateLastRxUs + limits.deadPathUs {
+            candidate = nil
+            candidateProbes.removeAll()
+        }
         if let c = candidate, phase != .dead, lastCandidateProbeUs.map({ nowUs >= $0 + candidateProbeGapUs }) ?? true {
             candidateProbesSent += 1
             lastCandidateProbeUs = nowUs
@@ -597,8 +608,8 @@ public final class UdpVideoSender {
         return out
     }
 
-    /// A candidate is probed every 20 ms for its first 50 probes, then once a second for as long as
-    /// it keeps being one (it may answer late).
+    /// A candidate is probed every 20 ms for its first 50 probes, then once a second while it keeps
+    /// sending (it may answer late).
     private var candidateProbeGapUs: UInt64 { candidateProbesSent < limits.candidateProbeMax ? limits.probeSetupUs : limits.probeKeepaliveUs }
 
     private func streamChecks(nowUs: UInt64) {
@@ -697,7 +708,7 @@ public final class UdpVideoSender {
             t = min(t, (lastProbeUs ?? nowUs) + limits.probeKeepaliveUs, nowUs + 50_000)
             if let r = lastRxUs { t = min(t, r + limits.deadPathUs) }
         }
-        if candidate != nil { t = min(t, (lastCandidateProbeUs ?? nowUs) + candidateProbeGapUs) }
+        if candidate != nil { t = min(t, (lastCandidateProbeUs ?? nowUs) + candidateProbeGapUs, candidateLastRxUs + limits.deadPathUs) }
         if isStreaming {
             if pendingBytes > 0 { t = min(t, nowUs + max(pacer.waitUs, 500)) }
             if let m = messages.last, m.fullySent {
