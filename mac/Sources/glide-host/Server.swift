@@ -103,12 +103,16 @@ final class Server: @unchecked Sendable {
         lock.lock()
         guard let (ip, e) = udpSockets.first(where: { $0.value.socket === socket }) else { lock.unlock(); socket.close(); return }
         let last = e.leases <= 1
-        if last { udpSockets.removeValue(forKey: ip) } else { udpSockets[ip] = (socket, e.leases - 1) }
-        lock.unlock()
         if last {
+            // Closed (fd included) before the entry goes, under the lock: a lease that follows
+            // binds the same address and port again instead of racing the old fd.
             socket.close()
-            log("server: UDP video socket on \(ip) closed (no path uses it)")
+            udpSockets.removeValue(forKey: ip)
+        } else {
+            udpSockets[ip] = (socket, e.leases - 1)
         }
+        lock.unlock()
+        if last { log("server: UDP video socket on \(ip) closed (no path uses it)") }
     }
 
     /// LAN mode off: every socket closes now (their paths fail and the video stays on TCP).

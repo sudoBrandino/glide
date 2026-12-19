@@ -106,6 +106,9 @@ public final class UdpSocket: @unchecked Sendable {
     private let fd: Int32
     private let source: DispatchSourceRead
     private let lock = NSLock()
+    /// Signalled once the cancel handler closed the fd; marks `queue` to spot calls made on it.
+    private let fdClosed = DispatchSemaphore(value: 0)
+    private let onQueueKey = DispatchSpecificKey<Bool>()
     private var handlers: [UInt32: Handler] = [:]
     private var closed = false
     /// Datagrams dropped before any crypto (malformed header, unknown conn_id), and failed sends.
@@ -182,15 +185,21 @@ public final class UdpSocket: @unchecked Sendable {
         self.source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         ok = true
         source.setEventHandler { [weak self] in self?.readAll() }
-        source.setCancelHandler { Darwin.close(fd) }
+        let fdClosed = fdClosed
+        source.setCancelHandler { Darwin.close(fd); fdClosed.signal() }
+        queue.setSpecific(key: onQueueKey, value: true)
         source.resume()
     }
 
     deinit { close() }
 
+    /// Closes the socket. Off `queue`, it returns once the fd is closed, so the address can be
+    /// bound again at once (on `queue` the fd closes right after the current handler returns).
     public func close() {
         let first = lock.withLock { () -> Bool in defer { closed = true; handlers = [:] }; return !closed }
-        if first { source.cancel() }
+        guard first else { return }
+        source.cancel()
+        if DispatchQueue.getSpecific(key: onQueueKey) != true { _ = fdClosed.wait(timeout: .now() + 1) }
     }
 
     public var isClosed: Bool { lock.withLock { closed } }

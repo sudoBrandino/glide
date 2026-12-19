@@ -700,6 +700,29 @@ private func udpSenderTests() {
         }
         check(low <= 2_000_000 && r.bitrate >= min(ceiling, 10_000_000), "udp rate: recovers from \(low / 1000) kbps at a clean low rate (ceiling \(ceiling / 1_000_000) Mbps -> \(r.bitrate / 1000) kbps)")
     }
+    // An idle path (2 datagrams a second) losing one keepalive keeps its bitrate: a window of
+    // fewer than 20 datagrams never lowers the rate.
+    do {
+        var r = UdpRateController(ceiling: 20_000_000)
+        var hi: UInt64 = 0, rx: UInt32 = 0, t: UInt64 = 0
+        while t <= 20_000_000 {
+            if t % 500_000 == 0 { hi += 1; if t != 5_000_000 { rx &+= 1 } }  // one lost at 5 s
+            r.feedback(nowUs: t, highestRx: hi, rxPackets: rx, queueDelayUs: 0, srttUs: 2_000)
+            t += 100_000
+        }
+        check(r.bitrate == 20_000_000 && !r.lossyAtFloor(nowUs: t), "udp rate: one lost keepalive on an idle path keeps the bitrate (\(r.bitrate / 1000) kbps)")
+        var low = UdpRateController(ceiling: 20_000_000)
+        hi = 0; rx = 0; t = 0
+        while low.bitrate > 2_000_000 { hi += 200; rx &+= 20; low.feedback(nowUs: t, highestRx: hi, rxPackets: rx, queueDelayUs: 0, srttUs: 2_000); t += 50_000 }
+        let start = t
+        var tick = 0
+        while t <= start + 6_000_000 {
+            if tick % 5 == 0 { hi += 1; rx &+= 1 }  // 2 datagrams a second, none lost
+            low.feedback(nowUs: t, highestRx: hi, rxPackets: rx, queueDelayUs: 0, srttUs: 2_000)
+            t += 100_000; tick += 1
+        }
+        check(low.bitrate > 2_000_000, "udp rate: a clean sparse window still counts toward an increase (\(low.bitrate / 1000) kbps)")
+    }
     // At the floor with very few datagrams, loss is still measured (2 s windows).
     do {
         var r = UdpRateController(ceiling: 2_000_000)
@@ -751,7 +774,26 @@ private func udpSenderTests() {
         check(failed?.contains("none of the last 50") == true && step >= 60 && step <= 100,
               "udp sender: none of the last 50 settled datagrams arrived -> fall back at +\(step * 10) ms (\(failed ?? "none"))")
     }
-    // A lossless path whose Feedback runs 250 ms behind never falls back.
+    // At about 29 Mbps (3 datagrams a ms), a blackhole with Feedback still arriving falls back
+    // within about a second...
+    do {
+        var t: UInt64 = 82_000_000
+        let (s, v) = streamingPair(ceiling: 50_000_000, at: &t)
+        var failed: String?
+        let start = t
+        while failed == nil && t < start + 3_000_000 {
+            t += 1000
+            for _ in 0..<3 { _ = s.enqueue(Data(repeating: 5, count: 1151), resync: false, independent: false, nowUs: t) }
+            _ = s.poll(nowUs: t)  // nothing arrives
+            if (t - start) % 10_000 == 0 {
+                s.receive(v.feedback(nowMs: Int(t / 1000), srttMs: 1, nacks: []), from: v.peer, nowUs: t)
+                failed = failure(s.poll(nowUs: t).events)
+            }
+        }
+        check(failed?.contains("none of the last 50") == true && t - start >= 300_000 && t - start <= 1_000_000,
+              "udp sender: 29 Mbps into a blackhole -> fall back at +\((t - start) / 1000) ms (\(failed ?? "none"))")
+    }
+    // ...and a lossless path at that rate whose Feedback runs 250 ms behind never does.
     do {
         var t: UInt64 = 85_000_000
         let (s, v) = streamingPair(ceiling: 50_000_000, at: &t)
@@ -760,7 +802,7 @@ private func udpSenderTests() {
         let start = t
         while failed == nil && t < start + 3_000_000 {
             t += 1000
-            _ = s.enqueue(Data(repeating: 5, count: 1151), resync: false, independent: false, nowUs: t)
+            for _ in 0..<3 { _ = s.enqueue(Data(repeating: 5, count: 1151), resync: false, independent: false, nowUs: t) }
             for d in s.poll(nowUs: t).datagrams { for r in v.receive(d.data, nowMs: Int(t / 1000)) { s.receive(r, from: v.peer, nowUs: t) } }
             history.append((t, v.highestRx, v.rxPackets))
             if (t - start) % 10_000 == 0, let old = history.last(where: { $0.t + 250_000 <= t }) {
@@ -768,7 +810,7 @@ private func udpSenderTests() {
                 failed = failure(s.poll(nowUs: t).events)
             }
         }
-        check(failed == nil && s.phase != .dead && s.stats.datagrams > 2500, "udp sender: a lossless path with Feedback 250 ms late keeps going (\(failed ?? "no fallback"), \(s.stats.datagrams) sent)")
+        check(failed == nil && s.phase != .dead && s.stats.datagrams > 8500, "udp sender: a lossless 29 Mbps path with Feedback 250 ms late keeps going (\(failed ?? "no fallback"), \(s.stats.datagrams) sent)")
     }
     do {
         var t: UInt64 = 90_000_000

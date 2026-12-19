@@ -55,6 +55,8 @@ final class Session: @unchecked Sendable {
     private var udpTimings: [UInt64: FrameTiming] = [:]
     /// Session queue: when a failed or fallen-back path is offered again (§9.7).
     private var udpRetry = UdpRetrySchedule()
+    /// Session queue: offers that timed out whose UdpAnswer may still come.
+    private var udpLateAnswers = 0
     /// Leases the server's UDP socket on a local address (nil: none bound), and gives a lease
     /// back. Set before `start()`.
     var udpSocket: (_ localIP: String) -> UdpSocket? = { _ in nil }
@@ -812,6 +814,14 @@ final class Session: @unchecked Sendable {
         case let .securityKey(m): securityKeys?.receive(m)  // nil unless the viewer set caps bit 17 (§7.7)
         case let .usb(m): usb?.receive(m)  // nil unless the viewer set caps bit 18 (§8.1)
         case let .udp(.answer(st, port)):
+            if udpLateAnswers > 0 {
+                // The answer to an offer that timed out (answers come in offer order): an accepting
+                // viewer made path state, which VideoPath(0, 0, 0) ends (§9.7).
+                udpLateAnswers -= 1
+                if st == UdpPathMessage.accept { send(.udp(.videoPath(path: UdpPathMessage.pathTCP, epoch: 0, firstSeq: 0))) }
+                log("session \(id): udp: a late UdpAnswer (\(st == UdpPathMessage.accept ? "accepted; path ended" : "declined")); video stays on TCP")
+                return
+            }
             guard let u = udp else { peerLog("session \(id): ignoring a UdpAnswer nothing was offered for"); return }
             let (line, probing) = u.answer(status: st, port: port)
             log("session \(id): udp: " + line)
@@ -1129,6 +1139,7 @@ final class Session: @unchecked Sendable {
         else if let s = udpSocket(localIP!) { socket = s; why = UdpPeer.make(ip: peerIP!, port: 1, family: s.family) == nil ? "the UDP socket on \(localIP!) can't reach \(peerIP!)" : nil }
         else { why = "no UDP socket could be bound on \(localIP!)" }
         guard let socket, let peerIP, why == nil else {
+            if let socket { releaseUdpSocket(socket) }  // leased, then found unusable
             log("session \(id): udp: the viewer can take video over UDP; not offered: \(why ?? "?")")
             return
         }
@@ -1153,6 +1164,7 @@ final class Session: @unchecked Sendable {
             guard let self, let u, !self.ended, self.udp === u, !u.wasAnswered else { return }
             u.stop()
             self.udp = nil
+            self.udpLateAnswers += 1
             log("session \(self.id): udp: no UdpAnswer in \(Int(Self.udpAnswerTimeout)) s; video stays on TCP")
         }
         log("session \(id): udp: offered UDP video from \(socket.address) port \(socket.port) (conn \(String(format: "%08x", u.connId)))")
@@ -1208,8 +1220,12 @@ final class Session: @unchecked Sendable {
         let move = videoLock.withLock { () -> Move in
             guard !videoOnUdp else { return .already }
             guard currentConfig != nil, !udpEpochsUsedUp else { return .failed }
+            // The epoch begins first, so a failure leaves the TCP stream as it was. A keyframe
+            // awaited so far may be among the dropped frames: request a fresh one.
+            let awaiting = awaitingKeyframe
+            awaitingKeyframe = false
+            guard startUdpEpochLocked(u) else { awaitingKeyframe = awaiting; return .failed }
             videoQueue.dropAll()
-            guard startUdpEpochLocked(u) else { return .failed }
             videoOnUdp = true
             return .moved
         }
@@ -1233,6 +1249,7 @@ final class Session: @unchecked Sendable {
                 if let sharp = cfg.sharp { send(.sharpLayerConfig(sharp)) }
             }
             videoQueue.dropAll()
+            awaitingKeyframe = false  // an awaited keyframe may have been dropped: ask again
             requestUdpResyncLocked()
             return true
         }

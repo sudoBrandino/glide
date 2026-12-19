@@ -49,6 +49,9 @@ public struct UdpRateController: Sendable {
     public static let windowUs: UInt64 = 200_000
     public static let minWindowPackets: UInt64 = 100
     public static let maxWindowUs: UInt64 = 2_000_000
+    /// A window with fewer datagrams than this may raise the rate but never lowers it: on an idle
+    /// path one lost keepalive is no evidence of congestion.
+    public static let sparseWindowPackets: UInt64 = 20
 
     public private(set) var ceiling: Int
     public private(set) var bitrate: Int
@@ -93,6 +96,13 @@ public struct UdpRateController: Sendable {
         let l = max(0, min(1, 1 - rx / sent))
         loss = l
         let before = bitrate
+        let sparse = highestRx - base.highestRx < Self.sparseWindowPackets
+        if sparse && (l > 0.05 || qd > 25_000) {
+            // No decrease and nothing toward the floor trigger; it still isn't a clean window.
+            goodSinceUs = nil
+            highLossAtFloorSinceUs = nil
+            return false
+        }
         if l > 0.05 || qd > 25_000 {
             goodSinceUs = nil
             let gap = UInt64(max(2 * (srttUs ?? 0), 100_000))
@@ -112,7 +122,7 @@ public struct UdpRateController: Sendable {
         } else {
             goodSinceUs = nil
         }
-        if l > 0.2 && bitrate <= floor {
+        if l > 0.2 && bitrate <= floor && !sparse {
             if highLossAtFloorSinceUs == nil { highLossAtFloorSinceUs = nowUs }
         } else {
             highLossAtFloorSinceUs = nil
@@ -256,10 +266,13 @@ public final class UdpVideoSender {
     private var tailSeq: UInt32?
     private var tailDueUs: UInt64 = 0
     private var tailIntervalUs: UInt64 = 0
-    /// (send time, seq) of the last 512 datagrams (fallback trigger 2, §9.7).
-    private var sentRing = [(us: UInt64, seq: UInt64)](repeating: (0, 0), count: 512)
-    private var sentRingCount = 0
-    /// The time of the poll or receive in progress (stamps `sentRing`).
+    /// Checkpoints (time, seq sent then), at most one per 10 ms, for ~5 s (fallback trigger 2,
+    /// §9.7). Seqs are contiguous, so a checkpoint stands for every datagram up to its seq; one
+    /// per datagram would cover too little time at high rates.
+    private var sentCheckpoints = [(us: UInt64, seq: UInt64)](repeating: (0, 0), count: 512)
+    private var sentCheckpointCount = 0
+    private static let checkpointGapUs: UInt64 = 10_000
+    /// The time of the poll or receive in progress (stamps the checkpoints).
     private var clockUs: UInt64 = 0
     private var outbox: [(Data, UdpPeer)] = []
     private var pendingEvents: [UdpSenderEvent] = []
@@ -447,7 +460,7 @@ public final class UdpVideoSender {
         // §9.7: of the datagrams sent long enough ago for a Feedback to report them, the newest 50
         // all lie above highest_rx: none arrived.
         let settledBefore = nowUs >= UInt64(max(2 * (srttUs ?? 0), 300_000)) ? nowUs - UInt64(max(2 * (srttUs ?? 0), 300_000)) : 0
-        if let fiftieth = settledSent(before: settledBefore, nth: 50), fiftieth > f.highestRx {
+        if let settled = lastSent(atOrBefore: settledBefore), settled >= 49, settled - 49 > f.highestRx {
             fail("the viewer's Feedback shows none of the last 50 datagrams sent arrived")
             return
         }
@@ -514,8 +527,10 @@ public final class UdpVideoSender {
             return nil
         }
         let d = UdpDatagram.seal(key: keyH2C, connId: connId, seq: txSeq, payload: payload)
-        sentRing[sentRingCount % sentRing.count] = (clockUs, txSeq)
-        sentRingCount += 1
+        if sentCheckpointCount == 0 || clockUs >= sentCheckpoints[(sentCheckpointCount - 1) % sentCheckpoints.count].us + Self.checkpointGapUs {
+            sentCheckpoints[sentCheckpointCount % sentCheckpoints.count] = (clockUs, txSeq)
+            sentCheckpointCount += 1
+        }
         txSeq += 1
         stats.datagrams += 1
         stats.bytes += d.count
@@ -529,16 +544,13 @@ public final class UdpVideoSender {
     /// Test support: continue the epoch's msg_seq from `seq` (to reach its end).
     @_spi(Testing) public func testSetNextMsgSeq(_ seq: UInt32) { nextMsgSeq = seq }
 
-    /// The seq of the `nth` newest datagram sent at or before `before` (µs), from the ring.
-    private func settledSent(before: UInt64, nth: Int) -> UInt64? {
-        var found = 0
-        var k = sentRingCount - 1
-        while k >= 0, k >= sentRingCount - sentRing.count {
-            let e = sentRing[k % sentRing.count]
-            if e.us <= before {
-                found += 1
-                if found == nth { return e.seq }
-            }
+    /// The last seq known sent at or before `t` (µs): the newest checkpoint that old. It may be
+    /// up to 10 ms of datagrams short, which only makes the trigger later.
+    private func lastSent(atOrBefore t: UInt64) -> UInt64? {
+        var k = sentCheckpointCount - 1
+        while k >= 0, k >= sentCheckpointCount - sentCheckpoints.count {
+            let e = sentCheckpoints[k % sentCheckpoints.count]
+            if e.us <= t { return e.seq }
             k -= 1
         }
         return nil
