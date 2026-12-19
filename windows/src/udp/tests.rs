@@ -348,6 +348,14 @@ fn early_buffer_expiry_retries_and_dead_paths() {
 }
 
 #[test]
+fn video_path_off_may_carry_epoch_zero() {
+    // §9.7: VideoPath(0, 0, 0) ends a path that never carried an epoch; VideoPath(1, 0) is invalid.
+    let off = [PATH, 0, 0, 0, 0, 0, 0, 0];
+    assert!(matches!(Control::decode(&off), Some(Control::Path(VideoPath { udp: false, epoch: 0, first_seq: 0 }))));
+    assert!(Control::decode(&[PATH, 1, 0, 0, 0, 0, 0, 0]).is_none());
+}
+
+#[test]
 fn any_video_path_off_ends_a_closed_path() {
     let mut r = Receiver::new(&offer(), None, 0, 0);
     r.path(path(true, 1), 0);

@@ -84,7 +84,8 @@ impl Control {
             PATH => {
                 let path = r.u8().ok()?;
                 let epoch = r.u16().ok()?;
-                if path > 1 || epoch == 0 {
+                // Epoch 0 only ends a path that never carried an epoch: VideoPath(0, 0, 0) (§9.7).
+                if path > 1 || (path == 1 && epoch == 0) {
                     return None;
                 }
                 Self::Path(VideoPath { udp: path == 1, epoch, first_seq: r.u32().ok()? })

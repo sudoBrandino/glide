@@ -96,7 +96,8 @@ def dec_video_path(b):
     if len(b) != 8 or b[0] != MSG_VIDEO_PATH:
         raise DecodeError("VideoPath length")
     _, path, epoch, first = struct.unpack("<BBHI", b)
-    if path not in (PATH_TCP, PATH_UDP) or epoch == 0:
+    # Epoch 0 only ends a path that never carried an epoch: VideoPath(0, 0, 0) (§9.7).
+    if path not in (PATH_TCP, PATH_UDP) or (path == PATH_UDP and epoch == 0):
         raise DecodeError("VideoPath path/epoch")
     return {"path": path, "epoch": epoch, "first_seq": first}
 
