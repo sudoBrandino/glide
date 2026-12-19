@@ -1885,7 +1885,9 @@ Each frame is cut into fragments, one per datagram:
   every index received for it before: its first pass is still under way, and a later silence starts
   the clock again. Retransmissions (bit2 set) never withdraw it. The message is abandoned when it's
   still incomplete `clamp(4 · srtt + 20 ms, 40 ms, 250 ms)` after its clock started; abandoning is
-  final. So a large keyframe sent at the pace rate is never abandoned for being large, nor for one
+  final. A viewer judges this when its timers run: datagrams it read before then count as in time,
+  since it has no arrival timestamps (so a fragment read just past a deadline may still complete
+  its message). So a large keyframe sent at the pace rate is never abandoned for being large, nor for one
   gap in arrivals while it is still coming. `srtt` is the viewer's smoothed RTT from its probes,
   40 ms until it has one (for every rule in this section).
 - An abandoned message is skipped. If it was **independent** (bit3), delivery simply continues.
