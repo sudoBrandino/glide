@@ -1998,7 +1998,8 @@ The host moves the video back to TCP (§9.6), dropping the path, when any of the
   ago arrived (all their `seq`s are above the latest `highest_rx`); datagrams sent more recently
   don't count, since no `Feedback` could report them yet;
 - loss stays above 20% for 2 s while the rate controller is at its floor;
-- it gets `UdpClose` from the viewer;
+- it gets `UdpClose` from the viewer, whatever its reason (a receiver treats a reason it doesn't
+  know as a close; senders use only 1–3);
 - its send `seq` would wrap.
 
 The viewer sends `UdpClose(epoch, reason)` on TCP and stops expecting UDP video when it has
@@ -2028,7 +2029,9 @@ The viewer's rules don't depend on this section; it describes what Glide's host 
 - **Rate control** (every processed `Feedback`). Loss and queueing delay are judged over the
   shortest recent window that spans at least 200 ms and holds at least 100 sent datagrams; at low
   rates it widens up to 2 s, and a 2 s window is judged however few datagrams it holds (so the
-  bitrate can recover from the floor, and the floor's loss can be measured at all):
+  bitrate can recover from the floor, and the floor's loss can be measured at all). A window
+  holding fewer than 20 datagrams (an idle screen's keepalives) never lowers the bitrate and doesn't
+  count toward the floor-loss fallback (§9.7); it can still count toward an increase:
   - *Decrease:* when loss is over 5% or `queue_delay_us` is over 25 ms, set
     `bitrate = max(0.8 × bitrate, floor)`, at most once per `max(2 · srtt, 100 ms)`.
   - *Increase:* when loss stays under 1% and queueing delay under 8 ms for a whole second, add 5%
