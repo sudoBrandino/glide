@@ -1895,7 +1895,9 @@ Each frame is cut into fragments, one per datagram:
   and asks for one through `Feedback.resync_after` (§9.4). A viewer that has waited 2 s for a resync
   point sends `UdpClose(epoch, 2)` (§9.7).
 - **Host retransmission buffer.** The host keeps each message's fragments until `Feedback`
-  acknowledges it (`next_seq` past it), and at most 1 s or 32 MiB, the oldest first. A NACK for a
+  acknowledges it (`next_seq` past it), and at most 1 s after its last fragment was first sent (so a
+  large message paced out slowly still gets its full second of repair) or 32 MiB in all, the oldest
+  first. A NACK for a
   message or fragment the host no longer holds, or hasn't sent yet, is ignored. When the host drops
   an unacknowledged message that isn't independent, its next frame is a resync point, unless it has
   already sent one after that message (so a viewer that stops acknowledging doesn't get a run of
@@ -1992,8 +1994,9 @@ carries video starts a new **epoch**:
 
 The host moves the video back to TCP (§9.6), dropping the path, when any of these happens:
 - it has authenticated nothing from the viewer for **3 s**;
-- it has sent at least 50 datagrams over the last 1 s and `Feedback` shows that none arrived
-  (`highest_rx` hasn't moved);
+- `Feedback` shows that none of the last 50 datagrams it sent more than `max(2 · srtt, 300 ms)`
+  ago arrived (all their `seq`s are above the latest `highest_rx`); datagrams sent more recently
+  don't count, since no `Feedback` could report them yet;
 - loss stays above 20% for 2 s while the rate controller is at its floor;
 - it gets `UdpClose` from the viewer;
 - its send `seq` would wrap.
@@ -2022,8 +2025,10 @@ The viewer's rules don't depend on this section; it describes what Glide's host 
   15 ms, at a steady rate instead of as one burst that overflows a switch or Wi-Fi buffer.
 - **Backpressure.** The host skips encoding a new frame (as it does for a slow TCP connection)
   while more than 50 ms of data at the pace rate, or more than 2 MiB, waits in the pacer.
-- **Rate control** (every processed `Feedback`, judged over the last 200 ms, and only when that
-  window holds at least 100 sent datagrams):
+- **Rate control** (every processed `Feedback`). Loss and queueing delay are judged over the
+  shortest recent window that spans at least 200 ms and holds at least 100 sent datagrams; at low
+  rates it widens up to 2 s, and a 2 s window is judged however few datagrams it holds (so the
+  bitrate can recover from the floor, and the floor's loss can be measured at all):
   - *Decrease:* when loss is over 5% or `queue_delay_us` is over 25 ms, set
     `bitrate = max(0.8 × bitrate, floor)`, at most once per `max(2 · srtt, 100 ms)`.
   - *Increase:* when loss stays under 1% and queueing delay under 8 ms for a whole second, add 5%
