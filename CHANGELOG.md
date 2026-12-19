@@ -24,6 +24,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Windows viewer: when a Mac accepts the connection but never answers (often a firewall on the
+  Mac), the error now says so instead of "Resource temporarily unavailable".
 - Mac host: hybrid mode (the default) now lowers the capture size while the encoder can't keep up
   with motion, as fast mode already did. At 4K it used to fall to about 70 of 120 fps with a
   28 ms encode during motion. The native size comes back once the screen is still, so text stays

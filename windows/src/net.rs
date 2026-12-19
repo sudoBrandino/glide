@@ -642,7 +642,21 @@ fn read_host_key(stream: &mut TcpStream, hs: &mut ViewerHandshake, preauth: Inst
     }
     let mut pre = [0u8; HOST_PREAMBLE_LEN];
     let mut reading = timed(stream, preauth);
-    let closed = |e: std::io::Error| if is_eof(&e) { ConnectError::ClosedBeforeHandshake } else { ConnectError::Io(e) };
+    let closed = |e: std::io::Error| {
+        if is_eof(&e) {
+            ConnectError::ClosedBeforeHandshake
+        } else if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+            // The OS reports a read deadline as WouldBlock ("Resource temporarily unavailable") on
+            // macOS and Linux, which reads like a failed connect. Say what happened instead: the TCP
+            // connection opened but the host never answered (often a firewall holding it on the Mac).
+            ConnectError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the host accepted the connection but never started the handshake (is a firewall on the host holding it?)",
+            ))
+        } else {
+            ConnectError::Io(e)
+        }
+    };
     reading.read_exact(&mut pre[..4]).map_err(closed)?;
     if &pre[..4] == b"GLD1" {
         return Err(ConnectError::HostIsV1);
@@ -1938,6 +1952,21 @@ pub(crate) mod tests {
             Err::<(), _>(ConnectError::HostKeyChanged { pinned: [1; 32], presented: [3; 32] })
         });
         assert!(matches!(r, Err(ConnectError::HostKeyChanged { presented: [3, ..], .. })));
+    }
+
+    /// A host that accepts the TCP connection but never answers (a firewall holding it on the Mac):
+    /// the error says that, not the OS's WouldBlock text ("Resource temporarily unavailable").
+    #[test]
+    fn a_silent_host_is_named_as_such() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let _held = l.accept().unwrap();
+        let viewer = Identity::generate();
+        let r = Connection::from_stream_timeout(s, &auth(&viewer, None, TestUi::new(true)), &hello(), Duration::from_millis(100), &|| {}, None);
+        let e = r.err().unwrap();
+        assert!(matches!(e, ConnectError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut), "{e:?}");
+        assert!(e.user_message("mac").contains("never started the handshake"), "{}", e.user_message("mac"));
+        assert!(!e.is_final(), "other addresses are still tried");
     }
 
     #[test]
