@@ -65,6 +65,9 @@ private func udpVectorTests(_ v: [String: Any]) throws {
         msgs += 1
     }
     check(msgs == 12, "udp: all 12 message vectors checked (\(msgs))")
+    let endNoEpoch = UdpPathMessage.videoPath(path: UdpPathMessage.pathTCP, epoch: 0, firstSeq: 0)
+    check((try? UdpPathMessage.decode(endNoEpoch.encoded)) == endNoEpoch && (try? UdpPathMessage.decode(Data(hex: "b201000000000000")!)) == nil,
+          "udp: VideoPath(0, 0, 0) ends a path with no epoch; VideoPath(1) with epoch 0 is still invalid")
     for m in v["bad_messages"] as? [[String: Any]] ?? [] {
         check((try? UdpPathMessage.decode(hx(m["bytes"]))) == nil, "udp: bad \(m["name"] ?? "?") rejected: \(m["why"] ?? "?")")
     }
@@ -140,7 +143,9 @@ private func udpVectorTests(_ v: [String: Any]) throws {
         check(FakeViewer.missingRanges(arr, nowMs: num(n["now_ms"]), srttMs: srtt) == want, "udp: NACK rule: \(n["name"] ?? "?")")
     }
     for a in v["abandon"] as? [[String: Any]] ?? [] {
-        let arr = (a["arrivals"] as? [[NSNumber]] ?? []).map { x in (t: x[0].intValue, seq: x[1].uint32Value, idx: x[2].intValue, count: x[3].intValue) }
+        let arr = (a["arrivals"] as? [[NSNumber]] ?? []).map { x in
+            (t: x[0].intValue, seq: x[1].uint32Value, idx: x[2].intValue, count: x[3].intValue, retransmit: x.count > 4 && x[4].intValue != 0)
+        }
         let want = (a["abandoned"] as? [NSNumber] ?? []).map(\.uint32Value)
         check(FakeViewer.abandoned(arr, nowMs: num(a["now_ms"]), srttMs: (a["srtt_ms"] as? NSNumber)?.intValue) == want, "udp: abandon rule: \(a["name"] ?? "?")")
     }
@@ -260,24 +265,36 @@ private final class FakeViewer {
         return Array(ranges.sorted { ($0.msgSeq, $0.first, $0.count) < ($1.msgSeq, $1.first, $1.count) }.prefix(UdpVideo.maxNackRanges))
     }
 
-    /// tools/glide_udp.py `abandoned`: the deadline clock (§9.3).
-    static func abandoned(_ arrivals: [Arrival], nowMs: Int, srttMs: Int?, nextSeq: UInt32 = 0) -> [UInt32] {
-        let tail = max(srttOrDefault(srttMs), 5)
-        var got: [UInt32: Set<Int>] = [:], counts: [UInt32: Int] = [:], start: [UInt32: Int] = [:]
-        for (k, a) in arrivals.enumerated() {
+    /// tools/glide_udp.py `abandoned`: the deadline clock (§9.3). A clock started only by silence
+    /// is withdrawn when a first-pass fragment arrives above every index seen for the message;
+    /// abandoning is final.
+    static func abandoned(_ arrivals: [(t: Int, seq: UInt32, idx: Int, count: Int, retransmit: Bool)], nowMs: Int, srttMs: Int?, nextSeq: UInt32 = 0) -> [UInt32] {
+        let tail = max(srttOrDefault(srttMs), 5), dl = deadlineMs(srttMs)
+        var got: [UInt32: Set<Int>] = [:], counts: [UInt32: Int] = [:]
+        var hard: [UInt32: Int] = [:], quiet: [UInt32: Int] = [:], dead = Set<UInt32>()
+        func complete(_ s: UInt32) -> Bool { got[s].map { $0.count == counts[s] } ?? false }
+        func expire(_ t: Int) {
+            for s in Set(hard.keys).union(quiet.keys) where !dead.contains(s) && !complete(s) {
+                if let start = [hard[s], quiet[s]].compactMap({ $0 }).min(), start + dl <= t { dead.insert(s) }
+            }
+        }
+        func silence(after last: Int) { for s in got.keys where quiet[s] == nil { quiet[s] = last + tail } }
+        var last: Int?
+        for a in arrivals {
+            if let l = last, a.t - l > tail { silence(after: l) }
+            expire(a.t)
+            if dead.contains(a.seq) { last = a.t; continue }
+            if !a.retransmit, let g = got[a.seq], let top = g.max(), a.idx > top { quiet[a.seq] = nil }  // first pass still arriving
             counts[a.seq] = a.count
             got[a.seq, default: []].insert(a.idx)
-            if a.idx == a.count - 1 { start[a.seq] = min(start[a.seq] ?? a.t, a.t) }
-            if nextSeq < a.seq { for s in nextSeq..<a.seq { start[s] = min(start[s] ?? a.t, a.t) } }
-            let next = k + 1 < arrivals.count ? arrivals[k + 1].t : nil
-            if next.map({ $0 - a.t > tail }) ?? true { for s in got.keys { start[s] = min(start[s] ?? a.t + tail, a.t + tail) } }
+            if a.idx == a.count - 1 { hard[a.seq] = min(hard[a.seq] ?? a.t, a.t) }
+            if nextSeq < a.seq { for s in nextSeq..<a.seq { hard[s] = min(hard[s] ?? a.t, a.t) } }
+            last = a.t
         }
-        let newest = Int(arrivals.map(\.seq).max() ?? 0)
-        guard !arrivals.isEmpty, newest >= Int(nextSeq) else { return [] }
-        return (nextSeq...UInt32(newest)).filter { s in
-            let complete = got[s].map { $0.count == counts[s] } ?? false
-            return !complete && start[s].map { nowMs - $0 >= deadlineMs(srttMs) } == true
-        }
+        if let l = last, nowMs - l >= tail { silence(after: l) }
+        expire(nowMs)
+        guard let newest = arrivals.map(\.seq).max(), newest >= nextSeq else { return [] }
+        return (nextSeq...newest).filter { dead.contains($0) }
     }
 }
 
@@ -482,7 +499,23 @@ private func udpSenderTests() {
         s.receive(v.feedback(nowMs: 0, srttMs: 2, nacks: [], nextSeq: 0), from: v.peer, nowUs: t + 35_000)
         check(s.poll(nowUs: t + 35_000).events.contains(.resyncNeeded), "udp resync: a request after the newest resync point is new")
     }
-    // Retention: dropping an unacknowledged dependent message makes the next frame a resync point.
+    // Retention: dropping an unacknowledged dependent message makes the next frame a resync point,
+    // unless one was already queued after it (no keyframe storm when Feedback stops).
+    do {
+        var t: UInt64 = 18_500_000
+        var lim = UdpVideoSender.Limits()
+        lim.retainUs = 100_000
+        let (s, _) = streamingPair(limits: lim, at: &t)
+        _ = s.enqueue(Data(repeating: 1, count: 500), resync: false, independent: false, nowUs: t)
+        _ = s.enqueue(Data(repeating: 2, count: 500), resync: true, independent: false, nowUs: t + 20_000)
+        var ev: [UdpSenderEvent] = []
+        var tt = t
+        while tt <= t + 110_000 { ev += s.poll(nowUs: tt).events; tt += 5000 }
+        check(s.heldMessages == 1 && !ev.contains(.resyncNeeded), "udp retention: no resync request when a resync point already followed the dropped message")
+        _ = s.enqueue(Data(repeating: 3, count: 500), resync: false, independent: false, nowUs: tt)
+        while tt <= t + 300_000 { ev += s.poll(nowUs: tt).events; tt += 5000 }
+        check(s.heldMessages == 0 && ev.filter { $0 == .resyncNeeded }.count == 1, "udp retention: a dependent message after the last resync point asks once")
+    }
     for independent in [false, true] {
         var t: UInt64 = 18_000_000
         var lim = UdpVideoSender.Limits()

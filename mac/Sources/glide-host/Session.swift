@@ -1210,6 +1210,9 @@ final class Session: @unchecked Sendable {
             requestUdpResyncLocked()
             return true
         }
+        // A path that never carried an epoch ends with VideoPath(0, 0, 0), so a viewer that
+        // accepted it forgets it too (§9.7).
+        if !wasOnUdp, u.accepted { channel.send(HostMessage.udp(.videoPath(path: UdpPathMessage.pathTCP, epoch: 0, firstSeq: 0)).encoded) }
         if let line = u.summary { log("session \(id): last of the path: " + line) }
         u.stop()
         udp = nil

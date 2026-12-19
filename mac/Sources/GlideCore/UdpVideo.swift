@@ -85,7 +85,8 @@ public enum UdpPathMessage: Equatable, Sendable {
             m = .answer(status: st, port: port)
         case 0xB2:
             let path = try r.u8(), epoch = try r.u16(), first = try r.u32()
-            guard path == pathTCP || path == pathUDP, epoch != 0 else { throw WireError.malformed("VideoPath path \(path) epoch \(epoch)") }
+            // Epoch 0 only ends a path that never carried an epoch: VideoPath(0, 0, 0) (§9.7).
+            guard path == pathTCP || (path == pathUDP && epoch != 0) else { throw WireError.malformed("VideoPath path \(path) epoch \(epoch)") }
             m = .videoPath(path: path, epoch: epoch, firstSeq: first)
         case 0xB3:
             let epoch = try r.u16(), reason = try r.u8()

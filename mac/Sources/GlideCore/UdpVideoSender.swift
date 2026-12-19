@@ -590,14 +590,16 @@ public final class UdpVideoSender {
             return
         }
         // Retention (§9.3): at most `retainUs` / `retainBytes`, oldest first, of messages that left
-        // completely. Dropping a dependent one unacknowledged makes the next frame a resync point.
+        // completely. Dropping a dependent one unacknowledged makes the next frame a resync point,
+        // unless one is already queued after it (a viewer that stops acknowledging would otherwise
+        // get a keyframe for every frame dropped).
         var bytes = messages.reduce(0) { $0 + $1.data.count }
         var dropped = false
         while let m = messages.first, m.fullySent, nowUs >= m.enqueuedUs + limits.retainUs || bytes > limits.retainBytes {
             bytes -= m.data.count
             messages.removeFirst()
             dropped = true
-            if !m.independent { requestResync() }
+            if !m.independent, !(lastResyncSeq.map { $0 > m.seq } ?? false) { requestResync() }
         }
         if dropped { recountPending() }
         // Tail probe (§9.4): while the newest message is unacknowledged, resend its last fragment

@@ -55,6 +55,10 @@ final class SessionUdp: @unchecked Sendable {
         .offer(version: UdpVideo.version, port: socket.port, connId: connId, maxDatagram: UdpVideo.defaultMaxDatagram, keyH2C: keyH2C, keyC2H: keyC2H)
     }
 
+    /// The viewer accepted the offer: it holds the path's state until VideoPath(0) (§9.7).
+    var accepted: Bool { lock.withLock { acceptedValue } }
+    private var acceptedValue = false
+
     /// The viewer's UdpAnswer. Returns a line for the log and whether probing started (false:
     /// declined or unusable; the caller drops the path).
     func answer(status: UInt8, port: UInt16) -> (String, Bool) {
@@ -66,6 +70,7 @@ final class SessionUdp: @unchecked Sendable {
         guard let dest = UdpPeer.make(ip: peerIP, port: port, family: socket.family) else {
             return ("can't reach \(peerIP) port \(port) from the UDP socket; video stays on TCP", false)
         }
+        acceptedValue = true
         sender = UdpVideoSender(connId: connId, keyH2C: keyH2C, keyC2H: keyC2H, destination: dest, ceilingBps: ceilingBps(), nowUs: hostTimeMicros())
         queue.async { [weak self] in self?.pump() }
         return ("the viewer accepted UDP video at \(dest); probing from \(socket.address) port \(socket.port)", true)
