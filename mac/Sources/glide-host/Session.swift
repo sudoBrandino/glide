@@ -942,10 +942,10 @@ final class Session: @unchecked Sendable {
                     && !self.linkBacklog.backedUp(pending: unacked + inFlight + self.videoQueue.queuedBytes)
             }
         }
-        p.onAdaptiveCap = { [weak self, weak p] cap in
+        p.onAdaptiveCap = { [weak self, weak p] change in
             guard let self, let p else { return }
             Task {
-                do { try await p.restart(adaptiveCap: cap) } catch {
+                do { try await p.restart(adaptive: change) } catch {
                     log("session \(self.id): restart failed: \(error)")
                     if !(error is VideoPipeline.Stopped) { await self.captureLoop(p) }
                 }
