@@ -40,8 +40,8 @@ public struct UdpPacer: Sendable {
 }
 
 /// The host's rate controller (PROTOCOL.md §9.8): every processed Feedback, judged over the last
-/// 200 ms (when it holds at least 100 sent datagrams), turns the encoder's bitrate down on loss or
-/// queueing delay and slowly back up when clean.
+/// 200 ms (when it holds at least 100 sent datagrams), turns the encoder's bitrate down on
+/// congestion (significant loss over 5%, or queueing delay) and slowly back up otherwise.
 public struct UdpRateController: Sendable {
     public static let floorBps = 2_000_000
     /// The judging window spans at least `windowUs` and `minWindowPackets` sent datagrams,
@@ -52,6 +52,14 @@ public struct UdpRateController: Sendable {
     /// A window with fewer datagrams than this may raise the rate but never lowers it: on an idle
     /// path one lost keepalive is no evidence of congestion.
     public static let sparseWindowPackets: UInt64 = 20
+
+    /// Loss is congestion only when it is over 5% by more than two standard deviations of a
+    /// window of `sent` datagrams: `lost > 0.05·n + 2·√(0.0475·n)` (10 of 100, 64 of 1000). A few
+    /// percent of random loss, which NACKs repair, would otherwise cross 5% by chance in a small
+    /// window and ratchet the bitrate down, with no clean second to win it back (§9.8).
+    public static func lossIsCongestion(lost: Double, sent: Double) -> Bool {
+        lost > 0.05 * sent + 2 * (0.05 * 0.95 * sent).squareRoot()
+    }
 
     public private(set) var ceiling: Int
     public private(set) var bitrate: Int
@@ -97,6 +105,7 @@ public struct UdpRateController: Sendable {
         let rx = Double(rxPackets &- base.rxPackets)
         let l = max(0, min(1, 1 - rx / sent))
         loss = l
+        let congested = Self.lossIsCongestion(lost: max(0, sent - rx), sent: sent) || qd > 25_000
         let before = bitrate
         let sparse = highestRx - base.highestRx < Self.sparseWindowPackets
         if sparse && (l > 0.05 || qd > 25_000) {
@@ -106,7 +115,7 @@ public struct UdpRateController: Sendable {
             lastLossyAtFloorUs = nil
             return false
         }
-        if l > 0.05 || qd > 25_000 {
+        if congested {
             goodSinceUs = nil
             let gap = UInt64(max(2 * (srttUs ?? 0), 100_000))
             if lastDecreaseUs.map({ nowUs >= $0 + gap }) ?? true {
@@ -115,7 +124,8 @@ public struct UdpRateController: Sendable {
                 // The next window starts here, so the loss behind one decrease never causes another.
                 samples = [(nowUs, highestRx, rxPackets)]
             }
-        } else if l < 0.01 && qd < 8_000 {
+        } else if qd < 8_000 {
+            // Not congested and no queue building: loss that isn't congestion doesn't hold it back.
             if let g = goodSinceUs {
                 if nowUs >= g + 1_000_000 {
                     bitrate = min(ceiling, bitrate + max(ceiling / 20, 1))

@@ -2933,18 +2933,24 @@ class UdpVideo:
             self.samples.popleft()
         start, prev, packets = self.samples[0]
         if high > prev and now - start >= .2 and (high - prev >= 100 or now - start >= 2):
-            loss = max(0, 1 - ((f["rx_packets"] - packets) & 0xffffffff) / (high - prev))
+            sent = high - prev
+            lost = max(0, sent - ((f["rx_packets"] - packets) & 0xffffffff))
+            loss = lost / sent
             delay = f["queue_delay_us"]
+            # Loss is congestion only when it is over 5% by more than two standard deviations
+            # (10 of 100, 64 of 1000): random loss that NACKs repair isn't.
+            congested = lost > .05 * sent + 2 * math.sqrt(.0475 * sent) or delay > 25000
             # A sparse window (an idle screen's keepalives) never lowers the rate: one lost
             # datagram in four isn't congestion.
             sparse = high - prev < 20
-            if (not sparse and (loss > .05 or delay > 25000)
-                    and now - self.decreased >= max(2 * self.srtt, .1)):
+            if not sparse and congested and now - self.decreased >= max(2 * self.srtt, .1):
                 self.target = max(2000, self.target * .8)
                 self.decreased = now
                 # §9.8: the loss that caused a decrease is judged once; the next window starts here.
                 self.samples = collections.deque([(now, high, f["rx_packets"])])
-            self.clean = (self.clean or now) if loss < .01 and delay < 8000 else None
+            # As the Swift host: a sparse window over 5% loss isn't clean either.
+            clean = not congested and delay < 8000 and not (sparse and loss > .05)
+            self.clean = (self.clean or now) if clean else None
             if self.clean and now - self.clean >= 1:
                 self.target = min(self.ceiling, self.target + .05 * self.ceiling)
                 self.clean = now
@@ -3307,16 +3313,35 @@ def udp_selftest(check):
         fb(v, 3, 3, t0 + 2.1)
         check(v.target == before and not v.failure, "one lost keepalive in a sparse window doesn't lower the bitrate")
         v.close()
+        for lost, want in (((20, 25), 1), (tuple(range(20, 26)), .8)):
+            v = fresh()
+            t0, before, sent, rx = time.monotonic(), v.target, 0, 0
+            for k in range(17 * 4):  # 4 s of a light stream, 17 datagrams/s
+                now = t0 + k / 17
+                v.emit(b"x", now)
+                rx += k not in lost
+                if k % 4 == 3:  # Feedback about every 235 ms
+                    fb(v, k, rx, now + .001)
+            check(abs(v.target - want * before) < 1,
+                  "two lost datagrams on a light stream are no evidence of congestion: no decrease" if want == 1 else
+                  f"six lost in a row on a light stream cost one decrease, not a run of them ({before:.0f} -> {v.target:.0f} kbps)")
+            v.close()
+        # §9.8: steady 2% random loss on an 8 Mbps stream (100-datagram windows) isn't congestion.
         v = fresh()
-        t0, before, sent, rx = time.monotonic(), v.target, 0, 0
-        for k in range(17 * 4):  # 4 s of a light stream, 17 datagrams/s, two lost 300 ms apart
-            now = t0 + k / 17
-            v.emit(b"x", now)
-            rx += k not in (20, 25)
-            if k % 4 == 3:  # Feedback about every 235 ms
-                fb(v, k, rx, now + .001)
-        check(v.target >= .8 * before - 1, f"two lost datagrams on a light stream cost one decrease, not a run of them "
-              f"({before:.0f} -> {v.target:.0f} kbps)")
+        v.set_rate(8000)
+        rng, t0, high, rx, total, steps = random.Random(157), time.monotonic(), 0, 0, 0, 0
+        carry = 0.0
+        for step in range(3000):  # 30 s, Feedback every 10 ms, datagrams at the target's rate
+            carry += v.target * 1000 / 9600 / 100
+            n = int(carry)
+            carry -= n
+            high += n
+            rx += sum(rng.random() >= .02 for _ in range(n))
+            fb(v, high, rx, t0 + step / 100)
+            total += v.target
+            steps += 1
+        check(total / steps >= .9 * v.ceiling, f"steady 2% random loss keeps the bitrate near the ceiling "
+              f"({total / steps / v.ceiling:.0%} of it on average)")
         v.close()
         args.udp_block = False
         v = fresh()

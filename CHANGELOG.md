@@ -16,6 +16,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- On a network that loses a few percent of packets at random, such as weak Wi-Fi, the Mac host
+  no longer slowly lowers the video bitrate over UDP. It now lowers it only when the loss shows
+  real congestion, so the picture stays sharp while lost packets are resent.
+
 ## [0.9.1] - 2026-12-20
 
 Protocol version 2 is unchanged.

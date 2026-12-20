@@ -814,17 +814,54 @@ private func udpSenderTests() {
         check(thin.feedback(nowUs: 2_000_000, highestRx: 120, rxPackets: 12, queueDelayUs: 0, srttUs: nil) && (thin.loss ?? 0) > 0.8 && thin.bitrate == 40_000_000,
               "udp rate: a 2 s window is judged however few datagrams it holds")
     }
-    // A light stream (17 datagrams/s) losing two datagrams 300 ms apart, Feedback about every 235 ms:
-    // one decrease, not a run of them (the next window starts at the decrease).
-    do {
+    // A light stream (17 datagrams/s, Feedback about every 235 ms): two datagrams lost 300 ms apart
+    // are no evidence of congestion; six lost in a row cost one decrease, not a run of them (the
+    // next window starts at the decrease).
+    for lost in [Set([20, 25]), Set(20..<26)] {
         var r = UdpRateController(ceiling: 20_000_000)
         let before = r.bitrate
         var rx: UInt32 = 0
         for k in 0..<(17 * 4) {
-            if k != 20 && k != 25 { rx &+= 1 }
+            if !lost.contains(k) { rx &+= 1 }
             if k % 4 == 3 { r.feedback(nowUs: UInt64(k) * 1_000_000 / 17 + 1000, highestRx: UInt64(k), rxPackets: rx, queueDelayUs: 0, srttUs: 2_000) }
         }
-        check(r.bitrate >= before * 8 / 10 && r.bitrate < before, "udp rate: two lost datagrams on a light stream cost one decrease (\(before / 1000) -> \(r.bitrate / 1000) kbps)")
+        if lost.count == 2 {
+            check(r.bitrate == before, "udp rate: two lost datagrams on a light stream are no evidence of congestion (\(r.bitrate / 1000) kbps)")
+        } else {
+            check(r.bitrate == before * 8 / 10, "udp rate: six lost in a row on a light stream cost one decrease (\(before / 1000) -> \(r.bitrate / 1000) kbps)")
+        }
+    }
+    // Loss is congestion only when over 5% by more than two standard deviations (#157).
+    check(UdpRateController.lossIsCongestion(lost: 10, sent: 100) && !UdpRateController.lossIsCongestion(lost: 9, sent: 100)
+          && UdpRateController.lossIsCongestion(lost: 64, sent: 1000) && !UdpRateController.lossIsCongestion(lost: 63, sent: 1000),
+          "udp rate: loss is congestion from 10 of 100 and 64 of 1000 datagrams")
+    // Simulated paths, Feedback every 10 ms, datagrams of 1200 B at the bitrate: steady random loss
+    // (which NACKs repair) keeps the bitrate near the ceiling, and a bottleneck at half the ceiling
+    // with a shallow buffer still holds the rate there, with little loss or queueing (#157).
+    for (loss, capBps, minAvg, maxAvg) in [(0.02, 0.0, 0.9, 1.0), (0.04, 0.0, 0.6, 1.0), (0.0, 4_000_000.0, 0.4, 0.55)] {
+        let ceiling = 8_000_000
+        var r = UdpRateController(ceiling: ceiling)
+        var rng = FuzzRNG(state: 157)
+        var hi: UInt64 = 0, rx: UInt32 = 0, queued = 0.0, carry = 0.0, sum = 0.0, lostN = 0, sentN = 0
+        let bufBytes = capBps / 8 * 0.005
+        for ms in 0..<30_000 {
+            carry += Double(r.bitrate) / 9600 / 1000
+            let n = Int(carry); carry -= Double(n)
+            if capBps > 0 { queued = max(0, queued - capBps / 8 / 1000) }
+            for _ in 0..<n {
+                hi += 1; sentN += 1
+                var drop = Double(rng.next() % 1_000_000) / 1e6 < loss
+                if capBps > 0, !drop { if queued + 1200 > bufBytes { drop = true } else { queued += 1200 } }
+                if drop { lostN += 1 } else { rx &+= 1 }
+            }
+            let qd = capBps > 0 ? UInt32(queued / (capBps / 8) * 1e6) : 0
+            if ms % 10 == 0 { r.feedback(nowUs: UInt64(ms) * 1000, highestRx: hi, rxPackets: rx, queueDelayUs: qd, srttUs: 2_000) }
+            sum += Double(r.bitrate)
+        }
+        let avg = sum / 30_000 / Double(ceiling), measured = Double(lostN) / Double(max(sentN, 1))
+        let what = capBps > 0 ? "a 4 Mbps bottleneck with a 5 ms buffer" : "\(Int(loss * 100))% random loss"
+        check(avg >= minAvg && avg <= maxAvg && (capBps == 0 || measured < 0.05),
+              "udp rate: 8 Mbps ceiling, \(what) -> \(Int(avg * 100))% of the ceiling on average, \(String(format: "%.1f", measured * 100))% lost")
     }
     // Recovery from the floor at 1-3 Mbps: few datagrams per 200 ms, so the window widens.
     for (ceiling, floorStart) in [(20_000_000, 2_000_000), (3_000_000, 2_000_000)] {

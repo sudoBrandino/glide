@@ -2032,12 +2032,17 @@ The viewer's rules don't depend on this section; it describes what Glide's host 
   bitrate can recover from the floor, and the floor's loss can be measured at all). A window
   holding fewer than 20 datagrams (an idle screen's keepalives) never lowers the bitrate and doesn't
   count toward the floor-loss fallback (§9.7); it can still count toward an increase:
-  - *Decrease:* when loss is over 5% or `queue_delay_us` is over 25 ms, set
-    `bitrate = max(0.8 × bitrate, floor)`, at most once per `max(2 · srtt, 100 ms)`. The next
-    window starts at the decrease, so the loss behind one decrease never causes another (a light
-    stream's 2 s window would otherwise be judged again at every `Feedback`).
-  - *Increase:* when loss stays under 1% and queueing delay under 8 ms for a whole second, add 5%
-    of the ceiling, up to the ceiling.
+  - *Congestion:* `queue_delay_us` is over 25 ms, or loss is over 5% by more than two standard
+    deviations of the window's `n` sent datagrams: `lost > 0.05 · n + 2 · √(0.0475 · n)` (10 of
+    100, 64 of 1000). A few percent of random loss, which NACKs repair, is not congestion: in a
+    small window it crosses 5% by chance, and judged as congestion it would ratchet the bitrate down
+    with no clean second to win it back.
+  - *Decrease:* on congestion, set `bitrate = max(0.8 × bitrate, floor)`, at most once per
+    `max(2 · srtt, 100 ms)`. The next window starts at the decrease, so the loss behind one decrease
+    never causes another (a light stream's 2 s window would otherwise be judged again at every
+    `Feedback`).
+  - *Increase:* when no window shows congestion and queueing delay stays under 8 ms for a whole
+    second, add 5% of the ceiling, up to the ceiling.
   - `floor` = 2 Mbps. `ceiling` = the bitrate the session would use on TCP (auto or the viewer's
     `SetMode` bitrate). Loss counts each datagram once, whether or not it was a retransmission.
   - A `SetMode` or a new capture sets `bitrate = min(bitrate, new ceiling)`.
