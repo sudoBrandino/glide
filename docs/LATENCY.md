@@ -295,15 +295,17 @@ What changed because of it:
   continuous, and two to three times slower when pipelined. `GLIDE_LL=1` still opts in.
 - **120 fps cap** (`--fps` / `GLIDE_FPS`; the viewer's refresh rate caps it further). With two
   in flight, 1080p and 1440p keep up with 120 fps. Native 4K reaches only about 90.
-- **Fast and hybrid modes cap the capture width while the encoder can't keep up**
-  (`CaptureSizeGovernor`): more than 15% of captures skipped during sustained motion, two 1 s
-  windows in a row, steps the width to 2560 (then 1920). At 4K120 that is 24% skipped, and 2560
-  then runs at 112 fps with a 12 ms p50 instead of 90 fps at 25 ms. A live hybrid session at 4K
-  (2026-12-18) skipped 32% of 102 captured fps at a 28 ms encode p50 while hybrid was exempt.
-  The cap is lifted (a re-capture, so a still screen and hybrid's sharp layer get the native size
-  back) after 5 s without a captured frame. If the encoder falls behind again within a minute of
-  a lift, the next lift needs 20 s, then 60 s, of stillness; it is never capped for good. Sharp
-  mode keeps the native size. 4K at 60 fps keeps up (0 skipped), so it stays native.
+- **Fast and hybrid modes lower the frame rate, then the capture width, while the encoder can't
+  keep up** (`CaptureSizeGovernor`): more than 15% of captures skipped during sustained motion,
+  two 1 s windows in a row, takes one step. Above 60 fps the first step is 60 fps at the same
+  width; only when that still falls behind does the width step to 2560 (then 1920). At 4K120 that
+  is 24% skipped; 4K60 keeps up (0 skipped), so a 4K screen stays sharp at 60 fps instead of
+  dropping to 2560 at 120 fps (the 0.9.0 behavior, which a live session on 2026-12-20 hit 9 s in).
+  A live hybrid session at 4K (2026-12-18) skipped 32% of 102 captured fps at a 28 ms encode p50
+  while hybrid was exempt. Both caps are lifted (a re-capture, so a still screen and hybrid's
+  sharp layer get the native size and rate back) after 5 s without a captured frame. If the
+  encoder falls behind again within a minute of a lift, the next lift needs 20 s, then 60 s, of
+  stillness; it is never capped for good. Sharp mode keeps the native size and rate.
   `GLIDE_ADAPTIVE_WIDTH=0` turns it off.
 
 ### Backlog after a display change

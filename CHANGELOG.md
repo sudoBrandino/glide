@@ -16,6 +16,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Changed
+
+- A 4K Mac stays at full resolution when its video encoder can't keep up with 120 fps: the host
+  now drops to 60 fps first, and lowers the resolution only if 60 fps still can't keep up. Text
+  stays sharp instead of the picture going soft at 2560 px.
+
 ## [0.9.0] - 2026-12-19
 
 Protocol version 2 is unchanged. UDP video is negotiated as a new capability, so a 0.9 Mac and a

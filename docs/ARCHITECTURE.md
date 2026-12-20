@@ -78,10 +78,11 @@ does the following:
   the newest one. Encoded frames wait in the session's `VideoSendQueue` until the channel takes
   them; a base keyframe or a capture restart drops the stale ones still waiting there, and a
   viewer's keyframe request is ignored while a keyframe is already on its way.
-- **Capture size (fast and hybrid modes):** when the encoder skips more than 15% of the frames
-  during sustained motion for 2 s, the capture width is capped (2560, then 1920) until the screen
-  has been still for 5 s; each time it falls behind again within a minute of a lift, the next
-  lift waits longer (20 s, then 60 s). Sharp mode keeps the native size.
+- **Capture size and rate (fast and hybrid modes):** when the encoder skips more than 15% of the
+  frames during sustained motion for 2 s, the capture steps down: first to 60 fps at the same
+  width (above 60 fps), then the width (2560, then 1920), until the screen has been still for
+  5 s; each time it falls behind again within a minute of a lift, the next lift waits longer
+  (20 s, then 60 s). Sharp mode keeps the native size and rate.
   `GLIDE_ADAPTIVE_WIDTH=0` turns it off.
 - **UDP video path ([PROTOCOL.md §9](PROTOCOL.md#9-udp-video-transport-v110)):** for a direct viewer with caps
   bit 19 the host offers an encrypted UDP path after the other caps. `Server` keeps one UDP socket

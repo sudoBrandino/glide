@@ -23,9 +23,16 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         /// Fast and hybrid modes: the width `CaptureSizeGovernor` capped the capture at because the encoder
         /// couldn't keep up at the native size (nil = native). Kept across restarts.
         var adaptiveCap: Int? = nil
+        /// Fast and hybrid modes: the frame rate `CaptureSizeGovernor` capped the capture at because the
+        /// encoder couldn't keep up at `fps` (nil = `fps`). Kept across restarts.
+        var adaptiveFps: Int? = nil
 
         /// The width a start captures at most.
         var effectiveMaxWidth: Int { min(maxWidth, adaptiveCap ?? .max) }
+        /// The frame rate a start captures at (1...240).
+        var effectiveFps: Int { max(1, min(fps, adaptiveFps ?? .max, 240)) }
+        /// `fps` clamped to 1...240: what `CaptureSizeGovernor` steps down from.
+        var nominalFps: Int { max(1, min(fps, 240)) }
     }
 
     struct Frame {
@@ -49,9 +56,16 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     var onConfig: ((_ base: VideoConfig, _ sharp: VideoConfig?) -> Void)?
     /// Returns false when the network is backed up and new frames should be skipped.
     var canSend: () -> Bool = { true }
-    /// Called on `queue` when `CaptureSizeGovernor` wants a re-capture with a new adaptive cap
-    /// (0 = lift it). The owner restarts with `restart(adaptiveCap:)`.
-    var onAdaptiveCap: ((Int) -> Void)?
+    /// Called on `queue` when `CaptureSizeGovernor` wants a re-capture at a lower frame rate or width,
+    /// or with both caps lifted. The owner restarts with `restart(adaptive:)`.
+    var onAdaptiveCap: ((AdaptiveChange) -> Void)?
+
+    /// A change to the adaptive caps (`Options.adaptiveFps`, `Options.adaptiveCap`).
+    enum AdaptiveChange: Equatable {
+        case step(CaptureSizeGovernor.Step)
+        /// Back to the native width and the nominal frame rate.
+        case lift
+    }
     /// System audio rides on the base stream when set (see AudioPipeline). Set before `start()`.
     var audio: AudioPipeline?
 
@@ -243,14 +257,19 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         await lifecycle.run { await self.stopLocked() }
     }
 
-    /// `adaptiveCap`: a new `Options.adaptiveCap`, 0 to lift it.
-    func restart(mode: StreamMode? = nil, bitrateKbps: Int? = nil, fps: Int? = nil, maxWidth: Int? = nil, adaptiveCap: Int? = nil) async throws {
+    /// `adaptive`: a step down for `Options.adaptiveFps` / `Options.adaptiveCap`, or lift both.
+    func restart(mode: StreamMode? = nil, bitrateKbps: Int? = nil, fps: Int? = nil, maxWidth: Int? = nil, adaptive: AdaptiveChange? = nil) async throws {
         epoch.requestStop()
         try await lifecycle.run {
             await self.stopLocked()
             self.updateOptions { o in
                 if let maxWidth, maxWidth > 0 { o.maxWidth = maxWidth }
-                if let adaptiveCap { o.adaptiveCap = adaptiveCap > 0 ? adaptiveCap : nil }
+                switch adaptive {
+                case .step(.fps(let f))?: o.adaptiveFps = f
+                case .step(.width(let w))?: o.adaptiveCap = w
+                case .lift?: o.adaptiveCap = nil; o.adaptiveFps = nil
+                case nil: break
+                }
                 if let mode { o.mode = mode }
                 if let bitrateKbps { o.bitrateKbps = bitrateKbps }
                 if let fps, fps > 0 { o.fps = fps }
@@ -298,9 +317,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // ViewSize used to make this 0x0, ViewSizeLimits).
         updateOptions { o in
             if o.mode == .hybrid && o.codec != .hevc { o.mode = .fast }
-            // The adaptive cap is for fast and hybrid modes. Sharp mode (4:4:4 every frame) is the
-            // user's explicit choice of detail over frame rate: it keeps the native size.
-            if o.mode == .sharp || !Self.adaptiveWidthEnabled { o.adaptiveCap = nil }
+            // The adaptive caps are for fast and hybrid modes. Sharp mode (4:4:4 every frame) is the
+            // user's explicit choice of detail over frame rate: it keeps the native size and rate.
+            if o.mode == .sharp || !Self.adaptiveWidthEnabled { o.adaptiveCap = nil; o.adaptiveFps = nil }
         }
         let opts = options  // one consistent snapshot for this start
         let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: mode?.pixelHeight ?? display.height, maxWidth: opts.effectiveMaxWidth)
@@ -308,7 +327,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                                               pixelWidth: $0.pixelWidth, pixelHeight: $0.pixelHeight, captureWidth: pw, captureHeight: ph) }
         let hybrid = opts.mode == .hybrid
         let baseChroma: Chroma = (opts.mode == .sharp && opts.codec == .hevc) ? .yuv444 : .yuv420
-        let fps = max(1, min(opts.fps, 240))
+        let fps = opts.effectiveFps
         let autoBps = Int(Double(pw * ph * fps) * (baseChroma == .yuv444 ? 0.25 : 0.2))
         let bps = opts.bitrateKbps > 0 ? opts.bitrateKbps * 1000 : min(autoBps, 250_000_000)
         optionsLock.withLock { ceilingBpsValue = bps }
@@ -391,7 +410,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.running = true
             self.captureWidth = pw
             if opts.mode != .sharp && Self.adaptiveWidthEnabled {
-                if self.governor?.fps != fps { self.governor = CaptureSizeGovernor(fps: fps, cap: opts.adaptiveCap) }
+                if self.governor?.fps != opts.nominalFps {
+                    self.governor = CaptureSizeGovernor(fps: opts.nominalFps, cap: opts.adaptiveCap, fpsCap: opts.adaptiveFps)
+                }
                 self.governor?.restarted(nowUs: hostTimeMicros())
                 self.startGovernorTimer()
             } else {
@@ -418,6 +439,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         if wallclockPts { log("capture: encoder PTS = wall clock (GLIDE_PTS=wallclock)") }
         if queueDepth != 5 || nativeInterval { log("capture: SCK queueDepth \(queueDepth), minimumFrameInterval \(nativeInterval ? "native (none)" : "1/\(fps)")") }
         if let cap = opts.adaptiveCap, cap < opts.maxWidth, cap < nativeW { log("capture: capped at \(cap) px wide (the encoder couldn't keep up at \(min(nativeW, opts.maxWidth)) px)") }
+        if fps < opts.nominalFps { log("capture: capped at \(fps) fps (the encoder couldn't keep up at \(opts.nominalFps) fps)") }
         log("capture: display \(display.displayID) \(display.width)x\(display.height)pt (\(nativeW)px wide) -> \(pw)x\(ph)px, mode \(opts.mode), \(opts.codec) base \(baseChroma == .yuv444 ? "4:4:4" : "4:2:0")\(hybrid ? " + 4:4:4 sharp layer (on-demand)" : ""), \(fps)fps, \(bps / 1_000_000) Mbps")
     }
 
@@ -509,8 +531,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             let lifted = g.idleCheck(nowUs: hostTimeMicros())
             self.governor = g
             if lifted {
-                log("capture: the screen has been still for \(g.idleUs / 1_000_000) s; lifting the capture-size cap (re-capturing at the native width)")
-                self.onAdaptiveCap?(0)
+                log("capture: the screen has been still for \(g.idleUs / 1_000_000) s; lifting the capture caps (re-capturing at the native width and \(g.fps) fps)")
+                self.onAdaptiveCap?(.lift)
             }
         }
         t.resume()
@@ -561,9 +583,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         if replacedPending { stats.skippedBusy += 1 }
         // Only frames skipped because the encoder was full count against the capture size; frames
         // held back by network backpressure (`canSend`) are the send queue's business.
-        if let cap = governor?.frameCaptured(nowUs: cbUs, replacedPending: replacedPending && encoding >= maxInFlight, captureWidth: captureWidth) {
-            log("capture: the encoder can't keep up at \(captureWidth) px wide and \(ptsFps) fps (more than \(Int((governor?.skipRatio ?? 0) * 100))% of frames skipped); re-capturing at \(cap) px")
-            onAdaptiveCap?(cap)
+        if let step = governor?.frameCaptured(nowUs: cbUs, replacedPending: replacedPending && encoding >= maxInFlight, captureWidth: captureWidth) {
+            log("capture: the encoder can't keep up at \(captureWidth) px wide and \(ptsFps) fps (more than \(Int((governor?.skipRatio ?? 0) * 100))% of frames skipped); re-capturing at \(step)")
+            onAdaptiveCap?(.step(step))
         }
         resumeSharpIfDue(now: cbUs)
         latest = (pb, us, cbUs)

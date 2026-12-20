@@ -128,67 +128,92 @@ private func governorTests() {
     var g = CaptureSizeGovernor(fps: 120)
     g.restarted(nowUs: 0)
     var now: UInt64 = 0
-    var cap: Int?
-    func feed(_ g: inout CaptureSizeGovernor, seconds: Double, fps: Int, skipEvery: Int, width: Int) -> Int? {
+    var step: CaptureSizeGovernor.Step?
+    func feed(_ g: inout CaptureSizeGovernor, seconds: Double, fps: Int, skipEvery: Int, width: Int) -> CaptureSizeGovernor.Step? {
         let n = Int(seconds * Double(fps))
         for i in 0..<n {
             now += UInt64(1_000_000 / fps)
-            if let c = g.frameCaptured(nowUs: now, replacedPending: skipEvery > 0 && i % skipEvery == 0, captureWidth: width) { return c }
+            if let s = g.frameCaptured(nowUs: now, replacedPending: skipEvery > 0 && i % skipEvery == 0, captureWidth: width) { return s }
         }
         return nil
     }
-    cap = feed(&g, seconds: 1.05, fps: 120, skipEvery: 4, width: 3840)
-    check(cap == nil, "governor: one struggling window is not enough")
-    cap = feed(&g, seconds: 1.2, fps: 120, skipEvery: 4, width: 3840)
-    check(cap == 2560 && g.cap == 2560, "governor: two struggling windows at 3840 -> cap 2560")
+    step = feed(&g, seconds: 1.05, fps: 120, skipEvery: 4, width: 3840)
+    check(step == nil, "governor: one struggling window is not enough")
+    step = feed(&g, seconds: 1.2, fps: 120, skipEvery: 4, width: 3840)
+    check(step == .fps(60) && g.fpsCap == 60 && g.cap == nil && g.effectiveFps == 60,
+          "governor: two struggling windows at 4K120 -> 60 fps, still 3840 wide (frame rate before width)")
 
-    // 2560 at 120: ~8% skipped (the bench) -> keeps up, stays.
+    // 4K at 60: nothing skipped (the bench) -> keeps up, stays native.
     g.restarted(nowUs: now)
-    cap = feed(&g, seconds: 5, fps: 120, skipEvery: 12, width: 2560)
-    check(cap == nil, "governor: 8% skipped at 2560 -> no further step")
+    step = feed(&g, seconds: 5, fps: 60, skipEvery: 0, width: 3840)
+    check(step == nil && g.cap == nil && g.fpsCap == 60, "governor: 4K60 keeping up -> no further step")
+
+    // Still struggling at 60 fps: only now does the width step down, and the rate stays 60.
+    var slow = CaptureSizeGovernor(fps: 120)
+    slow.restarted(nowUs: now)
+    step = feed(&slow, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
+    check(step == .fps(60), "governor: slow encoder, first step is 60 fps")
+    slow.restarted(nowUs: now)
+    step = feed(&slow, seconds: 2.2, fps: 60, skipEvery: 4, width: 3840)
+    check(step == .width(2560) && slow.cap == 2560 && slow.fpsCap == 60, "governor: still struggling at 4K60 -> 2560 wide at 60 fps")
+    slow.restarted(nowUs: now)
+    step = feed(&slow, seconds: 2.2, fps: 60, skipEvery: 2, width: 2560)
+    check(step == .width(1920), "governor: still struggling at 2560 -> 1920")
+    slow.restarted(nowUs: now)
+    step = feed(&slow, seconds: 5, fps: 60, skipEvery: 2, width: 1920)
+    check(step == nil, "governor: never below 1920")
+
+    // Busy is judged against the current rate: 40 captures a second at a 60 fps cap is sustained
+    // motion (at least half of 60), though it would not be against the nominal 120.
+    var capped = CaptureSizeGovernor(fps: 120, fpsCap: 60)
+    capped.restarted(nowUs: now)
+    step = feed(&capped, seconds: 2.2, fps: 40, skipEvery: 4, width: 3840)
+    check(step == .width(2560), "governor: busy counted against the capped rate (40 of 60, not 40 of 120)")
+    var uncapped = CaptureSizeGovernor(fps: 120)
+    uncapped.restarted(nowUs: now)
+    step = feed(&uncapped, seconds: 2.2, fps: 40, skipEvery: 4, width: 3840)
+    check(step == nil, "governor: 40 captures a second at 120 fps nominal is not sustained motion")
+
+    // A 60 fps session goes straight to the width.
+    var at60 = CaptureSizeGovernor(fps: 60)
+    at60.restarted(nowUs: now)
+    step = feed(&at60, seconds: 2.2, fps: 60, skipEvery: 4, width: 3840)
+    check(step == .width(2560) && at60.fpsCap == nil, "governor: at 60 fps nominal, the first step is the width")
 
     // Sparse updates (typing) never count as struggling, even if every one was skipped.
     var sparse = CaptureSizeGovernor(fps: 60)
     sparse.restarted(nowUs: now)
-    cap = feed(&sparse, seconds: 5, fps: 10, skipEvery: 1, width: 3840)
-    check(cap == nil, "governor: sparse frames are not sustained motion")
-
-    // 4K at 60, two in flight: nothing skipped -> native stays.
-    var ok60 = CaptureSizeGovernor(fps: 60)
-    ok60.restarted(nowUs: now)
-    cap = feed(&ok60, seconds: 5, fps: 60, skipEvery: 0, width: 3840)
-    check(cap == nil && ok60.cap == nil, "governor: 4K60 keeping up -> native")
+    step = feed(&sparse, seconds: 5, fps: 10, skipEvery: 1, width: 3840)
+    check(step == nil, "governor: sparse frames are not sustained motion")
 
     // Lifting after the screen has been still (counted from the last frame or capture start).
     g.restarted(nowUs: now)
     check(!g.idleCheck(nowUs: now + 1_000_000), "governor: 1 s still -> keep the cap")
-    check(g.idleCheck(nowUs: now + 5_000_000) && g.cap == nil, "governor: 5 s still -> lift the cap")
+    check(g.idleCheck(nowUs: now + 5_000_000) && g.cap == nil && g.fpsCap == nil && g.effectiveFps == 120,
+          "governor: 5 s still -> lift the caps (back to 120 fps)")
+    check(!g.idleCheck(nowUs: now + 10_000_000), "governor: nothing to lift -> no re-capture")
     let liftedAt = now + 5_000_000
     now = liftedAt
     g.restarted(nowUs: now)
-    cap = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
-    check(cap == 2560 && g.relapses == 1 && g.idleUs == 20_000_000, "governor: struggling again within a minute of a lift -> cap 2560, next lift needs 20 s still")
-    check(!g.idleCheck(nowUs: now + 10_000_000) && g.cap == 2560, "governor: after a relapse, 10 s still is not enough")
-    check(g.idleCheck(nowUs: now + 20_000_000) && g.cap == nil, "governor: after a relapse, 20 s still lifts the cap (never capped for good)")
+    step = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
+    check(step == .fps(60) && g.relapses == 1 && g.idleUs == 20_000_000, "governor: struggling again within a minute of a lift -> 60 fps, next lift needs 20 s still")
+    check(!g.idleCheck(nowUs: now + 10_000_000) && g.fpsCap == 60, "governor: after a relapse, 10 s still is not enough")
+    check(g.idleCheck(nowUs: now + 20_000_000) && g.fpsCap == nil, "governor: after a relapse, 20 s still lifts the cap (never capped for good)")
     now += 20_000_000
     g.restarted(nowUs: now)
-    cap = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
-    check(cap == 2560 && g.relapses == 2 && g.idleUs == 60_000_000, "governor: a second relapse -> next lift needs 60 s still")
+    step = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
+    check(step == .fps(60) && g.relapses == 2 && g.idleUs == 60_000_000, "governor: a second relapse -> next lift needs 60 s still")
+    // The width step right after a frame-rate step is not another relapse.
+    g.restarted(nowUs: now)
+    step = feed(&g, seconds: 2.2, fps: 60, skipEvery: 4, width: 3840)
+    check(step == .width(2560) && g.relapses == 2, "governor: frame rate then width after one lift counts one relapse")
     now += 70_000_000
-    check(g.idleCheck(nowUs: now) && g.cap == nil, "governor: 60 s still lifts it again")
+    check(g.idleCheck(nowUs: now) && g.cap == nil && g.fpsCap == nil, "governor: 60 s still lifts both caps")
     // A step-down long after a lift isn't a relapse.
     now += 120_000_000
     g.restarted(nowUs: now)
-    cap = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
-    check(cap == 2560 && g.relapses == 2 && g.idleUs == 60_000_000, "governor: struggling two minutes after a lift is not a relapse; the last step repeats")
-    // Never below 1920.
-    var low = CaptureSizeGovernor(fps: 120)
-    low.restarted(nowUs: now)
-    cap = feed(&low, seconds: 2.2, fps: 120, skipEvery: 2, width: 2560)
-    check(cap == 1920, "governor: still struggling at 2560 -> 1920")
-    low.restarted(nowUs: now)
-    cap = feed(&low, seconds: 5, fps: 120, skipEvery: 2, width: 1920)
-    check(cap == nil, "governor: never below 1920")
+    step = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
+    check(step == .fps(60) && g.relapses == 2 && g.idleUs == 60_000_000, "governor: struggling two minutes after a lift is not a relapse; the last step repeats")
 }
 
 private func tuningTests() {
