@@ -16,6 +16,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-20
+
+Protocol version 2 is unchanged.
+
 ### Changed
 
 - A 4K Mac stays at full resolution when its video encoder can't keep up with 120 fps: the host
@@ -1174,7 +1178,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/sudoBrandino/glide/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/sudoBrandino/glide/compare/v0.8.8...v0.9.0
 [0.8.8]: https://github.com/sudoBrandino/glide/compare/v0.8.7...v0.8.8
 [0.8.7]: https://github.com/sudoBrandino/glide/compare/v0.8.6...v0.8.7
