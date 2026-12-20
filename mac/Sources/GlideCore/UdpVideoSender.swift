@@ -150,7 +150,7 @@ public struct UdpRateController: Sendable {
     /// Loss has stayed above 20% for `forUs` while at the floor (a fallback trigger, §9.7): judged
     /// windows show it, the newest at least `forUs` after the first. Time alone proves nothing (a
     /// light stream's next window can be 2 s away), so one lossy window never triggers it.
-    public func lossyAtFloor(nowUs: UInt64, forUs: UInt64 = 2_000_000) -> Bool {
+    public func lossyAtFloor(forUs: UInt64 = 2_000_000) -> Bool {
         guard let since = highLossAtFloorSinceUs, let last = lastLossyAtFloorUs else { return false }
         return last >= since + forUs
     }
@@ -589,7 +589,11 @@ public final class UdpVideoSender {
         nextProbeId += 1
         guard let d = seal(.probe(id: id, sentUs: nowUs)) else { return nil }
         outstandingProbes[id] = (nowUs, peer)
-        if outstandingProbes.count > 256, let oldest = outstandingProbes.keys.min() { outstandingProbes.removeValue(forKey: oldest) }
+        // A candidate's probe ids go with them, so its set is bounded too while it persists.
+        if outstandingProbes.count > 256, let oldest = outstandingProbes.keys.min() {
+            outstandingProbes.removeValue(forKey: oldest)
+            candidateProbes.remove(oldest)
+        }
         outbox.append((d, peer))
         return id
     }
@@ -655,7 +659,7 @@ public final class UdpVideoSender {
     private var candidateProbeGapUs: UInt64 { candidateProbesSent < limits.candidateProbeMax ? limits.probeSetupUs : limits.candidateProbeSlowUs }
 
     private func streamChecks(nowUs: UInt64) {
-        if rate.lossyAtFloor(nowUs: nowUs) {
+        if rate.lossyAtFloor() {
             fail(String(format: "loss stayed above 20%% for 2 s at the %.0f Mbps floor", Double(rate.floor) / 1e6))
             return
         }
@@ -752,12 +756,17 @@ public final class UdpVideoSender {
         if candidate != nil { t = min(t, (lastCandidateProbeUs ?? nowUs) + candidateProbeGapUs, candidateLastRxUs + limits.deadPathUs) }
         if isStreaming {
             if pendingBytes > 0 { t = min(t, nowUs + max(pacer.waitUs, 500)) }
-            if let m = messages.last, m.fullySent {
+            // Not while the last fragment is already queued for resend: the pacer's term above
+            // wakes for it, and a due tail probe would otherwise poll every 200 µs until it leaves.
+            if let m = messages.last, m.fullySent, !m.resendPending.contains(m.fragCount - 1) {
                 t = min(t, tailSeq == m.seq ? tailDueUs : m.lastSentUs + UInt64(max(2 * (srttUs ?? 0), 20_000)))
             }
         }
         return max(t, nowUs + 200)
     }
+
+    /// How many probe ids sent to the candidate are still held (tests).
+    public var candidateProbesHeld: Int { candidateProbes.count }
 
     /// The replay window's highest seen seq (tests).
     public var highestReceivedSeq: UInt64? { replay.highest }

@@ -21,6 +21,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - On a network that loses a few percent of packets at random, such as weak Wi-Fi, the Mac host
   no longer slowly lowers the video bitrate over UDP. It now lowers it only when the loss shows
   real congestion, so the picture stays sharp while lost packets are resent.
+- The Mac host no longer wakes thousands of times a second while it resends a large lost frame
+  over UDP, and its memory no longer grows slowly while a new network address it hasn't confirmed
+  keeps sending to it.
 
 ## [0.9.1] - 2026-12-20
 

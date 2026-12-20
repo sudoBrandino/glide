@@ -703,6 +703,53 @@ private func udpSenderTests() {
         check(wake == t + 21_500, "udp tail: ... and the sender sleeps until then, no spinning (wakes +\(Int(wake) - Int(t + 20_500)) µs)")
     }
 
+    // A tail probe due while the last fragment is still queued for resend behind the pacer doesn't
+    // make the sender poll every 200 µs: a whole-message NACK of a 400 KB keyframe at the floor
+    // wakes about once per fragment the pacer lets out (#158).
+    do {
+        var t: UInt64 = 22_000_000
+        let (s, v) = streamingPair(ceiling: 2_000_000, at: &t)
+        _ = s.enqueue(Data(repeating: 5, count: 400_000), resync: true, independent: true, nowUs: t)
+        let start = t
+        // Delivered (so the Feedback below is a plausible one), but the NACK asks for all of it again.
+        while s.backlogBytes > 0 && t < start + 2_000_000 {
+            for d in s.poll(nowUs: t).datagrams { v.receive(d.data, nowMs: Int(t / 1000)) }
+            t = s.nextWakeUs(nowUs: t)
+        }
+        s.receive(v.feedback(nowMs: 0, srttMs: 2, nacks: [UdpNack(msgSeq: 0, first: 0, count: UdpVideo.wholeMessage)], nextSeq: 0),
+                  from: v.peer, nowUs: t)
+        let nackAt = t
+        var polls = 0, resent = 0
+        while s.backlogBytes > 0 && t < nackAt + 2_000_000 {
+            resent += fragments(s.poll(nowUs: t).datagrams, v).filter { $0.flags & UdpFragment.retransmit != 0 }.count
+            polls += 1
+            t = s.nextWakeUs(nowUs: t)
+        }
+        let frags = (400_000 + 1150) / 1151
+        check(resent >= frags && polls < 2 * frags,
+              "udp tail: a whole-message NACK at the floor drains in \(polls) polls for \(resent) fragments over \((t - nackAt) / 1000) ms, no 200 µs spin")
+    }
+
+    // A candidate that keeps sending for a long time holds at most as many probe ids as are
+    // outstanding (256), not one more every 250 ms (#158).
+    do {
+        var t: UInt64 = 23_000_000
+        let (s, v) = streamingPair(at: &t)
+        let b = UdpPeer.make(ip: "198.51.100.40", port: 40002, family: AF_INET6)!
+        let start = t
+        var nextRx = t, id: UInt64 = 1000, peak = 0
+        while t < start + 80_000_000 {
+            if t >= nextRx { s.receive(v.seal(.probe(id: id, sentUs: 0)), from: b, nowUs: t); id += 1; nextRx = t + 200_000 }
+            for d in s.poll(nowUs: t).datagrams where d.to != b {
+                for r in v.receive(d.data, nowMs: Int(t / 1000)) { s.receive(r, from: v.peer, nowUs: t) }
+            }
+            peak = max(peak, s.candidateProbesHeld)
+            t = min(s.nextWakeUs(nowUs: t), nextRx)
+        }
+        check(s.candidate == b && peak <= 256 && s.candidateProbesHeld > 200,
+              "udp roaming: a candidate probed for 80 s holds at most 256 probe ids (peak \(peak), now \(s.candidateProbesHeld))")
+    }
+
     // Pacing: pace = clamp(4 × bitrate, 8 Mbps, 1 Gbps), burst 64 KiB, retransmissions first.
     do {
         check(UdpPacer.paceBps(bitrate: 1_000_000) == 8_000_000 && UdpPacer.paceBps(bitrate: 10_000_000) == 40_000_000
@@ -769,7 +816,7 @@ private func udpSenderTests() {
         var lossy = UdpRateController(ceiling: 2_000_000)
         var h2: UInt64 = 0, r2: UInt32 = 0, t2: UInt64 = 0
         while t2 <= 2_300_000 { h2 += 100; r2 &+= 50; lossy.feedback(nowUs: t2, highestRx: h2, rxPackets: r2, queueDelayUs: 0, srttUs: nil); t2 += 50_000 }
-        check(lossy.lossyAtFloor(nowUs: t2), "udp rate: 50% loss at the floor for 2 s -> fallback trigger")
+        check(lossy.lossyAtFloor(), "udp rate: 50% loss at the floor for 2 s -> fallback trigger")
         // A light stream at the floor (20 datagrams/s): one burst of 12 lost makes one lossy window,
         // and the clean one 2 s later ends it; sustained 30% loss still triggers (§9.7 "stays").
         for burst in [true, false] {
@@ -784,7 +831,7 @@ private func udpSenderTests() {
                     k += 1
                 }
                 // The sender's timer may poll just before a Feedback is processed.
-                if fired == nil, f.lossyAtFloor(nowUs: tt) { fired = tt }
+                if fired == nil, f.lossyAtFloor() { fired = tt }
                 if tt % 100_000 == 0 {
                     f.feedback(nowUs: tt, highestRx: hi, rxPackets: rx, queueDelayUs: 0, srttUs: 2_000)
                     if firstLossy == nil, (f.loss ?? 0) > 0.2 { firstLossy = tt }
@@ -890,7 +937,7 @@ private func udpSenderTests() {
             r.feedback(nowUs: t, highestRx: hi, rxPackets: rx, queueDelayUs: 0, srttUs: 2_000)
             t += 100_000
         }
-        check(r.bitrate == 20_000_000 && !r.lossyAtFloor(nowUs: t), "udp rate: one lost keepalive on an idle path keeps the bitrate (\(r.bitrate / 1000) kbps)")
+        check(r.bitrate == 20_000_000 && !r.lossyAtFloor(), "udp rate: one lost keepalive on an idle path keeps the bitrate (\(r.bitrate / 1000) kbps)")
         var low = UdpRateController(ceiling: 20_000_000)
         hi = 0; rx = 0; t = 0
         while low.bitrate > 2_000_000 { hi += 200; rx &+= 20; low.feedback(nowUs: t, highestRx: hi, rxPackets: rx, queueDelayUs: 0, srttUs: 2_000); t += 50_000 }
@@ -908,7 +955,7 @@ private func udpSenderTests() {
         var r = UdpRateController(ceiling: 2_000_000)
         var hi: UInt64 = 0, rx: UInt32 = 0, t: UInt64 = 0
         while t <= 4_500_000 { hi += 2; rx &+= 1; r.feedback(nowUs: t, highestRx: hi, rxPackets: rx, queueDelayUs: 0, srttUs: nil); t += 50_000 }
-        check(r.lossyAtFloor(nowUs: t) && (r.loss ?? 0) > 0.4, "udp rate: 40 datagrams/s at 50% loss at the floor -> measured, fallback trigger")
+        check(r.lossyAtFloor() && (r.loss ?? 0) > 0.4, "udp rate: 40 datagrams/s at 50% loss at the floor -> measured, fallback trigger")
     }
     // The sender applies the controller and reports a new bitrate.
     do {
