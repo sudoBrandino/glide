@@ -180,6 +180,18 @@ private func governorTests() {
     step = feed(&at60, seconds: 2.2, fps: 60, skipEvery: 4, width: 3840)
     check(step == .width(2560) && at60.fpsCap == nil, "governor: at 60 fps nominal, the first step is the width")
 
+    // Overlapping restarts: a fresh, uncapped governor (a viewer mode change) and then a start that
+    // committed the 60 fps step from before. The governor adopts it and can still lift it.
+    var raced = CaptureSizeGovernor(fps: 90)
+    raced.adopt(cap: nil, fpsCap: 60)
+    raced.restarted(nowUs: now)
+    check(raced.fpsCap == 60 && raced.effectiveFps == 60, "governor: adopts the committed 60 fps cap after overlapping restarts")
+    check(raced.idleCheck(nowUs: now + 5_000_000) && raced.fpsCap == nil && raced.effectiveFps == 90, "governor: an adopted cap is lifted when the screen is still")
+    var moot = CaptureSizeGovernor(fps: 30, fpsCap: 60)
+    check(moot.fpsCap == nil && !moot.idleCheck(nowUs: now + 60_000_000), "governor: a cap at or above the nominal rate is moot (no lift re-capture)")
+    moot.adopt(cap: nil, fpsCap: 30)
+    check(moot.fpsCap == nil, "governor: adopting a cap equal to the nominal rate keeps none")
+
     // Sparse updates (typing) never count as struggling, even if every one was skipped.
     var sparse = CaptureSizeGovernor(fps: 60)
     sparse.restarted(nowUs: now)

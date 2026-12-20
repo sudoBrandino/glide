@@ -118,7 +118,14 @@ public struct CaptureSizeGovernor: Sendable {
         self.idleSteps = idleSteps.isEmpty ? CaptureSizeGovernor.defaultIdleSteps : idleSteps
         self.relapseUs = relapseUs
         self.cap = cap
-        self.fpsCap = fpsCap.map { max(1, $0) }
+        self.fpsCap = fpsCap.flatMap { $0 < self.fps ? max(1, $0) : nil }
+    }
+
+    /// Takes the caps a (re)start actually committed (they can differ from this governor's when
+    /// restarts overlap, e.g. a viewer mode change racing a step). Relapse history is kept.
+    public mutating func adopt(cap: Int?, fpsCap: Int?) {
+        self.cap = cap
+        self.fpsCap = fpsCap.flatMap { $0 < fps ? max(1, $0) : nil }
     }
 
     /// A new capture start at `captureWidth`: counting starts over.

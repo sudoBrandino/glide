@@ -320,6 +320,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             // The adaptive caps are for fast and hybrid modes. Sharp mode (4:4:4 every frame) is the
             // user's explicit choice of detail over frame rate: it keeps the native size and rate.
             if o.mode == .sharp || !Self.adaptiveWidthEnabled { o.adaptiveCap = nil; o.adaptiveFps = nil }
+            // A nominal rate at or below the cap (the viewer asked for less) makes the cap moot:
+            // drop it, so a later lift doesn't re-capture at the same rate.
+            if let f = o.adaptiveFps, o.nominalFps <= f { o.adaptiveFps = nil }
         }
         let opts = options  // one consistent snapshot for this start
         let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: mode?.pixelHeight ?? display.height, maxWidth: opts.effectiveMaxWidth)
@@ -412,6 +415,10 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             if opts.mode != .sharp && Self.adaptiveWidthEnabled {
                 if self.governor?.fps != opts.nominalFps {
                     self.governor = CaptureSizeGovernor(fps: opts.nominalFps, cap: opts.adaptiveCap, fpsCap: opts.adaptiveFps)
+                } else {
+                    // What this start committed, which an overlapping restart can make differ from
+                    // the governor's own idea (it must be able to lift what is actually applied).
+                    self.governor?.adopt(cap: opts.adaptiveCap, fpsCap: opts.adaptiveFps)
                 }
                 self.governor?.restarted(nowUs: hostTimeMicros())
                 self.startGovernorTimer()
