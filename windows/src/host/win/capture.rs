@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, Result};
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, E_ACCESSDENIED, E_NOTIMPL, HMODULE, LUID, POINT, RECT};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, E_ACCESSDENIED, E_NOTIMPL, LUID, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -239,23 +239,8 @@ impl Device {
     pub fn new(adapter: &IDXGIAdapter1) -> Result<Device> {
         crate::win::d3d::mf_startup()?;
         unsafe {
-            let mut device = None;
-            let mut context = None;
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
-            let adapter: IDXGIAdapter = adapter.cast()?;
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
-            let device: ID3D11Device = device.unwrap();
-            let context: ID3D11DeviceContext = context.unwrap();
+            let (device, context, _) = crate::win::d3d::create_device(Some(&adapter.cast()?), &levels)?;
             // The encoder MFT uses the device from its own threads.
             let mt: ID3D11Multithread = context.cast()?;
             let _ = mt.SetMultithreadProtected(true);

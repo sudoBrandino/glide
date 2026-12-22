@@ -408,7 +408,7 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
    ([THREAT_MODEL.md](THREAT_MODEL.md#administrator-approval-on-windows)). The elevated step
    (`Glide.exe --usb-setup`, for anything with bind or unbind in it) takes the
    libraries it is linked to or asks for from System32 only (what Windows' own libraries load while
-   it starts isn't covered, see there), and runs `usbipd.exe` by an absolute path only an
+   it starts isn't covered, and CI checks this on Windows Server only, see there), and runs `usbipd.exe` by an absolute path only an
    administrator can change
    (the installer's `APPLICATIONFOLDER` in HKLM, else the Program Files known folder; never an
    environment variable or `PATH`), with a fixed argument list, and changes nothing else. It

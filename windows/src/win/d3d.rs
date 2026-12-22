@@ -1,12 +1,59 @@
 //! D3D11 device creation (video support + multithread protection) and the MF DXGI device manager.
 
-use windows::core::{Interface, Result, PCSTR};
+use std::ffi::c_void;
+use windows::core::{s, w, Error, Interface, Result, HRESULT, PCSTR};
 use windows::Win32::Foundation::{HMODULE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D::Fxc::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+
+/// D3D11 device and immediate context, with video and BGRA support, and the feature level it got.
+/// `adapter` None is the default hardware one.
+///
+/// It loads d3d11.dll here instead of calling the `windows` crate's `D3D11CreateDevice`, which
+/// would link every Glide.exe process to it, the elevated USB setup step included. As that starts,
+/// d3d11.dll's own request for dxgi.dll, which looks in the exe's folder first, can come before
+/// the exe's, which doesn't: about 1 start in 200 took a dxgi.dll planted there (#129,
+/// tests/planted-dlls.ps1). Loaded this way, it takes what it needs from System32 too.
+pub fn create_device(adapter: Option<&IDXGIAdapter>, levels: &[D3D_FEATURE_LEVEL]) -> Result<(ID3D11Device, ID3D11DeviceContext, D3D_FEATURE_LEVEL)> {
+    type CreateDevice = unsafe extern "system" fn(
+        *mut c_void,
+        D3D_DRIVER_TYPE,
+        HMODULE,
+        D3D11_CREATE_DEVICE_FLAG,
+        *const D3D_FEATURE_LEVEL,
+        u32,
+        u32,
+        *mut Option<ID3D11Device>,
+        *mut D3D_FEATURE_LEVEL,
+        *mut Option<ID3D11DeviceContext>,
+    ) -> HRESULT;
+    let (mut device, mut context, mut level) = (None, None, D3D_FEATURE_LEVEL::default());
+    // SAFETY: the type is D3D11CreateDevice's from d3d11.h, the pointers are valid for the call,
+    // and the library is never unloaded.
+    unsafe {
+        let d3d11 = LoadLibraryExW(w!("d3d11.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+        let create = GetProcAddress(d3d11, s!("D3D11CreateDevice")).ok_or_else(Error::from_thread)?;
+        let create: CreateDevice = std::mem::transmute(create);
+        create(
+            adapter.map_or(std::ptr::null_mut(), Interface::as_raw),
+            if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            levels.as_ptr(),
+            levels.len() as u32,
+            D3D11_SDK_VERSION,
+            &mut device,
+            &mut level,
+            &mut context,
+        )
+        .ok()?;
+    }
+    Ok((device.unwrap(), context.unwrap(), level))
+}
 
 /// Compiles one entry point of HLSL source `src` (D3DCompile, d3dcompiler_47.dll: part of
 /// Windows, so the build needs no shader compiler). `name` labels compile errors.
@@ -80,24 +127,7 @@ impl Gpu {
     pub fn new() -> Result<Gpu> {
         mf_startup()?;
         unsafe {
-            let mut device = None;
-            let mut context = None;
-            let mut fl = D3D_FEATURE_LEVEL::default();
-            let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                flags,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                Some(&mut fl),
-                Some(&mut context),
-            )?;
-            let device: ID3D11Device = device.unwrap();
-            let context: ID3D11DeviceContext = context.unwrap();
+            let (device, context, fl) = create_device(None, &[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0])?;
             // Decoder (MF) and our renderer share the immediate context.
             let mt: ID3D11Multithread = context.cast()?;
             let _ = mt.SetMultithreadProtected(true);
@@ -164,6 +194,22 @@ impl Gpu {
             let mut q = None;
             self.device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut q))?;
             Ok(q.unwrap())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Without a GPU (CI) the adapter is Windows' software one, which has no video support.
+    #[test]
+    fn creates_a_device_on_the_first_adapter() {
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+        let adapter: IDXGIAdapter = unsafe { factory.EnumAdapters1(0) }.unwrap().cast().unwrap();
+        match create_device(Some(&adapter), &[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]) {
+            Ok((device, _, level)) => assert_eq!(unsafe { device.GetFeatureLevel() }, level),
+            Err(e) => assert_eq!(e.code(), DXGI_ERROR_UNSUPPORTED),
         }
     }
 }
