@@ -14,7 +14,7 @@
 
 use super::{clipboard, paste_target};
 use crate::clipboard::PRIVACY_FORMATS;
-use crate::paste::{file_group_descriptor, Entry, Listing, Paste, PasteError, Reader, Waiter, Waker, MARK};
+use crate::paste::{file_group_descriptor, Entry, Listing, Paste, PasteError, Pastes, Reader, Waiter, Waker, MARK};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -161,7 +161,7 @@ struct Files {
     /// Set by the last request for the descriptor; the indexes that follow refer to it. With
     /// whether it had marks.
     listing: Mutex<Option<(Arc<Listing>, bool)>>,
-    in_operation: AtomicBool,
+    pastes: Mutex<Pastes>,
 }
 
 impl Files {
@@ -172,7 +172,13 @@ impl Files {
         let marks = !paste_target::lacks_streams(move || woken(), |t| asked.wait(t));
         let waiter = ComWaiter(Event::new()?);
         let l = self.paste.listing(self.gen, self.clip, &waiter).map_err(|e| Error::from(com_error(&e)))?;
-        *self.listing.lock().unwrap() = Some((l.clone(), marks));
+        let others = self.pastes.lock().unwrap().asked();
+        let mut listing = self.listing.lock().unwrap();
+        // With and without marks the indexes mean different files. A paste that goes on keeps its own.
+        if others && listing.as_ref().is_some_and(|(_, m)| *m != marks) {
+            return Err(HRESULT::from(ERROR_BUSY).into());
+        }
+        *listing = Some((l.clone(), marks));
         Ok((l, marks))
     }
 
@@ -275,14 +281,14 @@ impl IDataObjectAsyncCapability_Impl for Files_Impl {
         Ok(true.into())
     }
     fn StartOperation(&self, _: Ref<IBindCtx>) -> Result<()> {
-        self.in_operation.store(true, Ordering::Relaxed);
+        self.pastes.lock().unwrap().start();
         Ok(())
     }
     fn InOperation(&self) -> Result<BOOL> {
-        Ok(self.in_operation.load(Ordering::Relaxed).into())
+        Ok((self.pastes.lock().unwrap().any()).into())
     }
     fn EndOperation(&self, _: HRESULT, _: Ref<IBindCtx>, _: u32) -> Result<()> {
-        self.in_operation.store(false, Ordering::Relaxed);
+        self.pastes.lock().unwrap().end();
         Ok(())
     }
 }
@@ -523,7 +529,7 @@ fn run(paste: &Paste, event: &Event, quit: &AtomicBool) {
 }
 
 fn place(paste: &Paste, gen: u64, clip: u32) -> bool {
-    let files: IDataObject = Files { paste: paste.clone(), gen, clip, listing: Mutex::new(None), in_operation: AtomicBool::new(false) }.into();
+    let files: IDataObject = Files { paste: paste.clone(), gen, clip, listing: Mutex::new(None), pastes: Mutex::default() }.into();
     let started = Instant::now();
     match unsafe { OleSetClipboard(&files) } {
         Ok(()) => {

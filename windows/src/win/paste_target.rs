@@ -21,7 +21,7 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 /// window that doesn't answer can't hold up the paste; `wait` waits for `wake`.
 pub fn lacks_streams(wake: impl Fn() + Send + 'static, wait: impl FnOnce(Duration)) -> bool {
     let front = unsafe { GetForegroundWindow() };
-    if class_of(front) != "CabinetWClass" || !in_file_list(front) {
+    if class_of(front) != "CabinetWClass" || !goes_to_shown_folder(front) {
         return false; // the desktop, a file dialog, another program, a folder in the navigation pane
     }
     let front = front.0 as isize;
@@ -46,9 +46,10 @@ fn class_of(hwnd: HWND) -> String {
     String::from_utf16_lossy(&name[..n as usize])
 }
 
-/// Is the keyboard in the file list of `front`? Only then does a paste go to the folder shown (or
-/// to one selected in it, on the same drive): the navigation pane has a paste of its own.
-fn in_file_list(front: HWND) -> bool {
+/// Does a paste in the Explorer window `front` go to the folder it shows (or to one selected in it,
+/// on the same drive)? Yes from the file list and its menu, where the keyboard is back by the time
+/// the files are asked for, and from the toolbar. The navigation pane pastes into any folder.
+fn goes_to_shown_folder(front: HWND) -> bool {
     unsafe {
         let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
         if GetGUIThreadInfo(GetWindowThreadProcessId(front, None), &mut gui).is_err() {
@@ -56,10 +57,11 @@ fn in_file_list(front: HWND) -> bool {
         }
         let mut at = gui.hwndFocus;
         while !at.is_invalid() && at != front {
-            if class_of(at) == "SHELLDLL_DefView" {
+            let (class, parent) = (class_of(at), GetParent(at).unwrap_or_default());
+            if class == "SHELLDLL_DefView" || (class == "Microsoft.UI.Content.DesktopChildSiteBridge" && parent == front) {
                 return true;
             }
-            at = GetParent(at).unwrap_or_default();
+            at = parent;
         }
         false
     }

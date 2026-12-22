@@ -146,6 +146,35 @@ impl Listing {
     }
 }
 
+/// The pastes going on that said so (Explorer's). Each asks for the descriptor once, right after it
+/// starts, and then goes by the indexes in it.
+#[derive(Default)]
+pub struct Pastes {
+    running: u32,
+    /// Of those, how many haven't asked for the descriptor yet.
+    starting: u32,
+}
+
+impl Pastes {
+    pub fn start(&mut self) {
+        self.running += 1;
+        self.starting += 1;
+    }
+    pub fn end(&mut self) {
+        self.running = self.running.saturating_sub(1);
+        self.starting = self.starting.min(self.running);
+    }
+    pub fn any(&self) -> bool {
+        self.running > 0
+    }
+    /// Somebody asks for the descriptor. Is another paste using the last one?
+    pub fn asked(&mut self) -> bool {
+        let own = self.starting.min(1);
+        self.starting -= own;
+        self.running - self.starting > own
+    }
+}
+
 /// The Mac's list as items for Explorer: checked like an offer, names sanitized and inert, every
 /// folder listed before its files, no two entries with the same name.
 fn build_listing(gen: u64, clip: u32, total: u64, entries: &[FileEntry], limits: &Limits) -> Result<Listing, Fail> {
@@ -1245,6 +1274,28 @@ pub(crate) mod tests {
                 Err(e) => return (out, Err(e)),
             }
         }
+    }
+
+    #[test]
+    fn a_paste_going_on_keeps_its_descriptor() {
+        let mut p = Pastes::default();
+        assert!(!p.asked()); // a reader that isn't a paste
+        p.start();
+        assert!(!p.asked()); // its own
+        assert!(p.asked()); // a reader meanwhile
+        p.start();
+        assert!(p.asked()); // a second paste
+        p.end();
+        assert!(p.any() && p.asked());
+        p.end();
+        assert!(!p.any() && !p.asked());
+        p.start();
+        p.end(); // never asked
+        p.start();
+        assert!(!p.asked());
+        p.end();
+        p.end();
+        assert!(!p.any());
     }
 
     #[test]
