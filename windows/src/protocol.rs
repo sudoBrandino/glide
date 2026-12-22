@@ -37,6 +37,8 @@ pub const CAP_SECURITY_KEYS: u32 = 1 << 17;
 pub const CAP_USB: u32 = 1 << 18;
 /// Encrypted UDP video with TCP fallback (§9).
 pub const CAP_UDP_VIDEO: u32 = 1 << 19;
+/// Pasting files copied on the host (§6.7). Means nothing without `CAP_CLIPBOARD` and `CAP_FILES`.
+pub const CAP_FILE_CLIP: u32 = 1 << 20;
 
 /// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
 pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
@@ -149,6 +151,14 @@ pub const MSG_FILE_DONE: u8 = 0x77;
 pub const MSG_FILE_PULL: u8 = 0x78;
 /// H→C only.
 pub const MSG_FILE_PULL_RESULT: u8 = 0x79;
+/// H→C only (§6.7): the host's clipboard holds copied files.
+pub const MSG_FILE_CLIP: u8 = 0x7A;
+/// C→H only (§6.7).
+pub const MSG_FILE_CLIP_LIST: u8 = 0x7B;
+/// H→C only (§6.7).
+pub const MSG_FILE_CLIP_LISTING: u8 = 0x7C;
+/// C→H only (§6.7).
+pub const MSG_FILE_CLIP_FETCH: u8 = 0x7D;
 /// Largest FileChunk payload.
 pub const FILE_CHUNK_MAX: usize = 256 << 10;
 /// A sender keeps at most this many chunk bytes unacknowledged (FileAck); protocol maximum.
@@ -160,8 +170,12 @@ pub const FILE_SEND_WINDOW: u64 = 512 << 10;
 pub const FILE_CAPS_RECEIVE: u32 = 1 << 0;
 /// FileCaps.flags: the host can send files (menu, FilePull).
 pub const FILE_CAPS_SEND: u32 = 1 << 1;
+/// FileCaps.flags: the host announces copied files (§6.7).
+pub const FILE_CAPS_CLIP: u32 = 1 << 2;
 /// Host-chosen transfer ids have bit 31 set; viewer ids are 1..=0x7FFF_FFFF.
 pub const FILE_HOST_ID_BIT: u32 = 0x8000_0000;
+/// Fetches of copied files (§6.7) have bits 31 and 30 set. The viewer picks these ids, the host sends the data.
+pub const FILE_FETCH_ID_BITS: u32 = 0xC000_0000;
 
 // Security keys (§7): 0x90-0x95, encoded and decoded by `crate::seckey::SkMsg`.
 /// H→C only.
@@ -410,6 +424,14 @@ pub enum FileMsg {
     Pull,
     /// 0x79, H→C: answer to Pull (0 = an offer follows).
     PullResult { status: u8, detail: String },
+    /// 0x7A, H→C: the host's clipboard holds `items` copied files and folders (0 = no longer).
+    Clip { clip: u32, items: u32 },
+    /// 0x7B, C→H: which files are those?
+    ClipList { clip: u32 },
+    /// 0x7C, H→C: answer to ClipList; `files` is empty unless `status` is 0.
+    ClipListing { clip: u32, status: u8, detail: String, total_bytes: u64, files: Vec<FileEntry> },
+    /// 0x7D, C→H: send the listed files from index `first` on, as transfer `id`.
+    ClipFetch { id: u32, clip: u32, first: u32 },
 }
 
 impl fmt::Debug for FileMsg {
@@ -430,13 +452,19 @@ impl fmt::Debug for FileMsg {
             FileMsg::Done { id, files } => write!(f, "Done {{ id: {id:#x}, files: {files} }}"),
             FileMsg::Pull => write!(f, "Pull"),
             FileMsg::PullResult { status, detail } => write!(f, "PullResult {{ status: {status}, detail: {detail:?} }}"),
+            FileMsg::Clip { clip, items } => write!(f, "Clip {{ clip: {clip}, items: {items} }}"),
+            FileMsg::ClipList { clip } => write!(f, "ClipList {{ clip: {clip} }}"),
+            FileMsg::ClipListing { clip, status, detail, total_bytes, files } => {
+                write!(f, "ClipListing {{ clip: {clip}, status: {status}, detail: {detail:?}, total_bytes: {total_bytes}, files: {} }}", files.len())
+            }
+            FileMsg::ClipFetch { id, clip, first } => write!(f, "ClipFetch {{ id: {id:#x}, clip: {clip}, first: {first} }}"),
         }
     }
 }
 
 impl FileMsg {
     pub fn is_file_type(t: u8) -> bool {
-        (MSG_FILE_CAPS..=MSG_FILE_PULL_RESULT).contains(&t)
+        (MSG_FILE_CAPS..=MSG_FILE_CLIP_FETCH).contains(&t)
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -446,10 +474,8 @@ impl FileMsg {
             }
             FileMsg::Offer { id, total_bytes, files } => {
                 let mut w = Writer::new(MSG_FILE_OFFER);
-                w.u32(*id).u64(*total_bytes).u32(files.len() as u32);
-                for f in files {
-                    w.str(&f.path).u64(f.size).u64(f.mtime_ms as u64);
-                }
+                w.u32(*id).u64(*total_bytes);
+                write_entries(&mut w, files);
                 w.finish()
             }
             FileMsg::Answer { id, status, detail } => Writer::new(MSG_FILE_ANSWER).u32(*id).u8(*status).str(detail).finish(),
@@ -464,6 +490,15 @@ impl FileMsg {
             FileMsg::Done { id, files } => Writer::new(MSG_FILE_DONE).u32(*id).u32(*files).finish(),
             FileMsg::Pull => vec![MSG_FILE_PULL],
             FileMsg::PullResult { status, detail } => Writer::new(MSG_FILE_PULL_RESULT).u8(*status).str(detail).finish(),
+            FileMsg::Clip { clip, items } => Writer::new(MSG_FILE_CLIP).u32(*clip).u32(*items).finish(),
+            FileMsg::ClipList { clip } => Writer::new(MSG_FILE_CLIP_LIST).u32(*clip).finish(),
+            FileMsg::ClipListing { clip, status, detail, total_bytes, files } => {
+                let mut w = Writer::new(MSG_FILE_CLIP_LISTING);
+                w.u32(*clip).u8(*status).str(detail).u64(*total_bytes);
+                write_entries(&mut w, files);
+                w.finish()
+            }
+            FileMsg::ClipFetch { id, clip, first } => Writer::new(MSG_FILE_CLIP_FETCH).u32(*id).u32(*clip).u32(*first).finish(),
         }
     }
 
@@ -475,17 +510,7 @@ impl FileMsg {
             MSG_FILE_OFFER => {
                 let id = r.u32()?;
                 let total_bytes = r.u64()?;
-                let n = r.u32()? as usize;
-                // Each entry is at least 18 bytes: don't trust `n` for the allocation.
-                if n > r.remaining() / 18 {
-                    return Err(DecodeError::BadLength(t));
-                }
-                let mut files = Vec::with_capacity(n);
-                for _ in 0..n {
-                    let path = r.str_lossy()?;
-                    files.push(FileEntry { path, size: r.u64()?, mtime_ms: r.u64()? as i64 });
-                }
-                FileMsg::Offer { id, total_bytes, files }
+                FileMsg::Offer { id, total_bytes, files: read_entries(t, r)? }
             }
             MSG_FILE_ANSWER => FileMsg::Answer { id: r.u32()?, status: r.u8()?, detail: r.str_lossy()? },
             MSG_FILE_CHUNK => FileMsg::Chunk { id: r.u32()?, index: r.u32()?, offset: r.u64()?, data: r.rest().to_vec() },
@@ -500,9 +525,39 @@ impl FileMsg {
             MSG_FILE_DONE => FileMsg::Done { id: r.u32()?, files: r.u32()? },
             MSG_FILE_PULL => FileMsg::Pull,
             MSG_FILE_PULL_RESULT => FileMsg::PullResult { status: r.u8()?, detail: r.str_lossy()? },
+            MSG_FILE_CLIP => FileMsg::Clip { clip: r.u32()?, items: r.u32()? },
+            MSG_FILE_CLIP_LIST => FileMsg::ClipList { clip: r.u32()? },
+            MSG_FILE_CLIP_LISTING => {
+                let (clip, status, detail) = (r.u32()?, r.u8()?, r.str_lossy()?);
+                let total_bytes = r.u64()?;
+                FileMsg::ClipListing { clip, status, detail, total_bytes, files: read_entries(t, r)? }
+            }
+            MSG_FILE_CLIP_FETCH => FileMsg::ClipFetch { id: r.u32()?, clip: r.u32()?, first: r.u32()? },
             _ => return Err(DecodeError::BadLength(t)),
         })
     }
+}
+
+/// `u32 count` and the entries of a FileOffer or FileClipListing.
+fn write_entries(w: &mut Writer, files: &[FileEntry]) {
+    w.u32(files.len() as u32);
+    for f in files {
+        w.str(&f.path).u64(f.size).u64(f.mtime_ms as u64);
+    }
+}
+
+fn read_entries(t: u8, r: &mut Reader) -> Result<Vec<FileEntry>, DecodeError> {
+    let n = r.u32()? as usize;
+    // Each entry is at least 18 bytes: don't trust `n` for the allocation.
+    if n > r.remaining() / 18 {
+        return Err(DecodeError::BadLength(t));
+    }
+    let mut files = Vec::with_capacity(n);
+    for _ in 0..n {
+        let path = r.str_lossy()?;
+        files.push(FileEntry { path, size: r.u64()?, mtime_ms: r.u64()? as i64 });
+    }
+    Ok(files)
 }
 
 /// "Unknown" marker for `FrameTiming` / `LatencyReport` fields.
@@ -1580,6 +1635,28 @@ mod tests {
             ("FileDone", FileMsg::Done { id: 1, files: 2 }),
             ("FilePull", FileMsg::Pull),
             ("FilePullResult", FileMsg::PullResult { status: 11, detail: "no files".into() }),
+            (
+                "FileCapsClip",
+                FileMsg::Caps { flags: FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_CLIP, max_total_bytes: 8 << 30, max_files: 10000 },
+            ),
+            ("FileClip", FileMsg::Clip { clip: 7, items: 2 }),
+            ("FileClipGone", FileMsg::Clip { clip: 8, items: 0 }),
+            ("FileClipList", FileMsg::ClipList { clip: 7 }),
+            (
+                "FileClipListing",
+                FileMsg::ClipListing {
+                    clip: 7,
+                    status: 0,
+                    detail: "skipped 1 link".into(),
+                    total_bytes: 5,
+                    files: vec![
+                        FileEntry { path: "Photos/a.jpg".into(), size: 5, mtime_ms: 1_700_000_000_123 },
+                        FileEntry { path: "b.txt".into(), size: 0, mtime_ms: -1 },
+                    ],
+                },
+            ),
+            ("FileClipListingFailed", FileMsg::ClipListing { clip: 7, status: 11, detail: "gone".into(), total_bytes: 0, files: vec![] }),
+            ("FileClipFetch", FileMsg::ClipFetch { id: 0xC000_0001, clip: 7, first: 1 }),
         ];
         for (name, m) in cases {
             let want = file_vector(name);
@@ -1599,6 +1676,7 @@ mod tests {
             }
         }
         assert_eq!(CAP_FILES, 0x800);
+        assert_eq!(CAP_FILE_CLIP, 0x10_0000);
     }
 
     #[test]

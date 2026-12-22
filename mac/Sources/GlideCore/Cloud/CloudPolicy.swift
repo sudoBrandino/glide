@@ -135,7 +135,9 @@ public enum ManagedPermissions {
     /// transfer whose id says who sends the data (the host's ids have bit 31 set), so every
     /// message of a forbidden transfer is refused whichever way it travels — except declines
     /// (FileAnswer with a nonzero status) and FileCancel, which only stop a transfer. FileCaps and
-    /// FilePullResult go host → viewer only, FilePull viewer → host only.
+    /// FilePullResult go host → viewer only, FilePull viewer → host only. Pasting copied files
+    /// (§6.7) uses the host's clipboard and sends its files: both must allow the way to the viewer.
+    /// "No longer there" and a failed listing give nothing away and always go.
     public static func fileAllowed(_ f: FileMessage, _ perms: CloudPermissions, fromViewer: Bool) -> Bool {
         let p = effective(perms)
         func byTransfer(_ id: UInt32) -> Bool { FileOffers.isHostId(id) ? p.files.toViewerAllowed : p.files.toHostAllowed }
@@ -146,6 +148,9 @@ public enum ManagedPermissions {
         case .pull: return fromViewer && p.files.toViewerAllowed
         case let .pullResult(status, _): return !fromViewer && (p.files.toViewerAllowed || status != 0)
         case .caps: return !fromViewer && p.files != .off
+        case let .clip(_, items): return !fromViewer && (hostSendsCopiedFiles(p) || items == 0)
+        case let .clipListing(_, status, _, _, _): return !fromViewer && (hostSendsCopiedFiles(p) || status != 0)
+        case .clipList, .clipFetch: return fromViewer && hostSendsCopiedFiles(p)
         }
     }
 
@@ -161,6 +166,8 @@ public enum ManagedPermissions {
     public static func hostAcceptsFiles(_ p: CloudPermissions) -> Bool { p.control && p.files.toHostAllowed }
     /// Host → viewer files (menu, or the viewer's pull of copied files).
     public static func hostSendsFiles(_ p: CloudPermissions) -> Bool { p.files.toViewerAllowed }
+    /// Files copied here, pasted on the viewer's PC (PROTOCOL.md §6.7).
+    public static func hostSendsCopiedFiles(_ p: CloudPermissions) -> Bool { hostSendsClipboard(p) && hostSendsFiles(p) }
     public static func hostSendsAudio(_ p: CloudPermissions) -> Bool { p.audio }
     /// Whether the viewer's size may change this Mac's display mode or resolution (switching the
     /// mode, sizing a virtual display). View only (§6.7): the size still drives scaling, nothing
@@ -232,9 +239,11 @@ public enum ManagedPermissions {
     }
 
     /// FileCaps flags the host advertises for these permissions (and its own settings).
-    public static func hostFileCapsFlags(_ p: CloudPermissions?, receiveSetting: Bool) -> UInt32 {
-        guard let p else { return (receiveSetting ? FileMessage.capsReceive : 0) | FileMessage.capsSend }
+    /// `copiedFiles`: the viewer can paste them and this Mac syncs its clipboard.
+    public static func hostFileCapsFlags(_ p: CloudPermissions?, receiveSetting: Bool, copiedFiles: Bool = false) -> UInt32 {
+        let p = p ?? .full
         return (receiveSetting && hostAcceptsFiles(p) ? FileMessage.capsReceive : 0) | (hostSendsFiles(p) ? FileMessage.capsSend : 0)
+            | (copiedFiles && hostSendsCopiedFiles(p) ? FileMessage.capsClip : 0)
     }
 
     // MARK: Viewer side
@@ -278,6 +287,7 @@ public enum ManagedPermissions {
         func usable(_ d: DataDirection) -> Bool { d.toViewerAllowed || (p.control && d.toHostAllowed) }
         if !usable(p.clipboard) { c.remove(.clipboard); c.remove(.clipboardPrivacy) }  // privacy means nothing without clipboard
         if !usable(p.files) { c.remove(.files) }
+        if !hostSendsCopiedFiles(p) { c.remove(.fileClip) }
         if !p.audio { c.remove(.audioPCM); c.remove(.audioOpus) }
         // Bit 17 only for a granted kind this build implements (PROTOCOL.md §7.2 step 1).
         if effective(p).securityKeys.kinds & SecurityKeyPolicy.implementedKinds == 0 { c.remove(.securityKeys) }

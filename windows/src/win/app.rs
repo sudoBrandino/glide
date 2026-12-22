@@ -4321,7 +4321,7 @@ fn layout_caps(lang: u16) -> u32 {
 pub fn incoming_hello(template: &ClientMsg, clipboard: bool) -> ClientMsg {
     match template {
         ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name } => {
-            let codec_caps = if clipboard && *codec_caps & protocol::CAP_CLIPBOARD != 0 { *codec_caps | protocol::CAP_CLIPBOARD_PRIVACY } else { *codec_caps & !protocol::CAP_CLIPBOARD };
+            let codec_caps = crate::clipboard::viewer_caps(*codec_caps, clipboard);
             let layout = unsafe { GetKeyboardLayout(0).0 as usize as u16 };
             ClientMsg::ClientHello {
                 version: *version,
@@ -4344,7 +4344,7 @@ fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
             let (w, h, fps) = *shared.view.lock().unwrap();
             *shared.sent_view.lock().unwrap() = (w, h);
             // Clipboard sync is advertised only while the user switch is on (menu → Clipboard sync).
-            let codec_caps = if clipboard::is_active() && *codec_caps & protocol::CAP_CLIPBOARD != 0 { *codec_caps | protocol::CAP_CLIPBOARD_PRIVACY } else { *codec_caps & !protocol::CAP_CLIPBOARD };
+            let codec_caps = crate::clipboard::viewer_caps(*codec_caps, clipboard::is_active());
             // USB redirection (bit 18) as Settings has it now, not as it was at launch. A Glide
             // Cloud session drops the bit again (`run_managed`).
             // The DisableUSBRedirection policy turns it off whatever Settings say.

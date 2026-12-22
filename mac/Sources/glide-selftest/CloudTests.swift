@@ -456,6 +456,23 @@ func permissionTests() {
     check(ManagedPermissions.viewerCaps(caps, .none) == [.hevc420, .h264] && ManagedPermissions.viewerCaps(caps, .full) == caps
           && ManagedPermissions.viewerCaps(caps, CloudPermissions(control: false, clipboard: .toHost, files: .toViewer, audio: false)) == [.hevc420, .h264, .files],
           "permissions: viewer drops caps it may not use")
+    // Copied files (PROTOCOL.md §6.7): the clipboard and the files must both be allowed to go to the viewer.
+    for (clipboard, files, ok) in [(DataDirection.both, DataDirection.both, true), (.toViewer, .toViewer, true), (.toHost, .both, false),
+                                   (.both, .toHost, false), (.off, .both, false), (.both, .off, false)] {
+        let p = CloudPermissions(control: false, clipboard: clipboard, files: files, audio: false)
+        let listing = { (st: UInt8) in FileMessage.clipListing(clip: 1, status: st, detail: "", totalBytes: 0, files: []) }
+        let host = ManagedPermissions.hostMaySend(.file(.clip(clip: 1, items: 1)), p) == ok && ManagedPermissions.hostMaySend(.file(listing(0)), p) == ok
+            && ManagedPermissions.hostMaySend(.file(.clip(clip: 1, items: 0)), p) && ManagedPermissions.hostMaySend(.file(listing(11)), p)
+        let viewer = ManagedPermissions.hostAccepts(.file(.clipList(clip: 1)), p) == ok
+            && ManagedPermissions.hostAccepts(.file(.clipFetch(id: 0xC000_0001, clip: 1, first: 0)), p) == ok
+        let wrongWay = ManagedPermissions.hostAccepts(.file(.clip(clip: 1, items: 0)), p) || ManagedPermissions.hostAccepts(.file(listing(11)), p)
+            || ManagedPermissions.hostMaySend(.file(.clipList(clip: 1)), p)
+        let flag = ManagedPermissions.hostFileCapsFlags(p, receiveSetting: true, copiedFiles: true) & FileMessage.capsClip != 0
+        check(host && viewer && !wrongWay && flag == ok && ManagedPermissions.viewerCaps([.fileClip], p).contains(.fileClip) == ok,
+              "permissions: copied files with clipboard \(clipboard), files \(files)")
+    }
+    check(ManagedPermissions.hostFileCapsFlags(nil, receiveSetting: true, copiedFiles: true) == 7 && ManagedPermissions.hostFileCapsFlags(nil, receiveSetting: true) == 3,
+          "copied files are announced only to a viewer that can paste them")
     let privCaps: CodecCaps = [.hevc420, .clipboard, .clipboardPrivacy]
     check(ManagedPermissions.viewerCaps(privCaps, .none) == [.hevc420] && ManagedPermissions.viewerCaps(privCaps, .full) == privCaps,
           "permissions: clipboard privacy goes with clipboard")

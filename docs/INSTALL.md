@@ -400,6 +400,8 @@ network allows is enough. Below,
 - Ctrl is sent as Cmd by default, so Ctrl+C copies on the Mac. `--no-ctrl-as-cmd` turns this off.
 - The clipboard (text and images), Mac audio and files dragged onto the window work out of the
   box. Received files land in `~/Downloads/Glide` on the Mac and `Downloads\Glide` on the PC.
+- To get files from the Mac into a folder of your choice, copy them in Finder and press **Ctrl+V**
+  in Windows Explorer.
 - **Ctrl+Alt+Shift+H** shows the stats overlay, and **Ctrl+Alt+Shift+Space** opens the Glide
   menu. The tray icon has a menu too (your computers, This computer, Quit Glide).
 

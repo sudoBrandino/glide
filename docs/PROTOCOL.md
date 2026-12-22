@@ -381,7 +381,7 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x30` | Ping | `u64 client_time_us` |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only after the host sent `ClipboardCaps`) |
 | `0x62` | AudioEnable | `u8 enabled` — see §3.2 |
-| `0x70`–`0x79` | File transfer | see §6 (only after the host sent `FileCaps`) |
+| `0x70`–`0x7F` | File transfer | see §6 (only after the host sent `FileCaps`; `0x7B` and `0x7D` only after it set `FileCaps` bit 2, §6.7) |
 | `0x80` | LatencyEnable | `u8 flags` — see §3.4 |
 | `0x82` | LatencyReport | viewer latency breakdown — see §3.4 |
 | `0x91`, `0x93`–`0x95` | Security keys | `SkEnable`, channel data/acks/closes, see §7 (only after the host sent `SkCaps`) |
@@ -393,7 +393,8 @@ in place (unused) so a rollback to v1 binaries still works.
 sync (§5), `9` audio PCM, `10` audio Opus (reserved) (§3.2), `11` file transfer (§6), `12` input
 extensions (§3.6), `13` display selection (§3.5), `14–15` viewer keyboard geometry (a 2-bit
 field, §3.6), `16` clipboard privacy (§5), `17` security keys (§7), `18` USB redirection (§8, specified, not
-implemented), `19` UDP video transport (§9). Hosts ignore bits they don't know;
+implemented), `19` UDP video transport (§9), `20` pasting copied files (§6.7). Hosts ignore bits
+they don't know;
 codec selection looks at bits 0–7 only.
 `mode`: `0` fast (4:2:0 only), `1` sharp (4:4:4 every frame), `2` **hybrid** (4:2:0 while the screen
 changes + a 4:4:4 refinement layer once it settles; see §3.1). Hybrid requires `codec_caps` bit 1;
@@ -443,7 +444,7 @@ dimensions separately.
 | `0x51` | ClipboardCaps | `u32 formats`, `u32 max_bytes` — see §5 (only to clients with caps bit 8) |
 | `0x60` | AudioConfig | see §3.2 (only to clients with caps bit 9) |
 | `0x61` | AudioFrame | see §3.2 (only to clients with caps bit 9) |
-| `0x70`–`0x79` | File transfer | see §6 (only to clients with caps bit 11) |
+| `0x70`–`0x7F` | File transfer | see §6 (only to clients with caps bit 11; `0x7A` and `0x7C` only to clients with caps bit 20, §6.7) |
 | `0x81` | FrameTiming | per-frame host timestamps, see §3.4 (only after `LatencyEnable`) |
 | `0x90`, `0x92`–`0x95` | Security keys | `SkCaps`, channel opens/data/acks/closes, see §7 (only to clients with caps bit 17) |
 | `0xA0`, `0xA2`–`0xA4` | USB redirection | `UsbCaps`, device data/acks/detaches, see §8 (only to clients with caps bit 18; specified, not implemented) |
@@ -907,6 +908,11 @@ its limit.
 
 - If the clipboard holds text, send the text item only (apps like Excel also put a rendered image
   of the cells there; it is not sent). Otherwise, if it holds an image, send it as PNG.
+- If copied-file announcements were negotiated (§6.7) and the clipboard holds copied files, the
+  host sends `FileClip` instead of a `Clipboard`. A Finder copy also carries the file names as
+  text and the file's icon as an image; neither is sent. (A clipboard with a file reference, an
+  image and no text is an image an app copied, such as a screenshot tool's: it is sent as an
+  image.)
 - Line endings on the wire are LF. Windows converts CRLF → LF when sending and LF → CRLF when
   applying. macOS sends text as-is apart from CRLF → LF.
 - macOS skips auto-generated pasteboards and treats `org.nspasteboard.TransientType` and
@@ -976,7 +982,7 @@ over the existing encrypted record layer, only inside an authenticated session.
 
 | type | name | dir | payload |
 |----|----|----|----|
-| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
+| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files, bit2 it announces copied files, §6.7), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
 | `0x71` | FileOffer | S→R | `u32 transfer_id`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) |
 | `0x72` | FileAnswer | R→S | `u32 transfer_id`, `u8 status` (0 = accept, else a decline reason, §6.5), `str detail` |
 | `0x73` | FileChunk | S→R | `u32 transfer_id`, `u32 file_index`, `u64 offset`, then 1..262144 bytes of file data (the rest of the message) |
@@ -986,6 +992,10 @@ over the existing encrypted record layer, only inside an authenticated session.
 | `0x77` | FileDone | R→S | `u32 transfer_id`, `u32 files` — every file was verified and saved |
 | `0x78` | FilePull | C→H | (none) — "send me the files on your pasteboard" (Finder copy; viewer Ctrl+Alt+Shift+V) |
 | `0x79` | FilePullResult | H→C | `u8 status` (0 = an offer follows, else a reason, e.g. 11 nothing to send), `str detail` |
+| `0x7A` | FileClip | H→C | `u32 clip_id`, `u32 items` — the host's clipboard now holds `items` copied files and folders (0 = it no longer holds the announced ones), §6.7 |
+| `0x7B` | FileClipList | C→H | `u32 clip_id` — "which files are those?", §6.7 |
+| `0x7C` | FileClipListing | H→C | `u32 clip_id`, `u8 status` (0 = ok, else a reason, §6.5), `str detail`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) as in `FileOffer`. `count` = 0 unless `status` = 0 |
+| `0x7D` | FileClipFetch | C→H | `u32 fetch_id`, `u32 clip_id`, `u32 first_index` — "send the listed files from this one on", §6.7 |
 
 - `path` is the file's path relative to the transfer, `/`-separated UTF-8 (a dropped folder
   `Photos` yields `Photos/a.jpg`, `Photos/2024/b.jpg`). Only regular files are listed: folders are
@@ -995,8 +1005,9 @@ over the existing encrypted record layer, only inside an authenticated session.
   only if `1 ≤ mtime_ms ≤ 253402300799999` (year 9999); any other value is ignored, never an error.
 - `total_bytes` must equal the sum of the sizes.
 - **Transfer ids** are chosen by the sender: the viewer's are `1..=0x7FFFFFFF`, the host's have
-  bit 31 set. A `FileCancel` therefore always identifies the transfer unambiguously. An offer whose
-  id is outside the sender's range is refused (status 9).
+  bit 31 set (and bit 30 clear: ids with both are fetches, §6.7). A `FileCancel` therefore always
+  identifies the transfer unambiguously. An offer whose id is outside the sender's range is
+  refused (status 9).
 
 ### 6.3 Received names (normative)
 
@@ -1108,6 +1119,70 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
   and never follow links inside folders; they skip `.DS_Store`. Both sides enforce size/count
   limits before sending/accepting (default 8 GiB, 10 000 files).
 
+### 6.7 Pasting copied files (v1.11)
+
+Copy files in Finder, paste them in Explorer. The host announces that its clipboard holds files,
+without names or contents; the viewer puts a *promise* of files on its own clipboard and fetches
+the names, then the contents, only when something there pastes.
+
+**Negotiation.** The viewer sets `codec_caps` bit **20** next to bits 8 and 11 if it can paste
+announced files. The host then sets `FileCaps.flags` bit **2** if both its clipboard sync and its
+file transfer are on and the session allows both toward the viewer. Without bit 20 the host never
+sets that bit and never sends `0x7A` or `0x7C`; without bit 2 the viewer never sends `0x7B` or
+`0x7D`. A peer that knows neither bit works as before: the viewer asks with `FilePull`.
+
+**Announcing.**
+
+1. When the host's clipboard changes to copied files, the host sends `FileClip` with a new
+   `clip_id` (a counter from 1, per connection). As with §5, connecting announces nothing, and
+   content marked private or auto-generated is not announced (unless `syncConcealed` is on).
+   Copying the same files again is a new announcement.
+2. When the clipboard changes from announced files to anything else, the host sends `FileClip`
+   with a new `clip_id` and `items` = 0, before the `Clipboard` message for the new content, if
+   any. The viewer then takes the promise off its clipboard if it is still there.
+3. A paste that already started goes on. The host remembers the files of at least the last 4
+   announcements.
+
+**Listing.** `FileClipList` asks for the files of a `clip_id`. The host walks them as for an offer
+(§6.6: no links or special files, its own limits) and answers with one `FileClipListing`; asked
+again, it answers with the same list. At most one answer per clip waits to be sent: requests that
+arrive meanwhile get no answer of their own. If a copied item is gone, nothing is left to send, or
+the clip is unknown, `status` says so. With `status` 0, `detail` may say what was left out. The
+viewer treats the list like an offer: §6.3 steps 1 and 2 (a bad path refuses the whole list), its
+own limits, and the renames of §6.6 (`.txt` on `.lnk`, `.url`, …). Names that become equal get the
+` (2)` suffix, because the pasting program would otherwise see one file twice. The final names, the
+folder and what happens to existing files are up to the program that pastes: Explorer asks the user
+as for any copy.
+
+**Fetching.** `FileClipFetch` starts a transfer without offer or answer. The viewer picks the
+`fetch_id` from `0xC0000001..=0xFFFFFFFF`: bit 31 says the host sends the data, as for any transfer
+id, and the host's own ids stay below `0xC0000000`. The host sends the listed files from
+`first_index` to the end of the list, in order, as `FileChunk` and `FileEnd` (§6.4 step 2;
+`file_index` = the index in the list) with the same window and the same priority below video and
+input. Then:
+
+- The viewer acknowledges with `FileAck` as in §6.4, but may hold acknowledgements back while the
+  pasting program reads slowly. So the host **doesn't time out** a fetch: a paste may be paused.
+- The viewer ends every fetch: with `FileDone` (`files` = how many files of it were used) when it
+  needs no more, which may be before the last file, or with `FileCancel`.
+- Up to **4** fetches may be open at once (two pastes, or a skipped file). They are independent of
+  the transfers of §6.4, which stay one at a time per direction.
+- The host refuses or stops a fetch with `FileCancel`: an unknown clip, one that wasn't listed, a
+  bad index or id, too many fetches (reason 4), a read error, or a source file whose size or
+  modification time is not the listed one, before or after reading it (reason 10, `detail` = its
+  path).
+
+**Receiver rules.** The viewer must not let a file look complete before it is verified: it holds
+back the last chunk until `FileEnd` arrived and the SHA-256 matches, and fails the read otherwise,
+so the pasting program sees an error, not an end of file. When the connection ends, every read in
+progress fails and the promise comes off the clipboard. Contents are requested only when the
+pasting program reads a file's data, never when something lists the clipboard's formats or reads
+the names. The viewer asks clipboard history and clipboard managers to skip the promise, and marks
+every file as coming from the internet, unless the drive can't store that. (On Windows the promise
+lists `<file>:Zone.Identifier` with `[ZoneTransfer]\r\nZoneId=3\r\n` after each file: the shell applies
+the `ZoneIdentifier` clipboard format to the first entry only.) Folders without files are not
+transferred, as in §6.4.
+
 ### Reference bytes
 
 All in `docs/file-transfer-vectors.json` (checked by `glide-selftest`, `cargo test` and
@@ -1119,6 +1194,8 @@ FileChunk  {id 1, file 0, offset 0, "hello"}  73 01000000 00000000 0000000000000
 FileAck    {id 1, 5 bytes}                    75 01000000 0500000000000000
 FileCancel {id 0x80000001, 7, "user"}         76 01000080 07 0400 75736572
 FilePull                                      78
+FileClip   {clip 7, 2 items}                  7a 07000000 02000000
+FileClipFetch {0xC0000001, clip 7, first 1}   7d 010000c0 07000000 01000000
 ```
 
 ## 7. Security keys (v1.8)

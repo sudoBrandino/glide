@@ -573,6 +573,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         // File transfer (§6): GUI viewer only (drag & drop, hotkeys, notifications).
         if store.config.file_transfer && args.bench.is_none() {
             caps |= protocol::CAP_FILES;
+            // Files copied on the Mac paste in Explorer (§6.7). Like the clipboard bit, dropped
+            // while clipboard sync is off.
+            if store.config.file_receive {
+                caps |= protocol::CAP_FILE_CLIP;
+            }
         }
         // Mac display picker (§3.5): GUI viewer only (menu, hotkeys, toasts).
         if args.bench.is_none() {
