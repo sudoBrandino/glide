@@ -35,7 +35,8 @@ matching role (see *Run*).
 | `src/reverse.rs` | Reverse connect in the app, platform independent and unit-tested: which saved computers it answers for, when it listens, which computer a Mac dialing in is, whether to ask or open (and how often to ask), the one-time review of 0.7's default, and the socket hand-off line. |
 | `src/firewall.rs` | Windows Firewall decisions, platform independent and unit-tested: which rules let the Mac in or block it, which 0.7 rules are left over, and exactly which rules a repair may change. `src/win/firewall.rs` reads and writes the rules through the `INetFwPolicy2` COM API (no PowerShell). |
 | `src/tailscale.rs` | Tailscale detection, peer discovery, Tailscale-first dial resolution, `--tailscale-only` binding, and Connections-window peer rows (zero hard dependency). Unit-tested. |
-| `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (pairing dialog), `settings` (Settings window), `setup` (shortcut and registry helpers), `placement` (monitors), `tray` (a `--viewer` window's tray icon), `glide_app` (the app: single instance, tray, migration, agent supervision, sessions), `reverse` (the app's reverse-connect listener and the socket hand-off to a session), `pipe` (`\\.\pipe\glide-<SID>`: current user only, no remote clients), `session_link` (a session's link to the app), `connections` (the computer list; the app's main window), `this_computer` (Settings → This computer). |
+| `src/paste.rs` | Files copied on the Mac, for Ctrl+V in Explorer (PROTOCOL.md §6.7) without Win32: listing, file group descriptor, `Reader` (fetches on read, holds the end back until the SHA-256 matches), cancel and progress. Unit-tested against a fake Mac; `src/paste_mock_tests.rs` runs it against `tools/mock_host.py` (`cargo test --lib paste_mock -- --ignored`). |
+| `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `paste` (the OLE data object with files copied on the Mac), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (pairing dialog), `settings` (Settings window), `setup` (shortcut and registry helpers), `placement` (monitors), `tray` (a `--viewer` window's tray icon), `glide_app` (the app: single instance, tray, migration, agent supervision, sessions), `reverse` (the app's reverse-connect listener and the socket hand-off to a session), `pipe` (`\\.\pipe\glide-<SID>`: current user only, no remote clients), `session_link` (a session's link to the app), `connections` (the computer list; the app's main window), `this_computer` (Settings → This computer). |
 | `src/host/`, `src/host_main.rs` | **The host agent** (`Glide.exe --host-agent`), the Windows host (a Mac controls this PC, see below). Platform independent and unit-tested: `trust` (host.json, pairing window, host key), `auth` (host side of the handshake, pairing, rate limiting; tested end to end against the viewer's `net::Connection`), `stream` (validated viewer messages), `input` (HID → scancode, wheel, absolute mouse), `video` (sizes, codec, bitrate, Annex-B, cursor bitmaps), `hdr` (HDR desktop → SDR: SDR white level, capture format, tone-mapping math). Windows only, `src/host/win/`: `capture` (DXGI Desktop Duplication), `tonemap` (GPU tone mapping of HDR desktops), `convert` (D3D11 video processor, BGRA → NV12), `encoder` (Media Foundation H.264/HEVC MFT), `inject` (SendInput), `cursor`, `agent_link` (status and pairing prompts to the app over the pipe), `session`. |
 | `res/`, `build.rs` | Icon, manifest (themed controls, PerMonitorV2), pairing dialog and version info, linked into the exe: MinGW `windres` for the GNU target, `rc.exe` (via `embed-resource`) for MSVC. Regenerate the icon with `../tools/make_icon.py`. |
 | `assets/` | Small clips embedded in the exe for `--probe`. Regenerate them with `../tools/make_streams.sh --clips-only`. |
@@ -264,8 +265,8 @@ is created on first run and rewritten when settings change. Most of it is in the
   "pinned_hosts": {         // host keys pinned by pairing, per target ("host:port" or "listen:PORT")
     "listen:7420": { "key": "5714…0c36", "name": "Mac mini", "paired": "2026-11-06T13:05:09Z" }
   },
-  "file_transfer": true,    // drag & drop to the Mac, Ctrl+Alt+Shift+V, receiving (caps bit 11)
-  "file_receive": true,     // accept files the Mac sends
+  "file_transfer": true,    // drag & drop to the Mac, Ctrl+Alt+Shift+V, pasting in Explorer, receiving (caps bits 11, 20)
+  "file_receive": true,     // accept files the Mac sends, and files copied there
   "download_dir": null,     // null = <Downloads>\Glide; "%USERPROFILE%\..." variables are expanded
   "file_max_total_bytes": 8589934592,
   "file_max_files": 10000,
@@ -468,6 +469,20 @@ is created on first run and rewritten when settings change. Most of it is in the
     Files go to `download_dir` (default `<Downloads>\Glide`, the real Downloads known folder),
     with sanitized names, never overwriting (`a (2).txt`), verified by SHA-256 before the rename,
     and marked with Mark-of-the-Web (`Zone.Identifier`, ZoneId=3). Nothing is opened.
+  - **Ctrl+V in Explorer** (PROTOCOL.md §6.7) pastes files copied in Finder into that folder, while
+    clipboard sync and `file_receive` are on and the host is new enough. A copy puts an OLE data
+    object with a `FileGroupDescriptorW` and one `IStream` per file on the clipboard; names are asked
+    for when something reads the descriptor, contents when it reads a stream. It lives on its own
+    thread, so neither window waits for the other. `ZoneIdentifier` tells Explorer to mark the files
+    (Mark-of-the-Web). It leaves the clipboard when the connection ends, something else is copied on
+    the Mac, or clipboard sync goes off.
+    - Reading the clipboard doesn't start a transfer: the item carries the formats that tell clipboard
+      history, cloud clipboard and managers to skip it, and asking for the contents without a file
+      index (what a program that saves every format does) is refused. A program that reads the names
+      gets the names. One that deliberately opens the streams, as Explorer does, can't be told from
+      a paste.
+    - Explorer shows progress and its own cancel button; Ctrl+Alt+Shift+X cancels too. A cancel, a lost
+      connection, a wrong SHA-256 or a file that changed on the Mac is a read error for Explorer.
   - A toast line shows progress; Ctrl+Alt+Shift+X or the tray's *Cancel file transfer* cancels.
     When files arrive, a tray notification appears: clicking it selects them in Explorer (tray →
     *Open received files folder* does the same later).
@@ -529,6 +544,27 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
 - `--clipboard-selftest` exercises the real Win32 clipboard path (apply, read back, CRLF, PNG/DIB,
   echo suppression, external changes) on hidden windows and prints one line per check. Session 0
   has its own clipboard, so running it over SSH doesn't touch the desktop user's clipboard.
+- `cargo test --lib win::paste -- --ignored --test-threads=1` (Windows, in CI too) pastes from a fake Mac
+  through the real clipboard and the shell's own *Paste*. It replaces your clipboard.
+- Checking a paste in Explorer on a real PC, with this version on both computers and a session open
+  (about 10 minutes):
+  1. In Finder, copy a folder with a few files in subfolders and one file over 2 GB. Wait 10 s: the
+     viewer's transfer line stays away. Press Win+V: the files aren't in the history.
+  2. Press Ctrl+V in an Explorer folder. Explorer shows its progress; meanwhile its window, a second
+     Explorer window and the Glide window (video, typing) stay responsive.
+  3. Compare a file (`shasum -a 256` / `Get-FileHash`), check the modified times, and
+     `Get-Content -Stream Zone.Identifier <file>` says `ZoneId=3`.
+  4. Paste again into the same folder: Explorer asks about replacing.
+  5. Paste the big file and cancel in Explorer; again, and cancel with Ctrl+Alt+Shift+X; again, and
+     disconnect (Ctrl+Alt+Shift+D). Each time no file of the full size may be left, and after the
+     last two an error appears.
+  6. Copy a file, change it on the Mac after pasting it once, and paste again: an error says to copy
+     it again. Copy it again: it pastes.
+  7. Copy text on the Mac: Ctrl+V in Explorer does nothing, in Notepad it pastes the text. Copy text
+     on the PC: it pastes on the Mac.
+  8. Turn Clipboard sync off in the Glide menu after a copy: Explorer's Paste is greyed out.
+  9. Copy files and press Ctrl+Alt+Shift+V: they land in `Downloads\Glide`.
+  10. With an older version on either side, only step 9 works, and nothing else changed.
 - Test hooks for the viewer. The ones that answer dialogs, dump captures or act for the user
   (`GLIDE_PAIR_CONFIRM`, `GLIDE_PROMPT_DUMP`, `GLIDE_CONNS_DUMP`, `GLIDE_DUMP_FRAME`,
   `GLIDE_DUMP_MENU`, `GLIDE_TEST_ACTIONS`, `GLIDE_TEST_SEND_FILES`) only work in a build with the
@@ -762,6 +798,10 @@ The mock host:
   clipboard ~2 s after connect (`--clip-every N` repeats), `--clip-bounce` sends each received
   clipboard back once (the viewer must keep it as is and not echo it), `--clip-save DIR` keeps PNGs;
   `--selftest` checks the codec against the §5 reference bytes;
+- pasting copied files (§6.7): `--file-copy PATH…` acts as a Finder copy of those files ~2 s after connect
+  (`--file-copy-after SECS`); press Ctrl+V in Explorer. `--file-copy-delay-ms MS` slows the paste down,
+  `--file-copy-drop-after BYTES` closes the connection midway, `--file-copy-corrupt` sends wrong SHA-256
+  values, `--no-file-clip` acts as an older host;
 - file transfer (§6, viewer caps bit 11): sends FileCaps and saves files from the viewer into `--file-recv DIR`
   (verifying SHA-256, never overwriting); `--file-send PATH…` offers files ~2 s after connect, `--file-pull PATH…`
   answers Ctrl+Alt+Shift+V, `--file-evil` sends adversarial offers (traversal, absolute paths, device names, `:`

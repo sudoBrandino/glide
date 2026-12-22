@@ -416,7 +416,9 @@ So that the Mac and Windows apps behave the same and fail safe:
 - **Permissions on the wire.** Each side filters what it sends and what it accepts. File
   messages belong to a transfer whose id says who sends the data (host ids have bit 31 set): every
   message of a forbidden transfer is refused whichever way it travels, except declines
-  (`FileAnswer` with a nonzero status) and `FileCancel`. View only applies first: nothing the
+  (`FileAnswer` with a nonzero status) and `FileCancel`. Pasting files copied on the host (PROTOCOL.md
+  §6.7) needs both `clipboard` and `files` toward the viewer; each side drops the capability and
+  refuses its messages otherwise, and pasted files are reported like other transfers. View only applies first: nothing the
   viewer would push, and no `FileCaps` / `ClipboardCaps` when nothing is left.
 - **Revocation.** After a `revoked` frame or `401 device_revoked` (a `401` on the hub upgrade is
   confirmed with `GET /v1/device` first), the app deletes its credentials but keeps a record

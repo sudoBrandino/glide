@@ -37,7 +37,7 @@ at rest and motion stays fast.
 - Keyboard (USB HID usages, Ctrl→Cmd remap), mouse, wheel, and the Mac cursor shown as the native
   Windows cursor.
 - Clipboard sync (text and images), Mac system audio to the PC, and file transfer in both
-  directions.
+  directions, including Finder copy → Ctrl+V in Windows Explorer.
 - End-to-end encrypted with a Noise XX handshake and pinned keys. There are no passwords and no
   accounts; a viewer is paired once with a code confirmed on both screens.
 - Either side can open the connection, which helps with one-way firewalls.
@@ -155,6 +155,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the details.
 | Clipboard sync (text + images, both directions) | done |
 | Audio (SCK system audio → PCM → WASAPI, jitter buffer) | done (§3.2) |
 | File transfer, both directions (drag & drop, Finder copy + Ctrl+Alt+Shift+V, menu) | done (§6) |
+| Finder copy → Ctrl+V in Explorer (contents sent on paste) | done (§6.7) |
 | Multiple Mac displays: display picker (viewer menu, Ctrl+Alt+Shift+←/→, Mac menu bar), hot-plug fallback, remembered choice | done (§3.5) |
 | Native input: smooth touchpad scrolling, relative mouse for games/3D, lock-key sync, media keys | done (§3.6) |
 | Viewer UX | in progress |
@@ -426,6 +427,8 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   files in Finder (Cmd+C) and press **Ctrl+Alt+Shift+V** in the viewer (Glide menu: *Receive files
   copied on the Mac*). They land in
   `%USERPROFILE%\Downloads\Glide\`; a Windows notification opens the folder when clicked.
+- **Mac → PC, into any folder:** copy files or folders in Finder (Cmd+C), then press **Ctrl+V** in
+  Windows Explorer. Their contents are sent only when you paste. Needs clipboard sync on.
 - Progress shows as a line at the bottom of the viewer; **Ctrl+Alt+Shift+X** (or the tray menu, or
   the Mac menu's *Cancel File Transfer*) cancels.
 - Safety: received names are sanitized (no `..`, absolute paths, drive letters, device names,

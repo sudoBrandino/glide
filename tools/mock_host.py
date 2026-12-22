@@ -27,6 +27,10 @@
   (SHA-256 verified, never overwriting); --file-send PATH... offers files ~2 s after connect, --file-pull
   PATH... answers FilePull (Ctrl+Alt+Shift+V), --file-evil sends adversarial offers, --file-decline
   declines everything, --log-pings logs Ping queueing (input priority during uploads).
+- Pasting copied files (§6.7, client caps bits 8, 11 and 20): --file-copy PATH... announces a Finder copy
+  --file-copy-after SECS (2) after connect; the viewer lists and fetches when something pastes.
+  --file-copy-delay-ms MS slows it down, --file-copy-drop-after BYTES closes the connection midway,
+  --file-copy-corrupt sends wrong SHA-256 values, --no-file-clip acts as an older host.
 - --selftest checks the clipboard codec against the PROTOCOL.md §5 reference bytes (and the §3.4
   latency messages + the docs/LATENCY.md block code, and the §3.5 display messages + identity
   matching against docs/display-vectors.json) and exits.

@@ -97,8 +97,9 @@ Next:
   progress for 0.9 (NACK, pacing, rate control; FEC later): [design](design/UDP_VIDEO.md), PROTOCOL.md §9
 - [x] Multi-monitor support and a display picker (PROTOCOL.md §3.5; one display at a time, no spanning)
 - [ ] Glass-to-glass latency measurement on the real LAN
-- [ ] Clipboard: delayed-render virtual files on Windows paste (Explorer Ctrl+V of Mac files); big
-  clipboard images could reuse the chunked file path so they don't stall video
+- [x] Clipboard: delayed-render virtual files on Windows paste (Explorer Ctrl+V of Mac files, PROTOCOL.md §6.7)
+- [ ] Clipboard: paste PC files in Finder; big clipboard images could reuse the chunked file path so
+  they don't stall video
 - [x] Send files and folders to the Mac from either the tray or the Glide menu
 - [x] Windows Connections: multi-word search and a favorites filter
 - [ ] File transfer: OLE `IDropTarget` (drop feedback, virtual files from Outlook/zip) and resume of
