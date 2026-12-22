@@ -31,6 +31,10 @@ a time: protocol version 2 is unchanged.
   whether you closed it, the Mac closed it, the connection was lost or something went wrong. Only
   numbers and states are logged.
 
+### Changed
+
+- New Glide icon and colors in the Mac and Windows apps, the menu bar, the tray and the installers.
+
 ### Fixed
 
 - The Mac host now changes frame rate without restarting capture, avoiding a brief audio gap
