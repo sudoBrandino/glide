@@ -27,6 +27,10 @@
   (SHA-256 verified, never overwriting); --file-send PATH... offers files ~2 s after connect, --file-pull
   PATH... answers FilePull (Ctrl+Alt+Shift+V), --file-evil sends adversarial offers, --file-decline
   declines everything, --log-pings logs Ping queueing (input priority during uploads).
+- Pasting copied files (§6.7, client caps bits 8, 11 and 20): --file-copy PATH... announces a Finder copy
+  --file-copy-after SECS (2) after connect; the viewer lists and fetches when something pastes.
+  --file-copy-delay-ms MS slows it down, --file-copy-drop-after BYTES closes the connection midway,
+  --file-copy-corrupt sends wrong SHA-256 values, --no-file-clip acts as an older host.
 - --selftest checks the clipboard codec against the PROTOCOL.md §5 reference bytes (and the §3.4
   latency messages + the docs/LATENCY.md block code, and the §3.5 display messages + identity
   matching against docs/display-vectors.json) and exits.
@@ -585,6 +589,11 @@ def input_selftest(check):
 # ---------------------------------------------------------------- file transfer (§6)
 
 CAP_FILES = 1 << 11
+CAP_FILE_CLIP = 1 << 20  # pasting copied files (§6.7)
+FILE_CAPS_CLIP = 4  # FileCaps bit 2
+FILE_FETCH_ID_BITS = 0xC0000000
+FILE_FETCH_MAX = 4
+FILE_CLIPS_KEPT = 4
 FILE_CHUNK_MAX = 256 << 10
 FILE_WINDOW = 1 << 20  # protocol maximum
 FILE_SEND_WINDOW = 512 << 10  # what Glide senders use
@@ -711,6 +720,27 @@ def file_pull_result(status, detail=""):
     return bytes([0x79]) + struct.pack("<B", status) + _fstr(detail)
 
 
+def file_clip(clip, items):
+    return bytes([0x7A]) + struct.pack("<II", clip, items)
+
+
+def file_clip_list(clip):
+    return bytes([0x7B]) + struct.pack("<I", clip)
+
+
+def file_clip_listing(clip, status, detail="", entries=()):
+    """entries: [(path, size, mtime_ms)], empty unless status is 0"""
+    out = bytes([0x7C]) + struct.pack("<IB", clip, status) + _fstr(detail)
+    out += struct.pack("<QI", sum(e[1] for e in entries), len(entries))
+    for path, size, mtime in entries:
+        out += _fstr(path) + struct.pack("<Qq", size, mtime)
+    return out
+
+
+def file_clip_fetch(fetch, clip, first):
+    return bytes([0x7D]) + struct.pack("<III", fetch, clip, first)
+
+
 def file_decode(m):
     """File message (type byte included) -> (name, dict). Raises ValueError/struct.error on bad input."""
     t, b = m[0], m[1:]
@@ -724,9 +754,8 @@ def file_decode(m):
     if t == 0x70:
         f, mt, mf = struct.unpack("<IQI", b)
         return "caps", dict(flags=f, max_total=mt, max_files=mf)
-    if t == 0x71:
-        tid, total, n = struct.unpack_from("<IQI", b)
-        p, files = 16, []
+    def rentries(n, p):
+        files = []
         if n > (len(b) - p) // 18:
             raise ValueError("bad file count")
         for _ in range(n):
@@ -736,7 +765,11 @@ def file_decode(m):
             files.append((path, size, mtime))
         if p != len(b):
             raise ValueError("trailing bytes")
-        return "offer", dict(id=tid, total=total, files=files)
+        return files
+
+    if t == 0x71:
+        tid, total, n = struct.unpack_from("<IQI", b)
+        return "offer", dict(id=tid, total=total, files=rentries(n, 16))
     if t in (0x72, 0x76):
         tid, st = struct.unpack_from("<IB", b)
         detail, p = rstr(5)
@@ -761,6 +794,19 @@ def file_decode(m):
         (st,) = struct.unpack_from("<B", b)
         detail, _ = rstr(1)
         return "pull_result", dict(status=st, detail=detail)
+    if t == 0x7A:
+        clip, items = struct.unpack("<II", b)
+        return "clip", dict(clip=clip, items=items)
+    if t == 0x7B:
+        return "clip_list", dict(clip=struct.unpack("<I", b)[0])
+    if t == 0x7C:
+        clip, st = struct.unpack_from("<IB", b)
+        detail, p = rstr(5)
+        total, n = struct.unpack_from("<QI", b, p)
+        return "clip_listing", dict(clip=clip, status=st, detail=detail, total=total, files=rentries(n, p + 12))
+    if t == 0x7D:
+        fetch, clip, first = struct.unpack("<III", b)
+        return "clip_fetch", dict(id=fetch, clip=clip, first=first)
     raise ValueError(f"not a file message: {t:#x}")
 
 
@@ -779,6 +825,13 @@ def file_vectors():
         ("FileDone", file_done(1, 2)),
         ("FilePull", file_pull()),
         ("FilePullResult", file_pull_result(ST_NOTHING, "no files")),
+        ("FileCapsClip", file_caps(7, 8 << 30, 10000)),
+        ("FileClip", file_clip(7, 2)),
+        ("FileClipGone", file_clip(8, 0)),
+        ("FileClipList", file_clip_list(7)),
+        ("FileClipListing", file_clip_listing(7, ST_OK, "skipped 1 link", [("Photos/a.jpg", 5, 1700000000123), ("b.txt", 0, -1)])),
+        ("FileClipListingFailed", file_clip_listing(7, ST_NOTHING, "gone")),
+        ("FileClipFetch", file_clip_fetch(0xC0000001, 7, 1)),
     ]
 
 
@@ -1070,6 +1123,10 @@ def file_selftest(check):
             "done": lambda: file_done(f["id"], f["files"]),
             "pull": lambda: file_pull(),
             "pull_result": lambda: file_pull_result(f["status"], f["detail"]),
+            "clip": lambda: file_clip(f["clip"], f["items"]),
+            "clip_list": lambda: file_clip_list(f["clip"]),
+            "clip_listing": lambda: file_clip_listing(f["clip"], f["status"], f["detail"], f["files"]),
+            "clip_fetch": lambda: file_clip_fetch(f["id"], f["clip"], f["first"]),
         }[kind]()
         check(re == b, f"{name} decode/encode roundtrip")
     bad = 0
@@ -1085,6 +1142,9 @@ def file_selftest(check):
     check(all(with_suffix(n, k, d) == o for n, k, d, o in SUFFIX_VECTORS), "collision suffix vectors")
     offer = file_vectors()[1][1]
     check(all(_raises(lambda n=n: file_decode(offer[:n])) for n in range(1, len(offer))), "FileOffer truncation rejected")
+    listing = dict(file_vectors())["FileClipListing"]
+    check(all(_raises(lambda n=n: file_decode(listing[:n])) for n in range(1, len(listing))),
+          "FileClipListing truncation rejected")
 
 
 # ---------------------------------------------------------------- security keys (§7)
@@ -3448,6 +3508,10 @@ class Session:
         self.fout = None  # outgoing transfer state (dict)
         self.finc = None  # incoming transfer state (dict)
         self.next_tid = HOST_ID_BIT | 1
+        self.file_clip_ok = False  # §6.7 negotiated
+        self.clip_id = 0
+        self.file_clips = collections.OrderedDict()  # clip id -> dict(paths, items: None until listed)
+        self.fetches = {}  # fetch id -> dict(acked, over)
         self.timing = False
 
     def recv_exact(self, n):
@@ -3622,8 +3686,13 @@ class Session:
                     threading.Thread(target=self.clip_push_loop, daemon=True).start()
             if caps & CAP_FILES and not self.args.no_files:
                 self.files = True
-                self.send_msg(file_caps(3, self.args.file_max_total, self.args.file_max_files))
+                self.file_clip_ok = bool(caps & CAP_FILE_CLIP and caps & CAP_CLIPBOARD) and not self.args.no_file_clip
+                self.send_msg(file_caps(3 | (FILE_CAPS_CLIP if self.file_clip_ok else 0),
+                                        self.args.file_max_total, self.args.file_max_files))
                 log(f"{self.addr}: file transfer negotiated (sent FileCaps); receiving into {self.args.file_recv}")
+                if self.args.file_copy and self.file_clip_ok:
+                    log(f"{self.addr}: pasting copied files negotiated (FileCaps bit 2)")
+                    threading.Thread(target=self.file_copy_later, daemon=True).start()
                 if self.args.file_send:
                     threading.Thread(target=self.file_send_later, args=(self.args.file_send,), daemon=True).start()
                 if self.args.file_evil:
@@ -3932,6 +4001,22 @@ class Session:
             else:
                 log(f"{self.addr}: files: FilePull -> nothing to send")
                 self.send_msg(file_pull_result(ST_NOTHING, "No files on the Mac clipboard"))
+        elif kind in ("clip_list", "clip_fetch"):
+            if not self.file_clip_ok:
+                log(f"{self.addr}: WARNING client sent {kind} without FileCaps bit 2")
+            elif kind == "clip_list":
+                self.file_clip_on_list(f)
+            else:
+                self.file_clip_on_fetch(f)
+        elif f.get("id", 0) >= FILE_FETCH_ID_BITS:
+            with self.fcond:
+                fetch = self.fetches.get(f["id"])
+                if fetch and kind == "ack":
+                    fetch["acked"] = f["bytes"]
+                elif fetch and kind in ("done", "cancel"):
+                    fetch["over"] = kind
+                    log(f"{self.addr}: files: <- {kind} for fetch {f['id']:#x}: {f}")
+                self.fcond.notify_all()
         else:
             if kind == "cancel" and self.finc and self.finc["id"] == f["id"]:
                 log(f"{self.addr}: files: <- FileCancel for incoming {f['id']:#x}: reason {f['status']} {f['detail']!r}")
@@ -4070,6 +4155,109 @@ class Session:
             log(f"{self.addr}: files: incoming {inc['id']:#x} complete: {len(inc['files'])} files -> FileDone")
             self.send_msg(file_done(inc["id"], len(inc["files"])))
             self.finc = None
+
+    # Pasting copied files (§6.7)
+
+    def file_copy_later(self):
+        time.sleep(self.args.file_copy_after)
+        self.file_copy(self.args.file_copy)
+
+    def file_copy(self, paths):
+        """What a Finder copy of `paths` does (no paths: something else was copied)."""
+        with self.fcond:
+            self.clip_id += 1
+            clip = self.clip_id
+            self.file_clips[clip] = dict(paths=paths, items=None)
+            while len(self.file_clips) > FILE_CLIPS_KEPT:
+                self.file_clips.popitem(last=False)
+        log(f"{self.addr}: files: -> FileClip {clip}: {len(paths)} items")
+        self.send_msg(file_clip(clip, len(paths)))
+
+    def file_clip_on_list(self, f):
+        clip = self.file_clips.get(f["clip"])
+        if not clip or not clip["paths"]:
+            log(f"{self.addr}: files: <- FileClipList {f['clip']}: unknown clip")
+            return self.send_msg(file_clip_listing(f["clip"], ST_NOTHING, "Those files are no longer on the Mac clipboard"))
+        if clip["items"] is None:
+            clip["items"] = collect_files(clip["paths"])
+        items = clip["items"]
+        log(f"{self.addr}: files: <- FileClipList {f['clip']} -> {len(items)} files")
+        if not items or not all(os.path.lexists(p) for p in clip["paths"]):
+            return self.send_msg(file_clip_listing(f["clip"], ST_NOTHING, "The copied files are gone"))
+        self.send_msg(file_clip_listing(f["clip"], ST_OK, "", [(rel, size, mtime) for _, rel, size, mtime in items]))
+
+    def file_clip_on_fetch(self, f):
+        clip, st = self.file_clips.get(f["clip"]), None
+        with self.fcond:
+            if f["id"] <= FILE_FETCH_ID_BITS or f["id"] in self.fetches:
+                st = ST_PROTOCOL
+            elif not clip or not clip["items"] or f["first"] >= len(clip["items"]):
+                st = ST_NOTHING
+            elif len(self.fetches) >= FILE_FETCH_MAX:
+                st = ST_BUSY
+            else:
+                self.fetches[f["id"]] = dict(acked=0, over=None)
+        log(f"{self.addr}: files: <- FileClipFetch {f['id']:#x}: clip {f['clip']} from file {f['first']}"
+            + (f" -> refused ({st})" if st else ""))
+        if st:
+            return self.send_msg(file_cancel(f["id"], st))
+        threading.Thread(target=self.file_fetch, args=(f["id"], clip["items"], f["first"]), daemon=True).start()
+
+    def file_fetch(self, fid, items, first):
+        fetch, sent = self.fetches[fid], 0
+
+        def changed(st, size, mtime):
+            return st.st_size != size or int(st.st_mtime * 1000) != mtime
+
+        def fail(status, why):
+            log(f"{self.addr}: files: fetch {fid:#x}: {why} -> FileCancel {status}")
+            self.send_msg(file_cancel(fid, status, why))
+
+        try:
+            for idx in range(first, len(items)):
+                path, rel, size, mtime = items[idx]
+                h, off = hashlib.sha256(), 0
+                try:
+                    fh = open(path, "rb")
+                except OSError:
+                    return fail(ST_SOURCE_CHANGED, rel)
+                with fh:
+                    if changed(os.fstat(fh.fileno()), size, mtime):
+                        return fail(ST_SOURCE_CHANGED, rel)
+                    while off < size:
+                        data = fh.read(min(FILE_CHUNK_MAX, size - off))
+                        if not data:
+                            return fail(ST_SOURCE_CHANGED, rel)
+                        with self.fcond:
+                            while self.alive and not fetch["over"] and sent - fetch["acked"] > FILE_SEND_WINDOW - len(data):
+                                self.fcond.wait(1)  # no timeout: the paste may be paused
+                            if not self.alive or fetch["over"]:
+                                return
+                        if self.args.file_copy_drop_after and sent >= self.args.file_copy_drop_after:
+                            log(f"{self.addr}: files: --file-copy-drop-after: closing the connection")
+                            self.sock.shutdown(socket.SHUT_RDWR)
+                            return
+                        if self.args.file_copy_delay_ms:
+                            time.sleep(self.args.file_copy_delay_ms / 1000)
+                        self.send_msg(file_chunk(fid, idx, off, data))
+                        h.update(data)
+                        off += len(data)
+                        sent += len(data)
+                    if changed(os.fstat(fh.fileno()), size, mtime):
+                        return fail(ST_SOURCE_CHANGED, rel)
+                sha = h.digest()
+                if self.args.file_copy_corrupt:
+                    sha = bytes([sha[0] ^ 0xFF]) + sha[1:]
+                self.send_msg(file_end(fid, idx, sha))
+            with self.fcond:
+                while self.alive and not fetch["over"]:
+                    self.fcond.wait(1)
+        except OSError as e:
+            log(f"{self.addr}: files: fetch {fid:#x} stopped: {e}")
+        finally:
+            with self.fcond:
+                self.fetches.pop(fid, None)
+            log(f"{self.addr}: files: fetch {fid:#x} over ({fetch['over'] or 'stopped here'}), {sent} bytes sent")
 
     def file_send_later(self, paths):
         time.sleep(2)
@@ -4450,6 +4638,14 @@ def main():
     ap.add_argument("--file-recv", default=os.path.join(HERE, "../.dev/mock-recv"), help="save files from the viewer here")
     ap.add_argument("--file-send", nargs="+", metavar="PATH", help="offer these files/folders to the viewer ~2 s after connect")
     ap.add_argument("--file-pull", nargs="+", metavar="PATH", help="answer the viewer's FilePull (Ctrl+Alt+Shift+V) with these")
+    ap.add_argument("--file-copy", nargs="+", metavar="PATH",
+                    help="like a Finder copy of these: announce them for a paste on the viewer's PC (§6.7)")
+    ap.add_argument("--file-copy-after", type=float, default=2, metavar="SECS", help="announce --file-copy this long after connect")
+    ap.add_argument("--file-copy-delay-ms", type=int, default=0, metavar="MS", help="--file-copy: slow down by this much per 256 KiB")
+    ap.add_argument("--file-copy-drop-after", type=int, default=0, metavar="BYTES",
+                    help="--file-copy: drop the connection after this much of a fetch")
+    ap.add_argument("--file-copy-corrupt", action="store_true", help="--file-copy: send wrong SHA-256 values")
+    ap.add_argument("--no-file-clip", action="store_true", help="behave like a host without §6.7 (no FileCaps bit 2)")
     ap.add_argument("--file-decline", action="store_true", help="decline every offer from the viewer")
     ap.add_argument("--file-evil", action="store_true", help="send adversarial offers (traversal, reserved names, bad SHA-256)")
     ap.add_argument("--file-max-total", type=int, default=8 << 30)

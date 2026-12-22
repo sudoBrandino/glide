@@ -51,6 +51,14 @@ func fileTests(vectorsDir: URL) throws {
         "FileDone": .done(id: 1, files: 2),
         "FilePull": .pull,
         "FilePullResult": .pullResult(status: 11, detail: "no files"),
+        "FileCapsClip": .caps(flags: FileMessage.capsReceive | FileMessage.capsSend | FileMessage.capsClip, maxTotalBytes: 8 << 30, maxFiles: 10000),
+        "FileClip": .clip(clip: 7, items: 2),
+        "FileClipGone": .clip(clip: 8, items: 0),
+        "FileClipList": .clipList(clip: 7),
+        "FileClipListing": .clipListing(clip: 7, status: 0, detail: "skipped 1 link", totalBytes: 5,
+                                        files: [FileEntry(path: "Photos/a.jpg", size: 5, mtimeMs: 1_700_000_000_123), FileEntry(path: "b.txt", size: 0, mtimeMs: -1)]),
+        "FileClipListingFailed": .clipListing(clip: 7, status: 11, detail: "gone", totalBytes: 0, files: []),
+        "FileClipFetch": .clipFetch(id: 0xC000_0001, clip: 7, first: 1),
     ]
     check(cases.count == v.messages.count, "file vectors: one case per reference message")
     for m in v.messages {
@@ -262,6 +270,7 @@ func fileTests(vectorsDir: URL) throws {
     if case .failure(let f) = FileCollector.collect([folder], limits: FileLimits(maxTotalBytes: 2, maxFiles: 10)) { check(f.status == FileStatus.tooLarge, "collect: size limit") } else { check(false, "collect: size limit") }
 
     try engineLoopback()
+    try fileClipTests()
 }
 
 /// Two engines (host role <-> viewer role) through the real wire encoding.

@@ -16,6 +16,26 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+Protocol version 2 is unchanged. Pasting in Explorer is negotiated as a new capability, so it needs
+this version on both computers; with an older one on either side, Ctrl+Alt+Shift+V works as before.
+
+### Added
+
+- Copy files or folders in Finder on the Mac, press Ctrl+V in Windows Explorer (or right-click →
+  Paste), and they arrive in that folder. Nothing to set up. Copying sends nothing but a note that
+  files were copied; names are sent when you paste, and contents while Explorer writes them, with
+  Explorer's own progress window and cancel button. Files that change on the Mac in the meantime, a
+  lost connection or a cancel end in an error instead of a file that looks complete. Pasted files are
+  marked as downloaded, like files received any other way (exFAT and FAT32 drives can't store that
+  mark), and clipboard history doesn't keep them.
+  It needs clipboard sync and file transfer on (both are by default). Ctrl+Alt+Shift+V still saves
+  the files to `Downloads\Glide`. Empty folders are left out.
+
+### Changed
+
+- Copying files in Finder no longer puts their names on the PC's clipboard as text when both
+  computers can paste the files themselves.
+
 ### Security
 
 - Windows: **Repair firewall…**, and repairing the firewall rule for USB devices, no longer run any

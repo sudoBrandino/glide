@@ -6,6 +6,8 @@
 //!   menu "Send Files to Viewer…" pushes offers directly. Files land in `<Downloads>\Glide`
 //!   (config `download_dir`), marked with Mark-of-the-Web, and are never opened: the completion
 //!   notification only opens the folder in Explorer (with the item selected).
+//! - Files copied in Finder are also on the Windows clipboard (§6.7, `crate::paste`,
+//!   `win::paste`): Ctrl+V in Explorer pastes them there.
 //! - Progress is shown as a toast line; Ctrl+Alt+Shift+X or the tray menu cancels.
 //!
 //! Notices from the service threads are queued and handled on the UI thread (WM_APP_FILES).
@@ -13,6 +15,7 @@
 use crate::config::Config;
 use crate::files::{self, count_files, human_bytes, Limits, Notice, Service, ServiceConfig};
 use crate::net::Sender;
+use crate::paste::{self, Paste};
 use crate::protocol::{FileMsg, FILE_CAPS_SEND};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -29,6 +32,9 @@ pub const WM_APP_FILES: u32 = WM_APP + 0x70;
 
 struct Ctx {
     service: Service,
+    paste: Paste,
+    /// Puts copied files on the clipboard (None: the thread didn't start).
+    placer: OnceLock<super::paste::Placer>,
     hwnd: AtomicIsize,
     notices: Mutex<VecDeque<Notice>>,
     /// What the "open folder" action shows: the last received items (or the download folder).
@@ -123,6 +129,7 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
         human_bytes(cfg.limits.max_total_bytes),
         cfg.limits.max_files
     );
+    let paste = Paste::new(cfg.limits, cfg.receive, on_paste_event);
     let service = Service::start(cfg, |n| {
         let Some(ctx) = CTX.get() else { return };
         // Audited now, for the session the transfer belongs to (not whichever runs when the UI
@@ -135,13 +142,12 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
             Notice::Sent { files, bytes, names } => super::managed::audit(|q, sid| q.files(sid, true, *files, *bytes, names)),
             _ => {}
         }
-        ctx.notices.lock().unwrap().push_back(n);
-        unsafe {
-            let _ = PostMessageW(Some(HWND(ctx.hwnd.load(Ordering::Relaxed) as *mut _)), WM_APP_FILES, WPARAM(0), LPARAM(0));
-        }
+        ctx.notify(n);
     });
     let _ = CTX.set(Ctx {
         service,
+        paste: paste.clone(),
+        placer: OnceLock::new(),
         hwnd: AtomicIsize::new(hwnd.0 as isize),
         notices: Mutex::new(VecDeque::new()),
         last_received: Mutex::new(None),
@@ -150,6 +156,14 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
     });
     if !c.file_transfer {
         return None;
+    }
+    if c.file_receive {
+        match super::paste::Placer::start(paste) {
+            Ok(p) => {
+                let _ = CTX.get().map(|c| c.placer.set(p));
+            }
+            Err(e) => crate::viewer_log!("paste: no clipboard thread: {e}"),
+        }
     }
     unsafe { DragAcceptFiles(hwnd, true) };
     // The UIPI message filter is deliberately left strict: relaxing it for an elevated viewer
@@ -160,6 +174,34 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
         return Some("Drag & drop is disabled while Glide runs as administrator — use the Glide menu → Send files to the Mac…".into());
     }
     None
+}
+
+impl Ctx {
+    /// Hands a notice to the UI thread.
+    fn notify(&self, n: Notice) {
+        self.notices.lock().unwrap().push_back(n);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(self.hwnd.load(Ordering::Relaxed) as *mut _)), WM_APP_FILES, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Any thread: files copied on the Mac, and what became of pasting them.
+fn on_paste_event(e: paste::Event) {
+    let Some(ctx) = CTX.get() else { return };
+    match e {
+        paste::Event::Changed => {
+            if let Some(p) = ctx.placer.get() {
+                p.changed();
+            }
+        }
+        paste::Event::Failed(m) => ctx.notify(Notice::Failed(m)),
+        paste::Event::Info(m) => ctx.notify(Notice::Info(m)),
+        paste::Event::Pasted { files, bytes, names } => {
+            crate::viewer_log!("paste: {} pasted ({})", count_files(files), human_bytes(bytes));
+            super::managed::audit(|q, sid| q.files(sid, false, files, bytes, &names));
+        }
+    }
 }
 
 fn ctx() -> Option<&'static Ctx> {
@@ -187,18 +229,45 @@ pub fn connected(sender: Sender) {
             sender.send_plaintext(&pt)
         }
     });
+    c.paste.connected(send.clone());
     c.service.connected(send);
 }
 
 pub fn disconnected() {
     if let Some(c) = ctx() {
+        c.paste.disconnected();
         c.service.disconnected();
+    }
+}
+
+/// Clipboard sync was switched off: files copied on the Mac leave the clipboard.
+pub(super) fn withdraw_copied() {
+    if let Some(c) = ctx() {
+        c.paste.withdraw();
+    }
+}
+
+/// UI thread, at exit: nothing may stay on the clipboard that only this process can deliver.
+pub(super) fn shutdown() {
+    let Some(c) = ctx() else { return };
+    c.paste.disconnected();
+    if let Some(p) = c.placer.get() {
+        p.stop();
     }
 }
 
 /// Receive thread: a file message from the host.
 pub fn incoming(m: FileMsg) {
     let Some(c) = ctx() else { return };
+    if Paste::wants(&m) {
+        if let FileMsg::Clip { items: 1.., .. } = m {
+            if !super::clipboard::is_active() {
+                return; // like other clipboard contents while sync is off
+            }
+            super::clipboard::files_copied();
+        }
+        return c.paste.on_message(m);
+    }
     if let FileMsg::Caps { flags, max_total_bytes, max_files } = &m {
         crate::viewer_log!("files: host caps flags {flags:#x}, accepts up to {} / {max_files} files", human_bytes(*max_total_bytes));
         // Test hook: GLIDE_TEST_SEND_FILES="C:\a;C:\b" sends these once the host is ready
@@ -214,6 +283,9 @@ pub fn incoming(m: FileMsg) {
                 });
             }
         }
+    }
+    if let FileMsg::Caps { flags, .. } = &m {
+        c.paste.set_caps(*flags);
     }
     c.service.on_message(m);
 }
@@ -259,7 +331,8 @@ pub fn pull() -> String {
 /// Ctrl+Alt+Shift+X / tray: cancel transfers.
 pub fn cancel() -> String {
     match ctx() {
-        Some(c) if c.service.cancel_all() => "File transfer cancelled".into(),
+        // Both, always: a paste and a transfer can run at once.
+        Some(c) if c.service.cancel_all() | c.paste.cancel_all() => "File transfer cancelled".into(),
         _ => "No file transfer in progress".into(),
     }
 }
@@ -331,7 +404,7 @@ fn pick(hwnd: HWND, folders: bool) -> windows::core::Result<Vec<PathBuf>> {
 }
 
 pub fn busy() -> bool {
-    ctx().is_some_and(|c| c.service.busy())
+    ctx().is_some_and(|c| c.service.busy() || c.paste.busy())
 }
 
 pub fn enabled() -> bool {
@@ -341,7 +414,9 @@ pub fn enabled() -> bool {
 /// One status line while transfers run (shown as a toast), e.g.
 /// "Receiving 3 files from the Mac — 45% · 12 MB of 27 MB · Ctrl+Alt+Shift+X cancels".
 pub fn progress_line() -> Option<String> {
-    let p = ctx()?.service.progress();
+    let c = ctx()?;
+    let mut p = c.service.progress();
+    p.extend(c.paste.progress());
     if p.is_empty() {
         return None;
     }

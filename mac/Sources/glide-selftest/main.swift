@@ -354,6 +354,31 @@ func pasteboardTests() {
     pb.clearContents()
     check(ClipboardPasteboard.read(pb) == .clear, "empty pasteboard -> explicit clear")
 
+    // Files copied in Finder (§6.7): only when the viewer can paste them.
+    let copiedURLs = [URL(fileURLWithPath: "/tmp/a.txt"), URL(fileURLWithPath: "/tmp/Folder", isDirectory: true)]
+    pb.clearContents()
+    pb.writeObjects(copiedURLs.map { u in
+        let i = NSPasteboardItem()
+        i.setString(u.absoluteString, forType: .fileURL)
+        i.setString(u.lastPathComponent, forType: .string)  // as Finder does
+        return i
+    })
+    check(ClipboardPasteboard.read(pb, files: true)?.fileURLs?.map(\.path) == ["/tmp/a.txt", "/tmp/Folder"], "copied files read as files")
+    if case .text? = ClipboardPasteboard.read(pb) { check(true, "an older viewer gets the names as text, as before") } else { check(false, "an older viewer gets the names as text, as before") }
+    let shot = NSPasteboardItem()
+    shot.setString(copiedURLs[0].absoluteString, forType: .fileURL)
+    shot.setData(png, forType: .png)
+    pb.clearContents(); pb.writeObjects([shot])
+    check(ClipboardPasteboard.read(pb, files: true) == .png(png), "an image with a file reference and no text stays an image")
+    pb.clearContents(); pb.setString("words", forType: .string)
+    check(ClipboardPasteboard.read(pb, files: true) == .text("words"), "text is still text")
+    pb.clearContents(); pb.setString(copiedURLs[0].absoluteString, forType: .fileURL); pb.setData(Data(), forType: ClipboardPasteboard.transientType)
+    check(ClipboardPasteboard.read(pb, files: true)?.fileURLs == nil && ClipboardPasteboard.read(pb, syncConcealed: true, files: true)?.fileURLs?.count == 1, "private files only with syncConcealed")
+    var fg = ClipboardEchoGuard()
+    _ = fg.shouldSend(hash: 5, marker: 1)
+    fg.forget()
+    check(fg.shouldSend(hash: 5, marker: 2), "text copied again after files is sent again")
+
     // Untrusted PNG: signature + IHDR checked before decoding.
     func pngHeader(_ w: UInt32, _ h: UInt32) -> Data {
         var d = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13]) + Data("IHDR".utf8)

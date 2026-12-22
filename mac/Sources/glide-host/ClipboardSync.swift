@@ -22,6 +22,9 @@ final class ClipboardSync: @unchecked Sendable {
     private let allowReceive: Bool
     /// Called after each transfer (managed sessions: the audit event; never the contents).
     var onTransfer: ((_ toHost: Bool, _ image: Bool, _ bytes: Int) -> Void)?
+    /// Set before `start` if the viewer can paste files copied here (§6.7): called on the main
+    /// thread with the files, and with nil once something else replaced them.
+    var onFiles: ((_ copied: [URL]?) -> Void)?
 
     // Main-thread state.
     private var echo = ClipboardEchoGuard()
@@ -32,6 +35,8 @@ final class ClipboardSync: @unchecked Sendable {
     /// copy in progress: it counts as a clear only if the next poll still finds it empty.
     private var emptyMarker: Int?
     private var stopped = false
+    /// The viewer was told about copied files that are still on the pasteboard.
+    private var filesAnnounced = false
 
     init(sessionId: Int, privacyNegotiated: Bool, syncConcealed: Bool = false, allowSend: Bool = true, allowReceive: Bool = true, send: @escaping (ClipboardData) -> Void) {
         self.sessionId = sessionId
@@ -89,11 +94,20 @@ final class ClipboardSync: @unchecked Sendable {
         let marker = pb.changeCount
         guard !stopped, echo.changed(marker: marker) else { return }
         let t0 = Date()
-        let content = ClipboardPasteboard.read(pb, syncConcealed: syncConcealed)
+        let content = ClipboardPasteboard.read(pb, syncConcealed: syncConcealed, files: onFiles != nil)
         if Date().timeIntervalSince(t0) > 0.5 {
             log(String(format: "reading the pasteboard took %.1f s (privacy alert or huge content?)", Date().timeIntervalSince(t0)))
         }
-        guard let content, pb.changeCount == marker else { return }
+        guard pb.changeCount == marker else { return }
+        if let urls = content?.fileURLs {
+            echo.forget()
+            filesAnnounced = true
+            log("-> viewer: \(urls.count) copied file(s) or folder(s) announced")
+            onFiles?(urls)
+            return
+        }
+        if content != .clear || emptyMarker == marker { withdrawFiles() }
+        guard let content else { return }
         if case .clear = content {
             guard emptyMarker == marker else { emptyMarker = marker; echo.recheck(); return }
             guard privacyNegotiated else { return }
@@ -117,6 +131,12 @@ final class ClipboardSync: @unchecked Sendable {
                 DispatchQueue.main.async { deliver(result) }
             }
         } else { deliver(content.message(seq: seq, maxBytes: ClipboardData.maxBytes)) }
+    }
+
+    private func withdrawFiles() {
+        guard filesAnnounced else { return }
+        filesAnnounced = false
+        onFiles?(nil)
     }
 
     private func nextSeq() -> UInt32 {
@@ -148,6 +168,7 @@ final class ClipboardSync: @unchecked Sendable {
                         return log("<- viewer: \(data.summary) not applied (can't mark it concealed)")
                     }
                     echo.didApply(hash: hash, marker: marker)
+                    withdrawFiles()
                     log("<- viewer: \(data.summary)")
                     onTransfer?(true, data.png != nil && data.text == nil, data.payloadBytes)
                 }

@@ -26,6 +26,8 @@ struct HostFileConfig {
 /// pasteboard pull (Ctrl+Alt+Shift+V on the viewer).
 final class SessionFiles: @unchecked Sendable {
     let engine: FileTransferEngine
+    /// Files copied here, pasted on the viewer's PC (§6.7). nil unless negotiated.
+    let copied: FileClipHost?
     let sessionId: Int
     let viewerName: String
     let config: HostFileConfig
@@ -39,20 +41,33 @@ final class SessionFiles: @unchecked Sendable {
     var onAudit: ((_ sent: Bool, _ count: Int, _ bytes: UInt64, _ names: [String]) -> Void)?
     private var lastSentNames: [String] = []
 
-    /// `send(message, onSent)`: `onSent` (chunks only) runs once the bytes left the send queue.
+    /// `send(message, onSent)`: `onSent` (chunks and clip listings) runs once the bytes left the send queue.
     init(sessionId: Int, viewerName: String, config: HostFileConfig, capsFlags: UInt32? = nil, allowSend: Bool = true,
          send: @escaping (FileMessage, (() -> Void)?) -> Void, backlog: @escaping () -> Int) {
         self.sessionId = sessionId
         self.viewerName = viewerName
         self.config = config
-        self.capsFlags = capsFlags ?? ((config.receive ? FileMessage.capsReceive : 0) | FileMessage.capsSend)
+        let flags = capsFlags ?? ((config.receive ? FileMessage.capsReceive : 0) | FileMessage.capsSend)
+        self.capsFlags = flags
         self.allowSend = allowSend
         engine = FileTransferEngine(config: .init(downloadDir: config.downloadDir, limits: config.limits, receive: config.receive, hostRole: true))
+        copied = flags & FileMessage.capsClip != 0 ? FileClipHost(limits: config.limits) : nil
         engine.send = { [weak e = engine] m, bulk in send(m, bulk ? { e?.kick() } : nil) }
         engine.canSendBulk = { backlog() < SessionFiles.bulkBacklogLimit }
         // The viewer advertises no limits of its own: it declines what it won't take.
         engine.peerLimits = FileLimits(maxTotalBytes: .max, maxFiles: .max)
         engine.onEvent = { [weak self] e in self?.on(e) }
+        if let c = copied {
+            c.send = { [weak c] m, bulk in
+                if case let .clipListing(clip, _, _, _, _) = m {
+                    send(m, { c?.listingSent(clip) })
+                } else {
+                    send(m, bulk ? { c?.kick() } : nil)
+                }
+            }
+            c.canSendBulk = engine.canSendBulk
+            c.onEvent = { [weak self] e in self?.on(e) }
+        }
     }
 
     func log(_ s: String) { glideFilesLog("session \(sessionId): files: \(s)") }
@@ -63,7 +78,15 @@ final class SessionFiles: @unchecked Sendable {
               maxTotalBytes: config.limits.maxTotalBytes, maxFiles: UInt32(clamping: config.limits.maxFiles))
     }
 
+    var progress: [FileTransferEngine.Progress] { engine.progress + (copied?.progress ?? []) }
+
+    func cancelAll() {
+        engine.cancelAll()
+        copied?.cancelAll()
+    }
+
     func handle(_ m: FileMessage) {
+        if FileClipHost.wants(m) { copied?.handle(m); return }
         switch m {
         case .pull: pull()
         case let .offer(id, total, files):
@@ -80,7 +103,10 @@ final class SessionFiles: @unchecked Sendable {
         engine.sendItems(urls)
     }
 
-    func stop() { engine.stop() }
+    func stop() {
+        engine.stop()
+        copied?.stop()
+    }
 
     /// The viewer asked for the files copied in Finder.
     func pull() {
@@ -101,6 +127,20 @@ final class SessionFiles: @unchecked Sendable {
             lastSentNames = urls.map(\.lastPathComponent)
             engine.sendItems(urls)
         }
+    }
+
+    private func on(_ e: FileClipHost.Event) {
+        switch e {
+        case let .sent(files, bytes, names):
+            log("pasted on the viewer: \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
+            HostStatus.shared.addTransfer(.init(incoming: false, files: files, bytes: bytes, items: [], ok: true, text: nil, date: Date()))
+            onAudit?(true, files, bytes, names)
+        case let .failed(why):
+            log(why)
+            HostStatus.shared.addTransfer(.init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
+        case let .info(m): log(m)
+        }
+        HostStatus.shared.update { _ in }  // refresh the menu
     }
 
     private func on(_ e: FileTransferEngine.Event) {

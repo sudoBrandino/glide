@@ -1,0 +1,1793 @@
+//! Pasting files copied on the Mac (docs/PROTOCOL.md §6.7), platform independent so it is
+//! unit-tested anywhere. The Mac only announces that files were copied. `win::paste` puts a
+//! promise of files on the Windows clipboard, and when Explorer (or another program) pastes:
+//!
+//! - `Paste::listing` asks the Mac for names and sizes and makes them safe (`build_listing`);
+//! - `Reader`, one per pasted file, streams that file's contents. Nothing is fetched before its
+//!   first `read`, so looking at the clipboard never moves file data.
+//!
+//! One fetch streams consecutive files, so pasting many small files doesn't wait for the network
+//! between them: a finished `Reader` leaves the fetch behind for the `Reader` of the next file.
+//!
+//! The last piece of every file is held back until its SHA-256 matches. A broken connection, a
+//! cancel or a changed file therefore ends in a read error, never in a file that looks complete.
+//!
+//! No call here waits for the network while it holds the lock or writes to the connection itself:
+//! messages go through a small sender thread (`outbox`).
+
+use crate::files::{self, count_files, human_bytes, id_is_hosts, status, Fail, Limits, Progress, SendFn, RECEIVE_QUEUE_MAX};
+use crate::protocol::{FileEntry, FileMsg, FILE_CAPS_CLIP, FILE_CHUNK_MAX, FILE_FETCH_ID_BITS, FILE_HOST_ID_BIT};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+/// Received data that may wait for the pasting program: it keeps a fast link busy between two
+/// reads, and bounds the memory when the paste is paused.
+const READ_AHEAD: u64 = 2 << 20;
+/// Fetches open at once (§6.7).
+const MAX_FETCHES: usize = 4;
+/// A fetch nobody reads from is ended after this long (the next file wasn't wanted after all).
+const IDLE_FETCH: Duration = Duration::from_secs(10);
+/// A read fails when nothing arrived for this long.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const LISTING_TIMEOUT: Duration = Duration::from_secs(20);
+/// A failed listing is remembered this long: one paste may ask several times.
+const FAILURE_KEPT: Duration = Duration::from_secs(2);
+/// Unwanted files are received and dropped, instead of starting a new fetch, up to this size.
+const SKIP_MAX: u64 = 1 << 20;
+/// Tell the user about failures of one clip at most this often (Explorer goes on with the next file).
+const FAILURE_NOTICE_EVERY: Duration = Duration::from_secs(10);
+/// Longest name in a file group descriptor, in UTF-16 units: `cFileName` is MAX_PATH with its NUL.
+const NAME_UNITS_MAX: usize = 259;
+/// The stream that carries Mark of the Web, and what goes in it (as `files::mark_downloaded`).
+const MARK_STREAM: &str = ":Zone.Identifier";
+pub const MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+/// Longest path of a file: its mark must fit too, so that no file arrives without one.
+const PATH_UNITS_MAX: usize = NAME_UNITS_MAX - MARK_STREAM.len();
+/// Clips whose listing is remembered (a paste of an older one may still be starting).
+const CLIPS_KEPT: usize = 4;
+
+/// Why a paste or one of its files failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteError {
+    /// The connection ended, or the clip belongs to an earlier one.
+    Lost,
+    Cancelled,
+    TimedOut,
+    /// The contents don't match their SHA-256.
+    Verify,
+    /// `files::status` code and detail, from the Mac or from our own checks.
+    Failed(u8, String),
+}
+
+impl PasteError {
+    /// The Win32 error Explorer shows its own text for.
+    pub fn win32(&self) -> u32 {
+        match self {
+            PasteError::Lost => 64,                                // ERROR_NETNAME_DELETED
+            PasteError::Cancelled => 1223,                         // ERROR_CANCELLED
+            PasteError::TimedOut => 121,                           // ERROR_SEM_TIMEOUT
+            PasteError::Verify => 23,                              // ERROR_CRC
+            PasteError::Failed(status::SOURCE_CHANGED, _) => 1006, // ERROR_FILE_INVALID
+            PasteError::Failed(..) => 30,                          // ERROR_READ_FAULT
+        }
+    }
+
+    /// For the log: without the detail, which may be a file's name.
+    fn for_log(&self) -> String {
+        match self {
+            PasteError::Failed(s, _) => status::text(*s).to_string(),
+            e => format!("{e:?}"),
+        }
+    }
+
+    /// What to tell the user (None: they did it themselves).
+    fn notice(&self) -> Option<String> {
+        Some(match self {
+            PasteError::Cancelled | PasteError::Failed(status::CANCELLED, _) => return None,
+            PasteError::Lost => "Paste stopped: the connection to the Mac ended".into(),
+            PasteError::TimedOut => "Paste stopped: the Mac stopped answering".into(),
+            PasteError::Verify => "Paste stopped: a file arrived damaged".into(),
+            PasteError::Failed(status::SOURCE_CHANGED, d) if !d.is_empty() => {
+                format!("Paste stopped: “{}” changed on the Mac since it was copied. Copy it again.", short(d))
+            }
+            PasteError::Failed(status::SOURCE_CHANGED, _) => "Paste stopped: a file changed on the Mac since it was copied. Copy it again.".into(),
+            PasteError::Failed(s, d) if d.is_empty() => format!("Can't paste from the Mac: {}", status::text(*s)),
+            PasteError::Failed(_, d) => format!("Can't paste from the Mac: {}", short(d)),
+        })
+    }
+}
+
+/// Text from the Mac for a notification: one line, bounded, without control characters.
+fn short(s: &str) -> String {
+    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() > 160 {
+        clean.chars().take(160).collect::<String>() + "…"
+    } else {
+        clean
+    }
+}
+
+// ------------------------------------------------------------------ listing
+
+/// What is pasted: a folder, or file `file` of the Mac's listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// Relative path, `\`-separated; every component is safe (§6.3) and inert (§6.6).
+    pub name: String,
+    /// Index in the Mac's listing; None for a folder.
+    pub file: Option<u32>,
+    pub size: u64,
+    pub mtime_ms: i64,
+}
+
+/// The files of one clip, ready to offer to the pasting program.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Listing {
+    gen: u64,
+    clip: u32,
+    pub items: Vec<Item>,
+    /// (size, item index) of every file, in the Mac's order.
+    files: Vec<(u64, u32)>,
+}
+
+/// One entry of the file group descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    /// `Listing::items[.0]`.
+    Item(usize),
+    /// The Mark of the Web of that item, as a stream of the file. The clipboard's own format for
+    /// it (`ZoneIdentifier`) isn't enough: the shell applies that to the first entry only.
+    Mark(usize),
+}
+
+impl Listing {
+    /// The descriptor's entries, in order: a file's mark comes right after the file. Always the
+    /// same: programs go by these indexes, whatever another one does meanwhile.
+    pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
+        self.items.iter().enumerate().flat_map(|(i, it)| [Some(Entry::Item(i)), it.file.map(|_| Entry::Mark(i))]).flatten()
+    }
+
+    fn total_from(&self, first: u32) -> u64 {
+        self.files.iter().skip(first as usize).map(|f| f.0).sum()
+    }
+}
+
+/// A thread of another program. The default is an unknown one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Caller {
+    pub process: u32,
+    pub thread: u32,
+}
+
+/// The pastes that announce themselves (Explorer's), to know which marks to leave out. Explorer says
+/// that a paste starts from its window's thread; then one other thread asks for the descriptor and
+/// reads everything. Whoever isn't known here gets every mark.
+#[derive(Default)]
+pub struct Pastes {
+    /// Started, but the descriptor wasn't asked for yet: the process and its window in front (0:
+    /// another program's is, or it can't be told).
+    starting: Vec<(u32, isize)>,
+    running: HashMap<Caller, Going>,
+}
+
+#[derive(Default)]
+struct Going {
+    /// It writes to a drive that can't store marks.
+    unmarkable: bool,
+    /// Items whose contents were asked for and didn't fail.
+    copied: HashSet<usize>,
+}
+
+impl Pastes {
+    /// Two of one program that start at once can't be told apart until they ask for the descriptor,
+    /// so neither's window counts.
+    pub fn start(&mut self, by: Caller, mut window: isize) {
+        if by == Caller::default() {
+            return;
+        }
+        for other in self.starting.iter_mut().filter(|s| s.0 == by.process) {
+            other.1 = 0;
+            window = 0;
+        }
+        self.starting.push((by.process, window));
+    }
+
+    /// The descriptor was asked for. True: by a paste that started while the same window of its
+    /// program was in front, so that window tells where it goes.
+    pub fn asked(&mut self, by: Caller, window: isize) -> bool {
+        let Some(i) = self.starting.iter().position(|s| s.0 == by.process) else { return false };
+        let started_in = self.starting.remove(i).1;
+        self.running.insert(by, Going::default());
+        window != 0 && started_in == window
+    }
+
+    /// This paste writes to a drive that can't store marks.
+    pub fn unmarkable(&mut self, by: Caller) {
+        if let Some(g) = self.running.get_mut(&by) {
+            g.unmarkable = true;
+        }
+    }
+
+    /// An item's contents are read (again), or that failed.
+    pub fn reading(&mut self, by: Caller, item: usize) {
+        if let Some(g) = self.running.get_mut(&by) {
+            g.copied.insert(item);
+        }
+    }
+    pub fn failed(&mut self, by: Caller, item: usize) {
+        if let Some(g) = self.running.get_mut(&by) {
+            g.copied.remove(&item);
+        }
+    }
+
+    /// Whether to hand out the mark of an item. Not where it can't be stored, and not for a file
+    /// this paste didn't copy: Explorer asks for that one too, and would write it to the file the
+    /// user kept, or make an empty one.
+    pub fn wants_mark(&self, by: Caller, item: usize) -> bool {
+        self.running.get(&by).is_none_or(|g| !g.unmarkable && g.copied.contains(&item))
+    }
+
+    pub fn end(&mut self, by: Caller) {
+        if self.running.remove(&by).is_none() {
+            if let Some(i) = self.starting.iter().position(|s| s.0 == by.process) {
+                self.starting.remove(i);
+            }
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        !self.starting.is_empty() || !self.running.is_empty()
+    }
+}
+
+/// The Mac's list as items for Explorer: checked like an offer, names sanitized and inert, every
+/// folder listed before its files, no two entries with the same name.
+fn build_listing(gen: u64, clip: u32, total: u64, entries: &[FileEntry], limits: &Limits) -> Result<Listing, Fail> {
+    let mut rel = files::validate_offer(FILE_HOST_ID_BIT | 1, total, entries, limits, true)?;
+    let too_long = |name: &str| (status::BAD_NAME, format!("“{name}” is nested too deeply for a paste. Ctrl+Alt+Shift+V receives these files instead."));
+    for comps in &mut rel {
+        let last = comps.len() - 1;
+        for (i, c) in comps.iter_mut().enumerate() {
+            *c = if i == last { files::inert_name(c) } else { files::inert_dir_name(c) };
+        }
+        if comps.iter().map(|c| c.encode_utf16().count() + 1).sum::<usize>() - 1 > PATH_UNITS_MAX {
+            return Err(too_long(&comps[last]));
+        }
+    }
+    // Every folder by its lowercase path. Folders that differ only in case are one on Windows:
+    // the first spelling wins.
+    let mut dirs: HashMap<String, String> = HashMap::new();
+    let dirs_max = entries.len() * 8 + 1000; // a real tree has far fewer; bounds the descriptor
+    for comps in &rel {
+        let (mut key, mut path) = (String::new(), String::new());
+        for c in &comps[..comps.len() - 1] {
+            if !key.is_empty() {
+                key.push('\\');
+                path.push('\\');
+            }
+            key.push_str(&c.to_lowercase());
+            path.push_str(c);
+            path = dirs.entry(key.clone()).or_insert(path).clone();
+        }
+        if dirs.len() > dirs_max {
+            return Err((status::TOO_LARGE, "too many folders".into()));
+        }
+    }
+    let (mut items, mut file_items) = (Vec::with_capacity(entries.len() + dirs.len()), Vec::with_capacity(entries.len()));
+    let (mut listed, mut taken): (HashSet<String>, HashSet<String>) = Default::default();
+    let mut next_suffix: HashMap<String, u32> = HashMap::new();
+    for (i, (comps, e)) in rel.iter().zip(entries).enumerate() {
+        let (name, folders) = comps.split_last().expect("validate_offer refuses empty paths");
+        let mut key = String::new();
+        for c in folders {
+            if !key.is_empty() {
+                key.push('\\');
+            }
+            key.push_str(&c.to_lowercase());
+            if listed.insert(key.clone()) {
+                items.push(Item { name: dirs[&key].clone(), file: None, size: 0, mtime_ms: 0 });
+            }
+        }
+        let place = |name: &str| if key.is_empty() { name.to_string() } else { format!("{}\\{name}", dirs[&key]) };
+        let mut path = place(name);
+        let first_key = path.to_lowercase();
+        let mut path_key = first_key.clone();
+        while taken.contains(&path_key) || dirs.contains_key(&path_key) {
+            let n = next_suffix.entry(first_key.clone()).or_insert(1);
+            *n += 1;
+            path = place(&files::with_suffix(name, *n, false));
+            path_key = path.to_lowercase();
+        }
+        if path.encode_utf16().count() > PATH_UNITS_MAX {
+            return Err(too_long(name));
+        }
+        taken.insert(path_key);
+        file_items.push((e.size, items.len() as u32));
+        items.push(Item { name: path, file: Some(i as u32), size: e.size, mtime_ms: e.mtime_ms });
+    }
+    Ok(Listing { gen, clip, items, files: file_items })
+}
+
+const FILEDESCRIPTOR_SIZE: usize = 592;
+
+/// The listing as a FILEGROUPDESCRIPTORW: `UINT cItems`, then packed FILEDESCRIPTORWs.
+pub fn file_group_descriptor(l: &Listing) -> Vec<u8> {
+    const FD_ATTRIBUTES: u32 = 0x4;
+    const FD_WRITESTIME: u32 = 0x20;
+    const FD_FILESIZE: u32 = 0x40;
+    const FD_PROGRESSUI: u32 = 0x4000;
+    const FD_UNICODE: u32 = 0x8000_0000;
+    const ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const ATTRIBUTE_NORMAL: u32 = 0x80;
+    let entries = l.items.len() + l.files.len();
+    let mut out = Vec::with_capacity(4 + entries * FILEDESCRIPTOR_SIZE);
+    out.extend_from_slice(&(entries as u32).to_le_bytes());
+    for entry in l.entries() {
+        let (it, size, stream) = match entry {
+            Entry::Item(i) => (&l.items[i], l.items[i].size, ""),
+            // With the file's time: writing a stream changes the time of the file.
+            Entry::Mark(i) => (&l.items[i], MARK.len() as u64, MARK_STREAM),
+        };
+        let mut d = [0u8; FILEDESCRIPTOR_SIZE];
+        let mut put = |at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let mut flags = FD_UNICODE | FD_ATTRIBUTES | FD_PROGRESSUI;
+        put(36, if it.file.is_some() { ATTRIBUTE_NORMAL } else { ATTRIBUTE_DIRECTORY });
+        if it.file.is_some() {
+            flags |= FD_FILESIZE;
+            put(64, (size >> 32) as u32);
+            put(68, size as u32);
+            if files::mtime_from_ms(it.mtime_ms).is_some() {
+                flags |= FD_WRITESTIME;
+                // FILETIME: 100 ns since 1601.
+                let t = (it.mtime_ms as u64 + 11_644_473_600_000) * 10_000;
+                put(56, t as u32);
+                put(60, (t >> 32) as u32);
+            }
+        }
+        put(0, flags);
+        for (i, u) in it.name.encode_utf16().chain(stream.encode_utf16()).take(NAME_UNITS_MAX).enumerate() {
+            d[72 + 2 * i..74 + 2 * i].copy_from_slice(&u.to_le_bytes());
+        }
+        out.extend_from_slice(&d);
+    }
+    out
+}
+
+// ------------------------------------------------------------------ state
+
+/// Wakes one waiting call. Called with the lock held: must not block or call back.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// How a call waits for the network. On the clipboard thread waiting must keep COM calls flowing.
+pub trait Waiter {
+    fn waker(&self) -> Waker;
+    /// Returns after `waker` was called (possibly before this call) or `timeout`.
+    fn wait(&self, timeout: Duration);
+}
+
+/// Something the rest of the viewer should do or tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The announcement changed (`Paste::current`).
+    Changed,
+    Failed(String),
+    Info(String),
+    /// These files were pasted (for the audit log).
+    Pasted { files: u32, bytes: u64, names: Vec<String> },
+}
+
+enum ListingState {
+    New,
+    Requested(Instant),
+    /// Arrived; the next `listing` call checks it.
+    Raw { status: u8, detail: String, total: u64, files: Vec<FileEntry> },
+    Building,
+    Ready(Arc<Listing>),
+    Failed(Instant, PasteError),
+}
+
+enum Piece {
+    Data(Vec<u8>),
+    End([u8; 32]),
+}
+
+struct Fetch {
+    id: u32,
+    listing: Arc<Listing>,
+    first: u32,
+    /// Where the next message from the Mac must continue.
+    rx_index: u32,
+    rx_offset: u64,
+    queue: VecDeque<Piece>,
+    /// The file at the front of the queue.
+    read_index: u32,
+    received: u64,
+    consumed: u64,
+    acked: u64,
+    /// A `Reader` is reading from it. Between two readers the queue is at the start of a file.
+    attached: bool,
+    /// Why nothing more comes; reported once the queue is drained. The Mac knows already.
+    failed: Option<PasteError>,
+    /// Last time data arrived or was read, or a reader left.
+    active: Instant,
+    last_rx: Instant,
+    used: u32,
+    used_bytes: u64,
+    names: Vec<String>,
+}
+
+impl Fetch {
+    fn is_of(&self, l: &Listing) -> bool {
+        self.listing.gen == l.gen && self.listing.clip == l.clip
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// Bumped on every connect and disconnect.
+    gen: u64,
+    outbox: Option<mpsc::Sender<FileMsg>>,
+    /// The Mac's FileCaps had bit 2.
+    negotiated: bool,
+    current: Option<u32>,
+    clips: VecDeque<(u32, ListingState)>,
+    /// Cancelled in Glide: the rest of that paste fails too, until the clip is pasted again.
+    cancelled: HashSet<u32>,
+    fetches: Vec<Fetch>,
+    last_fetch: u32,
+    wakers: Vec<(u64, Waker)>,
+    last_waker: u64,
+    last_failure: Option<(u32, Instant)>,
+    events: Vec<Event>,
+}
+
+impl State {
+    fn send(&self, m: FileMsg) {
+        if let Some(o) = &self.outbox {
+            let _ = o.send(m);
+        }
+    }
+
+    fn wake(&self) {
+        for (_, w) in &self.wakers {
+            w();
+        }
+    }
+
+    fn clip(&mut self, clip: u32) -> Option<&mut ListingState> {
+        self.clips.iter_mut().find(|c| c.0 == clip).map(|c| &mut c.1)
+    }
+
+    fn report(&mut self, clip: u32, e: &PasteError) {
+        let recent = self.last_failure.is_some_and(|(c, t)| c == clip && t.elapsed() < FAILURE_NOTICE_EVERY);
+        if let (Some(text), false) = (e.notice(), recent) {
+            self.last_failure = Some((clip, Instant::now()));
+            self.events.push(Event::Failed(text));
+        }
+    }
+
+    /// Forget a fetch, telling the Mac with `last` unless it knows.
+    fn close(&mut self, i: usize, last: impl FnOnce(&Fetch) -> FileMsg) {
+        let f = self.fetches.remove(i);
+        if f.failed.is_none() {
+            self.send(last(&f));
+        }
+        if f.used > 0 {
+            self.events.push(Event::Pasted { files: f.used, bytes: f.used_bytes, names: f.names });
+        }
+        self.wake(); // a reader may wait for a free slot
+    }
+
+    fn close_done(&mut self, i: usize) {
+        self.close(i, |f| FileMsg::Done { id: f.id, files: f.used });
+    }
+
+    /// Nothing more comes for a fetch: `e`, once what arrived is read.
+    fn fail(&mut self, i: usize, e: PasteError, tell: Option<u8>) {
+        let f = &mut self.fetches[i];
+        if f.failed.is_some() {
+            return;
+        }
+        if let Some(reason) = tell {
+            let id = f.id;
+            let detail = match &e {
+                PasteError::Failed(_, d) => d.clone(),
+                _ => String::new(),
+            };
+            self.send(FileMsg::Cancel { id, reason, detail });
+        }
+        let f = &mut self.fetches[i];
+        f.failed = Some(e);
+        if !f.attached && f.queue.is_empty() {
+            self.close(i, |_| unreachable!("failed"));
+        }
+        self.wake();
+    }
+
+    /// Acknowledge what arrived, as far as the read-ahead allows.
+    fn ack(&mut self, i: usize) {
+        let f = &mut self.fetches[i];
+        let acked = f.received.min(f.consumed + READ_AHEAD);
+        if f.failed.is_none() && acked > f.acked && (acked == f.received || acked - f.acked >= FILE_CHUNK_MAX as u64 / 4) {
+            f.acked = acked;
+            let id = f.id;
+            self.send(FileMsg::Ack { id, bytes: acked });
+        }
+    }
+
+    fn end_idle(&mut self) {
+        while let Some(i) = self.fetches.iter().position(|f| !f.attached && f.active.elapsed() >= IDLE_FETCH) {
+            self.close_done(i);
+        }
+    }
+}
+
+struct Config {
+    limits: Limits,
+    receive: bool,
+}
+
+struct Shared {
+    st: Mutex<State>,
+    cfg: Mutex<Config>,
+    notify: Box<dyn Fn(Event) + Send + Sync>,
+}
+
+impl Shared {
+    /// Runs `f` with the state locked, then delivers its events unlocked.
+    fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let mut st = self.st.lock().unwrap();
+        let r = f(&mut st);
+        let events = std::mem::take(&mut st.events);
+        drop(st);
+        for e in events {
+            (self.notify)(e);
+        }
+        r
+    }
+}
+
+/// Sends the messages of one connection, and ends idle fetches while there are any.
+fn outbox(rx: mpsc::Receiver<FileMsg>, send: SendFn, sh: Weak<Shared>) {
+    loop {
+        let fetching = sh.upgrade().is_some_and(|sh| {
+            sh.with(|st| {
+                st.end_idle();
+                !st.fetches.is_empty()
+            })
+        });
+        let m = if fetching {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(m) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            let Ok(m) = rx.recv() else { return };
+            m
+        };
+        if let Err(e) = send(&m, false) {
+            crate::viewer_log!("paste: send failed: {e}");
+        }
+    }
+}
+
+/// Removes its waker when dropped.
+struct Waking<'a>(&'a Shared, u64);
+
+impl Drop for Waking<'_> {
+    fn drop(&mut self) {
+        self.0.st.lock().unwrap().wakers.retain(|w| w.0 != self.1);
+    }
+}
+
+/// Files copied on the Mac, over successive connections.
+#[derive(Clone)]
+pub struct Paste {
+    sh: Arc<Shared>,
+}
+
+impl Paste {
+    pub fn new(limits: Limits, receive: bool, notify: impl Fn(Event) + Send + Sync + 'static) -> Paste {
+        Paste { sh: Arc::new(Shared { st: Mutex::default(), cfg: Mutex::new(Config { limits, receive }), notify: Box::new(notify) }) }
+    }
+
+    pub fn connected(&self, send: SendFn) {
+        self.disconnected();
+        let (tx, rx) = mpsc::channel();
+        self.sh.st.lock().unwrap().outbox = Some(tx);
+        let sh = Arc::downgrade(&self.sh);
+        if let Err(e) = std::thread::Builder::new().name("glide-paste-tx".into()).spawn(move || outbox(rx, send, sh)) {
+            crate::viewer_log!("paste: no sender thread: {e}");
+        }
+    }
+
+    /// The connection ended: running reads fail once they used what had arrived.
+    pub fn disconnected(&self) {
+        self.sh.with(|st| {
+            st.gen += 1;
+            st.outbox = None;
+            st.negotiated = false;
+            st.clips.clear();
+            st.cancelled.clear();
+            for i in (0..st.fetches.len()).rev() {
+                st.fail(i, PasteError::Lost, None);
+            }
+            st.wake();
+            if st.current.take().is_some() {
+                st.events.push(Event::Changed);
+            }
+        });
+    }
+
+    /// What the Mac announced last, as (connection, clip) for `listing`.
+    pub fn current(&self) -> Option<(u64, u32)> {
+        let st = self.sh.st.lock().unwrap();
+        st.current.map(|c| (st.gen, c))
+    }
+
+    /// Take back the announcement: clipboard sync was switched off.
+    pub fn withdraw(&self) {
+        self.sh.with(|st| {
+            if st.current.take().is_some() {
+                st.events.push(Event::Changed);
+            }
+        });
+    }
+
+    /// Is `m` for this module (rather than for `files::Service`)?
+    pub fn wants(m: &FileMsg) -> bool {
+        match m {
+            FileMsg::Clip { .. } | FileMsg::ClipListing { .. } => true,
+            FileMsg::Chunk { id, .. } | FileMsg::End { id, .. } | FileMsg::Cancel { id, .. } => id_is_fetch(*id),
+            _ => false,
+        }
+    }
+
+    /// The host's FileCaps on this connection.
+    pub fn set_caps(&self, flags: u32) {
+        self.sh.st.lock().unwrap().negotiated = flags & FILE_CAPS_CLIP != 0;
+    }
+
+    /// A message from the Mac (receive thread; returns quickly).
+    pub fn on_message(&self, m: FileMsg) {
+        let receive = self.sh.cfg.lock().unwrap().receive;
+        self.sh.with(|st| match m {
+            _ if !st.negotiated => {}
+            FileMsg::Clip { clip, items } => {
+                let new = (items > 0 && receive).then_some(clip);
+                if let Some(c) = new {
+                    st.clips.retain(|k| k.0 != c);
+                    st.clips.push_back((c, ListingState::New));
+                    if st.clips.len() > CLIPS_KEPT {
+                        st.clips.pop_front();
+                    }
+                }
+                if new.is_some() || st.current.is_some() {
+                    st.current = new;
+                    st.events.push(Event::Changed);
+                }
+            }
+            FileMsg::ClipListing { clip, status, detail, total_bytes, files } => {
+                if let Some(s @ ListingState::Requested(_)) = st.clip(clip) {
+                    *s = ListingState::Raw { status, detail, total: total_bytes, files };
+                    st.wake();
+                }
+            }
+            FileMsg::Chunk { id, index, offset, data } => {
+                let Some(i) = st.fetches.iter().position(|f| f.id == id && f.failed.is_none()) else { return };
+                let f = &mut st.fetches[i];
+                let size = f.listing.files.get(index as usize).map_or(0, |e| e.0);
+                let n = data.len() as u64;
+                let in_order = index == f.rx_index && offset == f.rx_offset && n > 0 && data.len() <= FILE_CHUNK_MAX && n <= size - offset.min(size);
+                if !in_order || f.received - f.consumed + n > RECEIVE_QUEUE_MAX {
+                    let why = if in_order { "flow control ignored" } else { "data out of order" };
+                    return st.fail(i, PasteError::Failed(status::PROTOCOL, why.into()), Some(status::PROTOCOL));
+                }
+                f.rx_offset += n;
+                f.received += n;
+                f.active = Instant::now();
+                f.last_rx = f.active;
+                match f.queue.back_mut() {
+                    // Together, so tiny chunks don't cost more memory than their data.
+                    Some(Piece::Data(last)) if last.len() + data.len() <= FILE_CHUNK_MAX => last.extend_from_slice(&data),
+                    _ => f.queue.push_back(Piece::Data(data)),
+                }
+                st.ack(i);
+                st.wake();
+            }
+            FileMsg::End { id, index, sha256 } => {
+                let Some(i) = st.fetches.iter().position(|f| f.id == id && f.failed.is_none()) else { return };
+                let f = &mut st.fetches[i];
+                if index != f.rx_index || f.listing.files.get(index as usize).map(|e| e.0) != Some(f.rx_offset) {
+                    return st.fail(i, PasteError::Failed(status::PROTOCOL, "file end out of order".into()), Some(status::PROTOCOL));
+                }
+                f.rx_index += 1;
+                f.rx_offset = 0;
+                f.last_rx = Instant::now();
+                f.queue.push_back(Piece::End(sha256));
+                st.wake();
+            }
+            FileMsg::Cancel { id, reason, detail } => {
+                if let Some(i) = st.fetches.iter().position(|f| f.id == id) {
+                    st.fail(i, PasteError::Failed(reason, detail), None);
+                }
+            }
+            _ => {}
+        });
+    }
+
+    fn waking(&self, w: Waker) -> Waking<'_> {
+        let mut st = self.sh.st.lock().unwrap();
+        st.last_waker += 1;
+        let id = st.last_waker;
+        st.wakers.push((id, w));
+        Waking(&self.sh, id)
+    }
+
+    /// The names and sizes of clip `clip` of connection `gen`: the start of a paste. Asks the Mac
+    /// the first time and waits for the answer.
+    pub fn listing(&self, gen: u64, clip: u32, w: &dyn Waiter) -> Result<Arc<Listing>, PasteError> {
+        let _waking = self.waking(w.waker());
+        let started = Instant::now();
+        loop {
+            enum Next {
+                Wait,
+                Build(u8, String, u64, Vec<FileEntry>),
+                Done(Result<Arc<Listing>, PasteError>),
+            }
+            let next = self.sh.with(|st| {
+                let lost = st.gen != gen || st.outbox.is_none();
+                let Some(s) = st.clip(clip).filter(|_| !lost) else { return Next::Done(Err(PasteError::Lost)) };
+                match s {
+                    ListingState::Failed(at, e) if at.elapsed() < FAILURE_KEPT => Next::Done(Err(e.clone())),
+                    ListingState::New | ListingState::Failed(..) => {
+                        *s = ListingState::Requested(Instant::now());
+                        st.send(FileMsg::ClipList { clip });
+                        Next::Wait
+                    }
+                    ListingState::Requested(at) if at.elapsed() >= LISTING_TIMEOUT => {
+                        *s = ListingState::Failed(Instant::now(), PasteError::TimedOut);
+                        st.report(clip, &PasteError::TimedOut);
+                        Next::Done(Err(PasteError::TimedOut))
+                    }
+                    ListingState::Raw { .. } => {
+                        let ListingState::Raw { status, detail, total, files } = std::mem::replace(s, ListingState::Building) else { unreachable!() };
+                        Next::Build(status, detail, total, files)
+                    }
+                    ListingState::Requested(_) | ListingState::Building => Next::Wait,
+                    ListingState::Ready(l) => {
+                        let l = l.clone();
+                        st.cancelled.remove(&clip);
+                        Next::Done(Ok(l))
+                    }
+                }
+            });
+            match next {
+                Next::Done(r) => return r,
+                Next::Wait if started.elapsed() > LISTING_TIMEOUT * 2 => return Err(PasteError::TimedOut),
+                Next::Wait => w.wait(Duration::from_millis(500)),
+                Next::Build(s, detail, total, files) => {
+                    let limits = self.sh.cfg.lock().unwrap().limits;
+                    let r = if s == status::OK { build_listing(gen, clip, total, &files, &limits) } else { Err((s, detail.clone())) };
+                    self.sh.with(|st| {
+                        if st.gen != gen {
+                            return;
+                        }
+                        let new = match r {
+                            Ok(l) => {
+                                crate::viewer_log!("paste: the Mac listed {} ({})", count_files(files.len() as u32), human_bytes(total));
+                                if !detail.is_empty() {
+                                    st.events.push(Event::Info(short(&detail)));
+                                }
+                                ListingState::Ready(Arc::new(l))
+                            }
+                            Err((s, d)) => {
+                                crate::viewer_log!("paste: can't list the copied files: {}", status::text(s));
+                                let e = PasteError::Failed(s, d);
+                                st.report(clip, &e);
+                                ListingState::Failed(Instant::now(), e)
+                            }
+                        };
+                        if let Some(slot) = st.clip(clip) {
+                            *slot = new;
+                        }
+                        st.wake();
+                    });
+                }
+            }
+        }
+    }
+
+    /// The contents of item `item`, or None for a folder or a bad index. Fetches nothing yet.
+    pub fn reader(&self, listing: &Arc<Listing>, item: usize) -> Option<Reader> {
+        let index = listing.items.get(item)?.file?;
+        Some(Reader {
+            size: listing.files[index as usize].0,
+            p: self.clone(),
+            listing: listing.clone(),
+            index,
+            fetch: None,
+            hash: Sha256::new(),
+            taken: 0,
+            read: 0,
+            piece: Vec::new(),
+            at: 0,
+            held: Vec::new(),
+            verified: false,
+            failed: None,
+        })
+    }
+
+    /// Cancel every paste that is running (Ctrl+Alt+Shift+X). Returns whether there was one.
+    pub fn cancel_all(&self) -> bool {
+        self.sh.with(|st| {
+            let any = !st.fetches.is_empty();
+            for i in (0..st.fetches.len()).rev() {
+                let clip = st.fetches[i].listing.clip;
+                st.cancelled.insert(clip);
+                st.fetches[i].queue.clear();
+                st.fail(i, PasteError::Cancelled, Some(status::CANCELLED));
+            }
+            any
+        })
+    }
+
+    /// Pastes that are moving right now (not a paused one, or a program that keeps a file open).
+    pub fn progress(&self) -> Vec<Progress> {
+        let st = self.sh.st.lock().unwrap();
+        st.fetches
+            .iter()
+            .filter(|f| f.failed.is_none() && f.active.elapsed() < Duration::from_secs(3))
+            .map(|f| Progress {
+                incoming: true,
+                files: f.listing.files.len() as u32 - f.first,
+                done: f.consumed,
+                total: f.listing.total_from(f.first),
+            })
+            .collect()
+    }
+
+    pub fn busy(&self) -> bool {
+        !self.sh.st.lock().unwrap().fetches.is_empty()
+    }
+}
+
+/// Fetch ids: chosen by the viewer, bits 31 and 30 set (§6.7).
+pub fn id_is_fetch(id: u32) -> bool {
+    id_is_hosts(id) && id > FILE_FETCH_ID_BITS
+}
+
+// ------------------------------------------------------------------ reading
+
+/// The contents of one pasted file.
+pub struct Reader {
+    p: Paste,
+    listing: Arc<Listing>,
+    index: u32,
+    size: u64,
+    fetch: Option<u32>,
+    hash: Sha256,
+    /// Bytes taken from the fetch, and handed to the caller.
+    taken: u64,
+    read: u64,
+    /// What `read` hands out next, from `at`.
+    piece: Vec<u8>,
+    at: usize,
+    /// The end of the file, until it is verified.
+    held: Vec<u8>,
+    verified: bool,
+    failed: Option<PasteError>,
+}
+
+enum Step {
+    Got(Piece),
+    /// Nothing yet; when something last arrived.
+    Wait(Option<Instant>),
+    Failed(PasteError),
+}
+
+impl Reader {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Bytes handed out so far.
+    pub fn position(&self) -> u64 {
+        self.read
+    }
+
+    /// Fills `buf`, less only at the end of the file. Waits for the network. After an error, every
+    /// further call fails the same way.
+    pub fn read(&mut self, buf: &mut [u8], w: &dyn Waiter) -> Result<usize, PasteError> {
+        let mut n = self.take_ready(buf);
+        if n == buf.len() || self.verified {
+            return Ok(n);
+        }
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
+        }
+        let p = self.p.clone();
+        let _waking = p.waking(w.waker());
+        let mut since = Instant::now();
+        loop {
+            match self.step() {
+                Step::Got(Piece::Data(d)) => {
+                    since = Instant::now();
+                    self.hash.update(&d);
+                    self.taken += d.len() as u64;
+                    if self.taken == self.size {
+                        self.held = d;
+                        continue;
+                    }
+                    (self.piece, self.at) = (d, 0);
+                }
+                Step::Got(Piece::End(sha)) => {
+                    if self.taken != self.size || self.hash.finalize_reset()[..] != sha {
+                        return Err(self.fail(PasteError::Verify, Some(status::VERIFY)));
+                    }
+                    self.verified = true;
+                    self.finished();
+                    (self.piece, self.at) = (std::mem::take(&mut self.held), 0);
+                }
+                Step::Wait(last_rx) => {
+                    if last_rx.unwrap_or(since).max(since).elapsed() >= READ_TIMEOUT {
+                        return Err(self.fail(PasteError::TimedOut, Some(status::CANCELLED)));
+                    }
+                    w.wait(Duration::from_millis(500));
+                    continue;
+                }
+                Step::Failed(e) => return Err(self.fail(e, None)),
+            }
+            n += self.take_ready(&mut buf[n..]);
+            if n == buf.len() || self.verified {
+                return Ok(n);
+            }
+        }
+    }
+
+    fn take_ready(&mut self, buf: &mut [u8]) -> usize {
+        let n = buf.len().min(self.piece.len() - self.at);
+        buf[..n].copy_from_slice(&self.piece[self.at..self.at + n]);
+        self.at += n;
+        self.read += n as u64;
+        n
+    }
+
+    /// Start over, for a caller that reads a file twice.
+    pub fn rewind(&mut self) {
+        if self.taken > 0 || self.verified || self.failed.is_some() {
+            if let Some(new) = self.p.reader(&self.listing, self.listing.files[self.index as usize].1 as usize) {
+                *self = new; // drops the running fetch
+            }
+        }
+    }
+
+    /// The next piece of this file.
+    fn step(&mut self) -> Step {
+        let sh = self.p.sh.clone();
+        sh.with(|st| {
+            let i = match self.fetch {
+                Some(id) => match st.fetches.iter().position(|f| f.id == id) {
+                    Some(i) => i,
+                    None => return Step::Failed(PasteError::Lost),
+                },
+                None => match self.attach(st) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => return Step::Wait(None),
+                    Err(e) => return Step::Failed(e),
+                },
+            };
+            loop {
+                let f = &mut st.fetches[i];
+                let wanted = f.read_index == self.index;
+                match f.queue.pop_front() {
+                    Some(Piece::Data(d)) => {
+                        f.consumed += d.len() as u64;
+                        f.active = Instant::now();
+                        st.ack(i);
+                        if wanted {
+                            return Step::Got(Piece::Data(d));
+                        }
+                    }
+                    Some(end) => {
+                        f.read_index += 1;
+                        if wanted {
+                            return Step::Got(end);
+                        }
+                    }
+                    None => {
+                        return match &f.failed {
+                            Some(e) => Step::Failed(e.clone()),
+                            None => Step::Wait(Some(f.last_rx)),
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Take over the fetch that comes to this file next, or start one. None: too many are open.
+    fn attach(&mut self, st: &mut State) -> Result<Option<usize>, PasteError> {
+        let l = &self.listing;
+        let skipped = |f: &Fetch| l.files[f.read_index as usize..self.index as usize].iter().map(|e| e.0).sum::<u64>();
+        let usable = |f: &Fetch| !f.attached && f.is_of(l) && f.read_index <= self.index && skipped(f) <= SKIP_MAX;
+        let found = (0..st.fetches.len()).filter(|&i| usable(&st.fetches[i])).max_by_key(|&i| st.fetches[i].read_index);
+        let i = match found {
+            Some(i) => i,
+            None => {
+                if st.gen != l.gen || st.outbox.is_none() {
+                    return Err(PasteError::Lost);
+                }
+                if st.cancelled.contains(&l.clip) {
+                    return Err(PasteError::Cancelled);
+                }
+                // The files another fetch of this paste would bring next were skipped.
+                while let Some(i) = st.fetches.iter().position(|f| !f.attached && f.is_of(l) && f.read_index < self.index) {
+                    st.close_done(i);
+                }
+                if st.fetches.len() >= MAX_FETCHES {
+                    let Some(i) = (0..st.fetches.len()).filter(|&i| !st.fetches[i].attached).min_by_key(|&i| st.fetches[i].active) else {
+                        return Ok(None);
+                    };
+                    st.close_done(i);
+                }
+                st.last_fetch = if id_is_fetch(st.last_fetch) && st.last_fetch != u32::MAX { st.last_fetch + 1 } else { FILE_FETCH_ID_BITS | 1 };
+                let id = st.last_fetch;
+                st.send(FileMsg::ClipFetch { id, clip: l.clip, first: self.index });
+                let now = Instant::now();
+                st.fetches.push(Fetch {
+                    id,
+                    listing: l.clone(),
+                    first: self.index,
+                    rx_index: self.index,
+                    rx_offset: 0,
+                    queue: VecDeque::new(),
+                    read_index: self.index,
+                    received: 0,
+                    consumed: 0,
+                    acked: 0,
+                    attached: false,
+                    failed: None,
+                    active: now,
+                    last_rx: now,
+                    used: 0,
+                    used_bytes: 0,
+                    names: Vec::new(),
+                });
+                st.fetches.len() - 1
+            }
+        };
+        st.fetches[i].attached = true;
+        self.fetch = Some(st.fetches[i].id);
+        Ok(Some(i))
+    }
+
+    /// The file is complete: leave the fetch to the next file, or end it after the last one.
+    fn finished(&mut self) {
+        let Some(id) = self.fetch.take() else { return };
+        let item = &self.listing.items[self.listing.files[self.index as usize].1 as usize];
+        let top = item.name.split('\\').next().unwrap_or_default();
+        self.p.sh.with(|st| {
+            let Some(i) = st.fetches.iter().position(|f| f.id == id) else { return };
+            let f = &mut st.fetches[i];
+            f.used += 1;
+            f.used_bytes += self.size;
+            if f.names.last().map(String::as_str) != Some(top) {
+                f.names.push(top.into());
+            }
+            f.attached = false;
+            f.active = Instant::now();
+            if f.read_index as usize == f.listing.files.len() || (f.failed.is_some() && f.queue.is_empty()) {
+                st.close_done(i);
+            }
+        });
+    }
+
+    fn fail(&mut self, e: PasteError, tell: Option<u8>) -> PasteError {
+        crate::viewer_log!("paste: file {} of clip {} failed: {}", self.index, self.listing.clip, e.for_log());
+        let id = self.fetch.take();
+        self.p.sh.with(|st| {
+            st.report(self.listing.clip, &e);
+            if let Some(i) = st.fetches.iter().position(|f| Some(f.id) == id) {
+                let reason = tell.unwrap_or(status::CANCELLED);
+                st.close(i, |f| FileMsg::Cancel { id: f.id, reason, detail: String::new() });
+            }
+        });
+        self.held = Vec::new();
+        self.failed = Some(e.clone());
+        e
+    }
+}
+
+impl Drop for Reader {
+    /// Closed before the end: the user cancelled in Explorer, or it couldn't write the file.
+    fn drop(&mut self) {
+        let Some(id) = self.fetch.take() else { return };
+        self.p.sh.with(|st| {
+            if let Some(i) = st.fetches.iter().position(|f| f.id == id) {
+                st.close(i, |f| FileMsg::Cancel { id: f.id, reason: status::CANCELLED, detail: String::new() });
+            }
+        });
+    }
+}
+
+/// A `Waiter` for ordinary threads.
+#[cfg(test)]
+pub(crate) struct ThreadWaiter(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+#[cfg(test)]
+impl ThreadWaiter {
+    pub(crate) fn new() -> Self {
+        ThreadWaiter(Arc::default())
+    }
+}
+
+#[cfg(test)]
+impl Waiter for ThreadWaiter {
+    fn waker(&self) -> Waker {
+        let s = self.0.clone();
+        Arc::new(move || {
+            *s.0.lock().unwrap() = true;
+            s.1.notify_all();
+        })
+    }
+    fn wait(&self, timeout: Duration) {
+        let g = self.0 .0.lock().unwrap();
+        *self.0 .1.wait_timeout_while(g, timeout, |set| !*set).unwrap().0 = false;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::protocol::{FILE_CAPS_SEND, FILE_SEND_WINDOW};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn entry(path: &str, size: usize) -> FileEntry {
+        FileEntry { path: path.into(), size: size as u64, mtime_ms: 1_700_000_000_000 }
+    }
+
+    pub(crate) fn contents(seed: usize, size: usize) -> Vec<u8> {
+        (0..size).map(|i| ((i * 31) ^ (i >> 8) ^ (seed * 101)) as u8).collect()
+    }
+
+    /// What the fake Mac does wrong.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Fault {
+        None,
+        /// Wrong SHA-256 for file `.0`.
+        Corrupt(u32),
+        /// File `.0` changed: cancel before its data, or after all of it.
+        ChangedBefore(u32),
+        ChangedAfter(u32),
+        /// Stop sending in the middle of file `.0`.
+        Stall(u32),
+        IgnoreWindow,
+        SkipBytes,
+    }
+
+    struct Mac {
+        paste: Paste,
+        rx: mpsc::Receiver<FileMsg>,
+        files: Vec<(String, Vec<u8>)>,
+        fault: Fault,
+        log: Arc<Mutex<Vec<FileMsg>>>,
+        max_unacked: Arc<Mutex<u64>>,
+    }
+
+    pub(crate) struct Rig {
+        pub(crate) paste: Paste,
+        pub(crate) events: Arc<Mutex<Vec<Event>>>,
+        log: Arc<Mutex<Vec<FileMsg>>>,
+        max_unacked: Arc<Mutex<u64>>,
+    }
+
+    pub(crate) fn rig(files: &[(&str, usize)], fault: Fault) -> Rig {
+        let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let ev = events.clone();
+        let paste = Paste::new(Limits::default(), true, move |e| ev.lock().unwrap().push(e));
+        let (tx, rx) = mpsc::channel();
+        paste.connected(Arc::new(move |m: &FileMsg, bulk| {
+            assert!(!bulk);
+            tx.send(m.clone()).map_err(std::io::Error::other)
+        }));
+        paste.set_caps(FILE_CAPS_SEND | FILE_CAPS_CLIP);
+        let (log, max_unacked): (Arc<Mutex<Vec<FileMsg>>>, Arc<Mutex<u64>>) = Default::default();
+        let mac = Mac {
+            paste: paste.clone(),
+            rx,
+            files: files.iter().enumerate().map(|(i, (n, s))| (n.to_string(), contents(i, *s))).collect(),
+            fault,
+            log: log.clone(),
+            max_unacked: max_unacked.clone(),
+        };
+        std::thread::spawn(move || mac.run());
+        paste.on_message(FileMsg::Clip { clip: 1, items: 1 });
+        Rig { paste, events, log, max_unacked }
+    }
+
+    struct Out {
+        id: u32,
+        index: usize,
+        offset: usize,
+        sent: u64,
+        acked: u64,
+    }
+
+    impl Mac {
+        fn run(self) {
+            let mut outs: Vec<Out> = Vec::new();
+            loop {
+                // Send whatever the windows allow, one message per fetch in turn.
+                let mut sent = false;
+                outs.retain_mut(|o| {
+                    let before = (o.index, o.offset);
+                    let keep = self.send_one(o);
+                    sent |= !keep || (o.index, o.offset) != before;
+                    keep
+                });
+                let m = if sent {
+                    match self.rx.try_recv() {
+                        Ok(m) => m,
+                        Err(mpsc::TryRecvError::Empty) => continue,
+                        Err(_) => return,
+                    }
+                } else {
+                    let Ok(m) = self.rx.recv() else { return };
+                    m
+                };
+                self.log.lock().unwrap().push(m.clone());
+                match m {
+                    FileMsg::ClipList { clip } => self.paste.on_message(FileMsg::ClipListing {
+                        clip,
+                        status: 0,
+                        detail: String::new(),
+                        total_bytes: self.files.iter().map(|f| f.1.len() as u64).sum(),
+                        files: self.files.iter().map(|f| entry(&f.0, f.1.len())).collect(),
+                    }),
+                    FileMsg::ClipFetch { id, first, .. } => outs.push(Out { id, index: first as usize, offset: 0, sent: 0, acked: 0 }),
+                    FileMsg::Ack { id, bytes } => {
+                        for o in outs.iter_mut().filter(|o| o.id == id) {
+                            assert!(bytes > o.acked && bytes <= o.sent, "ack {bytes} after {} of {}", o.acked, o.sent);
+                            o.acked = bytes;
+                        }
+                    }
+                    FileMsg::Done { id, .. } | FileMsg::Cancel { id, .. } => outs.retain(|o| o.id != id),
+                    m => panic!("the viewer sent {m:?}"),
+                }
+            }
+        }
+
+        /// False: this fetch is over.
+        fn send_one(&self, o: &mut Out) -> bool {
+            let Some((_, data)) = self.files.get(o.index) else { return true };
+            let (id, index) = (o.id, o.index as u32);
+            let changed = |detail: &str| {
+                self.paste.on_message(FileMsg::Cancel { id, reason: status::SOURCE_CHANGED, detail: detail.into() });
+                false
+            };
+            if self.fault == Fault::ChangedBefore(index) || (self.fault == Fault::ChangedAfter(index) && o.offset == data.len()) {
+                return changed("x.txt");
+            }
+            if self.fault == Fault::Stall(index) && o.offset > 0 {
+                return true;
+            }
+            if o.offset == data.len() {
+                let mut sha: [u8; 32] = Sha256::digest(data).into();
+                if self.fault == Fault::Corrupt(index) {
+                    sha[0] ^= 1;
+                }
+                self.paste.on_message(FileMsg::End { id, index, sha256: sha });
+                (o.index, o.offset) = (o.index + 1, 0);
+                return true;
+            }
+            let n = (data.len() - o.offset).min(FILE_CHUNK_MAX);
+            let mut m = self.max_unacked.lock().unwrap();
+            if o.sent + n as u64 - o.acked > FILE_SEND_WINDOW && self.fault != Fault::IgnoreWindow {
+                return true;
+            }
+            *m = (*m).max(o.sent + n as u64 - o.acked);
+            drop(m);
+            let gap = (self.fault == Fault::SkipBytes && o.offset > 0) as u64;
+            self.paste.on_message(FileMsg::Chunk { id, index, offset: o.offset as u64 + gap, data: data[o.offset..o.offset + n].to_vec() });
+            o.offset += n;
+            o.sent += n as u64;
+            true
+        }
+    }
+
+    impl Rig {
+        fn list(&self) -> Result<Arc<Listing>, PasteError> {
+            let (gen, clip) = self.paste.current().ok_or(PasteError::Lost)?;
+            self.paste.listing(gen, clip, &ThreadWaiter::new())
+        }
+        fn reader(&self, l: &Arc<Listing>, name: &str) -> Reader {
+            self.paste.reader(l, l.items.iter().position(|i| i.name == name).unwrap()).unwrap()
+        }
+        fn sent(&self, f: impl Fn(&FileMsg) -> bool) -> usize {
+            self.log.lock().unwrap().iter().filter(|m| f(m)).count()
+        }
+        pub(crate) fn fetches(&self) -> usize {
+            self.sent(|m| matches!(m, FileMsg::ClipFetch { .. }))
+        }
+        /// Waits until the Mac got such a message.
+        fn await_sent(&self, f: impl Fn(&FileMsg) -> bool) {
+            let end = Instant::now() + Duration::from_secs(5);
+            while self.sent(&f) == 0 {
+                assert!(Instant::now() < end, "not sent; the Mac got {:?}", self.log.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        fn failures(&self) -> Vec<String> {
+            self.events.lock().unwrap().iter().filter_map(|e| if let Event::Failed(m) = e { Some(m.clone()) } else { None }).collect()
+        }
+        fn pasted(&self) -> Vec<(u32, u64, Vec<String>)> {
+            let ev = self.events.lock().unwrap();
+            ev.iter().filter_map(|e| if let Event::Pasted { files, bytes, names } = e { Some((*files, *bytes, names.clone())) } else { None }).collect()
+        }
+    }
+
+    /// Everything until the end of the file or an error, in reads of `step` bytes.
+    fn read_all(r: &mut Reader, step: usize) -> (Vec<u8>, Result<(), PasteError>) {
+        let w = ThreadWaiter::new();
+        let (mut out, mut buf) = (Vec::new(), vec![0u8; step]);
+        loop {
+            match r.read(&mut buf, &w) {
+                Ok(0) => return (out, Ok(())),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) => return (out, Err(e)),
+            }
+        }
+    }
+
+    #[test]
+    fn the_log_has_no_file_names() {
+        let e = PasteError::Failed(status::SOURCE_CHANGED, "Secret plan.txt".into());
+        assert!(e.notice().unwrap().contains("Secret plan.txt"));
+        assert_eq!(e.for_log(), status::text(status::SOURCE_CHANGED));
+        assert_eq!(PasteError::Lost.for_log(), "Lost");
+    }
+
+    const EXPLORER: Caller = Caller { process: 7, thread: 1 };
+
+    /// A paste from window `window` of Explorer that asks for the descriptor on thread `thread`.
+    fn announced(p: &mut Pastes, thread: u32, window: isize) -> Caller {
+        let by = Caller { thread, ..EXPLORER };
+        p.start(EXPLORER, window);
+        assert!(p.asked(by, window));
+        by
+    }
+
+    #[test]
+    fn only_copied_files_are_marked() {
+        let mut p = Pastes::default();
+        let a = announced(&mut p, 10, 500);
+        p.reading(a, 0);
+        assert!(p.wants_mark(a, 0));
+        assert!(!p.wants_mark(a, 1), "the user kept their own file");
+        p.failed(a, 0);
+        assert!(!p.wants_mark(a, 0), "its read failed");
+        p.reading(a, 0);
+        assert!(p.wants_mark(a, 0), "a retry");
+        // Another paste of the same files doesn't change that.
+        let b = announced(&mut p, 11, 501);
+        assert!(p.wants_mark(a, 0) && !p.wants_mark(b, 0));
+        p.end(b);
+        assert!(p.any() && p.wants_mark(a, 0));
+        p.end(a);
+        assert!(!p.any());
+    }
+
+    #[test]
+    fn marks_are_left_out_only_for_the_paste_that_cant_store_them() {
+        let mut p = Pastes::default();
+        let other = Caller { process: 8, thread: 80 };
+        assert!(!p.asked(other, 500), "a program that doesn't say it pastes");
+        let a = announced(&mut p, 10, 500);
+        p.unmarkable(a);
+        p.reading(a, 0);
+        assert!(!p.wants_mark(a, 0));
+        // Meanwhile: that program, and a paste to another drive.
+        assert!(!p.asked(other, 500));
+        p.unmarkable(other);
+        p.reading(other, 0);
+        assert!(p.wants_mark(other, 0) && p.wants_mark(other, 1));
+        let b = announced(&mut p, 11, 501);
+        p.reading(b, 0);
+        assert!(p.wants_mark(b, 0) && !p.wants_mark(a, 0));
+        p.end(a);
+        p.end(b);
+        assert!(p.wants_mark(a, 0), "over: whoever asks now is unknown");
+    }
+
+    #[test]
+    fn the_window_must_be_the_one_the_paste_started_in() {
+        let mut p = Pastes::default();
+        let by = Caller { thread: 10, ..EXPLORER };
+        p.start(EXPLORER, 500);
+        assert!(!p.asked(by, 501), "the user switched windows");
+        p.end(by);
+        p.start(EXPLORER, 0);
+        assert!(!p.asked(by, 0), "another program was in front");
+        p.end(by);
+        // A program that reads the names in between doesn't take the place of the paste.
+        p.start(EXPLORER, 500);
+        assert!(!p.asked(Caller { process: 8, thread: 80 }, 500));
+        assert!(p.asked(by, 500));
+        p.end(by);
+        // Two at once: which of them asks isn't known, nor then where it goes.
+        let second = Caller { thread: 11, ..EXPLORER };
+        p.start(EXPLORER, 500);
+        p.start(EXPLORER, 501);
+        assert!(!p.asked(second, 501) && !p.asked(by, 501));
+        p.end(by);
+        p.end(second);
+        // Started, never asked.
+        p.start(EXPLORER, 500);
+        p.end(EXPLORER);
+        assert!(!p.any());
+        // Nobody knows who calls: every mark.
+        p.start(Caller::default(), 500);
+        assert!(!p.asked(Caller::default(), 500) && p.wants_mark(Caller::default(), 0));
+    }
+
+    #[test]
+    fn pastes_files_in_one_stream() {
+        let files = [("Photos/a.jpg", 700_000), ("Photos/2024/empty", 0), ("Photos/2024/b.jpg", 5), ("c.bin", 3_000_000)];
+        let r = rig(&files, Fault::None);
+        let l = r.list().unwrap();
+        let names: Vec<(&str, bool)> = l.items.iter().map(|i| (i.name.as_str(), i.file.is_none())).collect();
+        assert_eq!(
+            names,
+            [("Photos", true), (r"Photos\a.jpg", false), (r"Photos\2024", true), (r"Photos\2024\empty", false), (r"Photos\2024\b.jpg", false), ("c.bin", false)]
+        );
+        assert_eq!(r.fetches(), 0, "a listing fetches nothing");
+        for (i, (name, size)) in files.iter().enumerate() {
+            let mut rd = r.reader(&l, &name.replace('/', "\\"));
+            assert_eq!(rd.size(), *size as u64);
+            // Every odd file in small reads.
+            let (got, end) = read_all(&mut rd, if i % 2 == 0 { 1 << 20 } else { 777 });
+            assert_eq!(end, Ok(()));
+            assert!(got == contents(i, *size), "{name}");
+            assert_eq!(rd.position(), *size as u64);
+        }
+        r.await_sent(|m| matches!(m, FileMsg::Done { files: 4, .. }));
+        assert_eq!(r.fetches(), 1, "one round trip for all files");
+        assert_eq!(r.pasted(), [(4, 3_700_005, vec!["Photos".to_string(), "c.bin".to_string()])]);
+        assert!(!r.paste.busy() && r.failures().is_empty());
+        assert_eq!(r.sent(|m| matches!(m, FileMsg::ClipList { .. })), 1, "the listing is asked for once");
+    }
+
+    #[test]
+    fn nothing_is_fetched_before_the_first_read() {
+        let r = rig(&[("a", 100)], Fault::None);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(r.log.lock().unwrap().len(), 0, "copying alone asks for nothing");
+        let l = r.list().unwrap();
+        let rd = r.reader(&l, "a");
+        let _ = file_group_descriptor(&l);
+        drop(rd);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(r.sent(|m| !matches!(m, FileMsg::ClipList { .. })), 0, "opening a file asks for nothing");
+        assert!(r.paste.reader(&l, 5).is_none());
+    }
+
+    #[test]
+    fn a_slow_program_holds_the_mac_back() {
+        let r = rig(&[("big", 20_000_000)], Fault::None);
+        let l = r.list().unwrap();
+        let mut rd = r.reader(&l, "big");
+        let mut first = [0u8; 1000];
+        rd.read(&mut first, &ThreadWaiter::new()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let buffered = {
+            let st = r.paste.sh.st.lock().unwrap();
+            st.fetches[0].received - st.fetches[0].consumed
+        };
+        assert!(buffered >= READ_AHEAD, "reads ahead: {buffered}");
+        assert!(buffered <= READ_AHEAD + FILE_SEND_WINDOW, "the rest waits on the Mac: {buffered}");
+        let (rest, end) = read_all(&mut rd, 300_000);
+        assert_eq!(end, Ok(()));
+        assert!([&first[..], &rest].concat() == contents(0, 20_000_000));
+        assert!(*r.max_unacked.lock().unwrap() <= FILE_SEND_WINDOW);
+    }
+
+    /// The bytes handed out never reach the full size unless the file is verified.
+    fn fails_short(fault: Fault, size: usize, want: PasteError) -> Rig {
+        let r = rig(&[("ok.txt", 10), ("x.txt", size), ("later.txt", 10)], fault);
+        let l = r.list().unwrap();
+        assert_eq!(read_all(&mut r.reader(&l, "ok.txt"), 4096).1, Ok(()));
+        let mut rd = r.reader(&l, "x.txt");
+        let (got, end) = read_all(&mut rd, 4096);
+        assert_eq!(end, Err(want.clone()));
+        assert!(got.len() < size, "{} of {size} bytes handed out", got.len());
+        assert_eq!(rd.read(&mut [0; 10], &ThreadWaiter::new()), Err(want), "stays failed");
+        r
+    }
+
+    #[test]
+    fn failed_files_never_look_complete() {
+        for size in [1, 100, 300_000, 1_000_000] {
+            let r = fails_short(Fault::Corrupt(1), size, PasteError::Verify);
+            r.await_sent(|m| matches!(m, FileMsg::Cancel { reason: status::VERIFY, .. }));
+            assert_eq!(r.failures(), ["Paste stopped: a file arrived damaged"]);
+            let changed = PasteError::Failed(status::SOURCE_CHANGED, "x.txt".into());
+            for f in [Fault::ChangedBefore(1), Fault::ChangedAfter(1)] {
+                let r = fails_short(f, size, changed.clone());
+                assert_eq!(r.failures(), ["Paste stopped: “x.txt” changed on the Mac since it was copied. Copy it again."]);
+                assert_eq!(r.sent(|m| matches!(m, FileMsg::Cancel { .. })), 0, "the Mac knows already");
+                // Explorer's Skip: the other files still arrive.
+                let l = r.list().unwrap();
+                assert_eq!(read_all(&mut r.reader(&l, "later.txt"), 4096), (contents(2, 10), Ok(())));
+            }
+        }
+        let r = fails_short(Fault::SkipBytes, 900_000, PasteError::Failed(status::PROTOCOL, "data out of order".into()));
+        r.await_sent(|m| matches!(m, FileMsg::Cancel { reason: status::PROTOCOL, .. }));
+    }
+
+    #[test]
+    fn memory_is_bounded_against_a_host_that_ignores_the_window() {
+        let r = rig(&[("big", 30_000_000)], Fault::IgnoreWindow);
+        let l = r.list().unwrap();
+        let mut rd = r.reader(&l, "big");
+        rd.read(&mut [0; 10], &ThreadWaiter::new()).unwrap();
+        r.await_sent(|m| matches!(m, FileMsg::Cancel { reason: status::PROTOCOL, .. }));
+        let (got, end) = read_all(&mut rd, 1 << 20);
+        assert_eq!(end, Err(PasteError::Failed(status::PROTOCOL, "flow control ignored".into())));
+        assert!(got.len() as u64 <= RECEIVE_QUEUE_MAX + FILE_CHUNK_MAX as u64);
+    }
+
+    #[test]
+    fn a_lost_connection_ends_the_paste() {
+        let r = rig(&[("a", 1_000_000), ("b", 10)], Fault::Stall(0));
+        let l = r.list().unwrap();
+        let mut rd = r.reader(&l, "a");
+        let p = r.paste.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            p.disconnected();
+        });
+        let (got, end) = read_all(&mut rd, 1000);
+        assert_eq!(end, Err(PasteError::Lost));
+        assert!(got.len() < 1_000_000);
+        t.join().unwrap();
+        // The next file fails at once, with no second notification.
+        assert_eq!(read_all(&mut r.reader(&l, "b"), 10).1, Err(PasteError::Lost));
+        assert_eq!(r.failures(), ["Paste stopped: the connection to the Mac ended"]);
+        assert_eq!(r.paste.current(), None);
+        assert!(!r.paste.busy());
+        // A clip of the old connection stays dead on the next one.
+        r.paste.connected(Arc::new(|_, _| Ok(())));
+        r.paste.set_caps(FILE_CAPS_CLIP);
+        assert_eq!(read_all(&mut r.reader(&l, "b"), 10).1, Err(PasteError::Lost));
+        assert_eq!(r.paste.listing(l.gen, 1, &ThreadWaiter::new()), Err(PasteError::Lost));
+    }
+
+    #[test]
+    fn cancel_in_explorer_and_in_glide() {
+        let r = rig(&[("a", 5_000_000), ("b", 10)], Fault::None);
+        let l = r.list().unwrap();
+        // Explorer: closes the file early.
+        let mut rd = r.reader(&l, "a");
+        rd.read(&mut [0; 100], &ThreadWaiter::new()).unwrap();
+        assert!(r.paste.busy());
+        assert_eq!(r.paste.progress()[0].total, 5_000_010);
+        drop(rd);
+        r.await_sent(|m| matches!(m, FileMsg::Cancel { reason: status::CANCELLED, .. }));
+        assert!(!r.paste.busy());
+        assert!(!r.paste.cancel_all());
+        // Glide: the running file and the rest of that paste fail; pasting again works.
+        let mut rd = r.reader(&l, "a");
+        rd.read(&mut [0; 100], &ThreadWaiter::new()).unwrap();
+        assert!(r.paste.cancel_all());
+        assert_eq!(read_all(&mut rd, 100).1, Err(PasteError::Cancelled));
+        assert_eq!(read_all(&mut r.reader(&l, "b"), 100).1, Err(PasteError::Cancelled));
+        assert!(r.failures().is_empty(), "no error for what the user asked for");
+        let l = r.list().unwrap();
+        assert_eq!(read_all(&mut r.reader(&l, "b"), 100), (contents(1, 10), Ok(())));
+    }
+
+    #[test]
+    fn skipped_and_reread_files() {
+        let r = rig(&[("a", 10), ("small", 50_000), ("b", 10), ("large", 4_000_000), ("c", 10)], Fault::None);
+        let l = r.list().unwrap();
+        assert_eq!(read_all(&mut r.reader(&l, "a"), 100).1, Ok(()));
+        assert_eq!(read_all(&mut r.reader(&l, "b"), 100), (contents(2, 10), Ok(())));
+        assert_eq!(r.fetches(), 1, "a small skipped file is read over");
+        assert_eq!(read_all(&mut r.reader(&l, "c"), 100), (contents(4, 10), Ok(())));
+        assert_eq!(r.fetches(), 2, "a large one isn't");
+        r.await_sent(|m| matches!(m, FileMsg::Done { files: 2, .. }));
+        // Twice, and out of order.
+        let mut rd = r.reader(&l, "small");
+        for _ in 0..2 {
+            assert_eq!(read_all(&mut rd, 999), (contents(1, 50_000), Ok(())));
+            rd.rewind();
+            assert_eq!(rd.position(), 0);
+        }
+    }
+
+    #[test]
+    fn parallel_readers_share_the_slots() {
+        let names: Vec<String> = (0..12).map(|i| format!("f{i}")).collect();
+        let files: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 600_000)).collect();
+        let r = rig(&files, Fault::None);
+        let l = r.list().unwrap();
+        let most = AtomicU32::new(0);
+        std::thread::scope(|s| {
+            for (i, n) in names.iter().enumerate() {
+                let (r, l, most) = (&r, &l, &most);
+                s.spawn(move || {
+                    let mut rd = r.reader(l, n);
+                    let (w, mut got, mut buf) = (ThreadWaiter::new(), Vec::new(), vec![0; 100_000]);
+                    loop {
+                        let n = rd.read(&mut buf, &w).unwrap();
+                        most.fetch_max(r.paste.sh.st.lock().unwrap().fetches.len() as u32, Ordering::Relaxed);
+                        if n == 0 {
+                            break;
+                        }
+                        got.extend_from_slice(&buf[..n]);
+                    }
+                    assert!(got == contents(i, 600_000));
+                });
+            }
+        });
+        assert!(most.load(Ordering::Relaxed) as usize <= MAX_FETCHES);
+    }
+
+    #[test]
+    fn an_unused_fetch_is_ended() {
+        let r = rig(&[("a", 10), ("b", 10)], Fault::None);
+        let l = r.list().unwrap();
+        assert_eq!(read_all(&mut r.reader(&l, "a"), 100).1, Ok(()));
+        assert!(r.paste.busy(), "kept for the next file");
+        r.paste.sh.st.lock().unwrap().fetches[0].active -= IDLE_FETCH;
+        r.await_sent(|m| matches!(m, FileMsg::Done { files: 1, .. }));
+        assert_eq!(r.pasted(), [(1, 10, vec!["a".to_string()])]);
+    }
+
+    #[test]
+    fn announcements() {
+        let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let ev = events.clone();
+        let p = Paste::new(Limits::default(), true, move |e| ev.lock().unwrap().push(e));
+        let changes = || events.lock().unwrap().drain(..).filter(|e| *e == Event::Changed).count();
+        let clip = |clip, items| p.on_message(FileMsg::Clip { clip, items });
+        p.connected(Arc::new(|_, _| Ok(())));
+        clip(1, 2);
+        assert_eq!((p.current(), changes()), (None, 0), "not negotiated");
+        p.set_caps(FILE_CAPS_CLIP);
+        clip(1, 2);
+        let gen = p.current().unwrap().0;
+        assert_eq!((p.current(), changes()), (Some((gen, 1)), 1));
+        clip(2, 1);
+        assert_eq!((p.current(), changes()), (Some((gen, 2)), 1));
+        clip(3, 0);
+        assert_eq!((p.current(), changes()), (None, 1));
+        clip(4, 0);
+        assert_eq!(changes(), 0, "nothing to withdraw");
+        clip(5, 1);
+        p.withdraw();
+        assert_eq!((p.current(), changes()), (None, 2));
+        clip(6, 1);
+        p.disconnected();
+        assert_eq!((p.current(), changes()), (None, 2));
+        // Receiving switched off.
+        let p = Paste::new(Limits::default(), false, |_| {});
+        p.connected(Arc::new(|_, _| Ok(())));
+        p.set_caps(FILE_CAPS_CLIP);
+        p.on_message(FileMsg::Clip { clip: 1, items: 1 });
+        assert_eq!(p.current(), None);
+    }
+
+    #[test]
+    fn a_failed_listing_is_told_once() {
+        let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let ev = events.clone();
+        let p = Paste::new(Limits::default(), true, move |e| ev.lock().unwrap().push(e));
+        let slot: Arc<Mutex<Option<Paste>>> = Arc::new(Mutex::new(Some(p.clone())));
+        let asked = Arc::new(AtomicU32::new(0));
+        let (s2, a2) = (slot.clone(), asked.clone());
+        p.connected(Arc::new(move |m, _| {
+            let FileMsg::ClipList { clip } = m else { panic!("{m:?}") };
+            a2.fetch_add(1, Ordering::Relaxed);
+            let reply = FileMsg::ClipListing { clip: *clip, status: status::NOTHING, detail: "The copied files\nare gone".into(), total_bytes: 0, files: vec![] };
+            s2.lock().unwrap().as_ref().unwrap().on_message(reply);
+            Ok(())
+        }));
+        p.set_caps(FILE_CAPS_CLIP);
+        p.on_message(FileMsg::Clip { clip: 9, items: 1 });
+        let (gen, clip) = p.current().unwrap();
+        for _ in 0..3 {
+            assert!(matches!(p.listing(gen, clip, &ThreadWaiter::new()), Err(PasteError::Failed(status::NOTHING, _))));
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        let failed: Vec<Event> = events.lock().unwrap().iter().filter(|e| matches!(e, Event::Failed(_))).cloned().collect();
+        assert_eq!(failed, [Event::Failed("Can't paste from the Mac: The copied filesare gone".into())]);
+        assert!(p.listing(gen, 8, &ThreadWaiter::new()).is_err(), "never announced");
+        slot.lock().unwrap().take();
+    }
+
+    fn build(paths: &[&str]) -> Result<Vec<String>, Fail> {
+        let e: Vec<FileEntry> = paths.iter().map(|p| entry(p, 1)).collect();
+        let l = build_listing(1, 1, e.len() as u64, &e, &Limits::default())?;
+        for (i, (_, item)) in l.files.iter().enumerate() {
+            assert_eq!(l.items[*item as usize].file, Some(i as u32));
+        }
+        Ok(l.items.into_iter().map(|i| i.name + if i.file.is_none() { "\\" } else { "" }).collect())
+    }
+
+    #[test]
+    fn listed_names_are_safe_inert_and_unique() {
+        assert_eq!(
+            build(&["D/con.txt", "D/x:y", "D/link.lnk", "D/desktop.ini", "a.{20D04FE0-3AEA-1069-A2D8-08002B30309D}/z"]).unwrap(),
+            [r"D\", r"D\_con.txt", r"D\x_y", r"D\link.lnk.txt", r"D\desktop.ini.txt", r"a.{20D04FE0-3AEA-1069-A2D8-08002B30309D}_\", r"a.{20D04FE0-3AEA-1069-A2D8-08002B30309D}_\z"]
+        );
+        // Equal once sanitized, and on Windows.
+        assert_eq!(build(&["aa:b", "aa?b", "AA_B", "aa_b (2)"]).unwrap(), ["aa_b", "aa_b (2)", "AA_B (3)", "aa_b (2) (2)"]);
+        assert_eq!(build(&["Src/a", "src/A", "SRC/b"]).unwrap(), ["Src\\", r"Src\a", r"Src\A (2)", r"Src\b"]);
+        assert_eq!(build(&["x.lnk", "x.lnk.txt/y"]).unwrap(), ["x.lnk (2).txt", "x.lnk.txt\\", r"x.lnk.txt\y"]);
+        for bad in ["../x", "/x", "C:x", "a//b", ""] {
+            assert_eq!(build(&["ok", bad]).unwrap_err().0, status::BAD_NAME, "{bad}");
+        }
+        assert_eq!(build(&["a", "a/b"]).unwrap_err().0, status::BAD_NAME);
+        // cFileName holds 259 units, with the 16 of the mark's stream.
+        let deep = |n: usize| format!("{}/{}", "d".repeat(150), "f".repeat(n));
+        assert_eq!(build(&[&deep(92)]).unwrap()[1].len(), 243);
+        let e = build(&[&deep(93)]).unwrap_err();
+        assert!(e.1.contains("Ctrl+Alt+Shift+V"), "{e:?}");
+        assert!(build(&[&deep(92), &deep(92)]).is_err(), "no room for the suffix");
+        // Limits, and a hostile number of folders.
+        let small = Limits { max_total_bytes: 10, max_files: 2 };
+        assert_eq!(build_listing(1, 1, 11, &[entry("a", 11)], &small).unwrap_err().0, status::TOO_LARGE);
+        assert_eq!(build_listing(1, 1, 3, &[entry("a", 1), entry("b", 1), entry("c", 1)], &small).unwrap_err().0, status::TOO_LARGE);
+        let many: Vec<String> = (0..2000).map(|i| format!("{i}/{}f", "d/".repeat(30))).collect();
+        assert_eq!(build(&many.iter().map(String::as_str).collect::<Vec<_>>()).unwrap_err(), (status::TOO_LARGE, "too many folders".to_string()));
+    }
+
+    #[test]
+    fn many_equal_names_are_quick() {
+        let paths = vec!["same"; 10_000];
+        let t = Instant::now();
+        let names = build(&paths).unwrap();
+        assert_eq!(names[9_999], "same (10000)");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn descriptor_layout() {
+        let e = [FileEntry { path: "D/é.bin".into(), size: 0x1_2345_6789, mtime_ms: 1_700_000_000_123 }, FileEntry { path: "n".into(), size: 0, mtime_ms: -1 }];
+        let l = build_listing(1, 1, 0x1_2345_6789, &e, &Limits::default()).unwrap();
+        let d = file_group_descriptor(&l);
+        assert_eq!(l.entries().collect::<Vec<_>>(), [Entry::Item(0), Entry::Item(1), Entry::Mark(1), Entry::Item(2), Entry::Mark(2)]);
+        assert_eq!(d.len(), 4 + 5 * 592);
+        let u32_at = |i: usize, at: usize| u32::from_le_bytes(d[4 + i * 592 + at..][..4].try_into().unwrap());
+        let name = |i: usize| -> String {
+            let u: Vec<u16> = d[4 + i * 592 + 72..][..520].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+            String::from_utf16(&u).unwrap()
+        };
+        assert_eq!(u32::from_le_bytes(d[..4].try_into().unwrap()), 5);
+        assert_eq!((name(0), u32_at(0, 0), u32_at(0, 36)), ("D".into(), 0x8000_4004, 0x10));
+        assert_eq!((name(1), u32_at(1, 0), u32_at(1, 36)), (r"D\é.bin".into(), 0x8000_4064, 0x80));
+        assert_eq!((u32_at(1, 64), u32_at(1, 68)), (1, 0x2345_6789));
+        // 1700000000.123 s after 1970 = 133444736001230000 * 100 ns after 1601.
+        assert_eq!(u64::from(u32_at(1, 60)) << 32 | u64::from(u32_at(1, 56)), 133_444_736_001_230_000);
+        assert_eq!((name(2), u32_at(2, 0), u32_at(2, 68)), (r"D\é.bin:Zone.Identifier".into(), 0x8000_4064, 26));
+        assert_eq!((u32_at(2, 56), u32_at(2, 60)), (u32_at(1, 56), u32_at(1, 60)), "the mark must not change the file's time");
+        assert_eq!((name(3), u32_at(3, 0)), ("n".into(), 0x8000_4044), "no time for a file without one");
+        assert_eq!(name(4), "n:Zone.Identifier");
+    }
+
+    #[test]
+    fn ids_and_routing() {
+        assert!(id_is_fetch(0xC000_0001) && id_is_fetch(u32::MAX));
+        assert!(!id_is_fetch(0xC000_0000) && !id_is_fetch(0x8000_0001) && !id_is_fetch(0x4000_0001));
+        let chunk = |id| FileMsg::Chunk { id, index: 0, offset: 0, data: vec![1] };
+        assert!(Paste::wants(&chunk(0xC000_0001)) && !Paste::wants(&chunk(0x8000_0001)));
+        assert!(Paste::wants(&FileMsg::Clip { clip: 1, items: 0 }) && !Paste::wants(&FileMsg::Pull));
+        // An ordinary offer can't take a fetch id.
+        assert!(files::validate_offer(0xC000_0001, 1, &[entry("a", 1)], &Limits::default(), true).is_err());
+    }
+}

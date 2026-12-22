@@ -128,7 +128,7 @@ vector_check() {
 
 clippy_native() { cd windows && cargo clippy --locked --all-targets -- -D warnings; }
 clippy_windows() { cd windows && cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings; }
-cargo_test() { cd windows && cargo test --locked; }
+cargo_test() { cd windows && cargo test --locked && cargo test --locked --lib paste_mock -- --ignored; }  # the second needs the Python deps
 cargo_build_windows() { cd windows && cargo build --locked --release --target x86_64-pc-windows-gnu; }
 
 swift_build() { cd mac && swift build -c release --build-system native; }

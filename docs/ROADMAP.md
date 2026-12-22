@@ -18,6 +18,7 @@
 | Clipboard sync (text + images, both directions) | done |
 | Audio (SCK system audio → PCM → WASAPI, jitter buffer) | done (§3.2) |
 | File transfer, both directions (drag & drop, Finder copy + Ctrl+Alt+Shift+V, menu) | done (§6) |
+| Finder copy → Ctrl+V in Explorer (contents sent on paste) | done (§6.7) |
 | Multiple Mac displays: display picker (viewer menu, Ctrl+Alt+Shift+←/→, Mac menu bar), hot-plug fallback, remembered choice | done (§3.5) |
 | Native input: smooth touchpad scrolling, relative mouse for games/3D, lock-key sync, media keys | done (§3.6) |
 | Viewer UX | in progress |
@@ -124,8 +125,9 @@ Next:
   control shipped in 0.9; FEC may follow. [Design](design/UDP_VIDEO.md), PROTOCOL.md §9
 - [x] Multi-monitor support and a display picker (PROTOCOL.md §3.5; one display at a time, no spanning)
 - [ ] Glass-to-glass latency measurement on the real LAN
-- [ ] Clipboard: delayed-render virtual files on Windows paste (Explorer Ctrl+V of Mac files); big
-  clipboard images could reuse the chunked file path so they don't stall video
+- [x] Clipboard: delayed-render virtual files on Windows paste (Explorer Ctrl+V of Mac files, PROTOCOL.md §6.7)
+- [ ] Clipboard: paste PC files in Finder; big clipboard images could reuse the chunked file path so
+  they don't stall video
 - [x] Send files and folders to the Mac from either the tray or the Glide menu
 - [x] Windows Connections: multi-word search and a favorites filter
 - [ ] File transfer: OLE `IDropTarget` (drop feedback, virtual files from Outlook/zip) and resume of

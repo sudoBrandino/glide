@@ -11,7 +11,14 @@
   {"name": "FileCancel", "hex": "760100008007040075736572"},
   {"name": "FileDone", "hex": "770100000002000000"},
   {"name": "FilePull", "hex": "78"},
-  {"name": "FilePullResult", "hex": "790b08006e6f2066696c6573"}
+  {"name": "FilePullResult", "hex": "790b08006e6f2066696c6573"},
+  {"name": "FileCapsClip", "hex": "7007000000000000000200000010270000"},
+  {"name": "FileClip", "hex": "7a0700000002000000"},
+  {"name": "FileClipGone", "hex": "7a0800000000000000"},
+  {"name": "FileClipList", "hex": "7b07000000"},
+  {"name": "FileClipListing", "hex": "7c07000000000e00736b69707065642031206c696e6b0500000000000000020000000c0050686f746f732f612e6a706705000000000000007b68e5cf8b0100000500622e7478740000000000000000ffffffffffffffff"},
+  {"name": "FileClipListingFailed", "hex": "7c070000000b0400676f6e65000000000000000000000000"},
+  {"name": "FileClipFetch", "hex": "7d010000c00700000001000000"}
  ],
  "paths": [
   {"in": "a.txt", "out": ["a.txt"]},
