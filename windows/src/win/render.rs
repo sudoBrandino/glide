@@ -319,6 +319,11 @@ impl Renderer {
         }
     }
 
+    /// The canvas holds a picture (it is allocated by the first `apply()`).
+    pub fn has_canvas(&self) -> bool {
+        self.canvas.is_some()
+    }
+
     /// Reset the canvas for a new video size. The backing RGB10A2 texture is allocated lazily on
     /// the first `apply()` so full-frame direct presents don't allocate or touch it unnecessarily.
     pub fn reset_canvas(&mut self, w: u32, h: u32) -> Result<()> {

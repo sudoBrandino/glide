@@ -33,6 +33,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
   before reconnecting, so background wakes no longer open sessions or leave a timeout on screen.
 - The Mac host now limits UDP checks even when unconfirmed network addresses keep changing.
   It still checks a new address immediately when you switch networks.
+- Windows viewer: the picture no longer goes black for a moment when the Mac restarts the video, for
+  example to switch between 120 and 60 fps or to change the resolution or stream mode. The last
+  picture stays up until the new video's first frame is ready. If that takes longer than two
+  seconds, the picture dims to show it isn't live.
 
 ## [0.9.2] - 2026-12-22
 
