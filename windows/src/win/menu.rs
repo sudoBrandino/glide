@@ -4,7 +4,7 @@
 use crate::menu_model::{Cmd, Item};
 use windows::core::PCSTR;
 use windows::Win32::Foundation::*;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Opt the process into dark context menus when Windows is in dark app mode. Uses uxtheme's
@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// `FlushMenuThemes` (#136), what Explorer/Notepad use; silently does nothing if unavailable.
 pub fn init_dark_mode() {
     unsafe {
-        let Ok(ux) = LoadLibraryW(windows::core::w!("uxtheme.dll")) else { return };
+        let Ok(ux) = LoadLibraryExW(windows::core::w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
         if let Some(set_mode) = GetProcAddress(ux, PCSTR(135 as *const u8)) {
             let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
             set_mode(1);

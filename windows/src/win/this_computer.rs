@@ -8,7 +8,7 @@
 //!   and **Pair New Mac…** (the agent's two-minute pairing window, with its countdown).
 //! - **Windows Firewall**: a read-only check of Glide.exe's rules (the agent's port, reverse
 //!   connect's while a saved computer uses it, the old programs' leftovers) and **Repair**: one
-//!   UAC prompt (`Glide.exe --repair-firewall`, see `win::firewall`). Not in the Microsoft Store
+//!   UAC prompt for Windows' own firewall object (`win::firewall::repair`). Not in the Microsoft Store
 //!   package, whose manifest owns Glide's rule (`win::packaged`).
 //! - **Open Glide when I sign in** (config `open_at_signin`; in the package, its startup task,
 //!   which Windows may have turned off or an organization may set: `crate::packaged::signin_ui`).
@@ -16,8 +16,8 @@
 //! One window at a time, on the app's UI thread; it polls the app's state twice a second.
 
 use super::glide_app as app;
-use crate::firewall::AppCheck;
-use crate::win::firewall::{self as fw, EXIT_OK, EXIT_REFUSED};
+use crate::firewall::{AppCheck, Repaired};
+use crate::win::firewall as fw;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -54,9 +54,9 @@ const COPY_KEY_LABEL: &str = "Copy &key";
 /// The paired devices table: title and share of the width (percent) of each column.
 const PAIRED_COLUMNS: [(&str, i32); 3] = [("Mac", 42), ("Paired", 22), ("Key", 36)];
 
-/// The repair's exit code (Err: it didn't start, and why), the check, the agent's port and
-/// reverse connect's (when used).
-type Checked = (Option<Result<Option<i32>, &'static str>>, Option<AppCheck>, u16, Option<u16>);
+/// How the repair ended (Err: Windows didn't allow it, and what to say), the check, the agent's
+/// port and reverse connect's (when used).
+type Checked = (Option<Result<Repaired, &'static str>>, Option<AppCheck>, u16, Option<u16>);
 
 struct Dialog {
     exe: PathBuf,
@@ -327,7 +327,7 @@ impl Dialog {
             return;
         }
         let (port, reverse) = app::firewall_ports();
-        let repair_args = if repair {
+        if repair {
             if super::packaged::is_packaged() {
                 return;
             }
@@ -339,21 +339,14 @@ impl Dialog {
                 what.push_str(&format!(" (and {r} for reverse connect)"));
             }
             let prompt = format!(
-                "Allow {what} for {} on Private and Domain networks?\n\nThis also removes the old Glide Viewer and Glide Host rules for this folder, and may disable a block created by a Windows Firewall prompt for this program. Only this change needs administrator approval.",
+                "Allow {what} for {} on Private and Domain networks?\n\nThis also removes the old Glide Viewer and Glide Host rules for this folder, and may disable a block created by a Windows Firewall prompt for this program. Windows asks for administrator approval for its firewall, not for Glide.",
                 self.exe.display()
             );
             if message(Some(h), &prompt, MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK {
                 self.repairable.set(true);
                 return;
             }
-            let mut args = format!("{} --port {port}", fw::REPAIR_FLAG);
-            if let Some(r) = reverse {
-                args.push_str(&format!(" {} {r}", fw::REVERSE_PORT_FLAG));
-            }
-            Some(args)
-        } else {
-            None
-        };
+        }
         let exe = self.exe.clone();
         let (tx, rx) = mpsc::channel();
         self.pending.replace(Some(rx));
@@ -361,8 +354,7 @@ impl Dialog {
         set_text(h, RULES, if repair { "Updating Windows Firewall and checking again…" } else { "Checking Glide’s inbound rules…" });
         let owner = h.0 as isize;
         std::thread::spawn(move || {
-            // The elevated step writes no log of its own (`fw::repair_main`): what it found and
-            // did shows in our checks before and after it, and what its exit code means.
+            // What Repair finds and does goes to the log, between our checks before and after it.
             let log = |when: &str| {
                 let checked = fw::app_check_rules(&exe, port, reverse);
                 for line in crate::firewall::check_log(when, &checked, reverse.unwrap_or(crate::protocol::DEFAULT_PORT)) {
@@ -370,13 +362,10 @@ impl Dialog {
                 }
                 checked.ok().map(|(c, _)| c)
             };
-            let repaired = repair_args.map(|args| {
+            let repaired = repair.then(|| {
                 log("before Repair");
                 // This window owns the UAC prompt (closed meanwhile, the prompt just has no owner).
-                let p = fw::elevate(HWND(owner as *mut _), &args)?;
-                let code = p.wait();
-                crate::viewer_log!("firewall repair (administrator step): {}", crate::firewall::repair_exit_text(code));
-                Ok(code)
+                fw::repair(HWND(owner as *mut _), &exe, port, reverse)
             });
             if let Some(Err(e)) = repaired {
                 crate::viewer_log!("firewall repair: {e}");
@@ -467,24 +456,24 @@ impl Dialog {
             Err(mpsc::TryRecvError::Disconnected) => Some((None, None, 0, None)),
         });
         if let Some((Some(Err(e)), _, _, _)) = result {
-            // The elevated step didn't start (UAC cancelled): nothing changed, Repair stays.
+            // Windows didn't allow it (UAC cancelled): nothing changed, Repair stays.
             self.pending.take();
             set_text(h, RULES, e);
             self.repairable.set(true);
         } else if let Some((repaired, result, port, reverse)) = result {
-            let repaired = repaired.map(|r| r.unwrap_or(None));
+            let repaired = repaired.and_then(Result::ok);
             self.pending.take();
             // The app's note (status line, tray) follows what this window found.
             if let Some(r) = result {
                 app::note_firewall(r, port, reverse, false);
             }
             let reverse_port = reverse.unwrap_or(crate::protocol::DEFAULT_PORT);
-            let refused = repaired == Some(Some(EXIT_REFUSED));
+            let refused = repaired == Some(Repaired::Refused);
             self.repairable.set(!refused && result.is_some_and(AppCheck::can_repair));
             let text = match result {
                 None => "Could not check Windows Firewall. Check again or ask your administrator.".into(),
                 Some(r) if refused && !r.ok() => "A custom or managed firewall rule may block Glide, so Repair couldn't fix it. Ask your administrator to review it.".into(),
-                Some(_) if repaired.is_some_and(|code| code != Some(EXIT_OK)) => "Repair did not finish successfully. Check again or ask your administrator.".into(),
+                Some(_) if matches!(repaired, Some(Repaired::Refused | Repaired::Failed)) => "Repair did not finish successfully. Check again or ask your administrator.".into(),
                 Some(r) => r.summary(reverse_port),
             };
             set_text(h, RULES, &text);

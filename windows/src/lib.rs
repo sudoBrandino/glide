@@ -7,6 +7,32 @@
 //! `latency`, `blockcode`, `ipc`, `app_args`, `app_migrate`, `packaged`, `supervisor`)
 //! build and test on any OS; the Windows-only decoder/renderer/UI live in `win`.
 
+/// Tells Windows to load the libraries an exe is linked to from System32 only, never from its own
+/// folder, which in a per-user install any program of the user's can write to (#129). For each
+/// exe's `main.rs`. It doesn't cover what those libraries load in turn: some of Windows' own look
+/// in the exe's folder first (docs/THREAT_MODEL.md, "Administrator approval on Windows").
+///
+/// It is the load configuration link.exe writes for `/DEPENDENTLOADFLAG:0x800` (build.rs, MSVC);
+/// MinGW's linker, which builds the releases, has no such option but uses this symbol. CI plants
+/// libraries beside the MinGW exes (tests/planted-dlls.ps1).
+#[macro_export]
+macro_rules! system32_imports {
+    () => {
+        #[cfg(all(windows, target_env = "gnu"))]
+        #[used]
+        #[no_mangle]
+        #[allow(non_upper_case_globals)]
+        pub static _load_config_used: ::windows::Win32::System::Diagnostics::Debug::IMAGE_LOAD_CONFIG_DIRECTORY64 = {
+            use ::windows::Win32::System::{Diagnostics::Debug::IMAGE_LOAD_CONFIG_DIRECTORY64, LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32};
+            // SAFETY: plain integers; zero means "not set" for each of them.
+            let mut c: IMAGE_LOAD_CONFIG_DIRECTORY64 = unsafe { ::std::mem::zeroed() };
+            c.Size = ::std::mem::size_of::<IMAGE_LOAD_CONFIG_DIRECTORY64>() as u32;
+            c.DependentLoadFlags = LOAD_LIBRARY_SEARCH_SYSTEM32.0 as u16;
+            c
+        };
+    };
+}
+
 pub mod annexb;
 pub mod app_args;
 pub mod app_migrate;

@@ -7,11 +7,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     let role = app_args::role(&argv);
     #[cfg(windows)]
     {
-        // The elevated firewall step (one UAC prompt), before anything else.
-        if let Ok(Role::RepairFirewall(a)) = &role {
-            return ExitCode::from(crate::win::firewall::repair_main(a) as u8);
-        }
-        // The elevated USB sharing step (one UAC prompt), likewise.
+        // The elevated USB sharing step (one UAC prompt), before anything else.
         if let Ok(Role::UsbSetup(a)) = &role {
             return ExitCode::from(crate::win::usb_setup::setup_main(a) as u8);
         }
@@ -38,11 +34,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         #[cfg(windows)]
         Ok(Role::App(l)) => crate::win::glide_app::main(l),
         #[cfg(not(windows))]
-        Ok(Role::App(_) | Role::Sessions | Role::RepairFirewall(_) | Role::UsbSetup(_)) => {
+        Ok(Role::App(_) | Role::Sessions | Role::UsbSetup(_)) => {
             eprintln!("Glide: the app is only available on Windows (try --viewer --bench, or --host-agent --test-mode)");
             ExitCode::from(1)
         }
         #[cfg(windows)]
-        Ok(Role::RepairFirewall(_) | Role::UsbSetup(_)) => unreachable!("handled above"),
+        Ok(Role::UsbSetup(_)) => unreachable!("handled above"),
     }
 }

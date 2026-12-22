@@ -1,9 +1,14 @@
 //! usbipd-win on this PC (USB_REDIRECTION.md §4.2, §5): where it is installed, Glide's block rule
 //! for it (read and written through `INetFwPolicy2`, never PowerShell or netsh), WSL's subnet, and
-//! `Glide.exe --usb-setup …`, the elevated step (`usb::setup` has its command line and order).
+//! the step that needs an administrator (`usb::setup` has its options and order).
 //!
-//! Everything here but `setup_main` runs unelevated: reading the rules, the firewall state, the
-//! adapters and `usbipd state` needs no administrator rights.
+//! That step runs one of two ways, each with one UAC prompt (`elevate`). Adding or repairing the
+//! rule alone goes through Windows' own elevated firewall object, with no Glide code running as
+//! administrator (`firewall::elevated_policy`). Sharing or unsharing a device needs usbipd.exe as
+//! administrator, so that runs `Glide.exe --usb-setup …` elevated (`setup_main`).
+//!
+//! Everything else here runs unelevated: reading the rules, the firewall state, the adapters and
+//! `usbipd state` needs no administrator rights.
 //!
 //! usbipd.exe is found the same way on both sides, from what only an administrator can change:
 //! the folder its installer recorded in HKLM, else the Program Files known folder (never an
@@ -22,7 +27,7 @@ use windows::Win32::System::Ole::IEnumVARIANT;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_DISPATCH, VT_EMPTY, VT_NULL};
 
-use super::firewall::{expand, Com};
+use super::firewall::{elevated_policy, expand, Com};
 use crate::usb::fwrule::{self, Adapters, Firewall, Remote, RuleStatus, RuleView, WslChoice, WslExempt};
 use crate::usb::setup::{self as logic, SetupArgs, Step};
 use crate::usb::usbipd;
@@ -380,7 +385,7 @@ fn glide_rules(policy: &INetFwPolicy2) -> Result<Vec<(RuleView, INetFwRule)>, St
     rules_named(policy, |n| n == fwrule::RULE_NAME)
 }
 
-/// A temporary name `add_rule` gives a rule it adds or removes.
+/// A temporary name `Store` gives a rule it adds or removes.
 fn temp_name(n: &str) -> bool {
     n.starts_with(&format!("{} (new ", fwrule::RULE_NAME)) || n.starts_with("Glide removal ")
 }
@@ -491,12 +496,79 @@ pub fn rule_status(exe: &Path, keep_wsl: bool) -> Result<RuleStatus, String> {
     Ok(fwrule::check(&rules, &exe.to_string_lossy(), firewall(&policy), &adapters(), keep_wsl))
 }
 
-/// Replaces Glide's rule(s) with one for `exe`, then reads it back. Elevated only. The new rule is
-/// added (under a temporary name) before the old ones are removed, so usbipd is never left
-/// without a block rule meanwhile.
-fn add_rule(exe: &Path, choice: WslChoice, wsl: WslExempt) -> Result<(), String> {
-    let _com = Com::init();
-    let policy = policy()?;
+/// Windows Firewall for `fwrule::replace`, through an elevated `policy`.
+struct Store<'a> {
+    policy: &'a INetFwPolicy2,
+    want: RuleView,
+    adapters: &'a Adapters,
+    keep_wsl: bool,
+    /// Tells this run's temporary names from any other's.
+    stamp: String,
+    removed: usize,
+}
+
+impl fwrule::RuleStore for Store<'_> {
+    type Rule = INetFwRule;
+
+    fn existing(&mut self) -> Result<Vec<INetFwRule>, String> {
+        Ok(rules_named(self.policy, |n| n == fwrule::RULE_NAME || temp_name(n))?.into_iter().map(|(_, r)| r).collect())
+    }
+
+    fn add(&mut self) -> Result<INetFwRule, String> {
+        let temp = BSTR::from(format!("{} (new {})", fwrule::RULE_NAME, self.stamp));
+        // SAFETY: COM calls on live objects.
+        unsafe {
+            let r: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+            let add = || -> windows::core::Result<INetFwRule> {
+                r.SetName(&temp)?;
+                r.SetDescription(&BSTR::from(fwrule::RULE_DESCRIPTION))?;
+                r.SetApplicationName(&BSTR::from(self.want.app.as_str()))?;
+                r.SetDirection(NET_FW_RULE_DIR_IN)?;
+                r.SetAction(NET_FW_ACTION_BLOCK)?;
+                r.SetProtocol(NET_FW_IP_PROTOCOL_ANY.0)?;
+                r.SetRemoteAddresses(&BSTR::from(self.want.remote_addresses.as_str()))?;
+                r.SetInterfaceTypes(&BSTR::from("All"))?;
+                r.SetProfiles(NET_FW_PROFILE2_ALL.0)?;
+                r.SetEnabled(VARIANT_TRUE)?;
+                let list = self.policy.Rules()?;
+                list.Add(&r)?;
+                // The stored rule: `r` is this process's own object, which may not be elevated.
+                list.Item(&temp)
+            };
+            add().map_err(|e| format!("can't add the rule: {e}"))
+        }
+    }
+
+    /// The rule itself, whatever state Windows Firewall is in (`add_rule` checks that at the end).
+    fn verify(&mut self, r: &INetFwRule) -> Result<(), String> {
+        match fwrule::check(&[read_rule(r)], &self.want.app, Firewall::ON, self.adapters, self.keep_wsl) {
+            s if s.ok() => Ok(()),
+            s => Err(s.describe()),
+        }
+    }
+
+    fn name(&mut self, r: &INetFwRule) -> Result<(), String> {
+        // SAFETY: a COM call on a live rule.
+        unsafe { r.SetName(&BSTR::from(fwrule::RULE_NAME)) }.map_err(|e| format!("can't name the rule: {e}"))
+    }
+
+    fn remove(&mut self, r: INetFwRule) {
+        // Remove goes by name, and names repeat: a unique one first, so it takes exactly this rule.
+        self.removed += 1;
+        let unique = BSTR::from(format!("Glide removal {}-{}", self.stamp, self.removed));
+        // SAFETY: COM calls on live objects.
+        if let Err(e) = unsafe { self.policy.Rules().and_then(|list| r.SetName(&unique).and_then(|_| list.Remove(&unique))) } {
+            crate::viewer_log!("usb setup: can't remove an old rule (it still blocks): {e}");
+        }
+    }
+}
+
+/// Replaces Glide's rule(s) with one for `exe` (`fwrule::replace`: a block rule is stored throughout,
+/// also on a failure), then checks that it is in effect. `policy` must be elevated (or this
+/// process). `adapters`: this PC's now; the rule, the checks and the exit code (`logic::rule_done`)
+/// all go by this one reading.
+fn add_rule(policy: &INetFwPolicy2, exe: &Path, choice: WslChoice, adapters: &Adapters) -> Result<i32, String> {
+    let wsl = adapters.wsl_exempt();
     let remote = match (choice, wsl) {
         (WslChoice::KeepWsl, WslExempt::Subnet(net, p)) => Remote::AllExcept(net, p),
         (WslChoice::KeepWsl, WslExempt::Overlaps) => {
@@ -510,58 +582,12 @@ fn add_rule(exe: &Path, choice: WslChoice, wsl: WslExempt) -> Result<(), String>
         (WslChoice::BlockAll, _) => Remote::All,
     };
     let want = RuleView::glide(&exe.to_string_lossy(), remote);
-    // SAFETY: COM calls on live objects.
-    unsafe {
-        let list = policy.Rules().map_err(|e| format!("Windows Firewall rules: {e}"))?;
-        // A run that stopped half-way may have left rules under a temporary name: remove them.
-        for (n, (_, o)) in rules_named(&policy, temp_name)?.into_iter().enumerate() {
-            let unique = BSTR::from(format!("Glide removal sweep {}-{n}", std::process::id()));
-            if let Err(e) = o.SetName(&unique).and_then(|_| list.Remove(&unique)) {
-                crate::viewer_log!("usb setup: can't remove a leftover rule: {e}");
-            }
-        }
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
-        let temp = BSTR::from(format!("{} (new {}-{stamp})", fwrule::RULE_NAME, std::process::id()));
-        let old = glide_rules(&policy)?;
-        let r: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
-        let set = || -> windows::core::Result<()> {
-            r.SetName(&temp)?;
-            r.SetDescription(&BSTR::from(fwrule::RULE_DESCRIPTION))?;
-            r.SetApplicationName(&BSTR::from(want.app.as_str()))?;
-            r.SetDirection(NET_FW_RULE_DIR_IN)?;
-            r.SetAction(NET_FW_ACTION_BLOCK)?;
-            r.SetProtocol(NET_FW_IP_PROTOCOL_ANY.0)?;
-            r.SetRemoteAddresses(&BSTR::from(want.remote_addresses.as_str()))?;
-            r.SetInterfaceTypes(&BSTR::from("All"))?;
-            r.SetProfiles(NET_FW_PROFILE2_ALL.0)?;
-            r.SetEnabled(VARIANT_TRUE)?;
-            list.Add(&r)
-        };
-        // On a failure from here on, the rule added under the temporary name goes again (the
-        // old ones, if still there, keep protecting usbipd).
-        let drop_temp = || {
-            let _ = list.Remove(&temp);
-        };
-        if let Err(e) = set() {
-            drop_temp();
-            return Err(format!("can't add the rule: {e}"));
-        }
-        // Renamed first so that Remove, which goes by name, takes exactly that rule.
-        for (n, (_, o)) in old.into_iter().enumerate() {
-            let unique = BSTR::from(format!("Glide removal {}-{stamp}-{n}", std::process::id()));
-            if let Err(e) = o.SetName(&unique).and_then(|_| list.Remove(&unique)) {
-                drop_temp();
-                return Err(format!("can't replace the old rule: {e}"));
-            }
-        }
-        if let Err(e) = r.SetName(&BSTR::from(fwrule::RULE_NAME)) {
-            drop_temp();
-            return Err(format!("can't name the rule: {e}"));
-        }
-    }
-    let rules: Vec<RuleView> = glide_rules(&policy)?.into_iter().map(|(v, _)| v).collect();
-    match fwrule::check(&rules, &want.app, firewall(&policy), &adapters(), choice == WslChoice::KeepWsl) {
-        s if s.ok() => Ok(()),
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    let keep_wsl = choice == WslChoice::KeepWsl;
+    fwrule::replace(&mut Store { policy, want: want.clone(), adapters, keep_wsl, stamp: format!("{}-{stamp}", std::process::id()), removed: 0 })?;
+    let rules: Vec<RuleView> = glide_rules(policy)?.into_iter().map(|(v, _)| v).collect();
+    match fwrule::check(&rules, &want.app, firewall(policy), adapters, keep_wsl) {
+        s if s.ok() => Ok(logic::rule_done(choice, wsl, !rules_named(policy, temp_name)?.is_empty())),
         s => Err(s.describe()),
     }
 }
@@ -657,7 +683,18 @@ pub fn tcp_rows() -> Vec<usbipd::TcpRow> {
 /// `%LOCALAPPDATA%` could be redirected by a link. What it logs goes to stderr only, which is lost
 /// unless the caller redirected it (`dispatch::main` returns before `console::attach_parent`, so
 /// even a terminal shows nothing), and the unelevated side reports the exit code.
+///
+/// The first thing it does is keep the libraries Windows loads for it by name to System32: this
+/// exe's folder may be the user's to write to. The ones it is linked to load before any of this
+/// runs, and `system32_imports!` limits those the same way. What they load in turn before this
+/// isn't limited (docs/THREAT_MODEL.md).
 pub fn setup_main(argv: &[String]) -> i32 {
+    use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    // SAFETY: sets this process's library search path.
+    if let Err(e) = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+        crate::viewer_log!("usb setup: can't limit where libraries load from: {e}");
+        return logic::EXIT_FAILED;
+    }
     if super::packaged::is_packaged() {
         crate::viewer_log!("usb setup: not available in the Microsoft Store package");
         return logic::EXIT_PACKAGED;
@@ -669,6 +706,13 @@ pub fn setup_main(argv: &[String]) -> i32 {
             return logic::EXIT_USAGE;
         }
     };
+    let _com = Com::init();
+    run_steps(&args, policy)
+}
+
+/// Does what `args` asks for and returns the exit code, once usbipd is what and where it should
+/// be. `policy` gives the elevated firewall object (it may ask the user); see `do_steps`.
+fn run_steps(args: &SetupArgs, policy: impl Fn() -> Result<INetFwPolicy2, String>) -> i32 {
     let Some(exe) = usbipd_exe() else {
         crate::viewer_log!("usb setup: usbipd-win isn't installed");
         return logic::EXIT_NO_USBIPD;
@@ -686,45 +730,146 @@ pub fn setup_main(argv: &[String]) -> i32 {
         }
     };
     crate::viewer_log!("usb setup: {} (usbipd at {})", args.command_line(), exe.display());
-    let wsl = adapters().wsl_exempt();
-    let code = logic::run(
-        &args,
-        wsl,
+    let code = do_steps(args, &exe, policy, adapters);
+    crate::viewer_log!("usb setup: exit {code} ({})", logic::exit_text(Some(code)));
+    code
+}
+
+/// The steps, with usbipd at `exe`. `policy` is called for the rule only: Stop sharing has to work
+/// when Windows Firewall doesn't, which is when Glide offers it. `adapters` is read after it: WSL
+/// may stop while the user is being asked.
+fn do_steps(args: &SetupArgs, exe: &Path, policy: impl Fn() -> Result<INetFwPolicy2, String>, adapters: impl Fn() -> Adapters) -> i32 {
+    logic::run(
+        args,
         |step| match step {
-            Step::Rule(choice) => add_rule(&exe, *choice, wsl),
+            Step::Rule(choice) => {
+                let policy = policy()?;
+                add_rule(&policy, exe, *choice, &adapters())
+            }
             Step::Check(b) => {
-                let st = state(&exe)?;
+                let st = state(exe)?;
                 let now = st.by_busid(b.busid()).filter(|d| d.present()).and_then(|d| d.vid_pid());
                 match now {
-                    Some(id) if id == (b.vid, b.pid) => Ok(()),
+                    Some(id) if id == (b.vid, b.pid) => Ok(logic::EXIT_OK),
                     Some((v, p)) => Err(format!("{v:04x}:{p:04x} is at {} now", b.busid())),
                     None => Err(format!("nothing is plugged in at {}", b.busid())),
                 }
             }
             s => {
                 let a = logic::usbipd_args(s).unwrap_or_default();
-                run_usbipd(&exe, &a.iter().map(String::as_str).collect::<Vec<_>>()).map(|_| ())
+                run_usbipd(exe, &a.iter().map(String::as_str).collect::<Vec<_>>()).map(|_| logic::EXIT_OK)
             }
         },
         |line| crate::viewer_log!("{line}"),
-    );
-    crate::viewer_log!("usb setup: exit {code} ({})", logic::exit_text(Some(code)));
-    code
+    )
 }
 
-/// Runs `--usb-setup` with `args` elevated (one UAC prompt owned by `owner`) and waits for it, at
-/// most a minute (`Elevated::wait`; past that it reports that the step didn't finish). Ok when it
-/// succeeded, with something to tell the user when it did with a caveat (WSL not running), else
-/// what to tell the user. The Store package says why at once, with no prompt.
+/// Does what `args` asks for as administrator (one UAC prompt owned by `owner`) and waits for it:
+/// the rule alone through Windows' elevated firewall object, anything with usbipd in it by running
+/// `--usb-setup` elevated, at most a minute (`Elevated::wait`; past that it reports that the step
+/// didn't finish). Ok when it succeeded, with something to tell the user when it did with a caveat
+/// (`logic::is_caveat`), else what to tell the user. The Store package says why at once, with no prompt.
 pub fn elevate(owner: HWND, args: &SetupArgs) -> Result<Option<String>, String> {
     if super::packaged::is_packaged() {
         return Err(logic::exit_text(Some(logic::EXIT_PACKAGED)).to_string());
     }
-    let p = super::firewall::elevate(owner, &args.command_line()).map_err(|e| e.replace("firewall step", "USB setup step"))?;
-    match p.wait() {
+    let code = if args.rule_only() {
+        let _com = Com::init();
+        // Refused (or cancelled): nothing changed, and that is what to say.
+        let refused = std::cell::Cell::new(None);
+        let code = run_steps(args, || {
+            elevated_policy(owner).map_err(|e| {
+                refused.set(Some(e));
+                e.to_string()
+            })
+        });
+        if let Some(e) = refused.get() {
+            return Err(e.into());
+        }
+        Some(code)
+    } else {
+        super::firewall::elevate(owner, &args.command_line())?.wait()
+    };
+    match code {
         Some(logic::EXIT_OK) => Ok(None),
-        Some(logic::EXIT_WSL_NOT_RUNNING) => Ok(Some(logic::exit_text(Some(logic::EXIT_WSL_NOT_RUNNING)).to_string())),
-        Some(logic::EXIT_WSL_OVERLAPS) => Ok(Some(logic::exit_text(Some(logic::EXIT_WSL_OVERLAPS)).to_string())),
+        Some(c) if logic::is_caveat(c) => Ok(Some(logic::exit_text(Some(c)).to_string())),
         code => Err(logic::exit_text(code).to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Glide offers Stop sharing when Windows Firewall can't be used: it must not need it.
+    #[test]
+    fn stop_sharing_works_without_the_firewall() {
+        // Any program that starts and ends by itself will do for usbipd.
+        let program = windows_dir().join(r"System32\where.exe");
+        let asked = std::cell::Cell::new(0);
+        let no_firewall = || {
+            asked.set(asked.get() + 1);
+            Err("Windows Firewall isn't running".to_string())
+        };
+        let stop = SetupArgs { unbind_all: true, ..Default::default() };
+        // It ran and turned the options down: past the firewall, and the unbind's own failure.
+        assert_eq!(do_steps(&stop, &program, no_firewall, Adapters::none), logic::EXIT_UNBIND_FAILED);
+        assert_eq!(asked.get(), 0, "Stop sharing asked for the firewall");
+        // The rule does need it.
+        let rule = SetupArgs { rule: Some(WslChoice::BlockAll), ..Default::default() };
+        assert_eq!(do_steps(&rule, &program, no_firewall, Adapters::none), logic::EXIT_NO_RULE);
+        assert_eq!(asked.get(), 1);
+    }
+
+    /// Adding, replacing and naming the rule from an unelevated process, on this PC's real firewall
+    /// (for a program that doesn't exist). Replaces a Glide rule that is there: ignored, and run by
+    /// CI on a throwaway machine (tests/repair-unelevated.ps1).
+    #[test]
+    #[ignore = "changes the firewall and asks for administrator approval"]
+    fn usb_rule_through_the_elevated_object() {
+        let exe = Path::new(r"C:\glide-firewall-test\usbipd.exe");
+        let _com = Com::init();
+        let elevated = elevated_policy(HWND::default()).unwrap();
+        // WSL on a subnet no adapter has (it holds TEST-NET-2).
+        let wsl = Adapters::wsl(Ipv4Addr::new(198, 51, 96, 1), 20);
+        let none = Adapters::none();
+        let named = |want: fn(&str) -> bool| rules_named(&policy().unwrap(), want).unwrap();
+        // The rule in place, as `adapters` need it; Effective also means that it exempts WSL's
+        // subnet there and nothing else.
+        let stored = |adapters: &Adapters| {
+            let rules = named(|n| n == fwrule::RULE_NAME);
+            assert_eq!(rules.len(), 1, "one rule: {rules:?}");
+            let got = &rules[0].0;
+            assert_eq!((got.protocol, got.profiles, got.enabled, got.inbound, got.allow), (crate::firewall::PROTO_ANY, NET_FW_PROFILE2_ALL.0 as u32, true, true, false), "{got:?}");
+            // The program, ports, interfaces and remote addresses too.
+            assert_eq!(fwrule::check(std::slice::from_ref(got), &exe.to_string_lossy(), Firewall::ON, adapters, adapters.wsl.is_some()), RuleStatus::Effective, "{got:?}");
+        };
+        assert_eq!(add_rule(&elevated, exe, WslChoice::BlockAll, &none), Ok(logic::EXIT_OK));
+        stored(&none);
+        assert_eq!(add_rule(&elevated, exe, WslChoice::KeepWsl, &wsl), Ok(logic::EXIT_OK));
+        stored(&wsl);
+        assert!(named(temp_name).is_empty());
+        // WSL stops while the user is being asked: no exemption, and the exit code says so.
+        let approved = std::cell::Cell::new(false);
+        let approve = || {
+            approved.set(true);
+            Ok(elevated.clone())
+        };
+        let keep = SetupArgs { rule: Some(WslChoice::KeepWsl), ..Default::default() };
+        assert_eq!(do_steps(&keep, exe, approve, || if approved.get() { none.clone() } else { wsl.clone() }), logic::EXIT_WSL_NOT_RUNNING);
+        stored(&none);
+        // What a run that failed before naming its rule, or while removing the old one, leaves: it
+        // is seen, and replaced as well.
+        for temp in [format!("{} (new test)", fwrule::RULE_NAME), "Glide removal test".to_string()] {
+            // SAFETY: COM calls on live objects.
+            unsafe { elevated.Rules().unwrap().Item(&BSTR::from(fwrule::RULE_NAME)).unwrap().SetName(&BSTR::from(temp)) }.unwrap();
+            assert_eq!(named(temp_name).len(), 1);
+            assert_eq!(add_rule(&elevated, exe, WslChoice::BlockAll, &none), Ok(logic::EXIT_OK));
+            stored(&none);
+            assert!(named(temp_name).is_empty());
+        }
+        // SAFETY: a COM call on a live object.
+        unsafe { elevated.Rules().unwrap().Remove(&BSTR::from(fwrule::RULE_NAME)) }.unwrap();
+        assert!(glide_rules(&policy().unwrap()).unwrap().is_empty());
     }
 }

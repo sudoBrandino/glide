@@ -545,9 +545,107 @@ pub fn bound_warning(shared: usize, status: &RuleStatus) -> Option<String> {
     Some(format!("{n} shared with usbipd on this PC, and {}. {what}", status.describe()))
 }
 
+/// Windows Firewall as `replace` needs it. A rule that `replace` was given or added is a stored
+/// block rule until it is removed, whatever name it has.
+pub trait RuleStore {
+    type Rule;
+    /// Every rule of Glide's for usbipd, those a failed run left under a temporary name included.
+    fn existing(&mut self) -> Result<Vec<Self::Rule>, String>;
+    /// Adds the new rule under a temporary name, and reads it back as Windows stored it.
+    fn add(&mut self) -> Result<Self::Rule, String>;
+    /// The stored rule does its job.
+    fn verify(&mut self, r: &Self::Rule) -> Result<(), String>;
+    /// Gives it its real name (`RULE_NAME`).
+    fn name(&mut self, r: &Self::Rule) -> Result<(), String>;
+    /// Removes a rule (logged when it can't be; the caller looks for what is left).
+    fn remove(&mut self, r: Self::Rule);
+}
+
+/// Replaces Glide's rules for usbipd with a new one. A shared device is open to the network when no
+/// rule blocks it, so nothing is removed until the new rule is stored, checked and named, and on a
+/// failure everything stays: a block rule too many keeps other computers out all the same, and the
+/// next run replaces them all. This is about the stored rules: Windows may take a moment to apply
+/// a new one.
+pub fn replace<S: RuleStore>(s: &mut S) -> Result<(), String> {
+    let old = s.existing()?;
+    let new = s.add()?;
+    s.verify(&new)?;
+    s.name(&new)?;
+    for r in old {
+        s.remove(r);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rules by name; the step named in `fail` fails.
+    #[derive(Default)]
+    struct Fake {
+        rules: Vec<(u32, &'static str)>,
+        next: u32,
+        fail: &'static str,
+        /// Fewest rules there at any point after a change.
+        fewest: usize,
+    }
+
+    impl Fake {
+        fn step(&mut self, name: &str) -> Result<(), String> {
+            if self.fail == name { Err(format!("{name} failed")) } else { Ok(()) }
+        }
+    }
+
+    impl RuleStore for Fake {
+        type Rule = u32;
+        fn existing(&mut self) -> Result<Vec<u32>, String> {
+            self.step("existing")?;
+            Ok(self.rules.iter().map(|r| r.0).collect())
+        }
+        fn add(&mut self) -> Result<u32, String> {
+            self.step("add")?;
+            self.next += 1;
+            self.rules.push((self.next, "temporary"));
+            // Added, but it can't be read back.
+            self.step("read back")?;
+            Ok(self.next)
+        }
+        fn verify(&mut self, _: &u32) -> Result<(), String> {
+            self.step("verify")
+        }
+        fn name(&mut self, r: &u32) -> Result<(), String> {
+            self.step("name")?;
+            self.rules.iter_mut().find(|x| x.0 == *r).unwrap().1 = RULE_NAME;
+            Ok(())
+        }
+        fn remove(&mut self, r: u32) {
+            if self.step("remove").is_ok() {
+                self.rules.retain(|x| x.0 != r);
+            }
+            self.fewest = self.fewest.min(self.rules.len());
+        }
+    }
+
+    #[test]
+    fn replacing_the_rule_never_leaves_usbipd_open() {
+        for fail in ["", "existing", "add", "read back", "verify", "name", "remove"] {
+            let mut f = Fake { rules: vec![(1, RULE_NAME)], next: 1, fail, fewest: usize::MAX };
+            let r = replace(&mut f);
+            assert_eq!(r.is_ok(), matches!(fail, "" | "remove"), "{fail}");
+            assert!(!f.rules.is_empty() && f.fewest >= 1, "{fail}: nothing blocks usbipd");
+            assert!(r.is_ok() || f.rules.contains(&(1, RULE_NAME)), "{fail}: the old rule went");
+            // The next run recovers, whatever was left.
+            f.fail = "";
+            assert_eq!(replace(&mut f), Ok(()));
+            assert_eq!(f.rules, vec![(f.next, RULE_NAME)], "{fail}");
+            assert!(f.fewest >= 1, "{fail}");
+        }
+        // Only a temporary rule is left of an older version's failed run: it goes last too.
+        let mut f = Fake { rules: vec![(1, "temporary")], next: 1, fail: "verify", fewest: usize::MAX };
+        assert!(replace(&mut f).is_err());
+        assert!(f.rules.contains(&(1, "temporary")));
+    }
 
     const EXE: &str = r"C:\Program Files\usbipd-win\usbipd.exe";
 

@@ -1,34 +1,30 @@
 //! Windows Firewall through the `INetFwPolicy2` COM API: This computer's read-only check
-//! (unelevated) and the repairs, which run this same exe elevated (`--repair-firewall`, one UAC
-//! prompt naming Glide) and wait for its exit code. No PowerShell. The decisions are in
-//! `crate::firewall`; this module only reads and writes rules.
+//! (unelevated) and Repair. No PowerShell. The decisions are in `crate::firewall`; this module only
+//! reads and writes rules.
+//!
+//! **Repair runs no Glide code as administrator (#129).** Glide.exe usually lives in a folder its
+//! user's own programs can write to, so anything it started elevated could be swapped first.
+//! Instead Windows starts its own firewall object elevated (`elevated_policy`: the COM elevation
+//! moniker; System32's dllhost.exe with FirewallAPI.dll, one UAC prompt naming Windows Firewall),
+//! and Glide, still unelevated, asks that object for each change. What the user approves can
+//! change firewall rules and nothing else.
 //!
 //! `INetFwPolicy2::Rules` lists this PC's own (local) rules but not their IDs, which is how Windows'
 //! prompt rules ("TCP Query User{…}") are told apart, so the local rules are also read from the
-//! registry, where they are stored by ID (Administrators can read it; standard users may not, and
-//! then the elevated repair decides). Group Policy rules are read from the registry too: they are
+//! registry, where they are stored by ID (Windows lets every user read them; where that was taken
+//! away, Repair leaves the blocks it can't tell apart alone). Group Policy rules are read from the registry too: they are
 //! reported, never changed.
 
-use crate::firewall::{self as logic, HostCheck, HostRepair, Rule, Source};
+use crate::firewall::{self as logic, HostCheck, Repaired, Rule, Source};
 use crate::setup::FirewallStatus;
 use std::path::Path;
 use windows::core::{w, Interface, BSTR, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::WindowsFirewall::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoGetObject, CoInitializeEx, CoUninitialize, BIND_OPTS3, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Ole::IEnumVARIANT;
 use windows::Win32::System::Registry::{RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_SZ};
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_DISPATCH};
-
-/// The internal flag both exes handle first thing (before anything else starts): the elevated
-/// half of Repair. glide-host: `--repair-firewall --port N`; glide-client: `--repair-firewall
-/// --program PATH`.
-pub const REPAIR_FLAG: &str = "--repair-firewall";
-/// Glide.exe: also allow reverse connect's port (`--repair-firewall --port 7421 --reverse-port 7420`).
-pub const REVERSE_PORT_FLAG: &str = "--reverse-port";
-
-/// The elevated repair's exit codes (`crate::firewall::repair_exit_text` says what they mean).
-pub use crate::firewall::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, EXIT_USAGE};
 
 const LOCAL_RULES: PCWSTR = w!(r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules");
 const POLICY_RULES: PCWSTR = w!(r"SOFTWARE\Policies\Microsoft\WindowsFirewall\FirewallRules");
@@ -61,17 +57,23 @@ struct Snapshot {
     blocks_all: bool,
 }
 
+/// Expands `%NAME%` in a path from a firewall rule or a service with the machine's variables only
+/// (no user token: `HKLM`), as the services that act on those paths see them. Never with this
+/// process's own environment, which the user's programs choose, even for an elevated process
+/// (`HKCU\Environment`): a variable only the user has stays as it is, so such a path matches
+/// nothing.
 pub(crate) fn expand(s: &str) -> String {
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsForUserW;
     if !s.contains('%') {
         return s.to_string();
     }
     let src: Vec<u16> = s.encode_utf16().chain([0]).collect();
-    let mut buf = vec![0u16; 1024];
-    let n = unsafe { windows::Win32::System::Environment::ExpandEnvironmentStringsW(PCWSTR(src.as_ptr()), Some(&mut buf)) } as usize;
-    if n == 0 || n > buf.len() {
+    let mut buf = vec![0u16; 4096];
+    // SAFETY: `src` is NUL-terminated and the buffer's length is passed.
+    if unsafe { ExpandEnvironmentStringsForUserW(None, PCWSTR(src.as_ptr()), &mut buf) }.is_err() {
         return s.to_string();
     }
-    String::from_utf16_lossy(&buf[..n - 1])
+    String::from_utf16_lossy(buf.split(|c| *c == 0).next().unwrap_or_default())
 }
 
 /// `(value name, string)` pairs of a registry key in HKLM (64-bit view). None if it can't be read
@@ -135,6 +137,13 @@ fn snapshot(exe: &Path, name: &str) -> Result<Snapshot, String> {
 
 /// `snapshot` that also keeps the rules for the programs in `also`.
 fn snapshot_with(exe: &Path, name: &str, also: &[std::path::PathBuf]) -> Result<Snapshot, String> {
+    // SAFETY: COM is initialised by the caller (`Com::init`).
+    let policy = unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }.map_err(|e| format!("Windows Firewall: {e}"))?;
+    snapshot_of(policy, exe, name, also)
+}
+
+/// `snapshot_with` through `policy` (the elevated one in Repair: its rules can be changed).
+fn snapshot_of(policy: INetFwPolicy2, exe: &Path, name: &str, also: &[std::path::PathBuf]) -> Result<Snapshot, String> {
     let exe = exe.to_string_lossy();
     let also: Vec<String> = also.iter().map(|p| logic::norm_path(&p.to_string_lossy())).collect();
     let keep = |r: &Rule| {
@@ -142,7 +151,6 @@ fn snapshot_with(exe: &Path, name: &str, also: &[std::path::PathBuf]) -> Result<
         app == logic::norm_path(&exe) || r.name.eq_ignore_ascii_case(name) || also.contains(&app)
     };
     unsafe {
-        let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("Windows Firewall: {e}"))?;
         let list = policy.Rules().map_err(|e| format!("Windows Firewall rules: {e}"))?;
         let items: IEnumVARIANT = list._NewEnum().and_then(|u| u.cast()).map_err(|e| format!("Windows Firewall rules: {e}"))?;
         let (mut rules, mut com) = (Vec::new(), Vec::new());
@@ -223,19 +231,49 @@ pub fn app_check_rules(exe: &Path, port: u16, reverse: Option<u16>) -> Result<(l
     Ok((check, s.rules))
 }
 
-/// Glide.exe's elevated repair (`firewall::app_repair`): removes the old programs' rules in its
+/// Windows' own firewall object, running as administrator: one UAC prompt naming Windows Firewall,
+/// owned by `owner`. The object lives in a System32 process that Windows starts from its
+/// machine-wide registration, so nothing in Glide's folder or the user's settings is loaded into
+/// it. Err: what to tell the user (nothing was changed). COM must be initialised.
+pub(crate) fn elevated_policy(owner: HWND) -> Result<INetFwPolicy2, &'static str> {
+    let mut opts = BIND_OPTS3 { hwnd: owner, ..Default::default() };
+    opts.Base.Base.cbStruct = std::mem::size_of::<BIND_OPTS3>() as u32;
+    opts.Base.dwClassContext = CLSCTX_LOCAL_SERVER.0;
+    let name: Vec<u16> = format!("Elevation:Administrator!new:{{{NetFwPolicy2:?}}}").encode_utf16().chain([0]).collect();
+    // SAFETY: `name` is NUL-terminated; a BIND_OPTS3 starts with a BIND_OPTS, whose cbStruct says
+    // which one it is.
+    unsafe { CoGetObject(PCWSTR(name.as_ptr()), Some(std::ptr::from_ref(&opts).cast())) }.map_err(|e: windows::core::Error| {
+        crate::viewer_log!("Windows Firewall as administrator: {e}");
+        if e.code() == ERROR_CANCELLED.to_hresult() {
+            "Windows approval cancelled. No changes made."
+        } else {
+            "Windows didn't allow changing the firewall. No changes made. Ask your administrator."
+        }
+    })
+}
+
+/// Repair for Glide.exe at `exe` (`firewall::app_repair`): removes the old programs' rules in its
 /// folder, disables Windows prompt blocks, and makes sure Glide's own rules are there: "Glide" for
-/// `port` and, when given, "Glide (reverse connect)" for `reverse`. Every change, and the result,
-/// goes to stderr (`repair_main`: no log file); This computer logs the exit code and its checks
-/// before and after.
-fn app_repair(exe: &Path, port: u16, reverse: Option<u16>) -> i32 {
+/// `port` and, when given, "Glide (reverse connect)" for `reverse`. One UAC prompt
+/// (`elevated_policy`); Err when it was refused. Every change, and the result, is logged.
+pub fn repair(owner: HWND, exe: &Path, port: u16, reverse: Option<u16>) -> Result<Repaired, &'static str> {
+    // The package's rules are Windows' business (its manifest), and This computer offers no Repair there.
+    if super::packaged::is_packaged() {
+        crate::viewer_log!("firewall repair: not used in the Microsoft Store package");
+        return Ok(Repaired::Refused);
+    }
     let _com = Com::init();
-    let s = match snapshot_with(exe, logic::APP_RULE, &old_programs(exe)) {
+    let policy = elevated_policy(owner)?;
+    Ok(app_repair(policy, exe, port, reverse))
+}
+
+fn app_repair(policy: INetFwPolicy2, exe: &Path, port: u16, reverse: Option<u16>) -> Repaired {
+    let s = match snapshot_of(policy, exe, logic::APP_RULE, &old_programs(exe)) {
         Ok(s) => s,
         Err(e) => {
             crate::viewer_log!("firewall repair: {e}");
             crate::viewer_log!("Windows Firewall repair: FAILED (can't read the rules)");
-            return EXIT_FAILED;
+            return Repaired::Failed;
         }
     };
     let path = exe.to_string_lossy();
@@ -256,7 +294,7 @@ fn app_repair(exe: &Path, port: u16, reverse: Option<u16>) -> i32 {
             Err(e) => {
                 crate::viewer_log!("firewall repair: {e}");
                 crate::viewer_log!("Windows Firewall repair: FAILED (can't change the rules)");
-                return EXIT_FAILED;
+                return Repaired::Failed;
             }
         };
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
@@ -283,7 +321,7 @@ fn app_repair(exe: &Path, port: u16, reverse: Option<u16>) -> i32 {
             }
         }
         for &(name, p) in &plan.add {
-            match new_allow_rule(name, exe, Some(p)).and_then(|r| list.Add(&r)) {
+            match new_allow_rule(name, exe, p).and_then(|r| list.Add(&r)) {
                 Ok(()) => crate::viewer_log!("firewall repair: added “{name}” (Allow TCP {p}, Private+Domain) for {path}"),
                 Err(e) => {
                     crate::viewer_log!("firewall repair: can't add “{name}” (TCP {p}): {e}");
@@ -294,15 +332,16 @@ fn app_repair(exe: &Path, port: u16, reverse: Option<u16>) -> i32 {
     }
     crate::viewer_log!("{}", logic::repair_result(&plan, failed));
     if failed > 0 {
-        EXIT_FAILED
+        Repaired::Failed
     } else if plan.refused {
-        EXIT_REFUSED
+        Repaired::Refused
     } else {
-        EXIT_OK
+        Repaired::Done
     }
 }
 
-fn new_allow_rule(name: &str, exe: &Path, port: Option<u16>) -> windows::core::Result<INetFwRule> {
+/// An Allow rule for `exe` on TCP `port`, not in the firewall yet: adding it needs `elevated_policy`.
+fn new_allow_rule(name: &str, exe: &Path, port: u16) -> windows::core::Result<INetFwRule> {
     unsafe {
         let r: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)?;
         r.SetName(&BSTR::from(name))?;
@@ -310,136 +349,21 @@ fn new_allow_rule(name: &str, exe: &Path, port: Option<u16>) -> windows::core::R
         r.SetDirection(NET_FW_RULE_DIR_IN)?;
         r.SetAction(NET_FW_ACTION_ALLOW)?;
         r.SetProtocol(NET_FW_IP_PROTOCOL_TCP.0)?;
-        if let Some(p) = port {
-            r.SetLocalPorts(&BSTR::from(p.to_string()))?;
-        }
+        r.SetLocalPorts(&BSTR::from(port.to_string()))?;
         r.SetProfiles(NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_DOMAIN.0)?;
         r.SetEnabled(VARIANT_TRUE)?;
         Ok(r)
     }
 }
 
-/// glide-host's elevated repair: the narrow changes of `firewall::host_repair`.
-fn host_repair(exe: &Path, port: u16) -> i32 {
-    let _com = Com::init();
-    let s = match snapshot(exe, logic::HOST_RULE) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::viewer_log!("firewall repair: {e}");
-            return EXIT_FAILED;
-        }
-    };
-    if s.blocks_all {
-        return EXIT_REFUSED;
-    }
-    let HostRepair::Apply { add_allow, disable } = logic::host_repair(&s.rules, &exe.to_string_lossy(), port) else { return EXIT_REFUSED };
-    let mut code = EXIT_OK;
-    unsafe {
-        for i in disable {
-            if let Err(e) = s.com[i].SetEnabled(VARIANT_FALSE) {
-                crate::viewer_log!("firewall repair: can't disable “{}”: {e}", s.rules[i].name);
-                code = EXIT_FAILED;
-            }
-        }
-        if add_allow {
-            let added = s.policy.Rules().and_then(|list| list.Add(&new_allow_rule(logic::HOST_RULE, exe, Some(port))?));
-            if let Err(e) = added {
-                crate::viewer_log!("firewall repair: can't add the {} rule: {e}", logic::HOST_RULE);
-                code = EXIT_FAILED;
-            }
-        }
-    }
-    code
-}
-
-/// glide-client's elevated repair: remove `exe`'s inbound Block rules and old "Glide Viewer" rules,
-/// then allow inbound TCP for `exe` on Private and Domain networks (any port, so a later change of
-/// the listen port keeps working).
-fn viewer_repair(exe: &Path) -> i32 {
-    let _com = Com::init();
-    let s = match snapshot(exe, logic::VIEWER_RULE) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::viewer_log!("firewall repair: {e}");
-            return EXIT_FAILED;
-        }
-    };
-    let mut code = EXIT_OK;
-    unsafe {
-        let Ok(list) = s.policy.Rules() else { return EXIT_FAILED };
-        // INetFwRules removes by name, and names repeat: give each rule a unique one first.
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
-        for (n, i) in logic::viewer_repair(&s.rules, &exe.to_string_lossy()).into_iter().enumerate() {
-            let unique = BSTR::from(format!("Glide removal {}-{stamp}-{n}", std::process::id()));
-            if let Err(e) = s.com[i].SetName(&unique).and_then(|_| list.Remove(&unique)) {
-                crate::viewer_log!("firewall repair: can't remove “{}”: {e}", s.rules[i].name);
-                code = EXIT_FAILED;
-            }
-        }
-        if let Err(e) = new_allow_rule(logic::VIEWER_RULE, exe, None).and_then(|r| list.Add(&r)) {
-            crate::viewer_log!("firewall repair: can't add the {} rule: {e}", logic::VIEWER_RULE);
-            code = EXIT_FAILED;
-        }
-    }
-    code
-}
-
-/// `--repair-firewall …` (both exes, elevated by `elevate`). Returns the exit code.
-///
-/// It writes no log file, like `win::usb_setup::setup_main`: as administrator, opening or
-/// rotating a file in the user's own `%LOCALAPPDATA%` could be redirected by a link. What it logs
-/// goes to stderr only, which is lost unless the caller redirected it: `dispatch::main` returns
-/// before `console::attach_parent`, so even a terminal shows nothing. The unelevated side (This
-/// computer) logs what the exit code means and its own firewall checks before and after.
-pub fn repair_main(args: &[String]) -> i32 {
-    let mut it = args.iter();
-    let (mut port, mut reverse, mut program) = (None, None, None);
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            REPAIR_FLAG => {}
-            "--port" => port = it.next().and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0),
-            REVERSE_PORT_FLAG => reverse = Some(it.next().and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0)),
-            "--program" => program = it.next().cloned(),
-            _ => return EXIT_USAGE,
-        }
-    }
-    let Ok(me) = std::env::current_exe() else { return EXIT_FAILED };
-    let is_app = me.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Glide.exe"));
-    // The package's rules are Windows' business (its manifest), and This computer offers no Repair there.
-    if super::packaged::is_packaged() {
-        crate::viewer_log!("firewall repair: not used in the Microsoft Store package");
-        return EXIT_REFUSED;
-    }
-    match (port, reverse, program) {
-        // A reverse port that isn't one.
-        (_, Some(None), _) => EXIT_USAGE,
-        // Glide.exe (This computer): the host agent's port, reverse connect's, the old rules.
-        (Some(p), r, None) if is_app => app_repair(&me, p, r.flatten()),
-        // glide-host (a build without Glide.exe): its own exe.
-        (Some(p), None, None) => host_repair(&me, p),
-        // glide-client: the viewer at the path the setup window names (the installed copy when
-        // Install is ticked): only ever a glide-client.exe, by absolute path.
-        (None, None, Some(prog)) => {
-            let path = Path::new(&prog);
-            let viewer = path.is_absolute() && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("glide-client.exe"));
-            if viewer {
-                viewer_repair(path)
-            } else {
-                EXIT_USAGE
-            }
-        }
-        _ => EXIT_USAGE,
-    }
-}
-
-/// A started elevated repair (its process handle).
+/// A started elevated step (its process handle).
 pub struct Elevated(HANDLE);
 
 // The handle is only waited on and closed, from whichever thread holds it.
 unsafe impl Send for Elevated {}
 
 impl Elevated {
-    /// Waits (at most a minute) for the repair; its exit code, or None if it didn't finish.
+    /// Waits (at most a minute) for the step; its exit code, or None if it didn't finish.
     pub fn wait(self) -> Option<i32> {
         use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
         unsafe {
@@ -458,7 +382,13 @@ impl Drop for Elevated {
     }
 }
 
-/// Starts this exe elevated with `args` (`--repair-firewall …`): one UAC prompt, owned by `owner`.
+/// Starts this exe elevated with `args` (`--usb-setup …`): one UAC prompt, owned by `owner`.
+///
+/// Only for what no Windows component can do for us (usbipd's bind and unbind): in a per-user
+/// install the user's own programs can replace this exe before it starts, and nothing it does then
+/// could tell (docs/THREAT_MODEL.md, #129). Once releases are signed, this is where to check
+/// the file's signature and hold the file open without write or delete sharing until it runs.
+/// That alone doesn't cover libraries planted beside it which Windows loads while it starts.
 pub fn elevate(owner: HWND, args: &str) -> Result<Elevated, &'static str> {
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -476,15 +406,71 @@ pub fn elevate(owner: HWND, args: &str) -> Result<Elevated, &'static str> {
         ..Default::default()
     };
     if let Err(e) = unsafe { ShellExecuteExW(&mut sei) } {
-        return Err(if e.code() == ERROR_CANCELLED.to_hresult() { "Windows approval cancelled. No changes made." } else { "Could not start the firewall step." });
+        return Err(if e.code() == ERROR_CANCELLED.to_hresult() { "Windows approval cancelled. No changes made." } else { "Could not start the USB setup step." });
     }
     if sei.hProcess.is_invalid() || sei.hProcess.0.is_null() {
-        return Err("Could not start the firewall step.");
+        return Err("Could not start the USB setup step.");
     }
     Ok(Elevated(sei.hProcess))
 }
 
-/// A command-line argument for `elevate` (a path: no `"` in Windows paths).
-pub fn quote(arg: &str) -> String {
-    format!("\"{arg}\"")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_with_the_machines_variables_only() {
+        // What a program of the user's can do to Glide's environment.
+        std::env::set_var("GLIDE_EXPAND_TEST", r"C:\Evil");
+        std::env::set_var("ALLUSERSPROFILE", r"C:\Evil");
+        assert_eq!(expand(r"%GLIDE_EXPAND_TEST%\Glide.exe"), r"%GLIDE_EXPAND_TEST%\Glide.exe");
+        let data = expand(r"%ALLUSERSPROFILE%\x");
+        assert!(!data.contains("Evil") && !data.contains('%'), "{data}");
+        assert!(expand(r"%SystemRoot%\System32\svchost.exe").to_lowercase().ends_with(r":\windows\system32\svchost.exe"));
+        assert_eq!(expand(r"C:\100% plain\a.exe"), r"C:\100% plain\a.exe");
+    }
+
+    /// The whole repair through Windows' elevated firewall object, on this PC's real firewall (for
+    /// a program that doesn't exist; its rules are removed again). Shows a UAC prompt, so it is
+    /// ignored: CI runs it by name as an unelevated administrator on a throwaway machine.
+    #[test]
+    #[ignore = "changes the firewall and asks for administrator approval"]
+    fn repair_through_the_elevated_object() {
+        let exe = Path::new(r"C:\glide-firewall-test\Glide.exe");
+        let _com = Com::init();
+        // SAFETY: COM calls on live objects.
+        let plain: INetFwPolicy2 = unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let direct = unsafe { plain.Rules().unwrap().Add(&new_allow_rule("Glide test (unelevated)", exe, 7421).unwrap()) };
+        assert!(direct.is_err(), "run this unelevated: the process could change the firewall by itself");
+        let policy = elevated_policy(HWND::default()).unwrap();
+        let list = unsafe { policy.Rules() }.unwrap();
+        // An old program's rule beside it, to be removed.
+        let old = exe.with_file_name("glide-host.exe");
+        unsafe { list.Add(&new_allow_rule("Glide firewall test (old)", &old, 7421).unwrap()) }.unwrap();
+        assert_eq!(app_check(exe, 7421, Some(7420)).unwrap().old, 1);
+        assert_ne!(app_repair(policy.clone(), exe, 7421, Some(7420)), Repaired::Failed);
+        let (check, rules) = app_check_rules(exe, 7421, Some(7420)).unwrap();
+        let mine: Vec<&Rule> = rules.iter().filter(|r| logic::norm_path(&r.app).starts_with(r"c:\glide-firewall-test\")).collect();
+        // Clean up before judging.
+        for r in &mine {
+            let name = BSTR::from(format!("Glide firewall test {}", r.local_ports));
+            unsafe {
+                let items: IEnumVARIANT = list._NewEnum().unwrap().cast().unwrap();
+                let mut v = [VARIANT::default()];
+                let mut got = 0u32;
+                while items.Next(&mut v, &mut got) == S_OK && got == 1 {
+                    let rule = v[0].Anonymous.Anonymous.Anonymous.pdispVal.as_ref().and_then(|d| d.cast::<INetFwRule>().ok());
+                    let _ = VariantClear(&mut v[0]);
+                    if let Some(x) = rule.filter(|x| read_rule(x).app == r.app) {
+                        x.SetName(&name).unwrap();
+                        list.Remove(&name).unwrap();
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(check.own && check.old == 0, "{check:?}");
+        assert_eq!(mine.len(), 2, "{mine:?}");
+        assert_eq!(app_check_rules(exe, 7421, Some(7420)).unwrap().1.iter().filter(|r| r.app.contains("glide-firewall-test")).count(), 0);
+    }
 }
