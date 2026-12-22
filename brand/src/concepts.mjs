@@ -212,9 +212,23 @@ export function renderAppIconSvg(conceptId, conceptTokens, { platform = 'macos',
 
 // macOS Menu Bar Template Icons (18x18 pt, single-color black template for macOS auto light/dark)
 // Outer display bezel stays constant; inner gliding corner indicates live connection state!
-export function renderMenubarTemplateSvg(phase = 'connected') {
-  // 18x18 pt grid; scale 128 -> 18: 0.1328125 centered
+export function renderMenubarTemplateSvg(phase = 'connected', conceptId = 'aperture') {
   const scale = 'translate(0.5, 0.5) scale(0.1328125)';
+  if (conceptId !== 'aperture') {
+    const base = renderMarkInner(conceptId, { primary: '#000000', mono: true });
+    const badge =
+      phase === 'dialing'
+        ? '<circle cx="15" cy="15" r="2.2" fill="#000000"/>'
+        : phase === 'paused'
+          ? '<rect x="12.5" y="11.8" width="1.6" height="5" rx="0.6" fill="#000000"/><rect x="15.2" y="11.8" width="1.6" height="5" rx="0.6" fill="#000000"/>'
+          : phase === 'error'
+            ? '<rect x="14" y="10.2" width="1.8" height="4.2" rx="0.6" fill="#000000"/><circle cx="14.9" cy="16.2" r="1.1" fill="#000000"/>'
+            : '';
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">
+      <g transform="${scale}" opacity="${phase === 'idle' ? '0.6' : '1'}">${base}</g>
+      ${badge}
+    </svg>`;
+  }
   const frameOnly = `<path d="${APERTURE_FRAME_STROKE}" fill="none" stroke="#000000" stroke-width="15.5" stroke-linecap="round" stroke-linejoin="round"/>`;
   const blade = `<path d="${APERTURE_BLADE_STROKE}" fill="none" stroke="#000000" stroke-width="15.5" stroke-linecap="round" stroke-linejoin="round"/>`;
 

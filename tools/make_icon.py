@@ -27,7 +27,7 @@ def main():
     ap.add_argument(
         "--msix-only",
         action="store_true",
-        help="kept for compatibility; runs the full single-source icon build",
+        help="only regenerate the MSIX logos in packaging/windows/msix/Assets",
     )
     args = ap.parse_args()
 
@@ -40,6 +40,8 @@ def main():
     cmd = [node, BUILD_SCRIPT]
     if args.concept:
         cmd += ["--concept", args.concept]
+    if args.msix_only:
+        cmd += ["--msix-only"]
     subprocess.run(cmd, cwd=BRAND, check=True)
 
 

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
-  
+
     <defs>
       <linearGradient id="tile-bg-keystone" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0%" stop-color="#1B1C22"/>
@@ -28,12 +28,12 @@
     <path d="M 35.80 10.80 H 92.20 C 106.20 10.80 117.20 21.80 117.20 35.80 V 92.20 C 117.20 106.20 106.20 117.20 92.20 117.20 H 35.80 C 21.80 117.20 10.80 106.20 10.80 92.20 V 35.80 C 10.80 21.80 21.80 10.80 35.80 10.80 Z" fill="none" stroke="url(#tile-rim-keystone)" stroke-width="1.2"/>
   </g>
   <g id="mark" transform="translate(20.99, 20.99) scale(0.672)" filter="url(#mark-shadow-keystone)">
-    
+
       <g id="frame">
         <path d="M 18 32 C 18 22.6 22.6 18 32 18 H 92 L 75 35 H 41 C 37.7 35 35 37.7 35 41 V 75 L 18 92 V 32 Z" fill="#F8F7F4"/>
         <path d="M 110 96 C 110 105.4 105.4 110 96 110 H 36 L 53 93 H 87 C 90.3 93 93 90.3 93 87 V 53 L 110 36 V 96 Z" fill="#F8F7F4"/>
       </g>
       <g id="blade"><rect x="50" y="50" width="28" height="28" rx="6" fill="url(#blade-grad-keystone)"/></g>
-    
+
   </g>
 </svg>

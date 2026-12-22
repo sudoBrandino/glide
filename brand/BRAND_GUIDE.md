@@ -97,10 +97,10 @@ Canonical tokens live in [`brand/tokens.json`](tokens.json) and are exported to 
 | `surface` | `#FFFFFF` | Cards, panels | — |
 | `surfaceSubtle` | `#EEF1F7` | Code blocks, chips | — |
 | `border` | `#D8DFEB` | Crisp hairlines | — |
-| `text` | `#0B101B` | Primary obsidian ink | **18.02:1 (AAA)** |
-| `textMuted` | `#47546B` | Secondary body copy | **7.41:1 (AAA)** |
-| `textSubtle` | `#59677E` | Captions, metadata | **5.42:1 (AA)** |
-| `accent` | `#2450E0` | Deep Ultramarine (brand motif, links, CTA) | **6.18:1 (AA)** |
+| `text` | `#0B101B` | Primary obsidian ink | **17.92:1 (AAA)** |
+| `textMuted` | `#47546B` | Secondary body copy | **7.20:1 (AAA)** |
+| `textSubtle` | `#59677E` | Captions, metadata | **5.40:1 (AA)** |
+| `accent` | `#2450E0` | Deep Ultramarine (brand motif, links, CTA) | **6.00:1 (AA)** |
 
 ## 6. Typography
 
@@ -139,5 +139,5 @@ Every social asset was checked against current platform dimensions and UI safe a
 ## 9. Voice & Tone
 
 - **Direct and concrete.** Lead with what Glide actually does ("Hybrid HEVC 4:2:0 motion + 4:4:4 pixel-exact text") instead of vague slogans ("next-gen seamless synergy").
-- **Honest about status and limits.** Clearly label what is supported (macOS 14+ Apple silicon host → Windows 10/11 viewer), what is preview (Windows host → Mac viewer), and when releases are self-signed or unsigned (Gatekeeper and SmartScreen warnings).
+- **Honest about status and limits.** Clearly label what is supported (macOS 14+ Apple silicon host → Windows 10/11 x64 viewer), what is preview (Windows 10/11 x64 host → macOS 14+ viewer), and when releases are self-signed or unsigned (Gatekeeper and SmartScreen warnings).
 - **Zero invented claims.** Every performance number, protocol guarantee, and platform requirement must trace back to the repository docs, CHANGELOG, or measured runs.

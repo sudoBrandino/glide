@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
-  
+
     <defs>
       <linearGradient id="tile-bg-aperture" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0%" stop-color="#161B26"/>
@@ -28,9 +28,9 @@
     <path d="M 35.80 10.80 H 92.20 C 106.20 10.80 117.20 21.80 117.20 35.80 V 92.20 C 117.20 106.20 106.20 117.20 92.20 117.20 H 35.80 C 21.80 117.20 10.80 106.20 10.80 92.20 V 35.80 C 10.80 21.80 21.80 10.80 35.80 10.80 Z" fill="none" stroke="url(#tile-rim-aperture)" stroke-width="1.2"/>
   </g>
   <g id="mark" transform="translate(20.99, 20.99) scale(0.672)" filter="url(#mark-shadow-aperture)">
-    
+
       <g id="frame"><path d="M 103 27 H 42 C 26 27 20 33 20 49 V 79 C 20 95 26 101 42 101 H 72" fill="none" stroke="#F5F7FA" stroke-width="14.5" stroke-linecap="round" stroke-linejoin="round"/></g>
       <g id="blade"><path d="M 58 64 H 95 C 103 64 108 69 108 77 V 87 C 108 95 103 101 95 101" fill="none" stroke="url(#blade-grad-aperture)" stroke-width="14.5" stroke-linecap="round" stroke-linejoin="round"/></g>
-    
+
   </g>
 </svg>
