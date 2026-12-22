@@ -133,7 +133,7 @@ footer ul { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 1
   h1 { font-size: clamp(43px, 9vw, 86px); }
   .screen { height: 500px; }
   .codes { max-width: 560px; }
-  .tag { right: 40px; }
+  .tag { right: 32px; }
   .hero, .explain, .today, .private { grid-template-columns: minmax(0, 1fr); }
   .link { grid-template-columns: 1fr 1fr; gap: 28px 26px; }
   .link ul { grid-column: 1 / -1; grid-row: 2; padding: 0; }
@@ -145,12 +145,15 @@ footer ul { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 1
   .setup li > p { grid-column: 2; }
 }
 @media (min-width: 621px) and (max-width: 960px) { .get { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 830px) {
+  .screen { margin-block: 34px 48px; }
+  .tag { font-size: 17px; right: 28px; }
+  .grip svg { top: 6px; width: 36px; height: 36px; padding: 8px; }
+}
 @media (max-width: 620px) {
   body { font-size: 17px; }
   nav a[href="#today"] { display: none; }
-  .screen { height: 352px; margin-block: 34px 48px; }
-  .tag { font-size: 17px; right: 28px; }
-  .grip svg { top: 6px; width: 36px; height: 36px; padding: 8px; }
+  .screen { height: 372px; }
   .link li { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .link i { margin-top: 10px; }
   .codes text { font-size: 54px; }

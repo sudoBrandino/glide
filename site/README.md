@@ -6,6 +6,7 @@ One static page and a very small Cloudflare Worker.
 |---|---|
 | `public/` | The page, its styles and the sharpness comparison (`demo.js`) |
 | `src/worker.js` | `/download/windows` and `/download/mac` redirect to the latest GitHub release; `/release.json` gives its version |
+| `src/www.js` | A second Worker (`www.jsonc`) that redirects www.getglide.dev to getglide.dev |
 | `build.mjs` | Copies `public/` and the brand files it uses into `dist/`. Colors, fonts and icons come from [`brand/`](../brand/BRAND_GUIDE.md) |
 | `test/` | Checks links, downloads, fonts and page size |
 
@@ -19,7 +20,7 @@ cd site && npx wrangler dev
 A merge to `main` that touches `site/` or `brand/` runs [`site.yml`](../.github/workflows/site.yml).
 It deploys when the repository has a `CLOUDFLARE_API_TOKEN` secret (a token from Cloudflare's "Edit
 Cloudflare Workers" template), and otherwise stops after the tests. To deploy by hand, run
-`npx wrangler deploy` in `site/`.
+`npx wrangler deploy` and `npx wrangler deploy -c www.jsonc` in `site/`.
 
 Say only what the README and docs say, and call previews and unsigned builds what they are. When
 something changes there, change it here too.

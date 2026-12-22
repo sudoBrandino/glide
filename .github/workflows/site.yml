@@ -51,10 +51,12 @@ jobs:
           wranglerVersion: "4.176.2"
           workingDirectory: site
           command: deploy
+          postCommands: npx wrangler deploy -c www.jsonc
       - name: Check the live site
         if: env.HAS_TOKEN == 'true'
         run: |
           sleep 10
           get() { curl -fsS --retry 10 --retry-delay 15 --retry-all-errors "$@"; }
           get https://getglide.dev/ | grep -q '<title>Glide'
+          get -I https://www.getglide.dev/ | grep -qi '^location: https://getglide.dev/'
           get -I https://getglide.dev/download/mac | grep -qi '^location: https://github.com/sudoBrandino/glide/releases/'

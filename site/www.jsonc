@@ -1,0 +1,9 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "getglide-www",
+  "account_id": "7c9e554f98520a857a34dd4b4a7fcd55",
+  "compatibility_date": "2026-12-01",
+  "main": "src/www.js",
+  "routes": [{ "pattern": "www.getglide.dev", "custom_domain": true }],
+  "workers_dev": false
+}

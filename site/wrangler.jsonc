@@ -13,8 +13,7 @@
     "not_found_handling": "404-page"
   },
   "routes": [
-    { "pattern": "getglide.dev", "custom_domain": true },
-    { "pattern": "www.getglide.dev", "custom_domain": true }
+    { "pattern": "getglide.dev", "custom_domain": true } // www is in www.jsonc
   ],
   "workers_dev": false
 }

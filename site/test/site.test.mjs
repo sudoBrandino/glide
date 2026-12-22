@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { latestVersion, respond } from '../src/worker.js';
+import www from '../src/www.js';
 
 const site = join(import.meta.dirname, '..');
 const repo = join(site, '..');
@@ -20,6 +21,13 @@ test('downloads go to the files of the latest release', () => {
   assert.equal(to('/download/mac', '0.9.2'), 'https://github.com/sudoBrandino/glide/releases/download/v0.9.2/Glide-0.9.2-macos-arm64.dmg');
   assert.equal(to('/download/mac', null), 'https://github.com/sudoBrandino/glide/releases/latest');
   for (const p of ['/download/linux', '/download/', '/download/constructor', '/elsewhere/mac', '/']) assert.equal(respond(p, '0.9.2'), null);
+});
+
+test('www goes to the one address, with its path', () => {
+  const res = www.fetch(new Request('https://www.getglide.dev/download/mac?a=1'));
+  assert.equal(res.status, 301);
+  assert.equal(res.headers.get('Location'), 'https://getglide.dev/download/mac?a=1');
+  assert.equal(www.fetch(new Request('https://www.getglide.dev//example.com/')).headers.get('Location'), 'https://getglide.dev//example.com/');
 });
 
 test('the version is read only from this repository’s release tag', async () => {

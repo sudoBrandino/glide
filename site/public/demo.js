@@ -42,19 +42,24 @@ function layout() {
   const w = screen.clientWidth;
   if (w < 200) return;
   const h = screen.clientHeight;
-  const small = w < 620;
-  const zoom = small ? 2 : w < 900 ? 3 : 4; // whole numbers keep every pixel square
+  const small = w < 791; // the labels sit outside the frame (same width as in styles.css)
+  const zoom = small ? (w < 560 ? 2 : 3) : w < 1010 ? 3 : 4; // whole numbers keep every pixel square
   const s = parseFloat(getComputedStyle($('bezel')).strokeWidth);
   const pad = small ? 15 : 48;
-  box = { w, h, s, small, zoom, size: small ? (w < 330 ? 10 : 12) : 13, row: small ? 18 : 20 };
+  box = { w, h, s, small, zoom, size: zoom > 2 ? 13 : w < 330 ? 10 : 12, row: zoom > 2 ? 20 : 18 };
   box.x = s / 2 + pad;
   box.cw = Math.floor((w - box.x - s - 4) / zoom);
   // Whole rows only, centered, so no line is cut in half.
-  box.rows = Math.floor((h - s * 2 - 12) / zoom / box.row - 0.4);
+  box.rows = Math.floor((h - s * 2 - (small ? 48 : 40)) / zoom / box.row);
   box.ch = box.rows * box.row;
   box.y = (h - box.ch * zoom) / 2;
+  // The handle goes right of the longest line. A phone has no room there, so it goes left, and
+  // the bar's ends leave space for it.
+  view.font = `${box.size}px "JetBrains Mono", monospace`;
+  const end = box.x + Math.max(...CODE.map((line) => view.measureText(line.map((p) => p[1]).join('')).width)) * zoom;
+  box.grip = small && end + 52 > w - s ? s * 0.9 : end + 12;
   // At either end the bar clears the text.
-  box.min = box.y - 2;
+  box.min = box.y - (small ? 13 : 2);
   box.max = h - box.min;
   for (const c of [view.canvas, canvas]) Object.assign(c, { width: box.cw, height: box.ch });
   Object.assign(canvas.style, { left: `${box.x}px`, top: `${box.y}px`, width: `${box.cw * zoom}px`, height: `${box.ch * zoom}px` });
@@ -95,11 +100,10 @@ function drawBar() {
   const [a, b, r, c] = [s / 2, h - s / 2, w - s / 2, small ? 40 : 56];
   const join = w * 0.8;
   const turn = Math.min(c, (b - y) * 0.5);
-  const gripX = small ? s * 1.2 : (w < 900 ? 0.735 : 0.66) * w - 24;
   $('bezel').setAttribute('d', `M${r - 8} ${a}H${a + c}C${a + c * 0.28} ${a} ${a} ${a + c * 0.28} ${a} ${a + c}V${b - c}C${a} ${b - c * 0.28} ${a + c * 0.28} ${b} ${a + c} ${b}H${join}`);
   $('blade').setAttribute('d', `M${a + s * 1.9} ${y}H${r - turn}C${r - turn * 0.28} ${y} ${r} ${y + turn * 0.28} ${r} ${y + turn}V${b - turn}C${r} ${b - turn * 0.28} ${r - turn * 0.28} ${b} ${r - turn} ${b}`);
   grip.style.top = `${y}px`;
-  grip.firstElementChild.style.left = `${gripX}px`;
+  grip.firstElementChild.style.left = `${box.grip}px`;
   $('tag-moving').style.top = small ? '-28px' : `${y - s / 2 - 36}px`;
   $('tag-still').style.top = small ? `${h + 12}px` : `${y + s / 2 + 16}px`;
   $('tag-moving').classList.toggle('off', bar < 0.05);
