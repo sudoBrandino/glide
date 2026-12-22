@@ -36,6 +36,26 @@ func viewerTests() throws {
     for case let .send(code, down) in heldOut { if down { stillDown.insert(code) } else { stillDown.remove(code) } }
     check(Set(heldCodes) == physicallyDown && heldOut.count == 4 && stillDown.isEmpty,
           "viewer: modifiers held on focus reach the PC once, only the side held, and release cleanly \(heldOut)")
+    var gate = ViewerSleepGate.active
+    check(!gate.wake(displayAwake: true) && !gate.pathChanged(satisfied: true), "viewer: normal screen wake leaves retries alone")
+    gate = .asleep
+    check(!gate.wake(displayAwake: false) && !gate.pathChanged(satisfied: true) && gate == .asleep,
+          "viewer: a dark wake with network cannot dial")
+    check(gate.wake(displayAwake: true) && !gate.wake(displayAwake: true),
+          "viewer: already awake display starts a single network wait even if screen wake follows")
+    check(!gate.pathChanged(satisfied: false) && gate == .waitingForNetwork, "viewer: wait for network without backoff")
+    gate = .asleep
+    check(!gate.pathChanged(satisfied: true), "viewer: sleeping again cancels the pending resume")
+    check(gate.wake(displayAwake: true) && gate.pathChanged(satisfied: true) && gate == .active &&
+          !gate.pathChanged(satisfied: true), "viewer: reconnect once when screen and network are back")
+
+    for state in [ViewerSleepGate.asleep, .waitingForNetwork, .active] {
+        gate = state
+        gate.cancelWait()
+        check(gate == .active && !gate.wake(displayAwake: true) && !gate.pathChanged(satisfied: true),
+              "viewer: manual reconnect from \(state) can dial immediately without a second automatic dial")
+    }
+
     var b = ReconnectBackoff()
     let delays = (0..<7).map { _ in Int(b.next()) }
     b.reset()

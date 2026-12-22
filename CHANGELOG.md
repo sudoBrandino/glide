@@ -21,6 +21,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - The Mac host now changes frame rate without restarting capture, avoiding a brief audio gap
   and a flash of blank video. If the encoder falls behind twice at the same size, the host
   keeps 60 fps instead of retrying the higher rate after every pause.
+- The Mac viewer pauses when your Mac sleeps. It waits for the screen and network to wake
+  before reconnecting, so background wakes no longer open sessions or leave a timeout on screen.
 
 ## [0.9.2] - 2026-12-22
 
