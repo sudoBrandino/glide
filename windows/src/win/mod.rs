@@ -18,6 +18,7 @@ pub mod glide_app;
 pub mod menu;
 pub mod packaged;
 pub mod paste;
+pub mod paste_target;
 pub mod pipe;
 pub mod placement;
 pub mod probe;

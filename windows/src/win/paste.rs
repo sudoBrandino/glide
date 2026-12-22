@@ -12,7 +12,7 @@
 //! `GetClipboardData` for the contents without a file index, which is how a program that saves every
 //! format would end up here, is refused. Clipboard history and managers are told to skip the item.
 
-use super::clipboard;
+use super::{clipboard, paste_target};
 use crate::clipboard::PRIVACY_FORMATS;
 use crate::paste::{file_group_descriptor, Entry, Listing, Paste, PasteError, Reader, Waiter, Waker, MARK};
 use std::ffi::c_void;
@@ -158,28 +158,33 @@ struct Files {
     paste: Paste,
     gen: u64,
     clip: u32,
-    /// Set by the last request for the descriptor; the file indexes that follow refer to it.
-    listing: Mutex<Option<Arc<Listing>>>,
+    /// Set by the last request for the descriptor; the indexes that follow refer to it. With
+    /// whether it had marks.
+    listing: Mutex<Option<(Arc<Listing>, bool)>>,
     in_operation: AtomicBool,
 }
 
 impl Files {
-    fn list(&self) -> Result<Arc<Listing>> {
+    fn list(&self) -> Result<(Arc<Listing>, bool)> {
+        // Before anything is waited for: the window in front is still the one that pastes.
+        let asked = ComWaiter(Event::new()?);
+        let woken = asked.waker();
+        let marks = !paste_target::lacks_streams(move || woken(), |t| asked.wait(t));
         let waiter = ComWaiter(Event::new()?);
         let l = self.paste.listing(self.gen, self.clip, &waiter).map_err(|e| Error::from(com_error(&e)))?;
-        *self.listing.lock().unwrap() = Some(l.clone());
-        Ok(l)
+        *self.listing.lock().unwrap() = Some((l.clone(), marks));
+        Ok((l, marks))
     }
 
     fn contents(&self, lindex: i32) -> Result<STGMEDIUM> {
         // No index: not a paste of one of the files (see the module comment).
         let entry = usize::try_from(lindex).map_err(|_| Error::from(DV_E_LINDEX))?;
         let known = self.listing.lock().unwrap().clone();
-        let listing = match known {
+        let (listing, marks) = match known {
             Some(l) => l,
             None => self.list()?,
         };
-        let stream: IStream = match listing.entries().nth(entry).ok_or(DV_E_LINDEX)? {
+        let stream: IStream = match listing.entries(marks).nth(entry).ok_or(DV_E_LINDEX)? {
             Entry::Mark(_) => unsafe { SHCreateMemStream(Some(MARK)) }.ok_or(E_OUTOFMEMORY)?,
             Entry::Item(item) => {
                 let reader = self.paste.reader(&listing, item).ok_or(DV_E_LINDEX)?;
@@ -203,7 +208,10 @@ impl IDataObject_Impl for Files_Impl {
         have.check(f)?;
         match f.cfFormat {
             cf if cf == have.contents => self.contents(f.lindex),
-            cf if cf == have.descriptor => memory(&file_group_descriptor(&*self.list()?)),
+            cf if cf == have.descriptor => {
+                let (l, marks) = self.list()?;
+                memory(&file_group_descriptor(&l, marks))
+            }
             cf if cf == have.effect => memory(&DROPEFFECT_COPY.0.to_le_bytes()),
             cf if cf == have.zone => memory(&URLZONE_INTERNET.to_le_bytes()),
             _ => memory(&0u32.to_le_bytes()), // privacy: "no" to history and cloud

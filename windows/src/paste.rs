@@ -135,9 +135,10 @@ pub enum Entry {
 }
 
 impl Listing {
-    /// The descriptor's entries, in order: a file's mark comes right after the file.
-    pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
-        self.items.iter().enumerate().flat_map(|(i, it)| [Some(Entry::Item(i)), it.file.map(|_| Entry::Mark(i))]).flatten()
+    /// The descriptor's entries, in order: a file's mark comes right after the file. `marks`:
+    /// false for a drive that can't store them, where they would only be errors.
+    pub fn entries(&self, marks: bool) -> impl Iterator<Item = Entry> + '_ {
+        self.items.iter().enumerate().flat_map(move |(i, it)| [Some(Entry::Item(i)), it.file.filter(|_| marks).map(|_| Entry::Mark(i))]).flatten()
     }
 
     fn total_from(&self, first: u32) -> u64 {
@@ -216,7 +217,7 @@ fn build_listing(gen: u64, clip: u32, total: u64, entries: &[FileEntry], limits:
 const FILEDESCRIPTOR_SIZE: usize = 592;
 
 /// The listing as a FILEGROUPDESCRIPTORW: `UINT cItems`, then packed FILEDESCRIPTORWs.
-pub fn file_group_descriptor(l: &Listing) -> Vec<u8> {
+pub fn file_group_descriptor(l: &Listing, marks: bool) -> Vec<u8> {
     const FD_ATTRIBUTES: u32 = 0x4;
     const FD_WRITESTIME: u32 = 0x20;
     const FD_FILESIZE: u32 = 0x40;
@@ -224,10 +225,10 @@ pub fn file_group_descriptor(l: &Listing) -> Vec<u8> {
     const FD_UNICODE: u32 = 0x8000_0000;
     const ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const ATTRIBUTE_NORMAL: u32 = 0x80;
-    let entries = l.items.len() + l.files.len();
+    let entries = l.items.len() + if marks { l.files.len() } else { 0 };
     let mut out = Vec::with_capacity(4 + entries * FILEDESCRIPTOR_SIZE);
     out.extend_from_slice(&(entries as u32).to_le_bytes());
-    for entry in l.entries() {
+    for entry in l.entries(marks) {
         let (it, size, stream) = match entry {
             Entry::Item(i) => (&l.items[i], l.items[i].size, ""),
             // With the file's time: writing a stream changes the time of the file.
@@ -1280,7 +1281,7 @@ pub(crate) mod tests {
         assert_eq!(r.log.lock().unwrap().len(), 0, "copying alone asks for nothing");
         let l = r.list().unwrap();
         let rd = r.reader(&l, "a");
-        let _ = file_group_descriptor(&l);
+        let _ = file_group_descriptor(&l, true);
         drop(rd);
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(r.sent(|m| !matches!(m, FileMsg::ClipList { .. })), 0, "opening a file asks for nothing");
@@ -1572,8 +1573,8 @@ pub(crate) mod tests {
     fn descriptor_layout() {
         let e = [FileEntry { path: "D/é.bin".into(), size: 0x1_2345_6789, mtime_ms: 1_700_000_000_123 }, FileEntry { path: "n".into(), size: 0, mtime_ms: -1 }];
         let l = build_listing(1, 1, 0x1_2345_6789, &e, &Limits::default()).unwrap();
-        let d = file_group_descriptor(&l);
-        assert_eq!(l.entries().collect::<Vec<_>>(), [Entry::Item(0), Entry::Item(1), Entry::Mark(1), Entry::Item(2), Entry::Mark(2)]);
+        let d = file_group_descriptor(&l, true);
+        assert_eq!(l.entries(true).collect::<Vec<_>>(), [Entry::Item(0), Entry::Item(1), Entry::Mark(1), Entry::Item(2), Entry::Mark(2)]);
         assert_eq!(d.len(), 4 + 5 * 592);
         let u32_at = |i: usize, at: usize| u32::from_le_bytes(d[4 + i * 592 + at..][..4].try_into().unwrap());
         let name = |i: usize| -> String {
@@ -1590,6 +1591,8 @@ pub(crate) mod tests {
         assert_eq!((u32_at(2, 56), u32_at(2, 60)), (u32_at(1, 56), u32_at(1, 60)), "the mark must not change the file's time");
         assert_eq!((name(3), u32_at(3, 0)), ("n".into(), 0x8000_4044), "no time for a file without one");
         assert_eq!(name(4), "n:Zone.Identifier");
+        assert_eq!(l.entries(false).collect::<Vec<_>>(), [Entry::Item(0), Entry::Item(1), Entry::Item(2)]);
+        assert_eq!(file_group_descriptor(&l, false).len(), 4 + 3 * 592);
     }
 
     #[test]
