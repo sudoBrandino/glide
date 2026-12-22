@@ -165,6 +165,11 @@ struct Files {
 }
 
 impl Files {
+    #[allow(clippy::new_ret_no_self)]
+    fn new(paste: &Paste, gen: u64, clip: u32) -> IDataObject {
+        Files { paste: paste.clone(), gen, clip, listing: Mutex::new(None), pastes: Mutex::default() }.into()
+    }
+
     fn list(&self) -> Result<(Arc<Listing>, bool)> {
         // Before anything is waited for: the window in front is still the one that pastes.
         let asked = ComWaiter(Event::new()?);
@@ -533,7 +538,7 @@ fn run(paste: &Paste, event: &Event, quit: &AtomicBool) {
 }
 
 fn place(paste: &Paste, gen: u64, clip: u32) -> bool {
-    let files: IDataObject = Files { paste: paste.clone(), gen, clip, listing: Mutex::new(None), pastes: Mutex::default() }.into();
+    let files = Files::new(paste, gen, clip);
     let started = Instant::now();
     match unsafe { OleSetClipboard(&files) } {
         Ok(()) => {
@@ -778,7 +783,12 @@ mod tests {
             assert!(d.GetData(&format(formats().contents, -1, TYMED_CONTENTS)).is_err(), "no index, no contents");
             assert!(d.GetData(&format(formats().contents, 5, TYMED_CONTENTS)).is_err());
             let mark = format(formats().contents, 1, TYMED_CONTENTS);
-            assert_eq!(d.GetData(&mark).err().map(|e| e.code()), Some(HRESULT::from(ERROR_CANCELLED)), "no mark for a file that was skipped");
+            assert!(d.GetData(&mark).is_err(), "no mark for a file that was skipped");
+            // The code that keeps Explorer quiet about it. The clipboard replaces it for a caller in
+            // this process, so ask the object itself.
+            let (gen, clip) = f.rig.paste.current().unwrap();
+            let own = Files::new(&f.rig.paste, gen, clip);
+            assert_eq!(own.GetData(&mark).err().map(|e| e.code()), Some(HRESULT::from(ERROR_CANCELLED)));
             let mut m = d.GetData(&format(formats().contents, 0, TYMED_CONTENTS)).unwrap();
             ReleaseStgMedium(&mut d.GetData(&mark).expect("a copied file's mark"));
             let s: IStream = (*m.u.pstm).clone().unwrap();
