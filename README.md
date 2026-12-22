@@ -50,7 +50,7 @@ picture again with the full color of every pixel.
   <img src="brand/readme/lanes-light.svg" width="100%" alt="Your Mac sends its screen and sound to your PC. Your PC sends keyboard and mouse back. Clipboard and files go both ways, directly over your network or Tailscale, encrypted end to end.">
 </picture>
 
-- **It feels like the PC you're sitting at.** Ctrl works as ⌘, so Ctrl+C copies. The Mac's pointer
+- **It feels like the PC you're sitting at.** Ctrl works as Cmd, so Ctrl+C copies. The Mac's pointer
   is drawn as your Windows pointer, touchpads scroll smoothly, and F11 goes full screen.
 - **Things move between them.** Copy text or images on one and paste on the other. Drag files onto
   the window to send them to the Mac. The Mac's sound plays on your PC.
@@ -245,15 +245,12 @@ author doesn't have. Start with [CONTRIBUTING.md](CONTRIBUTING.md); everyone tak
 - **A question or an idea?** [Start a discussion](https://github.com/sudoBrandino/glide/discussions).
 - **A security problem?** Report it [privately](SECURITY.md), not in an issue.
 
-## Code signing policy
+## Signing and privacy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
-[SignPath Foundation](https://signpath.org). Glide is applying to the program; until it is
-accepted, the Windows files are unsigned and each release says so.
-
-The Windows releases are built from this repository by GitHub Actions and will be signed only
-after the maintainer approves each release. Team roles (Authors, Reviewers, Approvers), what is signed and
-how to verify it: [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md).
+The Windows files are unsigned today, and the Mac app isn't notarized by Apple. Every download is
+built from this repository by GitHub Actions, listed in the release's `SHA256SUMS` and covered by a
+build attestation you can check. [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md) says how releases are
+built, who approves them and how to verify a file.
 
 **Privacy:** this program will not transfer any information to other networked systems unless
 specifically requested by the user or the person installing or operating it. In normal use Glide

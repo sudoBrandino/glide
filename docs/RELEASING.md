@@ -14,7 +14,7 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | `check` | Ubuntu | tag = `VERSION`, tag on `main`, changelog entry, test vectors |
 | `windows-build` | Ubuntu | `Glide.exe`, `glide-client.exe`, `glide-host.exe` (cargo test, MinGW cross-build) |
 | `mac` | macOS, `release` environment | `Glide-X.Y.Z-macos-arm64.{zip,dmg,pkg}` (one app, `Glide.app`; up to 0.7 these were `Glide-Host-*` and `Glide-Viewer-*`): the app signed with the Developer ID Application certificate (hardened runtime, secure timestamp), the pkg signed with the Developer ID Installer certificate, app, DMG and pkg notarized and stapled |
-| `windows` | Windows, `release` environment | the three exes signed (SignPath or Azure Artifact Signing), `Glide-X.Y.Z-windows-x64.zip`, `Glide-X.Y.Z-windows-x64.msi` (signed) |
+| `windows` | Windows, `release` environment | `Glide-X.Y.Z-windows-x64.zip` with the three exes and `Glide-X.Y.Z-windows-x64.msi`, signed when a Windows signer is set up (none is today) |
 | `windows-msix` | Windows | `Glide_x64.msix` for the Microsoft Store, unsigned, as the separate workflow artifact `release-windows-msix`; not part of the GitHub Release ([Microsoft Store](#microsoft-store-msix)) |
 | `publish` | Ubuntu | downloads `release-mac` and `release-windows` by name and checks that they hold exactly the five packages of this version (`tools/release.sh verify`, nothing missing or extra), then `SHA256SUMS`, the Homebrew cask, release notes, the same check of the final set (`verify-final`), build provenance attestation, a **draft** GitHub Release |
 
@@ -145,9 +145,9 @@ signing jobs read it on every run) `GLIDE_ALLOW_UNSIGNED`, under **Settings → 
 variables → Actions → Variables**. Release 0.5.0 is configured with
 `GLIDE_ALLOW_UNSIGNED=mac,windows` so the Mac apps sign with the self-signed "Glide Release
 Signing" certificate (`MACOS_SELF_SIGN_P12`) without notarization while Apple Developer ID
-enrollment is pending, and the Windows files remain unsigned until SignPath or Azure Artifact Signing is set up.
+enrollment is pending, and the Windows files are unsigned because no Windows signer is set up.
 Drop `mac` from the value once the Developer ID secrets are in place, and `windows` once the
-SignPath (or Azure) ones are.
+ones for a Windows signer are.
 
 | Value | Effect on a tag release with that platform's secrets missing |
 |---|---|
@@ -195,11 +195,11 @@ The action (pinned to v2.0.0, commit `c7ab2a8`) signs `Glide.exe`, `glide-client
 timestamp from `http://timestamp.acs.microsoft.com`. Its dependency cache is turned off, like
 every cache in the release workflow.
 
-### Windows: SignPath (SignPath Foundation certificate)
+### Windows: SignPath (optional, not in use)
 
-The alternative to Azure, free for open source projects that SignPath Foundation accepts
-([code signing policy](CODE_SIGNING.md), [terms](https://signpath.org/terms)). The workflow uses
-it instead of Azure when both are set, and does nothing with it until all six values below
+The release workflow can also sign through [SignPath](https://about.signpath.io). Glide has no SignPath
+project, so these steps are skipped. They are described here because the workflow still contains
+them. The workflow would use it instead of Azure when both are set, and does nothing with it until all six values below
 exist. It signs final `vX.Y.Z` tags only: a prerelease's exes carry `X.Y.Z-pre` but its MSI can
 only carry `X.Y.Z`, so it can't meet the one-product-version rule. Release a prerelease with Azure
 or under the `windows` override.
@@ -217,21 +217,21 @@ Set both configuration slugs: without them both requests go to the project's def
 configuration, which can't fit both artifacts.
 
 The `windows` job submits two signing requests with `SignPath/github-action-submit-signing-request`
-(pinned to v2, commit `c92b958`): first the `windows-exes` artifact exactly as `windows-build`
+(pinned in the workflow): first the `windows-exes` artifact exactly as `windows-build`
 uploaded it (a zip with `Glide.exe`, `glide-client.exe` and `glide-host.exe`), then the MSI
 built from the signed exes (also a zip, holding `Glide-X.Y.Z-windows-x64.msi`: GitHub artifacts
 are always zipped). Each waits up to an hour for an Approver to approve it in SignPath, then replaces the
 unsigned files. The job also gets `actions: read`, which SignPath needs to fetch the artifacts and
 check that they came from this repository's workflow.
 
-Once SignPath Foundation has accepted the project, set up in SignPath:
+With a SignPath project, you would set up:
 
 1. A GitHub **trusted build system** for `sudoBrandino/glide`, linked to the project.
 2. **Artifact configurations** for the two requests, both with a zip at the root: `exes`, a zip
    holding `Glide.exe`, `glide-client.exe` and `glide-host.exe`, each Authenticode-signed (from
    0.8; 0.7's zip had only the last two); and `msi`, a zip holding one
    `Glide-*-windows-x64.msi`, Authenticode-signed. Restrict their
-   metadata, as SignPath Foundation requires: product name `Glide` and product version equal
+   metadata: product name `Glide` and product version equal
    to the release's version. All three exes carry these (`windows/build.rs` sets them from the crate
    version, which tests keep equal to `VERSION`), and the MSI's product name is `Glide`.
 3. A **signing policy** (`release-signing`) with manual approval by the Approvers in
