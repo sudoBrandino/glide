@@ -16,6 +16,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-22
+
+Fewer interruptions on both sides. Update the Mac you control for steadier sound and picture when
+the frame rate changes, and the Windows viewer to keep the picture up while the video restarts.
+If you connect from a Mac, its viewer now handles sleep properly. You can update one computer at
+a time: protocol version 2 is unchanged.
+
 ### Added
 
 - The Windows viewer's log (`%LOCALAPPDATA%\Glide\viewer.log`) now shows how a session went. About
@@ -33,10 +40,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
   before reconnecting, so background wakes no longer open sessions or leave a timeout on screen.
 - The Mac host now limits UDP checks even when unconfirmed network addresses keep changing.
   It still checks a new address immediately when you switch networks.
-- Windows viewer: the picture no longer goes black for a moment when the Mac restarts the video, for
-  example to switch between 120 and 60 fps or to change the resolution or stream mode. The last
-  picture stays up until the new video's first frame is ready. If that takes longer than two
-  seconds, the picture dims to show it isn't live.
+- Windows viewer: the picture no longer goes black for a moment when the Mac restarts the video,
+  for example to change the resolution or stream mode. The last picture stays up until the new
+  video's first frame is ready. If that takes longer than two seconds, the picture dims to show
+  it isn't live.
 
 ## [0.9.2] - 2026-12-22
 
@@ -1214,7 +1221,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.3...HEAD
+[0.9.3]: https://github.com/sudoBrandino/glide/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/sudoBrandino/glide/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/sudoBrandino/glide/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/sudoBrandino/glide/compare/v0.8.8...v0.9.0
