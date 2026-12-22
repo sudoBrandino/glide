@@ -48,6 +48,9 @@ fn main() {
     if env.as_deref() == Ok("msvc") {
         // The manifest is embedded as resource 1 (RT_MANIFEST); don't let link.exe add its own.
         println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
+        // Glide.exe's linked libraries load from System32 only, never from its own folder
+        // (LOAD_LIBRARY_SEARCH_SYSTEM32; src/bin/glide.rs does it for windows-gnu).
+        println!("cargo:rustc-link-arg-bin=Glide=/DEPENDENTLOADFLAG:0x800");
     }
 }
 

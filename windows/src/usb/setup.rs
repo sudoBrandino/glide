@@ -1,5 +1,6 @@
-//! `Glide.exe --usb-setup …`, the elevated step (one UAC prompt naming Glide, USB_REDIRECTION.md
-//! §4.2 and §5), sans-IO: its command line and the order of its steps. `win::usb_setup` runs them.
+//! The USB setup step that needs an administrator (one UAC prompt, USB_REDIRECTION.md §4.2 and §5;
+//! `Glide.exe --usb-setup …` unless only the rule changes, `SetupArgs::rule_only`), sans-IO: its
+//! command line and the order of its steps. `win::usb_setup` runs them.
 //!
 //! - `--rule block|keep-wsl` adds (or repairs) Glide's block rule for usbipd (`fwrule`).
 //! - `--bind BUSID VID:PID` shares a device; only after the rule is in place in the same step, and
@@ -148,6 +149,12 @@ pub fn parse(argv: &[String]) -> Result<SetupArgs, String> {
 }
 
 impl SetupArgs {
+    /// Only Glide's firewall rule changes: Windows' own elevated firewall object can do that, so
+    /// nothing of Glide's has to run as administrator (#129).
+    pub fn rule_only(&self) -> bool {
+        self.rule.is_some() && self.bind.is_empty() && self.unbind.is_empty() && self.unbind_guid.is_empty() && !self.unbind_all
+    }
+
     /// The command line for `win::firewall::elevate` (bus ids are digits and a dash: no quoting).
     pub fn command_line(&self) -> String {
         let mut v = vec![SETUP_FLAG.to_string()];
@@ -327,7 +334,12 @@ mod tests {
             assert!(parse(&v(bad)).is_err(), "{bad:?}");
         }
         assert!(parse(&v(&["--usb-setup", "--unbind-all"])).unwrap().unbind_all);
-        assert!(parse(&v(&["--usb-setup", "--rule", "block"])).is_ok(), "repair only");
+        assert!(parse(&v(&["--usb-setup", "--rule", "block"])).unwrap().rule_only(), "repair only");
+        for more in [&["--bind", "1-3", "1050:0407"][..], &["--unbind", "1-3"], &["--unbind-guid", "0a1b2c3d-4e5f-6789-abcd-ef0123456789"], &["--unbind-all"]] {
+            let a = parse(&v(&[&["--usb-setup", "--rule", "block"], more].concat())).unwrap();
+            assert!(!a.rule_only(), "usbipd has to run as administrator: {more:?}");
+        }
+        assert!(!parse(&v(&["--usb-setup", "--unbind-all"])).unwrap().rule_only());
         let g = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
         let a = parse(&v(&["--usb-setup", "--unbind-guid", g])).unwrap();
         assert_eq!(a.unbind_guid, v(&[g]));

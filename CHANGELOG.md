@@ -16,6 +16,18 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Security
+
+- Windows: **Repair firewall…**, and repairing the firewall rule for USB devices, no longer run any
+  Glide code as administrator. Windows' own firewall component makes the changes, so the approval
+  prompt now names Windows Firewall instead of Glide, and a program that tampered with Glide's
+  folder can't use it to run as administrator.
+- Windows: Glide no longer loads Windows libraries from its own folder, where another program could
+  have planted a fake one, and the administrator step that shares a USB device ignores environment
+  variables set by your account. Until Glide's Windows releases are signed, a program already
+  running as you could still replace `Glide.exe` itself in a per-user install before you approve
+  sharing a USB device; the MSI, which installs to Program Files, isn't affected.
+
 ## [0.9.2] - 2026-12-22
 
 A fix release for the Mac host. The Windows viewer has no changes you'd notice, and protocol

@@ -98,6 +98,7 @@ features = [
     "Win32_Devices_DeviceAndDriverInstallation",  # cfgmgr32: USB interface classes (win::usb)
     "Win32_System_Services",                # the usbipd service's process (win::usb)
     "Win32_System_Environment",
+    "Win32_System_Diagnostics_Debug",     # Glide.exe's load configuration (src/bin/glide.rs)
     # The app's per-user named pipe to its host agent and sessions (win::pipe).
     "Win32_System_Pipes",
     "Win32_System_IO",

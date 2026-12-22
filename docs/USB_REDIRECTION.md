@@ -403,15 +403,17 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
    `usbipd:Port` changed it). It refuses when another process listens on that port too, and after
    connecting it checks that the far end of its connection belongs to usbipd's process before it
    sends `OP_REQ_IMPORT`.
-5. **Elevated code stays small.** The elevated step (`Glide.exe --usb-setup`, like
-   `--repair-firewall`) runs `usbipd.exe` by an absolute path only an administrator can change
+5. **Elevated code stays small.** Changing the rule alone (**Repair**) runs no Glide code elevated:
+   Windows' own elevated firewall object does it, as for **Repair firewall…**
+   ([THREAT_MODEL.md](THREAT_MODEL.md#administrator-approval-on-windows)). The elevated step
+   (`Glide.exe --usb-setup`, for anything with bind or unbind in it) loads libraries from System32
+   only, and runs `usbipd.exe` by an absolute path only an administrator can change
    (the installer's `APPLICATIONFOLDER` in HKLM, else the Program Files known folder; never an
    environment variable or `PATH`), with a fixed argument list, and changes nothing else. It
    refuses to run it when the file or the folders above it are owned by, or writable by, anyone
    but SYSTEM, Administrators and TrustedInstaller. It writes no log file (stderr only): as
-   administrator, a file in the user's profile could be redirected by a link. The same holds for
-   `--repair-firewall`; for both, the unelevated side logs the exit code (for Repair, also what it
-   means and its own firewall checks before and after).
+   administrator, a file in the user's profile could be redirected by a link. The unelevated side reports the
+   exit code.
 6. **Group Policy.** When Group Policy keeps local firewall rules from applying
    (`LocalPolicyModifyState`), Glide's rule doesn't count: the check fails. IPv6 must be blocked
    as completely as IPv4.

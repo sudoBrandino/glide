@@ -29,7 +29,7 @@ matching role (see *Run*).
 | `src/annexb.rs`, `src/bench.rs` | Annex-B access-unit splitting, and the headless benchmark driver. |
 | `src/settings.rs` | The Settings window's model, platform independent: settings read from the config, validation of the typed fields, which changes apply at once and which need a restart, writing only the changed fields back. Unit-tested. |
 | `src/cloud/` | Managed mode (Glide Cloud, `../docs/ENTERPRISE.md`): policy, API types, WinHTTP transport, enrollment, hub, relay bridge, session grants, permissions, audit, sign-in. See *Managed mode* below. |
-| `src/app_args.rs`, `src/dispatch.rs`, `src/forwarder.rs`, `src/bin/` | `Glide.exe`'s command line and roles (app, `--session`, `--viewer`, `--host-agent`, `--repair-firewall`), what a second launch hands to the running app, and what the forwarders `glide-client.exe` / `glide-host.exe` run. Unit-tested. |
+| `src/app_args.rs`, `src/dispatch.rs`, `src/forwarder.rs`, `src/bin/` | `Glide.exe`'s command line and roles (app, `--session`, `--viewer`, `--host-agent`, `--usb-setup`), what a second launch hands to the running app, and what the forwarders `glide-client.exe` / `glide-host.exe` run. Unit-tested. |
 | `src/ipc.rs`, `src/supervisor.rs`, `src/app_migrate.rs` | The app's per-user pipe messages (JSON, validated), the host agent's restart backoff (1 s doubling to 60 s), and the update from 0.7 (switch state, sign-in entries, shortcuts). Platform independent, unit-tested. |
 | `src/setup.rs` | Setup logic, platform independent: install folder, Mac address check and port test, this PC's address. |
 | `src/reverse.rs` | Reverse connect in the app, platform independent and unit-tested: which saved computers it answers for, when it listens, which computer a Mac dialing in is, whether to ask or open (and how often to ask), the one-time review of 0.7's default, and the socket hand-off line. |
@@ -117,8 +117,8 @@ from another computer).
   on a new install; the `AllowControl` policy can force it and grey it out), the host agent's
   status and where it listens, the paired Macs with **Remove…**, **Pair New Mac…** with a
   countdown, the Windows Firewall check with **Check again** and **Repair firewall…** (one
-  administrator prompt: `Glide.exe --repair-firewall`, run elevated, adds the **Glide** rule for
-  TCP 7421, and **Glide (reverse connect)** for TCP 7420 while a saved computer uses reverse
+  administrator prompt, for Windows' own firewall object, so no Glide code runs elevated: it adds
+  the **Glide** rule for TCP 7421, and **Glide (reverse connect)** for TCP 7420 while a saved computer uses reverse
   connect, and removes 0.7's rules for the programs in this folder), and **Open Glide when I sign
   in**.
 - **The host agent.** While the switch is on, the app runs `Glide.exe --host-agent` (no window)
