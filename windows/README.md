@@ -479,9 +479,11 @@ is created on first run and rewritten when settings change. Most of it is in the
     something else is copied on the Mac, or clipboard sync goes off.
     - Every file gets Mark-of-the-Web: the descriptor lists `<file>:Zone.Identifier` after each file, and
       Explorer writes it like any other. (The `ZoneIdentifier` clipboard format alone marks only the
-      first entry.) Explorer's item count includes the marks. A drive without named streams (exFAT, FAT32)
-      can't store them and Explorer would stop at each, so they are left out when the paste goes to the
-      folder shown in an Explorer window on such a drive (`src/win/paste_target.rs`).
+      first entry.) Explorer's item count includes the marks. It asks for the mark of a file the user chose
+      not to replace as well; that is answered with "cancelled", so the user's own file stays as it
+      was. A drive without named streams (exFAT, FAT32) can't store them and Explorer would stop at the
+      first, so they are left out when the paste goes to the folder shown in an Explorer window on such a drive (`src/win/paste_target.rs`). A paste into such a
+      drive any other way (the navigation pane, the desktop, another program) stops at the first mark.
     - Reading the clipboard doesn't start a transfer: the item carries the formats that tell clipboard
       history, cloud clipboard and managers to skip it, and asking for the contents without a file
       index (what a program that saves every format does) is refused. A program that reads the names
@@ -562,8 +564,9 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
   3. Compare a file (`shasum -a 256` / `Get-FileHash`), check the modified times, and
      `Get-ChildItem -Recurse -File | Get-Content -Stream Zone.Identifier` says `ZoneId=3` for every
      file.
-  4. Paste again into the same folder: Explorer asks about replacing. Try *Replace* and *Skip*. If you
-     have an exFAT or FAT32 USB drive, paste into a folder on it: no errors.
+  4. Paste again into the same folder: Explorer asks about replacing. *Copy and Replace* works;
+     after *Don't copy* your own file has its old time and no new mark. If you have an exFAT or FAT32
+     USB drive, paste into a folder on it: no errors.
   5. Paste the big file and cancel in Explorer; again, and cancel with Ctrl+Alt+Shift+X; again, and
      disconnect (Ctrl+Alt+Shift+D). Each time no file of the full size may be left, and after the
      last two an error appears.

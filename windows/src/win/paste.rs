@@ -191,9 +191,13 @@ impl Files {
             None => self.list()?,
         };
         let stream: IStream = match listing.entries(marks).nth(entry).ok_or(DV_E_LINDEX)? {
+            // Explorer takes this as "leave it", without an error. It asks for the mark of a file it
+            // skipped too, and would write it to the user's own.
+            Entry::Mark(item) if !self.pastes.lock().unwrap().copied(item) => return Err(HRESULT::from(ERROR_CANCELLED).into()),
             Entry::Mark(_) => unsafe { SHCreateMemStream(Some(MARK)) }.ok_or(E_OUTOFMEMORY)?,
             Entry::Item(item) => {
                 let reader = self.paste.reader(&listing, item).ok_or(DV_E_LINDEX)?;
+                self.pastes.lock().unwrap().open(item);
                 Contents {
                     name: listing.items[item].name.rsplit('\\').next().unwrap_or_default().to_string(),
                     size: reader.size(),
@@ -773,7 +777,10 @@ mod tests {
         unsafe {
             assert!(d.GetData(&format(formats().contents, -1, TYMED_CONTENTS)).is_err(), "no index, no contents");
             assert!(d.GetData(&format(formats().contents, 5, TYMED_CONTENTS)).is_err());
+            let mark = format(formats().contents, 1, TYMED_CONTENTS);
+            assert_eq!(d.GetData(&mark).err().map(|e| e.code()), Some(HRESULT::from(ERROR_CANCELLED)), "no mark for a file that was skipped");
             let mut m = d.GetData(&format(formats().contents, 0, TYMED_CONTENTS)).unwrap();
+            ReleaseStgMedium(&mut d.GetData(&mark).expect("a copied file's mark"));
             let s: IStream = (*m.u.pstm).clone().unwrap();
             ReleaseStgMedium(&mut m);
             let mut st = STATSTG::default();

@@ -161,6 +161,8 @@ pub struct Pastes {
     running: u32,
     /// Of those, how many haven't asked for the descriptor yet.
     starting: u32,
+    /// Items whose contents were asked for.
+    opened: HashSet<usize>,
 }
 
 impl Pastes {
@@ -179,7 +181,19 @@ impl Pastes {
     pub fn asked(&mut self) -> bool {
         let own = self.starting.min(1);
         self.starting -= own;
-        self.running - self.starting > own
+        let others = self.running - self.starting > own;
+        if own > 0 && !others {
+            self.opened.clear();
+        }
+        others
+    }
+    pub fn open(&mut self, item: usize) {
+        self.opened.insert(item);
+    }
+    /// Was this item copied, as far as can be told? If not, the user kept their own file, which must
+    /// not get the mark. With several pastes at once it may, rather than leave one out.
+    pub fn copied(&self, item: usize) -> bool {
+        self.opened.contains(&item)
     }
 }
 
@@ -1290,6 +1304,26 @@ pub(crate) mod tests {
         assert!(e.notice().unwrap().contains("Secret plan.txt"));
         assert_eq!(e.for_log(), status::text(status::SOURCE_CHANGED));
         assert_eq!(PasteError::Lost.for_log(), "Lost");
+    }
+
+    #[test]
+    fn only_copied_files_are_marked() {
+        let mut p = Pastes::default();
+        p.start();
+        p.asked();
+        assert!(!p.copied(0));
+        p.open(0);
+        assert!(p.copied(0) && !p.copied(1));
+        p.asked(); // a reader meanwhile
+        p.start();
+        p.asked(); // a second paste
+        assert!(p.copied(0), "the first paste still needs it");
+        p.end();
+        p.end();
+        p.start();
+        p.asked();
+        assert!(!p.copied(0), "skipped this time");
+        p.end();
     }
 
     #[test]

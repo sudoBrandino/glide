@@ -26,13 +26,20 @@ pub fn lacks_streams(wake: impl Fn() + Send + 'static, wait: impl FnOnce(Duratio
     }
     let front = front.0 as isize;
     let (tx, rx) = std::sync::mpsc::channel();
-    let asked = std::thread::Builder::new().name("glide-paste-to".into()).spawn(move || unsafe {
-        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() {
-            let _ = tx.send(folder_of(HWND(front as *mut _)).ok().flatten().is_some_and(|f| !has_streams(&f)));
-            CoUninitialize();
-        }
-        wake();
-    });
+    let asked = std::thread::Builder::new()
+        .name("glide-paste-to".into())
+        .spawn(move || unsafe {
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() {
+                let _ = tx.send(
+                    folder_of(HWND(front as *mut _))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|f| !has_streams(&f)),
+                );
+                CoUninitialize();
+            }
+            wake();
+        });
     if asked.is_err() {
         return false;
     }
@@ -51,14 +58,19 @@ fn class_of(hwnd: HWND) -> String {
 /// the files are asked for, and from the toolbar. The navigation pane pastes into any folder.
 fn goes_to_shown_folder(front: HWND) -> bool {
     unsafe {
-        let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
         if GetGUIThreadInfo(GetWindowThreadProcessId(front, None), &mut gui).is_err() {
             return false;
         }
         let mut at = gui.hwndFocus;
         while !at.is_invalid() && at != front {
             let (class, parent) = (class_of(at), GetParent(at).unwrap_or_default());
-            if class == "SHELLDLL_DefView" || (class == "Microsoft.UI.Content.DesktopChildSiteBridge" && parent == front) {
+            if class == "SHELLDLL_DefView"
+                || (class == "Microsoft.UI.Content.DesktopChildSiteBridge" && parent == front)
+            {
                 return true;
             }
             at = parent;
@@ -73,12 +85,19 @@ unsafe fn folder_of(front: HWND) -> Result<Option<String>> {
     let tab = FindWindowExW(Some(front), None, w!("ShellTabWindowClass"), None).ok();
     let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
     for i in 0..windows.Count()? {
-        let Ok(browser) = windows.Item(&i.into()).and_then(|d| d.cast::<IWebBrowserApp>()) else { continue };
+        let Ok(browser) = windows
+            .Item(&i.into())
+            .and_then(|d| d.cast::<IWebBrowserApp>())
+        else {
+            continue;
+        };
         if browser.HWND()?.0 != front.0 as isize {
             continue;
         }
         if tab.is_some() {
-            let shell: IShellBrowser = browser.cast::<IServiceProvider>()?.QueryService(&SID_STopLevelBrowser)?;
+            let shell: IShellBrowser = browser
+                .cast::<IServiceProvider>()?
+                .QueryService(&SID_STopLevelBrowser)?;
             if Some(shell.GetWindow()?) != tab {
                 continue;
             }
@@ -86,7 +105,11 @@ unsafe fn folder_of(front: HWND) -> Result<Option<String>> {
         let url = HSTRING::from_wide(&browser.LocationURL()?);
         let mut path = [0u16; 2084];
         let mut len = path.len() as u32;
-        return Ok(PathCreateFromUrlW(&url, PWSTR(path.as_mut_ptr()), &mut len, 0).is_ok().then(|| String::from_utf16_lossy(&path[..len as usize])));
+        return Ok(
+            PathCreateFromUrlW(&url, PWSTR(path.as_mut_ptr()), &mut len, 0)
+                .is_ok()
+                .then(|| String::from_utf16_lossy(&path[..len as usize])),
+        );
     }
     Ok(None)
 }
@@ -96,7 +119,15 @@ fn has_streams(folder: &str) -> bool {
     let (mut volume, mut flags) = ([0u16; 1024], 0u32);
     unsafe {
         GetVolumePathNameW(&HSTRING::from(folder), &mut volume).is_err()
-            || GetVolumeInformationW(windows::core::PCWSTR(volume.as_ptr()), None, None, None, Some(&mut flags), None).is_err()
+            || GetVolumeInformationW(
+                windows::core::PCWSTR(volume.as_ptr()),
+                None,
+                None,
+                None,
+                Some(&mut flags),
+                None,
+            )
+            .is_err()
             || flags & FILE_NAMED_STREAMS != 0
     }
 }
