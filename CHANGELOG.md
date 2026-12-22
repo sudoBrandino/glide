@@ -23,6 +23,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
   keeps 60 fps instead of retrying the higher rate after every pause.
 - The Mac viewer pauses when your Mac sleeps. It waits for the screen and network to wake
   before reconnecting, so background wakes no longer open sessions or leave a timeout on screen.
+- The Mac host now limits UDP checks even when unconfirmed network addresses keep changing.
+  It still checks a new address immediately when you switch networks.
 
 ## [0.9.2] - 2026-12-22
 
