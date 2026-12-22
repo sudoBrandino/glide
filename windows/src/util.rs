@@ -145,6 +145,7 @@ pub struct StopFlag {
     stopped: AtomicBool,
     mu: Mutex<bool>,
     cv: Condvar,
+    nudged: AtomicBool,
 }
 
 impl StopFlag {
@@ -165,6 +166,21 @@ impl StopFlag {
 
     pub fn as_atomic(&self) -> &AtomicBool {
         &self.stopped
+    }
+
+    /// Ends the current or next `nap` early, without stopping.
+    pub fn nudge(&self) {
+        let _g = self.mu.lock().unwrap();
+        self.nudged.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    /// Like `sleep`, but `nudge()` ends it too (`true`).
+    pub fn nap(&self, d: Duration) -> bool {
+        let g = self.mu.lock().unwrap();
+        let g = self.cv.wait_timeout_while(g, d, |stopped| !*stopped && !self.nudged.load(Ordering::SeqCst)).unwrap().0;
+        self.nudged.store(false, Ordering::SeqCst);
+        !*g
     }
 
     /// Wait up to `d`, waking immediately if `stop()` is called.

@@ -506,25 +506,23 @@ func relayFailureTests() {
     check(waitUntil { lock.withLock { sent.first?.type == "client.error" && sent.first?.detail["code"] == .string("handshake_failed") && sent.first?.sessionId == "ses_1" } },
           "audit: client.error {code, message} with the session id")
 
-    // The cap evicting the batch in flight must not make its success remove other events.
+    // The batch in flight is out of the cap's reach: its success removes nothing else.
     var released = false  // the first send may finish (under `lock`)
     var calls = 0
-    var firstBatch = 0
     var got: [String] = []
     let q = AuditReporter(delay: 0.01) { b in
-        let first = lock.withLock { calls += 1; if calls == 1 { firstBatch = b.events.count }; return calls == 1 }
+        let first = lock.withLock { calls += 1; return calls == 1 }
         if first { while !lock.withLock({ released }) { try? await Task.sleep(nanoseconds: 5_000_000) } }
-        lock.withLock { got += b.events.compactMap { if case let .string(m)? = $0.detail["message"] { return m } else { return nil } } }
+        lock.withLock { got += b.events.compactMap { $0.detail["message"]?.stringValue } }
     }
-    for i in 0..<100 { q.error(code: "c", message: "a\(i)") }
+    let a = (0..<100).map { "a\($0)" }, b = (0..<AuditReporter.maxQueued - 100).map { "b\($0)" }
+    for m in a { q.error(code: "c", message: m) }
     _ = waitUntil { lock.withLock { calls == 1 } }
-    for i in 0..<AuditReporter.maxQueued { q.error(code: "c", message: "b\(i)") }
+    for m in b { q.error(code: "c", message: m) }
     _ = waitUntil { q.queuedCount == AuditReporter.maxQueued }
     lock.withLock { released = true }
-    // Everything sent: the in-flight batch, then all of the b events (the cap evicted only what
-    // was in flight or older), and nothing lost to a double removal.
-    check(waitUntil { lock.withLock { got.count == firstBatch + AuditReporter.maxQueued } } && lock.withLock { got.suffix(AuditReporter.maxQueued) == (0..<AuditReporter.maxQueued).map { "b\($0)" } },
-          "audit: a batch evicted by the cap while in flight removes nothing else when it succeeds")
+    check(waitUntil { lock.withLock { got.count >= AuditReporter.maxQueued } } && lock.withLock { got == a + b },
+          "audit: events that arrive during a send are all sent afterwards, in order")
 }
 
 // MARK: 14. Approval prompt text

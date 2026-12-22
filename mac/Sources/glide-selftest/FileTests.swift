@@ -270,6 +270,7 @@ func fileTests(vectorsDir: URL) throws {
     if case .failure(let f) = FileCollector.collect([folder], limits: FileLimits(maxTotalBytes: 2, maxFiles: 10)) { check(f.status == FileStatus.tooLarge, "collect: size limit") } else { check(false, "collect: size limit") }
 
     try engineLoopback()
+    try transferReportTests()
     try fileClipTests()
 }
 
@@ -407,4 +408,81 @@ func engineLoopback() throws {
     check(waitFor("paused send") { h3Events.contains(where: isSent) || h3Events.contains(where: isFailed) } && h3Events.contains(where: isSent),
           "engine: a local backlog pause longer than the stall timeout doesn't fail the send")
     h3.stop(); v3.stop()
+}
+
+/// What went over is reported (for the audit log) however a transfer ends and whatever the viewer
+/// says about it.
+func transferReportTests() throws {
+    typealias Event = FileTransferEngine.Event
+    let base = tempDir("report")
+    defer { try? FileManager.default.removeItem(at: base) }
+    let set = base.appendingPathComponent("Set"), big = base.appendingPathComponent("big.bin")
+    try FileManager.default.createDirectory(at: set, withIntermediateDirectories: true)
+    try pseudoRandom(1000, seed: 1).write(to: set.appendingPathComponent("a.bin"))
+    try pseudoRandom(2000, seed: 2).write(to: set.appendingPathComponent("b.bin"))
+    try pseudoRandom(20 << 20, seed: 3).write(to: big)
+    let reports = { (e: [Event], incoming: Bool) in e.compactMap { x -> FileTransferred? in if case .transferred(incoming, let t) = x { return t }; return nil } }
+    let saved = { (e: [Event]) in e.contains { if case .sent = $0 { return true }; return false } }
+
+    /// Sends `urls` to a viewer that takes what it gets and confirms nothing, then ends it with
+    /// `end`. The events until then, those after, and the bytes sent.
+    func run(_ urls: [URL], stall: Double = 60, _ end: (FileTransferEngine, UInt32) -> Void) -> (before: [Event], after: [Event], bytes: UInt64) {
+        let e = FileTransferEngine(config: .init(downloadDir: base.appendingPathComponent("dl"), hostRole: true))
+        let id = FileMessage.hostIdBit | 1
+        var events: [Event] = [], bytes: UInt64 = 0  // on e.queue
+        e.onEvent = { events.append($0) }
+        e.send = { m, _ in if case let .chunk(_, _, _, d) = m { bytes += UInt64(d.count) } }
+        e.stallTimeout = stall
+        e.peerLimits = FileLimits(maxTotalBytes: .max, maxFiles: .max)
+        e.sendItems(urls)
+        e.handle(.answer(id: id, status: FileStatus.ok, detail: ""))
+        e.queue.sync {}
+        let before = e.queue.sync { events }
+        end(e, id)
+        let done = DispatchSemaphore(value: 0)
+        e.stop { done.signal() }
+        check(done.wait(timeout: .now() + 10) == .success, "report: stop says when it is done")
+        e.stop { done.signal() }
+        check(done.wait(timeout: .now() + 10) == .success, "report: …the second time too")
+        return e.queue.sync { (before, Array(events.dropFirst(before.count)), bytes) }
+    }
+    let whole = FileTransferred(files: 2, bytes: 3000, names: ["Set"])
+    let ends: [(String, (FileTransferEngine, UInt32) -> Void)] = [
+        ("the session ends", { _, _ in }),
+        ("the viewer cancels", { e, id in e.handle(.cancel(id: id, reason: FileStatus.cancelled, detail: "")) }),
+        ("cancelled here", { e, _ in e.cancelAll() }),
+        ("the viewer says it has everything", { e, id in e.handle(.done(id: id, files: 3)) }),
+    ]
+    for (what, end) in ends {
+        let all = run([set], end)
+        check(reports(all.before, false) == [whole] && reports(all.after, false).isEmpty, "report: everything sent, \(what): reported when it was sent, and once")
+        check(saved(all.after) == what.contains("everything"), "report: …saved only if the viewer says so")
+        let part = run([set, big], end)
+        check(reports(part.before, false).isEmpty && part.bytes > 3000 && part.bytes < 20 << 20
+              && reports(part.after, false) == [whole, FileTransferred(files: 1, bytes: part.bytes - 3000, names: ["big.bin"], partial: true)],
+              "report: cut short, \(what): the whole files and the part of the next (\(reports(part.after, false)))")
+        check(!saved(part.after), "report: …never as saved")
+    }
+    let stalled = run([set, big], stall: 0.2) { e, _ in _ = waitUntil { !e.busy } }
+    check(reports(stalled.after, false).map(\.files) == [2, 1], "report: a transfer that times out")
+
+    // Received: files that arrived before the transfer was cut off stay, so they are reported.
+    for (what, end) in ends.dropLast() {
+        let dl = base.appendingPathComponent("in-\(what)")
+        let e = FileTransferEngine(config: .init(downloadDir: dl, hostRole: true))
+        var events: [Event] = []
+        e.onEvent = { events.append($0) }
+        e.handle(.offer(id: 1, totalBytes: 9, files: [FileEntry(path: "one.txt", size: 2, mtimeMs: 0), FileEntry(path: "Dir/two.txt", size: 3, mtimeMs: 0), FileEntry(path: "Dir/three.txt", size: 4, mtimeMs: 0)]))
+        for (i, d) in [Data("ab".utf8), Data("cde".utf8)].enumerated() {
+            e.handle(.chunk(id: 1, index: UInt32(i), offset: 0, data: d))
+            e.handle(.end(id: 1, index: UInt32(i), sha256: Data(SHA256.hash(data: d))))
+        }
+        e.handle(.chunk(id: 1, index: 2, offset: 0, data: Data("fg".utf8)))
+        end(e, 1)
+        let done = DispatchSemaphore(value: 0)
+        e.stop { done.signal() }
+        check(done.wait(timeout: .now() + 10) == .success && reports(events, true) == [FileTransferred(files: 2, bytes: 5, names: ["one.txt", "Dir"])],
+              "report: receiving, \(what): the files that arrived (\(reports(events, true)))")
+        check(FileManager.default.fileExists(atPath: dl.appendingPathComponent("one.txt").path), "report: …are on disk")
+    }
 }

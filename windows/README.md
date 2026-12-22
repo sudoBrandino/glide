@@ -727,7 +727,8 @@ policy wins, nothing is mixed between the two); `DisableLANMode` applies if eith
   (1 s doubling to 60 s, ±20 %); on each connection the program refreshes its name, tags and org name with
   `GET /v1/device`; heartbeat at the first hub connection, then every 6 h; client audit events (files sent and
   received, clipboard transfers without contents, a session ended locally, relay and handshake errors) are
-  batched every 10 s (a batch refused with a 4xx other than 401/429 is dropped).
+  batched every 10 s, or at once when 100 wait (an event refused with a 4xx other than 401/429 is dropped, the
+  rest of its batch isn't; `../docs/ENTERPRISE.md` §9 has the limits).
 - **Display strings.** Names, emails, device, host and org names from the cloud are shown without control,
   format (bidirectional, zero-width…), separator, tag or variation-selector characters; long emails are
   shortened in their local part so the real domain stays visible.

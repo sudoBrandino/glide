@@ -13,7 +13,7 @@
 //! Notices from the service threads are queued and handled on the UI thread (WM_APP_FILES).
 
 use crate::config::Config;
-use crate::files::{self, count_files, human_bytes, Limits, Notice, Service, ServiceConfig};
+use crate::files::{self, count_files, human_bytes, Limits, Notice, Service, ServiceConfig, Transferred};
 use crate::net::Sender;
 use crate::paste::{self, Paste};
 use crate::protocol::{FileMsg, FILE_CAPS_SEND};
@@ -132,15 +132,8 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
     let paste = Paste::new(cfg.limits, cfg.receive, on_paste_event);
     let service = Service::start(cfg, |n| {
         let Some(ctx) = CTX.get() else { return };
-        // Audited now, for the session the transfer belongs to (not whichever runs when the UI
-        // thread gets to the notice).
-        match &n {
-            Notice::Received { files, bytes, items, .. } => {
-                let names: Vec<String> = items.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
-                super::managed::audit(|q, sid| q.files(sid, false, *files, *bytes, &names));
-            }
-            Notice::Sent { files, bytes, names } => super::managed::audit(|q, sid| q.files(sid, true, *files, *bytes, names)),
-            _ => {}
+        if let Notice::Audit { session, sent, what } = n {
+            return audit(session, sent, &what);
         }
         ctx.notify(n);
     });
@@ -186,6 +179,14 @@ impl Ctx {
     }
 }
 
+/// Records what went over, for the session it belongs to: that one may have ended, and the next
+/// one begun.
+fn audit(session: Option<String>, sent: bool, what: &Transferred) {
+    if let (Some(a), Some(sid)) = (super::managed::agent(), session) {
+        a.audit.files(&sid, sent, what.files, what.bytes, &what.names, what.partial);
+    }
+}
+
 /// Any thread: files copied on the Mac, and what became of pasting them.
 fn on_paste_event(e: paste::Event) {
     let Some(ctx) = CTX.get() else { return };
@@ -197,9 +198,9 @@ fn on_paste_event(e: paste::Event) {
         }
         paste::Event::Failed(m) => ctx.notify(Notice::Failed(m)),
         paste::Event::Info(m) => ctx.notify(Notice::Info(m)),
-        paste::Event::Pasted { files, bytes, names } => {
+        paste::Event::Pasted { files, bytes, names, session } => {
             crate::viewer_log!("paste: {} pasted ({})", count_files(files), human_bytes(bytes));
-            super::managed::audit(|q, sid| q.files(sid, false, files, bytes, &names));
+            audit(session, false, &Transferred { files, bytes, names, partial: false });
         }
     }
 }
@@ -229,14 +230,24 @@ pub fn connected(sender: Sender) {
             sender.send_plaintext(&pt)
         }
     });
-    c.paste.connected(send.clone());
-    c.service.connected(send);
+    let session = super::managed::active().map(|a| a.session_id);
+    c.paste.connected(send.clone(), session.clone());
+    c.service.connected(send, session);
 }
 
 pub fn disconnected() {
     if let Some(c) = ctx() {
         c.paste.disconnected();
         c.service.disconnected();
+    }
+}
+
+/// The app is quitting and the connection is closed: waits, at most `wait`, until what it
+/// transferred is in the audit queue.
+pub(super) fn settle(wait: std::time::Duration) {
+    if let Some(c) = ctx() {
+        c.service.disconnected();
+        c.service.settle(wait);
     }
 }
 
@@ -458,10 +469,10 @@ pub fn take_notices() -> Vec<Shown> {
                     balloon: Some((format!("Received {} from the Mac", count_files(files)), format!("Saved to {where_}. Click to show in Explorer."))),
                 })
             }
-            Notice::Sent { files, bytes, .. } => {
+            Notice::Sent { files, bytes } => {
                 Some(Shown { toast: format!("Sent {} ({}) to the Mac", count_files(files), human_bytes(bytes)), balloon: None })
             }
-            Notice::Started { .. } => None, // the progress line takes over
+            Notice::Started { .. } | Notice::Audit { .. } => None, // the progress line takes over
             Notice::Failed(m) => Some(Shown { toast: m.clone(), balloon: Some(("Glide file transfer".into(), m)) }),
             Notice::Info(m) => Some(Shown { toast: m, balloon: None }),
         })

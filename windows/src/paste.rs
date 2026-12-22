@@ -374,8 +374,8 @@ pub enum Event {
     Changed,
     Failed(String),
     Info(String),
-    /// These files were pasted (for the audit log).
-    Pasted { files: u32, bytes: u64, names: Vec<String> },
+    /// These files were pasted (for the audit log), in this managed session.
+    Pasted { files: u32, bytes: u64, names: Vec<String>, session: Option<String> },
 }
 
 enum ListingState {
@@ -416,6 +416,7 @@ struct Fetch {
     used: u32,
     used_bytes: u64,
     names: Vec<String>,
+    session: Option<String>,
 }
 
 impl Fetch {
@@ -429,6 +430,8 @@ struct State {
     /// Bumped on every connect and disconnect.
     gen: u64,
     outbox: Option<mpsc::Sender<FileMsg>>,
+    /// The managed session this connection is.
+    session: Option<String>,
     /// The Mac's FileCaps had bit 2.
     negotiated: bool,
     current: Option<u32>,
@@ -475,7 +478,7 @@ impl State {
             self.send(last(&f));
         }
         if f.used > 0 {
-            self.events.push(Event::Pasted { files: f.used, bytes: f.used_bytes, names: f.names });
+            self.events.push(Event::Pasted { files: f.used, bytes: f.used_bytes, names: f.names, session: f.session });
         }
         self.wake(); // a reader may wait for a free slot
     }
@@ -594,10 +597,14 @@ impl Paste {
         Paste { sh: Arc::new(Shared { st: Mutex::default(), cfg: Mutex::new(Config { limits, receive }), notify: Box::new(notify) }) }
     }
 
-    pub fn connected(&self, send: SendFn) {
+    pub fn connected(&self, send: SendFn, session: Option<String>) {
         self.disconnected();
         let (tx, rx) = mpsc::channel();
-        self.sh.st.lock().unwrap().outbox = Some(tx);
+        {
+            let mut st = self.sh.st.lock().unwrap();
+            st.outbox = Some(tx);
+            st.session = session;
+        }
         let sh = Arc::downgrade(&self.sh);
         if let Err(e) = std::thread::Builder::new().name("glide-paste-tx".into()).spawn(move || outbox(rx, send, sh)) {
             crate::viewer_log!("paste: no sender thread: {e}");
@@ -1056,6 +1063,7 @@ impl Reader {
                     used: 0,
                     used_bytes: 0,
                     names: Vec::new(),
+                    session: st.session.clone(),
                 });
                 st.fetches.len() - 1
             }
@@ -1193,7 +1201,7 @@ pub(crate) mod tests {
         paste.connected(Arc::new(move |m: &FileMsg, bulk| {
             assert!(!bulk);
             tx.send(m.clone()).map_err(std::io::Error::other)
-        }));
+        }), Some("ses_1".into()));
         paste.set_caps(FILE_CAPS_SEND | FILE_CAPS_CLIP);
         let (log, max_unacked): (Arc<Mutex<Vec<FileMsg>>>, Arc<Mutex<u64>>) = Default::default();
         let mac = Mac {
@@ -1326,7 +1334,12 @@ pub(crate) mod tests {
         }
         fn pasted(&self) -> Vec<(u32, u64, Vec<String>)> {
             let ev = self.events.lock().unwrap();
-            ev.iter().filter_map(|e| if let Event::Pasted { files, bytes, names } = e { Some((*files, *bytes, names.clone())) } else { None }).collect()
+            let of = |e: &Event| {
+                let Event::Pasted { files, bytes, names, session } = e else { return None };
+                assert_eq!(session.as_deref(), Some("ses_1"), "the session it was fetched in");
+                Some((*files, *bytes, names.clone()))
+            };
+            ev.iter().filter_map(of).collect()
         }
     }
 
@@ -1540,6 +1553,19 @@ pub(crate) mod tests {
         assert!(got.len() as u64 <= RECEIVE_QUEUE_MAX + FILE_CHUNK_MAX as u64);
     }
 
+    /// A paste that outlives its connection is recorded for the session it belongs to.
+    #[test]
+    fn a_cut_paste_is_recorded_for_its_session() {
+        let r = rig(&[("a", 10), ("b", 1_000_000)], Fault::None);
+        let l = r.list().unwrap();
+        assert_eq!(read_all(&mut r.reader(&l, "a"), 100).1, Ok(()));
+        let mut rd = r.reader(&l, "b");
+        rd.read(&mut [0; 100], &ThreadWaiter::new()).unwrap();
+        r.paste.connected(Arc::new(|_, _| Ok(())), Some("ses_2".into()));
+        drop(rd);
+        assert_eq!(r.pasted(), [(1, 10, vec!["a".to_string()])]);
+    }
+
     #[test]
     fn a_lost_connection_ends_the_paste() {
         let r = rig(&[("a", 1_000_000), ("b", 10)], Fault::Stall(0));
@@ -1560,7 +1586,7 @@ pub(crate) mod tests {
         assert_eq!(r.paste.current(), None);
         assert!(!r.paste.busy());
         // A clip of the old connection stays dead on the next one.
-        r.paste.connected(Arc::new(|_, _| Ok(())));
+        r.paste.connected(Arc::new(|_, _| Ok(())), None);
         r.paste.set_caps(FILE_CAPS_CLIP);
         assert_eq!(read_all(&mut r.reader(&l, "b"), 10).1, Err(PasteError::Lost));
         assert_eq!(r.paste.listing(l.gen, 1, &ThreadWaiter::new()), Err(PasteError::Lost));
@@ -1655,7 +1681,7 @@ pub(crate) mod tests {
         let p = Paste::new(Limits::default(), true, move |e| ev.lock().unwrap().push(e));
         let changes = || events.lock().unwrap().drain(..).filter(|e| *e == Event::Changed).count();
         let clip = |clip, items| p.on_message(FileMsg::Clip { clip, items });
-        p.connected(Arc::new(|_, _| Ok(())));
+        p.connected(Arc::new(|_, _| Ok(())), None);
         clip(1, 2);
         assert_eq!((p.current(), changes()), (None, 0), "not negotiated");
         p.set_caps(FILE_CAPS_CLIP);
@@ -1676,7 +1702,7 @@ pub(crate) mod tests {
         assert_eq!((p.current(), changes()), (None, 2));
         // Receiving switched off.
         let p = Paste::new(Limits::default(), false, |_| {});
-        p.connected(Arc::new(|_, _| Ok(())));
+        p.connected(Arc::new(|_, _| Ok(())), None);
         p.set_caps(FILE_CAPS_CLIP);
         p.on_message(FileMsg::Clip { clip: 1, items: 1 });
         assert_eq!(p.current(), None);
@@ -1696,7 +1722,7 @@ pub(crate) mod tests {
             let reply = FileMsg::ClipListing { clip: *clip, status: status::NOTHING, detail: "The copied files\nare gone".into(), total_bytes: 0, files: vec![] };
             s2.lock().unwrap().as_ref().unwrap().on_message(reply);
             Ok(())
-        }));
+        }), None);
         p.set_caps(FILE_CAPS_CLIP);
         p.on_message(FileMsg::Clip { clip: 9, items: 1 });
         let (gen, clip) = p.current().unwrap();

@@ -30,7 +30,6 @@ pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(50);
 const CANCELLED_KEPT: usize = 64;
 /// Heartbeat once on the first hub connect, then this often (the hub itself shows presence).
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(6 * 3600);
-pub const AUDIT_FLUSH_EVERY: Duration = Duration::from_secs(10);
 
 /// When to send `POST /v1/device/heartbeat`.
 #[derive(Default)]
@@ -449,9 +448,7 @@ impl HostAgent {
     fn spawn_background(self: &Arc<Self>) {
         let me = self.clone();
         thread::spawn(move || {
-            let sleep = hub::sleeper(me.stop.clone());
-            while sleep(AUDIT_FLUSH_EVERY) {
-                let _ = me.audit.flush(&me.client);
+            me.audit.run(&me.client, &me.stop, || {
                 if me.beat.due() {
                     if let Err(e) = me.heartbeat() {
                         if e.is_revocation() {
@@ -460,7 +457,7 @@ impl HostAgent {
                         }
                     }
                 }
-            }
+            });
         });
     }
 

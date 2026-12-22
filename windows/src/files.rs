@@ -15,7 +15,7 @@
 use crate::protocol::{FileEntry, FileMsg, FILE_CAPS_RECEIVE, FILE_CAPS_SEND, FILE_CHUNK_MAX, FILE_HOST_ID_BIT, FILE_SEND_WINDOW, FILE_WINDOW};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -945,6 +945,17 @@ impl Incoming {
         self.next as usize == self.entries.len()
     }
 
+    /// What has arrived so far and stays on disk: the completed files.
+    fn transferred(&self) -> Option<Transferred> {
+        let n = self.next as usize;
+        let names = if self.all_done() {
+            self.saved.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect()
+        } else {
+            top_names(self.rel[..n].iter().map(|r| r[0].as_str()))
+        };
+        (n > 0).then(|| Transferred { files: self.next, bytes: self.entries[..n].iter().map(|e| e.size).sum(), names, partial: false })
+    }
+
     /// Stop: delete the partial file (completed files stay, flushed to disk). Folders whose
     /// files didn't all arrive keep their "(incomplete)" name, so a cut-off folder never passes
     /// for a complete one; finished folders already have their real names.
@@ -964,6 +975,23 @@ impl Drop for Incoming {
     fn drop(&mut self) {
         self.abort();
     }
+}
+
+/// What went over in one transfer, however it ended (for the audit log).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transferred {
+    pub files: u32,
+    pub bytes: u64,
+    /// The top-level files and folders these belong to.
+    pub names: Vec<String>,
+    /// One file that was cut short; `bytes` is the part that was sent.
+    pub partial: bool,
+}
+
+/// `tops` without repeats, in order.
+fn top_names<'a>(tops: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tops.filter(|t| seen.insert(*t)).map(str::to_string).collect()
 }
 
 // ------------------------------------------------------------------ sending
@@ -1102,11 +1130,13 @@ pub struct Outgoing {
     pub sent: u64,
     pub total: u64,
     buf: Vec<u8>,
+    /// `Notice::Audit` was given.
+    reported: bool,
 }
 
 impl Outgoing {
     pub fn new(id: u32, c: Collected) -> Outgoing {
-        Outgoing { id, total: c.total, files: c.files, idx: 0, cur: None, sent: 0, buf: Vec::new() }
+        Outgoing { id, total: c.total, files: c.files, idx: 0, cur: None, sent: 0, buf: Vec::new(), reported: false }
     }
 
     pub fn file_count(&self) -> u32 {
@@ -1115,6 +1145,29 @@ impl Outgoing {
 
     pub fn offer(&self) -> FileMsg {
         FileMsg::Offer { id: self.id, total_bytes: self.total, files: self.files.iter().map(|f| f.entry.clone()).collect() }
+    }
+
+    /// What has been sent so far, whether or not the peer confirmed it: the files whose contents
+    /// are out completely, and the one that was cut short.
+    fn transferred(&self) -> Vec<Transferred> {
+        let at = self.cur.as_ref().map_or(0, |c| c.2);
+        // All of its bytes are out; only its `End` is missing.
+        let whole = self.idx + self.files.get(self.idx).is_some_and(|f| at > 0 && at == f.entry.size) as usize;
+        let of = |files: &[SourceFile], bytes, partial| Transferred {
+            files: files.len() as u32,
+            bytes,
+            names: top_names(files.iter().map(|f| f.entry.path.split('/').next().unwrap_or_default())),
+            partial,
+        };
+        let mut out = Vec::new();
+        if whole > 0 {
+            let done = &self.files[..whole];
+            out.push(of(done, done.iter().map(|f| f.entry.size).sum(), false));
+        }
+        if whole == self.idx && at > 0 {
+            out.push(of(&self.files[whole..=whole], at, true));
+        }
+        out
     }
 
     /// Return a `FileMsg::Chunk`'s data buffer so the next `next_msg()` reuses its allocation.
@@ -1196,8 +1249,11 @@ pub struct ServiceConfig {
 pub enum Notice {
     /// A transfer from the peer completed: `items` = top-level files/folders created in `dir`.
     Received { files: u32, bytes: u64, dir: PathBuf, items: Vec<PathBuf> },
-    /// Our transfer was verified and saved by the peer. `names`: its top-level files/folders.
-    Sent { files: u32, bytes: u64, names: Vec<String> },
+    /// Our transfer was verified and saved by the peer.
+    Sent { files: u32, bytes: u64 },
+    /// For the audit log, not the user: what was sent or received in `session`, however the
+    /// transfer ended and whatever the peer said about it.
+    Audit { session: Option<String>, sent: bool, what: Transferred },
     /// A transfer started (incoming = from the peer).
     Started { incoming: bool, files: u32, bytes: u64 },
     Failed(String),
@@ -1234,6 +1290,8 @@ struct Out {
 
 struct Peer {
     send: SendFn,
+    /// The managed session this connection is (`Notice::Audit`).
+    session: Option<String>,
     caps: Option<(u32, Limits)>,
 }
 
@@ -1247,6 +1305,8 @@ struct State {
     out_cancel: bool,
     inc: Option<Progress>,
     inc_id: u32,
+    /// The writer thread has a transfer that isn't recorded yet (`settle`).
+    inc_open: bool,
     next_id: u32,
 }
 
@@ -1303,6 +1363,7 @@ impl Service {
                 out_cancel: false,
                 inc: None,
                 inc_id: 0,
+                inc_open: false,
                 next_id,
             }),
             cv: Condvar::new(),
@@ -1333,10 +1394,11 @@ impl Service {
     }
 
     /// A new authenticated connection; file messages may flow once the peer's caps are known.
-    pub fn connected(&self, send: SendFn) {
+    /// `session`: the managed session it is, if any.
+    pub fn connected(&self, send: SendFn, session: Option<String>) {
         let mut st = self.sh.st.lock().unwrap();
         st.gen += 1;
-        st.peer = Some(Peer { send, caps: None });
+        st.peer = Some(Peer { send, session, caps: None });
         self.sh.cv.notify_all();
     }
 
@@ -1355,6 +1417,13 @@ impl Service {
         if had_out || had_inc {
             (self.sh.notify)(Notice::Failed("File transfer interrupted: connection lost".into()));
         }
+    }
+
+    /// After `disconnected`: waits, at most `wait`, until what the transfers sent and received was
+    /// reported (`Notice::Audit`).
+    pub fn settle(&self, wait: Duration) {
+        let st = self.sh.st.lock().unwrap();
+        let _ = self.sh.cv.wait_timeout_while(st, wait, |st| st.out.is_some() || st.inc_open);
     }
 
     /// The host's FileCaps (viewer) — or, for a host-role service, the caps we advertise.
@@ -1532,14 +1601,14 @@ impl Service {
 fn out_worker(sh: &Shared) {
     loop {
         // Wait for work: connected, caps known, queue non-empty.
-        let (paths, send, gen, peer_limits) = {
+        let (paths, send, session, gen, peer_limits) = {
             let mut st = sh.st.lock().unwrap();
             loop {
-                if let (Some(Peer { send, caps: Some((_, l)) }), false) = (st.peer.as_ref(), st.queue.is_empty()) {
-                    let (send, l) = (send.clone(), *l);
+                if let (Some(Peer { send, session, caps: Some((_, l)) }), false) = (st.peer.as_ref(), st.queue.is_empty()) {
+                    let (send, session, l) = (send.clone(), session.clone(), *l);
                     let paths = st.queue.pop_front().unwrap();
                     st.out_cancel = false;
-                    break (paths, send, st.gen, l);
+                    break (paths, send, session, st.gen, l);
                 }
                 if !st.queue.is_empty() && st.peer.is_none() {
                     st.queue.clear();
@@ -1548,7 +1617,6 @@ fn out_worker(sh: &Shared) {
             }
         };
         let limits = sh.cfg.lock().unwrap().limits.min(peer_limits);
-        let names: Vec<String> = paths.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
         let c = match collect(&paths, &limits) {
             Ok(c) => c,
             Err((_, why)) => {
@@ -1581,21 +1649,32 @@ fn out_worker(sh: &Shared) {
         let mut og = Outgoing::new(id, c);
         let (files, total) = (og.file_count(), og.total);
         eprintln!("files: offering {} ({}) as transfer {id:#x}", count_files(files), human_bytes(total));
-        let result = run_outgoing(sh, &send, gen, &mut og);
+        let result = run_outgoing(sh, &send, gen, &session, &mut og);
+        report_sent(sh, &session, &mut og); // if it ended before everything was sent
         let mut st = sh.st.lock().unwrap();
         st.out = None;
+        sh.cv.notify_all();
         drop(st);
         match result {
-            Ok(()) => (sh.notify)(Notice::Sent { files, bytes: total, names }),
+            Ok(()) => (sh.notify)(Notice::Sent { files, bytes: total }),
             Err(Some(why)) => (sh.notify)(Notice::Failed(why)),
             Err(None) => {} // connection gone: disconnected() already told the user
         }
     }
 }
 
+/// Reports what `og` has sent, once.
+fn report_sent(sh: &Shared, session: &Option<String>, og: &mut Outgoing) {
+    if !std::mem::replace(&mut og.reported, true) {
+        for what in og.transferred() {
+            (sh.notify)(Notice::Audit { session: session.clone(), sent: true, what });
+        }
+    }
+}
+
 /// Offer → wait for the answer → stream chunks within the ack window → wait for Done.
 /// Err(None) = the connection went away.
-fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, og: &mut Outgoing) -> Result<(), Option<String>> {
+fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, session: &Option<String>, og: &mut Outgoing) -> Result<(), Option<String>> {
     let id = og.id;
     let lost = |e: io::Error| {
         eprintln!("files: send failed: {e}");
@@ -1659,6 +1738,8 @@ fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, og: &mut Outgoing) -> Resu
             }
         }
     }
+    // Everything is out: that counts whether or not the peer ever says it is done.
+    report_sent(sh, session, og);
     {
         let mut st = sh.st.lock().unwrap();
         if let Some(o) = st.out.as_mut() {
@@ -1681,6 +1762,8 @@ impl Drop for PendingOffer<'_> {
 
 fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
     let mut cur: Option<(u64, Incoming)> = None;
+    // The managed session `cur` belongs to.
+    let mut session = None;
     let peer_send = |gen: u64| -> Option<SendFn> {
         let st = sh.st.lock().unwrap();
         (st.gen == gen).then(|| st.peer.as_ref().map(|p| p.send.clone())).flatten()
@@ -1689,6 +1772,8 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
         let mut st = sh.st.lock().unwrap();
         st.inc = p;
         st.inc_id = id;
+        st.inc_open = p.is_some();
+        sh.cv.notify_all();
     };
     for job in rx {
         match job {
@@ -1714,7 +1799,8 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                         answer(status::BUSY, "another transfer is in progress".into());
                         continue;
                     }
-                    cur = None; // stale (previous connection)
+                    end_incoming(sh, &mut cur, &session); // stale (previous connection)
+                    set_progress(None, 0);
                 }
                 let rel = match validate_offer(id, total, &files, &cfg.limits, !cfg.host_role) {
                     Ok(r) => r,
@@ -1732,6 +1818,7 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                 match Incoming::new(id, &cfg.download_dir, files, rel, cfg.mark) {
                     Ok(inc) => {
                         answer(status::OK, String::new());
+                        session = sh.st.lock().unwrap().peer.as_ref().and_then(|p| p.session.clone());
                         set_progress(Some(Progress { incoming: true, files: n, done: 0, total }), id);
                         (sh.notify)(Notice::Started { incoming: true, files: n, bytes: total });
                         cur = Some((gen, inc));
@@ -1747,16 +1834,16 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                 sh.queued.fetch_sub(data.len() as u64, Ordering::Relaxed);
                 let Some((_, inc)) = cur.as_mut().filter(|(g, i)| *g == gen && i.id == id) else { continue };
                 let r = inc.chunk(index, offset, &data);
-                after_step(sh, &mut cur, gen, id, r.map(|_| None), &peer_send, &set_progress);
+                after_step(sh, &mut cur, &session, gen, id, r.map(|_| None), &peer_send, &set_progress);
             }
             IncJob::End { gen, id, index, sha256 } => {
                 let Some((_, inc)) = cur.as_mut().filter(|(g, i)| *g == gen && i.id == id) else { continue };
                 let r = inc.end(index, &sha256);
-                after_step(sh, &mut cur, gen, id, r.map(Some), &peer_send, &set_progress);
+                after_step(sh, &mut cur, &session, gen, id, r.map(Some), &peer_send, &set_progress);
             }
             IncJob::PeerCancel { id, reason, detail } => {
                 if cur.as_ref().is_some_and(|(_, i)| i.id == id) {
-                    cur = None;
+                    end_incoming(sh, &mut cur, &session);
                     set_progress(None, 0);
                     let d = if detail.is_empty() { status::text(reason).to_string() } else { detail };
                     (sh.notify)(Notice::Failed(format!("The host stopped sending files ({d})")));
@@ -1765,17 +1852,17 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
             IncJob::Overflow { id } => {
                 if let Some((gen, _)) = cur.as_ref().filter(|(_, i)| i.id == id) {
                     let gen = *gen;
-                    after_step(sh, &mut cur, gen, id, Err((status::PROTOCOL, "the sender ignored flow control".into())), &peer_send, &set_progress);
+                    after_step(sh, &mut cur, &session, gen, id, Err((status::PROTOCOL, "the sender ignored flow control".into())), &peer_send, &set_progress);
                 }
             }
             IncJob::Abort { notify } => {
-                if let Some((gen, inc)) = cur.take() {
+                if let Some((gen, inc)) = &cur {
                     if notify {
-                        if let Some(send) = peer_send(gen) {
+                        if let Some(send) = peer_send(*gen) {
                             let _ = send(&FileMsg::Cancel { id: inc.id, reason: status::CANCELLED, detail: "cancelled by the user".into() }, false);
                         }
                     }
-                    drop(inc); // deletes the partial file
+                    end_incoming(sh, &mut cur, &session); // deletes the partial file
                     set_progress(None, 0);
                 }
             }
@@ -1783,10 +1870,20 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
     }
 }
 
+/// The incoming transfer is over: reports the files that arrived, all of them or not.
+fn end_incoming(sh: &Shared, cur: &mut Option<(u64, Incoming)>, session: &Option<String>) -> Option<Incoming> {
+    let (_, inc) = cur.take()?;
+    if let Some(what) = inc.transferred() {
+        (sh.notify)(Notice::Audit { session: session.clone(), sent: false, what });
+    }
+    Some(inc)
+}
+
 /// After a chunk/end: ack, finish, or cancel with an error.
 fn after_step(
     sh: &Shared,
     cur: &mut Option<(u64, Incoming)>,
+    session: &Option<String>,
     gen: u64,
     id: u32,
     r: Result<Option<PathBuf>, Fail>,
@@ -1794,7 +1891,8 @@ fn after_step(
     set_progress: &dyn Fn(Option<Progress>, u32),
 ) {
     let Some(send) = peer_send(gen) else {
-        *cur = None;
+        end_incoming(sh, cur, session);
+        set_progress(None, 0);
         return;
     };
     let inc = &cur.as_ref().unwrap().1;
@@ -1806,7 +1904,7 @@ fn after_step(
             }
             if inc.all_done() {
                 let _ = send(&FileMsg::Done { id, files: inc.file_count() }, false);
-                let (_, inc) = cur.take().unwrap();
+                let inc = end_incoming(sh, cur, session).unwrap();
                 set_progress(None, 0);
                 (sh.notify)(Notice::Received { files: inc.file_count(), bytes: inc.total(), dir: inc.root().to_path_buf(), items: inc.saved.clone() });
             } else {
@@ -1816,7 +1914,7 @@ fn after_step(
         Err((s, why)) => {
             eprintln!("files: incoming {id:#x} failed: {why}");
             let _ = send(&FileMsg::Cancel { id, reason: s, detail: why.clone() }, false);
-            *cur = None;
+            end_incoming(sh, cur, session);
             set_progress(None, 0);
             (sh.notify)(Notice::Failed(format!("File transfer failed: {why}")));
         }
@@ -2446,8 +2544,8 @@ mod tests {
                 tx.lock().unwrap().send(m.encode()).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
             })
         };
-        a.connected(wire(b.clone(), false));
-        b.connected(wire(a.clone(), true));
+        a.connected(wire(b.clone(), false), Some("ses_a".into()));
+        b.connected(wire(a.clone(), true), None);
         let caps = FILE_CAPS_RECEIVE | FILE_CAPS_SEND;
         a.on_message(FileMsg::Caps { flags: caps, max_total_bytes: 8 << 30, max_files: 10_000 });
         b.set_peer_caps(caps, Limits::default());
@@ -2507,9 +2605,12 @@ mod tests {
         assert_eq!(fs::read(b_dir.join("Album/big.bin")).unwrap(), big);
         assert_eq!(fs::read(b_dir.join("Album/nested/small.txt")).unwrap(), b"small");
         assert_eq!(fs::read(b_dir.join("Album/empty.dat")).unwrap(), b"");
-        let Notice::Sent { files, names, .. } = wait_for(&arx, |n| matches!(n, Notice::Sent { .. })) else { unreachable!() };
-        assert_eq!(files, 4);
-        assert_eq!(names, vec!["Album".to_string(), "single.txt".to_string()], "the transfer's own top-level names");
+        let Notice::Audit { session, sent, what } = wait_for(&arx, |n| matches!(n, Notice::Audit { .. })) else { unreachable!() };
+        assert_eq!((session.as_deref(), sent), (Some("ses_a"), true));
+        let names = vec!["Album".to_string(), "single.txt".to_string()];
+        assert_eq!(what, Transferred { files: 4, bytes: big.len() as u64 + 5 + 3, names, partial: false }, "the transfer's own top-level names");
+        let n = wait_for(&arx, |n| matches!(n, Notice::Sent { .. }));
+        assert_eq!(n, Notice::Sent { files: 4, bytes: big.len() as u64 + 5 + 3 });
         // mtime preserved
         let src_m = fs::metadata(src.join("Album/big.bin")).unwrap().modified().unwrap();
         let dst_m = fs::metadata(b_dir.join("Album/big.bin")).unwrap().modified().unwrap();
@@ -2585,4 +2686,112 @@ mod tests {
         assert_eq!(human_bytes(27_100_000), "27 MB");
         assert_eq!(count_files(1), "1 file");
     }
+
+    /// A peer that takes files and never says it is done, stops, or drops the connection: what it
+    /// was sent is reported all the same, once, for the session it was sent in.
+    #[test]
+    fn what_was_sent_is_reported_however_it_ends() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Disconnect,
+            PeerCancels,
+            UserCancels,
+            EarlyDone,
+        }
+        let base = tmpdir("sent-audit");
+        fs::create_dir_all(base.join("Set")).unwrap();
+        fs::write(base.join("Set/a.bin"), pseudo_random(1000, 1)).unwrap();
+        fs::write(base.join("Set/b.bin"), pseudo_random(2000, 2)).unwrap();
+        fs::write(base.join("big.bin"), pseudo_random(20 << 20, 3)).unwrap();
+        for (end, all) in [(End::Disconnect, true), (End::PeerCancels, true), (End::Disconnect, false), (End::PeerCancels, false), (End::UserCancels, false), (End::EarlyDone, false)] {
+            let (tx, rx) = mpsc::channel();
+            let (tx, sent) = (Mutex::new(tx), Arc::new(AtomicU64::new(0)));
+            let cfg = ServiceConfig { download_dir: base.join("dl"), limits: Limits::default(), receive: true, mark: no_mark, host_role: false };
+            let a = Service::start(cfg, move |n| {
+                let _ = tx.lock().unwrap().send(n);
+            });
+            let (peer, count) = (a.clone(), sent.clone());
+            // Acknowledges nothing: `big.bin` stops after one window.
+            let send: SendFn = Arc::new(move |m: &FileMsg, _| {
+                match m {
+                    FileMsg::Offer { id, .. } => peer.on_message(FileMsg::Answer { id: *id, status: status::OK, detail: String::new() }),
+                    FileMsg::Chunk { data, .. } => _ = count.fetch_add(data.len() as u64, Ordering::SeqCst),
+                    _ => {}
+                }
+                Ok(())
+            });
+            a.connected(send, Some("ses_1".into()));
+            a.on_message(FileMsg::Caps { flags: FILE_CAPS_RECEIVE, max_total_bytes: 8 << 30, max_files: 100 });
+            let mut paths = vec![base.join("Set")];
+            if !all {
+                paths.push(base.join("big.bin"));
+            }
+            a.send_paths(paths);
+            let full = 3000 + if all { 0 } else { FILE_SEND_WINDOW - FILE_CHUNK_MAX as u64 };
+            eventually("what the window allows is sent", || sent.load(Ordering::SeqCst) >= full);
+            let whole = Transferred { files: 2, bytes: 3000, names: vec!["Set".into()], partial: false };
+            let audit = |what| Notice::Audit { session: Some("ses_1".into()), sent: true, what };
+            if all {
+                // Reported as soon as it is out, not when the peer gets round to confirming it.
+                assert_eq!(wait_for(&rx, |n| matches!(n, Notice::Audit { .. })), audit(whole.clone()));
+            }
+            match end {
+                End::Disconnect => {
+                    a.disconnected();
+                    // The next connection is another session.
+                    a.connected(Arc::new(|_: &FileMsg, _| Ok(())), Some("ses_2".into()));
+                }
+                End::PeerCancels => a.on_message(FileMsg::Cancel { id: 1, reason: status::CANCELLED, detail: String::new() }),
+                End::UserCancels => assert!(a.cancel_all()),
+                End::EarlyDone => {
+                    a.on_message(FileMsg::Done { id: 1, files: 3 });
+                    a.disconnected();
+                }
+            }
+            a.settle(Duration::from_secs(20));
+            let left: Vec<Notice> = rx.try_iter().filter(|n| matches!(n, Notice::Audit { .. } | Notice::Sent { .. })).collect();
+            if all {
+                assert_eq!(left, [], "{end:?}: once");
+            } else {
+                let cut = Transferred { files: 1, bytes: sent.load(Ordering::SeqCst) - 3000, names: vec!["big.bin".into()], partial: true };
+                assert!(cut.bytes > 0 && cut.bytes < 20 << 20);
+                assert_eq!(left, [audit(whole), audit(cut)], "{end:?}");
+            }
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Files that arrived before a transfer was cut off stay on disk, so they are reported.
+    #[test]
+    fn what_arrived_is_reported_however_it_ends() {
+        for by_peer in [true, false] {
+            let base = tmpdir("recv-audit");
+            let (tx, rx) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            let cfg = ServiceConfig { download_dir: base.clone(), limits: Limits::default(), receive: true, mark: no_mark, host_role: false };
+            let a = Service::start(cfg, move |n| {
+                let _ = tx.lock().unwrap().send(n);
+            });
+            a.connected(Arc::new(|_: &FileMsg, _| Ok(())), Some("ses_1".into()));
+            let id = 0x8000_0001;
+            a.on_message(FileMsg::Offer { id, total_bytes: 9, files: vec![entry("one.txt", 2), entry("Dir/two.txt", 3), entry("Dir/three.txt", 4)] });
+            for (index, data) in [(0u32, &b"ab"[..]), (1, b"cde")] {
+                a.on_message(FileMsg::Chunk { id, index, offset: 0, data: data.to_vec() });
+                a.on_message(FileMsg::End { id, index, sha256: sha(data) });
+            }
+            a.on_message(FileMsg::Chunk { id, index: 2, offset: 0, data: b"fg".to_vec() });
+            if by_peer {
+                a.on_message(FileMsg::Cancel { id, reason: status::CANCELLED, detail: String::new() });
+            } else {
+                eventually("the chunks are written", || a.progress().first().is_some_and(|p| p.done == 7));
+                a.disconnected();
+            }
+            let what = Transferred { files: 2, bytes: 5, names: vec!["one.txt".into(), "Dir".into()], partial: false };
+            assert_eq!(wait_for(&rx, |n| matches!(n, Notice::Audit { .. })), Notice::Audit { session: Some("ses_1".into()), sent: false, what });
+            a.settle(Duration::from_secs(20));
+            assert!(!a.busy() && !rx.try_iter().any(|n| matches!(n, Notice::Audit { .. } | Notice::Received { .. })));
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
+
 }

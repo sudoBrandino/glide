@@ -160,6 +160,7 @@ pub fn keyboard_control() -> bool {
 pub fn shutdown(wait: Duration) {
     let Some(a) = AGENT.get() else { return };
     let deadline = Instant::now() + wait;
+    super::files::settle(wait / 2);
     let sid = {
         let mut st = STATE.lock().unwrap();
         let sid = st.active.take().map(|s| s.session_id);

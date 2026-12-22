@@ -50,6 +50,14 @@ this version on both computers; with an older one on either side, Ctrl+Alt+Shift
   `Glide.exe` itself, or plant one of the few libraries that Windows' own libraries load while
   Glide starts. Signed releases would let you spot the first, but wouldn't close the second. The
   MSI, which installs to Program Files, isn't affected.
+- Glide Cloud: the audit log is now complete for file transfers. A transfer that is cancelled, times
+  out or loses its connection is recorded with the files that went over until then, on the Mac and
+  on Windows, and each record has its own file names. What a computer sent is recorded whether or
+  not the other side confirmed it.
+- Glide Cloud: very long file names or a lot of activity in a short time no longer cost an
+  organization audit events. Long names are shortened, repeated events are combined with their
+  totals, and if Glide ever has to leave events out, the audit log says how many. Update both
+  computers to get this for both.
 
 ## [0.9.3] - 2026-12-22
 

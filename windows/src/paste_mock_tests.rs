@@ -112,7 +112,7 @@ fn mock(name: &str, files: &[(&str, usize)], args: &[&str], caps: u32) -> Mock {
     let paste = Paste::new(Limits::default(), true, |_| {});
     let sender = conn.sender.clone();
     let send: SendFn = Arc::new(move |m: &FileMsg, _| sender.send_plaintext(&m.encode()));
-    paste.connected(send);
+    paste.connected(send, None);
     let log: Arc<Mutex<Vec<&'static str>>> = Arc::default();
     let (p, l) = (paste.clone(), log.clone());
     // As `win::files::incoming` and the end of a session.

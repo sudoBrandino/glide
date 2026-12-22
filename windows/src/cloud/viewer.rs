@@ -178,8 +178,7 @@ impl ViewerAgent {
                     let c = device_client.clone();
                     let os = facts.os_version.clone();
                     thread::spawn(move || {
-                        let sleep = hub::sleeper(me.stop.clone());
-                        loop {
+                        me.audit.run(&c, &me.stop, || {
                             if me.heartbeat.due() {
                                 if let Err(e) = c.heartbeat(&HeartbeatRequest { app_version: app_version().into(), os_version: os.clone(), name: None }) {
                                     if e.is_revocation() {
@@ -187,11 +186,7 @@ impl ViewerAgent {
                                     }
                                 }
                             }
-                            let _ = me.audit.flush(&c);
-                            if !sleep(super::host::AUDIT_FLUSH_EVERY) {
-                                return;
-                            }
-                        }
+                        });
                     });
                 }
                 if me.signed_in().is_some() {
