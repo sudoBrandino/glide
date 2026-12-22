@@ -1,0 +1,20 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "getglide",
+  "account_id": "7c9e554f98520a857a34dd4b4a7fcd55",
+  "compatibility_date": "2026-12-01",
+  "main": "src/worker.js",
+  "build": { "command": "node build.mjs" },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    // Everything else is a static file, which Cloudflare serves for free without running the Worker.
+    "run_worker_first": ["/download/*", "/release.json"],
+    "not_found_handling": "404-page"
+  },
+  "routes": [
+    { "pattern": "getglide.dev", "custom_domain": true },
+    { "pattern": "www.getglide.dev", "custom_domain": true }
+  ],
+  "workers_dev": false
+}

@@ -35,3 +35,7 @@ Thumbs.db
 .remember/
 .claude/
 *.log
+
+# Cloudflare local development
+.wrangler/
+.dev.vars*
