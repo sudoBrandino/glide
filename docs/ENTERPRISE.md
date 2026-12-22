@@ -443,8 +443,9 @@ So that the Mac and Windows apps behave the same and fail safe:
   with a fresh challenge. Other failures, including a second `invalid_proof` and a challenge
   the app can't answer, retry with backoff from 5 s doubling to 10 min (±20 % jitter). Device-code polling
   retries network errors, `429` and `5xx` (at least `interval` apart, backing off) until
-  `expires_in`, and stops on any other error. Audit batches rejected with a `4xx` other than `401`
-  or `429` are dropped (logged locally), not retried.
+  `expires_in`, and stops on any other error. An audit batch rejected with a `4xx` other than `401`
+  or `429` is sent again in halves until the event at fault is alone; that one is dropped (logged
+  locally and reported, §9) and the others go through.
 - **Ending.** The viewer calls `POST /v1/sessions/{id}/end` whenever its side closes a session,
   including when it rejects the cloud's answer (the call is idempotent). Both apps report relay
   and handshake failures as `client.error`; a host whose relay fails after accepting also sends
@@ -531,14 +532,27 @@ admin).
 
 Reported by clients through `POST /v1/audit`, attributed to the reporting device, accepted only
 for a session that device is part of (or none): `session.file_sent`, `session.file_received`
-(`count`, `bytes`, `names?`, `partial?`), `session.clipboard` (`direction`, `kind`:
-`text`|`image`, `bytes`; never contents), `session.local_end` (`by`: `host_user`|`viewer_user`),
-`client.error` (`code`, `message`).
+(`count`, `bytes`, `names?`, `names_omitted?`, `partial?`), `session.clipboard` (`direction`,
+`kind`: `text`|`image`, `bytes`; never contents), `session.local_end` (`by`:
+`host_user`|`viewer_user`), `client.error` (`code`, `message`).
 
-When a viewer pastes files copied on a Mac host ([PROTOCOL.md §6.7](PROTOCOL.md)), the host reports
-what it sent, whether or not the viewer confirmed it: one event for the files whose contents were
-sent completely, and one with `partial: true` for a file that was cut short, where `bytes` is the
-part that was sent.
+**Files.** A sender reports what it sent, however the transfer ended and whether or not the other
+side confirmed it; that includes files a viewer pastes from a Mac host
+([PROTOCOL.md §6.7](PROTOCOL.md)). One event covers the files whose contents were sent completely,
+and one with `partial: true` a file that was cut short, where `bytes` is the part that was sent. A
+receiver reports the files that arrived completely, also when the rest of the transfer didn't.
+
+**Limits.** An event names at most 50 files or folders; `names_omitted` counts the others. Names
+that would take the event over the service's 4096 bytes of `detail` are shortened in the middle
+(`…`). Clients send every few seconds, and at once when 100 events wait. While that many wait,
+repeats become one event: `count` and `bytes` are totals, `events` says how many it stands for, `ts`
+is the first and `last_ts` the last. At most 1000 wait. Beyond that, the oldest `client.error` are
+dropped first; then file events of the same session and direction become one event in the same way;
+then the oldest `session.clipboard` and `session.local_end` are dropped, and a file event only if
+nothing else is left. Dropped events are reported once the service can be reached, as a
+`client.error` without a session: `code: "audit_dropped"`, `dropped` (how many), the number per type
+(`session_clipboard`, `client_error`, …) and `since` (the time of the first). Events wait in memory:
+those not sent when the app ends are lost.
 
 The console filters by time, type, user, device and session, and exports CSV or NDJSON
 (`GET /console/audit/export?format=csv&from=…&to=…`). A daily cron deletes events older than

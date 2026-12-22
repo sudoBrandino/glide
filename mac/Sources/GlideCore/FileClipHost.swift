@@ -226,30 +226,14 @@ public final class FileClipHost: @unchecked Sendable {
         if !used.isEmpty { onEvent(.pasted(files: used.count, bytes: Self.size(used))) }
     }
 
-    /// Report what was sent, once. It goes by what left this Mac and never by what the viewer
-    /// says: a modified one could take the files and not acknowledge them.
+    /// Report what was sent, once.
     private func record(_ f: Fetch) {
         guard !f.recorded else { return }
         f.recorded = true
-        var whole = f.files[f.first..<f.out.filesSent]
-        var rest = f.out.sent - Self.size(whole)  // of the next file
-        if rest > 0, rest == f.files[whole.endIndex].entry.size {  // only its FileEnd is missing
-            whole = f.files[f.first...whole.endIndex]
-            rest = 0
-        }
-        if !whole.isEmpty { onEvent(.sent(files: whole.count, bytes: Self.size(whole), names: Self.names(whole), partial: false)) }
-        if rest > 0 { onEvent(.sent(files: 1, bytes: rest, names: Self.names(f.files[whole.endIndex...whole.endIndex]), partial: true)) }
+        for t in f.out.transferred { onEvent(.sent(files: t.files, bytes: t.bytes, names: t.names, partial: t.partial)) }
     }
 
     private static func size(_ files: ArraySlice<FileSource>) -> UInt64 { files.reduce(0) { $0 + $1.entry.size } }
-
-    /// The top-level files and folders of `files`.
-    private static func names(_ files: ArraySlice<FileSource>) -> [String] {
-        files.reduce(into: []) { names, f in
-            let top = String(f.entry.path.prefix { $0 != "/" })
-            if names.last != top { names.append(top) }
-        }
-    }
 
     private func publishProgress() {
         let p = fetches.map { f in

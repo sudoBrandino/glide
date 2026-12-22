@@ -738,13 +738,6 @@ func hubClientTests() {
 // MARK: Audit (§9)
 
 func auditTests() {
-    let many = (0..<250).map { AuditEvent(type: "session.clipboard", ts: "2026-11-25T10:00:00Z", sessionId: "ses_1", detail: .object(["bytes": .int($0)])) }
-    let b = AuditReporter.batches(many)
-    check(b.map(\.events.count) == [100, 100, 50], "audit: batches of at most 100 events")
-    let big = (0..<60).map { _ in AuditEvent(type: "session.file_sent", ts: "t", sessionId: "s", detail: .object(["names": .array([.string(String(repeating: "n", count: 8000))])])) }
-    let bb = AuditReporter.batches(big)
-    check(bb.allSatisfy { ((try? JSONEncoder.cloud.encode($0))?.count ?? .max) <= AuditReporter.maxBatchBytes } && bb.reduce(0) { $0 + $1.events.count } == 60,
-          "audit: batches stay within 256 KiB")
     let lock = NSLock()
     var sent: [AuditBatch] = []
     let r = AuditReporter(delay: 0.05) { batch in lock.withLock { sent.append(batch) } }
@@ -763,10 +756,14 @@ func auditTests() {
     check(evs[2].detail == .object(["by": .string("host_user")]), "audit: session.local_end by host_user")
 
     // Quitting: drain sends every batch, bounded.
-    var batches = 0
-    let d = AuditReporter(delay: 60) { _ in lock.withLock { batches += 1 } }
-    for i in 0..<250 { d.clipboard(sessionId: "ses_1", toHost: true, image: false, bytes: i) }
-    check(d.drain(timeout: 5) && d.queuedCount == 0 && lock.withLock { batches } == 3, "audit: drain on quit sends all 3 batches")
+    var batches: [AuditBatch] = []
+    let d = AuditReporter(delay: 60) { b in lock.withLock { batches.append(b) } }
+    for i in 0..<250 { d.clipboard(sessionId: "ses_\(i)", toHost: true, image: false, bytes: i) }
+    check(d.drain(timeout: 5) && d.queuedCount == 0 && lock.withLock { batches.map(\.events.count) } == [100, 100, 50], "audit: drain on quit sends all 3 batches")
+    lock.withLock { batches = [] }
+    for _ in 0..<60 { d.report("session.file_sent", sessionId: "s", detail: ["names": .array([.string(String(repeating: "n", count: 8000))])]) }
+    check(d.drain(timeout: 5) && lock.withLock { batches.count > 1 && batches.reduce(0) { $0 + $1.events.count } == 60
+        && batches.allSatisfy { ((try? JSONEncoder.cloud.encode($0))?.count ?? .max) <= AuditReporter.maxBatchBytes } }, "audit: batches stay within 256 KiB")
     let failing = AuditReporter(delay: 60) { _ in throw CloudError.transport("offline") }
     failing.localEnd(sessionId: "ses_1", byHostUser: true)
     check(!failing.drain(timeout: 5) && failing.queuedCount == 1, "audit: drain gives up after a failed attempt (no spin)")
@@ -774,6 +771,7 @@ func auditTests() {
     hanging.localEnd(sessionId: "ses_1", byHostUser: true)
     let t0 = Date()
     check(!hanging.drain(timeout: 0.3) && Date().timeIntervalSince(t0) < 2, "audit: drain is bounded by its timeout")
+    auditLimitTests()
 }
 
 // MARK: Relay bridge (§6.5–6.6)

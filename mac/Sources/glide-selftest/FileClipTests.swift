@@ -135,7 +135,7 @@ func fileClipTests() throws {
     sync { acking = true }
 
     // The session ends during a fetch that nobody acknowledged.
-    func leftOver(_ sizes: [Int]) throws -> [FileClipHost.Event] {
+    func leftOver(_ sizes: [Int], afterListing change: ([URL]) throws -> Void = { _ in }) throws -> [FileClipHost.Event] {
         let dir = tempDir("fileclip-end")
         defer { try? FileManager.default.removeItem(at: dir) }
         let urls = sizes.indices.map { dir.appendingPathComponent("f\($0)") }
@@ -145,6 +145,8 @@ func fileClipTests() throws {
         h.onEvent = { events.append($0) }
         h.announce(urls)
         h.handle(.clipList(clip: 1))
+        h.queue.sync {}
+        try change(urls)
         h.handle(.clipFetch(id: id(1), clip: 1, first: 0))
         h.queue.sync {}
         let done = DispatchSemaphore(value: 0)
@@ -159,6 +161,15 @@ func fileClipTests() throws {
           "session ends mid-fetch: the whole file and the part of the next")
     check(try leftOver([window, 100]) == [.sent(files: 1, bytes: UInt64(window), names: ["f0"], partial: false)],
           "…a file whose contents fill the window counts as whole, though its FileEnd is missing")
+
+    // A file that changed after the listing is refused: nothing of it was sent, so nothing of it is
+    // reported, whatever the size of the file before it.
+    for (what, listed) in [("another size than", 200), ("the same size as", 100)] {
+        let got = try leftOver([100, listed]) { urls in
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000)], ofItemAtPath: urls[1].path)
+        }
+        check(got == [.sent(files: 1, bytes: 100, names: ["f0"], partial: false)], "a changed file with \(what) the one before it isn't reported as sent (\(got))")
+    }
 
     // A reader that pauses: the window holds, for as long as it takes; four fetches at once.
     clear()
