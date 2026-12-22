@@ -79,7 +79,7 @@ Glide.exe --viewer --listen 7420              :: only wait for the host (glide-h
 Glide.exe --viewer --connection "Studio Mac"  :: use a saved connection (and make it the default)
 ```
 
-`glide-client.exe` and `glide-host.exe` still ship for one release; they start `Glide.exe`
+`glide-client.exe` and `glide-host.exe` will be removed in a later release. Until then they start `Glide.exe`
 (`glide-client.exe ARGS` = `Glide.exe --viewer ARGS`), so 0.7 shortcuts and scripts keep working.
 
 - **F11** or **Alt+Enter** toggles borderless fullscreen.
@@ -164,7 +164,8 @@ one evicts the oldest instead of being refused.
 
 Either side can open the TCP connection. Once it is open, the protocol is the same in both
 directions, and the viewer always sends the first handshake message. Both sides listen and dial
-at the same time, so one direction that the network allows is enough:
+at the same time, so one direction that the network allows is enough. Video also uses UDP on port 7420 of the Mac, and
+falls back to TCP if UDP is blocked:
 
 | Side | Listens | Dials | Turn listening off |
 |---|---|---|---|
@@ -192,7 +193,7 @@ Nothing listens on the Mac, and the PC accepts the connection only from the Mac.
 input. Grant both to *Glide*, not to Terminal:
 
 ```sh
-~/Applications/Glide.app/Contents/MacOS/glide-host --request-permissions
+open -n -a ~/Applications/Glide.app --args --request-permissions
 ```
 
 This prompts for both permissions and waits until they are granted. A new Screen Recording grant
@@ -203,17 +204,18 @@ only takes effect after the host restarts. The LaunchAgent restarts it on its ow
 
 | key | meaning |
 |---|---|
-| `pairedViewers` | Viewers allowed to connect: `name`, public `key`, `paired` date (see Pairing below) |
+| `pairedViewers` | Viewers allowed to connect: `name`, public `key`, `paired` date (see Pairing above) |
 | `salt`, `password` | v1 leftovers: no longer used (kept so a rollback to v1 still works) |
 | `connect` | The PC's address (`HOST[:PORT]`). If it is set, the host dials the viewer as well as listening |
 | `connectAtLaunch` | `false`: don't dial `connect` when the host starts; menu bar → Connect to PC dials it (default `true`; `--connect` always dials) |
 | `listen` | `false`: don't listen while `connect` is set, so nothing on the Mac accepts connections (default `true`) |
 | `clipboard` | `{"enabled": true, "syncConcealed": false}`. `enabled: false` turns clipboard sync off; `syncConcealed: true` also syncs password-manager (concealed) pasteboard items to the viewer |
 | `audio` | `{"enabled": true}`. `false` doesn't send the Mac's sound (like `GLIDE_NO_AUDIO=1`) |
-| `display` | Display mode for sessions (see *Display mode* below) |
-| `virtualDisplay` | Virtual display settings (on by default; see *Virtual display* below) |
-| `files` | File transfer: `enabled`, `receive`, `downloadDir` (see *File transfer* below) |
+| `display` | Display mode for sessions (see *Display mode* above) |
+| `virtualDisplay` | Virtual display settings (on by default; see *Virtual display* above) |
+| `files` | File transfer: `enabled`, `receive`, `downloadDir` (see *File transfer* above) |
 | `tailscale` | `{"preferTailscale": true, "bindOnly": false}`. `preferTailscale` lists and dials Tailscale addresses first; `bindOnly: true` accepts connections only on this Mac's Tailscale addresses (`--tailscale-only`; see docs/TAILSCALE.md) |
+| `udp` | `{"enabled": true}`. Video over UDP on port 7420, with TCP as the fallback. `false` keeps everything on TCP |
 | `securityKeys` | `{"enabled": false}`. Experimental: `true` lets a connected PC lend this Mac its SSH agent (the keys of a YubiKey plugged into the PC), once the PC turns it on for the session. Settings → Sharing → *Let a connected PC lend its security keys (SSH)*; see docs/SECURITY_KEYS.md, *Using SSH agent forwarding* |
 
 Every key is optional, and **Settings…** in the menu bar (⌘,) edits all of them except the v1
@@ -222,7 +224,7 @@ once; clipboard, audio, file transfer and the virtual display's `whenMonitorAtta
 `makeMain` apply from the next connection; `listen` after a restart.
 
 ```sh
-H=~/Applications/Glide\ Host.app/Contents/MacOS/glide-host
+H=~/Applications/Glide.app/Contents/MacOS/glide-host
 "$H" --set-connect 192.168.1.60:7420         # also dial this viewer (the host keeps listening)
 "$H" --pair                                  # open the 2-minute pairing window (see Pairing)
 "$H" --paired                                # list paired viewers;  --unpair NAME|KEY removes one

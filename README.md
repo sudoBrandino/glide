@@ -12,15 +12,15 @@ sound, clipboard and files, over a direct, encrypted connection between your own
 There is no account to create and nothing to subscribe to.
 
 <p>
-  <a href="https://github.com/sudoBrandino/glide/releases/latest"><img src="brand/readme/download-windows.svg" height="60" alt="Download for Windows 10 or 11, 64-bit"></a>
-  <a href="https://github.com/sudoBrandino/glide/releases/latest"><img src="brand/readme/download-mac.svg" height="60" alt="Download for Mac: macOS 14 or later, Apple silicon"></a>
+  <a href="https://getglide.dev/download/windows"><img src="brand/readme/download-windows.svg" height="60" alt="Download for Windows 10 or 11, 64-bit"></a>
+  <a href="https://getglide.dev/download/mac"><img src="brand/readme/download-mac.svg" height="60" alt="Download for Mac: macOS 14 or later, Apple silicon"></a>
 </p>
 
 [![Latest release](https://img.shields.io/github/v/release/sudoBrandino/glide?label=release&color=2450E0&labelColor=161D2B)](https://github.com/sudoBrandino/glide/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/sudoBrandino/glide/ci.yml?branch=main&label=CI&labelColor=161D2B)](https://github.com/sudoBrandino/glide/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-2450E0?labelColor=161D2B)](LICENSE)
 
-[Quick start](#quick-start) &nbsp;·&nbsp; [What works today](#what-works-today) &nbsp;·&nbsp; [Compare](#how-it-compares) &nbsp;·&nbsp; [Questions](#questions) &nbsp;·&nbsp; [Docs](#documentation) &nbsp;·&nbsp; [Discussions](https://github.com/sudoBrandino/glide/discussions)
+[Website](https://getglide.dev) &nbsp;·&nbsp; [Quick start](#quick-start) &nbsp;·&nbsp; [What works today](#what-works-today) &nbsp;·&nbsp; [Compare](#how-it-compares) &nbsp;·&nbsp; [Questions](#questions) &nbsp;·&nbsp; [Docs](#documentation) &nbsp;·&nbsp; [Discussions](https://github.com/sudoBrandino/glide/discussions)
 
 <!-- Demo clip goes here: a real 15 to 20 second recording. See brand/BRAND_GUIDE.md, "Clips to record". -->
 
@@ -101,8 +101,8 @@ brew install --cask sudobrandino/glide/glide-host && glide-setup
 irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex
 ```
 
-The scripts check the download against the release's checksums. They are short: read
-[`install.sh`](install.sh) and [`install.ps1`](install.ps1) before you run them.
+The scripts check the download against the release's checksums. Read
+[`install.sh`](install.sh) or [`install.ps1`](install.ps1) before you run it.
 
 </details>
 

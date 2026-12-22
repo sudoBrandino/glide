@@ -110,6 +110,8 @@ All brand fonts are open source under the **SIL Open Font License 1.1** (static 
 - **UI & Body:** `Inter` — Weights `400`, `500`, `600` for copy, controls, and documentation.
 - **Technical & Code:** `JetBrains Mono` — Weights `400`, `500` for commands, protocol details, latency readings, and badges.
 
+getglide.dev uses small subsets in `brand/fonts/web/`, made by `brand/scripts/web-fonts.sh`.
+
 Inside native desktop apps (`Glide.app` and `Glide.exe`), Glide respects the native OS UI fonts (SF Pro on macOS, Segoe UI / Consolas on Windows).
 
 ## 7. App Icons & Platform Assets

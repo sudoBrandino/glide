@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glide: control your Mac from Windows, with sharp text</title>
+<meta name="description" content="A free, open source remote desktop. Sit at your Windows PC and use your Mac: its screen, sound, clipboard and files, over a direct, encrypted connection. No account.">
+<link rel="canonical" href="https://getglide.dev/">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F7F8FC" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#080B11" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Glide">
+<meta property="og:url" content="https://getglide.dev/">
+<meta property="og:title" content="Control your Mac from Windows. Text stays sharp.">
+<meta property="og:description" content="A free, open source remote desktop for your own two computers. No account.">
+<meta property="og:image" content="https://getglide.dev/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Glide: control your Mac from Windows. Text stays sharp.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<link rel="preload" href="/fonts/PlusJakartaSans-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/Inter-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/tokens.css">
+<link rel="stylesheet" href="/styles.css">
+<script src="/demo.js" type="module"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the page</a>
+
+<header class="top wrap">
+  <a class="lockup" href="/" aria-label="Glide home">
+    <svg viewBox="12 19 104 90" aria-hidden="true"><path class="ink" d="M103 27H42C26 27 20 33 20 49V79C20 95 26 101 42 101H72"/><path class="blue" d="M58 64H95C103 64 108 69 108 77V87C108 95 103 101 95 101"/></svg>
+    <span>Glide</span>
+  </a>
+  <nav aria-label="Page">
+    <a href="#setup">Set up</a>
+    <a href="#today">What works</a>
+    <a href="https://github.com/sudoBrandino/glide">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+  <section class="hero wrap">
+    <h1>Control your&nbsp;Mac <br>from&nbsp;Windows. <br>Text&nbsp;stays&nbsp;sharp.</h1>
+    <div class="start">
+      <p>Glide is a free, open source remote desktop. Sit at your PC and use your Mac: its screen, sound, clipboard and files, sent directly between your own two computers.</p>
+      <div class="get">
+        <a class="button pc" href="/download/windows"><b>Download for Windows</b><span>Windows 10 or 11, 64-bit</span></a>
+        <a class="button mac" href="/download/mac"><b>Download for Mac</b><span>macOS 14 or later, Apple silicon</span></a>
+      </div>
+      <p class="note">You need it on both. <a href="https://github.com/sudoBrandino/glide/releases/latest"><span id="version">See what’s in the latest version</span></a>.</p>
+    </div>
+  </section>
+
+  <!-- A real recording can go in the frame below once there is one. See brand/BRAND_GUIDE.md, "Clips to record". -->
+  <section class="sharp wrap" aria-labelledby="sharp-title">
+    <div class="screen" id="screen">
+      <canvas id="pixels" role="img" aria-label="A few lines of code, enlarged. Above the blue bar the colored letters are smeared. Below it they are crisp."></canvas>
+      <svg class="frame" aria-hidden="true"><path class="ink" id="bezel"/><path class="blue" id="blade"/></svg>
+      <p class="tag moving" id="tag-moving" aria-hidden="true">While it moves</p>
+      <p class="tag still" id="tag-still" aria-hidden="true">Once it stops</p>
+      <div class="grip" id="grip" role="slider" tabindex="0" aria-label="Compare moving and still text" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 9.5 12 4.5 17 9.5M7 14.5 12 19.5 17 14.5"/></svg>
+      </div>
+      <noscript><p>With JavaScript on, you can compare the two pictures here. <a href="https://github.com/sudoBrandino/glide#text-you-can-read-all-day">See them side by side on GitHub</a>.</p></noscript>
+    </div>
+    <p class="try"><button type="button" id="scroll">Scroll the code</button> <span>or drag the blue bar.</span></p>
+    <div class="explain">
+      <h2 id="sharp-title">Text you can read all&nbsp;day</h2>
+      <div>
+        <p>Video throws away three quarters of the color detail. In a film you never notice. In code, a spreadsheet or a web page, colored letters smear.</p>
+        <p>Glide sends fast video while the screen moves. As soon as it settles, it sends the picture again with the full color of every pixel.</p>
+        <p>Full color needs a recent NVIDIA or Intel GPU in the PC. With others you get the fast video only.</p>
+        <p class="note">An illustration, not a recording. Your browser draws this text, removes color above the bar the way video does (4:2:0), and enlarges it. In Glide the whole picture sharpens at once.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="between wrap" aria-labelledby="between-title">
+    <h2 id="between-title">Your Mac, from the&nbsp;PC you’re&nbsp;sitting&nbsp;at</h2>
+    <div class="link">
+      <div class="end mac"><p>Your Mac<span>runs your apps</span></p></div>
+      <ul>
+        <li class="to-pc"><h3>Screen</h3><p>Switch between the Mac’s displays. A Mac without a monitor, or a laptop with its lid closed, gets a virtual one that matches yours.</p><i></i></li>
+        <li class="to-pc"><h3>Sound</h3><p>What plays on the Mac comes out of your PC.</p><i></i></li>
+        <li class="to-pc to-mac"><h3>Clipboard</h3><p>Copy text or images on one, paste on the other.</p><i></i></li>
+        <li class="to-pc to-mac"><h3>Files</h3><p>Drag files and folders onto the window to send them to the Mac. Send them back from its menu bar.</p><i></i></li>
+        <li class="to-mac"><h3>Keyboard and mouse</h3><p>Ctrl works as Cmd, so Ctrl+C copies. Touchpads scroll smoothly, and the pointer is your own.</p><i></i></li>
+      </ul>
+      <div class="end pc"><p>Your PC<span>is where you sit</span></p></div>
+    </div>
+  </section>
+
+  <section class="private wrap" aria-labelledby="private-title">
+    <div>
+      <h2 id="private-title">Only your two computers</h2>
+      <p>You pair them once. If both screens show the same six digits, confirm on both. From then on each accepts only the other’s key, and there is no password to guess.</p>
+      <p>Everything between them is encrypted and goes directly over your network, or over <a href="https://github.com/sudoBrandino/glide/blob/main/docs/TAILSCALE.md">Tailscale</a> when you’re away. There is no account, no telemetry and no automatic update check.</p>
+      <p class="note">Keep Glide on a network you trust, and don’t forward its port to the internet. The <a href="https://github.com/sudoBrandino/glide/blob/main/docs/THREAT_MODEL.md">threat model</a> says what it protects against and what it doesn’t.</p>
+    </div>
+    <div class="codes" role="img" aria-label="Two screens, a Mac and a PC, showing the same six digits: 482 915.">
+      <svg viewBox="0 0 300 200"><path class="ink" d="M286 14H62C30 14 14 30 14 62V138C14 170 30 186 62 186H196"/><text x="152" y="118">482 915</text></svg>
+      <svg viewBox="0 0 300 200"><path class="blue" d="M14 14H238C270 14 286 30 286 62V138C286 170 270 186 238 186H104"/><text x="148" y="118">482 915</text></svg>
+    </div>
+  </section>
+
+  <section class="setup wrap" id="setup" aria-labelledby="setup-title">
+    <h2 id="setup-title">Set up in a few&nbsp;minutes</h2>
+    <ol>
+      <li>
+        <h3>On the Mac</h3>
+        <p><a href="/download/mac">Download the .dmg</a>, drag Glide to Applications and open it. In <b>Settings → This Computer</b>, turn on <b>Allow this computer to be controlled</b>, then allow Screen Recording and Accessibility.</p>
+        <p class="warn"><b>macOS will warn you.</b> The app isn’t notarized by Apple. Open <b>System Settings → Privacy &amp; Security</b> and click <b>Open Anyway</b>.</p>
+      </li>
+      <li>
+        <h3>On the PC</h3>
+        <p><a href="/download/windows">Download the .zip</a>, extract it to a folder you’ll keep and run <b>Glide.exe</b>. If you don’t have Microsoft’s HEVC Video Extensions, get them from the Microsoft Store. Add your Mac by its address, or pick it from your Tailscale devices.</p>
+        <p class="warn"><b>Windows will warn you.</b> The files are unsigned, so SmartScreen shows an unknown publisher. Click <b>More info</b>, then <b>Run anyway</b>.</p>
+      </li>
+      <li>
+        <h3>On both</h3>
+        <p>On the Mac click <b>Pair New Viewer…</b>, and on the PC click <b>Connect</b>. If the six digits match, confirm on both screens.</p>
+      </li>
+    </ol>
+    <div class="more">
+      <p>GitHub Actions builds every file from the public source and attests it. To check a download, run:</p>
+      <pre tabindex="0"><code>gh attestation verify &lt;file&gt; --repo sudoBrandino/glide</code></pre>
+      <details>
+        <summary>Install from a terminal</summary>
+        <h4>Mac</h4>
+        <pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash</code></pre>
+        <h4>Mac, with Homebrew</h4>
+        <pre tabindex="0"><code>brew install --cask sudobrandino/glide/glide-host &amp;&amp; glide-setup</code></pre>
+        <h4>Windows, in PowerShell</h4>
+        <pre tabindex="0"><code>irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex</code></pre>
+        <p>Both scripts check the download’s checksum. Read <a href="https://github.com/sudoBrandino/glide/blob/main/install.sh">install.sh</a> or <a href="https://github.com/sudoBrandino/glide/blob/main/install.ps1">install.ps1</a> first.</p>
+      </details>
+      <p>Firewalls, updates, uninstalling and fixes are in the <a href="https://github.com/sudoBrandino/glide/blob/main/docs/INSTALL.md">install guide</a>.</p>
+    </div>
+  </section>
+
+  <section class="today wrap" id="today" aria-labelledby="today-title">
+    <div>
+      <h2 id="today-title">What works today</h2>
+      <p>Glide is young. Its author uses it every day on one Apple silicon Mac and one PC with an NVIDIA GPU. It works well there and has had little testing elsewhere.</p>
+    </div>
+    <dl>
+      <div><dt>Control a Mac from Windows</dt><dd><b>Works.</b> The Mac needs Apple silicon and macOS 14 or later. The PC needs 64-bit Windows 10 or 11, a GPU that decodes HEVC, and Microsoft’s HEVC Video Extensions.</dd></div>
+      <div><dt>Sharp text in full color</dt><dd><b>Works</b> with a recent NVIDIA or Intel GPU in the PC.</dd></div>
+      <div><dt>A Mac without a monitor</dt><dd><b>Works, and is new.</b> It passes its self-test on real hardware and is still being checked in everyday use.</dd></div>
+      <div><dt>Control a PC from a Mac</dt><dd><b>Preview.</b> Picture, keyboard, mouse and pointer only. It hasn’t been tested in a live session on real hardware yet.</dd></div>
+      <div><dt>Not supported</dt><dd>Intel Macs, Linux, phones and tablets, or more than one viewer at a time.</dd></div>
+    </dl>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>Glide is open source under the MIT license.</p>
+  <ul>
+    <li><a href="https://github.com/sudoBrandino/glide">Source on GitHub</a></li>
+    <li><a href="https://github.com/sudoBrandino/glide/blob/main/docs/USER_GUIDE.md">User guide</a></li>
+    <li><a href="https://github.com/sudoBrandino/glide/blob/main/CHANGELOG.md">Changelog</a></li>
+    <li><a href="https://github.com/sudoBrandino/glide/blob/main/docs/PRIVACY.md">Privacy</a></li>
+    <li><a href="https://github.com/sudoBrandino/glide/blob/main/SECURITY.md">Security</a></li>
+    <li><a href="https://github.com/sudoBrandino/glide/issues/new/choose">Report a problem</a></li>
+  </ul>
+</footer>
+</body>
+</html>

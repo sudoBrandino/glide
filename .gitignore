@@ -35,3 +35,10 @@ Thumbs.db
 .remember/
 .claude/
 *.log
+
+# Cloudflare local development (wrangler, miniflare), in any folder
+.wrangler/
+.wrangler-*/
+.mf/
+.miniflare/
+.dev.vars*
