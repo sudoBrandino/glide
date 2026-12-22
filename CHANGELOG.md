@@ -16,6 +16,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-22
+
+A fix release for the Mac host. The Windows viewer has no changes you'd notice, and protocol
+version 2 is unchanged.
+
 ### Fixed
 
 - On a network that loses a few percent of packets at random, such as weak Wi-Fi, the Mac host
@@ -1187,7 +1192,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/sudoBrandino/glide/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/sudoBrandino/glide/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/sudoBrandino/glide/compare/v0.8.8...v0.9.0
 [0.8.8]: https://github.com/sudoBrandino/glide/compare/v0.8.7...v0.8.8
