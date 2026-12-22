@@ -120,6 +120,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var generation = 0
     private(set) var phase: Phase = .idle
     private var backoff = ReconnectBackoff()
+    private var sleepGate = ViewerSleepGate.active
+    private var wakeMonitor: NWPathMonitor?
     private var retryWork: DispatchWorkItem?
     private var deadlineWork: DispatchWorkItem?
     private var closing = false
@@ -229,6 +231,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(managedPolicyChanged(_:)),
                                                name: ManagedViewer.changed, object: nil)
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(screensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         overlay.freshStart()
         connect()
     }
@@ -336,8 +341,39 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     // MARK: Connection
 
+    @objc private func willSleep() {
+        guard !closing, phase != .stopped, sleepGate != .asleep else { return }
+        // A managed session needs a fresh request and approval, never an automatic redial.
+        guard cloud == nil else {
+            stop(message: "Your Mac went to sleep. Reconnect to request a new session.")
+            return
+        }
+        drop()  // retires the attempt, including its ping timer, deadlines and pending retry
+        phase = .idle
+        sleepGate = .asleep
+        showBusy("Connection paused while your Mac sleeps")
+    }
+
+    // A device wake alone doesn't tell us the screens are awake. Start a new monitor
+    // only on screen wake so a cached pre-sleep path can't trigger a maintenance dial.
+    @objc private func screensDidWake() {
+        guard sleepGate.screensDidWake() else { return }
+        showBusy("Waiting for the network…")
+        let monitor = NWPathMonitor()
+        wakeMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            guard let self, let monitor, self.wakeMonitor === monitor,
+                  self.sleepGate.pathChanged(satisfied: path.status == .satisfied) else { return }
+            monitor.cancel()
+            self.wakeMonitor = nil
+            self.backoff.reset()
+            self.connect()
+        }
+        monitor.start(queue: .main)
+    }
+
     private func connect() {
-        guard !closing else { return }
+        guard !closing, sleepGate == .active else { return }
         retryWork?.cancel()
         retryWork = nil
         stopCountdown()
@@ -835,6 +871,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// stays on screen, dimmed, behind the status card (not when the window is closing).
     private func drop(keepLastFrame: Bool = true) {
         generation += 1
+        wakeMonitor?.cancel()
+        wakeMonitor = nil
+        sleepGate = .active
+        retryWork?.cancel()
+        retryWork = nil
         deadlineWork?.cancel()
         deadlineWork = nil
         pingTimer?.invalidate()
@@ -863,8 +904,6 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// Computers.
     private func stop(message: String?) {
         drop()
-        retryWork?.cancel()
-        retryWork = nil
         phase = .stopped
         if let message { viewerLog(message) }
         overlay.stopped(title: SessionCardText.stopped(label, wasStreaming: hasStreamed), detail: message ?? "")
@@ -872,7 +911,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     @objc func reconnect(_ sender: Any?) {
-        guard !closing else { return }
+        guard !closing, sleepGate == .active else { return }
         drop()
         backoff.reset()
         phase = .idle
@@ -923,7 +962,6 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         closing = true
         cloud?.close(byUser: phase == .streaming)
         drop(keepLastFrame: false)
-        retryWork?.cancel()
         phase = .stopped
         window.close()
     }
@@ -1067,11 +1105,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         closing = true
         cloud?.close(byUser: phase == .streaming)
         drop(keepLastFrame: false)
-        retryWork?.cancel()
-        retryWork = nil
         phase = .stopped
         keys.stop()
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         let end = onEnd
         onEnd = nil
         DispatchQueue.main.async { end?() }

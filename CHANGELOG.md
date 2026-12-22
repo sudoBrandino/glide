@@ -18,6 +18,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- The Mac viewer pauses when your Mac sleeps. It waits for the screen and network to wake
+  before reconnecting, so background wakes no longer open sessions or leave a timeout on screen.
 - On a network that loses a few percent of packets at random, such as weak Wi-Fi, the Mac host
   no longer slowly lowers the video bitrate over UDP. It now lowers it only when the loss shows
   real congestion, so the picture stays sharp while lost packets are resent.

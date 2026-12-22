@@ -36,6 +36,19 @@ func viewerTests() throws {
     for case let .send(code, down) in heldOut { if down { stillDown.insert(code) } else { stillDown.remove(code) } }
     check(Set(heldCodes) == physicallyDown && heldOut.count == 4 && stillDown.isEmpty,
           "viewer: modifiers held on focus reach the PC once, only the side held, and release cleanly \(heldOut)")
+    var gate = ViewerSleepGate.active
+    check(!gate.screensDidWake() && !gate.pathChanged(satisfied: true), "viewer: normal screen wake leaves retries alone")
+    gate = .asleep
+    for _ in 0..<10 {
+        check(!gate.pathChanged(satisfied: true) && gate == .asleep, "viewer: network during dark wake cannot dial")
+    }
+    check(gate.screensDidWake() && !gate.screensDidWake(), "viewer: one path monitor per screen wake")
+    check(!gate.pathChanged(satisfied: false) && gate == .waitingForNetwork, "viewer: wait for network without backoff")
+    gate = .asleep
+    check(!gate.pathChanged(satisfied: true), "viewer: sleeping again cancels the pending resume")
+    check(gate.screensDidWake() && gate.pathChanged(satisfied: true) && gate == .active &&
+          !gate.pathChanged(satisfied: true), "viewer: reconnect once when screen and network are back")
+
     var b = ReconnectBackoff()
     let delays = (0..<7).map { _ in Int(b.next()) }
     b.reset()
