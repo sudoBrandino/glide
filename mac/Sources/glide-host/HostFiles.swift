@@ -37,8 +37,9 @@ final class SessionFiles: @unchecked Sendable {
     let capsFlags: UInt32
     /// Mac -> viewer allowed (managed sessions: files `to_viewer` or `both`).
     let allowSend: Bool
-    /// Finished transfers (managed sessions: the audit event).
-    var onAudit: ((_ sent: Bool, _ count: Int, _ bytes: UInt64, _ names: [String]) -> Void)?
+    /// Finished transfers, and everything sent for a paste (managed sessions: the audit event).
+    /// `partial`: only a part of that one file was sent.
+    var onAudit: ((_ sent: Bool, _ count: Int, _ bytes: UInt64, _ names: [String], _ partial: Bool) -> Void)?
     private var lastSentNames: [String] = []
 
     /// `send(message, onSent)`: `onSent` (chunks and clip listings) runs once the bytes left the send queue.
@@ -103,9 +104,12 @@ final class SessionFiles: @unchecked Sendable {
         engine.sendItems(urls)
     }
 
-    func stop() {
+    /// `done` runs once `onAudit` was told of everything sent for a paste. Until then this object
+    /// stays, though the session lets go of it.
+    func stop(_ done: (() -> Void)? = nil) {
         engine.stop()
-        copied?.stop()
+        guard let copied else { done?(); return }
+        copied.stop { withExtendedLifetime(self) { done?() } }
     }
 
     /// The viewer asked for the files copied in Finder.
@@ -131,10 +135,12 @@ final class SessionFiles: @unchecked Sendable {
 
     private func on(_ e: FileClipHost.Event) {
         switch e {
-        case let .sent(files, bytes, names):
+        case let .sent(files, bytes, names, partial):
+            log("sent for a paste: \(partial ? "part of a file" : FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
+            onAudit?(true, files, bytes, names, partial)
+        case let .pasted(files, bytes):
             log("pasted on the viewer: \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
             HostStatus.shared.addTransfer(.init(incoming: false, files: files, bytes: bytes, items: [], ok: true, text: nil, date: Date()))
-            onAudit?(true, files, bytes, names)
         case let .failed(why):
             log(why)
             HostStatus.shared.addTransfer(.init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
@@ -151,11 +157,11 @@ final class SessionFiles: @unchecked Sendable {
             log("received \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes))) into \(dir.path): \(items.map(\.lastPathComponent))")
             HostStatus.shared.addTransfer(.init(incoming: true, files: files, bytes: bytes, items: items, ok: true, text: nil, date: Date()))
             HostNotifier.shared.received(files: files, bytes: bytes, items: items, from: viewerName)
-            onAudit?(false, files, bytes, items.map(\.lastPathComponent))
+            onAudit?(false, files, bytes, items.map(\.lastPathComponent), false)
         case let .sent(files, bytes):
             log("viewer saved \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
             HostStatus.shared.addTransfer(.init(incoming: false, files: files, bytes: bytes, items: [], ok: true, text: nil, date: Date()))
-            onAudit?(true, files, bytes, lastSentNames)
+            onAudit?(true, files, bytes, lastSentNames, false)
         case let .failed(why):
             log(why)
             HostStatus.shared.addTransfer(.init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))

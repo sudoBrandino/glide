@@ -8,8 +8,11 @@ import Foundation
 /// All state lives on `queue`, except the clip counter (`lock`).
 public final class FileClipHost: @unchecked Sendable {
     public enum Event: Equatable {
-        /// These files reached the viewer (`names`: their top-level files and folders).
-        case sent(files: Int, bytes: UInt64, names: [String])
+        /// These files' contents were sent, whatever the viewer says about them: for the audit
+        /// (`names`: their top-level files and folders). `partial`: only a part of this one file.
+        case sent(files: Int, bytes: UInt64, names: [String], partial: Bool)
+        /// The viewer says a program there read this many files to the end: for the user.
+        case pasted(files: Int, bytes: UInt64)
         case failed(String)
         case info(String)
     }
@@ -33,6 +36,8 @@ public final class FileClipHost: @unchecked Sendable {
         var acked: UInt64 = 0
         /// Every file was sent; only the viewer's FileDone or FileCancel is left.
         var allSent = false
+        /// `.sent` was reported.
+        var recorded = false
         init(id: UInt32, files c: FileCollection, first: Int) {
             self.id = id
             self.first = first
@@ -114,12 +119,13 @@ public final class FileClipHost: @unchecked Sendable {
         }
     }
 
-    /// The session ended.
-    public func stop() {
+    /// The session ended. `done` runs once everything sent was reported.
+    public func stop(_ done: (() -> Void)? = nil) {
         queue.async { [self] in
             stopped = true
             for f in fetches { end(f) }
             clips.removeAll()
+            done?()
         }
     }
 
@@ -134,8 +140,12 @@ public final class FileClipHost: @unchecked Sendable {
             f.acked = max(f.acked, min(n, f.out.sent))
             publishProgress()
             pump()
-        case let .done(id, _), let .cancel(id, _, _):
-            if let f = fetches.first(where: { $0.id == id }) { end(f) }
+        case let .done(id, n):
+            if let f = fetches.first(where: { $0.id == id }) { end(f, pasted: Int(n)) }
+        case let .cancel(id, reason, _):
+            guard let f = fetches.first(where: { $0.id == id }) else { return }
+            onEvent(.info("the viewer stopped a paste (\(FileStatus.text(reason)))"))
+            end(f)
         default: break
         }
     }
@@ -192,7 +202,7 @@ public final class FileClipHost: @unchecked Sendable {
                     return
                 }
                 do {
-                    guard let m = try f.out.next() else { f.allSent = true; continue }
+                    guard let m = try f.out.next() else { f.allSent = true; record(f); continue }
                     if case .chunk = m { send(m, true) } else { send(m, false) }
                     sent = true
                 } catch {
@@ -206,19 +216,39 @@ public final class FileClipHost: @unchecked Sendable {
         }
     }
 
-    /// Forget a fetch and report the files that arrived.
-    private func end(_ f: Fetch) {
+    /// Forget a fetch. `pasted`: how many files the viewer says were used. Its acknowledgements
+    /// don't tell: it reads ahead of the program that pastes.
+    private func end(_ f: Fetch, pasted: Int = 0) {
         fetches.removeAll { $0 === f }
         publishProgress()
-        var n = 0, bytes: UInt64 = 0, names: [String] = []
-        for s in f.files[f.first..<f.out.filesSent] {
-            guard bytes + s.entry.size <= f.acked else { break }
-            bytes += s.entry.size
-            n += 1
-            let top = String(s.entry.path.prefix { $0 != "/" })
+        record(f)
+        let used = f.files[f.first..<f.out.filesSent].prefix(pasted)
+        if !used.isEmpty { onEvent(.pasted(files: used.count, bytes: Self.size(used))) }
+    }
+
+    /// Report what was sent, once. It goes by what left this Mac and never by what the viewer
+    /// says: a modified one could take the files and not acknowledge them.
+    private func record(_ f: Fetch) {
+        guard !f.recorded else { return }
+        f.recorded = true
+        var whole = f.files[f.first..<f.out.filesSent]
+        var rest = f.out.sent - Self.size(whole)  // of the next file
+        if rest > 0, rest == f.files[whole.endIndex].entry.size {  // only its FileEnd is missing
+            whole = f.files[f.first...whole.endIndex]
+            rest = 0
+        }
+        if !whole.isEmpty { onEvent(.sent(files: whole.count, bytes: Self.size(whole), names: Self.names(whole), partial: false)) }
+        if rest > 0 { onEvent(.sent(files: 1, bytes: rest, names: Self.names(f.files[whole.endIndex...whole.endIndex]), partial: true)) }
+    }
+
+    private static func size(_ files: ArraySlice<FileSource>) -> UInt64 { files.reduce(0) { $0 + $1.entry.size } }
+
+    /// The top-level files and folders of `files`.
+    private static func names(_ files: ArraySlice<FileSource>) -> [String] {
+        files.reduce(into: []) { names, f in
+            let top = String(f.entry.path.prefix { $0 != "/" })
             if names.last != top { names.append(top) }
         }
-        if n > 0 { onEvent(.sent(files: n, bytes: bytes, names: names)) }
     }
 
     private func publishProgress() {

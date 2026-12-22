@@ -547,6 +547,11 @@ final class Session: @unchecked Sendable {
         }
     }
 
+    /// Quitting: ends the file transfers now; `done` once the audit was told what was sent.
+    func endFiles(_ done: @escaping () -> Void) {
+        if let files { files.stop(done) } else { done() }
+    }
+
     private func endOnQueue() {
         let first = stateLock.withLock { () -> Bool in
             defer { endedValue = true }
@@ -716,7 +721,7 @@ final class Session: @unchecked Sendable {
                                      },
                                      backlog: { ch.bytesInFlight })
                 if let g = grant, let audit {
-                    f.onAudit = { sent, count, bytes, names in audit.files(sent: sent, sessionId: g.sessionId, count: count, bytes: bytes, names: names) }
+                    f.onAudit = { sent, count, bytes, names, partial in audit.files(sent: sent, sessionId: g.sessionId, count: count, bytes: bytes, names: names, partial: partial) }
                 }
                 files = f
                 if let copied = f.copied { clipboard?.onFiles = { urls in if let urls { copied.announce(urls) } else { copied.withdraw() } } }

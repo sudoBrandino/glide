@@ -70,12 +70,13 @@ public final class AuditReporter: @unchecked Sendable {
 
     // MARK: The §9 client events
 
-    /// `session.file_sent` / `session.file_received` (`count`, `bytes`, `names?`).
-    public func files(sent: Bool, sessionId: String, count: Int, bytes: UInt64, names: [String]) {
+    /// `session.file_sent` / `session.file_received` (`count`, `bytes`, `names?`, `partial?`).
+    public func files(sent: Bool, sessionId: String, count: Int, bytes: UInt64, names: [String], partial: Bool = false) {
         var d: [String: JSONValue] = ["count": .int(count), "bytes": .number(Double(bytes))]
         if includeFileNames, !names.isEmpty {
             d["names"] = .array(names.prefix(Self.maxNames).map { .string(String($0.prefix(Self.maxNameLength))) })
         }
+        if partial { d["partial"] = .bool(true) }
         report(sent ? "session.file_sent" : "session.file_received", sessionId: sessionId, detail: d)
     }
 

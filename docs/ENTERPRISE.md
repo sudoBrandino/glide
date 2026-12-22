@@ -531,9 +531,14 @@ admin).
 
 Reported by clients through `POST /v1/audit`, attributed to the reporting device, accepted only
 for a session that device is part of (or none): `session.file_sent`, `session.file_received`
-(`count`, `bytes`, `names?`), `session.clipboard` (`direction`, `kind`: `text`|`image`, `bytes`;
-never contents), `session.local_end` (`by`: `host_user`|`viewer_user`), `client.error`
-(`code`, `message`).
+(`count`, `bytes`, `names?`, `partial?`), `session.clipboard` (`direction`, `kind`:
+`text`|`image`, `bytes`; never contents), `session.local_end` (`by`: `host_user`|`viewer_user`),
+`client.error` (`code`, `message`).
+
+When a viewer pastes files copied on a Mac host ([PROTOCOL.md §6.7](PROTOCOL.md)), the host reports
+what it sent, whether or not the viewer confirmed it: one event for the files whose contents were
+sent completely, and one with `partial: true` for a file that was cut short, where `bytes` is the
+part that was sent.
 
 The console filters by time, type, user, device and session, and exports CSV or NDJSON
 (`GET /console/audit/export?format=csv&from=…&to=…`). A daily cron deletes events older than
