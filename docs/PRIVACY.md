@@ -104,7 +104,10 @@ its operator API; later in the admin console).
 
 Settings, pairings, keys and any cloud enrollment (`~/Library/Application Support/Glide` on the
 Mac, `%APPDATA%\Glide` on Windows) and logs (`~/Library/Logs/glide-host.log`,
-`%LOCALAPPDATA%\Glide\app.log`, `viewer.log` and `host.log`, each with a previous `.1` copy). Logs hold connection events, peer names and addresses; Glide never uploads them.
+`%LOCALAPPDATA%\Glide\app.log`, `viewer.log` and `host.log`, each with a previous `.1` copy). Logs hold connection events, peer names and addresses. While a
+session is open, `viewer.log` also gets a line about once a minute with how it is going (picture size, frame rate,
+delay, lost frames, sound dropouts), and one when it ends with how long it ran and why it ended: numbers and
+states only, never what is on the screen, clipboard contents, file names or window titles. Glide never uploads logs.
 [INSTALL.md](INSTALL.md#6-uninstall) says how to delete all of it.
 
 ## System changes

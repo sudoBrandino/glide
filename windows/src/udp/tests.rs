@@ -810,6 +810,34 @@ fn backlog_defers_expiry_only_briefly() {
 }
 
 #[test]
+fn losses_are_reported_once() {
+    let losses = |r: &mut Receiver| {
+        r.report_loss();
+        let l: Vec<_> = r.events.iter().filter_map(|e| if let Event::Loss { abandoned, resyncs } = e { Some((*abandoned, *resyncs)) } else { None }).collect();
+        r.events.clear();
+        l
+    };
+    let mut r = lan_receiver();
+    send(&mut r, 1, &fragments(0, RESYNC, &frame(1, FRAME_FLAG_KEYFRAME, 1))[0], 1000);
+    assert_eq!(losses(&mut r), []);
+    // Frame 1 never completes and frame 2 depends on it: one frame given up, one keyframe asked for.
+    send(&mut r, 2, &fragments(1, 0, &frame(2, 0, 2500))[0], 2000);
+    send(&mut r, 3, &fragments(2, 0, &frame(3, 0, 1))[0], 2000);
+    r.tick(60_000);
+    assert_eq!(r.abandoned(), [1]);
+    assert_eq!(losses(&mut r), [(1, 1)]);
+    assert_eq!(losses(&mut r), []);
+
+    // A loss just before the stream restarts still counts.
+    let mut r = lan_receiver();
+    send(&mut r, 1, &fragments(0, RESYNC, &frame(1, FRAME_FLAG_KEYFRAME, 2500))[0], 2000);
+    send(&mut r, 2, &fragments(1, 0, &frame(2, 0, 1))[0], 2000);
+    r.tick(60_000);
+    r.config();
+    assert_eq!(losses(&mut r), [(1, 1)]);
+}
+
+#[test]
 fn receive_errors_are_drops_until_they_persist() {
     use std::io::{Error, ErrorKind};
     let peer: std::net::SocketAddr = "127.0.0.1:7420".parse().unwrap();

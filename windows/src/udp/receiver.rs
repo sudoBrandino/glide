@@ -49,6 +49,7 @@ pub(super) enum Event {
     Send(Vec<u8>),
     Video(HostMsg),
     Path(bool),
+    Loss { abandoned: u64, resyncs: u64 },
     Close { epoch: u16, reason: u8 },
 }
 
@@ -137,6 +138,7 @@ impl Receiver {
 
     // TCP VideoConfig is a barrier: no frame from this epoch may follow it.
     pub fn config(&mut self) {
+        self.report_loss();
         self.active = false;
         let filter = self.stream.filter.take();
         self.stream = Stream::default();
@@ -319,6 +321,15 @@ impl Receiver {
     pub fn tick_backlog(&mut self, now: u64) {
         let since = *self.backlog_since.get_or_insert(now);
         self.step(now, now.saturating_sub(since) >= BACKLOG_GRACE);
+    }
+
+    /// Queues what the stream lost since the last call, for the session log. The worker calls it
+    /// once per pass; `config` does too, because it starts a new stream.
+    pub fn report_loss(&mut self) {
+        let (abandoned, resyncs) = (std::mem::take(&mut self.stream.lost_frames), std::mem::take(&mut self.stream.resyncs));
+        if abandoned > 0 || resyncs > 0 {
+            self.events.push(Event::Loss { abandoned, resyncs });
+        }
     }
 
     #[cfg(test)]

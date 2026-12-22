@@ -120,7 +120,7 @@ impl Sender {
             let msg = if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
                 "send timed out (network stalled)".to_string()
             } else {
-                format!("send failed: {e}")
+                format!("send failed: {}", io_reason(e))
             };
             st.error.lock().unwrap().get_or_insert(msg);
             self.shutdown();
@@ -186,9 +186,9 @@ impl Sender {
         self.state.dead.load(Ordering::SeqCst)
     }
 
-    /// Why the send side closed, if a write failed.
-    pub fn close_reason(&self) -> Option<String> {
-        self.state.error.lock().unwrap().clone()
+    /// Why the send side closed (once `is_closed`): a write failed, or this side shut it down.
+    pub fn closed(&self) -> Closed {
+        self.state.error.lock().unwrap().clone().map_or(Closed::Local, Closed::Lost)
     }
 
     /// A write has been blocked for at least `min` (the link is stalled).
@@ -366,8 +366,63 @@ pub const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub enum NetEvent {
     VideoPath(bool),
+    /// The UDP receiver gave up on this many frames, and asked the host for this many keyframes
+    /// to recover (§9.4), since the last event.
+    UdpLoss { abandoned: u64, resyncs: u64 },
     Msg(HostMsg),
-    Closed(String),
+    Closed(Closed),
+}
+
+/// How a connection ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Closed {
+    /// This side closed it (`Sender::shutdown`). The error that then breaks the pending read is
+    /// only its echo.
+    Local,
+    /// The host closed it in order.
+    ByHost,
+    /// The network gave out, or the host vanished.
+    Lost(String),
+    /// The host sent something this viewer can't accept.
+    Error(String),
+}
+
+impl std::fmt::Display for Closed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Closed::Local => write!(f, "closed by this PC"),
+            Closed::ByHost => write!(f, "closed by the host"),
+            Closed::Lost(why) => write!(f, "connection lost ({why})"),
+            Closed::Error(why) => write!(f, "error ({why})"),
+        }
+    }
+}
+
+impl Closed {
+    /// Why reading failed. `sender` closed first: its reason, not the read error that followed.
+    fn from_read(e: &CryptoError, sender: &Sender) -> Closed {
+        if sender.is_closed() {
+            return sender.closed();
+        }
+        match e {
+            CryptoError::Io(io) => match io.kind() {
+                std::io::ErrorKind::UnexpectedEof => Closed::ByHost,
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    Closed::Lost(format!("no data from the host for {} s", STREAM_READ_TIMEOUT.as_secs()))
+                }
+                _ => Closed::Lost(io_reason(io)),
+            },
+            _ => Closed::Error(e.to_string()),
+        }
+    }
+}
+
+/// "connection reset (os error 10054)": the kind, not the system's own (localized) sentence.
+fn io_reason(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => format!("{} (os error {code})", e.kind()),
+        None => e.to_string(),
+    }
 }
 
 /// What the viewer shows while pairing (docs/PROTOCOL.md §2.4).
@@ -1109,12 +1164,7 @@ impl Connection {
                         return;
                     }
                     if let Err(e) = r {
-                        let why = match &e {
-                            CryptoError::Io(io) if matches!(io.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
-                                format!("no data from the host for {} s (connection lost)", STREAM_READ_TIMEOUT.as_secs())
-                            }
-                            _ => e.to_string(),
-                        };
+                        let why = Closed::from_read(&e, &sender);
                         drop(udp);
                         handler.lock().unwrap()(NetEvent::Closed(why));
                         sender.shutdown();
@@ -1184,7 +1234,7 @@ impl Connection {
                         }
                         Err(e) => {
                             drop(udp);
-                            handler.lock().unwrap()(NetEvent::Closed(format!("protocol error: {e}")));
+                            handler.lock().unwrap()(NetEvent::Closed(Closed::Error(format!("protocol error: {e}"))));
                             sender.shutdown();
                             return;
                         }
@@ -1359,6 +1409,60 @@ pub(crate) mod tests {
             [ClientMsg::File(crate::protocol::FileMsg::Answer { id, status: 1, .. })] => assert_eq!(*id, crate::protocol::FILE_HOST_ID_BIT | 3),
             other => panic!("{:?}", other.len()),
         }
+    }
+
+    #[test]
+    fn a_session_says_how_it_ended() {
+        use crate::testhost::serve_with;
+        // `host` gets the connection once the session is up; `local` closes it from this side.
+        let ended = |host: fn(TcpStream, Sealer), local: bool| {
+            let (id, viewer) = (Identity::generate(), Identity::generate());
+            let mut cfg = HostCfg::new(id.clone());
+            cfg.paired = vec![viewer.public()];
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            let h = thread::spawn(move || serve_with(l.accept().unwrap().0, &cfg, |s, seal, _| host(s, seal)));
+            let mut c = Connection::connect(&addr, &auth(&viewer, Some(id.public()), TestUi::new(true)), &hello()).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            c.spawn_receiver(move |ev| {
+                if let NetEvent::Closed(c) = ev {
+                    let _ = tx.send(c);
+                }
+            });
+            if local {
+                c.sender.shutdown();
+            }
+            let end = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            h.join().unwrap();
+            end
+        };
+        let wait = |mut s: TcpStream, _: Sealer| drop(std::io::copy(&mut s, &mut std::io::sink()));
+        assert_eq!(ended(wait, true), Closed::Local);
+        // (The host reads what the viewer sent first: closing with unread data is a reset.)
+        assert_eq!(
+            ended(
+                |mut s, _| {
+                    s.shutdown(std::net::Shutdown::Write).unwrap();
+                    drop(std::io::copy(&mut s, &mut std::io::sink()));
+                },
+                false
+            ),
+            Closed::ByHost
+        );
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let up = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&crate::handshake::random32()));
+        assert_eq!(Closed::from_read(&CryptoError::Io(reset), &up), Closed::Lost("connection reset".into()));
+        let silent = Closed::from_read(&CryptoError::Io(std::io::ErrorKind::TimedOut.into()), &up);
+        assert!(matches!(&silent, Closed::Lost(why) if why.starts_with("no data from the host for")), "{silent}");
+        // A record that isn't the host's: an error, not the network.
+        let garbage = ended(
+            |mut s, _| {
+                let _ = s.write_all(&Sealer::new(&crate::handshake::random32()).seal(&[1, 2, 3]));
+                let _ = std::io::copy(&mut s, &mut std::io::sink());
+            },
+            false,
+        );
+        assert!(matches!(garbage, Closed::Error(_)), "{garbage}");
     }
 
     #[test]
@@ -1805,7 +1909,7 @@ pub(crate) mod tests {
             assert!(t0.elapsed() < Duration::from_secs(20));
         };
         assert!(s.is_closed(), "failed write must close the connection ({err})");
-        assert!(s.close_reason().is_some_and(|r| r.contains("timed out")), "{:?} ({err})", s.close_reason());
+        assert!(matches!(s.closed(), Closed::Lost(r) if r.contains("timed out")), "{:?} ({err})", s.closed());
         assert!(s.send(&ClientMsg::ReleaseAll).is_err());
         drop(peer);
     }
