@@ -435,14 +435,17 @@ public final class UdpVideoSender {
         lastRxUs = nowUs
         // A new source (NAT rebinding, roaming, or a replay from elsewhere) is only a candidate
         // until it answers a probe sent to it (§9.2).
-        if from == candidate {
-            candidateLastRxUs = nowUs
-        } else if from != destination {
+        if from != destination {
+            // Share both the count and spacing across unvalidated sources. Only validation
+            // or silence starts a fresh burst, even if receive runs before the expiry poll.
+            let fresh = candidate == nil || nowUs >= candidateLastRxUs + limits.deadPathUs
+            if fresh {
+                candidateProbesSent = 0
+                lastCandidateProbeUs = nil
+            }
+            if fresh || from != candidate { candidateProbes.removeAll() }
             candidate = from
             candidateLastRxUs = nowUs
-            candidateProbes.removeAll()
-            candidateProbesSent = 0
-            lastCandidateProbeUs = nil
         }
         guard let p = try? UdpPayload.decode(pt, fragSize: fragSize, fromHost: false) else { stats.rxDropped += 1; return true }
         // Only an answer from where the probe went, echoing what it carried, proves the viewer holds
@@ -652,10 +655,8 @@ public final class UdpVideoSender {
         return out
     }
 
-    /// A candidate is probed every 20 ms for its first 50 probes, then every 250 ms while it keeps
-    /// sending (a new path dark for its first second still moves soon after it lights up). It is
-    /// bounded: only while authenticated datagrams keep coming from it (forgotten after 3 s of
-    /// silence), at most 4 small probes a second.
+    /// Across all candidates, probe every 20 ms for the first 50 probes, then every 250 ms
+    /// until validation or 3 s of silence. A new path dark for its first second can still move.
     private var candidateProbeGapUs: UInt64 { candidateProbesSent < limits.candidateProbeMax ? limits.probeSetupUs : limits.candidateProbeSlowUs }
 
     private func streamChecks(nowUs: UInt64) {

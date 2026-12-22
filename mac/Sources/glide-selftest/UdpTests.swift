@@ -419,7 +419,33 @@ private func udpSenderTests() {
         } else { check(false, "udp roaming: the candidate is probed again (\(probes.count))") }
     }
 
-    // A candidate keeps being probed (once a second) after its first 50 probes.
+    // Alternating sources cannot reset either the probe spacing or the fast budget.
+    do {
+        var t: UInt64 = 7_000_000
+        let (s, v) = streamingPair(at: &t)
+        let b = UdpPeer.make(ip: "198.51.100.20", port: 40000, family: AF_INET6)!
+        let c = UdpPeer.make(ip: "203.0.113.66", port: 666, family: AF_INET6)!
+        var sent: [Int] = []
+        for ms in 0...1480 {
+            let now = t + UInt64(ms) * 1000
+            let peer = ms.isMultiple(of: 2) ? b : c
+            s.receive(v.seal(.probe(id: UInt64(ms), sentUs: now)), from: peer, nowUs: now)
+            for d in s.poll(nowUs: now).datagrams where d.to == b || d.to == c {
+                sent.append(ms)
+                if ms == 1480, let ack = v.receive(d.data, nowMs: ms).first {
+                    s.receive(ack, from: b, nowUs: now + 1)
+                }
+            }
+        }
+        check(sent == (0..<50).map { $0 * 20 } + [1230, 1480],
+              "udp roaming: alternating sources share 50 fast probes and the slow interval (sent \(sent.count))")
+        t += 1_481_000
+        s.receive(v.seal(.probe(id: 1500, sentUs: t)), from: c, nowUs: t)
+        check(s.destination == b && s.poll(nowUs: t).datagrams.contains { $0.to == c },
+              "udp roaming: validation restores an immediate challenge for the next move")
+    }
+
+    // A candidate keeps being probed every 250 ms after its first 50 probes.
     do {
         var t: UInt64 = 8_000_000
         let (s, v) = streamingPair(at: &t)
@@ -448,6 +474,10 @@ private func udpSenderTests() {
         }
         check(s.candidate == nil && late == 0 && s.destination == v.peer,
               "udp roaming: a candidate silent for 3 s is forgotten, no more probes to it (\(late) late)")
+        s.receive(v.seal(.probe(id: 82, sentUs: t)), from: b, nowUs: t)
+        let first = s.poll(nowUs: t).datagrams.contains { $0.to == b }
+        check(first && s.poll(nowUs: t + 20_000).datagrams.contains { $0.to == b },
+              "udp roaming: candidate silence restores the fast schedule")
     }
 
     // A new path dark for its first second or more (after a roam): the candidate keeps being probed
