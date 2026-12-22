@@ -52,6 +52,12 @@ fn main() {
         // (LOAD_LIBRARY_SEARCH_SYSTEM32; `system32_imports!` does it for windows-gnu).
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
+    if env.as_deref() == Ok("gnu") {
+        // The same for MinGW: keep the `system32_imports!` symbol, which nothing refers to and
+        // --gc-sections would drop, leaving a header Windows refuses ("not a valid Win32
+        // application"). An exe without the symbol doesn't link.
+        println!("cargo:rustc-link-arg-bins=-Wl,--require-defined=_load_config_used");
+    }
 }
 
 const INCLUDE: &str = "#include \"glide_version.h\"";

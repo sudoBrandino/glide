@@ -810,7 +810,7 @@ mod tests {
         // It ran and turned the options down: past the firewall, and the unbind's own failure.
         assert_eq!(do_steps(&stop, &program, no_firewall), logic::EXIT_UNBIND_FAILED);
         assert_eq!(asked.get(), 0, "Stop sharing asked for the firewall");
-        // The rule does need it; an unbind in the same step has been tried before that.
+        // The rule does need it.
         let rule = SetupArgs { rule: Some(WslChoice::BlockAll), ..Default::default() };
         assert_eq!(do_steps(&rule, &program, no_firewall), logic::EXIT_NO_RULE);
         assert_eq!(asked.get(), 1);
