@@ -1,5 +1,32 @@
 # Roadmap
 
+## Feature status
+
+| Feature | Status |
+|---|---|
+| Protocol + reference crypto vectors (Python, Swift, Rust all agree) | done |
+| HEVC 4:2:0 low-latency / 4:4:4 "sharp" / H.264 fallback | done |
+| **Hybrid mode**: 4:2:0 while moving, 4:4:4 at rest, pixel-diff patch rects, color-matched layers | done |
+| Latest-frame-wins scheduling, network backpressure, idle quality refresh | done |
+| Keyboard (USB HID usages, Ctrl→Cmd remap, Win/Alt-Tab capture), mouse, wheel, cursor shapes | done |
+| Viewer: borderless fullscreen, auto-reconnect, status overlay, dims last frame on disconnect | done |
+| `ViewSize`: host re-captures to match the viewer's monitor (no resampling at 1:1) | done |
+| Either side connects: both listen and dial once they know the other's address (one-way firewalls), auto-redial | done |
+| One signed `Glide.app` (control other computers; allow this Mac to be controlled) + LaunchAgent (stable TCC grants), `host.json` config | done |
+| Power management: no idle sleep while hosting, display kept awake during a session | done |
+| CI: Swift build + selftest, Rust tests, Windows cross-build artifact, vector check | done |
+| Clipboard sync (text + images, both directions) | done |
+| Audio (SCK system audio → PCM → WASAPI, jitter buffer) | done (§3.2) |
+| File transfer, both directions (drag & drop, Finder copy + Ctrl+Alt+Shift+V, menu) | done (§6) |
+| Multiple Mac displays: display picker (viewer menu, Ctrl+Alt+Shift+←/→, Mac menu bar), hot-plug fallback, remembered choice | done (§3.5) |
+| Native input: smooth touchpad scrolling, relative mouse for games/3D, lock-key sync, media keys | done (§3.6) |
+| Viewer UX | in progress |
+| Host UX: menu-bar item, automatic display mode, auth-gated session replacement | done |
+| Security v2: Noise XX, key pinning, pairing with a code confirmed on both screens | done (PROTOCOL.md §1–2) |
+| Virtual display matching the viewer (pixels and refresh rate) on a headless Mac (or beside your monitors, opt-in); physical displays never mirrored | done (needs a live-session check on real hardware) |
+| Video over encrypted UDP on direct connections, falling back to TCP | done in 0.9 (§9; forward error correction later) |
+| Self-hosted rendezvous or relay for NAT traversal (managed mode already relays through Glide Cloud) | planned |
+
 ## Security v2 (done)
 
 The v1 password handshake leaked a value an active impostor could test password guesses against
@@ -93,8 +120,8 @@ Next:
   ([DISPLAY_MANAGEMENT.md](DISPLAY_MANAGEMENT.md), [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md)). The
   self-test passes on real hardware (macOS 27.3). It still needs a live session (lid close and
   open, restore and reconnect) before it can be marked done.
-- [ ] **UDP video transport with NACK/FEC**, because TCP head-of-line blocking hurts on loss. In
-  progress for 0.9 (NACK, pacing, rate control; FEC later): [design](design/UDP_VIDEO.md), PROTOCOL.md §9
+- [x] **UDP video transport**, because TCP head-of-line blocking hurts on loss: NACK, pacing and rate
+  control shipped in 0.9; FEC may follow. [Design](design/UDP_VIDEO.md), PROTOCOL.md §9
 - [x] Multi-monitor support and a display picker (PROTOCOL.md §3.5; one display at a time, no spanning)
 - [ ] Glass-to-glass latency measurement on the real LAN
 - [ ] Clipboard: delayed-render virtual files on Windows paste (Explorer Ctrl+V of Mac files); big

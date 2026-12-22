@@ -6,12 +6,23 @@ body:
     attributes:
       value: |
         Thanks for the report. **Security problems do not belong here**: report them privately, as described in [SECURITY.md](https://github.com/sudoBrandino/glide/blob/main/SECURITY.md).
-        Before you paste logs, remove anything you don't want public, such as IP addresses, host names and user names.
+
+        The [troubleshooting page](https://github.com/sudoBrandino/glide/blob/main/docs/USER_GUIDE.md#troubleshooting) covers blurry pictures, black screens and pairing problems.
+        Before you paste logs, remove anything you don't want public, such as IP addresses, computer names and user names.
+  - type: dropdown
+    id: direction
+    attributes:
+      label: What were you controlling
+      options:
+        - A Mac from a Windows PC
+        - A Windows PC from a Mac (preview)
+    validations:
+      required: true
   - type: textarea
     id: what
     attributes:
       label: What happened
-      description: What you did, what you expected, and what happened instead.
+      description: What you did, what you expected, and what happened instead. A screenshot or short recording helps.
     validations:
       required: true
   - type: textarea
@@ -19,35 +30,25 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Start the host with ...
-        2. Connect the viewer with ...
+        1. Connect to ...
+        2. Open ...
         3. ...
     validations:
       required: true
-  - type: dropdown
-    id: side
+  - type: input
+    id: mac-version
     attributes:
-      label: Where does the problem show
-      options:
-        - Host (Mac)
-        - Viewer (Windows)
-        - Both, or not sure
+      label: Glide version on the Mac
+      description: Glide → About Glide, or `glide-host --version`. If you built it, the commit.
+      placeholder: "0.9.2"
     validations:
       required: true
   - type: input
-    id: host-version
+    id: windows-version
     attributes:
-      label: Host version
-      description: The git commit you built, or the version shown in Finder's Get Info for Glide.app (Glide Host.app up to 0.7).
-      placeholder: "commit a28cbc3"
-    validations:
-      required: true
-  - type: input
-    id: viewer-version
-    attributes:
-      label: Viewer version
-      description: The git commit you built, or the CI run the exe came from.
-      placeholder: "commit a28cbc3"
+      label: Glide version on the PC
+      description: "`Glide.exe --version`. If you built it, the commit."
+      placeholder: "0.9.2"
     validations:
       required: true
   - type: input
@@ -60,25 +61,37 @@ body:
   - type: input
     id: pc
     attributes:
-      label: Windows version and GPU
-      placeholder: "Windows 11 24H2, RTX 4070, driver 566.36"
+      label: Windows version, GPU and monitor
+      placeholder: "Windows 11 24H2, RTX 4070 (driver 566.36), 2560×1440 at 144 Hz"
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: How are they connected
+      options:
+        - Same network, wired
+        - Same network, at least one on Wi-Fi
+        - Tailscale
+        - Glide Cloud (organization)
+        - Something else
     validations:
       required: true
   - type: input
     id: mode
     attributes:
-      label: Connection and stream mode
-      description: Who dials (viewer dials, or host dials with --connect / --listen), and the mode (hybrid, fast, sharp).
-      placeholder: "viewer dials, hybrid"
-  - type: textarea
-    id: probe
-    attributes:
-      label: Viewer probe output
-      description: For decode or display problems, the output of `glide-client.exe --probe`.
-      render: json
+      label: Stream mode and which side connects
+      description: The mode (hybrid, fast, sharp) is in the Glide menu. Say so if the Mac connects to the PC instead of the usual way round.
+      placeholder: "hybrid, the PC connects"
   - type: textarea
     id: logs
     attributes:
       label: Logs
-      description: The relevant part of `~/Library/Logs/glide-host.log` on the Mac, and the viewer's log or console output.
+      description: The relevant part of `~/Library/Logs/glide-host.log` on the Mac and `%LOCALAPPDATA%\Glide\viewer.log` on the PC (`host.log` when a Mac controls the PC).
       render: text
+  - type: textarea
+    id: probe
+    attributes:
+      label: Decoder check
+      description: Only for picture problems. The output of `Glide.exe --viewer --probe`.
+      render: json

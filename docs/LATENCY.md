@@ -3,6 +3,53 @@
 This document describes how Glide measures its end-to-end latency, what was measured offline, and
 how to run the live glass-to-glass test. The wire format is in [`PROTOCOL.md`](PROTOCOL.md) §3.4.
 
+## Summary of results
+
+Measured on an M3 Pro host with an RTX 5070 Ti viewer.
+
+**Encode time on the host:** base layer, HEVC 4:2:0, **normal rate control (the default)**.
+Low-latency rate control is opt-in with `GLIDE_LL=1`. Offline at 2560×1440 it was about 3.5 ms
+slower and produced a softer picture (`glide-host --encode-bench`, [`LATENCY.md`](LATENCY.md)).
+
+| Output | Continuous motion (≥ 20 fps) | Isolated frame after idle (≤ 5 fps), e.g. one keystroke |
+|---|---|---|
+| 2560×1440 | ~10.5 ms | ~11 ms with frame-counter PTS (default); ~20 ms with the old wall-clock PTS |
+| 3840×2160 | ~22 ms | ~24 ms (one change every 100 ms) |
+
+With two frames in flight (the default), capture → encoded at 3840×2160 and
+60 fps is about 24 ms p50 and keeps up with 60 fps of full-screen motion. 1080p and 1440p keep up
+with 120 fps. In fast mode the host captures at 2560 px wide while the encoder can't keep up at
+4K (`glide-host --encode-bench 4 --matrix`, [`LATENCY.md`](LATENCY.md#capture-size-frames-in-flight-and-frame-rate)).
+
+The encoder PTS is now a frame counter at the nominal rate. With wall-clock timestamps,
+VideoToolbox's real-time mode paced itself by the gap since the previous frame, so the first
+frame after an idle period took about 9 ms longer at the same size. `GLIDE_PTS=wallclock`
+restores the old behavior for A/B tests. The 2560×1440 figures were measured offline with
+synthetic text; the live LAN run is still pending.
+
+The 4:4:4 sharp IDR costs about 25–40 ms of encoder time at 4K. It is only sent once the screen
+settles, and at most once per interval while small areas such as a clock or spinner keep changing.
+The pixel diff runs in parallel with the hardware encode.
+
+**Capture → decoded, same-Mac loopback (`glide-probe`), 2560×1440 @ 60 Hz** (earlier
+measurements, before the PTS change):
+
+| Config | p50 / p95 |
+|---|---|
+| HEVC 4:2:0, normal RC, 1 frame in flight (default) | 12.4 / 37.5 ms |
+| HEVC 4:2:0, low-latency RC (`GLIDE_LL=1`) | 14.8 / 21.9 ms |
+| H.264 low-latency | 14.5 / 22.0 ms |
+| HEVC 4:4:4 every frame ("sharp" mode) | 27.7 / 42.5 ms |
+| any config, 2 frames in flight, low-latency RC | +10–20 ms (queueing); with normal RC two in flight is faster (see above) |
+
+**Latency breakdown.** Every frame carries a per-stage breakdown. It shows up in:
+
+- the viewer HUD
+- the host log and menu bar
+- `--bench`
+
+A block-code test pattern measures true glass-to-glass latency. The live LAN glass-to-glass run is still pending.
+
 ## What is measured
 
 Each video frame gets timestamps at every stage of the pipeline. The host stamps its stages with

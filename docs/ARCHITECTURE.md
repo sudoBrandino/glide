@@ -9,6 +9,52 @@ capture ─► diff ─► encode ─► record layer ─► TCP ─► record l
  (SCK)   (TileDiff) (VT)    (ChaCha20-Poly1305)                     (MF/D3D11) (RGB10A2) (flip model)
 ```
 
+## Overview
+
+```
+ Mac host (glide-host, Swift)                                Windows viewer (Glide.exe, Rust)
+ ───────────────────────────────                              ──────────────────────────────────────
+ ScreenCaptureKit ─┬─ 420v stream ─► TileDiff ─► VT HEVC 4:2:0 ─┐      ┌─► MF decoder #1 (base) ──┐
+   (display)       │   (pixel diff → dirty rects, 16-px aligned)│      │                           ▼
+                   └─ BGRA stream ─────────────► VT HEVC 4:4:4 ─┤      │                    RGB10A2 canvas ─► D3D11
+                       (hybrid "sharp" layer, at rest)          │      │                    (scissored rect ▲  flip-model
+ CursorMonitor ─► cursor shape / position ──────────────────────┤      ├─► MF decoder #2 (sharp)─┘   swap chain
+                                                                ▼      │
+                                          ChaCha20-Poly1305 records over :7420
+                                          (Noise XX handshake, pinned keys)
+                                                                ▲      │
+ CGEvent injector ◄── keys (USB HID) / mouse / wheel ───────────┘      └── raw input, Ctrl→Cmd remap, ViewSize
+```
+
+```mermaid
+flowchart LR
+  subgraph Mac["Mac host"]
+    SCK[ScreenCaptureKit] --> E420[VideoToolbox<br/>HEVC 4:2:0 LL]
+    SCK --> D[TileDiff<br/>patch rects]
+    SCK --> E444[VideoToolbox<br/>HEVC 4:4:4 sharp]
+    CUR[Cursor monitor]
+    INJ[CGEvent injector]
+  end
+  NET(["TCP and UDP :7420<br/>ChaCha20-Poly1305"])
+  subgraph PC["Windows viewer"]
+    DB[MF decoder base] --> C[RGB canvas]
+    DS[MF decoder sharp] --> C
+    C --> SW[D3D11 swap chain]
+    IN[Raw input + remap]
+  end
+  E420 --> NET
+  D --> NET
+  E444 --> NET
+  CUR --> NET
+  NET --> DB
+  NET --> DS
+  IN --> NET
+  NET --> INJ
+```
+
+Video travels over encrypted UDP on direct connections since 0.9 and falls back to TCP; everything
+else uses TCP. See [Transport and security](#transport-and-security).
+
 ## Components
 
 | Side | Module | Role |
@@ -281,7 +327,7 @@ centered rather than resampled.
   host rebuilds its virtual display for each new size.
 - **Host response:** the host re-captures so the encoded width is at most the view width, and
   never sends more pixels than the viewer can show 1:1. This is why the Mac's display mode should
-  match the viewer monitor (see the README's troubleshooting section).
+  match the viewer monitor (see the [user guide](USER_GUIDE.md#troubleshooting)).
 
 ### Latency instrumentation
 

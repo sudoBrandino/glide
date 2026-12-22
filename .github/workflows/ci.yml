@@ -4,8 +4,9 @@ name: CI
 # (.github/dependabot.yml).
 # On pull requests the `changes` job skips the jobs a change can't affect
 # (tools/pr-map.sh --areas): Windows-only changes skip the Mac job, Mac-only
-# changes skip the viewer jobs, and Markdown-only changes (except CHANGELOG.md,
-# which the version check reads) skip both. `vectors` always runs. The workflow
+# changes skip the viewer jobs, and changes to Markdown (except CHANGELOG.md,
+# which the version check reads), the brand sources, the website and the issue
+# and discussion forms skip both. `vectors` always runs. The workflow
 # itself always runs, so `CI OK` can be the one required status check.
 on:
   push:
@@ -74,12 +75,16 @@ jobs:
               echo "::warning::no pull request base commit; running every job"
             else
               # Markdown other than CHANGELOG.md (which the version check
-              # reads) is outside both areas.
+              # reads), brand/, site/ and the issue and discussion forms are
+              # outside both areas. (Icons built from brand/ are committed
+              # under mac/, windows/ and packaging/, which are inside.)
+              neither=(':!*.md' ':!brand/' ':!site/' ':!.github/ISSUE_TEMPLATE/' \
+                ':!.github/DISCUSSION_TEMPLATE/')
               all="$(diff_rc)"
               changelog="$(diff_rc CHANGELOG.md)"
-              not_windows="$(diff_rc . ':!*.md' ':!windows/' \
+              not_windows="$(diff_rc . "${neither[@]}" ':!windows/' \
                 ':!packaging/windows/' ':!install.ps1')"
-              not_mac="$(diff_rc . ':!*.md' ':!mac/' ':!packaging/macos/' \
+              not_mac="$(diff_rc . "${neither[@]}" ':!mac/' ':!packaging/macos/' \
                 ':!packaging/mdm/' ':!packaging/homebrew/' ':!install.sh')"
               msix_diff="$(diff_rc packaging/windows/msix/ packaging/windows/build-msix.ps1 \
                 tools/make_icon.py .github/workflows/ci.yml .github/workflows/release.yml \

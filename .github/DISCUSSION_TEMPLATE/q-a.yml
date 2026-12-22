@@ -1,0 +1,22 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The [install guide](https://github.com/sudoBrandino/glide/blob/main/docs/INSTALL.md) and [troubleshooting page](https://github.com/sudoBrandino/glide/blob/main/docs/USER_GUIDE.md#troubleshooting) answer most setup questions.
+        Leave out IP addresses, computer names and user names you don't want public.
+  - type: textarea
+    id: question
+    attributes:
+      label: What are you trying to do
+      description: Include what you've tried and any message Glide showed.
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Your setup
+      placeholder: |
+        Mac: model, macOS version
+        PC: Windows version, GPU
+        Glide version
+        Network: LAN, Wi-Fi or Tailscale

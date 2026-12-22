@@ -1,0 +1,9 @@
+# What GitHub's language bar and diffs should treat as generated or as documentation.
+brand/**                              linguist-documentation
+site/**                               linguist-documentation
+brand/**/*.svg                        linguist-generated
+brand/tokens.css                      linguist-generated
+brand/tokens.ts                       linguist-generated
+brand/contrast-report.json            linguist-generated
+packaging/windows/msix/Assets/**      linguist-generated
+docs/*vectors*.json                   linguist-generated

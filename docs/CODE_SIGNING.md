@@ -1,55 +1,51 @@
 # Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
-[SignPath Foundation](https://signpath.org).
+How Glide's downloads are built, who approves them, and how to check one.
 
-This policy covers the Windows files that Glide releases sign with SignPath Foundation's
-certificate: `Glide.exe` (the Windows app), `glide-client.exe` and `glide-host.exe` (small
-programs that start `Glide.exe`, for shortcuts and scripts made for 0.7) and the
-`Glide-<version>-windows-x64.msi` installer. The Mac apps are signed separately, with Apple's
-tools.
+**Status today:** the Windows files (`Glide.exe`, `glide-client.exe`, `glide-host.exe` and the
+`.msi`) are not code-signed, so SmartScreen shows an unknown publisher. The Mac app is signed with
+the project's own certificate, "Glide Release Signing", and is not notarized by Apple, so
+Gatekeeper asks before it opens the first time. Each release says this at the top of its notes. If
+that changes for a release, its notes will say so.
 
-**Status:** Glide is applying to SignPath Foundation. The release workflow is ready to sign with
-SignPath once the project is set up there. Until then, Windows releases are signed with
-another certificate or not at all; a release whose Windows files are unsigned says so at the top of
-its notes. `Get-AuthenticodeSignature` (or the file's Properties → Digital Signatures) shows
-whether a file is signed and by whom.
+Signed or not, every download is built from this repository by GitHub Actions, listed in the
+release's `SHA256SUMS`, and has a build attestation.
 
-## What gets signed
+## Check a download
 
-Only files built from this repository's source by its GitHub Actions
+```sh
+gh attestation verify Glide-<version>-windows-x64.msi --repo sudoBrandino/glide
+```
+
+This confirms that the file was built from this repository by its release workflow. It works for every
+file in a release. [INSTALL.md](INSTALL.md#1-verify-the-download) also shows how to compare a file
+with `SHA256SUMS`. On Windows, `Get-AuthenticodeSignature` (or the file's Properties → Digital
+Signatures) shows whether a file is signed and by whom.
+
+## How a release is built
+
+Only from this repository's source, by its GitHub Actions
 [release workflow](../.github/workflows/release.yml), from a `vX.Y.Z` tag on a commit in `main`:
 
 1. The `windows-build` job runs the Rust tests and cross-builds the exes from source on a
    GitHub-hosted runner (`tools/release.sh viewer-build`).
-2. The `windows` job runs in the protected `release` environment, which waits for the
-   maintainer's approval in GitHub. It sends the exes to SignPath, builds the MSI from the signed
-   exes, and sends the MSI. Each SignPath signing request is approved separately, in SignPath, by
-   an Approver.
+2. The `mac` and `windows` jobs run in the protected `release` environment, which waits for the
+   maintainer's approval in GitHub. They build and package the apps, and sign them when signing is
+   set up. No signing credential is available outside these two jobs.
 3. The `publish` job writes `SHA256SUMS`, records a GitHub
    [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations)
    for every download, and creates a **draft** release that the maintainer reviews before
    publishing it.
 
-Every signing request is approved by hand (see the roles below), in GitHub and in SignPath.
-Builds made anywhere else (pull-request dry runs, local builds) are never signed with this
-certificate. Every signed file
-carries the product name `Glide` and the release's version in its Windows file properties. Only
-final `X.Y.Z` releases are signed with this certificate: a prerelease's exes carry `X.Y.Z-pre`
-while Windows Installer can only hold `X.Y.Z`, so the two can't match.
+Builds made anywhere else (pull-request dry runs, local builds) are never published as releases. The
+exes carry the product name `Glide` and the release's version in their Windows file properties.
 
-The two exes are compiled from this repository and the open source Rust crates locked in
+The exes are compiled from this repository and the open source Rust crates locked in
 [`windows/Cargo.lock`](../windows/Cargo.lock) (all under OSI-approved licenses), with Rust's
-standard library and the MinGW-w64 toolchain, whose runtime is linked in statically. The MSI packs those
-two signed exes and is built with the [WiX Toolset](https://github.com/wixtoolset/wix) (MS-RL,
+standard library and the MinGW-w64 toolchain, whose runtime is linked in statically. The MSI packs
+those exes and is built with the [WiX Toolset](https://github.com/wixtoolset/wix) (MS-RL,
 OSI-approved), whose firewall extension adds its own native custom-action DLL to the MSI; that
-upstream binary is included as WiX ships it, not signed by this project.
-
-You can check a download against its provenance:
-
-```sh
-gh attestation verify Glide-<version>-windows-x64.msi --repo sudoBrandino/glide
-```
+upstream binary is included as WiX ships it.
 
 ## Team roles
 
@@ -59,9 +55,9 @@ Glide has one maintainer, who holds every role:
 |---|---|---|
 | Authors | [Brandon Wilcox (@sudoBrandino)](https://github.com/sudoBrandino) | may change the source in this repository without further review |
 | Reviewers | [Brandon Wilcox (@sudoBrandino)](https://github.com/sudoBrandino) | reviews every pull request from anyone else before it is merged |
-| Approvers | [Brandon Wilcox (@sudoBrandino)](https://github.com/sudoBrandino) | approves each release for signing, in the `release` environment and in SignPath |
+| Approvers | [Brandon Wilcox (@sudoBrandino)](https://github.com/sudoBrandino) | approves each release in the `release` environment, before anything is packaged or signed |
 
-Every team member must use multi-factor authentication for GitHub and for SignPath.
+Every team member must use multi-factor authentication for GitHub.
 
 ## Privacy policy
 
@@ -80,5 +76,4 @@ See [INSTALL.md](INSTALL.md#6-uninstall) for every way Glide can be installed.
 
 ## Reporting a problem
 
-Report a security problem as described in [SECURITY.md](../SECURITY.md). Report a misuse of
-the SignPath Foundation certificate to support@signpath.io.
+Report a security problem as described in [SECURITY.md](../SECURITY.md).
