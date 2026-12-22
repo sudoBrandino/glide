@@ -27,6 +27,17 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         /// encoder couldn't keep up at `fps` (nil = `fps`). Kept across restarts.
         var adaptiveFps: Int? = nil
 
+        func changesOnlyRate(from old: Options) -> Bool {
+            displayID == old.displayID && mode == old.mode && codec == old.codec &&
+                bitrateKbps == old.bitrateKbps && maxWidth == old.maxWidth && adaptiveCap == old.adaptiveCap &&
+                (fps != old.fps || adaptiveFps != old.adaptiveFps)
+        }
+
+        func ceiling(width: Int, height: Int, chroma: Chroma) -> Int {
+            if bitrateKbps > 0 { return bitrateKbps * 1000 }
+            return min(Int(Double(width * height * effectiveFps) * (chroma == .yuv444 ? 0.25 : 0.2)), 250_000_000)
+        }
+
         /// The width a start captures at most.
         var effectiveMaxWidth: Int { min(maxWidth, adaptiveCap ?? .max) }
         /// The frame rate a start captures at (1...240).
@@ -56,16 +67,18 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     var onConfig: ((_ base: VideoConfig, _ sharp: VideoConfig?) -> Void)?
     /// Returns false when the network is backed up and new frames should be skipped.
     var canSend: () -> Bool = { true }
-    /// Called on `queue` when `CaptureSizeGovernor` wants a re-capture at a lower frame rate or width,
-    /// or with both caps lifted. The owner restarts with `restart(adaptive:)`.
+    /// Called on `queue`. Freeze sampling until this decision is applied or a new capture
+    /// supersedes it. Otherwise slow configuration updates could count old frames at the new rate.
     var onAdaptiveCap: ((AdaptiveChange) -> Void)?
-
-    /// A change to the adaptive caps (`Options.adaptiveFps`, `Options.adaptiveCap`).
-    enum AdaptiveChange: Equatable {
-        case step(CaptureSizeGovernor.Step)
-        /// Back to the native width and the nominal frame rate.
-        case lift
+    struct AdaptiveChange: Equatable {
+        let generation: UInt64
+        let width: Int?
+        let fps: Int?
     }
+    private var pendingAdaptive: AdaptiveChange?
+    /// Update the UDP pacer and return the current congestion-limited rate if sending on UDP.
+    var onCeilingChanged: ((Int) -> Int?)?
+
     /// System audio rides on the base stream when set (see AudioPipeline). Set before `start()`.
     var audio: AudioPipeline?
 
@@ -98,7 +111,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
     private var encoder: VideoEncoder?
     private var sharpEncoder: VideoEncoder?
-    /// The base encoder's bitrate as this capture started it (bits/s): auto or the viewer's
+    /// The base encoder's current ceiling (bits/s): auto or the viewer's
     /// SetMode rate. The UDP rate controller's ceiling (PROTOCOL.md §9.8). `optionsLock`.
     private var ceilingBpsValue = 0
     var ceilingBps: Int { optionsLock.withLock { ceilingBpsValue } }
@@ -107,7 +120,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// starts again at `ceilingBps`.
     func setLiveBitrate(_ bps: Int) {
         queue.async { [weak self] in
-            self?.encoder?.setProperty(kVTCompressionPropertyKey_AverageBitRate, bps as CFNumber)
+            guard let self else { return }
+            // Feedback queued just before a downshift may still reflect the old ceiling.
+            self.encoder?.setProperty(kVTCompressionPropertyKey_AverageBitRate, min(bps, self.ceilingBps) as CFNumber)
         }
     }
     private(set) var config: VideoConfig?
@@ -196,10 +211,10 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// measured ~20 ms to encode at 2560x1440 with wall-clock PTS vs ~11 ms with consecutive
     /// PTS, at the same size (docs/LATENCY.md). The PTS is not used for anything else.
     private let wallclockPts = ProcessInfo.processInfo.environment["GLIDE_PTS"] == "wallclock"
-    private var basePtsIndex: Int64 = 0
+    private var basePts = CMTime.zero
     private var sharpPtsIndex: Int64 = 0
 
-    /// Mode / nominal rate of the current start, copied from `options` on `queue` when it starts
+    /// Mode / effective rate of the current start, copied from `options` on `queue` when it starts
     /// (queue-confined: read per frame without taking `optionsLock`).
     private var hybridActive = false
     private var ptsFps = 60
@@ -236,6 +251,25 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         self.noSharpStream = env["GLIDE_NO_SHARP_STREAM"] == "1"
     }
 
+    // Latency tuning knobs (docs/LATENCY.md hypothesis a): SCK's queue depth and frame-rate cap.
+    private let queueDepth = Int(ProcessInfo.processInfo.environment["GLIDE_SCK_QUEUE_DEPTH"] ?? "").map { max(1, min($0, 8)) } ?? 5
+    private let nativeInterval = ProcessInfo.processInfo.environment["GLIDE_SCK_INTERVAL"] == "native"
+    private func streamConfig(width pw: Int, height ph: Int, bgra: Bool, fps: Int) -> SCStreamConfiguration {
+        let cfg = SCStreamConfiguration()
+        cfg.width = pw
+        cfg.height = ph
+        // "native": no cap (CMTime.zero = every display refresh); default: 1/fps.
+        cfg.minimumFrameInterval = nativeInterval ? .zero : CMTime(value: 1, timescale: CMTimeScale(fps))
+        cfg.queueDepth = queueDepth
+        cfg.showsCursor = false
+        cfg.capturesAudio = false
+        cfg.pixelFormat = bgra ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+        cfg.colorSpaceName = CGColorSpace.sRGB
+        cfg.scalesToFit = true
+        return cfg
+    }
+
     // MARK: Lifecycle
 
     /// Starts capturing, unless it already is. Throws `Stopped` if `stop()`/`shutdown()` was called
@@ -257,25 +291,89 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         await lifecycle.run { await self.stopLocked() }
     }
 
-    /// `adaptive`: a step down for `Options.adaptiveFps` / `Options.adaptiveCap`, or lift both.
+    /// Adaptive work belongs to the capture that requested it. Never cancel a newer start
+    /// or apply an old display's caps to it.
     func restart(mode: StreamMode? = nil, bitrateKbps: Int? = nil, fps: Int? = nil, maxWidth: Int? = nil, adaptive: AdaptiveChange? = nil) async throws {
-        epoch.requestStop()
+        if adaptive == nil { epoch.requestStop() }
         try await lifecycle.run {
+            guard let token = self.epoch.begin() else { throw Stopped(final: true) }
+            let old = self.options
+            var next = old
+            if let adaptive {
+                guard self.queue.sync(execute: { self.running && self.pendingAdaptive == adaptive }) else { return }
+                next.adaptiveCap = adaptive.width
+                next.adaptiveFps = adaptive.fps
+            }
+            if let mode { next.mode = mode }
+            if let bitrateKbps { next.bitrateKbps = bitrateKbps }
+            if let fps, fps > 0, fps != old.fps {
+                next.fps = fps
+                next.adaptiveFps = nil
+            }
+            if let maxWidth, maxWidth > 0 { next.maxWidth = maxWidth }
+            if next.changesOnlyRate(from: old), try await self.updateRateLocked(next) { return }
+
             await self.stopLocked()
             self.updateOptions { o in
-                if let maxWidth, maxWidth > 0 { o.maxWidth = maxWidth }
-                switch adaptive {
-                case .step(.fps(let f))?: o.adaptiveFps = f
-                case .step(.width(let w))?: o.adaptiveCap = w
-                case .lift?: o.adaptiveCap = nil; o.adaptiveFps = nil
-                case nil: break
-                }
-                if let mode { o.mode = mode }
-                if let bitrateKbps { o.bitrateKbps = bitrateKbps }
-                if let fps, fps > 0 { o.fps = fps }
+                // setMaxWidth can run while awaiting ScreenCaptureKit.
+                if maxWidth == nil { next.maxWidth = o.maxWidth }
+                o = next
             }
+            guard self.epoch.isCurrent(token) else { throw Stopped(final: self.epoch.isClosed) }
             try await self.startLocked()
         }
+    }
+
+    /// Inside lifecycle. Keep delivering frames while SCK applies the interval. No onConfig:
+    /// FPS isn't in VideoConfig, so the decoder, UDP epoch and hybrid canvas all stay valid.
+    private func updateRateLocked(_ next: Options) async throws -> Bool {
+        guard let (stream, settings) = queue.sync(execute: { () -> (SCStream, VideoEncoder.Settings)? in
+            guard running, let baseStream, let encoder else { return nil }
+            return (baseStream, encoder.settings)
+        }) else { return false }
+        let fps = next.effectiveFps
+        // The viewer can request exactly the rate the governor has already applied.
+        if fps == options.effectiveFps {
+            queue.sync { commitRate(next) }
+            return true
+        }
+        let cfg = streamConfig(width: settings.width, height: settings.height, bgra: settings.chroma == .yuv444, fps: fps)
+        audio?.configure(cfg)
+        let start = hostTimeMicros()
+        do {
+            try await stream.updateConfiguration(cfg)
+        } catch {
+            guard !epoch.isClosed else { throw Stopped(final: true) }
+            log("capture: live FPS update failed (\(error.localizedDescription)), restarting capture")
+            return false
+        }
+        // A queued SetMode may itself be live. Even if it requested a stop, it needs to
+        // see the rate SCK actually applied when it acquires the gate.
+        guard !epoch.isClosed else { throw Stopped(final: true) }
+        return queue.sync {
+            guard running, let encoder else { return false }
+            let ceiling = next.ceiling(width: settings.width, height: settings.height, chroma: settings.chroma)
+            optionsLock.withLock { ceilingBpsValue = ceiling }
+            let bitrate = onCeilingChanged?(ceiling) ?? ceiling
+            guard encoder.updateRate(fps: fps, bitrate: bitrate) else {
+                log("capture: live encoder rate update failed, restarting capture")
+                return false
+            }
+            let old = ptsFps
+            commitRate(next)
+            log("capture: live FPS \(old) -> \(fps) in \((hostTimeMicros() - start) / 1000) ms, ceiling \(ceiling / 1_000_000) Mbps\(governor?.holdingFps == true ? ", holding for this target" : "")")
+            return true
+        }
+    }
+
+    /// On queue. Leave a concurrent setMaxWidth intact.
+    private func commitRate(_ next: Options) {
+        updateOptions { o in
+            o.fps = next.fps
+            o.adaptiveFps = next.adaptiveFps
+        }
+        ptsFps = next.effectiveFps
+        resetGovernor(next)
     }
 
     /// Inside `lifecycle`.
@@ -308,52 +406,40 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
         let prevDisplay = options.displayID
         if display.displayID != prevDisplay { log("capture: display \(prevDisplay) -> \(display.displayID)") }
-        updateOptions { $0.displayID = display.displayID }
         // ActiveDisplay.mode: CoreGraphics reports no mode for our own virtual display.
         let mode = ActiveDisplay.mode(of: display.displayID)
         let nativeW = mode?.pixelWidth ?? display.width
+        let nativeH = mode?.pixelHeight ?? display.height
         let scale = Float(nativeW) / Float(max(display.width, 1))
         // Downscale very large displays (keep aspect), round to even; never below 2x2 (a tiny
         // ViewSize used to make this 0x0, ViewSizeLimits).
-        updateOptions { o in
+        var changedTarget = false
+        let opts = optionsLock.withLock { () -> Options in
+            var o = optionsValue
+            o.displayID = display.displayID
+            let size = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: nativeH, maxWidth: o.maxWidth)
+            let scope = (display.displayID, size.w, size.h)
+            changedTarget = governorTarget.map { $0 != scope } ?? false
+            governorTarget = scope
             if o.mode == .hybrid && o.codec != .hevc { o.mode = .fast }
             // The adaptive caps are for fast and hybrid modes. Sharp mode (4:4:4 every frame) is the
             // user's explicit choice of detail over frame rate: it keeps the native size and rate.
-            if o.mode == .sharp || !Self.adaptiveWidthEnabled { o.adaptiveCap = nil; o.adaptiveFps = nil }
+            if changedTarget || o.mode == .sharp || !Self.adaptiveWidthEnabled { o.adaptiveCap = nil; o.adaptiveFps = nil }
             // A nominal rate at or below the cap (the viewer asked for less) makes the cap moot:
             // drop it, so a later lift doesn't re-capture at the same rate.
             if let f = o.adaptiveFps, o.nominalFps <= f { o.adaptiveFps = nil }
+            optionsValue = o
+            return o
         }
-        let opts = options  // one consistent snapshot for this start
-        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: mode?.pixelHeight ?? display.height, maxWidth: opts.effectiveMaxWidth)
+        if changedTarget { queue.sync { governor = nil } }
+        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: nativeH, maxWidth: opts.effectiveMaxWidth)
         let target = mode.map { CaptureTarget(displayID: display.displayID, pointWidth: $0.width, pointHeight: $0.height,
                                               pixelWidth: $0.pixelWidth, pixelHeight: $0.pixelHeight, captureWidth: pw, captureHeight: ph) }
         let hybrid = opts.mode == .hybrid
         let baseChroma: Chroma = (opts.mode == .sharp && opts.codec == .hevc) ? .yuv444 : .yuv420
         let fps = opts.effectiveFps
-        let autoBps = Int(Double(pw * ph * fps) * (baseChroma == .yuv444 ? 0.25 : 0.2))
-        let bps = opts.bitrateKbps > 0 ? opts.bitrateKbps * 1000 : min(autoBps, 250_000_000)
+        let bps = opts.ceiling(width: pw, height: ph, chroma: baseChroma)
         optionsLock.withLock { ceilingBpsValue = bps }
-
-        // Latency tuning knobs (docs/LATENCY.md hypothesis a): SCK's queue depth and frame-rate cap.
-        let env = ProcessInfo.processInfo.environment
-        let queueDepth = Int(env["GLIDE_SCK_QUEUE_DEPTH"] ?? "").map { max(1, min($0, 8)) } ?? 5
-        let nativeInterval = env["GLIDE_SCK_INTERVAL"] == "native"
-        func streamConfig(bgra: Bool, fps: Int) -> SCStreamConfiguration {
-            let cfg = SCStreamConfiguration()
-            cfg.width = pw
-            cfg.height = ph
-            // "native": no cap (CMTime.zero = every display refresh); default: 1/fps.
-            cfg.minimumFrameInterval = nativeInterval ? .zero : CMTime(value: 1, timescale: CMTimeScale(fps))
-            cfg.queueDepth = queueDepth
-            cfg.showsCursor = false
-            cfg.capturesAudio = false
-            cfg.pixelFormat = bgra ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-            cfg.colorSpaceName = CGColorSpace.sRGB
-            cfg.scalesToFit = true
-            return cfg
-        }
 
         let enc = try VideoEncoder(.init(width: pw, height: ph, codec: opts.codec, chroma: baseChroma, fps: fps, bitrate: bps))
         let vc = VideoConfig(width: UInt16(pw), height: UInt16(ph), codec: opts.codec, chroma: baseChroma, scale: scale)
@@ -366,7 +452,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
-        let baseCfg = streamConfig(bgra: baseChroma == .yuv444, fps: fps)
+        let baseCfg = streamConfig(width: pw, height: ph, bgra: baseChroma == .yuv444, fps: fps)
         audio?.configure(baseCfg)
         let base = SCStream(filter: filter, configuration: baseCfg, delegate: self)
         try base.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -375,7 +461,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
         // Hybrid mode captures the 4:4:4 sharp frame on demand via SCScreenshotManager instead of
         // running a second full-rate BGRA SCStream continuously.
-        let sharpCfg: SCStreamConfiguration? = (hybrid && !noSharpStream) ? streamConfig(bgra: true, fps: 5) : nil
+        let sharpCfg: SCStreamConfiguration? = (hybrid && !noSharpStream) ? streamConfig(width: pw, height: ph, bgra: true, fps: 5) : nil
 
         try stillWanted()
         let gen = queue.sync { () -> UInt64 in
@@ -412,19 +498,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.ptsFps = fps
             self.running = true
             self.captureWidth = pw
-            if opts.mode != .sharp && Self.adaptiveWidthEnabled {
-                if self.governor?.fps != opts.nominalFps {
-                    self.governor = CaptureSizeGovernor(fps: opts.nominalFps, cap: opts.adaptiveCap, fpsCap: opts.adaptiveFps)
-                } else {
-                    // What this start committed, which an overlapping restart can make differ from
-                    // the governor's own idea (it must be able to lift what is actually applied).
-                    self.governor?.adopt(cap: opts.adaptiveCap, fpsCap: opts.adaptiveFps)
-                }
-                self.governor?.restarted(nowUs: hostTimeMicros())
-                self.startGovernorTimer()
-            } else {
-                self.governor = nil
-            }
+            self.resetGovernor(opts)
+            if self.governor != nil { self.startGovernorTimer() }
             self.optionsLock.withLock { self.runningTargetValue = target }
             return self.sessionGen
         }
@@ -467,6 +542,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         sessionGen &+= 1
         cancelIdleTimer()
         baseStream = nil
+        pendingAdaptive = nil
         sharpFilter = nil
         sharpConfig = nil
         encoder?.invalidate(); encoder = nil
@@ -522,24 +598,43 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// `GLIDE_ADAPTIVE_WIDTH=0` turns the adaptive cap (fast and hybrid modes) off.
     static let adaptiveWidthEnabled = ProcessInfo.processInfo.environment["GLIDE_ADAPTIVE_WIDTH"] != "0"
-    /// Queue-confined. Kept across restarts of the same mode and rate, so a cap that keeps
-    /// coming back needs longer stillness before the next lift (`CaptureSizeGovernor.relapses`).
+    /// Inside lifecycle: display and size *before* adaptive width limits. Stepping down the
+    /// width must not erase what we learned at native size.
+    private var governorTarget: (UInt32, Int, Int)?
+    /// Queue-confined. Kept across restarts at the same target and nominal rate.
     private var governor: CaptureSizeGovernor?
     private var governorTimer: DispatchSourceTimer?
     /// Encoded width of the current start (queue-confined).
     private var captureWidth = 0
+
+    private func resetGovernor(_ opts: Options) {
+        pendingAdaptive = nil
+        guard opts.mode != .sharp, Self.adaptiveWidthEnabled else { governor = nil; return }
+        if governor?.fps != opts.nominalFps {
+            governor = CaptureSizeGovernor(fps: opts.nominalFps)
+        }
+        governor?.adopt(cap: opts.adaptiveCap, fpsCap: opts.adaptiveFps)
+        governor?.restarted(nowUs: hostTimeMicros())
+    }
+
+    private func requestAdaptiveChange() {
+        guard let governor, let onAdaptiveCap else { return }
+        let change = AdaptiveChange(generation: sessionGen, width: governor.cap, fps: governor.fpsCap)
+        pendingAdaptive = change
+        onAdaptiveCap(change)
+    }
 
     private func startGovernorTimer() {
         governorTimer?.cancel()
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
         t.setEventHandler { [weak self] in
-            guard let self, self.running, var g = self.governor else { return }
+            guard let self, self.running, self.pendingAdaptive == nil, var g = self.governor else { return }
             let lifted = g.idleCheck(nowUs: hostTimeMicros())
             self.governor = g
             if lifted {
-                log("capture: the screen has been still for \(g.idleUs / 1_000_000) s; lifting the capture caps (re-capturing at the native width and \(g.fps) fps)")
-                self.onAdaptiveCap?(.lift)
+                log("capture: the screen has been still for \(g.idleUs / 1_000_000) s; restoring native width at \(g.effectiveFps) fps")
+                self.requestAdaptiveChange()
             }
         }
         t.resume()
@@ -590,9 +685,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         if replacedPending { stats.skippedBusy += 1 }
         // Only frames skipped because the encoder was full count against the capture size; frames
         // held back by network backpressure (`canSend`) are the send queue's business.
-        if let step = governor?.frameCaptured(nowUs: cbUs, replacedPending: replacedPending && encoding >= maxInFlight, captureWidth: captureWidth) {
-            log("capture: the encoder can't keep up at \(captureWidth) px wide and \(ptsFps) fps (more than \(Int((governor?.skipRatio ?? 0) * 100))% of frames skipped); re-capturing at \(step)")
-            onAdaptiveCap?(.step(step))
+        if pendingAdaptive == nil, let step = governor?.frameCaptured(nowUs: cbUs, replacedPending: replacedPending && encoding >= maxInFlight, captureWidth: captureWidth) {
+            log("capture: the encoder can't keep up at \(captureWidth) px wide and \(ptsFps) fps (more than \(Int((governor?.skipRatio ?? 0) * 100))% of frames skipped); stepping down to \(step)")
+            requestAdaptiveChange()
         }
         resumeSharpIfDue(now: cbUs)
         latest = (pb, us, cbUs)
@@ -781,9 +876,11 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // Encoder PTS: strictly increasing even when re-encoding the same buffer (see wallclockPts).
         let submitUs = hostTimeMicros()
         if !isRefresh { stats.waitMs.append(Double(Int64(submitUs) - Int64(f.cb)) / 1000) }
-        basePtsIndex += 1
+        // Add the next duration instead of reinterpreting the entire frame count at the
+        // new rate (which jumps forward on a drop and goes backwards on recovery).
+        basePts = CMTimeAdd(basePts, CMTime(value: 1, timescale: CMTimeScale(ptsFps)))
         let encPts = wallclockPts ? CMTime(value: CMTimeValue(submitUs), timescale: 1_000_000)
-                                  : CMTime(value: basePtsIndex, timescale: CMTimeScale(max(1, ptsFps)))
+                                  : basePts
         enc.encode(f.pb, pts: encPts) { [weak self] result, _, ms in
             let encodedUs = hostTimeMicros()
             guard let self else { return }

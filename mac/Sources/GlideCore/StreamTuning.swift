@@ -51,7 +51,7 @@ public struct CaptureTarget: Equatable, Sendable, CustomStringConvertible {
 }
 
 /// Fast and hybrid modes: when the encoder can't keep up, lowers the frame rate first and the
-/// capture width only after that, and lifts both again once the screen has been still for a while.
+/// capture width only after that. Each governor follows one display, uncapped size and nominal rate.
 /// Text stays sharp: a 4K screen at 60 fps beats 2560 px at 120 fps for a desktop.
 ///
 /// "Can't keep up" is measured, not guessed: in a window of sustained motion (at least half the
@@ -59,11 +59,10 @@ public struct CaptureTarget: Equatable, Sendable, CustomStringConvertible {
 /// newer one before the encoder took them. Two such windows in a row take one step: above
 /// `fpsRung` fps, the frame rate drops to `fpsRung` at the same width (4K keeps up with 60 fps on
 /// an M3 Pro, not 120); at or below it, the width steps down one rung (2560, then 1920; never
-/// below 1920 or the native width). Once no frame has been captured for `idleUs`, both caps are
-/// lifted (a re-capture while nothing moves, so a still screen, and in hybrid mode its sharp
-/// layer, gets the native size and rate back). When the encoder falls behind again within
-/// `relapseUs` of a lift, the next lift needs a longer stillness (`idleSteps`: 5 s, 20 s, then
-/// 60 s), so content that keeps doing it re-captures rarely but never stays capped for good.
+/// below 1920 or the native width). Stillness restores the width and allows one retry at full
+/// speed. A second sustained overload holds the lower rate even across long pauses: a still
+/// desktop tells us nothing about encoder throughput. Width recovery still backs off after
+/// quick relapses (5 s, 20 s, then 60 s).
 public struct CaptureSizeGovernor: Sendable {
     public static let rungs = [2560, 1920]
     /// The frame rate tried at the same width before the width is capped. 60 Hz, 120 Hz and
@@ -104,6 +103,8 @@ public struct CaptureSizeGovernor: Sendable {
     private var captured = 0, skipped = 0
     private var strugglingWindows = 0
     private var lastCaptureUs: UInt64 = 0
+    private var fpsDrops = 0
+    public var holdingFps: Bool { fpsDrops >= 2 && fpsCap != nil }
     private var liftedAt: UInt64?
     /// Step-downs that came within `relapseUs` of a lift.
     public private(set) var relapses = 0
@@ -163,18 +164,20 @@ public struct CaptureSizeGovernor: Sendable {
         if let liftedAt, nowUs >= liftedAt, nowUs - liftedAt < relapseUs { relapses += 1 }
         liftedAt = nil
         switch step {
-        case .fps(let f): fpsCap = f
+        case .fps(let f):
+            fpsDrops += 1
+            fpsCap = f
         case .width(let w): cap = w
         }
         return step
     }
 
-    /// Periodic check while capturing: lift both caps once the screen has been still for `idleUs`.
-    /// Returns true when they were lifted (re-capture at the native width and nominal rate).
+    /// Returns true when stillness changed at least one cap. Restore native size even if
+    /// full speed proved unsustainable twice.
     public mutating func idleCheck(nowUs: UInt64) -> Bool {
-        guard cap != nil || fpsCap != nil, nowUs >= lastCaptureUs, nowUs - lastCaptureUs >= idleUs else { return false }
+        guard cap != nil || (fpsCap != nil && !holdingFps), nowUs >= lastCaptureUs, nowUs - lastCaptureUs >= idleUs else { return false }
         cap = nil
-        fpsCap = nil
+        if !holdingFps { fpsCap = nil }
         liftedAt = nowUs
         return true
     }
