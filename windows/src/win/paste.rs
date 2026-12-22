@@ -645,6 +645,12 @@ mod tests {
     fn fixture(name: &str, files: &[(&str, usize)], fault: Fault) -> Fixture {
         let dir = std::env::temp_dir().join(format!("glide-paste-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // What a failed test left there must not be taken for this one's files.
+        assert!(pump(Duration::from_secs(5), || unsafe { OpenClipboard(None) }.is_ok()));
+        unsafe {
+            EmptyClipboard().unwrap();
+            let _ = CloseClipboard();
+        }
         let rig = rig(files, fault);
         let placer = Placer::start(rig.paste.clone()).unwrap();
         Fixture { rig, placer, dir }
@@ -709,7 +715,8 @@ mod tests {
             println!("{name}: modified {:?}", t.duration_since(std::time::UNIX_EPOCH).unwrap());
             let zone = std::fs::read_to_string(format!("{}:Zone.Identifier", p.display()));
             println!("{name}: zone {zone:?}");
-            assert!(zone.is_ok_and(|z| z.contains("ZoneId=3")), "{name}: no Mark of the Web");
+            // The shell doesn't mark an empty file: there is nothing in it to be careful with.
+            assert!(*size == 0 || zone.is_ok_and(|z| z.contains("ZoneId=3")), "{name}: no Mark of the Web");
         }
         f.finish();
 

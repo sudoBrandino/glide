@@ -474,7 +474,7 @@ is created on first run and rewritten when settings change. Most of it is in the
     object with a `FileGroupDescriptorW` and one `IStream` per file on the clipboard; names are asked
     for when something reads the descriptor, contents when it reads a stream. It lives on its own
     thread, so neither window waits for the other. `ZoneIdentifier` tells Explorer to mark the files
-    (Mark-of-the-Web). It leaves the clipboard when the connection ends, something else is copied on
+    (Mark-of-the-Web); Windows leaves empty files unmarked. It leaves the clipboard when the connection ends, something else is copied on
     the Mac, or clipboard sync goes off.
     - Reading the clipboard doesn't start a transfer: the item carries the formats that tell clipboard
       history, cloud clipboard and managers to skip it, and asking for the contents without a file
