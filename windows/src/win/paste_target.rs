@@ -1,7 +1,8 @@
 //! Where a paste goes, as far as it can be told: the folder shown by the Explorer window in front.
 //! The clipboard doesn't say. It only decides whether the files' Mark of the Web is offered as a
 //! stream (`paste::Entry::Mark`): on a drive without named streams (exFAT, FAT32, some network
-//! shares) Explorer would stop with an error for each. Whenever in doubt the marks are offered.
+//! shares) Explorer would stop with an error for each. Whenever in doubt the marks are offered:
+//! a needless error is better than files that don't say where they came from.
 
 use std::time::Duration;
 use windows::core::{w, Interface, Result, HSTRING, PWSTR};
@@ -20,8 +21,8 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 /// window that doesn't answer can't hold up the paste; `wait` waits for `wake`.
 pub fn lacks_streams(wake: impl Fn() + Send + 'static, wait: impl FnOnce(Duration)) -> bool {
     let front = unsafe { GetForegroundWindow() };
-    if class_of(front) != "CabinetWClass" {
-        return false; // the desktop, a file dialog, another program
+    if class_of(front) != "CabinetWClass" || !in_file_list(front) {
+        return false; // the desktop, a file dialog, another program, a folder in the navigation pane
     }
     let front = front.0 as isize;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -45,6 +46,25 @@ fn class_of(hwnd: HWND) -> String {
     String::from_utf16_lossy(&name[..n as usize])
 }
 
+/// Is the keyboard in the file list of `front`? Only then does a paste go to the folder shown (or
+/// to one selected in it, on the same drive): the navigation pane has a paste of its own.
+fn in_file_list(front: HWND) -> bool {
+    unsafe {
+        let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(GetWindowThreadProcessId(front, None), &mut gui).is_err() {
+            return false;
+        }
+        let mut at = gui.hwndFocus;
+        while !at.is_invalid() && at != front {
+            if class_of(at) == "SHELLDLL_DefView" {
+                return true;
+            }
+            at = GetParent(at).unwrap_or_default();
+        }
+        false
+    }
+}
+
 /// The folder in the Explorer window `front`, in its active tab. None: not a folder with a path.
 unsafe fn folder_of(front: HWND) -> Result<Option<String>> {
     // Windows 11 lists every tab as a window of its own; the active one's comes first.
@@ -52,7 +72,7 @@ unsafe fn folder_of(front: HWND) -> Result<Option<String>> {
     let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
     for i in 0..windows.Count()? {
         let Ok(browser) = windows.Item(&i.into()).and_then(|d| d.cast::<IWebBrowserApp>()) else { continue };
-        if browser.HWND()?.0 as isize != front.0 as isize {
+        if browser.HWND()?.0 != front.0 as isize {
             continue;
         }
         if tab.is_some() {
