@@ -262,7 +262,7 @@ pub fn usbipd_args(s: &Step) -> Option<Vec<String>> {
 pub fn exit_text(code: Option<i32>) -> &'static str {
     match code {
         Some(EXIT_OK) => "Done.",
-        Some(EXIT_NO_RULE) => "Glide couldn't add its firewall rule for usbipd, so nothing was shared.",
+        Some(EXIT_NO_RULE) => "Glide couldn't put its firewall rule for usbipd in place, so it shared nothing new. A device you shared before is still shared, and other computers on the network may be able to use it: try Repair again, or stop sharing it.",
         Some(EXIT_NO_USBIPD) => "usbipd-win isn't installed.",
         Some(EXIT_PACKAGED) => "The Microsoft Store version of Glide can't change Windows Firewall or share devices yet. Use the installer (MSI) version for USB devices.",
         Some(EXIT_USAGE) => "Glide's USB setup step didn't understand its options.",
@@ -426,6 +426,7 @@ mod tests {
         }
         assert_eq!(usbipd_args(&Step::UnbindAll).unwrap(), v(&["unbind", "--all"]));
         assert_eq!(usbipd_args(&Step::Rule(WslChoice::BlockAll)), None);
-        assert!(exit_text(Some(EXIT_NO_RULE)).contains("nothing was shared"));
+        let no_rule = exit_text(Some(EXIT_NO_RULE));
+        assert!(no_rule.contains("shared nothing new") && no_rule.contains("before is still shared"), "an earlier share may be open: {no_rule}");
     }
 }

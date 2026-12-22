@@ -342,8 +342,8 @@ because the user approved something of Glide's.
   settings: malware that has already taken over the running Glide could ask for other firewall
   changes with it, but can't run a program as administrator through it.
 - **Sharing and unsharing a USB device** needs `usbipd.exe` as administrator, and runs `Glide.exe
-  --usb-setup` elevated. That process loads libraries from System32 only, both those it is linked
-  to and those it loads later, so one planted in Glide's folder isn't used. Paths in firewall rules
+  --usb-setup` elevated. In that process, the libraries it is linked to and every library looked
+  up by name later come from System32 only, so one planted in Glide's folder isn't used. Paths in firewall rules
   and services are expanded with the machine's environment variables only, never the user's.
 - **Residual: a replaced `Glide.exe` in the USB step.** In a per-user install
   (`%LOCALAPPDATA%\Glide`) a program of the same user can replace `Glide.exe` before the USB prompt,
@@ -353,6 +353,12 @@ because the user approved something of Glide's.
   releases are signed ([CODE_SIGNING.md](CODE_SIGNING.md)) and the prompt names the publisher. The
   MSI installs to Program Files, where only administrators can replace the file, and isn't
   affected; the Microsoft Store package never elevates.
+- **Unelevated, the protection is narrower.** All three programs (`Glide.exe`, `glide-client.exe`,
+  `glide-host.exe`) load the libraries they are linked to from System32 only, and so does the one
+  Glide loads by name itself (`uxtheme.dll`). Windows components, drivers and shell extensions
+  running inside an ordinary Glide process still follow Windows' default search for what they load
+  by name, which includes Glide's folder. Such a library would run with the user's own rights,
+  which its author had already.
 - **Always possible:** any program of the user's can show a UAC prompt of its own at any time. Read
   what the prompt names.
 

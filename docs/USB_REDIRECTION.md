@@ -406,8 +406,8 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
 5. **Elevated code stays small.** Changing the rule alone (**Repair**) runs no Glide code elevated:
    Windows' own elevated firewall object does it, as for **Repair firewall…**
    ([THREAT_MODEL.md](THREAT_MODEL.md#administrator-approval-on-windows)). The elevated step
-   (`Glide.exe --usb-setup`, for anything with bind or unbind in it) loads libraries from System32
-   only, and runs `usbipd.exe` by an absolute path only an administrator can change
+   (`Glide.exe --usb-setup`, for anything with bind or unbind in it) looks libraries up in
+   System32 only, and runs `usbipd.exe` by an absolute path only an administrator can change
    (the installer's `APPLICATIONFOLDER` in HKLM, else the Program Files known folder; never an
    environment variable or `PATH`), with a fixed argument list, and changes nothing else. It
    refuses to run it when the file or the folders above it are owned by, or writable by, anyone

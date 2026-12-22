@@ -376,9 +376,9 @@ jobs:
           $exe = cargo test --locked --lib --no-run --message-format=json | ConvertFrom-Json |
             Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | Select-Object -Last 1 -ExpandProperty executable
           tests\repair-unelevated.ps1 -TestExe $exe
-      - name: No libraries from Glide.exe's own folder (#129)
+      - name: No linked libraries from the programs' own folder (#129)
         shell: pwsh
-        run: tests\planted-dlls.ps1 -Exe target\release\Glide.exe
+        run: tests\planted-dlls.ps1 -Dir target\release
       - name: Probe smoke test
         shell: pwsh
         run: |
@@ -392,11 +392,11 @@ jobs:
           if ($p.ExitCode -eq 101 -or $p.ExitCode -lt 0) { Write-Error "--probe crashed"; exit 1 }
           Get-Content probe.json -Raw | ConvertFrom-Json | Out-Null
 
-  # The MinGW Glide.exe, the one releases ship: it loads no library from its own folder.
+  # The MinGW exes, the ones releases ship: they load no linked library from their own folder.
   planted:
     permissions:
       contents: read
-    name: Glide.exe ignores planted libraries (MinGW build)
+    name: Exes ignore planted libraries (MinGW build)
     needs: [changes, rust]
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.rust.result == 'success' }}
     runs-on: windows-latest
@@ -407,10 +407,11 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: glide-windows-x64
+          pattern: glide-*-x64
           path: out/windows
+          merge-multiple: true
       - shell: pwsh
-        run: windows\tests\planted-dlls.ps1 -Exe out\windows\Glide.exe
+        run: windows\tests\planted-dlls.ps1 -Dir out\windows
 
   # Microsoft Store MSIX: pack Glide.exe from the MinGW cross-build (same binary as release.yml),
   # validate manifest/resources/contents, sideload-test on a throwaway self-signed copy, and

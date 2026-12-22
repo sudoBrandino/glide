@@ -300,8 +300,9 @@ pub fn has_own_rule(rules: &[Rule], exe: &str, port: u16, name: &str) -> bool {
 #[derive(Debug, Default, PartialEq)]
 pub struct AppRepair {
     /// Local rules to remove: the old programs' rules in Glide.exe's folder (`old_rules`), and
-    /// Allow rules with Glide's own name for this exe that no longer do its job (turned off,
-    /// another port, one network type), which the repair replaces.
+    /// TCP Allow rules with Glide's own name for this exe that no longer do its job (turned off,
+    /// another port, one network type), which the repair replaces. Never one for Public networks,
+    /// nor one that may be Windows' own.
     pub remove: Vec<usize>,
     /// Windows prompt blocks to disable (`host_repair`).
     pub disable: Vec<usize>,
@@ -323,7 +324,14 @@ pub fn app_repair(rules: &[Rule], exe: &str, port: u16, reverse: Option<u16>, bl
         if !has_own_rule(rules, exe, p, name) {
             plan.add.push((name, p));
             let stale = rules.iter().enumerate().filter(|(_, r)| {
-                r.source == Source::Local && r.allow && r.name.eq_ignore_ascii_case(name) && r.for_exe(exe) && r.prompt != Some(true)
+                r.source == Source::Local
+                    && r.allow
+                    && r.name.eq_ignore_ascii_case(name)
+                    && r.for_exe(exe)
+                    // Only a rule like the ones Glide adds, known not to be Windows' own.
+                    && r.protocol == PROTO_TCP
+                    && r.profiles & PROFILE_PUBLIC == 0
+                    && r.prompt == Some(false)
             });
             for (i, _) in stale {
                 if !plan.remove.contains(&i) {
@@ -734,7 +742,16 @@ mod tests {
         // and Windows' own rules stay.
         let plan = app_repair(&cases, GLIDE, 7421, None, false);
         assert_eq!(plan.add, vec![(APP_RULE, 7421)]);
-        assert_eq!(plan.remove, vec![0, 1, 2, 3]);
+        assert_eq!(plan.remove, vec![0, 1, 2], "TCP rules only");
+        // Public rules stay, and so does one whose kind is unknown (the registry couldn't be read).
+        let keep = [
+            rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PUBLIC, GLIDE),
+            rule(APP_RULE, true, PROTO_TCP, "7500", PROFILE_ALL, GLIDE),
+            Rule { prompt: None, ..rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PUBLIC, GLIDE) },
+            Rule { prompt: None, ..rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, GLIDE) },
+        ];
+        let plan = app_repair(&keep, GLIDE, 7421, None, false);
+        assert_eq!((plan.remove, plan.add), (vec![], vec![(APP_RULE, 7421)]));
         // A Group Policy rule with the name counts (and is never removed); any protocol counts.
         let gp = Rule { source: Source::Policy, ..rule(APP_RULE, true, PROTO_ANY, "7421", PROFILE_ALL, GLIDE) };
         assert!(has_own_rule(&[gp], GLIDE, 7421, APP_RULE));
