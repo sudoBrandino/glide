@@ -60,11 +60,11 @@
   <!-- A real recording can go in the frame below once there is one. See brand/BRAND_GUIDE.md, "Clips to record". -->
   <section class="sharp wrap" aria-labelledby="sharp-title">
     <div class="screen" id="screen">
-      <canvas id="pixels" role="img" aria-label="A few lines of code, enlarged four times. Above the blue bar the colored letters are smeared. Below it they are crisp."></canvas>
+      <canvas id="pixels" role="img" aria-label="A few lines of code, enlarged. Above the blue bar the colored letters are smeared. Below it they are crisp."></canvas>
       <svg class="frame" aria-hidden="true"><path class="ink" id="bezel"/><path class="blue" id="blade"/></svg>
       <p class="tag moving" id="tag-moving" aria-hidden="true">While it moves</p>
       <p class="tag still" id="tag-still" aria-hidden="true">Once it stops</p>
-      <div class="grip" id="grip" role="slider" tabindex="0" aria-label="Compare moving and still text" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+      <div class="grip" id="grip" role="slider" tabindex="0" aria-label="Compare moving and still text" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 9.5 12 4.5 17 9.5M7 14.5 12 19.5 17 14.5"/></svg>
       </div>
       <noscript><p>With JavaScript on, you can compare the two pictures here. <a href="https://github.com/sudoBrandino/glide#text-you-can-read-all-day">See them side by side on GitHub</a>.</p></noscript>
@@ -119,7 +119,7 @@
       </li>
       <li>
         <h3>On the PC</h3>
-        <p><a href="/download/windows">Download the .zip</a>, extract it to a folder you’ll keep and run <b>Glide.exe</b>. Add your Mac by its address, or pick it from your Tailscale devices.</p>
+        <p><a href="/download/windows">Download the .zip</a>, extract it to a folder you’ll keep and run <b>Glide.exe</b>. If you don’t have Microsoft’s HEVC Video Extensions, get them from the Microsoft Store. Add your Mac by its address, or pick it from your Tailscale devices.</p>
         <p class="warn"><b>Windows will warn you.</b> The files are unsigned, so SmartScreen shows an unknown publisher. Click <b>More info</b>, then <b>Run anyway</b>.</p>
       </li>
       <li>
@@ -138,7 +138,7 @@
         <pre tabindex="0"><code>brew install --cask sudobrandino/glide/glide-host &amp;&amp; glide-setup</code></pre>
         <h4>Windows, in PowerShell</h4>
         <pre tabindex="0"><code>irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex</code></pre>
-        <p>Both scripts are short and check the download’s checksum. Read <a href="https://github.com/sudoBrandino/glide/blob/main/install.sh">install.sh</a> or <a href="https://github.com/sudoBrandino/glide/blob/main/install.ps1">install.ps1</a> first.</p>
+        <p>Both scripts check the download’s checksum. Read <a href="https://github.com/sudoBrandino/glide/blob/main/install.sh">install.sh</a> or <a href="https://github.com/sudoBrandino/glide/blob/main/install.ps1">install.ps1</a> first.</p>
       </details>
       <p>Firewalls, updates, uninstalling and fixes are in the <a href="https://github.com/sudoBrandino/glide/blob/main/docs/INSTALL.md">install guide</a>.</p>
     </div>

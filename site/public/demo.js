@@ -58,6 +58,7 @@ function layout() {
   box.max = h - box.min;
   for (const c of [view.canvas, canvas]) Object.assign(c, { width: box.cw, height: box.ch });
   Object.assign(canvas.style, { left: `${box.x}px`, top: `${box.y}px`, width: `${box.cw * zoom}px`, height: `${box.ch * zoom}px` });
+  offset = Math.round(offset / box.row) * box.row;
   drawText();
   drawBar();
 }
@@ -104,7 +105,7 @@ function drawBar() {
   $('tag-moving').classList.toggle('off', bar < 0.05);
   $('tag-still').classList.toggle('off', bar > 0.95);
   const pct = Math.round(bar * 100);
-  grip.setAttribute('aria-valuenow', pct);
+  grip.setAttribute('aria-valuenow', 100 - pct); // how much is sharp, so Up raises it
   grip.setAttribute('aria-valuetext', pct === 0 ? 'All still: sharp' : pct === 100 ? 'All moving: smeared color' : `Top ${pct}% moving, the rest still and sharp`);
 }
 
@@ -131,6 +132,11 @@ const moveBar = (to, ms) => {
 
 function set(value) {
   run++;
+  const line = Math.round(offset / box.row) * box.row;
+  if (offset !== line) {
+    offset = line;
+    drawText();
+  }
   bar = Math.min(1, Math.max(0, value));
   drawBar();
 }
@@ -162,7 +168,7 @@ $('scroll').addEventListener('click', async () => {
   const id = run;
   await moveBar(1, 180);
   const from = offset;
-  const by = box.row * 9;
+  const by = (Math.round(from / box.row) + 9) * box.row - from; // always stop on a whole line
   await animate(1500, (t) => { offset = Math.round(from + by * (t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) ** 2)); drawText(); drawBar(); });
   await wait(200);
   if (id === run) moveBar(0, 420);
@@ -181,7 +187,7 @@ if (!still.matches) {
     if (!entries[0].isIntersecting) return;
     seen.disconnect();
     if (!run) moveBar(middle(), 1100);
-  }, { threshold: 0.8 });
+  }, { threshold: Math.min(1, innerHeight / screen.clientHeight) * 0.8 });
   seen.observe(screen);
 }
 

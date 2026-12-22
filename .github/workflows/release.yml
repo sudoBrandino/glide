@@ -32,7 +32,7 @@ name: Release
 #           SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG,
 #           SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG, SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG
 #                                                     SignPath (SignPath Foundation certificate,
-#                                                     docs/CODE_SIGNING.md); used instead of Azure
+#                                                     docs/RELEASING.md); used instead of Azure
 #                                                     when both are set. Nothing changes until
 #                                                     all six are set; final X.Y.Z tags only.
 #
@@ -166,7 +166,7 @@ jobs:
       HAS_SELF_SIGN: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SELF_SIGN_P12 != '' }}
       HAS_AZURE_SIGNING: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_CERT_PROFILE != '' }}
       # Final X.Y.Z tags only: a prerelease's exes say X.Y.Z-pre but its MSI can only say X.Y.Z, and
-      # SignPath Foundation requires one product version across a release (docs/CODE_SIGNING.md).
+      # SignPath Foundation requires one product version across a release (docs/RELEASING.md).
       HAS_SIGNPATH_SIGNING: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' && vars.SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG != '' && vars.SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG != '' }}
       GLIDE_ALLOW_UNSIGNED: ${{ vars.GLIDE_ALLOW_UNSIGNED }}
     steps: &mac-steps
@@ -450,7 +450,7 @@ jobs:
           path: out/windows
       - name: Build commit (as the exes record it)
         run: echo "GLIDE_BUILD_COMMIT=${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
-      # SignPath (docs/CODE_SIGNING.md): the exes as uploaded by windows-build, signed after the
+      # SignPath (docs/RELEASING.md): the exes as uploaded by windows-build, signed after the
       # maintainer approves the request in SignPath; the signed files replace out/windows/*.exe.
       - name: Sign the exes (SignPath)
         if: env.HAS_SIGNPATH_SIGNING == 'true'

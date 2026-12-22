@@ -101,8 +101,8 @@ brew install --cask sudobrandino/glide/glide-host && glide-setup
 irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex
 ```
 
-The scripts check the download against the release's checksums. They are short: read
-[`install.sh`](install.sh) and [`install.ps1`](install.ps1) before you run them.
+The scripts check the download against the release's checksums. Read
+[`install.sh`](install.sh) or [`install.ps1`](install.ps1) before you run it.
 
 </details>
 

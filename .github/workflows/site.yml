@@ -2,7 +2,8 @@ name: Site
 
 on:
   pull_request:
-    paths: ["site/**", "brand/**", ".github/workflows/site.yml"]
+    # The tests also check the page's links into the rest of the repository.
+    paths: ["site/**", "brand/**", ".github/workflows/site.yml", "docs/**", "install.*", "CHANGELOG.md", "SECURITY.md", "tools/test-release-verify.sh"]
   push:
     branches: [main]
     paths: ["site/**", "brand/**", ".github/workflows/site.yml"]
@@ -54,5 +55,6 @@ jobs:
         if: env.HAS_TOKEN == 'true'
         run: |
           sleep 10
-          curl -fsS --retry 5 --retry-all-errors https://getglide.dev/ | grep -q '<title>Glide'
-          curl -fsSI https://getglide.dev/download/mac | grep -qi '^location: https://github.com/sudoBrandino/glide/releases/'
+          get() { curl -fsS --retry 10 --retry-delay 15 --retry-all-errors "$@"; }
+          get https://getglide.dev/ | grep -q '<title>Glide'
+          get -I https://getglide.dev/download/mac | grep -qi '^location: https://github.com/sudoBrandino/glide/releases/'

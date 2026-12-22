@@ -43,7 +43,8 @@ Developer ID are signed ad hoc or with the project's own certificate, as describ
 
 **Before you start:**
 
-- Glide connects the two machines directly, with no relay server, on TCP port 7420. The PC dials
+- Glide connects the two machines directly, with no relay server, on port 7420: TCP for everything, plus UDP for
+  video (it falls back to TCP if UDP is blocked). The PC dials
   the Mac. If your network only lets the Mac reach the PC (for example a Mac on a separate network
   segment), turn on reverse connect for that computer on the PC, and the Mac dials the PC instead.
 - **Using Tailscale?** If Tailscale is installed and signed in on both machines, Glide detects it
@@ -137,7 +138,7 @@ existing Glide lives (a 0.7 viewer's folder included), saves the Mac's address (
 Glide's settings, adds the **Glide** firewall rule (TCP 7421) and, with `-Reverse` (the Mac
 connects to the PC), the **Glide (reverse connect)** rule (TCP 7420), adds the **Glide** Start
 menu entry and asks whether to open Glide at sign-in. `-Uninstall` removes it again; the
-script's header lists the options. Read a script before you pipe it into a shell: both are short and in this repository
+script's header lists the options. Read a script before you pipe it into a shell: both are in this repository
 ([`install.sh`](../install.sh), [`install.ps1`](../install.ps1)). The sections below are the same
 steps by hand.
 
@@ -352,7 +353,7 @@ leaves Block rules behind if nobody with administrator rights chooses **Allow** 
 There are no passwords. Each viewer is paired with the Mac once, by comparing a 6-digit code:
 
 1. On the Mac: menu bar → **Pair New Viewer…**. This opens a 2-minute pairing window. (Without a
-   menu bar, for example over SSH: `~/Applications/Glide\ Host.app/Contents/MacOS/glide-host --pair`.)
+   menu bar, for example over SSH: `~/Applications/Glide.app/Contents/MacOS/glide-host --pair`.)
 2. On the PC, **Connect** to the Mac in Glide, or let it reconnect (see [4.2](#42-choose-who-connects)). A dialog on the PC
    shows a 6-digit code, and the Mac shows a code in an alert.
 3. If the two codes match, confirm on **both** sides. If they don't, cancel: something else
@@ -367,7 +368,7 @@ screen on the Mac, run `glide-host --pair` and then, once the PC shows the code,
 Either side can open the connection, and the protocol is the same in both directions. With
 reverse connect on, both sides listen and dial at the same time, so one direction that your
 network allows is enough. Below,
-`glide-host` stands for `~/Applications/Glide\ Host.app/Contents/MacOS/glide-host` (or the copy in
+`glide-host` stands for `~/Applications/Glide.app/Contents/MacOS/glide-host` (or the copy in
 `/Applications`).
 
 | | Mac (host) | PC (viewer) |
@@ -440,7 +441,7 @@ change; if it's unavailable, Glide logs why and streams the monitor. To check it
 before connecting (creates temporary test displays for about 30 s; windows may move meanwhile):
 
 ```sh
-~/Applications/Glide\ Host.app/Contents/MacOS/glide-host --virtual-display-selftest
+~/Applications/Glide.app/Contents/MacOS/glide-host --virtual-display-selftest
 ```
 
 Details: [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md).
