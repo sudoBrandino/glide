@@ -1,0 +1,18 @@
+# Groups for GitHub's "Generate release notes". Glide's own notes come from CHANGELOG.md
+# (tools/release.sh); these order the pull request list when it is added below them.
+changelog:
+  categories:
+    - title: New
+      labels: [enhancement]
+    - title: Fixed
+      labels: [bug]
+    - title: Security
+      labels: [security]
+    - title: Accessibility
+      labels: [accessibility]
+    - title: Documentation
+      labels: [documentation]
+    - title: Dependencies
+      labels: [dependencies]
+    - title: Everything else
+      labels: ["*"]

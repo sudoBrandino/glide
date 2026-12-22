@@ -1,8 +1,8 @@
 # Installing Glide
 
 This guide is for testers who install a prebuilt release from the
-[Releases page](https://github.com/sudoBrandino/glide/releases). To build from source, see the
-[README](../README.md#install-and-run) and [CONTRIBUTING.md](../CONTRIBUTING.md).
+[Releases page](https://github.com/sudoBrandino/glide/releases). To build from source, see
+[BUILDING.md](BUILDING.md) and [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 Glide has two parts:
 
@@ -402,7 +402,7 @@ network allows is enough. Below,
 - **Ctrl+Alt+Shift+H** shows the stats overlay, and **Ctrl+Alt+Shift+Space** opens the Glide
   menu. The tray icon has a menu too (your computers, This computer, Quit Glide).
 
-See the [README](../README.md) for display modes, file transfer and the other features.
+See the [user guide](USER_GUIDE.md) for display modes, file transfer and the other features.
 
 ### 4.4 Your Mac's displays and the virtual display
 
@@ -546,7 +546,7 @@ host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on 
 | The viewer waits forever ("Waiting for host on port 7420…") | It has no Mac address, so it only listens. Edit the computer in Glide and enter the Mac's address, or give the Mac the PC's address (its setup window, or `--set-connect`) and check This computer's firewall check |
 | Can't connect to the Mac | Check the address and that port 7420 is reachable (`Test-NetConnection MAC-ADDRESS -Port 7420` in PowerShell), and the macOS firewall ([2.4](#24-mac-firewall)) |
 | No hybrid or sharp mode, or no picture at all | Install the HEVC Video Extensions. `Glide.exe --viewer --probe` prints what the GPU can decode |
-| Blurry picture | See *Blurry picture* in the README's [Troubleshooting](../README.md#troubleshooting) section |
+| Blurry picture | See *Blurry picture* in the user guide's [Troubleshooting](USER_GUIDE.md#troubleshooting) section |
 
 When you report a bug, include `glide-host --version`, `Glide.exe --version`, the Mac and
 GPU models, and the relevant log lines. Report security problems privately, as described in

@@ -5,10 +5,11 @@
   "type": "module",
   "description": "Single-source brand asset generator for Glide (SVG, PNG, ICO, ICNS, MSIX, favicons, social banners).",
   "scripts": {
-    "build": "node scripts/build.mjs",
+    "build": "node scripts/build.mjs && node scripts/readme.mjs",
     "build:aperture": "node scripts/build.mjs --concept aperture",
     "build:slipstream": "node scripts/build.mjs --concept slipstream",
-    "build:keystone": "node scripts/build.mjs --concept keystone"
+    "build:keystone": "node scripts/build.mjs --concept keystone",
+    "build:readme": "node scripts/readme.mjs"
   },
   "dependencies": {
     "@resvg/resvg-js": "^2.6.2",

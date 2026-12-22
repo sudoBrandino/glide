@@ -1,0 +1,300 @@
+# Using Glide
+
+Everything Glide does once it's installed, and every setting. To install it, start with
+[INSTALL.md](INSTALL.md); to build it yourself, see [BUILDING.md](BUILDING.md).
+
+The Mac being controlled is the *host*. The PC in front of you is the *viewer*. The other
+direction, a Mac controlling a PC, is a preview with its own page:
+[WINDOWS_HOST.md](WINDOWS_HOST.md).
+
+- [Pairing and security](#security)
+- [The Mac's menu bar, settings and display mode](#host-menu-bar-and-display-mode)
+- [The Windows viewer](#the-windows-viewer)
+- [File transfer](#file-transfer)
+- [Which side connects](#network-model)
+- [Mac permissions, configuration file and flags](#mac-reference)
+- [Troubleshooting](#troubleshooting)
+
+## Security
+
+Security v2 ([`PROTOCOL.md`](PROTOCOL.md) §1–2):
+
+- **Handshake:** Noise_XX_25519_ChaChaPoly_SHA256. Each side has a long-term key: the Mac's in
+  `~/Library/Application Support/Glide/host-key`, the PC's DPAPI-encrypted in `identity.dpapi`.
+  No password exists, so there is nothing to guess offline.
+- **Pinning:** the Mac only accepts viewers in its paired list; the viewer only accepts the Mac key
+  it paired with ("HOST KEY CHANGED" otherwise, and it aborts before revealing its own key).
+- **Record layer:** ChaCha20-Poly1305 with the Noise transport keys and per-direction counters.
+  Any failure to decrypt closes the connection.
+- **Rate limiting:** failed attempts back off per address (1 s → 60 s); pre-auth records are capped.
+
+### Pairing (once per viewer)
+
+1. On the Mac: Glide menu → **Pair New Viewer…** (opens a 2-minute window), or headless:
+   `glide-host --pair` in a terminal.
+2. Start/reconnect the viewer. It shows a 6-digit code; the Mac shows the same code in an alert
+   (or the terminal asks you to type the code shown on the PC).
+3. Confirm on **both** sides only if the codes match. The keys are then pinned; later connections
+   need no interaction.
+
+Without a screen on the Mac: `glide-host --pair` (non-interactive) then, once the PC shows the
+code, `glide-host --pair-code NNNNNN` — the host checks the typed code itself.
+To unpair: **Unpair…** in Glide's computer list on the PC; Mac menu → *Paired Viewers ▸ name ▸ Remove…*
+(or `glide-host --unpair NAME`).
+
+Keep Glide on a trusted LAN and prefer the host-dials setup with a firewall rule that admits only
+the Mac.
+
+## Host menu bar and display mode
+
+`Glide.app` (built by `tools/make-host-app.sh`, installed as a LaunchAgent by
+`tools/install-host.sh`) shows a menu-bar item while *Allow this computer to be controlled* is on: state icon (waiting / dialing / connected / paused /
+problem), viewer name + IP, stream mode, resolution, fps / Mbps / encode ms, and actions (Disconnect,
+Pause, Connect to PC / Stop Connecting to PC, Send Files to Viewer…, Recent Transfers, Pair New Viewer…, Paired Viewers ▸ name ▸ Remove…,
+Display Mode, Virtual Display, Open Glide, Settings… (⌘,), Open Log, Allow This Computer to Be Controlled (unchecking it
+turns hosting off), Restart, Quit Glide, which asks first and stops the agent until the next login).
+With the switch on and no window open, Glide runs in the menu bar only; opening a window brings back
+its Dock icon. The last security event ("Rejected unknown viewer …", "Paired …") is shown as an
+info row.
+
+**Settings…** (⌘,) opens one Settings window for both roles: the viewer's organization sign-in,
+key remapping, full screen, Tailscale preference, session shortcuts and the log (General); *Allow
+this computer to be controlled*, its status, permissions, addresses, Tailscale, paired viewers with
+Pair New Viewer… and the setup checklist (This Computer); display mode and virtual display
+(Display); clipboard, audio and file transfer with the received-files folder (Sharing); and the
+PC's address for reverse connect, listening, Tailscale-only, the config folder and Reset Settings,
+which keeps paired viewers, this Mac's key and the switch (Advanced).
+`glide-host --settings-preview OUT.png --tab NAME` renders a tab without a server.
+
+## The Windows viewer
+
+The exe is self-contained: it uses static CRT and needs only system DLLs. Run it in the
+interactive desktop session:
+
+```bat
+Glide.exe                                     :: the app: your computers, Connect opens a session window
+Glide.exe --viewer 192.168.1.50               :: dial the host directly (0.7's glide-client.exe command line)
+Glide.exe --viewer 192.168.1.50 --no-listen   :: dial only
+Glide.exe --viewer --listen 7420              :: only wait for the host (glide-host --connect PC:7420)
+Glide.exe --viewer --connection "Studio Mac"  :: use a saved connection (and make it the default)
+```
+
+`glide-client.exe` and `glide-host.exe` still ship for one release; they start `Glide.exe`
+(`glide-client.exe ARGS` = `Glide.exe --viewer ARGS`), so 0.7 shortcuts and scripts keep working.
+
+- **F11** or **Alt+Enter** toggles borderless fullscreen.
+- `--mode fast|sharp|hybrid` picks the mode. The default is `hybrid` when the GPU decodes HEVC
+  4:4:4.
+- `--no-ctrl-as-cmd` turns off the Ctrl→Cmd remap.
+- **Saved connections:** Glide menu or tray → *Connections…* manages the Macs this viewer knows
+  (config `connections` / `active_connection`); tray → *Connect to* switches between them, and
+  `--list-connections` prints them.
+- The viewer keeps its window open across disconnects and reconnects on its own.
+
+See [`windows/README.md`](../windows/README.md) for every flag, `--probe`, `--bench` and the test
+hooks.
+
+## File transfer
+
+Files and folders go both ways over the session's encrypted connection ([PROTOCOL.md §6](PROTOCOL.md)):
+
+- **PC → Mac:** drag files or folders from Explorer onto the Glide window, or use the Glide menu's
+  *Send files to the Mac…* / *Send folder to the Mac…* (multi-select pickers). They land in
+  `~/Downloads/Glide/` on the Mac, which posts a notification ("Received 3 files", click to show
+  in Finder; the first time macOS asks to allow Glide's notifications) and lists them under
+  the menu bar's *Recent Transfers*.
+- **Mac → PC:** menu bar → *Send Files to Viewer…* (files and folders, multi-select), or copy
+  files in Finder (Cmd+C) and press **Ctrl+Alt+Shift+V** in the viewer (Glide menu: *Receive files
+  copied on the Mac*). They land in
+  `%USERPROFILE%\Downloads\Glide\`; a Windows notification opens the folder when clicked.
+- Progress shows as a line at the bottom of the viewer; **Ctrl+Alt+Shift+X** (or the tray menu, or
+  the Mac menu's *Cancel File Transfer*) cancels.
+- Safety: received names are sanitized (no `..`, absolute paths, drive letters, device names,
+  `:` streams, trailing dots, control or bidi characters), nothing is ever overwritten
+  (`a (2).txt`, `Photos (2)`), each file is written to a temp file and renamed only after its
+  SHA-256 verifies, files are marked as downloaded (macOS quarantine, Windows Mark-of-the-Web),
+  and nothing received is ever opened automatically. Symlinks and special files are never sent.
+- Chunks only use spare capacity: the host pauses them while video is backed up, and on the viewer
+  an input event never waits behind more than one 256 KiB chunk.
+- Settings: host.json `"files": {"enabled": true, "receive": true, "downloadDir": "~/Downloads/Glide",
+  "maxTotalBytes": 8589934592, "maxFiles": 10000}`; viewer config.json `file_transfer`,
+  `file_receive`, `download_dir`, `file_max_total_bytes`, `file_max_files`.
+
+**Display mode** (`"display"` in `~/Library/Application Support/Glide/host.json`, or the menu):
+
+| `mode` | physical display | virtual display (for the viewer's monitor size) |
+|---|---|---|
+| `automatic` (default) | untouched: keep physical displays as they are, the viewer scales the picture | `crisp` for normal viewers; for 4K-class viewers (≥ 3200×1800) `highDPIViewer`: `retina` (default, looks like 1920×1080) or `smooth` (looks like 2560×1440, downscaled) |
+| `crisp` | opt-in: switched to a non-HiDPI mode matching the viewer 1:1 (1440p viewer → 2560×1440 @1x) | the same |
+| `retina` | opt-in: switched to a HiDPI mode whose pixels match the viewer 1:1 (4K → looks like 1920×1080) | the same |
+| `smooth` | opt-in: switched to a HiDPI mode that looks like ≤ 2/3 of the viewer, downscaled to fit | the same |
+| `manual` | never touch the display mode | first mode only, never changed |
+
+For the opt-in switches the largest mode ≤ the viewer's size (same aspect preferred) wins. Switches
+are applied with `.forSession` scope before capture starts (mid-session: one re-capture →
+VideoConfig + keyframe), and the previous mode is restored 10 s after the viewer disconnects
+(`restoreOnDisconnect`, default true), or at once when you go back to Automatic. Changing the mode
+yourself during a session pauses switching until the next session (and that mode is kept). See
+[`DISPLAY_MANAGEMENT.md`](DISPLAY_MANAGEMENT.md).
+
+**Virtual display** (on by default; `"virtualDisplay"` in host.json or the menu's *Virtual Display*
+submenu). Glide never mirrors or rearranges your physical displays: with a monitor or the built-in
+panel online it streams them as they are (`"whenMonitorAttached": "stream"`, the default). When the
+Mac is headless (a Mac mini with no monitor, or a MacBook with the lid closed and no external
+monitor), Glide creates a virtual monitor with the viewer's exact pixels and monitor refresh rate
+(120/144 Hz viewers get a 120/144 Hz panel) and streams it 1:1, with no dummy plug. A 4K viewer gets
+a panel that looks like 1920×1080 at HiDPI (3840×2160 px); a 1440p viewer gets 2560×1440 at 1x. The
+**Display mode** policy above decides HiDPI or 1x.
+
+The lid closing mid-session creates the virtual display (after 1.8 s, so a brief close creates
+nothing); the lid opening again removes it half a second later and the session streams the built-in display.
+On a Mac without a monitor the virtual display is the only screen and is kept between sessions.
+`"whenMonitorAttached": "extend"` (menu: *Add an extra virtual display alongside physical
+displays*) adds one beside your monitors instead. A `"mirror"` left in host.json by 0.8.2 or
+earlier is read as `"stream"`. Opt out with `"enabled": false` or the menu.
+It uses a private CoreGraphics API and falls back to the physical display if that fails. Check it
+with `glide-host --virtual-display-selftest`. See
+[`VIRTUAL_DISPLAY.md`](VIRTUAL_DISPLAY.md).
+
+Only an authenticated viewer can replace the active session. Unauthenticated connections are
+closed after 5 s without a valid ClientHello; at most 4 can be pending (2 per source IP), and a new
+one evicts the oldest instead of being refused.
+
+## Network model
+
+Either side can open the TCP connection. Once it is open, the protocol is the same in both
+directions, and the viewer always sends the first handshake message. Both sides listen and dial
+at the same time, so one direction that the network allows is enough:
+
+| Side | Listens | Dials | Turn listening off |
+|---|---|---|---|
+| **Host** | On :7420 | The PC, once it knows its address: `glide-host --connect PC[:PORT]`, `connect` in `host.json`, or the setup window | `"listen": false` in `host.json` (only with a PC address) |
+| **Viewer** | On :7420 (`listen_port`) for a computer with reverse connect on ("Let the Mac send its screen to this PC"; off for computers you add) | The Mac, once it knows its address: a saved computer in Glide, or `Glide.exe --viewer MAC[:PORT]` | Turn reverse connect off in Edit, `--no-listen`, or `"accept_incoming": false` |
+
+The viewer with no Mac address (`Glide.exe --viewer --listen [PORT]`)
+only listens. Dialers retry every 2 s while disconnected, a listening viewer accepts again after
+every disconnect, and there is one session at a time.
+
+**Example: a one-way firewall.** Say the Mac (192.168.1.50) is on a restricted network segment.
+The firewall lets the Mac reach the PC (192.168.1.60) but blocks the other direction. The setup is:
+
+- The host has `connect` set to `192.168.1.60:7420` (the setup window's PC address), and
+  `"listen": false` so nothing listens on the Mac.
+- The viewer listens on 7420: `--listen 7420`, or the Mac saved with "Let the Mac send its screen
+  to this PC" on (its dialing just fails).
+- A Windows Firewall rule on the PC admits only 192.168.1.50 to `Glide.exe` at a fixed path.
+
+Nothing listens on the Mac, and the PC accepts the connection only from the Mac.
+
+## Mac reference
+
+**Permissions.** The host needs **Screen Recording** to capture and **Accessibility** to inject
+input. Grant both to *Glide*, not to Terminal:
+
+```sh
+~/Applications/Glide.app/Contents/MacOS/glide-host --request-permissions
+```
+
+This prompts for both permissions and waits until they are granted. A new Screen Recording grant
+only takes effect after the host restarts. The LaunchAgent restarts it on its own, or you can run
+`launchctl kickstart -k gui/$(id -u)/<bundle id>`.
+
+**Configuration** is stored in `~/Library/Application Support/Glide/host.json` (mode 0600):
+
+| key | meaning |
+|---|---|
+| `pairedViewers` | Viewers allowed to connect: `name`, public `key`, `paired` date (see Pairing below) |
+| `salt`, `password` | v1 leftovers: no longer used (kept so a rollback to v1 still works) |
+| `connect` | The PC's address (`HOST[:PORT]`). If it is set, the host dials the viewer as well as listening |
+| `connectAtLaunch` | `false`: don't dial `connect` when the host starts; menu bar → Connect to PC dials it (default `true`; `--connect` always dials) |
+| `listen` | `false`: don't listen while `connect` is set, so nothing on the Mac accepts connections (default `true`) |
+| `clipboard` | `{"enabled": true, "syncConcealed": false}`. `enabled: false` turns clipboard sync off; `syncConcealed: true` also syncs password-manager (concealed) pasteboard items to the viewer |
+| `audio` | `{"enabled": true}`. `false` doesn't send the Mac's sound (like `GLIDE_NO_AUDIO=1`) |
+| `display` | Display mode for sessions (see *Display mode* below) |
+| `virtualDisplay` | Virtual display settings (on by default; see *Virtual display* below) |
+| `files` | File transfer: `enabled`, `receive`, `downloadDir` (see *File transfer* below) |
+| `tailscale` | `{"preferTailscale": true, "bindOnly": false}`. `preferTailscale` lists and dials Tailscale addresses first; `bindOnly: true` accepts connections only on this Mac's Tailscale addresses (`--tailscale-only`; see docs/TAILSCALE.md) |
+| `securityKeys` | `{"enabled": false}`. Experimental: `true` lets a connected PC lend this Mac its SSH agent (the keys of a YubiKey plugged into the PC), once the PC turns it on for the session. Settings → Sharing → *Let a connected PC lend its security keys (SSH)*; see docs/SECURITY_KEYS.md, *Using SSH agent forwarding* |
+
+Every key is optional, and **Settings…** in the menu bar (⌘,) edits all of them except the v1
+leftovers. Display mode, turning the virtual display on or off, `securityKeys` and the login item apply at
+once; clipboard, audio, file transfer and the virtual display's `whenMonitorAttached` and
+`makeMain` apply from the next connection; `listen` after a restart.
+
+```sh
+H=~/Applications/Glide\ Host.app/Contents/MacOS/glide-host
+"$H" --set-connect 192.168.1.60:7420         # also dial this viewer (the host keeps listening)
+"$H" --pair                                  # open the 2-minute pairing window (see Pairing)
+"$H" --paired                                # list paired viewers;  --unpair NAME|KEY removes one
+"$H" --identity                              # this Mac's key fingerprint
+```
+
+The host's key is `host-key` in the same folder (0600; created on first start). Other flags:
+
+- `--port N` (default 7420)
+- `--connect HOST[:PORT]`
+- `--no-listen`: don't listen (only with `--connect`); `--set-listen on|off` saves it as `listen`
+- `--tailscale-only`: listen only on this Mac's Tailscale addresses; `--no-tailscale` ignores Tailscale
+- `--allow-control on|off|status`: the *Allow this computer to be controlled* switch (tells a
+  running Glide, or saves `allowControl` in `host.json`)
+- `--login-item on|off|unregister|status`: start the app at login (the switch does this itself)
+- `--agent-socket-path`, `--ssh-agent-setup`: print the SSH agent socket a session forwards the
+  PC's agent on, and the lines that point `ssh` at it (docs/SECURITY_KEYS.md)
+- `--fps N` (default 60)
+- `--bitrate-kbps N` (0 means automatic)
+- `--max-width PX` (default 3840)
+- `--display ID`: the default display to stream (a `CGDirectDisplayID`; the host logs the list at
+  startup). Without it the host streams the current main display. A viewer can pick another
+  display for its session (Glide menu → Display, Ctrl+Alt+Shift+←/→), and so can the Mac's
+  menu bar (Streamed Display); see PROTOCOL.md §3.5.
+
+## Troubleshooting
+
+- **Only one host can capture at a time.** A second `glide-host` interrupts the first one's
+  ScreenCaptureKit stream. Before you run a host from the shell, stop the agent with
+  `launchctl bootout gui/$(id -u)/<bundle id>`. Bring it back with
+  `tools/install-host.sh`. Running `glide-probe` against the live host also takes over the active
+  session.
+- **Black screen or "capture unavailable" in the log.** The display is asleep, locked or being
+  reconfigured. The host keeps the session open, wakes the display and retries every 2 s. Mouse
+  and keyboard input also wake it. While the host runs, it prevents idle *system* sleep. While a
+  viewer is connected, it also prevents *display* sleep.
+- **"Screen recording NOT granted" or no input.** Run `--request-permissions` from the app
+  bundle, as shown above, and restart the agent. Grants belong to the signing identity, so
+  rebuilding with a different identity loses them.
+- **Blurry picture.** Glide never upscales on the Mac: it captures at most the viewer window's
+  physical width and tells the host whenever that changes (`ViewSize`). The Windows viewer's
+  **Stream resolution** setting (Match window, Up to 2560 wide, Up to 1920 wide) trades
+  sharpness on big monitors for lower latency. Automatic leaves the Mac's physical display in its
+  own mode and the viewer scales it; for a pixel-exact picture pick Crisp, Retina or Smooth (Glide
+  switches the display and restores it on disconnect), or set the Mac display mode yourself so the
+  captured size equals the viewer monitor:
+  - **1440p monitor:** native 2560×1440 at 1x ("crisp") is the sharpest. "Looks like 2560×1440"
+    HiDPI renders at 5120×2880 and gets downscaled, which is smoother but softer.
+  - **4K monitor:** "looks like 1920×1080" HiDPI is true Retina at 1:1.
+  - **NVIDIA DSR/DLDSR:** with DSR on, Windows reports the DSR desktop size (for example
+    3072×1728), so the host captures at that size and the GPU scales it down again. Turn DSR off
+    for the Glide monitor, or pin the reported size with `GLIDE_VIEW=2560x1440`.
+  - Keep Windows display scaling for the viewer monitor at whatever you like. The viewer is
+    DPI-aware and draws video 1:1 whenever it fits.
+- **Switching HiDPI modes from the command line.** `tools/display-mode.swift` lists and sets
+  display modes, including the HiDPI duplicates that System Settings hides:
+
+  ```sh
+  swiftc -O tools/display-mode.swift -o ~/bin/glide-display-mode
+  glide-display-mode                         # list modes (current first)
+  glide-display-mode set 2560 1440 lodpi     # native 1x ("crisp")
+  glide-display-mode set 2560 1440 hidpi     # "looks like 2560x1440" HiDPI ("smooth")
+  glide-display-mode set 1920 1080 hidpi     # Retina 1:1 on a 4K monitor
+  ```
+
+  You can wrap these in a small `glide-res crisp|smooth|retina` script. The host notices the mode
+  change and re-captures on its own.
+- **Viewer says "Not paired" / "doesn't recognize this PC".** Pair it (Security → Pairing).
+- **Viewer says "HOST KEY CHANGED".** The Mac presented a different key than the one paired. If you
+  reset the host (deleted `host-key`), unpair on the viewer (tray → *Forget host*) and pair again;
+  otherwise treat it as an impersonation attempt.
+- **Viewer says the host "is probably still running Glide v1"** (or a v1 viewer says
+  "unsupported protocol version 2"): update the other side.
+- **No hybrid or sharp mode.** The viewer advertises HEVC 4:4:4 only if its embedded 4:4:4 test
+  clip decodes on the GPU at startup. Run `Glide.exe --viewer --probe` to see why it doesn't.

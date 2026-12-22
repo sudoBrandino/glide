@@ -136,8 +136,24 @@ Every social asset was checked against current platform dimensions and UI safe a
 | **Open Graph Card** | `og-card-1200x630.png` | 1200 × 630 px | < 200 KB; all content inside centered 1080 × 600 safe box |
 | **Blank Post Template** | `post-template-1600x900.png` (`-1200x675.png`) | 1600 × 900 px | Ready-to-use branded frame for clips and release announcements |
 
-## 9. Voice & Tone
+## 9. README Artwork (`brand/readme/`)
 
-- **Direct and concrete.** Lead with what Glide actually does ("Hybrid HEVC 4:2:0 motion + 4:4:4 pixel-exact text") instead of vague slogans ("next-gen seamless synergy").
+`npm run build:readme` draws the README's hero, sharpness comparison, "what travels" diagram and download buttons from the same tokens and mark, each in light and dark and in a narrow version for phones. The sharpness comparison is computed, not painted: real text pixels with BT.709 4:2:0 color reduction applied (`scripts/chroma.mjs`). Keep its caption, which says it is an illustration.
+
+The two ribbons carry meaning in every layout: the white (or ink) one is the Mac and its screen, the blue one is the PC and the sharp layer closing the picture.
+
+### Clips to record
+
+No product recording exists yet. Don't stand in a mockup for one. Record these on real hardware, at the monitor's native size and a steady frame rate, with a sample file, a plain wallpaper, notifications off, and no names, addresses or other apps visible:
+
+1. **Text settles (15 to 20 s, the main clip).** Full screen, a code file with syntax colors. Scroll for a few seconds, stop, let the text sharpen, type one line. Export an MP4 for social posts and the website, and a silent loop under 10 MB for the README.
+2. **Connect (10 s).** The computer list on the PC, double-click the Mac, its desktop appears.
+3. **Files across (10 s).** Drag a sample file from Explorer onto the Glide window and show it arriving on the Mac.
+
+The README has a marked place for clip 1, under the badges.
+
+## 10. Voice & Tone
+
+- **Direct and concrete.** Lead with what someone gets, in plain words ("Control your Mac from Windows. Text stays sharp."). Protocol and codec names (Noise, HEVC, 4:4:4) belong in the docs and further down the README.
 - **Honest about status and limits.** Clearly label what is supported (macOS 14+ Apple silicon host → Windows 10/11 x64 viewer), what is preview (Windows 10/11 x64 host → macOS 14+ viewer), and when releases are self-signed or unsigned (Gatekeeper and SmartScreen warnings).
 - **Zero invented claims.** Every performance number, protocol guarantee, and platform requirement must trace back to the repository docs, CHANGELOG, or measured runs.

@@ -1,0 +1,21 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Glide has had little testing beyond its author's own Mac and PC. A note that it works (or doesn't) on yours helps everyone who has the same hardware.
+  - type: textarea
+    id: story
+    attributes:
+      label: How do you use Glide
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware it runs on
+      placeholder: |
+        Mac: model, macOS version
+        PC: Windows version, GPU, monitor
+        Glide version
+        Network: LAN, Wi-Fi or Tailscale
+        Full-color sharp text: yes / no
