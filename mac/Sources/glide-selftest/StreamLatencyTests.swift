@@ -210,22 +210,33 @@ private func governorTests() {
     step = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
     check(step == .fps(60) && g.relapses == 1 && g.idleUs == 20_000_000, "governor: struggling again within a minute of a lift -> 60 fps, next lift needs 20 s still")
     check(!g.idleCheck(nowUs: now + 10_000_000) && g.fpsCap == 60, "governor: after a relapse, 10 s still is not enough")
-    check(g.idleCheck(nowUs: now + 20_000_000) && g.fpsCap == nil, "governor: after a relapse, 20 s still lifts the cap (never capped for good)")
-    now += 20_000_000
+    g.adopt(cap: nil, fpsCap: 60)
     g.restarted(nowUs: now)
-    step = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
-    check(step == .fps(60) && g.relapses == 2 && g.idleUs == 60_000_000, "governor: a second relapse -> next lift needs 60 s still")
-    // The width step right after a frame-rate step is not another relapse.
+    check(g.holdingFps && !g.idleCheck(nowUs: now + 3_600_000_000) && g.effectiveFps == 60,
+          "governor: a second failure holds 60 through a restart and an hour of stillness")
+    step = feed(&g, seconds: 2.2, fps: 60, skipEvery: 4, width: 3840)
+    check(step == .width(2560) && g.relapses == 1, "governor: frame rate then width after one lift counts one relapse")
+    now += 20_000_000
+    check(g.idleCheck(nowUs: now) && g.cap == nil && g.fpsCap == 60, "governor: restore full width independently of the held rate")
     g.restarted(nowUs: now)
     step = feed(&g, seconds: 2.2, fps: 60, skipEvery: 4, width: 3840)
-    check(step == .width(2560) && g.relapses == 2, "governor: frame rate then width after one lift counts one relapse")
-    now += 70_000_000
-    check(g.idleCheck(nowUs: now) && g.cap == nil && g.fpsCap == nil, "governor: 60 s still lifts both caps")
-    // A step-down long after a lift isn't a relapse.
+    check(step == .width(2560) && g.relapses == 2 && g.idleUs == 60_000_000, "governor: a second width relapse needs 60 s still")
+    now += 60_000_000
+    check(g.idleCheck(nowUs: now) && g.cap == nil && g.effectiveFps == 60, "governor: another width recovery still keeps 60 fps")
+
+    var fresh = CaptureSizeGovernor(fps: 120)
+    fresh.restarted(nowUs: now)
+    step = feed(&fresh, seconds: 5, fps: 120, skipEvery: 0, width: 3840)
+    check(step == nil && fresh.effectiveFps == 120, "governor: a capable encoder keeps 4K120 on a fresh target")
+    // A second overload after a long pause still counts, independently of width relapse timing.
     now += 120_000_000
-    g.restarted(nowUs: now)
-    step = feed(&g, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
-    check(step == .fps(60) && g.relapses == 2 && g.idleUs == 60_000_000, "governor: struggling two minutes after a lift is not a relapse; the last step repeats")
+    slow.restarted(nowUs: now)
+    now += 5_000_000
+    check(slow.idleCheck(nowUs: now) && slow.cap == nil && slow.fpsCap == nil, "governor: first recovery lifts both caps")
+    now += 120_000_000
+    slow.restarted(nowUs: now)
+    step = feed(&slow, seconds: 2.2, fps: 120, skipEvery: 4, width: 3840)
+    check(step == .fps(60) && slow.relapses == 0 && slow.holdingFps, "governor: long pauses do not grant extra high-rate retries")
 }
 
 private func tuningTests() {
