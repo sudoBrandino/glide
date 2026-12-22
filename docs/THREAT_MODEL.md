@@ -314,7 +314,8 @@ entitlement and isn't released yet. These are the rules both follow:
 - **Elevation on the PC** is one UAC prompt per device, for Glide's own `--usb-setup` step, which
   runs `usbipd.exe` by an absolute path only administrators control (HKLM, the Program Files known
   folder), with fixed arguments, and refuses when the file or its folders are writable by anyone
-  else. Glide never bundles or
+  else. What that prompt can and can't promise is in
+  [Administrator approval on Windows](#administrator-approval-on-windows). Glide never bundles or
   downloads usbipd-win itself.
 - **Bounded and checked on both sides.** At most 8 devices, 16 KiB messages, a 256 KiB window per
   device and direction, 1 MiB per transfer, no isochronous transfers; the viewer checks every USB/IP
@@ -325,6 +326,51 @@ entitlement and isn't released yet. These are the rules both follow:
   timing, which for a redirected keyboard includes when keys are pressed. The grant's `usb`
   permission is default deny; clients report `session.usb` attach and detach events, never the
   traffic.
+
+## Administrator approval on Windows
+
+Glide runs as an ordinary user. Two things it offers need an administrator, one UAC prompt each.
+Code running as the same user is out of scope above, but it shouldn't get administrator rights
+because the user approved something of Glide's.
+
+- **Firewall changes** (This computer → **Repair firewall…**, and repairing the USB rule) run no
+  Glide code as administrator. Windows starts its own firewall object elevated (the COM elevation
+  moniker for `HNetCfg.FwPolicy2`: `dllhost.exe` and `FirewallAPI.dll` in System32, from their
+  registration in HKLM), the prompt names Windows Firewall, and the unelevated Glide asks that
+  object for each change. Replacing `Glide.exe` or planting a library beside it gives an attacker
+  no code in that process. What approving it grants is limited to changing firewall rules and
+  settings: malware that has already taken over the running Glide could ask for other firewall
+  changes with it, but can't run a program as administrator through it.
+- **Sharing and unsharing a USB device** needs `usbipd.exe` as administrator, and runs `Glide.exe
+  --usb-setup` elevated. In that process, the libraries `Glide.exe` is linked to, and every library
+  looked up by name once its own code runs, come from System32 only. Paths in firewall rules and
+  services are expanded with the machine's environment variables only, never the user's.
+- **Residual: a replaced `Glide.exe` in the USB step.** In a per-user install
+  (`%LOCALAPPDATA%\Glide`) a program of the same user can replace `Glide.exe` before the USB prompt,
+  and the user would then approve that program. The prompt can't tell them: Glide's Windows
+  releases aren't signed yet, so it says "Unknown publisher" either way. A check inside the
+  replaced program, or a copy made by an unelevated one, would prove nothing. It closes once
+  releases are signed ([CODE_SIGNING.md](CODE_SIGNING.md)) and the prompt names the publisher. The
+  MSI installs to Program Files, where only administrators can replace the file, and isn't
+  affected; the Microsoft Store package never elevates.
+- **Residual: libraries that Windows' own libraries load while `Glide.exe` starts.** The System32
+  setting covers what `Glide.exe` itself is linked to, not what those libraries need in turn. Some
+  of them look in the program's folder first, before any code of Glide's runs: `RTWorkQ.dll` and
+  `umpdc.dll` on the Windows Server that CI uses, possibly others elsewhere. One planted in a
+  per-user install runs as administrator in the USB step. In the default per-user install that
+  needs the same access as replacing `Glide.exe`, and gives an attacker no more; a folder whose
+  existing files are protected but where the user can add new ones is open to this alone. Signing
+  the releases, or checking `Glide.exe`'s signature, won't close it: that step then also has to
+  start from a program linked only to libraries Windows never takes from a program's folder, as the
+  two forwarders are.
+- **Unelevated, the protection is narrower.** All three programs (`Glide.exe`, `glide-client.exe`,
+  `glide-host.exe`) load the libraries they are linked to from System32 only, and Glide loads the
+  one it asks for by name (`uxtheme.dll`) from there too. Windows components, drivers and shell
+  extensions running inside an ordinary Glide process still follow Windows' default search for what
+  they load by name, which includes Glide's folder. Such a library would run with the user's own
+  rights, which its author had already.
+- **Always possible:** any program of the user's can show a UAC prompt of its own at any time. Read
+  what the prompt names.
 
 ## Untrusted input, by side
 

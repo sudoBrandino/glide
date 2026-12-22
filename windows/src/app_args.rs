@@ -9,7 +9,6 @@
 //! | `Glide.exe --session ID [viewer options]` | One viewer session (a saved computer), started by the app on Connect. |
 //! | `Glide.exe --host-agent [host options]` | The host core (lets other computers control this one), headless, started by the app while the switch is on. |
 //! | `Glide.exe --viewer [glide-client options]` | The old glide-client command line (what `glide-client.exe` forwards). |
-//! | `Glide.exe --repair-firewall …` | The elevated firewall step (one UAC prompt). |
 //! | `Glide.exe --usb-setup …` | The elevated USB sharing step (one UAC prompt, `usb::setup`). |
 
 /// One saved computer per process: `--session ID`.
@@ -24,8 +23,6 @@ pub const BACKGROUND_FLAG: &str = "--background";
 pub const THIS_COMPUTER_FLAG: &str = "--this-computer";
 /// Open Settings → This computer and the pairing window.
 pub const PAIR_FLAG: &str = "--pair";
-/// The elevated firewall step (`win::firewall::REPAIR_FLAG`).
-pub const REPAIR_FIREWALL_FLAG: &str = "--repair-firewall";
 /// Ask the running Glide app for live sessions (`install.ps1`, #104).
 pub const SESSIONS_FLAG: &str = "--sessions";
 
@@ -50,8 +47,6 @@ pub enum Role {
     Viewer(Vec<String>),
     /// The host's arguments (after `--host-agent`).
     HostAgent(Vec<String>),
-    /// All arguments, the flag included (what `win::firewall::repair_main` takes).
-    RepairFirewall(Vec<String>),
     /// All arguments, the flag included (what `win::usb_setup::setup_main` takes).
     UsbSetup(Vec<String>),
     /// Ask the running app whether any host or viewer session is live.
@@ -81,7 +76,6 @@ Glide runs once per Windows user: a second launch brings the open window forward
 pub fn role(argv: &[String]) -> Result<Role, String> {
     let Some(first) = argv.first().map(String::as_str) else { return Ok(Role::App(AppLaunch::default())) };
     match first {
-        REPAIR_FIREWALL_FLAG => return Ok(Role::RepairFirewall(argv.to_vec())),
         crate::usb::setup::SETUP_FLAG => return Ok(Role::UsbSetup(argv.to_vec())),
         SESSION_FLAG => return Ok(Role::Session(argv.to_vec())),
         VIEWER_FLAG => return Ok(Role::Viewer(argv[1..].to_vec())),
@@ -103,7 +97,7 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
             "--after-setup" | "--setup" => {}
             "--version" | "-V" => return Ok(Role::Version),
             "--help" | "-h" | "/?" => return Ok(Role::Help),
-            SESSION_FLAG | VIEWER_FLAG | HOST_AGENT_FLAG | REPAIR_FIREWALL_FLAG | SESSIONS_FLAG => return Err(format!("{a} must come first")),
+            SESSION_FLAG | VIEWER_FLAG | HOST_AGENT_FLAG | SESSIONS_FLAG => return Err(format!("{a} must come first")),
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -200,7 +194,8 @@ mod tests {
         assert_eq!(role(&v(&["--session", "c1", "--mode", "fast"])).unwrap(), Role::Session(v(&["--session", "c1", "--mode", "fast"])));
         assert_eq!(role(&v(&["--viewer", "mac.local"])).unwrap(), Role::Viewer(v(&["mac.local"])));
         assert_eq!(role(&v(&["--host-agent", "--paired"])).unwrap(), Role::HostAgent(v(&["--paired"])));
-        assert_eq!(role(&v(&["--repair-firewall", "--port", "7421"])).unwrap(), Role::RepairFirewall(v(&["--repair-firewall", "--port", "7421"])));
+        // Repair no longer runs Glide.exe elevated (#129): the old flag does nothing.
+        assert!(role(&v(&["--repair-firewall", "--port", "7421"])).is_err());
         assert_eq!(role(&v(&["--usb-setup", "--rule", "block"])).unwrap(), Role::UsbSetup(v(&["--usb-setup", "--rule", "block"])));
         assert_eq!(role(&v(&["--sessions"])).unwrap(), Role::Sessions);
         assert!(role(&v(&["--sessions", "--background"])).is_err());

@@ -234,12 +234,13 @@ tray and every session), and sessions in-process (needs the viewer's global stat
 `win/app.rs`, render queue, hotkeys — made per-window; large and risky for no user-visible gain).
 
 **Firewall without PowerShell.** Check and repair through the `INetFwPolicy2` COM API in Rust
-(the `windows` crate has it). Check runs unelevated (reading rules is allowed). Repair runs
-`Glide.exe --repair-firewall --port 7421` with the `runas` verb: **one UAC prompt** naming
-Glide (signed publisher once signing lands), which applies the same narrow changes
+(the `windows` crate has it). Check runs unelevated (reading rules is allowed). Repair asks Windows
+for its own firewall object elevated (the COM elevation moniker): **one UAC prompt** naming Windows
+Firewall. (Until 0.9.1 it ran `Glide.exe --repair-firewall` elevated, which a program that can
+write to a per-user install folder could have replaced, #129.) It applies the same narrow changes
 `host/firewall.ps1` makes today (enable an allow rule for Glide.exe on TCP 7421, Private and
 Domain; disable only the local TCP block rule Windows created for this exe; leave Public, UDP,
-custom and policy rules alone) and exits. `host/firewall.ps1` and `powershell_path()` go away.
+custom and policy rules alone). `host/firewall.ps1` and `powershell_path()` go away.
 
 ### Mac: one app, one process
 
@@ -346,7 +347,7 @@ every call).
 |---|---|
 | Two Windows programs, two tray icons, two Start menu entries (`Glide.wxs:157-164`) | `Glide.exe`, one icon only while needed, one Start menu entry **Glide** |
 | Console flash on launch (`FreeConsole` after start) | Windows-subsystem binary; no console |
-| PowerShell for firewall check/repair (`win/setup.rs:694`, `host/firewall.ps1`) | COM API, one elevated `Glide.exe --repair-firewall` |
+| PowerShell for firewall check/repair (`win/setup.rs:694`, `host/firewall.ps1`) | COM API, one UAC prompt for Windows' own firewall object |
 | `install.ps1` as the first thing in `docs/INSTALL.md` | MSI (per-user or per-machine) and a download page; `install.ps1` kept for scripted installs, not advertised first |
 | Setup dialogs asking for "the Mac's address" (`win/setup.rs`, Mac `Setup.swift` "Connect the PC") | Computer list + Add computer |
 | "Start C:\…\glide-host.exe? Only continue if…" (`win/setup/host.rs:274`) | Gone; the app starts its own agent |

@@ -309,8 +309,8 @@ window without asking. Glide 0.8.1 turns reverse connect off once for saved comp
 address, because 0.7 turned it on for every computer by default; turn it back on in Edit… where
 you need it. It listens on TCP 7421 only
 while **Allow this computer to be controlled** is on. This computer's **Windows Firewall** check finds the rules Glide needs, and
-**Repair firewall…** adds them with one administrator prompt: **Glide** (`Glide.exe`, TCP 7421)
-and, while reverse connect is used, **Glide (reverse connect)** (TCP 7420), on Private and Domain
+**Repair firewall…** adds them with one administrator prompt (it names Windows Firewall):
+**Glide** (`Glide.exe`, TCP 7421) and, while reverse connect is used, **Glide (reverse connect)** (TCP 7420), on Private and Domain
 networks. `install.ps1` (unless run with `-Yes`) and the MSI add the same rules. Without them,
 a **Windows Security** prompt asks whether to allow Glide the moment it starts listening, also
 when nothing of Glide is on screen (the host starts in the background as soon as **Allow this

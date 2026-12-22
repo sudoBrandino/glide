@@ -1,5 +1,6 @@
-//! `Glide.exe --usb-setup …`, the elevated step (one UAC prompt naming Glide, USB_REDIRECTION.md
-//! §4.2 and §5), sans-IO: its command line and the order of its steps. `win::usb_setup` runs them.
+//! The USB setup step that needs an administrator (one UAC prompt, USB_REDIRECTION.md §4.2 and §5;
+//! `Glide.exe --usb-setup …` unless only the rule changes, `SetupArgs::rule_only`), sans-IO: its
+//! command line and the order of its steps. `win::usb_setup` runs them.
 //!
 //! - `--rule block|keep-wsl` adds (or repairs) Glide's block rule for usbipd (`fwrule`).
 //! - `--bind BUSID VID:PID` shares a device; only after the rule is in place in the same step, and
@@ -48,6 +49,8 @@ pub const EXIT_OTHER_SERVICE: i32 = 11;
 /// network on this PC (or is wider than `fwrule::MIN_EXEMPT_PREFIX`): the rule blocks everything
 /// until that overlap is gone.
 pub const EXIT_WSL_OVERLAPS: i32 = 12;
+/// Done, but an old rule of Glide's couldn't be removed: it still blocks, WSL perhaps too.
+pub const EXIT_OLD_RULE_LEFT: i32 = 13;
 
 /// At most this many devices per step.
 pub const MAX_DEVICES: usize = 16;
@@ -148,6 +151,12 @@ pub fn parse(argv: &[String]) -> Result<SetupArgs, String> {
 }
 
 impl SetupArgs {
+    /// Only Glide's firewall rule changes: Windows' own elevated firewall object can do that, so
+    /// nothing of Glide's has to run as administrator (#129).
+    pub fn rule_only(&self) -> bool {
+        self.rule.is_some() && self.bind.is_empty() && self.unbind.is_empty() && self.unbind_guid.is_empty() && !self.unbind_all
+    }
+
     /// The command line for `win::firewall::elevate` (bus ids are digits and a dash: no quoting).
     pub fn command_line(&self) -> String {
         let mut v = vec![SETUP_FLAG.to_string()];
@@ -195,14 +204,18 @@ impl Step {
 }
 
 /// Runs the steps in order: unbinding first, then the rule, then for each device the check and
-/// the bind, but only if the rule is in place. `exec` does one step. `wsl`: whether WSL's subnet
-/// could be exempted safely. Returns the exit code: the first failure's, else
-/// `EXIT_WSL_NOT_RUNNING` / `EXIT_WSL_OVERLAPS` when "Keep WSL working" couldn't be honoured, else
-/// `EXIT_OK`.
-pub fn run(a: &SetupArgs, wsl: WslExempt, mut exec: impl FnMut(&Step) -> Result<(), String>, mut log: impl FnMut(String)) -> i32 {
+/// the bind, but only if the rule is in place. `exec` does one step, and gives `EXIT_OK` or, for
+/// the rule, what `rule_done` says of it. Returns the exit code: the first failure's, else that.
+pub fn run(a: &SetupArgs, mut exec: impl FnMut(&Step) -> Result<i32, String>, mut log: impl FnMut(String)) -> i32 {
     let mut code = EXIT_OK;
+    let mut caveat = EXIT_OK;
     let mut step = |s: Step, code: &mut i32| match exec(&s) {
-        Ok(()) => true,
+        Ok(c) => {
+            if caveat == EXIT_OK {
+                caveat = c;
+            }
+            true
+        }
         Err(e) => {
             log(format!("usb setup: {s:?} failed: {e}"));
             if *code == EXIT_OK {
@@ -230,14 +243,24 @@ pub fn run(a: &SetupArgs, wsl: WslExempt, mut exec: impl FnMut(&Step) -> Result<
             step(Step::Bind(*b), &mut code);
         }
     }
-    if code == EXIT_OK && a.rule == Some(WslChoice::KeepWsl) {
-        return match wsl {
-            WslExempt::Subnet(_, _) => EXIT_OK,
-            WslExempt::Overlaps => EXIT_WSL_OVERLAPS,
-            WslExempt::NotRunning | WslExempt::Unreadable => EXIT_WSL_NOT_RUNNING,
-        };
+    if code == EXIT_OK { caveat } else { code }
+}
+
+/// The exit code once the rule is in place: `EXIT_OK`, or what the user should know about it.
+/// `wsl`: whether WSL's subnet could be exempted, from the reading the rule was made from.
+/// `old_left`: an old rule is still there under a temporary name.
+pub fn rule_done(choice: WslChoice, wsl: WslExempt, old_left: bool) -> i32 {
+    match (choice, wsl) {
+        _ if old_left => EXIT_OLD_RULE_LEFT,
+        (WslChoice::BlockAll, _) | (_, WslExempt::Subnet(_, _)) => EXIT_OK,
+        (_, WslExempt::Overlaps) => EXIT_WSL_OVERLAPS,
+        (_, WslExempt::NotRunning | WslExempt::Unreadable) => EXIT_WSL_NOT_RUNNING,
     }
-    code
+}
+
+/// The step did what was asked, with something to tell the user (`exit_text`).
+pub fn is_caveat(code: i32) -> bool {
+    matches!(code, EXIT_WSL_NOT_RUNNING | EXIT_WSL_OVERLAPS | EXIT_OLD_RULE_LEFT)
 }
 
 /// The usbipd.exe arguments for a step (None for the rule, which isn't usbipd's).
@@ -255,7 +278,7 @@ pub fn usbipd_args(s: &Step) -> Option<Vec<String>> {
 pub fn exit_text(code: Option<i32>) -> &'static str {
     match code {
         Some(EXIT_OK) => "Done.",
-        Some(EXIT_NO_RULE) => "Glide couldn't add its firewall rule for usbipd, so nothing was shared.",
+        Some(EXIT_NO_RULE) => "Glide couldn't put its firewall rule for usbipd in place, so it shared nothing new. A device you shared before is still shared, and other computers on the network may be able to use it: try Repair again, or stop sharing it.",
         Some(EXIT_NO_USBIPD) => "usbipd-win isn't installed.",
         Some(EXIT_PACKAGED) => "The Microsoft Store version of Glide can't change Windows Firewall or share devices yet. Use the installer (MSI) version for USB devices.",
         Some(EXIT_USAGE) => "Glide's USB setup step didn't understand its options.",
@@ -266,6 +289,7 @@ pub fn exit_text(code: Option<i32>) -> &'static str {
         Some(EXIT_WSL_NOT_RUNNING) => "WSL isn't running, so Glide's firewall rule blocks WSL too. Choose Repair in the USB devices menu once WSL runs to keep usbipd attach --wsl working.",
         Some(EXIT_OTHER_SERVICE) => "The USB sharing service runs a different program from the usbipd-win Glide found, so Glide won't change anything. Reinstall usbipd-win.",
         Some(EXIT_WSL_OVERLAPS) => "WSL's network overlaps another network on this PC, so Glide's firewall rule blocks WSL too until that overlap is gone.",
+        Some(EXIT_OLD_RULE_LEFT) => "Glide's new firewall rule for usbipd is in place, but Windows couldn't remove an old one. Other computers are kept out, but WSL may be too. In Windows Defender Firewall with Advanced Security, under Inbound Rules, delete the rules whose names start with “Glide removal” or “Glide: keep usbipd local (new”.",
         Some(_) => "Part of the USB setup failed.",
         None => "The USB setup step didn't finish.",
     }
@@ -327,7 +351,12 @@ mod tests {
             assert!(parse(&v(bad)).is_err(), "{bad:?}");
         }
         assert!(parse(&v(&["--usb-setup", "--unbind-all"])).unwrap().unbind_all);
-        assert!(parse(&v(&["--usb-setup", "--rule", "block"])).is_ok(), "repair only");
+        assert!(parse(&v(&["--usb-setup", "--rule", "block"])).unwrap().rule_only(), "repair only");
+        for more in [&["--bind", "1-3", "1050:0407"][..], &["--unbind", "1-3"], &["--unbind-guid", "0a1b2c3d-4e5f-6789-abcd-ef0123456789"], &["--unbind-all"]] {
+            let a = parse(&v(&[&["--usb-setup", "--rule", "block"], more].concat())).unwrap();
+            assert!(!a.rule_only(), "usbipd has to run as administrator: {more:?}");
+        }
+        assert!(!parse(&v(&["--usb-setup", "--unbind-all"])).unwrap().rule_only());
         let g = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
         let a = parse(&v(&["--usb-setup", "--unbind-guid", g])).unwrap();
         assert_eq!(a.unbind_guid, v(&[g]));
@@ -374,46 +403,61 @@ mod tests {
     #[test]
     fn binds_only_after_the_rule() {
         use std::net::Ipv4Addr;
-        let wsl_ok = WslExempt::Subnet(Ipv4Addr::new(172, 27, 80, 0), 20);
         let a = parse(&v(&["--usb-setup", "--rule", "block", "--bind", "1-3", "1050:0407", "--bind", "1-4", "046d:c52b", "--unbind", "2-1"])).unwrap();
         let (b3, b4) = (Bind::new("1-3", 0x1050, 0x0407).unwrap(), Bind::new("1-4", 0x046d, 0xc52b).unwrap());
         let mut done = Vec::new();
-        assert_eq!(run(&a, WslExempt::NotRunning, |s| { done.push(s.clone()); Ok(()) }, |_| {}), EXIT_OK);
+        assert_eq!(run(&a, |s| { done.push(s.clone()); Ok(EXIT_OK) }, |_| {}), EXIT_OK);
         assert_eq!(done, vec![Step::Unbind("2-1".into()), Step::Rule(WslChoice::BlockAll), Step::Check(b3), Step::Bind(b3), Step::Check(b4), Step::Bind(b4)]);
         // The rule fails: nothing is bound.
         let mut done = Vec::new();
         let mut logged = Vec::new();
-        let code = run(&a, wsl_ok, |s| {
+        let code = run(&a, |s| {
             done.push(s.clone());
-            if matches!(s, Step::Rule(_)) { Err("access denied".into()) } else { Ok(()) }
+            if matches!(s, Step::Rule(_)) { Err("access denied".into()) } else { Ok(EXIT_OK) }
         }, |l| logged.push(l));
         assert_eq!(code, EXIT_NO_RULE);
         assert!(!done.iter().any(|s| matches!(s, Step::Bind(_))));
         assert!(logged[0].contains("access denied"));
         // One bind fails: the others still run.
         let mut done = Vec::new();
-        let code = run(&a, WslExempt::NotRunning, |s| { done.push(s.clone()); if *s == Step::Bind(b3) { Err("no such device".into()) } else { Ok(()) } }, |_| {});
+        let code = run(&a, |s| { done.push(s.clone()); if *s == Step::Bind(b3) { Err("no such device".into()) } else { Ok(EXIT_OK) } }, |_| {});
         assert_eq!(code, EXIT_BIND_FAILED);
         assert!(done.contains(&Step::Bind(b4)));
         // Another device at 1-3 now: it isn't bound; 1-4 still is.
         let mut done = Vec::new();
-        let code = run(&a, WslExempt::NotRunning, |s| { done.push(s.clone()); if *s == Step::Check(b3) { Err("045e:0000 there now".into()) } else { Ok(()) } }, |_| {});
+        let code = run(&a, |s| { done.push(s.clone()); if *s == Step::Check(b3) { Err("045e:0000 there now".into()) } else { Ok(EXIT_OK) } }, |_| {});
         assert_eq!(code, EXIT_DEVICE_CHANGED);
         assert!(!done.contains(&Step::Bind(b3)) && done.contains(&Step::Bind(b4)));
         // An unbind fails.
-        assert_eq!(run(&a, WslExempt::NotRunning, |s| if matches!(s, Step::Unbind(_)) { Err("x".into()) } else { Ok(()) }, |_| {}), EXIT_UNBIND_FAILED);
+        assert_eq!(run(&a, |s| if matches!(s, Step::Unbind(_)) { Err("x".into()) } else { Ok(EXIT_OK) }, |_| {}), EXIT_UNBIND_FAILED);
         // "Keep WSL working" without WSL, or overlapping another adapter: done, and the code says so.
         let k = parse(&v(&["--usb-setup", "--rule", "keep-wsl"])).unwrap();
-        assert_eq!(run(&k, WslExempt::NotRunning, |_| Ok(()), |_| {}), EXIT_WSL_NOT_RUNNING);
-        assert_eq!(run(&k, WslExempt::Overlaps, |_| Ok(()), |_| {}), EXIT_WSL_OVERLAPS);
-        assert_eq!(run(&k, wsl_ok, |_| Ok(()), |_| {}), EXIT_OK);
+        let wsl_ok = WslExempt::Subnet(Ipv4Addr::new(172, 27, 80, 0), 20);
+        for (wsl, old_left, want) in [
+            (WslExempt::NotRunning, false, EXIT_WSL_NOT_RUNNING),
+            (WslExempt::Unreadable, false, EXIT_WSL_NOT_RUNNING),
+            (WslExempt::Overlaps, false, EXIT_WSL_OVERLAPS),
+            (wsl_ok, false, EXIT_OK),
+            // An old rule that blocks everything may be left beside the new one.
+            (wsl_ok, true, EXIT_OLD_RULE_LEFT),
+        ] {
+            let c = rule_done(WslChoice::KeepWsl, wsl, old_left);
+            assert_eq!((c, run(&k, |_| Ok(c), |_| {})), (want, want), "{wsl:?} {old_left}");
+            assert_eq!(is_caveat(c), c != EXIT_OK);
+        }
+        assert_eq!(rule_done(WslChoice::BlockAll, WslExempt::NotRunning, false), EXIT_OK);
+        // The rule's caveat doesn't stop the binds, and a failure comes first.
+        let rule = |s: &Step| if matches!(s, Step::Rule(_)) { EXIT_WSL_NOT_RUNNING } else { EXIT_OK };
+        assert_eq!(run(&a, |s| Ok(rule(s)), |_| {}), EXIT_WSL_NOT_RUNNING);
+        assert_eq!(run(&a, |s| if *s == Step::Bind(b3) { Err("x".into()) } else { Ok(rule(s)) }, |_| {}), EXIT_BIND_FAILED);
         assert_eq!(usbipd_args(&Step::Bind(b3)).unwrap(), v(&["bind", "--busid", "1-3"]));
         assert_eq!(usbipd_args(&Step::Check(b3)), None);
-        for c in [EXIT_FAILED, EXIT_UNBIND_FAILED, EXIT_BIND_FAILED, EXIT_DEVICE_CHANGED, EXIT_WSL_NOT_RUNNING, EXIT_OTHER_SERVICE, EXIT_WSL_OVERLAPS] {
+        for c in [EXIT_FAILED, EXIT_UNBIND_FAILED, EXIT_BIND_FAILED, EXIT_DEVICE_CHANGED, EXIT_WSL_NOT_RUNNING, EXIT_OTHER_SERVICE, EXIT_WSL_OVERLAPS, EXIT_OLD_RULE_LEFT] {
             assert!(!exit_text(Some(c)).contains("log"), "{c}");
         }
         assert_eq!(usbipd_args(&Step::UnbindAll).unwrap(), v(&["unbind", "--all"]));
         assert_eq!(usbipd_args(&Step::Rule(WslChoice::BlockAll)), None);
-        assert!(exit_text(Some(EXIT_NO_RULE)).contains("nothing was shared"));
+        let no_rule = exit_text(Some(EXIT_NO_RULE));
+        assert!(no_rule.contains("shared nothing new") && no_rule.contains("before is still shared"), "an earlier share may be open: {no_rule}");
     }
 }
