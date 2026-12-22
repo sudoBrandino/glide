@@ -168,11 +168,15 @@ public enum ViewerHello {
 public enum ViewerSleepGate {
     case active, asleep, waitingForNetwork
 
-    public mutating func screensDidWake() -> Bool {
-        guard self == .asleep else { return false }
+    /// Start a fresh path monitor once, whether the display woke or stayed on throughout sleep.
+    public mutating func wake(displayAwake: Bool) -> Bool {
+        guard self == .asleep, displayAwake else { return false }
         self = .waitingForNetwork
         return true
     }
+
+    /// Manual Reconnect and teardown both retire any pending automatic resume.
+    public mutating func cancelWait() { self = .active }
 
     public mutating func pathChanged(satisfied: Bool) -> Bool {
         guard self == .waitingForNetwork, satisfied else { return false }

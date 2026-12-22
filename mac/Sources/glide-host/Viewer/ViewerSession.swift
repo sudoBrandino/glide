@@ -233,7 +233,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                                                name: ManagedViewer.changed, object: nil)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
-        workspace.addObserver(self, selector: #selector(screensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(woke(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(woke(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         overlay.freshStart()
         connect()
     }
@@ -354,10 +355,15 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         showBusy("Connection paused while your Mac sleeps")
     }
 
-    // A device wake alone doesn't tell us the screens are awake. Start a new monitor
-    // only on screen wake so a cached pre-sleep path can't trigger a maintenance dial.
-    @objc private func screensDidWake() {
-        guard sleepGate.screensDidWake() else { return }
+    // Interrupted sleep can leave the screen on, with no screen-wake notification.
+    // A device wake alone isn't enough: require an active, awake display other than Glide's.
+    @objc private func woke(_ notification: Notification) {
+        guard sleepGate == .asleep else { return }
+        let awake = notification.name == NSWorkspace.screensDidWakeNotification ||
+            VirtualDisplayManager.physicalDisplays(excluding: ActiveDisplay.virtualDisplay).contains {
+                ActiveDisplay.isOnline($0) && CGDisplayIsAsleep($0) == 0
+            }
+        guard sleepGate.wake(displayAwake: awake) else { return }
         showBusy("Waiting for the network…")
         let monitor = NWPathMonitor()
         wakeMonitor = monitor
@@ -873,7 +879,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         generation += 1
         wakeMonitor?.cancel()
         wakeMonitor = nil
-        sleepGate = .active
+        sleepGate.cancelWait()
         retryWork?.cancel()
         retryWork = nil
         deadlineWork?.cancel()
@@ -911,7 +917,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     @objc func reconnect(_ sender: Any?) {
-        guard !closing, sleepGate == .active else { return }
+        guard !closing else { return }
+        // Explicit user action overrides both sleep and the post-wake network wait.
         drop()
         backoff.reset()
         phase = .idle
