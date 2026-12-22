@@ -49,7 +49,9 @@ fn main() {
         // The manifest is embedded as resource 1 (RT_MANIFEST); don't let link.exe add its own.
         println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
         // The linked libraries load from System32 only, never from the exe's folder
-        // (LOAD_LIBRARY_SEARCH_SYSTEM32; `system32_imports!` does it for windows-gnu).
+        // (LOAD_LIBRARY_SEARCH_SYSTEM32; `system32_imports!` does it for windows-gnu). Less certain
+        // than there: with this link order d3d11.dll can ask for dxgi.dll before the exe does, and
+        // then it does come from the exe's folder. Releases aren't built this way.
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
     if env.as_deref() == Ok("gnu") {

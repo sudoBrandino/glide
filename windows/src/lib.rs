@@ -8,11 +8,13 @@
 //! build and test on any OS; the Windows-only decoder/renderer/UI live in `win`.
 
 /// Tells Windows to load the libraries an exe is linked to from System32 only, never from its own
-/// folder, which in a per-user install any program of the user's can write to: one planted there
-/// would otherwise run with administrator rights in the USB setup step (#129). For each exe's
-/// `main.rs`. It is the load configuration link.exe writes for `/DEPENDENTLOADFLAG:0x800`
-/// (build.rs, MSVC); MinGW's linker has no such option but uses this symbol. CI plants libraries
-/// and checks both (tests/planted-dlls.ps1).
+/// folder, which in a per-user install any program of the user's can write to (#129). For each
+/// exe's `main.rs`. It doesn't cover what those libraries load in turn: some of Windows' own look
+/// in the exe's folder first (docs/THREAT_MODEL.md, "Administrator approval on Windows").
+///
+/// It is the load configuration link.exe writes for `/DEPENDENTLOADFLAG:0x800` (build.rs, MSVC);
+/// MinGW's linker, which builds the releases, has no such option but uses this symbol. CI plants
+/// libraries beside the MinGW exes (tests/planted-dlls.ps1).
 #[macro_export]
 macro_rules! system32_imports {
     () => {

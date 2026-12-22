@@ -342,9 +342,9 @@ because the user approved something of Glide's.
   settings: malware that has already taken over the running Glide could ask for other firewall
   changes with it, but can't run a program as administrator through it.
 - **Sharing and unsharing a USB device** needs `usbipd.exe` as administrator, and runs `Glide.exe
-  --usb-setup` elevated. In that process, the libraries it is linked to and every library looked
-  up by name later come from System32 only, so one planted in Glide's folder isn't used. Paths in firewall rules
-  and services are expanded with the machine's environment variables only, never the user's.
+  --usb-setup` elevated. In that process, the libraries `Glide.exe` is linked to, and every library
+  looked up by name once its own code runs, come from System32 only. Paths in firewall rules and
+  services are expanded with the machine's environment variables only, never the user's.
 - **Residual: a replaced `Glide.exe` in the USB step.** In a per-user install
   (`%LOCALAPPDATA%\Glide`) a program of the same user can replace `Glide.exe` before the USB prompt,
   and the user would then approve that program. The prompt can't tell them: Glide's Windows
@@ -353,11 +353,19 @@ because the user approved something of Glide's.
   releases are signed ([CODE_SIGNING.md](CODE_SIGNING.md)) and the prompt names the publisher. The
   MSI installs to Program Files, where only administrators can replace the file, and isn't
   affected; the Microsoft Store package never elevates.
+- **Residual: libraries that Windows' own libraries load while `Glide.exe` starts.** The System32
+  setting covers what `Glide.exe` itself is linked to, not what those libraries need in turn. Some
+  of them look in the program's folder first, before any code of Glide's runs: `RTWorkQ.dll` and
+  `umpdc.dll` on the Windows Server that CI uses, possibly others elsewhere. One planted in a
+  per-user install runs as administrator in the USB step. It gives an attacker nothing that
+  replacing `Glide.exe` doesn't, and needs the same access, but a signature check on `Glide.exe`
+  alone won't close it: that step then also has to start from a program linked only to libraries
+  Windows never takes from a program's folder, as the two forwarders are.
 - **Unelevated, the protection is narrower.** All three programs (`Glide.exe`, `glide-client.exe`,
-  `glide-host.exe`) load the libraries they are linked to from System32 only, and so does the one
-  Glide loads by name itself (`uxtheme.dll`). Windows components, drivers and shell extensions
-  running inside an ordinary Glide process still follow Windows' default search for what they load
-  by name, which includes Glide's folder. Such a library would run with the user's own rights,
+  `glide-host.exe`) load the libraries they are linked to from System32 only, and Glide loads the
+  one it asks for by name (`uxtheme.dll`) from there too. Windows components, drivers and
+  shell extensions running inside an ordinary Glide process still follow Windows' default search
+  for what they load by name, which includes Glide's folder. Such a library would run with the user's own rights,
   which its author had already.
 - **Always possible:** any program of the user's can show a UAC prompt of its own at any time. Read
   what the prompt names.

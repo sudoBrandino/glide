@@ -28,13 +28,14 @@ changed for them, not how. Delete empty subsections when the release is cut.
   Glide code as administrator. Windows' own firewall component makes the changes, so the approval
   prompt now names Windows Firewall instead of Glide, and a program that tampered with Glide's
   folder can't use it to run as administrator.
-- Windows: the Windows libraries that Glide's three programs are built against now load from the
-  Windows folder only, never from Glide's own folder, where another program could have planted a
-  fake one. The administrator step that shares a USB device does the same for every library it
-  looks up by name while it runs, and ignores environment variables set by your account. Until
-  Glide's Windows releases are signed, a program already running as you could still replace
-  `Glide.exe` itself in a per-user install before you approve sharing a USB device; the MSI, which
-  installs to Program Files, isn't affected.
+- Windows: Glide's three programs no longer load the Windows libraries they are built against from
+  Glide's own folder, where another program could have planted a fake one. The administrator step
+  that shares a USB device also looks up every library it asks for by name in the Windows folder
+  only, and ignores environment variables set by your account. Two gaps remain in a per-user
+  install until Glide's Windows releases are signed: a program already running as you could
+  replace `Glide.exe` itself before you approve sharing a USB device, or plant one of the few
+  libraries that Windows' own libraries load while Glide starts. The MSI, which installs to
+  Program Files, isn't affected.
 
 ## [0.9.2] - 2026-12-22
 

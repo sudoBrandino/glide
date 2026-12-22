@@ -388,6 +388,7 @@ impl Drop for Elevated {
 /// install the user's own programs can replace this exe before it starts, and nothing it does then
 /// could tell (docs/THREAT_MODEL.md, #129). Once releases are signed, this is where to check
 /// the file's signature and hold the file open without write or delete sharing until it runs.
+/// That alone doesn't cover libraries planted beside it which Windows loads while it starts.
 pub fn elevate(owner: HWND, args: &str) -> Result<Elevated, &'static str> {
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;

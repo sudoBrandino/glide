@@ -376,9 +376,6 @@ jobs:
           $exe = cargo test --locked --lib --no-run --message-format=json | ConvertFrom-Json |
             Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | Select-Object -Last 1 -ExpandProperty executable
           tests\repair-unelevated.ps1 -TestExe $exe
-      - name: No linked libraries from the programs' own folder (#129)
-        shell: pwsh
-        run: tests\planted-dlls.ps1 -Dir target\release
       - name: Probe smoke test
         shell: pwsh
         run: |
@@ -392,7 +389,8 @@ jobs:
           if ($p.ExitCode -eq 101 -or $p.ExitCode -lt 0) { Write-Error "--probe crashed"; exit 1 }
           Get-Content probe.json -Raw | ConvertFrom-Json | Out-Null
 
-  # The MinGW exes, the ones releases ship: they load no linked library from their own folder.
+  # The MinGW exes, the ones releases ship: they take no library they are linked to from their own
+  # folder (#129).
   planted:
     permissions:
       contents: read
