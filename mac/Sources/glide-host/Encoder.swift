@@ -96,11 +96,22 @@ final class VideoEncoder {
     func requestKeyframe() { forceKey = true }
 
     /// Sets a compression session property after creation (experiments / tuning).
-    func setProperty(_ key: CFString, _ value: CFTypeRef) {
-        guard let session else { return }
+    @discardableResult
+    func setProperty(_ key: CFString, _ value: CFTypeRef) -> Bool {
+        guard let session else { return false }
         let r = VTSessionSetProperty(session, key: key, value: value)
         if r != noErr { log("encoder: property \(key) rejected (\(r))") }
+        return r == noErr
     }
+
+    /// Same bitstream and reference chain. The keyframe spacing is a hint (about an hour).
+    func updateRate(fps: Int, bitrate: Int) -> Bool {
+        guard setProperty(kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber),
+              setProperty(kVTCompressionPropertyKey_AverageBitRate, bitrate as CFNumber) else { return false }
+        setProperty(kVTCompressionPropertyKey_MaxKeyFrameInterval, (fps * 3600) as CFNumber)
+        return true
+    }
+
     var keyframePending: Bool { forceKey }
 
     /// Statuses after which the session can't encode again.

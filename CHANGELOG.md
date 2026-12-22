@@ -16,6 +16,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- The Mac host now changes frame rate without restarting capture, avoiding a brief audio gap
+  and a flash of blank video. If the encoder falls behind twice at the same size, the host
+  keeps 60 fps instead of retrying the higher rate after every pause.
+
 ## [0.9.2] - 2026-12-22
 
 A fix release for the Mac host. The Windows viewer has no changes you'd notice, and protocol
