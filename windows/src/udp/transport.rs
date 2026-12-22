@@ -209,6 +209,7 @@ impl Path {
             let mut reader = Reader::new(peer);
             // Hands the receiver's events on. False when the path is being torn down.
             let dispatch = |receiver: &mut Receiver| {
+                receiver.report_loss();
                 for event in receiver.events.drain(..) {
                     if done.load(Ordering::Acquire) || sender.is_closed() {
                         return false;
@@ -218,6 +219,7 @@ impl Path {
                             let _ = socket.send_to(&data, peer);
                         }
                         Event::Video(msg) => handle(NetEvent::Msg(msg)),
+                        Event::Loss { abandoned, resyncs } => handle(NetEvent::UdpLoss { abandoned, resyncs }),
                         Event::Path(on) => {
                             udp.on.store(on, Ordering::Release);
                             crate::viewer_log!("video path: {}", if on { "UDP" } else { "TCP" });

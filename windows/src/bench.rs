@@ -76,6 +76,7 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
     let mut need_key = true;
     let mut skipped_until_key = 0u64;
     let mut closed: Option<String> = None;
+    let (mut udp_frames, mut udp_abandoned, mut udp_resyncs, mut on_udp) = (0u64, 0u64, 0u64, false);
     // Audio (§3.2): arrival statistics only (nothing is played).
     let mut audio_cfg: Option<crate::protocol::AudioConfig> = None;
     let mut audio_frames = 0u64;
@@ -100,7 +101,7 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
         };
         match ev {
             NetEvent::Closed(reason) => {
-                closed = Some(reason);
+                closed = Some(reason.to_string());
                 break;
             }
             NetEvent::Msg(HostMsg::VideoConfig(c)) | NetEvent::Msg(HostMsg::ServerHello { config: c, .. }) => {
@@ -122,6 +123,7 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
             NetEvent::Msg(HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data }) if flags & FRAME_FLAG_SHARP != 0 => {
                 lat.on_recv(frame_id, flags, rx_us);
                 frames_rx += 1;
+                udp_frames += u64::from(on_udp);
                 sharp_rx += 1;
                 bytes += data.len() as u64;
                 sharp_bytes += data.len() as u64;
@@ -159,6 +161,7 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
             NetEvent::Msg(HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data }) => {
                 lat.on_recv(frame_id, flags, rx_us);
                 frames_rx += 1;
+                udp_frames += u64::from(on_udp);
                 bytes += data.len() as u64;
                 let key = flags & FRAME_FLAG_KEYFRAME != 0;
                 let refresh = flags & FRAME_FLAG_REFRESH != 0;
@@ -238,7 +241,12 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
                 }
                 audio_last_rx = Some(rx_us);
             }
-            NetEvent::VideoPath(_) | NetEvent::Msg(_) => {}
+            NetEvent::VideoPath(on) => on_udp = on,
+            NetEvent::UdpLoss { abandoned, resyncs } => {
+                udp_abandoned += abandoned;
+                udp_resyncs += resyncs;
+            }
+            NetEvent::Msg(_) => {}
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
@@ -311,7 +319,7 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
             "\"keyframes\":{},\"configs\":{},\"cursor_shapes\":{},\"bytes\":{},\"mbps\":{:.3},\"layers\":{},",
             "\"decode_ms\":{{\"p50\":{},\"p95\":{},\"max\":{}}},\"recv_to_decode_start_ms_p50\":{},",
             "\"rtt_ms\":{{\"p50\":{},\"min\":{},\"samples\":{}}},\"e2e_capture_to_decoded_ms\":{{\"p50\":{},\"p95\":{},\"samples\":{}}},",
-            "\"audio\":{},\"latency\":{},\"est_latency_notes\":{},\"errors\":[{}]}}"
+            "\"udp\":{{\"frames\":{},\"abandoned\":{},\"resyncs\":{}}},\"audio\":{},\"latency\":{},\"est_latency_notes\":{},\"errors\":[{}]}}"
         ),
         json_str(&conn.host_name),
         elapsed,
@@ -342,6 +350,9 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
         json_opt(percentile(&e2e_ms, 50.0)),
         json_opt(percentile(&e2e_ms, 95.0)),
         e2e_ms.len(),
+        udp_frames,
+        udp_abandoned,
+        udp_resyncs,
         audio,
         latency,
         json_str(&notes),

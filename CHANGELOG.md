@@ -16,6 +16,14 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- The Windows viewer's log (`%LOCALAPPDATA%\Glide\viewer.log`) now shows how a session went. About
+  once a minute it records whether video used UDP or TCP, the frame rate, the delay and where it
+  came from, lost frames and sound dropouts. When a session ends, it records the totals and
+  whether you closed it, the Mac closed it, the connection was lost or something went wrong. Only
+  numbers and states are logged.
+
 ### Fixed
 
 - The Mac host now changes frame rate without restarting capture, avoiding a brief audio gap

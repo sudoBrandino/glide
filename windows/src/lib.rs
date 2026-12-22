@@ -46,6 +46,7 @@ pub mod seckey;
 mod panel_pixels;
 #[cfg(any(windows, test))]
 mod render_queue;
+pub mod session_log;
 pub mod settings;
 pub mod setup;
 pub mod signin;
