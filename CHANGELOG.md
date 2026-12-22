@@ -16,6 +16,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- The Mac host now changes frame rate without restarting capture, avoiding a brief audio gap
+  and a flash of blank video. If the encoder falls behind twice at the same size, the host
+  keeps 60 fps instead of retrying the higher rate after every pause.
+
 ### Security
 
 - Windows: **Repair firewall…**, and repairing the firewall rule for USB devices, no longer run any
@@ -25,9 +31,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Windows: the Windows libraries that Glide's three programs are built against now load from the
   Windows folder only, never from Glide's own folder, where another program could have planted a
   fake one. The administrator step that shares a USB device does the same for every library it
-  looks up by name while it runs, and ignores environment variables set by your account. Until Glide's Windows releases are signed, a program already
-  running as you could still replace `Glide.exe` itself in a per-user install before you approve
-  sharing a USB device; the MSI, which installs to Program Files, isn't affected.
+  looks up by name while it runs, and ignores environment variables set by your account. Until
+  Glide's Windows releases are signed, a program already running as you could still replace
+  `Glide.exe` itself in a per-user install before you approve sharing a USB device; the MSI, which
+  installs to Program Files, isn't affected.
 
 ## [0.9.2] - 2026-12-22
 
