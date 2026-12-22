@@ -28,10 +28,11 @@ use crate::blockcode;
 use crate::hud;
 use crate::identity::Identity;
 use crate::latency::Tracker;
-use crate::net::{Auth, ClockSync, ConnectError, Connection, NetEvent, PairPrompt, PairingUi, Sender};
+use crate::net::{Auth, ClockSync, Closed, ConnectError, Connection, NetEvent, PairPrompt, PairingUi, Sender};
 use crate::peers;
-use crate::protocol::{self, ClientMsg, HostMsg, Mode, VideoConfig, FRAME_FLAG_KEYFRAME, FRAME_FLAG_SHARP};
+use crate::protocol::{self, ClientMsg, HostMsg, Mode, VideoConfig, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
 use crate::render_queue::{DecoderRetry, RenderQueue, RenderReceiver, SharpRetry};
+use crate::session_log::{self, Arrival, Decoded, LocalClose, SessionLog, SessionStats};
 use crate::util::{letterbox, now_us, present_rect};
 use crate::view_size;
 use std::cell::RefCell;
@@ -146,7 +147,7 @@ const DESKTOP_TICK_MS: u32 = 500;
 const UI_STALL: Duration = Duration::from_millis(1000);
 
 enum RenderCmd {
-    Frame { frame_id: u32, data: Vec<u8>, keyframe: bool, sharp: bool, rects: Option<Vec<protocol::Rect>> },
+    Frame { frame_id: u32, arrival: Arrival, data: Vec<u8>, keyframe: bool, sharp: bool, rects: Option<Vec<protocol::Rect>> },
     Config(VideoConfig),
     SharpConfig(VideoConfig),
     /// Status overlay text (None = connected, no overlay). Some dims the canvas.
@@ -188,6 +189,8 @@ struct Stats {
     rect_frames: AtomicU64,
     /// 1 if the most recent canvas update came from the sharp (4:4:4) layer.
     showing_sharp: AtomicU64,
+    /// For the log's summary lines.
+    session: SessionStats,
 }
 
 struct Shared {
@@ -199,6 +202,8 @@ struct Shared {
     repair: AtomicBool,
     /// Ctrl+Alt+Shift+D: the current connection was dropped on purpose; reconnect immediately.
     reconnect: AtomicBool,
+    /// Why this PC closed the current connection (`close_connection`), for the log.
+    local_close: Mutex<Option<LocalClose>>,
     /// Tray "Disconnect" (or started at sign-in): stay disconnected (and stop listening) until
     /// "Connect".
     paused: AtomicBool,
@@ -555,8 +560,9 @@ fn send(msg: ClientMsg) {
 /// If a write is already stuck (a stalled link), the socket is shut down at once instead: nothing
 /// would get through, and the host releases everything when the connection drops anyway.
 /// With `wait`, waits up to that long for the queue to get there (only at exit, when the hook is
-/// gone), then shuts down regardless.
-fn close_connection(s: Sender, wait: Option<Duration>) {
+/// gone), then shuts down regardless. `why` goes into the log.
+fn close_connection(s: Sender, why: LocalClose, wait: Option<Duration>) {
+    ui().shared.local_close.lock().unwrap().get_or_insert(why);
     let tx = INPUT_TX.get().filter(|_| !s.write_stalled(STALL_SHUTDOWN));
     let Some(tx) = tx else {
         s.shutdown();
@@ -1031,6 +1037,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
 
     let mut cmds: Vec<RenderCmd> = Vec::new();
     let mut shown: Vec<u32> = Vec::new();
+    let mut decoded: Vec<Decoded> = Vec::new();
     let mut batch_items: Vec<BatchItem> = Vec::new();
     let mut frame_plan: Vec<FramePlan> = Vec::new();
 
@@ -1118,6 +1125,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             need_key = true;
             shared.stats.showing_sharp.store(0, Ordering::Relaxed);
             if let Some(s) = shared.sender.lock().unwrap().clone() {
+                shared.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                 let _ = s.send(&ClientMsg::RequestKeyframe);
             }
             let _ = renderer.set_toast(Some("Graphics driver reset — video restored"), dpi_px(19));
@@ -1211,6 +1219,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         let mut resize = None;
         // Frames whose canvas/screen updates the next present shows (latency tracking).
         shown.clear();
+        decoded.clear();
         let latency_on = shared.latency_active();
         for (idx, c) in cmds.drain(..).enumerate() {
             let plan = frame_plan.get(idx).copied().unwrap_or(FramePlan::Normal);
@@ -1359,7 +1368,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                         }
                     }
                 }
-                RenderCmd::Frame { frame_id, data, keyframe, sharp: false, rects } => {
+                RenderCmd::Frame { frame_id, arrival, data, keyframe, sharp: false, rects } => {
                     if plan == FramePlan::SkipDecode || lost.is_some() {
                         continue;
                     }
@@ -1411,6 +1420,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                             shared.stats.decode_us_total.fetch_add(t1 - t0, Ordering::Relaxed);
                             if n > 0 {
                                 shared.stats.decoded.fetch_add(n as u64, Ordering::Relaxed);
+                                decoded.push(Decoded { arrival, start: t0, done: t1 });
                                 if !copy_output {
                                     // Superseded burst frame: decoded for the reference chain
                                     // only. For latency it counts as shown by this present (as
@@ -1472,6 +1482,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
                             }
                             if let Some(s) = shared.sender.lock().unwrap().clone() {
+                                shared.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                                 let _ = s.send(&ClientMsg::RequestKeyframe);
                             }
                             drop(dec.take());
@@ -1549,6 +1560,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 Ok(t_call) => {
                     if new_frame {
                         shared.stats.presented.fetch_add(1, Ordering::Relaxed);
+                        shared.stats.session.presented(&decoded, t_call);
                     }
                     if !shown.is_empty() {
                         let present_id = renderer.last_present_count().map(|c| c as u64);
@@ -2537,7 +2549,7 @@ fn do_action(hwnd: HWND, a: Action) {
             match cur {
                 Some(s) => {
                     sh.reconnect.store(true, Ordering::Relaxed);
-                    close_connection(s, None);
+                    close_connection(s, LocalClose::Reconnect, None);
                     toast("Reconnecting…");
                 }
                 None => toast("Not connected — retrying"),
@@ -2797,7 +2809,7 @@ fn set_paused(hwnd: HWND, paused: bool) {
     if paused {
         sh.abort_accept.store(true, Ordering::Relaxed);
         if let Some(s) = sh.sender.lock().unwrap().clone() {
-            close_connection(s, None);
+            close_connection(s, LocalClose::Disconnect, None);
         }
         toast("Disconnected");
     } else {
@@ -3002,7 +3014,7 @@ fn forget_host(hwnd: HWND) {
     ui().shared.inbound_pairing.lock().unwrap().open(Instant::now());
     if let Some(s) = ui().shared.sender.lock().unwrap().clone() {
         ui().shared.reconnect.store(true, Ordering::Relaxed);
-        close_connection(s, None);
+        close_connection(s, LocalClose::ForgetHost, None);
     }
     toast(format!("Forgot “{name}” — pair again from the Mac (Pair New Viewer…)"));
 }
@@ -3990,8 +4002,7 @@ fn session_thread(mut connector: Connector, shared: Arc<Shared>, tx: Arc<RenderQ
         let reason = run_connection(conn, &shared, &tx, hwnd_raw, sk);
         match reason {
             None => return, // quitting
-            Some(r) => {
-                crate::viewer_log!("connection closed: {r}");
+            Some(_) => {
                 if shared.reconnect.swap(false, Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
                     note = None; // on purpose: reconnect right away (or pause)
                     continue;
@@ -4014,7 +4025,7 @@ pub(super) fn begin_managed() {
     sh.abort_accept.store(true, Ordering::Relaxed);
     if let Some(s) = sh.sender.lock().unwrap().clone() {
         sh.reconnect.store(true, Ordering::Relaxed);
-        close_connection(s, None);
+        close_connection(s, LocalClose::ManagedSession, None);
     }
     sh.wake_session();
 }
@@ -4077,6 +4088,9 @@ fn run_managed(
     // session and reports its end (managed::shutdown).
     bridge.close();
     bridge.join();
+    if let Some((c, _)) = bridge.close_reason().filter(|(c, _)| *c >= 4000) {
+        crate::viewer_log!("managed session {session_id}: the relay closed it: {} ({c})", crate::cloud::api::close::describe(c));
+    }
     let by_user = shared.paused.load(Ordering::Relaxed) || shared.reconnect.swap(false, Ordering::Relaxed) || super::managed::busy() || reason.is_none();
     super::managed::ended(&session_id, by_user);
     match reason {
@@ -4399,10 +4413,12 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
     let generation = tx.reset_keyframe_requests();
     tx.send(RenderCmd::Config(cfg));
     shared.latency.lock().unwrap().reset();
+    *shared.local_close.lock().unwrap() = None;
+    let mut log = SessionLog::new(&shared.stats.session, now_us(), log_counters(shared));
 
     enum SessionEvent {
         RequestKeyframe,
-        Closed(String),
+        Closed(Closed),
     }
     let (ended_tx, ended_rx) = mpsc::channel::<SessionEvent>();
     // Security keys (§7): off until the host offers them and the user switches them on.
@@ -4415,19 +4431,30 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
         let sender = conn.sender.clone();
         let sk_link = sk_link.clone();
         let usb_link = usb_link.clone();
+        let clock = conn.clock.clone();
         conn.spawn_receiver(move |ev| match ev {
-            NetEvent::VideoPath(on) => shared.stats.udp_video.store(on, Ordering::Relaxed),
-            NetEvent::Msg(HostMsg::VideoFrame { frame_id, flags, rects, data, .. }) => {
+            NetEvent::VideoPath(on) => {
+                shared.stats.udp_video.store(on, Ordering::Relaxed);
+                shared.stats.session.video_path(on, now_us());
+            }
+            NetEvent::UdpLoss { abandoned, resyncs } => shared.stats.session.udp_lost(abandoned, resyncs),
+            NetEvent::Msg(HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data }) => {
+                let received = now_us();
                 if shared.latency_active() {
-                    shared.latency.lock().unwrap().on_recv(frame_id, flags, now_us());
+                    shared.latency.lock().unwrap().on_recv(frame_id, flags, received);
                 }
+                shared.stats.session.received();
+                // A refresh repeats an earlier capture: its age isn't a delay.
+                let captured = if flags & FRAME_FLAG_REFRESH == 0 { clock.lock().unwrap().host_to_client_us(capture_time_us) } else { None };
+                let arrival = Arrival { captured, received };
                 shared.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 let bytes = data.capacity() + rects.as_ref().map_or(0, |r| r.capacity() * std::mem::size_of::<protocol::Rect>());
                 let keyframe = flags & FRAME_FLAG_KEYFRAME != 0;
                 let sharp = flags & FRAME_FLAG_SHARP != 0;
-                let frame = RenderCmd::Frame { frame_id, data, keyframe, sharp, rects };
+                let frame = RenderCmd::Frame { frame_id, arrival, data, keyframe, sharp, rects };
                 let sent = tx.send_frame_at(generation, frame, bytes, keyframe && !sharp, Instant::now());
                 if let Some(n) = sent.overflow {
+                    shared.stats.session.overflows.fetch_add(1, Ordering::Relaxed);
                     // Once per episode: later deltas are dropped quietly until a keyframe.
                     let next = if sent.request_keyframe {
                         "requesting a keyframe"
@@ -4453,6 +4480,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
             }
             NetEvent::Msg(HostMsg::VideoConfig(c)) | NetEvent::Msg(HostMsg::ServerHello { config: c, .. }) => {
                 *shared.config.lock().unwrap() = c;
+                shared.stats.session.restarts.fetch_add(1, Ordering::Relaxed);
                 tx.send(RenderCmd::Config(c));
             }
             NetEvent::Msg(HostMsg::CursorShape { shape_id, w, h, hot_x, hot_y, bgra }) => {
@@ -4621,19 +4649,26 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
     // change from now on finds it instead (managed sessions are exempt: `active` is set first).
     if super::managed::active().is_none() && !super::managed::lan_allowed() {
         crate::viewer_log!("LAN mode was turned off by your organization while connecting; closing");
-        close_connection(conn.sender.clone(), None);
+        close_connection(conn.sender.clone(), LocalClose::Policy, None);
     }
     files::connected(conn.sender.clone());
     set_status(shared, tx, hwnd_raw, None);
     post(hwnd_raw, WM_APP_CONNECTED);
 
-    let reason = loop {
+    let request_keyframe = || {
+        shared.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
+        let _ = conn.sender.send(&ClientMsg::RequestKeyframe);
+    };
+    // Some(how the connection ended), or None on quit.
+    let end = loop {
+        if log.due(now_us()) {
+            let state = log_now(shared, &conn);
+            crate::viewer_log!("{}", log.period(&shared.stats.session, now_us(), log_counters(shared), &state));
+        }
         match ended_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(SessionEvent::Closed(r)) => break Some(r),
-            Ok(SessionEvent::RequestKeyframe) => {
-                let _ = conn.sender.send(&ClientMsg::RequestKeyframe);
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break Some("receiver ended".into()),
+            Ok(SessionEvent::RequestKeyframe) => request_keyframe(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Some(Closed::Error("the receive thread ended".into())),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if shared.quit.load(Ordering::Relaxed) {
                     break None;
@@ -4642,7 +4677,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                 // request held back by the cooldown on a stream that went static.
                 if tx.poll_keyframe_request_at(Instant::now()) {
                     crate::viewer_log!("video queue: sending the held keyframe request");
-                    let _ = conn.sender.send(&ClientMsg::RequestKeyframe);
+                    request_keyframe();
                 }
                 // Closed on this side (Reconnect, Disconnect, Forget host) or a write timed out:
                 // don't wait for the receive thread, which on Windows can stay blocked in recv()
@@ -4653,13 +4688,19 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                         SessionEvent::Closed(r) => Some(r),
                         SessionEvent::RequestKeyframe => None,
                     });
-                    break Some(r.or_else(|| conn.sender.close_reason()).unwrap_or_else(|| "closed by the viewer".into()));
+                    break Some(r.unwrap_or_else(|| conn.sender.closed()));
                 }
             }
         }
     };
     *shared.sender.lock().unwrap() = None;
     *shared.clock.lock().unwrap() = None;
+    let quit = end.is_none();
+    let local = shared.local_close.lock().unwrap().take().or(quit.then_some(LocalClose::Window));
+    let end = session_log::End::new(end.unwrap_or(Closed::Local), local);
+    let state = log_now(shared, &conn);
+    crate::viewer_log!("session ended after {}: {end}", log.lasted(now_us()));
+    crate::viewer_log!("{}", log.total(&shared.stats.session, now_us(), log_counters(shared), &state));
     clipboard::disable();
     files::disconnected();
     seckey::disconnected();
@@ -4672,7 +4713,28 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
     }
     conn.stop();
     post(hwnd_raw, WM_APP_DISCONNECTED);
-    reason
+    (!quit).then(|| end.to_string())
+}
+
+/// The running totals behind the session log's summary lines.
+fn log_counters(shared: &Shared) -> session_log::Counters {
+    let st = &shared.stats;
+    session_log::Counters {
+        presented: st.presented.load(Ordering::Relaxed),
+        bytes: st.bytes.load(Ordering::Relaxed),
+        decode_errors: st.decode_errors.load(Ordering::Relaxed),
+        audio: shared.audio.as_ref().map(|a| a.log_state().0).unwrap_or_default(),
+    }
+}
+
+/// The states in a summary line.
+fn log_now(shared: &Shared, conn: &Connection) -> session_log::Now {
+    let c = *shared.config.lock().unwrap();
+    session_log::Now {
+        video: format!("{}x{} {} {}", c.width, c.height, c.codec.name(), c.chroma_name()),
+        rtt_ms: conn.clock.lock().unwrap().last_rtt_ms,
+        audio: shared.audio.as_ref().map(|a| a.log_state().1).unwrap_or_default(),
+    }
 }
 
 pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
@@ -4700,6 +4762,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         has444: opts.has444,
         repair: AtomicBool::new(false),
         reconnect: AtomicBool::new(false),
+        local_close: Mutex::new(None),
         paused: AtomicBool::new(opts.start_paused),
         open_pairing_on_connect: AtomicBool::new(opts.start_paused),
         connect_label: opts.connect_label.clone(),
@@ -4936,7 +4999,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
                 if super::managed::active().is_none() {
                     if let Some(s) = sh.sender.lock().unwrap().clone() {
                         sh.reconnect.store(true, Ordering::Relaxed);
-                        close_connection(s, None);
+                        close_connection(s, LocalClose::Policy, None);
                     }
                 }
             }
@@ -5014,7 +5077,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     shared.wake_session();
     shared.abort_accept.store(true, Ordering::Relaxed);
     if let Some(s) = shared.sender.lock().unwrap().take() {
-        close_connection(s, Some(Duration::from_millis(500)));
+        close_connection(s, LocalClose::Window, Some(Duration::from_millis(500)));
     }
     render_tx.send(RenderCmd::Quit);
     if let Some(a) = &shared.audio {
