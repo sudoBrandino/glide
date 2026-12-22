@@ -46,9 +46,12 @@ pub mod protocol;
 pub mod reverse;
 pub mod seckey;
 #[cfg(any(windows, test))]
+mod held_picture;
+#[cfg(any(windows, test))]
 mod panel_pixels;
 #[cfg(any(windows, test))]
 mod render_queue;
+pub mod session_log;
 pub mod settings;
 pub mod setup;
 pub mod signin;

@@ -2640,7 +2640,8 @@ class UdpVideo:
         self.setup_probes = self.challenges = 0  # separate budgets before the path is up (§9.5)
         self.last_feedback = -1
         self.candidate = None
-        self.challenge_at = 0
+        self.challenge_at = self.candidate_until = 0
+        self.first_challenge_id = 0
         self.close_reason = None
         self.delayed = []
         self.probes = {}
@@ -2765,6 +2766,12 @@ class UdpVideo:
         self.emit(gu.enc_probe(self.probe_id, sent), now, dest)
         self.probe_id += 1
 
+    def challenge(self, now):
+        if self.candidate is not None and self.challenge_at <= now < self.candidate_until:
+            self.probe(now, self.candidate)
+            self.challenges += 1
+            self.challenge_at = now + (gu.PROBE_SETUP_MS if self.challenges < 50 else 250) / 1000
+
     def receive(self, dg, src, now):
         try:
             _, seq = gu.open_header(dg)  # listener already checked conn_id
@@ -2781,18 +2788,20 @@ class UdpVideo:
         valid = ack and self.probes.get(f["probe_id"]) == (f["sent_us"], src)
         if src != self.dest:
             # A valid tag alone cannot authorize a move (a packet may have been forwarded).
-            if src == self.candidate and valid:
+            if self.candidate is None or now >= self.candidate_until:
+                self.candidate = None
+                self.challenges = self.challenge_at = 0
+            if src != self.candidate:
+                # Only proof of reachability is address-specific. Keep the shared clock and count.
+                self.candidate = src
+                self.first_challenge_id = self.probe_id
+            self.candidate_until = now + gu.DEAD_PATH_MS / 1000
+            if valid and f["probe_id"] >= self.first_challenge_id:
                 log(f"{self.name}: UDP validated new destination {udp_name(src)}")
                 self.dest, self.candidate = src, None
-                self.challenges = 0
                 self.delayed.clear()
             else:
-                # Challenges have their own budget, so they never use up the setup probes.
-                if now >= self.challenge_at and (self.up or self.challenges < gu.PROBE_SETUP_MAX):
-                    self.challenges += 1
-                    self.candidate = src
-                    self.probe(now, src)
-                    self.challenge_at = now + gu.PROBE_SETUP_MS / 1000
+                self.challenge(now)
                 return
         if kind == "feedback":
             if (self.epoch and f["epoch"] == self.epoch and seq > self.last_feedback
@@ -3115,6 +3124,7 @@ class UdpVideo:
             _, dg, dest, copies = heapq.heappop(self.delayed)
             for _ in range(copies):
                 self.sendto(dg, dest)
+        self.challenge(now)
         if now >= self.next_probe and (self.up or self.setup_probes < gu.PROBE_SETUP_MAX):
             self.setup_probes += not self.up
             self.probe(now, self.dest)
@@ -3333,6 +3343,17 @@ def udp_selftest(check):
             v.srtt = .001
             v.start_epoch(1)
             return v
+
+        v = fresh()
+        v.dest = viewer.getsockname()
+        probes = []
+        v.probe = lambda now, dest: probes.append(now)
+        for i in range(281):
+            src = ("127.0.0.1", 30000 + i % 2)
+            v.receive(gu.seal(v.rx, v.cid, i, gu.enc_probe(i, 0)), src, i * .005)
+        check(len(probes) == 51 and probes[0] == 0 and probes[-1] >= 1.23,
+              "alternating UDP candidates share the fast probes and backoff")
+        v.close()
 
         def acknowledge(v, next_seq, after=gu.NO_RESYNC):
             pt = gu.enc_feedback(v.epoch, next_seq, 0, 0, 0, 0, [], after)

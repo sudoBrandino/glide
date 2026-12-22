@@ -89,18 +89,23 @@ pub(super) struct Stream {
     slots: VecDeque<Slot>,
     buffered: usize,
     last_fragment: u64,
+    /// Frames given up on, and losses that need a keyframe (§9.4), until `Receiver` reports them.
+    pub lost_frames: u64,
+    pub resyncs: u64,
     #[cfg(test)]
     pub abandoned: Vec<u32>,
 }
 
 impl Stream {
     fn lost(&mut self, seq: u32, now: u64) {
+        self.resyncs += u64::from(self.resync_after.is_none());
         self.resync_after = Some(seq);
         self.waiting_since.get_or_insert(now);
     }
 
     fn abandon(&mut self, now: u64) {
         let slot = self.slots.pop_front().unwrap();
+        self.lost_frames += 1;
         #[cfg(test)]
         self.abandoned.push(self.next);
         let independent = if let Some(m) = slot.message {
@@ -137,6 +142,7 @@ impl Stream {
         // A large jump must cost at most one window, even for a hostile sequence number.
         if self.next < floor {
             self.lost(floor - 1, now);
+            self.lost_frames += u64::from(floor - self.next);
             self.next = floor;
         }
         while self.next + self.slots.len() as u32 <= f.seq {
@@ -154,6 +160,7 @@ impl Stream {
                         self.lost(f.seq, now);
                     }
                     self.slots.pop_front();
+                    self.lost_frames += 1;
                     self.next += 1;
                     self.drain(now);
                     return false;

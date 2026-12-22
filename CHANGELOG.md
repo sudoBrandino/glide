@@ -29,6 +29,11 @@ this version on both computers; with an older one on either side, Ctrl+Alt+Shift
   marked as downloaded, like files received any other way, and clipboard history doesn't keep them.
   It needs clipboard sync and file transfer on (both are by default). Ctrl+Alt+Shift+V still saves
   the files to `Downloads\Glide`. Empty folders are left out.
+- The Windows viewer's log (`%LOCALAPPDATA%\Glide\viewer.log`) now shows how a session went. About
+  once a minute it records whether video used UDP or TCP, the frame rate, the delay and where it
+  came from, lost frames and sound dropouts. When a session ends, it records the totals and
+  whether you closed it, the Mac closed it, the connection was lost or something went wrong. Only
+  numbers and states are logged.
 
 ### Changed
 
@@ -40,6 +45,14 @@ this version on both computers; with an older one on either side, Ctrl+Alt+Shift
 - The Mac host now changes frame rate without restarting capture, avoiding a brief audio gap
   and a flash of blank video. If the encoder falls behind twice at the same size, the host
   keeps 60 fps instead of retrying the higher rate after every pause.
+- The Mac viewer pauses when your Mac sleeps. It waits for the screen and network to wake
+  before reconnecting, so background wakes no longer open sessions or leave a timeout on screen.
+- The Mac host now limits UDP checks even when unconfirmed network addresses keep changing.
+  It still checks a new address immediately when you switch networks.
+- Windows viewer: the picture no longer goes black for a moment when the Mac restarts the video, for
+  example to switch between 120 and 60 fps or to change the resolution or stream mode. The last
+  picture stays up until the new video's first frame is ready. If that takes longer than two
+  seconds, the picture dims to show it isn't live.
 
 ## [0.9.2] - 2026-12-22
 

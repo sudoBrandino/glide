@@ -16,6 +16,7 @@
 use crate::audio::{decode_s16le, fill_cap_frames, speaker_mask, JitterBuffer, JitterParams};
 use crate::net::ClockSync;
 use crate::protocol::{AudioConfig, AUDIO_CODEC_PCM_S16};
+use crate::session_log::{AudioState, AudioTotals};
 use crate::util::{json_opt, json_str, now_us, percentile};
 use std::cell::RefCell;
 use std::sync::{Arc, Condvar, Mutex};
@@ -214,6 +215,26 @@ impl Audio {
 
     pub fn status(&self) -> AudioStatus {
         self.inner.status.lock().unwrap().clone()
+    }
+
+    /// Running totals and state for the session log.
+    pub fn log_state(&self) -> (AudioTotals, AudioState) {
+        let (gaps, lost_packets) = {
+            let st = self.inner.jb.lock().unwrap();
+            (st.jb.gaps(), st.jb.stats.lost_packets)
+        };
+        let (muted, stream) = {
+            let ctl = self.inner.control.lock().unwrap();
+            (ctl.muted, ctl.format.is_some())
+        };
+        let st = self.inner.status.lock().unwrap();
+        let state = match (muted, &st.error, stream) {
+            (true, _, _) => AudioState::Muted,
+            (_, Some(_), _) => AudioState::Error,
+            (_, _, false) => AudioState::NoStream,
+            _ => AudioState::Playing(st.e2e_ms),
+        };
+        (AudioTotals { gaps, lost_packets, device_starved: st.device_starved }, state)
     }
 
     /// Short title-bar text, e.g. "audio 58 ms", "audio muted", or "" when there is no stream.

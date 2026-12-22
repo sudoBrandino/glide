@@ -74,6 +74,14 @@ impl PasteError {
         }
     }
 
+    /// For the log: without the detail, which may be a file's name.
+    fn for_log(&self) -> String {
+        match self {
+            PasteError::Failed(s, _) => status::text(*s).to_string(),
+            e => format!("{e:?}"),
+        }
+    }
+
     /// What to tell the user (None: they did it themselves).
     fn notice(&self) -> Option<String> {
         Some(match self {
@@ -718,7 +726,7 @@ impl Paste {
                                 ListingState::Ready(Arc::new(l))
                             }
                             Err((s, d)) => {
-                                crate::viewer_log!("paste: can't list the copied files: {} {}", status::text(s), short(&d));
+                                crate::viewer_log!("paste: can't list the copied files: {}", status::text(s));
                                 let e = PasteError::Failed(s, d);
                                 st.report(clip, &e);
                                 ListingState::Failed(Instant::now(), e)
@@ -1020,7 +1028,7 @@ impl Reader {
     }
 
     fn fail(&mut self, e: PasteError, tell: Option<u8>) -> PasteError {
-        crate::viewer_log!("paste: file {} of clip {} failed: {e:?}", self.index, self.listing.clip);
+        crate::viewer_log!("paste: file {} of clip {} failed: {}", self.index, self.listing.clip, e.for_log());
         let id = self.fetch.take();
         self.p.sh.with(|st| {
             st.report(self.listing.clip, &e);
@@ -1274,6 +1282,14 @@ pub(crate) mod tests {
                 Err(e) => return (out, Err(e)),
             }
         }
+    }
+
+    #[test]
+    fn the_log_has_no_file_names() {
+        let e = PasteError::Failed(status::SOURCE_CHANGED, "Secret plan.txt".into());
+        assert!(e.notice().unwrap().contains("Secret plan.txt"));
+        assert_eq!(e.for_log(), status::text(status::SOURCE_CHANGED));
+        assert_eq!(PasteError::Lost.for_log(), "Lost");
     }
 
     #[test]

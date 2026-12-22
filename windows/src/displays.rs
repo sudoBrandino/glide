@@ -67,7 +67,8 @@ pub struct DisplayState {
 }
 
 impl DisplayState {
-    pub fn apply_list(&mut self, streamed: u32, selected: u32, displays: Vec<MacDisplay>) {
+    /// Returns true if the streamed display changed (false for a connection's first list).
+    pub fn apply_list(&mut self, streamed: u32, selected: u32, displays: Vec<MacDisplay>) -> bool {
         // The list is host-supplied: keep the remembered names bounded (a real Mac has a handful
         // of displays per connection; a hostile host could send new ids forever).
         if self.names.len() + displays.len() > MAX_REMEMBERED_NAMES {
@@ -76,9 +77,15 @@ impl DisplayState {
         for d in &displays {
             self.names.insert(d.id, d.name.clone());
         }
-        self.streamed = streamed;
         self.selected = selected;
         self.displays = displays;
+        self.stream(streamed)
+    }
+
+    /// `id` is streamed now. Returns true if that is another display than before.
+    pub fn stream(&mut self, id: u32) -> bool {
+        let before = std::mem::replace(&mut self.streamed, id);
+        before != 0 && before != id
     }
 
     pub fn by_id(&self, id: u32) -> Option<&MacDisplay> {
@@ -273,6 +280,17 @@ mod tests {
 
     fn by(list: &[MacDisplay], id: u32) -> MacDisplay {
         list.iter().find(|d| d.id == id).unwrap().clone()
+    }
+
+    #[test]
+    fn a_switch_is_a_change_of_the_streamed_display() {
+        let mut s = DisplayState::default();
+        assert!(!s.apply_list(1, 0, vec![]), "the first list");
+        assert!(!s.apply_list(1, 1, vec![]), "only the selection changed");
+        assert!(s.apply_list(5, 5, vec![]));
+        assert!(!s.stream(5), "DisplayChanged after its list");
+        assert!(s.stream(1), "DisplayChanged without one");
+        assert_eq!(s.streamed, 1);
     }
 
     #[test]

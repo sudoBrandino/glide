@@ -89,6 +89,33 @@ pub struct JitterStats {
     pub pauses: u64,
     /// Frames of an unprimed leftover dropped because they had waited too long to play.
     pub stale_frames: u64,
+    /// Silence played because audio was late (`underruns`) and because the source stopped
+    /// (`pauses`), ms, until audio played again.
+    pub underrun_ms: f64,
+    pub pause_ms: f64,
+}
+
+/// Interruptions of a stream so far (`JitterBuffer::gaps`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Gaps {
+    pub underruns: u64,
+    pub underrun_ms: f64,
+    pub pauses: u64,
+    pub pause_ms: f64,
+    /// Nothing has arrived since the buffer ran dry, this long ago (ms). Not in the counts yet:
+    /// the next frame tells whether the source stopped or audio is late.
+    pub quiet_ms: Option<f64>,
+}
+
+/// Why the buffer is playing silence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Silence {
+    /// It isn't, or the stream hasn't started.
+    None,
+    /// Ran dry, and nothing has arrived since; ms so far.
+    Unexplained(f64),
+    Late,
+    Pause,
 }
 
 pub struct JitterBuffer {
@@ -122,6 +149,7 @@ pub struct JitterBuffer {
     end_ts_us: Option<u64>,
     /// Target increase applied by the last underrun, until the next push classifies it.
     pending_bump: Option<f64>,
+    silence: Silence,
     /// Frames pulled since the last push (how long buffered audio has waited, in device time).
     idle_frames: u64,
     /// Crossfade after a trim: the audio that would have played (interleaved), and how many of
@@ -208,6 +236,7 @@ impl JitterBuffer {
             tail_abs: 0,
             end_ts_us: None,
             pending_bump: None,
+            silence: Silence::None,
             idle_frames: 0,
             xfade: Vec::new(),
             xfade_left: 0,
@@ -249,7 +278,11 @@ impl JitterBuffer {
         self.head_abs = 0;
         self.tail_abs = 0;
         self.end_ts_us = None;
-        self.pending_bump = None;
+        if self.pending_bump.take().is_some() {
+            // The old stream ran dry because it ended.
+            self.stats.underruns -= 1;
+        }
+        self.silence = Silence::None;
         self.idle_frames = 0;
     }
 
@@ -285,6 +318,31 @@ impl JitterBuffer {
     /// Current playback rate factor (1.0 = bit-exact passthrough).
     pub fn ratio(&self) -> f64 {
         1.0 + self.correcting as f64 * self.dev
+    }
+
+    /// Interruptions so far, leaving out one that can't be told from a pause yet.
+    pub fn gaps(&self) -> Gaps {
+        Gaps {
+            underruns: self.stats.underruns - u64::from(self.pending_bump.is_some()),
+            underrun_ms: self.stats.underrun_ms,
+            pauses: self.stats.pauses,
+            pause_ms: self.stats.pause_ms,
+            quiet_ms: match self.silence {
+                Silence::Unexplained(ms) => Some(ms),
+                _ => None,
+            },
+        }
+    }
+
+    /// `frames` of silence were played.
+    fn played_silence(&mut self, frames: usize) {
+        let ms = self.ms(frames as f64);
+        match &mut self.silence {
+            Silence::None => {}
+            Silence::Unexplained(so_far) => *so_far += ms,
+            Silence::Late => self.stats.underrun_ms += ms,
+            Silence::Pause => self.stats.pause_ms += ms,
+        }
     }
 
     /// Host capture timestamp (µs) of the next frame to be played, if known.
@@ -330,6 +388,8 @@ impl JitterBuffer {
             return true;
         }
         if let Some(bump) = self.pending_bump.take() {
+            let quiet_ms = if let Silence::Unexplained(ms) = self.silence { ms } else { 0.0 };
+            self.silence = Silence::Late;
             // A timestamp jump alone is not enough: under congestion the host drops frames (a
             // sequence gap), which jumps the timestamps too. Only a jump with nothing missing is
             // the source going quiet.
@@ -338,6 +398,11 @@ impl JitterBuffer {
                 self.target -= bump;
                 self.stats.underruns -= 1;
                 self.stats.pauses += 1;
+                self.silence = Silence::Pause;
+            }
+            match self.silence {
+                Silence::Pause => self.stats.pause_ms += quiet_ms,
+                _ => self.stats.underrun_ms += quiet_ms,
             }
         }
         // Host-supplied timestamp: saturate rather than overflow.
@@ -440,11 +505,16 @@ impl JitterBuffer {
                 self.consume(n);
                 self.pos = 0.0;
                 self.stats.stale_frames += n as u64;
+                self.played_silence(frames);
                 out.fill(0.0);
                 return;
             }
             if ready || tail {
                 self.primed = true;
+                // (A leftover played out after running dry doesn't explain why it ran dry.)
+                if !matches!(self.silence, Silence::Unexplained(_)) {
+                    self.silence = Silence::None;
+                }
                 // A tail is short by design: no drift to correct.
                 self.ema = if ready { level } else { self.target };
                 self.correcting = 0;
@@ -453,6 +523,7 @@ impl JitterBuffer {
                 self.xfade_left = 0;
                 self.pos = 0.0;
             } else {
+                self.played_silence(frames);
                 out.fill(0.0);
                 return;
             }
@@ -560,7 +631,13 @@ impl JitterBuffer {
             }
             self.xfade_left = 0;
             out[produced * ch..].fill(0.0);
-            self.stats.underruns += 1;
+            // Still dry after a leftover was played out: the same interruption.
+            let since = self.pending_bump.take();
+            self.stats.underruns += u64::from(since.is_none());
+            if since.is_none() {
+                self.silence = Silence::Unexplained(0.0);
+            }
+            self.played_silence(frames - produced);
             self.primed = false;
             self.correcting = 0;
             self.settling = false;
@@ -568,7 +645,7 @@ impl JitterBuffer {
             let max = self.ms_to_frames_at(self.p.max_target_ms, self.rate);
             let old = self.target;
             self.target = (self.target + self.ms_to_frames_at(self.p.underrun_step_ms, self.rate)).min(max);
-            self.pending_bump = Some(self.target - old);
+            self.pending_bump = Some(self.target - old + since.unwrap_or(0.0));
             self.frames_since_adjust = 0;
             return;
         }
@@ -746,6 +823,49 @@ mod tests {
         feed(&mut j, &mut ts, 4);
         assert_eq!((j.stats.underruns, j.stats.pauses), (1, 1));
         assert!((j.target_ms() - 40.0).abs() < 1e-9);
+    }
+
+    /// The silence is timed too, and counted for what caused it once the next frame tells.
+    #[test]
+    fn gaps_time_the_silence_by_its_cause() {
+        let mut j = jb();
+        let mut src = Sine { n: 0 };
+        let mut out = vec![0f32; 480 * 2];
+        let mut seq = 0u32;
+        let mut push = |j: &mut JitterBuffer, ts_ms: u64| {
+            j.push(seq, ts_ms * 1000, &pcm(&src.next(480)));
+            seq += 1;
+        };
+        let mut pull = |j: &mut JitterBuffer, n: usize| (0..n).for_each(|_| j.pull(&mut out));
+        // Waiting for the first audio isn't an interruption.
+        pull(&mut j, 5);
+        assert_eq!(j.gaps(), Gaps::default());
+
+        // The source stops for a second: unexplained until it resumes, then a pause. The first
+        // frame comes 1 s after the buffer ran dry, and priming takes 20 ms more.
+        (0..3).for_each(|i| push(&mut j, i * 10));
+        pull(&mut j, 3 + 100);
+        assert_eq!(j.gaps(), Gaps { quiet_ms: Some(1000.0), ..Default::default() });
+        push(&mut j, 1030);
+        pull(&mut j, 2);
+        (1..3).for_each(|i| push(&mut j, 1030 + i * 10));
+        pull(&mut j, 3);
+        let pause = Gaps { pauses: 1, pause_ms: 1020.0, ..Default::default() };
+        assert_eq!(j.gaps(), pause);
+
+        // Late audio (the timestamps go on): an underrun.
+        pull(&mut j, 5);
+        (3..7).for_each(|i| push(&mut j, 1030 + i * 10));
+        pull(&mut j, 4);
+        let both = Gaps { underruns: 1, underrun_ms: 50.0, ..pause };
+        assert_eq!(j.gaps(), both);
+
+        // Dry when the stream starts over: neither.
+        pull(&mut j, 7);
+        assert_eq!(j.gaps().quiet_ms, Some(70.0));
+        j.reset(RATE, 2);
+        assert_eq!(j.gaps(), both);
+        assert_eq!(j.stats.underruns, 1);
     }
 
     #[test]
