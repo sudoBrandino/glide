@@ -1315,7 +1315,7 @@ final class ComputerCellView: NSTableCellView {
         }
         title.textColor = selected ? .alternateSelectedControlTextColor : look.dimmed ? .secondaryLabelColor : .labelColor
         subtitle.textColor = color(.muted)
-        icon.contentTintColor = selected ? .alternateSelectedControlTextColor : look.dimmed ? .tertiaryLabelColor : .controlAccentColor
+        icon.contentTintColor = selected ? .alternateSelectedControlTextColor : look.dimmed ? .tertiaryLabelColor : Brand.accentNSColor
         star.contentTintColor = selected ? .alternateSelectedControlTextColor : .systemYellow
         badge.textColor = color(look.badgeTone)
         badgeIcon.contentTintColor = color(look.badgeTone)

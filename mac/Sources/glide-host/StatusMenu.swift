@@ -550,24 +550,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         }
     }
 
-    /// SF Symbol per state, template-rendered so it follows the menu bar appearance.
+    /// Brand menu-bar glyph per state, template-rendered so it follows the menu bar appearance.
     static func icon(for p: HostStatus.Phase) -> NSImage? {
-        let names: [String]
-        switch p {
-        case .idle: names = ["display"]
-        case .dialing: names = ["antenna.radiowaves.left.and.right", "display"]
-        case .connected: names = ["play.display", "display.2", "display"]
-        case .paused: names = ["pause.circle", "display"]
-        case .error: names = ["exclamationmark.triangle", "display"]
-        }
-        for n in names {
-            if let img = NSImage(systemSymbolName: n, accessibilityDescription: "Glide: \(phaseTitle(p))") {
-                let sized = img.withSymbolConfiguration(.init(pointSize: 14, weight: .regular)) ?? img
-                sized.isTemplate = true
-                return sized
-            }
-        }
-        return nil
+        Brand.menuBarIcon(for: p, accessibilityDescription: "Glide: \(phaseTitle(p))")
     }
 
     // MARK: NSMenuDelegate — refresh live while open

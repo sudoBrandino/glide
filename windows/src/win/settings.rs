@@ -91,7 +91,8 @@ const FILE_DETAILS: [i32; 10] = [IDC_RECEIVE, 1702, IDC_DIR, IDC_BROWSE, IDC_DIR
 
 const HOOK_TIMER: usize = 1;
 const TITLE: PCWSTR = w!("Glide — Settings");
-const RED: COLORREF = COLORREF(0x0000_20C0);
+// Light danger token from brand/tokens.json (#DC2626 -> BGR 0x002626DC).
+const RED: COLORREF = COLORREF(0x0026_26DC);
 
 /// Show the Settings window (modal to `hwnd`). Returns after it closes, and after the restart it
 /// offered, if any.

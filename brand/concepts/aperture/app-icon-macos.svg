@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
+  
+    <defs>
+      <linearGradient id="tile-bg-aperture" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#161B26"/>
+        <stop offset="100%" stop-color="#090C12"/>
+      </linearGradient>
+      <linearGradient id="tile-rim-aperture" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+        <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+        <stop offset="100%" stop-color="#000000" stop-opacity="0.28"/>
+      </linearGradient>
+      <radialGradient id="blade-glow-aperture" cx="0.65" cy="0.54" r="0.36">
+        <stop offset="0%" stop-color="#4F7DFF" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#4F7DFF" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="blade-grad-aperture" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#3B66F5"/>
+        <stop offset="100%" stop-color="#6B95FF"/>
+      </linearGradient>
+      <filter id="mark-shadow-aperture" x="-20%" y="-20%" width="140%" height="150%">
+        <feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="#000000" flood-opacity="0.46"/>
+      </filter>
+    </defs>
+  <g id="tile">
+    <path d="M 35.38 10.00 H 92.62 C 106.83 10.00 118.00 21.17 118.00 35.38 V 92.62 C 118.00 106.83 106.83 118.00 92.62 118.00 H 35.38 C 21.17 118.00 10.00 106.83 10.00 92.62 V 35.38 C 10.00 21.17 21.17 10.00 35.38 10.00 Z" fill="url(#tile-bg-aperture)"/>
+    <path d="M 35.38 10.00 H 92.62 C 106.83 10.00 118.00 21.17 118.00 35.38 V 92.62 C 118.00 106.83 106.83 118.00 92.62 118.00 H 35.38 C 21.17 118.00 10.00 106.83 10.00 92.62 V 35.38 C 10.00 21.17 21.17 10.00 35.38 10.00 Z" fill="url(#blade-glow-aperture)"/>
+    <path d="M 35.80 10.80 H 92.20 C 106.20 10.80 117.20 21.80 117.20 35.80 V 92.20 C 117.20 106.20 106.20 117.20 92.20 117.20 H 35.80 C 21.80 117.20 10.80 106.20 10.80 92.20 V 35.80 C 10.80 21.80 21.80 10.80 35.80 10.80 Z" fill="none" stroke="url(#tile-rim-aperture)" stroke-width="1.2"/>
+  </g>
+  <g id="mark" transform="translate(20.99, 20.99) scale(0.672)" filter="url(#mark-shadow-aperture)">
+    
+      <g id="frame"><path d="M 103 27 H 42 C 26 27 20 33 20 49 V 79 C 20 95 26 101 42 101 H 72" fill="none" stroke="#F5F7FA" stroke-width="14.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+      <g id="blade"><path d="M 58 64 H 95 C 103 64 108 69 108 77 V 87 C 108 95 103 101 95 101" fill="none" stroke="url(#blade-grad-aperture)" stroke-width="14.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+    
+  </g>
+</svg>

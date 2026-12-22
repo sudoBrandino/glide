@@ -923,57 +923,58 @@ pub struct PanelStyle {
 }
 
 impl PanelStyle {
+    // Obsidian dark surface palette synced with brand/tokens.json (#080B11 / #0F141F / #F5F7FA).
     const STATUS: PanelStyle = PanelStyle {
         face: windows::core::w!("Segoe UI"),
         weight: 600,
-        fg: [0.95, 0.95, 0.95],
-        bg: [0.133, 0.133, 0.149],
+        fg: [0.961, 0.969, 0.980],
+        bg: [0.059, 0.078, 0.122],
         bg_alpha: 0.96,
         radius: 0.5,
         pad: (1.0, 0.5),
         line_gap: 0.2,
         pad_top: 0.0,
-        border_rgb: [1.0, 1.0, 1.0],
-        border_alpha: 0.16,
+        border_rgb: [0.78, 0.84, 0.96],
+        border_alpha: 0.18,
     };
     const HUD: PanelStyle = PanelStyle {
         face: windows::core::w!("Consolas"),
         weight: 400,
-        fg: [0.93, 0.95, 0.97],
-        bg: [0.0, 0.0, 0.0],
-        bg_alpha: 0.62,
+        fg: [0.961, 0.969, 0.980],
+        bg: [0.031, 0.043, 0.067],
+        bg_alpha: 0.76,
         radius: 0.45,
         pad: (0.75, 0.5),
         line_gap: 0.18,
         pad_top: 0.0,
-        border_rgb: [1.0, 1.0, 1.0],
-        border_alpha: 0.12,
+        border_rgb: [0.78, 0.84, 0.96],
+        border_alpha: 0.15,
     };
     pub(crate) const BAR: PanelStyle = PanelStyle {
         face: windows::core::w!("Segoe UI"),
         weight: 600,
-        fg: [0.96, 0.97, 1.0],
-        bg: [0.09, 0.10, 0.13],
-        bg_alpha: 0.88,
+        fg: [0.961, 0.969, 0.980],
+        bg: [0.059, 0.078, 0.122],
+        bg_alpha: 0.92,
         radius: 0.6,
         pad: (1.0, 0.4),
         line_gap: 0.2,
         pad_top: 0.6,
-        border_rgb: [1.0, 1.0, 1.0],
-        border_alpha: 0.16,
+        border_rgb: [0.431, 0.588, 1.0],
+        border_alpha: 0.28,
     };
     const TOAST: PanelStyle = PanelStyle {
         face: windows::core::w!("Segoe UI"),
         weight: 600,
-        fg: [1.0, 1.0, 1.0],
-        bg: [0.08, 0.08, 0.1],
-        bg_alpha: 0.82,
+        fg: [0.961, 0.969, 0.980],
+        bg: [0.059, 0.078, 0.122],
+        bg_alpha: 0.88,
         radius: 0.9,
         pad: (1.1, 0.55),
         line_gap: 0.2,
         pad_top: 0.0,
-        border_rgb: [1.0, 1.0, 1.0],
-        border_alpha: 0.18,
+        border_rgb: [0.78, 0.84, 0.96],
+        border_alpha: 0.20,
     };
 }
 

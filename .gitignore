@@ -5,6 +5,7 @@
 xcuserdata/
 DerivedData/
 windows/target/
+node_modules/
 dist/
 *.app
 *.dSYM/

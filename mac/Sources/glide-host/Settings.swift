@@ -532,6 +532,7 @@ struct SettingsView: View {
         }
         .frame(width: 620, height: 560)
         .background(Color(nsColor: .windowBackgroundColor))
+        .tint(Brand.accentColor)
     }
 
     private var footer: some View {

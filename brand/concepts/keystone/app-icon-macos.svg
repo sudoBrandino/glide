@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
+  
+    <defs>
+      <linearGradient id="tile-bg-keystone" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#1B1C22"/>
+        <stop offset="100%" stop-color="#0D0E12"/>
+      </linearGradient>
+      <linearGradient id="tile-rim-keystone" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+        <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+        <stop offset="100%" stop-color="#000000" stop-opacity="0.28"/>
+      </linearGradient>
+      <radialGradient id="blade-glow-keystone" cx="0.5" cy="0.5" r="0.28">
+        <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="blade-grad-keystone" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#E58B00"/>
+        <stop offset="100%" stop-color="#FFB536"/>
+      </linearGradient>
+      <filter id="mark-shadow-keystone" x="-20%" y="-20%" width="140%" height="150%">
+        <feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="#000000" flood-opacity="0.46"/>
+      </filter>
+    </defs>
+  <g id="tile">
+    <path d="M 35.38 10.00 H 92.62 C 106.83 10.00 118.00 21.17 118.00 35.38 V 92.62 C 118.00 106.83 106.83 118.00 92.62 118.00 H 35.38 C 21.17 118.00 10.00 106.83 10.00 92.62 V 35.38 C 10.00 21.17 21.17 10.00 35.38 10.00 Z" fill="url(#tile-bg-keystone)"/>
+    <path d="M 35.38 10.00 H 92.62 C 106.83 10.00 118.00 21.17 118.00 35.38 V 92.62 C 118.00 106.83 106.83 118.00 92.62 118.00 H 35.38 C 21.17 118.00 10.00 106.83 10.00 92.62 V 35.38 C 10.00 21.17 21.17 10.00 35.38 10.00 Z" fill="url(#blade-glow-keystone)"/>
+    <path d="M 35.80 10.80 H 92.20 C 106.20 10.80 117.20 21.80 117.20 35.80 V 92.20 C 117.20 106.20 106.20 117.20 92.20 117.20 H 35.80 C 21.80 117.20 10.80 106.20 10.80 92.20 V 35.80 C 10.80 21.80 21.80 10.80 35.80 10.80 Z" fill="none" stroke="url(#tile-rim-keystone)" stroke-width="1.2"/>
+  </g>
+  <g id="mark" transform="translate(20.99, 20.99) scale(0.672)" filter="url(#mark-shadow-keystone)">
+    
+      <g id="frame">
+        <path d="M 18 32 C 18 22.6 22.6 18 32 18 H 92 L 75 35 H 41 C 37.7 35 35 37.7 35 41 V 75 L 18 92 V 32 Z" fill="#F8F7F4"/>
+        <path d="M 110 96 C 110 105.4 105.4 110 96 110 H 36 L 53 93 H 87 C 90.3 93 93 90.3 93 87 V 53 L 110 36 V 96 Z" fill="#F8F7F4"/>
+      </g>
+      <g id="blade"><rect x="50" y="50" width="28" height="28" rx="6" fill="url(#blade-grad-keystone)"/></g>
+    
+  </g>
+</svg>

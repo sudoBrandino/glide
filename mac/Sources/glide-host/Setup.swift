@@ -232,6 +232,7 @@ struct SetupView: View {
         }
         .frame(width: 600, height: m.installer == nil ? 720 : 360)
         .background(Color(nsColor: .windowBackgroundColor))
+        .tint(Brand.accentColor)
     }
 
     private var header: some View {
