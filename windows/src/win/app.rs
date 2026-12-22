@@ -25,6 +25,7 @@ use crate::hid;
 use crate::hotkeys::{self, Action};
 use crate::input::{self, KeyCtx, KeyOutcome, KeyRouter, MediaKey, WheelState};
 use crate::blockcode;
+use crate::held_picture::{HeldPicture, NOT_LIVE};
 use crate::hud;
 use crate::identity::Identity;
 use crate::latency::Tracker;
@@ -147,7 +148,11 @@ const UI_STALL: Duration = Duration::from_millis(1000);
 
 enum RenderCmd {
     Frame { frame_id: u32, data: Vec<u8>, keyframe: bool, sharp: bool, rects: Option<Vec<protocol::Rect>> },
-    Config(VideoConfig),
+    /// `restart`: the stream restarts within the connection, so the last picture may stay up until
+    /// the new stream's first frame (`HeldPicture`). False for a connection's first config.
+    Config { cfg: VideoConfig, restart: bool },
+    /// Another display is streamed now: a picture held from before isn't what the host shows.
+    DropHeldPicture,
     SharpConfig(VideoConfig),
     /// Status overlay text (None = connected, no overlay). Some dims the canvas.
     Status(Option<String>),
@@ -1029,6 +1034,17 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         }
     };
 
+    // The last stream's picture, kept in the canvas (at its size) while the stream restarts.
+    let mut held = HeldPicture::default();
+    // Call right before a decoded frame of the current stream becomes the picture: ends the hold
+    // and gives the canvas the new stream's size. The same iteration presents that frame.
+    let start_picture = |renderer: &mut Renderer, held: &mut HeldPicture, c: &VideoConfig| {
+        if let Some(t) = held.end(Instant::now()) {
+            reset_canvas(renderer, c);
+            crate::viewer_log!("video restarted ({}x{} {} {}); the last picture stayed up for {} ms", c.width, c.height, c.codec.name(), c.chroma_name(), t.as_millis());
+        }
+    };
+
     let mut cmds: Vec<RenderCmd> = Vec::new();
     let mut shown: Vec<u32> = Vec::new();
     let mut batch_items: Vec<BatchItem> = Vec::new();
@@ -1049,6 +1065,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             // panels), readbacks. Rebuild it all, backing off while the driver comes back.
             crate::viewer_log!("graphics device lost ({why}); rebuilding the renderer and decoders");
             direct_src = None;
+            held = HeldPicture::default(); // it was on the lost device
             drop(dec.take());
             drop(sdec.take());
             sdec_retry = SharpRetry::default();
@@ -1069,13 +1086,13 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     for cmd in cmds.drain(..) {
                         match cmd {
                             RenderCmd::Quit => return,
-                            RenderCmd::Config(c) => {
+                            RenderCmd::Config { cfg: c, .. } => {
                                 cfg = c;
                                 sharp_cfg = None;
                             }
                             RenderCmd::SharpConfig(c) => sharp_cfg = Some(c),
                             RenderCmd::Status(t) => {
-                                dim = if t.is_some() { 0.35 } else { 1.0 };
+                                dim = if t.is_some() { NOT_LIVE } else { 1.0 };
                                 status_text = t;
                             }
                             RenderCmd::Hud(l) => hud_lines = l,
@@ -1150,6 +1167,11 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        // Likewise to dim a held picture whose stream doesn't restart.
+        let wait = match (wait, held.wake_in(Instant::now())) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let mut desc_dirty = false;
         if rx.recv_batch(&mut cmds, wait) {
             // Keep the last good picture. Replace the old decoder and its buffered output now
@@ -1197,7 +1219,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         if cmds.len() > 1 {
             batch_items.clear();
             batch_items.extend(cmds.iter().map(|c| match c {
-                RenderCmd::Config(_) => BatchItem::Config,
+                RenderCmd::Config { .. } => BatchItem::Config,
                 RenderCmd::Frame { sharp: true, .. } => BatchItem::Sharp,
                 RenderCmd::Frame { keyframe, rects, .. } => BatchItem::Base { keyframe: *keyframe, full: *keyframe || rects.is_none() },
                 _ => BatchItem::Other,
@@ -1216,9 +1238,15 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             let plan = frame_plan.get(idx).copied().unwrap_or(FramePlan::Normal);
             match c {
                 RenderCmd::Quit => return finish(&renderer),
-                RenderCmd::Config(c) => {
+                RenderCmd::Config { cfg: c, restart } => {
                     // New base configuration: reset the base decoder and canvas, and the sharp
-                    // layer with them (the host sends a SharpLayerConfig again, §3.1).
+                    // layer with them (the host sends a SharpLayerConfig again, §3.1). On a
+                    // restart the canvas keeps the last picture until the first new frame
+                    // (`start_picture`); it may still be in a decoder dropped below.
+                    if restart && lost.is_none() {
+                        sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
+                    }
+                    let keep = held.begin(restart, renderer.has_canvas(), Instant::now());
                     cfg = c;
                     direct_src = None;
                     drop(dec.take()); // release the old MFT before creating a new one
@@ -1236,15 +1264,23 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                         dec_retry.record(dec.is_some(), Instant::now());
                     }
                     desc_dirty = true;
-                    reset_canvas(&mut renderer, &cfg);
                     need_key = true;
-                    redraw = true;
+                    if !keep {
+                        reset_canvas(&mut renderer, &cfg);
+                        redraw = true;
+                    }
+                }
+                RenderCmd::DropHeldPicture => {
+                    if held.end(Instant::now()).is_some() {
+                        reset_canvas(&mut renderer, &cfg);
+                        redraw = true;
+                    }
                 }
                 RenderCmd::Status(text) => {
                     if let Err(e) = renderer.set_overlay(text.as_deref(), overlay_px()) {
                         crate::viewer_log!("overlay failed: {e}");
                     }
-                    dim = if text.is_some() { 0.35 } else { 1.0 };
+                    dim = if text.is_some() { NOT_LIVE } else { 1.0 };
                     status_text = text;
                     redraw = true;
                 }
@@ -1317,6 +1353,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                             desc_dirty |= sc_changed;
                             shared.stats.decode_us_total.fetch_add(t1 - t0, Ordering::Relaxed);
                             if n > 0 {
+                                start_picture(&mut renderer, &mut held, &cfg);
                                 direct_src = Some(DirectSrc::Sharp);
                                 if latency_on {
                                     let mut l = shared.latency.lock().unwrap();
@@ -1431,9 +1468,10 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                                 if unmatched && !std::mem::replace(&mut rect_q.warned, true) {
                                     crate::viewer_log!("decoder output times don't match the input: dirty rects become full repaints");
                                 }
-                                // (Rects only onto a canvas brought up to date before the decode.)
+                                // (Rects only onto a canvas brought up to date before the decode,
+                                // never onto the last stream's held picture.)
                                 let rect_union = match repaint {
-                                    Repaint::Rects(rs) if is_rect_update => Some(rs),
+                                    Repaint::Rects(rs) if is_rect_update && !held.holding() => Some(rs),
                                     _ => None,
                                 };
                                 if let Some(rs) = rect_union {
@@ -1446,6 +1484,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                                 } else {
                                     // Full base update replaces any sharp pixels; defer canvas
                                     // write so un-dimmed presents can render YUV directly.
+                                    start_picture(&mut renderer, &mut held, &cfg);
                                     direct_src = Some(DirectSrc::Base);
                                     shared.stats.showing_sharp.store(0, Ordering::Relaxed);
                                 }
@@ -1515,6 +1554,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         if lost.is_some() {
             continue; // rebuilt at the top of the loop
         }
+        redraw |= held.expire(Instant::now());
         // Present the picture (also on resize/expose, without needing a new frame).
         let latency_test_on = shared.latency_test.load(Ordering::Relaxed);
         if (new_frame || redraw) && !unsafe { IsIconic(hwnd) }.as_bool() {
@@ -1536,7 +1576,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 renderer.present_frame(f, rect)
             } else {
                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
-                renderer.present(rect, dim)
+                renderer.present(rect, dim.min(held.brightness()))
             };
             match present_res {
                 Err(e) => {
@@ -4397,7 +4437,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
     // New configuration: resets the base decoder and canvas (sharp layer follows via SharpLayerConfig).
     // Frames carry this connection's generation: a late callback from the last one is ignored.
     let generation = tx.reset_keyframe_requests();
-    tx.send(RenderCmd::Config(cfg));
+    tx.send(RenderCmd::Config { cfg, restart: false });
     shared.latency.lock().unwrap().reset();
 
     enum SessionEvent {
@@ -4453,7 +4493,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
             }
             NetEvent::Msg(HostMsg::VideoConfig(c)) | NetEvent::Msg(HostMsg::ServerHello { config: c, .. }) => {
                 *shared.config.lock().unwrap() = c;
-                tx.send(RenderCmd::Config(c));
+                tx.send(RenderCmd::Config { cfg: c, restart: true });
             }
             NetEvent::Msg(HostMsg::CursorShape { shape_id, w, h, hot_x, hot_y, bgra }) => {
                 // Untrusted: hosts send at most 256x256 (PROTOCOL.md §3); keep the cache bounded.
@@ -4513,12 +4553,16 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                 *shared.display_info.lock().unwrap() = Some(d);
             }
             NetEvent::Msg(HostMsg::DisplayList { streamed, selected, displays }) => {
-                let st = {
+                let (st, switched) = {
                     let mut g = shared.displays.lock().unwrap();
                     let st = g.get_or_insert_with(DisplayState::default);
-                    st.apply_list(streamed, selected, displays);
-                    st.clone()
+                    let switched = st.apply_list(streamed, selected, displays);
+                    (st.clone(), switched)
                 };
+                // After a switch this follows the VideoConfig, before the first new frame (§3.5).
+                if switched {
+                    tx.send(RenderCmd::DropHeldPicture);
+                }
                 crate::viewer_log!(
                     "mac displays: {} (streaming {}{})",
                     st.displays.iter().enumerate().map(|(i, d)| format!("{} {}", d.id, displays::label(d, i + 1))).collect::<Vec<_>>().join("; "),
@@ -4547,8 +4591,8 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                 // `display_id` is what's streamed now (§3.5); the list before it normally says so already.
                 let st = {
                     let mut g = shared.displays.lock().unwrap();
-                    if let Some(st) = g.as_mut() {
-                        st.streamed = display_id;
+                    if g.as_mut().is_some_and(|st| st.stream(display_id)) {
+                        tx.send(RenderCmd::DropHeldPicture);
                     }
                     g.clone().unwrap_or_default()
                 };

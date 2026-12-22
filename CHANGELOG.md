@@ -18,6 +18,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Windows viewer: the picture no longer goes black for a moment when the Mac restarts the video, for
+  example to switch between 120 and 60 fps or to change the resolution or stream mode. The last
+  picture stays up until the new video's first frame is ready. If that takes longer than two
+  seconds, the picture dims to show it isn't live.
 - On a network that loses a few percent of packets at random, such as weak Wi-Fi, the Mac host
   no longer slowly lowers the video bitrate over UDP. It now lowers it only when the loss shows
   real congestion, so the picture stays sharp while lost packets are resent.
