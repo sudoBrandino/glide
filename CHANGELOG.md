@@ -16,25 +16,30 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
-Protocol version 2 is unchanged. Pasting in Explorer is negotiated as a new capability, so it needs
-this version on both computers; with an older one on either side, Ctrl+Alt+Shift+V works as before.
+## [0.9.4] - 2026-12-22
+
+Copy files on the Mac and paste them straight into a folder on the PC. That needs 0.9.4 on both
+computers; with an older version on either one, Ctrl+Alt+Shift+V still works as before. This release
+also makes Glide's administrator prompts on Windows safer, and completes the record of file
+transfers in an organization's audit log. Protocol version 2 is unchanged.
 
 ### Added
 
-- Copy files or folders in Finder on the Mac, press Ctrl+V in Windows Explorer (or right-click →
-  Paste), and they arrive in that folder. Nothing to set up. Copying sends nothing but a note that
-  files were copied; names are sent when you paste, and contents while Explorer writes them, with
-  Explorer's own progress window and cancel button. Files that change on the Mac in the meantime, a
-  lost connection or a cancel end in an error instead of a file that looks complete. Pasted files are
-  marked as downloaded, like files received any other way (exFAT and FAT32 drives can't store that
-  mark), and clipboard history doesn't keep them.
-  It needs clipboard sync and file transfer on (both are by default). Ctrl+Alt+Shift+V still saves
-  the files to `Downloads\Glide`. Empty folders are left out.
+- Copy files or folders in Finder on the Mac, then press Ctrl+V in Windows Explorer (or right-click →
+  Paste), and they arrive in that folder. There's nothing to set up: it uses clipboard sync and file
+  transfer, which are both on by default.
+  - Copying only tells the PC that files were copied. Their names are sent when you paste, and
+    their contents while Explorer writes them, with Explorer's own progress window and cancel button.
+  - If you cancel, the connection drops or a file changes on the Mac in the meantime, Explorer shows
+    an error instead of leaving a file that looks complete.
+  - Pasted files are marked as downloaded, like files received any other way, except on exFAT and
+    FAT32 drives, which can't store that mark. Clipboard history doesn't keep them.
+  - Empty folders are left out. Ctrl+Alt+Shift+V still saves the files to `Downloads\Glide`.
 
 ### Changed
 
-- Copying files in Finder no longer puts their names on the PC's clipboard as text when both
-  computers can paste the files themselves.
+- When both computers can paste files this way, copying files in Finder no longer puts their names
+  on the PC's clipboard as text.
 
 ### Security
 
@@ -42,22 +47,22 @@ this version on both computers; with an older one on either side, Ctrl+Alt+Shift
   Glide code as administrator. Windows' own firewall component makes the changes, so the approval
   prompt now names Windows Firewall instead of Glide, and a program that tampered with Glide's
   folder can't use it to run as administrator.
-- Windows: Glide's three programs no longer load the Windows libraries they are built against from
-  Glide's own folder, where another program could have planted a fake one. The administrator step
-  that shares a USB device also looks up every library it asks for by name in the Windows folder
-  only, and ignores environment variables set by your account. Two gaps remain in a per-user
-  install: before you approve sharing a USB device, a program already running as you could replace
-  `Glide.exe` itself, or plant one of the few libraries that Windows' own libraries load while
-  Glide starts. Signed releases would let you spot the first, but wouldn't close the second. The
-  MSI, which installs to Program Files, isn't affected.
-- Glide Cloud: the audit log is now complete for file transfers. A transfer that is cancelled, times
-  out or loses its connection is recorded with the files that went over until then, on the Mac and
-  on Windows, and each record has its own file names. What a computer sent is recorded whether or
-  not the other side confirmed it.
-- Glide Cloud: very long file names or a lot of activity in a short time no longer cost an
-  organization audit events. Long names are shortened, repeated events are combined with their
-  totals, and if Glide ever has to leave events out, the audit log says how many. Update both
-  computers to get this for both.
+- Windows: Glide's three programs now load the Windows libraries they are built against only from
+  the Windows folder. Before, another program could plant a fake one in Glide's own folder. The
+  administrator step that shares a USB device also looks up every library it asks for by name in the
+  Windows folder only, and ignores environment variables set by your account.
+- Two gaps remain in that USB step if Glide is installed for your account only. Before you approve
+  it, a program already running as you could replace `Glide.exe` itself, or plant one of the few
+  libraries that Windows' own libraries load while Glide starts. Signed releases would let you spot
+  the first, but wouldn't close the second. The MSI, which installs to Program Files, isn't affected.
+- Glide Cloud: the audit log now covers every file transfer. One that is cancelled, times out or
+  loses its connection is recorded with the files that had gone across by then, on the Mac and on
+  Windows, and each record lists only its own files. What a computer sent is recorded whether or not
+  the other side confirmed it.
+- Glide Cloud: very long file names, or a lot of activity in a short time, no longer make audit
+  events disappear without a trace. Long names are shortened, repeated events are combined with their
+  totals, and if Glide ever has to leave events out, the audit log says how many. Each computer needs
+  0.9.4 for its own records.
 
 ## [0.9.3] - 2026-12-22
 
@@ -1268,7 +1273,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.3...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.4...HEAD
+[0.9.4]: https://github.com/sudoBrandino/glide/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/sudoBrandino/glide/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/sudoBrandino/glide/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/sudoBrandino/glide/compare/v0.9.0...v0.9.1
