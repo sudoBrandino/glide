@@ -43,12 +43,12 @@ Where the workflows put it:
 
 ## Developer account
 
-Glide is published by Wilcox Tech LLC through a **company** developer account. Company
-registration is free when it starts at https://storedeveloper.microsoft.com (Microsoft dropped the
-fee in May 2026). Verification takes the company's D-U-N-S number and a work email on the
-company's domain; the legal name and address entered must match the D-U-N-S
-record. With a D-U-N-S number it is usually automatic; without one, documents go to manual review.
-An individual account can't be turned into a company account later.
+Glide is published through a free **individual** developer account, started at
+https://storedeveloper.microsoft.com (Get started for free → Individual). Verification is a
+government ID and a selfie; no card is needed. The publisher name shown in the Store is the
+account holder's name. An individual account can't be turned into a company account later; a
+company account (also free since May 2026) would need a new account, the company's D-U-N-S number,
+a work email on its domain, and a public contact address on the Store page.
 
 ## Partner Center identity
 
