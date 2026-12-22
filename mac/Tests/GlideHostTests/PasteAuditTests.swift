@@ -1,0 +1,47 @@
+import Foundation
+import GlideCore
+import Testing
+@testable import glide_host
+
+/// What a session sent for a paste reaches the audit even when the session lets go of its
+/// `SessionFiles` right after `stop`, as `Session.endOnQueue` does.
+@Suite struct PasteAuditTests {
+    final class Record: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lines: [String] = []
+        func add(_ s: String) { lock.withLock { lines.append(s) } }
+        var all: [String] { lock.withLock { lines } }
+    }
+
+    @Test func sessionEndsDuringAPaste() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-paste-audit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("big.bin")
+        try Data(count: 1_000_000).write(to: file)
+
+        let record = Record()
+        let done = DispatchSemaphore(value: 0)
+        weak var gone: SessionFiles?
+        do {
+            // A viewer that takes what it gets and never answers.
+            let files = SessionFiles(sessionId: 0, viewerName: "test", config: HostFileConfig(),
+                                     capsFlags: FileMessage.capsSend | FileMessage.capsClip, send: { _, _ in }, backlog: { 0 })
+            files.onAudit = { sent, count, bytes, names, partial in record.add("\(sent) \(count) \(bytes) \(names) \(partial)") }
+            let copied = try #require(files.copied)
+            copied.announce([file])
+            files.handle(.clipList(clip: 1))
+            files.handle(.clipFetch(id: FileMessage.fetchIdBits | 1, clip: 1, first: 0))
+            copied.queue.sync {}
+            #expect(record.all.isEmpty)
+            // Keep the queue busy, so that `stop` runs after the last reference here is gone.
+            copied.queue.async { usleep(200_000) }
+            files.stop { done.signal() }
+            gone = files
+        }
+        #expect(done.wait(timeout: .now() + 10) == .success)
+        #expect(record.all == ["true 1 \(FileMessage.sendWindow) [\"big.bin\"] true"])
+        for _ in 0..<100 where gone != nil { usleep(10_000) }
+        #expect(gone == nil, "not kept any longer")
+    }
+}

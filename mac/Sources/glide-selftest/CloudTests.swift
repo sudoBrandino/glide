@@ -753,10 +753,12 @@ func auditTests() {
     r.includeFileNames = false
     r.files(sent: false, sessionId: "ses_1", count: 2, bytes: 10, names: ["secret.pdf"])
     r.localEnd(sessionId: "ses_1", byHostUser: true)
-    check(waitUntil { lock.withLock { sent.reduce(0) { $0 + $1.events.count } == 3 } }, "audit: client events batched and sent")
+    r.files(sent: true, sessionId: "ses_1", count: 1, bytes: 7, names: ["secret.pdf"], partial: true)
+    check(waitUntil { lock.withLock { sent.reduce(0) { $0 + $1.events.count } == 4 } }, "audit: client events batched and sent")
     let evs = lock.withLock { sent.flatMap(\.events) }
-    check(evs.map(\.type) == ["session.clipboard", "session.file_received", "session.local_end"], "audit: only §9 client types (\(evs.map(\.type)))")
+    check(evs.map(\.type) == ["session.clipboard", "session.file_received", "session.local_end", "session.file_sent"], "audit: only §9 client types (\(evs.map(\.type)))")
     check(evs[0].detail == .object(["direction": .string("to_host"), "kind": .string("text"), "bytes": .int(42)]), "audit: clipboard detail (never contents)")
+    check(evs[3].detail["partial"] == .bool(true) && evs[1].detail["partial"] == nil, "audit: a file sent in part says so")
     check(evs[1].detail["names"] == nil && evs[1].detail["count"] == .int(2), "audit: audit_file_names false -> counts and sizes only")
     check(evs[2].detail == .object(["by": .string("host_user")]), "audit: session.local_end by host_user")
 

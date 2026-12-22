@@ -93,7 +93,8 @@ func fileClipTests() throws {
     check(sync { content(id(2), 0) == big && content(id(2), 1) == Data("small".utf8) && content(id(2), 2).isEmpty && content(id(2), 3) == Data("last".utf8) }, "contents arrive")
     check(sync { got.contains(.end(id: id(2), index: 0, sha256: Data(SHA256.hash(data: big)))) }, "SHA-256 of each file")
     host.handle(.done(id: id(2), files: 4))
-    check(wait { events == [.sent(files: 4, bytes: 3_000_009, names: ["Album", "last.txt"])] }, "a finished paste is reported once")
+    let all = FileClipHost.Event.sent(files: 4, bytes: 3_000_009, names: ["Album", "last.txt"], partial: false)
+    check(wait { events == [all, .pasted(files: 4, bytes: 3_000_009)] }, "a finished paste is reported once")
     check(host.progress.isEmpty, "no progress afterwards")
 
     // From the middle, with other ids refused.
@@ -105,6 +106,59 @@ func fileClipTests() throws {
         host.handle(.clipFetch(id: n, clip: 1, first: bad))
         check(wait { cancels(n).count == 1 }, "fetch \(String(n, radix: 16)) from file \(bad) refused")
     }
+
+    // What was sent is reported whatever the viewer says; that files arrived only if it says so.
+    let pasted = { (e: [FileClipHost.Event]) in e.contains { if case .pasted = $0 { return true }; return false } }
+    let sent = { (e: [FileClipHost.Event]) in e.filter { if case .sent = $0 { return true }; return false } }
+    clear()
+    host.handle(.clipFetch(id: id(5), clip: 1, first: 0))
+    check(wait { ends(id(5)).count == 4 }, "a viewer that takes everything…")
+    host.handle(.cancel(id: id(5), reason: FileStatus.cancelled, detail: ""))
+    host.queue.sync {}
+    check(sync { sent(events) == [all] && !pasted(events) }, "…and then cancels: sent, not pasted")
+    clear()
+    sync { acking = false }
+    host.handle(.clipFetch(id: id(6), clip: 1, first: 1))
+    host.queue.sync {}
+    let small = FileClipHost.Event.sent(files: 3, bytes: 9, names: ["Album", "last.txt"], partial: false)
+    check(sync { events } == [small], "a viewer that never acknowledges: reported once everything was sent")
+    host.handle(.done(id: id(6), files: 1))
+    host.queue.sync {}
+    check(sync { events } == [small, .pasted(files: 1, bytes: 5)], "…and not again at the end; pasted is what the viewer says")
+    clear()
+    host.handle(.clipFetch(id: id(7), clip: 1, first: 0))
+    host.queue.sync {}
+    check(sync { events.isEmpty }, "a large file waits at the window")
+    host.handle(.cancel(id: id(7), reason: FileStatus.cancelled, detail: ""))
+    host.queue.sync {}
+    check(sync { sent(events) == [.sent(files: 1, bytes: FileMessage.sendWindow, names: ["Album"], partial: true)] && !pasted(events) }, "…the part that was sent is reported as partial")
+    sync { acking = true }
+
+    // The session ends during a fetch that nobody acknowledged.
+    func leftOver(_ sizes: [Int]) throws -> [FileClipHost.Event] {
+        let dir = tempDir("fileclip-end")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let urls = sizes.indices.map { dir.appendingPathComponent("f\($0)") }
+        for (u, n) in zip(urls, sizes) { try Data(count: n).write(to: u) }
+        let h = FileClipHost(limits: FileLimits(maxTotalBytes: 10_000_000, maxFiles: 10))
+        var events: [FileClipHost.Event] = []  // on h.queue
+        h.onEvent = { events.append($0) }
+        h.announce(urls)
+        h.handle(.clipList(clip: 1))
+        h.handle(.clipFetch(id: id(1), clip: 1, first: 0))
+        h.queue.sync {}
+        let done = DispatchSemaphore(value: 0)
+        var atDone: [FileClipHost.Event] = []
+        h.stop { atDone = events; done.signal() }
+        check(done.wait(timeout: .now() + 10) == .success, "stop says when it is done")
+        return sent(atDone)
+    }
+    let window = Int(FileMessage.sendWindow)
+    check(try leftOver([100, 1_000_000]) == [.sent(files: 1, bytes: 100, names: ["f0"], partial: false),
+                                             .sent(files: 1, bytes: UInt64(FileMessage.chunkMax), names: ["f1"], partial: true)],
+          "session ends mid-fetch: the whole file and the part of the next")
+    check(try leftOver([window, 100]) == [.sent(files: 1, bytes: UInt64(window), names: ["f0"], partial: false)],
+          "…a file whose contents fill the window counts as whole, though its FileEnd is missing")
 
     // A reader that pauses: the window holds, for as long as it takes; four fetches at once.
     clear()

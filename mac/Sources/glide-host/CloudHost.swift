@@ -329,6 +329,8 @@ final class ManagedHost: @unchecked Sendable {
             if let s = r.session {
                 r.endedByHostUser = true
                 audit?.localEnd(sessionId: sid, byHostUser: true)
+                group.enter()
+                s.endFiles { group.leave() }  // before the audit is sent below
                 s.end()
             }
             if let c = device?.client {
