@@ -74,6 +74,10 @@ public struct ClipboardEchoGuard {
 
     public func owns(marker: Int) -> Bool { ownMarker == marker }
 
+    /// The clipboard went to something that isn't sent as content (copied files): whatever comes
+    /// next is new, even if it equals what was sent before.
+    public mutating func forget() { lastHash = nil; hashMarker = nil }
+
     /// Look at the current marker again on the next `changed` call (the last read was not final).
     public mutating func recheck() { lastMarker = nil }
 

@@ -39,6 +39,8 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let inputExt = CodecCaps(rawValue: 1 << 12)
     /// Security-key forwarding (§7): the viewer understands SkCaps and the channel messages.
     public static let securityKeys = CodecCaps(rawValue: 1 << 17)
+    /// Pasting files copied on the Mac (§6.7). Means nothing without `clipboard` and `files`.
+    public static let fileClip = CodecCaps(rawValue: 1 << 20)
     /// USB redirection (§8): the viewer understands UsbCaps and the device-channel messages.
     public static let usb = CodecCaps(rawValue: 1 << 18)
 }
@@ -91,9 +93,19 @@ public enum FileMessage: Equatable, Sendable {
     case pull
     /// 0x79 H->C: 0 = an offer follows.
     case pullResult(status: UInt8, detail: String)
+    /// 0x7A H->C (§6.7): the pasteboard holds `items` copied files and folders (0 = no longer).
+    case clip(clip: UInt32, items: UInt32)
+    /// 0x7B C->H: which files are those?
+    case clipList(clip: UInt32)
+    /// 0x7C H->C: `files` is empty unless `status` is 0.
+    case clipListing(clip: UInt32, status: UInt8, detail: String, totalBytes: UInt64, files: [FileEntry])
+    /// 0x7D C->H: send the listed files from index `first` on, as transfer `id`.
+    case clipFetch(id: UInt32, clip: UInt32, first: UInt32)
 
     public static let capsReceive: UInt32 = 1 << 0
     public static let capsSend: UInt32 = 1 << 1
+    /// The host announces copied files (§6.7).
+    public static let capsClip: UInt32 = 1 << 2
     /// Largest FileChunk payload.
     public static let chunkMax = 256 * 1024
     /// A sender keeps at most this many chunk bytes unacknowledged (protocol maximum).
@@ -105,13 +117,35 @@ public enum FileMessage: Equatable, Sendable {
     public static let receiveQueueMax: UInt64 = 4 << 20
     /// Host-chosen transfer ids have bit 31 set.
     public static let hostIdBit: UInt32 = 0x8000_0000
+    /// Fetches of copied files (§6.7): the viewer picks ids with bits 31 and 30 set.
+    public static let fetchIdBits: UInt32 = 0xC000_0000
+    public static func isFetchId(_ id: UInt32) -> Bool { id > fetchIdBits }
+
+    private static func writeEntries(_ files: [FileEntry], _ w: inout ByteWriter) {
+        w.u32(UInt32(files.count))
+        for f in files { w.str(f.path); w.u64(f.size); w.u64(UInt64(bitPattern: f.mtimeMs)) }
+    }
+
+    private static func entriesSize(_ files: [FileEntry]) -> Int { files.reduce(4) { $0 + 18 + min($1.path.utf8.count, Int(UInt16.max)) } }
+
+    private static func readEntries(_ r: inout ByteReader) throws -> [FileEntry] {
+        let n = Int(try r.u32())
+        // Each entry is at least 18 bytes: don't trust `n` for the allocation.
+        guard n <= r.remaining / 18 else { throw WireError.truncated }
+        var files: [FileEntry] = []
+        files.reserveCapacity(n)
+        for _ in 0..<n {
+            let p = try r.str()  // invalid UTF-8 is replaced (U+FFFD), never fatal
+            files.append(FileEntry(path: p, size: try r.u64(), mtimeMs: Int64(bitPattern: try r.u64())))
+        }
+        return files
+    }
 
     func write(_ w: inout ByteWriter) {
         switch self {
         case let .caps(f, t, n): w.u8(0x70); w.u32(f); w.u64(t); w.u32(n)
         case let .offer(id, total, files):
-            w.u8(0x71); w.u32(id); w.u64(total); w.u32(UInt32(files.count))
-            for f in files { w.str(f.path); w.u64(f.size); w.u64(UInt64(bitPattern: f.mtimeMs)) }
+            w.u8(0x71); w.u32(id); w.u64(total); Self.writeEntries(files, &w)
         case let .answer(id, st, d): w.u8(0x72); w.u32(id); w.u8(st); w.str(d)
         case let .chunk(id, idx, off, data): w.u8(0x73); w.u32(id); w.u32(idx); w.u64(off); w.bytes(data)
         case let .end(id, idx, sha): w.u8(0x74); w.u32(id); w.u32(idx); w.bytes(sha)
@@ -120,6 +154,11 @@ public enum FileMessage: Equatable, Sendable {
         case let .done(id, n): w.u8(0x77); w.u32(id); w.u32(n)
         case .pull: w.u8(0x78)
         case let .pullResult(st, d): w.u8(0x79); w.u8(st); w.str(d)
+        case let .clip(clip, items): w.u8(0x7A); w.u32(clip); w.u32(items)
+        case let .clipList(clip): w.u8(0x7B); w.u32(clip)
+        case let .clipListing(clip, st, d, total, files):
+            w.u8(0x7C); w.u32(clip); w.u8(st); w.str(d); w.u64(total); Self.writeEntries(files, &w)
+        case let .clipFetch(id, clip, first): w.u8(0x7D); w.u32(id); w.u32(clip); w.u32(first)
         }
     }
 
@@ -127,7 +166,7 @@ public enum FileMessage: Equatable, Sendable {
         let cap: Int
         switch self {
         case .caps: cap = 17
-        case let .offer(_, _, files): cap = 17 + files.reduce(0) { $0 + 18 + min($1.path.utf8.count, Int(UInt16.max)) }
+        case let .offer(_, _, files): cap = 13 + Self.entriesSize(files)
         case let .answer(_, _, d): cap = 8 + min(d.utf8.count, Int(UInt16.max))
         case let .chunk(_, _, _, data): cap = 17 + data.count
         case let .end(_, _, sha): cap = 9 + sha.count
@@ -136,6 +175,10 @@ public enum FileMessage: Equatable, Sendable {
         case .done: cap = 9
         case .pull: cap = 1
         case let .pullResult(_, d): cap = 4 + min(d.utf8.count, Int(UInt16.max))
+        case .clip: cap = 9
+        case .clipList: cap = 5
+        case let .clipListing(_, _, d, _, files): cap = 16 + min(d.utf8.count, Int(UInt16.max)) + Self.entriesSize(files)
+        case .clipFetch: cap = 13
         }
         var w = ByteWriter(capacity: cap)
         write(&w)
@@ -146,16 +189,8 @@ public enum FileMessage: Equatable, Sendable {
         switch t {
         case 0x70: return .caps(flags: try r.u32(), maxTotalBytes: try r.u64(), maxFiles: try r.u32())
         case 0x71:
-            let id = try r.u32(), total = try r.u64(), n = Int(try r.u32())
-            // Each entry is at least 18 bytes: don't trust `n` for the allocation.
-            guard n <= r.remaining / 18 else { throw WireError.truncated }
-            var files: [FileEntry] = []
-            files.reserveCapacity(n)
-            for _ in 0..<n {
-                let p = try r.str()  // invalid UTF-8 is replaced (U+FFFD), never fatal
-                files.append(FileEntry(path: p, size: try r.u64(), mtimeMs: Int64(bitPattern: try r.u64())))
-            }
-            return .offer(id: id, totalBytes: total, files: files)
+            let id = try r.u32(), total = try r.u64()
+            return .offer(id: id, totalBytes: total, files: try readEntries(&r))
         case 0x72: return .answer(id: try r.u32(), status: try r.u8(), detail: try r.str())
         case 0x73: return .chunk(id: try r.u32(), index: try r.u32(), offset: try r.u64(), data: r.restSlice())
         case 0x74: return .end(id: try r.u32(), index: try r.u32(), sha256: try r.bytes(32))
@@ -164,6 +199,12 @@ public enum FileMessage: Equatable, Sendable {
         case 0x77: return .done(id: try r.u32(), files: try r.u32())
         case 0x78: return .pull
         case 0x79: return .pullResult(status: try r.u8(), detail: try r.str())
+        case 0x7A: return .clip(clip: try r.u32(), items: try r.u32())
+        case 0x7B: return .clipList(clip: try r.u32())
+        case 0x7C:
+            let clip = try r.u32(), status = try r.u8(), detail = try r.str(), total = try r.u64()
+            return .clipListing(clip: clip, status: status, detail: detail, totalBytes: total, files: try readEntries(&r))
+        case 0x7D: return .clipFetch(id: try r.u32(), clip: try r.u32(), first: try r.u32())
         default: throw WireError.unknownMessage(t)
         }
     }
@@ -462,7 +503,7 @@ public enum ClientMessage {
         case 0x50: return .clipboard(try ClipboardData.read(&r))
         case 0x62: return .audioEnable(try r.u8() != 0)
         case 0x0A: return .pairConfirm(try r.u8() != 0)
-        case 0x70...0x79: return .file(try FileMessage.read(type: t, &r))
+        case 0x70...0x7D: return .file(try FileMessage.read(type: t, &r))
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
         case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d, anyCloseReason: true))
@@ -629,7 +670,7 @@ public enum HostMessage {
         case 0x51: return .clipboardCaps(formats: try r.u32(), maxBytes: try r.u32())
         case 0x60: return .audioConfig(try AudioConfig.read(&r))
         case 0x61: return .audioFrame(seq: try r.u32(), captureTimeUs: try r.u64(), pcm: r.restSlice())
-        case 0x70...0x79: return .file(try FileMessage.read(type: t, &r))
+        case 0x70...0x7D: return .file(try FileMessage.read(type: t, &r))
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
         case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d))

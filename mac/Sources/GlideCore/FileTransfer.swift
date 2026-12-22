@@ -416,7 +416,9 @@ public enum FileCollector {
     }
 }
 
-/// One outgoing transfer: yields chunk/end messages in order, hashing as it reads.
+/// One outgoing transfer: yields chunk/end messages in order, hashing as it reads. `strict` (§6.7,
+/// where the list may be older than the reading): the modification time must match the list too,
+/// before and after, and a changed or missing file is reported by its path alone.
 public final class FileOutgoing {
     public let id: UInt32
     let files: [FileSource]
@@ -427,10 +429,17 @@ public final class FileOutgoing {
     public private(set) var sent: UInt64 = 0
     public let total: UInt64
 
-    public init(id: UInt32, _ c: FileCollection) { self.id = id; files = c.files; total = c.total }
+    let strict: Bool
+
+    /// Starts with file `first` of `c`.
+    public init(id: UInt32, _ c: FileCollection, first: Int = 0, strict: Bool = false) {
+        self.id = id; files = c.files; total = c.total; self.strict = strict; idx = first
+    }
     deinit { if fd >= 0 { close(fd) } }
 
     public var fileCount: Int { files.count }
+    /// Files before this one were sent (or skipped by `first`).
+    public var filesSent: Int { idx }
     public var offer: FileMessage { .offer(id: id, totalBytes: total, files: files.map(\.entry)) }
 
     /// The next chunk or end message; nil once every file has been sent.
@@ -438,12 +447,17 @@ public final class FileOutgoing {
         guard idx < files.count else { return nil }
         let f = files[idx]
         let size = f.entry.size
-        let changed = { (what: String) in FileFailure(FileStatus.sourceChanged, "'\(f.entry.path)' \(what)") }
+        let strict = self.strict
+        let changed = { (what: String) in FileFailure(FileStatus.sourceChanged, strict ? f.entry.path : "'\(f.entry.path)' \(what)") }
+        let sameTime = { (st: stat) in !strict || FileCollector.mtimeMs(st) == f.entry.mtimeMs }
         if fd < 0 {
             fd = open(f.url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-            if fd < 0 { throw errnoText("cannot read '\(f.entry.path)'") }
+            if fd < 0 {
+                if strict, errno == ENOENT || errno == ELOOP || errno == ENOTDIR { throw changed("is gone") }
+                throw errnoText("cannot read '\(f.entry.path)'")
+            }
             var st = stat()
-            guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, UInt64(st.st_size) == size else { throw changed("changed") }
+            guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, UInt64(st.st_size) == size, sameTime(st) else { throw changed("changed") }
             pos = 0
             hash = SHA256()
         }
@@ -469,6 +483,8 @@ public final class FileOutgoing {
         }
         var one: UInt8 = 0
         if read(fd, &one, 1) > 0 { throw changed("grew while being sent") }
+        var after = stat()
+        guard fstat(fd, &after) == 0, sameTime(after) else { throw changed("changed while being sent") }
         close(fd); fd = -1
         let index = UInt32(idx)
         idx += 1
@@ -675,6 +691,7 @@ public final class FileTransferEngine: @unchecked Sendable {
             guard let o = out, o.id == id else { return }
             finishOut(.sent(files: o.fileCount, bytes: o.total))
         case .pull, .pullResult: break  // handled by the session (pasteboard) / viewer
+        case .clip, .clipList, .clipListing, .clipFetch: break  // FileClipHost
         }
     }
 

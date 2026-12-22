@@ -626,7 +626,7 @@ final class Session: @unchecked Sendable {
         return true
     }
 
-    func cancelFiles() { files?.engine.cancelAll() }
+    func cancelFiles() { files?.cancelAll() }
 
     // MARK: Messages
 
@@ -707,8 +707,9 @@ final class Session: @unchecked Sendable {
                 let ch = channel
                 var fc = settings.files
                 fc.receive = fc.receive && filesRecv
+                let paste = caps.contains(.fileClip) && clipboard != nil  // §6.7
                 let f = SessionFiles(sessionId: id, viewerName: name, config: fc,
-                                     capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive), allowSend: filesSend,
+                                     capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive, copiedFiles: paste), allowSend: filesSend,
                                      send: { m, onSent in
                                          if let p = perms, !ManagedPermissions.hostMaySend(.file(m), p) { onSent?(); return }
                                          ch.send(HostMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } })
@@ -718,7 +719,8 @@ final class Session: @unchecked Sendable {
                     f.onAudit = { sent, count, bytes, names in audit.files(sent: sent, sessionId: g.sessionId, count: count, bytes: bytes, names: names) }
                 }
                 files = f
-                HostStatus.shared.setFileProgress(sessionId: id) { f.engine.progress }
+                if let copied = f.copied { clipboard?.onFiles = { urls in if let urls { copied.announce(urls) } else { copied.withdraw() } } }
+                HostStatus.shared.setFileProgress(sessionId: id) { f.progress }
                 HostStatus.shared.files(id: id, filesSend)
             }
             if caps.contains(.securityKeys) {
@@ -973,10 +975,10 @@ final class Session: @unchecked Sendable {
                 if let clip = self.clipboard {
                     // Only to viewers with caps bit 8 (PROTOCOL.md §5), and only after ServerHello.
                     self.send(.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG | (clip.privacyNegotiated ? ClipboardData.capsPrivacy : 0), maxBytes: UInt32(ClipboardData.maxBytes)))
-                    clip.start()
                 }
                 // Only to viewers with caps bit 11 (PROTOCOL.md §6), after ServerHello.
                 if let f = self.files { self.send(.file(f.caps)) }
+                self.clipboard?.start()  // after FileCaps: it may announce copied files (§6.7)
                 // Only to viewers with caps bit 12 (PROTOCOL.md §3.6), after ServerHello.
                 if caps.contains(.inputExt) { self.send(.inputCaps(.all)) }
                 // Only to viewers with caps bit 17 (PROTOCOL.md §7.2), after the other caps.

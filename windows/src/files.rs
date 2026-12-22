@@ -213,7 +213,7 @@ pub fn id_is_hosts(id: u32) -> bool {
 
 /// Checks a received offer; returns the sanitized components of every file.
 pub fn validate_offer(id: u32, total: u64, files: &[FileEntry], limits: &Limits, from_host: bool) -> Result<Vec<Vec<String>>, Fail> {
-    if id == 0 || id_is_hosts(id) != from_host {
+    if id == 0 || id_is_hosts(id) != from_host || crate::paste::id_is_fetch(id) {
         return Err((status::PROTOCOL, "transfer id outside the sender's range".into()));
     }
     if files.is_empty() {
@@ -1517,6 +1517,8 @@ impl Service {
                 return;
             }
             FileMsg::Pull => None, // host-side request; a viewer never receives it
+            // Pasting copied files: `paste::Paste` (the viewer routes these there).
+            FileMsg::Clip { .. } | FileMsg::ClipList { .. } | FileMsg::ClipListing { .. } | FileMsg::ClipFetch { .. } => None,
         };
         self.sh.cv.notify_all();
         drop(st);

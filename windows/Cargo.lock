@@ -252,6 +252,7 @@ dependencies = [
  "sha2",
  "socket2",
  "windows",
+ "windows-core",
  "x25519-dalek",
  "zeroize",
 ]

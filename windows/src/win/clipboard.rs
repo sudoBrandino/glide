@@ -15,7 +15,7 @@ use crate::clipboard::{prepare_incoming, prepare_with_privacy, privacy_marker, u
 use crate::net::Sender;
 use crate::protocol::{ClientMsg, ClipboardData, ClipboardPrivacy, CLIP_CAPS_PRIVACY, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_TEXT};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 use windows::core::w;
@@ -44,7 +44,8 @@ struct Peer {
 
 enum Job {
     Outgoing { clip: LocalClip, seq: u32, max_bytes: usize, generation: u32, privacy: ClipboardPrivacy },
-    Incoming(ClipboardData, ClipboardPrivacy, u32),
+    /// (…, generation, order)
+    Incoming(ClipboardData, ClipboardPrivacy, u32, u64),
 }
 
 struct Clip {
@@ -57,6 +58,10 @@ struct Clip {
     privacy_formats: Vec<(&'static str, u32)>,
     seq: AtomicU32,
     generation: AtomicU32,
+    /// Counts what arrives from the host (contents and "files copied"), so that the newest wins.
+    order: AtomicU64,
+    /// `order` of the last "files copied".
+    files_order: AtomicU64,
 }
 
 static CLIP: OnceLock<Clip> = OnceLock::new();
@@ -93,6 +98,7 @@ pub fn set_active(hwnd: HWND, on: bool) {
             if let Some(c) = CLIP.get() {
                 *c.pending.lock().unwrap() = None;
             }
+            super::files::withdraw_copied();
         }
     }
     eprintln!("clipboard: sync switched {}", if on { "on" } else { "off" });
@@ -134,6 +140,8 @@ pub fn init(hwnd: HWND) {
             .collect(),
         seq: AtomicU32::new(0),
         generation: AtomicU32::new(0),
+        order: AtomicU64::new(0),
+        files_order: AtomicU64::new(0),
     };
     if CLIP.set(clip).is_err() {
         return;
@@ -154,6 +162,7 @@ pub fn init(hwnd: HWND) {
 
 pub fn shutdown(hwnd: HWND) {
     disable();
+    super::files::shutdown();
     unsafe {
         let _ = RemoveClipboardFormatListener(hwnd);
     }
@@ -182,7 +191,15 @@ pub fn incoming(data: ClipboardData, privacy: ClipboardPrivacy) {
     let peer = c.peer.lock().unwrap();
     let Some(peer) = peer.as_ref() else { return };
     if !is_active() || (privacy != ClipboardPrivacy::Ordinary && peer.formats & CLIP_CAPS_PRIVACY == 0) { return; }
-    let _ = c.jobs.lock().unwrap().send(Job::Incoming(data, privacy, peer.generation));
+    let order = c.order.fetch_add(1, Ordering::Relaxed) + 1;
+    let _ = c.jobs.lock().unwrap().send(Job::Incoming(data, privacy, peer.generation, order));
+}
+
+/// Receiver thread: files were copied on the Mac (`win::paste` puts them on the clipboard). Contents
+/// that arrived before must not replace them.
+pub fn files_copied() {
+    let Some(c) = CLIP.get() else { return };
+    c.files_order.store(c.order.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
 }
 
 pub fn is_timer(id: usize) -> bool {
@@ -209,6 +226,11 @@ pub fn on_clipboard_update(hwnd: HWND) {
     let marker = unsafe { GetClipboardSequenceNumber() } as u64;
     if !UI.with(|u| u.borrow_mut().guard.changed(marker)) {
         return; // our own write (or nothing new)
+    }
+    if unsafe { GetClipboardOwner() }.is_ok_and(super::paste::owns) {
+        // Files copied on the Mac: nothing to send, and they replaced what was synced last.
+        UI.with(|u| u.borrow_mut().guard.forget());
+        return;
     }
     if unsafe { GetClipboardOwner() }.ok().map(|o| o.0) == Some(hwnd.0) {
         return; // our own write
@@ -248,7 +270,7 @@ fn read_and_send(hwnd: HWND) {
         });
         return retry(hwnd, READ_TIMER, tries, "read");
     }
-    if unsafe { GetClipboardOwner() }.ok() == Some(hwnd) {
+    if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd || super::paste::owns(o)) {
         unsafe { let _ = CloseClipboard(); }
         return;
     }
@@ -382,6 +404,12 @@ fn apply_pending(hwnd: HWND) {
     };
     let before = unsafe { GetClipboardSequenceNumber() } as u64;
     let current = c.generation.load(Ordering::Relaxed);
+    if p.order < c.files_order.load(Ordering::Relaxed) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        return; // files were copied on the Mac since
+    }
     if p.generation != current || !UI.with(|u| {
         let mut u = u.borrow_mut();
         if u.generation != current { *u = UiClip { generation: current, ..Default::default() }; }
@@ -449,16 +477,22 @@ fn apply_pending(hwnd: HWND) {
     }
 }
 
-/// Copy `bytes` into a movable HGLOBAL and hand it to the clipboard (which then owns it).
-unsafe fn set_global(fmt: u32, bytes: &[u8]) -> bool {
-    let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) else { return false };
+/// Copy `bytes` into a movable HGLOBAL.
+pub(super) unsafe fn global_from(bytes: &[u8]) -> Option<HGLOBAL> {
+    let hg = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)).ok()?;
     let p = GlobalLock(hg) as *mut u8;
     if p.is_null() {
         let _ = GlobalFree(Some(hg));
-        return false;
+        return None;
     }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
     let _ = GlobalUnlock(hg);
+    Some(hg)
+}
+
+/// Copy `bytes` into a movable HGLOBAL and hand it to the clipboard (which then owns it).
+unsafe fn set_global(fmt: u32, bytes: &[u8]) -> bool {
+    let Some(hg) = global_from(bytes) else { return false };
     if SetClipboardData(fmt, Some(HANDLE(hg.0))).is_err() {
         let _ = GlobalFree(Some(hg));
         return false;
@@ -474,7 +508,7 @@ fn worker(rx: mpsc::Receiver<Job>) {
         for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(1)).ok())) {
             match job {
                 j @ Job::Outgoing { .. } => out = Some(j),
-                Job::Incoming(d, privacy, generation) => inc = Some((d, privacy, generation)),
+                Job::Incoming(d, privacy, generation, order) => inc = Some((d, privacy, generation, order)),
             }
         }
         let Some(c) = CLIP.get() else { return };
@@ -498,10 +532,11 @@ fn worker(rx: mpsc::Receiver<Job>) {
                 Err(e) => eprintln!("clipboard: {e}"),
             }
         }
-        if let Some((d, privacy, generation)) = inc {
+        if let Some((d, privacy, generation, order)) = inc {
             match prepare_with_privacy(&d, privacy) {
                 Ok(mut p) => {
                     p.generation = generation;
+                    p.order = order;
                     if c.generation.load(Ordering::Relaxed) != generation {
                         continue;
                     }

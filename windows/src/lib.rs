@@ -38,6 +38,9 @@ pub mod menu_model;
 pub mod net;
 pub mod noise;
 pub mod packaged;
+pub mod paste;
+#[cfg(test)]
+mod paste_mock_tests;
 pub mod peers;
 pub mod protocol;
 pub mod reverse;

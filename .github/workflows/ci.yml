@@ -260,6 +260,13 @@ jobs:
           export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
           echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
           cargo test --locked
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Pasting copied files against the mock host (PROTOCOL.md §6.7)
+        run: |
+          python3 -m pip install --only-binary=:all: --require-hashes -r ../tools/requirements.txt
+          cargo test --locked --lib paste_mock -- --ignored
       - name: cargo clippy (Linux, and the Windows target for src/win)
         # Lint levels are in Cargo.toml [lints]. `cargo fmt --check` isn't enforced yet: the tree
         # predates rustfmt and CONTRIBUTING asks to format only touched code.
@@ -337,6 +344,11 @@ jobs:
           export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
           echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
           cargo test --locked
+      # Ignored by default: they replace the clipboard of whoever runs them. The shell's own Paste
+      # into a folder, with a fake Mac on the other end.
+      - name: Paste copied files through the real clipboard and shell (PROTOCOL.md §6.7)
+        timeout-minutes: 6
+        run: cargo test --locked --lib win::paste -- --ignored --test-threads=1 --nocapture
       - name: Build (release, MSVC)
         run: GLIDE_BUILD_COMMIT="${GITHUB_SHA:0:12}" cargo build --locked --release
       - name: Version line (Glide.exe and through the glide-client.exe forwarder)

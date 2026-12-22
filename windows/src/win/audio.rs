@@ -10,9 +10,7 @@
 //!   IAudioClient3 at the engine's minimum period.
 //! - The default render device is re-checked every 2 s, right after a fill (when the engine
 //!   has a full period queued, so the check never delays a refill); a switch (or a device error
-//!   such as `AUDCLNT_E_DEVICE_INVALIDATED`) reopens on the new default device. (An
-//!   IMMNotificationClient would be event-driven, but `#[implement]` needs `windows-core` as a
-//!   direct dependency.)
+//!   such as `AUDCLNT_E_DEVICE_INVALIDATED`) reopens on the new default device.
 //! - The device is only open while the host is sending audio and the viewer isn't muted.
 
 use crate::audio::{decode_s16le, fill_cap_frames, speaker_mask, JitterBuffer, JitterParams};

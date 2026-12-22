@@ -2,7 +2,17 @@
 //! suppression, DIB <-> PNG conversion, and building/preparing `ClipboardData`. Platform
 //! independent and unit-tested; `win::clipboard` does the actual clipboard I/O.
 
-use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES, CLIP_FORMAT_PNG, CLIP_FORMAT_TEXT};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_FILE_CLIP, CLIPBOARD_MAX_BYTES, CLIP_FORMAT_PNG, CLIP_FORMAT_TEXT};
+
+/// ClientHello caps with clipboard sync `on` as the user has it now: with it, the privacy flags
+/// (bit 14); without it, no clipboard and no files copied on the Mac either (§6.7).
+pub fn viewer_caps(caps: u32, on: bool) -> u32 {
+    if on && caps & CAP_CLIPBOARD != 0 {
+        caps | CAP_CLIPBOARD_PRIVACY
+    } else {
+        caps & !(CAP_CLIPBOARD | CAP_FILE_CLIP)
+    }
+}
 
 // ------------------------------------------------------------------ text
 
@@ -97,6 +107,12 @@ impl EchoGuard {
     /// changed since (rewriting would only drop richer formats the source app put there).
     pub fn should_apply(&self, hash: Option<u64>, marker: u64) -> bool {
         !(hash.is_some() && hash == self.last_hash && Some(marker) == self.hash_marker)
+    }
+    /// Something else took the content's place on the clipboard (files copied on the Mac): copying
+    /// the same content again is a new copy.
+    pub fn forget(&mut self) {
+        self.last_hash = None;
+        self.hash_marker = None;
     }
     pub fn owns(&self, marker: u64) -> bool { self.own_marker == Some(marker) }
     /// After writing received content locally; `marker` is the OS marker right after the write.
@@ -485,6 +501,8 @@ impl LocalClip {
 pub struct Prepared {
     pub privacy: ClipboardPrivacy,
     pub generation: u32,
+    /// When it arrived, compared to files copied on the Mac (`win::clipboard::files_copied`).
+    pub order: u64,
     pub applied_bytes: usize,
     pub seq: u32,
     /// NUL-terminated UTF-16, CRLF.
@@ -551,6 +569,14 @@ mod tests {
     }
 
     #[test]
+    fn caps_follow_the_switch() {
+        let all = CAP_CLIPBOARD | CAP_FILE_CLIP | 1;
+        assert_eq!(viewer_caps(all, true), all | CAP_CLIPBOARD_PRIVACY);
+        assert_eq!(viewer_caps(all, false), 1);
+        assert_eq!(viewer_caps(CAP_FILE_CLIP | 1, true), 1, "copied files are part of clipboard sync");
+    }
+
+    #[test]
     fn fnv_known_values() {
         assert_eq!(fnv1a64(b"", FNV_OFFSET), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64(b"a", FNV_OFFSET), 0xaf63_dc4c_8601_ec8c);
@@ -575,8 +601,12 @@ mod tests {
         assert!(!g.changed(9), "own write not echoed");
         assert!(g.changed(10) && !g.should_send(h2, 10), "re-write of received content not echoed");
         assert!(g.changed(11) && g.should_send(h1, 11), "new local content after apply sent");
-        g.did_apply(Some(h1), 12);
-        assert!(!g.changed(12) && !g.should_send(h1, 12), "ping-pong stops");
+        g.forget(); // files copied on the Mac took its place
+        assert!(g.changed(12) && g.should_send(h1, 12), "the same content copied again is sent again");
+        g.forget();
+        assert!(g.should_apply(Some(h1), 12), "and applied again");
+        g.did_apply(Some(h1), 13);
+        assert!(!g.changed(13) && !g.should_send(h1, 13), "ping-pong stops");
         // Hash of a received message == hash of the same content read back locally.
         assert_eq!(LocalClip::Text("two".into()).hash(), h2);
         let img = ClipboardData { seq: 2, text: None, png: Some(vec![1, 2, 3]) };
