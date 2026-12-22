@@ -1834,13 +1834,15 @@ Every datagram on the path, in either direction, is:
 
   A receiver drops a payload of an unknown type or the wrong direction, or one with trailing bytes.
 - **Addresses.** The viewer sends everything, `ProbeAck`s included, to the host's TCP address at
-  the offered port. The host sends to the TCP peer's address at the answered port until it has
-  authenticated a datagram from the viewer, then to that datagram's source address. When an
-  authenticated datagram arrives from a **different** source address (a NAT rebinding, or an
-  attacker replaying a captured datagram from a spoofed source), that address is only a
-  candidate: the host sends it `Probe`s and nothing else, and moves to it only when a `ProbeAck`
-  for one of those probes arrives from it. Video therefore only goes to an address that has proven
-  it holds the path's keys.
+  the offered port. The host starts with the TCP peer's address at the answered port. An
+  authenticated datagram from any other source makes that address a **candidate**. The host
+  sends only `Probe`s there until a matching `ProbeAck` comes from the candidate for a probe
+  sent since it became the candidate. Only then does the host move the destination.
+- **Candidate probes.** The host probes immediately, then every 20 ms for a total of 50 fast
+  probes, then every 250 ms. Changing candidates invalidates the old challenges but preserves
+  the count and the time of the last probe. Validation or 3 s without a datagram from any
+  candidate ends this schedule. The next address change gets an immediate probe again.
+  These probes have a separate budget from path setup (§9.5).
 
 ### 9.3 The video frame stream
 
@@ -1960,9 +1962,9 @@ The viewer reports what it has with `Feedback`:
 
 ### 9.5 Probing
 
-- Before the path is up, each side sends a `Probe` every 20 ms, at most 150 in all.
-- Each side answers every authenticated `Probe` at once with a `ProbeAck` (the viewer to the
-  host's address, the host to the datagram's source).
+- Before the path is up, each side sends a setup `Probe` every 20 ms, at most 150 in all.
+- Each side answers authenticated `Probe`s at once with a `ProbeAck` to its destination, except
+  that the host only challenges unvalidated candidates (§9.2).
 - `probe_id` is a per-sender counter. A `ProbeAck` for an id the side never sent is ignored.
 
 ### 9.6 Video configs and epochs (`VideoPath`)
