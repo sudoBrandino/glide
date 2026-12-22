@@ -12,7 +12,6 @@ rmSync(dist, { recursive: true, force: true });
 mkdirSync(dist);
 cpSync(join(site, 'public'), dist, { recursive: true });
 copy('tokens.css', 'tokens.css');
-copy('scripts/chroma.mjs', 'chroma.js');
 copy('social/og-card-1200x630.png', 'og-card.png');
 for (const f of ['favicon.ico', 'favicon.svg', 'apple-touch-icon.png', 'android-chrome-192x192.png', 'android-chrome-512x512.png', 'site.webmanifest']) copy(`favicons/${f}`, f);
 
