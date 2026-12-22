@@ -1450,14 +1450,14 @@ pub(crate) mod tests {
             Closed::ByHost
         );
         let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
-        let up = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&[1; 32]));
+        let up = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&crate::handshake::random32()));
         assert_eq!(Closed::from_read(&CryptoError::Io(reset), &up), Closed::Lost("connection reset".into()));
         let silent = Closed::from_read(&CryptoError::Io(std::io::ErrorKind::TimedOut.into()), &up);
         assert!(matches!(&silent, Closed::Lost(why) if why.starts_with("no data from the host for")), "{silent}");
         // A record that isn't the host's: an error, not the network.
         let garbage = ended(
             |mut s, _| {
-                let _ = s.write_all(&Sealer::new(&[9; 32]).seal(&[1, 2, 3]));
+                let _ = s.write_all(&Sealer::new(&crate::handshake::random32()).seal(&[1, 2, 3]));
                 let _ = std::io::copy(&mut s, &mut std::io::sink());
             },
             false,
