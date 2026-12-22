@@ -302,10 +302,13 @@ What changed because of it:
   is 24% skipped; 4K60 keeps up (0 skipped), so a 4K screen stays sharp at 60 fps instead of
   dropping to 2560 at 120 fps (the 0.9.0 behavior, which a live session on 2026-12-20 hit 9 s in).
   A live hybrid session at 4K (2026-12-18) skipped 32% of 102 captured fps at a 28 ms encode p50
-  while hybrid was exempt. Both caps are lifted (a re-capture, so a still screen and hybrid's
-  sharp layer get the native size and rate back) after 5 s without a captured frame. If the
-  encoder falls behind again within a minute of a lift, the next lift needs 20 s, then 60 s, of
-  stillness; it is never capped for good. Sharp mode keeps the native size and rate.
+  while hybrid was exempt. After 5 s without a captured frame, try the higher rate once more.
+  If it falls behind twice, hold 60 fps for this session at this display, uncapped size and
+  requested rate. A long pause says little about sustained throughput. Stillness always restores
+  the width, waiting 20 s and then 60 s after repeated overloads within a minute of recovery.
+  Rate changes update the running ScreenCaptureKit stream and base encoder. Audio, the sharp
+  layer and the UDP epoch continue. A failed update or a size change restarts capture.
+  Sharp mode keeps the native size and rate.
   `GLIDE_ADAPTIVE_WIDTH=0` turns it off.
 
 ### Backlog after a display change

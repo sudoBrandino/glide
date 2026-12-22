@@ -944,6 +944,11 @@ final class Session: @unchecked Sendable {
                     && !self.linkBacklog.backedUp(pending: unacked + inFlight + self.videoQueue.queuedBytes)
             }
         }
+        p.onCeilingChanged = { [weak self] ceiling in
+            guard let self, let rate = self.udp?.newCeiling(ceiling),
+                  self.videoLock.withLock({ self.videoOnUdp }) else { return nil }
+            return rate
+        }
         p.onAdaptiveCap = { [weak self, weak p] change in
             guard let self, let p else { return }
             Task {
@@ -967,7 +972,7 @@ final class Session: @unchecked Sendable {
             }
             if stale > 0 { log("session \(self.id): capture restarted; dropped \(stale) queued video frame(s) instead of sending them") }
             // A new capture (or SetMode): the UDP bitrate is capped by its new ceiling (§9.8).
-            if let u = self.udp, let bps = u.newCeiling(p.ceilingBps), self.videoLock.withLock({ self.videoOnUdp }) { p.setLiveBitrate(bps) }
+            if let bps = p.onCeilingChanged?(p.ceilingBps) { p.setLiveBitrate(bps) }
             if !sentHello {
                 sentHello = true
                 self.send(.serverHello(version: GlideHandshake.version, hostName: Host.current().localizedName ?? "Mac", config: cfg))
