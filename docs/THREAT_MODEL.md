@@ -345,6 +345,11 @@ because the user approved something of Glide's.
   --usb-setup` elevated. In that process, the libraries `Glide.exe` is linked to, and every library
   looked up by name once its own code runs, come from System32 only. Paths in firewall rules and
   services are expanded with the machine's environment variables only, never the user's.
+  For the linked ones, `Glide.exe`'s own setting isn't enough: if one of Windows' libraries needs
+  another of them and asks first, its search counts, which can start in the program's folder.
+  `d3d11.dll` did that with `dxgi.dll` in about 1 start in 200, so Glide isn't linked to it and
+  loads it when it needs a graphics device. CI checks the released programs for this on Windows
+  Server; Windows' libraries on other versions may need different ones, and aren't checked.
 - **Residual: a replaced `Glide.exe` in the USB step.** In a per-user install
   (`%LOCALAPPDATA%\Glide`) a program of the same user can replace `Glide.exe` before the USB prompt,
   and the user would then approve that program. The prompt can't tell them: Glide's Windows
@@ -354,9 +359,9 @@ because the user approved something of Glide's.
   MSI installs to Program Files, where only administrators can replace the file, and isn't
   affected; the Microsoft Store package never elevates.
 - **Residual: libraries that Windows' own libraries load while `Glide.exe` starts.** The System32
-  setting covers what `Glide.exe` itself is linked to, not what those libraries need in turn. Some
-  of them look in the program's folder first, before any code of Glide's runs: `RTWorkQ.dll` and
-  `umpdc.dll` on the Windows Server that CI uses, possibly others elsewhere. One planted in a
+  setting covers what `Glide.exe` itself is linked to, not what those libraries load in turn. Some
+  of them look in the program's folder first, before any code of Glide's runs: for `RTWorkQ.dll`
+  and `umpdc.dll` on the Windows Server that CI uses, possibly for others elsewhere. One planted in a
   per-user install runs as administrator in the USB step. In the default per-user install that
   needs the same access as replacing `Glide.exe`, and gives an attacker no more; a folder whose
   existing files are protected but where the user can add new ones is open to this alone. Signing
@@ -364,8 +369,9 @@ because the user approved something of Glide's.
   start from a program linked only to libraries Windows never takes from a program's folder, as the
   two forwarders are.
 - **Unelevated, the protection is narrower.** All three programs (`Glide.exe`, `glide-client.exe`,
-  `glide-host.exe`) load the libraries they are linked to from System32 only, and Glide loads the
-  one it asks for by name (`uxtheme.dll`) from there too. Windows components, drivers and shell
+  `glide-host.exe`) load the libraries they are linked to from System32 only, as far as CI can
+  check (above), and Glide loads the ones it asks for by name (`uxtheme.dll`, `d3d11.dll`) from
+  there too. Windows components, drivers and shell
   extensions running inside an ordinary Glide process still follow Windows' default search for what
   they load by name, which includes Glide's folder. Such a library would run with the user's own
   rights, which its author had already.

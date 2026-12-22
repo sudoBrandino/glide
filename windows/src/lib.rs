@@ -7,14 +7,17 @@
 //! `latency`, `blockcode`, `ipc`, `app_args`, `app_migrate`, `packaged`, `supervisor`)
 //! build and test on any OS; the Windows-only decoder/renderer/UI live in `win`.
 
-/// Tells Windows to load the libraries an exe is linked to from System32 only, never from its own
+/// Tells Windows to look for the libraries an exe is linked to in System32 only, not in its own
 /// folder, which in a per-user install any program of the user's can write to (#129). For each
-/// exe's `main.rs`. It doesn't cover what those libraries load in turn: some of Windows' own look
-/// in the exe's folder first (docs/THREAT_MODEL.md, "Administrator approval on Windows").
+/// exe's `main.rs`. It covers only what the exe itself asks for: some of Windows' own libraries
+/// look in the exe's folder first for what they need, even for one the exe is linked to as well if
+/// they ask before it does, and the order varies. So don't link to a library that needs another
+/// one outside `\KnownDlls`, as d3d11.dll does (`win::d3d::create_device`), but load it when it's
+/// needed (docs/THREAT_MODEL.md, "Administrator approval on Windows").
 ///
 /// It is the load configuration link.exe writes for `/DEPENDENTLOADFLAG:0x800` (build.rs, MSVC);
-/// MinGW's linker, which builds the releases, has no such option but uses this symbol. CI plants
-/// libraries beside the MinGW exes (tests/planted-dlls.ps1).
+/// MinGW's linker, which builds the releases, has no such option but uses this symbol. CI checks
+/// what the MinGW exes are linked to, and plants libraries beside them (tests/planted-dlls.ps1).
 #[macro_export]
 macro_rules! system32_imports {
     () => {

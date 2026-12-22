@@ -686,8 +686,8 @@ pub fn tcp_rows() -> Vec<usbipd::TcpRow> {
 ///
 /// The first thing it does is keep the libraries Windows loads for it by name to System32: this
 /// exe's folder may be the user's to write to. The ones it is linked to load before any of this
-/// runs, and `system32_imports!` limits those the same way. What they load in turn before this
-/// isn't limited (docs/THREAT_MODEL.md).
+/// runs: `system32_imports!` keeps those to System32, but not what they load in turn
+/// (docs/THREAT_MODEL.md).
 pub fn setup_main(argv: &[String]) -> i32 {
     use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
     // SAFETY: sets this process's library search path.
