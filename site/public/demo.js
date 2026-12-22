@@ -11,10 +11,12 @@ const still = matchMedia('(prefers-reduced-motion: reduce)');
 // k keyword, s string, n number, f name, everything else plain.
 const CODE = `|k:func| |f:show|(f: |f:Frame|) {
   |k:let| wait = |n:200
-  |k:if| f.isStill {
-    send(f, |s:"sharp"|)
+  |k:let| moving = |s:"fast"
+  |k:let| still = |s:"sharp"
+  |k:if| f.rests(wait) {
+    send(f, still)
   } |k:else| {
-    send(f, |s:"fast"|)
+    send(f, moving)
   }
 }
 
@@ -30,7 +32,7 @@ const view = document.createElement('canvas').getContext('2d', { willReadFrequen
 const out = canvas.getContext('2d');
 let box, colors, full, half;
 let offset = 0; // how far the code has scrolled, in text pixels
-let bar = 1; // 0: the bar is at the top and everything is sharp. 1: at the bottom, all smeared.
+let bar = 0; // 0: the bar is at the top and everything is sharp. 1: at the bottom, all smeared.
 let run = 0; // the animation in progress
 
 function layout() {
@@ -41,10 +43,10 @@ function layout() {
   if (w < 200) return;
   const h = screen.clientHeight;
   const small = w < 620;
-  const zoom = small ? Math.min(3, (w - 40) / 124) : w < 900 ? 3 : 4;
+  const zoom = small ? 2 : w < 900 ? 3 : 4; // whole numbers keep every pixel square
   const s = parseFloat(getComputedStyle($('bezel')).strokeWidth);
   const pad = small ? 15 : 48;
-  box = { w, h, s, small, zoom, size: small ? 10 : 13, row: small ? 15 : 20 };
+  box = { w, h, s, small, zoom, size: small ? (w < 330 ? 10 : 12) : 13, row: small ? 18 : 20 };
   box.x = s / 2 + pad;
   box.cw = Math.floor((w - box.x - s - 4) / zoom);
   // Whole rows only, centered, so no line is cut in half.
@@ -92,7 +94,7 @@ function drawBar() {
   const [a, b, r, c] = [s / 2, h - s / 2, w - s / 2, small ? 40 : 56];
   const join = w * 0.8;
   const turn = Math.min(c, (b - y) * 0.5);
-  const gripX = small ? s * 2.4 : (w < 900 ? 0.7 : 0.66) * w - 24;
+  const gripX = small ? s * 1.2 : (w < 900 ? 0.735 : 0.66) * w - 24;
   $('bezel').setAttribute('d', `M${r - 8} ${a}H${a + c}C${a + c * 0.28} ${a} ${a} ${a + c * 0.28} ${a} ${a + c}V${b - c}C${a} ${b - c * 0.28} ${a + c * 0.28} ${b} ${a + c} ${b}H${join}`);
   $('blade').setAttribute('d', `M${a + s * 1.9} ${y}H${r - turn}C${r - turn * 0.28} ${y} ${r} ${y + turn * 0.28} ${r} ${y + turn}V${b - turn}C${r} ${b - turn * 0.28} ${r - turn * 0.28} ${b} ${r - turn} ${b}`);
   grip.style.top = `${y}px`;
@@ -179,7 +181,7 @@ if (!still.matches) {
     if (!entries[0].isIntersecting) return;
     seen.disconnect();
     if (!run) moveBar(middle(), 1100);
-  }, { threshold: 0.4 });
+  }, { threshold: 0.8 });
   seen.observe(screen);
 }
 
