@@ -473,9 +473,13 @@ is created on first run and rewritten when settings change. Most of it is in the
     clipboard sync and `file_receive` are on and the host is new enough. A copy puts an OLE data
     object with a `FileGroupDescriptorW` and one `IStream` per file on the clipboard; names are asked
     for when something reads the descriptor, contents when it reads a stream. It lives on its own
-    thread, so neither window waits for the other. `ZoneIdentifier` tells Explorer to mark the files
-    (Mark-of-the-Web). It leaves the clipboard when the connection ends, something else is copied on
-    the Mac, or clipboard sync goes off.
+    thread, so neither window waits for the other. It leaves the clipboard when the connection ends,
+    something else is copied on the Mac, or clipboard sync goes off.
+    - Every file gets Mark-of-the-Web: the descriptor lists `<file>:Zone.Identifier` after each file, and
+      Explorer writes it like any other. (The `ZoneIdentifier` clipboard format alone marks only the
+      first entry.) Explorer's item count includes the marks. A drive without named streams (exFAT, FAT32)
+      can't store them and Explorer would stop at each, so they are left out when the paste goes to the
+      folder shown in an Explorer window on such a drive (`src/win/paste_target.rs`).
     - Reading the clipboard doesn't start a transfer: the item carries the formats that tell clipboard
       history, cloud clipboard and managers to skip it, and asking for the contents without a file
       index (what a program that saves every format does) is refused. A program that reads the names
@@ -553,8 +557,10 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
   2. Press Ctrl+V in an Explorer folder. Explorer shows its progress; meanwhile its window, a second
      Explorer window and the Glide window (video, typing) stay responsive.
   3. Compare a file (`shasum -a 256` / `Get-FileHash`), check the modified times, and
-     `Get-Content -Stream Zone.Identifier <file>` says `ZoneId=3`.
-  4. Paste again into the same folder: Explorer asks about replacing.
+     `Get-ChildItem -Recurse -File | Get-Content -Stream Zone.Identifier` says `ZoneId=3` for every
+     file.
+  4. Paste again into the same folder: Explorer asks about replacing. Try *Replace* and *Skip*. If you
+     have an exFAT or FAT32 USB drive, paste into a folder on it: no errors.
   5. Paste the big file and cancel in Explorer; again, and cancel with Ctrl+Alt+Shift+X; again, and
      disconnect (Ctrl+Alt+Shift+D). Each time no file of the full size may be left, and after the
      last two an error appears.

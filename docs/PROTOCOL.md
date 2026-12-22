@@ -1177,8 +1177,10 @@ so the pasting program sees an error, not an end of file. When the connection en
 progress fails and the promise comes off the clipboard. Contents are requested only when the
 pasting program reads a file's data, never when something lists the clipboard's formats or reads
 the names. The viewer asks clipboard history and clipboard managers to skip the promise, and marks
-the files as coming from the internet (on Windows the `ZoneIdentifier` clipboard format, from which
-the pasting program writes Mark of the Web). Folders without files are not transferred, as in §6.4.
+every file as coming from the internet, unless the drive can't store that. (On Windows the promise
+lists `<file>:Zone.Identifier` with `[ZoneTransfer]\r\nZoneId=3\r\n` after each file: the shell applies
+the `ZoneIdentifier` clipboard format to the first entry only.) Folders without files are not
+transferred, as in §6.4.
 
 ### Reference bytes
 
