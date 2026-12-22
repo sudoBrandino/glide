@@ -163,6 +163,28 @@ public enum ViewerHello {
     }
 }
 
+/// Only a sleeping session waits for a screen wake and a fresh network path.
+/// An ordinary screen wake must never interrupt a stream or bypass retry backoff.
+public enum ViewerSleepGate {
+    case active, asleep, waitingForNetwork
+
+    /// Start a fresh path monitor once, whether the display woke or stayed on throughout sleep.
+    public mutating func wake(displayAwake: Bool) -> Bool {
+        guard self == .asleep, displayAwake else { return false }
+        self = .waitingForNetwork
+        return true
+    }
+
+    /// Manual Reconnect and teardown both retire any pending automatic resume.
+    public mutating func cancelWait() { self = .active }
+
+    public mutating func pathChanged(satisfied: Bool) -> Bool {
+        guard self == .waitingForNetwork, satisfied else { return false }
+        self = .active
+        return true
+    }
+}
+
 /// Redial delays after a lost or failed connection: 1 s doubling to 30 s; reset by a session.
 public struct ReconnectBackoff: Equatable {
     public static let first: TimeInterval = 1
