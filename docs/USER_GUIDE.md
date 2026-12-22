@@ -108,8 +108,8 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   copied on the Mac*). They land in
   `%USERPROFILE%\Downloads\Glide\`; a Windows notification opens the folder when clicked.
 - **Mac → PC, into any folder:** copy files or folders in Finder (Cmd+C), then press **Ctrl+V** in
-  Windows Explorer. Their contents are sent only when you paste. Needs clipboard sync on, and a
-  version newer than 0.9.3 on both computers.
+  Windows Explorer. Their contents are sent only when you paste. Needs clipboard sync on, and
+  Glide 0.9.4 or later on both computers.
 - Progress shows as a line at the bottom of the viewer; **Ctrl+Alt+Shift+X** (or the tray menu, or
   the Mac menu's *Cancel File Transfer*) cancels.
 - Safety: received names are sanitized (no `..`, absolute paths, drive letters, device names,
