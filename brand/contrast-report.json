@@ -1,0 +1,119 @@
+[
+  {
+    "pair": "Dark: text on bg",
+    "fg": "#F5F7FA",
+    "bg": "#080B11",
+    "min": 7,
+    "level": "AAA",
+    "ratio": 18.35,
+    "pass": true
+  },
+  {
+    "pair": "Dark: textMuted on bg",
+    "fg": "#9AA5B8",
+    "bg": "#080B11",
+    "min": 7,
+    "level": "AAA",
+    "ratio": 7.92,
+    "pass": true
+  },
+  {
+    "pair": "Dark: textSubtle on bg",
+    "fg": "#7B879C",
+    "bg": "#080B11",
+    "min": 4.5,
+    "level": "AA",
+    "ratio": 5.43,
+    "pass": true
+  },
+  {
+    "pair": "Dark: text on surface",
+    "fg": "#F5F7FA",
+    "bg": "#0F141F",
+    "min": 7,
+    "level": "AAA",
+    "ratio": 17.16,
+    "pass": true
+  },
+  {
+    "pair": "Dark: accent on bg",
+    "fg": "#4F7DFF",
+    "bg": "#080B11",
+    "min": 4.5,
+    "level": "AA",
+    "ratio": 5.35,
+    "pass": true
+  },
+  {
+    "pair": "Dark: accentBright on surface",
+    "fg": "#6E96FF",
+    "bg": "#0F141F",
+    "min": 4.5,
+    "level": "AA",
+    "ratio": 6.55,
+    "pass": true
+  },
+  {
+    "pair": "Dark: onAccent on accentDeep",
+    "fg": "#FFFFFF",
+    "bg": "#3A64E6",
+    "min": 4.5,
+    "level": "AA",
+    "ratio": 5.07,
+    "pass": true
+  },
+  {
+    "pair": "Light: text on bg",
+    "fg": "#0B101B",
+    "bg": "#F7F8FC",
+    "min": 7,
+    "level": "AAA",
+    "ratio": 17.92,
+    "pass": true
+  },
+  {
+    "pair": "Light: textMuted on bg",
+    "fg": "#47546B",
+    "bg": "#F7F8FC",
+    "min": 7,
+    "level": "AAA",
+    "ratio": 7.2,
+    "pass": true
+  },
+  {
+    "pair": "Light: textSubtle on bg",
+    "fg": "#59677E",
+    "bg": "#F7F8FC",
+    "min": 4.5,
+    "level": "AA",
+    "ratio": 5.4,
+    "pass": true
+  },
+  {
+    "pair": "Light: accent on bg",
+    "fg": "#2450E0",
+    "bg": "#F7F8FC",
+    "min": 4.5,
+    "level": "AA",
+    "ratio": 6,
+    "pass": true
+  },
+  {
+    "pair": "Light: accent on surface",
+    "fg": "#2450E0",
+    "bg": "#FFFFFF",
+    "min": 4.5,
+    "level": "AA",
+    "ratio": 6.37,
+    "pass": true
+  },
+  {
+    "pair": "Light: onAccent on accent",
+    "fg": "#FFFFFF",
+    "bg": "#2450E0",
+    "min": 4.5,
+    "level": "AA",
+    "ratio": 6.37,
+    "pass": true
+  }
+]

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 128 128">
+
+  <g id="tile">
+    <path d="M 29.84 3.00 H 98.16 C 113.19 3.00 125.00 14.81 125.00 29.84 V 98.16 C 125.00 113.19 113.19 125.00 98.16 125.00 H 29.84 C 14.81 125.00 3.00 113.19 3.00 98.16 V 29.84 C 3.00 14.81 14.81 3.00 29.84 3.00 Z" fill="#090C12"/>
+
+    <path d="M 30.29 3.80 H 97.71 C 112.55 3.80 124.20 15.45 124.20 30.29 V 97.71 C 124.20 112.55 112.55 124.20 97.71 124.20 H 30.29 C 15.45 124.20 3.80 112.55 3.80 97.71 V 30.29 C 3.80 15.45 15.45 3.80 30.29 3.80 Z" fill="none" stroke="#253047" stroke-width="1.5"/>
+  </g>
+  <g id="mark" transform="translate(14.40, 14.40) scale(0.775)">
+
+      <g id="frame"><path d="M 103 27 H 42 C 26 27 20 33 20 49 V 79 C 20 95 26 101 42 101 H 72" fill="none" stroke="#F5F7FA" stroke-width="14.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+      <g id="blade"><path d="M 58 64 H 95 C 103 64 108 69 108 77 V 87 C 108 95 103 101 95 101" fill="none" stroke="#4F7DFF" stroke-width="14.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+
+  </g>
+</svg>

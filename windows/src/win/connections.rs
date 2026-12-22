@@ -1275,7 +1275,7 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             // The validation message in red.
             if HWND(lp.0 as *mut _) == item(h, IDC_CE_ERROR) {
                 let dc = HDC(wp.0 as *mut _);
-                SetTextColor(dc, COLORREF(0x0000_20C0));
+                SetTextColor(dc, COLORREF(0x0026_26DC));
                 SetBkMode(dc, TRANSPARENT);
                 return GetSysColorBrush(COLOR_BTNFACE).0 as isize;
             }

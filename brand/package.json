@@ -1,0 +1,17 @@
+{
+  "name": "glide-brand-kit",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Single-source brand asset generator for Glide (SVG, PNG, ICO, ICNS, MSIX, favicons, social banners).",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:aperture": "node scripts/build.mjs --concept aperture",
+    "build:slipstream": "node scripts/build.mjs --concept slipstream",
+    "build:keystone": "node scripts/build.mjs --concept keystone"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "opentype.js": "^1.3.4"
+  }
+}

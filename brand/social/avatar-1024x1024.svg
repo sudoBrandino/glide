@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+    <defs>
+      <linearGradient id="av-bg" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#161B26"/>
+        <stop offset="100%" stop-color="#090C12"/>
+      </linearGradient>
+      <radialGradient id="av-glow" cx="0.62" cy="0.5" r="0.40">
+        <stop offset="0%" stop-color="#4F7DFF" stop-opacity="0.24"/>
+        <stop offset="100%" stop-color="#4F7DFF" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="av-blade" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0%" stop-color="#3B66F5"/>
+        <stop offset="100%" stop-color="#6B95FF"/>
+      </linearGradient>
+    </defs>
+    <rect width="1024" height="1024" fill="url(#av-bg)"/>
+    <rect width="1024" height="1024" fill="url(#av-glow)"/>
+    <!-- Centered inside 66% circular-crop safe diameter -->
+    <g transform="translate(212, 212) scale(4.6875)">
+
+      <g><path d="M 103 27 H 42 C 26 27 20 33 20 49 V 79 C 20 95 26 101 42 101 H 72" fill="none" stroke="#F5F7FA" stroke-width="14.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+      <g><path d="M 58 64 H 95 C 103 64 108 69 108 77 V 87 C 108 95 103 101 95 101" fill="none" stroke="url(#av-blade)" stroke-width="14.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+
+    </g>
+  </svg>
