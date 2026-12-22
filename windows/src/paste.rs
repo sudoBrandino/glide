@@ -161,8 +161,9 @@ pub struct Pastes {
     running: u32,
     /// Of those, how many haven't asked for the descriptor yet.
     starting: u32,
-    /// Items whose contents were asked for.
-    opened: HashSet<usize>,
+    /// Items whose contents were asked for, and whether by a program that didn't say it pastes:
+    /// nobody knows when that one is done, so those stay.
+    opened: HashMap<usize, bool>,
 }
 
 impl Pastes {
@@ -183,17 +184,18 @@ impl Pastes {
         self.starting -= own;
         let others = self.running - self.starting > own;
         if own > 0 && !others {
-            self.opened.clear();
+            self.opened.retain(|_, unannounced| *unannounced);
         }
         others
     }
     pub fn open(&mut self, item: usize) {
-        self.opened.insert(item);
+        *self.opened.entry(item).or_default() |= self.running == 0;
     }
-    /// Was this item copied, as far as can be told? If not, the user kept their own file, which must
-    /// not get the mark. With several pastes at once it may, rather than leave one out.
+    /// Was this item copied? If surely not, the user kept their own file, which must not get the
+    /// mark. In doubt (several pastes at once, a program that didn't say it pastes) yes: better a
+    /// mark too many than one left out.
     pub fn copied(&self, item: usize) -> bool {
-        self.opened.contains(&item)
+        self.opened.contains_key(&item)
     }
 }
 
@@ -1323,6 +1325,12 @@ pub(crate) mod tests {
         p.start();
         p.asked();
         assert!(!p.copied(0), "skipped this time");
+        p.end();
+        p.asked();
+        p.open(1); // a program that doesn't say it pastes
+        p.start();
+        p.asked();
+        assert!(p.copied(1), "it may still ask for the mark");
         p.end();
     }
 
