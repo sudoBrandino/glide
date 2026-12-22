@@ -41,6 +41,15 @@ Where the workflows put it:
   throwaway copy with a self-signed certificate to sideload-test it, and uploads the unsigned
   package as `glide-msix-x64`.
 
+## Developer account
+
+Glide is published through a free **individual** developer account, started at
+https://storedeveloper.microsoft.com (Get started for free → Individual). Verification is a
+government ID and a selfie; no card is needed. The publisher name shown in the Store is the
+account holder's name. An individual account can't be turned into a company account later; a
+company account (also free since May 2026) would need a new account, the company's D-U-N-S number,
+a work email on its domain, and a public contact address on the Store page.
+
 ## Partner Center identity
 
 The package identity has to match the app reserved in Partner Center exactly, or the upload is
@@ -195,7 +204,7 @@ or accept remote control. "Open Glide when I sign in" is also off by default.
 
 Testing a session needs a second device running Glide on the same LAN or Tailscale tailnet:
 a Mac (macOS 14 or later, Apple silicon) with Glide.app, free from
-https://github.com/sudoBrandino/glide/releases.
+https://getglide.dev/download/mac.
 - To control the Mac from this PC: on the Mac, turn on Settings → This Computer → Allow this
   computer to be controlled. On the PC, choose Add, enter the Mac's address, and Connect. On the
   first connection both screens show the same 6-digit code; confirm it on both.
@@ -209,6 +218,7 @@ package adds an inbound Windows Firewall rule for TCP 7421 on Private and Domain
 Video decoding uses the GPU's hardware HEVC decoder, which on Windows needs the "HEVC Video
 Extensions" from the Microsoft Store.
 
+Website: https://getglide.dev
 Privacy policy: https://github.com/sudoBrandino/glide/blob/main/docs/PRIVACY.md
 Source code: https://github.com/sudoBrandino/glide
 ```
@@ -280,8 +290,10 @@ or Tailscale tailnet. Controlling the PC from the Mac is in preview.
 - Private by design: no telemetry, analytics, ads or tracking.
 
 Letting this PC be controlled is off until you turn it on. The Mac app is a free download from
-https://github.com/sudoBrandino/glide. Glide is open source (MIT).
+https://getglide.dev. Glide is open source (MIT): https://github.com/sudoBrandino/glide.
 ```
+
+**Website:** https://getglide.dev (Partner Center → Properties → Website).
 
 **Category:** Utilities & tools. Productivity also fits; pick one.
 
