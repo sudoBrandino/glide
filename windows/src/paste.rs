@@ -40,6 +40,11 @@ const SKIP_MAX: u64 = 1 << 20;
 const FAILURE_NOTICE_EVERY: Duration = Duration::from_secs(10);
 /// Longest name in a file group descriptor, in UTF-16 units: `cFileName` is MAX_PATH with its NUL.
 const NAME_UNITS_MAX: usize = 259;
+/// The stream that carries Mark of the Web, and what goes in it (as `files::mark_downloaded`).
+const MARK_STREAM: &str = ":Zone.Identifier";
+pub const MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+/// Longest path of a file: its mark must fit too, so that no file arrives without one.
+const PATH_UNITS_MAX: usize = NAME_UNITS_MAX - MARK_STREAM.len();
 /// Clips whose listing is remembered (a paste of an older one may still be starting).
 const CLIPS_KEPT: usize = 4;
 
@@ -98,7 +103,7 @@ fn short(s: &str) -> String {
 
 // ------------------------------------------------------------------ listing
 
-/// One entry of the file group descriptor: a folder, or file `file` of the Mac's listing.
+/// What is pasted: a folder, or file `file` of the Mac's listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     /// Relative path, `\`-separated; every component is safe (§6.3) and inert (§6.6).
@@ -119,7 +124,22 @@ pub struct Listing {
     files: Vec<(u64, u32)>,
 }
 
+/// One entry of the file group descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    /// `Listing::items[.0]`.
+    Item(usize),
+    /// The Mark of the Web of that item, as a stream of the file. The clipboard's own format for
+    /// it (`ZoneIdentifier`) isn't enough: the shell applies that to the first entry only.
+    Mark(usize),
+}
+
 impl Listing {
+    /// The descriptor's entries, in order: a file's mark comes right after the file.
+    pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
+        self.items.iter().enumerate().flat_map(|(i, it)| [Some(Entry::Item(i)), it.file.map(|_| Entry::Mark(i))]).flatten()
+    }
+
     fn total_from(&self, first: u32) -> u64 {
         self.files.iter().skip(first as usize).map(|f| f.0).sum()
     }
@@ -135,7 +155,7 @@ fn build_listing(gen: u64, clip: u32, total: u64, entries: &[FileEntry], limits:
         for (i, c) in comps.iter_mut().enumerate() {
             *c = if i == last { files::inert_name(c) } else { files::inert_dir_name(c) };
         }
-        if comps.iter().map(|c| c.encode_utf16().count() + 1).sum::<usize>() - 1 > NAME_UNITS_MAX {
+        if comps.iter().map(|c| c.encode_utf16().count() + 1).sum::<usize>() - 1 > PATH_UNITS_MAX {
             return Err(too_long(&comps[last]));
         }
     }
@@ -183,7 +203,7 @@ fn build_listing(gen: u64, clip: u32, total: u64, entries: &[FileEntry], limits:
             path = place(&files::with_suffix(name, *n, false));
             path_key = path.to_lowercase();
         }
-        if path.encode_utf16().count() > NAME_UNITS_MAX {
+        if path.encode_utf16().count() > PATH_UNITS_MAX {
             return Err(too_long(name));
         }
         taken.insert(path_key);
@@ -195,8 +215,8 @@ fn build_listing(gen: u64, clip: u32, total: u64, entries: &[FileEntry], limits:
 
 const FILEDESCRIPTOR_SIZE: usize = 592;
 
-/// `items` as a FILEGROUPDESCRIPTORW: `UINT cItems`, then packed FILEDESCRIPTORWs.
-pub fn file_group_descriptor(items: &[Item]) -> Vec<u8> {
+/// The listing as a FILEGROUPDESCRIPTORW: `UINT cItems`, then packed FILEDESCRIPTORWs.
+pub fn file_group_descriptor(l: &Listing) -> Vec<u8> {
     const FD_ATTRIBUTES: u32 = 0x4;
     const FD_WRITESTIME: u32 = 0x20;
     const FD_FILESIZE: u32 = 0x40;
@@ -204,17 +224,23 @@ pub fn file_group_descriptor(items: &[Item]) -> Vec<u8> {
     const FD_UNICODE: u32 = 0x8000_0000;
     const ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const ATTRIBUTE_NORMAL: u32 = 0x80;
-    let mut out = Vec::with_capacity(4 + items.len() * FILEDESCRIPTOR_SIZE);
-    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-    for it in items {
+    let entries = l.items.len() + l.files.len();
+    let mut out = Vec::with_capacity(4 + entries * FILEDESCRIPTOR_SIZE);
+    out.extend_from_slice(&(entries as u32).to_le_bytes());
+    for entry in l.entries() {
+        let (it, size, stream) = match entry {
+            Entry::Item(i) => (&l.items[i], l.items[i].size, ""),
+            // With the file's time: writing a stream changes the time of the file.
+            Entry::Mark(i) => (&l.items[i], MARK.len() as u64, MARK_STREAM),
+        };
         let mut d = [0u8; FILEDESCRIPTOR_SIZE];
         let mut put = |at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
         let mut flags = FD_UNICODE | FD_ATTRIBUTES | FD_PROGRESSUI;
         put(36, if it.file.is_some() { ATTRIBUTE_NORMAL } else { ATTRIBUTE_DIRECTORY });
         if it.file.is_some() {
             flags |= FD_FILESIZE;
-            put(64, (it.size >> 32) as u32);
-            put(68, it.size as u32);
+            put(64, (size >> 32) as u32);
+            put(68, size as u32);
             if files::mtime_from_ms(it.mtime_ms).is_some() {
                 flags |= FD_WRITESTIME;
                 // FILETIME: 100 ns since 1601.
@@ -224,7 +250,7 @@ pub fn file_group_descriptor(items: &[Item]) -> Vec<u8> {
             }
         }
         put(0, flags);
-        for (i, u) in it.name.encode_utf16().take(NAME_UNITS_MAX).enumerate() {
+        for (i, u) in it.name.encode_utf16().chain(stream.encode_utf16()).take(NAME_UNITS_MAX).enumerate() {
             d[72 + 2 * i..74 + 2 * i].copy_from_slice(&u.to_le_bytes());
         }
         out.extend_from_slice(&d);
@@ -1254,7 +1280,7 @@ pub(crate) mod tests {
         assert_eq!(r.log.lock().unwrap().len(), 0, "copying alone asks for nothing");
         let l = r.list().unwrap();
         let rd = r.reader(&l, "a");
-        let _ = file_group_descriptor(&l.items);
+        let _ = file_group_descriptor(&l);
         drop(rd);
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(r.sent(|m| !matches!(m, FileMsg::ClipList { .. })), 0, "opening a file asks for nothing");
@@ -1519,12 +1545,12 @@ pub(crate) mod tests {
             assert_eq!(build(&["ok", bad]).unwrap_err().0, status::BAD_NAME, "{bad}");
         }
         assert_eq!(build(&["a", "a/b"]).unwrap_err().0, status::BAD_NAME);
-        // cFileName holds 259 units.
+        // cFileName holds 259 units, with the 16 of the mark's stream.
         let deep = |n: usize| format!("{}/{}", "d".repeat(150), "f".repeat(n));
-        assert_eq!(build(&[&deep(108)]).unwrap()[1].len(), 259);
-        let e = build(&[&deep(109)]).unwrap_err();
+        assert_eq!(build(&[&deep(92)]).unwrap()[1].len(), 243);
+        let e = build(&[&deep(93)]).unwrap_err();
         assert!(e.1.contains("Ctrl+Alt+Shift+V"), "{e:?}");
-        assert!(build(&[&deep(108), &deep(108)]).is_err(), "no room for the suffix");
+        assert!(build(&[&deep(92), &deep(92)]).is_err(), "no room for the suffix");
         // Limits, and a hostile number of folders.
         let small = Limits { max_total_bytes: 10, max_files: 2 };
         assert_eq!(build_listing(1, 1, 11, &[entry("a", 11)], &small).unwrap_err().0, status::TOO_LARGE);
@@ -1546,20 +1572,24 @@ pub(crate) mod tests {
     fn descriptor_layout() {
         let e = [FileEntry { path: "D/é.bin".into(), size: 0x1_2345_6789, mtime_ms: 1_700_000_000_123 }, FileEntry { path: "n".into(), size: 0, mtime_ms: -1 }];
         let l = build_listing(1, 1, 0x1_2345_6789, &e, &Limits::default()).unwrap();
-        let d = file_group_descriptor(&l.items);
-        assert_eq!(d.len(), 4 + 3 * 592);
+        let d = file_group_descriptor(&l);
+        assert_eq!(l.entries().collect::<Vec<_>>(), [Entry::Item(0), Entry::Item(1), Entry::Mark(1), Entry::Item(2), Entry::Mark(2)]);
+        assert_eq!(d.len(), 4 + 5 * 592);
         let u32_at = |i: usize, at: usize| u32::from_le_bytes(d[4 + i * 592 + at..][..4].try_into().unwrap());
         let name = |i: usize| -> String {
             let u: Vec<u16> = d[4 + i * 592 + 72..][..520].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
             String::from_utf16(&u).unwrap()
         };
-        assert_eq!(u32::from_le_bytes(d[..4].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(d[..4].try_into().unwrap()), 5);
         assert_eq!((name(0), u32_at(0, 0), u32_at(0, 36)), ("D".into(), 0x8000_4004, 0x10));
         assert_eq!((name(1), u32_at(1, 0), u32_at(1, 36)), (r"D\é.bin".into(), 0x8000_4064, 0x80));
         assert_eq!((u32_at(1, 64), u32_at(1, 68)), (1, 0x2345_6789));
         // 1700000000.123 s after 1970 = 133444736001230000 * 100 ns after 1601.
         assert_eq!(u64::from(u32_at(1, 60)) << 32 | u64::from(u32_at(1, 56)), 133_444_736_001_230_000);
-        assert_eq!((name(2), u32_at(2, 0)), ("n".into(), 0x8000_4044), "no time for a file without one");
+        assert_eq!((name(2), u32_at(2, 0), u32_at(2, 68)), (r"D\é.bin:Zone.Identifier".into(), 0x8000_4064, 26));
+        assert_eq!((u32_at(2, 56), u32_at(2, 60)), (u32_at(1, 56), u32_at(1, 60)), "the mark must not change the file's time");
+        assert_eq!((name(3), u32_at(3, 0)), ("n".into(), 0x8000_4044), "no time for a file without one");
+        assert_eq!(name(4), "n:Zone.Identifier");
     }
 
     #[test]

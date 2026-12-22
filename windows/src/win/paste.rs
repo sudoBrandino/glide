@@ -14,7 +14,7 @@
 
 use super::clipboard;
 use crate::clipboard::PRIVACY_FORMATS;
-use crate::paste::{file_group_descriptor, Listing, Paste, PasteError, Reader, Waiter, Waker};
+use crate::paste::{file_group_descriptor, Entry, Listing, Paste, PasteError, Reader, Waiter, Waker, MARK};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -173,21 +173,25 @@ impl Files {
 
     fn contents(&self, lindex: i32) -> Result<STGMEDIUM> {
         // No index: not a paste of one of the files (see the module comment).
-        let item = usize::try_from(lindex).map_err(|_| Error::from(DV_E_LINDEX))?;
+        let entry = usize::try_from(lindex).map_err(|_| Error::from(DV_E_LINDEX))?;
         let known = self.listing.lock().unwrap().clone();
         let listing = match known {
             Some(l) => l,
             None => self.list()?,
         };
-        let reader = self.paste.reader(&listing, item).ok_or(DV_E_LINDEX)?;
-        let it = &listing.items[item];
-        let stream: IStream = Contents {
-            name: it.name.rsplit('\\').next().unwrap_or_default().to_string(),
-            size: reader.size(),
-            waiter: ComWaiter(Event::new()?),
-            reader: Mutex::new(reader),
-        }
-        .into();
+        let stream: IStream = match listing.entries().nth(entry).ok_or(DV_E_LINDEX)? {
+            Entry::Mark(_) => unsafe { SHCreateMemStream(Some(MARK)) }.ok_or(E_OUTOFMEMORY)?,
+            Entry::Item(item) => {
+                let reader = self.paste.reader(&listing, item).ok_or(DV_E_LINDEX)?;
+                Contents {
+                    name: listing.items[item].name.rsplit('\\').next().unwrap_or_default().to_string(),
+                    size: reader.size(),
+                    waiter: ComWaiter(Event::new()?),
+                    reader: Mutex::new(reader),
+                }
+                .into()
+            }
+        };
         Ok(STGMEDIUM { tymed: TYMED_CONTENTS, u: STGMEDIUM_0 { pstm: ManuallyDrop::new(Some(stream)) }, pUnkForRelease: ManuallyDrop::new(None) })
     }
 }
@@ -199,7 +203,7 @@ impl IDataObject_Impl for Files_Impl {
         have.check(f)?;
         match f.cfFormat {
             cf if cf == have.contents => self.contents(f.lindex),
-            cf if cf == have.descriptor => memory(&file_group_descriptor(&self.list()?.items)),
+            cf if cf == have.descriptor => memory(&file_group_descriptor(&*self.list()?)),
             cf if cf == have.effect => memory(&DROPEFFECT_COPY.0.to_le_bytes()),
             cf if cf == have.zone => memory(&URLZONE_INTERNET.to_le_bytes()),
             _ => memory(&0u32.to_le_bytes()), // privacy: "no" to history and cloud
@@ -715,8 +719,7 @@ mod tests {
             println!("{name}: modified {:?}", t.duration_since(std::time::UNIX_EPOCH).unwrap());
             let zone = std::fs::read_to_string(format!("{}:Zone.Identifier", p.display()));
             println!("{name}: zone {zone:?}");
-            // The shell doesn't mark an empty file: there is nothing in it to be careful with.
-            assert!(*size == 0 || zone.is_ok_and(|z| z.contains("ZoneId=3")), "{name}: no Mark of the Web");
+            assert!(zone.is_ok_and(|z| z.contains("ZoneId=3")), "{name}: no Mark of the Web");
         }
         f.finish();
 
