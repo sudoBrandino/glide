@@ -533,7 +533,9 @@ Rules:
 
 **Hosts other than a Mac.** A Windows or Linux host sends what its default output plays, converted to
 48 kHz stereo, and follows when another output becomes the default. Unlike a Mac host's, that includes
-what a Glide viewer on that computer plays. While nothing plays, it may send nothing.
+what a Glide viewer on that computer plays. If two such computers control each other, each would send back
+what the other plays, and it echoes. A host that can leave out what its own viewer plays SHOULD do so.
+While nothing plays, it may send nothing.
 
 A host may send `AudioConfig` as soon as it captures: before there is any sound, and also while the
 viewer has sound off. The viewer then knows that there is something to mute. For the viewer, a new
