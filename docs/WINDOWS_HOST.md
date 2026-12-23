@@ -59,7 +59,8 @@ First cut. It is built and unit-tested in CI. It has not yet had a live session 
 | Cursor shape and position | yes | yes |
 | Ping / Pong | yes | yes |
 | `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
-| Hybrid 4:4:4 sharp layer, audio, clipboard, file transfer, display picker, input extensions | not yet | not yet |
+| Choosing the display to stream (§3.5) | yes | yes |
+| Hybrid 4:4:4 sharp layer, audio, clipboard, file transfer, input extensions | not yet | not yet |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
 Capabilities the programs don't implement are simply not advertised (`codec_caps` bits, `InputCaps`,
@@ -81,8 +82,9 @@ other can't handle.
   task with "Run with highest privileges"), because paired Macs could then control administrator
   windows: it logs why and exits. `Glide.exe --host-agent --allow-elevated` accepts that. With
   UAC turned off it starts as before.
-- **Primary display only**, and whole frames are encoded when the screen changes (no dirty-rect
-  patches yet).
+- **One display at a time:** the main one, or the one picked on the Mac
+  ([Session controls](#session-controls)). Mirrored monitors count as one.
+- Whole frames are encoded when the screen changes (no dirty-rect patches yet).
 - Cursor shapes are scaled to encoded pixels, as the Mac host does.
 - **HDR:** with Windows HDR on, the host captures the desktop in HDR and tone-maps it to the SDR
   stream: windows, text and other SDR content look as they do on the PC at its "SDR content
@@ -205,6 +207,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 | Item | What it does |
 |---|---|
+| Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.5 or later on it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
@@ -221,6 +224,12 @@ needs a PC. The limits are for a slow or metered connection. They apply to every
 remembered. They work with a PC on Glide 0.9.4 or earlier too. The Connection and View menus in the
 menu bar have the same items.
 
+**Display:** the Mac remembers the display you picked on each computer and goes back to it the next time
+you connect, unless the session is managed by Glide Cloud. If the monitor is unplugged during a session,
+the picture changes to the PC's main display, and back once the monitor returns. The mouse always
+works on the display you see. In full screen, the bar names it. Choosing a display isn't input, so
+view-only sessions have it too.
+
 ### Session shortcuts
 
 While a session is streaming, every key goes to the PC, ⌘Q and ⌘Tab included. These shortcuts
@@ -235,13 +244,14 @@ Accessibility permission, and in full screen.
 | ⌃⌥⇧D | Reconnect |
 | ⌃⌥⇧H | Show or hide the stats overlay |
 | ⌃⌥⇧R | Refresh the picture |
+| ⌃⌥⇧→, ⌃⌥⇧← | The PC's next or previous display |
 | ⌃⌥⇧Space | The [Controls menu](#session-controls) at the pointer |
 
 - They're Control + Option + Shift + key on the **physical Mac keys**, whatever the
   [modifier mapping](#keyboard-mapping). Mapped, that chord would have reached the PC as
   Windows+Alt+Shift, which Windows doesn't use; unmapped, as Ctrl+Alt+Shift, the chord the Windows
   viewer reserves for its own hotkeys. The letters follow the Windows viewer where the action is
-  the same (F, K, D, H, R, Space). ⌘⌥⇧ is not reserved: it arrives as Ctrl+Alt+Shift, which Windows
+  the same (F, K, D, H, R, Space, → and ←). ⌘⌥⇧ is not reserved: it arrives as Ctrl+Alt+Shift, which Windows
   apps use.
 - The letter is the key labelled with it on your keyboard layout (on AZERTY, ⌃⌥⇧Q is the key
   marked Q), the same key the menus show. On a layout without Latin letters, the US positions apply.
@@ -299,7 +309,8 @@ Accessibility permission, and in full screen.
   "preferTailscale": true,
   "streamResolution": "display",
   "maxFrameRate": 0,
-  "pinConnectionBar": false
+  "pinConnectionBar": false,
+  "lastDisplays": {}
 }
 ```
 

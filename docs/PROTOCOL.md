@@ -630,6 +630,12 @@ A Mac can have several displays (built-in panel, external monitors, virtual disp
 streams exactly one of them; the viewer can see the list and pick which one. Message types
 `0x06–0x07` (H→C) and `0x1A–0x1C` (C→H) are reserved for this; `0x1B–0x1C` are unused.
 
+**Hosts other than a Mac** use the same messages. There, `id` is any nonzero number that names one
+connected display for the connection; `x`, `y`, `width` and `height` are physical desktop pixels
+(so `width` = `pixel_width`, `height` = `pixel_height`, and bit2 of `flags` is zero); and `vendor`,
+`model`, `serial` and `name` come from the display's EDID as far as the system tells (the Windows host
+sends `serial` 0). "Someone on the Mac" is someone at the host.
+
 **Capability.** ClientHello `codec_caps` bit **13** = `DISPLAYS`. A host sends `0x06`/`0x07` only
 to viewers that set it, so an old viewer never sees them; an old host ignores the bit and logs and
 drops `0x1A`. A viewer sends `SelectDisplay` only after it received a `DisplayList`.

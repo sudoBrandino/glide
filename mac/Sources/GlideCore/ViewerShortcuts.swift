@@ -11,9 +11,10 @@ import Foundation
 // in particular) do bind, and it would shadow Mac habits less predictably.
 
 /// One escape shortcut. Letters follow the Windows viewer where it has the same action
-/// (F full screen, K keyboard, D reconnect, H stats, R refresh, Space menu); Q disconnects, like ⌘Q quits.
+/// (F full screen, K keyboard, D reconnect, H stats, R refresh, Space menu, → and ← displays); Q disconnects, like ⌘Q quits.
 public enum ViewerShortcut: String, CaseIterable, Sendable {
     case disconnect, toggleFullScreen, releaseKeyboard, reconnect, stats, refreshPicture, openMenu
+    case nextDisplay, previousDisplay
 
     /// The character the key types on the current layout (menus show it; see `ShortcutBindings`).
     public var character: String {
@@ -25,10 +26,13 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .stats: return "h"
         case .refreshPicture: return "r"
         case .openMenu: return " "
+        // NSRightArrowFunctionKey, NSLeftArrowFunctionKey.
+        case .nextDisplay: return "\u{F703}"
+        case .previousDisplay: return "\u{F702}"
         }
     }
 
-    /// The key's position on an ANSI (US) layout: kVK_ANSI_Q, _F, _K, _D, _H, _R, kVK_Space.
+    /// The key's position on an ANSI (US) layout: kVK_ANSI_Q, _F, _K, _D, _H, _R, kVK_Space, kVK_RightArrow, _LeftArrow.
     public var ansiKeyCode: UInt16 {
         switch self {
         case .disconnect: return 0x0C
@@ -38,6 +42,16 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .stats: return 0x04
         case .refreshPicture: return 0x0F
         case .openMenu: return 0x31
+        case .nextDisplay: return 0x7C
+        case .previousDisplay: return 0x7B
+        }
+    }
+
+    /// The key types a letter, so its place depends on the keyboard layout.
+    var isLetter: Bool {
+        switch self {
+        case .openMenu, .nextDisplay, .previousDisplay: return false
+        default: return true
         }
     }
 
@@ -50,6 +64,8 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .stats: return "Stats overlay"
         case .refreshPicture: return "Refresh picture"
         case .openMenu: return "Session menu"
+        case .nextDisplay: return "Next display"
+        case .previousDisplay: return "Previous display"
         }
     }
 
@@ -63,6 +79,8 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .stats: return "Show or hide frame rate, delay and bandwidth"
         case .refreshPicture: return "Ask the PC for a whole new picture"
         case .openMenu: return "Open the session's Controls menu at the pointer"
+        case .nextDisplay: return "Show the PC's next display to the right"
+        case .previousDisplay: return "Show the PC's next display to the left"
         }
     }
 }
@@ -105,7 +123,7 @@ public struct ShortcutBindings: Equatable, Sendable {
         var codes = ansi.keyCodes
         var used = Set<UInt16>()
         let candidates = MacKeymap.mappedKeyCodes.filter { HIDKeymap.modifier(forMacKeyCode: $0) == nil }
-        for s in ViewerShortcut.allCases where s != .openMenu {
+        for s in ViewerShortcut.allCases where s.isLetter {
             if character(s.ansiKeyCode)?.lowercased() == s.character, !used.contains(s.ansiKeyCode) {
                 used.insert(s.ansiKeyCode)
                 continue
@@ -128,9 +146,16 @@ public struct ShortcutBindings: Equatable, Sendable {
         return keyCodes.first { $0.value == keyCode }?.key
     }
 
-    /// "⌃⌥⇧Q", "⌃⌥⇧Space".
+    /// "⌃⌥⇧Q", "⌃⌥⇧Space", "⌃⌥⇧→".
     public static func label(_ s: ViewerShortcut) -> String {
-        ShortcutChord.symbol + (s == .openMenu ? "Space" : s.character.uppercased())
+        let key: String
+        switch s {
+        case .openMenu: key = "Space"
+        case .nextDisplay: key = "→"
+        case .previousDisplay: key = "←"
+        default: key = s.character.uppercased()
+        }
+        return ShortcutChord.symbol + key
     }
 
     /// The toast shown when a session starts streaming in a window.

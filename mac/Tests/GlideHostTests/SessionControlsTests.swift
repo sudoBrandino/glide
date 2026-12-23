@@ -190,6 +190,92 @@ private final class TestBar {
     }
 }
 
+/// Choosing which of the PC's displays to see (PROTOCOL.md §3.5).
+@Suite struct ViewerDisplaysTests {
+    private static func display(_ id: UInt32, serial: UInt32, name: String, main: Bool = false) -> DisplayDescriptor {
+        DisplayDescriptor(id: id, flags: main ? DisplayDescriptor.flagMain : 0, x: Int32(id) * 2560, width: 2560, height: 1440, pixelWidth: 2560,
+                          pixelHeight: 1440, refresh: 14400, vendor: 7, model: 9, serial: serial, name: name)
+    }
+
+    private let three = [display(1, serial: 11, name: "DELL A", main: true), display(2, serial: 22, name: "LG B"), display(3, serial: 33, name: " ")]
+
+    @Test func theMenuListsThemOnlyWhenThereIsAChoice() throws {
+        var s = SessionMenuState(computer: "PC", streaming: true)
+        #expect(SessionMenu.submenu(.display, s) == nil, "a PC that never said which it has")
+        s.displays = ViewerDisplays(streamed: 1, selected: 0, list: [three[0]])
+        #expect(SessionMenu.submenu(.display, s) == nil)
+        #expect(s.barTitle == "PC")
+
+        s.displays = ViewerDisplays(streamed: 2, selected: 2, list: three)
+        let items = try #require(SessionMenu.submenu(.display, s))
+        #expect(items.first == .command(.display(0), "Automatic (Main Display)", checked: false))
+        #expect(items[1] == .command(.display(1), "DELL A — 2560×1440 @ 144 Hz · main", checked: false))
+        #expect(items[2] == .command(.display(2), "LG B — 2560×1440 @ 144 Hz", checked: true))
+        #expect(items[3] == .command(.display(3), "Display 3 — 2560×1440 @ 144 Hz", checked: false))
+        #expect(s.barTitle == "PC · LG B (2/3)")
+        #expect(SessionMenu.build(s).contains(.submenu(.display, items)))
+    }
+
+    /// Looking at another display isn't input: a view-only session has it too.
+    @Test func viewOnlySessionsMayChoose() {
+        var s = SessionMenuState(computer: "PC", streaming: true)
+        s.control = false
+        s.displays = ViewerDisplays(streamed: 1, selected: 0, list: three)
+        #expect(SessionMenu.submenu(.display, s) != nil)
+    }
+
+    @Test func nextAndPreviousGoRound() {
+        let last = ViewerDisplays(streamed: 3, selected: 3, list: three), first = ViewerDisplays(streamed: 1, selected: 0, list: three)
+        #expect(last.next(1) == 1 && last.next(-1) == 2)
+        #expect(first.next(-1) == 3 && first.next(1) == 2)
+        #expect(ViewerDisplays(streamed: 1, selected: 0, list: [three[0]]).next(1) == nil)
+        #expect(ShortcutBindings.ansi.match(keyCode: 0x7C, flags: ShortcutChord.shift | ShortcutChord.control | ShortcutChord.option | 0x800000) == .nextDisplay)
+        #expect(ShortcutBindings.label(.previousDisplay) == "⌃⌥⇧←")
+    }
+
+    @Test func aChoiceIsRememberedAndRestored() throws {
+        var d = ViewerDisplays(streamed: 1, selected: 0, list: three)
+        d.update(streamed: 2, selected: 2, list: three)
+        let r = d.changed(to: 2, reason: .selected, requested: 2)
+        #expect(r.toast == "Showing “LG B” (2/3)")
+        guard case let .remember(identity) = r.memory else { Issue.record("not remembered"); return }
+
+        // The next connection: the same monitor under another id, asked for once.
+        var next = ViewerDisplays(streamed: 1, selected: 0, list: [three[0], Self.display(8, serial: 22, name: "LG B")])
+        let ask = next.restore(identity)
+        #expect(ask == 8)
+        let answer = next.changed(to: 8, reason: .selected, requested: 8)
+        #expect(answer.toast == "Showing “LG B”, as last time")
+        // It isn't connected today: nothing is asked.
+        var without = ViewerDisplays(streamed: 1, selected: 0, list: [three[0]])
+        let none = without.restore(identity)
+        #expect(none == nil)
+
+        let automatic = next.changed(to: 1, reason: .selected, requested: 0)
+        #expect(automatic.memory == .forget)
+
+        var c = ViewerConfig()
+        let t = ViewerTarget(host: "PC", port: 7421)
+        c.lastDisplays[t.pinKey] = identity
+        #expect(try JSONDecoder().decode(ViewerConfig.self, from: JSONEncoder().encode(c)) == c)
+        c.forget(t)
+        #expect(c.lastDisplays.isEmpty)
+    }
+
+    /// Only a choice made here is remembered: not a cable that was pulled.
+    @Test func displaysThatComeAndGo() {
+        var d = ViewerDisplays(streamed: 2, selected: 2, list: three)
+        d.update(streamed: 1, selected: 2, list: [three[0]])
+        let gone = d.changed(to: 1, reason: .fallback, requested: 2)
+        #expect(gone.toast == "“LG B” went away. Showing “DELL A”" && gone.memory == .keep)
+        d.update(streamed: 2, selected: 2, list: three)
+        let back = d.changed(to: 2, reason: .restored, requested: 2)
+        #expect(back.toast == "“LG B” is back" && back.memory == .keep)
+        let no = d.changed(to: 2, reason: .unavailable, requested: 77)
+        #expect(no.toast == "That display isn't available. Still showing “LG B”" && no.memory == .keep)
+    }
+}
+
 /// While the PC shows an administrator prompt or its lock screen (PROTOCOL.md §3.7).
 @Suite struct ControlsDuringHostScreenTests {
     private let prompt = HostScreenState(screen: .adminPrompt, access: [])

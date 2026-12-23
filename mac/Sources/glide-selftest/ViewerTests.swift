@@ -216,7 +216,7 @@ private func viewerMessageTests() throws {
     let hello = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "mac")
     check(hello.encoded.hex == "0102000500200080073804003c03006d6163", "viewer ClientHello: v2, HEVC 4:2:0 + H.264, host screen state, fast, 60 fps")
     if case let .hello(v, caps, w, h, mode, fps, name) = try ClientMessage.decode(hello.encoded) {
-        check(v == 2 && caps == [.hevc420, .h264, .hostState] && w == 1920 && h == 1080 && mode == .fast && fps == 60 && name == "mac",
+        check(v == 2 && caps == [.hevc420, .h264, .displays, .hostState] && w == 1920 && h == 1080 && mode == .fast && fps == 60 && name == "mac",
               "viewer ClientHello decodes; only the feature bits this viewer implements")
     } else { check(false, "viewer ClientHello decodes") }
     if case let .hello(_, _, w, h, _, fps, _) = ViewerHello.message(viewW: 99_999, viewH: -1, maxFps: 500, name: "x") {
