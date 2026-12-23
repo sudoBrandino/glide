@@ -8,10 +8,11 @@
 //! An administrator prompt on the normal desktop (the secure desktop turned off in Windows) is not
 //! noticed: capture shows it, but Windows drops input to it.
 
+use crate::host::log;
 use crate::host::screen::Screen;
-use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED};
-use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
+use std::sync::atomic::{AtomicU32, Ordering};
+use windows::Win32::Foundation::E_ACCESSDENIED;
+use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSEnumerateProcessesW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTS_PROCESS_INFOW};
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
 
@@ -23,6 +24,7 @@ pub fn screen() -> Screen {
         Ok(d) => {
             // SAFETY: opened above.
             let _ = unsafe { CloseDesktop(d) };
+            UNCLEAR.store(0, Ordering::Relaxed);
             Screen::Desktop
         }
         // Another session is at the PC's screen (*Switch user*), and this one isn't in use over
@@ -32,6 +34,8 @@ pub fn screen() -> Screen {
     }
 }
 
+/// The session of a program that this user may open: Windows refuses it for those that run as
+/// SYSTEM, so not for the ones that draw the secure screens.
 fn session_of(pid: u32) -> Option<u32> {
     let mut s = 0u32;
     // SAFETY: `s` is a valid out pointer.
@@ -50,34 +54,65 @@ fn over_remote_desktop() -> bool {
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
+/// Checks in a row that couldn't tell which secure screen is up.
+static UNCLEAR: AtomicU32 = AtomicU32::new(0);
+
 /// Which secure screen is up, by the program that draws it in this session.
 fn secure_screen() -> Screen {
     let mine = session_of(std::process::id());
-    let mut found = Screen::Protected;
-    // SAFETY: the snapshot handle is closed below; the entry's size is set as the calls require.
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
-        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snap, &mut e).is_ok();
-        while more {
-            if let Some(s) = drawn_by(&name(&e.szExeFile)) {
-                if session_of(e.th32ProcessID) == mine {
-                    found = s;
-                    // A PC locked while a prompt was open shows the lock screen.
-                    if s == Screen::Lock {
-                        break;
-                    }
-                }
-            }
-            more = Process32NextW(snap, &mut e).is_ok();
-        }
-        let _ = CloseHandle(snap);
+    let all = programs();
+    if let Some(s) = all.as_ref().ok().and_then(|all| drawn_in(mine?, all)) {
+        UNCLEAR.store(0, Ordering::Relaxed);
+        return s;
     }
-    found
+    // Not at once: the desktop switches a moment before the program that explains it is running.
+    // And only once for each such screen: this runs several times a second.
+    if UNCLEAR.fetch_add(1, Ordering::Relaxed) == 2 {
+        log(&format!("a protected screen is up, and it isn't clear which: {}", unclear_because(mine, &all)));
+    }
+    Screen::Protected
 }
 
-fn name(w: &[u16]) -> String {
-    String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
+/// A running program: its session and file name.
+type Program = (u32, String);
+
+/// All running programs. The session comes with the list, because this user may not ask Windows for
+/// the session of a program that runs as SYSTEM (`session_of`).
+fn programs() -> Result<Vec<Program>, String> {
+    let (mut list, mut n) = (std::ptr::null_mut::<WTS_PROCESS_INFOW>(), 0u32);
+    // SAFETY: valid out pointers. Windows returns `n` entries whose names live as long as the list,
+    // which is freed after they are copied.
+    unsafe {
+        WTSEnumerateProcessesW(None, 0, 1, &mut list, &mut n).map_err(|e| format!("Windows didn't list the running programs ({e})"))?;
+        if list.is_null() {
+            return Ok(Vec::new());
+        }
+        let all = std::slice::from_raw_parts(list, n as usize)
+            .iter()
+            .map(|p| (p.SessionId, if p.pProcessName.is_null() { String::new() } else { String::from_utf16_lossy(p.pProcessName.as_wide()) }))
+            .collect();
+        WTSFreeMemory(list.cast());
+        Ok(all)
+    }
+}
+
+/// The secure screen that a program in session `mine` draws. A PC locked while a prompt was open
+/// shows the lock screen.
+fn drawn_in(mine: u32, all: &[Program]) -> Option<Screen> {
+    let shown = |s| all.iter().any(|(session, exe)| *session == mine && drawn_by(exe) == Some(s));
+    [Screen::Lock, Screen::AdminPrompt].into_iter().find(|&s| shown(s))
+}
+
+/// For the log: what `secure_screen` had to go on.
+fn unclear_because(mine: Option<u32>, all: &Result<Vec<Program>, String>) -> String {
+    let (mine, all) = match (mine, all) {
+        (_, Err(e)) => return e.clone(),
+        (None, _) => return "Windows didn't name this user's session".into(),
+        (Some(m), Ok(all)) => (m, all),
+    };
+    let known: Vec<String> = all.iter().filter(|(_, exe)| drawn_by(exe).is_some()).map(|(s, exe)| format!("{exe} in session {s}")).collect();
+    let known = if known.is_empty() { "neither LogonUI.exe nor consent.exe".into() } else { known.join(", ") };
+    format!("{} programs run, {known}; this is session {mine}", all.len())
 }
 
 fn drawn_by(exe: &str) -> Option<Screen> {
@@ -98,10 +133,15 @@ mod tests {
     use crate::host::win::inject::Injector;
     use crate::host::win::session::capture_error;
     use windows::core::{w, BOOL};
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
     use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Security::{
+        CreateRestrictedToken, ImpersonateLoggedOnUser, RevertToSelf, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
     use windows::Win32::System::StationsAndDesktops::{CreateDesktopW, SwitchDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CREATEWINDOW, DESKTOP_SWITCHDESKTOP, HDESK};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F13};
 
     #[test]
@@ -109,7 +149,67 @@ mod tests {
         assert_eq!(drawn_by("LogonUI.exe"), Some(Screen::Lock));
         assert_eq!(drawn_by("CONSENT.EXE"), Some(Screen::AdminPrompt));
         assert_eq!(drawn_by("explorer.exe"), None);
-        assert_eq!(name(&[b'a' as u16, b'b' as u16, 0, 7]), "ab");
+    }
+
+    #[test]
+    fn the_secure_screen_of_this_session() {
+        let p = |s, e: &str| (s, e.to_string());
+        let prompt = [p(0, "services.exe"), p(1, "winlogon.exe"), p(1, "consent.exe")];
+        assert_eq!(drawn_in(1, &prompt), Some(Screen::AdminPrompt));
+        assert_eq!(drawn_in(2, &prompt), None, "a prompt in someone else's session");
+        let locked = [p(1, "consent.exe"), p(1, "LogonUI.exe"), p(2, "consent.exe")];
+        assert_eq!(drawn_in(1, &locked), Some(Screen::Lock), "locked while a prompt was open");
+        assert_eq!(drawn_in(2, &locked), Some(Screen::AdminPrompt));
+
+        assert_eq!(unclear_because(Some(1), &Ok(vec![p(1, "winlogon.exe")])), "1 programs run, neither LogonUI.exe nor consent.exe; this is session 1");
+        assert_eq!(unclear_because(Some(1), &Ok(vec![p(2, "consent.exe")])), "1 programs run, consent.exe in session 2; this is session 1");
+        assert_eq!(unclear_because(Some(1), &Err("refused".into())), "refused");
+    }
+
+    /// Without administrator rights, as Glide runs: Windows refuses to name the session of a
+    /// program that runs as SYSTEM (`consent.exe` and `LogonUI.exe` do), so it has to come from the
+    /// list. `csrss.exe` stands in for them: every session has one, also with no prompt up.
+    #[test]
+    fn sessions_of_system_programs_are_known_without_administrator_rights() {
+        struct Limited;
+        impl Drop for Limited {
+            fn drop(&mut self) {
+                // SAFETY: no arguments; ends what `ImpersonateLoggedOnUser` began on this thread.
+                unsafe { RevertToSelf() }.unwrap();
+            }
+        }
+        let mine = session_of(std::process::id()).unwrap();
+        // SAFETY: valid pointers; both handles are closed after their last use.
+        let _limited = unsafe {
+            let (mut own, mut limited) = (HANDLE::default(), HANDLE::default());
+            OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_ASSIGN_PRIMARY, &mut own).unwrap();
+            CreateRestrictedToken(own, DISABLE_MAX_PRIVILEGE | LUA_TOKEN, None, None, None, &mut limited).unwrap();
+            ImpersonateLoggedOnUser(limited).unwrap();
+            let _ = CloseHandle(limited);
+            let _ = CloseHandle(own);
+            Limited
+        };
+
+        let all = programs().unwrap();
+        assert!(all.iter().any(|(s, exe)| *s == mine && exe.eq_ignore_ascii_case("csrss.exe")), "{all:?}");
+
+        // The premise: asking for each program's session, as Glide 0.9.5 did, doesn't find it.
+        // SAFETY: the snapshot handle is closed below; the entry's size is set as the calls require.
+        let asked: Vec<Option<u32>> = unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let (mut found, mut more) = (Vec::new(), Process32FirstW(snap, &mut e).is_ok());
+            while more {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case("csrss.exe") {
+                    found.push(session_of(e.th32ProcessID));
+                }
+                more = Process32NextW(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+            found
+        };
+        assert!(!asked.is_empty() && asked.iter().all(Option::is_none), "{asked:?}");
     }
 
     /// Back to the normal desktop however the test ends: nobody could use the machine otherwise.
