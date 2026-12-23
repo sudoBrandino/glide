@@ -77,7 +77,8 @@ other can't handle.
   controlled, it says that someone has to be at the PC.
 - **The clock of the lock screen:** Windows draws it on the normal desktop, so the stream shows it. The
   host reports it as the lock screen, shown but without input, so that nobody starts to type a
-  password there: the user's programs could read its first keys. Unlocking needs someone at the PC.
+  password there: the user's programs could read its first keys. It also drops presses that arrive
+  while the PC is locked, so this holds for older viewers too. Unlocking needs someone at the PC.
 - **Administrator prompts on the normal desktop** (the secure desktop turned off in Windows) can be
   seen but not answered, and Glide doesn't point that out.
 - **Elevated windows:** Windows blocks input to windows running as administrator. The host

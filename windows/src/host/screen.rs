@@ -77,6 +77,13 @@ impl ScreenState {
         s == Screen::Desktop || s == Screen::Lock && self.lock_usable
     }
 
+    /// Whether nothing the viewer presses or types may be passed on. The other screens that aren't
+    /// usable refuse input themselves; at the clock Windows would take it. The password screen counts
+    /// too, because the clock can follow it between two looks at the screen.
+    pub fn refuses_input(&self, s: Screen) -> bool {
+        matches!(s, Screen::Lock | Screen::LockClock) && !self.usable(s)
+    }
+
     /// Records what the screen shows now. Some = tell the viewer.
     pub fn observe(&mut self, now_shows: Screen, now: Instant) -> Option<HostMsg> {
         self.seen = now_shows;
@@ -183,6 +190,8 @@ mod tests {
         let t = Instant::now();
         let ms = Duration::from_millis;
         assert!(!s.usable(Screen::LockClock), "so the host releases what is held");
+        assert!(s.refuses_input(Screen::LockClock) && s.refuses_input(Screen::Lock));
+        assert!(!s.refuses_input(Screen::Desktop) && !ScreenState::new(true).refuses_input(Screen::Lock));
         // Windows shows the protected screen for a moment, then the clock, then the password screen.
         assert_eq!(s.observe(Screen::Lock, t), None);
         assert_eq!(s.observe(Screen::LockClock, t + ms(250)), state(2, 1));
