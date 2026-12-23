@@ -55,39 +55,6 @@
 #define IDC_PAIR_CODE    1102
 #define IDC_PAIR_DETAIL  1103
 #define IDD_THIS_PC      108
-#define IDD_CONNS        104
-#define IDC_CN_SEARCH    1300
-#define IDC_CN_LIST      1301
-#define IDC_CN_ADD       1302
-#define IDC_CN_EDIT      1303
-#define IDC_CN_DUPLICATE 1304
-#define IDC_CN_REMOVE    1305
-#define IDC_CN_UNPAIR    1306
-#define IDC_CN_STATUS    1307
-#define IDC_CN_ORG       1308
-#define IDC_CN_VIEWONLY  1309
-#define IDC_CN_FAVORITES 1310
-#define IDC_CN_THIS      1314
-#define IDC_CN_CLEAR     1311
-#define IDC_CN_FAVORITE  1312
-#define IDC_CN_COUNT     1313
-#define IDC_CN_HEADING   1315
-#define IDC_CN_MORE      1316
-#define IDC_CN_EMPTY     1317
-#define IDC_CN_HINT      1318
-#define IDC_CN_DIVIDER   1319
-#define IDC_CN_SHARING   1320
-#define IDC_CN_REFRESH   1321
-#define IDD_CONN_EDIT    105
-#define IDC_CE_NAME      1400
-#define IDC_CE_ADDR      1401
-#define IDC_CE_TEST      1402
-#define IDC_CE_TEST_RESULT 1403
-#define IDC_CE_GROUP     1404
-#define IDC_CE_ACCEPT    1405
-#define IDC_CE_FAVORITE  1406
-#define IDC_CE_ERROR     1407
-#define IDC_CE_AUTO_OPEN 1408
 // Settings: the page list, one group box per page (1501 + page), the status line and Apply; each
 // page's controls are 1600 + 20 * page .. + 19 (win/settings.rs shows the current page's).
 #define IDD_SETTINGS     106
@@ -144,60 +111,6 @@ BEGIN
     AUTOCHECKBOX    "&Open Glide when I sign in", 1810, 12, 302, 316, 12, WS_TABSTOP | WS_GROUP
     LTEXT           "", 1811, 24, 316, 304, 18, SS_NOPREFIX
     DEFPUSHBUTTON   "Close", IDCANCEL, 262, 338, 66, 15, WS_TABSTOP | WS_GROUP
-END
-
-// Computers. The report expands with the window. The empty state replaces it when needed.
-// More owns the saved-computer commands. The bottom strip is for app / organization settings.
-IDD_CONNS DIALOGEX 0, 0, 494, 308
-STYLE DS_SHELLFONT | DS_CENTER | DS_SETFOREGROUND | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX
-EXSTYLE WS_EX_APPWINDOW
-CAPTION "Glide"
-FONT 9, "Segoe UI", 400, 0, 1
-BEGIN
-    LTEXT           "Computers", IDC_CN_HEADING, 14, 9, 90, 24
-    LTEXT           "", IDC_CN_COUNT, 105, 14, 135, 12, SS_NOPREFIX
-    PUSHBUTTON      "&Refresh", IDC_CN_REFRESH, 327, 10, 58, 19, WS_TABSTOP | WS_GROUP
-    PUSHBUTTON      "&Add computer...", IDC_CN_ADD, 391, 10, 89, 19, WS_TABSTOP
-    LTEXT           "&Search", -1, 14, 41, 34, 12
-    EDITTEXT        IDC_CN_SEARCH, 51, 37, 292, 18, ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP | WS_GROUP
-    PUSHBUTTON      "C&lear", IDC_CN_CLEAR, 349, 37, 43, 18, WS_TABSTOP
-    AUTOCHECKBOX    "&Favorites only", IDC_CN_FAVORITES, 402, 39, 78, 14, WS_TABSTOP
-    CONTROL         "", IDC_CN_LIST, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER | WS_BORDER | WS_TABSTOP, 14, 63, 466, 151
-    CTEXT           "", IDC_CN_EMPTY, 24, 112, 446, 24, SS_NOPREFIX
-    CTEXT           "", IDC_CN_HINT, 24, 140, 446, 34, SS_NOPREFIX
-    LTEXT           "", IDC_CN_STATUS, 15, 220, 464, 24, SS_NOPREFIX
-    PUSHBUTTON      "Favori&te", IDC_CN_FAVORITE, 14, 246, 70, 21, WS_TABSTOP | WS_GROUP
-    PUSHBUTTON      "&More...", IDC_CN_MORE, 90, 246, 58, 21, WS_TABSTOP
-    PUSHBUTTON      "&View only", IDC_CN_VIEWONLY, 301, 246, 76, 21, WS_TABSTOP
-    DEFPUSHBUTTON   "&Connect", IDOK, 383, 246, 97, 21, WS_TABSTOP
-    CONTROL         "", IDC_CN_DIVIDER, "Static", SS_ETCHEDHORZ, 14, 276, 466, 1
-    PUSHBUTTON      "T&his computer...", IDC_CN_THIS, 14, 283, 90, 18, WS_TABSTOP | WS_GROUP
-    LTEXT           "", IDC_CN_SHARING, 112, 286, 209, 16, SS_NOPREFIX
-    PUSHBUTTON      "Sign &in...", IDC_CN_ORG, 325, 283, 83, 18, WS_TABSTOP
-    PUSHBUTTON      "Close", IDCANCEL, 414, 283, 66, 18, WS_TABSTOP
-END
-
-// Add / edit one connection (win/connections.rs). Titles, cue banners and results are set at
-// runtime. Keep this file ASCII.
-IDD_CONN_EDIT DIALOGEX 0, 0, 280, 211
-STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "Glide: Connection"
-FONT 9, "Segoe UI", 400, 0, 1
-BEGIN
-    LTEXT           "&Name:", -1, 10, 8, 120, 10
-    EDITTEXT        IDC_CE_NAME, 10, 19, 260, 14, ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP | WS_GROUP
-    LTEXT           "&Address of the Mac:", -1, 10, 38, 120, 10
-    EDITTEXT        IDC_CE_ADDR, 10, 49, 202, 14, ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP | WS_GROUP
-    PUSHBUTTON      "&Test", IDC_CE_TEST, 218, 49, 52, 14, WS_TABSTOP
-    LTEXT           "", IDC_CE_TEST_RESULT, 10, 66, 260, 18, SS_NOPREFIX
-    LTEXT           "&Group (optional):", -1, 10, 87, 120, 10
-    COMBOBOX        IDC_CE_GROUP, 10, 98, 260, 90, CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP | WS_GROUP
-    AUTOCHECKBOX    "&Let the Mac send its screen to this PC", IDC_CE_ACCEPT, 10, 119, 260, 12, WS_TABSTOP | WS_GROUP
-    AUTOCHECKBOX    "&Open automatically when this computer calls", IDC_CE_AUTO_OPEN, 22, 134, 248, 12, WS_TABSTOP | WS_GROUP
-    AUTOCHECKBOX    "&Favorite (listed first)", IDC_CE_FAVORITE, 10, 149, 260, 12, WS_TABSTOP | WS_GROUP
-    LTEXT           "", IDC_CE_ERROR, 10, 166, 260, 18, SS_NOPREFIX
-    DEFPUSHBUTTON   "&Save", IDOK, 162, 189, 52, 14, WS_TABSTOP | WS_GROUP
-    PUSHBUTTON      "Cancel", IDCANCEL, 218, 189, 52, 14, WS_TABSTOP
 END
 
 // Settings (win/settings.rs): a page list on the left; every page's controls are in this

@@ -425,9 +425,20 @@ fn ui() -> &'static UiCtx {
     UI.get().expect("UI context")
 }
 
+/// The config of a process without a viewer (the app): the file itself, read for each use, as
+/// session windows change it too.
+fn store_on_disk() -> Store {
+    Store::open(config::config_dir()).0
+}
+
+/// This process is a viewer (a session window), not the app.
+pub(super) fn is_viewer() -> bool {
+    UI.get().is_some()
+}
+
 /// A copy of the live config store (setup dialog).
 pub(super) fn store_snapshot() -> Store {
-    ui().store.lock().unwrap().clone()
+    UI.get().map_or_else(store_on_disk, |ui| ui.store.lock().unwrap().clone())
 }
 
 /// Pin-store key of the target this viewer is running with (may be a command-line override of
@@ -451,25 +462,43 @@ pub(super) fn connect_now(hwnd: HWND) {
 
 /// Change and save the live config (setup dialog).
 pub(super) fn update_store(f: impl FnOnce(&mut config::Config)) {
-    ui().store.lock().unwrap().update(f);
+    match UI.get() {
+        Some(ui) => ui.store.lock().unwrap().update(f),
+        None => store_on_disk().update(f),
+    }
 }
 
 /// `update_store` for changes the user must hear about when they can't be saved (unpairing).
 pub(super) fn try_update_store(f: impl FnOnce(&mut config::Config)) -> std::io::Result<()> {
-    ui().store.lock().unwrap().try_update(f)
+    match UI.get() {
+        Some(ui) => ui.store.lock().unwrap().try_update(f),
+        None => store_on_disk().try_update(f),
+    }
+}
+
+/// For Settings: all of the change, or an error and nothing of it.
+pub(super) fn update_store_or_undo(f: impl FnOnce(&mut config::Config)) -> std::io::Result<()> {
+    match UI.get() {
+        Some(ui) => ui.store.lock().unwrap().update_or_undo(f),
+        None => store_on_disk().update_or_undo(f),
+    }
 }
 
 /// This viewer's key fingerprint (Settings → Network & security).
 static VIEWER_FINGERPRINT: OnceLock<String> = OnceLock::new();
 
 pub(super) fn viewer_fingerprint() -> String {
-    VIEWER_FINGERPRINT.get().cloned().unwrap_or_default()
+    let load = || crate::identity::load_or_create(config::config_dir().as_deref()).map(|(i, _)| i.fingerprint()).unwrap_or_default();
+    VIEWER_FINGERPRINT.get().cloned().unwrap_or_else(load)
 }
 
 /// What the Settings window needs to know about this run: its pin targets, whether audio
 /// playback is running, and whether this PC decodes HEVC 4:4:4.
 pub(super) fn settings_running() -> (crate::settings::Running, bool) {
-    let sh = &ui().shared;
+    let Some(ui) = UI.get() else {
+        return (crate::settings::Running { pins: Vec::new(), audio: true }, super::probe::hevc444_supported());
+    };
+    let sh = &ui.shared;
     let pins = std::iter::once(sh.pin_target.clone()).chain(sh.pin_fallback.clone()).collect();
     (crate::settings::Running { pins, audio: sh.audio.is_some() }, sh.has444)
 }
@@ -477,6 +506,9 @@ pub(super) fn settings_running() -> (crate::settings::Running, bool) {
 /// Settings window (OK / Apply): the config is already saved; switch what applies at once.
 pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live]) {
     use crate::settings::Live;
+    if !is_viewer() {
+        return;
+    }
     for &l in changes {
         match l {
             Live::Hud(on) => {
@@ -3478,6 +3510,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == TITLE_TIMER => {
             update_title(hwnd);
+            use crate::ipc::SessionState;
+            super::session_link::report(if connected() {
+                SessionState::Connected
+            } else if is_paused() {
+                SessionState::Paused
+            } else {
+                SessionState::Connecting
+            });
             LRESULT(0)
         }
         WM_TIMER if clipboard::is_timer(wparam.0) => {

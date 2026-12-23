@@ -49,7 +49,7 @@ Developer ID are signed ad hoc or with the project's own certificate, as describ
   segment), turn on reverse connect for that computer on the PC, and the Mac dials the PC instead.
 - **Using Tailscale?** If Tailscale is installed and signed in on both machines, Glide detects it
   automatically, shows your Tailscale MagicDNS name and IP first, lists your peers in the
-  Connections window, and falls back to LAN when Tailscale isn't running. See
+  computer list, and falls back to LAN when Tailscale isn't running. See
   [`TAILSCALE.md`](TAILSCALE.md).
 - The PC needs a GPU that decodes HEVC in hardware, plus the "HEVC Video Extensions" from the
   Microsoft Store.

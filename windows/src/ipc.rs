@@ -160,6 +160,17 @@ pub struct AgentStatus {
     pub key: String,
 }
 
+/// What a session window is doing.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// Trying to reach its computer, the first time or again.
+    Connecting,
+    Connected,
+    /// Disconnected by the user.
+    Paused,
+}
+
 /// One message (one line). Variants without data are empty structs, so that unknown fields are
 /// refused for them too.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -228,7 +239,7 @@ pub enum Msg {
     ClosePairing {},
     /// End the managed session.
     EndCloudSession {},
-    /// Stop (the switch was turned off, or Glide quits).
+    /// Stop (the switch was turned off, Glide quits, or a session was cancelled in the app).
     Quit {},
     /// Session → app: open the main window (the session's Connections… / Set up…).
     OpenApp {
@@ -237,6 +248,13 @@ pub enum Msg {
     },
     /// App → session: bring the window forward.
     Focus {},
+    /// App → session of the same version: say what you are doing, now and whenever it changes
+    /// (`SessionState`). An older session doesn't know the question, so it isn't asked.
+    Follow {},
+    /// Session → app: the answer to `Follow`.
+    SessionState {
+        state: SessionState,
+    },
     /// Launch (`Glide.exe --sessions`) → app: ask whether any host or viewer session is live (#104).
     QuerySessions {},
     /// App → launch: answer to `QuerySessions`.
@@ -520,6 +538,8 @@ mod tests {
             Msg::Quit {},
             Msg::OpenApp { this_computer: false },
             Msg::Focus {},
+            Msg::Follow {},
+            Msg::SessionState { state: SessionState::Connecting },
             Msg::QuerySessions {},
             Msg::Sessions { host: HostSession::Cloud, cloud_session: Some("Ada".into()), viewers: 2 },
             Msg::Sessions { host: HostSession::None, cloud_session: None, viewers: 0 },

@@ -26,6 +26,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
 ### Changed
 
 - Mac, controlling a PC: ⌃⌥⇧→ and ⌃⌥⇧← are session shortcuts now and are no longer sent to the PC.
+- Windows: the computer list is a new, modern window with Glide's own look. It follows Windows'
+  dark or light mode, contrast themes and "Animation effects", and stays sharp at every scale.
+  - Each computer has its own button: **Connect**, **Pair**, or **Cancel** while it is connecting.
+    The rest is behind the "⋯" button, or a right-click.
+  - Settings, and whether this PC can be controlled, are at the bottom left.
+  - All keyboard shortcuts still work. New: Ctrl+F searches and Ctrl+N adds a computer.
+  - Settings, This computer and pairing keep their old look for now.
 
 ### Fixed
 
