@@ -14,8 +14,9 @@ of §2 as "legacy, removed".
   the same protocol ([WINDOWS_HOST.md](WINDOWS_HOST.md)). Where this document says "Mac" or "PC" it
   describes the original pairing; the rules apply to the role.
 - Default TCP port: **7420** (the Windows host listens on **7421** by default, so it doesn't
-  collide with a Windows viewer on the same PC; [WINDOWS_HOST.md](WINDOWS_HOST.md)). Both sides set
-  `TCP_NODELAY`.
+  collide with a Windows viewer on the same PC; [WINDOWS_HOST.md](WINDOWS_HOST.md); the Linux host
+  listens on **7422**, so the two systems of a dual-boot PC keep separate pins, §2.3;
+  [design/LINUX.md](design/LINUX.md)). Both sides set `TCP_NODELAY`.
 - `‖` = concatenation. `SHA-256` as in FIPS 180-4.
 
 ## 0. Connection direction

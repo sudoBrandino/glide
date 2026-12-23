@@ -1,9 +1,8 @@
 # Design: Glide for Linux
 
-Status: **proposed**. Nothing here is built yet. Facts marked ✔ were read in the source or package
-data of the named version on 2026-12-23, and the Hyprland protocols were also seen on a running
-Omarchy 4.6.2; facts marked ◻ still need a check on a real NVIDIA card
-([GPU test list](#gpu-test-list)).
+Status: **accepted, in progress**. Facts marked ✔ were read in the source or package data of the
+named version on 2026-12-23, and the Hyprland protocols were also seen on a running Omarchy 4.6.2.
+Facts marked ◻ still need a check on a real NVIDIA card ([GPU test list](#gpu-test-list)).
 
 Glide will run on Linux in both roles: the **host** (this computer is controlled) and the **viewer**
 (this computer controls another). Omarchy comes first, then GNOME and KDE on current Ubuntu and
@@ -91,9 +90,28 @@ The user can always release the capture with Glide's own shortcut.
 
 **Sound.** PipeWire directly, for the default output's monitor (host) and playback (viewer).
 
+**Clipboard.** `ext-data-control-v1` reads and sets the clipboard without a focused window. Password
+managers mark secrets with the type `x-kde-passwordManagerHint` and the value `secret`; Omarchy's own
+clipboard history skips such items ✔. Glide treats an offer with that type as concealed:
+
+- It follows PROTOCOL.md §5. By default the item isn't sent. With "sync secrets" on, it goes only to a
+  peer that negotiated clipboard privacy, marked concealed.
+- A concealed item that arrives is set together with the same hint, so clipboard histories here skip
+  it too. A clear empties the clipboard only if it still holds what this session put there.
+- The type alone is enough, whatever its value: when in doubt, it is a secret.
+- KeePassXC sets the hint ✔. A search of Bitwarden's source didn't find it, so what Bitwarden,
+  1Password and the browsers' own password managers set has to be tested in the virtual machine. A
+  manager that marks nothing can't be recognised, and the user guide has to say so.
+
 **Idle and lock.** The viewer holds an idle inhibitor while a session is visible. On the host,
-input from the viewer counts as activity. When the session is locked, the lock screen is what gets
-captured and controlled, so a remote user can unlock it with the password.
+input from the viewer counts as activity. Lock and unlock are reported with the `HostState` message
+(caps bit 21, `0x46`, PROTOCOL.md §3.7, being added with the Windows UAC work). To be tested on
+Omarchy, not assumed:
+
+- With the session locked, the lock screen is captured and takes the viewer's input, so a remote user
+  can unlock it with the password.
+- With another user's session in front, nothing is captured and no input arrives. The host reports
+  that state, and continues when its own session is back in front.
 
 **Theme.** Omarchy keeps the current theme's colours in
 `~/.local/state/omarchy/current/theme/colors.toml` ✔. The app UI can read accent,
@@ -113,8 +131,12 @@ The same rules as on the other platforms:
   same switch.
 
 **Firewall.** Omarchy blocks incoming connections ✔, so the port has to be opened once. That needs
-the administrator password. The package installs a `ufw` profile but never opens anything itself.
-Turning on the host shows the exact command, limited to private networks and Tailscale.
+the administrator password. The package never opens anything itself.
+
+- **First version:** turning on the host shows the exact command, limited to private networks and
+  Tailscale.
+- **Finished version:** a button that asks for the password through polkit and runs only `ufw`, with
+  fixed arguments. Glide itself never runs as administrator.
 
 **Hyprland's own permissions.** Omarchy leaves `enforce_permissions` off ✔, which means any program
 of the user can capture the screen or type. Glide doesn't widen that. If a user turns enforcement
@@ -132,28 +154,24 @@ A PC with Windows and Omarchy has one network address and two Glide identities, 
 has its own key. A pin is stored per `address:port`. If both systems used the same port, the Mac
 would show "HOST KEY CHANGED … could be an impersonation attempt" on every switch.
 
-**Now, with no change to the handshake:** the Linux host listens on **7422** by default
+**With no change to the handshake:** the Linux host listens on **7422** by default
 (Mac 7420, Windows 7421). Each system then has its own pin on the Mac. The user pairs once with
 each, and neither pairing disturbs the other. Over Tailscale the two systems are separate devices
 with separate names anyway.
 
-**On the Mac, so it also reads well:**
+**On the Mac,** in a pull request of its own:
 
 - The saved computer gets the platform "Linux", and a typed address without a port tries 7421
-  and 7422.
-- When one system of a saved PC doesn't answer but the other port does, say: "*Gaming PC* is
-  running a different system (Linux). Connect to it, or pair once if you haven't."
-- For two systems on the same port (a user changed it), an unknown key gets a calmer first
-  sentence, "This is a different system from the one you paired," with both fingerprints and a
-  **Pair as another system** button.
+  and 7422, so nobody has to know the port.
+- When a saved PC's system doesn't answer but the other port does, an open port proves nothing about
+  who is there. If that port already has a pin, Glide connects and the pinned key decides. If not, it
+  says that the PC **may** be running another system and offers to pair.
 
-**What must not change:** a different key never connects by itself and never replaces a pin. The
-viewer still stops before it reveals its own key. The second system is accepted only through a full
-pairing, with the code compared on both screens. An impostor at the same address can therefore
-trigger the message, but not the pairing.
+**What doesn't change:** one pin per address and port. A different key on the same port is still
+"HOST KEY CHANGED", worded as strongly as today and with no shortcut to accept it: a calmer sentence
+there would help an impostor. The viewer still stops before it reveals its own key.
 
-The new default port and any change to §2.3 (several pins per address) are edits to `PROTOCOL.md`
-and go to review first. The Mac changes are a separate pull request.
+The new default port is one line in `PROTOCOL.md`.
 
 ## Licenses
 
@@ -168,7 +186,12 @@ so it would carry an LGPL build without x264 and x265.
 ## Packages
 
 1. **Arch:** a `PKGBUILD` in `packaging/arch/`, and a built package with checksum on each GitHub
-   release.
+   release. Arch is a rolling release, and a program built for one FFmpeg major version doesn't start
+   with the next. The package therefore depends on the exact library versions (today
+   `libavcodec.so=63-64`, `libavutil.so=61-64` ✔), so pacman refuses the FFmpeg update instead of
+   leaving Glide unable to start. A refused update also blocks the user's whole system update, so
+   rebuilds must be quick: a daily CI job compares Arch's stable and testing versions with the ones the
+   last release was built for, and builds and tests a new package revision as soon as testing moves.
 2. **Portable tarball** with its own LGPL FFmpeg.
 3. **.deb**, then Flatpak. Flatpak is a good fit for GNOME and KDE, which use portals anyway. It is a
    poor fit for the Hyprland host, whose protocols sandboxes may block.
