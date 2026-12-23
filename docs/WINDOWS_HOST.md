@@ -298,7 +298,9 @@ Copy on one computer, paste on the other: text and images, both ways. What was o
 you connected stays where it is, and nothing over 16 MiB is sent.
 
 - **Clipboard Sync** in the Controls menu turns it off, or on again, for every session. The same setting
-  is in Settings → General: **Sync the clipboard with the other computer**.
+  is in Settings → General: **Sync the clipboard with the other computer**. If you turn it off during a
+  session, the Mac at once sends nothing more and throws away what still arrives. The PC only learns of it
+  at the next connection, so until then it keeps sending what is copied there.
 - What a password manager marks as private isn't sent. **Also sync passwords from password managers**
   in Settings → General changes that for this Mac. The PC has its own switch: `"clipboard":
   {"syncConcealed": true}` in its `host.json`. A password that arrives keeps its mark, so it stays out
