@@ -1,8 +1,8 @@
 # Design: administrator prompts and the lock screen on a controlled PC
 
 Status: **architecture approved, stage 0 done** ([results](#stage-0-results)). Every building block
-works. Three details need a decision ([below](#to-decide-after-stage-0)). Stage 1 waits for that and
-for an independent security review of this design. Step 1 (the viewer says what the PC is showing, PROTOCOL.md §3.7) is
+works, and three details were [decided](#decided-after-stage-0) from them. Stage 1 waits for an
+independent security review of this design. Step 1 (the viewer says what the PC is showing, PROTOCOL.md §3.7) is
 separate. Points marked *(real PC)* couldn't be checked in CI and are checked in stage 3, before any
 release. If a building block turns out not to work there, the alternative is reviewed first; nothing
 moves into SYSTEM just because it is easier there.
@@ -226,7 +226,7 @@ What else the lock screen offers:
 |---|---|
 | Power: restart, shut down | use it, if `LogonUI.exe` draws it. After a restart nobody is signed in, so the Mac can't reconnect. It can do the same from the desktop |
 | Network | use it only if `LogonUI.exe` draws it |
-| Accessibility: Magnifier, Narrator, on-screen keyboard | nothing. They are programs of their own: picture and input stop while one has a window there. Someone who needs them at the PC keeps them, and the Mac waits |
+| Accessibility: Magnifier, Narrator, on-screen keyboard | open the menu with a click, but nothing in it. They are programs of their own: picture and input stop while one has a window there. Someone who needs them at the PC keeps them, and the Mac waits |
 | "I forgot my PIN" | the link itself, but nothing in the window it opens, if that is another program |
 | Lock picture before the password field | on Windows Server `LogonUI.exe` draws it. *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
 
@@ -268,8 +268,8 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   through the inner connection, so a program on the PC can't fake them.
 - The service starts `LockWorkStation` in that session with the user's own rights, so nothing of ours
   runs as SYSTEM on the normal desktop. Then it asks Windows whether the session is locked. A program
-  of the user could have interfered. What happens after three tries is
-  [to be decided](#to-decide-after-stage-0).
+  of the user could have interfered. If three tries fail, see
+  [Decided after stage 0](#decided-after-stage-0).
 
 ## Installing and updating
 
@@ -427,6 +427,11 @@ for services in packages.
   Release builds don't contain that switch, and CI checks this.
 - Rules without Windows: permissions, prompt numbers, the 500 ms, session changes, policy, versions.
 - Fuzzing for pipe A, pipe B and the inner connection. Test vectors in Rust, Swift and Python.
+- Locking that fails, with automatic sign-in on and off, and switched on while Glide runs.
+- A key held while the prompt closes, also with a program with administrator rights in front afterwards.
+  It must come up, and no press may be repeated.
+- Shift five times, Shift held, NumLock held and the Windows key on the lock screen: nothing opens. A
+  password with many capital letters still arrives whole.
 - **Real prompts and the real lock screen.** CI machines can show them, so the whole path is tested
   there: allow and refuse a prompt, unlock, lock again, a second account, *Switch user*, Magnifier and
   Narrator on the lock screen.
@@ -468,26 +473,45 @@ Hello, Administrator protection, the power and network menus, and "I forgot my P
 a standard account for a password and the Sticky Keys shortcut (Shift five times) weren't tried. The
 latter two can be tested in CI in stage 2; the rest needs a real PC.
 
-### To decide after stage 0
+### Decided after stage 0
 
-1. **When locking fails three times.** Proposal: disconnect the session only if automatic sign-in is
-   off. Otherwise keep trying the normal lock every few seconds, and write it to the event log. The
-   remaining gap: on a PC with automatic sign-in, a program of the user that blocks locking can keep the
-   PC open. That program already runs in the open session, and whoever restarts such a PC gets in
-   without a password anyway.
-2. **The Mac must not lock itself out.** One shortcut or a click on the accessibility icon opens a
-   program there, and the Mac then has neither picture nor input until someone at the PC closes it.
-   Proposal, in two parts:
-   - The helper never sends the Windows key on a secure screen, and drops the Sticky Keys and Filter
-     Keys shortcuts. Nothing on these screens needs them.
-   - For the icon: if `Utilman.exe` wasn't there before and appears within two seconds of a click from
-     the Mac, the service ends it. One opened by someone at the PC stays. This is a small addition to
-     what runs as SYSTEM. Without it, the Mac says that the menu has to be closed at the PC.
-3. **Keys must not stay held.** Proposal: the helper sends a key with its modifiers, press and release,
-   in one call. If Windows doesn't accept all of it, the rest must be released on the desktop that comes
-   back. The helper doesn't go there, so the ordinary Glide does it with the release from step 1. If
-   the program just allowed is in front by then, Windows blocks that release (it runs as
-   administrator), so Glide has to repeat it until Windows accepts it.
+**1. When locking fails three times.** The service reads the automatic sign-in setting at that moment,
+not when it starts.
+- Off: it disconnects the session, which locks it.
+- On: it keeps trying the normal lock, every few seconds for the first minute and then once a minute,
+  until the session is locked or someone at the PC unlocks it.
+- Either way it writes to the event log. If the Mac is still connected, or connects again before the PC
+  is locked, it says plainly that the PC couldn't be locked. The broker tells it through the inner
+  connection.
+- The remaining gap: on a PC with automatic sign-in, a program of the user that blocks locking can keep
+  the PC open. That program already runs in the open session, and whoever restarts such a PC gets in
+  without a password anyway.
+
+**2. The Mac must not lock itself out.** One shortcut or a click on the accessibility icon opens a
+program there, and the Mac then has neither picture nor input until that program is closed.
+- The helper never sends the Windows key on a secure screen, and never the Sticky Keys and Filter Keys
+  shortcuts. Nothing on these screens needs them. It decides this itself, whatever the Mac or the
+  broker asks for. Capital letters in a password still work: only the fifth press of Shift alone in a
+  row is dropped.
+- The icon can still be clicked. The Mac then says that the menu has to be closed at the PC.
+- **Open, not to be built yet:** the service could end `Utilman.exe` when a click from the Mac opened
+  it. That adds to what runs as SYSTEM, so it needs the security reviewer's agreement. At least these
+  checks would apply: full path in `System32`, the right session, created after the click, and one
+  handle, opened once, for both the check and the ending.
+
+**3. Keys must not stay held.**
+- The helper sends a key with its modifiers, press and release, in one call.
+- If a key is still down as the screen closes, the helper names it to the broker, and the broker to the
+  Mac, through the inner connection. The Mac then sends the ordinary Glide a normal release for it. The
+  ordinary Glide learns nothing about other keys, so nothing about a password. That a key is down now is
+  something any program of the user can see.
+- The ordinary Glide repeats only releases, only for keys that this Mac pressed on the secure screen,
+  and never a press. It stops when the key is up, or after five seconds.
+- `SendInput` may not report input that Windows blocked, so Glide checks the key's real state instead.
+  That answer can be wrong too: while a program with administrator rights is in front, as after an
+  allowed prompt, Windows may report every key as up. Then the state counts as unknown, not as up
+  *(CI in stage 2)*.
+- If the five seconds aren't enough, the next press and release of that key on the Mac clears it.
 
 ## Stages
 
@@ -518,3 +542,5 @@ Approved on 2026-12-23:
 3. **Lock screen and prompts together in the first version,** as two permissions.
 4. **No access for Cloud sessions at first,** with a policy to forbid the feature from the start.
 5. **Always lock again after a remote unlock,** without a setting, done by the privileged side.
+
+Three more after stage 0: [Decided after stage 0](#decided-after-stage-0).
