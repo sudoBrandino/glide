@@ -935,15 +935,6 @@ pub fn dial_candidates<T>(
     attempt(tcp_connect(target, timeout)?)
 }
 
-/// Longest name of a host that is shown or saved, in characters.
-const HOST_NAME_MAX: usize = 128;
-
-/// The host names itself: its name goes into window titles, the terminal and the config file, so
-/// nothing in it may do more there than be read.
-fn shown_name(raw: &str) -> String {
-    crate::cloud::api::truncate_display(&crate::cloud::api::clean_display(raw), HOST_NAME_MAX)
-}
-
 impl Connection {
     /// Connect, handshake (pairing if needed), send `hello`, and wait for `ServerHello`.
     pub fn connect(addr: &str, auth: &Auth, hello: &ClientMsg) -> Result<Connection, ConnectError> {
@@ -1108,7 +1099,7 @@ impl Connection {
                 if version != crate::protocol::PROTOCOL_VERSION {
                     return Err(ConnectError::Protocol(format!("host speaks protocol version {version}")));
                 }
-                (shown_name(&host_name), config)
+                (crate::util::shown_name(&host_name), config)
             }
             Ok(HostMsg::AuthResult { code }) => return Err(ConnectError::Rejected(code)),
             Ok(other) => return Err(ConnectError::Protocol(format!("expected ServerHello, got {other:?}"))),
@@ -1472,13 +1463,6 @@ pub(crate) mod tests {
             false,
         );
         assert!(matches!(garbage, Closed::Error(_)), "{garbage}");
-    }
-
-    #[test]
-    fn a_hosts_name_is_only_text() {
-        assert_eq!(shown_name("Studio Zoë"), "Studio Zoë");
-        assert_eq!(shown_name("a\x1b]0;b\x07\u{9b}31m\u{202e}c\r\nd"), "a]0;b31mcd");
-        assert_eq!(shown_name(&"x".repeat(60_000)).chars().count(), HOST_NAME_MAX);
     }
 
     #[test]
