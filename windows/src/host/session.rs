@@ -2,8 +2,7 @@
 //! thread (input, Ping → Pong, ViewSize / RequestKeyframe / SetMode → video), the video sender
 //! (encrypts and writes VideoConfig / VideoFrame in order), the platform's cursor task, and the
 //! video loop on this thread. The platform supplies the picture, the encoder, the input and the
-//! cursor through [`Platform`]. The Linux host runs on it; `host::win::session` still has its own
-//! copy of this logic and moves here (docs/design/LINUX.md, "Shared code with the Windows host").
+//! cursor through [`Platform`]: `host::win::session` and `host::linux`.
 //!
 //! - Frames are only encoded when the screen changed (or a keyframe was requested / a new
 //!   configuration started), at most `max_fps` per second, paced from each frame's scheduled time
@@ -13,11 +12,16 @@
 //!   latest one (latest frame wins).
 //! - Keyframe requests carry a generation; a keyframe only answers the requests made before its
 //!   input was submitted, so a request arriving meanwhile isn't lost.
-//! - ViewSize changes are debounced (`VIEW_DEBOUNCE`; the first one applies at once).
+//! - ViewSize changes are debounced (`VIEW_DEBOUNCE`; the first one applies at once), so a window
+//!   being resized doesn't rebuild the encoder for every step.
+//! - An encoder that fails at runtime is re-created, and capture that is lost starts again.
+//! - What the screen shows (a prompt or lock screen the viewer can't use) is checked every
+//!   `SCREEN_EVERY` and told to the viewer (PROTOCOL.md §3.7).
 
 use super::auth::Authed;
 use super::input::PxRect;
 use super::log;
+use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use crate::net::Sender;
@@ -67,31 +71,40 @@ pub struct EncodedFrame {
 /// Why a pipeline can't go on as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {
-    /// Capture is gone (or the display changed): build a new pipeline.
+    /// Capture is gone: build a new pipeline.
     Lost(String),
-    /// Only the encoder failed: configure again.
+    /// The display has another size or place: build a new pipeline.
+    Moved,
+    /// There is a new picture (with its capture time), of another size: configure again.
+    Resized(u64),
+    /// Only the encoder (or what feeds it) failed: configure again. Logged as it is.
     Encoder(String),
 }
 
 /// Capture → convert → encode for one display. Used from the video thread only.
 pub trait Pipeline {
     fn output(&self) -> OutputInfo;
-    /// (Re)builds what depends on `p`. Returns the codec actually used (H.264 when there is no
-    /// working HEVC encoder). The next encoded frame is a keyframe.
-    fn configure(&mut self, p: &EncodeParams) -> Result<Codec, String>;
+    /// (Re)builds what depends on `p`. The next encoded frame is a keyframe. `Fault::Encoder` = no
+    /// encoder for this codec works.
+    fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault>;
     /// Waits up to `timeout` for a new picture. Some = there is one, with its capture time.
     fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault>;
-    /// Encodes the latest picture. None = the encoder is still busy, try again; else what came out,
-    /// which can be nothing yet.
-    fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64) -> Result<Option<Vec<EncodedFrame>>, Fault>;
-    /// Nothing to encode now: collects what the encoder finished late.
-    fn idle(&mut self) -> Result<Vec<EncodedFrame>, Fault>;
+    /// Encodes the latest picture; what came out (perhaps of earlier ones) is added to `out`, also
+    /// when it fails after that. Returns when it started; None = the encoder is still busy, try again.
+    fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault>;
+    /// Nothing to encode now: collects what the encoder finished late, as `encode` does.
+    fn idle(&mut self, out: &mut Vec<EncodedFrame>) -> Result<(), Fault>;
 }
 
 /// The viewer's input, applied to this computer.
 pub trait InputSink: Send {
     fn handle(&mut self, ev: &InputEvent);
+    /// Capture runs (again), on this display: input works again if it was refused.
     fn set_output(&mut self, out: &OutputInfo);
+    /// The desktop is back after a screen that refuses input.
+    fn recover(&mut self) {}
+    /// Asked every `SCREEN_EVERY`: repeats releases that didn't get through, if there are any.
+    fn retry_due(&mut self) {}
     /// The session is over: releases everything the viewer held.
     fn finish(&mut self);
 }
@@ -111,6 +124,10 @@ pub trait Platform {
     fn hevc_available(&self) -> bool;
     /// The display that would be streamed now. Quick: it runs before ServerHello.
     fn output(&self) -> Result<OutputInfo, String>;
+    /// What the screen shows now. Asked every `SCREEN_EVERY`.
+    fn screen(&self) -> Screen {
+        Screen::Desktop
+    }
     fn pipeline(&self) -> Result<Self::Pipeline, String>;
     fn input(&self, out: &OutputInfo) -> Self::Input;
     fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<Self::Cursor, String>;
@@ -121,8 +138,12 @@ pub trait Platform {
 const MAX_QUEUED: usize = 2;
 /// A ViewSize is applied once no other one followed for this long.
 const VIEW_DEBOUNCE: Duration = Duration::from_millis(350);
-/// A pipeline that can't be built or configured is tried again after this long.
-const RETRY: Duration = Duration::from_millis(500);
+/// How often the loop checks what the screen shows.
+const SCREEN_EVERY: Duration = Duration::from_millis(250);
+/// Capture that couldn't start is tried again after this long, or as soon as the desktop is back.
+const CAPTURE_RETRY: Duration = Duration::from_millis(500);
+/// Encoder setup that failed is tried again after this long.
+const SETUP_RETRY: Duration = Duration::from_millis(1000);
 
 /// Requests from the receiver thread to the video loop.
 struct Control {
@@ -289,6 +310,10 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         next_due: Instant::now(),
         last_error: None,
         keyframe_acked: 0,
+        screen: ScreenState::default(),
+        screen_checked: None,
+        tell_screen: hello.codec_caps & crate::protocol::CAP_HOST_STATE != 0,
+        capture_retry: None,
     };
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
@@ -400,6 +425,13 @@ struct Video<P: Platform> {
     last_error: Option<String>,
     /// Highest keyframe request generation a sent keyframe answered.
     keyframe_acked: u64,
+    /// What the screen shows (PROTOCOL.md §3.7).
+    screen: ScreenState,
+    screen_checked: Option<Instant>,
+    /// The viewer understands `HostState`.
+    tell_screen: bool,
+    /// Capture couldn't start: don't try again before this.
+    capture_retry: Option<Instant>,
 }
 
 impl<P: Platform> Video<P> {
@@ -418,23 +450,70 @@ impl<P: Platform> Video<P> {
         self.dirty = false;
     }
 
+    fn configure_again(&mut self) {
+        self.params = None;
+        self.control.reconfig.store(true, Ordering::SeqCst);
+    }
+
     fn fault(&mut self, f: Fault) {
         match f {
             Fault::Lost(e) => {
                 self.error(format!("capture lost ({e}); re-creating it"));
                 self.drop_pipe();
+                self.screen_checked = None; // perhaps another screen came up: look now
+            }
+            Fault::Moved => self.drop_pipe(),
+            Fault::Resized(us) => {
+                self.new_picture(us);
+                self.configure_again();
             }
             Fault::Encoder(e) => {
-                self.error(format!("encoder failed ({e}); re-creating it"));
-                self.params = None;
-                self.control.reconfig.store(true, Ordering::SeqCst);
+                self.error(e);
+                self.configure_again();
                 self.control.request_keyframe();
             }
         }
     }
 
+    fn new_picture(&mut self, us: u64) {
+        self.has_frame = true;
+        self.dirty = true;
+        self.frame_us = us;
+    }
+
+    /// Notices a screen the viewer can't use (an administrator prompt, the lock screen) coming up or
+    /// going away: tells the viewer, and lets input and capture recover at once when the desktop is
+    /// back.
+    fn check_screen(&mut self, platform: &P, input: &Mutex<P::Input>) {
+        let now = Instant::now();
+        if self.screen_checked.is_some_and(|t| now.duration_since(t) < SCREEN_EVERY) {
+            return;
+        }
+        self.screen_checked = Some(now);
+        let (before, shows) = (self.screen.seen(), platform.screen());
+        let msg = self.screen.observe(shows, now);
+        if shows != before {
+            log(&format!("session {}: this PC shows {}", self.id, shows.describe()));
+            if shows == Screen::Desktop {
+                self.capture_retry = None;
+                // Also when capture never stopped: what was held then is released now.
+                input.lock().unwrap_or_else(|e| e.into_inner()).recover();
+            }
+        }
+        // What was in the way (an elevated window) may be gone without any input from the viewer.
+        input.lock().unwrap_or_else(|e| e.into_inner()).retry_due();
+        if let (Some(m), true) = (msg, self.tell_screen) {
+            self.out.send(m.encode());
+        }
+    }
+
     fn step(&mut self, platform: &P, input: &Mutex<P::Input>, cursor: &P::Cursor) {
+        self.check_screen(platform, input);
         if self.pipe.is_none() {
+            if self.capture_retry.is_some_and(|t| Instant::now() < t) {
+                thread::sleep(Duration::from_millis(50));
+                return;
+            }
             match platform.pipeline() {
                 Ok(p) => {
                     let o = p.output();
@@ -451,13 +530,15 @@ impl<P: Platform> Video<P> {
                     input.lock().unwrap_or_else(|e| e.into_inner()).set_output(&o);
                     cursor.set_output(&o);
                     self.last_error = None;
+                    self.capture_retry = None;
+                    self.next_due = Instant::now();
                     self.pipe = Some(p);
                     self.control.reconfig.store(true, Ordering::SeqCst);
                     self.control.request_keyframe();
                 }
                 Err(e) => {
                     self.error(format!("capture unavailable: {e}; retrying"));
-                    thread::sleep(RETRY);
+                    self.capture_retry = Some(Instant::now() + CAPTURE_RETRY);
                     return;
                 }
             }
@@ -473,7 +554,7 @@ impl<P: Platform> Video<P> {
             if let Err(e) = self.configure(cursor) {
                 self.error(format!("encoder setup failed: {e}; retrying"));
                 self.drop_pipe();
-                thread::sleep(RETRY);
+                thread::sleep(SETUP_RETRY);
                 return;
             }
         }
@@ -488,35 +569,33 @@ impl<P: Platform> Video<P> {
         };
         let Some(p) = self.pipe.as_mut() else { return };
         match p.acquire(timeout) {
-            Ok(Some(us)) => {
-                self.has_frame = true;
-                self.dirty = true;
-                self.frame_us = us;
-            }
+            Ok(Some(us)) => self.new_picture(us),
             Ok(None) => {}
             Err(f) => return self.fault(f),
         }
+        let Some(p) = self.pipe.as_mut() else { return };
+        let mut frames = Vec::new();
         let keyframe_req = self.control.keyframe_req.load(Ordering::SeqCst);
         let keyframe = keyframe_req > self.keyframe_acked;
         if !(self.has_frame && (self.dirty || keyframe) && Instant::now() >= self.next_due && !self.out.busy()) {
             // Nothing to encode now: still collect a frame the encoder finished late, or the viewer
             // would keep the previous picture until the screen changes again.
-            match p.idle() {
-                Ok(late) => self.send_frames(late),
-                Err(f) => self.fault(f),
+            let r = p.idle(&mut frames);
+            self.send_frames(frames);
+            if let Err(f) = r {
+                self.fault(f);
             }
             return;
         }
-        let start = Instant::now();
-        match p.encode(keyframe, self.frame_us, keyframe_req) {
-            Ok(Some(frames)) => {
-                self.dirty = false;
-                self.next_due = next_frame_due(self.next_due, start, period);
-                self.send_frames(frames);
-            }
-            // Busy with an earlier picture: this one is encoded on a later step.
-            Ok(None) => {}
-            Err(f) => self.fault(f),
+        let r = p.encode(keyframe, self.frame_us, keyframe_req, &mut frames);
+        if let Ok(Some(start)) = r {
+            self.dirty = false;
+            self.next_due = next_frame_due(self.next_due, start, period);
+        }
+        // Not started: busy with an earlier picture, this one is encoded on a later step.
+        self.send_frames(frames);
+        if let Err(f) = r {
+            self.fault(f);
         }
     }
 
@@ -556,11 +635,19 @@ impl<P: Platform> Video<P> {
             return Ok(());
         }
         self.params = None;
-        let used = p.configure(&params(self.codec))?;
-        if used != self.codec {
-            log(&format!("session {}: no working {} encoder; using {}", self.id, self.codec.name(), used.name()));
-            self.codec = used;
+        let used = match p.configure(&params(self.codec)) {
+            Err(Fault::Encoder(e)) if self.codec == Codec::Hevc => {
+                log(&format!("session {}: no working HEVC encoder ({e}); using H.264", self.id));
+                self.codec = Codec::H264;
+                p.configure(&params(Codec::H264))
+            }
+            r => r,
         }
+        .map(|()| self.codec)
+        .map_err(|f| match f {
+            Fault::Lost(e) | Fault::Encoder(e) => e,
+            f => format!("{f:?}"),
+        })?;
         self.params = Some(params(used));
         cursor.set_scale(cursor_scale(width, nw));
         let cfg = video_config(width, height, used, o.scale);
@@ -596,6 +683,9 @@ mod tests {
         pictures: Vec<u64>,
         /// Returned once by the next `acquire`.
         fault: Option<Fault>,
+        screen: Option<Screen>,
+        recovered: u32,
+        retries: u32,
         /// The next `acquire` panics.
         broken: bool,
         pipelines: u32,
@@ -638,6 +728,9 @@ mod tests {
         fn output(&self) -> Result<OutputInfo, String> {
             Ok(screen())
         }
+        fn screen(&self) -> Screen {
+            self.desk().screen.unwrap_or(Screen::Desktop)
+        }
         fn pipeline(&self) -> Result<Fake, String> {
             let mut d = self.desk();
             d.pipelines += 1;
@@ -658,9 +751,10 @@ mod tests {
         fn output(&self) -> OutputInfo {
             screen()
         }
-        fn configure(&mut self, p: &EncodeParams) -> Result<Codec, String> {
+        fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault> {
             self.desk().configured.push(*p);
-            Ok(Codec::H264) // HEVC was announced, but no encoder starts
+            // HEVC may be announced, but no encoder starts.
+            if p.codec == Codec::H264 { Ok(()) } else { Err(Fault::Encoder("none".into())) }
         }
         fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault> {
             if self.desk().broken {
@@ -678,11 +772,12 @@ mod tests {
             thread::sleep(timeout.min(Duration::from_millis(2)));
             Ok(None)
         }
-        fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64) -> Result<Option<Vec<EncodedFrame>>, Fault> {
-            Ok(Some(vec![EncodedFrame { data: vec![7; 9], keyframe, capture_us, request_gen }]))
+        fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {
+            out.push(EncodedFrame { data: vec![7; 9], keyframe, capture_us, request_gen });
+            Ok(Some(Instant::now()))
         }
-        fn idle(&mut self) -> Result<Vec<EncodedFrame>, Fault> {
-            Ok(vec![])
+        fn idle(&mut self, _: &mut Vec<EncodedFrame>) -> Result<(), Fault> {
+            Ok(())
         }
     }
 
@@ -691,6 +786,12 @@ mod tests {
             self.desk().input.push(ev.clone());
         }
         fn set_output(&mut self, _: &OutputInfo) {}
+        fn recover(&mut self) {
+            self.desk().recovered += 1;
+        }
+        fn retry_due(&mut self) {
+            self.desk().retries += 1;
+        }
         fn finish(&mut self) {
             self.desk().finished = true;
         }
@@ -825,6 +926,51 @@ mod tests {
         let d = desk.desk();
         assert_eq!((d.pipelines, d.configured.len()), (2, 3));
         drop(d);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn a_display_that_changes_size_gets_a_new_configuration() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        assert_eq!(v.frame(), (1, 1000, true));
+        desk.desk().fault = Some(Fault::Resized(3000));
+        assert_eq!(v.frame(), (2, 3000, true));
+        assert_eq!(desk.desk().pipelines, 1);
+        desk.desk().fault = Some(Fault::Moved);
+        assert_eq!(v.frame(), (3, 2000, true));
+        assert_eq!(desk.desk().pipelines, 2);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn the_viewer_learns_about_the_lock_screen() {
+        use crate::protocol::{CAP_HOST_STATE, HOST_SCREEN_DESKTOP, HOST_SCREEN_LOCK};
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_HOST_STATE);
+        v.config();
+        v.frame();
+        desk.desk().screen = Some(Screen::Lock);
+        assert!(matches!(v.recv(), HostMsg::HostState { screen: HOST_SCREEN_LOCK, .. }));
+        assert_eq!(desk.desk().recovered, 0);
+        desk.desk().screen = None;
+        assert!(matches!(v.recv(), HostMsg::HostState { screen: HOST_SCREEN_DESKTOP, .. }));
+        assert_eq!(desk.desk().recovered, 1, "input is retried once the desktop is back");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    /// A window can swallow a release and go away without any change of the screen or any input.
+    #[test]
+    fn lost_releases_are_retried_while_nothing_else_happens() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        desk.wait("two retries", |d| d.retries >= 2);
+        assert_eq!(desk.desk().recovered, 0);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
     }

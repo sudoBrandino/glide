@@ -932,9 +932,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     }
 
     let slot: Arc<SessionSlot> = ctx.slot.clone();
-    #[cfg(windows)]
-    let opts = Arc::new(crate::host::win::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate });
-    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
     let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
@@ -963,7 +961,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 run_test_session(a, &host_name, stop);
             } else {
                 #[cfg(windows)]
-                crate::host::win::session::run(a, &opts, &|| true, stop);
+                crate::host::win::session::run(a, &opts, stop);
                 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
                 crate::host::session::run(&crate::host::linux::Linux::new(), a, &opts, stop);
                 #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]

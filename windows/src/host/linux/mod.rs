@@ -14,7 +14,7 @@ use crate::net::Sender;
 use crate::protocol::Codec;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Who shows the cursor: the video (the desktop draws it into the picture) or the viewer, never both.
 /// The viewer's has less delay, but needs the cursor's picture: Hyprland up to at least 0.57.2
@@ -82,25 +82,36 @@ impl Pipeline for SoftwarePipeline {
         self.capture.output.info()
     }
 
-    fn configure(&mut self, p: &EncodeParams) -> Result<Codec, String> {
+    fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault> {
         self.encoder = None;
-        let p = EncodeParams { codec: Codec::H264, ..*p };
-        let e = encode::Encoder::new(self.capture.format(), self.capture.size(), &p)?;
+        if p.codec != Codec::H264 {
+            return Err(Fault::Encoder("software encoding is H.264 only".into()));
+        }
+        let e = encode::Encoder::new(self.capture.format(), self.capture.size(), p).map_err(Fault::Encoder)?;
         super::log(&format!("encoder: {} {}x{} at {} kbps, {} fps", e.name, p.width, p.height, p.kbps, p.fps));
         self.encoder = Some(e);
-        Ok(Codec::H264)
+        Ok(())
     }
 
     fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault> {
         self.capture.acquire(timeout).map_err(Fault::Lost)
     }
 
-    fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64) -> Result<Option<Vec<EncodedFrame>>, Fault> {
+    fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {
         let (Some(e), Some(b)) = (self.encoder.as_mut(), self.capture.front()) else { return Ok(None) };
-        e.encode(b.pixels(), b.stride(), keyframe, capture_us, request_gen).map(Some).map_err(Fault::Encoder)
+        let start = Instant::now();
+        out.extend(e.encode(b.pixels(), b.stride(), keyframe, capture_us, request_gen).map_err(failed)?);
+        Ok(Some(start))
     }
 
-    fn idle(&mut self) -> Result<Vec<EncodedFrame>, Fault> {
-        self.encoder.as_mut().map_or(Ok(Vec::new()), |e| e.collect().map_err(Fault::Encoder))
+    fn idle(&mut self, out: &mut Vec<EncodedFrame>) -> Result<(), Fault> {
+        if let Some(e) = self.encoder.as_mut() {
+            out.extend(e.collect().map_err(failed)?);
+        }
+        Ok(())
     }
+}
+
+fn failed(e: String) -> Fault {
+    Fault::Encoder(format!("encoder failed ({e}); re-creating it"))
 }
