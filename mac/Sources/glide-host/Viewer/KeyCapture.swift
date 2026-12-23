@@ -9,6 +9,10 @@ protocol KeySink: AnyObject {
     /// True while keys should go to the host (streaming, and the viewer window is key).
     var capturingKeys: Bool { get }
     func sendKey(usage: UInt16, down: Bool)
+    /// Caps Lock was switched on or off.
+    func capsLock(_ on: Bool)
+    /// A media key (HID Consumer usage). False: it stays with this Mac.
+    func mediaKey(usage: UInt16, down: Bool) -> Bool
     /// A session shortcut (⌃⌥⇧+key) was pressed while capturing. Called from inside the event
     /// tap or the local monitor: defer anything that tears down windows or the capture.
     func shortcut(_ s: ViewerShortcut)
@@ -16,10 +20,10 @@ protocol KeySink: AnyObject {
 
 /// Keyboard capture while the viewer window is focused: NSEvent key events through a local
 /// monitor (before menus see them), and, with Accessibility permission, a CGEventTap that also
-/// takes system shortcuts (⌘Tab, ⌘Space, …) before macOS acts on them. Without the permission
-/// those shortcuts stay with this Mac.
+/// takes system shortcuts (⌘Tab, ⌘Space, …) and the media keys before macOS acts on them. Without
+/// the permission those stay with this Mac.
 ///
-/// Both paths go through `ShortcutKeyFilter`: the session shortcuts (⌃⌥⇧Q, F, K, D, H, R, Space) are
+/// Both paths go through `ShortcutKeyFilter`: the session shortcuts (⌃⌥⇧Q, F, K, … ; `ViewerShortcut`) are
 /// taken here and never reach the PC, and the Control/Option/Shift presses that make them up are
 /// held back until they turn out not to be one.
 final class KeyCapture {
@@ -89,9 +93,9 @@ final class KeyCapture {
                 + "Grant it in System Settings → Privacy & Security → Accessibility to send them to the PC.")
             return
         }
-        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
+        let types = [CGEventType.keyDown.rawValue, CGEventType.keyUp.rawValue, CGEventType.flagsChanged.rawValue, systemDefinedEvent]
         var mask: CGEventMask = 0
-        for t in types { mask |= CGEventMask(1) << CGEventMask(t.rawValue) }
+        for t in types { mask |= CGEventMask(1) << CGEventMask(t) }
         let me = Unmanaged.passUnretained(self).toOpaque()
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask,
                                         callback: keyTapCallback, userInfo: me) else {
@@ -147,10 +151,9 @@ final class KeyCapture {
             return true
         case .flagsChanged:
             if code == MacKeymap.capsLockKeyCode {
-                // macOS reports Caps Lock once per press (lock state): press + release toggles it on the PC too.
+                // macOS reports Caps Lock once per press, with its new state.
                 deliver(filter.flush())
-                sink.sendKey(usage: 0x39, down: true)
-                sink.sendKey(usage: 0x39, down: false)
+                sink.capsLock(flags & CGEventFlags.maskAlphaShift.rawValue != 0)
                 return true
             }
             guard let down = MacKeymap.modifierIsDown(keyCode: code, flags: flags) else { return true }
@@ -192,10 +195,18 @@ final class KeyCapture {
             if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
             return false
         }
+        if type.rawValue == systemDefinedEvent {
+            guard let sink, sink.capturingKeys, let e = NSEvent(cgEvent: event), e.type == .systemDefined,
+                  let k = ViewerInput.mediaKey(subtype: e.subtype.rawValue, data1: e.data1) else { return false }
+            return sink.mediaKey(usage: k.usage, down: k.down)
+        }
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         return handleKey(code: code, type: type, flags: event.flags.rawValue)
     }
 }
+
+/// NX_SYSDEFINED, which `CGEventType` has no name for: media keys, among others.
+private let systemDefinedEvent: UInt32 = 14
 
 private func keyTapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
     guard let refcon else { return Unmanaged.passUnretained(event) }

@@ -111,6 +111,10 @@ pub trait Pipeline {
 /// The viewer's input, applied to this computer.
 pub trait InputSink: Send {
     fn handle(&mut self, ev: &InputEvent);
+    /// The input extensions `handle` applies (`protocol::INPUT_CAPS_*`, §3.6).
+    fn caps(&self) -> u32 {
+        0
+    }
     /// Capture runs (again), on this display: input works again if it was refused.
     fn set_output(&mut self, out: &OutputInfo);
     /// The desktop is back after a screen that refuses input.
@@ -344,7 +348,13 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         fps: AtomicU32::new(fps),
         select: Mutex::default(),
     });
-    let input = Arc::new(Mutex::new(platform.input(&out)));
+    let input = platform.input(&out);
+    if hello.codec_caps & crate::protocol::CAP_INPUT_EXT != 0 && input.caps() != 0 {
+        if let Err(e) = tx.send_plaintext(&HostMsg::InputCaps { flags: input.caps() }.encode()) {
+            return log(&format!("session {id}: InputCaps failed: {e}"));
+        }
+    }
+    let input = Arc::new(Mutex::new(input));
     let cursor = match platform.cursor(tx.clone(), &out, cursor_scale(ew, nw)) {
         Ok(c) => c,
         Err(e) => return log(&format!("session {id}: cursor: {e}")),
@@ -872,6 +882,7 @@ mod tests {
         configured: Vec<EncodeParams>,
         input: Vec<InputEvent>,
         finished: bool,
+        input_caps: u32,
         copied: Vec<String>,
         cursor_scale: f32,
         cursor_stopped: bool,
@@ -987,6 +998,9 @@ mod tests {
     impl InputSink for Fake {
         fn handle(&mut self, ev: &InputEvent) {
             self.desk().input.push(ev.clone());
+        }
+        fn caps(&self) -> u32 {
+            self.desk().input_caps
         }
         fn set_output(&mut self, _: &OutputInfo) {}
         fn recover(&mut self) {
@@ -1362,6 +1376,32 @@ mod tests {
         assert_eq!(got, [crate::protocol::AUDIO_CODEC_PCM_S16 as u32, 1920]);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
+    }
+
+    #[test]
+    fn input_extensions_are_offered_to_viewers_that_know_them() {
+        use crate::protocol::{CAP_INPUT_EXT, INPUT_CAPS_LOCKS, INPUT_CAPS_RELATIVE};
+        let desk = Fake::default();
+        let caps = INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS;
+        desk.desk().input_caps = caps;
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_INPUT_EXT);
+        v.config();
+        assert_eq!(v.recv(), HostMsg::InputCaps { flags: caps });
+        v.send(ClientMsg::MouseDelta { dx: 5, dy: -3 });
+        v.send(ClientMsg::LockState { locks: 1 });
+        desk.wait("motion and locks", |d| d.input == [InputEvent::MouseDelta { dx: 5, dy: -3 }, InputEvent::Locks(1)]);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        // An older viewer, and a platform without any.
+        for (viewer, host) in [(CAP_H264_420, caps), (CAP_H264_420 | CAP_INPUT_EXT, 0)] {
+            let desk = Fake::default();
+            desk.desk().input_caps = host;
+            let mut v = Viewer::new(&desk, viewer);
+            v.config();
+            v.frame();
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+        }
     }
 
     #[test]

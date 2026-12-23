@@ -117,7 +117,7 @@ impl InputSink for Injector {
                     }
                 }
             }
-            InputEvent::Wheel { dx, dy } => {
+            InputEvent::Wheel { dx, dy, precise: _ } => {
                 self.with(|d| d.wheel(dx, dy));
             }
             InputEvent::Key { usage, down } => {
@@ -135,6 +135,8 @@ impl InputSink for Injector {
                 }
             }
             InputEvent::ReleaseAll => self.release_all(),
+            // Not offered (`caps`).
+            InputEvent::MouseDelta { .. } | InputEvent::Locks(_) | InputEvent::Consumer { .. } => {}
         }
     }
 
