@@ -54,6 +54,7 @@ changed for them, not how. Delete empty subsections when the release is cut.
   types digits even if Num Lock was off on the PC. Needs this version on both computers.
 - Windows: when an administrator prompt or the lock screen appears while you hold a key, the PC lets go of
   that key by itself, also if the other computer's message about it never arrives.
+- The logs no longer name the files you send or receive, only how many and how large they are.
 
 ## [0.9.5] - 2026-12-23
 

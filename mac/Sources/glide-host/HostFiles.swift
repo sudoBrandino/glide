@@ -70,6 +70,9 @@ final class SessionFiles: @unchecked Sendable {
         }
     }
 
+    /// PRIVACY.md: no log names a file, and the reason can. The menu's Recent Transfers has it.
+    private static let failedText = "a transfer failed (the menu's Recent Transfers says why)"
+
     func log(_ s: String) { glideFilesLog("session \(sessionId): files: \(s)") }
 
     /// FileCaps for the viewer (sent right after ServerHello).
@@ -98,7 +101,7 @@ final class SessionFiles: @unchecked Sendable {
 
     func send(_ urls: [URL]) {
         guard allowSend else { return log("not sending: this session doesn't allow files to the viewer") }
-        log("sending \(urls.map(\.lastPathComponent))")
+        log("sending \(urls.count) item(s)")
         engine.sendItems(urls)
     }
 
@@ -140,7 +143,7 @@ final class SessionFiles: @unchecked Sendable {
             log("pasted on the viewer: \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
             HostStatus.shared.addTransfer(.init(incoming: false, files: files, bytes: bytes, items: [], ok: true, text: nil, date: Date()))
         case let .failed(why):
-            log(why)
+            log(Self.failedText)
             HostStatus.shared.addTransfer(.init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
         case let .info(m): log(m)
         }
@@ -152,7 +155,7 @@ final class SessionFiles: @unchecked Sendable {
         case let .started(incoming, files, bytes):
             log("\(incoming ? "receiving" : "sending") \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
         case let .received(files, bytes, dir, items):
-            log("received \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes))) into \(dir.path): \(items.map(\.lastPathComponent))")
+            log("received \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes))) into \(dir.path)")
             HostStatus.shared.addTransfer(.init(incoming: true, files: files, bytes: bytes, items: items, ok: true, text: nil, date: Date()))
             HostNotifier.shared.received(files: files, bytes: bytes, items: items, from: viewerName)
         case let .sent(files, bytes):
@@ -162,9 +165,9 @@ final class SessionFiles: @unchecked Sendable {
             if t.partial { log("sent part of a file (\(FileOffers.byteText(t.bytes)))") }
             onAudit?(!incoming, t.files, t.bytes, t.names, t.partial)
         case let .failed(why):
-            log(why)
+            log(Self.failedText)
             HostStatus.shared.addTransfer(.init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
-        case let .info(m): log(m)
+        case .info: log("a note about a transfer (not logged: it can name files)")
         }
         HostStatus.shared.update { _ in }  // refresh the menu
     }

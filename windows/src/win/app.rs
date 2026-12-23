@@ -3534,7 +3534,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         files::WM_APP_FILES => {
             let tray = STATE.with(|s| s.borrow().tray.clone());
             for n in files::take_notices() {
-                crate::viewer_log!("files: {}", n.toast);
+                crate::viewer_log!("files: {}", n.log);
                 toast(n.toast);
                 if let (Some((title, body)), Some(t)) = (n.balloon, &tray) {
                     STATE.with(|s| s.borrow_mut().balloon_shows_files = title.starts_with("Received"));
