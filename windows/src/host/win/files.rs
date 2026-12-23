@@ -1,6 +1,6 @@
 //! The Windows half of the host's file transfer (`host::files`).
 
-use crate::host::files::FileDesk;
+use crate::host::files::{FileDesk, OnClipboard};
 use crate::win::clipboard::Formats;
 use crate::win::files::{default_download_dir, expand_env};
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ impl FileDesk for Desk {
         configured.map_or_else(default_download_dir, |d| PathBuf::from(expand_env(d)))
     }
 
-    fn copied(&self) -> Result<Vec<PathBuf>, String> {
+    fn copied(&self) -> Result<OnClipboard, String> {
         let until = Instant::now() + OPEN_LIMIT;
         // SAFETY: closed below, on this thread.
         while let Err(e) = unsafe { OpenClipboard(None) } {
@@ -28,9 +28,10 @@ impl FileDesk for Desk {
         }
         // SAFETY: the clipboard is open.
         unsafe {
-            let files = Formats::register().files();
+            let formats = Formats::register();
+            let on = OnClipboard { concealed: formats.private().is_some(), paths: formats.files().unwrap_or_default() };
             let _ = CloseClipboard();
-            Ok(files.unwrap_or_default())
+            Ok(on)
         }
     }
 }

@@ -95,6 +95,13 @@ fn is_format_char(c: char) -> bool {
     matches!(c as u32, 0x061C | 0xFEFF | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x2069)
 }
 
+/// Text the other computer sent, safe to show and to log: one short line, without characters that
+/// control the terminal or reorder text.
+pub(crate) fn peer_text(s: &str) -> String {
+    let line = s.split(|c: char| c.is_control()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
+    line.chars().filter(|&c| !is_format_char(c)).take(300).collect::<String>().trim().to_string()
+}
+
 /// Windows device names (also with an extension: "con.txt").
 fn is_reserved(base: &str) -> bool {
     let up = base.to_ascii_uppercase();
@@ -1594,10 +1601,10 @@ impl Service {
                 }
             }
             FileMsg::End { id, index, sha256 } => Some(IncJob::End { gen, id, index, sha256 }),
-            FileMsg::Cancel { id, reason, detail } if !ours(id) => Some(IncJob::PeerCancel { id, reason, detail }),
+            FileMsg::Cancel { id, reason, detail } if !ours(id) => Some(IncJob::PeerCancel { id, reason, detail: peer_text(&detail) }),
             FileMsg::Answer { id, status: s, detail } => {
                 if let Some(o) = st.out.as_mut().filter(|o| o.id == id && o.phase == Phase::Offered) {
-                    o.phase = if s == status::OK { Phase::Sending } else { Phase::Declined(s, detail) };
+                    o.phase = if s == status::OK { Phase::Sending } else { Phase::Declined(s, peer_text(&detail)) };
                 }
                 None
             }
@@ -1615,12 +1622,13 @@ impl Service {
             }
             FileMsg::Cancel { id, reason, detail } => {
                 if let Some(o) = st.out.as_mut().filter(|o| o.id == id) {
-                    o.phase = Phase::PeerCancelled(reason, detail);
+                    o.phase = Phase::PeerCancelled(reason, peer_text(&detail));
                 }
                 None
             }
             FileMsg::PullResult { status: s, detail } => {
                 drop(st);
+                let detail = peer_text(&detail);
                 if s != status::OK {
                     let d = if detail.is_empty() { status::text(s).to_string() } else { detail };
                     (self.sh.notify)(Notice::Info(d));
@@ -1982,6 +1990,13 @@ mod tests {
 
     fn vectors() -> serde_json::Value {
         serde_json::from_str(include_str!("../../docs/file-transfer-vectors.json")).unwrap()
+    }
+
+    #[test]
+    fn text_from_the_other_computer_is_one_plain_line() {
+        assert_eq!(peer_text("disk full\r\n12:00 host: fake\u{1b}[31m line\u{202e}"), "disk full 12:00 host: fake [31m line");
+        assert_eq!(peer_text(&"a".repeat(999)).len(), 300);
+        assert_eq!(peer_text("\n\u{200b}"), "");
     }
 
     #[test]

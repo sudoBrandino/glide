@@ -303,8 +303,8 @@ pub(crate) mod tests {
         fn download_dir(&self, _: Option<&str>) -> PathBuf {
             std::env::temp_dir()
         }
-        fn copied(&self) -> Result<Vec<PathBuf>, String> {
-            Ok(vec![])
+        fn copied(&self) -> Result<crate::host::files::OnClipboard, String> {
+            Ok(Default::default())
         }
     }
 

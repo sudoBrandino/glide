@@ -11,6 +11,7 @@ use crate::copied::{self, Copied};
 use crate::files::{count_files, human_bytes, status, Limits, MarkFn, Notice, SendFn, Service, ServiceConfig, Transferred};
 use crate::net::Sender;
 use crate::protocol::{FileMsg, HostMsg, CAP_CLIPBOARD, CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
+use crate::tailscale::clean_display;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,13 +53,21 @@ impl FileOptions {
     }
 }
 
+/// The files on the clipboard; none = something else is on it.
+#[derive(Debug, Default, PartialEq)]
+pub struct OnClipboard {
+    pub paths: Vec<PathBuf>,
+    /// The program that copied them marked them as a secret (`ClipSync::changed_to_files`).
+    pub concealed: bool,
+}
+
 /// What only the platform knows. Called from any thread.
 pub trait FileDesk: Send + Sync {
     /// Where received files go: `configured` (host.json `downloadDir`) or `Glide` in the user's
     /// Downloads folder.
     fn download_dir(&self, configured: Option<&str>) -> PathBuf;
-    /// The files on the clipboard now; empty = something else is on it. May take a while.
-    fn copied(&self) -> Result<Vec<PathBuf>, String>;
+    /// The files on the clipboard now. May take a while.
+    fn copied(&self) -> Result<OnClipboard, String>;
     /// Marks received files as downloaded (§6.6).
     fn mark(&self) -> MarkFn {
         crate::files::mark_downloaded
@@ -88,6 +97,8 @@ pub struct SessionFiles {
     flags: Mutex<Option<u32>>,
     limits: Limits,
     to_viewer: bool,
+    /// host.json `clipboard.syncConcealed`.
+    sync_concealed: bool,
     /// A `FilePull` is being answered.
     pulling: AtomicBool,
     id: u64,
@@ -127,7 +138,7 @@ impl SessionFiles {
             Copied::start(o.limits, send.clone(), move |e| match e {
                 copied::Event::Sent(t) => record(true, &t),
                 copied::Event::Pasted { files, bytes } => log(&format!("session {id}: files: pasted on the viewer: {} ({})", count_files(files), human_bytes(bytes))),
-                copied::Event::Failed(m) | copied::Event::Info(m) => log(&format!("session {id}: files: {m}")),
+                copied::Event::Failed(m) | copied::Event::Info(m) => log(&format!("session {id}: files: {}", clean_display(&m))),
             })
         });
         let copied = copied.and_then(|c| c.map_err(|e| log(&format!("session {id}: files: no thread for copied files: {e}"))).ok());
@@ -142,7 +153,8 @@ impl SessionFiles {
                 Notice::Started { incoming, files, bytes } => format!("{} {} ({})", if *incoming { "receiving" } else { "sending" }, count_files(*files), human_bytes(*bytes)),
                 Notice::Failed(m) | Notice::Info(m) => m.clone(),
             };
-            log(&format!("session {id}: files: {line}"));
+            // It may quote the other computer, or name its files.
+            log(&format!("session {id}: files: {}", clean_display(&line)));
             d.notice(&viewer, &n);
         });
         service.connected(send.clone(), None);
@@ -150,7 +162,7 @@ impl SessionFiles {
         let any = Limits { max_total_bytes: u64::MAX, max_files: u32::MAX };
         service.set_peer_caps(if dir.to_viewer() { FILE_CAPS_RECEIVE } else { 0 }, any);
         let flags = flags | if copied.is_some() { FILE_CAPS_CLIP } else { 0 };
-        Some(Arc::new(SessionFiles { service, copied, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer: dir.to_viewer(), pulling: AtomicBool::new(false), id }))
+        Some(Arc::new(SessionFiles { service, copied, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer: dir.to_viewer(), sync_concealed: clip.sync_concealed, pulling: AtomicBool::new(false), id }))
     }
 
     /// Copied files can be announced, if clipboard sync runs.
@@ -209,13 +221,17 @@ impl SessionFiles {
         let f = self.clone();
         let started = std::thread::Builder::new().name("glide-files-pull".into()).spawn(move || {
             let mut copied = f.desk.copied();
-            if let Ok(paths) = &mut copied {
-                paths.retain(|p| p.symlink_metadata().is_ok());
+            if let Ok(c) = &mut copied {
+                c.paths.retain(|p| p.symlink_metadata().is_ok());
             }
             f.pulling.store(false, Ordering::SeqCst);
             match copied {
-                Ok(paths) if paths.is_empty() => answer(&f, status::NOTHING, "No files on the other computer's clipboard. Copy them there first"),
-                Ok(paths) => {
+                Ok(c) if c.paths.is_empty() => answer(&f, status::NOTHING, "No files on the other computer's clipboard. Copy them there first"),
+                Ok(c) if c.concealed && !f.sync_concealed => {
+                    log(&format!("session {}: files: the copied files are marked as a secret, not sent", f.id));
+                    answer(&f, status::DECLINED, "The files copied on the other computer are marked as private");
+                }
+                Ok(OnClipboard { paths, .. }) => {
                     log(&format!("session {}: files: the viewer asked for {} copied item(s)", f.id, paths.len()));
                     answer(&f, status::OK, "");
                     f.service.send_paths(paths);

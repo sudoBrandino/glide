@@ -339,7 +339,7 @@ mod tests {
     #[test]
     #[ignore = "uses the real clipboard"]
     fn announces_copied_files() {
-        use crate::host::files::FileDesk;
+        use crate::host::files::{FileDesk, OnClipboard};
         use crate::protocol::FileMsg;
         use std::os::windows::ffi::OsStrExt;
         let app = App::new();
@@ -374,10 +374,10 @@ mod tests {
             }
         };
         assert_eq!(next(&mut p), [HostMsg::File(FileMsg::Clip { clip: 1, items: 2 })]);
-        assert_eq!(crate::host::win::files::Desk.copied(), Ok(paths));
+        assert_eq!(crate::host::win::files::Desk.copied(), Ok(OnClipboard { paths, concealed: false }));
         app.copy(&text("something else"), ClipboardPrivacy::Ordinary);
         assert_eq!(next(&mut p)[0], HostMsg::File(FileMsg::Clip { clip: 2, items: 0 }));
-        assert_eq!(crate::host::win::files::Desk.copied(), Ok(vec![]));
+        assert_eq!(crate::host::win::files::Desk.copied(), Ok(OnClipboard::default()));
     }
 
     /// Replaces what is on this PC's clipboard, so it is ignored elsewhere than in CI.

@@ -918,6 +918,8 @@ mod tests {
         copied_here: Option<String>,
         /// The same for files, and what a `FilePull` finds.
         files_here: Vec<std::path::PathBuf>,
+        /// They are marked as a secret.
+        secret_here: bool,
         /// None = a platform without file transfer.
         downloads: Option<std::path::PathBuf>,
         cursor_scale: f32,
@@ -1007,8 +1009,9 @@ mod tests {
         fn download_dir(&self, _: Option<&str>) -> std::path::PathBuf {
             self.desk().downloads.clone().unwrap()
         }
-        fn copied(&self) -> Result<Vec<std::path::PathBuf>, String> {
-            Ok(self.desk().files_here.clone())
+        fn copied(&self) -> Result<crate::host::files::OnClipboard, String> {
+            let d = self.desk();
+            Ok(crate::host::files::OnClipboard { paths: d.files_here.clone(), concealed: d.secret_here })
         }
     }
 
@@ -1428,6 +1431,7 @@ mod tests {
     /// The real viewer's file transfer, on a session with a desk that has `there/note.txt` copied.
     struct Files {
         dir: std::path::PathBuf,
+        desk: Fake,
         v: Viewer,
         service: crate::files::Service,
         paste: crate::paste::Paste,
@@ -1463,7 +1467,7 @@ mod tests {
             let send: SendFn = Arc::new(move |m: &FileMsg, _| out.send_plaintext(&m.encode()));
             service.connected(send.clone(), None);
             paste.connected(send, None);
-            Files { dir, v, service, paste, notices, flags: None, ended: Arc::default(), reader: None }
+            Files { dir, desk, v, service, paste, notices, flags: None, ended: Arc::default(), reader: None }
         }
 
         /// Reads messages up to the first frame, then goes on in the background.
@@ -1599,6 +1603,14 @@ mod tests {
             }
             f.end();
         }
+        // Copied, but marked as a secret.
+        let mut f = Files::new("secret", CAP_FILES, None, None);
+        f.desk.desk().secret_here = true;
+        f.begin();
+        f.service.pull().unwrap();
+        f.notice(|n| matches!(n, Notice::Info(m) if m.contains("marked as private")));
+        assert!(!f.dir.join("here/in").exists());
+        f.end();
         // What was copied is gone.
         let mut f = Files::new("nothing", CAP_FILES, None, None);
         std::fs::remove_file(f.dir.join("there/note.txt")).unwrap();
