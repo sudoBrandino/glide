@@ -903,11 +903,13 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     let slot: Arc<SessionSlot> = ctx.slot.clone();
     #[cfg(windows)]
     let opts = Arc::new(crate::host::win::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate });
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {
         let (slot, test_mode, host_name) = (slot.clone(), args.test_mode, host_name.clone());
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
         let opts = opts.clone();
         Arc::new(move |mut a: Authed, authorized: Box<dyn Fn() -> bool + Send>| {
             let id = a.conn_id;
@@ -931,9 +933,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             } else {
                 #[cfg(windows)]
                 crate::host::win::session::run(a, &opts, &|| true, stop);
-                #[cfg(not(windows))]
+                #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+                crate::host::session::run(&crate::host::linux::Linux::new(), a, &opts, stop);
+                #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
                 {
-                    log("screen capture is only implemented on Windows; running as --test-mode");
+                    log("this build has no screen capture; running as --test-mode");
                     run_test_session(a, &host_name, stop);
                 }
             }

@@ -44,6 +44,16 @@ socket2 = "0.6"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2" # poll a UDP socket and a wake descriptor in headless builds
 
+# The Linux host (`linux-desktop`): Wayland protocols in pure Rust, and the system's xkbcommon and
+# FFmpeg (libavcodec, libavutil, libswscale).
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"], optional = true }
+wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
+wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
+xkbcommon = { version = "0.9", optional = true }
+ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "swscale"], optional = true }
+
 [build-dependencies]
 # MSVC targets only: compiles res/glide.rc with rc.exe (the GNU target uses MinGW windres directly).
 embed-resource = "3"
@@ -123,6 +133,16 @@ windows-core = "=0.101.0"
 # frame dumps, GLIDE_TEST_ACTIONS, GLIDE_TEST_SEND_FILES, GLIDE_SECKEY_CONFIRM; see util::TEST_HOOK_VARS). Off by default,
 # so release builds ignore them: a variable left set must never answer a pairing prompt.
 test-hooks = []
+# The Linux host's screen, input and encoder. Off by default: it needs the development files of FFmpeg
+# and xkbcommon, which the headless builds (tests, --bench, --test-mode) do without.
+linux-desktop = [
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:wayland-protocols-wlr",
+    "dep:wayland-protocols-misc",
+    "dep:xkbcommon",
+    "dep:ffmpeg-sys-next",
+]
 
 [dev-dependencies]
 

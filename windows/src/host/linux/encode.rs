@@ -1,0 +1,287 @@
+//! Scaling, RGB → NV12 and encoding through FFmpeg. Software only so far (swscale and a software
+//! H.264 encoder): what a computer without a usable GPU gets, and the virtual machine.
+
+use crate::host::session::{EncodeParams, EncodedFrame};
+use crate::host::video::{is_keyframe, prepare_access_unit};
+use crate::protocol::Codec;
+use ffmpeg_sys_next as ff;
+use std::collections::VecDeque;
+use std::ffi::{c_int, CStr};
+use std::ptr::{null, null_mut};
+use wayland_client::protocol::wl_shm;
+
+/// Software H.264 encoders, best first.
+const SOFTWARE_H264: [&CStr; 2] = [c"libx264", c"libopenh264"];
+
+/// The message for an FFmpeg error code.
+fn err(what: &str, code: c_int) -> String {
+    let mut buf = [0u8; 128];
+    // SAFETY: writes a terminated string of at most `buf.len()` bytes.
+    unsafe { ff::av_strerror(code, buf.as_mut_ptr().cast(), buf.len()) };
+    let text = CStr::from_bytes_until_nul(&buf).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("{what}: {text} ({code})")
+}
+
+/// FFmpeg's name for a captured format (memory order: xrgb8888 is B G R X).
+fn pixel_format(f: wl_shm::Format) -> Option<ff::AVPixelFormat> {
+    use ff::AVPixelFormat::*;
+    Some(match f {
+        wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888 => AV_PIX_FMT_BGR0,
+        wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => AV_PIX_FMT_RGB0,
+        wl_shm::Format::Xrgb2101010 | wl_shm::Format::Argb2101010 => AV_PIX_FMT_X2RGB10LE,
+        wl_shm::Format::Xbgr2101010 | wl_shm::Format::Abgr2101010 => AV_PIX_FMT_X2BGR10LE,
+        _ => return None,
+    })
+}
+
+struct Frame(*mut ff::AVFrame);
+
+impl Frame {
+    fn nv12(w: u32, h: u32) -> Result<Frame, String> {
+        // SAFETY: a new frame, freed on drop, whose fields say what `av_frame_get_buffer` allocates.
+        unsafe {
+            let f = Frame(ff::av_frame_alloc());
+            if f.0.is_null() {
+                return Err("out of memory".into());
+            }
+            (*f.0).format = ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
+            (*f.0).width = w as c_int;
+            (*f.0).height = h as c_int;
+            match ff::av_frame_get_buffer(f.0, 0) {
+                0 => Ok(f),
+                e => Err(err("picture memory", e)),
+            }
+        }
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `nv12`, freed once.
+        unsafe { ff::av_frame_free(&mut self.0) }
+    }
+}
+
+/// Scales and converts captured RGB pictures to NV12, BT.709 limited range.
+struct Scaler {
+    ctx: *mut ff::SwsContext,
+    in_h: u32,
+}
+
+impl Scaler {
+    fn new(format: wl_shm::Format, (iw, ih): (u32, u32), (ow, oh): (u32, u32)) -> Result<Scaler, String> {
+        let src = pixel_format(format).ok_or_else(|| format!("no converter for {format:?}"))?;
+        // Area averaging keeps text readable when the picture is made smaller.
+        let how = if (iw, ih) == (ow, oh) { ff::SwsFlags::SWS_POINT } else { ff::SwsFlags::SWS_AREA };
+        // SAFETY: plain values; the context is checked and freed on drop. The coefficient tables
+        // are FFmpeg's own constants.
+        unsafe {
+            let ctx = ff::sws_getContext(
+                iw as c_int,
+                ih as c_int,
+                src,
+                ow as c_int,
+                oh as c_int,
+                ff::AVPixelFormat::AV_PIX_FMT_NV12,
+                how as c_int,
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            if ctx.is_null() {
+                return Err(format!("no converter from {format:?} {iw}x{ih} to {ow}x{oh}"));
+            }
+            let bt709 = ff::sws_getCoefficients(ff::SWS_CS_ITU709 as c_int);
+            // Source: full range; result: limited.
+            ff::sws_setColorspaceDetails(ctx, bt709, 1, bt709, 0, 0, 1 << 16, 1 << 16);
+            Ok(Scaler { ctx, in_h: ih })
+        }
+    }
+
+    fn convert(&mut self, pixels: &[u8], stride: usize, out: &Frame) -> Result<(), String> {
+        assert!(pixels.len() >= stride * self.in_h as usize);
+        let (src, strides) = ([pixels.as_ptr(), null(), null(), null()], [stride as c_int, 0, 0, 0]);
+        // SAFETY: the source covers `in_h` rows (above) and `out` was allocated for the size the
+        // context was made for; made writable first, as the encoder may still hold the last one.
+        let n = unsafe {
+            let e = ff::av_frame_make_writable(out.0);
+            if e < 0 {
+                return Err(err("picture memory", e));
+            }
+            ff::sws_scale(self.ctx, src.as_ptr(), strides.as_ptr(), 0, self.in_h as c_int, (*out.0).data.as_ptr(), (*out.0).linesize.as_ptr())
+        };
+        if n < 0 {
+            return Err(err("conversion", n));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Scaler {
+    fn drop(&mut self) {
+        // SAFETY: made in `new`, freed once.
+        unsafe { ff::sws_freeContext(self.ctx) }
+    }
+}
+
+pub struct Encoder {
+    pub name: String,
+    codec: Codec,
+    ctx: *mut ff::AVCodecContext,
+    packet: *mut ff::AVPacket,
+    frame: Frame,
+    scaler: Scaler,
+    pts: i64,
+    /// (pts, capture time, keyframe request generation) of what is still in the encoder.
+    inside: VecDeque<(i64, u64, u64)>,
+}
+
+impl Encoder {
+    pub fn new(format: wl_shm::Format, input: (u32, u32), p: &EncodeParams) -> Result<Encoder, String> {
+        let mut last = "this FFmpeg has no software H.264 encoder".to_string();
+        for name in SOFTWARE_H264 {
+            // SAFETY: a terminated name; null when this FFmpeg wasn't built with it.
+            let codec = unsafe { ff::avcodec_find_encoder_by_name(name.as_ptr()) };
+            if !codec.is_null() {
+                match Self::open(codec, name, format, input, p) {
+                    Ok(e) => return Ok(e),
+                    Err(e) => last = e,
+                }
+            }
+        }
+        Err(last)
+    }
+
+    fn open(codec: *const ff::AVCodec, name: &CStr, format: wl_shm::Format, input: (u32, u32), p: &EncodeParams) -> Result<Encoder, String> {
+        let label = name.to_string_lossy().into_owned();
+        let size = (p.width, p.height);
+        let (frame, scaler) = (Frame::nv12(size.0, size.1)?, Scaler::new(format, input, size)?);
+        // SAFETY: both allocated here and owned by the value from now on, which frees them.
+        let e = unsafe {
+            Encoder { name: label, codec: Codec::H264, ctx: ff::avcodec_alloc_context3(codec), packet: ff::av_packet_alloc(), frame, scaler, pts: 0, inside: VecDeque::new() }
+        };
+        if e.ctx.is_null() || e.packet.is_null() {
+            return Err("out of memory".into());
+        }
+        // SAFETY: a new context, set up before it is opened. Unknown options are ignored: each
+        // encoder has its own.
+        unsafe {
+            let c = &mut *e.ctx;
+            c.width = size.0 as c_int;
+            c.height = size.1 as c_int;
+            c.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_NV12;
+            c.time_base = ff::AVRational { num: 1, den: p.fps as c_int };
+            c.framerate = ff::AVRational { num: p.fps as c_int, den: 1 };
+            c.bit_rate = p.kbps as i64 * 1000;
+            c.rc_max_rate = c.bit_rate;
+            // A tenth of a second: a keyframe can't take the connection for long.
+            c.rc_buffer_size = (c.bit_rate / 10).min(c_int::MAX as i64) as c_int;
+            // Keyframes only when asked for.
+            c.gop_size = c_int::MAX;
+            c.max_b_frames = 0;
+            c.color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
+            c.colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
+            c.color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
+            c.color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            for (k, v) in [(c"preset", c"superfast"), (c"tune", c"zerolatency"), (c"forced-idr", c"1"), (c"allow_skip_frames", c"0")] {
+                ff::av_opt_set(c.priv_data, k.as_ptr(), v.as_ptr(), 0);
+            }
+            let r = ff::avcodec_open2(e.ctx, codec, null_mut());
+            if r < 0 {
+                return Err(err(&e.name, r));
+            }
+        }
+        Ok(e)
+    }
+
+    /// Encodes one captured picture; returns what came out.
+    pub fn encode(&mut self, pixels: &[u8], stride: usize, keyframe: bool, capture_us: u64, request_gen: u64) -> Result<Vec<EncodedFrame>, String> {
+        self.scaler.convert(pixels, stride, &self.frame)?;
+        // SAFETY: the frame and the context are valid until drop; the encoder takes its own
+        // reference to the frame's memory.
+        let r = unsafe {
+            let f = &mut *self.frame.0;
+            f.pts = self.pts;
+            f.pict_type = if keyframe { ff::AVPictureType::AV_PICTURE_TYPE_I } else { ff::AVPictureType::AV_PICTURE_TYPE_NONE };
+            ff::avcodec_send_frame(self.ctx, f)
+        };
+        if r < 0 {
+            return Err(err(&self.name, r));
+        }
+        self.inside.push_back((self.pts, capture_us, request_gen));
+        self.pts += 1;
+        self.collect()
+    }
+
+    /// What the encoder has finished.
+    pub fn collect(&mut self) -> Result<Vec<EncodedFrame>, String> {
+        let mut out = Vec::new();
+        loop {
+            // SAFETY: valid context and packet; the packet's data is valid until it is unref'd.
+            let r = unsafe { ff::avcodec_receive_packet(self.ctx, self.packet) };
+            if r == ff::AVERROR(ff::EAGAIN) {
+                return Ok(out);
+            }
+            if r < 0 {
+                return Err(err(&self.name, r));
+            }
+            let (pts, data) = unsafe {
+                let p = &*self.packet;
+                let d = std::slice::from_raw_parts(p.data, p.size as usize).to_vec();
+                (p.pts, d)
+            };
+            unsafe { ff::av_packet_unref(self.packet) };
+            while self.inside.front().is_some_and(|f| f.0 < pts) {
+                self.inside.pop_front();
+            }
+            let Some((_, capture_us, request_gen)) = self.inside.pop_front() else { continue };
+            let keyframe = is_keyframe(&data, self.codec);
+            out.push(EncodedFrame { data: prepare_access_unit(&data, self.codec, keyframe, None), keyframe, capture_us, request_gen });
+        }
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        // SAFETY: made in `open`, freed once; both accept null.
+        unsafe {
+            ff::avcodec_free_context(&mut self.ctx);
+            ff::av_packet_free(&mut self.packet);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::video::has_parameter_sets;
+
+    /// A keyframe when asked for, with parameter sets, one frame out for each one in, and the
+    /// capture time and request it was made for.
+    #[test]
+    fn encodes_without_delay() {
+        let p = EncodeParams { width: 320, height: 180, codec: Codec::H264, kbps: 6000, fps: 60 };
+        let mut e = Encoder::new(wl_shm::Format::Xrgb8888, (640, 360), &p).unwrap();
+        for i in 0..6u64 {
+            let px: Vec<u8> = (0..640 * 360).flat_map(|n| [(n as u64 + i * 9) as u8, (n / 640) as u8, 40, 0]).collect();
+            let key = i == 0 || i == 4;
+            let out = e.encode(&px, 640 * 4, key, 100 + i, i).unwrap();
+            assert_eq!(out.len(), 1, "frame {i} is delayed");
+            assert_eq!((out[0].keyframe, out[0].capture_us, out[0].request_gen), (key, 100 + i, i));
+            assert_eq!(has_parameter_sets(&out[0].data, Codec::H264), key);
+        }
+    }
+
+    /// White, black and red as BT.709 limited range.
+    #[test]
+    fn colours_are_bt709_limited() {
+        let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
+        for (bgrx, (y, u, v)) in [([255, 255, 255, 0], (235, 128, 128)), ([0, 0, 0, 0], (16, 128, 128)), ([0, 0, 255, 0], (63, 102, 240))] {
+            let out = Frame::nv12(64, 64).unwrap();
+            let px: Vec<u8> = std::iter::repeat_n(bgrx, 64 * 64).flatten().collect();
+            Scaler::new(wl_shm::Format::Xrgb8888, (64, 64), (64, 64)).unwrap().convert(&px, 256, &out).unwrap();
+            let got = unsafe { (*(*out.0).data[0], *(*out.0).data[1], *(*out.0).data[1].add(1)) };
+            assert!(near(got.0, y) && near(got.1, u) && near(got.2, v), "{bgrx:?} became {got:?}");
+        }
+    }
+}
