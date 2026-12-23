@@ -192,6 +192,11 @@ impl Desk<'_> {
         }
         let at = marker();
         // SAFETY: the clipboard is open, and closed here on every way out.
+        if unsafe { GetClipboardOwner() }.is_ok_and(crate::win::paste::owns) {
+            let _ = unsafe { CloseClipboard() };
+            return sync.promised(at);
+        }
+        // SAFETY: as above.
         let files = unsafe { self.formats.has_files() && sync.changed_to_files(at, self.formats.private().is_some()) }.then(|| {
             // SAFETY: as above.
             let files = unsafe { self.formats.files() };
@@ -378,6 +383,65 @@ mod tests {
         app.copy(&text("something else"), ClipboardPrivacy::Ordinary);
         assert_eq!(next(&mut p)[0], HostMsg::File(FileMsg::Clip { clip: 2, items: 0 }));
         assert_eq!(crate::host::win::files::Desk.copied(), Ok(OnClipboard::default()));
+    }
+
+    /// Files copied on the viewer (§6.8). See `syncs_with_the_real_clipboard`.
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn promised_files_are_not_sent_back() {
+        use crate::paste::{End, Paste};
+        use crate::protocol::{FileMsg, FILE_CAPS_PASTE};
+        use std::sync::OnceLock;
+        let app = App::new();
+        app.copy(&text("before the session"), ClipboardPrivacy::Ordinary);
+        let (sync, mut p) = Peer::new(true, false, true);
+        let _c = Clipboard::start(sync).unwrap();
+        p.got();
+        let placer = Arc::new(OnceLock::<crate::win::paste::Placer>::new());
+        let changed = placer.clone();
+        let paste = Paste::new(End::Host, Default::default(), true, move |_| {
+            if let Some(p) = changed.get() {
+                p.changed();
+            }
+        });
+        let _ = placer.set(crate::win::paste::Placer::start(paste.clone()).unwrap());
+        let asked = Arc::new(Mutex::new(vec![]));
+        let a = asked.clone();
+        paste.connected(
+            Arc::new(move |m: &FileMsg, _| {
+                a.lock().unwrap().push(m.clone());
+                Ok(())
+            }),
+            None,
+        );
+        paste.set_caps(FILE_CAPS_PASTE);
+        let ours = || {
+            // SAFETY: no preconditions.
+            unsafe { GetClipboardOwner() }.is_ok_and(crate::win::paste::owns)
+        };
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !f() {
+                assert!(Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        paste.on_message(FileMsg::Clip { clip: 1, items: 2 });
+        wait("the promise is on the clipboard", &ours);
+        nothing(&mut p);
+        // Taken off again: the viewer's own clipboard isn't cleared by that.
+        paste.on_message(FileMsg::Clip { clip: 2, items: 0 });
+        wait("the promise is gone", &|| app.paste().0.is_none() && unsafe { CountClipboardFormats() } == 0);
+        nothing(&mut p);
+        // A copy made here replaces it, and stays when the session takes its promise back.
+        paste.on_message(FileMsg::Clip { clip: 3, items: 1 });
+        wait("the promise is back", &|| ours() && unsafe { CountClipboardFormats() } > 0);
+        app.copy(&text("mine"), ClipboardPrivacy::Ordinary);
+        assert_eq!(next(&mut p), (text("mine"), ClipboardPrivacy::Ordinary));
+        paste.disconnected();
+        placer.get().unwrap().stop();
+        assert_eq!(app.paste().0, Some(text("mine")));
+        assert_eq!(*asked.lock().unwrap(), [], "nothing was pasted, so nothing was asked for");
     }
 
     /// Replaces what is on this PC's clipboard, so it is ignored elsewhere than in CI.

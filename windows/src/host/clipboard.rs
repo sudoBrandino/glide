@@ -64,7 +64,7 @@ pub struct ClipSync {
     /// Of what `incoming` returned, for `applied`: its hash, whether it is an image, its size.
     incoming: Option<(u64, bool, usize)>,
     on_transfer: Option<OnTransfer>,
-    /// Negotiated: copied files are announced (§6.7).
+    /// The session's files, with either direction of pasting (§6.7, §6.8) negotiated or not.
     files: Option<Arc<SessionFiles>>,
     /// The viewer was told about files that are still on the clipboard.
     announced: bool,
@@ -85,7 +85,12 @@ impl ClipSync {
     }
 
     pub fn with_files(&mut self, files: Arc<SessionFiles>) {
-        self.files = Some(files).filter(|f| self.to_viewer && f.announces());
+        self.files = Some(files);
+    }
+
+    /// The files, if those copied here are announced.
+    fn announces(&self) -> Option<&Arc<SessionFiles>> {
+        self.files.as_ref().filter(|f| self.to_viewer && f.announces())
     }
 
     fn transferred(&self, to_host: bool, image: bool, bytes: usize) {
@@ -116,7 +121,7 @@ impl ClipSync {
     /// and call `files`. False also where `changed` should be asked instead: this viewer can't paste
     /// them.
     pub fn changed_to_files(&mut self, marker: u64, concealed: bool) -> bool {
-        if self.files.is_none() || !self.guard.changed(marker) {
+        if self.announces().is_none() || !self.guard.changed(marker) {
             return false;
         }
         if concealed && !self.sync_concealed {
@@ -130,11 +135,20 @@ impl ClipSync {
     /// The clipboard holds these files (none = they couldn't be read) at `marker`.
     pub fn files(&mut self, paths: Vec<PathBuf>, marker: u64) {
         self.guard.baseline(marker);
-        let Some(f) = self.files.as_ref().filter(|_| !paths.is_empty()) else { return self.withdraw() };
+        let Some(f) = self.announces().filter(|_| !paths.is_empty()) else { return self.withdraw() };
         f.announce(paths);
         self.announced = true;
         // The viewer's clipboard has them now: the content before them would be a new copy.
         self.guard.forget();
+    }
+
+    /// The clipboard holds Glide's own promise of files copied on the viewer (§6.8) at `marker`, or
+    /// was just emptied of it: nothing to send, but a copy made here before is gone.
+    pub fn promised(&mut self, marker: u64) {
+        self.guard.baseline(marker);
+        self.guard.forget();
+        self.sent_secret = false;
+        self.withdraw();
     }
 
     fn withdraw(&mut self) {
@@ -370,6 +384,27 @@ pub(crate) mod tests {
         c.emptied(3);
         c.emptied(4);
         assert_eq!(p.got(), [HostMsg::ClipboardWithPrivacy(ClipboardData { seq: 2, ..Default::default() }, ClipboardPrivacy::Clear)]);
+    }
+
+    #[test]
+    fn the_promise_of_the_viewers_files_is_not_a_copy_made_here() {
+        use crate::protocol::FileMsg;
+        let (mut c, mut p) = Peer::new(true, false, true);
+        let _files = with_files(&mut c);
+        c.start(1);
+        assert!(c.changed(2, false));
+        c.local(text("hi"), false, 2);
+        assert!(c.changed_to_files(3, false));
+        c.files(vec!["/tmp".into()], 3);
+        p.got();
+        c.promised(4);
+        assert_eq!(p.got(), [HostMsg::File(FileMsg::Clip { clip: 2, items: 0 })], "the files copied here are gone");
+        c.promised(5); // taken off again
+        assert!(!c.changed(5, false));
+        assert_eq!(p.got(), []);
+        assert!(c.changed(6, false));
+        c.local(text("hi"), false, 6);
+        assert_eq!(p.got().len(), 1, "a new copy: the viewer has its files since");
     }
 
     #[test]

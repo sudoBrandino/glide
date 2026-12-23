@@ -9,9 +9,10 @@
 //!   host's ids have bit 31 set), so every message of a forbidden transfer is refused, whichever
 //!   way it travels — except declines (`FileAnswer` with a nonzero status) and `FileCancel`,
 //!   which only ever stop a transfer.
-//! - Pasting copied files (PROTOCOL.md §6.7, 0x7A–0x7D) uses the host's clipboard *and* sends its
-//!   files: both `clipboard` and `files` must allow the direction to the viewer. Only the host
-//!   announces and lists, only the viewer asks. "No longer there" and a failed listing always pass.
+//! - Pasting copied files (PROTOCOL.md §6.7, §6.8, 0x7A–0x7D) uses the clipboard *and* sends files:
+//!   both `clipboard` and `files` must allow the direction, to the viewer for files copied on the host
+//!   and to the host for files copied on the viewer. The side with the files announces and lists, the
+//!   other one asks. "No longer there" and a failed listing always pass.
 //! - `audio`: AudioConfig / AudioFrame (host → viewer), and the viewer's `AudioEnable(true)`.
 //! - View only also stops `SetDisplayPreference` (§6.7: the host never changes its display mode
 //!   for a view-only viewer; `ViewSize`, which only scales the stream, still flows).
@@ -52,9 +53,13 @@ impl Permissions {
         }
     }
 
-    /// May files copied on the host be pasted on the viewer's PC (PROTOCOL.md §6.7)?
-    fn file_clip(self) -> bool {
-        self.clipboard.to_viewer() && self.files.to_viewer()
+    /// May files copied on the host (PROTOCOL.md §6.7) or on the viewer (§6.8) be pasted on the other
+    /// side?
+    fn file_clip(self, copied_on: Flow) -> bool {
+        match copied_on {
+            Flow::FromHost => self.clipboard.to_viewer() && self.files.to_viewer(),
+            Flow::FromViewer => self.clipboard.to_host() && self.files.to_host(),
+        }
     }
 
     /// One line for prompts and status: what the session allows, from the host's point of view.
@@ -87,8 +92,11 @@ impl Permissions {
         if p.files == Direction::Off {
             c &= !CAP_FILES;
         }
-        if !p.file_clip() {
+        if !p.file_clip(Flow::FromHost) {
             c &= !CAP_FILE_CLIP;
+        }
+        if !p.file_clip(Flow::FromViewer) {
+            c &= !CAP_VIEWER_FILE_CLIP;
         }
         if !p.audio {
             c &= !(CAP_AUDIO_PCM | CAP_AUDIO_OPUS);
@@ -143,11 +151,10 @@ impl Permissions {
                 }
             }
             MSG_FILE_PULL if viewer => p.files.to_viewer(),
-            MSG_FILE_CLIP | MSG_FILE_CLIP_LISTING if viewer => false,
-            MSG_FILE_CLIP_LIST | MSG_FILE_CLIP_FETCH if !viewer => false,
-            MSG_FILE_CLIP => p.file_clip() || pt.get(5..9) == Some(&[0, 0, 0, 0][..]),
-            MSG_FILE_CLIP_LISTING => p.file_clip() || pt.get(5).is_some_and(|&s| s != 0),
-            MSG_FILE_CLIP_LIST | MSG_FILE_CLIP_FETCH => p.file_clip(),
+            MSG_FILE_CLIP => p.file_clip(flow) || pt.get(5..9) == Some(&[0, 0, 0, 0][..]),
+            MSG_FILE_CLIP_LISTING => p.file_clip(flow) || pt.get(5).is_some_and(|&s| s != 0),
+            // Asking is for the files of the other side.
+            MSG_FILE_CLIP_LIST | MSG_FILE_CLIP_FETCH => p.file_clip(if viewer { Flow::FromHost } else { Flow::FromViewer }),
             MSG_SK_CAPS..=MSG_SK_CLOSE => {
                 let granted = p.security_keys.kinds();
                 match ty {
@@ -307,15 +314,42 @@ mod tests {
                 assert_eq!(s.allows(Flow::FromViewer, &fetch), ok, "{what}");
                 assert_eq!(s.filter_caps(caps) & CAP_FILE_CLIP != 0, ok, "{what}");
                 assert!(s.allows(Flow::FromHost, &clip(0)) && s.allows(Flow::FromHost, &listing(11)), "{what}: nothing is given away");
-                // Never the wrong way.
-                assert!(!s.allows(Flow::FromViewer, &clip(0)) && !s.allows(Flow::FromViewer, &listing(11)), "{what}");
-                assert!(!s.allows(Flow::FromHost, &list) && !s.allows(Flow::FromHost, &fetch), "{what}");
                 // The data of a fetch is judged like the host's own transfers.
                 let chunk = h(FileMsg::Chunk { id: FILE_FETCH_ID_BITS | 1, index: 0, offset: 0, data: vec![1] });
                 assert_eq!(s.allows(Flow::FromHost, &chunk), files.to_viewer(), "{what}");
             }
         }
         assert!(!p(true, Direction::Off, Direction::Off, false).allows(Flow::FromHost, &[MSG_FILE_CLIP, 1, 0]), "truncated");
+    }
+
+    #[test]
+    fn the_viewers_copied_files_need_control_and_both_to_the_host() {
+        let c = |m: FileMsg| ClientMsg::File(m).encode();
+        let h = |m: FileMsg| HostMsg::File(m).encode();
+        let clip = |items| c(FileMsg::Clip { clip: 1, items });
+        let listing = |status| c(FileMsg::ClipListing { clip: 1, status, detail: String::new(), total_bytes: 0, files: vec![] });
+        let id = FILE_HOST_FETCH_ID_BIT | 1;
+        let (list, fetch) = (h(FileMsg::ClipList { clip: 1 }), h(FileMsg::ClipFetch { id, clip: 1, first: 0 }));
+        for (control, clipboard, files, ok) in [
+            (true, Direction::Both, Direction::Both, true),
+            (true, Direction::ToHost, Direction::ToHost, true),
+            (true, Direction::ToViewer, Direction::Both, false),
+            (true, Direction::Both, Direction::ToViewer, false),
+            (true, Direction::Off, Direction::Both, false),
+            (true, Direction::Both, Direction::Off, false),
+            (false, Direction::Both, Direction::Both, false),
+        ] {
+            let s = p(control, clipboard, files, false);
+            let what = format!("control {control}, clipboard {clipboard:?}, files {files:?}");
+            assert_eq!(s.allows(Flow::FromViewer, &clip(2)), ok, "{what}");
+            assert_eq!(s.allows(Flow::FromViewer, &listing(0)), ok, "{what}");
+            assert_eq!(s.allows(Flow::FromHost, &list), ok, "{what}");
+            assert_eq!(s.allows(Flow::FromHost, &fetch), ok, "{what}");
+            assert_eq!(s.filter_caps(CAP_CLIPBOARD | CAP_FILES | CAP_VIEWER_FILE_CLIP) & CAP_VIEWER_FILE_CLIP != 0, ok, "{what}");
+            assert!(s.allows(Flow::FromViewer, &clip(0)) && s.allows(Flow::FromViewer, &listing(11)), "{what}: nothing is given away");
+            let chunk = c(FileMsg::Chunk { id, index: 0, offset: 0, data: vec![1] });
+            assert_eq!(s.allows(Flow::FromViewer, &chunk), control && files.to_host(), "{what}");
+        }
     }
 
     #[test]

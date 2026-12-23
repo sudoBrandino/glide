@@ -41,6 +41,9 @@ pub const CAP_UDP_VIDEO: u32 = 1 << 19;
 pub const CAP_FILE_CLIP: u32 = 1 << 20;
 /// The viewer understands `HostState` (§3.7).
 pub const CAP_HOST_STATE: u32 = 1 << 21;
+/// The viewer announces files copied on its computer, to paste on the host (§6.8). Means nothing
+/// without `CAP_CLIPBOARD` and `CAP_FILES`.
+pub const CAP_VIEWER_FILE_CLIP: u32 = 1 << 22;
 
 /// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
 pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
@@ -185,10 +188,14 @@ pub const FILE_CAPS_RECEIVE: u32 = 1 << 0;
 pub const FILE_CAPS_SEND: u32 = 1 << 1;
 /// FileCaps.flags: the host announces copied files (§6.7).
 pub const FILE_CAPS_CLIP: u32 = 1 << 2;
+/// FileCaps.flags: the host can paste the viewer's copied files (§6.8).
+pub const FILE_CAPS_PASTE: u32 = 1 << 3;
 /// Host-chosen transfer ids have bit 31 set; viewer ids are 1..=0x7FFF_FFFF.
 pub const FILE_HOST_ID_BIT: u32 = 0x8000_0000;
 /// Fetches of copied files (§6.7) have bits 31 and 30 set. The viewer picks these ids, the host sends the data.
 pub const FILE_FETCH_ID_BITS: u32 = 0xC000_0000;
+/// The same the other way round (§6.8): bit 30 without bit 31. The host picks these ids.
+pub const FILE_HOST_FETCH_ID_BIT: u32 = 0x4000_0000;
 
 // Security keys (§7): 0x90-0x95, encoded and decoded by `crate::seckey::SkMsg`.
 /// H→C only.

@@ -2,6 +2,9 @@
 //! unit-tested anywhere. The Mac only announces that files were copied. `win::paste` puts a
 //! promise of files on the Windows clipboard, and when Explorer (or another program) pastes:
 //!
+//! Both ends of a session use this (`End`): the viewer for files copied on the Mac it controls, the
+//! host for files copied on the viewer's Mac (§6.8).
+//!
 //! - `Paste::listing` asks the Mac for names and sizes and makes them safe (`build_listing`);
 //! - `Reader`, one per pasted file, streams that file's contents. Nothing is fetched before its
 //!   first `read`, so looking at the clipboard never moves file data.
@@ -15,8 +18,8 @@
 //! No call here waits for the network while it holds the lock or writes to the connection itself:
 //! messages go through a small sender thread (`outbox`).
 
-use crate::files::{self, count_files, human_bytes, id_is_hosts, status, Fail, Limits, Progress, SendFn, RECEIVE_QUEUE_MAX};
-use crate::protocol::{FileEntry, FileMsg, FILE_CAPS_CLIP, FILE_CHUNK_MAX, FILE_FETCH_ID_BITS, FILE_HOST_ID_BIT};
+use crate::files::{self, count_files, human_bytes, status, Fail, Limits, Progress, SendFn, RECEIVE_QUEUE_MAX};
+use crate::protocol::{FileEntry, FileMsg, FILE_CAPS_CLIP, FILE_CAPS_PASTE, FILE_CHUNK_MAX, FILE_FETCH_ID_BITS, FILE_HOST_FETCH_ID_BIT, FILE_HOST_ID_BIT};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{mpsc, Arc, Mutex, Weak};
@@ -47,6 +50,55 @@ pub const MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 const PATH_UNITS_MAX: usize = NAME_UNITS_MAX - MARK_STREAM.len();
 /// Clips whose listing is remembered (a paste of an older one may still be starting).
 const CLIPS_KEPT: usize = 4;
+
+/// The end of the session that pastes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum End {
+    /// Files copied on the host (§6.7).
+    #[default]
+    Viewer,
+    /// Files copied on the viewer's computer (§6.8).
+    Host,
+}
+
+impl End {
+    /// Is `id` one that this end picks for its fetches?
+    pub fn is_fetch(self, id: u32) -> bool {
+        id & FILE_FETCH_ID_BITS == self.id_bits() && id != self.id_bits()
+    }
+
+    /// The upper two bits of its fetch ids: bit 31 says that the host sends the data.
+    fn id_bits(self) -> u32 {
+        match self {
+            End::Viewer => FILE_FETCH_ID_BITS,
+            End::Host => FILE_HOST_FETCH_ID_BIT,
+        }
+    }
+
+    /// The bit of the host's FileCaps that turns this on.
+    fn caps_bit(self) -> u32 {
+        match self {
+            End::Viewer => FILE_CAPS_CLIP,
+            End::Host => FILE_CAPS_PASTE,
+        }
+    }
+
+    /// The computer the files were copied on.
+    fn source(self) -> &'static str {
+        match self {
+            End::Viewer => "the Mac",
+            End::Host => "the other computer",
+        }
+    }
+
+    /// To this end's log. Never names a file.
+    pub fn log(self, line: std::fmt::Arguments) {
+        match self {
+            End::Viewer => crate::viewer_log!("paste: {line}"),
+            End::Host => crate::host::log(&format!("paste: {line}")),
+        }
+    }
+}
 
 /// Why a paste or one of its files failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,18 +135,19 @@ impl PasteError {
     }
 
     /// What to tell the user (None: they did it themselves).
-    fn notice(&self) -> Option<String> {
+    fn notice(&self, end: End) -> Option<String> {
+        let mac = end.source();
         Some(match self {
             PasteError::Cancelled | PasteError::Failed(status::CANCELLED, _) => return None,
-            PasteError::Lost => "Paste stopped: the connection to the Mac ended".into(),
-            PasteError::TimedOut => "Paste stopped: the Mac stopped answering".into(),
+            PasteError::Lost => format!("Paste stopped: the connection to {mac} ended"),
+            PasteError::TimedOut => format!("Paste stopped: {mac} stopped answering"),
             PasteError::Verify => "Paste stopped: a file arrived damaged".into(),
             PasteError::Failed(status::SOURCE_CHANGED, d) if !d.is_empty() => {
-                format!("Paste stopped: “{}” changed on the Mac since it was copied. Copy it again.", short(d))
+                format!("Paste stopped: “{}” changed on {mac} since it was copied. Copy it again.", short(d))
             }
-            PasteError::Failed(status::SOURCE_CHANGED, _) => "Paste stopped: a file changed on the Mac since it was copied. Copy it again.".into(),
-            PasteError::Failed(s, d) if d.is_empty() => format!("Can't paste from the Mac: {}", status::text(*s)),
-            PasteError::Failed(_, d) => format!("Can't paste from the Mac: {}", short(d)),
+            PasteError::Failed(status::SOURCE_CHANGED, _) => format!("Paste stopped: a file changed on {mac} since it was copied. Copy it again."),
+            PasteError::Failed(s, d) if d.is_empty() => format!("Can't paste from {mac}: {}", status::text(*s)),
+            PasteError::Failed(_, d) => format!("Can't paste from {mac}: {}", short(d)),
         })
     }
 }
@@ -244,9 +297,14 @@ impl Pastes {
 
 /// The Mac's list as items for Explorer: checked like an offer, names sanitized and inert, every
 /// folder listed before its files, no two entries with the same name.
-fn build_listing(gen: u64, clip: u32, total: u64, entries: &[FileEntry], limits: &Limits) -> Result<Listing, Fail> {
-    let mut rel = files::validate_offer(FILE_HOST_ID_BIT | 1, total, entries, limits, true)?;
-    let too_long = |name: &str| (status::BAD_NAME, format!("“{name}” is nested too deeply for a paste. Ctrl+Alt+Shift+V receives these files instead."));
+fn build_listing(end: End, gen: u64, clip: u32, total: u64, entries: &[FileEntry], limits: &Limits) -> Result<Listing, Fail> {
+    let from_host = end == End::Viewer;
+    let mut rel = files::validate_offer(if from_host { FILE_HOST_ID_BIT | 1 } else { 1 }, total, entries, limits, from_host)?;
+    let instead = match end {
+        End::Viewer => "Ctrl+Alt+Shift+V receives these files instead.",
+        End::Host => "Drag these files onto the session's window instead.",
+    };
+    let too_long = |name: &str| (status::BAD_NAME, format!("“{name}” is nested too deeply for a paste. {instead}"));
     for comps in &mut rel {
         let last = comps.len() - 1;
         for (i, c) in comps.iter_mut().enumerate() {
@@ -427,6 +485,7 @@ impl Fetch {
 
 #[derive(Default)]
 struct State {
+    end: End,
     /// Bumped on every connect and disconnect.
     gen: u64,
     outbox: Option<mpsc::Sender<FileMsg>>,
@@ -465,7 +524,7 @@ impl State {
 
     fn report(&mut self, clip: u32, e: &PasteError) {
         let recent = self.last_failure.is_some_and(|(c, t)| c == clip && t.elapsed() < FAILURE_NOTICE_EVERY);
-        if let (Some(text), false) = (e.notice(), recent) {
+        if let (Some(text), false) = (e.notice(self.end), recent) {
             self.last_failure = Some((clip, Instant::now()));
             self.events.push(Event::Failed(text));
         }
@@ -533,6 +592,7 @@ struct Config {
 }
 
 struct Shared {
+    end: End,
     st: Mutex<State>,
     cfg: Mutex<Config>,
     notify: Box<dyn Fn(Event) + Send + Sync>,
@@ -553,7 +613,7 @@ impl Shared {
 }
 
 /// Sends the messages of one connection, and ends idle fetches while there are any.
-fn outbox(rx: mpsc::Receiver<FileMsg>, send: SendFn, sh: Weak<Shared>) {
+fn outbox(end: End, rx: mpsc::Receiver<FileMsg>, send: SendFn, sh: Weak<Shared>) {
     loop {
         let fetching = sh.upgrade().is_some_and(|sh| {
             sh.with(|st| {
@@ -572,7 +632,7 @@ fn outbox(rx: mpsc::Receiver<FileMsg>, send: SendFn, sh: Weak<Shared>) {
             m
         };
         if let Err(e) = send(&m, false) {
-            crate::viewer_log!("paste: send failed: {e}");
+            end.log(format_args!("send failed: {e}"));
         }
     }
 }
@@ -593,8 +653,12 @@ pub struct Paste {
 }
 
 impl Paste {
-    pub fn new(limits: Limits, receive: bool, notify: impl Fn(Event) + Send + Sync + 'static) -> Paste {
-        Paste { sh: Arc::new(Shared { st: Mutex::default(), cfg: Mutex::new(Config { limits, receive }), notify: Box::new(notify) }) }
+    pub fn new(end: End, limits: Limits, receive: bool, notify: impl Fn(Event) + Send + Sync + 'static) -> Paste {
+        Paste { sh: Arc::new(Shared { end, st: Mutex::new(State { end, ..State::default() }), cfg: Mutex::new(Config { limits, receive }), notify: Box::new(notify) }) }
+    }
+
+    pub fn end(&self) -> End {
+        self.sh.end
     }
 
     pub fn connected(&self, send: SendFn, session: Option<String>) {
@@ -605,9 +669,9 @@ impl Paste {
             st.outbox = Some(tx);
             st.session = session;
         }
-        let sh = Arc::downgrade(&self.sh);
-        if let Err(e) = std::thread::Builder::new().name("glide-paste-tx".into()).spawn(move || outbox(rx, send, sh)) {
-            crate::viewer_log!("paste: no sender thread: {e}");
+        let (end, sh) = (self.sh.end, Arc::downgrade(&self.sh));
+        if let Err(e) = std::thread::Builder::new().name("glide-paste-tx".into()).spawn(move || outbox(end, rx, send, sh)) {
+            end.log(format_args!("no sender thread: {e}"));
         }
     }
 
@@ -645,17 +709,17 @@ impl Paste {
     }
 
     /// Is `m` for this module (rather than for `files::Service`)?
-    pub fn wants(m: &FileMsg) -> bool {
+    pub fn wants(&self, m: &FileMsg) -> bool {
         match m {
             FileMsg::Clip { .. } | FileMsg::ClipListing { .. } => true,
-            FileMsg::Chunk { id, .. } | FileMsg::End { id, .. } | FileMsg::Cancel { id, .. } => id_is_fetch(*id),
+            FileMsg::Chunk { id, .. } | FileMsg::End { id, .. } | FileMsg::Cancel { id, .. } => self.sh.end.is_fetch(*id),
             _ => false,
         }
     }
 
     /// The host's FileCaps on this connection.
     pub fn set_caps(&self, flags: u32) {
-        self.sh.st.lock().unwrap().negotiated = flags & FILE_CAPS_CLIP != 0;
+        self.sh.st.lock().unwrap().negotiated = flags & self.sh.end.caps_bit() != 0;
     }
 
     /// A message from the Mac (receive thread; returns quickly).
@@ -778,21 +842,21 @@ impl Paste {
                 Next::Wait => w.wait(Duration::from_millis(500)),
                 Next::Build(s, detail, total, files) => {
                     let limits = self.sh.cfg.lock().unwrap().limits;
-                    let r = if s == status::OK { build_listing(gen, clip, total, &files, &limits) } else { Err((s, detail.clone())) };
+                    let r = if s == status::OK { build_listing(self.sh.end, gen, clip, total, &files, &limits) } else { Err((s, detail.clone())) };
                     self.sh.with(|st| {
                         if st.gen != gen {
                             return;
                         }
                         let new = match r {
                             Ok(l) => {
-                                crate::viewer_log!("paste: the Mac listed {} ({})", count_files(files.len() as u32), human_bytes(total));
+                                self.sh.end.log(format_args!("{} listed {} ({})", self.sh.end.source(), count_files(files.len() as u32), human_bytes(total)));
                                 if !detail.is_empty() {
                                     st.events.push(Event::Info(short(&detail)));
                                 }
                                 ListingState::Ready(Arc::new(l))
                             }
                             Err((s, d)) => {
-                                crate::viewer_log!("paste: can't list the copied files: {}", status::text(s));
+                                self.sh.end.log(format_args!("can't list the copied files: {}", status::text(s)));
                                 let e = PasteError::Failed(s, d);
                                 st.report(clip, &e);
                                 ListingState::Failed(Instant::now(), e)
@@ -860,11 +924,6 @@ impl Paste {
     pub fn busy(&self) -> bool {
         !self.sh.st.lock().unwrap().fetches.is_empty()
     }
-}
-
-/// Fetch ids: chosen by the viewer, bits 31 and 30 set (§6.7).
-pub fn id_is_fetch(id: u32) -> bool {
-    id_is_hosts(id) && id > FILE_FETCH_ID_BITS
 }
 
 // ------------------------------------------------------------------ reading
@@ -1041,7 +1100,8 @@ impl Reader {
                     };
                     st.close_done(i);
                 }
-                st.last_fetch = if id_is_fetch(st.last_fetch) && st.last_fetch != u32::MAX { st.last_fetch + 1 } else { FILE_FETCH_ID_BITS | 1 };
+                let next = st.last_fetch.wrapping_add(1);
+                st.last_fetch = if st.end.is_fetch(next) { next } else { st.end.id_bits() | 1 };
                 let id = st.last_fetch;
                 st.send(FileMsg::ClipFetch { id, clip: l.clip, first: self.index });
                 let now = Instant::now();
@@ -1095,7 +1155,7 @@ impl Reader {
     }
 
     fn fail(&mut self, e: PasteError, tell: Option<u8>) -> PasteError {
-        crate::viewer_log!("paste: file {} of clip {} failed: {}", self.index, self.listing.clip, e.for_log());
+        self.p.sh.end.log(format_args!("file {} of clip {} failed: {}", self.index, self.listing.clip, e.for_log()));
         let id = self.fetch.take();
         self.p.sh.with(|st| {
             st.report(self.listing.clip, &e);
@@ -1196,7 +1256,7 @@ pub(crate) mod tests {
     pub(crate) fn rig(files: &[(&str, usize)], fault: Fault) -> Rig {
         let events: Arc<Mutex<Vec<Event>>> = Arc::default();
         let ev = events.clone();
-        let paste = Paste::new(Limits::default(), true, move |e| ev.lock().unwrap().push(e));
+        let paste = Paste::new(End::Viewer, Limits::default(), true, move |e| ev.lock().unwrap().push(e));
         let (tx, rx) = mpsc::channel();
         paste.connected(Arc::new(move |m: &FileMsg, bulk| {
             assert!(!bulk);
@@ -1359,7 +1419,7 @@ pub(crate) mod tests {
     #[test]
     fn the_log_has_no_file_names() {
         let e = PasteError::Failed(status::SOURCE_CHANGED, "Secret plan.txt".into());
-        assert!(e.notice().unwrap().contains("Secret plan.txt"));
+        assert!(e.notice(End::Viewer).unwrap().contains("Secret plan.txt"));
         assert_eq!(e.for_log(), status::text(status::SOURCE_CHANGED));
         assert_eq!(PasteError::Lost.for_log(), "Lost");
     }
@@ -1680,7 +1740,7 @@ pub(crate) mod tests {
     fn announcements() {
         let events: Arc<Mutex<Vec<Event>>> = Arc::default();
         let ev = events.clone();
-        let p = Paste::new(Limits::default(), true, move |e| ev.lock().unwrap().push(e));
+        let p = Paste::new(End::Viewer, Limits::default(), true, move |e| ev.lock().unwrap().push(e));
         let changes = || events.lock().unwrap().drain(..).filter(|e| *e == Event::Changed).count();
         let clip = |clip, items| p.on_message(FileMsg::Clip { clip, items });
         p.connected(Arc::new(|_, _| Ok(())), None);
@@ -1703,7 +1763,7 @@ pub(crate) mod tests {
         p.disconnected();
         assert_eq!((p.current(), changes()), (None, 2));
         // Receiving switched off.
-        let p = Paste::new(Limits::default(), false, |_| {});
+        let p = Paste::new(End::Viewer, Limits::default(), false, |_| {});
         p.connected(Arc::new(|_, _| Ok(())), None);
         p.set_caps(FILE_CAPS_CLIP);
         p.on_message(FileMsg::Clip { clip: 1, items: 1 });
@@ -1714,7 +1774,7 @@ pub(crate) mod tests {
     fn a_failed_listing_is_told_once() {
         let events: Arc<Mutex<Vec<Event>>> = Arc::default();
         let ev = events.clone();
-        let p = Paste::new(Limits::default(), true, move |e| ev.lock().unwrap().push(e));
+        let p = Paste::new(End::Viewer, Limits::default(), true, move |e| ev.lock().unwrap().push(e));
         let slot: Arc<Mutex<Option<Paste>>> = Arc::new(Mutex::new(Some(p.clone())));
         let asked = Arc::new(AtomicU32::new(0));
         let (s2, a2) = (slot.clone(), asked.clone());
@@ -1740,7 +1800,7 @@ pub(crate) mod tests {
 
     fn build(paths: &[&str]) -> Result<Vec<String>, Fail> {
         let e: Vec<FileEntry> = paths.iter().map(|p| entry(p, 1)).collect();
-        let l = build_listing(1, 1, e.len() as u64, &e, &Limits::default())?;
+        let l = build_listing(End::Viewer, 1, 1, e.len() as u64, &e, &Limits::default())?;
         for (i, (_, item)) in l.files.iter().enumerate() {
             assert_eq!(l.items[*item as usize].file, Some(i as u32));
         }
@@ -1769,8 +1829,8 @@ pub(crate) mod tests {
         assert!(build(&[&deep(92), &deep(92)]).is_err(), "no room for the suffix");
         // Limits, and a hostile number of folders.
         let small = Limits { max_total_bytes: 10, max_files: 2 };
-        assert_eq!(build_listing(1, 1, 11, &[entry("a", 11)], &small).unwrap_err().0, status::TOO_LARGE);
-        assert_eq!(build_listing(1, 1, 3, &[entry("a", 1), entry("b", 1), entry("c", 1)], &small).unwrap_err().0, status::TOO_LARGE);
+        assert_eq!(build_listing(End::Viewer, 1, 1, 11, &[entry("a", 11)], &small).unwrap_err().0, status::TOO_LARGE);
+        assert_eq!(build_listing(End::Viewer, 1, 1, 3, &[entry("a", 1), entry("b", 1), entry("c", 1)], &small).unwrap_err().0, status::TOO_LARGE);
         let many: Vec<String> = (0..2000).map(|i| format!("{i}/{}f", "d/".repeat(30))).collect();
         assert_eq!(build(&many.iter().map(String::as_str).collect::<Vec<_>>()).unwrap_err(), (status::TOO_LARGE, "too many folders".to_string()));
     }
@@ -1787,7 +1847,7 @@ pub(crate) mod tests {
     #[test]
     fn descriptor_layout() {
         let e = [FileEntry { path: "D/é.bin".into(), size: 0x1_2345_6789, mtime_ms: 1_700_000_000_123 }, FileEntry { path: "n".into(), size: 0, mtime_ms: -1 }];
-        let l = build_listing(1, 1, 0x1_2345_6789, &e, &Limits::default()).unwrap();
+        let l = build_listing(End::Viewer, 1, 1, 0x1_2345_6789, &e, &Limits::default()).unwrap();
         let d = file_group_descriptor(&l);
         assert_eq!(l.entries().collect::<Vec<_>>(), [Entry::Item(0), Entry::Item(1), Entry::Mark(1), Entry::Item(2), Entry::Mark(2)]);
         assert_eq!(d.len(), 4 + 5 * 592);
@@ -1810,11 +1870,21 @@ pub(crate) mod tests {
 
     #[test]
     fn ids_and_routing() {
-        assert!(id_is_fetch(0xC000_0001) && id_is_fetch(u32::MAX));
-        assert!(!id_is_fetch(0xC000_0000) && !id_is_fetch(0x8000_0001) && !id_is_fetch(0x4000_0001));
+        let picks = |id: u32| (End::Viewer.is_fetch(id), End::Host.is_fetch(id));
+        for id in [0xC000_0001, u32::MAX] {
+            assert_eq!(picks(id), (true, false), "{id:#x}");
+        }
+        for id in [0x4000_0001, 0x7FFF_FFFF] {
+            assert_eq!(picks(id), (false, true), "{id:#x}");
+        }
+        for id in [0, 1, 0x3FFF_FFFF, 0x4000_0000, 0x8000_0001, 0xBFFF_FFFF, 0xC000_0000] {
+            assert_eq!(picks(id), (false, false), "{id:#x}");
+        }
+        let [viewer, host] = [End::Viewer, End::Host].map(|e| Paste::new(e, Limits::default(), true, |_| {}));
         let chunk = |id| FileMsg::Chunk { id, index: 0, offset: 0, data: vec![1] };
-        assert!(Paste::wants(&chunk(0xC000_0001)) && !Paste::wants(&chunk(0x8000_0001)));
-        assert!(Paste::wants(&FileMsg::Clip { clip: 1, items: 0 }) && !Paste::wants(&FileMsg::Pull));
+        assert!(viewer.wants(&chunk(0xC000_0001)) && !viewer.wants(&chunk(0x8000_0001)) && !viewer.wants(&chunk(0x4000_0001)));
+        assert!(host.wants(&chunk(0x4000_0001)) && !host.wants(&chunk(1)) && !host.wants(&chunk(0xC000_0001)));
+        assert!(viewer.wants(&FileMsg::Clip { clip: 1, items: 0 }) && !viewer.wants(&FileMsg::Pull));
         // An ordinary offer can't take a fetch id.
         assert!(files::validate_offer(0xC000_0001, 1, &[entry("a", 1)], &Limits::default(), true).is_err());
     }
