@@ -80,7 +80,7 @@ pub fn mode_help(m: Option<Mode>, has444: bool) -> String {
 /// One line about a Stream resolution choice, for under the list.
 pub fn stream_resolution_help(r: StreamResolution) -> &'static str {
     match r {
-        StreamResolution::Window => "The Mac streams at the size of this window: full detail, and a larger window costs more to encode.",
+        StreamResolution::Window => "The picture is sent at the size of this window: full detail, and a larger window costs more to encode.",
         StreamResolution::Max2560 => "At most 2560 pixels wide, scaled up to fill a bigger window. Lower latency on 4K monitors.",
         StreamResolution::Max1920 => "At most 1920 pixels wide, scaled up to fill a bigger window. The lowest latency and bandwidth.",
     }
@@ -92,7 +92,7 @@ pub struct PairedRow {
     /// The `pinned_hosts` key ("host:port" or "listen:PORT").
     pub key: String,
     pub name: String,
-    /// "mac.local:7420" or "Mac connects on port 7420".
+    /// "mac.local:7420" or "Connects on port 7420".
     pub target: String,
     /// Date only ("2026-11-06"), or "".
     pub paired: String,
@@ -178,10 +178,10 @@ pub fn paired_rows(c: &Config, paired: &[String]) -> Vec<PairedRow> {
         .filter_map(|k| {
             let p = c.pinned_hosts.get(k)?;
             let target = match k.strip_prefix("listen:") {
-                Some(port) => format!("Mac connects on port {port}"),
+                Some(port) => format!("Connects on port {port}"),
                 None => k.clone(),
             };
-            let name = if p.name.trim().is_empty() { "Mac".to_string() } else { p.name.trim().to_string() };
+            let name = if p.name.trim().is_empty() { "Computer".to_string() } else { p.name.trim().to_string() };
             Some(PairedRow { key: k.clone(), name, target, paired: p.paired.get(..10).unwrap_or("").to_string() })
         })
         .collect()
@@ -385,7 +385,7 @@ pub fn diff(before: &Settings, after: &Settings, run: &Running) -> Changes {
             ch.restart.push(what);
         }
     };
-    restart(before.audio != after.audio, "Mac audio");
+    restart(before.audio != after.audio, "sound");
     restart(
         before.file_transfer != after.file_transfer
             || before.file_receive != after.file_receive
@@ -395,10 +395,10 @@ pub fn diff(before: &Settings, after: &Settings, run: &Running) -> Changes {
         "file transfer",
     );
     restart(before.listen_port != after.listen_port, "the listen port");
-    restart(before.accept_incoming != after.accept_incoming, "letting the Mac connect");
+    restart(before.accept_incoming != after.accept_incoming, "letting the other computer connect");
     restart(!before.usb_redirection && after.usb_redirection, "USB devices");
     let unpaired_running = before.paired.iter().any(|k| !after.paired.contains(k) && run.pins.contains(k));
-    restart(unpaired_running, "unpairing the current Mac");
+    restart(unpaired_running, "unpairing the current computer");
 
     if before.autostart != after.autostart {
         ch.autostart = Some(after.autostart);
@@ -516,7 +516,7 @@ pub fn to_text(d: &Draft, has444: bool) -> String {
     line(format!("listen port: {}; accept incoming: {}", d.listen_port, b(v.accept_incoming)));
     line(format!(
         "allowed: {}",
-        if d.allowed_peers.trim().is_empty() { "(first Mac that connects)".to_string() } else { d.allowed_peers.lines().collect::<Vec<_>>().join(", ") }
+        if d.allowed_peers.trim().is_empty() { "(first computer that connects)".to_string() } else { d.allowed_peers.lines().collect::<Vec<_>>().join(", ") }
     ));
     line(format!("paired: {}", v.paired.join(", ")));
     line(format!("[{}]", Page::Advanced.title()));
@@ -723,8 +723,8 @@ mod tests {
         let after = Settings { audio: false, file_receive: false, file_max_files: 5, listen_port: 7421, accept_incoming: false, ..s.clone() };
         let ch = diff(&s, &after, &run);
         assert!(ch.live.is_empty());
-        assert_eq!(ch.restart, vec!["Mac audio", "file transfer", "the listen port", "letting the Mac connect"]);
-        assert_eq!(join_words(&ch.restart), "Mac audio, file transfer, the listen port and letting the Mac connect");
+        assert_eq!(ch.restart, vec!["sound", "file transfer", "the listen port", "letting the other computer connect"]);
+        assert_eq!(join_words(&ch.restart), "sound, file transfer, the listen port and letting the other computer connect");
         assert_eq!(join_words(&["a", "b"]), "a and b");
         assert_eq!(join_words(&["a"]), "a");
     }
@@ -736,7 +736,7 @@ mod tests {
         let run = Running { pins: vec!["studio.local:7420".into(), "listen:7420".into()], audio: true };
         let other = Running { pins: vec!["elsewhere:7420".into()], audio: true };
         let after = Settings { paired: vec!["studio.local:7420".into()], ..s.clone() };
-        assert_eq!(diff(&s, &after, &run).restart, vec!["unpairing the current Mac"]);
+        assert_eq!(diff(&s, &after, &run).restart, vec!["unpairing the current computer"]);
         assert!(diff(&s, &after, &other).restart.is_empty());
         let mut c2 = c.clone();
         apply(&mut c2, &s, &after);
@@ -744,7 +744,7 @@ mod tests {
         assert!(c2.pinned_hosts.contains_key("studio.local:7420"));
         let rows = paired_rows(&c, &s.paired);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].target, "Mac connects on port 7420");
+        assert_eq!(rows[0].target, "Connects on port 7420");
         assert_eq!(rows[0].name, "Mac mini");
         assert_eq!(rows[0].paired, "2026-11-06");
         assert_eq!(rows[1].target, "studio.local:7420");

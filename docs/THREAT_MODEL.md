@@ -205,7 +205,7 @@ implementation follows (SECURITY_KEYS.md §7 has the full model):
   session: every session starts with nothing enabled. A Glide Cloud grant allows nothing unless its
   `security_keys` permission says so, view only forces it off, and both apps enforce the grant on
   what they send and accept (PROTOCOL.md §7.7).
-- **The PC confirms before the key sees anything.** The viewer shows a native dialog, outside the
+- **The PC confirms before the key sees anything.** The viewer shows a window of its own, outside the
   video, naming the host, the operation and what it can verify (the relying party, or the SSH
   destination's host key from `session-bind@openssh.com`, "unknown" when there is none). It
   decides from the request itself, never from what the host labels it. Allow once, or for that
