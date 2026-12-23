@@ -2240,8 +2240,10 @@ UdpClose   {epoch 1, no resync}     b3 0100 02
 
 ## 10. Secure screens (v1.13)
 
-**Status: specified, not implemented.** Lets a Mac see and answer a Windows PC's administrator prompts
-and lock screen. Why it is built this way: [design/SECURE_DESKTOP.md](design/SECURE_DESKTOP.md).
+**Status: not in any release.** The rules of both sides exist (`windows/src/secure/`,
+`SecureScreens.swift`), but nothing offers them yet: the service that checks the PC's screen itself is
+still missing. Lets a Mac see and answer a Windows PC's administrator prompts and lock screen. Why it is
+built this way: [design/SECURE_DESKTOP.md](design/SECURE_DESKTOP.md).
 
 The host process that ends the normal session (the **agent**) runs as the user, so any program of that
 user can take it over. It is **not trusted** here. The viewer has a second, *inner* connection to the
@@ -2262,8 +2264,9 @@ Whether a session is one of those is decided by what the viewer itself knows, ne
 | both | `0xC3` | SecureClose | `u32 conn`, `u8 reason` — 0 done, 1 broker unavailable, 2 busy, 3 protocol error, 4 versions don't fit |
 
 `0xC4`–`0xCF` are reserved. For the viewer and the agent there is one inner connection at a time: after a
-`SecureOpen` they drop data and closes for any other `conn`. The broker doesn't rely on that (§10.2). The sizes of the `SecureData` pieces mean nothing. A
-reason comes from the agent, so a viewer uses it for its text only.
+`SecureOpen` they drop data and closes for any other `conn`. The broker doesn't rely on that (§10.2). The
+sizes of the `SecureData` pieces mean nothing. A reason comes from the agent, so a viewer uses it for its
+text only.
 
 ### 10.2 Inner handshake
 
@@ -2362,12 +2365,13 @@ say that it's done
    normal session stays blocked until then (§10.5).
 4. **One click, one attempt.** A viewer starts a pairing only when the person asks for it. It MUST NOT try
    again by itself, for whatever reason the attempt ended.
-5. **Every attempt that ends after msg3 without success is a failed pairing,** on both sides: a wrong code,
-   *Doesn't match*, a timeout, and a connection that just drops. The viewer counts from sending msg3, the
-   broker from receiving it. For the viewer every AuthResult other than 0 after msg3 counts, also 2 and 5: a
-   false broker could send those to get free attempts. After three, the set-up window closes, and the viewer refuses to pair with
-   this PC for 10 minutes, after which its count starts at zero. An attacker knows the viewer's code before
-   the viewer shows it, so it could otherwise throw attempts away until one fits.
+5. **Every attempt that ends after msg3 without success is a failed pairing,** on both sides: a wrong
+   code, *Doesn't match*, a timeout, and a connection that just drops. The viewer counts from sending
+   msg3, the broker from receiving it. For the viewer every AuthResult other than 0 after msg3 counts,
+   also 2 and 5: a false broker could send those to get free attempts. After three, the set-up window
+   closes, and the viewer refuses to pair with this PC for 10 minutes, after which its count starts at
+   zero. An attacker knows the viewer's code before the viewer shows it, so it could otherwise throw
+   attempts away until one fits.
    - "This PC" is the PC's normal pinned key (§2.3). The broker's key doesn't count here: an attacker can
      change it with every attempt.
    - The viewer's count and the 10 minutes survive a reconnect, a restart of the app and *Forget* (§10.2).
@@ -2484,14 +2488,19 @@ as normal video. So with a stored broker key:
   doesn't do it later: only what is copied after that counts. Someone may copy a password while a prompt is
   up. File transfers that already run go on, and so does everything else in the session.
 - `HostState` (§3.7) doesn't count.
-- The one exception is the release after `KeyHeld`.
+- Two messages still go out. Both only release, and neither can type anything:
+  - `ReleaseAll`, exactly once each time normal input becomes blocked, so that no key stays held on the PC.
+    The PC doesn't wait for it: it releases what is held itself (§3.7).
+  - The release after `KeyHeld`.
 
 How the viewer shows it:
 
 - A short gap, for example while it reconnects, is shown only after 1 second.
 - After 5 seconds, or at once after an AuthResult or a changed key, it says that the protected connection is
   missing and offers *Continue without it*, with the warning not to type a password on this PC then. This is
-  never the default button. It is valid until this outer session ends; the next one asks again.
+  never the default button. It is valid until this outer session ends; the next one asks again. If the PC
+  doesn't offer the feature any more, or its key has changed, the text names the way out: *Forget* in the
+  settings for that PC. It has no button for that.
 - After *Continue without it* the viewer opens no inner connection in this session, except when the person
   asks to pair again. `HostState` counts again, but with `access` 0 for `screen` 1 to 3, whatever it says.
 - *Forget* (§10.2) ends all of this for that PC. Without a stored key, §3.7 applies unchanged.
@@ -2538,5 +2547,7 @@ with that number. The helper throws a picture away if the prompt number changed 
 **When the screen closes,** the broker sends `Screen {0, 0, 3, 0}`. For a `KeyHeld` after it, the viewer
 sends a normal release of that key in the normal session (§3). It never sends a press.
 
-**Vectors.** `docs/secure-vectors.json` comes with the first implementation: a pairing, a stored key, each
-message, and cases for every rule in this section.
+**Vectors.** `docs/secure-vectors.json`, written by `tools/glide_secure.py`: a pairing and a stored key byte
+for byte, each message, messages that must be refused, and which phase accepts which message. Rust and Swift
+both check all of it. The rules with times and with more than one connection are tests of the side that
+has them: `windows/src/secure/broker_tests.rs` and `glide-selftest/SecureScreenTests.swift`.

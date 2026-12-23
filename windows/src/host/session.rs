@@ -1294,6 +1294,34 @@ mod tests {
         v.join();
     }
 
+    /// Secure screens (PROTOCOL.md §10) are in no release: a viewer that offers them (bit 23) gets
+    /// what every other viewer gets, and none of their messages (0xC0 to 0xC3).
+    #[test]
+    fn secure_screens_are_not_offered() {
+        let desk = Fake::default();
+        desk.desk().pictures = vec![0];
+        let mut types = vec![];
+        for caps in [CAP_H264_420, CAP_H264_420 | 1 << 23] {
+            let mut v = Viewer::new(&desk, caps);
+            v.send(ClientMsg::Ping { client_time_us: 1 });
+            let mut got = vec![];
+            loop {
+                let m = v.opener.read_record(&mut v.s, &mut Vec::new()).unwrap();
+                assert!(!(0xC0..=0xC3).contains(&m[0]), "message {:#x}", m[0]);
+                got.push(m[0]);
+                if matches!(HostMsg::decode(m), Ok(HostMsg::Pong { .. })) {
+                    break;
+                }
+            }
+            got.sort();
+            got.dedup();
+            types.push(got);
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+        }
+        assert_eq!(types[0][0], types[1][0], "both start with the same ServerHello");
+    }
+
     #[test]
     fn clipboard_only_with_viewers_that_have_it() {
         let copy = |s: &str| ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some(s.into()), png: None });
