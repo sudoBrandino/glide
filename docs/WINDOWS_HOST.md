@@ -208,7 +208,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 | Item | What it does |
 |---|---|
-| Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.5 or later on it |
+| Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.6 or later on it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
