@@ -1,0 +1,1405 @@
+//! The main window: the computers this one can control, and what can be done with each. It draws
+//! what it is given and says what the user chose ([`Action`]); the window around it
+//! (`win::connections` on Windows) does it.
+
+use super::icons::{self, Icon};
+use super::surface::keyboard_used;
+use super::theme::{Palette, Type, H_CONTROL, R_CARD, R_CONTROL};
+use super::widgets::{self as w, Ask, Button, Field as TextField, Kind, MenuItem, MenuResult};
+use crate::connections::{Draft, Field, Row, MAX_NAME};
+use egui::accesskit::Role;
+use egui::{pos2, vec2, Align2, Color32, Context, Event, EventFilter, Id, Key, Modifiers, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// The search or the favorites filter changed: set `rows` again.
+    Filter,
+    Refresh,
+    Connect { id: String, view_only: bool },
+    Favorite { id: String, on: bool },
+    /// Open the form for a saved computer ([`Computers::edit`]).
+    Edit(String),
+    Duplicate(String),
+    /// Ask first ([`Computers::ask`]), then `Remove` / `Unpair`.
+    AskRemove(String),
+    Remove(String),
+    AskUnpair(String),
+    Unpair(String),
+    /// Answer with [`Computers::tested`].
+    Test { address: String, turn: u64 },
+    /// Save the form; answer with [`Computers::saved`] or [`Computers::refused`].
+    Save { editing: Option<String>, draft: Draft },
+    /// Stop connecting to a computer that is still in `Facts::opening`.
+    Cancel(String),
+    ThisComputer,
+    Settings,
+    Organization,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Tone {
+    #[default]
+    Idle,
+    Good,
+    Attention,
+}
+
+/// What the window around the view knows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Facts {
+    /// The Glide app's main window, with its places at the left. Otherwise a session's own window.
+    pub app: bool,
+    /// Whether this computer can be controlled, in the app.
+    pub sharing: (String, Tone),
+    /// Glide Cloud: what its button says.
+    pub organization: Option<String>,
+    /// Glide Cloud: who is signed in where.
+    pub organization_note: Option<String>,
+    pub signed_in: bool,
+    /// The organization allows pairing with Macs directly.
+    pub pairing_allowed: bool,
+    /// Looking for computers now.
+    pub refreshing: bool,
+    /// Something to know before the window closes.
+    pub note: Option<String>,
+    /// A session's own window: the computer it is connected to.
+    pub in_use: Option<String>,
+    /// The app: the computers it is still connecting to.
+    pub opening: Vec<String>,
+    /// The groups in use, for the form.
+    pub groups: Vec<String>,
+}
+
+enum Sheet {
+    Form(Box<Form>),
+    /// A question with one thing to do, or something to read (no action).
+    Ask(Ask<Action>),
+}
+
+struct Form {
+    editing: Option<String>,
+    draft: Draft,
+    more: bool,
+    error: Option<(Field, String)>,
+    test: Option<Test>,
+    fresh: bool,
+}
+
+enum Test {
+    Running,
+    Done(Result<String, String>),
+}
+
+#[derive(Default)]
+pub struct Computers {
+    pub rows: Vec<Row>,
+    pub facts: Facts,
+    pub search: String,
+    pub favorites: bool,
+    /// The selected computer's id.
+    pub selected: Option<String>,
+    sheet: Option<Sheet>,
+    /// The selected computer's menu, and what it opens at.
+    menu: Option<Rect>,
+    turn: u64,
+    /// Bring the selected row into view.
+    reveal: bool,
+    /// Give the list the keyboard.
+    focus_list: bool,
+    /// What was typed on the list just now, to find a name by it.
+    typed: (String, f64),
+}
+
+const SIDE: f32 = 224.0;
+const PAD: f32 = 32.0;
+const ROW: f32 = 66.0;
+
+fn is_org(r: &Row) -> bool {
+    r.id.starts_with(crate::cloud::viewer::ROW_PREFIX)
+}
+fn is_tailscale(r: &Row) -> bool {
+    r.id.starts_with(crate::tailscale::TS_ROW_PREFIX)
+}
+fn is_saved(r: &Row) -> bool {
+    !is_org(r) && !is_tailscale(r)
+}
+
+fn id(s: &'static str) -> Id {
+    Id::NULL.with(("computers", s))
+}
+
+fn row_id(row: &str) -> Id {
+    Id::NULL.with(("computer", row))
+}
+
+/// "Used 2 hours ago", "Used on 2026-11-02", "Never used".
+fn last_used(s: &str) -> String {
+    match s {
+        "Never" => "Never used".into(),
+        s if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' => format!("Used on {s}"),
+        s => {
+            let mut c = s.chars();
+            format!("Used {}", c.next().map(|f| f.to_lowercase().chain(c).collect::<String>()).unwrap_or_default())
+        }
+    }
+}
+
+impl Computers {
+    pub fn new(facts: Facts) -> Computers {
+        Computers { facts, focus_list: true, reveal: true, ..Default::default() }
+    }
+
+    /// Show these rows. Selects `prefer` if it is among them, else what was selected, else the one
+    /// in use, else the first.
+    pub fn set_rows(&mut self, rows: Vec<Row>, prefer: Option<String>) {
+        let has = |id: &String| rows.iter().any(|r| r.id == *id);
+        let before = self.selected.take();
+        let moved = prefer.is_some();
+        self.selected = prefer.filter(has).or_else(|| before.clone().filter(has)).or_else(|| rows.iter().find(|r| r.active).or(rows.first()).map(|r| r.id.clone()));
+        self.reveal |= moved || self.selected != before;
+        self.rows = rows;
+    }
+
+    pub fn row(&self, id: &str) -> Option<&Row> {
+        self.rows.iter().find(|r| r.id == id)
+    }
+
+    fn current(&self) -> Option<&Row> {
+        self.selected.as_deref().and_then(|id| self.row(id))
+    }
+
+    /// The form for a saved computer (`editing`), or a new one.
+    pub fn edit(&mut self, editing: Option<String>, draft: Draft) {
+        let more = editing.is_some() && (!draft.group.is_empty() || draft.accept_incoming || draft.open_when_called || draft.favorite);
+        self.sheet = Some(Sheet::Form(Box::new(Form { editing, draft, more, error: None, test: None, fresh: true })));
+    }
+
+    /// Ask before `then`. Escape and the button that has the keyboard both say no.
+    pub fn ask(&mut self, title: String, text: String, button: &str, then: Action) {
+        self.sheet = Some(Sheet::Ask(Ask { title, text, button: button.into(), danger: true, then: Some(then) }));
+    }
+
+    /// Something went wrong, or is good to know.
+    pub fn tell(&mut self, title: &str, text: String) {
+        self.sheet = Some(Sheet::Ask(Ask { title: title.into(), text, button: "OK".into(), danger: false, then: None }));
+    }
+
+    pub fn tested(&mut self, turn: u64, result: Result<String, String>) {
+        if let Some(Sheet::Form(f)) = &mut self.sheet {
+            // An answer about an address that has been changed since says nothing.
+            if turn == self.turn && matches!(f.test, Some(Test::Running)) {
+                f.test = Some(Test::Done(result));
+            }
+        }
+    }
+
+    pub fn refused(&mut self, field: Field, why: String) {
+        if let Some(Sheet::Form(f)) = &mut self.sheet {
+            f.more |= field == Field::Group;
+            f.error = Some((field, why));
+            f.fresh = true;
+        }
+    }
+
+    pub fn saved(&mut self) {
+        self.sheet = None;
+        self.focus_list = true;
+    }
+
+    /// Show everything again.
+    pub fn clear_filters(&mut self) {
+        self.search.clear();
+        self.favorites = false;
+    }
+
+    /// Draws the window and returns what the user chose.
+    pub fn ui(&mut self, ui: &mut Ui) -> Vec<Action> {
+        let mut out = Vec::new();
+        let ctx = ui.ctx().clone();
+        let c = Palette::of(&ctx);
+        let win = ctx.content_rect();
+        ui.painter().rect_filled(win, 0.0, c.bg);
+        self.menus(&ctx, &mut out);
+        if self.menu.is_none() && self.sheet.is_none() {
+            self.keys(&ctx, &mut out);
+        }
+        let side = if self.facts.app && win.width() >= 700.0 { SIDE } else { 0.0 };
+        if side > 0.0 {
+            self.sidebar(ui, Rect::from_min_size(win.min, vec2(side, win.height())), &mut out);
+        }
+        self.content(ui, Rect::from_min_max(pos2(win.left() + side, win.top()), win.max), side == 0.0, &mut out);
+        self.sheets(&ctx, &mut out);
+        out
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Keyboard
+
+    fn keys(&mut self, ctx: &Context, out: &mut Vec<Action>) {
+        if w::field_menu_open(ctx) {
+            return;
+        }
+        let typing = ctx.memory(|m| m.focused()) == Some(id("search"));
+        let on_list = self.current().is_some_and(|r| ctx.memory(|m| m.focused()) == Some(row_id(&r.id)));
+        let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let alt = |k: Key| hit(Modifiers::ALT, k);
+        if hit(Modifiers::COMMAND, Key::F) || alt(Key::S) {
+            ctx.memory_mut(|m| m.request_focus(id("search")));
+        }
+        if hit(Modifiers::COMMAND, Key::N) || alt(Key::A) {
+            self.edit(None, Draft::new_default());
+            return;
+        }
+        if hit(Modifiers::NONE, Key::F5) || alt(Key::R) {
+            out.push(Action::Refresh);
+        }
+        if alt(Key::F) {
+            self.favorites = !self.favorites;
+            out.push(Action::Filter);
+        }
+        if alt(Key::L) {
+            self.clear_filters();
+            out.push(Action::Filter);
+        }
+        if self.facts.app && alt(Key::H) {
+            out.push(Action::ThisComputer);
+        }
+        if self.facts.organization.is_some() && (alt(Key::I) || alt(Key::O)) {
+            out.push(Action::Organization);
+        }
+        if hit(Modifiers::NONE, Key::Escape) {
+            if typing && !self.search.is_empty() {
+                self.search.clear();
+                out.push(Action::Filter);
+            } else {
+                out.push(Action::Close);
+            }
+        }
+        let connect = alt(Key::C) || alt(Key::W) || ((on_list || typing) && hit(Modifiers::NONE, Key::Enter));
+        let view_only = alt(Key::V);
+        if let Some(r) = self.current().cloned() {
+            if connect {
+                self.connect(&r, false, out);
+            }
+            if view_only {
+                self.connect(&r, true, out);
+            }
+            if alt(Key::T) && is_saved(&r) {
+                out.push(Action::Favorite { id: r.id.clone(), on: !r.favorite });
+            }
+            if alt(Key::M) && !self.menu_items(&r).is_empty() {
+                let at = ctx.data(|d| d.get_temp::<Rect>(id("more"))).unwrap_or(ctx.content_rect());
+                self.menu = Some(at);
+            }
+            if on_list && (hit(Modifiers::NONE, Key::Menu) || hit(Modifiers::SHIFT, Key::F10)) && !self.menu_items(&r).is_empty() {
+                self.menu = ctx.data(|d| d.get_temp::<Rect>(id("more")));
+            }
+            if on_list && is_saved(&r) {
+                if hit(Modifiers::NONE, Key::Delete) {
+                    out.push(Action::AskRemove(r.id.clone()));
+                }
+                if hit(Modifiers::NONE, Key::F2) {
+                    out.push(Action::Edit(r.id.clone()));
+                }
+            }
+        }
+        if !(on_list || typing) || self.rows.is_empty() {
+            return;
+        }
+        let now = self.rows.iter().position(|r| Some(&r.id) == self.selected.as_ref()).unwrap_or(0);
+        let last = self.rows.len() - 1;
+        let mut to = now;
+        if hit(Modifiers::NONE, Key::ArrowDown) {
+            to = (now + 1).min(last);
+        }
+        if hit(Modifiers::NONE, Key::ArrowUp) {
+            to = now.saturating_sub(1);
+        }
+        if on_list {
+            for (k, target) in [(Key::Home, 0), (Key::End, last), (Key::PageDown, (now + 6).min(last)), (Key::PageUp, now.saturating_sub(6))] {
+                if hit(Modifiers::NONE, k) {
+                    to = target;
+                }
+            }
+            // Typing a name goes to it.
+            let (text, time) = ctx.input(|i| (i.events.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect::<String>(), i.time));
+            if !text.trim().is_empty() {
+                if time - self.typed.1 > 1.0 {
+                    self.typed.0.clear();
+                }
+                self.typed = (std::mem::take(&mut self.typed.0) + &text.to_lowercase(), time);
+                let starts = |r: &Row| r.name.to_lowercase().starts_with(&self.typed.0);
+                if let Some(i) = self.rows.iter().position(starts) {
+                    to = i;
+                }
+            }
+        }
+        if to != now {
+            self.selected = Some(self.rows[to].id.clone());
+            self.reveal = true;
+            if on_list {
+                ctx.memory_mut(|m| m.request_focus(row_id(&self.rows[to].id)));
+            }
+        }
+    }
+
+    fn connect(&self, r: &Row, view_only: bool, out: &mut Vec<Action>) {
+        let starting = !r.active && self.facts.opening.contains(&r.id);
+        if r.supported && !starting && (!view_only || is_org(r)) {
+            out.push(Action::Connect { id: r.id.clone(), view_only });
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Sidebar
+
+    fn sidebar(&mut self, ui: &mut Ui, r: Rect, out: &mut Vec<Action>) {
+        let c = Palette::of(ui.ctx());
+        w::sidebar(ui, r);
+        let p = ui.painter();
+        icons::mark(p, Rect::from_center_size(pos2(r.left() + 35.0, r.top() + 42.0), vec2(30.0, 30.0)), &c);
+        w::text(p, pos2(r.left() + 58.0, r.top() + 42.0), Align2::LEFT_CENTER, "Glide", Type::Wordmark, c.text);
+
+        let mut y = r.top() + 84.0;
+        let mut place = |ui: &Ui, name: &str, key: &'static str, icon: Icon, here: bool| {
+            let at = Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 24.0, 38.0));
+            y += 42.0;
+            w::nav(ui, id(key), at, name, icon, here).clicked()
+        };
+        place(ui, "Computers", "nav-computers", icons::COMPUTERS, true);
+        if place(ui, "This computer", "nav-this", icons::THIS_COMPUTER, false) {
+            out.push(Action::ThisComputer);
+        }
+        if let Some(name) = &self.facts.organization {
+            if place(ui, name, "nav-org", icons::ORGANIZATION, false) {
+                out.push(Action::Organization);
+            }
+        }
+
+        let sharing = !self.facts.sharing.0.is_empty();
+        let at = Rect::from_min_size(pos2(r.left() + 12.0, r.bottom() - if sharing { 94.0 } else { 50.0 }), vec2(r.width() - 24.0, 38.0));
+        if w::nav(ui, id("nav-settings"), at, "Settings", icons::SETTINGS, false).clicked() {
+            out.push(Action::Settings);
+        }
+
+        // Whether this computer can be controlled: always in sight, one click from its settings.
+        let (text, tone) = &self.facts.sharing;
+        if text.is_empty() {
+            return;
+        }
+        let at = Rect::from_min_max(pos2(r.left() + 12.0, r.bottom() - 50.0), pos2(r.right() - 12.0, r.bottom() - 12.0));
+        let resp = ui.interact(at, id("sharing"), Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
+        let hover = w::ease(ui.ctx(), id("sharing").with("hover"), resp.hovered());
+        ui.painter().rect_filled(at, R_CONTROL, c.elevated.gamma_multiply(0.6 * hover));
+        let dot = match tone {
+            Tone::Idle => c.faint,
+            Tone::Good => c.success,
+            Tone::Attention => c.warning,
+        };
+        let mid = pos2(at.left() + 17.0, at.center().y);
+        if *tone != Tone::Idle && !c.contrast {
+            icons::dot(ui.painter(), mid, 7.0, dot.gamma_multiply(0.20));
+        }
+        icons::dot(ui.painter(), mid, 4.0, dot);
+        w::text_in(ui.painter(), pos2(at.left() + 34.0, at.center().y), Align2::LEFT_CENTER, text, Type::Caption, c.muted.lerp_to_gamma(c.text, hover), at.width() - 42.0);
+        w::focus_ring(ui, &resp, at, R_CONTROL);
+        if resp.clicked() {
+            out.push(Action::ThisComputer);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The list
+
+    fn content(&mut self, ui: &mut Ui, area: Rect, narrow: bool, out: &mut Vec<Action>) {
+        let c = Palette::of(ui.ctx());
+        let pad = if area.width() < 560.0 { 20.0 } else { PAD };
+        let width = (area.width() - 2.0 * pad).min(920.0);
+        let left = area.left() + ((area.width() - width) / 2.0).max(pad).round();
+        let right = left + width;
+        let filtered = self.favorites || !self.search.trim().is_empty();
+        let nothing = self.rows.is_empty() && !filtered;
+
+        // Title and actions.
+        let y = area.top() + 60.0;
+        let title = w::heading(ui, id("title"), pos2(left, y), Align2::LEFT_CENTER, "Computers", Type::Title);
+        let mut x = right;
+        if !nothing {
+            let add = Button::new("Add computer", Kind::Primary).icon(icons::PLUS);
+            let bw = add.width(ui.painter());
+            if add.show(ui, id("add"), Rect::from_min_size(pos2(x - bw, y - H_CONTROL / 2.0), vec2(bw, H_CONTROL))).clicked() {
+                self.edit(None, Draft::new_default());
+            }
+            x -= bw + 8.0;
+        }
+        let busy = self.facts.refreshing;
+        let at = Rect::from_min_size(pos2(x - H_CONTROL, y - H_CONTROL / 2.0), vec2(H_CONTROL, H_CONTROL));
+        if w::icon_button(ui, id("refresh"), at, Some(icons::REFRESH), if busy { "Looking for computers…" } else { "Look for computers again (F5)" }, !busy, false).clicked() {
+            out.push(Action::Refresh);
+        }
+        x -= H_CONTROL + 4.0;
+        // Without the sidebar, its places are here.
+        if narrow {
+            let mut small = |ui: &Ui, key: &'static str, icon: Icon, name: &str| {
+                let at = Rect::from_min_size(pos2(x - H_CONTROL, y - H_CONTROL / 2.0), vec2(H_CONTROL, H_CONTROL));
+                x -= H_CONTROL + 4.0;
+                at.left() > title.right() && w::icon_button(ui, id(key), at, Some(icon), name, true, false).clicked()
+            };
+            if self.facts.app && small(ui, "small-this", icons::THIS_COMPUTER, "This computer") {
+                out.push(Action::ThisComputer);
+            }
+            if let Some(name) = self.facts.organization.clone() {
+                if small(ui, "small-org", icons::ORGANIZATION, &name) {
+                    out.push(Action::Organization);
+                }
+            }
+        }
+        if nothing {
+            self.first(ui, Rect::from_min_max(pos2(left, area.top() + 88.0), pos2(right, area.bottom())), out);
+            return;
+        }
+
+        // Search and favorites.
+        let y = area.top() + 96.0;
+        let chip = "Favorites";
+        let chip_w = 40.0 + w::line(ui.painter(), chip, Type::Label, c.text, 200.0).size().x + 14.0;
+        let field = Rect::from_min_max(pos2(left, y), pos2(right - chip_w - 8.0, y + H_CONTROL));
+        let clear = !self.search.is_empty();
+        let e = TextField { value: &mut self.search, hint: "Search by name, address, group or tag", name: "Search computers", limit: 511, icon: Some(icons::SEARCH), error: false, trailing: if clear { 22.0 } else { 0.0 } }.show(ui, id("search"), field);
+        if e.changed() {
+            out.push(Action::Filter);
+        }
+        if clear {
+            let at = Rect::from_center_size(pos2(field.right() - 18.0, field.center().y), vec2(26.0, 26.0));
+            if w::icon_button(ui, id("clear"), at, Some(icons::CLOSE), "Clear the search", true, false).clicked() {
+                self.search.clear();
+                e.request_focus();
+                out.push(Action::Filter);
+            }
+        }
+        if toggle(ui, id("favorites"), Rect::from_min_max(pos2(right - chip_w, y), pos2(right, y + H_CONTROL)), chip, self.favorites).clicked() {
+            self.favorites = !self.favorites;
+            out.push(Action::Filter);
+        }
+
+        // What the selected computer needs, at the bottom.
+        let hint = self.hint();
+        let foot = match &hint {
+            Some((text, _)) => {
+                let h = hint_height(ui, text, width);
+                let at = Rect::from_min_size(pos2(left, area.bottom() - h - 20.0), vec2(width, h));
+                hint_bar(ui, at, text, hint.as_ref().is_some_and(|h| h.1));
+                h + 32.0
+            }
+            None => 0.0,
+        };
+
+        let list = Rect::from_min_max(pos2(left, y + H_CONTROL + 14.0), pos2(right, area.bottom() - foot));
+        if self.rows.is_empty() {
+            let (title, text) = if self.search.trim().is_empty() {
+                ("No favorites yet", "Choose the star on a computer to keep it here and at the top of the list.")
+            } else {
+                ("No computer matches", "Try another name, address or group.")
+            };
+            let mid = pos2(list.center().x, list.top() + (list.height() * 0.36).min(180.0));
+            icons::SEARCH.draw(ui.painter(), mid - vec2(0.0, 40.0), 30.0, c.faint);
+            w::heading(ui, id("none"), mid, Align2::CENTER_CENTER, title, Type::Heading);
+            w::text_in(ui.painter(), mid + vec2(0.0, 27.0), Align2::CENTER_CENTER, text, Type::Body, c.muted, list.width());
+            let b = Button::new("Show all computers", Kind::Secondary);
+            let bw = b.width(ui.painter());
+            if b.show(ui, id("show-all"), Rect::from_center_size(mid + vec2(0.0, 70.0), vec2(bw, H_CONTROL))).clicked() {
+                self.clear_filters();
+                out.push(Action::Filter);
+            }
+            return;
+        }
+        // All of the page scrolls, with the bar at the window's edge.
+        self.list(ui, Rect::from_x_y_ranges(area.x_range(), list.y_range()), left..=right, out);
+    }
+
+    fn list(&mut self, ui: &mut Ui, area: Rect, column: std::ops::RangeInclusive<f32>, out: &mut Vec<Action>) {
+        let c = Palette::of(ui.ctx());
+        let list_id = id("list");
+        // The rows are one stop for Tab; the arrow keys move in it.
+        let rows = std::mem::take(&mut self.rows);
+        let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
+        for r in &rows {
+            match groups.last_mut() {
+                Some((g, v)) if g.eq_ignore_ascii_case(&r.group) => v.push(r),
+                _ => groups.push((&r.group, vec![r])),
+            }
+        }
+        let titled = groups.len() > 1 || groups.first().is_some_and(|g| !g.0.is_empty());
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("list").max_rect(area));
+        child.shrink_clip_rect(area);
+        ScrollArea::vertical().id_salt("rows").auto_shrink(false).show(&mut child, |ui| {
+            let top = ui.cursor().min;
+            let (left, right) = (*column.start(), *column.end());
+            let mut y = top.y + 1.0;
+            for (name, rows) in &groups {
+                if titled {
+                    let name = if name.is_empty() { "Saved computers" } else { name };
+                    w::heading(ui, list_id.with(name), pos2(left + 2.0, y + 13.0), Align2::LEFT_CENTER, name, Type::Group);
+                    y += 30.0;
+                }
+                let card = Rect::from_min_max(pos2(left, y), pos2(right, y + ROW * rows.len() as f32));
+                ui.painter().rect(card, R_CARD, c.surface, Stroke::new(1.0, c.border), StrokeKind::Outside);
+                for (i, r) in rows.iter().enumerate() {
+                    let at = Rect::from_min_size(pos2(left, y), vec2(right - left, ROW));
+                    y += ROW;
+                    let round = egui::CornerRadius { nw: if i == 0 { 12 } else { 0 }, ne: if i == 0 { 12 } else { 0 }, sw: if i + 1 == rows.len() { 12 } else { 0 }, se: if i + 1 == rows.len() { 12 } else { 0 } };
+                    self.row_ui(ui, at, round, r, out);
+                    if i > 0 {
+                        ui.painter().hline(left + 70.0..=right, at.top(), Stroke::new(1.0, c.border.gamma_multiply(if c.contrast { 1.0 } else { 0.7 })));
+                    }
+                }
+                y += 18.0;
+            }
+            ui.allocate_rect(Rect::from_min_max(top, pos2(area.right(), y)), Sense::hover());
+        });
+        ui.ctx().accesskit_node_builder(list_id, |n| n.set_role(Role::List));
+        self.rows = rows;
+        self.focus_list = false;
+    }
+
+    fn row_ui(&mut self, ui: &mut Ui, at: Rect, round: egui::CornerRadius, r: &Row, out: &mut Vec<Action>) {
+        let c = Palette::of(ui.ctx());
+        let me = row_id(&r.id);
+        let selected = self.selected.as_ref() == Some(&r.id);
+        if selected && std::mem::take(&mut self.reveal) {
+            ui.scroll_to_rect(at.expand2(vec2(0.0, 40.0)), None);
+        }
+        // A session that is still connecting (or again) has its window already.
+        let opening = self.facts.opening.contains(&r.id);
+        let open = self.facts.app && is_saved(r) && r.active && !opening;
+        let sense = if selected { Sense::click() } else { Sense::CLICK };
+        let resp = ui.interact(at, me, sense);
+        let (aside, tone) = if opening { ("Connecting…".to_string(), Tone::Attention) } else { aside(r, open, self.facts.app) };
+        let spoken = [r.name.as_str(), &r.address, if r.favorite { "Favorite" } else { "" }, &r.status, if r.status.ends_with(aside.trim_end_matches(" yet")) { "" } else { &aside }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+        resp.widget_info(|| WidgetInfo::selected(Role::ListItem, r.supported, selected, &spoken));
+        if selected {
+            ui.memory_mut(|m| m.set_focus_lock_filter(me, EventFilter { vertical_arrows: true, ..Default::default() }));
+            if self.focus_list && self.sheet.is_none() {
+                resp.request_focus();
+            }
+        }
+        if resp.is_pointer_button_down_on() && !selected || resp.clicked() || resp.secondary_clicked() {
+            self.selected = Some(r.id.clone());
+            ui.memory_mut(|m| m.request_focus(me));
+        }
+        if resp.double_clicked() {
+            self.connect(r, false, out);
+        }
+
+        // The pointer is on it, or on one of its buttons.
+        let over = ui.rect_contains_pointer(at) && self.menu.is_none();
+        let hover = w::ease(ui.ctx(), me.with("hover"), over);
+        let picked = w::ease(ui.ctx(), me.with("selected"), selected);
+        let p = ui.painter();
+        let tint = c.subtle.lerp_to_gamma(c.accent_muted, if c.dark { 0.38 } else { 0.55 });
+        p.rect_filled(at, round, if c.contrast { Color32::TRANSPARENT } else { c.subtle.gamma_multiply(0.7 * hover).lerp_to_gamma(tint, picked) });
+        let ring = resp.has_focus() && keyboard_used(ui.ctx());
+        if picked > 0.0 && !ring {
+            let h = 26.0 * picked;
+            p.rect_filled(Rect::from_center_size(pos2(at.left() + 3.0, at.center().y), vec2(3.0, h)), 1.5, c.accent);
+        }
+        if c.contrast && (selected || over) {
+            p.rect_stroke(at.shrink(2.0), 8.0, Stroke::new(if selected { 2.0 } else { 1.0 }, c.accent), StrokeKind::Inside);
+        }
+
+        // Picture.
+        let on = r.supported && r.online != Some(false);
+        let tile = Rect::from_center_size(pos2(at.left() + 36.0, at.center().y), vec2(40.0, 40.0));
+        let tile_fill = if on { c.accent_muted } else { c.elevated };
+        p.rect(tile, 10.0, if c.dark { tile_fill } else { tile_fill.lerp_to_gamma(c.surface, 0.75 * picked) }, Stroke::new(if c.contrast { 1.0 } else { 0.0 }, c.border), StrokeKind::Inside);
+        let laptop = ["book", "laptop", "air"].iter().any(|s| r.name.to_lowercase().contains(s));
+        let ink = if c.contrast { c.text } else if !on { c.faint } else if c.dark { c.accent_hover } else { c.accent };
+        if laptop { icons::LAPTOP } else { icons::DESKTOP }.draw(p, tile.center(), 21.0, ink);
+        if let Some(online) = r.online {
+            let at = tile.right_bottom() - vec2(3.0, 3.0);
+            icons::dot(p, at, 6.5, c.surface.lerp_to_gamma(tint, picked));
+            icons::dot(p, at, 4.0, if online { c.success } else { c.faint });
+        }
+
+        // What to do with it: in sight on every row that can be used, strong on the selected one.
+        let shown = w::ease(ui.ctx(), me.with("buttons"), over || selected);
+        let items = !self.menu_items(r).is_empty();
+        let center = at.center().y;
+        let label = if opening {
+            "Cancel"
+        } else if open {
+            "Show window"
+        } else if !r.paired && !is_org(r) {
+            "Pair"
+        } else {
+            "Connect"
+        };
+        // One that is offline can still be tried, by a double-click or once it is selected.
+        let act = r.supported && (r.online != Some(false) || opening || open || shown > 0.0);
+        let kind = if selected && !opening { Kind::Primary } else { Kind::Secondary };
+        let button = Button::new(label, kind).enabled(self.facts.in_use.as_ref() != Some(&r.id));
+        let compact = at.width() < 430.0;
+        let edge = at.right() - 12.0;
+        let more_at = Rect::from_min_size(pos2(edge - 32.0, center - 16.0), vec2(32.0, 32.0));
+        let button_right = edge - 36.0;
+        let bw = button.width(p).max(92.0);
+        let button_at = Rect::from_min_size(pos2(button_right - bw, center - 16.0), vec2(bw, 32.0));
+        if items {
+            if selected {
+                ui.data_mut(|d| d.insert_temp(id("more"), more_at));
+            }
+            let mut quiet = ui.new_child(egui::UiBuilder::new().id_salt(me.with("fade")).max_rect(at));
+            quiet.multiply_opacity(0.55 + 0.45 * shown);
+            if w::icon_button(&quiet, me.with("more"), more_at, None, "More", true, selected && self.menu == Some(more_at)).clicked() {
+                self.selected = Some(r.id.clone());
+                self.menu = Some(more_at);
+            }
+        }
+        if act {
+            let mut buttons = ui.new_child(egui::UiBuilder::new().id_salt(me.with("act")).max_rect(at));
+            if r.online == Some(false) && !opening && !open {
+                buttons.multiply_opacity(shown);
+            }
+            if button.show(&buttons, me.with("connect"), button_at).clicked() {
+                self.selected = Some(r.id.clone());
+                if opening {
+                    out.push(Action::Cancel(r.id.clone()));
+                } else {
+                    self.connect(r, false, out);
+                }
+            }
+        }
+        if resp.secondary_clicked() && items {
+            let at = resp.interact_pointer_pos().unwrap_or(at.center());
+            self.menu = Some(Rect::from_min_size(at, vec2(0.0, 0.0)));
+        }
+        let x = if act { button_at.left() - 16.0 } else { button_right - 12.0 };
+
+        // Words.
+        let p = ui.painter();
+        let left = at.left() + 70.0;
+        let mut name_right = x;
+        if !compact {
+            let ink = match tone {
+                Tone::Idle => c.faint,
+                Tone::Good => c.success,
+                Tone::Attention => c.muted,
+            };
+            let a = w::text_in(p, pos2(x, center), Align2::RIGHT_CENTER, &aside, Type::Caption, if c.contrast { c.text } else { ink }, (x - left) * 0.5);
+            name_right = a.left() - 16.0;
+            if opening {
+                w::spinner(ui, pos2(a.left() - 15.0, center), 6.5, if c.contrast { c.text } else { c.accent });
+                name_right -= 22.0;
+            }
+        }
+        let name = w::text_in(p, pos2(left, center - 10.0), Align2::LEFT_CENTER, &r.name, Type::Strong, if r.supported { c.text } else { c.muted }, name_right - left - 20.0);
+        if r.favorite {
+            icons::star(p, pos2(name.right() + 12.0, center - 10.5), 14.0, star(&c));
+        }
+        w::text_in(p, pos2(left, center + 11.0), Align2::LEFT_CENTER, &r.address, Type::Body, c.muted, name_right - left);
+        if ring {
+            ui.painter().rect_stroke(at.shrink(3.0), 9.0, Stroke::new(2.0, if c.contrast { c.text } else { c.accent_hover }), StrokeKind::Inside);
+        }
+    }
+
+    /// What the selected computer needs before it can be used, and whether that is a problem.
+    fn hint(&self) -> Option<(String, bool)> {
+        if let Some(n) = &self.facts.note {
+            return Some((n.clone(), false));
+        }
+        let r = self.current()?;
+        if is_org(r) {
+            return self.facts.organization_note.clone().map(|n| (n, false));
+        }
+        if !r.supported {
+            return Some((format!("{}: {}.", r.name, r.status), false));
+        }
+        if !r.paired {
+            return Some(if self.facts.pairing_allowed {
+                ("On the Mac, choose Pair New Viewer in Glide. Then choose Pair here and compare the codes.".into(), false)
+            } else {
+                ("Your organization has turned off local pairing.".into(), true)
+            });
+        }
+        None
+    }
+
+    /// No computers at all: how to start.
+    fn first(&mut self, ui: &mut Ui, area: Rect, out: &mut Vec<Action>) {
+        let c = Palette::of(ui.ctx());
+        let cloud = self.facts.organization_note.is_some();
+        let (title, text) = if cloud && self.facts.signed_in {
+            ("No computers available", "Your organization’s computers show up here.")
+        } else if cloud && !self.facts.app {
+            ("No computers yet", "Sign in to see your organization’s computers.")
+        } else {
+            ("Add your first computer", "Enter your Mac’s address to control it from here. Macs on your Tailscale network show up by themselves.")
+        };
+        let mid = pos2(area.center().x, area.top() + (area.height() * 0.40).clamp(120.0, 260.0));
+        picture(ui, mid - vec2(0.0, 72.0), &c);
+        w::heading(ui, id("first"), mid + vec2(0.0, 12.0), Align2::CENTER_CENTER, title, Type::Title);
+        let tw = area.width().min(400.0);
+        let mut y = mid.y + 38.0;
+        for l in wrap(ui, text, tw) {
+            w::text(ui.painter(), pos2(mid.x, y + 9.0), Align2::CENTER_CENTER, &l, Type::Body, c.muted);
+            y += 20.0;
+        }
+        y += 22.0;
+        let (label, icon) = if cloud && self.facts.signed_in { ("Look again", icons::REFRESH) } else if cloud && !self.facts.app { ("Sign in", icons::ORGANIZATION) } else { ("Add computer", icons::PLUS) };
+        let b = Button::new(label, Kind::Primary).icon(icon);
+        let bw = b.width(ui.painter());
+        let r = b.show(ui, id("add"), Rect::from_min_size(pos2((mid.x - bw / 2.0).round(), y), vec2(bw, H_CONTROL)));
+        if self.focus_list && self.sheet.is_none() {
+            r.request_focus();
+            self.focus_list = false;
+        }
+        if r.clicked() {
+            match label {
+                "Look again" => out.push(Action::Refresh),
+                "Sign in" => out.push(Action::Organization),
+                _ => self.edit(None, Draft::new_default()),
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Menus and sheets
+
+    fn menu_items(&self, r: &Row) -> Vec<MenuItem<Action>> {
+        let id = || r.id.clone();
+        let item = |icon, label, keys, action| MenuItem { icon, label, keys, danger: false, apart: false, action };
+        let mut v = Vec::new();
+        if is_org(r) && r.supported {
+            v.push(item(icons::EYE, "View only", "", Action::Connect { id: id(), view_only: true }));
+        }
+        if is_saved(r) {
+            v.push(item(icons::STAR, if r.favorite { "Take out of favorites" } else { "Favorite" }, "Alt+T", Action::Favorite { id: id(), on: !r.favorite }));
+            v.push(item(icons::EDIT, "Edit…", "F2", Action::Edit(id())));
+            v.push(item(icons::COPY, "Duplicate", "", Action::Duplicate(id())));
+        }
+        if r.paired && !is_org(r) {
+            v.push(MenuItem { apart: is_saved(r), ..item(icons::UNPAIR, "Unpair…", "", Action::AskUnpair(id())) });
+        }
+        if is_saved(r) {
+            v.push(MenuItem { danger: true, apart: !r.paired, ..item(icons::REMOVE, "Remove…", "Delete", Action::AskRemove(id())) });
+        }
+        v
+    }
+
+    fn menus(&mut self, ctx: &Context, out: &mut Vec<Action>) {
+        let Some(at) = self.menu else { return };
+        // The list can change under an open menu; it always means the computer it shows.
+        let Some(items) = self.current().map(|r| self.menu_items(r)).filter(|v| !v.is_empty()) else {
+            self.menu = None;
+            return;
+        };
+        let result = w::menu(ctx, id("row-menu"), at, &items);
+        if !matches!(result, MenuResult::Open) {
+            self.menu = None;
+            self.focus_list = true;
+        }
+        if let MenuResult::Chosen(a) = result {
+            out.push(a);
+        }
+    }
+
+    fn sheets(&mut self, ctx: &Context, out: &mut Vec<Action>) {
+        let Some(mut sheet) = self.sheet.take() else { return };
+        let close = match &mut sheet {
+            Sheet::Ask(a) => {
+                let (close, chosen) = a.show(ctx, id("ask"));
+                out.extend(chosen);
+                close
+            }
+            Sheet::Form(f) => {
+                let close = self.form(ctx, f, out);
+                if close {
+                    w::sheet_closed(ctx, id("form"));
+                }
+                close
+            }
+        };
+        if close {
+            self.focus_list = true;
+            ctx.request_repaint();
+        } else {
+            self.sheet = Some(sheet);
+        }
+    }
+
+    /// Returns whether to close it.
+    fn form(&mut self, ctx: &Context, f: &mut Form, out: &mut Vec<Action>) -> bool {
+        let me = id("form");
+        let (mut close, mut save) = (false, false);
+        let fresh = std::mem::take(&mut f.fresh);
+        let title = if f.editing.is_some() { "Edit computer" } else { "Add a computer" };
+        let groups = self.facts.groups.clone();
+        w::sheet(ctx, me, 460.0, title, |ui, r| {
+            let c = Palette::of(ctx);
+            w::heading(ui, me.with("title"), pos2(r.left(), r.top() + 11.0), Align2::LEFT_CENTER, title, Type::Heading);
+            let mut y = r.top() + 42.0;
+            let wrong = |f: &Form, x: Field| f.error.as_ref().filter(|e| e.0 == x).map(|e| e.1.clone());
+            let label = |ui: &Ui, y: f32, s: &str| {
+                w::text(ui.painter(), pos2(r.left(), y + 8.0), Align2::LEFT_CENTER, s, Type::Label, c.text);
+            };
+            let note = |ui: &Ui, key: &'static str, y: f32, s: &str, ink: Color32| w::paragraph(ui, me.with(key), pos2(r.left(), y), s, Type::Caption, ink, r.width());
+
+            // The address, with a way to try it.
+            label(ui, y, "Address");
+            y += 24.0;
+            let at = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), H_CONTROL));
+            let bad = wrong(f, Field::Address);
+            let trying = matches!(f.test, Some(Test::Running));
+            let test = Button::new(if trying { "Testing…" } else { "Test" }, Kind::Quiet).enabled(!trying && !f.draft.address.trim().is_empty());
+            let tw = test.width(ui.painter());
+            let address = TextField { value: &mut f.draft.address, hint: "studio.local, 192.168.1.20 or a Tailscale name", name: "Address of the Mac", limit: 255, icon: None, error: bad.is_some(), trailing: tw }.show(ui, me.with("address"), at);
+            if address.changed() {
+                self.turn += 1;
+                f.test = None;
+                f.error = None;
+            }
+            if test.show(ui, me.with("test"), Rect::from_min_max(pos2(at.right() - tw - 4.0, at.top() + 4.0), at.max - vec2(4.0, 4.0))).clicked() {
+                self.turn += 1;
+                f.test = Some(Test::Running);
+                out.push(Action::Test { address: f.draft.address.clone(), turn: self.turn });
+            }
+            y += H_CONTROL + 6.0;
+            y += match (&bad, &f.test) {
+                (Some(e), _) => note(ui, "address-error", y, e, c.danger),
+                (_, Some(Test::Done(Ok(s)))) => note(ui, "test-result", y, s, c.success),
+                (_, Some(Test::Done(Err(s)))) => note(ui, "test-result", y, s, c.warning),
+                _ if f.draft.address.trim().is_empty() => note(ui, "address-note", y, "Leave it empty to wait for the Mac to connect to this PC.", c.faint),
+                _ => note(ui, "address-note", y, "Test checks that Glide answers there.", c.faint),
+            } + 14.0;
+
+            label(ui, y, "Name");
+            y += 24.0;
+            let bad = wrong(f, Field::Name);
+            let hint = if f.draft.address.trim().is_empty() { "Studio Mac" } else { f.draft.address.trim() }.to_string();
+            let at = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), H_CONTROL));
+            let name = TextField { value: &mut f.draft.name, hint: &hint, name: "Name", limit: MAX_NAME, icon: None, error: bad.is_some(), trailing: 0.0 }.show(ui, me.with("name"), at);
+            y += H_CONTROL;
+            if let Some(e) = &bad {
+                y += 6.0 + note(ui, "name-error", y + 6.0, e, c.danger);
+            }
+            y += 16.0;
+
+            // The rest works as it is for almost everyone.
+            let at = Rect::from_min_size(pos2(r.left() - 8.0, y), vec2(126.0, 30.0));
+            if disclosure(ui, me.with("more"), at, "More options", f.more).clicked() {
+                f.more = !f.more;
+            }
+            y += 30.0;
+            let mut group = None;
+            if f.more {
+                y += 10.0;
+                label(ui, y, "Group");
+                y += 24.0;
+                let bad = wrong(f, Field::Group);
+                let at = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), H_CONTROL));
+                let g = TextField { value: &mut f.draft.group, hint: "None", name: "Group", limit: MAX_NAME, icon: None, error: bad.is_some(), trailing: 0.0 }.show(ui, me.with("group"), at);
+                group = Some(g);
+                y += H_CONTROL;
+                if let Some(e) = &bad {
+                    y += 6.0 + note(ui, "group-error", y + 6.0, e, c.danger);
+                }
+                // The groups there are, one click away.
+                let others: Vec<&String> = groups.iter().filter(|g| !g.eq_ignore_ascii_case(f.draft.group.trim())).collect();
+                if !others.is_empty() {
+                    y += 8.0;
+                    let mut x = r.left();
+                    let mut pick = None;
+                    for g in others.into_iter().take(12) {
+                        let cw = w::line(ui.painter(), g, Type::Caption, c.text, 160.0).size().x + 22.0;
+                        if x + cw > r.right() {
+                            x = r.left();
+                            y += 32.0;
+                        }
+                        if chip(ui, me.with(("group", g)), Rect::from_min_size(pos2(x, y), vec2(cw, 26.0)), g).clicked() {
+                            pick = Some(g.clone());
+                        }
+                        x += cw + 6.0;
+                    }
+                    if let Some(g) = pick {
+                        f.draft.group = g;
+                    }
+                    y += 26.0;
+                }
+                y += 18.0;
+                y += w::switch(ui, me.with("favorite"), pos2(r.left(), y), r.width(), "Favorite", "Listed first, here and in the tray menu.", &mut f.draft.favorite, true).1 + 14.0;
+                let has_address = !f.draft.address.trim().is_empty();
+                let mut accept = f.draft.accept_incoming || !has_address;
+                let (changed, h) = w::switch(ui, me.with("accept"), pos2(r.left(), y), r.width(), "Let the Mac connect to this PC", "For networks that only let the Mac call out.", &mut accept, has_address);
+                if changed {
+                    f.draft.accept_incoming = accept;
+                }
+                y += h + 14.0;
+                let mut auto = f.draft.open_when_called && accept;
+                let (changed, h) = w::switch(ui, me.with("auto"), pos2(r.left(), y), r.width(), "Open without asking when it connects", "Otherwise a notification asks first.", &mut auto, accept);
+                if changed {
+                    f.draft.open_when_called = auto;
+                }
+                y += h;
+            }
+            y += 24.0;
+            let b = w::sheet_buttons(ui, pos2(r.right(), y), vec![(me.with("cancel"), Button::new("Cancel", Kind::Secondary)), (me.with("save"), Button::new(if f.editing.is_some() { "Save" } else { "Add computer" }, Kind::Primary))]);
+            close = b[0].clicked();
+            save = b[1].clicked();
+
+            // The first field, or the one that is wrong.
+            let to: &Response = match (&f.error, &group) {
+                (Some((Field::Name, _)), _) => &name,
+                (Some((Field::Group, _)), Some(g)) => g,
+                _ => &address,
+            };
+            if fresh {
+                to.request_focus();
+                select_all(ctx, to.id, if to.id == name.id { &f.draft.name } else { &f.draft.address });
+            }
+            // Enter saves from any field.
+            let in_field = [Some(&address), Some(&name), group.as_ref()].into_iter().flatten().any(|e| e.has_focus() || e.lost_focus());
+            save |= in_field && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            y + H_CONTROL - r.top()
+        });
+        close |= ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if save && !close {
+            let mut draft = f.draft.clone();
+            draft.open_when_called &= draft.address.trim().is_empty() || draft.accept_incoming;
+            out.push(Action::Save { editing: f.editing.clone(), draft });
+        }
+        close
+    }
+}
+
+fn star(c: &Palette) -> Color32 {
+    if c.contrast {
+        c.text
+    } else if c.dark {
+        c.warning
+    } else {
+        Color32::from_rgb(0xE0, 0x8A, 0x00)
+    }
+}
+
+/// The text at the right of a row.
+fn aside(r: &Row, open: bool, app: bool) -> (String, Tone) {
+    if open {
+        ("Window open".into(), Tone::Good)
+    } else if r.active && !app {
+        ("In use now".into(), Tone::Good)
+    } else if is_org(r) || !r.supported {
+        (r.status.clone(), Tone::Idle)
+    } else if r.online == Some(false) {
+        ("Offline".into(), Tone::Idle)
+    } else if !r.paired {
+        ("Not paired yet".into(), Tone::Attention)
+    } else if is_tailscale(r) {
+        ("Found on Tailscale".into(), Tone::Idle)
+    } else {
+        (last_used(&r.last_used), Tone::Idle)
+    }
+}
+
+fn select_all(ctx: &Context, field: Id, text: &str) {
+    let mut s = egui::TextEdit::load_state(ctx, field).unwrap_or_default();
+    s.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
+    egui::TextEdit::store_state(ctx, field, s);
+}
+
+/// The favorites filter.
+fn toggle(ui: &Ui, me: Id, at: Rect, name: &str, on: bool) -> Response {
+    let c = Palette::of(ui.ctx());
+    let r = ui.interact(at, me, Sense::click());
+    r.widget_info(|| WidgetInfo::selected(Role::Switch, true, on, "Show favorites only"));
+    let hover = w::ease(ui.ctx(), me.with("hover"), r.hovered());
+    let t = w::ease(ui.ctx(), me.with("on"), on);
+    let p = ui.painter();
+    p.rect(at, R_CONTROL, c.surface.lerp_to_gamma(c.subtle, hover).lerp_to_gamma(c.accent_muted, t), Stroke::new(1.0, c.border.lerp_to_gamma(c.border_strong, hover).lerp_to_gamma(c.accent, t)), StrokeKind::Inside);
+    let mid = pos2(at.left() + 20.0, at.center().y);
+    let ink = c.muted.lerp_to_gamma(c.text, hover.max(t));
+    if on {
+        icons::star(p, mid, 15.0, star(&c));
+    } else {
+        icons::STAR.draw(p, mid, 16.0, ink);
+    }
+    w::text(p, pos2(at.left() + 36.0, at.center().y), Align2::LEFT_CENTER, name, Type::Label, ink);
+    w::focus_ring(ui, &r, at, R_CONTROL);
+    r
+}
+
+fn chip(ui: &Ui, me: Id, at: Rect, name: &str) -> Response {
+    let c = Palette::of(ui.ctx());
+    let r = ui.interact(at, me, Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let hover = w::ease(ui.ctx(), me.with("hover"), r.hovered());
+    ui.painter().rect(at, 13.0, c.subtle.lerp_to_gamma(c.elevated, hover), Stroke::new(1.0, c.border), StrokeKind::Inside);
+    w::text_in(ui.painter(), at.center(), Align2::CENTER_CENTER, name, Type::Caption, c.muted.lerp_to_gamma(c.text, hover), at.width() - 12.0);
+    w::focus_ring(ui, &r, at, 13.0);
+    r
+}
+
+fn disclosure(ui: &Ui, me: Id, at: Rect, name: &str, open: bool) -> Response {
+    let c = Palette::of(ui.ctx());
+    let r = ui.interact(at, me, Sense::click());
+    r.widget_info(|| WidgetInfo::selected(Role::Button, true, open, name));
+    ui.ctx().accesskit_node_builder(me, |n| n.set_expanded(open));
+    let hover = w::ease(ui.ctx(), me.with("hover"), r.hovered());
+    ui.painter().rect_filled(at, R_CONTROL, c.elevated.gamma_multiply(0.7 * hover));
+    let ink = c.muted.lerp_to_gamma(c.text, hover);
+    if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }.draw(ui.painter(), pos2(at.left() + 16.0, at.center().y), 16.0, ink);
+    w::text(ui.painter(), pos2(at.left() + 28.0, at.center().y), Align2::LEFT_CENTER, name, Type::Label, ink);
+    w::focus_ring(ui, &r, at, R_CONTROL);
+    r
+}
+
+fn hint_height(ui: &Ui, text: &str, width: f32) -> f32 {
+    22.0 + 19.0 * wrap(ui, text, width - 58.0).len() as f32
+}
+
+fn hint_bar(ui: &Ui, at: Rect, text: &str, problem: bool) {
+    let c = Palette::of(ui.ctx());
+    let ink = if problem { c.warning } else if c.dark { c.accent_hover } else { c.accent };
+    ui.painter().rect(at, R_CONTROL, if c.contrast { c.bg } else { c.accent_muted.gamma_multiply(if c.dark { 0.42 } else { 0.75 }) }, Stroke::new(1.0, if c.contrast { c.text } else { c.accent.gamma_multiply(0.28) }), StrokeKind::Inside);
+    icons::INFO.draw(ui.painter(), pos2(at.left() + 22.0, at.top() + 20.5), 18.0, if c.contrast { c.text } else { ink });
+    for (i, l) in wrap(ui, text, at.width() - 58.0).iter().enumerate() {
+        w::text(ui.painter(), pos2(at.left() + 42.0, at.top() + 20.5 + 19.0 * i as f32), Align2::LEFT_CENTER, l, Type::Body, c.text);
+    }
+    ui.interact(at, id("hint"), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Status, true, text));
+}
+
+/// `text` in lines no wider than `width`.
+fn wrap(ui: &Ui, text: &str, width: f32) -> Vec<String> {
+    let wide = |s: &str| w::line(ui.painter(), s, Type::Body, Color32::WHITE, f32::INFINITY).size().x;
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if !line.is_empty() && wide(&longer) > width {
+            out.push(std::mem::replace(&mut line, word.to_string()));
+        } else {
+            line = longer;
+        }
+    }
+    out.push(line);
+    out
+}
+
+/// Two screens, one showing the other: what Glide does.
+fn picture(ui: &Ui, mid: Pos2, c: &Palette) {
+    let p = ui.painter();
+    let screen = |r: Rect, edge: Color32, fill: Color32| {
+        p.rect(r, 9.0, fill, Stroke::new(2.0, edge), StrokeKind::Inside);
+    };
+    let back = Rect::from_center_size(mid + vec2(22.0, -10.0), vec2(116.0, 76.0));
+    let front = Rect::from_center_size(mid + vec2(-26.0, 12.0), vec2(116.0, 76.0));
+    screen(back, c.accent.gamma_multiply(if c.contrast { 1.0 } else { 0.75 }), if c.contrast { c.bg } else { c.accent_muted });
+    screen(front, c.border_strong, c.surface);
+    for (i, w) in [44.0, 64.0, 30.0].into_iter().enumerate() {
+        let at = front.min + vec2(16.0, 19.0 + 15.0 * i as f32);
+        p.rect_filled(Rect::from_min_size(at, vec2(w, 5.0)), 2.5, if i == 1 { c.accent } else { c.border_strong });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::caption::{Caption, Part};
+    use crate::ui::surface::shot::Window;
+    use crate::ui::theme::{Contrast, DARK, LIGHT};
+
+    fn row(id: &str, name: &str, address: &str) -> Row {
+        Row { id: id.into(), name: name.into(), address: address.into(), group: String::new(), status: "Paired".into(), paired: true, last_used: "2 hours ago".into(), active: false, favorite: false, supported: true, online: None }
+    }
+
+    fn rows() -> Vec<Row> {
+        let ts = crate::tailscale::TS_ROW_PREFIX;
+        vec![
+            Row { favorite: true, active: true, online: Some(true), last_used: "Just now".into(), ..row("a", "Studio Mac", "studio.example.ts.net") },
+            Row { online: Some(true), ..row("b", "MacBook Pro", "192.168.1.20") },
+            Row { online: Some(false), last_used: "2026-11-02".into(), ..row("c", "Render Mac mini with a name that goes on for longer than there is room for", "render-01.example.ts.net:7421") },
+            Row { group: "Office".into(), paired: false, status: "Not paired".into(), last_used: "Never".into(), ..row("d", "Front desk", "10.0.4.18") },
+            Row { group: "Office".into(), last_used: "Yesterday".into(), ..row("e", "\u{5de5}\u{4f5c}\u{5ba4} Mac \u{b9e5} \u{30de}\u{30c3}\u{30af}", "mac-tokyo.local") },
+            Row { group: "Office".into(), last_used: "3 days ago".into(), ..row("f", "\u{645}\u{643}\u{62a}\u{628} Mac (\u{5de}\u{5e9}\u{5e8}\u{5d3} 12)", "mac-dubai.local") },
+            Row { group: "Tailscale".into(), online: Some(true), paired: false, status: "Online on Tailscale".into(), ..row(&format!("{ts}g"), "Edit bay", "edit-bay.example.ts.net") },
+            Row { group: "Tailscale".into(), online: Some(false), supported: false, paired: false, status: "Offline on Tailscale".into(), ..row(&format!("{ts}h"), "Old iMac", "imac.example.ts.net") },
+        ]
+    }
+
+    /// What an ordinary list looks like.
+    fn everyday() -> Vec<Row> {
+        let ts = crate::tailscale::TS_ROW_PREFIX;
+        vec![
+            Row { favorite: true, active: true, online: Some(true), last_used: "Just now".into(), ..row("a", "Studio Mac", "studio.example.ts.net") },
+            Row { online: Some(true), last_used: "Yesterday".into(), ..row("b", "MacBook Pro", "192.168.1.20") },
+            Row { online: Some(false), last_used: "3 days ago".into(), ..row("c", "Render Mac mini", "render-01.example.ts.net") },
+            Row { group: "Office".into(), online: Some(true), last_used: "2 hours ago".into(), ..row("d", "Front desk", "10.0.4.18") },
+            Row { group: "Office".into(), paired: false, status: "Not paired".into(), last_used: "Never".into(), ..row("e", "Meeting room", "10.0.4.21") },
+            Row { group: "Tailscale".into(), online: Some(true), paired: false, status: "Online on Tailscale".into(), ..row(&format!("{ts}g"), "Edit bay", "edit-bay.example.ts.net") },
+        ]
+    }
+
+    fn facts() -> Facts {
+        Facts { app: true, sharing: ("This PC can be controlled".into(), Tone::Good), pairing_allowed: true, groups: vec!["Office".into(), "Home".into()], ..Default::default() }
+    }
+
+    fn view() -> Computers {
+        let mut v = Computers::new(facts());
+        v.set_rows(rows(), None);
+        v
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn press(w: &mut Window, v: &mut Computers, events: Vec<Event>) -> Vec<Action> {
+        let mut out = Vec::new();
+        w.frame(0.05, events, |ui| out.extend(v.ui(ui)));
+        w.settle(|ui| out.extend(v.ui(ui)));
+        out
+    }
+
+    fn click(at: Pos2, button: egui::PointerButton) -> Vec<Vec<Event>> {
+        let b = |pressed| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
+        vec![vec![Event::PointerMoved(at)], vec![b(true)], vec![b(false)]]
+    }
+
+    /// Pictures of every state, to look at (`GLIDE_UI_SHOTS`).
+    #[test]
+    fn pictures() {
+        let shots = std::env::var_os("GLIDE_UI_SHOTS").is_some();
+        let high = Palette::contrast(Contrast {
+            window: Color32::BLACK,
+            text: Color32::WHITE,
+            disabled: Color32::from_rgb(0x3f, 0xf2, 0x3f),
+            highlight: Color32::from_rgb(0x1a, 0xeb, 0xff),
+            highlight_text: Color32::BLACK,
+            link: Color32::from_rgb(0xff, 0xff, 0x00),
+        });
+        let all = if shots { vec![("dark", DARK), ("light", LIGHT), ("contrast", high)] } else { vec![("dark", DARK)] };
+        for (name, p) in all {
+            let scales: &[f32] = if shots && name != "contrast" { &[1.0, 1.25, 1.5, 2.0] } else { &[1.0] };
+            std::thread::scope(|threads| for &scale in scales {
+                threads.spawn(move || {
+                let show = |what: &str, size: (f32, f32), mut v: Computers, steps: Vec<Vec<Event>>| {
+                    if scale != 1.0 && scale != 1.5 && what != "list" && what != "names" {
+                        return;
+                    }
+                    // Only some, while working on one.
+                    if std::env::var("GLIDE_UI_ONLY").is_ok_and(|o| !format!("{what}-{name}-{scale}").contains(&o)) {
+                        return;
+                    }
+                    let mut w = Window::new(p, size, scale);
+                    let caption = Caption { parts: vec![Part::Minimize, Part::Maximize, Part::Close], active: true, ..Default::default() };
+                    let mut ui = |ui: &mut Ui| {
+                        drop(v.ui(ui));
+                        caption.show(ui.ctx());
+                    };
+                    w.settle(&mut ui);
+                    for s in steps {
+                        w.frame(0.05, s, &mut ui);
+                    }
+                    w.settle(&mut ui);
+                    w.save(&format!("computers-{what}-{name}-{scale}"));
+                };
+                let size = (960.0, 640.0);
+                show("names", size, view(), vec![vec![Event::PointerMoved(pos2(600.0, 270.0))]]);
+                let mut v = view();
+                v.facts.opening = vec!["b".into()];
+                v.set_rows(everyday(), None);
+                show("list", size, v, vec![vec![Event::PointerMoved(pos2(600.0, 340.0))]]);
+                show("keyboard", size, view(), vec![vec![key(Key::ArrowDown, Modifiers::NONE)], vec![key(Key::End, Modifiers::NONE)]]);
+                show("menu", size, view(), click(pos2(480.0, 180.0), egui::PointerButton::Secondary));
+                show("narrow", (640.0, 480.0), view(), vec![]);
+                let mut v = view();
+                v.edit(Some("d".into()), Draft { name: "\u{5de}\u{5e9}\u{5e8}\u{5d3} Mac 12".into(), group: "Office".into(), ..Default::default() });
+                show("small-edit", (640.0, 480.0), v, vec![vec![key(Key::Tab, Modifiers::NONE)], vec![key(Key::A, Modifiers::COMMAND)]]);
+                let mut v = view();
+                v.edit(None, Draft { address: "studio.local".into(), ..Default::default() });
+                show("field-menu", size, v, click(pos2(420.0, 228.0), egui::PointerButton::Secondary));
+                show("wide", (1600.0, 900.0), view(), vec![]);
+                let mut v = Computers::new(facts());
+                v.set_rows(vec![], None);
+                show("first", size, v, vec![]);
+                let mut v = view();
+                v.search = "nothing like it".into();
+                v.set_rows(vec![], None);
+                show("none", size, v, vec![]);
+                let mut v = view();
+                v.edit(None, Draft::new_default());
+                show("add", size, v, vec![]);
+                let mut v = view();
+                v.edit(Some("d".into()), Draft { name: "Front desk".into(), address: "10.0.4.18".into(), group: "Reception".into(), favorite: true, ..Default::default() });
+                v.refused(Field::Name, "Another computer already has this name.".into());
+                show("edit", (960.0, 760.0), v, vec![]);
+                let mut v = view();
+                v.ask("Remove Studio Mac?".into(), "This removes the saved computer from this PC. The Mac is not changed.".into(), "Remove", Action::Remove("a".into()));
+                show("ask", size, v, vec![]);
+                let mut v = view();
+                v.facts.app = false;
+                v.facts.organization = Some("Sign out".into());
+                v.facts.organization_note = Some("Signed in to Example Studios as sam@example.com.".into());
+                show("session", size, v, vec![]);
+                });
+            });
+        }
+    }
+
+    /// How long frames take while things move: `cargo test --release ui::computers::tests::motion --
+    /// --ignored --nocapture` (docs/design/UI_TOOLKIT.md has the numbers).
+    #[test]
+    #[ignore]
+    fn motion() {
+        for (name, size) in [("980 x 680", (980.0, 680.0)), ("3840 x 2160", (2560.0, 1440.0))] {
+            let mut w = Window::new(DARK, size, 1.5);
+            let mut v = view();
+            let more: Vec<Row> = (0..40).map(|i| row(&format!("m{i}"), &format!("Mac {i}"), "mac.example.ts.net")).collect();
+            v.rows.extend(more);
+            w.settle(|ui| drop(v.ui(ui)));
+            let run = |what: &str, w: &mut Window, v: &mut Computers, steps: &mut dyn FnMut(usize, &mut Window) -> Vec<Event>| {
+                let mut ms: Vec<f64> = (0..240)
+                    .map(|i| {
+                        let events = steps(i, w);
+                        let t = std::time::Instant::now();
+                        w.frame(1.0 / 120.0, events, |ui| drop(v.ui(ui)));
+                        t.elapsed().as_secs_f64() * 1000.0
+                    })
+                    .collect();
+                ms.sort_by(f64::total_cmp);
+                let [view, diff, mesh, paint, area] = crate::ui::surface::STAGES.take().map(|s| s / 240.0);
+                println!("{name:12} {what:8} p50 {:5.2} ms  p95 {:5.2} ms  max {:5.2} ms   mean: view {view:.2}, compare {diff:.2}, mesh {mesh:.2}, paint {paint:.2} ms for {area:.2} Mpx", ms[120], ms[228], ms[239]);
+            };
+            let x = size.0 * 0.6;
+            run("idle", &mut w, &mut v, &mut |_, _| vec![]);
+            run("hover", &mut w, &mut v, &mut |i, _| vec![Event::PointerMoved(pos2(x, 180.0 + (i as f32 * 3.0) % 420.0))]);
+            let wheel = |d: f32| Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, d), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Modifiers::NONE };
+            run("scroll", &mut w, &mut v, &mut |i, _| if i % 12 == 0 { vec![wheel(if i < 120 { -100.0 } else { 100.0 })] } else { vec![] });
+            // Open and close the form, over and over.
+            run("sheet", &mut w, &mut v, &mut |i, _| match i % 40 {
+                0 => vec![key(Key::N, Modifiers::COMMAND)],
+                20 => vec![key(Key::Escape, Modifiers::NONE)],
+                _ => vec![],
+            });
+            run("resize", &mut w, &mut v, &mut |i, w| {
+                w.size = (size.0 - (i % 60) as f32, size.1 - (i % 60) as f32);
+                vec![]
+            });
+        }
+    }
+
+    #[test]
+    fn the_keyboard_does_everything() {
+        let mut w = Window::new(DARK, (960.0, 640.0), 1.0);
+        let mut v = view();
+        assert_eq!(press(&mut w, &mut v, vec![]), vec![]);
+        assert_eq!(v.selected.as_deref(), Some("a"), "the one in use");
+        press(&mut w, &mut v, vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(v.selected.as_deref(), Some("b"));
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]), vec![Action::Connect { id: "b".into(), view_only: false }]);
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::F2, Modifiers::NONE)]), vec![Action::Edit("b".into())]);
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Delete, Modifiers::NONE)]), vec![Action::AskRemove("b".into())]);
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::T, Modifiers::ALT)]), vec![Action::Favorite { id: "b".into(), on: true }]);
+        press(&mut w, &mut v, vec![Event::Text("fr".into())]);
+        assert_eq!(v.selected.as_deref(), Some("d"), "typing a name goes to it");
+        press(&mut w, &mut v, vec![key(Key::End, Modifiers::NONE)]);
+        // One that can't be used doesn't connect, however it is asked.
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]), vec![]);
+        // Searching, then Enter for what is selected; Escape clears the search first.
+        press(&mut w, &mut v, vec![key(Key::F, Modifiers::COMMAND)]);
+        assert_eq!(press(&mut w, &mut v, vec![Event::Text("st".into())]), vec![Action::Filter]);
+        assert_eq!(v.search, "st");
+        v.set_rows(vec![rows().remove(0)], None);
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]), vec![Action::Connect { id: "a".into(), view_only: false }]);
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Escape, Modifiers::NONE)]), vec![Action::Filter]);
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Escape, Modifiers::NONE)]), vec![Action::Close]);
+    }
+
+    #[test]
+    fn phrases() {
+        for (from, to) in [("Never", "Never used"), ("Just now", "Used just now"), ("2 hours ago", "Used 2 hours ago"), ("5 days ago", "Used 5 days ago"), ("Yesterday", "Used yesterday"), ("2026-01-02", "Used on 2026-01-02")] {
+            assert_eq!(last_used(from), to);
+        }
+        let r = Row { active: true, ..row("a", "Studio Mac", "studio.local") };
+        assert_eq!(aside(&r, true, true).0, "Window open");
+        assert_eq!(aside(&r, false, false).0, "In use now");
+        assert_eq!(aside(&Row { active: false, online: Some(false), ..r }, false, true).0, "Offline");
+    }
+
+    #[test]
+    fn a_starting_window_is_not_started_twice() {
+        let mut w = Window::new(DARK, (960.0, 640.0), 1.0);
+        let mut v = view();
+        v.facts.opening = vec!["b".into()];
+        press(&mut w, &mut v, vec![]);
+        press(&mut w, &mut v, vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(v.selected.as_deref(), Some("b"));
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]), vec![]);
+        // Its button stops it.
+        let at = pos2(960.0 - 32.0 - 12.0 - 36.0 - 40.0, 276.0);
+        let mut got = Vec::new();
+        for e in click(at, egui::PointerButton::Primary) {
+            w.frame(0.05, e, |ui| got.extend(v.ui(ui)));
+        }
+        assert_eq!(got, vec![Action::Cancel("b".into())]);
+        // Also when its window is there already, and still connecting: then Enter shows it.
+        v.rows[1].active = true;
+        press(&mut w, &mut v, vec![key(Key::ArrowUp, Modifiers::NONE)]);
+        press(&mut w, &mut v, vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        v.focus_list = true;
+        press(&mut w, &mut v, vec![]);
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]), vec![Action::Connect { id: "b".into(), view_only: false }]);
+        got.clear();
+        for e in click(at, egui::PointerButton::Primary) {
+            w.frame(0.05, e, |ui| got.extend(v.ui(ui)));
+        }
+        assert_eq!(got, vec![Action::Cancel("b".into())]);
+    }
+
+    #[test]
+    fn quick_keys_are_taken_one_by_one() {
+        let mut w = Window::new(DARK, (960.0, 640.0), 1.0);
+        let mut v = view();
+        press(&mut w, &mut v, vec![]);
+        let got = press(&mut w, &mut v, vec![key(Key::ArrowDown, Modifiers::NONE), key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(got, vec![Action::Connect { id: "b".into(), view_only: false }], "not the one that was selected before");
+    }
+
+    #[test]
+    fn a_question_is_answered_no_by_default() {
+        for (keys, want) in [
+            (vec![Key::Enter], vec![]),
+            (vec![Key::Escape], vec![]),
+            (vec![Key::Tab, Key::Enter], vec![Action::Remove("a".into())]),
+        ] {
+            let mut w = Window::new(DARK, (960.0, 640.0), 1.0);
+            let mut v = view();
+            v.ask("Remove?".into(), "Text".into(), "Remove", Action::Remove("a".into()));
+            press(&mut w, &mut v, vec![]);
+            let mut got = Vec::new();
+            for k in keys {
+                got.extend(press(&mut w, &mut v, vec![key(k, Modifiers::NONE)]));
+            }
+            assert_eq!(got, want);
+            assert!(v.sheet.is_none());
+        }
+    }
+
+    #[test]
+    fn the_form_adds_and_points_at_what_is_wrong() {
+        let mut w = Window::new(LIGHT, (960.0, 640.0), 1.0);
+        let mut v = view();
+        press(&mut w, &mut v, vec![key(Key::N, Modifiers::COMMAND)]);
+        press(&mut w, &mut v, vec![Event::Text("studio.local".into())]);
+        let got = press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]);
+        let draft = Draft { address: "studio.local".into(), ..Draft::new_default() };
+        assert_eq!(got, vec![Action::Save { editing: None, draft }]);
+        v.refused(Field::Name, "Taken.".into());
+        press(&mut w, &mut v, vec![]);
+        assert_eq!(w.surface.ctx.memory(|m| m.focused()), Some(id("form").with("name")));
+        v.saved();
+        press(&mut w, &mut v, vec![]);
+        assert!(v.sheet.is_none());
+    }
+}

@@ -290,7 +290,7 @@ control, screen sharing, control mac, low latency, open source.
 **Screenshots** (PNG, at least 1366×768, real UI, no personal names or addresses in them; one is
 enough, four or more are better):
 
-- [ ] The computer list (Glide — Connections) with a saved Mac.
+- [ ] The computer list with a saved Mac.
 - [ ] An active remote session showing the Mac's desktop.
 - [ ] This computer, or the pairing dialog with its 6-digit code.
 - [ ] Settings (Glide — Settings).

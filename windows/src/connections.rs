@@ -458,6 +458,8 @@ pub struct Row {
     pub active: bool,
     pub favorite: bool,
     pub supported: bool,
+    /// Whether the computer is on, where Tailscale or the organization says so.
+    pub online: Option<bool>,
 }
 
 /// Every search word must match the same computer, but words may match different fields.
@@ -516,6 +518,7 @@ pub fn saved_rows(c: &Config, filter: &str, favorites_only: bool, now: std::time
                 active: c.active_connection.as_deref() == Some(s.id.as_str()),
                 favorite: s.favorite,
                 supported: s.is_supported(),
+                online: None,
             }
         })
         .collect()

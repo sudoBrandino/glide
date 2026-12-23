@@ -133,7 +133,7 @@ pub fn show(hwnd: HWND) {
         return;
     }
     let restart = ctx.restart.into_inner();
-    if !restart.is_empty() {
+    if !restart.is_empty() && super::app::is_viewer() {
         let text = format!(
             "Restart Glide now to use the new {}?\n\nThe connection to the Mac closes and opens again. If you restart later, the changes apply then.",
             logic::join_words(&restart)
@@ -633,7 +633,15 @@ unsafe fn commit(h: HWND, ctx: &Ctx) -> bool {
             ch = logic::diff(&before, &after, &ctx.running);
         }
     }
-    super::app::update_store(|c| logic::apply(c, &before, &after));
+    if let Err(e) = super::app::update_store_or_undo(|c| logic::apply(c, &before, &after)) {
+        // Nothing of it is used, and nothing may look saved. Start at sign-in is Windows' setting: put it back.
+        if ch.autostart.is_some() {
+            let _ = super::setup::set_autostart(before.autostart, &super::setup::current_exe());
+        }
+        crate::viewer_log!("settings: not saved: {e}");
+        set_status(h, ctx, &format!("Not saved: {e}"), Some(Field::DownloadDir));
+        return false;
+    }
     // `apply` may have moved pins (a listen-port change re-keys listen-mode pairings): show the
     // pairings as saved, or the moved one would drop out of the list until Settings reopens.
     after.paired = super::app::store_snapshot().config.pinned_hosts.keys().cloned().collect();
@@ -650,7 +658,9 @@ unsafe fn commit(h: HWND, ctx: &Ctx) -> bool {
     *ctx.saved.borrow_mut() = after.clone();
     load(h, ctx, &Draft::from_settings(&after));
     let pending = ctx.restart.borrow().clone();
-    let text = if pending.is_empty() {
+    let text = if !super::app::is_viewer() {
+        format!("Saved. Computers you connect to from now on use it.{note}")
+    } else if pending.is_empty() {
         format!("Saved.{note}")
     } else {
         format!("Saved. The new {} take effect when Glide restarts (it offers to when you close this window).{note}", logic::join_words(&pending))

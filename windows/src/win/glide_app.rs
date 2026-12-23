@@ -85,6 +85,10 @@ struct Session {
     pid: u32,
     id: String,
     conn: Arc<Conn>,
+    /// None until it says so (an older version never does).
+    doing: Option<ipc::SessionState>,
+    /// Cancelled: on its way out.
+    closing: bool,
 }
 
 /// The agent process the app started.
@@ -124,6 +128,8 @@ struct State {
     firewall: Option<String>,
     sessions: Vec<Session>,
     launching: HashMap<String, Instant>,
+    /// Cancelled before their window was there: it closes as soon as it is.
+    cancelled: HashMap<String, Instant>,
     /// Open prompts' cancel flags, by seq.
     prompts: HashMap<u64, Arc<AtomicBool>>,
     /// Open the pairing window once the agent is connected (`--pair`, Pair a new device…).
@@ -861,7 +867,7 @@ fn warn(title: &str, text: &str) {
 /// Open a session window for saved computer `id` (or `org`), or bring its open one forward.
 fn open_session(id: &str) {
     super::reverse::opened(id);
-    let open = state().sessions.iter().find(|s| s.id == id).map(|s| (s.pid, s.conn.clone()));
+    let open = state().sessions.iter().find(|s| s.id == id && !s.closing).map(|s| (s.pid, s.conn.clone()));
     if let Some((pid, conn)) = open {
         unsafe {
             let _ = AllowSetForegroundWindow(pid);
@@ -874,6 +880,11 @@ fn open_session(id: &str) {
     if st.launching.get(id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) {
         return;
     }
+    // Cancelled a moment ago and its window is still on its way: let it come after all.
+    if let Some(t) = st.cancelled.remove(id).filter(|t| t.elapsed() < LAUNCH_GRACE) {
+        st.launching.insert(id.to_string(), t);
+        return;
+    }
     st.launching.insert(id.to_string(), Instant::now());
     drop(st);
     crate::viewer_log!("opening a window for {id}");
@@ -884,14 +895,34 @@ fn open_session(id: &str) {
 }
 
 fn open_session_ids() -> Vec<String> {
-    state().sessions.iter().map(|s| s.id.clone()).collect()
+    state().sessions.iter().filter(|s| !s.closing).map(|s| s.id.clone()).collect()
+}
+
+/// Session windows on their way. One that never comes stops counting after a while.
+fn launching_session_ids() -> Vec<String> {
+    state().launching.iter().filter(|(_, t)| t.elapsed() < LAUNCH_GRACE).map(|(id, _)| id.clone()).collect()
+}
+
+/// The ones not connected yet, for the list.
+fn opening_session_ids() -> Vec<String> {
+    let connecting = state().sessions.iter().filter(|s| s.doing == Some(ipc::SessionState::Connecting) && !s.closing).map(|s| s.id.clone()).collect();
+    [launching_session_ids(), connecting].concat()
+}
+
+/// Stop connecting to `id`: its window closes, or will as soon as it is there.
+fn cancel_session(id: &str) {
+    let mut st = state();
+    if let Some(t) = st.launching.remove(id) {
+        st.cancelled.insert(id.to_string(), t);
+    }
+    for s in st.sessions.iter_mut().filter(|s| s.id == id && s.doing == Some(ipc::SessionState::Connecting)) {
+        s.closing = s.conn.send(&Msg::Quit {}).is_ok();
+    }
 }
 
 /// Session windows open or starting (reverse connect stays off the port of one that listens).
 fn busy_session_ids() -> Vec<String> {
-    let st = state();
-    let launching = st.launching.iter().filter(|(_, t)| t.elapsed() < LAUNCH_GRACE).map(|(id, _)| id.clone());
-    st.sessions.iter().map(|s| s.id.clone()).chain(launching).collect()
+    [open_session_ids(), launching_session_ids()].concat()
 }
 
 /// Reverse connect started a session process for `id` (`true`), or that process ended (`false`).
@@ -953,6 +984,12 @@ fn on_client(c: Arc<Conn>) {
                 let _ = c.send(&Msg::Sessions { host, cloud_session, viewers });
             }
             (Some(Role::Agent), m) => from_agent(&c, m),
+            (Some(Role::Session), Msg::SessionState { state: now }) => {
+                if let Some(s) = state().sessions.iter_mut().find(|s| Arc::ptr_eq(&s.conn, &c)) {
+                    s.doing = Some(now);
+                }
+                super::connections::app_window_changed();
+            }
             (Some(Role::Session), Msg::OpenApp { this_computer }) => activate(Activation { show_main: !this_computer, this_computer, pair: false }),
             (Some(r), other) => crate::viewer_log!("pipe: ignored {other:?} from {r:?}"),
         }
@@ -983,8 +1020,15 @@ fn hello(c: &Arc<Conn>, role: Role, id: Option<String>, version: &str) {
         Role::Session => {
             let id = id.unwrap_or_default();
             st.launching.remove(&id);
-            st.sessions.push(Session { pid: c.peer_pid, id, conn: c.clone() });
+            let same = version == env!("CARGO_PKG_VERSION");
+            let closing = st.cancelled.remove(&id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) && same;
+            // It is connecting until it says otherwise.
+            let doing = same.then_some(ipc::SessionState::Connecting);
+            st.sessions.push(Session { pid: c.peer_pid, id, conn: c.clone(), doing, closing });
             drop(st);
+            if same {
+                let _ = c.send(&if closing { Msg::Quit {} } else { Msg::Follow {} });
+            }
             super::connections::app_window_changed();
             post(WM_REFRESH);
         }
@@ -1319,6 +1363,8 @@ fn side() -> super::connections::AppSide {
     super::connections::AppSide {
         connect: Box::new(open_session),
         open: Box::new(open_session_ids),
+        opening: Box::new(opening_session_ids),
+        cancel: Box::new(cancel_session),
         org: if app().org { Some(Box::new(|| open_session(crate::viewer_main::ORG_SESSION))) } else { None },
         this_computer: Box::new(|owner| show_this_computer(Some(owner), false)),
     }

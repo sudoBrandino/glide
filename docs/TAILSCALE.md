@@ -46,7 +46,7 @@ Glide dials at most two addresses: the online peer's Tailscale IPv4 (only when t
 
 ### Windows viewer (`glide-client.exe`)
 
-- **Connections window:** Opens with a **Tailscale** group listing discovered macOS peers on your tailnet, showing MagicDNS name, Tailscale IP, online/offline status, direct vs. DERP relay path, and whether each Mac is already paired. Select a peer and click **Connect** to save and connect in one step.
+- **Computer list:** Has a **Tailscale** group listing discovered macOS peers on your tailnet, showing MagicDNS name, Tailscale IP, online/offline status, direct vs. DERP relay path, and whether each Mac is already paired. Select a peer and click **Connect** to save and connect in one step.
 - **Setup dialog:** Displays **This PC's address** with your Tailscale MagicDNS name and IP first and LAN IP second. **Test** checks the address exactly as typed.
 - **Tailscale-first dialing with fallback:** By default (`"prefer_tailscale": true` in `config.json`), dialing a Mac by its tailnet name tries its Tailscale IP first and falls back to the name (see *How dialing works*). The saved address and its key pin are never rewritten.
 - **CLI flags:**
@@ -90,7 +90,7 @@ Glide dials at most two addresses: the online peer's Tailscale IPv4 (only when t
 
 ## Direct vs. DERP relay performance
 
-Tailscale establishes a direct encrypted WireGuard peer-to-peer path whenever NAT traversal succeeds (`direct`), giving near-LAN latency and full bitrate for 60–120 Hz HEVC streaming. When strict firewalls force traffic through a Tailscale DERP relay (`relay (<region>)`), latency is higher and bandwidth is lower — Glide shows the `direct` or `relay (<region>)` indicator in `--tailscale` output and the Connections window so you can tell at a glance.
+Tailscale establishes a direct encrypted WireGuard peer-to-peer path whenever NAT traversal succeeds (`direct`), giving near-LAN latency and full bitrate for 60–120 Hz HEVC streaming. When strict firewalls force traffic through a Tailscale DERP relay (`relay (<region>)`), latency is higher and bandwidth is lower — Glide shows the `direct` or `relay (<region>)` indicator in `--tailscale` output and the computer list so you can tell at a glance.
 
 ## Security & managed mode
 

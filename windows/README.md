@@ -179,7 +179,7 @@ Glide remembers the Macs it connects to; each session window shows one of them.
   by default and its config can't tell that from a choice. A computer without an address only
   waits for its Mac and keeps it. It needs the **Glide (reverse connect)** firewall rule (This
   computer → Repair firewall…); if the port is taken, a notification says so.
-- **Search** (Alt+S) matches all words on the same computer, in any order. Try `office 10.0`
+- **Search** (Ctrl+F or Alt+S) matches all words on the same computer, in any order. Try `office 10.0`
   for a group and part of an address. Tailscale peers also match tailnet names, IPs and tags.
   Organization hosts match the organization name and tags. The count includes all visible results.
 - **Favorite** (Alt+T) stars the selected saved connection without switching sessions. Use
@@ -201,7 +201,7 @@ Glide remembers the Macs it connects to; each session window shows one of them.
   `listen:PORT`; when its address is then entered (Set up, or an upgrade from an older viewer)
   that pin moves to the new connection, so other saved Macs don't inherit it.
 - Test hook (`--features test-hooks` builds only): `GLIDE_CONNS_DUMP=x.bmp` saves a capture of the
-  Connections window after about 0.5 s and closes it.
+  computer list after about 0.5 s and closes it.
 
 ### Settings window
 
@@ -735,7 +735,7 @@ policy wins, nothing is mixed between the two); `DisableLANMode` applies if eith
 - **Viewer.** The Glide window (*Organization…*) and a `--viewer` window's tray: *Sign in to your organization…* opens the browser on the
   sign-in page (only an `https` page on the `CloudURL`'s host) and shows the code it should display; the
   dialog closes once you approve (device authorization grant; polling backs off on network and server
-  errors). The Connections window then lists the organization's computers in an
+  errors). The computer list then shows the organization's computers in an
   *Organization* group (online first, "asks for approval", "view only"); the status line shows the
   organization and who is signed in. **Connect** (or **Connect (view only)**) shows "Waiting for NAME to
   approve…" while the person at the host decides, then "Connecting … through Glide Cloud". The session runs
