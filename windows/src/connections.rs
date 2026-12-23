@@ -1,5 +1,5 @@
 //! Saved connections: the Macs this viewer knows, managed in the Connections window (tray /
-//! Glide menu → Connections…) and picked with `--connection NAME`.
+//! Glide menu → Computers…) and picked with `--connection NAME`.
 //!
 //! Platform independent so the model is unit-tested off Windows; `win::connections` is the UI.
 //!
@@ -95,7 +95,7 @@ impl SavedConnection {
     pub fn address_label(&self) -> String {
         let a = self.address.trim();
         if a.is_empty() {
-            "Waits for the Mac to connect".into()
+            "Waits for the computer to connect".into()
         } else {
             a.to_string()
         }
@@ -156,7 +156,7 @@ pub fn validate(c: &Config, draft: &Draft, editing: Option<&str>) -> Result<Draf
     }
     d.name = collapse_ws(&d.name);
     if d.name.is_empty() {
-        d.name = if d.address.is_empty() { "Mac (waits for it to connect)".to_string() } else { d.address.clone() };
+        d.name = if d.address.is_empty() { "Computer (waits for it to connect)".to_string() } else { d.address.clone() };
     }
     if d.name.chars().count() > MAX_NAME {
         return Err((Field::Name, format!("Use a shorter name (at most {MAX_NAME} characters)")));
@@ -458,6 +458,8 @@ pub struct Row {
     pub active: bool,
     pub favorite: bool,
     pub supported: bool,
+    /// Whether the computer is on, where Tailscale or the organization says so.
+    pub online: Option<bool>,
 }
 
 /// Every search word must match the same computer, but words may match different fields.
@@ -516,6 +518,7 @@ pub fn saved_rows(c: &Config, filter: &str, favorites_only: bool, now: std::time
                 active: c.active_connection.as_deref() == Some(s.id.as_str()),
                 favorite: s.favorite,
                 supported: s.is_supported(),
+                online: None,
             }
         })
         .collect()
@@ -831,7 +834,7 @@ mod tests {
         assert_eq!(names, ["Alpha", "beta", "Omega", "Zeta"]);
         assert_eq!(r[1].status, "Paired with Beta Mac");
         assert!(r[1].paired);
-        assert_eq!(r[0].address, "Waits for the Mac to connect");
+        assert_eq!(r[0].address, "Waits for the computer to connect");
         assert!(r[3].active);
         assert_eq!(r[0].last_used, "Never");
         let f: Vec<_> = rows(&c, "office", now).into_iter().map(|r| r.name).collect();

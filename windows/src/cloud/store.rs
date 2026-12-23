@@ -810,7 +810,9 @@ mod tests {
         let s1 = s.clone();
         let t_forget = std::thread::spawn(move || s1.forget_revoked());
 
-        rx.recv_timeout(Duration::from_secs(2)).expect("forget_revoked entered load()");
+        // Long: other tests write at the same time, and every store in this process takes turns
+        // on WRITE_LOCK. On a busy machine its turn can take seconds to come.
+        rx.recv_timeout(Duration::from_secs(60)).expect("forget_revoked entered load()");
         let s2 = s.clone();
         let live2 = live.clone();
         let t_save = std::thread::spawn(move || s2.save(&live2).unwrap());
