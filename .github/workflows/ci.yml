@@ -259,7 +259,8 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --locked --all-targets --features linux-desktop -- -D warnings
       - name: cargo test (host, FFmpeg and Wayland modules)
-        run: cargo test --locked --features linux-desktop --lib -- host:: linux:: test_input::
+        run: |
+          cargo test --locked --features linux-desktop --lib -- host:: linux:: test_input::
       - name: Build
         run: |
           cargo build --locked --features linux-desktop --bin Glide
