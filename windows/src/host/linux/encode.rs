@@ -179,14 +179,14 @@ impl Encoder {
             c.rc_max_rate = c.bit_rate;
             // A tenth of a second: a keyframe can't take the connection for long.
             c.rc_buffer_size = (c.bit_rate / 10).min(c_int::MAX as i64) as c_int;
-            // Keyframes only when asked for.
+            // Keyframes only when asked for (`sc_threshold`: x264 would add some when the picture changes a lot).
             c.gop_size = c_int::MAX;
             c.max_b_frames = 0;
             c.color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
             c.colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
             c.color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
             c.color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
-            for (k, v) in [(c"preset", c"superfast"), (c"tune", c"zerolatency"), (c"forced-idr", c"1"), (c"allow_skip_frames", c"0")] {
+            for (k, v) in [(c"preset", c"superfast"), (c"tune", c"zerolatency"), (c"forced-idr", c"1"), (c"sc_threshold", c"0"), (c"allow_skip_frames", c"0")] {
                 ff::av_opt_set(c.priv_data, k.as_ptr(), v.as_ptr(), 0);
             }
             let r = ff::avcodec_open2(e.ctx, codec, null_mut());
@@ -273,6 +273,23 @@ mod tests {
             assert_eq!((out[0].keyframe, out[0].capture_us, out[0].request_gen), (key, 100 + i, i));
             assert_eq!(has_parameter_sets(&out[0].data, Codec::H264), key);
         }
+    }
+
+    /// No keyframe that nobody asked for, also when the whole picture changes (another window).
+    #[test]
+    fn a_changed_picture_makes_no_keyframe() {
+        let p = EncodeParams { width: 320, height: 180, codec: Codec::H264, kbps: 6000, fps: 60 };
+        let mut e = Encoder::new(wl_shm::Format::Xrgb8888, (320, 180), &p).unwrap();
+        let mut seed = 1u32;
+        let mut keys = vec![];
+        for i in 0..200 {
+            if i % 25 == 0 {
+                seed += 1;
+            }
+            let px: Vec<u8> = (0..320 * 180 * 4u32).map(|n| ((n / 32).wrapping_mul(2_654_435_761).wrapping_mul(seed) >> 24) as u8).collect();
+            keys.extend(e.encode(&px, 320 * 4, i == 0, 0, 0).unwrap().iter().filter(|f| f.keyframe).map(|_| i));
+        }
+        assert_eq!(keys, [0]);
     }
 
     /// White, black and red as BT.709 limited range.
