@@ -533,7 +533,9 @@ Rules:
 
 **Hosts other than a Mac.** A Windows or Linux host sends what its default output plays, converted to
 48 kHz stereo, and follows when another output becomes the default. Unlike a Mac host's, that includes
-what a Glide viewer on that computer plays. While nothing plays, it may send nothing.
+what a Glide viewer on that computer plays. If two such computers control each other, each would send back
+what the other plays, and it echoes. A host that can leave out what its own viewer plays SHOULD do so.
+While nothing plays, it may send nothing.
 
 A host may send `AudioConfig` as soon as it captures: before there is any sound, and also while the
 viewer has sound off. The viewer then knows that there is something to mute. For the viewer, a new
@@ -911,8 +913,9 @@ Rules:
   released on the host. The viewer's own shortcuts (disconnect, leaving full screen) keep working
   throughout.
 - Everything else goes on in every state: clipboard, files, sound, `Ping` / `Pong`.
-- The host doesn't rely on the viewer for that: it keeps a release it couldn't deliver pending and
-  retries it when the desktop returns.
+- The host doesn't rely on the viewer for that: it releases everything held itself as soon as it
+  notices such a screen, keeps a release it couldn't deliver pending and retries it when the desktop
+  returns.
 - A viewer with a stored broker key follows §10.5 instead, once that is implemented.
 - Viewers treat an unknown `screen` as 3, and ignore unknown `access` bits and any bytes after the two
   fields. The message carries no text: the viewer words it, and what a prompt is about stays on the

@@ -210,7 +210,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 | Item | What it does |
 |---|---|
-| Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.5 or later on it |
+| Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.6 or later on it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
@@ -283,6 +283,8 @@ either computer, the sound follows. Nothing has to be set up.
   own volume.
 - The PC needs a sound output, even if nobody listens there: speakers, headphones, or a monitor with
   sound. A program that takes the output for itself ("exclusive mode") can't be heard on the Mac.
+- If the PC controls the Mac at the same time as the Mac controls the PC, the PC also sends back the Mac's
+  own sound, and you hear it as an echo. Mute one of the two sessions.
 - To never send this PC's sound to anyone, set `"audio": {"enabled": false}` in its `host.json`.
 
 This needs Glide 0.9.6 or later on both computers.
