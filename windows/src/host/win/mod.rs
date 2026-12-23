@@ -11,7 +11,6 @@
 //! viewer (PROTOCOL.md §3.7) and keeps retrying, and the stream resumes when the normal desktop
 //! returns.
 
-pub mod agent_link;
 pub mod capture;
 pub mod convert;
 pub mod cursor;

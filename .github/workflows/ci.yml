@@ -83,7 +83,7 @@ jobs:
               all="$(diff_rc)"
               changelog="$(diff_rc CHANGELOG.md)"
               not_windows="$(diff_rc . "${neither[@]}" ':!windows/' \
-                ':!packaging/windows/' ':!install.ps1')"
+                ':!packaging/windows/' ':!packaging/linux/' ':!install.ps1')"
               not_mac="$(diff_rc . "${neither[@]}" ':!mac/' ':!packaging/macos/' \
                 ':!packaging/mdm/' ':!packaging/homebrew/' ':!install.sh')"
               msix_diff="$(diff_rc packaging/windows/msix/ packaging/windows/build-msix.ps1 \
@@ -269,6 +269,12 @@ jobs:
         run: |
           cargo build --locked --features linux-desktop --bin Glide
           ldd target/debug/Glide | tee /dev/stderr | grep -q libavcodec || { echo "::error::not linked to FFmpeg"; exit 1; }
+      - name: The service file is valid
+        run: |
+          install -m755 target/debug/Glide /usr/bin/glide
+          # Unknown settings are only warnings: fail on any line about this file.
+          systemd-analyze verify ../packaging/linux/glide-host.service 2>&1 | tee /tmp/verify
+          ! grep glide-host.service /tmp/verify
 
   # Rust viewer: platform-independent unit tests on Linux, plus the MinGW cross-build of the exe.
   rust:

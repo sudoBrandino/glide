@@ -1,10 +1,10 @@
 # Design: Glide for Linux
 
 Status: **accepted, in progress**. The host shows and controls an Omarchy desktop (shared-memory
-capture, software H.264, input, cursor, clipboard, sound, lock state); it is built with the cargo
-feature `linux-desktop`. Facts marked ✔ were read in the source or package data of the named version
-on 2026-12-23, and the Hyprland protocols were also seen on a running Omarchy 4.6.2.
-Facts marked ◻ still need a check on a real NVIDIA card ([GPU test list](#gpu-test-list)).
+capture, software H.264, input, cursor, clipboard, sound, lock state) and starts at login; it is
+built with the cargo feature `linux-desktop`. Facts marked ✔ were read in the source or package data
+of the named version on 2026-12-23, and the Hyprland protocols were also seen on a running Omarchy
+4.6.2. Facts marked ◻ still need a check on a real NVIDIA card ([GPU test list](#gpu-test-list)).
 
 Glide will run on Linux in both roles: the **host** (this computer is controlled) and the **viewer**
 (this computer controls another). Omarchy comes first, then GNOME and KDE on current Ubuntu and
@@ -154,8 +154,16 @@ The same rules as on the other platforms:
   another owner is refused.
 - No root service and no setuid program. Capture and input are the compositor's own protocols, as
   the logged-in user.
-- Start at login is a systemd **user** service tied to the graphical session. Enabling it is the
-  same switch.
+- Start at login is a systemd **user** service tied to the graphical session
+  (`packaging/linux/glide-host.service`). Turning the host on is enabling that service: there is no
+  second switch that could disagree.
+- Pairing needs a person at both computers. `glide host pair` asks for the code the other computer
+  shows, never shows it itself, and refuses to run without a terminal. When it ends, pairing closes.
+
+**The commands**, until there is an app window: `glide host on`, `off`, `pair`, `paired`, `unpair` and
+`status`. They talk to the service over a socket in the user's runtime folder
+(`windows/src/linux/socket.rs`), with the same messages as the Windows app and its host
+(`windows/src/ipc.rs`). The app window will take their place on that socket.
 
 **Firewall.** Omarchy blocks incoming connections ✔, so the port has to be opened once. That needs
 the administrator password. The package never opens anything itself.
