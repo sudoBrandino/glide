@@ -143,9 +143,9 @@ for screens 1–3 only while that connection is up.
 so malware can hold the picture, the confirmation or a click back and choose when each arrives. Three
 rules, each checked by a part that it can't influence:
 
-1. **The Mac waits.** It drops all input until one second after it first drew that prompt, and until
-   every key and button has been up once since then. The Mac is the only part that knows what its user
-   could see. Keys and buttons held from before don't count (the gate from step 1).
+1. **The Mac waits.** After it first drew that prompt, it drops all input until no key and no button was
+   down for one second in a row. That every key was up once isn't enough: a fast typist does that between
+   two letters. The Mac is the only part that knows what its user could see.
 2. **The broker waits too,** 500 ms from the Mac's confirmation, not from sending the picture.
 3. **The helper gives each prompt a number.** It is random, 64 bits, and stands for one window: process,
    the time the process was created, and window. Every input command carries the number from the Mac all
@@ -162,8 +162,12 @@ and pass them on later: signs of life to keep the PC unlocked, or a password wit
 - Every input carries the latest challenge that the Mac has. The broker drops input whose challenge it
   sent more than 2 seconds ago. The age counts from the broker's own clock, so a withheld challenge
   doesn't help either.
-- After one dropped input, the broker drops all of it until the Mac has answered that it knows. Otherwise
-  a password could arrive with a letter missing.
+- After one dropped input, the broker drops all of it until the Mac has answered that it knows. The Mac
+  answers only after the same second without a key or button, and asks the person to type again. Otherwise
+  the end of a password, with Enter, could arrive behind a missing letter.
+- Malware can also end the inner connection in the middle of a password and claim that the desktop is back.
+  So nothing goes to the normal session while a secure screen was the last thing the broker reported, and
+  after it ended the keyboard needs the same second without a key.
 - On a connection with more than about a second of delay, input is then dropped too. The Mac says that
   the connection is too slow for this screen, instead of losing keys silently.
 
@@ -293,6 +297,8 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
   failures the window closes. One click on the Mac is one attempt; the Mac never tries again by itself.
   On both sides, every attempt that ends after handshake message 3 counts as a failure, also a
   connection that just drops. Otherwise malware could throw away attempts until its code happens to fit.
+- Only the Windows session that the window is in can pair. A program of another signed-in account can
+  open pipe A too, but its requests are refused and don't count.
 - **The account** is the one of the session that the window is in. The service reads it from Windows,
   and the window shows it. Neither the ordinary Glide nor the window can choose it. When a standard user
   starts set-up and an administrator types their password, the window runs as the administrator; the
@@ -309,8 +315,8 @@ It shows the Mac's name, the account and the two choices:
 **Last step: the Mac checks the PC.** The typed code proves the Mac to the PC, not the other way round.
 Malware in the middle could tell the Mac that all went well, become the broker that the Mac trusts, and
 later collect the password typed there. So the window asks the person to press **Ctrl+Alt+Del**. On that
-screen, where the user's programs can't draw, the helper shows a line with the code of the broker's
-connection: "Glide: *Studio Mac*, code `973 429`". The person compares it with the Mac and confirms
+screen, where the user's programs can't draw, the helper shows "Glide: *Studio Mac*", and on a line of its
+own the code of the broker's connection: `973 429`. The person compares it with the Mac and confirms
 there. Only then does the Mac store the broker's key. Without the line or with another code, the answer
 is *Doesn't match*, and nothing is stored. This happens once per Mac. In CI the line shows over that
 screen. *(Windows 11: real PC.)*
@@ -516,9 +522,15 @@ Each belongs to the stage that builds what it tests; nothing goes to the next st
 - A man in the middle at set-up with its own key: the typed code never fits. It says "paired" to the
   Mac: the Mac stores nothing. It drops attempts after message 3: three, then it is over, and the Mac
   never tries again by itself. A second request.
-- After one input that was too old, nothing arrives until the Mac has reacted.
+- A request from another Windows session while the window is open: refused, not counted, and the running
+  pairing goes on. A confirmation before the code was typed.
+- After one input that was too old, nothing arrives until the Mac has reacted. Someone who types a password
+  fast through a lost key: neither the rest nor Enter arrives.
+- The inner connection ends in the middle of a password, and the relay claims that the desktop is back: no
+  key reaches the normal session.
 - Two prompts in a row, with input sent as the first one closes: the second gets none of it.
-- The Mac's one second, keys held from before, a slow connection.
+- The Mac's one second without a key, keys held from before, a slow connection. Every key that isn't on
+  the list in PROTOCOL.md is refused.
 - Fuzzing for the inner connection. Test vectors in Rust, Swift and Python.
 
 **Stage 2, in CI**, on throwaway Windows machines:

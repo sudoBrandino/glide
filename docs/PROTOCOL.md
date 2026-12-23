@@ -2260,16 +2260,26 @@ As in §1 and §2.1, with these differences:
 - The viewer uses its normal identity key. The broker has its own, which the agent doesn't know.
 - Records from the viewer are at most 1 KiB of ciphertext, records from the broker at most 4 MiB. A
   larger one ends the connection before anything is allocated for it.
-- `msg2` flags bit0 = the set-up window is open. The broker takes that from the service, not from the agent.
+- `msg2` flags bit0 = the set-up window is open **in the Windows session that this inner connection comes
+  from**. The broker takes the window's state from the service and the connection's session from the
+  agent's token, never from a message.
 
-The viewer keeps the broker's key next to the PC's. If a stored key differs from the one in msg2, it stops
-before msg3 and says so. Without a stored key it connects only to pair (§10.3). An unknown viewer without
-the pair request bit gets AuthResult 1, and a pair request while the set-up window is closed gets 2. After
-AuthResult 1 a viewer with a stored key can pair again when the person asks for it; the key must still match.
+The viewer keeps the broker's key next to the PC's. If a stored key differs from the one in msg2, for
+example after Glide was reinstalled on the PC, it stops before msg3 and says so. The message has no button
+that accepts the new key. The way out is a separate step in the viewer's settings for that PC, *Forget*, and
+then the whole set-up again. Without a stored key it connects only to pair (§10.3).
+
+An unknown viewer without the pair request bit gets AuthResult 1, and a pair request without a set-up window
+in the same session gets 2. After AuthResult 1 a viewer with a stored key can pair again when the person asks
+for it; the key must still match.
 
 For an allowed viewer there is no AuthResult: the broker's first message is `Screen`. The handshake has to be
-complete 5 seconds after `SecureOpen`. Because every inner connection comes from the agent, there is no
-limit per address (§2.5); the broker accepts at most 10 handshakes a minute.
+complete 5 seconds after `SecureOpen`. Because every inner connection comes from an agent, there is no
+limit per address (§2.5). The broker accepts at most 10 handshakes a minute from one Windows session and 60
+in all, so one account can't use up the attempts of another.
+
+The viewer ends the inner connection itself when 15 seconds pass without a message from the broker. With a
+stored key it may open a new one without asking.
 
 ### 10.3 Pairing
 
@@ -2285,27 +2295,44 @@ check the commitment, show the code
                                 ◄───────── AuthResult 0 (it matches) or 3
 ask for Ctrl+Alt+Del on the PC             the code of this connection shows on that screen
 the person compares the two
+store the broker's key
 PairConfirm (1/0)               ─────────►
-store the broker's key                     allow this viewer
+                                           allow this viewer
+                                ◄───────── Screen
+say that it's done
 ```
 
-1. **The code is typed at the PC.** The set-up window never shows one. The service compares.
+1. **The code is typed at the PC.** The set-up window never shows one. The service compares. The line on the
+   Ctrl+Alt+Del screen appears only after the typed code matched.
 2. **`AuthResult 0` proves nothing to the viewer:** an attacker in the middle can send it too. The viewer
    MUST NOT store the key, call the PC set up or draw the lock frame because of it. It shows its code, asks
    for Ctrl+Alt+Del on the PC, and stores the key only after the person has confirmed that the same code
    shows on that screen. The default answer is *Doesn't match*.
-3. **The broker allows the viewer only after `PairConfirm 1`.** After `PairConfirm 0`, a drop or a timeout,
-   nothing is kept.
+3. **The broker allows the viewer only after both:** the typed code matched, and then `PairConfirm 1`. A
+   `PairConfirm` before `AuthResult 0` is a protocol error. After `PairConfirm 0`, a drop or a timeout, the
+   broker keeps nothing. The viewer says "done" only when `Screen` arrives. If its confirmation got lost, it
+   has a key but the PC has no entry: the next connection gets AuthResult 1, and the person pairs again.
 4. **One click, one attempt.** A viewer starts a pairing only when the person asks for it. It MUST NOT try
    again by itself, for whatever reason the attempt ended.
 5. **Every attempt that ends after msg3 without success is a failed pairing,** on both sides: a wrong code,
    *Doesn't match*, a timeout, and a connection that just drops. The viewer counts from sending msg3, the
    broker from receiving it. After three, the set-up window closes, and the viewer refuses to pair with
-   this PC for 10 minutes. An attacker knows the viewer's code before the viewer shows it, so it could
-   otherwise throw attempts away until one fits.
-6. **Contention** is as in §2.4, but the same viewer asking again gets no free replacement: the older
-   attempt ends as a failed one.
-7. Typing the code: 60 s. Comparing on the Ctrl+Alt+Del screen: 120 s.
+   this PC for 10 minutes, after which its count starts at zero. An attacker knows the viewer's code before
+   the viewer shows it, so it could otherwise throw attempts away until one fits.
+   - "This PC" is the PC's normal pinned key (§2.3). The broker's key doesn't count here: an attacker can
+     change it with every attempt.
+   - The viewer's count and the 10 minutes survive a reconnect, a restart of the app and *Forget* (§10.2).
+     Only a successful pairing clears them.
+6. **Only the window's own session can pair.** The broker takes a pair request only from an inner connection
+   of the Windows session that the set-up window is in. Any other gets AuthResult 2, doesn't count as a
+   failed pairing and doesn't disturb the one that is running. Otherwise a program of another account could
+   use up the attempts, or be allowed for the wrong account.
+7. **Contention** within that session is as in §2.4, but the same viewer asking again gets no free
+   replacement: the older attempt ends as a failed one.
+8. Typing the code: 60 s. Comparing on the Ctrl+Alt+Del screen: 120 s.
+9. **The viewer's name is chosen by whoever asks.** Where the set-up window and the line show it, it is cut
+   to 32 characters, without control, format and line-separator characters (Unicode Cc, Cf, Zl, Zp; that
+   includes text direction). The code is on a line of its own.
 
 ### 10.4 Inner messages
 
@@ -2321,11 +2348,11 @@ Broker → viewer:
 | `0x08`, `0x09` | AuthResult, PairReveal | as in §2.2 |
 | `0x20` | Challenge | 16 random bytes |
 | `0x21` | Screen | `u64 prompt`, `u8 screen` (as in §3.7), `u8 access` (as in §3.7), `u8 reason` |
-| `0x22` | ScreenVideo | `u16 width`, `u16 height` — H.264 4:2:0, BT.709 limited. The next `Frame` is a keyframe |
+| `0x22` | ScreenVideo | `u16 width`, `u16 height` — even, at most 3840 × 2160 (a larger display is scaled down). H.264 4:2:0, BT.709 limited. The next `Frame` is a keyframe |
 | `0x23` | Frame | `u64 prompt`, `u32 frame_id`, `u8 flags` (bit0 keyframe), then Annex-B bytes |
 | `0x24` | InputDropped | `u32 drop`, `u8 reason` — 0 too old, 1 too early, 2 another prompt |
 | `0x25` | KeyHeld | `u16 hid_usage` — this key was still down when the screen closed |
-| `0x26` | LockState | `u8 state` — 0 the PC was locked again, 1 it couldn't be locked |
+| `0x26` | LockResult | `u8 state` — 0 the PC was locked again, 1 it couldn't be locked |
 
 `Screen.reason`, only for the viewer's text: 0 none, 1 this viewer isn't allowed to, 2 forbidden by policy,
 3 another program has a window there, 4 the accessibility menu has to be closed at the PC. With `access` 0,
@@ -2342,7 +2369,15 @@ Viewer → broker:
 | `0x33` | DropSeen | `u32 drop` |
 | `0x34` | NeedKeyframe | `u64 prompt` |
 
-`Input` bodies; unused bytes are 0. Positions are `u16`, 0 = left or top edge, 65535 = right or bottom edge.
+**What the picture shows:** the one display that has the prompt or the sign-in field. Other displays aren't
+sent, and the pointer can't reach them. If the window moves to another display, or its display changes size
+or rotation, the prompt number changes.
+
+`Input.prompt` is the number of the picture that is on the viewer's screen, which isn't always the number in
+the latest `Screen`.
+
+`Input` bodies; unused bytes are 0. Positions are `u16` and relative to the picture: 0 = left or top edge,
+65535 = right or bottom edge.
 
 | kind | name | body |
 |----|----|----|
@@ -2352,9 +2387,30 @@ Viewer → broker:
 | 3 | Wheel | `u16 x`, `u16 y`, `i16 dy` in 1/120 notch |
 | 4 | SecureAttention | — Ctrl+Alt+Del, on the lock screen only |
 
-- There is no way to send the Windows key, a modifier on its own, or half a key press. A viewer applies its
-  Caps Lock itself, as Shift; the helper turns the PC's Caps Lock off before the first key of a prompt.
-- A button still down is released when the prompt number changes, and with the connection.
+- There is no way to send a modifier on its own or half a key press.
+- A button still down is released when the prompt number changes, when an input was dropped (it may have been
+  the release), and when the connection ends.
+- **Caps Lock:** the viewer applies its own, as Shift, and only to keys that give a letter in its keyboard
+  layout. The helper turns the PC's Caps Lock off before the first key of a prompt.
+- **Keypad** digits and the decimal key always mean the digit or the decimal sign, whatever the PC's Num
+  Lock says.
+
+`hid_usage` is on the Keyboard page (`0x07`). In `KeyPress` only these are allowed:
+
+| usage | keys |
+|----|----|
+| `0x04`–`0x27` | letters, digits |
+| `0x28`–`0x2C` | Enter, Esc, Backspace, Tab, Space |
+| `0x2D`–`0x38` | punctuation |
+| `0x3A`–`0x45` | F1 to F12 |
+| `0x4A`–`0x52` | Home, Page Up, Delete, End, Page Down, arrows |
+| `0x54`–`0x63` | keypad |
+| `0x64`, `0x87`, `0x89` | international: the key left of Z (ISO), Ro and Yen (JIS) |
+
+The viewer leaves out any other key without a message; for the broker it is a protocol error. The Windows
+keys, Caps Lock, Num Lock, Scroll Lock, Print Screen and Menu are missing on purpose: with modifiers, some
+of them switch on accessibility features. `KeyHeld` can name any key of that page, because it only leads to
+a release.
 
 ### 10.5 Rules
 
@@ -2362,29 +2418,47 @@ Viewer → broker:
 sends for `screen` 1 to 3. `HostState.access` (§3.7) is then taken as 0 for those screens. The lock frame is
 drawn for pictures from the inner connection only.
 
+**Nothing meant for a secure screen may reach the normal session.** The agent can end the inner connection
+in the middle of a password and claim that the desktop is back.
+
+- While the latest `Screen` is 1 to 3, the viewer sends no key, pointer, button or text to the normal session
+  and draws none of its video as the PC's picture, whatever `HostState` says.
+- After a secure screen ended, for whatever reason (`Screen`, `SecureClose`, a drop, a timeout), keyboard
+  input and text to the normal session need the quiet pause below. Pointer input needs all buttons up once.
+- If it ended without a `Screen` from the broker, the viewer also says that the connection to the secure
+  screen was lost.
+- The one exception is the release after `KeyHeld`.
+
+**The quiet pause** is 1 second in a row in which no key and no button is down on the viewer's computer. A
+key pressed during it isn't sent and starts it again. Someone who types fast has every key up between two
+letters, so "all keys were up once" isn't enough.
+
 **Life.** The broker sends a `Challenge` every second while a secure screen is up, otherwise every 5
 seconds. The viewer answers each at once with `Alive`. An answer counts as a sign of life if the broker sent
-that challenge at most 10 seconds ago. After 30 seconds without one the viewer counts as gone.
+that challenge at most 10 seconds ago. After 30 seconds without one the viewer counts as gone, and the
+broker closes the inner connection.
 
 **Input** counts only if all of this holds:
 
 | who checks | rule |
 |----|----|
-| viewer | 1 second has passed since it first drew this prompt, and every key and button has been up once since then |
+| viewer | a quiet pause has passed since it first drew this prompt, and another one since the latest `InputDropped` |
 | broker | 500 ms have passed since `Shown` for this prompt arrived |
 | broker | it sent the challenge in the message at most 2 seconds ago |
 | helper | the prompt number still belongs to the window that would get the input, checked in the same step |
 
 - The viewer puts the newest challenge it has into every `Input`.
 - After it dropped an input, the broker sends `InputDropped` with a new `drop` number and drops every other
-  input until `DropSeen` with that number arrives. So a password never arrives with a letter missing. The
-  viewer says that the last input didn't arrive. After two "too old" in a row it says that the connection is
-  too slow for this screen.
+  input until `DropSeen` with that number arrives. The viewer sends `DropSeen` only after the quiet pause,
+  never at once. So the rest of a password, a Tab or an Enter can't arrive behind a missing letter. The
+  viewer tells the person that some input didn't arrive, and to clear the field and type it again. After two
+  "too old" in a row it says that the connection is too slow for this screen.
 - Helper: before it accepts input for a new prompt number, it releases all modifiers and buttons.
 - Broker and helper never queue input: what can't be delivered now is dropped, as above.
 
-**Pictures.** The viewer drops a `Frame` whose `prompt` isn't the one in the latest `Screen`. The helper
-throws a picture away if the prompt number changed while it copied it.
+**Pictures.** When `Screen` brings a new prompt number, the viewer takes the old picture away at once and
+sends no input until it has drawn one with the new number. It drops a `Frame` whose `prompt` isn't the one in
+the latest `Screen`. The helper throws a picture away if the prompt number changed while it copied it.
 
 **When the screen closes,** the broker sends `Screen {0, 0, 3, 0}`. For a `KeyHeld` after it, the viewer
 sends a normal release of that key in the normal session (§3). It never sends a press.
