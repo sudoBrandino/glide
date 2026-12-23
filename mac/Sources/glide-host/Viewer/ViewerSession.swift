@@ -619,7 +619,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     private func filesNotice(_ n: ViewerFiles.Notice) {
-        viewerLog("files: \(n)")
+        viewerLog("files: \(n.logText)")
         let text: String
         switch n {
         case let .started(incoming, files, bytes):

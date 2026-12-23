@@ -26,6 +26,18 @@ public final class ViewerFiles: @unchecked Sendable {
         case sent(files: Int, bytes: UInt64)
         case failed(String)
         case info(String)
+
+        /// Counts and sizes only: the texts of `failed` and `info` can name a file.
+        public var logText: String {
+            func what(_ files: Int, _ bytes: UInt64) -> String { "\(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))" }
+            switch self {
+            case let .started(incoming, files, bytes): return "\(incoming ? "receiving" : "sending") \(what(files, bytes))"
+            case let .received(files, bytes, _): return "received \(what(files, bytes))"
+            case let .sent(files, bytes): return "sent \(what(files, bytes))"
+            case .failed: return "a transfer failed (the session window said why)"
+            case .info: return "a note about a transfer (shown in the session window)"
+            }
+        }
     }
 
     public struct Options {

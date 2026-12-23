@@ -138,7 +138,9 @@ impl SessionFiles {
             Copied::start(o.limits, send.clone(), move |e| match e {
                 copied::Event::Sent(t) => record(true, &t),
                 copied::Event::Pasted { files, bytes } => log(&format!("session {id}: files: pasted on the viewer: {} ({})", count_files(files), human_bytes(bytes))),
-                copied::Event::Failed(m) | copied::Event::Info(m) => log(&format!("session {id}: files: {}", clean_display(&m))),
+                // The text can name a file, which no log may.
+                copied::Event::Failed(_) => log(&format!("session {id}: files: a paste of this computer's copied files failed on the viewer")),
+                copied::Event::Info(m) => log(&format!("session {id}: files: {}", clean_display(&m))),
             })
         });
         let copied = copied.and_then(|c| c.map_err(|e| log(&format!("session {id}: files: no thread for copied files: {e}"))).ok());
@@ -151,10 +153,11 @@ impl SessionFiles {
                 Notice::Received { files, bytes, dir, .. } => format!("received {} ({}) into {}", count_files(*files), human_bytes(*bytes), dir.display()),
                 Notice::Sent { files, bytes } => format!("the viewer saved {} ({})", count_files(*files), human_bytes(*bytes)),
                 Notice::Started { incoming, files, bytes } => format!("{} {} ({})", if *incoming { "receiving" } else { "sending" }, count_files(*files), human_bytes(*bytes)),
-                Notice::Failed(m) | Notice::Info(m) => m.clone(),
+                // Their text can name a file, which no log may: the notice on this computer has it.
+                Notice::Failed(_) => "a transfer failed (this computer's notice says why)".into(),
+                Notice::Info(_) => "a note about a transfer (in this computer's notice)".into(),
             };
-            // It may quote the other computer, or name its files.
-            log(&format!("session {id}: files: {}", clean_display(&line)));
+            log(&format!("session {id}: files: {line}"));
             d.notice(&viewer, &n);
         });
         service.connected(send.clone(), None);
