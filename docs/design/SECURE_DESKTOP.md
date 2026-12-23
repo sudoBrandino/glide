@@ -39,7 +39,7 @@ threat model say so in those words.
 | Ctrl+Alt+Del where the lock screen asks for it | if Windows' policy allows it | |
 | *Send Ctrl+Alt+Del* from the viewer at any other time | no | [own step](#later-send-ctrlaltdel) |
 | Glide Cloud sessions | no | stage 4 |
-| Nobody signed in (after a restart or signing out) | no | own design |
+| Nobody signed in (after a restart or signing out) | no | [own proposal](REMOTE_SIGN_IN.md) |
 | Windows of elevated programs on the normal desktop | no | own design |
 | Prompts on the normal desktop (secure desktop turned off) | no | no |
 | Another account's session | **never** | **never** |
@@ -499,7 +499,8 @@ Glide.
 - **Fast user switching:** see *The lock screen and other accounts*. The Mac shows "The PC switched to
   another user" (screen 4).
 - **Nobody signed in.** No Glide runs then, so nothing answers the Mac. That needs a part that listens
-  on the network from startup, which is a much bigger step. Until then: lock the PC, don't sign out.
+  on the network from startup, which is a much bigger step ([proposal](REMOTE_SIGN_IN.md)). Until then: lock
+  the PC, don't sign out.
 - **Elevated windows on the normal desktop.** Controlling them is as powerful as answering prompts, and
   malware can draw over them. The picture would have to come from the helper too.
 
@@ -714,6 +715,33 @@ a real PC. They start from Glide 3's move of the platform-neutral host code.
 | 2 | Service, helper, MSI, switch from the per-user install, set-up window, policy, event log, THREAT_MODEL.md, user guide |
 | 3 | Real-PC test, a security review by someone who didn't build it, then release |
 | 4 | Glide Cloud: signed grants, permission, audit event (needs changes in glide-cloud) |
+
+### Stage 2 in parts
+
+Remote unlocking comes first, administrator prompts second. Each part is a PR with its own tests, and each
+stays behind the build switch that keeps the feature out of releases.
+
+| Part | Contents | Needs |
+|---|---|---|
+| 2.1 | `glide-secure.exe` with service and broker: pipes and who may use them, key and list, session and lock state, machine policy, version check | |
+| 2.2 | Helper for the lock screen: picture, input, prompt numbers, window checks for `LogonUI.exe` | 2.1 |
+| 2.3 | Lock again, sign-in to another account, event log | 2.2 |
+| 2.4 | Set-up window, typed code, comparison on the Ctrl+Alt+Del screen, *Remove* | 2.2 |
+| 2.5 | Agent passes the bytes on; the Mac uses its side of stage 1: blocking, lock frame, set-up, *Forget* | 2.1 |
+| 2.6 | MSI: services, fixed folder, key and list across an upgrade, nothing left after removal | 2.1 |
+| | *From here the lock screen works from end to end on a test machine* | |
+| 2.7 | Administrator prompts: `consent.exe`, prompts one behind the other, the second permission | 2.3 to 2.6 |
+| 2.8 | Switch from the per-user install, with its firewall rules | 2.6 |
+| 2.9 | THREAT_MODEL.md, user guide, text for the release notes | all |
+
+2.3, 2.4, 2.5 and 2.6 don't depend on each other. Stage 3 needs all of them.
+
+**Getting past the clock** belongs to 2.2. The password field appears after any key press, and that press
+holds no secret. The clock is on the normal desktop, so the helper doesn't serve it. Planned: a request in the
+inner connection, for which the service runs a small program with the user's own rights that presses one fixed
+key, only while the session is locked. That is how it already locks. PROTOCOL.md §10.4 has no message for
+it yet; it is added and looked at by the reviewer before 2.2. Where Windows wants Ctrl+Alt+Del at that
+point, [Special cases](#special-cases) applies. *(CI and the VM first, Windows 11: real PC.)*
 
 ### Later: Send Ctrl+Alt+Del
 
