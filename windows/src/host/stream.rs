@@ -56,6 +56,7 @@ pub enum Action {
     },
     /// Only from a viewer that got `ClipboardCaps`; otherwise it is ignored.
     Clipboard(crate::protocol::ClipboardData, crate::protocol::ClipboardPrivacy),
+    AudioEnable(bool),
     /// Valid but unused here (not negotiated or not implemented); logged at most once per type.
     Ignore(&'static str),
 }
@@ -97,7 +98,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::PairConfirm { .. } => Action::Ignore("PairConfirm after auth"),
         ClientMsg::Clipboard(d) => Action::Clipboard(d, crate::protocol::ClipboardPrivacy::Ordinary),
         ClientMsg::ClipboardWithPrivacy(d, p) => Action::Clipboard(d, p),
-        ClientMsg::AudioEnable { .. } => Action::Ignore("AudioEnable"),
+        ClientMsg::AudioEnable { enabled } => Action::AudioEnable(enabled),
         ClientMsg::File(_) => Action::Ignore("file transfer (not negotiated)"),
         ClientMsg::LatencyEnable { .. } => Action::Ignore("LatencyEnable"),
         ClientMsg::LatencyReport(_) => Action::Ignore("LatencyReport"),

@@ -13,7 +13,7 @@
 //!   cursor bitmap conversion;
 //! - `session`: one streaming session over the platform's picture, input and cursor; `cursor`: what
 //!   the viewer was told about the cursor (Linux);
-//! - `clipboard`: what clipboard sync sends and applies;
+//! - `audio`: captured sound → frames (§3.2); `clipboard`: what clipboard sync sends and applies;
 //! - `evdev`: HID usage → Linux key code;
 //! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
 //!   the viewer is told (§3.7);
@@ -24,6 +24,7 @@
 //! encoder, SendInput, cursor polling) is in `host::win`, the Linux one (Wayland, FFmpeg) in
 //! `host::linux`, built with the feature `linux-desktop`.
 
+pub mod audio;
 pub mod auth;
 pub mod clipboard;
 pub mod cursor;

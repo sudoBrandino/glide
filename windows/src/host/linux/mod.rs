@@ -8,6 +8,7 @@ mod cursor;
 mod encode;
 mod hyprland;
 mod inject;
+mod sound;
 mod wl;
 
 use super::session::{EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform};
@@ -51,6 +52,7 @@ impl Platform for Linux {
     type Input = inject::Injector;
     type Cursor = cursor::Cursor;
     type Clipboard = clipboard::Clipboard;
+    type Sound = sound::Sound;
 
     fn hevc_available(&self) -> bool {
         false // software encoding is H.264 only: HEVC is too slow
@@ -74,6 +76,10 @@ impl Platform for Linux {
 
     fn clipboard(&self, sync: crate::host::clipboard::ClipSync) -> Result<Option<clipboard::Clipboard>, String> {
         clipboard::Clipboard::start(sync).map(Some)
+    }
+
+    fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<sound::Sound>, String> {
+        sound::Sound::start(out).map(Some)
     }
 }
 

@@ -101,7 +101,11 @@ other platforms. The viewer sends positions, and asks for `keyboard-shortcuts-in
 captured the keyboard: Super+1 then reaches the remote computer instead of switching workspaces.
 The user can always release the capture with Glide's own shortcut.
 
-**Sound.** PipeWire directly, for the default output's monitor (host) and playback (viewer).
+**Sound.** PipeWire directly, for the default output's monitor (host) and playback (viewer). The host
+asks for 10 ms at a time, one frame on the wire. PipeWire moves the capture along when another output
+becomes the default, and the host reconnects when PipeWire restarts ✔ (tested). In a virtual machine
+PipeWire hands over at least 1024 samples (21 ms) at once ✔, so the delay has to be measured on a real
+computer.
 
 **Clipboard.** `ext-data-control-v1` reads and sets the clipboard without a focused window. Password
 managers mark secrets with the type `x-kde-passwordManagerHint` and the value `secret`; Omarchy's own
