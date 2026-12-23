@@ -46,6 +46,8 @@ pub enum Action {
         h: u32,
     },
     RequestKeyframe,
+    /// 0 = the default display (§3.5).
+    SelectDisplay(u32),
     SetMode {
         mode: u8,
         bitrate_kbps: u32,
@@ -103,7 +105,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::LatencyEnable { .. } => Action::Ignore("LatencyEnable"),
         ClientMsg::LatencyReport(_) => Action::Ignore("LatencyReport"),
         ClientMsg::SetDisplayPreference { .. } => Action::Ignore("SetDisplayPreference"),
-        ClientMsg::SelectDisplay { .. } => Action::Ignore("SelectDisplay (not negotiated)"),
+        ClientMsg::SelectDisplay { display_id } => Action::SelectDisplay(display_id),
         ClientMsg::Scroll { .. } | ClientMsg::MouseDelta { .. } | ClientMsg::LockState { .. } | ClientMsg::ConsumerKey { .. } => {
             Action::Ignore("input extension (no InputCaps sent)")
         }

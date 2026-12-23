@@ -102,6 +102,10 @@ starts the helper, which sees the desktop itself. The broker reports the desktop
 neither, or the helper sees that the normal desktop is back. What the agent says never counts for that, and
 if a check fails, the screen counts as unknown. *(CI in stage 2.)*
 
+**A locked session never counts as the desktop**, whatever the helper sees: Windows draws the lock screen's
+clock on the normal desktop. If the broker reported the desktop then, the first keys of a password typed at
+the clock would go through the ordinary Glide.
+
 **Helper.** Started on `winsta0\Winlogon`. All privileges but one are removed from its token
 (`SeChangeNotifyPrivilege` stays). That is tidiness, not a boundary: it still has the SYSTEM identity,
 and whoever takes it over has SYSTEM. It copies the screen with GDI at a low rate rather than Desktop
@@ -291,7 +295,7 @@ What else the lock screen offers:
 | Network | use it only if `LogonUI.exe` draws it |
 | Accessibility: Magnifier, Narrator, on-screen keyboard | open the menu with a click, but nothing in it. They are programs of their own: picture and input stop while one has a window there. Someone who needs them at the PC keeps them, and the Mac waits |
 | "I forgot my PIN" | the link itself, but nothing in the window it opens, if that is another program |
-| Lock picture before the password field | on Windows Server `LogonUI.exe` draws it. *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
+| Lock picture (clock) before the password field | seen in a VM with Windows Server 2025: it is on the *normal* desktop, and `LockApp.exe` runs. The user's programs can open that desktop, so the ordinary Glide takes it for the desktop. `Winlogon` is up for up to a second while Windows locks, and again from the password field on. The broker must not report the desktop then: a locked session never counts as one. How the Mac gets past the clock is for stage 2 to settle. *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
 
 Rule for all of them: a window that isn't `LogonUI.exe`'s gets neither picture nor input.
 
