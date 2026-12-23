@@ -594,8 +594,8 @@ impl<P: Platform> Video<P> {
     }
 
     /// Notices a screen the viewer can't use (an administrator prompt, the lock screen) coming up or
-    /// going away: tells the viewer, and lets input and capture recover at once when the desktop is
-    /// back.
+    /// going away: tells the viewer, releases what it held, and lets input and capture recover at
+    /// once when the desktop is back.
     fn check_screen(&mut self, platform: &P, input: &Mutex<P::Input>) {
         let now = Instant::now();
         if self.screen_checked.is_some_and(|t| now.duration_since(t) < SCREEN_EVERY) {
@@ -610,6 +610,10 @@ impl<P: Platform> Video<P> {
                 self.capture_retry = None;
                 // Also when capture never stopped: what was held then is released now.
                 input.lock().unwrap_or_else(|e| e.into_inner()).recover();
+            } else if self.screen.usable(before) && !self.screen.usable(shows) {
+                // Without waiting for the viewer's own ReleaseAll, which may never come. What the
+                // screen refuses stays pending until the desktop is back.
+                input.lock().unwrap_or_else(|e| e.into_inner()).handle(&InputEvent::ReleaseAll);
             }
         }
         // What was in the way (an elevated window) may be gone without any input from the viewer.
@@ -1250,6 +1254,30 @@ mod tests {
         desk.desk().screen = None;
         assert!(matches!(v.recv(), HostMsg::HostState { screen: HOST_SCREEN_DESKTOP, .. }));
         assert_eq!(desk.desk().recovered, 1, "input is retried once the desktop is back");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    /// The viewer doesn't have to say anything, and needn't know `HostState`.
+    #[test]
+    fn a_screen_that_refuses_input_releases_what_is_held_once() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        let down = InputEvent::Key { usage: 0xE1, down: true };
+        v.send(ClientMsg::Key { hid_usage: 0xE1, down: true });
+        desk.wait("key press", |d| d.input == [down.clone()]);
+        for s in [Screen::Protected, Screen::AdminPrompt, Screen::Lock] {
+            desk.desk().screen = Some(s);
+            let n = desk.desk().retries;
+            desk.wait("two more looks at the screen", |d| d.retries >= n + 2);
+            assert_eq!(desk.desk().input, [down.clone(), InputEvent::ReleaseAll], "{s:?}");
+        }
+        desk.desk().screen = None;
+        desk.wait("the desktop", |d| d.recovered == 1);
+        desk.desk().screen = Some(Screen::AdminPrompt);
+        desk.wait("the next prompt", |d| d.input.len() == 3);
+        assert_eq!(desk.desk().input[2], InputEvent::ReleaseAll);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
     }
