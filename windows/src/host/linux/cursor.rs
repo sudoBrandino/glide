@@ -432,13 +432,14 @@ delegate_noop!(State: ignore wl_pointer::WlPointer);
 /// Why `run` ended.
 enum End {
     Stop,
-    /// Start again right away with a new capture session.
+    /// Start again right away with a new capture session, perhaps on another display.
     Again,
 }
 
 /// Runs until the session stops, or the desktop's side fails (Err).
 fn run(shared: &Shared, out: &mut CursorOut, known: &mut Known, themes: &mut Themes) -> Result<End, String> {
-    let s = Setup::new()?;
+    let display = shared.output.lock().unwrap().name.clone();
+    let s = Setup::new(Some(&display))?;
     // Cursor positions in pixels of the display: Hyprland gives logical ones.
     let on_hyprland = s.is_hyprland();
     let pos_scale = if on_hyprland { s.output.scale() as f64 } else { 1.0 };
@@ -484,6 +485,12 @@ fn run(shared: &Shared, out: &mut CursorOut, known: &mut Known, themes: &mut The
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             return Ok(End::Stop);
+        }
+        if shared.output.lock().unwrap().name != display {
+            // Its cursor can have another size.
+            *known = Known::default();
+            shared.mode.viewer_can.store(false, Ordering::SeqCst);
+            return Ok(End::Again);
         }
         if state.session.stopped {
             return Err("the display is gone".into());

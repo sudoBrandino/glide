@@ -36,11 +36,13 @@ pub struct Injector {
     last_try: Option<Instant>,
     last_error: Option<String>,
     active: Arc<Activity>,
+    /// The streamed display's name.
+    display: String,
 }
 
 impl Injector {
-    pub fn new(active: Arc<Activity>) -> Injector {
-        let mut i = Injector { held: Held::default(), devices: None, last_try: None, last_error: None, active };
+    pub fn new(active: Arc<Activity>, out: &OutputInfo) -> Injector {
+        let mut i = Injector { display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active };
         i.connect();
         i
     }
@@ -50,7 +52,7 @@ impl Injector {
             return;
         }
         self.last_try = Some(Instant::now());
-        match Devices::new() {
+        match Devices::new(&self.display) {
             Ok(d) => {
                 self.devices = Some(d);
                 self.last_error = None;
@@ -138,9 +140,10 @@ impl InputSink for Injector {
         }
     }
 
-    fn set_output(&mut self, _: &OutputInfo) {
+    fn set_output(&mut self, out: &OutputInfo) {
         // The pointer is bound to a display object of its connection: connect again.
         self.release_all();
+        self.display = out.name.clone();
         self.devices = None;
         self.last_try = None;
         self.connect();
@@ -200,8 +203,8 @@ struct Devices {
 }
 
 impl Devices {
-    fn new() -> Result<Devices, String> {
-        let s = Setup::new()?;
+    fn new(display: &str) -> Result<Devices, String> {
+        let s = Setup::new(Some(display))?;
         let mut q: EventQueue<State> = s.conn.new_event_queue();
         let qh = q.handle();
         let need = |e: wayland_client::globals::BindError| format!("this desktop doesn't take input from programs ({e})");

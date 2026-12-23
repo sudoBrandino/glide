@@ -5,6 +5,7 @@
 mod capture;
 mod clipboard;
 mod cursor;
+mod displays;
 mod encode;
 mod hyprland;
 mod inject;
@@ -16,8 +17,9 @@ mod wl;
 use super::screen::Screen;
 use super::session::{EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform};
 use crate::net::Sender;
-use crate::protocol::Codec;
+use crate::protocol::{Codec, MacDisplay};
 use crate::util::now_us;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,11 +52,16 @@ impl Activity {
 pub struct Linux {
     cursor: Arc<CursorMode>,
     active: Arc<Activity>,
+    displays: RefCell<displays::Displays>,
 }
 
 impl Linux {
     pub fn new() -> Linux {
-        Linux { cursor: Arc::new(CursorMode { viewer_can: AtomicBool::new(false), in_video: AtomicBool::new(true) }), active: Arc::new(Activity(AtomicU64::new(now_us()))) }
+        Linux {
+            cursor: Arc::new(CursorMode { viewer_can: AtomicBool::new(false), in_video: AtomicBool::new(true) }),
+            active: Arc::new(Activity(AtomicU64::new(now_us()))),
+            displays: RefCell::default(),
+        }
     }
 }
 
@@ -75,8 +82,12 @@ impl Platform for Linux {
         false // software encoding is H.264 only: HEVC is too slow
     }
 
+    fn displays(&self) -> Option<Vec<MacDisplay>> {
+        Some(self.displays.borrow_mut().list())
+    }
+
     fn output(&self) -> Result<OutputInfo, String> {
-        Ok(wl::Setup::new()?.output.info())
+        Ok(wl::Setup::new(None)?.output.info())
     }
 
     /// The desktop captures its lock screen like everything else and gives it the viewer's input.
@@ -92,12 +103,15 @@ impl Platform for Linux {
         }
     }
 
-    fn pipeline(&self, _: Option<u32>) -> Result<SoftwarePipeline, String> {
-        Ok(SoftwarePipeline { capture: capture::Capture::new(self.cursor.clone(), self.active.clone())?, encoder: None })
+    fn pipeline(&self, display: Option<u32>) -> Result<SoftwarePipeline, String> {
+        let displays = self.displays.borrow();
+        let name = display.and_then(|id| displays.name(id));
+        let capture = capture::Capture::new(name.as_deref(), self.cursor.clone(), self.active.clone())?;
+        Ok(SoftwarePipeline { display: displays.id(&capture.output.name), capture, encoder: None })
     }
 
-    fn input(&self, _: &OutputInfo) -> inject::Injector {
-        inject::Injector::new(self.active.clone())
+    fn input(&self, out: &OutputInfo) -> inject::Injector {
+        inject::Injector::new(self.active.clone(), out)
     }
 
     fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<cursor::Cursor, String> {
@@ -115,6 +129,7 @@ impl Platform for Linux {
 
 /// Shared-memory capture and software encoding.
 pub struct SoftwarePipeline {
+    display: Option<u32>,
     capture: capture::Capture,
     encoder: Option<encode::Encoder>,
 }
@@ -122,6 +137,10 @@ pub struct SoftwarePipeline {
 impl Pipeline for SoftwarePipeline {
     fn output(&self) -> OutputInfo {
         self.capture.output.info()
+    }
+
+    fn display(&self) -> Option<u32> {
+        self.display
     }
 
     fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault> {
