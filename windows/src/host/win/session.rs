@@ -235,6 +235,10 @@ impl Pipeline for Pipe {
         Ok(())
     }
 
+    fn set_bitrate(&mut self, kbps: u32) -> bool {
+        self.enc.as_mut().is_some_and(|e| e.set_bitrate(kbps))
+    }
+
     fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault> {
         // Whole milliseconds, rounded up; 0 only collects an update that is already there.
         let r = self.dup.acquire(timeout.as_micros().div_ceil(1000) as u32).map_err(|e| Fault::Lost(hr(&e)))?;

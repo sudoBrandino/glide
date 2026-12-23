@@ -37,6 +37,15 @@ fn nonce(seq: u64) -> Nonce {
     n
 }
 
+/// From the operating system's generator, never all zero.
+pub fn random_key() -> [u8; 32] {
+    let mut k = [0; 32];
+    while k == [0; 32] {
+        getrandom::fill(&mut k).expect("OS random number generator unavailable");
+    }
+    k
+}
+
 #[derive(Debug)]
 pub enum OpenError {
     Invalid,
