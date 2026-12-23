@@ -19,13 +19,14 @@
 //!   `SCREEN_EVERY` and told to the viewer (PROTOCOL.md §3.7).
 
 use super::auth::Authed;
+use super::clipboard::{ClipOptions, ClipSync};
 use super::input::PxRect;
 use super::log;
 use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use crate::net::Sender;
-use crate::protocol::{Codec, HostMsg, VideoConfig, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, VideoConfig, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
 use crate::util::now_us;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -37,6 +38,7 @@ pub struct SessionOpts {
     pub host_name: String,
     /// Fixed bitrate (kbps) from the command line; None = automatic.
     pub bitrate_kbps: Option<u32>,
+    pub clipboard: ClipOptions,
 }
 
 /// The display being streamed.
@@ -115,10 +117,24 @@ pub trait CursorTask {
     fn set_scale(&self, scale: f32);
 }
 
+/// The running clipboard sync: it sends what is copied here by itself (`ClipSync`). Dropping it ends
+/// the sync; what the viewer copied stays on the clipboard.
+pub trait ClipboardTask: Send + Sync {
+    fn apply(&self, d: ClipboardData, privacy: ClipboardPrivacy);
+}
+
+/// For a platform without one.
+impl ClipboardTask for std::convert::Infallible {
+    fn apply(&self, _: ClipboardData, _: ClipboardPrivacy) {
+        match *self {}
+    }
+}
+
 pub trait Platform {
     type Pipeline: Pipeline;
     type Input: InputSink + 'static;
     type Cursor: CursorTask;
+    type Clipboard: ClipboardTask + 'static;
     fn hevc_available(&self) -> bool;
     /// The display that would be streamed now. Quick: it runs before ServerHello.
     fn output(&self) -> Result<OutputInfo, String>;
@@ -129,6 +145,9 @@ pub trait Platform {
     fn pipeline(&self) -> Result<Self::Pipeline, String>;
     fn input(&self, out: &OutputInfo) -> Self::Input;
     fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<Self::Cursor, String>;
+    /// Starts clipboard sync (`ClipSync::start`), or says why this desktop has none. None = this
+    /// platform's host has none yet.
+    fn clipboard(&self, sync: ClipSync) -> Result<Option<Self::Clipboard>, String>;
 }
 
 /// Video messages waiting for or being written by the sender thread before the loop stops encoding
@@ -274,6 +293,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         codec.name(),
         out.scale
     ));
+    let clipboard = opts.clipboard.enabled.then(|| start_clipboard(platform, id, &tx, hello.codec_caps, perms, opts.clipboard)).flatten();
     let read_half = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => return log(&format!("session {id}: {e}")),
@@ -315,7 +335,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     };
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, perms))
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, perms))
     };
     // Last, so that it is dropped first: before the pipeline, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
@@ -326,11 +346,22 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     log(&format!("session {id}: ended ({} frames sent)", v.frame_id));
 }
 
+/// None = the viewer or the managed session has no clipboard sync, or the desktop can't.
+fn start_clipboard<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, perms: Option<crate::cloud::Permissions>, o: ClipOptions) -> Option<P::Clipboard> {
+    use crate::cloud::Direction;
+    let dir = perms.map_or(Direction::Both, |p| p.effective().clipboard);
+    if caps & CAP_CLIPBOARD == 0 || dir == Direction::Off {
+        return None;
+    }
+    let sync = ClipSync::new(tx.clone(), caps & CAP_CLIPBOARD_PRIVACY != 0, o.sync_concealed, dir.to_viewer());
+    platform.clipboard(sync).map_err(|e| log(&format!("session {id}: no clipboard sync: {e}"))).ok().flatten()
+}
+
 fn cursor_scale(encoded_w: u32, native_w: u32) -> f32 {
     (encoded_w as f32 / native_w.max(1) as f32).min(1.0)
 }
 
-fn receive<I: InputSink>(
+fn receive<I: InputSink, C: ClipboardTask>(
     id: u64,
     stream: std::net::TcpStream,
     mut opener: crate::crypto::Opener,
@@ -338,6 +369,7 @@ fn receive<I: InputSink>(
     stop: Arc<AtomicBool>,
     control: Arc<Control>,
     input: Arc<Mutex<I>>,
+    clipboard: Option<C>,
     perms: Option<crate::cloud::Permissions>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -376,6 +408,14 @@ fn receive<I: InputSink>(
                     control.reconfig.store(true, Ordering::SeqCst);
                 }
             }
+            Ok(Action::Clipboard(d, privacy)) => match &clipboard {
+                Some(c) => c.apply(d, privacy),
+                None => {
+                    if ignored.insert("clipboard") {
+                        log(&format!("session {id}: ignoring Clipboard (not negotiated)"));
+                    }
+                }
+            },
             Ok(Action::RequestKeyframe) => control.request_keyframe(),
             Ok(Action::SetMode { mode, bitrate_kbps, max_fps }) => {
                 if last_mode.replace((mode, bitrate_kbps, max_fps)) != Some((mode, bitrate_kbps, max_fps)) {
@@ -687,6 +727,7 @@ mod tests {
         configured: Vec<EncodeParams>,
         input: Vec<InputEvent>,
         finished: bool,
+        copied: Vec<String>,
         cursor_scale: f32,
         cursor_stopped: bool,
     }
@@ -717,6 +758,7 @@ mod tests {
         type Pipeline = Fake;
         type Input = Fake;
         type Cursor = FakeCursor;
+        type Clipboard = FakeClipboard;
         fn hevc_available(&self) -> bool {
             self.desk().hevc
         }
@@ -739,6 +781,10 @@ mod tests {
         fn cursor(&self, _: Sender, _: &OutputInfo, scale: f32) -> Result<FakeCursor, String> {
             self.desk().cursor_scale = scale;
             Ok(FakeCursor(self.clone()))
+        }
+        fn clipboard(&self, mut sync: ClipSync) -> Result<Option<FakeClipboard>, String> {
+            sync.start(1);
+            Ok(Some(FakeClipboard(self.clone())))
         }
     }
 
@@ -789,6 +835,14 @@ mod tests {
         }
     }
 
+    struct FakeClipboard(Fake);
+
+    impl ClipboardTask for FakeClipboard {
+        fn apply(&self, d: ClipboardData, _: ClipboardPrivacy) {
+            self.0.desk().copied.extend(d.text);
+        }
+    }
+
     struct FakeCursor(Fake);
 
     impl CursorTask for FakeCursor {
@@ -835,7 +889,7 @@ mod tests {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2) = (desk.clone(), stop.clone());
-            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None }, stop2));
+            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default() }, stop2));
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
         }
 
@@ -951,6 +1005,29 @@ mod tests {
         desk.desk().screen = None;
         assert!(matches!(v.recv(), HostMsg::HostState { screen: HOST_SCREEN_DESKTOP, .. }));
         assert_eq!(desk.desk().recovered, 1, "input is retried once the desktop is back");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn clipboard_only_with_viewers_that_have_it() {
+        let copy = |s: &str| ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some(s.into()), png: None });
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_CLIPBOARD);
+        v.config();
+        assert!(matches!(v.recv(), HostMsg::ClipboardCaps { formats: 3, .. }), "right after ServerHello");
+        v.send(copy("hi"));
+        desk.wait("copied text", |d| d.copied == ["hi"]);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        v.frame();
+        v.send(copy("unasked"));
+        v.send(ClientMsg::Ping { client_time_us: 1 });
+        assert!(matches!(v.recv(), HostMsg::Pong { .. }));
+        assert_eq!(desk.desk().copied, ["hi"]);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
     }

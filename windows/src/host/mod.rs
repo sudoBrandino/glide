@@ -13,6 +13,7 @@
 //!   cursor bitmap conversion;
 //! - `session`: one streaming session over the platform's picture, input and cursor; `cursor`: what
 //!   the viewer was told about the cursor (Linux);
+//! - `clipboard`: what clipboard sync sends and applies;
 //! - `evdev`: HID usage → Linux key code;
 //! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
 //!   the viewer is told (§3.7);
@@ -24,6 +25,7 @@
 //! `host::linux`, built with the feature `linux-desktop`.
 
 pub mod auth;
+pub mod clipboard;
 pub mod cursor;
 pub mod evdev;
 pub mod hdr;

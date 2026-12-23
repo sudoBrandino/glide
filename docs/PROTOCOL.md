@@ -958,10 +958,14 @@ Item formats (each at most once; a receiver uses the first and skips duplicates)
 A negotiated sender emits a clear when its system clipboard becomes empty (no formats at all).
 A clipboard with only unsupported formats, private content that isn't sent, and a read failure
 do not mean clear. macOS confirms an empty pasteboard on the next poll before sending a clear,
-because another app's copy empties the pasteboard and then fills it at the same change count. Privacy metadata is excluded from the content byte limit.
+because another app's copy empties the pasteboard and then fills it at the same change count.
+On Wayland the clipboard also becomes empty when the app closes that the content was copied in, so
+a Linux host sends a clear only if the last item it sent that the viewer may still hold was
+concealed. Privacy metadata is excluded from the content byte limit.
 A concealed receiver publishes its privacy markers along with the content. macOS uses
 `org.nspasteboard.ConcealedType`. Windows installs the monitor exclusion plus DWORD zero for
 history and cloud upload while holding the clipboard lock, before adding text or image data.
+Linux offers `x-kde-passwordManagerHint` with the value `secret`.
 Content hashes distinguish concealed, ordinary, and clear snapshots. Reference encodings (a
 ClientHello with bits 8, 15 and 16, `ClipboardCaps` with the privacy bit, a concealed text item
 and a clear) are in `docs/clipboard-privacy-vectors.json`; Swift and Rust both test them.
@@ -992,6 +996,7 @@ its limit.
 - Windows by default skips content carrying a privacy marker (registered formats):
   `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or
   `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` holding DWORD 0.
+- Linux by default skips content offered with the type `x-kde-passwordManagerHint`, whatever its value.
 - Skipping logs a line without the content. Opt in to syncing such secrets: host.json
   `"clipboard": {"syncConcealed": true}`; viewer `--clipboard-sync-secrets` or
   `GLIDE_CLIPBOARD_SYNC_SECRETS=1`.

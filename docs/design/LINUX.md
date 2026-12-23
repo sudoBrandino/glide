@@ -112,6 +112,12 @@ clipboard history skips such items ✔. Glide treats an offer with that type as 
 - A concealed item that arrives is set together with the same hint, so clipboard histories here skip
   it too. A clear empties the clipboard only if it still holds what this session put there.
 - The type alone is enough, whatever its value: when in doubt, it is a secret.
+- On Wayland the app that content was copied in hands it out on every paste, so the clipboard empties
+  when that app closes. The viewer then keeps ordinary content and only loses secrets (PROTOCOL.md
+  §5). For what the viewer copied, that app is Glide: it keeps handing the content out after the
+  session, until something else is copied.
+- Omarchy's clipboard history puts content back a moment after its app closed ✔. Glide doesn't take
+  that for a new copy.
 - KeePassXC sets the hint ✔. A search of Bitwarden's source didn't find it, so what Bitwarden,
   1Password and the browsers' own password managers set has to be tested in the virtual machine. A
   manager that marks nothing can't be recognised, and the user guide has to say so.

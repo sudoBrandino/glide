@@ -3,6 +3,7 @@
 //! Hyprland first (Omarchy); GNOME and KDE need the portals instead.
 
 mod capture;
+mod clipboard;
 mod cursor;
 mod encode;
 mod hyprland;
@@ -49,6 +50,7 @@ impl Platform for Linux {
     type Pipeline = SoftwarePipeline;
     type Input = inject::Injector;
     type Cursor = cursor::Cursor;
+    type Clipboard = clipboard::Clipboard;
 
     fn hevc_available(&self) -> bool {
         false // software encoding is H.264 only: HEVC is too slow
@@ -68,6 +70,10 @@ impl Platform for Linux {
 
     fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<cursor::Cursor, String> {
         cursor::Cursor::start(tx, out, scale, self.cursor.clone())
+    }
+
+    fn clipboard(&self, sync: crate::host::clipboard::ClipSync) -> Result<Option<clipboard::Clipboard>, String> {
+        clipboard::Clipboard::start(sync).map(Some)
     }
 }
 
