@@ -11,7 +11,7 @@ Steps, separated by spaces (_ stands for a space in texts):
 --wav FILE writes the received sound. Pairing shows the code and asks whether it matches; --yes answers
 for unattended tests of this viewer. The host still needs someone to confirm there.
 """
-import argparse, json, os, socket, struct, sys, threading, time, wave
+import argparse, hashlib, json, os, socket, struct, sys, threading, time, wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glide_noise as gn  # noqa: E402
@@ -104,6 +104,8 @@ def main():
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--no-privacy", action="store_true", help="like a viewer older than clipboard privacy")
     ap.add_argument("--wav", help="write the received sound here")
+    ap.add_argument("--cursor", action="store_true", help="also print what the host says about the cursor")
+    ap.add_argument("--video", help="write the received H.264 here")
     a = ap.parse_args()
     v = Viewer(a.host, load_key(a.key))
     v.handshake(a.pair, a.yes, "probe viewer")
@@ -113,12 +115,22 @@ def main():
     t0, stop = time.monotonic(), threading.Event()
     say = lambda what, **kw: print(json.dumps({"t": round(time.monotonic() - t0, 3), "got": what, **kw}, ensure_ascii=False), flush=True)
     seen = {"video": 0, "keyframes": 0, "audio": 0, "audio_lost": 0, "audio_samples": 0, "audio_max_frame": 0}
+    shapes, video = {}, open(a.video, "wb") if a.video else None
     sound = {"cfg": None, "seq": None, "pcm": bytearray(), "gaps": [], "last": None}
 
     def on(m):
         t = m[0]
         if t == 0x02:
             say("ServerHello", w=struct.unpack_from("<H", m, len(m) - 11)[0])
+        elif t == 0x41 and a.cursor:
+            x, y, visible = struct.unpack("<ffB", m[1:10])
+            say("CursorPos", x=round(x, 4), y=round(y, 4), visible=bool(visible), frames=seen["video"])
+        elif t in (0x42, 0x43) and a.cursor:
+            (i,) = struct.unpack_from("<I", m, 1)
+            if t == 0x42:
+                shapes[i] = (*struct.unpack("<4H", m[5:13]), hashlib.sha256(m[13:]).hexdigest()[:16])
+            w, h, hx, hy, sha = shapes[i]
+            say("CursorShape", id=i, new=t == 0x42, w=w, h=h, hot=[hx, hy], sha256=sha, frames=seen["video"])
         elif t == 0x46:
             say("HostState", screen=m[1], access=m[2], frames=seen["video"])
         elif t == 0x51:
@@ -162,6 +174,9 @@ def main():
                     if m[0] == VIDEO_FRAME:
                         seen["video"] += 1
                         seen["keyframes"] += m[13] & 1
+                        if video:
+                            rects = 2 + 8 * struct.unpack_from("<H", m, 14)[0] if m[13] & 8 else 0
+                            video.write(m[14 + rects:])
                     else:
                         on(m)
         except (EOFError, OSError) as e:

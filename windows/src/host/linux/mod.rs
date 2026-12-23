@@ -10,6 +10,7 @@ mod hyprland;
 mod inject;
 mod seat;
 mod sound;
+mod theme;
 mod wl;
 
 use super::screen::Screen;
@@ -22,10 +23,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Who shows the cursor: the video (the desktop draws it into the picture) or the viewer, never both.
-/// The viewer's has less delay, but needs the cursor's picture: Hyprland up to at least 0.57.2
-/// delivers only blank ones (hyprwm/Hyprland#15895), and when it draws the cursor itself, captures
-/// always contain it. So a session starts with the cursor in the video, and changes over once a
-/// picture arrived.
+/// The viewer's has less delay, but needs the cursor's picture, which Hyprland doesn't deliver
+/// (`theme.rs` finds it). And when Hyprland draws the cursor itself, captures always contain it. So a
+/// session starts with the cursor in the video, and changes over once the picture is known for sure.
 pub struct CursorMode {
     /// The cursor task has what the viewer needs. Set by it, followed by the capture.
     viewer_can: AtomicBool,
