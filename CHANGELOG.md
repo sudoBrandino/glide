@@ -16,6 +16,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: when an administrator prompt or the lock screen appears while you hold a key, the PC lets go of
+  that key by itself, also if the other computer's message about it never arrives.
+
 ## [0.9.5] - 2026-12-23
 
 Controlling a PC from a Mac gets its own controls: resolution, frame rate, Windows shortcuts, stats
