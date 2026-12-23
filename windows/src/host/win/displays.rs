@@ -3,7 +3,7 @@
 //! count as one display.
 
 use super::capture::{active_paths, source_name, wstr};
-use crate::host::displays::stable_id;
+use crate::host::displays::{distinct_names, stable_id};
 use crate::protocol::{MacDisplay, DISPLAY_FLAG_BUILTIN, DISPLAY_FLAG_MAIN};
 use windows::core::BOOL;
 use windows::Win32::Devices::Display::*;
@@ -75,7 +75,7 @@ fn monitors() -> Vec<Monitor> {
 fn describe(monitors: &[Monitor]) -> Vec<(MacDisplay, String)> {
     let paths = active_paths().unwrap_or_default();
     let mut ids = Vec::new();
-    monitors
+    let mut out: Vec<(MacDisplay, String)> = monitors
         .iter()
         .map(|m| {
             let path = paths.iter().find(|p| source_name(p).is_some_and(|n| n.eq_ignore_ascii_case(&m.device)));
@@ -90,14 +90,15 @@ fn describe(monitors: &[Monitor]) -> Vec<(MacDisplay, String)> {
                 pixel_height: h,
                 ..Default::default()
             };
-            let mut name = m.device.clone();
+            // What Windows calls this monitor on this connector.
+            let mut id_path = m.device.clone();
             if let Some(p) = path {
                 let r = p.targetInfo.refreshRate;
                 d.refresh = (r.Numerator as u64 * 100 / r.Denominator.max(1) as u64).min(u16::MAX as u64) as u16;
                 if let Some(t) = target(p) {
                     let device_path = wstr(&t.monitorDevicePath);
                     if !device_path.is_empty() {
-                        name = device_path;
+                        id_path = device_path;
                     }
                     if unsafe { t.flags.Anonymous.value } & EDID_IDS_VALID != 0 {
                         // The EDID has the manufacturer in big-endian order.
@@ -113,11 +114,13 @@ fn describe(monitors: &[Monitor]) -> Vec<(MacDisplay, String)> {
                     }
                 }
             }
-            d.id = stable_id(&name, &ids);
+            d.id = stable_id(&id_path, &ids);
             ids.push(d.id);
-            (d, m.device.clone())
+            (d, id_path)
         })
-        .collect()
+        .collect();
+    distinct_names(&mut out);
+    out.into_iter().zip(monitors).map(|((d, _), m)| (d, m.device.clone())).collect()
 }
 
 fn px(v: i32) -> u16 {

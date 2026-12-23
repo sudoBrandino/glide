@@ -227,7 +227,8 @@ menu bar have the same items.
 **Display:** the Mac remembers the display you picked on each computer and goes back to it the next time
 you connect, unless the session is managed by Glide Cloud. If the monitor is unplugged during a session,
 the picture changes to the PC's main display, and back once the monitor returns. The mouse always
-works on the display you see. In full screen, the bar names it. Choosing a display isn't input, so
+works on the display you see. Two monitors of the same model are numbered, "DELL U2720Q (1)" and
+"(2)"; the number belongs to the connector, not to the monitor's place on the desk. In full screen, the bar names it. Choosing a display isn't input, so
 view-only sessions have it too.
 
 ### Session shortcuts

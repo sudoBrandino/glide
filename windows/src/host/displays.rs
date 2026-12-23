@@ -22,6 +22,9 @@ pub struct SessionDisplays {
     displays: Vec<MacDisplay>,
     /// The viewer's choice, by identity: it survives the display going away and coming back.
     selection: Option<DisplayIdentity>,
+    /// Displays that were connected next to the selected one, so none of them is it: a monitor of the
+    /// same model must not be taken for the selected one that was unplugged.
+    not_selected: Vec<u32>,
     /// The display being captured; None before the first capture.
     streamed: Option<u32>,
     /// A SelectDisplay waiting for its capture.
@@ -42,7 +45,7 @@ struct Request {
 
 impl SessionDisplays {
     pub fn new(enabled: bool, displays: Vec<MacDisplay>) -> SessionDisplays {
-        SessionDisplays { enabled, displays: ordered(displays), selection: None, streamed: None, requested: None, unobtainable: None, sent: None }
+        SessionDisplays { enabled, displays: ordered(displays), selection: None, not_selected: vec![], streamed: None, requested: None, unobtainable: None, sent: None }
     }
 
     /// The displays changed (plugged, unplugged, rearranged, another mode). The caller then checks
@@ -52,6 +55,7 @@ impl SessionDisplays {
         if displays != self.displays {
             self.displays = displays;
             self.unobtainable = None;
+            self.note_others();
         }
         // Not while a switch is under way: the list then comes with the new capture.
         if self.streamed.is_some() && self.streamed == self.target() {
@@ -69,7 +73,19 @@ impl SessionDisplays {
 
     /// The selected display's id, while it is there.
     fn selected_now(&self) -> Option<u32> {
-        self.selection.as_ref()?.find(&self.displays)
+        let s = self.selection.as_ref()?;
+        if self.displays.iter().any(|d| self.not_selected.contains(&d.id)) {
+            let others: Vec<MacDisplay> = self.displays.iter().filter(|d| !self.not_selected.contains(&d.id)).cloned().collect();
+            return s.find(&others);
+        }
+        s.find(&self.displays)
+    }
+
+    /// The selected display is there: everything else in the list isn't it.
+    fn note_others(&mut self) {
+        if let Some(id) = self.selected_now() {
+            self.not_selected = self.displays.iter().map(|d| d.id).filter(|&d| d != id).collect();
+        }
     }
 
     /// The display being captured.
@@ -94,6 +110,8 @@ impl SessionDisplays {
         if let Some(r) = self.requested.as_mut().filter(|r| !r.failed) {
             r.failed = true;
             self.selection = r.before.take();
+            self.not_selected.clear();
+            self.note_others();
         }
     }
 
@@ -108,6 +126,7 @@ impl SessionDisplays {
             return self.changed(DISPLAY_REASON_UNAVAILABLE, id);
         }
         let before = std::mem::replace(&mut self.selection, found);
+        self.not_selected = if id == 0 { vec![] } else { self.displays.iter().map(|d| d.id).filter(|&d| d != id).collect() };
         self.unobtainable = None;
         if self.streamed.is_none() || self.target() != self.streamed {
             // Asked again before the first request's capture: that one's fallback still holds.
@@ -166,8 +185,9 @@ impl SessionDisplays {
     fn list(&mut self) -> Vec<HostMsg> {
         let (true, Some(streamed)) = (self.enabled, self.streamed) else { return vec![] };
         // The selection's current id; while it is away, its last one.
-        if let Some(s) = &mut self.selection {
-            s.id = s.find(&self.displays).unwrap_or(s.id);
+        let now = self.selected_now();
+        if let (Some(s), Some(id)) = (&mut self.selection, now) {
+            s.id = id;
         }
         let selected = self.selection.as_ref().map_or(0, |s| s.id);
         let default = self.default_display();
@@ -193,6 +213,22 @@ pub fn stable_id(path: &str, taken: &[u32]) -> u32 {
         id = id.wrapping_add(1);
     }
     id
+}
+
+/// Tells displays apart that share vendor, model and name (two of the same monitor), given each with
+/// the path the system knows it by: "DELL U2720Q (1)" and "(2)". Numbered by path, not by place on
+/// the desktop, so a number stays with its connector while the same monitors are connected.
+pub fn distinct_names(displays: &mut [(MacDisplay, String)]) {
+    let key = |d: &MacDisplay| (d.vendor, d.model, d.name.clone());
+    let all: Vec<_> = displays.iter().map(|(d, path)| (key(d), path.to_ascii_lowercase())).collect();
+    for (i, (d, _)) in displays.iter_mut().enumerate() {
+        let (mine, path) = &all[i];
+        let twins = all.iter().filter(|(k, _)| k == mine).count();
+        if twins > 1 {
+            let n = 1 + all.iter().filter(|(k, p)| k == mine && p < path).count();
+            d.name = format!("{} ({n})", if d.name.is_empty() { "Display" } else { &d.name });
+        }
+    }
 }
 
 /// List order: left to right (§3.5).
@@ -333,6 +369,57 @@ mod tests {
         assert_eq!(short(&s.refresh(d)), ["list 1 0 [1, 2]"]);
         let Some((_, _, list)) = &s.sent else { panic!() };
         assert_eq!(list.iter().map(|d| d.flags & DISPLAY_FLAG_DEFAULT != 0).collect::<Vec<_>>(), [true, false]);
+    }
+
+    /// Two of the same monitor, as the Windows host lists them: no serial number. `swapped`: the
+    /// right one was moved to the left in the display settings.
+    fn twins(swapped: bool, ids: (u32, u32)) -> Vec<MacDisplay> {
+        let d = |id, x| MacDisplay { id, x, vendor: 4268, model: 17000, name: "DELL U2720Q".into(), width: 3840, height: 2160, ..Default::default() };
+        let (a, b) = if swapped { (3840, 0) } else { (0, 3840) };
+        let mut v = vec![(d(ids.0, a), "\\\\?\\DISPLAY#DELA0EC#uid4352".to_string()), (d(ids.1, b), "\\\\?\\DISPLAY#DELA0EC#uid4353".to_string())];
+        if swapped {
+            v.reverse(); // Windows lists them in no particular order
+        }
+        distinct_names(&mut v);
+        ordered(v.into_iter().map(|(d, _)| d).collect())
+    }
+
+    #[test]
+    fn identical_monitors_are_told_apart_after_reconnecting() {
+        let names = |l: &[MacDisplay]| l.iter().map(|d| (d.id, d.name.clone())).collect::<Vec<_>>();
+        let first = twins(false, (1, 2));
+        assert_eq!(names(&first), [(1, "DELL U2720Q (1)".into()), (2, "DELL U2720Q (2)".into())]);
+        assert_eq!(names(&twins(true, (1, 2))), [(2, "DELL U2720Q (2)".into()), (1, "DELL U2720Q (1)".into())], "the number stays with its connector");
+
+        for swapped in [false, true] {
+            // Another connection, and other ids: only the name tells them apart then.
+            let again = twins(swapped, (11, 12));
+            assert_eq!(DisplayIdentity::of(&first[0]).find(&again), Some(11), "swapped: {swapped}");
+            assert_eq!(DisplayIdentity::of(&first[1]).find(&again), Some(12), "swapped: {swapped}");
+        }
+        // Other displays keep their names, also one of the same name from another maker.
+        let mut v: Vec<_> = twins(false, (1, 2)).into_iter().chain(two()).map(|d| (d, String::new())).collect();
+        let before = v.clone();
+        distinct_names(&mut v);
+        assert_eq!(v, before);
+    }
+
+    #[test]
+    fn an_unplugged_twin_is_not_taken_for_the_other() {
+        let mut s = SessionDisplays::new(true, twins(false, (1, 2)));
+        s.captured(1);
+        s.select(2);
+        s.captured(2);
+        // Alone, the other one is just "DELL U2720Q".
+        let mut left = twins(false, (1, 2));
+        left.truncate(1);
+        left[0].name = "DELL U2720Q".into();
+        s.refresh(left);
+        assert_eq!(short(&s.captured(1)), ["list 1 2 [1]", "changed 1 2 2"], "went away, not came back");
+        // On another connector, so under another id.
+        s.refresh(twins(false, (1, 7)));
+        assert_eq!(s.target(), Some(7));
+        assert_eq!(short(&s.captured(7)), ["list 7 7 [1, 7]", "changed 7 3 7"]);
     }
 
     #[test]

@@ -634,7 +634,10 @@ streams exactly one of them; the viewer can see the list and pick which one. Mes
 connected display for the connection; `x`, `y`, `width` and `height` are physical desktop pixels
 (so `width` = `pixel_width`, `height` = `pixel_height`, and bit2 of `flags` is zero); and `vendor`,
 `model`, `serial` and `name` come from the display's EDID as far as the system tells (the Windows host
-sends `serial` 0). "Someone on the Mac" is someone at the host.
+sends `serial` 0). A host that can't tell a serial number makes the names of connected displays with the
+same `vendor`, `model` and `name` distinct, as in `DELL U2720Q (1)` and `DELL U2720Q (2)`, numbered by
+connector and not by position, so that the matching rule below finds the right one of two identical
+monitors. "Someone on the Mac" is someone at the host.
 
 **Capability.** ClientHello `codec_caps` bit **13** = `DISPLAYS`. A host sends `0x06`/`0x07` only
 to viewers that set it, so an old viewer never sees them; an old host ignores the bit and logs and
