@@ -76,6 +76,8 @@ on:
       - install.sh
       - install.ps1
       - packaging/**
+      - windows/tests/release-files.ps1
+      - windows/tests/offered_caps.py
       - .github/workflows/release.yml
 
 concurrency:
@@ -566,6 +568,48 @@ jobs:
     env: *signing-env
     steps: *windows-steps
 
+  # What `publish` gets from the Windows job, as it will be downloaded: nothing that isn't released yet
+  # is in the zip or the MSI. A job of its own, so that nothing here runs beside the signing secrets.
+  windows-files:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions: &files-permissions
+      contents: read
+    name: Windows files have nothing unreleased
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults: &files-defaults
+      run:
+        shell: pwsh
+    steps: &files-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows
+          path: out
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
+      - run: |
+          Expand-Archive (Get-Item out/Glide-*-windows-x64.zip).FullName out/zip
+          $exes = @(Get-ChildItem out/zip -Recurse -Filter *.exe)
+          if (-not $exes) { throw 'no programs in the zip' }
+          windows/tests/release-files.ps1 -Exe $exes.FullName -Msi (Get-Item out/Glide-*.msi).FullName
+
+  windows-files-dry-run:
+    if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}
+    permissions: *files-permissions
+    name: Windows dry run files have nothing unreleased
+    needs: windows-dry-run
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults: *files-defaults
+    steps: *files-steps
+
   # Unsigned MSIX for Microsoft Store submission (Partner Center re-signs after certification).
   # Uploaded as a separate workflow artifact, never attached to the GitHub Release (unsigned MSIX
   # packages cannot be installed by users, and `publish` verifies the exact five GitHub Release files).
@@ -592,6 +636,14 @@ jobs:
       - name: Build, validate and sideload-test MSIX
         shell: pwsh
         run: packaging/windows/build-msix.ps1 -OutDir out -ExeDir out/windows -SideloadTest
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Nothing unreleased in the package
+        shell: pwsh
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
+          windows/tests/release-files.ps1 -Msix out/Glide_x64.msix
       - name: MSIX summary
         shell: pwsh
         run: |
@@ -616,7 +668,7 @@ jobs:
   # releases while executing branch scripts.
   publish:
     name: Checksums, notes and draft release
-    needs: [check, mac, windows]
+    needs: [check, mac, windows, windows-files]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -693,7 +745,7 @@ jobs:
 
   publish-dry-run:
     name: Checksums and notes (dry run)
-    needs: [check, mac-dry-run, windows-dry-run]
+    needs: [check, mac-dry-run, windows-dry-run, windows-files-dry-run]
     if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
