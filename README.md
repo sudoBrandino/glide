@@ -22,7 +22,16 @@ There is no account to create and nothing to subscribe to.
 
 [Website](https://getglide.dev) &nbsp;·&nbsp; [Quick start](#quick-start) &nbsp;·&nbsp; [What works today](#what-works-today) &nbsp;·&nbsp; [Compare](#how-it-compares) &nbsp;·&nbsp; [Questions](#questions) &nbsp;·&nbsp; [Docs](#documentation) &nbsp;·&nbsp; [Discussions](https://github.com/sudoBrandino/glide/discussions)
 
-<!-- Demo clip goes here: a real 15 to 20 second recording. See brand/BRAND_GUIDE.md, "Clips to record". -->
+<p align="center">
+  <a href="https://getglide.dev">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="brand/readme/demo-clip-still.webp">
+      <img src="brand/readme/demo-clip.webp" width="100%" alt="A Mac inside a Glide window on a Windows PC. A tide chart is dragged aside, the pointer follows its curve, and a comment is typed in the code editor.">
+    </picture>
+  </a>
+  <br>
+  <sub>A real Glide session, recorded on a Windows PC: a Mac with two sample windows. The window frame around it is drawn.</sub>
+</p>
 
 ## Text you can read all day
 

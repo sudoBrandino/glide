@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { latestVersion, respond } from '../src/worker.js';
+import worker, { latestVersion, respond } from '../src/worker.js';
 import www from '../src/www.js';
 
 const site = join(import.meta.dirname, '..');
@@ -42,8 +42,31 @@ test('releases still contain the files we link to', () => {
   for (const file of ['windows-x64.zip', 'macos-arm64.dmg']) assert.ok(check.includes(`Glide-$V-${file}`), file);
 });
 
+test('the clip answers byte ranges, which Safari needs to play it', async () => {
+  const clip = readFileSync(join(dist, 'clip.mp4'));
+  const size = clip.length;
+  const env = { ASSETS: { fetch: async (r) => {
+    assert.equal(r.headers.get('Range'), null);
+    return new Response(r.method === 'HEAD' ? null : clip, { headers: { 'Content-Type': 'video/mp4', ETag: '"a"' } });
+  } } };
+  const get = async (headers, method = 'GET') => {
+    const res = await worker.fetch(new Request('https://getglide.dev/clip.mp4', { method, headers }), env);
+    return [res.status, res.headers.get('Content-Range'), Buffer.from(await res.arrayBuffer())];
+  };
+  const part = async (range, from, to) => assert.deepEqual(await get({ Range: range }), [206, `bytes ${from}-${to}/${size}`, clip.subarray(from, to + 1)], range);
+  await part('bytes=0-1', 0, 1);
+  await part('bytes=1000-', 1000, size - 1);
+  await part('bytes=-500', size - 500, size - 1);
+  await part(`bytes=5-${size * 2}`, 5, size - 1);
+  assert.deepEqual((await get({ Range: `bytes=${size}-` })).slice(0, 2), [416, `bytes */${size}`]);
+  for (const whole of [{}, { Range: 'bytes=0-1,4-5' }, { Range: 'bytes=0-1', 'If-Range': '"old"' }]) assert.deepEqual(await get(whole), [200, null, clip]);
+  assert.equal((await get({}, 'HEAD'))[0], 200);
+  assert.ok(readFileSync(join(site, 'wrangler.jsonc'), 'utf8').includes('"/clip.mp4"'));
+  assert.ok(size < 1_500_000, `${size} bytes`);
+});
+
 test('every local file and page anchor exists', () => {
-  const files = [html, readFileSync(join(dist, '404.html'), 'utf8')].flatMap((t) => [...t.matchAll(/(?:href|src)="(\/[^"]+)"/g)].map((m) => m[1]));
+  const files = [html, readFileSync(join(dist, '404.html'), 'utf8')].flatMap((t) => [...t.matchAll(/(?:href|src|poster)="(\/[^"]+)"/g)].map((m) => m[1]));
   const fonts = [...css.matchAll(/url\(([^)]+)\)/g)].map((m) => m[1]);
   for (const f of [...files, ...fonts]) if (!f.startsWith('/download/')) assert.ok(existsSync(join(dist, f)), f);
   for (const [, id] of html.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(`id="${id}"`), id);

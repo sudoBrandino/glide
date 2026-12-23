@@ -28,6 +28,7 @@
 <link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/styles.css">
 <script src="/version.js" type="module"></script>
+<script src="/clip.js" type="module"></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to the page</a>
@@ -57,54 +58,20 @@
     </div>
   </section>
 
-  <!-- A real recording can go in place of the .screen block below once there is one. See brand/BRAND_GUIDE.md, "Clips to record". -->
   <section class="sharp wrap" aria-labelledby="sharp-title">
-    <div class="screen" id="screen" role="img" aria-label="A Glide window on a Windows PC, showing a Mac desktop with a code editor open.">
-      <div class="bar"><svg viewBox="12 19 104 90"><path class="ink" d="M103 27H42C26 27 20 33 20 49V79C20 95 26 101 42 101H72"/><path class="blue" d="M58 64H95C103 64 108 69 108 77V87C108 95 103 101 95 101"/></svg>Studio Mac — Glide<svg class="controls" viewBox="0 0 102 10"><path d="M0 5.5H10M46.5.5H55.5V9.5H46.5ZM92 0 102 10M102 0 92 10"/></svg></div>
-      <div class="desk">
-        <svg class="wall" viewBox="0 0 1240 520" preserveAspectRatio="xMaxYMid slice"><path d="M0 420C260 250 470 470 760 330S1090 150 1240 40V520H0Z"/></svg>
-        <div class="menu"><b>Editor</b><span>File</span><span>Edit</span><span>View</span><span>Window</span><span>Help</span><time>Tue Dec 22 8:10 AM</time></div>
-        <div class="win editor">
-          <div class="tabs"><u></u><span class="on">Tide.swift</span><span>tides.json</span><span>Notes.md</span></div>
-          <div class="side"><b>Tides</b><span class="on">Tide.swift</span><span>TideView.swift</span><span>Clock.swift</span><b>Data</b><span>tides.json</span><span>pier.json</span><b>Docs</b><span>Notes.md</span><span>Changes.md</span></div>
-          <pre class="code"><code><b><i class="k">import</i> <i class="t">Foundation</i></b>
-<b></b>
-<b><i class="c">/// One high or low water.</i></b>
-<b><i class="k">struct</i> <i class="t">Tide</i>: <i class="t">Codable</i> {</b>
-<b>  <i class="k">let</i> time: <i class="t">Date</i></b>
-<b>  <i class="k">let</i> height: <i class="t">Double</i></b>
-<b>  <i class="k">let</i> isHigh: <i class="t">Bool</i></b>
-<b>}</b>
-<b></b>
-<b><i class="c">/// The next high after `date`.</i></b>
-<b><i class="k">func</i> nextHigh(</b>
-<b>  in tides: [<i class="t">Tide</i>],</b>
-<b>  after date: <i class="t">Date</i> = <i class="m">.now</i></b>
-<b>) -&gt; <i class="t">Tide</i>? {</b>
-<b>  tides</b>
-<b>    <i class="m">.filter</i>(\<i class="m">.isHigh</i>)</b>
-<b>    <i class="m">.first</i> { <i class="n">$0</i><i class="m">.time</i> &gt; date }</b>
-<b>}</b></code></pre>
-        </div>
-        <div class="win page">
-          <div class="tabs"><u></u><em>Pier tides</em></div>
-          <div class="sheet">
-            <h4>High at 9:25 AM</h4>
-            <p>Tuesday, December 22</p>
-            <svg viewBox="0 0 300 84"><path class="sea" d="M0 34C14 54 24 64 40 64C68 64 90 12 118 12C146 12 168 61 196 61C224 61 244 16 272 16C284 16 292 20 300 27V84H0Z"/><path class="line" d="M0 34C14 54 24 64 40 64C68 64 90 12 118 12C146 12 168 61 196 61C224 61 244 16 272 16C284 16 292 20 300 27"/><circle cx="118" cy="12" r="5"/></svg>
-            <table><tr><td>3:12 AM</td><td class="low">Low</td><td>0.9 m</td></tr><tr class="next"><td>9:25 AM</td><td class="high">High</td><td>4.6 m</td></tr><tr><td>3:41 PM</td><td class="low">Low</td><td>1.1 m</td></tr><tr><td>9:48 PM</td><td class="high">High</td><td>4.3 m</td></tr></table>
-            <p>Boats that need more than two meters should leave the pier before noon.</p>
-          </div>
-        </div>
+    <figure class="clip" id="screen">
+      <div class="pc-window" role="group" aria-label="A Glide window on a Windows PC">
+        <div class="bar" aria-hidden="true"><svg viewBox="12 19 104 90"><path class="ink" d="M103 27H42C26 27 20 33 20 49V79C20 95 26 101 42 101H72"/><path class="blue" d="M58 64H95C103 64 108 69 108 77V87C108 95 103 101 95 101"/></svg>Glide<svg class="controls" viewBox="0 0 102 10"><path d="M0 5.5H10M46.5.5H55.5V9.5H46.5ZM92 0 102 10M102 0 92 10"/></svg></div>
+        <video id="clip" src="/clip.mp4" poster="/clip-poster.webp" width="2560" height="1600" muted loop playsinline preload="none" aria-label="A Mac with two windows open. A tide chart is dragged aside, the pointer follows its curve, and a comment is typed in the code editor."></video>
       </div>
-    </div>
+      <figcaption class="note"><span>A real Glide session, recorded on a Windows PC: a Mac with two sample windows. The window frame around it is drawn.</span><button id="clip-button" type="button" hidden>Pause</button></figcaption>
+    </figure>
     <div class="explain">
       <h2 id="sharp-title">Text you can read all&nbsp;day</h2>
       <div>
         <p>Video throws away three quarters of the color detail. In a film you never notice. In code, a spreadsheet or a web page, small colored text can lose some of its crispness.</p>
         <p>Glide sends fast video while the screen moves. As soon as it settles, it sends the picture again with the full color of every pixel.</p>
         <p>Full color needs a recent NVIDIA or Intel GPU in the PC. With others you get the fast video only.</p>
-        <p class="note">The screen above is an illustration, not a recording.</p>
       </div>
     </div>
   </section>
