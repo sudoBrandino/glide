@@ -103,6 +103,8 @@ pub trait InputSink: Send {
     fn set_output(&mut self, out: &OutputInfo);
     /// The desktop is back after a screen that refuses input.
     fn recover(&mut self) {}
+    /// Asked every `SCREEN_EVERY`: repeats releases that didn't get through, if there are any.
+    fn retry_due(&mut self) {}
     /// The session is over: releases everything the viewer held.
     fn finish(&mut self);
 }
@@ -498,6 +500,8 @@ impl<P: Platform> Video<P> {
                 input.lock().unwrap_or_else(|e| e.into_inner()).recover();
             }
         }
+        // What was in the way (an elevated window) may be gone without any input from the viewer.
+        input.lock().unwrap_or_else(|e| e.into_inner()).retry_due();
         if let (Some(m), true) = (msg, self.tell_screen) {
             self.out.send(m.encode());
         }
@@ -681,6 +685,7 @@ mod tests {
         fault: Option<Fault>,
         screen: Option<Screen>,
         recovered: u32,
+        retries: u32,
         /// The next `acquire` panics.
         broken: bool,
         pipelines: u32,
@@ -783,6 +788,9 @@ mod tests {
         fn set_output(&mut self, _: &OutputInfo) {}
         fn recover(&mut self) {
             self.desk().recovered += 1;
+        }
+        fn retry_due(&mut self) {
+            self.desk().retries += 1;
         }
         fn finish(&mut self) {
             self.desk().finished = true;
@@ -951,6 +959,18 @@ mod tests {
         desk.desk().screen = None;
         assert!(matches!(v.recv(), HostMsg::HostState { screen: HOST_SCREEN_DESKTOP, .. }));
         assert_eq!(desk.desk().recovered, 1, "input is retried once the desktop is back");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    /// A window can swallow a release and go away without any change of the screen or any input.
+    #[test]
+    fn lost_releases_are_retried_while_nothing_else_happens() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        desk.wait("two retries", |d| d.retries >= 2);
+        assert_eq!(desk.desk().recovered, 0);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
     }

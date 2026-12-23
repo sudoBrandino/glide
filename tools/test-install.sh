@@ -48,7 +48,15 @@ for id in $REAL_IDS; do [[ "\$*" == *"\$id"* ]] && { echo "REAL launchctl \$*" >
 case "\$1" in print|bootout) exec /bin/launchctl "\$@" ;; esac
 exit 1   # bootstrap and the rest: never with --no-start; refuse anything unexpected
 SHIM
-chmod +x "$T/bin/tccutil" "$T/bin/launchctl"
+# install.sh asks before installing on an Intel Mac, and with --yes declines. CI also runs this on
+# Intel Macs, so the processor it sees is the one named here: 1 is Apple silicon, 0 is Intel.
+echo 1 > "$T/arm64"
+cat > "$T/bin/sysctl" <<SHIM
+#!/bin/bash
+[[ "\$*" == "-n hw.optional.arm64" ]] && exec cat "$T/arm64"
+exec /usr/sbin/sysctl "\$@"
+SHIM
+chmod +x "$T/bin/tccutil" "$T/bin/launchctl" "$T/bin/sysctl"
 export PATH="$T/bin:$PATH"
 fails=0
 pass() { echo "ok   $*"; }
@@ -90,6 +98,12 @@ no_stage() { ! compgen -G "$1/.glide-install.*" >/dev/null; }
 check "--help prints the usage" bash -c '"$0/install.sh" --help | grep -q -- "--connect HOST"' "$ROOT"
 check "conflicting options are refused" bash -c '! "$0/install.sh" --connect a --listen >/dev/null 2>&1' "$ROOT"
 check "--no-listen without --connect is refused" bash -c '! "$0/install.sh" --no-listen >/dev/null 2>&1' "$ROOT"
+
+echo 0 > "$T/arm64"
+check "--yes doesn't install on an Intel Mac" bash -c '! "$0/install.sh" --yes --no-start --app "$1" >"$2" 2>&1' "$ROOT" "$SRC" "$T/out"
+check "  says why" grep -q "Intel processor" "$T/out"
+check "  nothing installed" test ! -e "$APP"
+echo 1 > "$T/arm64"
 
 check "install from an app folder" run --yes --no-start --app "$SRC" --connect 127.0.0.1:9
 check "  app copied to ~/Applications" test -x "$APP/Contents/MacOS/Glide"

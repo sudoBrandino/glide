@@ -5,9 +5,11 @@
 //!
 //! SendInput is blocked by UIPI for windows of elevated processes when the host isn't elevated,
 //! and does nothing while the secure desktop (UAC, lock screen) is up; failures are logged
-//! (rate-limited) and the session continues. A release that wasn't injected stays held and pending
-//! (`input::Held`) and is retried with the next input event and when capture recovers
-//! (`retry_releases`). Releases still pending when the session ends are logged and handed to a
+//! (rate-limited) and the session continues. UIPI blocks silently: SendInput counts the event as
+//! injected all the same. So a release only counts as done if no elevated window was in the way and
+//! the key or button then reads as up (`inject_releases`). Any other stays held and pending
+//! (`input::Held`) and is retried with the next input event, when capture recovers, and a few times
+//! a second otherwise (`retry_releases`, `retry_due`). Releases still pending when the session ends are logged and handed to a
 //! host-level thread that retries them every second for up to 10 minutes after their session
 //! ended (each release has its own deadline: `input::Leftover`; the UAC prompt or lock screen may
 //! still be up); the next session takes over whatever is left. Only after that are they given up,
@@ -17,13 +19,15 @@ use crate::host::input::{describe, hid_to_key, to_absolute, to_pixel, Held, KeyC
 use crate::host::log;
 use crate::host::session::{InputSink, OutputInfo};
 use crate::host::stream::InputEvent;
+use crate::win::pipe::{current_integrity, process_integrity};
 use crate::protocol::{MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, WindowFromPoint, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
 };
 
 pub struct Injector {
@@ -55,6 +59,81 @@ fn release_input(r: Release) -> Option<INPUT> {
     }
 }
 
+/// The virtual key that `GetAsyncKeyState` knows `r` by; None if there is none.
+fn state_key(r: Release) -> Option<VIRTUAL_KEY> {
+    match r {
+        Release::Button(MOUSE_LEFT) => Some(VK_LBUTTON),
+        Release::Button(MOUSE_RIGHT) => Some(VK_RBUTTON),
+        Release::Button(MOUSE_MIDDLE) => Some(VK_MBUTTON),
+        Release::Button(MOUSE_BACK) => Some(VK_XBUTTON1),
+        Release::Button(MOUSE_FORWARD) => Some(VK_XBUTTON2),
+        Release::Button(_) => None,
+        Release::Key(k) => match hid_to_key(k)? {
+            KeyCode::Vk { vk, .. } => Some(VIRTUAL_KEY(vk)),
+            // SAFETY: no pointers.
+            KeyCode::Scan(sc) => match unsafe { MapVirtualKeyW(u32::from(sc), MAPVK_VSC_TO_VK_EX) } {
+                0 => None,
+                vk => Some(VIRTUAL_KEY(vk as u16)),
+            },
+        },
+    }
+}
+
+/// `r` reads as held down. Only meaningful while `gets_through`: Windows says "up" for
+/// everything while an elevated window has the input.
+fn reads_down(r: Release) -> bool {
+    // SAFETY: no pointers.
+    state_key(r).is_some_and(|vk| (unsafe { GetAsyncKeyState(i32::from(vk.0)) }) as u16 & 0x8000 != 0)
+}
+
+/// Whether this process's input reaches the window of `h`: not if its program runs at a higher
+/// integrity level (UIPI), or if that can't be told.
+fn reaches(h: HWND) -> bool {
+    static OWN: OnceLock<Option<u32>> = OnceLock::new();
+    if h.is_invalid() {
+        return true; // no window there; SendInput's count tells
+    }
+    let mut pid = 0;
+    // SAFETY: `pid` is a valid out pointer; a window that is gone gives 0.
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    match (OWN.get_or_init(|| current_integrity().ok()), process_integrity(pid)) {
+        (Some(own), Ok(theirs)) => theirs <= *own,
+        _ => false,
+    }
+}
+
+/// Whether a release gets through now and its result can be read: keys go to the window in front,
+/// buttons to the one under the pointer.
+fn gets_through(button: bool) -> bool {
+    // SAFETY: `p` is a valid out pointer; the other calls take no pointers.
+    unsafe {
+        let mut p = POINT::default();
+        reaches(GetForegroundWindow()) && (!button || GetCursorPos(&mut p).is_err() || reaches(WindowFromPoint(p)))
+    }
+}
+
+/// Injects `releases` in order and returns those that are done: really up now, or nothing to
+/// inject for them. The rest has to be repeated (an extra up is harmless).
+fn inject_releases(releases: &[Release]) -> Vec<Release> {
+    let (tried, inputs): (Vec<Release>, Vec<INPUT>) = releases.iter().filter_map(|&r| release_input(r).map(|i| (r, i))).unzip();
+    if inputs.is_empty() {
+        return releases.to_vec();
+    }
+    // Before and after: another window may come to the front in between.
+    let before = [gets_through(false), gets_through(true)];
+    // SAFETY: a slice of initialized INPUTs and their size.
+    let n = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+    let after = [gets_through(false), gets_through(true)];
+    let done = |r: Release| match tried.iter().position(|&t| t == r) {
+        None => true,
+        Some(i) => {
+            let button = usize::from(matches!(r, Release::Button(_)));
+            i < n && before[button] && after[button] && !reads_down(r)
+        }
+    };
+    releases.iter().copied().filter(|&r| done(r)).collect()
+}
+
 fn leftover() -> std::sync::MutexGuard<'static, Leftover> {
     LEFTOVER.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -73,15 +152,11 @@ fn retry_leftover() {
             if batch.is_empty() {
                 break; // a new session took them over
             }
-            let (tried, inputs): (Vec<Release>, Vec<INPUT>) = batch.iter().filter_map(|&r| release_input(r).map(|i| (r, i))).unzip();
-            let n = if inputs.is_empty() { 0 } else { (unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) }) as usize };
-            let injected = &tried[..n.min(tried.len())];
-            // Done: injected, or nothing to inject for it.
-            let done: Vec<Release> = batch.iter().copied().filter(|r| injected.contains(r) || !tried.contains(r)).collect();
+            let done = inject_releases(&batch);
             let mut l = leftover();
             let expired = l.settle(&done, Instant::now());
-            if !injected.is_empty() {
-                log(&format!("input: released {} left over from an ended session", describe(injected)));
+            if !done.is_empty() {
+                log(&format!("input: released {} left over from an ended session", describe(&done)));
             }
             if !expired.is_empty() {
                 log(&format!(
@@ -177,41 +252,40 @@ impl Injector {
         }
         let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
         if n < inputs.len() {
-            self.failures += 1;
-            let now = Instant::now();
-            if self.last_failure_log.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
-                log(&format!(
-                    "input: SendInput injected {n} of {} events ({}; {} failures so far): the secure desktop (UAC / lock screen) or an elevated window has the input",
-                    inputs.len(),
-                    windows::core::Error::from_thread().message(),
-                    self.failures
-                ));
-                self.last_failure_log = Some(now);
-            }
+            self.failed(&format!("SendInput injected {n} of {} events ({})", inputs.len(), windows::core::Error::from_thread().message()));
         }
         n.min(inputs.len())
     }
 
-    /// Injects `releases` in order; each one injected is forgotten, the rest stay pending.
-    fn release(&mut self, releases: &[Release]) {
-        let mut todo = Vec::with_capacity(releases.len());
-        let mut inputs = Vec::with_capacity(releases.len());
-        for &r in releases {
-            match release_input(r) {
-                Some(i) => {
-                    todo.push(r);
-                    inputs.push(i);
-                }
-                None => self.held.released(r, true), // nothing to inject for it
-            }
-        }
-        let n = self.send(&inputs);
-        for (k, r) in todo.into_iter().enumerate() {
-            self.held.released(r, k < n);
+    /// Counts input that didn't arrive; logs `what` at most every 10 s.
+    fn failed(&mut self, what: &str) {
+        self.failures += 1;
+        let now = Instant::now();
+        if self.last_failure_log.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
+            log(&format!("input: {what}; {} failures so far: the secure desktop (UAC / lock screen) or an elevated window has the input", self.failures));
+            self.last_failure_log = Some(now);
         }
     }
 
-    /// Retries releases SendInput refused earlier (call when injection may work again).
+    /// Injects `releases` in order; each one that is done is forgotten, the rest stay pending.
+    fn release(&mut self, releases: &[Release]) {
+        let done = inject_releases(releases);
+        for &r in releases {
+            self.held.released(r, done.contains(&r));
+        }
+        if done.len() < releases.len() {
+            self.failed(&format!("{} of {} releases didn't get through", releases.len() - done.len(), releases.len()));
+        }
+    }
+
+    /// Retries pending releases, at most every `RETRY_EVERY`.
+    pub fn retry_due(&mut self) {
+        if self.held.has_pending() && self.last_retry.is_none_or(|t| t.elapsed() >= RETRY_EVERY) {
+            self.retry_releases();
+        }
+    }
+
+    /// Retries releases that didn't get through earlier (call when injection may work again).
     pub fn retry_releases(&mut self) {
         if self.held.has_pending() {
             self.last_retry = Some(Instant::now());
@@ -224,9 +298,7 @@ impl Injector {
     }
 
     pub fn handle(&mut self, ev: &InputEvent) {
-        if self.held.has_pending() && self.last_retry.is_none_or(|t| t.elapsed() >= RETRY_EVERY) {
-            self.retry_releases();
-        }
+        self.retry_due();
         match *ev {
             InputEvent::MouseMove { x, y } => {
                 let (px, py) = to_pixel(x, y, self.output);
@@ -307,6 +379,9 @@ impl InputSink for Injector {
     fn recover(&mut self) {
         self.retry_releases();
     }
+    fn retry_due(&mut self) {
+        Injector::retry_due(self);
+    }
     fn finish(&mut self) {
         Injector::finish(self);
     }
@@ -315,5 +390,175 @@ impl InputSink for Injector {
 impl Drop for Injector {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use windows::core::{w, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Security::{
+        CreateWellKnownSid, DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenIntegrityLevel, TokenPrimary, WinMediumLabelSid, PSID, SID_AND_ATTRIBUTES,
+        TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, TerminateProcess, WaitForSingleObject, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE, WS_BORDER, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    };
+
+    const F13: u16 = 0x68; // USB HID usage
+    const DIR: &str = "GLIDE_TEST_UIPI_DIR";
+
+    #[test]
+    fn every_release_has_a_state_to_read() {
+        for b in 0..=crate::host::input::MAX_BUTTON {
+            assert!(state_key(Release::Button(b)).is_some(), "button {b}");
+        }
+        assert_eq!(state_key(Release::Key(F13)), Some(VK_F13));
+        assert_eq!(state_key(Release::Key(crate::hid::HID_LCTRL)), Some(VK_LCONTROL));
+        assert_eq!(state_key(Release::Key(crate::hid::HID_RSHIFT)), Some(VK_RSHIFT));
+        assert_eq!(state_key(Release::Key(crate::hid::HID_RALT)), Some(VK_RMENU));
+        assert_eq!(state_key(Release::Key(crate::hid::HID_LGUI)), Some(VK_LWIN));
+    }
+
+    /// Handles this thread's window messages until `done`, for 20 s at most.
+    fn pump_until(what: &str, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "{what}: not within 20 s");
+            let mut m = MSG::default();
+            // SAFETY: `m` is a valid out pointer.
+            unsafe {
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&m);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A window of this process at (`x`, 100), 200 pixels wide and high.
+    fn window(x: i32) -> HWND {
+        // SAFETY: a system window class; all pointers are static strings.
+        unsafe { CreateWindowExW(WS_EX_TOPMOST, w!("EDIT"), w!("Glide test"), WS_POPUP | WS_VISIBLE | WS_BORDER, x, 100, 200, 200, None, None, None, None) }.unwrap()
+    }
+
+    /// Clicks at (`x`, 200): the window there comes to the front.
+    fn click(x: i32) {
+        let (ax, ay) = to_absolute(x, 200, virtual_desktop());
+        let to = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        // SAFETY: a slice of initialized INPUTs and their size.
+        unsafe { SendInput(&[mouse(ax, ay, 0, to), mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN), mouse(0, 0, 0, MOUSEEVENTF_LEFTUP)], std::mem::size_of::<INPUT>() as i32) };
+    }
+
+    fn step(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+
+    /// Starts test `name` of this program as a normal, not elevated process.
+    fn start_normal(name: &str) -> HANDLE {
+        // SAFETY: Win32 calls with valid arguments; `sid` outlives the label that points to it.
+        unsafe {
+            let (mut own, mut t) = (HANDLE::default(), HANDLE::default());
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();
+            DuplicateTokenEx(own, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut t).unwrap();
+            let mut sid = [0u64; 9];
+            let mut len = std::mem::size_of_val(&sid) as u32;
+            let psid = PSID(sid.as_mut_ptr().cast());
+            CreateWellKnownSid(WinMediumLabelSid, None, Some(psid), &mut len).unwrap();
+            let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: psid, Attributes: 0x20 } }; // SE_GROUP_INTEGRITY
+            SetTokenInformation(t, TokenIntegrityLevel, (&label as *const TOKEN_MANDATORY_LABEL).cast(), std::mem::size_of_val(&label) as u32 + len).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let mut cmd: Vec<u16> = format!("\"{}\" {name} --exact --ignored --nocapture", exe.display()).encode_utf16().chain([0]).collect();
+            let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+            let mut pi = PROCESS_INFORMATION::default();
+            CreateProcessAsUserW(Some(t), None, Some(PWSTR(cmd.as_mut_ptr())), None, None, true, PROCESS_CREATION_FLAGS(0), None, None, &si, &mut pi).unwrap();
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(t);
+            let _ = CloseHandle(own);
+            pi.hProcess
+        }
+    }
+
+    /// The viewer lets go of a key while an elevated window is in front: Windows drops the release
+    /// without a word, so it has to be repeated until the key is up. This process is the elevated
+    /// one; `releasing_as_a_normal_program` is Glide. Takes over the screen, so it is ignored: CI
+    /// runs it by name on a throwaway machine.
+    #[test]
+    #[ignore = "needs administrator rights, and puts windows in front"]
+    fn a_release_that_an_elevated_window_swallows_is_repeated() {
+        assert!(current_integrity().unwrap() >= 0x3000, "run it as an administrator");
+        let dir: PathBuf = std::env::temp_dir().join(format!("glide-uipi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var(DIR, &dir);
+        let there = |n: &str| dir.join(n).exists();
+        let down = || reads_down(Release::Key(F13)); // reliable here: nothing runs above this process
+
+        let child = start_normal("host::win::inject::tests::releasing_as_a_normal_program");
+        // SAFETY: the handle is open until the end of the test.
+        let running = || unsafe { WaitForSingleObject(child, 0) } != WAIT_OBJECT_0;
+        let wait = |n: &str| pump_until(n, || there(n) || !running());
+        wait("window");
+        click(200);
+        step(&dir, "press");
+        wait("pressed");
+        assert!(down(), "the key went down while a normal window was in front");
+
+        let top = window(400);
+        click(500);
+        // SAFETY: no arguments.
+        pump_until("the elevated window in front", || unsafe { GetForegroundWindow() } == top);
+        step(&dir, "release");
+        wait("released");
+        let swallowed = down();
+        // SAFETY: created above, on this thread.
+        unsafe { DestroyWindow(top) }.unwrap();
+        click(200);
+        step(&dir, "gone");
+        pump_until("the normal program ends", || !running());
+        let stuck = down();
+        // SAFETY: the handle is open; `code` is a valid out pointer.
+        let mut code = 1;
+        unsafe {
+            GetExitCodeProcess(child, &mut code).unwrap();
+            let _ = TerminateProcess(child, 1);
+            let _ = CloseHandle(child);
+            // Whatever happened, don't leave it held.
+            SendInput(&[key_input(hid_to_key(F13).unwrap(), false)], std::mem::size_of::<INPUT>() as i32);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(swallowed, "Windows no longer drops that release: this test proves nothing");
+        assert!(!stuck, "the key is still held on this PC");
+        assert_eq!(code, 0, "the normal program failed");
+    }
+
+    /// The other half of the test above.
+    #[test]
+    #[ignore = "started by a_release_that_an_elevated_window_swallows_is_repeated"]
+    fn releasing_as_a_normal_program() {
+        let dir = PathBuf::from(std::env::var_os(DIR).expect("started by the other test"));
+        let wait = |n: &str| pump_until(n, || dir.join(n).exists());
+        let own = window(100);
+        let mut inj = Injector::new(virtual_desktop());
+        step(&dir, "window");
+        wait("press");
+        // SAFETY: no arguments.
+        pump_until("the normal window in front", || unsafe { GetForegroundWindow() } == own);
+        inj.handle(&InputEvent::Key { usage: F13, down: true });
+        step(&dir, "pressed");
+        wait("release");
+        inj.handle(&InputEvent::Key { usage: F13, down: false });
+        assert!(inj.held.has_pending(), "the release isn't taken for done");
+        step(&dir, "released");
+        wait("gone");
+        // Nothing more comes from the viewer.
+        pump_until("the release gets through", || {
+            inj.retry_due();
+            !inj.held.has_pending()
+        });
     }
 }
