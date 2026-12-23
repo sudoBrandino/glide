@@ -254,9 +254,9 @@ jobs:
         shell: bash
         working-directory: windows
     steps:
-      - name: Install FFmpeg, xkbcommon, clang and Rust
+      - name: Install FFmpeg, PipeWire, xkbcommon, clang and Rust
         working-directory: /
-        run: pacman -Syu --noconfirm --needed ffmpeg libxkbcommon clang rust git
+        run: pacman -Syu --noconfirm --needed ffmpeg libpipewire libxkbcommon clang pkgconf rust git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

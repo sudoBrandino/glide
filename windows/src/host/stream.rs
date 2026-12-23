@@ -54,6 +54,9 @@ pub enum Action {
     Pong {
         client_time_us: u64,
     },
+    /// Only from a viewer that got `ClipboardCaps`; otherwise it is ignored.
+    Clipboard(crate::protocol::ClipboardData, crate::protocol::ClipboardPrivacy),
+    AudioEnable(bool),
     /// Valid but unused here (not negotiated or not implemented); logged at most once per type.
     Ignore(&'static str),
 }
@@ -93,8 +96,9 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::Ping { client_time_us } => Action::Pong { client_time_us },
         ClientMsg::ClientHello { .. } => Action::Ignore("ClientHello (again)"),
         ClientMsg::PairConfirm { .. } => Action::Ignore("PairConfirm after auth"),
-        ClientMsg::Clipboard(_) | ClientMsg::ClipboardWithPrivacy(..) => Action::Ignore("Clipboard (not negotiated)"),
-        ClientMsg::AudioEnable { .. } => Action::Ignore("AudioEnable"),
+        ClientMsg::Clipboard(d) => Action::Clipboard(d, crate::protocol::ClipboardPrivacy::Ordinary),
+        ClientMsg::ClipboardWithPrivacy(d, p) => Action::Clipboard(d, p),
+        ClientMsg::AudioEnable { enabled } => Action::AudioEnable(enabled),
         ClientMsg::File(_) => Action::Ignore("file transfer (not negotiated)"),
         ClientMsg::LatencyEnable { .. } => Action::Ignore("LatencyEnable"),
         ClientMsg::LatencyReport(_) => Action::Ignore("LatencyReport"),

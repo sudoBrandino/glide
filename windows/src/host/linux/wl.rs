@@ -60,6 +60,21 @@ fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> Result<(), String> {
     Ok(())
 }
 
+/// Waits up to `timeout` until `fd` is ready for `events` (or closed on the other side).
+pub fn ready(fd: BorrowedFd, events: libc::c_short, timeout: Duration) -> Result<bool, String> {
+    let mut fds = [libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 }];
+    poll(&mut fds, timeout)?;
+    Ok(fds[0].revents != 0)
+}
+
+pub fn set_nonblocking(fd: BorrowedFd) -> bool {
+    // SAFETY: changes only the flags of a valid descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+    }
+}
+
 fn pollfd(fd: BorrowedFd) -> libc::pollfd {
     libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }
 }
