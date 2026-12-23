@@ -112,7 +112,7 @@ All brand fonts are open source under the **SIL Open Font License 1.1** (static 
 
 getglide.dev uses small subsets in `brand/fonts/web/`, made by `brand/scripts/web-fonts.sh`.
 
-Inside native desktop apps (`Glide.app` and `Glide.exe`), Glide respects the native OS UI fonts (SF Pro on macOS, Segoe UI / Consolas on Windows).
+`Glide.app` uses the system's fonts (SF Pro). `Glide.exe` draws its own windows with the brand's fonts, from subsets in `windows/assets/fonts/`; other scripts, message boxes and system menus use Windows' fonts.
 
 ## 7. App Icons & Platform Assets
 

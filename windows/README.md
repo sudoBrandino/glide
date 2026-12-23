@@ -38,9 +38,9 @@ matching role (see *Run*).
 | `src/firewall.rs` | Windows Firewall decisions, platform independent and unit-tested: which rules let the Mac in or block it, which 0.7 rules are left over, and exactly which rules a repair may change. `src/win/firewall.rs` reads and writes the rules through the `INetFwPolicy2` COM API (no PowerShell). |
 | `src/tailscale.rs` | Tailscale detection, peer discovery, Tailscale-first dial resolution, `--tailscale-only` binding, and Connections-window peer rows (zero hard dependency). Unit-tested. |
 | `src/paste.rs` | Files copied on the Mac, for Ctrl+V in Explorer (PROTOCOL.md §6.7) without Win32: listing, file group descriptor, `Reader` (fetches on read, holds the end back until the SHA-256 matches), cancel and progress. Unit-tested against a fake Mac; `src/paste_mock_tests.rs` runs it against `tools/mock_host.py` (`cargo test --lib paste_mock -- --ignored`). |
-| `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `paste` (the OLE data object with files copied on the Mac), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (pairing dialog), `settings` (Settings window), `setup` (shortcut and registry helpers), `placement` (monitors), `tray` (a `--viewer` window's tray icon), `glide_app` (the app: single instance, tray, migration, agent supervision, sessions), `reverse` (the app's reverse-connect listener and the socket hand-off to a session), `pipe` (`\\.\pipe\glide-<SID>`: current user only, no remote clients), `session_link` (a session's link to the app), `connections` (the computer list; the app's main window), `this_computer` (Settings → This computer). |
+| `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `paste` (the OLE data object with files copied on the Mac), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (questions and messages: pairing codes, requests, errors), `settings` (Settings window), `setup` (shortcut and registry helpers), `placement` (monitors), `tray` (a `--viewer` window's tray icon), `glide_app` (the app: single instance, tray, migration, agent supervision, sessions), `reverse` (the app's reverse-connect listener and the socket hand-off to a session), `pipe` (`\\.\pipe\glide-<SID>`: current user only, no remote clients), `session_link` (a session's link to the app), `connections` (the computer list; the app's main window), `this_computer` (Settings → This computer). |
 | `src/host/`, `src/host_main.rs` | **The host agent** (`Glide.exe --host-agent`), the Windows host (a Mac controls this PC, see below). Platform independent and unit-tested: `trust` (host.json, pairing window, host key), `auth` (host side of the handshake, pairing, rate limiting; tested end to end against the viewer's `net::Connection`), `stream` (validated viewer messages), `input` (HID → scancode, wheel, absolute mouse), `video` (sizes, codec, bitrate, Annex-B, cursor bitmaps), `hdr` (HDR desktop → SDR: SDR white level, capture format, tone-mapping math). Windows only, `src/host/win/`: `capture` (DXGI Desktop Duplication), `tonemap` (GPU tone mapping of HDR desktops), `convert` (D3D11 video processor, BGRA → NV12), `encoder` (Media Foundation H.264/HEVC MFT), `inject` (SendInput), `cursor`, `agent_link` (status and pairing prompts to the app over the pipe), `session`. |
-| `res/`, `build.rs` | Icon, manifest (themed controls, PerMonitorV2), pairing dialog and version info, linked into the exe: MinGW `windres` for the GNU target, `rc.exe` (via `embed-resource`) for MSVC. Regenerate the icon with `../tools/make_icon.py`. |
+| `res/`, `build.rs` | Icon, manifest (themed controls, PerMonitorV2) and version info, linked into the exe: MinGW `windres` for the GNU target, `rc.exe` (via `embed-resource`) for MSVC. Regenerate the icon with `../tools/make_icon.py`. |
 | `assets/` | Small clips embedded in the exe for `--probe`. Regenerate them with `../tools/make_streams.sh --clips-only`. |
 
 ## Build (on macOS, cross-compiling)
@@ -107,7 +107,8 @@ the per-user pipe `\\.\pipe\glide-<SID>`, which only this user's processes can o
 from another computer).
 
 - **The Glide window** lists your computers: the saved ones and the Macs Tailscale sees, with
-  Connect, Add, Edit, Duplicate, Remove and Unpair, and **This computer…**. Connect (or a
+  Connect, Add, Edit, Duplicate, Remove and Unpair, and at the bottom left **Settings** and
+  whether this PC can be controlled (which opens **This computer**). Connect (or a
   double-click) opens that computer in its own session window (`Glide.exe --session ID`); a
   computer whose session is already open is marked "(open)", and Connect brings its window
   forward. Closing the Glide window keeps Glide in the notification area.
@@ -116,14 +117,13 @@ from another computer).
   **Allow this computer to be controlled**, Pair a new device…, the running managed session with
   **End the managed session**, This computer…, the version, Quit Glide (it asks first while this
   computer can be controlled).
-- **This computer** (`--this-computer`): the switch **Allow this computer to be controlled** (off
+- **This computer** (`--this-computer`, a place in Settings): the switch **Allow this computer to be controlled** (off
   on a new install; the `AllowControl` policy can force it and grey it out), the host agent's
-  status and where it listens, the paired Macs with **Remove…**, **Pair New Mac…** with a
-  countdown, the Windows Firewall check with **Check again** and **Repair firewall…** (one
+  status and where it listens, the paired computers with **Remove**, **Pair a computer** with a
+  countdown, the Windows Firewall check with **Check again** and **Repair** (one
   administrator prompt, for Windows' own firewall object, so no Glide code runs elevated: it adds
   the **Glide** rule for TCP 7421, and **Glide (reverse connect)** for TCP 7420 while a saved computer uses reverse
-  connect, and removes 0.7's rules for the programs in this folder), and **Open Glide when I sign
-  in**.
+  connect, and removes 0.7's rules for the programs in this folder).
 - **The host agent.** While the switch is on, the app runs `Glide.exe --host-agent` (no window)
   and restarts it if it stops, waiting 1 s, then twice as long each time up to 60 s (an agent
   that ran for a minute starts that over). The agent reports its status and sends pairing and managed-session
@@ -155,7 +155,7 @@ own). Settings, keys, ports and pairings stay as they are.
 
 Glide remembers the Macs it connects to; each session window shows one of them.
 
-- **The Glide window** (in a session: Glide menu → *Connections…*): the saved Macs, grouped, with
+- **The Glide window** (in a session: Glide menu → *Computers…*): the saved Macs, grouped, with
   their pairing state and when each was last used. Connect, add, edit, duplicate, remove and unpair
   from there.
 - **Reverse connect** is a per-computer option, **Let the Mac send its screen to this PC** in
@@ -179,7 +179,7 @@ Glide remembers the Macs it connects to; each session window shows one of them.
   by default and its config can't tell that from a choice. A computer without an address only
   waits for its Mac and keeps it. It needs the **Glide (reverse connect)** firewall rule (This
   computer → Repair firewall…); if the port is taken, a notification says so.
-- **Search** (Alt+S) matches all words on the same computer, in any order. Try `office 10.0`
+- **Search** (Ctrl+F or Alt+S) matches all words on the same computer, in any order. Try `office 10.0`
   for a group and part of an address. Tailscale peers also match tailnet names, IPs and tags.
   Organization hosts match the organization name and tags. The count includes all visible results.
 - **Favorite** (Alt+T) stars the selected saved connection without switching sessions. Use
@@ -201,43 +201,47 @@ Glide remembers the Macs it connects to; each session window shows one of them.
   `listen:PORT`; when its address is then entered (Set up, or an upgrade from an older viewer)
   that pin moves to the new connection, so other saved Macs don't inherit it.
 - Test hook (`--features test-hooks` builds only): `GLIDE_CONNS_DUMP=x.bmp` saves a capture of the
-  Connections window after about 0.5 s and closes it.
+  computer list after about 0.5 s and closes it.
 
 ### Settings window
 
-Glide menu, system menu or tray → *Settings…*. A page list on the left; **OK**, **Cancel** and
-**Apply** at the bottom. Nothing is saved before OK or Apply (that includes Unpair, Forget
-remembered displays and Reset to defaults).
+Glide menu, system menu or tray → *Settings…*; in the Glide window, **Settings** at the bottom left.
+The look and the places are `src/ui/settings.rs`, the model and its rules `src/settings.rs`, what
+Windows has to do `src/win/settings.rs` and `src/win/this_computer.rs`.
 
-| Page | Settings (config key) |
+A change is checked, saved and in use at once. Typed text counts on Enter, or when another field or
+place gets the keyboard; Esc puts it back, and otherwise closes the window. Unpair, Remove, Reset and
+Repair ask first. Ctrl+Tab and Ctrl+Page Down go to the next place, Ctrl+Shift+Tab and Ctrl+Page Up
+back.
+
+| Place | Settings (config key) |
 |---|---|
-| General | Open Glide when I sign in (`open_at_signin`; see *Start at sign-in*), pin the connection bar (`bar_pinned`), stats overlay (`hud`) |
-| Picture | Stream mode: Automatic, Hybrid, Fast or Sharp (`mode`; Automatic = `null`), with a line about each and a note when this PC can't decode HEVC 4:4:4; Stream resolution: Match window, Up to 2560 wide or Up to 1920 wide (`stream_resolution`: absent, `"2560"` or `"1920"`); Forget remembered displays (`last_display`) |
-| Keyboard & mouse | Ctrl acts as Command (`ctrl_as_cmd`), natural scrolling (`natural_scrolling`) |
-| Audio | Play the Mac's sound (`audio`), muted (`audio_muted`) |
-| Clipboard | Share the clipboard (`clipboard`), also share items marked private (`clipboard_sync_secrets`, with a warning that turns red while it is on) |
-| Files | File transfer (`file_transfer`), accept files the Mac sends (`file_receive`), the download folder (`download_dir`: Browse…, Default), the largest transfer in GB and the most files per transfer (`file_max_total_bytes`, `file_max_files`) |
-| Network & security | Listen port (`listen_port`), let the Mac connect to this PC (`accept_incoming` of the current connection), allowed Mac addresses (`allowed_peers`, one IP or CIDR per line), paired Macs (`pinned_hosts`) with Unpair, this viewer's key fingerprint with Copy |
-| Advanced | Where the config file is, *Open config file…* (Notepad, the old *Settings…* behavior), *Reset to defaults…* (keeps saved connections, pairings, allowed addresses and start at sign-in) |
+| This computer (only in the app) | See *The Glide app* above |
+| General | Open Glide when I sign in (`open_at_signin`; see *Start at sign-in*), Keep the connection bar in sight (`bar_pinned`), Show connection details (`hud`) |
+| Picture and sound | Picture quality: Automatic, Hybrid, Fast or Sharp (`mode`; Automatic = `null`), with a line about each and a note when this PC can't decode HEVC 4:4:4; Picture size (`stream_resolution`: absent, `"2560"` or `"1920"`); Play the other computer's sound here (`audio`), Start muted (`audio_muted`) |
+| Keyboard and mouse | Ctrl works as Command on a Mac (`ctrl_as_cmd`), Natural scrolling (`natural_scrolling`) |
+| Clipboard and files | Share the clipboard (`clipboard`), Also share what is marked as private (`clipboard_sync_secrets`), Share files (`file_transfer`), Accept files from the other computer (`file_receive`), the folder for received files (`download_dir`), Let a Mac use devices plugged into this PC (`usb_redirection`) |
+| Advanced | Let the other computer connect to this PC (`accept_incoming` of the current connection), Port (`listen_port`), Allowed addresses (`allowed_peers`, one IP or CIDR per line), the largest transfer in GB and the most files in one (`file_max_total_bytes`, `file_max_files`), paired Macs (`pinned_hosts`) with Unpair, this PC's key, Remembered displays (`last_display`), Reset (keeps saved connections, pairings, allowed addresses and start at sign-in), the settings file (opens in Notepad) |
 
 - **Validation:** the port (1–65535), the limits (0.01–16384 GB, 1–1,000,000 files), the folder
-  (a full path, `%VARIABLE%\…` allowed, empty = `<Downloads>\Glide`) and each allowed address are
-  checked on OK / Apply. A bad value opens its page, focuses the field and shows the reason in red.
-- **Applied at once:** stats overlay, connection bar, stream mode (sent to the Mac like the menu
-  does), Ctrl→Command, natural scrolling, mute, clipboard sharing (it reconnects when the
-  connection didn't negotiate it), private items, allowed addresses (checked on the next
-  connection), forgotten displays.
-- **After a restart:** turning the Mac's sound on or off, everything on the Files page, the listen
-  port, letting the Mac connect, and unpairing the Mac Glide is using. The status line says so, and
-  when the window closes Glide offers to restart the session.
-- Changing the listen port keeps a pairing made while the Mac connected to this PC
-  (`pinned_hosts` / `last_display` under `listen:PORT` move to the new port). The Mac must then use
-  that port too.
+  (a full path, `%VARIABLE%\…` allowed, empty = `<Downloads>\Glide`) and each allowed address. A bad
+  value is not saved; its place opens and shows the reason under the field.
+- **If saving fails**, nothing of the change stays, in the file or in memory
+  (`Store::update_or_undo`), and the window says so.
+- **Applied at once** to the session the window belongs to: connection details, connection bar,
+  picture quality (sent to the Mac like the menu does), Ctrl→Command, natural scrolling, mute,
+  clipboard sharing (it reconnects when the connection didn't negotiate it), private items, allowed
+  addresses (checked on the next connection), forgotten displays. Changed in the app, a setting
+  reaches windows that are open already when they connect again; the window says so.
+- **After a restart** of the session: turning the Mac's sound on or off, the settings about files, the
+  port, letting the Mac connect, and unpairing the Mac Glide is using. The window says so, and when it
+  closes Glide offers to restart the session.
+- Changing the port keeps a pairing made while the Mac connected to this PC (`pinned_hosts` /
+  `last_display` under `listen:PORT` move to the new port). The Mac must then use that port too.
 - Only the settings that changed are written, so a pin or an allowed address the running session
   adds while the window is open is kept.
 - Test hook (`--features test-hooks` builds only): `GLIDE_SETTINGS_DUMP=x.bmp` prints the settings
-  as text, saves a capture of every page (`x-1.bmp` … `x-8.bmp`) after about 0.5 s and closes the
-  window.
+  as text, saves a capture of every place (`x-1.bmp` …) and closes the window.
 
 ### Config file, identity and pairing
 
@@ -293,8 +297,8 @@ is created on first run and rewritten when settings change. Most of it is in the
   - `--no-clipboard` wins over `"clipboard"`.
 - **Identity and pairing (security v2, `docs/PROTOCOL.md` §1–2):** no password.
   - The viewer's key is `identity.dpapi` next to `config.json` (DPAPI, current user: only this Windows account on this PC can use it). It is created on first run; `--identity` prints its fingerprint.
-  - First connection to a host: the Mac must be in pairing mode (Glide Host menu → *Pair New Viewer…*, or `glide-host --pair` on the Mac). A dialog shows a 6-digit code and both key fingerprints; click *Codes Match — Pair* only if the Mac shows the same code, and confirm there too. The host key is then pinned in `pinned_hosts`.
-  - The dialog names the address it is pairing with: the address dialed, or, when the Mac connected to this PC, the IP that connection came from. *Cancel* is the default button, *Codes Match — Pair* stays disabled for a second after the dialog appears (and again when it is activated from the keyboard), so a Return or Space typed just then can't confirm it. It doesn't take the keyboard from another app: its taskbar button flashes instead.
+  - First connection to a host: the Mac must be in pairing mode (Glide Host menu → *Pair New Viewer…*, or `glide-host --pair` on the Mac). A dialog shows a 6-digit code and both key fingerprints; click *The codes match* only if the Mac shows the same code, and confirm there too. The host key is then pinned in `pinned_hosts`.
+  - The dialog names the address it is pairing with: the address dialed, or, when the Mac connected to this PC, the IP that connection came from. *Cancel* has the keyboard, and *The codes match* stays off until the window has been in front for a second (again each time it comes to the front), so a Return or Space typed just then can't confirm it. It doesn't take the keyboard from another app: its taskbar button flashes instead.
   - Not paired yet / Mac not in pairing mode: the window says so ("the Mac isn't accepting pairing — … Pair New Viewer…") and keeps retrying, so opening the pairing window on the Mac is enough. The Mac's handshake says whether its pairing window is open; while it is closed the viewer doesn't send a pair request at all.
   - **Inbound pairing window:** an unpaired viewer accepts a pairing started by a Mac that *connects to this PC* (reverse connect) only for 15 minutes after its session starts, after *Forget host*, or after *Allow the Mac to pair* (a `--viewer` window's tray). Outside it, such a connection is closed before the pairing prompt and the status line says how to allow it. This keeps first setup working on a network where only the Mac can connect (start the viewer, then open *Pair New Viewer…* on the Mac), without letting any host on the LAN raise the prompt at any time. One successful pairing closes the window. Pairing when this PC dials the Mac, and re-pairing a host whose key is already pinned, don't need it.
   - A different host key than the pinned one: "HOST KEY CHANGED …", and the viewer never reveals its own key to it. If the Mac was really reset: tray → *Forget host (unpair)…*, then pair again.
@@ -314,10 +318,10 @@ is created on first run and rewritten when settings change. Most of it is in the
   - **Pre-auth timeout:** a peer that hasn't completed the handshake after 5 s is disconnected.
 
   These limit who may start a handshake; the host's pinned key is what authenticates it.
-- **Tray icon:** a session window has none (the app's icon is the one; *Connections…* and
-  *Set up control of this PC…* in the Glide menu open the app). A `--viewer` window has its own:
+- **Tray icon:** a session window has none (the app's icon is the one; *Computers…* in
+  the Glide menu opens the app). A `--viewer` window has its own:
   Connect / Disconnect / Reconnect, Stats overlay, Mute, Allow the Mac to pair (listening and not
-  paired), Connections…, Set up control of this PC…, Settings…, Forget host (unpair)…, Quit.
+  paired), Computers…, Open Glide, Set up control of this PC…, Settings…, Forget host (unpair)…, Quit.
   - *Disconnect* also stops listening, so the host can't reconnect until you choose *Connect*
     (or press Enter / click in the window).
   - Left-click brings the window to the front.
@@ -400,21 +404,22 @@ is created on first run and rewritten when settings change. Most of it is in the
     With Num Lock off, keypad keys are Home/End/arrows/… on the Mac too.
   - Play/pause, next, previous and stop go to the Mac. Volume and mute keys stay on this PC, where the Mac's sound plays.
   - Older hosts get the previous messages (`MouseWheel`, `Key`), and the keys behave as before.
-- **Connection bar and Glide menu.** A slim tab at the top center of the window shows the host name, like the Microsoft Remote Desktop or Jump connection bar.
+- **Connection bar and Glide menu.** A bar at the top center of the window shows which computer it is (`src/ui/session.rs`, `src/win/connbar.rs`).
   - **Showing it:** move the mouse to the top edge (about 4 px) of the middle third of the window. This works windowed and fullscreen. The corners are excluded, so reaching for the Mac's menu bar there doesn't trigger it.
   - **Hiding it:** it hides 1.5 s after the mouse leaves. *Pin connection bar* keeps it visible, and the pin is saved as `bar_pinned`.
-  - While the mouse is over the tab, mouse input is not sent to the Mac. While a mouse button is held (a drag on the Mac), the bar neither appears nor captures input.
-  - **Opening the menu:** click the tab and the native Glide menu opens below it. Ctrl+Alt+Shift+Space opens the same menu at the pointer. Menus use dark mode when Windows apps are in dark mode.
-  - **Menu items:**
-    - Display ▸ which Mac display to show: Automatic (Mac's main display), one item per display, Next / Previous display. Also in the title-bar (system) menu. With several displays the bar's tab names the one shown, e.g. `mac · DELL U2723QE (2/3)`.
-    - Stream mode ▸ Fast / Hybrid / Sharp.
-    - Stream resolution ▸ Match window / Up to 2560 wide / Up to 1920 wide.
+  - **On it:** a dot (connected or not), the computer's name, a key while this PC's security keys are in use there, a plug with the number of attached USB devices, and a button for full screen. In full screen, where there is no title bar, also Minimize and Close.
+  - While the mouse is over the bar, mouse input is not sent to the Mac. While a mouse button is held (a drag on the Mac), the bar neither appears nor captures input.
+  - **Opening the menu:** click the bar and the Glide menu opens below it. Ctrl+Alt+Shift+Space opens the same menu at the pointer. Glide draws it itself (`src/ui/menu.rs`), in Windows' dark or light mode. A submenu opens in place, with its name at the top to go back. Arrow keys, Home, End, Enter, Esc and the underlined letters work as in any menu; a click elsewhere closes it, and nothing done in it reaches the other computer.
+  - **Menu items** (`src/menu_model.rs`):
+    - Display ▸ which Mac display to show: Automatic (Mac's main display), one item per display, Next / Previous display. Also in the title-bar (system) menu. With several displays the bar names the one shown, e.g. `mac · DELL U2723QE (2/3)`.
+    - Picture ▸ stream mode (Fast / Hybrid / Sharp), stream resolution (Match window / Up to 2560 wide / Up to 1920 wide), Refresh picture, Stats overlay, Latency test.
     - Mac display mode ▸ Automatic (keep Mac's resolution) / Crisp / Retina / Smooth (each switches the Mac's resolution for the session) / Don't change Mac's resolution, plus a "Now: 1920×1080 Retina" line. This uses `SetDisplayPreference` / `DisplayInfo` (PROTOCOL.md §3.3), applies for the current session, and is disabled for hosts that don't send `DisplayInfo`.
     - Send to Mac ▸ Spotlight (Cmd+Space), Mission Control (Ctrl+Up), App switcher (Cmd+Tab), Force Quit (Cmd+Opt+Esc), Lock screen (Ctrl+Cmd+Q), Screenshot (Cmd+Shift+5).
-    - Toggles: Mute audio, Clipboard sync, Stats overlay, Fullscreen, Release keyboard, Pin connection bar.
-    - Input ▸ Ctrl as Command (Win as Control), Natural scrolling, Relative mouse (games, 3D). The first two are saved
+    - Files ▸ Send files / Send folder to the Mac… (enabled while the host accepts files), Receive files copied on the Mac, Cancel file transfer, Open received files folder.
+    - USB devices on *host* ▸ (when this PC allows it; see docs/USB_REDIRECTION.md).
+    - Input ▸ Ctrl as Command (Win as Control), Natural scrolling, Relative mouse (games, 3D), Release keyboard. The first two are saved
       (`ctrl_as_cmd`, `natural_scrolling`).
-    - Actions: Refresh picture, Reconnect, Disconnect/Connect, Send files to the Mac… / Send folder to the Mac… (enabled while the host accepts files), Settings… (the Settings window).
+    - Directly in the menu: Use this PC's security keys on *host*, Clipboard sync, Mute audio, Fullscreen, Pin connection bar, Reconnect, Disconnect/Connect, Computers…, Settings….
   - **Clipboard sync** can be switched at runtime and is saved as `"clipboard"`. Off means the clipboard listener is removed and nothing is sent or applied; the next ClientHello also stops advertising clipboard support. Turning it on during a session that started with it off reconnects once, to negotiate it.
   - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Stream resolution ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
 - **Stats HUD** (off by default): a small translucent panel in the top-left corner. It shows:
@@ -425,7 +430,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   - the view size, the decoder, and the Mac's display mode and preference;
   - audio latency and underruns, or "muted".
 
-  The text is rasterized with GDI into a texture only when it changes (at most twice a second) and blended 1:1, so it stays crisp.
+  The HUD, the bar, the notes and the status in the middle of the window are drawn like Glide's other windows (`src/ui/session.rs`), into a texture only when they change, and blended 1:1 over the video, so they stay crisp.
   The window title now shows only `<host> — Glide`; the stats moved to the HUD.
 - **Audio** (protocol §3.2): the Mac's sound plays on this PC's default output device. On by default; `--no-audio`
   turns it off (the viewer then doesn't advertise it, so the host doesn't even capture audio).
@@ -650,10 +655,10 @@ Normally the app runs it: turn on **Allow this computer to be controlled** in Th
 agent already runs for this user, so stop the switch before running it by hand from a terminal.
 The printing options (`--paired`, `--identity`, …) work either way.
 
-**Pairing.** Open the pairing window (This computer → *Pair New Mac…*, tray → *Pair a new device…*, type `pair`
-in the console, or start with `--pair`), then connect from the Mac. The PC shows the 6-digit code, both key fingerprints and the Mac's address
-in the pairing dialog (Cancel is the default; *Codes Match — Pair* is enabled after 1 s); the Mac shows the same
-code. Both users must confirm within 60 s. Without an interactive desktop (SSH) the console asks instead: type
+**Pairing.** Open the pairing window (This computer → *Pair a computer*, tray → *Pair a new device…*, type `pair`
+in the console, or start with `--pair`), then connect from the Mac. The Mac shows a 6-digit code, and the PC asks for it: type it in the
+pairing window, which shows the Mac's address, its name and both key fingerprints (*Pair* needs the whole code
+and is off for the first second). Both sides must confirm within 60 s. Without an interactive desktop (SSH) the console asks instead: type
 the code the Mac shows, or `no` (with no console either, the pairing is declined and logged). One successful
 pairing closes the window.
 
@@ -735,7 +740,7 @@ policy wins, nothing is mixed between the two); `DisableLANMode` applies if eith
 - **Viewer.** The Glide window (*Organization…*) and a `--viewer` window's tray: *Sign in to your organization…* opens the browser on the
   sign-in page (only an `https` page on the `CloudURL`'s host) and shows the code it should display; the
   dialog closes once you approve (device authorization grant; polling backs off on network and server
-  errors). The Connections window then lists the organization's computers in an
+  errors). The computer list then shows the organization's computers in an
   *Organization* group (online first, "asks for approval", "view only"); the status line shows the
   organization and who is signed in. **Connect** (or **Connect (view only)**) shows "Waiting for NAME to
   approve…" while the person at the host decides, then "Connecting … through Glide Cloud". The session runs

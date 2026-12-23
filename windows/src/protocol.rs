@@ -138,6 +138,34 @@ pub const HOST_SCREEN_OTHER_SESSION: u8 = 4;
 /// `HostState.access`: the stream shows the screen; the viewer's input reaches it.
 pub const HOST_ACCESS_SHOWN: u8 = 1;
 pub const HOST_ACCESS_INPUT: u8 = 2;
+/// Host → viewer (§3.8): `u8 type` (`HostType`), to every viewer.
+pub const MSG_HOST_TYPE: u8 = 0x47;
+
+/// What kind of computer the host is (§3.8): for wording and for choosing what to offer. What it can
+/// do is told by its capability messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostType {
+    /// Not said, or a type this version doesn't know: "computer", with nothing specific to a system.
+    Unknown,
+    Mac,
+    Windows,
+    Linux,
+}
+
+impl HostType {
+    pub fn from_wire(v: u8) -> HostType {
+        match v {
+            1 => HostType::Mac,
+            2 => HostType::Windows,
+            3 => HostType::Linux,
+            _ => HostType::Unknown,
+        }
+    }
+    pub fn wire(self) -> u8 {
+        self as u8
+    }
+}
+
 pub const MSG_CLIPBOARD_CAPS: u8 = 0x51;
 /// Per-frame host pipeline timestamps (§3.4), host -> client.
 pub const MSG_FRAME_TIMING: u8 = 0x81;
@@ -764,6 +792,8 @@ pub enum HostMsg {
     /// §3.7: what the host's screen shows (`HOST_SCREEN_*`) and what the viewer can do with it
     /// (`HOST_ACCESS_*`).
     HostState { screen: u8, access: u8 },
+    /// §3.8: what kind of computer the host is. The first message after ServerHello, for every viewer.
+    HostType(HostType),
     /// Security keys (§7): `SkCaps`, `SkOpen`, `SkData`, `SkAck`, `SkClose`. A §7 message too
     /// short for its fields decodes as `Unknown` (dropped, the session stays up, §7.7).
     Sk(crate::seckey::SkMsg),
@@ -1148,6 +1178,7 @@ impl HostMsg {
             MSG_DISPLAY_CHANGED => HostMsg::DisplayChanged { display_id: r.u32()?, reason: r.u8()?, requested: r.u32()? },
             MSG_INPUT_CAPS => HostMsg::InputCaps { flags: r.u32()? },
             MSG_HOST_STATE => HostMsg::HostState { screen: r.u8()?, access: r.u8()? },
+            MSG_HOST_TYPE => HostMsg::HostType(HostType::from_wire(r.u8()?)),
             t if crate::seckey::SkMsg::is_sk_type(t) => match crate::seckey::SkMsg::decode(buf) {
                 Ok(m) => HostMsg::Sk(m),
                 Err(_) => HostMsg::Unknown { msg_type: t }, // malformed: dropped (§7.7)
@@ -1261,6 +1292,7 @@ impl HostMsg {
             }
             HostMsg::InputCaps { flags } => Writer::new(MSG_INPUT_CAPS).u32(*flags).finish(),
             HostMsg::HostState { screen, access } => vec![MSG_HOST_STATE, *screen, *access],
+            HostMsg::HostType(t) => vec![MSG_HOST_TYPE, t.wire()],
             HostMsg::Sk(m) => m.encode(),
             HostMsg::Usb(m) => m.encode(),
             HostMsg::Unknown { msg_type } => vec![*msg_type],

@@ -69,13 +69,16 @@ import Testing
     }
 
     @Test func pcShortcutsOnlyForAPC() {
-        #expect(SessionMenu.submenu(.sendToPC, state { $0.hostIsWindows = false }) == nil)
+        #expect(SessionMenu.submenu(.sendToPC, state { $0.hostType = .mac }) == nil)
+        #expect(SessionMenu.submenu(.sendToPC, state { $0.hostType = .linux }) == nil)
+        #expect(SessionMenu.submenu(.sendToPC, state { $0.hostType = .unknown }) == nil)
         #expect(SessionMenu.submenu(.sendToPC, state())?.count == PCShortcut.allCases.count)
-        #expect(SessionMenuState.isWindows(platform: "Windows", port: 7420))
-        #expect(!SessionMenuState.isWindows(platform: "mac", port: 7421))
-        #expect(!SessionMenuState.isWindows(platform: "macos", port: 0))
-        #expect(SessionMenuState.isWindows(platform: nil, port: 7421))
-        #expect(!SessionMenuState.isWindows(platform: "", port: 7420))
+        #expect(SessionMenuState.guessedType(platform: "Windows", port: 7420) == .windows)
+        #expect(SessionMenuState.guessedType(platform: "mac", port: 7421) == .mac)
+        #expect(SessionMenuState.guessedType(platform: "macos", port: 0) == .mac)
+        #expect(SessionMenuState.guessedType(platform: nil, port: 7421) == .windows)
+        #expect(SessionMenuState.guessedType(platform: "", port: 7420) == .mac)
+        #expect(SessionMenuState.guessedType(platform: "amiga", port: 7421) == .unknown)
     }
 
     @Test func reconnectingDisablesWhatNeedsAStream() {

@@ -204,7 +204,7 @@ impl HostCheck {
     pub fn summary(self) -> String {
         let status = self.summary_status();
         if self.rules.public {
-            format!("{status} A Public network is active. Repair excludes Public networks.")
+            format!("{status} This PC is on a Public network now, which Glide’s rule leaves out. If you trust this network, set it to Private in Windows Settings → Network & internet.")
         } else {
             status.into()
         }
@@ -217,11 +217,11 @@ impl HostCheck {
         } else if self.custom {
             "A custom or managed firewall rule may block Glide Host. Ask your administrator to review it."
         } else if self.rules.block > 0 {
-            "Windows Firewall blocks this host. Choose Repair to disable the Windows prompt block."
+            "Windows Firewall blocks this host, because its question was closed or answered with Cancel. Choose Repair to undo that."
         } else if self.rules.allow == 0 {
-            "No matching Private network rule. Choose Repair to allow this host on Private and Domain networks."
+            "Windows Firewall keeps other computers from reaching Glide. Choose Repair to let it in on Private and Domain networks."
         } else {
-            "Found a matching Private network rule. Test the connection from your Mac."
+            "Windows Firewall lets other computers reach Glide."
         }
     }
 }
@@ -510,7 +510,7 @@ impl AppCheck {
             s.push_str(" A Public network is active. The Store rule excludes Public networks.");
         }
         if self.reverse.is_some_and(|r| !r.rules.ok()) {
-            s.push_str(&format!(" Reverse connect (TCP {reverse_port}) isn't allowed yet: allow it in Windows Security if your Mac connects to this PC."));
+            s.push_str(&format!(" Reverse connect (TCP {reverse_port}) isn't allowed yet: allow it in Windows Security if the other computer connects to this PC."));
         }
         s
     }
@@ -564,7 +564,7 @@ pub fn app_alert(check: AppCheck, allow: bool, port: u16, reverse: Option<u16>) 
     } else {
         "A custom or managed firewall rule blocks it: ask your administrator."
     };
-    Some(format!("Windows Firewall doesn't let your Mac reach Glide on {}. {fix}", ports.join(" and ")))
+    Some(format!("Windows Firewall doesn't let other computers reach Glide on {}. {fix}", ports.join(" and ")))
 }
 
 /// The viewer's check: enabled inbound local rules for `exe`. Allow rules count when they apply on
@@ -884,7 +884,7 @@ mod tests {
             c.summary(7420),
             "No matching Private network rule for this custom port. Add an inbound TCP allow rule in Windows Security → Firewall & network protection."
         );
-        assert_eq!(app_alert(c, true, 7500, None).unwrap(), "Windows Firewall doesn't let your Mac reach Glide on TCP 7500. Allow it in Windows Security → Firewall & network protection.");
+        assert_eq!(app_alert(c, true, 7500, None).unwrap(), "Windows Firewall doesn't let other computers reach Glide on TCP 7500. Allow it in Windows Security → Firewall & network protection.");
         // A block.
         let blocked = HostCheck { rules: FirewallStatus { allow: 1, block: 1, public: false }, ..none };
         assert!(packaged(blocked, None, 7421).summary(7420).starts_with("Windows Firewall blocks Glide. Allow Glide in Windows Security"));
@@ -903,9 +903,9 @@ mod tests {
         // Reverse connect (TCP 7420) has no rule from the package.
         let rev = packaged(ok, Some(none), 7421);
         assert!(!rev.ok());
-        assert!(rev.summary(7420).ends_with(" Reverse connect (TCP 7420) isn't allowed yet: allow it in Windows Security if your Mac connects to this PC."), "{}", rev.summary(7420));
+        assert!(rev.summary(7420).ends_with(" Reverse connect (TCP 7420) isn't allowed yet: allow it in Windows Security if the other computer connects to this PC."), "{}", rev.summary(7420));
         let text = app_alert(rev, true, 7421, Some(7420)).unwrap();
-        assert_eq!(text, "Windows Firewall doesn't let your Mac reach Glide on TCP 7420 (reverse connect). Allow it in Windows Security → Firewall & network protection.");
+        assert_eq!(text, "Windows Firewall doesn't let other computers reach Glide on TCP 7420 (reverse connect). Allow it in Windows Security → Firewall & network protection.");
         let custom_rev = HostCheck { custom: true, ..blocked };
         assert!(app_alert(packaged(ok, Some(custom_rev), 7421), false, 7421, Some(7420)).unwrap().contains("administrator"));
         assert_eq!(app_alert(packaged(ok, Some(ok), 7421), true, 7421, Some(7420)), None);

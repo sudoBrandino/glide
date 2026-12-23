@@ -280,7 +280,7 @@ public enum ManagedPermissions {
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: false)
         case let .usb(u): return usbAllowed(u)
         case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
-             .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .hostState, .udp:
+             .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .hostState, .hostType, .udp:
             return true
         }
     }

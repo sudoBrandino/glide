@@ -454,9 +454,9 @@ pub fn peer_label(target: &str, inbound: Option<std::net::IpAddr>) -> String {
 /// The pairing prompt's headline.
 pub fn pair_headline(p: &PairPrompt) -> String {
     if p.inbound {
-        format!("A Mac at {} connected to this PC and asks to pair.\nContinue only if you started pairing on your Mac and the codes match.", p.peer)
+        format!("The computer at {} connected to this PC and asks to pair.\nContinue only if you started pairing there and the codes match.", p.peer)
     } else {
-        format!("Pair this PC with the Mac at {}?\nContinue only if the Mac shows the same code.", p.peer)
+        format!("Pair this PC with the computer at {}?\nContinue only if it shows the same code.", p.peer)
     }
 }
 
@@ -1548,7 +1548,7 @@ pub(crate) mod tests {
         assert!(h.contains("connected to this PC"));
         p.inbound = false;
         p.peer = "192.168.50.4:7420".into();
-        assert!(pair_headline(&p).starts_with("Pair this PC with the Mac at 192.168.50.4:7420?"));
+        assert!(pair_headline(&p).starts_with("Pair this PC with the computer at 192.168.50.4:7420?"));
     }
 
     #[test]

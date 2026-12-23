@@ -580,6 +580,25 @@ public struct HostScreenState: Sendable, Equatable {
     }
 }
 
+/// What kind of computer the host is (PROTOCOL.md §3.8): for wording and for choosing what to offer.
+/// What it can do is told by its capability messages.
+public enum HostType: UInt8, CaseIterable, Sendable {
+    /// Not said, or a type this version doesn't know: a computer, with nothing specific to a system.
+    case unknown = 0
+    case mac = 1
+    case windows = 2
+    case linux = 3
+
+    /// As in "the PC", in the viewer's texts.
+    public var noun: String {
+        switch self {
+        case .mac: return "Mac"
+        case .windows: return "PC"
+        case .linux, .unknown: return "computer"
+        }
+    }
+}
+
 /// Host -> Client messages.
 public enum HostMessage {
     /// Auth phase result (§2.4); nonzero closes the connection.
@@ -614,6 +633,8 @@ public enum HostMessage {
     case inputCaps(InputCaps)
     /// §3.7, only to viewers with caps bit 21: what the host's screen shows.
     case hostState(HostScreenState)
+    /// §3.8, to every viewer: the first message after ServerHello.
+    case hostType(HostType)
     /// §7 (0x90–0x95), only to viewers with caps bit 17.
     case securityKey(SecurityKeyMessage)
     /// §8 (0xA0–0xA4), only to viewers with caps bit 18.
@@ -691,6 +712,8 @@ public enum HostMessage {
             var w = ByteWriter(capacity: 5); w.u8(0x44); w.u32(c.rawValue); return w.data
         case let .hostState(s):
             var w = ByteWriter(capacity: 3); w.u8(0x46); w.u8(s.screen.rawValue); w.u8(s.access.rawValue); return w.data
+        case let .hostType(t):
+            var w = ByteWriter(capacity: 2); w.u8(0x47); w.u8(t.rawValue); return w.data
         }
     }
 
@@ -739,6 +762,7 @@ public enum HostMessage {
         case 0x07: return .displayChanged(id: try r.u32(), reason: try r.u8(), requested: try r.u32())
         case 0x44: return .inputCaps(InputCaps(rawValue: try r.u32()))
         case 0x46: return .hostState(HostScreenState(screen: HostScreen(rawValue: try r.u8()) ?? .protected, access: HostScreenAccess(rawValue: try r.u8())))
+        case 0x47: return .hostType(HostType(rawValue: try r.u8()) ?? .unknown)
         default: throw WireError.unknownMessage(t)
         }
     }

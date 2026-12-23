@@ -272,11 +272,11 @@ to the users. (Same structure as ZRTP's hash commitment / Bluetooth numeric comp
 
 **Confirmation.** The viewer shows a dialog with the code and both key fingerprints
 (fingerprint = first 8 bytes of SHA-256(public key) in hex, `aaaa bbbb cccc dddd`) and buttons
-*Codes Match — Pair* / *Cancel*. On both sides **Cancel is the default** (Return/Escape), the
-confirm button is enabled only 1 s after the prompt appears, and the prompt does not take keyboard
+*The codes match* / *Cancel*. On both sides **Cancel is the default** (Return/Escape), the
+confirm button is enabled only once the prompt has been in front for 1 s, and the prompt does not take keyboard
 focus from another app (the viewer flashes its taskbar button; the Mac alert floats on top). The
 viewer's prompt names the address the connection actually came from. The Mac confirms either in a
-menu-bar alert (same buttons) or by
+menu-bar alert (*Codes Match — Pair* / *Cancel*) or by
 **typing** the code the PC shows (`glide-host --pair` in a terminal, or `glide-host --pair-code
 NNNNNN`); a typed code is compared by the host, so a mismatch declines (AuthResult 3).
 
@@ -444,6 +444,7 @@ dimensions separately.
 | `0x44` | InputCaps | `u32 flags` — which §3.6 input messages the host accepts (only to clients with caps bit 12) |
 | `0x45` | — | reserved for §3.6 |
 | `0x46` | HostState | `u8 screen`, `u8 access` — the host shows a screen the viewer can't see or use, see §3.7 (only to clients with caps bit 21) |
+| `0x47` | HostType | `u8 type` — what kind of computer the host is, see §3.8 |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only to clients with caps bit 8) |
 | `0x51` | ClipboardCaps | `u32 formats`, `u32 max_bytes` — see §5 (only to clients with caps bit 8) |
 | `0x60` | AudioConfig | see §3.2 (only to clients with caps bit 9) |
@@ -927,6 +928,36 @@ Reference encodings (`docs/display-vectors.json`):
 HostState {administrator prompt, no access}   46 01 00
 HostState {lock screen, seen and controlled}  46 02 03
 HostState {desktop}                           46 00 03
+```
+
+## 3.8 Host type (v1.14)
+
+What kind of computer the viewer controls, so that it can name it ("Send to PC", "Mac display mode")
+and offer what that system understands. The saved connection and the port only allow a guess.
+
+| type | name | payload |
+|----|----|----|
+| `0x47` (host → viewer) | HostType | `u8 type`: `1` Mac, `2` Windows, `3` Linux |
+
+Rules:
+- The host sends `HostType` to every viewer, once, as the first message after `ServerHello`. It has no
+  caps bit: older viewers ignore unknown host message types, as with `DisplayInfo` (§3.3).
+  Where another section sends something "right after `ServerHello`", it comes after this one.
+- Viewers treat `0` and every value they don't know as "a computer": they name it that way, and offer
+  nothing that is specific to one system. They ignore any bytes after the field.
+- A viewer that gets no `HostType` has an older host, and goes on with what it assumed before this
+  message existed.
+- The type is for wording and for choosing what to offer. What the host can do is still told by the
+  capability messages (`InputCaps`, `DisplayInfo`, `DisplayList`, `FileCaps`, …), never by its type.
+- It belongs to the connection: a new `ServerHello` starts without one. It is the host's own
+  statement, so a viewer bases no permission and no trust decision on it.
+
+Reference encodings (`docs/display-vectors.json`):
+
+```
+HostType {Mac}      47 01
+HostType {Windows}  47 02
+HostType {Linux}    47 03
 ```
 
 ## 4. Test vectors
@@ -2327,8 +2358,10 @@ UdpClose   {epoch 1, no resync}     b3 0100 02
 
 ## 10. Secure screens (v1.13)
 
-**Status: specified, not implemented.** Lets a Mac see and answer a Windows PC's administrator prompts
-and lock screen. Why it is built this way: [design/SECURE_DESKTOP.md](design/SECURE_DESKTOP.md).
+**Status: not in any release.** The rules of both sides exist (`windows/src/secure/`,
+`SecureScreens.swift`), but nothing offers them yet: the service that checks the PC's screen itself is
+still missing. Lets a Mac see and answer a Windows PC's administrator prompts and lock screen. Why it is
+built this way: [design/SECURE_DESKTOP.md](design/SECURE_DESKTOP.md).
 
 The host process that ends the normal session (the **agent**) runs as the user, so any program of that
 user can take it over. It is **not trusted** here. The viewer has a second, *inner* connection to the
@@ -2349,8 +2382,9 @@ Whether a session is one of those is decided by what the viewer itself knows, ne
 | both | `0xC3` | SecureClose | `u32 conn`, `u8 reason` — 0 done, 1 broker unavailable, 2 busy, 3 protocol error, 4 versions don't fit |
 
 `0xC4`–`0xCF` are reserved. For the viewer and the agent there is one inner connection at a time: after a
-`SecureOpen` they drop data and closes for any other `conn`. The broker doesn't rely on that (§10.2). The sizes of the `SecureData` pieces mean nothing. A
-reason comes from the agent, so a viewer uses it for its text only.
+`SecureOpen` they drop data and closes for any other `conn`. The broker doesn't rely on that (§10.2). The
+sizes of the `SecureData` pieces mean nothing. A reason comes from the agent, so a viewer uses it for its
+text only.
 
 ### 10.2 Inner handshake
 
@@ -2371,6 +2405,12 @@ The viewer keeps the broker's key next to the PC's. If a stored key differs from
 example after Glide was reinstalled on the PC, it stops before msg3 and says so. The message has no button
 that accepts the new key. The way out is a separate step in the viewer's settings for that PC, *Forget*, and
 then the whole set-up again. Without a stored key it connects only to pair (§10.3).
+
+Only *Forget* removes a stored key, or a new set-up. In particular, pairing the PC again (§2.4) MUST NOT: a
+program on the PC can change Glide's ordinary key and so make the person do that. The viewer finds the stored
+key by the PC's ordinary key, and if that is new, by the address. So a PC with a new ordinary key at a known
+address still counts as one with a stored key. The viewer takes a new ordinary key or address over into its
+entry only after the stored broker has answered in that session.
 
 **Allowed** means: allowed for the Windows account of the session that this inner connection comes from. For
 every other account the viewer is unknown. An unknown viewer without the pair request bit gets AuthResult 1,
@@ -2449,12 +2489,13 @@ say that it's done
    normal session stays blocked until then (§10.5).
 4. **One click, one attempt.** A viewer starts a pairing only when the person asks for it. It MUST NOT try
    again by itself, for whatever reason the attempt ended.
-5. **Every attempt that ends after msg3 without success is a failed pairing,** on both sides: a wrong code,
-   *Doesn't match*, a timeout, and a connection that just drops. The viewer counts from sending msg3, the
-   broker from receiving it. For the viewer every AuthResult other than 0 after msg3 counts, also 2 and 5: a
-   false broker could send those to get free attempts. After three, the set-up window closes, and the viewer refuses to pair with
-   this PC for 10 minutes, after which its count starts at zero. An attacker knows the viewer's code before
-   the viewer shows it, so it could otherwise throw attempts away until one fits.
+5. **Every attempt that ends after msg3 without success is a failed pairing,** on both sides: a wrong
+   code, *Doesn't match*, a timeout, and a connection that just drops. The viewer counts from sending
+   msg3, the broker from receiving it. For the viewer every AuthResult other than 0 after msg3 counts,
+   also 2 and 5: a false broker could send those to get free attempts. After three, the set-up window
+   closes, and the viewer refuses to pair with this PC for 10 minutes, after which its count starts at
+   zero. An attacker knows the viewer's code before the viewer shows it, so it could otherwise throw
+   attempts away until one fits.
    - "This PC" is the PC's normal pinned key (§2.3). The broker's key doesn't count here: an attacker can
      change it with every attempt.
    - The viewer's count and the 10 minutes survive a reconnect, a restart of the app and *Forget* (§10.2).
@@ -2571,14 +2612,19 @@ as normal video. So with a stored broker key:
   doesn't do it later: only what is copied after that counts. Someone may copy a password while a prompt is
   up. File transfers that already run go on, and so does everything else in the session.
 - `HostState` (§3.7) doesn't count.
-- The one exception is the release after `KeyHeld`.
+- Two messages still go out. Both only release, and neither can type anything:
+  - `ReleaseAll`, exactly once each time normal input becomes blocked, so that no key stays held on the PC.
+    The PC doesn't wait for it: it releases what is held itself (§3.7).
+  - The release after `KeyHeld`.
 
 How the viewer shows it:
 
 - A short gap, for example while it reconnects, is shown only after 1 second.
 - After 5 seconds, or at once after an AuthResult or a changed key, it says that the protected connection is
   missing and offers *Continue without it*, with the warning not to type a password on this PC then. This is
-  never the default button. It is valid until this outer session ends; the next one asks again.
+  never the default button. It is valid until this outer session ends; the next one asks again. If the PC
+  doesn't offer the feature any more, or its key has changed, the text names the way out: *Forget* in the
+  settings for that PC. It has no button for that.
 - After *Continue without it* the viewer opens no inner connection in this session, except when the person
   asks to pair again. `HostState` counts again, but with `access` 0 for `screen` 1 to 3, whatever it says.
 - *Forget* (§10.2) ends all of this for that PC. Without a stored key, §3.7 applies unchanged.
@@ -2625,5 +2671,7 @@ with that number. The helper throws a picture away if the prompt number changed 
 **When the screen closes,** the broker sends `Screen {0, 0, 3, 0}`. For a `KeyHeld` after it, the viewer
 sends a normal release of that key in the normal session (§3). It never sends a press.
 
-**Vectors.** `docs/secure-vectors.json` comes with the first implementation: a pairing, a stored key, each
-message, and cases for every rule in this section.
+**Vectors.** `docs/secure-vectors.json`, written by `tools/glide_secure.py`: a pairing and a stored key byte
+for byte, each message, messages that must be refused, and which phase accepts which message. Rust and Swift
+both check all of it. The rules with times and with more than one connection are tests of the side that
+has them: `windows/src/secure/broker_tests.rs` and `glide-selftest/SecureScreenTests.swift`.

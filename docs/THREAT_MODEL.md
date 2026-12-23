@@ -213,7 +213,7 @@ implementation follows (SECURITY_KEYS.md §7 has the full model):
   session: every session starts with nothing enabled. A Glide Cloud grant allows nothing unless its
   `security_keys` permission says so, view only forces it off, and both apps enforce the grant on
   what they send and accept (PROTOCOL.md §7.7).
-- **The PC confirms before the key sees anything.** The viewer shows a native dialog, outside the
+- **The PC confirms before the key sees anything.** The viewer shows a window of its own, outside the
   video, naming the host, the operation and what it can verify (the relying party, or the SSH
   destination's host key from `session-bind@openssh.com`, "unknown" when there is none). It
   decides from the request itself, never from what the host labels it. Allow once, or for that
@@ -355,8 +355,9 @@ because the user approved something of Glide's.
   services are expanded with the machine's environment variables only, never the user's.
   For the linked ones, `Glide.exe`'s own setting isn't enough: if one of Windows' libraries needs
   another of them and asks first, its search counts, which can start in the program's folder.
-  `d3d11.dll` did that with `dxgi.dll` in about 1 start in 200, so Glide isn't linked to it and
-  loads it when it needs a graphics device. CI checks the released programs for this on Windows
+  `d3d11.dll` did that with `dxgi.dll` in about 1 start in 200, and `wtsapi32.dll` does it with
+  `sspicli.dll` in every start. So Glide isn't linked to either and loads them when it needs them:
+  for a graphics device, and to tell which secure screen is up. CI checks the released programs for this on Windows
   Server; Windows' libraries on other versions may need different ones, and aren't checked.
 - **Residual: a replaced `Glide.exe` in the USB step.** In a per-user install
   (`%LOCALAPPDATA%\Glide`) a program of the same user can replace `Glide.exe` before the USB prompt,
@@ -378,8 +379,8 @@ because the user approved something of Glide's.
   two forwarders are.
 - **Unelevated, the protection is narrower.** All three programs (`Glide.exe`, `glide-client.exe`,
   `glide-host.exe`) load the libraries they are linked to from System32 only, as far as CI can
-  check (above), and Glide loads the ones it asks for by name (`uxtheme.dll`, `d3d11.dll`) from
-  there too. Windows components, drivers and shell
+  check (above), and Glide loads the ones it asks for by name (`uxtheme.dll`, `d3d11.dll`,
+  `wtsapi32.dll`) from there too. Windows components, drivers and shell
   extensions running inside an ordinary Glide process still follow Windows' default search for what
   they load by name, which includes Glide's folder. Such a library would run with the user's own
   rights, which its author had already.
