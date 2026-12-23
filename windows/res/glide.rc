@@ -2,44 +2,6 @@
 // target, rc.exe via embed-resource for MSVC). Self-contained on purpose: no <windows.h>, so
 // rc.exe works without a configured SDK INCLUDE path (e.g. on CI runners).
 
-#define DS_SHELLFONT      0x48
-#define DS_MODALFRAME     0x80
-#define DS_SETFOREGROUND  0x200
-#define DS_CENTER         0x800
-#define WS_THICKFRAME     0x00040000L
-#define WS_MAXIMIZEBOX    0x00010000L
-#define SS_ETCHEDHORZ     0x10
-#define WS_POPUP          0x80000000L
-#define WS_CAPTION        0x00C00000L
-#define WS_SYSMENU        0x00080000L
-#define WS_TABSTOP        0x00010000L
-#define WS_DISABLED       0x08000000L
-#define WS_EX_APPWINDOW   0x00040000L
-#define SS_ICON           0x3
-#define SS_CENTERIMAGE    0x200
-#define SS_CENTER         0x1
-#define ES_AUTOHSCROLL    0x80
-#define WS_BORDER         0x00800000L
-#define WS_GROUP          0x00020000L
-#define BS_MULTILINE      0x2000
-#define SS_NOPREFIX       0x80
-#define WS_VSCROLL        0x00200000L
-#define LVS_REPORT        0x1
-#define LVS_SINGLESEL     0x4
-#define LVS_SHOWSELALWAYS 0x8
-#define LVS_NOSORTHEADER  0x8000
-#define CBS_DROPDOWN      0x2
-#define CBS_AUTOHSCROLL   0x40
-#define CBS_DROPDOWNLIST  0x3
-#define LBS_NOTIFY        0x1
-#define LBS_NOINTEGRALHEIGHT 0x100
-#define ES_MULTILINE      0x4
-#define ES_AUTOVSCROLL    0x40
-#define ES_READONLY       0x800
-#define ES_WANTRETURN     0x1000
-#define ES_NUMBER         0x2000
-#define IDOK              1
-#define IDCANCEL          2
 #define VOS_NT_WINDOWS32  0x40004L
 #define VFT_APP           0x1L
 
@@ -49,35 +11,9 @@
 #include "glide_version.h"
 
 #define IDI_GLIDE        1
-#define IDD_PAIR         102
-#define IDC_PAIR_ICON    1100
-#define IDC_PAIR_TEXT    1101
-#define IDC_PAIR_CODE    1102
-#define IDC_PAIR_DETAIL  1103
 
 IDI_GLIDE ICON "glide.ico"
 1 24 "glide.manifest"
-
-// Pairing (security v2): both screens show the same 6-digit code; the user confirms on both.
-// Texts are set at runtime (win/prompt.rs); keep this file ASCII for rc.exe.
-// Cancel is the default button and the confirm button starts disabled (prompt.rs enables it after
-// a second), and no DS_SETFOREGROUND: a request that arrives while the user is typing must not be
-// confirmed by a stray Return/Space, nor take the keyboard from another app.
-// Texts that come from a peer or the cloud (names, emails) are SS_NOPREFIX: an "&" in a name must
-// not become a mnemonic that moves focus to the confirm button.
-IDD_PAIR DIALOGEX 0, 0, 262, 168
-STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-EXSTYLE WS_EX_APPWINDOW
-CAPTION "Glide: Pair with Mac"
-FONT 9, "Segoe UI", 400, 0, 1
-BEGIN
-    CONTROL         "", IDC_PAIR_ICON, "Static", SS_ICON | SS_CENTERIMAGE, 10, 10, 24, 24
-    LTEXT           "Pair this PC with the Mac?", IDC_PAIR_TEXT, 44, 8, 208, 30, SS_NOPREFIX
-    CTEXT           "000 000", IDC_PAIR_CODE, 10, 40, 242, 32, SS_NOPREFIX
-    LTEXT           "", IDC_PAIR_DETAIL, 10, 78, 242, 62, SS_NOPREFIX
-    PUSHBUTTON      "Codes Match, Pair", IDOK, 118, 146, 80, 14, WS_TABSTOP | WS_DISABLED
-    DEFPUSHBUTTON   "Cancel", IDCANCEL, 202, 146, 50, 14, WS_TABSTOP
-END
 
 1 VERSIONINFO
 FILEVERSION     GLIDE_VER_MAJOR,GLIDE_VER_MINOR,GLIDE_VER_PATCH,0

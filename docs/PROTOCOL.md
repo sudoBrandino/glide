@@ -272,11 +272,11 @@ to the users. (Same structure as ZRTP's hash commitment / Bluetooth numeric comp
 
 **Confirmation.** The viewer shows a dialog with the code and both key fingerprints
 (fingerprint = first 8 bytes of SHA-256(public key) in hex, `aaaa bbbb cccc dddd`) and buttons
-*Codes Match — Pair* / *Cancel*. On both sides **Cancel is the default** (Return/Escape), the
-confirm button is enabled only 1 s after the prompt appears, and the prompt does not take keyboard
+*The codes match* / *Cancel*. On both sides **Cancel is the default** (Return/Escape), the
+confirm button is enabled only once the prompt has been in front for 1 s, and the prompt does not take keyboard
 focus from another app (the viewer flashes its taskbar button; the Mac alert floats on top). The
 viewer's prompt names the address the connection actually came from. The Mac confirms either in a
-menu-bar alert (same buttons) or by
+menu-bar alert (*Codes Match — Pair* / *Cancel*) or by
 **typing** the code the PC shows (`glide-host --pair` in a terminal, or `glide-host --pair-code
 NNNNNN`); a typed code is compared by the host, so a mismatch declines (AuthResult 3).
 

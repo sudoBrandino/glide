@@ -38,7 +38,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
   - There are six places instead of eight pages. What hardly anyone needs is under **Advanced**.
   - If a change can't be saved, Settings says so, and nothing of it stays.
   - Ctrl+Tab goes to the next place.
-- Windows: pairing codes and the bar in the connection window keep their old look for now.
+- Windows: pairing codes, requests, questions and error messages have the same look, with the code in
+  large digits and buttons that say what they do instead of Yes and No.
+  - A request from another computer can be allowed only after its window has been in front for a
+    second, so nothing you were typing can allow it. Security keys already worked that way; now
+    pairing, organization sessions and USB devices do too.
+- Windows: the bar and the menus in the connection window keep their old look for now.
 
 ### Fixed
 

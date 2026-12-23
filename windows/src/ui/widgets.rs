@@ -59,14 +59,21 @@ pub fn text_in(p: &Painter, at: Pos2, anchor: Align2, text: &str, t: Type, color
     r
 }
 
-/// Text that breaks at `width`, for a screen reader too. Returns its height.
-pub fn paragraph(ui: &Ui, id: Id, at: Pos2, text: &str, t: Type, color: Color32, width: f32) -> f32 {
+fn wrapped(text: &str, t: Type, color: Color32, width: f32) -> LayoutJob {
     let mut j = job(text, t, color);
     j.wrap.max_width = width;
-    if let Some(s) = j.sections.first_mut() {
-        s.format.line_height = Some((t.font().size * 1.5).round());
+    let font = t.font();
+    let high = if matches!(&font.family, FontFamily::Name(n) if **n == *DISPLAY) { 1.35 } else { 1.5 };
+    // Every part: one without it would sit higher in the line than the others.
+    for s in &mut j.sections {
+        s.format.line_height = Some((font.size * high).round());
     }
-    let g = ui.painter().layout_job(j);
+    j
+}
+
+/// Text that breaks at `width`, for a screen reader too. Returns its height.
+pub fn paragraph(ui: &Ui, id: Id, at: Pos2, text: &str, t: Type, color: Color32, width: f32) -> f32 {
+    let g = ui.painter().layout_job(wrapped(text, t, color, width));
     let r = Rect::from_min_size(at, g.size());
     ui.painter().galley(at, g, color);
     ui.interact(r, id, Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
@@ -391,12 +398,7 @@ pub fn segments(ui: &Ui, id: Id, rect: Rect, name: &str, all: &[&str], at: usize
 
 /// How high [`paragraph`] will be.
 pub fn wrapped_height(ui: &Ui, text: &str, t: Type, width: f32) -> f32 {
-    let mut j = job(text, t, Color32::WHITE);
-    j.wrap.max_width = width;
-    if let Some(s) = j.sections.first_mut() {
-        s.format.line_height = Some((t.font().size * 1.5).round());
-    }
-    ui.painter().layout_job(j).size().y
+    ui.painter().layout_job(wrapped(text, t, Color32::WHITE, width)).size().y
 }
 
 /// An on/off switch with its name and what it does. Returns whether it changed, and its height.
@@ -409,7 +411,7 @@ pub fn switch(ui: &Ui, id: Id, at: Pos2, width: f32, name: &str, about: &str, on
     if !about.is_empty() {
         let mut j = job(about, Type::Caption, ink(c.muted));
         j.wrap.max_width = width - 56.0;
-        if let Some(s) = j.sections.first_mut() {
+        for s in &mut j.sections {
             s.format.line_height = Some(18.0);
         }
         let g = p.layout_job(j);

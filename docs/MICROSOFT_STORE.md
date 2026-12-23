@@ -220,7 +220,7 @@ Partner Center asks why the package declares the restricted capability `runFullT
 ```text
 Glide is a native Win32 remote desktop application (Rust) packaged as MSIX. It needs full trust because its core function uses desktop APIs that aren't available to a sandboxed (AppContainer) app:
 
-- Win32 desktop UI: its windows, dialogs and notification-area icon are plain Win32.
+- Win32 desktop UI: its windows and its notification-area icon are plain Win32.
 - Video: Direct3D 11 and Media Foundation for hardware decoding of the remote screen, and hardware encoding when this PC is being controlled.
 - Screen capture: the DXGI Desktop Duplication API captures this PC's screen, only while the user has turned on "Allow this computer to be controlled" and a paired device is connected.
 - Input: SendInput injects the remote user's keyboard and mouse input when this PC is being controlled; raw input captures the local keyboard and mouse while controlling another computer.

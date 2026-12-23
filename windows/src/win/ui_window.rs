@@ -41,6 +41,12 @@ pub trait Page {
     fn opened(&self, _h: HWND) {}
     /// The window is going away.
     fn closed(&self, _h: HWND) {}
+    /// The window got the keyboard, or lost it.
+    fn active(&self, _h: HWND, _on: bool) {}
+    /// For a [`Spec::prompt`]: how high it has to be, in points, once it was drawn.
+    fn height(&self) -> f32 {
+        0.0
+    }
 }
 
 pub struct Spec<'a> {
@@ -51,6 +57,17 @@ pub struct Spec<'a> {
     pub owner: Option<HWND>,
     /// A main window: minimizes to the taskbar.
     pub main: bool,
+    pub prompt: Option<Prompt>,
+}
+
+/// A window with a question: as high as [`Page::height`], never resized.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Prompt {
+    /// An answer to what the user just did: comes to the front.
+    Now,
+    /// It may arrive while the user types elsewhere: never takes the keyboard from another
+    /// program, and has a taskbar button that can flash.
+    Later,
 }
 
 const CLASS: PCWSTR = w!("GlideWindow");
@@ -68,6 +85,8 @@ struct Host<'a> {
     events: RefCell<Vec<Event>>,
     caption: RefCell<Caption>,
     min: (f32, f32),
+    /// In points: a prompt's size.
+    fixed: Cell<Option<(f32, f32)>>,
     text_scale: Cell<f32>,
     cursor: Cell<CursorIcon>,
     tracking: Cell<bool>,
@@ -99,6 +118,7 @@ pub fn run(spec: &Spec, page: &dyn Page) -> windows::core::Result<()> {
             events: RefCell::new(Vec::new()),
             caption: RefCell::new(Caption { parts, active: true, ..Default::default() }),
             min: spec.min,
+            fixed: Cell::new(None),
             text_scale: Cell::new(text_scale()),
             cursor: Cell::new(CursorIcon::Default),
             tracking: Cell::new(false),
@@ -115,22 +135,30 @@ pub fn run(spec: &Spec, page: &dyn Page) -> windows::core::Result<()> {
             style |= WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
         }
         let title: Vec<u16> = spec.title.encode_utf16().chain([0]).collect();
-        let h = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, PCWSTR(title.as_ptr()), style, CW_USEDEFAULT, CW_USEDEFAULT, 400, 300, owner, None, Some(hinst), None)?;
+        let h = CreateWindowExW(if spec.prompt.is_some() { WS_EX_APPWINDOW } else { WINDOW_EX_STYLE(0) }, CLASS, PCWSTR(title.as_ptr()), style, CW_USEDEFAULT, CW_USEDEFAULT, 400, 300, owner, None, Some(hinst), None)?;
         SetWindowLongPtrW(h, GWLP_USERDATA, &host as *const Host as isize);
-        host.place(h, spec, owner);
+        host.place(h, spec.size, owner);
         host.look(h);
         let dpi = GetDpiForWindow(h).max(96);
         super::prompt::dialog_icons(h, GetSystemMetricsForDpi(SM_CXICON, dpi), GetSystemMetricsForDpi(SM_CXSMICON, dpi), &host.icons);
         page.opened(h);
         // The first picture is ready before the window is on the screen.
         host.frame(h);
+        if spec.prompt.is_some() {
+            let size = (spec.size.0, page.height());
+            host.place(h, size, owner);
+            host.fixed.set(Some(size));
+            host.frame(h);
+        }
         let enable = owner.filter(|o| IsWindowEnabled(*o).as_bool());
         if let Some(o) = enable {
             let _ = EnableWindow(o, false);
         }
         let _ = ShowWindow(h, SW_SHOW);
         let _ = UpdateWindow(h);
-        let _ = SetForegroundWindow(h);
+        if spec.prompt != Some(Prompt::Later) {
+            let _ = SetForegroundWindow(h);
+        }
 
         let mut m = MSG::default();
         while !host.closed.get() {
@@ -247,6 +275,10 @@ impl Host<'_> {
                     // SAFETY: the message's documented parameter, valid while it is handled.
                     let info = &mut *(lp.0 as *mut MINMAXINFO);
                     info.ptMinTrackSize = POINT { x: (self.min.0 * k) as i32 + 2 * x, y: (self.min.1 * k) as i32 + y };
+                    if let Some((w, hh)) = self.fixed.get() {
+                        info.ptMaxTrackSize = POINT { x: (w * k) as i32 + 2 * x, y: (hh * k) as i32 + y };
+                        return done;
+                    }
                     #[cfg(test)]
                     {
                         info.ptMaxTrackSize = POINT { x: 8000, y: 8000 };
@@ -298,6 +330,7 @@ impl Host<'_> {
                 WM_ACTIVATE => {
                     let active = (wp.0 & 0xFFFF) as u32 != WA_INACTIVE;
                     self.caption.borrow_mut().active = active;
+                    self.page.active(h, active);
                     changed(h);
                     None
                 }
@@ -336,8 +369,9 @@ impl Host<'_> {
             }
             WM_NCHITTEST => {
                 let edge = DefWindowProcW(h, msg, wp, lp);
+                let fixed = self.fixed.get().is_some();
                 if edge.0 as u32 != HTCLIENT {
-                    return Some(edge);
+                    return Some(if fixed { LRESULT(HTBORDER as isize) } else { edge });
                 }
                 let mut p = point(lp);
                 let _ = ScreenToClient(h, &mut p);
@@ -347,7 +381,7 @@ impl Host<'_> {
                 let at = pos2(p.x as f32 / k, p.y as f32 / k);
                 let button = self.caption.borrow().at(at, rc.right as f32 / k);
                 let (_, top) = frame_size(h);
-                let hit = if p.y < top / 2 + 1 && !IsZoomed(h).as_bool() {
+                let hit = if p.y < top / 2 + 1 && !fixed && !IsZoomed(h).as_bool() {
                     match p.x {
                         x if x < top * 2 => HTTOPLEFT,
                         x if x >= rc.right - top * 2 => HTTOPRIGHT,
@@ -713,7 +747,7 @@ impl Host<'_> {
     }
 
     /// Size it for its screen, in the middle of its owner or of the screen the pointer is on.
-    unsafe fn place(&self, h: HWND, spec: &Spec, owner: Option<HWND>) {
+    unsafe fn place(&self, h: HWND, size: (f32, f32), owner: Option<HWND>) {
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
         let monitor = match owner {
@@ -727,8 +761,8 @@ impl Host<'_> {
         let _ = SetWindowPos(h, None, work.left, work.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         let k = self.scale(h);
         let (x, y) = frame_size(h);
-        let w = ((spec.size.0 * k) as i32 + 2 * x).min(work.right - work.left);
-        let hh = ((spec.size.1 * k) as i32 + y).min(work.bottom - work.top);
+        let w = ((size.0 * k) as i32 + 2 * x).min(work.right - work.left);
+        let hh = ((size.1 * k) as i32 + y).min(work.bottom - work.top);
         let mut around = work;
         if let Some(o) = owner.filter(|o| !IsIconic(*o).as_bool()) {
             let _ = GetWindowRect(o, &mut around);
@@ -1027,7 +1061,7 @@ mod tests {
         let mut view = Computers::new(Facts { app: true, pairing_allowed: true, ..Default::default() });
         view.set_rows(rows(n), None);
         let t = Test { view: RefCell::new(view), chosen: RefCell::new(Vec::new()), size, phases: RefCell::new(Vec::new()), drive };
-        run(&Spec { title: "Glide test", size: (980.0, 680.0), min: (560.0, 440.0), owner: None, main: true }, &t).unwrap();
+        run(&Spec { title: "Glide test", size: (980.0, 680.0), min: (560.0, 440.0), owner: None, main: true, prompt: None }, &t).unwrap();
         t
     }
 

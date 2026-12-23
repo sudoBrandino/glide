@@ -14,7 +14,7 @@ use super::audio::Audio;
 use super::cursor::{create_cursor, destroy_cursor, scale_image, CursorImage};
 use super::d3d::Gpu;
 use super::decoder::Decoder;
-use super::prompt::PairText;
+use super::prompt::{Kind, Mark, Middle, Prompt};
 use super::render::{FrameStatsEvent, Readback, Renderer};
 use super::scanout::ScanoutClock;
 use super::{connbar as cbar, menu, placement, prompt, seckey, tray, usb};
@@ -3015,15 +3015,20 @@ fn show_pairing(hwnd: HWND, req: PairRequest) {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
-    let text = PairText {
-        text: crate::net::pair_headline(p),
-        code: p.code.clone(),
-        detail: format!(
-            "Confirm on the Mac as well. Mac key: {}\nThis PC's key: {}\nIf the codes differ, click Cancel: something is intercepting the connection.",
-            p.host_fingerprint, p.viewer_fingerprint
-        ),
+    let headline = crate::net::pair_headline(p);
+    let (heading, text) = headline.split_once('\n').unwrap_or((&headline, ""));
+    let ask = Prompt {
+        heading: heading.into(),
+        text: text.into(),
+        mark: Mark::Pair,
+        middle: Middle::Code(p.code.clone()),
+        facts: vec![("The Mac’s key".into(), p.host_fingerprint.clone()), ("This PC’s key".into(), p.viewer_fingerprint.clone())],
+        note: "Confirm on the Mac as well. If the codes differ, choose Cancel: something is intercepting the connection.".into(),
+        answers: vec![("The codes match".into(), Kind::Primary)],
+        no: "Cancel".into(),
+        ..Default::default()
     };
-    let ok = match prompt::ask_pairing(Some(hwnd), text, req.cancel.clone()) {
+    let ok = match prompt::request(Some(hwnd), "Glide — Pair with Mac", ask, prompt::Ask { cancel: Some(&req.cancel), ..Default::default() }) {
         Ok(v) => v,
         Err(e) => {
             crate::viewer_log!("{e}");
@@ -3046,12 +3051,8 @@ fn forget_host(hwnd: HWND) {
         toast("Not paired");
         return;
     };
-    let msg = format!(
-        "Forget the Mac “{name}” ({target})?\n\nThis PC will no longer trust its key. To connect again you must pair again: on the Mac choose Glide → Pair New Viewer…, then compare the code on both screens.\n\nAlso remove this PC on the Mac (Glide → Paired Viewers) if you are retiring it."
-    );
-    let w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
-    let r = unsafe { MessageBoxW(Some(hwnd), PCWSTR(w.as_ptr()), w!("Glide — Forget host"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) };
-    if r != IDYES {
+    let about = format!("{target}\n\nThis PC stops trusting its key. To connect again you pair again: on the Mac choose Glide → Pair New Viewer…, then compare the code on both screens.\n\nAlso remove this PC on the Mac (Glide → Paired Viewers) if you are retiring it.");
+    if !prompt::confirm(Some(hwnd), Mark::Attention, &format!("Forget the Mac “{name}”?"), &about, ("Forget", Kind::Danger), "Cancel") {
         return;
     }
     let mut saved = ui().store.lock().unwrap().forget_host(&target);
@@ -3067,9 +3068,7 @@ fn forget_host(hwnd: HWND) {
         Ok(had) => had,
         Err(e) => {
             crate::viewer_log!("warning: unpair of {target} not saved: {e}");
-            let msg = format!("Glide stopped trusting “{name}” for now, but couldn't save that, so it will be trusted again the next time Glide starts.\n\n{e}");
-            let w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe { MessageBoxW(Some(hwnd), PCWSTR(w.as_ptr()), w!("Glide — Forget host"), MB_OK | MB_ICONWARNING) };
+            prompt::say(Some(hwnd), Mark::Attention, "This couldn’t be saved", &format!("Glide stopped trusting “{name}” for now, but it will be trusted again the next time Glide starts.\n\n{e}"));
             None
         }
     };
@@ -3100,10 +3099,7 @@ fn set_up(hwnd: HWND) {
 /// The Glide app's main window (Set up… / Connections… in a session) or This computer.
 fn open_app(hwnd: HWND, this_computer: bool) {
     if let Err(e) = super::session_link::open_app(this_computer) {
-        let t: Vec<u16> = format!("Glide couldn't open its main window.\n\n{e}").encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            MessageBoxW(Some(hwnd), windows::core::PCWSTR(t.as_ptr()), w!("Glide"), MB_OK | MB_ICONWARNING);
-        }
+        prompt::say(Some(hwnd), Mark::Attention, "Glide couldn’t open its main window", &e.to_string());
     }
 }
 
@@ -3647,9 +3643,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_CONFIG_WARNING => {
             if let Some(message) = super::uimsg::take::<String>(hwnd, WM_APP_CONFIG_WARNING) {
-                let mut text: Vec<u16> = message.encode_utf16().collect();
-                text.push(0);
-                MessageBoxW(Some(hwnd), windows::core::PCWSTR(text.as_ptr()), w!("Glide — Settings"), MB_OK | MB_ICONWARNING);
+                prompt::say(Some(hwnd), Mark::Attention, "A setting needs your attention", &message);
             }
             LRESULT(0)
         }
