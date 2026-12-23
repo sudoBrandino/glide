@@ -871,8 +871,9 @@ Rules:
   released on the host. The viewer's own shortcuts (disconnect, leaving full screen) keep working
   throughout.
 - Everything else goes on in every state: clipboard, files, sound, `Ping` / `Pong`.
-- The host doesn't rely on the viewer for that: it keeps a release it couldn't deliver pending and
-  retries it when the desktop returns.
+- The host doesn't rely on the viewer for that: it releases everything held itself as soon as it
+  notices such a screen, keeps a release it couldn't deliver pending and retries it when the desktop
+  returns.
 - A viewer with a stored broker key follows §10.5 instead, once that is implemented.
 - Viewers treat an unknown `screen` as 3, and ignore unknown `access` bits and any bytes after the two
   fields. The message carries no text: the viewer words it, and what a prompt is about stays on the

@@ -5,7 +5,8 @@ Everything Glide does once it's installed, and every setting. To install it, sta
 
 The Mac being controlled is the *host*. The PC in front of you is the *viewer*. The other
 direction, a Mac controlling a PC, is a preview with its own page:
-[WINDOWS_HOST.md](WINDOWS_HOST.md).
+[WINDOWS_HOST.md](WINDOWS_HOST.md). What you can adjust while you control a PC from a Mac is under
+[Session controls](WINDOWS_HOST.md#session-controls) there.
 
 - [Pairing and security](#security)
 - [The Mac's menu bar, settings and display mode](#host-menu-bar-and-display-mode)

@@ -19,7 +19,7 @@ protocol KeySink: AnyObject {
 /// takes system shortcuts (⌘Tab, ⌘Space, …) before macOS acts on them. Without the permission
 /// those shortcuts stay with this Mac.
 ///
-/// Both paths go through `ShortcutKeyFilter`: the session shortcuts (⌃⌥⇧Q, F, K, D, Space) are
+/// Both paths go through `ShortcutKeyFilter`: the session shortcuts (⌃⌥⇧Q, F, K, D, H, R, Space) are
 /// taken here and never reach the PC, and the Control/Option/Shift presses that make them up are
 /// held back until they turn out not to be one.
 final class KeyCapture {
