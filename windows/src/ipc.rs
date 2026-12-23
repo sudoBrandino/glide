@@ -15,7 +15,7 @@
 //! | second launch → app | `activate` (bring a window forward, see `app_args::activation`) |
 //! | agent → app | `agent_status` (every 2 s and on changes), `pair_prompt`, `cloud_prompt`, `prompt_done` |
 //! | app → agent | `pair_answer`, `cloud_answer`, `open_pairing`, `close_pairing`, `end_cloud_session`, `quit` |
-//! | session → app | `open_app` (the session window's Connections… / Set up…) |
+//! | session → app | `open_app` (the session window's Computers… / Open Glide) |
 //! | app → session | `focus` (Connect on a computer whose session is already open) |
 
 use serde::{Deserialize, Serialize};
@@ -241,7 +241,7 @@ pub enum Msg {
     EndCloudSession {},
     /// Stop (the switch was turned off, Glide quits, or a session was cancelled in the app).
     Quit {},
-    /// Session → app: open the main window (the session's Connections… / Set up…).
+    /// Session → app: open the main window (the session's Computers… / Open Glide).
     OpenApp {
         #[serde(default)]
         this_computer: bool,

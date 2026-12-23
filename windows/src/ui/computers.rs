@@ -718,7 +718,7 @@ impl Computers {
         }
         if !r.paired {
             return Some(if self.facts.pairing_allowed {
-                ("On the Mac, choose Pair New Viewer in Glide. Then choose Pair here and compare the codes.".into(), false)
+                ("On the other computer, start pairing in Glide (Pair New Viewer on a Mac). Then choose Pair here and compare the codes.".into(), false)
             } else {
                 ("Your organization has turned off local pairing.".into(), true)
             });
@@ -735,7 +735,7 @@ impl Computers {
         } else if cloud && !self.facts.app {
             ("No computers yet", "Sign in to see your organization’s computers.")
         } else {
-            ("Add your first computer", "Enter your Mac’s address to control it from here. Macs on your Tailscale network show up by themselves.")
+            ("Add your first computer", "Enter a computer’s address to control it from here. Computers on your Tailscale network show up by themselves.")
         };
         let mid = pos2(area.center().x, area.top() + (area.height() * 0.40).clamp(120.0, 260.0));
         picture(ui, mid - vec2(0.0, 72.0), &c);
@@ -854,7 +854,7 @@ impl Computers {
             let trying = matches!(f.test, Some(Test::Running));
             let test = Button::new(if trying { "Testing…" } else { "Test" }, Kind::Quiet).enabled(!trying && !f.draft.address.trim().is_empty());
             let tw = test.width(ui.painter());
-            let address = TextField { value: &mut f.draft.address, hint: "studio.local, 192.168.1.20 or a Tailscale name", name: "Address of the Mac", limit: 255, icon: None, error: bad.is_some(), trailing: tw }.show(ui, me.with("address"), at);
+            let address = TextField { value: &mut f.draft.address, hint: "studio.local, 192.168.1.20 or a Tailscale name", name: "Address of the computer", limit: 255, icon: None, error: bad.is_some(), trailing: tw }.show(ui, me.with("address"), at);
             if address.changed() {
                 self.turn += 1;
                 f.test = None;
@@ -870,7 +870,7 @@ impl Computers {
                 (Some(e), _) => note(ui, "address-error", y, e, c.danger),
                 (_, Some(Test::Done(Ok(s)))) => note(ui, "test-result", y, s, c.success),
                 (_, Some(Test::Done(Err(s)))) => note(ui, "test-result", y, s, c.warning),
-                _ if f.draft.address.trim().is_empty() => note(ui, "address-note", y, "Leave it empty to wait for the Mac to connect to this PC.", c.faint),
+                _ if f.draft.address.trim().is_empty() => note(ui, "address-note", y, "Leave it empty to wait for the computer to connect to this PC.", c.faint),
                 _ => note(ui, "address-note", y, "Test checks that Glide answers there.", c.faint),
             } + 14.0;
 
@@ -931,7 +931,7 @@ impl Computers {
                 y += w::switch(ui, me.with("favorite"), pos2(r.left(), y), r.width(), "Favorite", "Listed first, here and in the tray menu.", &mut f.draft.favorite, true).1 + 14.0;
                 let has_address = !f.draft.address.trim().is_empty();
                 let mut accept = f.draft.accept_incoming || !has_address;
-                let (changed, h) = w::switch(ui, me.with("accept"), pos2(r.left(), y), r.width(), "Let the Mac connect to this PC", "For networks that only let the Mac call out.", &mut accept, has_address);
+                let (changed, h) = w::switch(ui, me.with("accept"), pos2(r.left(), y), r.width(), "Let the other computer connect to this PC", "For networks that only let it call out.", &mut accept, has_address);
                 if changed {
                     f.draft.accept_incoming = accept;
                 }
@@ -1235,7 +1235,7 @@ mod tests {
                 v.refused(Field::Name, "Another computer already has this name.".into());
                 show("edit", (960.0, 760.0), v, vec![]);
                 let mut v = view();
-                v.ask("Remove Studio Mac?".into(), "This removes the saved computer from this PC. The Mac is not changed.".into(), "Remove", Action::Remove("a".into()));
+                v.ask("Remove Studio Mac?".into(), "This removes the saved computer from this PC. The other computer is not changed.".into(), "Remove", Action::Remove("a".into()));
                 show("ask", size, v, vec![]);
                 let mut v = view();
                 v.facts.app = false;

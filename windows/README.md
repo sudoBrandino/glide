@@ -155,7 +155,7 @@ own). Settings, keys, ports and pairings stay as they are.
 
 Glide remembers the Macs it connects to; each session window shows one of them.
 
-- **The Glide window** (in a session: Glide menu → *Connections…*): the saved Macs, grouped, with
+- **The Glide window** (in a session: Glide menu → *Computers…*): the saved Macs, grouped, with
   their pairing state and when each was last used. Connect, add, edit, duplicate, remove and unpair
   from there.
 - **Reverse connect** is a per-computer option, **Let the Mac send its screen to this PC** in
@@ -221,7 +221,7 @@ back.
 | Picture and sound | Picture quality: Automatic, Hybrid, Fast or Sharp (`mode`; Automatic = `null`), with a line about each and a note when this PC can't decode HEVC 4:4:4; Picture size (`stream_resolution`: absent, `"2560"` or `"1920"`); Play the other computer's sound here (`audio`), Start muted (`audio_muted`) |
 | Keyboard and mouse | Ctrl works as Command on a Mac (`ctrl_as_cmd`), Natural scrolling (`natural_scrolling`) |
 | Clipboard and files | Share the clipboard (`clipboard`), Also share what is marked as private (`clipboard_sync_secrets`), Share files (`file_transfer`), Accept files from the other computer (`file_receive`), the folder for received files (`download_dir`), Let a Mac use devices plugged into this PC (`usb_redirection`) |
-| Advanced | Let the Mac connect to this PC (`accept_incoming` of the current connection), Port (`listen_port`), Allowed addresses (`allowed_peers`, one IP or CIDR per line), the largest transfer in GB and the most files in one (`file_max_total_bytes`, `file_max_files`), paired Macs (`pinned_hosts`) with Unpair, this PC's key, Remembered displays (`last_display`), Reset (keeps saved connections, pairings, allowed addresses and start at sign-in), the settings file (opens in Notepad) |
+| Advanced | Let the other computer connect to this PC (`accept_incoming` of the current connection), Port (`listen_port`), Allowed addresses (`allowed_peers`, one IP or CIDR per line), the largest transfer in GB and the most files in one (`file_max_total_bytes`, `file_max_files`), paired Macs (`pinned_hosts`) with Unpair, this PC's key, Remembered displays (`last_display`), Reset (keeps saved connections, pairings, allowed addresses and start at sign-in), the settings file (opens in Notepad) |
 
 - **Validation:** the port (1–65535), the limits (0.01–16384 GB, 1–1,000,000 files), the folder
   (a full path, `%VARIABLE%\…` allowed, empty = `<Downloads>\Glide`) and each allowed address. A bad
@@ -318,10 +318,10 @@ is created on first run and rewritten when settings change. Most of it is in the
   - **Pre-auth timeout:** a peer that hasn't completed the handshake after 5 s is disconnected.
 
   These limit who may start a handshake; the host's pinned key is what authenticates it.
-- **Tray icon:** a session window has none (the app's icon is the one; *Connections…* and
-  *Set up control of this PC…* in the Glide menu open the app). A `--viewer` window has its own:
+- **Tray icon:** a session window has none (the app's icon is the one; *Computers…* in
+  the Glide menu opens the app). A `--viewer` window has its own:
   Connect / Disconnect / Reconnect, Stats overlay, Mute, Allow the Mac to pair (listening and not
-  paired), Connections…, Set up control of this PC…, Settings…, Forget host (unpair)…, Quit.
+  paired), Computers…, Open Glide, Set up control of this PC…, Settings…, Forget host (unpair)…, Quit.
   - *Disconnect* also stops listening, so the host can't reconnect until you choose *Connect*
     (or press Enter / click in the window).
   - Left-click brings the window to the front.
@@ -419,7 +419,7 @@ is created on first run and rewritten when settings change. Most of it is in the
     - USB devices on *host* ▸ (when this PC allows it; see docs/USB_REDIRECTION.md).
     - Input ▸ Ctrl as Command (Win as Control), Natural scrolling, Relative mouse (games, 3D), Release keyboard. The first two are saved
       (`ctrl_as_cmd`, `natural_scrolling`).
-    - Directly in the menu: Use this PC's security keys on *host*, Clipboard sync, Mute audio, Fullscreen, Pin connection bar, Reconnect, Disconnect/Connect, Connections…, Set up…, Settings….
+    - Directly in the menu: Use this PC's security keys on *host*, Clipboard sync, Mute audio, Fullscreen, Pin connection bar, Reconnect, Disconnect/Connect, Computers…, Settings….
   - **Clipboard sync** can be switched at runtime and is saved as `"clipboard"`. Off means the clipboard listener is removed and nothing is sent or applied; the next ClientHello also stops advertising clipboard support. Turning it on during a session that started with it off reconnects once, to negotiate it.
   - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Stream resolution ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
 - **Stats HUD** (off by default): a small translucent panel in the top-left corner. It shows:

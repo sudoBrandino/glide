@@ -100,6 +100,9 @@ impl<C: Copy> Page for Open<C> {
         }
         done.is_some()
     }
+    fn opened(&self, h: HWND) {
+        self.menu.borrow_mut().framed = ui_window::round_edge(h);
+    }
     fn act(&self, h: HWND) {
         ui_window::close(h);
     }

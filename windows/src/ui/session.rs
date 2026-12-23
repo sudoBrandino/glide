@@ -372,7 +372,7 @@ mod tests {
             for (n, s) in [
                 ("connecting", "Connecting to studio.example.ts.net:7420…"),
                 ("again", "The Mac closed the connection — Reconnecting to Studio Mac… (the Mac can also connect to this PC)"),
-                ("idle", "Not connected — press Enter or click here to connect to Studio Mac\nOther Macs: Connections… in the Glide menu (Ctrl+Alt+Shift+Space) or the tray icon"),
+                ("idle", "Not connected — press Enter or click here to connect to Studio Mac\nOther computers: Computers… in the Glide menu (Ctrl+Alt+Shift+Space) or the tray icon"),
             ] {
                 save(&format!("session-{n}-{scale}"), &p.status(s, scale, 1920).0);
             }

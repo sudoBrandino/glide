@@ -47,7 +47,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
   the top, the menus, the notes, the connection details and what it shows while connecting.
   - The bar has a button for full screen. In full screen it also has Minimize and Close.
   - The Glide menu is shorter. Stream mode, resolution, stats and latency are under **Picture**,
-    sending and receiving under **Files**, and *Release keyboard* under **Input**. Every keyboard
+    sending and receiving under **Files**, and *Release keyboard* under **Input**.
+    *Connections…* is called **Computers…**, like the window it opens, and *Set up…*, which opened the
+    same one, is gone. Every keyboard
     shortcut is the same and is still shown beside its entry.
   - The menus of the icon beside the clock match.
 

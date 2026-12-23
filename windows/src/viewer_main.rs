@@ -222,7 +222,7 @@ fn use_connection(c: &mut config::Config, query: &str) -> Result<String, String>
     let Some(s) = connections::find(c, query) else {
         let names: Vec<String> = c.connections.iter().filter(|s| s.is_supported()).map(|s| format!("“{}”", s.name)).collect();
         return Err(if names.is_empty() {
-            format!("no saved connection “{query}” (none saved yet: add one with Connections… in the Glide or tray menu)")
+            format!("no saved connection “{query}” (none saved yet: add one with Computers… in the Glide or tray menu)")
         } else {
             format!("no saved connection “{query}”; saved: {}", names.join(", "))
         });
@@ -235,7 +235,7 @@ fn use_connection(c: &mut config::Config, query: &str) -> Result<String, String>
 /// `--list-connections`: one line per saved connection, `*` marking the active one.
 fn connections_text(c: &config::Config) -> String {
     if c.connections.is_empty() {
-        return "no saved connections (add one with Connections… in the Glide or tray menu)\n".into();
+        return "no saved connections (add one with Computers… in the Glide or tray menu)\n".into();
     }
     let mut out = String::new();
     for s in &c.connections {

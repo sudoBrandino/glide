@@ -283,8 +283,8 @@ fn show_menu(hwnd: HWND, st: &MenuState) {
         };
         m.push(item(MenuCmd::AllowPairing, &text));
     }
-    m.push(item(MenuCmd::Connections, "Co&nnections…"));
-    m.push(item(MenuCmd::SetUp, "Set &up…"));
+    m.push(item(MenuCmd::Connections, "C&omputers…"));
+    m.push(item(MenuCmd::SetUp, "Open &Glide"));
     m.push(item(MenuCmd::HostSetup, "Set up control of this PC…"));
     m.push(item(MenuCmd::Settings, "S&ettings…"));
     m.push(Item::Separator);

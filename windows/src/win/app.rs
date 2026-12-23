@@ -81,7 +81,7 @@ pub struct Options {
     pub pick_connection: bool,
     /// The Mac's saved name or address, for the paused status line (`signin::connect_label`).
     pub connect_label: String,
-    /// `--session ID`: a session window of the Glide app (no tray icon of its own; Connections…
+    /// `--session ID`: a session window of the Glide app (no tray icon of its own; Computers…
     /// and This computer… open the app, see `session_link`). None = `--viewer` (glide-client.exe).
     pub session: Option<String>,
 }
@@ -3114,13 +3114,12 @@ fn forget_host(hwnd: HWND) {
     toast(format!("Forgot “{name}” — pair again from the Mac (Pair New Viewer…)"));
 }
 
-/// "Set up…" (Glide menu / tray). While it is open, and for `INBOUND_PAIRING_WINDOW` after, a Mac
-/// that connects to this PC may start pairing (its setup window is the usual next step).
+/// "Open Glide" (tray).
 fn set_up(hwnd: HWND) {
     open_app(hwnd, false);
 }
 
-/// The Glide app's main window (Set up… / Connections… in a session) or This computer.
+/// The Glide app's main window (Open Glide / Computers… in a session) or This computer.
 fn open_app(hwnd: HWND, this_computer: bool) {
     if let Err(e) = super::session_link::open_app(this_computer) {
         prompt::say(Some(hwnd), Mark::Attention, "Glide couldn’t open its main window", &e.to_string());
@@ -3136,7 +3135,7 @@ fn app_session() -> bool {
 /// `Options::session`, for the menu handlers.
 static SESSION: OnceLock<Option<String>> = OnceLock::new();
 
-/// "Connections…" (Glide menu / tray). Like Set up…: adding a Mac there is usually followed by
+/// "Computers…" (Glide menu / tray). Adding a Mac there is usually followed by
 /// pairing from the Mac, so this PC accepts inbound pairing while it is open and for a while after.
 fn manage_connections(hwnd: HWND) {
     if app_session() {

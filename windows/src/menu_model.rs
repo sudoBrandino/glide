@@ -55,6 +55,7 @@ pub enum Cmd {
     /// Input submenu: relative mouse (pointer lock, PROTOCOL.md §3.6).
     ToggleRelativeMouse,
     /// The setup dialog (Mac address, firewall, start at sign-in, install).
+    /// Not in a menu any more (*Computers…* opens the same window); the ids after it stay.
     SetUp,
     /// The Connections window (saved Macs: switch, add, edit, remove).
     Connections,
@@ -546,8 +547,7 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         v.push(cmd(Cmd::Disconnect, "Disc&onnect", false, true));
     }
     v.push(Item::Separator);
-    v.push(cmd(Cmd::Connections, "Co&nnections…", false, true));
-    v.push(cmd(Cmd::SetUp, "Set up…", false, true));
+    v.push(cmd(Cmd::Connections, "Compu&ters…", false, true));
     v.push(cmd(Cmd::Settings, "&Settings…", false, true));
     v
 }
@@ -565,8 +565,7 @@ pub fn system_items(s: &MenuState) -> Vec<Item> {
         cmd(Cmd::ToggleFullscreen, "F&ullscreen\tCtrl+Alt+Shift+F", s.fullscreen, true),
         cmd(Cmd::RefreshPicture, "Re&fresh picture\tCtrl+Alt+Shift+R", false, s.connected),
         cmd(Cmd::Reconnect, "&Reconnect\tCtrl+Alt+Shift+D", false, !s.paused),
-        cmd(Cmd::Connections, "Co&nnections…", false, true),
-        cmd(Cmd::SetUp, "Set &up…", false, true),
+        cmd(Cmd::Connections, "&Computers…", false, true),
         cmd(Cmd::Settings, "S&ettings…", false, true),
     ]
 }
@@ -938,13 +937,13 @@ mod tests {
     }
 
     #[test]
-    fn connections_item_next_to_set_up() {
+    fn computers_item_next_to_settings() {
         // Always available (it's how you switch Macs), connected or not, in both menus.
         for s in [MenuState::default(), MenuState { connected: true, ..Default::default() }, MenuState { paused: true, ..Default::default() }] {
             for m in [build(&s), system_items(&s)] {
                 assert_eq!(state(&m, Cmd::Connections), (false, true));
                 let text = to_text(&m);
-                assert!(text.contains("Connections…\nSet up…\nSettings…"), "{text}");
+                assert!(text.contains("Computers…\nSettings…"), "{text}");
             }
         }
         // Appended, so older ids keep their values.

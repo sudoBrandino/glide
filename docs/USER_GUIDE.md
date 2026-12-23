@@ -87,7 +87,7 @@ Glide.exe --viewer --connection "Studio Mac"  :: use a saved connection (and mak
 - `--mode fast|sharp|hybrid` picks the mode. The default is `hybrid` when the GPU decodes HEVC
   4:4:4.
 - `--no-ctrl-as-cmd` turns off the Ctrl→Cmd remap.
-- **Saved connections:** Glide menu or tray → *Connections…* manages the Macs this viewer knows
+- **Saved connections:** Glide menu or tray → *Computers…* manages the Macs this viewer knows
   (config `connections` / `active_connection`); tray → *Connect to* switches between them, and
   `--list-connections` prints them.
 - The viewer keeps its window open across disconnects and reconnects on its own.
