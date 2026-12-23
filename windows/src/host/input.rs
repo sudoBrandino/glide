@@ -368,17 +368,20 @@ impl Leftover {
     }
 }
 
-/// For the log: "left button, key 0xE1".
+/// For the log: "left button, 2 keys". Never which keys: they were typed by someone.
 pub fn describe(releases: &[Release]) -> String {
     const BUTTONS: [&str; 5] = ["left button", "right button", "middle button", "back button", "forward button"];
-    releases
-        .iter()
-        .map(|r| match *r {
-            Release::Button(b) => BUTTONS.get(b as usize).map_or_else(|| format!("button {b}"), |s| s.to_string()),
-            Release::Key(k) => format!("key {k:#04X}"),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    let button = |r: &Release| match *r {
+        Release::Button(b) => Some(BUTTONS.get(b as usize).map_or_else(|| format!("button {b}"), |s| s.to_string())),
+        Release::Key(_) => None,
+    };
+    let mut all: Vec<String> = releases.iter().filter_map(button).collect();
+    match releases.len() - all.len() {
+        0 => {}
+        1 => all.push("1 key".into()),
+        n => all.push(format!("{n} keys")),
+    }
+    all.join(", ")
 }
 
 /// Accumulates fractional wheel notches; emits whole Windows wheel units (1/120 notch).
@@ -748,7 +751,7 @@ mod tests {
         let mut h = Held::default();
         h.adopt(&[Release::Key(0xE1), Release::Button(0), Release::Key(0x04)]);
         assert_eq!(h.pending(), vec![Release::Button(0), Release::Key(0x04), Release::Key(0xE1)]);
-        assert_eq!(describe(&h.pending()), "left button, key 0x04, key 0xE1");
+        assert_eq!(describe(&h.pending()), "left button, 2 keys", "the log never says which keys");
         // The new viewer presses one of them: held on purpose, no longer a stuck release.
         h.key(0xE1, true);
         assert_eq!(h.pending(), vec![Release::Button(0), Release::Key(0x04)]);
@@ -757,7 +760,7 @@ mod tests {
         h.released(Release::Key(0x04), true);
         h.released(Release::Key(0xE1), true);
         assert!(h.is_empty() && !h.has_pending());
-        assert_eq!(describe(&[Release::Button(7)]), "button 7");
+        assert_eq!(describe(&[Release::Button(7), Release::Key(0x04)]), "button 7, 1 key");
     }
 
     #[test]

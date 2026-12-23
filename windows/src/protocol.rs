@@ -457,25 +457,25 @@ pub enum FileMsg {
 impl fmt::Debug for FileMsg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // Never dump chunk payloads into logs.
+            // What a log may hold (PRIVACY.md): no contents and no names, which a detail can have too.
             FileMsg::Chunk { id, index, offset, data } => {
                 write!(f, "Chunk {{ id: {id:#x}, index: {index}, offset: {offset}, len: {} }}", data.len())
             }
             FileMsg::Caps { flags, max_total_bytes, max_files } => {
                 write!(f, "Caps {{ flags: {flags:#x}, max_total_bytes: {max_total_bytes}, max_files: {max_files} }}")
             }
-            FileMsg::Offer { id, total_bytes, files } => write!(f, "Offer {{ id: {id:#x}, total_bytes: {total_bytes}, files: {files:?} }}"),
-            FileMsg::Answer { id, status, detail } => write!(f, "Answer {{ id: {id:#x}, status: {status}, detail: {detail:?} }}"),
+            FileMsg::Offer { id, total_bytes, files } => write!(f, "Offer {{ id: {id:#x}, total_bytes: {total_bytes}, files: {} }}", files.len()),
+            FileMsg::Answer { id, status, .. } => write!(f, "Answer {{ id: {id:#x}, status: {status} }}"),
             FileMsg::End { id, index, .. } => write!(f, "End {{ id: {id:#x}, index: {index} }}"),
             FileMsg::Ack { id, bytes } => write!(f, "Ack {{ id: {id:#x}, bytes: {bytes} }}"),
-            FileMsg::Cancel { id, reason, detail } => write!(f, "Cancel {{ id: {id:#x}, reason: {reason}, detail: {detail:?} }}"),
+            FileMsg::Cancel { id, reason, .. } => write!(f, "Cancel {{ id: {id:#x}, reason: {reason} }}"),
             FileMsg::Done { id, files } => write!(f, "Done {{ id: {id:#x}, files: {files} }}"),
             FileMsg::Pull => write!(f, "Pull"),
-            FileMsg::PullResult { status, detail } => write!(f, "PullResult {{ status: {status}, detail: {detail:?} }}"),
+            FileMsg::PullResult { status, .. } => write!(f, "PullResult {{ status: {status} }}"),
             FileMsg::Clip { clip, items } => write!(f, "Clip {{ clip: {clip}, items: {items} }}"),
             FileMsg::ClipList { clip } => write!(f, "ClipList {{ clip: {clip} }}"),
-            FileMsg::ClipListing { clip, status, detail, total_bytes, files } => {
-                write!(f, "ClipListing {{ clip: {clip}, status: {status}, detail: {detail:?}, total_bytes: {total_bytes}, files: {} }}", files.len())
+            FileMsg::ClipListing { clip, status, total_bytes, files, .. } => {
+                write!(f, "ClipListing {{ clip: {clip}, status: {status}, total_bytes: {total_bytes}, files: {} }}", files.len())
             }
             FileMsg::ClipFetch { id, clip, first } => write!(f, "ClipFetch {{ id: {id:#x}, clip: {clip}, first: {first} }}"),
         }

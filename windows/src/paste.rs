@@ -1416,6 +1416,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// Part of `files::tests::no_log_names_a_file`.
+    #[test]
+    #[ignore = "no_log_names_a_file runs it"]
+    fn telltale_pastes() {
+        let name = format!("{}.txt", crate::files::tests::TELLTALE);
+        for fault in [Fault::None, Fault::Corrupt(0), Fault::ChangedBefore(0)] {
+            let r = rig(&[(&name, 5)], fault);
+            let l = r.list().unwrap();
+            let (_, read) = read_all(&mut r.reader(&l, &name), 100);
+            assert_eq!(read.is_ok(), fault == Fault::None, "{read:?}");
+        }
+    }
+
     #[test]
     fn the_log_has_no_file_names() {
         let e = PasteError::Failed(status::SOURCE_CHANGED, "Secret plan.txt".into());

@@ -85,8 +85,10 @@ development):
   approval, the duration and the bytes in each direction;
 - during a managed session, audit events from Glide: who ended the session; error codes and short
   messages; for each clipboard transfer its direction, kind (text or image) and size, never its
-  contents; for file transfers the number, total size and **names** of the files (the
-  organization can turn names off with its `audit_file_names` setting). The service stores the IP
+  contents; for file transfers the number, the total size and, on purpose, the **names** of the files or
+  of the folders they were sent in, so that the organization can see what was exchanged (it
+  can turn names off with its `audit_file_names` setting). These events wait in memory until they are
+  sent, and are not written to the logs. The service stores the IP
   address and country it sees with an event when Cloudflare provides them.
 
 Direct sessions on an enrolled device (on the LAN or your tailnet, if the organization allows
@@ -104,11 +106,36 @@ its operator API; later in the admin console).
 
 Settings, pairings, keys and any cloud enrollment (`~/Library/Application Support/Glide` on the
 Mac, `%APPDATA%\Glide` on Windows) and logs (`~/Library/Logs/glide-host.log`,
-`%LOCALAPPDATA%\Glide\app.log`, `viewer.log` and `host.log`, each with a previous `.1` copy). Logs hold connection events, peer names and addresses. While a
+`%LOCALAPPDATA%\Glide\app.log`, `viewer.log` and `host.log`, each with a previous `.1` copy; the
+Microsoft Store version keeps its files in its own app folder, which Windows removes with the app).
+Glide never uploads logs.
+
+Logs hold connection events with the other computers' names, addresses and key fingerprints, the names
+of displays and sound devices, the folders Glide itself uses, and in managed mode the
+address of the organization's Glide Cloud and the name and user ID of the person who connects. For a file
+transfer they hold how many files there were, how large they were and why one failed, and for the clipboard the kind and
+the size. While a
 session is open, the controlling computer's log also gets a line about once a minute with how it is going (picture
 size, frame rate, delay, lost frames, sound dropouts), one when it ends with how long it ran and why it ended, and on
-the Mac the menu commands you chose: numbers and states only, never what is on the screen, clipboard contents, file names or window titles. Glide never uploads logs.
+the Mac the menu commands you chose: numbers and states only, never what is on the screen, what you type, clipboard contents, file names or window titles.
+Versions up to 0.9.5 did write the names of transferred files to these logs;
+[Deleting the logs](#deleting-the-logs) removes them.
+
+Glide makes no crash reports of its own. If it crashes, its log may get the error message and where in the
+program it happened, and macOS or Windows may keep a crash report and send it to Apple or Microsoft,
+as your system settings say. Notifications about files can name them; how long they stay in the
+notification list is up to macOS or Windows.
+
 [INSTALL.md](INSTALL.md#6-uninstall) says how to delete all of it.
+
+### Deleting the logs
+
+Quit Glide first. New logs start by themselves.
+
+- **Mac:** delete `glide-host.log` and `glide-host.log.1` in `~/Library/Logs`:
+  `rm -f ~/Library/Logs/glide-host.log ~/Library/Logs/glide-host.log.1`
+- **PC:** delete the files `*.log` and `*.log.1` in `%LOCALAPPDATA%\Glide`. In PowerShell:
+  `Remove-Item "$env:LOCALAPPDATA\Glide\*.log", "$env:LOCALAPPDATA\Glide\*.log.1"`
 
 ## System changes
 
