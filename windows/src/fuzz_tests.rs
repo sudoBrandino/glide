@@ -765,10 +765,23 @@ fn blank_seed_means_unset() {
 mod regressions {
     use super::*;
     use crate::net::ClockSync;
-    use std::time::Instant;
 
     fn entry(path: String) -> FileEntry {
         FileEntry { path, size: 0, mtime_ms: 0 }
+    }
+
+    /// Processor time this thread has used, so that a busy machine doesn't look like slow code.
+    #[cfg(unix)]
+    fn work_time() -> std::time::Duration {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid clock and a valid place for the time.
+        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+        std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+    #[cfg(not(unix))]
+    fn work_time() -> std::time::Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
     }
 
     #[test]
@@ -779,10 +792,11 @@ mod regressions {
         let mut files: Vec<FileEntry> = (0..10_000).map(|i| entry(format!("{i:05}{}", format!("/{comp}").repeat(31)))).collect();
         files.push(entry(format!("00000{}", format!("/{comp}").repeat(30)))); // a folder of file 0
         let limits = files::Limits { max_total_bytes: 1, max_files: 20_000 };
-        let t = Instant::now();
+        let t = work_time();
         let r = files::validate_offer(1, 0, &files, &limits, false);
+        let took = work_time() - t;
         assert!(matches!(r, Err((s, _)) if s == files::status::BAD_NAME), "{r:?}");
-        assert!(t.elapsed().as_secs_f64() < 20.0, "validate_offer took {:?}", t.elapsed());
+        assert!(took.as_secs_f64() < 20.0, "validate_offer took {took:?}");
     }
 
     #[test]
