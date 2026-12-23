@@ -7,7 +7,7 @@
 //!
 //! Usage: Glide.exe --host-agent [--port N] [--bind ADDR] [--pair] [--name NAME] [--bitrate KBPS] [--test-mode]
 //!        Glide.exe --host-agent --paired | --unpair NAME|KEY | --identity | --firewall-status | --version
-//! Listens on TCP 7421. Console commands while running from a terminal: `pair`, `stop` (close
+//! Listens on TCP 7421 (7422 on Linux). Console commands while running from a terminal: `pair`, `stop` (close
 //! the pairing window), `paired`, `unpair NAME|KEY`, `quit`; while a pairing is waiting and Glide
 //! isn't running, type the 6-digit code shown on the Mac (or `no`).
 //!
@@ -27,6 +27,31 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(not(windows))]
+const USAGE: &str = "usage: glide --host-agent [options]
+
+Lets another computer running Glide see and control this one while this runs.
+
+  --port N          TCP port to listen on (default 7422; host.json \"port\")
+  --bind ADDR       address to listen on (default all: 0.0.0.0 and [::]; host.json \"bind\")
+  --tailscale-only  listen only on this computer's Tailscale IP(s) (host.json \"tailscaleOnly\")
+  --no-tailscale    disable Tailscale-first status/display preference for this run
+  --tailscale-status print local Tailscale status and discovered peers, then exit
+  --pair            open the pairing window for 2 minutes at start (also: type `pair`)
+  --name NAME       name shown on the other computer (default: this one's name; host.json \"name\")
+  --bitrate KBPS    fixed video bitrate (default: automatic, ~30 Mbps at 1440p)
+  --test-mode       handshake and ServerHello only: no screen capture, no input (diagnostics)
+  --paired          list paired computers and exit
+  --unpair NAME|KEY remove a paired computer (by name or 64-hex key) and exit
+  --identity        print this computer's key fingerprint and exit
+  --version         print the version and exit
+
+Files: ~/.config/glide/host.json (paired computers, port) and this computer's key next to it, readable
+only by you. GLIDE_CONFIG_DIR overrides the folder.
+Commands while running from a terminal: pair, stop, paired, unpair NAME|KEY, status, tailscale, end,
+quit.";
+
+#[cfg(windows)]
 const USAGE: &str = "usage: Glide.exe --host-agent [options]   (also: glide-host.exe [options])
 
 Lets a Mac running Glide see and control this PC. The Glide app runs this for you while
@@ -484,7 +509,9 @@ fn default_name() -> String {
     }
     #[cfg(not(windows))]
     {
-        std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "glide-host".into())
+        // $HOSTNAME is a shell variable: a service doesn't have it.
+        let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok().or_else(|| std::env::var("HOSTNAME").ok());
+        name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "glide-host".into())
     }
 }
 
@@ -497,15 +524,19 @@ fn print_paired(list: &[crate::host::trust::PairedViewer]) {
     }
 }
 
-/// A session's hold on the slot: `leave` (and the watcher's end) on drop, also on a panic.
+/// A session's hold on the slot: `leave` (and the watcher's end) on drop, also on a panic. The
+/// session is told to stop first: once nobody watches its authorization any more, no thread of it
+/// may still apply the viewer's input.
 struct SlotLease {
     slot: Arc<SessionSlot>,
     id: u64,
+    stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
 }
 
 impl Drop for SlotLease {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
         self.done.store(true, Ordering::SeqCst);
         self.slot.leave(self.id);
     }
@@ -750,7 +781,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     }
     let config_error = if agent { ExitCode::from(crate::ipc::AGENT_CONFIG_ERROR) } else { ExitCode::FAILURE };
     let Some(dir) = config_dir() else {
-        eprintln!("glide-host: no configuration folder (%APPDATA% not set; set GLIDE_CONFIG_DIR)");
+        eprintln!("glide-host: no configuration folder ({} not set; set GLIDE_CONFIG_DIR)", if cfg!(windows) { "%APPDATA%" } else { "$HOME" });
         return config_error;
     };
     if args.tailscale_status {
@@ -903,11 +934,13 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     let slot: Arc<SessionSlot> = ctx.slot.clone();
     #[cfg(windows)]
     let opts = Arc::new(crate::host::win::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate });
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {
         let (slot, test_mode, host_name) = (slot.clone(), args.test_mode, host_name.clone());
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
         let opts = opts.clone();
         Arc::new(move |mut a: Authed, authorized: Box<dyn Fn() -> bool + Send>| {
             let id = a.conn_id;
@@ -924,16 +957,18 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             };
             // Only once the slot is ours: leaves it even if the session panics (else busy() stays
             // true and managed offers are declined), and ends the watcher.
-            let _lease = SlotLease { slot: slot.clone(), id, done: Arc::new(AtomicBool::new(false)) };
+            let _lease = SlotLease { slot: slot.clone(), id, stop: stop.clone(), done: Arc::new(AtomicBool::new(false)) };
             watch_authorization(id, authorized, stop.clone(), _lease.done.clone());
             if test_mode {
                 run_test_session(a, &host_name, stop);
             } else {
                 #[cfg(windows)]
                 crate::host::win::session::run(a, &opts, &|| true, stop);
-                #[cfg(not(windows))]
+                #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+                crate::host::session::run(&crate::host::linux::Linux::new(), a, &opts, stop);
+                #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
                 {
-                    log("screen capture is only implemented on Windows; running as --test-mode");
+                    log("this build has no screen capture; running as --test-mode");
                     run_test_session(a, &host_name, stop);
                 }
             }
