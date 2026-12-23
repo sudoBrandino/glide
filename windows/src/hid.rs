@@ -19,6 +19,7 @@ pub const HID_RGUI: u16 = 0xE7;
 
 pub const HID_PAUSE: u16 = 0x48;
 pub const HID_NUMLOCK: u16 = 0x53;
+pub const HID_CAPSLOCK: u16 = 0x39;
 pub const HID_PRINTSCREEN: u16 = 0x46;
 
 /// Map a set-1 scancode (with `EXT` for E0 keys) to a HID usage. Returns `None` for
@@ -83,7 +84,7 @@ pub fn scancode_to_hid(sc: u16) -> Option<u16> {
         0x37 => 0x55, // Keypad *
         0x38 => HID_LALT,
         0x39 => 0x2C, // Space
-        0x3A => 0x39, // Caps Lock
+        0x3A => HID_CAPSLOCK, // Caps Lock
         0x3B => 0x3A, // F1
         0x3C => 0x3B, // F2
         0x3D => 0x3C, // F3

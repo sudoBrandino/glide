@@ -22,10 +22,17 @@ changed for them, not how. Delete empty subsections when the release is cut.
   with ⌃⌥⇧→ and ⌃⌥⇧←. Before, it was always the main one. The Mac remembers your choice for each
   computer. If the monitor is unplugged, you get the main one until it's back. Needs this version on
   both computers.
+- Mac, controlling a PC: a relative mouse for games and 3D programs, under **Controls → Input** or with
+  ⌃⌥⇧G. The view keeps turning instead of stopping at the edge of the picture. Needs this version on
+  both computers.
+- Mac, controlling a PC: play/pause, next and previous on the keyboard control the PC while you use it.
+  Volume and brightness stay with the Mac. Needs this version on both computers, and the
+  Accessibility permission on the Mac.
 
 ### Changed
 
-- Mac, controlling a PC: ⌃⌥⇧→ and ⌃⌥⇧← are session shortcuts now and are no longer sent to the PC.
+- Mac, controlling a PC: ⌃⌥⇧→, ⌃⌥⇧← and ⌃⌥⇧G are session shortcuts now and are no longer sent to the
+  PC.
 - Windows: the computer list is a new, modern window with Glide's own look. It follows Windows'
   dark or light mode, contrast themes and "Animation effects", and stays sharp at every scale.
   - Each computer has its own button: **Connect**, **Pair**, or **Cancel** while it is connecting.
@@ -55,6 +62,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Mac, controlling a PC: Caps Lock on the PC no longer ends up the opposite of the Mac's, and the keypad
+  types digits even if Num Lock was off on the PC. Needs this version on both computers.
 - Windows: when an administrator prompt or the lock screen appears while you hold a key, the PC lets go of
   that key by itself, also if the other computer's message about it never arrives.
 - When a PC you control shows an administrator prompt or its lock screen, the other computer now says

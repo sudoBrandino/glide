@@ -60,7 +60,8 @@ First cut. It is built and unit-tested in CI. It has not yet had a live session 
 | Ping / Pong | yes | yes |
 | `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
 | Choosing the display to stream (§3.5) | yes | yes |
-| Hybrid 4:4:4 sharp layer, audio, clipboard, file transfer, input extensions | not yet | not yet |
+| Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
+| Hybrid 4:4:4 sharp layer, audio, clipboard, file transfer | not yet | not yet |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
 Capabilities the programs don't implement are simply not advertised (`codec_caps` bits, `InputCaps`,
@@ -215,6 +216,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
 | Stats Overlay | Frame rate, decode time, delay, bandwidth, picture size and codec, top left |
 | Enter / Exit Full Screen, Release Keyboard | As the shortcuts below |
+| Input → Relative Mouse (Games, 3D) | See [Relative mouse](#relative-mouse). Only with a PC that takes it |
 | Input → Map Mac Modifier Keys to PC Keys | See [Keyboard mapping](#keyboard-mapping) |
 | Pin Connection Bar | Full screen only: the bar stays |
 | Refresh Picture | Asks the PC for a whole new picture |
@@ -248,13 +250,14 @@ Accessibility permission, and in full screen.
 | ⌃⌥⇧H | Show or hide the stats overlay |
 | ⌃⌥⇧R | Refresh the picture |
 | ⌃⌥⇧→, ⌃⌥⇧← | The PC's next or previous display |
+| ⌃⌥⇧G | Turn the [relative mouse](#relative-mouse) on or off |
 | ⌃⌥⇧Space | The [Controls menu](#session-controls) at the pointer |
 
 - They're Control + Option + Shift + key on the **physical Mac keys**, whatever the
   [modifier mapping](#keyboard-mapping). Mapped, that chord would have reached the PC as
   Windows+Alt+Shift, which Windows doesn't use; unmapped, as Ctrl+Alt+Shift, the chord the Windows
   viewer reserves for its own hotkeys. The letters follow the Windows viewer where the action is
-  the same (F, K, D, H, R, Space, → and ←). ⌘⌥⇧ is not reserved: it arrives as Ctrl+Alt+Shift, which Windows
+  the same (F, K, D, H, R, G, Space, → and ←). ⌘⌥⇧ is not reserved: it arrives as Ctrl+Alt+Shift, which Windows
   apps use.
 - The letter is the key labelled with it on your keyboard layout (on AZERTY, ⌃⌥⇧Q is the key
   marked Q), the same key the menus show. On a layout without Latin letters, the US positions apply.
@@ -265,6 +268,29 @@ Accessibility permission, and in full screen.
 - The Connection and View menus and Settings list them, and a hint appears for a few seconds
   when a session starts streaming. Entering full screen shows how to reach the controls.
 - With VoiceOver on, ⌃⌥ is the VoiceOver modifier, so VoiceOver may take these first.
+
+### Relative mouse
+
+Normally the PC's pointer goes where the Mac's pointer is. Games and 3D programs that turn the view
+with the mouse need its movement instead, or the view stops at the edge of the picture. ⌃⌥⇧G switches
+to that: the Mac's pointer disappears and stays in the session, and only its movement is sent. Pointer
+speed is then the PC's setting, not the Mac's. ⌃⌥⇧G again, ⌃⌥⇧K or another window ends it. The Controls
+menu gives the pointer back while it is open.
+
+### Lock keys and media keys
+
+- **Caps Lock** on the PC follows the Mac, also when it was switched on either of them before you
+  connected or while you were in another window.
+- **Keypad:** it types digits, as on the Mac: Glide turns the PC's Num Lock on when you connect.
+  **Clear** switches the PC's keypad between digits and arrows until the session ends.
+- When the session ends, the PC gets its own Caps Lock and Num Lock back, except for one that somebody
+  switched at the PC meanwhile. If the PC is locked by then, or a program running as administrator is in front, that happens
+  afterwards.
+- **Play/pause, next and previous** go to the PC while the session has the keyboard. This needs the
+  Accessibility permission, like ⌘Tab. The volume and brightness keys stay with the Mac.
+
+All of this needs this version of Glide on the PC. With an older one, Caps Lock and Clear are sent as
+ordinary keys, and media keys stay with the Mac.
 
 **Settings** (Glide → Settings…, ⌘,; the General tab):
 
