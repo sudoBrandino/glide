@@ -38,6 +38,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::prompt::{self, Answer, Kind, Mark, Outcome, Prompt};
 use super::usb_setup;
 use crate::menu_model::{UsbMenu, UsbMenuDevice};
 use crate::net::Sender;
@@ -60,6 +61,7 @@ pub enum Notice {
 }
 
 /// The import (connect, `OP_REQ_IMPORT`, `OP_REP_IMPORT`) must finish within this.
+const TITLE: &str = "Glide — USB sharing";
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// usbipd's replies are read in pieces of at most this.
 const READ_MAX: usize = 16 * 1024;
@@ -412,22 +414,16 @@ fn attach_flow(l: &Arc<Link>, d: PcDevice, again: bool) -> Result<(), String> {
         return Err(fail("your organization doesn't allow this device (USBAllowedDevices)"));
     }
     if !again && !l.consented.lock().unwrap().contains(&d.instance_id) {
-        let mut text = devices::consent_text(&name, &l.host());
-        if let Some(n) = &d.class.note {
-            text.push_str("\n\n");
-            text.push_str(n);
-        }
-        let spec = super::prompt::PromptSpec {
-            title: "Glide — attach a USB device".into(),
-            t: super::prompt::PairText { text: format!("Attach {name} to {}?", l.host()), code: name.clone(), detail: text },
-            confirm: "&Attach".into(),
-            cancel: "Cancel".into(),
-            code_pt: 14,
-            on_confirm: None,
-            live_code: None,
+        let ask = Prompt {
+            heading: format!("Attach {name} to {}?", l.host()),
+            text: devices::consent_text(&name, &l.host()),
+            note: d.class.note.as_ref().map(|n| n.to_string()).unwrap_or_default(),
+            answers: vec![("Attach".into(), Kind::Primary)],
+            no: "Cancel".into(),
+            ..Default::default()
         };
-        // The dialog closes by itself when the session ends.
-        if !super::prompt::ask(Some(owner), spec, l.stopped.clone()).unwrap_or(false) || l.stopped.load(Ordering::SeqCst) {
+        // It closes by itself when the session ends.
+        if !prompt::request(Some(owner), TITLE, ask, prompt::Ask { cancel: Some(&l.stopped), ..Default::default() }).unwrap_or(false) {
             return Err(String::new());
         }
         l.consented.lock().unwrap().insert(d.instance_id.clone());
@@ -501,12 +497,16 @@ fn wsl_choice(owner: HWND) -> Option<WslChoice> {
     if usb_setup::wsl_subnet().is_none() {
         return Some(WslChoice::BlockAll);
     }
-    let text = "WSL is running on this PC. Glide is about to add a Windows Firewall rule so that other computers can't reach usbipd-win, the USB sharing service.\n\nKeep `usbipd attach --wsl` working? Choose Yes to let WSL's network reach usbipd, or No to block everything but this PC itself.";
-    // SAFETY: plain modal message box.
-    let r = unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), &HSTRING::from("Glide — USB sharing"), MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) };
-    let choice = match r {
-        IDYES => WslChoice::KeepWsl,
-        IDNO => WslChoice::BlockAll,
+    let ask = Prompt {
+        heading: "Keep USB sharing with WSL working?".into(),
+        text: "WSL is running on this PC. Glide is about to add a Windows Firewall rule so that other computers can’t reach usbipd-win, the USB sharing service.\n\nKeep `usbipd attach --wsl` working by letting WSL’s network reach it, or block everything but this PC itself.".into(),
+        answers: vec![("Block everything".into(), Kind::Secondary), ("Keep WSL working".into(), Kind::Primary)],
+        no: "Cancel".into(),
+        ..Default::default()
+    };
+    let choice = match prompt::show(Some(owner), TITLE, ask, prompt::Ask::default()) {
+        Ok(Outcome::Answered(Answer::Yes(0))) => WslChoice::BlockAll,
+        Ok(Outcome::Answered(Answer::Yes(_))) => WslChoice::KeepWsl,
         _ => return None,
     };
     super::app::update_store(|c| c.usb_keep_wsl = Some(choice == WslChoice::KeepWsl));
@@ -923,10 +923,8 @@ pub fn install(owner: HWND) {
     if super::packaged::is_packaged() {
         return message(owner, crate::usb::setup::exit_text(Some(crate::usb::setup::EXIT_PACKAGED)));
     }
-    let text = super::approval::with_note(&format!("{}\n\nInstall it now?", usbipd::ABOUT));
-    // SAFETY: plain modal message box.
-    let r = unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), &HSTRING::from("Glide — USB sharing"), MB_OKCANCEL | MB_ICONINFORMATION) };
-    if r != IDOK {
+    let text = super::approval::with_note(usbipd::ABOUT);
+    if !prompt::confirm(Some(owner), Mark::Info, "Install usbipd-win?", &text, ("Install", Kind::Primary), "Cancel") {
         return;
     }
     let (file, params) = match usb_setup::winget_exe() {
@@ -943,8 +941,7 @@ pub fn install(owner: HWND) {
 
 /// A plain modal message.
 fn message(owner: HWND, text: &str) {
-    // SAFETY: plain modal message box.
-    unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), &HSTRING::from("Glide — USB sharing"), MB_OK | MB_ICONINFORMATION) };
+    prompt::say(Some(owner), Mark::Info, "USB sharing", text);
 }
 
 /// Tells the user: a toast while a session runs, else a message.
@@ -1003,43 +1000,18 @@ pub fn check_shared(owner: HWND, once: bool) {
             return;
         }
         // Repair can't help when Windows Firewall is off or another firewall is in charge.
-        let buttons: &[(i32, &str)] = if status.repairable() { &[(ID_REPAIR, "&Repair"), (ID_STOP_SHARING, "&Stop sharing")] } else { &[(ID_STOP_SHARING, "&Stop sharing")] };
-        match choose(owner, "Shared USB devices aren't protected", &w, buttons) {
-            Some(ID_REPAIR) => repair_now(owner),
-            Some(ID_STOP_SHARING) => stop_sharing(owner, false),
+        let repair = status.repairable();
+        let mut answers = vec![("Stop sharing".to_string(), if repair { Kind::Secondary } else { Kind::Primary })];
+        if repair {
+            answers.push(("Repair".into(), Kind::Primary));
+        }
+        let ask = Prompt { heading: "Shared USB devices aren’t protected".into(), text: w, mark: Mark::Attention, answers, no: "Not now".into(), ..Default::default() };
+        match prompt::show(Some(owner), TITLE, ask, prompt::Ask::default()) {
+            Ok(Outcome::Answered(Answer::Yes(0))) => stop_sharing(owner, false),
+            Ok(Outcome::Answered(Answer::Yes(_))) => repair_now(owner),
             _ => {}
         }
     });
-}
-
-const ID_REPAIR: i32 = 100;
-const ID_STOP_SHARING: i32 = 101;
-
-/// A warning with `buttons` and Not now. The button pressed, or None.
-fn choose(owner: HWND, heading: &str, body: &str, buttons: &[(i32, &str)]) -> Option<i32> {
-    use windows::Win32::UI::Controls::*;
-    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
-    let (title, heading, body, later) = (wide("Glide — USB sharing"), wide(heading), wide(body), wide("&Not now"));
-    let labels: Vec<Vec<u16>> = buttons.iter().map(|(_, l)| wide(l)).collect();
-    let mut b: Vec<TASKDIALOG_BUTTON> = buttons.iter().zip(&labels).map(|((id, _), l)| TASKDIALOG_BUTTON { nButtonID: *id, pszButtonText: PCWSTR(l.as_ptr()) }).collect();
-    b.push(TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(later.as_ptr()) });
-    let config = TASKDIALOGCONFIG {
-        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
-        pszWindowTitle: PCWSTR(title.as_ptr()),
-        Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: TD_WARNING_ICON },
-        pszMainInstruction: PCWSTR(heading.as_ptr()),
-        pszContent: PCWSTR(body.as_ptr()),
-        cButtons: b.len() as u32,
-        pButtons: b.as_ptr(),
-        nDefaultButton: IDCANCEL.0,
-        ..Default::default()
-    };
-    let mut pressed = 0i32;
-    // SAFETY: every pointer in `config` outlives the modal call.
-    unsafe { TaskDialogIndirect(&config, Some(&mut pressed), None, None) }.ok()?;
-    buttons.iter().any(|(id, _)| *id == pressed).then_some(pressed)
 }
 
 /// Settings turned USB redirection off: offer to stop sharing the devices Glide shared (one UAC
@@ -1098,10 +1070,8 @@ fn stop_sharing(owner: HWND, ask: bool) {
     }
     if ask {
         let n = guids.len();
-        let text = format!("Glide shared {n} USB device{} with usbipd-win for the Mac. Stop sharing {} now?", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" });
-        // SAFETY: plain modal message box.
-        let r = unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), &HSTRING::from("Glide — USB sharing"), MB_YESNO | MB_ICONQUESTION) };
-        if r != IDYES {
+        let (them, what) = if n == 1 { ("it", "a USB device".to_string()) } else { ("them", format!("{n} USB devices")) };
+        if !prompt::confirm(Some(owner), Mark::Info, &format!("Stop sharing {what}?"), &format!("Glide shared {them} with usbipd-win for the Mac."), ("Stop sharing", Kind::Primary), "Not now") {
             return;
         }
     }

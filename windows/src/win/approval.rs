@@ -3,10 +3,9 @@
 //! so they are told while they still see the desktop.
 
 use super::glide_app;
+use super::prompt::{self, Kind, Mark};
 use crate::ipc::HostSession;
-use windows::core::w;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL};
 
 pub const NOTE: &str = "This PC is being controlled through Glide right now. Windows shows its administrator prompt only on the PC's own screen: the other computer can't see or answer it, so someone has to be at the PC.";
 
@@ -30,7 +29,5 @@ pub fn confirm(owner: HWND) -> bool {
     if !controlled() {
         return true;
     }
-    let text = windows::core::HSTRING::from(format!("{NOTE}\n\nContinue?"));
-    // SAFETY: plain modal message box.
-    unsafe { MessageBoxW(Some(owner), &text, w!("Glide"), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK }
+    prompt::confirm(Some(owner), Mark::Attention, "Someone has to be at this PC", NOTE, ("Continue", Kind::Primary), "Cancel")
 }

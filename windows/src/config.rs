@@ -146,7 +146,7 @@ pub struct Config {
     /// Viewer sign-in entry, see `app_migrate`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_at_signin: Option<bool>,
-    /// The user turned "Open Glide when I sign in" off themselves (This computer or Settings),
+    /// The user turned "Open Glide when I sign in" off themselves (Settings),
     /// not a migration: the package's startup task is then turned off again at start, never
     /// adopted as "on" (`packaged::startup_action`), until a start finds it off; then this goes
     /// (`packaged::off_by_user_settled`). Absent while false.
@@ -637,6 +637,8 @@ pub struct Store {
     pub dir: Option<PathBuf>,
     pub config: Config,
     read_only: bool,
+    /// What the file held before the first change that couldn't be saved, until one can.
+    unsaved: Option<Config>,
 }
 
 impl Store {
@@ -732,13 +734,34 @@ impl Store {
         }
     }
 
-    /// `update` that reports a failed save (the change stays in memory either way).
+    /// `update` that reports a failed save. The change stays in memory either way, and the next
+    /// update tries to save it again.
     pub fn try_update(&mut self, f: impl FnOnce(&mut Config)) -> io::Result<()> {
-        let before = self.config.clone();
+        let pending = self.unsaved.is_some();
+        let before = self.unsaved.take().unwrap_or_else(|| self.config.clone());
         f(&mut self.config);
-        if self.config == before {
+        if self.config == before && !pending {
             return Ok(());
         }
+        let r = self.write(&before);
+        if r.is_err() {
+            self.unsaved = Some(before);
+        }
+        r
+    }
+
+    /// `try_update` that is undone when it can't be saved: neither used nor saved later.
+    pub fn update_or_undo(&mut self, f: impl FnOnce(&mut Config)) -> io::Result<()> {
+        let (config, unsaved) = (self.config.clone(), self.unsaved.clone());
+        let r = self.try_update(f);
+        if r.is_err() {
+            (self.config, self.unsaved) = (config, unsaved);
+        }
+        r
+    }
+
+    /// Save what differs from `before`, on top of what other processes changed.
+    fn write(&mut self, before: &Config) -> io::Result<()> {
         let Some(path) = self.path() else { return Ok(()) };
         if self.read_only {
             return Err(io::Error::other("config is read-only for this process"));
@@ -749,8 +772,8 @@ impl Store {
         if disk.read_only || disk.needs_backup {
             return Err(io::Error::other("config changed on disk and could not be safely updated"));
         }
-        let config = if bytes.is_some() && disk.config != before {
-            merge_config(&before, &self.config, &disk.config)?
+        let config = if bytes.is_some() && disk.config != *before {
+            merge_config(before, &self.config, &disk.config)?
         } else {
             self.config.clone()
         };
@@ -1208,6 +1231,27 @@ mod tests {
         let disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!((disk["other_process"].as_str(), disk["bar_pinned"].as_bool(), disk["future_flag"]["a"][0].as_i64()),
                    (Some("x"), Some(true), Some(1)));
+
+        // A change that couldn't be saved is written by the next save that can, also when that
+        // one changes nothing more.
+        let good = fs::read(&path).unwrap();
+        fs::write(&path, "{torn").unwrap();
+        assert!(st.try_update(|c| c.audio_muted = true).is_err());
+        assert!(st.try_update(|c| c.audio_muted = true).is_err(), "still not saved");
+        fs::write(&path, &good).unwrap();
+        st.try_update(|c| c.audio_muted = true).unwrap();
+        let disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((disk["audio_muted"].as_bool(), disk["other_process"].as_str()), (Some(true), Some("x")));
+
+        // One that is undone when it can't be saved doesn't come back with the next save.
+        fs::write(&path, "{torn").unwrap();
+        assert!(st.update_or_undo(|c| c.allowed_peers = vec!["10.0.0.0/8".into()]).is_err());
+        assert!(st.config.allowed_peers.is_empty(), "not used either");
+        fs::write(&path, &good).unwrap();
+        st.try_update(|c| c.natural_scrolling = !c.natural_scrolling).unwrap();
+        let disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(disk["allowed_peers"].as_array().is_none_or(|a| a.is_empty()), "{disk}");
+        assert!(!disk["natural_scrolling"].is_null());
 
         for bad in ["{torn", r#"{"version":99,"hud":false}"#] {
             fs::write(&path, bad).unwrap();

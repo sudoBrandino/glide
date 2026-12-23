@@ -349,6 +349,9 @@ mod tests {
                 "HostStateAdminPrompt" => HostMsg::HostState { screen: HOST_SCREEN_ADMIN_PROMPT, access: 0 },
                 "HostStateLockUsable" => HostMsg::HostState { screen: HOST_SCREEN_LOCK, access: HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT },
                 "HostStateDesktop" => HostMsg::HostState { screen: HOST_SCREEN_DESKTOP, access: HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT },
+                "HostTypeMac" => HostMsg::HostType(HostType::Mac),
+                "HostTypeWindows" => HostMsg::HostType(HostType::Windows),
+                "HostTypeLinux" => HostMsg::HostType(HostType::Linux),
                 _ => return None,
             })
         };
@@ -378,6 +381,9 @@ mod tests {
             }
         }
         assert_eq!(CAP_DISPLAYS, 0x2000);
+        for t in [0, 4, 255] {
+            assert_eq!(HostMsg::decode(vec![MSG_HOST_TYPE, t, 9]).unwrap(), HostMsg::HostType(HostType::Unknown), "type {t} and an extra byte");
+        }
     }
 
     fn state(streamed: u32, selected: u32, ids: &[u32]) -> DisplayState {
