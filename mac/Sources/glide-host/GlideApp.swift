@@ -21,7 +21,10 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     private let showWindowAtLaunch: Bool
     private var viewerIdentity: Curve25519.KeyAgreement.PrivateKey?
     private var list: ConnectionListController?
-    private var sessions = SessionList<ViewerSession>()
+    /// Every change is reported at once: installers ask (`sessions`) before they stop Glide.
+    private var sessions = SessionList<ViewerSession>() {
+        didSet { Instance.viewerSessionsOpen.set(!sessions.isEmpty) }
+    }
     private var signIn: SignInController?
     /// Quit Glide was confirmed while hosting is on: also stop launchd from starting it again
     /// until the next login.
@@ -98,7 +101,6 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         guard launched else { return }
         // For `handoff` (Instance.handle, on the control socket's thread).
         Instance.windowsOpen.set(openWindowCount > 0)
-        Instance.viewerSessionsOpen.set(!sessions.isEmpty)
         // A start that failed counts as hosting (the switch is on): quitting would only make launchd
         // start Glide again every few seconds. The menu-bar icon shows the error instead.
         let decision = AppPresence.decide(hostingOn: Hosting.shared.keepsAppRunning, openWindows: openWindowCount,

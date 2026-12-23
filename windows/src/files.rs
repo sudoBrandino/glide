@@ -834,11 +834,12 @@ impl Incoming {
             if !ok {
                 return Err((status::VERIFY, format!("'{}' does not match its SHA-256 / size", e.path)));
             }
-            if let Some(t) = mtime_from_ms(e.mtime_ms) {
-                let _ = file.set_modified(t);
-            }
             if let Err(err) = (self.mark)(&tmp, false) {
                 eprintln!("files: cannot mark {} as downloaded: {err}", tmp.display());
+            }
+            // After the mark: writing its stream makes NTFS set the file's modified time to now.
+            if let Some(t) = mtime_from_ms(e.mtime_ms) {
+                let _ = file.set_modified(t);
             }
             // A big file costs one flush either way: do it before the rename (as a failure then
             // leaves nothing behind) and close it at once.
@@ -2369,6 +2370,23 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Marking a file can change its modified time (NTFS does), so the sender's is applied last.
+    #[test]
+    fn marking_keeps_the_senders_date() {
+        fn touching_mark(p: &Path, _: bool) -> io::Result<()> {
+            File::options().write(true).open(p)?.set_modified(SystemTime::now())
+        }
+        let root = tmpdir("mark-date");
+        let files = vec![FileEntry { path: "old.txt".into(), size: 3, mtime_ms: 1_700_000_000_000 }];
+        let rel = validate_offer(1, 3, &files, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(1, &root, files, rel, touching_mark).unwrap();
+        inc.chunk(0, 0, b"old").unwrap();
+        let p = inc.end(0, &sha(b"old")).unwrap();
+        assert_eq!(mtime_ms(&fs::metadata(&p).unwrap()), 1_700_000_000_000);
+        drop(inc);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// The real Win32 paths: Mark-of-the-Web on the saved file, the rename through the handle
     /// on NTFS (never replacing), and a locked temp file while it is written.
     #[cfg(windows)]
@@ -2376,7 +2394,8 @@ mod tests {
     fn windows_receive_marks_renames_and_locks() {
         let root = tmpdir("win");
         fs::write(root.join("a.txt"), b"existing").unwrap();
-        let files = vec![entry("a.txt", 3), entry("b.txt", 3)];
+        let mut files = vec![entry("a.txt", 3), entry("b.txt", 3)];
+        files[0].mtime_ms = 1_700_000_000_000;
         let rel = validate_offer(1, 6, &files, &Limits::default(), false).unwrap();
         let mut inc = Incoming::new(1, &root, files, rel, mark_downloaded).unwrap();
         inc.chunk(0, 0, b"new").unwrap();
@@ -2397,6 +2416,7 @@ mod tests {
         inc.chunk(1, 0, b"bbb").unwrap();
         inc.end(1, &sha(b"bbb")).unwrap();
         assert!(inc.all_done() && inc.unsynced.is_empty());
+        assert_eq!(mtime_ms(&fs::metadata(&p).unwrap()), 1_700_000_000_000, "marking it kept the sender's date");
         // All handles closed: the saved files can be changed and deleted.
         fs::write(&p, b"edited").unwrap();
         fs::remove_file(root.join("b.txt")).unwrap();
