@@ -58,7 +58,7 @@ impl Platform for Linux {
         Ok(wl::Setup::new()?.output.info())
     }
 
-    fn pipeline(&self) -> Result<SoftwarePipeline, String> {
+    fn pipeline(&self, _: Option<u32>) -> Result<SoftwarePipeline, String> {
         Ok(SoftwarePipeline { capture: capture::Capture::new(self.cursor.clone())?, encoder: None })
     }
 

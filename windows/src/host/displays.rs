@@ -72,6 +72,11 @@ impl SessionDisplays {
         self.selection.as_ref()?.find(&self.displays)
     }
 
+    /// The display being captured.
+    pub fn streamed(&self) -> Option<u32> {
+        self.streamed
+    }
+
     /// Another display than the captured one is to be streamed.
     pub fn needs_switch(&self) -> bool {
         let t = self.target();
@@ -177,6 +182,17 @@ impl SessionDisplays {
         self.sent = Some(now.clone());
         vec![HostMsg::DisplayList { streamed, selected, displays: now.2 }]
     }
+}
+
+/// An id for the display the system calls `path` (unique per display): the same one every time, never
+/// 0 and not in `taken`.
+pub fn stable_id(path: &str, taken: &[u32]) -> u32 {
+    // FNV-1a.
+    let mut id = path.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b.to_ascii_lowercase() as u32).wrapping_mul(0x0100_0193));
+    while id == 0 || taken.contains(&id) {
+        id = id.wrapping_add(1);
+    }
+    id
 }
 
 /// List order: left to right (§3.5).
@@ -317,6 +333,14 @@ mod tests {
         assert_eq!(short(&s.refresh(d)), ["list 1 0 [1, 2]"]);
         let Some((_, _, list)) = &s.sent else { panic!() };
         assert_eq!(list.iter().map(|d| d.flags & DISPLAY_FLAG_DEFAULT != 0).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn ids_are_stable_and_distinct() {
+        let a = stable_id("\\\\?\\DISPLAY#DEL4268#5&1&0&UID4352", &[]);
+        assert_eq!(a, stable_id("\\\\?\\display#del4268#5&1&0&uid4352", &[]));
+        assert_ne!(a, stable_id("\\\\?\\DISPLAY#DEL4268#5&1&0&UID4353", &[]));
+        assert_eq!(stable_id("x", &[stable_id("x", &[])]), stable_id("x", &[]) + 1);
     }
 
     #[test]
