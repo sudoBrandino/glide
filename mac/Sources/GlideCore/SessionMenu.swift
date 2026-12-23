@@ -193,7 +193,7 @@ public enum SessionMenu {
             return PCShortcut.allCases.map { .command(.sendShortcut($0), $0.title, enabled: s.streaming && s.inputReachesScreen) }
         case .files:
             guard let f = s.files else { return nil }
-            let pc = s.hostIsWindows ? "the PC" : "the Other Computer"
+            let pc = s.hostType == .windows ? "the PC" : "the Other Computer"
             var out: [SessionMenuItem] = f.progress.map { [.info($0), .separator] } ?? []
             if f.sends { out.append(.command(.sendFiles, "Send Files to \(pc)…", enabled: s.streaming)) }
             if f.gets { out.append(.command(.getFiles, "Get Files Copied on \(pc)", enabled: s.streaming)) }
