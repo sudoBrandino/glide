@@ -443,6 +443,8 @@ impl Video {
                 injector.lock().unwrap_or_else(|e| e.into_inner()).retry_releases();
             }
         }
+        // An elevated window that was in the way may be gone without any input from the viewer.
+        injector.lock().unwrap_or_else(|e| e.into_inner()).retry_due();
         if let (Some(m), true) = (msg, self.tell_screen) {
             self.out.send(m.encode());
         }

@@ -397,6 +397,10 @@ jobs:
       - name: Protected desktop is noticed, and capture and input recover
         timeout-minutes: 6
         run: cargo test --locked --lib a_protected_desktop_is_noticed_and_input_recovers -- --ignored --nocapture
+      # Puts windows in front and needs an administrator, so it is ignored elsewhere.
+      - name: A key let go while an elevated window is in front doesn't stay held
+        timeout-minutes: 6
+        run: cargo test --locked --lib a_release_that_an_elevated_window_swallows_is_repeated -- --ignored --nocapture
       - name: Probe smoke test
         shell: pwsh
         run: |
