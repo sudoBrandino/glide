@@ -46,7 +46,7 @@ struct Ctx {
 static CTX: OnceLock<Ctx> = OnceLock::new();
 
 /// `<Downloads>\Glide` (the user's real Downloads folder, even if relocated).
-pub(super) fn default_download_dir() -> PathBuf {
+pub(crate) fn default_download_dir() -> PathBuf {
     let known = unsafe {
         SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), None).ok().map(|p| {
             let s = p.to_string().unwrap_or_default();
@@ -72,7 +72,7 @@ pub fn service_config(c: &Config) -> ServiceConfig {
 }
 
 /// `%USERPROFILE%\...` style variables in the configured folder.
-fn expand_env(s: &str) -> String {
+pub(crate) fn expand_env(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find('%') {
@@ -301,19 +301,30 @@ pub fn incoming(m: FileMsg) {
     c.service.on_message(m);
 }
 
-/// WM_DROPFILES: send the dropped files/folders to the Mac.
-pub fn on_drop(hdrop: HDROP) -> Option<String> {
-    let mut paths = Vec::new();
-    unsafe {
-        let n = DragQueryFileW(hdrop, u32::MAX, None);
-        for i in 0..n {
+/// The files and folders in a drop or on the clipboard (`CF_HDROP`).
+///
+/// # Safety
+/// `hdrop` is valid.
+pub(crate) unsafe fn dropped(hdrop: HDROP) -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    (0..DragQueryFileW(hdrop, u32::MAX, None))
+        .map(|i| {
             let len = DragQueryFileW(hdrop, i, None) as usize;
             let mut buf = vec![0u16; len + 1];
             let got = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
-            paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..got.min(len)])));
-        }
+            PathBuf::from(std::ffi::OsString::from_wide(&buf[..got.min(len)]))
+        })
+        .collect()
+}
+
+/// WM_DROPFILES: send the dropped files/folders to the Mac.
+pub fn on_drop(hdrop: HDROP) -> Option<String> {
+    // SAFETY: the message hands it over, and it isn't used after this.
+    let paths = unsafe {
+        let paths = dropped(hdrop);
         DragFinish(hdrop);
-    }
+        paths
+    };
     let c = ctx()?;
     crate::viewer_log!("files: dropped {paths:?}");
     if paths.is_empty() {

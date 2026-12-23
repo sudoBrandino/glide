@@ -119,6 +119,10 @@ impl Platform for Windows {
         super::clipboard::Clipboard::start(sync).map(Some)
     }
 
+    fn files(&self) -> Option<Arc<dyn crate::host::files::FileDesk>> {
+        Some(Arc::new(super::files::Desk))
+    }
+
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<super::sound::Sound>, String> {
         super::sound::Sound::start(out).map(Some)
     }

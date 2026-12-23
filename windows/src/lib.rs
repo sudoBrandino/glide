@@ -47,6 +47,7 @@ pub mod cloud;
 pub mod config;
 pub mod connbar;
 pub mod connections;
+pub mod copied;
 pub mod crypto;
 pub mod dispatch;
 pub mod displays;

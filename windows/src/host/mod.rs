@@ -14,6 +14,7 @@
 //! - `session`: one streaming session over the platform's picture, input and cursor; `cursor`: what
 //!   the viewer was told about the cursor (Linux);
 //! - `audio`: captured sound → frames (§3.2); `clipboard`: what clipboard sync sends and applies;
+//!   `files`: file transfer of one session (§6);
 //! - `evdev`: HID usage → Linux key code;
 //! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
 //!   the viewer is told (§3.7);
@@ -31,6 +32,7 @@ pub mod clipboard;
 pub mod cursor;
 pub mod displays;
 pub mod evdev;
+pub mod files;
 pub mod hdr;
 pub mod input;
 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]

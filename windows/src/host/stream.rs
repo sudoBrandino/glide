@@ -73,6 +73,8 @@ pub enum Action {
     /// Only from a viewer that got `ClipboardCaps`; otherwise it is ignored.
     Clipboard(crate::protocol::ClipboardData, crate::protocol::ClipboardPrivacy),
     AudioEnable(bool),
+    /// Only from a viewer that got `FileCaps`; otherwise it is ignored.
+    File(crate::protocol::FileMsg),
     /// Valid but unused here (not negotiated or not implemented); logged at most once per type.
     Ignore(&'static str),
 }
@@ -124,7 +126,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::Clipboard(d) => Action::Clipboard(d, crate::protocol::ClipboardPrivacy::Ordinary),
         ClientMsg::ClipboardWithPrivacy(d, p) => Action::Clipboard(d, p),
         ClientMsg::AudioEnable { enabled } => Action::AudioEnable(enabled),
-        ClientMsg::File(_) => Action::Ignore("file transfer (not negotiated)"),
+        ClientMsg::File(m) => Action::File(m),
         ClientMsg::LatencyEnable { .. } => Action::Ignore("LatencyEnable"),
         ClientMsg::LatencyReport(_) => Action::Ignore("LatencyReport"),
         ClientMsg::SetDisplayPreference { .. } => Action::Ignore("SetDisplayPreference"),
@@ -143,7 +145,7 @@ pub fn dispatch_permitted(pt: &[u8], perms: Option<&crate::cloud::Permissions>) 
             use crate::protocol::*;
             return Ok(Action::Ignore(match pt.first().copied() {
                 Some(MSG_CLIPBOARD) => "clipboard (not allowed in this session)",
-                Some(MSG_FILE_CAPS..=MSG_FILE_PULL_RESULT) => "file transfer (not allowed in this session)",
+                Some(MSG_FILE_CAPS..=MSG_FILE_CLIP_FETCH) => "file transfer (not allowed in this session)",
                 Some(MSG_SET_DISPLAY_PREFERENCE) => "SetDisplayPreference (view-only session)",
                 Some(MSG_AUDIO_ENABLE) => "AudioEnable (no audio in this session)",
                 _ => "input (view-only session)",
@@ -427,7 +429,7 @@ mod tests {
             Ok(Action::SetMode { mode: 0, bitrate_kbps: 5000, max_fps: 30 })
         );
         assert_eq!(d(ClientMsg::Ping { client_time_us: 77 }), Ok(Action::Pong { client_time_us: 77 }));
-        assert!(matches!(d(ClientMsg::File(FileMsg::Pull)), Ok(Action::Ignore(_))));
+        assert_eq!(d(ClientMsg::File(FileMsg::Pull)), Ok(Action::File(FileMsg::Pull)));
         let wheel = |dy, precise| Ok(Action::Input(InputEvent::Wheel { dx: 0.0, dy, precise }));
         assert_eq!(d(ClientMsg::Scroll { flags: 1, dx: 0.0, dy: 1.0 }), wheel(1.0, true));
         assert_eq!(d(ClientMsg::Scroll { flags: 0, dx: 0.0, dy: 0.5 }), wheel(0.5, false));

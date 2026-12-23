@@ -1,0 +1,36 @@
+//! The Windows half of the host's file transfer (`host::files`).
+
+use crate::host::files::FileDesk;
+use crate::win::clipboard::Formats;
+use crate::win::files::{default_download_dir, expand_env};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+
+/// How long another program may keep the clipboard to itself.
+const OPEN_LIMIT: Duration = Duration::from_secs(2);
+
+pub struct Desk;
+
+impl FileDesk for Desk {
+    fn download_dir(&self, configured: Option<&str>) -> PathBuf {
+        configured.map_or_else(default_download_dir, |d| PathBuf::from(expand_env(d)))
+    }
+
+    fn copied(&self) -> Result<Vec<PathBuf>, String> {
+        let until = Instant::now() + OPEN_LIMIT;
+        // SAFETY: closed below, on this thread.
+        while let Err(e) = unsafe { OpenClipboard(None) } {
+            if Instant::now() >= until {
+                return Err(format!("another program keeps it locked ({})", super::hr(&e)));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: the clipboard is open.
+        unsafe {
+            let files = Formats::register().files();
+            let _ = CloseClipboard();
+            Ok(files.unwrap_or_default())
+        }
+    }
+}

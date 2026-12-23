@@ -192,6 +192,17 @@ impl Desk<'_> {
         }
         let at = marker();
         // SAFETY: the clipboard is open, and closed here on every way out.
+        let files = unsafe { self.formats.has_files() && sync.changed_to_files(at, self.formats.private().is_some()) }.then(|| {
+            // SAFETY: as above.
+            let files = unsafe { self.formats.files() };
+            let at = marker();
+            let _ = unsafe { CloseClipboard() };
+            (files.unwrap_or_default(), at)
+        });
+        if let Some((files, at)) = files {
+            return sync.files(files, at);
+        }
+        // SAFETY: as above; still open.
         let read = unsafe {
             let read = if CountClipboardFormats() == 0 {
                 Err(())
@@ -322,6 +333,51 @@ mod tests {
     fn nothing(p: &mut Peer) {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(p.got(), []);
+    }
+
+    /// See `syncs_with_the_real_clipboard`.
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn announces_copied_files() {
+        use crate::host::files::FileDesk;
+        use crate::protocol::FileMsg;
+        use std::os::windows::ffi::OsStrExt;
+        let app = App::new();
+        let (mut sync, mut p) = Peer::new(true, false, true);
+        let _files = crate::host::clipboard::tests::with_files(&mut sync);
+        let _c = Clipboard::start(sync).unwrap();
+        assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { .. }, HostMsg::File(FileMsg::Caps { .. })]));
+        nothing(&mut p);
+
+        // As Explorer copies them (DROPFILES).
+        let paths: Vec<std::path::PathBuf> = [r"C:\Windows\notepad.exe", r"C:\Übung ✓\a b.txt"].map(Into::into).into();
+        let mut drop = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        for f in &paths {
+            drop.extend(f.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
+        }
+        drop.extend([0, 0]);
+        app.open();
+        unsafe {
+            EmptyClipboard().unwrap();
+            assert!(crate::win::clipboard::set_global(crate::win::clipboard::CF_HDROP, &drop));
+            CloseClipboard().unwrap();
+        }
+        let next = |p: &mut Peer| {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                let got = p.got();
+                if !got.is_empty() {
+                    return got;
+                }
+                assert!(Instant::now() < until, "nothing was sent");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(next(&mut p), [HostMsg::File(FileMsg::Clip { clip: 1, items: 2 })]);
+        assert_eq!(crate::host::win::files::Desk.copied(), Ok(paths));
+        app.copy(&text("something else"), ClipboardPrivacy::Ordinary);
+        assert_eq!(next(&mut p)[0], HostMsg::File(FileMsg::Clip { clip: 2, items: 0 }));
+        assert_eq!(crate::host::win::files::Desk.copied(), Ok(vec![]));
     }
 
     /// Replaces what is on this PC's clipboard, so it is ignored elsewhere than in CI.
