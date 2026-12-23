@@ -62,6 +62,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Windows: when an administrator prompt or the lock screen appears while you hold a key, the PC lets go of
   that key by itself, also if the other computer's message about it never arrives.
+- When a PC you control shows an administrator prompt or its lock screen, the other computer now says
+  which of the two it is. In 0.9.5 it only said that the PC is showing a protected screen. Needs this
+  version on the PC only.
 
 ## [0.9.5] - 2026-12-23
 
