@@ -87,6 +87,7 @@ pub mod signin;
 pub mod supervisor;
 pub mod tailscale;
 mod udp;
+pub mod ui;
 pub mod usb;
 pub mod util;
 pub mod version;
