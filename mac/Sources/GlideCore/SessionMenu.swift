@@ -52,6 +52,12 @@ public enum SessionCommand: Hashable, Sendable {
     case refreshPicture, reconnect, disconnect
     case showComputers, showSettings
 
+    /// For the log.
+    public var logText: String {
+        if case let .sendShortcut(s) = self { return "send \(s.title)" }
+        return "\(self)"
+    }
+
     /// The session shortcut that does the same, shown in the menu.
     public var shortcut: ViewerShortcut? {
         switch self {

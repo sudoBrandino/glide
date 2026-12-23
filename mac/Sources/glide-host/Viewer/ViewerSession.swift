@@ -179,6 +179,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private let statsView = SessionStatsView()
     private(set) var statsShown = false
     private var meter = SessionMeter()
+    private var sessionLog: SessionLog?
+    /// Whether to decode while the window can't be seen.
+    private var hidden = HiddenWindow(visible: true)
     /// The UDP video path; nil when it's off, or the session is relayed by Glide Cloud.
     private var udp: UdpViewer?
     private var videoOnUdp = false
@@ -446,6 +449,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     func submenuItems(_ m: SessionSubmenu) -> [SessionMenuItem]? { SessionMenu.submenu(m, menuState) }
 
     func perform(_ c: SessionCommand) {
+        viewerLog("menu: \(c.logText)")
         switch c {
         case .toggleStats: toggleStats()
         case .toggleMute: toggleMute()
@@ -701,9 +705,15 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     /// Ask for a whole new picture.
+    private func requestKeyframe() {
+        lastKeyframeRequest = Date()  // frames that come before it are no news (`decodeError`)
+        sessionLog?.keyframeRequested()
+        channel?.send(ClientMessage.requestKeyframe.encoded)
+    }
+
     private func refreshPicture() {
         guard phase == .streaming else { return }
-        send(.requestKeyframe)
+        requestKeyframe()
         toast.show("Refreshing the picture…", seconds: 1.5)
     }
 
@@ -715,6 +725,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         sound?.update()
         updateTransfer()
         renderControls()
+        if let line = sessionLog?.periodIfDue(atUs: now.timeUs, logState(bytes: now.bytes)) { viewerLog(line) }
+    }
+
+    private func logState(bytes: UInt64) -> SessionLog.State {
+        SessionLog.State(bytes: bytes, video: config, rttMs: rttMs, sound: soundState)
+    }
+
+    private var soundState: SessionStats.Sound? {
+        guard soundOffered else { return nil }
+        return muted ? .muted : sound?.status.map { .playing(bufferMs: $0.bufferMs, dropouts: $0.dropouts) } ?? .quiet
     }
 
     /// Draws the bar's contents and the stats overlay.
@@ -729,7 +749,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.maxFps = sentMaxFps
         s.udp = videoOnUdp
         s.keyboardReleased = keyboardReleased
-        if soundOffered { s.sound = muted ? .muted : sound?.status.map { .playing(bufferMs: $0.bufferMs, dropouts: $0.dropouts) } ?? .quiet }
+        s.sound = soundState
         statsView.render(s)
     }
 
@@ -796,7 +816,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             stop(message: "Your Mac went to sleep. Reconnect to request a new session.")
             return
         }
-        drop()  // retires the attempt, including its ping timer, deadlines and pending retry
+        drop("this Mac went to sleep")  // retires the attempt, including its ping timer, deadlines and pending retry
         phase = .idle
         sleepGate = .asleep
         showBusy("Connection paused while your Mac sleeps")
@@ -859,7 +879,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         viewerLog("\(why) via \(dialCandidates[candidateIndex].display); trying \(target.display)")
         skipSubstitutes = true
         let last = dialCandidates.count - 1
-        drop()
+        drop(why)
         phase = .connecting
         connectCandidate(index: last, gen: generation)
         return true
@@ -958,7 +978,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         self.gate.close()  // frames still in flight from an earlier attempt are dropped
         let gate = StreamGate()
         self.gate = gate
-        gate.setVisible(window.occlusionState.contains(.visible))
+        hidden = HiddenWindow(visible: window.occlusionState.contains(.visible))
+        gate.setVisible(hidden.decodes)
         video.beginStream()
         let decoder = VideoDecoder()
         self.decoder = decoder
@@ -973,10 +994,13 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         self.meter = meter
         lastSample = SessionCounters()
         rates = SessionRates()
-        decoder.onFrame = { [weak videoView] pb, decodeUs in
+        let sessionLog = SessionLog()
+        self.sessionLog = sessionLog
+        decoder.onFrame = { [weak videoView] pb, decodeUs, arrival in
             gate.present {
                 videoView?.show(pb)
                 meter.shown(decodeUs: decodeUs)
+                sessionLog.shown(arrival, decodeUs: decodeUs, atUs: hostTimeMicros())
             }
         }
         decoder.onError = { [weak self] why in
@@ -989,12 +1013,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         self.udp = udp
         let handle = { [weak self, weak ch, weak udp] (d: Data) in
             guard let ch else { return }
-            self?.received(d, gen: gen, channel: ch, decoder: decoder, sound: sound, files: files, udp: udp, gate: gate, permissions: perms)
+            self?.received(d, gen: gen, channel: ch, decoder: decoder, sound: sound, files: files, udp: udp, gate: gate, permissions: perms, log: sessionLog)
         }
         udp?.log = { viewerLog($0) }
         udp?.onReceived = { meter.received(bytes: $0) }
         udp?.onFrame = handle
+        udp?.onLoss = { sessionLog.udpLost(frames: $0, resyncs: $1) }
         udp?.onPath = { [weak self] on in
+            sessionLog.videoPath(udp: on, atUs: hostTimeMicros())
             DispatchQueue.main.async { if let self, self.generation == gen { self.videoOnUdp = on } }
         }
         ch.onMessage = { d in
@@ -1116,7 +1142,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// Channel callback, on `net`. Video frames are handed off asynchronously to `VideoDecoder`'s
     /// serial decode queue so `net` never blocks; non-video messages go to the main thread.
     private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: VideoDecoder, sound: SoundPlayer, files: ViewerFiles?, udp: UdpViewer?, gate: StreamGate,
-                          permissions: CloudPermissions?) {
+                          permissions: CloudPermissions?, log: SessionLog) {
         let m: HostMessage
         do { m = try HostMessage.decode(d) }
         catch WireError.unknownMessage { return }
@@ -1135,10 +1161,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         // Managed sessions also enforce the permissions on what the host sends (§6.3).
         if let p = permissions, !ManagedPermissions.viewerAccepts(m, p) { return }
         switch m {
-        case let .videoFrame(_, _, _, _, sharp, _, data):
+        case let .videoFrame(_, captureUs, _, refresh, sharp, _, data):
             // Fast mode only: no sharp layer, and every base frame is decoded and shown whole.
             guard gate.acceptsFrames, !sharp else { return }
-            decoder.decode(data)
+            decoder.decode(data, log.received(captureUs: captureUs, refresh: refresh, nowUs: hostTimeMicros()))
             return
         case let .udp(p):
             guard gate.isStreaming else { return }
@@ -1163,6 +1189,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 ch.close()
                 return
             }
+            log.start(atUs: hostTimeMicros())
             decoder.reset(codec: cfg.codec)
             ch.maxRecordBytes = RecordCipher.maxRecord
         case let .videoConfig(cfg):
@@ -1170,9 +1197,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             udp?.config()  // hands the decoder the last frames before this config
             decoder.reset(codec: cfg.codec)
         case .authResult, .pairReveal: break
-        case .pong:
+        case let .pong(client, host):
             guard gate.isStreaming else { return }
             gate.pongReceived()
+            log.pong(clientUs: client, hostUs: host, nowUs: hostTimeMicros())
         default:
             guard gate.isStreaming else { return }
         }
@@ -1398,6 +1426,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let encodedSize = CGSize(width: Int(cfg.width), height: Int(cfg.height))
         let resize = SessionWindowSizing.shouldResize(from: lastAppliedSize, to: encodedSize)
         lastAppliedSize = encodedSize
+        if let old = config, (old.width, old.height, old.codec) != (cfg.width, cfg.height, cfg.codec) {
+            viewerLog("picture: \(old.width)x\(old.height) -> \(cfg.width)x\(cfg.height) \(cfg.codec)")
+        }
         config = cfg
         video.videoSize = CGSize(width: CGFloat(cfg.width), height: CGFloat(cfg.height))
         guard cfg.width > 0, cfg.height > 0 else { return }
@@ -1423,11 +1454,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     private func decodeError(_ gen: Int, _ why: String) {
         guard gen == generation, phase == .streaming else { return }
-        let now = Date()
-        guard now.timeIntervalSince(lastKeyframeRequest) > 0.5 else { return }
-        lastKeyframeRequest = now
+        guard Date().timeIntervalSince(lastKeyframeRequest) > 0.5 else { return }
+        sessionLog?.decodeFailed()
         viewerLog("decode problem (\(why)); requesting a keyframe")
-        channel?.send(ClientMessage.requestKeyframe.encoded)
+        requestKeyframe()
     }
 
     private func startPing() {
@@ -1454,7 +1484,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             stop(message: message)
             return
         }
-        drop()
+        drop(message)
         let delay = retryAfter ?? backoff.next()
         phase = .idle
         viewerLog("\(message); retrying in \(delay) s")
@@ -1487,8 +1517,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     /// Closes the current connection without reporting it. `keepLastFrame`: the last frame
-    /// stays on screen, dimmed, behind the status card (not when the window is closing).
-    private func drop(keepLastFrame: Bool = true) {
+    /// stays on screen, dimmed, behind the status card (not when the window is closing). `why`: for the log.
+    private func drop(_ why: String, keepLastFrame: Bool = true) {
+        if phase == .streaming, let l = sessionLog {
+            let t = hostTimeMicros()
+            viewerLog("session ended after \(l.lasted(atUs: t)): \(why)")
+            viewerLog(l.total(atUs: t, logState(bytes: meter.sample(at: t).bytes)))
+        }
+        sessionLog = nil
         generation += 1
         wakeMonitor?.cancel()
         wakeMonitor = nil
@@ -1536,7 +1572,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// Gives up (no reconnect) and shows `message` on the card, with Reconnect and Back to
     /// Computers.
     private func stop(message: String?) {
-        drop()
+        drop(message ?? "ended on this Mac")
         phase = .stopped
         if let message { viewerLog(message) }
         overlay.stopped(title: SessionCardText.stopped(label, wasStreaming: hasStreamed), detail: message ?? "")
@@ -1546,7 +1582,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     @objc func reconnect(_ sender: Any?) {
         guard !closing else { return }
         // Explicit user action overrides both sleep and the post-wake network wait.
-        drop()
+        drop("reconnecting (asked for on this Mac)")
         backoff.reset()
         phase = .idle
         connect()
@@ -1593,7 +1629,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     func close() {
         closing = true
         cloud?.close(byUser: phase == .streaming)
-        drop(keepLastFrame: false)
+        drop("disconnected on this Mac", keepLastFrame: false)
         phase = .stopped
         window.close()
     }
@@ -1783,7 +1819,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     fileprivate func windowClosing() {
         closing = true
         cloud?.close(byUser: phase == .streaming)
-        drop(keepLastFrame: false)
+        drop("window closed", keepLastFrame: false)
         phase = .stopped
         barTimer?.invalidate()
         barTimer = nil
@@ -1811,13 +1847,25 @@ extension ViewerSession: NSWindowDelegate {
     }
     func windowDidChangeOcclusionState(_ notification: Notification) {
         let visible = window.occlusionState.contains(.visible)
-        gate.setVisible(visible)
-        if phase == .streaming, let cfg = config {
-            decoder?.reset(codec: cfg.codec)
-            if visible {
-                video.restoreFrame()
-                send(.requestKeyframe)
+        switch hidden.changed(visible: visible) {
+        case .none: break
+        case .wait:
+            guard let hiding = hidden.waiting else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + HiddenWindow.graceSeconds) { [weak self] in
+                guard let self, self.hidden.graceOver(hiding) else { return }
+                self.gate.setVisible(false)
+                if self.phase == .streaming, let cfg = self.config {
+                    self.decoder?.reset(codec: cfg.codec)
+                    viewerLog("window hidden: the picture isn't decoded until it's back")
+                }
             }
+        case .show: video.restoreFrame()
+        case .resume:
+            gate.setVisible(true)
+            guard phase == .streaming else { return }
+            video.restoreFrame()
+            viewerLog("window visible again: asking for a fresh picture")
+            requestKeyframe()
         }
     }
     func windowWillClose(_ notification: Notification) { windowClosing() }

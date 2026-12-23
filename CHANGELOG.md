@@ -41,6 +41,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Changed
 
+- Mac, controlling a PC: the log says how a session went, for example its delays, frame rate and why it
+  ended. It has no names of files, no clipboard contents and nothing you type.
 - Mac, controlling a PC: the picture travels over UDP now, as it already does when a PC controls a Mac, so
   a lost packet no longer freezes it for a moment. That helps most over Wi-Fi and Tailscale. The bitrate
   follows what the network can carry, and where UDP doesn't get through, the picture uses TCP as before.
@@ -50,6 +52,7 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Mac, controlling a PC: switching to full screen and back no longer stops the picture for a moment.
 - Mac, controlling a PC: Caps Lock on the PC no longer ends up the opposite of the Mac's, and the keypad
   types digits even if Num Lock was off on the PC. Needs this version on both computers.
 - Windows: when an administrator prompt or the lock screen appears while you hold a key, the PC lets go of
