@@ -18,6 +18,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Mac: an unattended update no longer disconnects a session in which this Mac controls another
+  computer. Glide reported that session only after some other Glide window opened or closed. The
+  fix protects updates made while this version or a later one is running.
 - Windows: files received from the Mac with Ctrl+Alt+Shift+V or *Send Files to Viewer…* keep the
   date they were last changed, instead of getting the time they arrived. Files pasted in Windows
   Explorer already did.
