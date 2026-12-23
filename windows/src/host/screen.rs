@@ -49,16 +49,16 @@ pub struct ScreenState {
     seen: Screen,
     told: Screen,
     unclear_since: Option<Instant>,
-}
-
-impl Default for ScreenState {
-    /// Every session starts at the desktop (§3.7).
-    fn default() -> ScreenState {
-        ScreenState { seen: Screen::Desktop, told: Screen::Desktop, unclear_since: None }
-    }
+    /// The stream shows the lock screen, and input reaches it.
+    lock_usable: bool,
 }
 
 impl ScreenState {
+    /// Every session starts at the desktop (§3.7).
+    pub fn new(lock_usable: bool) -> ScreenState {
+        ScreenState { seen: Screen::Desktop, told: Screen::Desktop, unclear_since: None, lock_usable }
+    }
+
     pub fn seen(&self) -> Screen {
         self.seen
     }
@@ -79,8 +79,10 @@ impl ScreenState {
             return None;
         }
         self.told = now_shows;
-        // Neither the picture nor input gets past the desktop yet (WINDOWS_HOST.md, known limits).
-        let access = if now_shows == Screen::Desktop { HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT } else { 0 };
+        // On Windows neither the picture nor input gets past the desktop yet (WINDOWS_HOST.md, known
+        // limits).
+        let usable = now_shows == Screen::Desktop || now_shows == Screen::Lock && self.lock_usable;
+        let access = if usable { HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT } else { 0 };
         Some(HostMsg::HostState { screen: now_shows.wire(), access })
     }
 }
@@ -95,7 +97,7 @@ mod tests {
 
     #[test]
     fn tells_the_viewer_once_per_change() {
-        let mut s = ScreenState::default();
+        let mut s = ScreenState::new(false);
         let t = Instant::now();
         assert_eq!(s.observe(Screen::Desktop, t), None, "the viewer assumes the desktop");
         assert_eq!(s.observe(Screen::AdminPrompt, t), state(1, 0));
@@ -108,8 +110,17 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_screen_the_viewer_can_unlock() {
+        let mut s = ScreenState::new(true);
+        let t = Instant::now();
+        assert_eq!(s.observe(Screen::Lock, t), state(2, 3));
+        assert_eq!(s.observe(Screen::OtherSession, t), state(4, 0));
+        assert_eq!(s.observe(Screen::Desktop, t), state(0, 3));
+    }
+
+    #[test]
     fn an_unclear_screen_waits_for_its_name() {
-        let mut s = ScreenState::default();
+        let mut s = ScreenState::new(false);
         let t = Instant::now();
         let ms = Duration::from_millis;
         // The desktop switched before the prompt's program was seen: only the prompt is reported.

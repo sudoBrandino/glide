@@ -21,6 +21,15 @@ fn ask(request: &str) -> Option<String> {
     Some(out)
 }
 
+/// The session is locked. None = it didn't say.
+pub fn locked() -> Option<bool> {
+    locked_in(&ask("j/locked")?)
+}
+
+fn locked_in(answer: &str) -> Option<bool> {
+    serde_json::from_str::<serde_json::Value>(answer).ok()?["locked"].as_bool()
+}
+
 /// Hyprland draws the cursor into the picture of `output` itself, because the GPU can't or because a
 /// setting says so. Captures then contain it whatever they ask for. None = it didn't say.
 pub fn draws_cursor(output: &str) -> Option<bool> {
@@ -43,5 +52,6 @@ mod tests {
         let json = r#"[{"name":"DP-1","directScanoutBlockedBy":["USER","CANDIDATE"]},{"name":"DP-2","directScanoutBlockedBy":["USER","SW"]},{"name":"DP-3"}]"#;
         assert_eq!(["DP-1", "DP-2", "DP-3", "DP-4"].map(|n| draws_cursor_in(json, n)), [Some(false), Some(true), None, None]);
         assert_eq!(draws_cursor_in("unknown request", "DP-1"), None);
+        assert_eq!(["{\n    \"locked\": true\n}", r#"{"locked": false}"#, "unknown request"].map(locked_in), [Some(true), Some(false), None]);
     }
 }
