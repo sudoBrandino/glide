@@ -122,6 +122,15 @@ try {
 
     $r = Probe user 'open', $pipeA
     Check 'a user at pipe A: a client and no more' ($r[0] -eq 'client: allowed' -and @($r -match '^(generic|change access|take): refused 0x80070005').Count -eq 3) $r
+    # The same pipe with and without the right to create an instance: is it the access list that refuses?
+    foreach ($t in @{ Rights = '0x12019b'; Says = 'refused*0x80070005*' }, @{ Rights = '0x12019f'; Says = 'created' }) {
+        $p = "\\.\pipe\GlideTest$($t.Rights)"
+        $s = Start-Probe admin 'serve', $p, '8', "D:P(A;;GA;;;BA)(A;;$($t.Rights);;;IU)S:(ML;;NW;;;ME)"
+        $null = Wait-For { (Peek-Probe $s) -contains 'created' }
+        $r = Probe user 'serve', $p, '1'
+        Check "a user as another server, with $($t.Rights)" ($r[0] -like $t.Says) $r
+        $null = Read-Probe $s
+    }
     foreach ($who in 'user', 'admin') {
         $r = Probe $who 'open', $pipeB
         Check "$who at pipe B: nothing" ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r

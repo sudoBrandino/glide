@@ -80,7 +80,8 @@ mod probe {
             ["anonymous"] => anonymous(),
             ["open", pipe] => open(pipe),
             // Another instance of a pipe, or the pipe before the service has it. Holds it.
-            ["serve", pipe, seconds] => serve(pipe, seconds.parse().unwrap()),
+            ["serve", pipe, seconds] => serve(pipe, seconds.parse().unwrap(), "D:(A;;GA;;;WD)"),
+            ["serve", pipe, seconds, access] => serve(pipe, seconds.parse().unwrap(), access),
             ["crowd", n] => crowd(n.parse().unwrap()),
             ["junk"] => junk(),
             ["token", pid] => token(pid.parse().unwrap()),
@@ -187,15 +188,33 @@ mod probe {
         });
     }
 
+    /// What a handle may really do.
+    fn granted(h: &Handle) -> u32 {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtQueryObject(h: HANDLE, class: u32, info: *mut u32, len: u32, got: *mut u32) -> i32;
+        }
+        let mut basic = [0u32; 14];
+        assert_eq!(unsafe { NtQueryObject(h.0, 0, basic.as_mut_ptr(), 56, std::ptr::null_mut()) }, 0);
+        basic[1]
+    }
+
     fn open(pipe: &str) {
         for (what, rights) in [("client", PIPE_CLIENT), ("read", GENERIC_READ.0), ("write", FILE_WRITE_DATA.0), ("generic", (GENERIC_READ | GENERIC_WRITE).0), ("change access", WRITE_DAC.0), ("take", WRITE_OWNER.0)] {
-            result(what, create(pipe, rights, 0));
+            let h = create(pipe, rights, 0);
+            let got = h.as_ref().map_or(0, granted);
+            result(what, h);
+            if got != 0 {
+                say(format!("{what} has {got:#x}"));
+            }
         }
     }
 
-    fn serve(pipe: &str, seconds: u64) {
-        let access = Access::new("D:(A;;GA;;;WD)").unwrap();
-        match Conn::serve(pipe, &access, 8, false) {
+    /// Everything but the access list is as the broker has it, so that only the list can be the reason if
+    /// it is refused.
+    fn serve(pipe: &str, seconds: u64, access: &str) {
+        let access = Access::new(access).unwrap();
+        match Conn::serve(pipe, &access, 255, false) {
             Err(e) => say(format!("refused: {e}")),
             Ok(c) => {
                 say("created");

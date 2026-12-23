@@ -21,6 +21,9 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 /// How long a client waits while the server makes room for it.
 const BUSY: Duration = Duration::from_secs(2);
 
+/// Of a pipe, for each direction.
+const BUFFER: u32 = 65536;
+
 /// Closed when dropped.
 pub struct Handle(pub HANDLE);
 
@@ -155,7 +158,7 @@ impl Conn {
         let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
         let (wname, sa) = (wide(name), access.attributes());
         // SAFETY: the name ends with 0; name and access list outlive the call.
-        let h = unsafe { CreateNamedPipeW(PCWSTR(wname.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(open), mode, instances, 65536, 65536, 0, Some(&sa)) };
+        let h = unsafe { CreateNamedPipeW(PCWSTR(wname.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(open), mode, instances, BUFFER, BUFFER, 0, Some(&sa)) };
         if h.is_invalid() {
             return Err(format!("can't create {name}: {}", Error::from_thread()));
         }
@@ -262,16 +265,23 @@ impl Conn {
 
     /// The end, from the server's side, also after `close`. The client has this long to read what is still
     /// there and to go. Then it is cut off: a client that keeps its end open would keep the instance, and
-    /// there are only so many. Nobody else may read at the same time.
+    /// there are only so many. It is cut off at once if it goes on writing. Nobody else may read at the
+    /// same time.
     pub fn hang_up(&self, grace: Duration) {
-        let (until, mut buf) = (Instant::now() + grace, [0u8; 4096]);
+        let (until, mut buf, mut room) = (Instant::now() + grace, [0u8; 4096], BUFFER);
         loop {
             let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
             // SAFETY: as in `read`.
-            if left.is_zero() || self.run(Some(left), false, |ov| unsafe { ReadFile(self.h.0, Some(&mut buf), None, Some(ov)) }.map(|_| false)).is_err() {
-                return self.next_client();
+            match self.run(Some(left), false, |ov| unsafe { ReadFile(self.h.0, Some(&mut buf), None, Some(ov)) }.map(|_| false)) {
+                // What it had already written, and little more.
+                Ok(n) if n < room => room -= n,
+                _ => break,
             }
         }
+        self.next_client();
     }
 
     /// Runs one overlapped operation to its end, or to `close` if it is `closable`. `start` returns true if
