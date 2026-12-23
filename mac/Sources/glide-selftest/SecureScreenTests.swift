@@ -1,0 +1,656 @@
+import CryptoKit
+import Foundation
+import GlideCore
+
+// Secure screens, viewer side (docs/PROTOCOL.md §10): the shared vectors, and the rules that keep
+// a password out of the reach of the ordinary Glide on the PC, which carries every byte here.
+
+private typealias Key = Curve25519.KeyAgreement.PrivateKey
+
+private func key(_ n: UInt8) -> Key { try! Key(rawRepresentation: Data(repeating: n, count: 32)) }
+
+func secureScreenTests(vectors path: String) {
+    secureVectorTests(path)
+    secureInputGateTests()
+    secureSessionTests()
+    securePairingTests()
+    check(!SecureScreensRelease.offered && ViewerCaps.caps.rawValue & (1 << 23) == 0, "secure screens: not offered in this build")
+}
+
+// MARK: - Vectors
+
+private func name(_ m: SecureToBroker) -> (String, [String: Any]) {
+    switch m {
+    case let .pairConfirm(y): return ("PairConfirm", ["yes": y])
+    case let .alive(c): return ("Alive", ["challenge": c.hex])
+    case let .shown(p, id): return ("Shown", ["prompt": String(p), "frame_id": id])
+    case let .input(_, _, .keyPress(u, m)): return ("KeyPress", ["usage": u, "modifiers": m.rawValue])
+    case let .input(_, _, .pointer(x, y)): return ("Pointer", ["x": x, "y": y])
+    case let .input(_, _, .click(x, y, b)): return ("Click", ["x": x, "y": y, "button": b.rawValue])
+    case let .input(_, _, .wheel(x, y, dy)): return ("Wheel", ["x": x, "y": y, "dy": dy])
+    case .input(_, _, .secureAttention): return ("SecureAttention", [:])
+    case let .dropSeen(n): return ("DropSeen", ["drop": n])
+    case let .needKeyframe(p): return ("NeedKeyframe", ["prompt": String(p)])
+    }
+}
+
+private func name(_ m: SecureFromBroker) -> (String, [String: Any]) {
+    switch m {
+    case let .authResult(c): return ("AuthResult", ["code": c])
+    case let .pairReveal(n): return ("PairReveal", ["nonce": n.hex])
+    case let .challenge(c): return ("Challenge", ["challenge": c.hex])
+    case let .screen(s): return ("Screen", ["prompt": String(s.prompt), "screen": s.kind.rawValue, "access": s.access.rawValue, "reason": s.why.rawValue])
+    case let .screenVideo(w, h): return ("ScreenVideo", ["width": w, "height": h])
+    case let .frame(p, id, k, d): return ("Frame", ["prompt": String(p), "frame_id": id, "keyframe": k, "data": d.hex])
+    case let .inputDropped(n, why): return ("InputDropped", ["drop": n, "reason": why.rawValue])
+    case let .keyHeld(u): return ("KeyHeld", ["usage": u])
+    case let .lockResult(locked): return ("LockResult", ["state": locked ? 0 : 1])
+    }
+}
+
+/// Fields as text, so that numbers from JSON and from Swift compare.
+private func text(_ f: [String: Any]) -> [String: String] {
+    f.mapValues { v in (v as? Bool).map { $0 ? "1" : "0" } ?? "\(v)" }
+}
+
+private func secureVectorTests(_ path: String) {
+    guard let raw = FileManager.default.contents(atPath: path), let d = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          let sessions = d["sessions"] as? [[String: Any]], let messages = d["messages"] as? [String: [[String: Any]]] else {
+        check(false, "secure vectors: cannot read \(path)"); return
+    }
+    func hex(_ v: Any?) -> Data { Data(hex: v as? String ?? "") ?? Data() }
+    func priv(_ v: Any?) -> Key { (try? Key(rawRepresentation: hex(v))) ?? Key() }
+    check(GlideHandshake.clientPreamble(.secure) == hex(d["client_preamble"]) && GlideHandshake.hostPreamble(.secure, status: 0) == hex(d["broker_preamble"]),
+          "secure vectors: preambles")
+    for s in sessions {
+        let kind = s["kind"] as? String ?? "?"
+        let flights = (s["flights"] as? [[String: Any]] ?? []).map { hex($0["bytes"]) }
+        do {
+            let v = GlideHandshake.Viewer(.secure, identity: priv(d["viewer_static"]), name: s["viewer_name"] as? String ?? "",
+                                          ephemeral: priv(s["viewer_ephemeral"]), nonce: hex(s["viewer_nonce"]))
+            let first = v.firstFlight()
+            let b = try GlideHandshake.Host(.secure, identity: priv(d["broker_static"]), preamble: first.prefix(24), msg1: Data(first.dropFirst(26)),
+                                            ephemeral: priv(s["broker_ephemeral"]), nonce: hex(s["broker_nonce"]))
+            let second = try b.writeMsg2(flags: UInt8(s["broker_flags"] as? Int ?? 0))
+            _ = try v.readMsg2(Data(second.dropFirst(10)), preambleVersion: 1)
+            let third = v.writeMsg3(flags: UInt8(s["viewer_flags"] as? Int ?? 0))
+            try b.readMsg3(Data(third.dropFirst(2)))
+            check(Array(flights.prefix(3)) == [first, second, third], "secure vectors, \(kind): the handshake's bytes")
+            let e = v.finish()
+            let sas = GlideHandshake.sasText(GlideHandshake.sasCode(handshakeHash: e.handshakeHash, viewerNonce: v.nonce, hostNonce: b.nonce, suite: .secure))
+            check(e.handshakeHash == hex(s["handshake_hash"]) && sas == s["sas"] as? String
+                  && GlideHandshake.commitment(b.nonce, suite: .secure) == hex(s["commitment"]), "secure vectors, \(kind): hash, code, commitment")
+            let up = RecordCipher(key: e.sendKey), down = RecordCipher(key: e.recvKey)
+            var ok = true
+            for r in s["records"] as? [[String: Any]] ?? [] {
+                let plain = hex(r["plaintext"]), record = hex(r["record"])
+                if r["from"] as? String == "viewer" {
+                    ok = try ok && up.seal(plain) == record && SecureToBroker.decode(plain).encoded == plain
+                } else {
+                    ok = try ok && down.open(Data(record.dropFirst(4))) == plain && SecureFromBroker.decode(plain).encoded == plain
+                }
+            }
+            check(ok, "secure vectors, \(kind): records")
+        } catch { check(false, "secure vectors, \(kind): \(error)") }
+    }
+    var wrong: [String] = []
+    for m in messages["to_broker"] ?? [] {
+        let got = try? SecureToBroker.decode(hex(m["bytes"]))
+        let n = got.map { name($0) }
+        if got?.encoded != hex(m["bytes"]) || n?.0 != m["name"] as? String || text(n?.1 ?? [:]) != text(m["fields"] as? [String: Any] ?? [:]) { wrong.append("\(m)") }
+    }
+    for m in messages["to_viewer"] ?? [] {
+        let got = try? SecureFromBroker.decode(hex(m["bytes"]))
+        let n = got.map { name($0) }
+        if got?.encoded != hex(m["bytes"]) || n?.0 != m["name"] as? String || text(n?.1 ?? [:]) != text(m["fields"] as? [String: Any] ?? [:]) { wrong.append("\(m)") }
+    }
+    for m in messages["bad_to_broker"] ?? [] where (try? SecureToBroker.decode(hex(m["bytes"]))) != nil { wrong.append("\(m)") }
+    for m in messages["bad_to_viewer"] ?? [] where (try? SecureFromBroker.decode(hex(m["bytes"]))) != nil { wrong.append("\(m)") }
+    let n = messages.values.map(\.count).reduce(0, +)
+    check(wrong.isEmpty && n > 100, "secure vectors: \(n) messages, good and bad \(wrong.first ?? "")")
+    check((0 ... 0xFFFF).filter { SecureWire.keyAllowed(UInt16($0)) } == d["keys"] as? [Int] ?? [], "secure vectors: the allowed keys")
+    securePhaseTests(d["phases"] as? [String: [[String: Any]]] ?? [:], messages["to_viewer"] ?? [])
+}
+
+// MARK: - A broker to test against
+
+/// The broker's end of one inner connection, as docs/PROTOCOL.md describes it.
+private final class TestBroker {
+    let identity: Key
+    let windowOpen: Bool
+    private var hs: GlideHandshake.Host?
+    private var input = Data()
+    private var seal: RecordCipher?, open: RecordCipher?
+    private(set) var code: UInt32 = 0
+    private(set) var pairRequest = false
+    private(set) var got: [SecureToBroker] = []
+    /// Bytes for the viewer.
+    var out = Data()
+
+    init(_ identity: Key, windowOpen: Bool = false) { self.identity = identity; self.windowOpen = windowOpen }
+
+    func receive(_ d: Data) {
+        input.append(d)
+        if hs == nil, input.count >= 26 + 32 {
+            hs = try! GlideHandshake.Host(.secure, identity: identity, preamble: Data(input.prefix(24)), msg1: Data(input[26 ..< 58]))
+            input = Data(input.dropFirst(58))
+            out += try! hs!.writeMsg2(flags: windowOpen ? 1 : 0)
+        }
+        if let hs, seal == nil, input.count >= 2 {
+            let n = Int(input[0]) | Int(input[1]) << 8
+            let (_, info) = try! hs.readMsg3(Data(input[2 ..< 2 + n]))
+            input = Data(input.dropFirst(2 + n))
+            let e = hs.finish()
+            (seal, open) = (RecordCipher(key: e.sendKey), RecordCipher(key: e.recvKey))
+            pairRequest = info.pairRequest
+            code = GlideHandshake.sasCode(handshakeHash: e.handshakeHash, viewerNonce: info.nonce, hostNonce: hs.nonce, suite: .secure)
+        }
+        while seal != nil, input.count >= 4 {
+            let n = Int(input[0]) | Int(input[1]) << 8
+            got.append(try! SecureToBroker.decode(try! open!.open(Data(input[4 ..< 4 + n]))))
+            input = Data(input.dropFirst(4 + n))
+        }
+    }
+
+    var finished: Bool { seal != nil }
+    func say(_ m: SecureFromBroker) { raw(m.encoded) }
+    func raw(_ plain: Data) { out += seal!.seal(plain) }
+    func reveal() { say(.pairReveal(hs!.nonce)) }
+    func take() -> [SecureToBroker] { defer { got = [] }; return got }
+}
+
+/// A viewer, the PC's broker and the relay between them, on a clock that the test moves.
+private final class Rig {
+    let s: SecureScreens
+    var now: TimeInterval = 1000
+    var date = Date(timeIntervalSince1970: 1_800_000_000)
+    var brokerKey = key(100)
+    var windowOpen = false
+    /// The PC's broker answers.
+    var reachable = true
+    var broker: TestBroker?
+    var conn: UInt32 = 0
+    /// Everything but the bytes, since `take`.
+    var out: [SecureScreens.Out] = []
+    /// When each connection was opened.
+    var opened: [TimeInterval] = []
+    var limit = SecurePairingLimit()
+    var saved: Data?
+    var down = false
+
+    init(stored: Bool = true, limit: SecurePairingLimit = .init(), canSave: Bool = true) {
+        var save: ((Data) -> Bool)?
+        s = SecureScreens(identity: key(1), name: "Studio Mac", storedKey: stored ? key(100).publicKey.rawRepresentation : nil, limit: limit, now: 1000) { save!($0) }
+        save = { [unowned self] k in if canSave { self.saved = k }; return canSave }
+        pump()
+    }
+
+    func pump() {
+        while true {
+            let o = s.take()
+            for x in o {
+                switch x {
+                case let .open(c):
+                    conn = c
+                    opened.append(now)
+                    broker = reachable ? TestBroker(brokerKey, windowOpen: windowOpen) : nil
+                case let .data(c, d): if c == conn { broker?.receive(d) }
+                case let .close(c, _):
+                    if c == conn { broker = nil }
+                    out.append(x)
+                case let .limit(l): limit = l
+                case .changed: break
+                default: out.append(x)
+                }
+            }
+            if let b = broker, !b.out.isEmpty {
+                let d = b.out
+                b.out = Data()
+                s.data(conn, d, now: now)
+            } else if o.isEmpty { return }
+        }
+    }
+
+    func take() -> [SecureScreens.Out] { defer { out = [] }; return out }
+
+    func pass(_ t: TimeInterval) {
+        let end = now + t
+        while now < end - 1e-9 {
+            now = min(now + 0.1, end)
+            date += 0.1
+            s.tick(now, down: down)
+            pump()
+        }
+    }
+
+    func say(_ m: SecureFromBroker...) {
+        for x in m { broker?.say(x) }
+        pump()
+    }
+
+    func caps(_ version: UInt8 = 1, _ flags: UInt8 = 0) { s.caps(version: version, flags: flags, now: now); pump() }
+
+    /// Connected, and the broker says that the desktop is up.
+    static func atDesktop() -> Rig {
+        let r = Rig()
+        r.caps()
+        r.say(.screen(.desktop), .challenge(Data(repeating: 1, count: 16)))
+        r.pass(1.1)
+        _ = r.broker?.take()
+        _ = r.take()
+        return r
+    }
+
+    /// At a prompt whose picture has been on screen for longer than the pause.
+    static func atPrompt(_ p: UInt64 = 5) -> Rig {
+        let r = atDesktop()
+        r.prompt(p)
+        r.pass(1.1)
+        _ = r.broker?.take()
+        _ = r.take()
+        return r
+    }
+
+    func prompt(_ p: UInt64, _ kind: SecureScreen.Kind = .prompt) {
+        say(.screen(SecureScreen(prompt: p, kind: kind, access: .control)), .screenVideo(width: 1280, height: 720),
+            .frame(prompt: p, id: 1, keyframe: true, data: Data([0, 0, 0, 1, 0x67])))
+        s.shown(prompt: p, id: 1, now: now)
+        pump()
+    }
+
+    /// Presses and releases a key. Whether each went to the normal session.
+    @discardableResult func type(_ usage: UInt16, caps: Bool = false) -> [Bool] {
+        let r = [s.key(usage, down: true, capsLetter: caps, now: now), s.key(usage, down: false, now: now)]
+        pump()
+        return r
+    }
+
+    /// The input that reached the broker.
+    func arrived() -> [SecureInput] {
+        (broker?.take() ?? []).compactMap { if case let .input(_, _, i) = $0 { return i } else { return nil } }
+    }
+}
+
+// MARK: - The gate for keys and clicks
+
+private func at(_ x: Double, _ y: Double) -> SecureInputGate.Point { .init(x: x, y: y, viewX: x * 1000, viewY: y * 1000) }
+
+private func secureInputGateTests() {
+    var g = SecureInputGate()
+    check(g.key(4, down: true, now: 0) == .drop && g.key(4, down: false, now: 0) == .drop && g.moved(to: at(0, 0), now: 0) == .drop, "secure gate: starts blocked")
+    g.set(.secure(prompt: 5), now: 10)
+    check(g.key(4, down: true, now: 10.9) == .drop && g.heldBack && g.key(4, down: false, now: 11) == .drop, "secure gate: nothing in the first second, and it says so")
+    check(g.key(4, down: true, now: 11.9) == .drop && g.key(4, down: false, now: 12) == .drop, "secure gate: a key starts the pause again")
+    let a = SecureInputGate.Route.secure(prompt: 5, .keyPress(usage: 4, modifiers: []))
+    check(g.key(4, down: true, now: 13.01) == a && !g.heldBack && g.key(4, down: true, now: 13.4) == a && g.key(4, down: false, now: 13.5) == .drop,
+          "secure gate: whole key presses, auto-repeat as another press, releases not at all")
+
+    // Someone types fast: every key is up between two letters, but never for a second.
+    g.set(.secure(prompt: 6), now: 20)
+    var through = 0, t = 20.0
+    while t < 26 { t += 0.15; if g.key(5, down: true, now: t) != .drop { through += 1 }; t += 0.08; _ = g.key(5, down: false, now: t) }
+    check(through == 0, "secure gate: typing on doesn't get through, however long")
+
+    // A key held from before, and one held in another window.
+    g.set(.normal, now: 30); g.set(.secure(prompt: 7), now: 30)
+    _ = g.key(0xE2, down: true, now: 30.1)
+    check(!g.isOpen(40), "secure gate: a held Alt keeps it closed")
+    _ = g.key(0xE2, down: false, now: 41)
+    check(!g.isOpen(41.9) && g.isOpen(42), "secure gate: a second after the release")
+    g.restart(50)
+    g.tick(50.9, down: true); g.tick(52, down: true)
+    check(!g.isOpen(52.1), "secure gate: something is down in another window")
+    g.tick(52.2, down: false)
+    check(!g.isOpen(53.1) && g.isOpen(53.2), "secure gate: a second after that")
+
+    // Modifiers.
+    func press(_ mods: [UInt16], _ usage: UInt16, caps: Bool = false) -> SecureInputGate.Route {
+        for m in mods { _ = g.key(m, down: true, now: 60) }
+        defer { for m in [usage] + mods { _ = g.key(m, down: false, now: 60) } }
+        return g.key(usage, down: true, capsLetter: caps, now: 60)
+    }
+    func sends(_ u: UInt16, _ m: SecureInput.Modifiers) -> SecureInputGate.Route { .secure(prompt: 7, .keyPress(usage: u, modifiers: m)) }
+    check(press([0xE2], 0x1C) == sends(0x1C, .alt) && press([0xE4, 0xE1], 4) == sends(4, [.ctrl, .shift]) && press([0xE6], 0x14) == sends(0x14, .altGr),
+          "secure gate: modifiers go with the key")
+    check(press([], 4, caps: true) == sends(4, .shift) && press([0xE5], 4, caps: true) == sends(4, []), "secure gate: Caps Lock is this computer's")
+    check(press([0xE3], 0x0F) == .drop && press([], 0x46) == .drop && press([], 0x39) == .drop && g.key(0xE1, down: true, now: 60) == .drop
+          && g.key(0xE1, down: false, now: 60) == .drop, "secure gate: no Windows keys, no lock keys, no modifier alone")
+
+    // Clicks.
+    func click(_ from: SecureInputGate.Point, _ to: SecureInputGate.Point, _ b: UInt8 = 0) -> SecureInputGate.Route {
+        check(g.button(b, down: true, at: from, now: 61) == .drop, "secure gate: nothing when the button goes down")
+        _ = g.moved(to: to, now: 61)
+        return g.button(b, down: false, at: to, now: 61)
+    }
+    check(click(at(0.5, 0.25), at(0.505, 0.25)) == .secure(prompt: 7, .click(x: 32768, y: 16384, button: .left)), "secure gate: a click, where the button went down")
+    check(click(at(0.5, 0.5), at(0.52, 0.5)) == .drop && click(at(0.5, 0.5), at(0.5, 0.5), 2) == .drop, "secure gate: moving away cancels; no middle button")
+    _ = g.button(0, down: true, at: at(0.5, 0.5), now: 62)
+    g.set(.secure(prompt: 8), now: 62)
+    check(g.button(0, down: false, at: at(0.5, 0.5), now: 63) == .drop, "secure gate: a click never ends on another prompt")
+    // The state of the button can be ahead of its event.
+    g.tick(70, down: false)
+    _ = g.button(0, down: true, at: at(0.5, 0.5), now: 70.2)
+    g.tick(70.2, down: true); g.tick(70.3, down: false)
+    check(g.button(0, down: false, at: at(0.5, 0.5), now: 70.31) != .drop, "secure gate: a late release still makes a click")
+    check(g.moved(to: at(2, .nan), now: 71) == .secure(prompt: 8, .pointer(x: 65535, y: 0))
+          && g.wheel(-1.5, at: at(0, 0), now: 71) == .secure(prompt: 8, .wheel(x: 0, y: 0, dy: -180)) && g.wheel(0, at: at(0, 0), now: 71) == .drop,
+          "secure gate: pointer and wheel")
+
+    // The normal session: the pointer at once, keys after the pause.
+    _ = g.button(0, down: true, at: at(0, 0), now: 80)
+    g.set(.normal, now: 80)
+    check(g.moved(to: at(0, 0), now: 80) == .drop && g.button(0, down: false, at: at(0, 0), now: 80.1) == .drop, "secure gate: a button from before doesn't count")
+    check(g.moved(to: at(0, 0), now: 80.1) == .normal && g.button(0, down: true, at: at(0, 0), now: 80.2) == .normal
+          && g.button(0, down: false, at: at(0, 0), now: 80.3) == .normal, "secure gate: the next one does")
+    check(g.key(4, down: true, now: 80.4) == .drop && g.key(4, down: false, now: 80.5) == .drop && g.key(4, down: true, now: 81.5) == .normal
+          && g.key(4, down: false, now: 81.6) == .normal, "secure gate: keys wait on the desktop too")
+}
+
+// MARK: - The session
+
+private func secureSessionTests() {
+    // Before the broker has said anything.
+    var r = Rig()
+    check(r.take() == [.blocked] && !r.s.isNormalOpen && r.s.shows(r.now) == .shortGap, "secure: with a stored key the session starts blocked")
+    check(r.type(4) == [false, false], "secure: and no key goes out")
+    r.pass(2)
+    check(r.s.shows(r.now) == .missing(.notOffered, button: false), "secure: the PC doesn't offer it")
+    r.s.continueWithout(now: r.now)
+    check(!r.s.isNormalOpen, "secure: no way around it in the first 5 seconds")
+    r.pass(3)
+    check(r.s.shows(r.now) == .missing(.notOffered, button: true) && r.opened.isEmpty, "secure: after 5 seconds with the button")
+    r.caps(2)
+    check(r.s.shows(r.now) == .missing(.versions, button: true) && r.opened.isEmpty, "secure: another version")
+    r.caps()
+    check(r.opened.count == 1 && r.broker?.finished == true && r.broker?.pairRequest == false && !r.s.isNormalOpen, "secure: connects, still blocked")
+    r.say(.challenge(Data(count: 16)))
+    check(r.broker == nil && !r.s.isNormalOpen, "secure: a message before Screen ends it")
+
+    // The desktop.
+    r = Rig()
+    r.caps()
+    r.say(.screen(.desktop))
+    check(r.take() == [.blocked, .unblocked] && r.s.isNormalOpen && r.s.shows(r.now) == .desktop, "secure: only the broker's Screen 0 opens the session")
+    check(r.type(4) == [false, false] && r.s.moved(to: at(0, 0), now: r.now), "secure: the pointer at once, keys after the pause")
+    r.pass(1.1)
+    check(r.type(4) == [true, true], "secure: then keys")
+
+    // The relay ends the connection in the middle of typing.
+    _ = r.take()
+    r.s.closed(r.conn, now: r.now)
+    check(r.type(5) == [false, false] && !r.s.isNormalOpen, "secure: the connection ends: blocked at once")
+    r.pump()
+    check(r.take() == [.blocked], "secure: and says so once")
+    r.pass(0.1)
+    check(r.opened.count == 2, "secure: connects again at once")
+    r.pass(3)
+    check(!r.s.isNormalOpen, "secure: a new connection opens nothing by itself")
+
+    // A prompt.
+    r = .atDesktop()
+    r.say(.screen(SecureScreen(prompt: 5, kind: .prompt, access: .control)))
+    check(r.take() == [.blocked] && r.type(0x28) == [false, false] && r.broker!.take().isEmpty, "secure: a prompt blocks the normal session, and nothing is sent yet")
+    r.say(.frame(prompt: 5, id: 1, keyframe: true, data: Data([1])))
+    check(r.take().isEmpty, "secure: no picture without its size")
+    r.say(.screenVideo(width: 1280, height: 720), .frame(prompt: 5, id: 2, keyframe: false, data: Data([1])))
+    check(r.take() == [.video(width: 1280, height: 720)] && r.broker!.take() == [.needKeyframe(prompt: 5)], "secure: starts with a whole picture")
+    r.say(.frame(prompt: 4, id: 3, keyframe: true, data: Data([1])))
+    check(r.take().isEmpty, "secure: no picture of another prompt")
+    r.s.shown(prompt: 5, id: 3, now: r.now)
+    r.say(.frame(prompt: 5, id: 4, keyframe: true, data: Data([1])))
+    check(r.broker!.take().isEmpty, "secure: nothing counts as shown before that")
+    r.s.shown(prompt: 5, id: 4, now: r.now); r.s.shown(prompt: 5, id: 4, now: r.now); r.pump()
+    check(r.broker!.take() == [.shown(prompt: 5, id: 4)], "secure: shown, once")
+    r.pass(0.9)
+    r.type(0x1C)
+    check(r.arrived().isEmpty && r.s.gate.heldBack, "secure: a second without keys first")
+    r.pass(1.1)
+    r.type(0x1C)
+    check(r.arrived() == [.keyPress(usage: 0x1C, modifiers: [])], "secure: then the answer")
+
+    // The next prompt right behind it.
+    r = .atPrompt(5)
+    _ = r.s.key(0x28, down: true, now: r.now)
+    r.prompt(6)
+    check(r.take().prefix(1) == [.clearPicture], "secure: the old picture goes away at once")
+    r.pump()
+    _ = r.broker!.take()
+    for _ in 0 ..< 30 { r.now += 0.1; _ = r.s.key(0x28, down: true, now: r.now) }  // Enter is held down.
+    r.pump()
+    check(r.arrived().isEmpty, "secure: a held Enter never reaches the next prompt")
+    _ = r.s.key(0x28, down: false, now: r.now)
+    r.pass(1.1)
+    r.type(0x29)
+    check(r.arrived() == [.keyPress(usage: 0x29, modifiers: [])], "secure: a new key does")
+
+    // Closing it.
+    r.say(.screen(.desktop), .keyHeld(0x2C))
+    check(r.take() == [.clearPicture, .unblocked, .release(0x2C)] && r.type(4) == [false, false], "secure: the desktop is back, keys wait again")
+
+    // Dropped input.
+    r = .atPrompt(5)
+    r.type(4)
+    r.say(.inputDropped(drop: 1, why: .tooOld))
+    check(r.s.inputLost && !r.s.isTooSlow, "secure: says that input was lost")
+    _ = r.broker!.take()
+    r.type(5)
+    r.pass(0.9)
+    check(r.broker!.take().isEmpty, "secure: nothing behind a lost letter, and no DropSeen yet")
+    r.now += 0.2
+    r.type(6)  // Before the next tick.
+    check(r.broker!.take() == [.dropSeen(1), .input(challenge: Data(repeating: 1, count: 16), prompt: 5, .keyPress(usage: 6, modifiers: []))],
+          "secure: DropSeen after the pause, then input again")
+    r.say(.inputDropped(drop: 2, why: .tooOld))
+    check(r.s.isTooSlow, "secure: two in a row: too slow")
+
+    // No access, other screens.
+    r = .atDesktop()
+    for (k, a, p) in [(SecureScreen.Kind.prompt, SecureScreen.Access.none, UInt64(0)), (.lock, .see, 9), (.other, .none, 0), (.otherSession, .none, 0)] {
+        r.say(.screen(SecureScreen(prompt: p, kind: k, access: a)))
+        r.s.shown(prompt: p, id: 1, now: r.now)
+        r.pass(1.1)
+        check(r.type(4) == [false, false] && r.arrived().isEmpty && !r.s.isNormalOpen, "secure: nothing goes out at screen \(k), access \(a)")
+    }
+
+    // Ctrl+Alt+Del.
+    r = .atPrompt(5)
+    r.s.secureAttention(now: r.now); r.pump()
+    check(r.arrived().isEmpty, "secure: no Ctrl+Alt+Del at a prompt")
+    r.prompt(6, .lock); r.pass(1.1)
+    r.s.secureAttention(now: r.now); r.pump()
+    check(r.arrived() == [.secureAttention], "secure: Ctrl+Alt+Del on the lock screen")
+    r.say(.lockResult(locked: false))
+    check(r.s.couldNotLock, "secure: the PC couldn't be locked")
+
+    // Signs of life and silence.
+    r = .atDesktop()
+    r.say(.challenge(Data(repeating: 7, count: 16)))
+    check(r.broker!.take() == [.alive(Data(repeating: 7, count: 16))], "secure: answers a challenge at once")
+    r.pass(14.8)
+    check(r.opened.count == 1, "secure: 15 seconds of silence")
+    r.pass(0.4)
+    check(r.opened.count == 2 && !r.s.isNormalOpen, "secure: then it's over")
+
+    // Waiting times: at once, 1, 2, 5, then every 10 seconds.
+    r = .atDesktop()
+    let lost = r.now
+    r.reachable = false
+    r.s.closed(r.conn, now: r.now)
+    while r.now < lost + 60 { r.pass(0.1); if r.opened.last! > lost { r.s.closed(r.conn, now: r.now); r.pump() } }
+    let waits = zip(r.opened.dropFirst(2), r.opened.dropFirst()).map { ($0 - $1).rounded() }
+    check(waits.prefix(5) == [1, 2, 5, 10, 10], "secure: waits \(waits)")
+    check(r.s.shows(r.now) == .missing(.reconnecting, button: true), "secure: says that the connection is missing")
+    r.s.continueWithout(now: r.now); r.pump()
+    check(r.s.isNormalOpen && r.s.shows(r.now) == .normal(continued: true) && r.type(4) == [true, true], "secure: continue without it")
+    let n = r.opened.count
+    r.pass(30)
+    check(r.opened.count == n, "secure: no more connections then")
+
+    // A connection that didn't last a minute doesn't start the waiting times over.
+    r = .atDesktop()
+    for _ in 0 ..< 4 { r.s.closed(r.conn, now: r.now); r.pass(5.2); r.say(.screen(.desktop)) }
+    let before = r.now
+    r.s.closed(r.conn, now: r.now); r.pass(9)
+    check(r.opened.last! < before, "secure: short connections count")
+    r.pass(1.2); r.say(.screen(.desktop))
+    for _ in 0 ..< 13 { r.pass(5); r.say(.challenge(Data(count: 16))) }
+    r.s.closed(r.conn, now: r.now); r.pass(0.1)
+    check(r.opened.last! >= r.now - 0.11, "secure: one that lasted a minute does")
+
+    // Answers that end it.
+    r = Rig()
+    r.brokerKey = key(101)
+    r.caps()
+    check(r.broker == nil && r.s.shows(r.now) == .missing(.otherKey, button: true), "secure: another key: says so at once")
+    r.pass(20)
+    check(r.opened.count == 1, "secure: and doesn't try again")
+    r = Rig()
+    r.caps()
+    r.say(.authResult(1))
+    r.pass(20)
+    check(r.opened.count == 1 && r.s.shows(r.now) == .missing(.unknownHere, button: true) && !r.s.isNormalOpen, "secure: not known there any more")
+    r.s.forget(now: r.now); r.pump()
+    check(r.s.isNormalOpen && r.s.shows(r.now) == .normal(continued: false) && r.type(4) == [true, true], "secure: Forget ends all of it")
+
+    // What the relay can do with other connections and with junk.
+    r = .atDesktop()
+    r.s.data(r.conn + 1, Data(count: 9), now: r.now); r.s.closed(r.conn &- 1, now: r.now); r.pump()
+    check(r.s.isNormalOpen, "secure: other connections don't count")
+    r.s.data(r.conn, Data([0xFF, 0xFF, 0xFF, 0x7F]), now: r.now); r.pump()
+    check(!r.s.isNormalOpen && r.take().contains(.close(1, 3)), "secure: a record that is too large ends it before it is read")
+    r = .atDesktop()
+    r.broker!.say(.screen(.desktop))
+    var forged = r.broker!.out
+    r.broker!.out = Data()
+    forged[7] ^= 1
+    r.s.data(r.conn, forged, now: r.now)
+    check(!r.s.isNormalOpen, "secure: a changed record ends it")
+}
+
+// MARK: - Pairing
+
+private func securePairingTests() {
+    func pairing(_ r: Rig) {
+        r.windowOpen = true
+        r.caps(1, 1)
+        r.s.pair(now: r.now, date: r.date)
+        r.pump()
+    }
+    var r = Rig(stored: false)
+    check(r.s.isNormalOpen && r.s.shows(r.now) == .normal(continued: false), "secure pairing: without a stored key nothing changes")
+    r.caps()
+    r.pass(5)
+    check(r.opened.isEmpty, "secure pairing: and nothing connects by itself")
+    pairing(r)
+    check(r.broker?.pairRequest == true && r.limit.failed == 1 && r.s.pairing == .connecting, "secure pairing: counts from msg3")
+    r.broker!.reveal(); r.pump()
+    check(r.s.pairing == .typing(r.broker!.code), "secure pairing: shows the code")
+    r.s.confirm(true, now: r.now); r.pump()
+    check(r.saved == nil, "secure pairing: can't confirm yet")
+    r.say(.authResult(0))
+    check(r.s.pairing == .comparing(r.broker!.code) && r.saved == nil && r.s.isNormalOpen, "secure pairing: the PC's yes stores nothing")
+    r.s.confirm(true, now: r.now); r.pump()
+    check(r.saved == key(100).publicKey.rawRepresentation && r.broker!.take() == [.pairConfirm(true)] && r.s.pairing == .saving && !r.s.isNormalOpen,
+          "secure pairing: stored after the comparison, not done yet")
+    r.say(.screen(.desktop))
+    check(r.s.pairing == .done && r.limit == SecurePairingLimit() && r.s.isNormalOpen, "secure pairing: done with the first Screen")
+
+    // Every way to fail counts, and nothing is stored.
+    let ways: [(String, SecureLink.End, (Rig) -> Void)] = [
+        ("a drop", .dropped, { $0.s.closed($0.conn, now: $0.now); $0.pump() }),
+        ("the wrong code", .refused(3), { $0.broker!.reveal(); $0.say(.authResult(3)) }),
+        ("busy", .refused(5), { $0.say(.authResult(5)) }),
+        ("no reveal", .broken, { $0.say(.authResult(0)) }),
+        ("another nonce", .broken, { $0.say(.pairReveal(Data(count: 32))) }),
+        ("Screen instead", .broken, { $0.broker!.reveal(); $0.say(.screen(.desktop)) }),
+        ("silence", .dropped, { $0.pass(6) }),
+        ("nobody types", .dropped, { $0.broker!.reveal(); $0.pump(); $0.pass(71) }),
+        ("nobody compares", .notConfirmed, { $0.broker!.reveal(); $0.say(.authResult(0)); $0.pass(121) }),
+        ("doesn't match", .notConfirmed, { $0.broker!.reveal(); $0.say(.authResult(0)); $0.s.confirm(false, now: $0.now); $0.pump() }),
+        ("stopped", .notConfirmed, { $0.broker!.reveal(); $0.pump(); $0.s.stopPairing(now: $0.now); $0.pump() }),
+        ("a message too early", .broken, { $0.broker!.reveal(); $0.say(.authResult(0), .screen(.desktop)) }),
+    ]
+    for (what, end, f) in ways {
+        r = Rig(stored: false)
+        pairing(r)
+        f(r)
+        check(r.s.pairing == .failed(end) && r.saved == nil && r.limit.failed == 1 && r.s.isNormalOpen, "secure pairing fails: \(what)")
+        r.pass(20)
+        check(r.opened.count == 1, "secure pairing fails: \(what): never again by itself")
+    }
+    r = Rig(stored: false)
+    r.caps()
+    r.s.pair(now: r.now, date: r.date); r.pump()
+    check(r.s.pairing == .failed(.windowClosed) && r.limit.failed == 0, "secure pairing: a closed window isn't an attempt")
+    r = Rig(stored: false, canSave: false)
+    pairing(r)
+    r.broker!.reveal(); r.say(.authResult(0))
+    r.s.confirm(true, now: r.now)
+    check(r.s.pairing == .failed(.notSaved) && r.s.storedKey == nil && r.s.isNormalOpen, "secure pairing: a key that can't be saved isn't used")
+
+    // Three attempts, then ten minutes, also in a new session and after Forget.
+    r = Rig(stored: false)
+    for _ in 0 ..< 3 { pairing(r); r.s.closed(r.conn, now: r.now); r.pump() }
+    pairing(r)
+    check(r.opened.count == 3 && r.s.pairing == .refused(600), "secure pairing: three attempts")
+    r.s.forget(now: r.now)
+    let saved = try! JSONDecoder().decode(SecurePairingLimit.self, from: JSONEncoder().encode(r.limit))
+    let again = Rig(stored: false, limit: saved)
+    again.date = r.date + 599
+    pairing(again)
+    check(again.opened.isEmpty, "secure pairing: a restart doesn't help")
+    again.date = r.date + 601
+    pairing(again)
+    check(again.opened.count == 1 && again.limit.failed == 1, "secure pairing: ten minutes later the count starts at zero")
+    check(saved.blocked(r.date - 9999) == nil, "secure pairing: a clock that was set back doesn't block for ever")
+
+    // The confirmation gets lost: a key here, no entry there.
+    r = Rig(stored: false)
+    pairing(r)
+    r.broker!.reveal(); r.say(.authResult(0))
+    r.s.confirm(true, now: r.now); r.pump()
+    r.s.closed(r.conn, now: r.now); r.pump()
+    check(r.s.pairing == .failed(.dropped) && !r.s.isNormalOpen, "secure pairing: the end got lost")
+    r.pass(0.2)
+    check(r.opened.count == 2 && r.broker?.pairRequest == false, "secure pairing: connects as usual")
+    r.say(.authResult(1))
+    check(r.s.shows(r.now) == .missing(.unknownHere, button: true), "secure pairing: the PC doesn't know it")
+    pairing(r)
+    r.broker!.reveal(); r.say(.authResult(0))
+    r.s.confirm(true, now: r.now); r.pump()
+    r.say(.screen(.desktop))
+    check(r.s.pairing == .done && r.s.isNormalOpen, "secure pairing: a second pairing repairs it")
+}
+
+/// Every message in every phase, with the table in docs/secure-vectors.json.
+private func securePhaseTests(_ phases: [String: [[String: Any]]], _ messages: [[String: Any]]) {
+    var wrong: [String] = [], n = 0
+    for (i, phase) in (phases["viewer"] ?? []).enumerated() {
+        let accepts = phase["accepts"] as? [String] ?? []
+        for m in messages {
+            let bytes = Data(hex: m["bytes"] as! String)!
+            var name = m["name"] as! String
+            if name == "AuthResult" { name += bytes[1] == 0 ? " 0" : " other than 0" }
+            let r = Rig(stored: i >= 3)
+            r.windowOpen = i < 3
+            r.caps(1, 1)
+            if i < 3 { r.s.pair(now: r.now, date: r.date); r.pump() }
+            if i == 1 || i == 2 { r.broker!.reveal(); r.pump() }
+            if i == 2 { r.say(.authResult(0)) }
+            if i == 4 { r.say(.screen(.desktop)) }
+            guard let b = r.broker else { wrong.append("phase \(i) not reached"); continue }
+            // The real nonce, otherwise the commitment doesn't fit.
+            if name == "PairReveal" { b.reveal() } else { b.raw(bytes) }
+            r.pump()
+            // An AuthResult other than 0 is accepted and ends the connection too, but with its number.
+            let refused = name == "AuthResult other than 0"
+            let ok: Bool
+            if refused, accepts.contains(name) {
+                ok = r.broker == nil && (i < 3 ? r.s.pairing == .failed(.refused(3)) : r.s.shows(r.now) == .missing(.refused(3), button: true))
+            } else if accepts.contains(name) { ok = r.broker != nil } else { ok = r.broker == nil && r.take().contains(.close(r.conn, 3)) }
+            if !ok { wrong.append("\(name) in \(phase["phase"] ?? "")") }
+            n += 1
+        }
+    }
+    check(wrong.isEmpty && n == 85, "secure vectors: every message in every phase \(wrong)")
+}
