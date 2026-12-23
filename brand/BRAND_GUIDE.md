@@ -137,6 +137,7 @@ Every social asset was checked against current platform dimensions and UI safe a
 | **GitHub Social Preview** | `github-social-preview-1280x640.png` | 1280 × 640 px | < 200 KB; pipeline preview + clear centered hierarchy |
 | **Open Graph Card** | `og-card-1200x630.png` | 1200 × 630 px | < 200 KB; all content inside centered 1080 × 600 safe box |
 | **Blank Post Template** | `post-template-1600x900.png` (`-1200x675.png`) | 1600 × 900 px | Ready-to-use branded frame for clips and release announcements |
+| **Demo Clip for X** | `demo-clip-1920x1080.mp4` | 1920 × 1080 px | 19 s, 60 fps, silent. Real recording; the clip says its window frame is drawn |
 
 ## 9. README Artwork (`brand/readme/`)
 
@@ -144,15 +145,19 @@ Every social asset was checked against current platform dimensions and UI safe a
 
 The two ribbons carry meaning in every layout: the white (or ink) one is the Mac and its screen, the blue one is the PC and the sharp layer closing the picture.
 
-### Clips to record
+### Clips
 
-No product recording exists yet. Don't stand in a mockup for one. Record these on real hardware, at the monitor's native size and a steady frame rate, with a sample file, a plain wallpaper, notifications off, and no names, addresses or other apps visible:
+The main clip is a real 19-second session: a Mac with two sample windows, used from a Windows PC. Glide's title bar shows the Mac's name, so it is cropped off and a plain frame is drawn around the picture. Say so wherever the clip appears.
 
-1. **Text settles (15 to 20 s, the main clip).** Full screen, a code file with syntax colors. Scroll for a few seconds, stop, let the text sharpen, type one line. Export an MP4 for social posts and the website, and a silent loop under 10 MB for the README.
+- Website: `site/public/clip.mp4`, with the still `clip-poster.webp`
+- README: `readme/demo-clip.webp`, a silent loop, with the still `demo-clip-still.webp` for reduced motion
+- X: `social/demo-clip-1920x1080.mp4`
+
+Still to record. Don't stand in a mockup for one. Use real hardware, at the monitor's native size and a steady frame rate, with a sample file, a plain wallpaper, notifications off, and no names, addresses or other apps visible:
+
+1. **Text settles (15 to 20 s).** Full screen, a code file with syntax colors. Scroll for a few seconds, stop, let the text sharpen, type one line.
 2. **Connect (10 s).** The computer list on the PC, double-click the Mac, its desktop appears.
 3. **Files across (10 s).** Drag a sample file from Explorer onto the Glide window and show it arriving on the Mac.
-
-The README has a marked place for clip 1, under the badges.
 
 ## 10. Voice & Tone
 
