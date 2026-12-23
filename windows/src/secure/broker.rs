@@ -273,6 +273,11 @@ impl<A: Allowed> Broker<A> {
         self.show_screen(session, now);
     }
 
+    /// The service is gone: what it said about the screens doesn't count any more.
+    pub fn forget_screens(&mut self) {
+        self.screens.clear();
+    }
+
     /// An encoded picture. One that doesn't fit is left out, and a keyframe is asked for if needed.
     pub fn frame(&mut self, session: Session, prompt: u64, size: (u16, u16), keyframe: bool, data: Vec<u8>) {
         let Some(conn) = self.running(session) else { return };

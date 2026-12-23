@@ -1,0 +1,234 @@
+//! What the service that runs as SYSTEM does with the broker's messages and with what it sees itself
+//! (docs/design/SECURE_DESKTOP.md, "Who checks what"). Without I/O: `win::service` asks Windows and
+//! moves the bytes.
+//!
+//! This is its first part: which screen it is, and taking viewers off the list. There is no helper yet,
+//! so it never gives access to a secure screen.
+
+use super::broker::{Allowed, Key, Session};
+use super::pipe_b::{FromService, ToService, Was};
+use super::store::List;
+use super::watch::{self, Facts, Notice, Policy};
+use super::wire::{Kind, Screen, Why};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// How often it looks while an allowed viewer is connected. Windows' notices come on top.
+pub const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// Without a sign of life for this long, the viewer counts as gone.
+const GONE: Duration = Duration::from_secs(30);
+/// More sessions than a PC ever has at its screen. A broker that names more is broken.
+const SESSIONS: usize = 16;
+
+/// Where the list is kept.
+pub trait Save {
+    fn save(&mut self, list: &List) -> bool;
+}
+
+struct Watched {
+    viewer: Key,
+    alive: Instant,
+    told: Option<Screen>,
+    /// `last_used` was written for this connection.
+    noted: bool,
+}
+
+pub struct Service<S> {
+    list: List,
+    file: S,
+    watched: HashMap<Session, Watched>,
+}
+
+impl<S: Save> Service<S> {
+    pub fn new(list: List, file: S) -> Self {
+        Service { list, file, watched: HashMap::new() }
+    }
+
+    /// The sessions to look at now and every `LOOK_EVERY`: those with a viewer. Without one, nothing
+    /// is asked of Windows.
+    pub fn sessions(&self) -> Vec<Session> {
+        let mut v: Vec<Session> = self.watched.keys().copied().collect();
+        v.sort();
+        v
+    }
+
+    /// The broker is gone, or a new one came.
+    pub fn broker_gone(&mut self) {
+        self.watched.clear();
+    }
+
+    pub fn from_broker(&mut self, m: ToService, now: Instant) -> Vec<FromService> {
+        match m {
+            // The caller has checked the version.
+            ToService::Hello { .. } => vec![],
+            ToService::Viewer { session, viewer: Some(viewer) } => {
+                if self.watched.len() < SESSIONS || self.watched.contains_key(&session) {
+                    self.watched.insert(session, Watched { viewer, alive: now, told: None, noted: false });
+                }
+                vec![]
+            }
+            ToService::Viewer { session, viewer: None } => {
+                self.watched.remove(&session);
+                vec![]
+            }
+            ToService::Alive { session } => {
+                if let Some(w) = self.watched.get_mut(&session) {
+                    w.alive = now;
+                }
+                vec![]
+            }
+            ToService::Remove { ticket, account, viewer } => {
+                let was = match self.list.remove(&account, viewer.as_ref()) {
+                    false => Was::NotThere,
+                    true if self.file.save(&self.list) => Was::Removed,
+                    true => Was::NotSaved,
+                };
+                vec![FromService::ListChanged, FromService::Removed { ticket, was }]
+            }
+        }
+    }
+
+    /// Windows announced something. Until the next look, which the caller does right away, the screen
+    /// isn't the desktop.
+    pub fn notice(&mut self, session: Session, n: Notice) -> Vec<FromService> {
+        self.tell(session, watch::after(n)).into_iter().collect()
+    }
+
+    /// The service looked. `seconds` is the time since 1970.
+    pub fn look(&mut self, session: Session, f: &Facts, policy: Policy, now: Instant, seconds: u64) -> Vec<FromService> {
+        let Some(w) = self.watched.get_mut(&session) else { return vec![] };
+        if now.duration_since(w.alive) > GONE {
+            self.watched.remove(&session);
+            return vec![];
+        }
+        // The list counts for the account that Windows names for this session, whatever account the
+        // program at the broker's pipe had.
+        let allowed = watch::served(session, f).filter(|a| self.list.find(&w.viewer, a).is_some());
+        if let (Some(account), false) = (allowed, w.noted) {
+            w.noted = true;
+            self.list.used(account, &w.viewer, seconds);
+            // Only for the list of viewers in the settings: no reason to refuse anything.
+            self.file.save(&self.list);
+        }
+        let screen = match watch::screen(session, f, policy) {
+            s if s.kind == Kind::OtherSession || allowed.is_some() => s,
+            _ => Screen::closed(Kind::Other, Why::None),
+        };
+        self.tell(session, screen).into_iter().collect()
+    }
+
+    fn tell(&mut self, session: Session, screen: Screen) -> Option<FromService> {
+        let w = self.watched.get_mut(&session)?;
+        (w.told.replace(screen) != Some(screen)).then_some(FromService::Screen { session, screen })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::super::store::tests::{entry, KIM, LEE};
+    use super::super::watch::tests::desktop;
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Disk {
+        pub saved: Rc<RefCell<Vec<List>>>,
+        pub full: Rc<RefCell<bool>>,
+    }
+    impl Save for Disk {
+        fn save(&mut self, list: &List) -> bool {
+            let ok = !*self.full.borrow();
+            if ok {
+                self.saved.borrow_mut().push(list.clone());
+            }
+            ok
+        }
+    }
+
+    fn with(viewer: u8) -> (Service<Disk>, Disk, Instant) {
+        let (disk, t) = (Disk::default(), Instant::now());
+        let mut s = Service::new(List::with(vec![entry(1, KIM), entry(2, LEE)]), disk.clone());
+        s.from_broker(ToService::Viewer { session: 1, viewer: Some([viewer; 32]) }, t);
+        (s, disk, t)
+    }
+    fn says(kind: Kind) -> Vec<FromService> {
+        let screen = if kind == Kind::Desktop { Screen::DESKTOP } else { Screen::closed(kind, Why::None) };
+        vec![FromService::Screen { session: 1, screen }]
+    }
+
+    #[test]
+    fn the_desktop_is_reported_for_the_right_viewer_and_account_only() {
+        let (mut s, disk, t) = with(1);
+        assert_eq!(s.sessions(), [1]);
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 99), says(Kind::Desktop));
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 100), [], "only changes");
+        assert_eq!(disk.saved.borrow().len(), 1, "last use, once per connection");
+        assert_eq!(s.look(1, &desktop(1, LEE), Policy::default(), t, 100), says(Kind::Other), "another account");
+        let (mut s, disk, t) = with(2);
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 99), says(Kind::Other), "allowed for another account");
+        assert_eq!(s.look(1, &desktop(3, KIM), Policy::default(), t, 99), says(Kind::OtherSession));
+        assert!(disk.saved.borrow().is_empty());
+        assert_eq!(s.look(5, &desktop(5, LEE), Policy::default(), t, 99), [], "no viewer there");
+    }
+
+    #[test]
+    fn a_notice_closes_the_desktop_until_the_next_look() {
+        let (mut s, _, t) = with(1);
+        let f = desktop(1, KIM);
+        s.look(1, &f, Policy::default(), t, 1);
+        assert_eq!(s.notice(1, Notice::Locked), says(Kind::Lock));
+        let locked = Facts { locked: Some(true), ..f.clone() };
+        assert_eq!(s.look(1, &locked, Policy::default(), t, 1), []);
+        assert_eq!(s.notice(1, Notice::Changed), says(Kind::Other), "unlocked: not the desktop before the service has looked");
+        assert_eq!(s.look(1, &f, Policy::default(), t, 1), says(Kind::Desktop));
+        assert_eq!(s.notice(2, Notice::Locked), [], "a session without a viewer");
+    }
+
+    #[test]
+    fn a_new_connection_hears_the_screen_again() {
+        let (mut s, _, t) = with(1);
+        s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
+        s.from_broker(ToService::Viewer { session: 1, viewer: Some([1; 32]) }, t);
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Desktop));
+    }
+
+    #[test]
+    fn a_silent_viewer_is_not_watched_any_more() {
+        let (mut s, _, t) = with(1);
+        let at = |n| t + Duration::from_secs(n);
+        s.from_broker(ToService::Alive { session: 1 }, at(20));
+        s.look(1, &desktop(1, KIM), Policy::default(), at(50), 1);
+        assert_eq!(s.sessions(), [1]);
+        s.look(1, &desktop(1, KIM), Policy::default(), at(51), 1);
+        assert!(s.sessions().is_empty());
+        s.from_broker(ToService::Viewer { session: 1, viewer: Some([1; 32]) }, at(52));
+        s.broker_gone();
+        assert!(s.sessions().is_empty());
+    }
+
+    #[test]
+    fn a_broker_cannot_name_sessions_without_end() {
+        let (mut s, _, t) = with(1);
+        for session in 0..1000 {
+            s.from_broker(ToService::Viewer { session, viewer: Some([1; 32]) }, t);
+        }
+        assert_eq!(s.sessions().len(), SESSIONS);
+    }
+
+    #[test]
+    fn removing_counts_at_once_and_for_one_account() {
+        let (mut s, disk, t) = with(1);
+        s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
+        let remove = |account: &str, viewer| ToService::Remove { ticket: 7, account: account.into(), viewer };
+        let answer = |was| [FromService::ListChanged, FromService::Removed { ticket: 7, was }];
+        assert_eq!(s.from_broker(remove(LEE, Some([1; 32])), t), answer(Was::NotThere));
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), []);
+        assert_eq!(s.from_broker(remove(KIM, Some([1; 32])), t), answer(Was::Removed));
+        assert_eq!(disk.saved.borrow().last(), Some(&List::with(vec![entry(2, LEE)])));
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Other), "also before the broker reacts");
+        *disk.full.borrow_mut() = true;
+        assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::NotSaved));
+        assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::NotThere), "gone all the same");
+    }
+}

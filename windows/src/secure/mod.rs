@@ -9,7 +9,13 @@
 //! Everything here is free of I/O, clocks and Windows calls.
 
 pub mod broker;
+pub mod front;
 pub mod outer;
+pub mod pipe_a;
+pub mod pipe_b;
+pub mod service;
+pub mod store;
+pub mod watch;
 pub mod wire;
 #[cfg(test)]
 mod vectors;
