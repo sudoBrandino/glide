@@ -135,12 +135,14 @@ public enum ManagedPermissions {
     /// transfer whose id says who sends the data (the host's ids have bit 31 set), so every
     /// message of a forbidden transfer is refused whichever way it travels — except declines
     /// (FileAnswer with a nonzero status) and FileCancel, which only stop a transfer. FileCaps and
-    /// FilePullResult go host → viewer only, FilePull viewer → host only. Pasting copied files
-    /// (§6.7) uses the host's clipboard and sends its files: both must allow the way to the viewer.
+    /// FilePullResult go host → viewer only, FilePull viewer → host only. Pasting copied files uses the
+    /// clipboard and sends files: both must allow the way, to the viewer for the host's files (§6.7)
+    /// and to the host for the viewer's (§6.8).
     /// "No longer there" and a failed listing give nothing away and always go.
     public static func fileAllowed(_ f: FileMessage, _ perms: CloudPermissions, fromViewer: Bool) -> Bool {
         let p = effective(perms)
         func byTransfer(_ id: UInt32) -> Bool { FileOffers.isHostId(id) ? p.files.toViewerAllowed : p.files.toHostAllowed }
+        func copied(_ onViewer: Bool) -> Bool { onViewer ? viewerSendsCopiedFiles(p) : hostSendsCopiedFiles(p) }
         switch f {
         case .cancel: return true
         case let .answer(id, status, _): return status != 0 || byTransfer(id)
@@ -148,9 +150,9 @@ public enum ManagedPermissions {
         case .pull: return fromViewer && p.files.toViewerAllowed
         case let .pullResult(status, _): return !fromViewer && (p.files.toViewerAllowed || status != 0)
         case .caps: return !fromViewer && p.files != .off
-        case let .clip(_, items): return !fromViewer && (hostSendsCopiedFiles(p) || items == 0)
-        case let .clipListing(_, status, _, _, _): return !fromViewer && (hostSendsCopiedFiles(p) || status != 0)
-        case .clipList, .clipFetch: return fromViewer && hostSendsCopiedFiles(p)
+        case let .clip(_, items): return copied(fromViewer) || items == 0
+        case let .clipListing(_, status, _, _, _): return copied(fromViewer) || status != 0
+        case .clipList, .clipFetch: return copied(!fromViewer)  // asks for the other side's files
         }
     }
 
@@ -168,6 +170,8 @@ public enum ManagedPermissions {
     public static func hostSendsFiles(_ p: CloudPermissions) -> Bool { p.files.toViewerAllowed }
     /// Files copied here, pasted on the viewer's PC (PROTOCOL.md §6.7).
     public static func hostSendsCopiedFiles(_ p: CloudPermissions) -> Bool { hostSendsClipboard(p) && hostSendsFiles(p) }
+    /// Files copied on the viewer's computer, pasted on the host (PROTOCOL.md §6.8).
+    public static func viewerSendsCopiedFiles(_ p: CloudPermissions) -> Bool { hostAcceptsClipboard(p) && hostAcceptsFiles(p) }
     public static func hostSendsAudio(_ p: CloudPermissions) -> Bool { p.audio }
     /// Whether the viewer's size may change this Mac's display mode or resolution (switching the
     /// mode, sizing a virtual display). View only (§6.7): the size still drives scaling, nothing
@@ -288,6 +292,7 @@ public enum ManagedPermissions {
         if !usable(p.clipboard) { c.remove(.clipboard); c.remove(.clipboardPrivacy) }  // privacy means nothing without clipboard
         if !usable(p.files) { c.remove(.files) }
         if !hostSendsCopiedFiles(p) { c.remove(.fileClip) }
+        if !viewerSendsCopiedFiles(p) { c.remove(.viewerFileClip) }
         if !p.audio { c.remove(.audioPCM); c.remove(.audioOpus) }
         // Bit 17 only for a granted kind this build implements (PROTOCOL.md §7.2 step 1).
         if effective(p).securityKeys.kinds & SecurityKeyPolicy.implementedKinds == 0 { c.remove(.securityKeys) }

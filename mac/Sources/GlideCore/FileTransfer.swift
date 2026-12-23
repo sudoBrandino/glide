@@ -411,7 +411,7 @@ public enum FileCollector {
         for url in urls {
             let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
             var st = stat()
-            guard !name.isEmpty, name != "/", lstat(url.path, &st) == 0 else { out.skipped.append("\(url.path) (missing)"); continue }
+            guard !name.isEmpty, name != "/", lstat(url.path, &st) == 0 else { out.skipped.append("\(name.isEmpty || name == "/" ? "an item" : name) (missing)"); continue }
             switch st.st_mode & S_IFMT {
             case S_IFLNK: out.skipped.append("\(name) (link)")
             case S_IFDIR: if let f = walk(url, name, 1) { return .failure(f) }
@@ -833,8 +833,8 @@ public final class FileTransferEngine: @unchecked Sendable {
         if !c.skipped.isEmpty { onEvent(.info("Skipped \(FileOffers.fileText(c.skipped.count)) (links or special files): \(c.skipped.joined(separator: ", "))")) }
         if c.files.isEmpty { onEvent(.failed("Nothing to send (only empty folders or links)")); return startNext() }
         let id = nextId
-        nextId = nextId &+ 1
-        if nextId & ~FileMessage.hostIdBit == 0 || FileOffers.isHostId(nextId) != config.hostRole { nextId = config.hostRole ? FileMessage.hostIdBit | 1 : 1 }
+        // Bit 30 stays clear: with it set, an id names a paste (§6.7, §6.8).
+        nextId = (config.hostRole ? FileMessage.hostIdBit : 0) | max(1, (nextId + 1) & (FileMessage.hostFetchIdBit - 1))
         let o = FileOutgoing(id: id, c)
         out = o; outReported = false; phase = .offered; acked = 0
         publishProgress()

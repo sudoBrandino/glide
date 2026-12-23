@@ -382,7 +382,7 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x30` | Ping | `u64 client_time_us` |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only after the host sent `ClipboardCaps`) |
 | `0x62` | AudioEnable | `u8 enabled` — see §3.2 |
-| `0x70`–`0x7F` | File transfer | see §6 (only after the host sent `FileCaps`; `0x7B` and `0x7D` only after it set `FileCaps` bit 2, §6.7) |
+| `0x70`–`0x7F` | File transfer | see §6 (only after the host sent `FileCaps`; `0x7B` and `0x7D` only after it set `FileCaps` bit 2, §6.7; `0x7A` and `0x7C` only after it set bit 3, §6.8) |
 | `0x80` | LatencyEnable | `u8 flags` — see §3.4 |
 | `0x82` | LatencyReport | viewer latency breakdown — see §3.4 |
 | `0x91`, `0x93`–`0x95` | Security keys | `SkEnable`, channel data/acks/closes, see §7 (only after the host sent `SkCaps`) |
@@ -395,8 +395,8 @@ in place (unused) so a rollback to v1 binaries still works.
 sync (§5), `9` audio PCM, `10` audio Opus (reserved) (§3.2), `11` file transfer (§6), `12` input
 extensions (§3.6), `13` display selection (§3.5), `14–15` viewer keyboard geometry (a 2-bit
 field, §3.6), `16` clipboard privacy (§5), `17` security keys (§7), `18` USB redirection (§8, specified, not
-implemented), `19` UDP video transport (§9), `20` pasting copied files (§6.7), `21` host screen state
-(§3.7), `23` secure screens (§10, specified, not implemented). Hosts ignore bits
+implemented), `19` UDP video transport (§9), `20` pasting the host's copied files (§6.7), `21` host screen state
+(§3.7), `22` pasting the viewer's copied files on the host (§6.8), `23` secure screens (§10, specified, not implemented). Hosts ignore bits
 they don't know;
 codec selection looks at bits 0–7 only.
 `mode`: `0` fast (4:2:0 only), `1` sharp (4:4:4 every frame), `2` **hybrid** (4:2:0 while the screen
@@ -448,7 +448,7 @@ dimensions separately.
 | `0x51` | ClipboardCaps | `u32 formats`, `u32 max_bytes` — see §5 (only to clients with caps bit 8) |
 | `0x60` | AudioConfig | see §3.2 (only to clients with caps bit 9) |
 | `0x61` | AudioFrame | see §3.2 (only to clients with caps bit 9) |
-| `0x70`–`0x7F` | File transfer | see §6 (only to clients with caps bit 11; `0x7A` and `0x7C` only to clients with caps bit 20, §6.7) |
+| `0x70`–`0x7F` | File transfer | see §6 (only to clients with caps bit 11; `0x7A` and `0x7C` only to clients with caps bit 20, §6.7; `0x7B` and `0x7D` only to clients with caps bit 22, §6.8) |
 | `0x81` | FrameTiming | per-frame host timestamps, see §3.4 (only after `LatencyEnable`) |
 | `0x90`, `0x92`–`0x95` | Security keys | `SkCaps`, channel opens/data/acks/closes, see §7 (only to clients with caps bit 17) |
 | `0xA0`, `0xA2`–`0xA4` | USB redirection | `UsbCaps`, device data/acks/detaches, see §8 (only to clients with caps bit 18; specified, not implemented) |
@@ -1116,9 +1116,9 @@ over the existing encrypted record layer, only inside an authenticated session.
 | `0x78` | FilePull | C→H | (none) — "send me the files on your pasteboard" (Finder copy; viewer Ctrl+Alt+Shift+V) |
 | `0x79` | FilePullResult | H→C | `u8 status` (0 = an offer follows, else a reason, e.g. 11 nothing to send), `str detail` |
 | `0x7A` | FileClip | either | `u32 clip_id`, `u32 items` — the sender's clipboard now holds `items` copied files and folders (0 = it no longer holds the announced ones), §6.7, §6.8 |
-| `0x7B` | FileClipList | either | `u32 clip_id` — "which files are those?", §6.7 |
+| `0x7B` | FileClipList | either | `u32 clip_id` — "which files are those?", §6.7, §6.8 |
 | `0x7C` | FileClipListing | either | `u32 clip_id`, `u8 status` (0 = ok, else a reason, §6.5), `str detail`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) as in `FileOffer`. `count` = 0 unless `status` = 0 |
-| `0x7D` | FileClipFetch | either | `u32 fetch_id`, `u32 clip_id`, `u32 first_index` — "send the listed files from this one on", §6.7 |
+| `0x7D` | FileClipFetch | either | `u32 fetch_id`, `u32 clip_id`, `u32 first_index` — "send the listed files from this one on", §6.7, §6.8 |
 
 - `0x7A`–`0x7D`: the side with the copied files sends `FileClip` and `FileClipListing`, the other side
   `FileClipList` and `FileClipFetch`. §6.7 is the host's files, §6.8 the viewer's.

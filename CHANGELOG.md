@@ -32,6 +32,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
   the PC with ⌃⌥⇧V. Both are also under **Controls → Files**. They land in the *Glide* folder in
   Downloads. A Windows PC that controls another PC can do this too, and can paste the other PC's
   copied files into any folder. Needs this version on both computers.
+- Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
+  names and contents only when something there pastes them. Needs this version on both computers.
 - Mac, controlling a PC: a relative mouse for games and 3D programs, under **Controls → Input** or with
   ⌃⌥⇧G. The view keeps turning instead of stopping at the edge of the picture. Needs this version on
   both computers.
