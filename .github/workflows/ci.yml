@@ -145,6 +145,8 @@ jobs:
           cmp "$RUNNER_TEMP/u.json" docs/usb-vectors.json
           python3 tools/glide_udp.py --vectors "$RUNNER_TEMP/p.json"         # §9 UDP video path
           cmp "$RUNNER_TEMP/p.json" docs/udp-vectors.json
+          python3 tools/glide_secure.py --vectors "$RUNNER_TEMP/q.json"      # §10 secure screens: inner connection
+          cmp "$RUNNER_TEMP/q.json" docs/secure-vectors.json
           python3 tools/glide_udp.py --selftest
           python3 tools/mock_host.py --selftest                               # Python reference self-checks
       - name: Installers and packaging (shellcheck, parse the PowerShell, well-formed XML)
@@ -333,6 +335,7 @@ jobs:
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+          cargo clippy --locked --lib --features secure-screens -- -D warnings  # not in releases yet
       # Stamped with the commit like a release (version.rs COMMIT), so `Glide.exe --version` on a
       # test PC names the build it came from.
       - name: Cross-build Glide.exe and the forwarders glide-client.exe, glide-host.exe (x86_64-pc-windows-gnu)
@@ -354,6 +357,11 @@ jobs:
             # GUI subsystem (windows_subsystem = "windows"): no console window from Explorer.
             if ! x86_64-w64-mingw32-objdump -p "$EXE" | grep -qE '^Subsystem[[:space:]]+0+2[[:space:]]'; then
               echo "::error::$EXE is not a Windows GUI-subsystem program"; exit 1
+            fi
+            # Secure screens (PROTOCOL.md §10) stay out of releases until the service that checks the
+            # screen itself is finished.
+            if grep -aqE 'glide secure screens v1|glide-secure-v1' "$EXE"; then
+              echo "::error::$EXE contains the unreleased secure screens"; exit 1
             fi
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -490,6 +498,38 @@ jobs:
       - shell: pwsh
         run: windows\tests\planted-dlls.ps1 -Dir out\windows
 
+  # The finished programs and the MSI made of them have nothing that isn't released yet. The release
+  # workflow asks the same of the files it publishes.
+  msi:
+    permissions:
+      contents: read
+    name: Windows MSI (build, nothing unreleased in the files)
+    needs: [changes, rust]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.rust.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: glide-*windows-x64
+          path: out/windows
+          merge-multiple: true
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
+      - name: Build the MSI
+        run: packaging/windows/build-msi.ps1 -OutDir out -ExeDir out/windows
+      - name: Nothing unreleased in the programs or the MSI
+        run: windows/tests/release-files.ps1 -Exe (Get-ChildItem out/windows/*.exe).FullName -Msi (Get-Item out/Glide-*.msi).FullName
+
   # Microsoft Store MSIX: pack Glide.exe from the MinGW cross-build (same binary as release.yml),
   # validate manifest/resources/contents, sideload-test on a throwaway self-signed copy, and
   # upload the unsigned Glide_x64.msix artifact.
@@ -512,6 +552,14 @@ jobs:
       - name: Pack, validate and sideload-test MSIX
         shell: pwsh
         run: packaging/windows/build-msix.ps1 -OutDir out -ExeDir out/windows -SideloadTest
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Nothing unreleased in the package
+        shell: pwsh
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
+          windows/tests/release-files.ps1 -Msix out/Glide_x64.msix
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glide-msix-x64
@@ -525,7 +573,7 @@ jobs:
     permissions: {}
     name: CI OK
     if: always()
-    needs: [changes, vectors, mac, rust, linux, windows, planted, msix]
+    needs: [changes, vectors, mac, rust, linux, windows, planted, msi, msix]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

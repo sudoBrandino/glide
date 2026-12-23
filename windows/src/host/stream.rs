@@ -24,10 +24,24 @@ pub enum InputEvent {
         button: u8,
         down: bool,
     },
-    /// Notches, `dy > 0` = up, `dx > 0` = right.
+    /// Notches, `dy > 0` = up, `dx > 0` = right. `precise`: from a touchpad or another continuous
+    /// source, not a notched wheel.
     Wheel {
         dx: f32,
         dy: f32,
+        precise: bool,
+    },
+    /// Relative motion in device counts, `dy > 0` = down (§3.6).
+    MouseDelta {
+        dx: i16,
+        dy: i16,
+    },
+    /// The viewer's lock keys (`protocol::LOCK_*`, §3.6).
+    Locks(u8),
+    /// A media key, by its Consumer page usage (§3.6).
+    Consumer {
+        usage: u16,
+        down: bool,
     },
     Key {
         usage: u16,
@@ -68,6 +82,13 @@ pub enum Action {
 pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
     let m = ClientMsg::decode(pt).map_err(|e| e.to_string())?;
     let finite = |v: f32, max: f32| v.is_finite() && v.abs() <= max;
+    let wheel = |dx: f32, dy: f32, precise: bool| {
+        if finite(dx, 10000.0) && finite(dy, 10000.0) {
+            Ok(Action::Input(InputEvent::Wheel { dx, dy, precise }))
+        } else {
+            Err(format!("scroll out of range ({dx}, {dy})"))
+        }
+    };
     Ok(match m {
         ClientMsg::MouseMove { x, y } => {
             if !finite(x, 1000.0) || !finite(y, 1000.0) {
@@ -76,11 +97,13 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
             Action::Input(InputEvent::MouseMove { x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0) })
         }
         ClientMsg::MouseWheel { dx, dy } => {
-            if !finite(dx, 10000.0) || !finite(dy, 10000.0) {
-                return Err(format!("MouseWheel out of range ({dx}, {dy})"));
-            }
-            Action::Input(InputEvent::Wheel { dx, dy })
+            // Only the deltas tell the source here (§3.6): a notched wheel sends whole notches.
+            wheel(dx, dy, dx.fract() != 0.0 || dy.fract() != 0.0)?
         }
+        ClientMsg::Scroll { flags, dx, dy } => wheel(dx, dy, flags & crate::protocol::SCROLL_PRECISE != 0)?,
+        ClientMsg::MouseDelta { dx, dy } => Action::Input(InputEvent::MouseDelta { dx, dy }),
+        ClientMsg::LockState { locks } => Action::Input(InputEvent::Locks(locks)),
+        ClientMsg::ConsumerKey { usage, down } => Action::Input(InputEvent::Consumer { usage, down }),
         ClientMsg::MouseButton { button, down } => {
             if button > super::input::MAX_BUTTON {
                 return Err(format!("unknown mouse button {button}"));
@@ -106,9 +129,6 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::LatencyReport(_) => Action::Ignore("LatencyReport"),
         ClientMsg::SetDisplayPreference { .. } => Action::Ignore("SetDisplayPreference"),
         ClientMsg::SelectDisplay { display_id } => Action::SelectDisplay(display_id),
-        ClientMsg::Scroll { .. } | ClientMsg::MouseDelta { .. } | ClientMsg::LockState { .. } | ClientMsg::ConsumerKey { .. } => {
-            Action::Ignore("input extension (no InputCaps sent)")
-        }
         ClientMsg::Sk(_) => Action::Ignore("security keys (this host offers none, PROTOCOL.md §7.7)"),
         ClientMsg::Usb(_) => Action::Ignore("USB redirection (this host offers none, PROTOCOL.md §8.6)"),
     })
@@ -391,7 +411,7 @@ mod tests {
         assert!(d(ClientMsg::MouseMove { x: f32::NAN, y: 0.0 }).is_err());
         assert!(d(ClientMsg::MouseMove { x: 0.0, y: f32::INFINITY }).is_err());
         assert!(d(ClientMsg::MouseMove { x: 1000.5, y: 0.0 }).is_err());
-        assert_eq!(d(ClientMsg::MouseWheel { dx: 0.0, dy: -3.5 }), Ok(Action::Input(InputEvent::Wheel { dx: 0.0, dy: -3.5 })));
+        assert_eq!(d(ClientMsg::MouseWheel { dx: 0.0, dy: -3.5 }), Ok(Action::Input(InputEvent::Wheel { dx: 0.0, dy: -3.5, precise: true })));
         assert!(d(ClientMsg::MouseWheel { dx: f32::NEG_INFINITY, dy: 0.0 }).is_err());
         assert!(d(ClientMsg::MouseWheel { dx: 0.0, dy: 10001.0 }).is_err());
         assert_eq!(d(ClientMsg::MouseButton { button: 4, down: true }), Ok(Action::Input(InputEvent::MouseButton { button: 4, down: true })));
@@ -408,7 +428,15 @@ mod tests {
         );
         assert_eq!(d(ClientMsg::Ping { client_time_us: 77 }), Ok(Action::Pong { client_time_us: 77 }));
         assert!(matches!(d(ClientMsg::File(FileMsg::Pull)), Ok(Action::Ignore(_))));
-        assert!(matches!(d(ClientMsg::Scroll { flags: 1, dx: 0.0, dy: 1.0 }), Ok(Action::Ignore(_))));
+        let wheel = |dy, precise| Ok(Action::Input(InputEvent::Wheel { dx: 0.0, dy, precise }));
+        assert_eq!(d(ClientMsg::Scroll { flags: 1, dx: 0.0, dy: 1.0 }), wheel(1.0, true));
+        assert_eq!(d(ClientMsg::Scroll { flags: 0, dx: 0.0, dy: 0.5 }), wheel(0.5, false));
+        assert_eq!(d(ClientMsg::MouseWheel { dx: 0.0, dy: 2.0 }), wheel(2.0, false));
+        assert_eq!(d(ClientMsg::MouseWheel { dx: 0.0, dy: 0.25 }), wheel(0.25, true));
+        assert!(d(ClientMsg::Scroll { flags: 1, dx: f32::NAN, dy: 0.0 }).is_err());
+        assert_eq!(d(ClientMsg::MouseDelta { dx: -5, dy: 3 }), Ok(Action::Input(InputEvent::MouseDelta { dx: -5, dy: 3 })));
+        assert_eq!(d(ClientMsg::LockState { locks: 3 }), Ok(Action::Input(InputEvent::Locks(3))));
+        assert_eq!(d(ClientMsg::ConsumerKey { usage: 0xCD, down: true }), Ok(Action::Input(InputEvent::Consumer { usage: 0xCD, down: true })));
         assert!(dispatch(&[]).is_err());
         assert!(dispatch(&[0xEE]).is_err(), "unknown type: dropped, not fatal");
         assert!(dispatch(&[0x10, 0, 0]).is_err(), "truncated");

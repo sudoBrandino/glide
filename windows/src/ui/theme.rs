@@ -129,7 +129,26 @@ impl Palette {
             v.text_cursor.stroke = egui::Stroke::new(1.5, self.accent);
             s.interaction.selectable_labels = false;
             s.spacing.item_spacing = egui::Vec2::ZERO;
-            s.spacing.scroll = egui::style::ScrollStyle::thin();
+            // A thin bar over the edge, wider under the pointer; nothing around it.
+            s.spacing.scroll = egui::style::ScrollStyle {
+                bar_width: 7.0,
+                floating_width: 3.0,
+                floating_allocated_width: 0.0,
+                bar_outer_margin: 2.0,
+                handle_min_length: 36.0,
+                dormant_background_opacity: 0.0,
+                active_background_opacity: 0.0,
+                interact_background_opacity: 0.0,
+                dormant_handle_opacity: 0.55,
+                active_handle_opacity: 0.8,
+                interact_handle_opacity: 1.0,
+                fade: egui::style::ScrollFadeStyle { strength: 0.0, size: 0.0 },
+                ..egui::style::ScrollStyle::floating()
+            };
+            for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+                w.fg_stroke.color = if self.contrast { self.text } else { self.border_strong };
+                w.corner_radius = 4.0.into();
+            }
         });
     }
 
@@ -149,6 +168,10 @@ pub enum Type {
     /// A page's or a dialog's title.
     Title,
     Heading,
+    /// "Glide" beside the mark.
+    Wordmark,
+    /// Above a group of rows.
+    Group,
     /// A computer's name, a setting's name.
     Strong,
     Body,
@@ -166,6 +189,8 @@ impl Type {
         let (size, family) = match self {
             Type::Title => (24.0, DISPLAY),
             Type::Heading => (17.0, DISPLAY),
+            Type::Wordmark => (20.0, DISPLAY),
+            Type::Group => (12.0, SEMIBOLD),
             Type::Strong => (14.0, SEMIBOLD),
             Type::Body => (13.0, REGULAR),
             Type::Label => (13.0, SEMIBOLD),

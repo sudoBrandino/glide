@@ -136,7 +136,7 @@ fn run(side: Side) {
                         crate::viewer_log!("reverse connect: can't listen on port {w}: {e}; trying again every {} s", BIND_RETRY.as_secs());
                         let names: Vec<String> = rc::callers(&cfg).into_iter().map(|c| c.name).collect();
                         let what = if e.kind() == std::io::ErrorKind::AddrInUse { format!("Another program uses TCP port {w}") } else { format!("Glide can't listen on TCP port {w} ({e})") };
-                        (side.warn)("Your Mac can't connect to this PC", &format!("{what}, so {} can't connect to this PC. Glide keeps trying.", names.join(", ")));
+                        (side.warn)("A computer can't connect to this PC", &format!("{what}, so {} can't connect to this PC. Glide keeps trying.", names.join(", ")));
                     }
                     problem = Some((w, Instant::now()));
                 }

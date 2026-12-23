@@ -37,8 +37,9 @@ threat model say so in those words.
 | Administrator prompt on the secure desktop, user signed in | yes | |
 | Lock screen of the streamed user's own session | yes | |
 | Ctrl+Alt+Del where the lock screen asks for it | if Windows' policy allows it | |
+| *Send Ctrl+Alt+Del* from the viewer at any other time | no | [own step](#later-send-ctrlaltdel) |
 | Glide Cloud sessions | no | stage 4 |
-| Nobody signed in (after a restart or signing out) | no | own design |
+| Nobody signed in (after a restart or signing out) | no | [own proposal](REMOTE_SIGN_IN.md) |
 | Windows of elevated programs on the normal desktop | no | own design |
 | Prompts on the normal desktop (secure desktop turned off) | no | no |
 | Another account's session | **never** | **never** |
@@ -100,6 +101,10 @@ second whether that session is locked, and whether `consent.exe` or `LogonUI.exe
 starts the helper, which sees the desktop itself. The broker reports the desktop only if the service finds
 neither, or the helper sees that the normal desktop is back. What the agent says never counts for that, and
 if a check fails, the screen counts as unknown. *(CI in stage 2.)*
+
+**A locked session never counts as the desktop**, whatever the helper sees: Windows draws the lock screen's
+clock on the normal desktop. If the broker reported the desktop then, the first keys of a password typed at
+the clock would go through the ordinary Glide.
 
 **Helper.** Started on `winsta0\Winlogon`. All privileges but one are removed from its token
 (`SeChangeNotifyPrivilege` stays). That is tidiness, not a boundary: it still has the SYSTEM identity,
@@ -290,7 +295,7 @@ What else the lock screen offers:
 | Network | use it only if `LogonUI.exe` draws it |
 | Accessibility: Magnifier, Narrator, on-screen keyboard | open the menu with a click, but nothing in it. They are programs of their own: picture and input stop while one has a window there. Someone who needs them at the PC keeps them, and the Mac waits |
 | "I forgot my PIN" | the link itself, but nothing in the window it opens, if that is another program |
-| Lock picture before the password field | on Windows Server `LogonUI.exe` draws it. *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
+| Lock picture (clock) before the password field | seen in a VM with Windows Server 2025: it is on the *normal* desktop, and `LockApp.exe` runs. The user's programs can open that desktop, so the ordinary Glide takes it for the desktop. `Winlogon` is up for up to a second while Windows locks, and again from the password field on. The broker must not report the desktop then: a locked session never counts as one. How the Mac gets past the clock is for stage 2 to settle. *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
 
 Rule for all of them: a window that isn't `LogonUI.exe`'s gets neither picture nor input.
 
@@ -494,7 +499,8 @@ Glide.
 - **Fast user switching:** see *The lock screen and other accounts*. The Mac shows "The PC switched to
   another user" (screen 4).
 - **Nobody signed in.** No Glide runs then, so nothing answers the Mac. That needs a part that listens
-  on the network from startup, which is a much bigger step. Until then: lock the PC, don't sign out.
+  on the network from startup, which is a much bigger step ([proposal](REMOTE_SIGN_IN.md)). Until then: lock
+  the PC, don't sign out.
 - **Elevated windows on the normal desktop.** Controlling them is as powerful as answering prompts, and
   malware can draw over them. The picture would have to come from the helper too.
 
@@ -709,6 +715,60 @@ a real PC. They start from Glide 3's move of the platform-neutral host code.
 | 2 | Service, helper, MSI, switch from the per-user install, set-up window, policy, event log, THREAT_MODEL.md, user guide |
 | 3 | Real-PC test, a security review by someone who didn't build it, then release |
 | 4 | Glide Cloud: signed grants, permission, audit event (needs changes in glide-cloud) |
+
+### Stage 2 in parts
+
+Remote unlocking comes first, administrator prompts second. Each part is a PR with its own tests, and each
+stays behind the build switch that keeps the feature out of releases.
+
+| Part | Contents | Needs |
+|---|---|---|
+| 2.1 | `glide-secure.exe` with service and broker: pipes and who may use them, key and list, session and lock state, machine policy, version check | |
+| 2.2 | Helper for the lock screen: picture, input, prompt numbers, window checks for `LogonUI.exe` | 2.1 |
+| 2.3 | Lock again, sign-in to another account, event log | 2.2 |
+| 2.4 | Set-up window, typed code, comparison on the Ctrl+Alt+Del screen, *Remove* | 2.2 |
+| 2.5 | Agent passes the bytes on; the Mac uses its side of stage 1: blocking, lock frame, set-up, *Forget* | 2.1 |
+| 2.6 | MSI: services, fixed folder, key and list across an upgrade, nothing left after removal | 2.1 |
+| | *From here the lock screen works from end to end on a test machine* | |
+| 2.7 | Administrator prompts: `consent.exe`, prompts one behind the other, the second permission | 2.3 to 2.6 |
+| 2.8 | Switch from the per-user install, with its firewall rules | 2.6 |
+| 2.9 | THREAT_MODEL.md, user guide, text for the release notes | all |
+
+2.3, 2.4, 2.5 and 2.6 don't depend on each other. Stage 3 needs all of them.
+
+**Getting past the clock** belongs to 2.2. The password field appears after any key press, and that press
+holds no secret. The clock is on the normal desktop, so the helper doesn't serve it. Planned: a request in the
+inner connection, for which the service runs a small program with the user's own rights that presses one fixed
+key, only while the session is locked. That is how it already locks. PROTOCOL.md §10.4 has no message for
+it yet; it is added and looked at by the reviewer before 2.2. Where Windows wants Ctrl+Alt+Del at that
+point, [Special cases](#special-cases) applies. *(CI and the VM first, Windows 11: real PC.)*
+
+### Later: Send Ctrl+Alt+Del
+
+A menu item in the viewer, on the Mac and on Windows, that opens the Ctrl+Alt+Del screen on the PC at any
+time, not only where the lock screen asks for it. **Not part of stages 1 to 3, and it changes nothing in
+them.** It gets its own security review before anything is built.
+
+What is clear already:
+- Windows takes it from a system service only (`SendSAS`), and only if its policy allows services. So the
+  request goes through the inner connection to the broker, never through the ordinary Glide. As in
+  [Special cases](#special-cases), Glide doesn't change that policy silently and says so if it is in the way.
+- The same consent and the same checks as for secure screens: only a viewer that is allowed for the account
+  whose session is at the screen, never another session.
+- What comes up is a secure screen like any other. The rules for pictures and input stay as they are.
+
+What the review has to settle:
+- **A new message or a new condition.** Today `SecureAttention` needs the prompt number of the lock screen
+  (PROTOCOL.md §10.4), and the normal desktop has none. What replaces it as the proof that the person has
+  just asked for this?
+- **The set-up relies on this screen.** The person presses Ctrl+Alt+Del at the PC and compares the code
+  there ([Consent](#consent)). While a set-up window is open, a request from a viewer has to be refused, so
+  that this screen only ever comes up there because someone at the PC pressed the keys.
+- **Someone at the PC is interrupted by it.** How often may it come, and what does the line at the top say?
+- **What that screen offers:** signing out, switching the user, changing the password. Which of these may a
+  viewer reach, and does the PC have to lock again afterwards?
+- **The Windows viewer** has no inner connection yet. It needs the viewer's side of PROTOCOL.md §10 first,
+  with everything that belongs to it: storage, set-up, lock frame, quiet pause.
 
 In THREAT_MODEL.md, stage 2 adds an actor ("a Mac allowed to answer administrator prompts: an
 administrator of this PC"), the broker's key and list as assets, the table of risks above, and the
