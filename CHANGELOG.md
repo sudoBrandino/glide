@@ -16,6 +16,14 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: files received from the Mac with Ctrl+Alt+Shift+V or *Send Files to Viewer…* keep the
+  date they were last changed, instead of getting the time they arrived. Files pasted in Windows
+  Explorer already did.
+- Windows: This computer no longer says that only a Windows Firewall prompt lets Glide in when
+  Glide's own rule is there and just the one for reverse connect is missing.
+
 ## [0.9.4] - 2026-12-22
 
 Copy files on the Mac and paste them straight into a folder on the PC. That needs 0.9.4 on both

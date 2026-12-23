@@ -487,7 +487,7 @@ impl AppCheck {
             ));
         }
         if !self.own && self.ok() && !self.host.blocks_all {
-            s.push_str(" Only a rule from a Windows Firewall prompt lets Glide in, and that can change: Repair adds Glide’s own rule.");
+            s.push_str(" Some of Glide’s access comes only from a rule added by a Windows Firewall prompt, and that can change: Repair adds Glide’s own rule.");
         }
         if self.old > 0 && self.ok() {
             s.push_str(" Repair also removes the old Glide Viewer and Glide Host rules.");
