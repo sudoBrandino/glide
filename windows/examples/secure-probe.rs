@@ -266,7 +266,7 @@ mod probe {
         while sent < 100 << 20 && c.write(&block, SHORT).is_ok() {
             sent += block.len();
         }
-        say(format!("sent less than 1 MB: {}", sent < 1 << 20));
+        say(format!("sent {}", if sent < 1 << 20 { "less than 1 MB".into() } else { format!("{} kB", sent >> 10) }));
     }
 
     /// What a process may do.

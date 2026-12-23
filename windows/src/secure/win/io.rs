@@ -15,7 +15,7 @@ use windows::Win32::Storage::FileSystem::{
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::*;
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentThread, OpenThreadToken, SetEvent, WaitForMultipleObjects, INFINITE};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentThread, OpenThreadToken, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /// How long a client waits while the server makes room for it.
@@ -288,6 +288,12 @@ impl Conn {
     /// it was over before it began.
     fn run(&self, wait: Option<Duration>, closable: bool, start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<bool>) -> std::result::Result<u32, Stop> {
         let gone = |e: Error| Stop::Gone(e.to_string());
+        // Asked before each one: a program that writes without a pause gives every read its bytes at once, and
+        // the wait below would never see the end.
+        // SAFETY: a valid handle.
+        if closable && unsafe { WaitForSingleObject(self.end.0, 0) } == WAIT_OBJECT_0 {
+            return Err(Stop::Closed);
+        }
         let done = event().map_err(Stop::Gone)?;
         let mut ov = OVERLAPPED { hEvent: done.0, ..Default::default() };
         match start(&mut ov) {

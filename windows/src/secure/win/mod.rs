@@ -23,7 +23,7 @@ pub const PIPE_A: &str = r"\\.\pipe\GlideSecureBroker";
 pub const PIPE_B: &str = r"\\.\pipe\GlideSecureService";
 
 /// Everything a client of our pipes needs: read, write, and read the owner. Not the right to create
-/// another instance of the pipe, which `GENERIC_WRITE` includes, so clients have to ask for exactly this.
+/// another instance of the pipe, which `GENERIC_WRITE` in an access list includes.
 pub const PIPE_CLIENT: u32 = 0x0012_019B;
 
 type Result<T> = std::result::Result<T, String>;

@@ -121,8 +121,9 @@ try {
     # ---- pipes: who gets in ----
 
     $r = Probe user 'open', $pipeA
-    Check 'a user at pipe A: a client and no more' ($r[0] -eq 'client: allowed' -and @($r -match '^(generic|change access|take): refused 0x80070005').Count -eq 3) $r
-    # The same pipe with and without the right to create an instance: is it the access list that refuses?
+    Check 'a user at pipe A: a client and no more' ($r[0] -eq 'client: allowed' -and @($r -match '^(change access|take): refused 0x80070005').Count -eq 2) $r
+    # The right to create an instance is part of what `generic` got, but Windows gives that to every client
+    # and asks the list again when someone creates one. The same pipe with and without that right shows it.
     foreach ($t in @{ Rights = '0x12019b'; Says = 'refused*0x80070005*' }, @{ Rights = '0x12019f'; Says = 'created' }) {
         $p = "\\.\pipe\GlideTest$($t.Rights)"
         $s = Start-Probe admin 'serve', $p, '8', "D:P(A;;GA;;;BA)(A;;$($t.Rights);;;IU)S:(ML;;NW;;;ME)"
@@ -144,7 +145,7 @@ try {
     $r = Probe user 'anonymous'
     Check 'a client that hides who it is' ($r -contains 'disconnected') $r
     $r = Probe user 'junk'
-    Check 'more bytes than a viewer sends' ($r -contains 'sent less than 1 MB: True') $r
+    Check 'more bytes than a viewer sends' ($r -contains 'sent less than 1 MB') $r
     $c = Start-Probe user 'crowd', '300'
     $null = Wait-For { (Peek-Probe $c) -match 'open later' } 30
     # It still holds its ends of all 300: that mustn't keep anyone else out.
