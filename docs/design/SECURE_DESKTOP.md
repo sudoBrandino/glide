@@ -81,8 +81,8 @@ threat model say so in those words.
 All three privileged roles are one new program, `glide-secure.exe`. It contains no network, clipboard,
 file or cloud code.
 
-**Agent.** Notices the secure desktop (as in step 1) and offers the Mac the inner connection. It can
-drop or delay bytes, so malware can block the feature. It can't use it.
+**Agent.** Offers the Mac the inner connection and passes its bytes on. It can drop or delay them, so
+malware can block the feature. It can't use it.
 
 **Broker.** Runs as its own service account (`NT SERVICE\GlideSecureBroker`) with a write-restricted
 token. Its service entry lists the one privilege it may have, `SeChangeNotifyPrivilege`: without such a
@@ -93,6 +93,13 @@ allowed list, and turns pixels into H.264 with Windows' software encoder.
 of taking the broker's word. It checks the session, starts the helper, and stops it when the secure
 screen goes away, the session changes or the broker goes quiet. While no allowed Mac is at a secure
 screen, no Glide process runs as SYSTEM in the user's session.
+
+**Which screen it is,** the service and the helper find out themselves, because the Mac opens the normal
+session on the word "desktop". While an allowed Mac is connected, the service checks at least four times a
+second whether that session is locked, and whether `consent.exe` or `LogonUI.exe` runs in it. If so, it
+starts the helper, which sees the desktop itself. The broker reports the desktop only if the service finds
+neither, or the helper sees that the normal desktop is back. What the agent says never counts for that, and
+if a check fails, the screen counts as unknown. *(CI in stage 2.)*
 
 **Helper.** Started on `winsta0\Winlogon`. All privileges but one are removed from its token
 (`SeChangeNotifyPrivilege` stays). That is tidiness, not a boundary: it still has the SYSTEM identity,
@@ -117,8 +124,8 @@ like the rest.
 ## The inner connection
 
 New capability bit 23 and message types `0xC0–0xCF`: `SecureOpen`, `SecureData` and `SecureClose`.
-To everything but the Mac and the broker they are opaque. The exact format comes with stage 1, for
-review, in PROTOCOL.md with test vectors.
+To everything but the Mac and the broker they are opaque. The exact format is in
+[PROTOCOL.md §10](../PROTOCOL.md#10-secure-screens-v113); test vectors come with the code.
 
 - The same Noise XX handshake and 6-digit code as normal pairing, with a different prologue, so
   messages from one can't be used in the other. The code is typed at the PC, not compared by eye
@@ -129,29 +136,40 @@ review, in PROTOCOL.md with test vectors.
   say that too. If the key changes later, the Mac refuses and says so.
 - Broker → Mac: which screen it is and what is allowed, prompt number, challenge, video configuration,
   video frames, end.
-- Mac → broker: key, pointer, button, wheel, release all, Ctrl+Alt+Del, "this picture was shown",
-  answer to a challenge, keyframe request. No text, no names, no lengths chosen by the sender.
+- Mac → broker: whole key presses, whole clicks, pointer, wheel, Ctrl+Alt+Del, "this picture was shown",
+  answer to a challenge, answer to dropped input, keyframe request. Half a key press or click can't be
+  sent, so nothing can stay held, and a lost message can't complete a click. No text, no names, no
+  lengths chosen by the sender.
 - A password typed on the Mac for a prompt or the lock screen passes the user's programs encrypted.
 
 **The picture goes the same way.** If the ordinary process sent it, malware could show a harmless
 prompt over a real one. The Mac draws a frame with a lock symbol, outside the picture, only for
-pictures from the inner connection. For a PC with a stored broker key, `access` in `HostState` counts
-for screens 1–3 only while that connection is up.
+pictures from the inner connection.
+
+**The normal session opens only on the broker's word.** Malware can cut both connections in the middle of
+a password, claim that the desktop is back and show a false lock screen as normal video. So for a PC with a
+stored broker key, the Mac opens the inner connection with every session and keeps it open. It sends normal
+input and shows the normal picture only after the broker reported the desktop on the *current* inner
+connection. Without that connection, both stay blocked, and so do the clipboard and copied files. A short
+gap isn't mentioned. After five seconds the Mac says what is missing and offers *Continue without it*, for
+this session only, with a warning not to type a password there.
 
 **A click meant for something else must not approve a prompt.** The ordinary Glide passes the bytes on,
 so malware can hold the picture, the confirmation or a click back and choose when each arrives. Three
 rules, each checked by a part that it can't influence:
 
-1. **The Mac waits.** It drops all input until one second after it first drew that prompt, and until
-   every key and button has been up once since then. The Mac is the only part that knows what its user
-   could see. Keys and buttons held from before don't count (the gate from step 1).
+1. **The Mac waits.** After it first drew that prompt, it drops all input until no key and no button was
+   down for one second in a row. That every key was up once isn't enough: a fast typist does that between
+   two letters. The Mac is the only part that knows what its user could see.
 2. **The broker waits too,** 500 ms from the Mac's confirmation, not from sending the picture.
 3. **The helper gives each prompt a number.** It is random, 64 bits, and stands for one window: process,
    the time the process was created, and window. Every input command carries the number from the Mac all
    the way to the helper. The helper compares it in the same step as its window check, right before
-   `SendInput`. A new prompt, or another program coming to the front, gets a new number, and whatever is
-   still queued for the old one is discarded. Before it accepts input for a new number, the helper
-   releases all modifiers, so that a held Alt can't turn a "y" into Alt+Y.
+   `SendInput`. The number is new *each time* a window comes to the front and is never used again.
+   Whatever is still queued for the old one is discarded, and after its first drop the helper drops
+   everything until the Mac has reacted. The first picture of every number is a complete one. Before it
+   accepts input for a new number, the helper releases all modifiers, so that a held Alt can't turn a "y"
+   into Alt+Y.
 
 **Old messages must not count as new.** Malware can't forge the Mac's messages, but it can save them up
 and pass them on later: signs of life to keep the PC unlocked, or a password with Enter.
@@ -161,10 +179,18 @@ and pass them on later: signs of life to keep the PC unlocked, or a password wit
 - Every input carries the latest challenge that the Mac has. The broker drops input whose challenge it
   sent more than 2 seconds ago. The age counts from the broker's own clock, so a withheld challenge
   doesn't help either.
-- After one dropped input, the broker drops all of it until the Mac has answered that it knows. Otherwise
-  a password could arrive with a letter missing.
+- After one dropped input, the broker drops all of it until the Mac has answered that it knows. The Mac
+  answers only after the same second without a key or button, and asks the person to type again. Otherwise
+  the end of a password, with Enter, could arrive behind a missing letter.
+- After a secure screen, the keyboard needs the same second without a key before it works on the desktop.
 - On a connection with more than about a second of delay, input is then dropped too. The Mac says that
   the connection is too slow for this screen, instead of losing keys silently.
+
+**What malware on the PC can still do:**
+- It sees when each sealed message passes and how large it is. From that it can estimate how long a password
+  is and the rhythm in which it was typed.
+- On the real desktop it can always draw a false lock screen, as it can for someone sitting at the PC. Only
+  the missing lock frame gives it away. So set-up tells the person to type a password only inside that frame.
 
 ## Who checks what
 
@@ -292,6 +318,8 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
   failures the window closes. One click on the Mac is one attempt; the Mac never tries again by itself.
   On both sides, every attempt that ends after handshake message 3 counts as a failure, also a
   connection that just drops. Otherwise malware could throw away attempts until its code happens to fit.
+- Only the Windows session that the window is in can pair. A program of another signed-in account can
+  open pipe A too, but its requests are refused and don't count.
 - **The account** is the one of the session that the window is in. The service reads it from Windows,
   and the window shows it. Neither the ordinary Glide nor the window can choose it. When a standard user
   starts set-up and an administrator types their password, the window runs as the administrator; the
@@ -308,8 +336,8 @@ It shows the Mac's name, the account and the two choices:
 **Last step: the Mac checks the PC.** The typed code proves the Mac to the PC, not the other way round.
 Malware in the middle could tell the Mac that all went well, become the broker that the Mac trusts, and
 later collect the password typed there. So the window asks the person to press **Ctrl+Alt+Del**. On that
-screen, where the user's programs can't draw, the helper shows a line with the code of the broker's
-connection: "Glide: *Studio Mac*, code `973 429`". The person compares it with the Mac and confirms
+screen, where the user's programs can't draw, the helper shows "Glide: *Studio Mac*", and on a line of its
+own the code of the broker's connection: `973 429`. The person compares it with the Mac and confirms
 there. Only then does the Mac store the broker's key. Without the line or with another code, the answer
 is *Doesn't match*, and nothing is stored. This happens once per Mac. In CI the line shows over that
 screen. *(Windows 11: real PC.)*
@@ -515,9 +543,28 @@ Each belongs to the stage that builds what it tests; nothing goes to the next st
 - A man in the middle at set-up with its own key: the typed code never fits. It says "paired" to the
   Mac: the Mac stores nothing. It drops attempts after message 3: three, then it is over, and the Mac
   never tries again by itself. A second request.
-- After one input that was too old, nothing arrives until the Mac has reacted.
+- A request from another Windows session while the window is open: refused, not counted, and the running
+  pairing goes on. A confirmation before the code was typed.
+- After one input that was too old, nothing arrives until the Mac has reacted. Someone who types a password
+  fast through a lost key: neither the rest nor Enter arrives.
+- **Cutting in the middle of a password,** then claiming that the desktop is back and showing a false lock
+  screen: the inner connection alone, the whole session with a reconnect, both. The same without
+  `SecureCaps`, with AuthResult 1, with a changed key and with screen 4. No key, click, clipboard content or
+  file name reaches the normal session, and none of its video is drawn. After the broker reports the desktop
+  on a new inner connection, both work again. What was copied in between isn't sent later.
+- *Continue without it* is never the default, ends with the session, and *Forget* ends the question.
+- Every message in every phase, on both sides: only those in the table of PROTOCOL.md are accepted. Input
+  from a Mac that is still pairing, a picture before the last step.
+- A Mac that is allowed for one account, connecting through the session of another: unknown.
+- The first picture of a prompt isn't a complete one, or arrives late: nothing is drawn or confirmed. A
+  confirmation for a picture that was never sent.
+- A click whose second half would be late: there is none to hold back. Moving away before letting go sends
+  nothing.
+- An unfinished handshake or a pairing while an allowed Mac is connected: its connection stays.
+- Unknown values for the screen end the connection. A false broker that answers 2 or 5 uses up attempts.
 - Two prompts in a row, with input sent as the first one closes: the second gets none of it.
-- The Mac's one second, keys held from before, a slow connection.
+- The Mac's one second without a key, keys held from before, a slow connection. Every key that isn't on
+  the list in PROTOCOL.md is refused.
 - Fuzzing for the inner connection. Test vectors in Rust, Swift and Python.
 
 **Stage 2, in CI**, on throwaway Windows machines:
@@ -532,6 +579,8 @@ Each belongs to the stage that builds what it tests; nothing goes to the next st
 - Broker, service and helper together on a protected test desktop, with a test build that accepts it.
   Release builds don't contain that switch, and CI checks this.
 - Rules without Windows: permissions, prompt numbers, the 500 ms, session changes, policy, versions.
+- The helper drops one input, and the same window comes back to the front: nothing that was on its way counts.
+- The agent claims the desktop while a prompt or the lock screen is up: the broker doesn't repeat it.
 - Fuzzing for pipe A and pipe B.
 - **Two real prompts, one queued behind the other,** with input sent as the first one closes. Alt held
   from the first to the second.
@@ -663,8 +712,9 @@ a real PC. They start from Glide 3's move of the platform-neutral host code.
 
 In THREAT_MODEL.md, stage 2 adds an actor ("a Mac allowed to answer administrator prompts: an
 administrator of this PC"), the broker's key and list as assets, the table of risks above, and the
-remaining risks: an allowed Mac that is taken over, the unsigned MSI and the unsigned prompt (see
-*Installing and updating*), and what the lock screen shows and offers of other accounts.
+remaining risks: what malware can still do ([above](#the-inner-connection)), an allowed Mac that is taken
+over, the unsigned MSI and the unsigned prompt (see *Installing and updating*), and what the lock screen
+shows and offers of other accounts.
 
 ## Security review
 
@@ -689,8 +739,14 @@ text above: the Mac checks the PC on the Ctrl+Alt+Del screen, one attempt per cl
 the set-up desktop, SYSTEM as owner of key, list and pipe B, and the prompt number checked again after
 copying the picture.
 
-It agreed with the first and third point of [Decided after stage 0](#decided-after-stage-0), with
-additions that are included, and replaced ending `Utilman.exe` by asking its window to close.
+A third look read the protocol text (PROTOCOL.md §10, commit f0bab50) and cleared the broker's code with
+eight points, which are in both files: the normal session opens only on the broker's word, which messages
+are valid when, no clipboard while input is blocked, no input behind a drop in the helper, a complete first
+picture, whole clicks, when an old connection ends, and unknown screens.
+
+In the first look it agreed with the first and third point of
+[Decided after stage 0](#decided-after-stage-0), with additions that are included, and replaced ending `Utilman.exe` by asking
+its window to close.
 
 ## Decisions
 
