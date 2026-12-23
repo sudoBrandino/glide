@@ -16,6 +16,7 @@
 //! - `evdev`: HID usage → Linux key code;
 //! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
 //!   the viewer is told (§3.7);
+//! - `displays`: which display a session streams and what the viewer is told about it (§3.5);
 //! - `hdr`: HDR desktops (scRGB) → SDR: SDR white level, capture format choice, and a reference
 //!   of the GPU tone-mapping math.
 //!
@@ -25,6 +26,7 @@
 
 pub mod auth;
 pub mod cursor;
+pub mod displays;
 pub mod evdev;
 pub mod hdr;
 pub mod input;

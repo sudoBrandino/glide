@@ -1,0 +1,331 @@
+//! Which display a session streams, and what the viewer is told about it (PROTOCOL.md §3.5), host
+//! side and platform independent: a host lists its displays and captures the one this picks. The
+//! same rules as the Mac host's (`DisplaySelection`, `Session.selectDisplay`).
+//!
+//! The host calls `select` for SelectDisplay and `refresh` with a fresh list now and then, and starts
+//! its capture again on `target` when `needs_switch`. It calls `captured` right after the VideoConfig
+//! of every capture (re)start, or `give_up` when the display asked for can't be captured. What they
+//! return is to be sent, in order.
+
+use crate::displays::DisplayIdentity;
+use crate::protocol::{
+    HostMsg, MacDisplay, DISPLAY_FLAG_DEFAULT, DISPLAY_FLAG_MAIN, DISPLAY_REASON_DEFAULT, DISPLAY_REASON_FALLBACK, DISPLAY_REASON_RESTORED,
+    DISPLAY_REASON_SELECTED, DISPLAY_REASON_UNAVAILABLE,
+};
+
+/// Most displays a list has (§3.5).
+const LIST_MAX: usize = 32;
+
+pub struct SessionDisplays {
+    /// The viewer has caps bit 13; without it nothing is sent.
+    enabled: bool,
+    displays: Vec<MacDisplay>,
+    /// The viewer's choice, by identity: it survives the display going away and coming back.
+    selection: Option<DisplayIdentity>,
+    /// The display being captured; None before the first capture.
+    streamed: Option<u32>,
+    /// A SelectDisplay waiting for its capture.
+    requested: Option<Request>,
+    /// Capture was to show this display and showed another one: not tried again until the
+    /// displays change.
+    unobtainable: Option<u32>,
+    /// The last list sent.
+    sent: Option<(u32, u32, Vec<MacDisplay>)>,
+}
+
+struct Request {
+    id: u32,
+    /// The selection before it, for when it fails.
+    before: Option<DisplayIdentity>,
+    failed: bool,
+}
+
+impl SessionDisplays {
+    pub fn new(enabled: bool, displays: Vec<MacDisplay>) -> SessionDisplays {
+        SessionDisplays { enabled, displays: ordered(displays), selection: None, streamed: None, requested: None, unobtainable: None, sent: None }
+    }
+
+    /// The displays changed (plugged, unplugged, rearranged, another mode). The caller then checks
+    /// `target`.
+    pub fn refresh(&mut self, displays: Vec<MacDisplay>) -> Vec<HostMsg> {
+        let displays = ordered(displays);
+        if displays != self.displays {
+            self.displays = displays;
+            self.unobtainable = None;
+        }
+        // Not while a switch is under way: the list then comes with the new capture.
+        if self.streamed.is_some() && self.streamed == self.target() {
+            self.list()
+        } else {
+            vec![]
+        }
+    }
+
+    /// The display to capture now: the selection while it is there, else the main display. None
+    /// without any display.
+    pub fn target(&self) -> Option<u32> {
+        self.selected_now().or_else(|| self.default_display())
+    }
+
+    /// The selected display's id, while it is there.
+    fn selected_now(&self) -> Option<u32> {
+        self.selection.as_ref()?.find(&self.displays)
+    }
+
+    /// Another display than the captured one is to be streamed.
+    pub fn needs_switch(&self) -> bool {
+        let t = self.target();
+        self.streamed.is_some() && t.is_some() && t != self.streamed && t != self.unobtainable
+    }
+
+    /// A SelectDisplay waits for its capture.
+    pub fn switching(&self) -> bool {
+        self.requested.as_ref().is_some_and(|r| !r.failed)
+    }
+
+    /// The display asked for can't be captured: back to what was selected before. The viewer hears
+    /// about it with the next capture.
+    pub fn give_up(&mut self) {
+        if let Some(r) = self.requested.as_mut().filter(|r| !r.failed) {
+            r.failed = true;
+            self.selection = r.before.take();
+        }
+    }
+
+    /// SelectDisplay(`id`), 0 = the default. The answer comes now unless `target` changed; then it
+    /// comes with the new capture.
+    pub fn select(&mut self, id: u32) -> Vec<HostMsg> {
+        if !self.enabled {
+            return vec![];
+        }
+        let found = self.displays.iter().find(|d| d.id == id).map(DisplayIdentity::of);
+        if id != 0 && found.is_none() {
+            return self.changed(DISPLAY_REASON_UNAVAILABLE, id);
+        }
+        let before = std::mem::replace(&mut self.selection, found);
+        self.unobtainable = None;
+        if self.streamed.is_none() || self.target() != self.streamed {
+            // Asked again before the first request's capture: that one's fallback still holds.
+            let before = match self.requested.take() {
+                Some(r) if !r.failed => r.before,
+                _ => before,
+            };
+            self.requested = Some(Request { id, before, failed: false });
+            return vec![];
+        }
+        self.requested = None;
+        let mut out = self.list();
+        out.extend(self.changed(DISPLAY_REASON_SELECTED, id));
+        out
+    }
+
+    /// Capture (re)started on `id`; its VideoConfig has been sent.
+    pub fn captured(&mut self, id: u32) -> Vec<HostMsg> {
+        let asked = self.requested.as_ref().is_some_and(|r| !r.failed && r.id != 0);
+        if self.target() != Some(id) || asked && self.selected_now() != Some(id) {
+            // It went away in between, or can't be captured.
+            self.give_up();
+            self.unobtainable = self.target().filter(|&t| t != id);
+        }
+        let before = self.streamed.replace(id);
+        let requested = self.requested.take();
+        let mut out = self.list();
+        // The first capture needs no explanation, unless the viewer had already asked for a display.
+        if (before == Some(id) || before.is_none()) && requested.is_none() {
+            return out;
+        }
+        let wanted = self.selected_now();
+        let (reason, requested) = match (requested, &self.selection) {
+            (Some(r), _) if r.failed => (DISPLAY_REASON_UNAVAILABLE, r.id),
+            (Some(r), _) => (DISPLAY_REASON_SELECTED, r.id),
+            (None, None) => (DISPLAY_REASON_DEFAULT, 0),
+            (None, Some(_)) if wanted == Some(id) => (DISPLAY_REASON_RESTORED, id),
+            (None, Some(s)) => (DISPLAY_REASON_FALLBACK, s.id),
+        };
+        out.extend(self.changed(reason, requested));
+        out
+    }
+
+    fn default_display(&self) -> Option<u32> {
+        self.displays.iter().find(|d| d.flags & DISPLAY_FLAG_MAIN != 0).or(self.displays.first()).map(|d| d.id)
+    }
+
+    fn changed(&self, reason: u8, requested: u32) -> Vec<HostMsg> {
+        if !self.enabled {
+            return vec![];
+        }
+        vec![HostMsg::DisplayChanged { display_id: self.streamed.or_else(|| self.target()).unwrap_or(0), reason, requested }]
+    }
+
+    /// DisplayList, if it says something new.
+    fn list(&mut self) -> Vec<HostMsg> {
+        let (true, Some(streamed)) = (self.enabled, self.streamed) else { return vec![] };
+        // The selection's current id; while it is away, its last one.
+        if let Some(s) = &mut self.selection {
+            s.id = s.find(&self.displays).unwrap_or(s.id);
+        }
+        let selected = self.selection.as_ref().map_or(0, |s| s.id);
+        let default = self.default_display();
+        let mut displays = self.displays.clone();
+        for d in &mut displays {
+            d.flags = d.flags & !DISPLAY_FLAG_DEFAULT | if Some(d.id) == default { DISPLAY_FLAG_DEFAULT } else { 0 };
+        }
+        let now = (streamed, selected, displays);
+        if self.sent.as_ref() == Some(&now) {
+            return vec![];
+        }
+        self.sent = Some(now.clone());
+        vec![HostMsg::DisplayList { streamed, selected, displays: now.2 }]
+    }
+}
+
+/// List order: left to right (§3.5).
+fn ordered(mut displays: Vec<MacDisplay>) -> Vec<MacDisplay> {
+    displays.sort_by_key(|d| (d.x, d.y, d.id));
+    displays.truncate(LIST_MAX);
+    displays
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn display(id: u32, x: i32, serial: u32) -> MacDisplay {
+        let flags = if x == 0 { DISPLAY_FLAG_MAIN } else { 0 };
+        MacDisplay { id, flags, x, width: 1920, height: 1080, vendor: 7, model: 9, serial, name: format!("Screen {serial}"), ..Default::default() }
+    }
+
+    fn two() -> Vec<MacDisplay> {
+        vec![display(2, 1920, 22), display(1, 0, 11)]
+    }
+
+    /// (kind, ids): a list as (streamed, selected), a change as (display, reason, requested).
+    fn short(m: &[HostMsg]) -> Vec<String> {
+        m.iter()
+            .map(|m| match m {
+                HostMsg::DisplayList { streamed, selected, displays } => {
+                    format!("list {streamed} {selected} {:?}", displays.iter().map(|d| d.id).collect::<Vec<_>>())
+                }
+                HostMsg::DisplayChanged { display_id, reason, requested } => format!("changed {display_id} {reason} {requested}"),
+                m => format!("{m:?}"),
+            })
+            .collect()
+    }
+
+    fn started() -> SessionDisplays {
+        let mut s = SessionDisplays::new(true, two());
+        assert_eq!(s.target(), Some(1), "the main display");
+        assert_eq!(short(&s.captured(1)), ["list 1 0 [1, 2]"], "left to right, no DisplayChanged");
+        s
+    }
+
+    #[test]
+    fn selecting_switches_then_answers() {
+        let mut s = started();
+        assert!(s.select(2).is_empty(), "answered with the new capture");
+        assert_eq!(s.target(), Some(2));
+        assert_eq!(short(&s.captured(2)), ["list 2 2 [1, 2]", "changed 2 0 2"]);
+        // The streamed one again: at once, nothing new to list.
+        assert_eq!(short(&s.select(2)), ["changed 2 0 2"]);
+        // Back to automatic.
+        assert!(s.select(0).is_empty());
+        assert_eq!(short(&s.captured(1)), ["list 1 0 [1, 2]", "changed 1 0 0"]);
+        // The default's own display, chosen: only the selection changed.
+        assert_eq!(short(&s.select(1)), ["list 1 1 [1, 2]", "changed 1 0 1"]);
+    }
+
+    #[test]
+    fn unknown_displays_change_nothing() {
+        let mut s = started();
+        assert_eq!(short(&s.select(9)), ["changed 1 1 9"]);
+        assert_eq!(s.target(), Some(1));
+    }
+
+    #[test]
+    fn a_failed_switch_puts_the_previous_choice_back() {
+        let mut s = started();
+        s.select(1);
+        // Listed, but its capture doesn't start.
+        assert!(s.select(2).is_empty() && s.needs_switch() && s.switching());
+        s.give_up();
+        assert_eq!((s.target(), s.switching()), (Some(1), false));
+        assert_eq!(short(&s.captured(1)), ["changed 1 1 2"]);
+        // Capture showed another display than asked for.
+        s.select(2);
+        assert_eq!(short(&s.captured(1)), ["changed 1 1 2"]);
+        assert!(!s.needs_switch());
+    }
+
+    #[test]
+    fn a_requested_display_that_goes_away_first_is_unavailable() {
+        let mut s = started();
+        s.select(2);
+        s.refresh(vec![display(1, 0, 11)]);
+        assert_eq!(s.target(), Some(1));
+        assert_eq!(short(&s.captured(1)), ["list 1 0 [1]", "changed 1 1 2"]);
+    }
+
+    #[test]
+    fn a_display_that_cannot_be_captured_is_not_tried_forever() {
+        let mut s = started();
+        let mut d = two();
+        d[0].flags = DISPLAY_FLAG_MAIN;
+        d[1].flags = 0;
+        s.refresh(d.clone());
+        assert!(s.needs_switch());
+        s.captured(1);
+        assert!(!s.needs_switch(), "the same displays");
+        s.refresh(d.clone());
+        assert!(!s.needs_switch());
+        d[0].width = 2560;
+        s.refresh(d);
+        assert!(s.needs_switch(), "something changed: worth another try");
+    }
+
+    #[test]
+    fn falls_back_and_returns_under_a_new_id() {
+        let mut s = started();
+        s.select(2);
+        s.captured(2);
+        assert!(s.refresh(vec![display(1, 0, 11)]).is_empty(), "comes with the new capture");
+        assert_eq!(s.target(), Some(1));
+        assert_eq!(short(&s.captured(1)), ["list 1 2 [1]", "changed 1 2 2"]);
+        // Plugged in again: the same monitor, another id.
+        s.refresh(vec![display(1, 0, 11), display(5, 1920, 22)]);
+        assert_eq!(s.target(), Some(5));
+        assert_eq!(short(&s.captured(5)), ["list 5 5 [1, 5]", "changed 5 3 5"]);
+    }
+
+    #[test]
+    fn a_new_main_display_is_reported_without_a_selection() {
+        let mut s = started();
+        let mut d = two();
+        d[0].flags = DISPLAY_FLAG_MAIN;
+        d[1].flags = 0;
+        assert!(s.refresh(d).is_empty());
+        assert_eq!(s.target(), Some(2));
+        assert_eq!(short(&s.captured(2)), ["list 2 0 [1, 2]", "changed 2 5 0"]);
+    }
+
+    #[test]
+    fn lists_are_sent_only_when_they_change() {
+        let mut s = started();
+        assert!(s.refresh(two()).is_empty());
+        assert!(s.captured(1).is_empty(), "a capture restart on the same display");
+        let mut d = two();
+        d[0].width = 2560;
+        assert_eq!(short(&s.refresh(d)), ["list 1 0 [1, 2]"]);
+        let Some((_, _, list)) = &s.sent else { panic!() };
+        assert_eq!(list.iter().map(|d| d.flags & DISPLAY_FLAG_DEFAULT != 0).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn viewers_without_the_capability_hear_nothing() {
+        let mut s = SessionDisplays::new(false, two());
+        assert!(s.captured(1).is_empty() && s.select(2).is_empty() && s.refresh(vec![display(1, 0, 11)]).is_empty());
+        assert_eq!(s.target(), Some(1));
+        // The main display can still change under it.
+        s.refresh(vec![]);
+        assert_eq!(s.target(), None);
+    }
+}
