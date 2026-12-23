@@ -16,6 +16,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-23
+
+Controlling a PC from a Mac gets its own controls: resolution, frame rate, Windows shortcuts, stats
+and a bar in full screen. The Mac also says so when the PC waits for an administrator's approval or is
+locked. This release fixes keys that could stay held on the PC. Protocol version 2 is unchanged.
+
 ### Added
 
 - Mac, controlling a PC: a **Controls** menu for the session. It's a button in the window's title
@@ -1317,7 +1323,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.4...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.5...HEAD
+[0.9.5]: https://github.com/sudoBrandino/glide/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/sudoBrandino/glide/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/sudoBrandino/glide/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/sudoBrandino/glide/compare/v0.9.1...v0.9.2
