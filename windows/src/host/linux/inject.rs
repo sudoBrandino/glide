@@ -1,0 +1,302 @@
+//! The viewer's input on this desktop: a virtual keyboard (`zwp_virtual_keyboard_v1`) and a virtual
+//! pointer bound to the streamed display (`zwlr_virtual_pointer_v1`).
+//!
+//! The virtual keyboard uses the desktop's own keymap, so the layout in use here applies. Wayland
+//! has the client work out the modifier state as well, which xkbcommon does from the same keymap.
+
+use super::wl::{monotonic_us, wait, wait_until, Setup};
+use crate::host::evdev::{button_to_evdev, hid_to_evdev};
+use crate::host::input::{describe, Held, Release};
+use crate::host::log;
+use crate::host::session::{InputSink, OutputInfo};
+use crate::host::stream::InputEvent;
+use std::os::fd::{AsFd, OwnedFd};
+use std::time::{Duration, Instant};
+use wayland_client::globals::GlobalListContents;
+use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_registry, wl_seat};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+};
+use xkbcommon::xkb;
+
+/// Scroll distance Wayland gives one wheel notch.
+const NOTCH: f64 = 15.0;
+/// A lost connection is tried again at most this often.
+const RETRY: Duration = Duration::from_secs(1);
+
+pub struct Injector {
+    held: Held,
+    devices: Option<Devices>,
+    last_try: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl Injector {
+    pub fn new() -> Injector {
+        let mut i = Injector { held: Held::default(), devices: None, last_try: None, last_error: None };
+        i.connect();
+        i
+    }
+
+    fn connect(&mut self) {
+        if self.last_try.is_some_and(|t| t.elapsed() < RETRY) {
+            return;
+        }
+        self.last_try = Some(Instant::now());
+        match Devices::new() {
+            Ok(d) => {
+                self.devices = Some(d);
+                self.last_error = None;
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    fn failed(&mut self, e: String) {
+        self.devices = None;
+        if self.last_error.as_ref() != Some(&e) {
+            log(&format!("input: {e}; the viewer's input has no effect until this works again"));
+            self.last_error = Some(e);
+        }
+    }
+
+    /// Runs `f` on the devices, then sends it. False = it didn't reach the desktop.
+    fn with(&mut self, f: impl FnOnce(&mut Devices)) -> bool {
+        if self.devices.is_none() {
+            self.connect();
+        }
+        let Some(d) = self.devices.as_mut() else { return false };
+        f(d);
+        match d.flush() {
+            Ok(()) => true,
+            Err(e) => {
+                self.failed(e);
+                false
+            }
+        }
+    }
+
+    fn release(&mut self, r: Release) {
+        // The desktop drops what a lost connection's devices held, so there is nothing to retry.
+        self.with(|d| match r {
+            Release::Key(u) => d.key(u, false),
+            Release::Button(b) => d.button(b, false),
+        });
+        self.held.released(r, true);
+    }
+
+    fn release_all(&mut self) {
+        let all = self.held.all();
+        if !all.is_empty() {
+            log(&format!("input: releasing {}", describe(&all)));
+        }
+        all.into_iter().for_each(|r| self.release(r));
+    }
+}
+
+impl InputSink for Injector {
+    fn handle(&mut self, ev: &InputEvent) {
+        match *ev {
+            InputEvent::MouseMove { x, y } => {
+                self.with(|d| d.motion(x, y));
+            }
+            InputEvent::MouseButton { button, down } => {
+                if self.held.button(button, down) {
+                    if down {
+                        self.with(|d| d.button(button, true));
+                    } else {
+                        self.release(Release::Button(button));
+                    }
+                }
+            }
+            InputEvent::Wheel { dx, dy } => {
+                self.with(|d| d.wheel(dx, dy));
+            }
+            InputEvent::Key { usage, down } => {
+                if hid_to_evdev(usage).is_none() {
+                    return;
+                }
+                // The desktop repeats held keys itself; the viewer's repeats are dropped.
+                let repeat = down && self.held.all().contains(&Release::Key(usage));
+                if self.held.key(usage, down) && !repeat {
+                    if down {
+                        self.with(|d| d.key(usage, true));
+                    } else {
+                        self.release(Release::Key(usage));
+                    }
+                }
+            }
+            InputEvent::ReleaseAll => self.release_all(),
+        }
+    }
+
+    fn set_output(&mut self, _: &OutputInfo) {
+        // The pointer is bound to a display object of its connection: connect again.
+        self.release_all();
+        self.devices = None;
+        self.last_try = None;
+        self.connect();
+    }
+
+    fn finish(&mut self) {
+        self.release_all();
+        self.devices = None;
+    }
+}
+
+impl Drop for Injector {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// The desktop's keymap: xkb text in a file, and its length.
+    keymap: Option<(OwnedFd, u32)>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(s: &mut Self, _: &wl_keyboard::WlKeyboard, ev: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_keyboard::Event::Keymap { format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } = ev {
+            s.keymap = Some((fd, size));
+        }
+    }
+}
+delegate_noop!(State: ignore wl_seat::WlSeat);
+delegate_noop!(State: ZwpVirtualKeyboardManagerV1);
+delegate_noop!(State: ZwpVirtualKeyboardV1);
+delegate_noop!(State: ZwlrVirtualPointerManagerV1);
+delegate_noop!(State: ZwlrVirtualPointerV1);
+
+/// The modifier state of the virtual keyboard.
+struct Xkb(xkb::State);
+
+// SAFETY: xkbcommon isn't thread-safe because its reference counts aren't atomic. This state holds
+// the only references to its keymap and context (`Devices::new` drops its own before this can
+// move to another thread), and it is used by one thread at a time (`&mut`).
+unsafe impl Send for Xkb {}
+
+struct Devices {
+    conn: Connection,
+    q: EventQueue<State>,
+    state: State,
+    keyboard: ZwpVirtualKeyboardV1,
+    pointer: ZwlrVirtualPointerV1,
+    xkb: Xkb,
+    /// Modifier state the desktop was last told.
+    mods: (u32, u32, u32, u32),
+}
+
+impl Devices {
+    fn new() -> Result<Devices, String> {
+        let s = Setup::new()?;
+        let mut q: EventQueue<State> = s.conn.new_event_queue();
+        let qh = q.handle();
+        let need = |e: wayland_client::globals::BindError| format!("this desktop doesn't take input from programs ({e})");
+        let keyboards: ZwpVirtualKeyboardManagerV1 = s.globals.bind(&qh, 1..=1, ()).map_err(need)?;
+        let pointers: ZwlrVirtualPointerManagerV1 = s.globals.bind(&qh, 2..=2, ()).map_err(need)?;
+        let seat: wl_seat::WlSeat = s.globals.bind(&qh, 1..=7, ()).map_err(need)?;
+        // The desktop's own keymap arrives with a normal keyboard object, which isn't needed after.
+        let normal = seat.get_keyboard(&qh, ());
+        let mut state = State::default();
+        wait_until(&mut q, &mut state, Duration::from_secs(2), "keyboard layout", |s| s.keymap.is_some())?;
+        if seat_version(&seat) >= 3 {
+            normal.release();
+        }
+        let (fd, size) = state.keymap.take().ok_or("no keyboard layout")?;
+        let keyboard = keyboards.create_virtual_keyboard(&seat, &qh, ());
+        keyboard.keymap(wl_keyboard::KeymapFormat::XkbV1 as u32, fd.as_fd(), size);
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        // SAFETY: the keymap file the desktop just sent, of the size it gave; mapped privately.
+        let keymap = unsafe { xkb::Keymap::new_from_fd(&ctx, fd, size as usize, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS) }
+            .ok()
+            .flatten()
+            .ok_or("the desktop's keyboard layout can't be read")?;
+        let pointer = pointers.create_virtual_pointer_with_output(Some(&seat), Some(&s.output.proxy), &qh, ());
+        let mut d = Devices { conn: s.conn, q, state, keyboard, pointer, xkb: Xkb(xkb::State::new(&keymap)), mods: (0, 0, 0, 0) };
+        d.flush()?;
+        Ok(d)
+    }
+
+    fn time() -> u32 {
+        (monotonic_us() / 1000) as u32
+    }
+
+    fn key(&mut self, usage: u16, down: bool) {
+        let Some(code) = hid_to_evdev(usage) else { return };
+        self.keyboard.key(Self::time(), code, down as u32);
+        self.xkb.0.update_key(xkb::Keycode::new(code + 8), if down { xkb::KeyDirection::Down } else { xkb::KeyDirection::Up });
+        let mods = (
+            self.xkb.0.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+            self.xkb.0.serialize_mods(xkb::STATE_MODS_LATCHED),
+            self.xkb.0.serialize_mods(xkb::STATE_MODS_LOCKED),
+            self.xkb.0.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+        );
+        if mods != self.mods {
+            self.mods = mods;
+            self.keyboard.modifiers(mods.0, mods.1, mods.2, mods.3);
+        }
+    }
+
+    fn motion(&mut self, x: f32, y: f32) {
+        // Finer than a pixel on any display; the pointer is bound to the streamed one.
+        const EXTENT: u32 = 1 << 20;
+        let at = |v: f32| ((v.clamp(0.0, 1.0) as f64) * (EXTENT - 1) as f64).round() as u32;
+        self.pointer.motion_absolute(Self::time(), at(x), at(y), EXTENT, EXTENT);
+        self.pointer.frame();
+    }
+
+    fn button(&mut self, b: u8, down: bool) {
+        let Some(code) = button_to_evdev(b) else { return };
+        let state = if down { wl_pointer::ButtonState::Pressed } else { wl_pointer::ButtonState::Released };
+        self.pointer.button(Self::time(), code, state);
+        self.pointer.frame();
+    }
+
+    /// Notches: up and right are positive on the wire, down and right in Wayland.
+    fn wheel(&mut self, dx: f32, dy: f32) {
+        let mut any = false;
+        for (axis, notches) in [(wl_pointer::Axis::VerticalScroll, -dy as f64), (wl_pointer::Axis::HorizontalScroll, dx as f64)] {
+            if notches == 0.0 {
+                continue;
+            }
+            any = true;
+            if notches.fract() == 0.0 {
+                self.pointer.axis_discrete(Self::time(), axis, notches * NOTCH, notches as i32);
+                self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
+            } else {
+                // A touchpad: smooth, without wheel clicks.
+                self.pointer.axis(Self::time(), axis, notches * NOTCH);
+                self.pointer.axis_source(wl_pointer::AxisSource::Continuous);
+            }
+        }
+        if any {
+            self.pointer.frame();
+        }
+    }
+
+    /// Sends what is queued and reads what came in, without waiting.
+    fn flush(&mut self) -> Result<(), String> {
+        wait(&mut self.q, &mut self.state, Duration::ZERO, None)
+    }
+}
+
+fn seat_version(seat: &wl_seat::WlSeat) -> u32 {
+    wayland_client::Proxy::version(seat)
+}
+
+impl Drop for Devices {
+    fn drop(&mut self) {
+        self.pointer.destroy();
+        self.keyboard.destroy();
+        let _ = self.conn.flush();
+    }
+}
