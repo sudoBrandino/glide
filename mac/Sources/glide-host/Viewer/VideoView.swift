@@ -21,6 +21,9 @@ protocol VideoViewInput: AnyObject {
     func pointerSeen(at p: NSPoint?, dragging: Bool) -> Bool
     /// `p` is on the session's own controls: the arrow pointer, not the PC's.
     func isOverControls(_ p: NSPoint) -> Bool
+    /// Files are dragged over the video: whether they can be dropped.
+    func filesDragged(count: Int) -> Bool
+    func filesDropped(_ urls: [URL])
 }
 
 /// One cursor image from the host (CursorShape, PROTOCOL.md §3), kept so it can be rebuilt at
@@ -39,6 +42,8 @@ final class VideoView: NSView {
     /// Forward mouse events (connected and streaming).
     var active = false { didSet { updateCursorImage() } }
 
+    /// The files being dragged over the video can be dropped.
+    private var dropAllowed = false
     private var hostShape: HostCursorShape?
     /// The button whose down took the keyboard back: its up isn't sent either.
     private var captureClickButton: Int?
@@ -91,6 +96,7 @@ final class VideoView: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        registerForDraggedTypes([.fileURL])
         wantsLayer = true
         layerContentsRedrawPolicy = .never
         scrim.frame = sampleLayer.bounds
@@ -294,6 +300,25 @@ final class VideoView: NSView {
         }
         pointer(e)
         input?.mouseButton(b, down: down)
+    }
+
+    // MARK: Files dropped here
+
+    private static func files(_ s: NSDraggingInfo) -> [URL] {
+        (s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let n = Self.files(sender).count
+        dropAllowed = n > 0 && sender.draggingSourceOperationMask.contains(.copy) && input?.filesDragged(count: n) == true
+        return dropAllowed ? .copy : []
+    }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dropAllowed ? .copy : [] }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = Self.files(sender)
+        guard dropAllowed, !urls.isEmpty else { return false }
+        input?.filesDropped(urls)
+        return true
     }
 
     override func mouseMoved(with e: NSEvent) { pointer(e) }
