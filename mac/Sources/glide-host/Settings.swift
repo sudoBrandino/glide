@@ -620,6 +620,17 @@ struct SettingsView: View {
                 toggle("Open sessions in full screen", v?.startFullScreen ?? false) { on in m.setViewer("the full screen setting") { $0.startFullScreen = on } }
                     .disabled(v == nil)
                 if m.fullscreenFlag { note("This run was started with --fullscreen.") }
+                Picker("Stream resolution", selection: Binding(get: { v?.streamResolution ?? .display },
+                                                               set: { r in m.setViewer("the stream resolution") { $0.streamResolution = r } })) {
+                    ForEach(StreamResolution.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .disabled(v == nil)
+                Picker("Frame rate", selection: Binding(get: { v?.maxFrameRate ?? .display },
+                                                        set: { r in m.setViewer("the frame rate") { $0.maxFrameRate = r } })) {
+                    ForEach(FrameRateLimit.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .disabled(v == nil)
+                note("Glide matches this Mac's display. A limit uses less data, for a slow or metered connection. Both are also under Controls in a session.")
                 toggle("Prefer Tailscale when connecting", v?.preferTailscale ?? false) { on in m.setViewer("the Tailscale preference") { $0.preferTailscale = on } }
                     .disabled(v == nil)
                 note("Resolve Tailscale MagicDNS names and prefer Tailscale addresses, with the LAN as fallback. Key pinning still applies.")

@@ -22,8 +22,8 @@ final class VideoDecoder: @unchecked Sendable {
 
     private func retireOutput(_ epoch: Int? = nil) { output.retire(epoch) }
 
-    /// A decoded frame (called on a VideoToolbox output thread).
-    var onFrame: ((CVPixelBuffer) -> Void)?
+    /// A decoded frame and how long it took to decode in µs (called on a VideoToolbox output thread).
+    var onFrame: ((CVPixelBuffer, UInt64) -> Void)?
     /// A frame couldn't be decoded (or arrived before any parameter sets): ask for a keyframe.
     var onError: ((String) -> Void)?
 
@@ -144,6 +144,7 @@ final class VideoDecoder: @unchecked Sendable {
             awaitingKeyframe = false
             guard let frameEpoch = sessionEpoch else { return }
             let handler = onFrame, errHandler = onError
+            let submitted = hostTimeMicros()
             st = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sb, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil) { status, _, img, _, _ in
                 guard status == noErr, let img else {
                     self.retireOutput(frameEpoch)
@@ -152,7 +153,8 @@ final class VideoDecoder: @unchecked Sendable {
                 }
                 // Checked under the epoch lock, delivered outside it: the handler enqueues into the
                 // display layer and must not hold up retireOutput on other threads.
-                self.output.deliver(frameEpoch) { handler?(img) }
+                let took = hostTimeMicros() &- submitted
+                self.output.deliver(frameEpoch) { handler?(img, took) }
             }
             if st != noErr { retireOutput(frameEpoch); onError?("decode submit \(st)") }
         }

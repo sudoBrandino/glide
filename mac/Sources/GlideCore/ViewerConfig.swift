@@ -162,14 +162,21 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     public var startFullScreen: Bool
     /// Prefer Tailscale peer addresses when connecting (docs/TAILSCALE.md; default true).
     public var preferTailscale: Bool
+    /// Limits on what a session asks the other computer to stream (by default, none).
+    public var streamResolution: StreamResolution
+    public var maxFrameRate: FrameRateLimit
+    /// Keep the connection bar of a full-screen session on screen.
+    public var pinConnectionBar: Bool
 
     public init(connections: [SavedConnection] = [], pinnedHosts: [String: PinnedHostEntry] = [:], remapModifiers: Bool = true,
-                startFullScreen: Bool = false, preferTailscale: Bool = true) {
+                startFullScreen: Bool = false, preferTailscale: Bool = true, streamResolution: StreamResolution = .display,
+                maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false) {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
         self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
+        self.streamResolution = streamResolution; self.maxFrameRate = maxFrameRate; self.pinConnectionBar = pinConnectionBar
     }
 
-    enum CodingKeys: String, CodingKey, CaseIterable { case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale }
+    enum CodingKeys: String, CodingKey, CaseIterable { case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
     /// write over a file it can't fully understand (it may hold pins).
@@ -180,6 +187,10 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         remapModifiers = try c.decodeIfPresent(Bool.self, forKey: .remapModifiers) ?? true
         startFullScreen = try c.decodeIfPresent(Bool.self, forKey: .startFullScreen) ?? false
         preferTailscale = try c.decodeIfPresent(Bool.self, forKey: .preferTailscale) ?? true
+        // A limit this version doesn't know (written by a newer one) reads as none.
+        streamResolution = try c.decodeIfPresent(String.self, forKey: .streamResolution).flatMap(StreamResolution.init) ?? .display
+        maxFrameRate = try c.decodeIfPresent(Int.self, forKey: .maxFrameRate).flatMap(FrameRateLimit.init) ?? .display
+        pinConnectionBar = try c.decodeIfPresent(Bool.self, forKey: .pinConnectionBar) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -189,6 +200,9 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         try c.encode(remapModifiers, forKey: .remapModifiers)
         try c.encode(startFullScreen, forKey: .startFullScreen)
         try c.encode(preferTailscale, forKey: .preferTailscale)
+        try c.encode(streamResolution, forKey: .streamResolution)
+        try c.encode(maxFrameRate, forKey: .maxFrameRate)
+        try c.encode(pinConnectionBar, forKey: .pinConnectionBar)
     }
 
     public static func timestamp(_ d: Date) -> String { ISO8601DateFormatter().string(from: d) }
