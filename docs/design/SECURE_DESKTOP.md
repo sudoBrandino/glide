@@ -117,8 +117,8 @@ like the rest.
 ## The inner connection
 
 New capability bit 23 and message types `0xC0–0xCF`: `SecureOpen`, `SecureData` and `SecureClose`.
-To everything but the Mac and the broker they are opaque. The exact format comes with stage 1, for
-review, in PROTOCOL.md with test vectors.
+To everything but the Mac and the broker they are opaque. The exact format is in
+[PROTOCOL.md §10](../PROTOCOL.md#10-secure-screens-v113); test vectors come with the code.
 
 - The same Noise XX handshake and 6-digit code as normal pairing, with a different prologue, so
   messages from one can't be used in the other. The code is typed at the PC, not compared by eye
@@ -129,8 +129,9 @@ review, in PROTOCOL.md with test vectors.
   say that too. If the key changes later, the Mac refuses and says so.
 - Broker → Mac: which screen it is and what is allowed, prompt number, challenge, video configuration,
   video frames, end.
-- Mac → broker: key, pointer, button, wheel, release all, Ctrl+Alt+Del, "this picture was shown",
-  answer to a challenge, keyframe request. No text, no names, no lengths chosen by the sender.
+- Mac → broker: whole key presses, pointer, button, wheel, Ctrl+Alt+Del, "this picture was shown",
+  answer to a challenge, answer to dropped input, keyframe request. Half a key press can't be sent, so
+  nothing the Mac sends can leave a key held. No text, no names, no lengths chosen by the sender.
 - A password typed on the Mac for a prompt or the lock screen passes the user's programs encrypted.
 
 **The picture goes the same way.** If the ordinary process sent it, malware could show a harmless
