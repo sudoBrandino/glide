@@ -56,6 +56,8 @@ const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// is back the viewer shows the last picture, so not many: some apps draw a cursor of their own.
 const LOOKS: u32 = 2;
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
+/// A capture that takes this long is given up, or every later change would wait for it.
+const LOOK_LIMIT: Duration = Duration::from_secs(1);
 /// Logical pixels around the cursor's picture that are captured with it: it may be moving.
 const MARGIN: f64 = 24.0;
 /// Pixels around the pointer's position in which the cursor's hotspot is expected.
@@ -191,6 +193,7 @@ struct Finder {
     again: bool,
     /// The capture under way.
     frame: Option<(ZwlrScreencopyFrameV1, Option<ShmBuffer>)>,
+    since: Instant,
     region: (i32, i32, i32, i32),
     /// Where the pointer has been since that began, logical: left, top, right, bottom.
     path: (i32, i32, i32, i32),
@@ -225,7 +228,8 @@ impl Finder {
     /// Time until there is something to do without an event.
     fn due(&self) -> Duration {
         match (self.look, &self.frame) {
-            (Look::Nothing, _) | (_, Some(_)) => IDLE,
+            (Look::Nothing, _) => IDLE,
+            (_, Some(_)) => (self.since + LOOK_LIMIT).saturating_duration_since(Instant::now()),
             _ => self.at.saturating_duration_since(Instant::now()),
         }
     }
@@ -234,6 +238,9 @@ impl Finder {
         if let (Look::With, Some(_), Some((x, y))) = (self.look, &self.frame, state.pos) {
             let p = self.path;
             self.path = (p.0.min(x), p.1.min(y), p.2.max(x), p.3.max(y));
+        }
+        if self.frame.is_some() && self.since.elapsed() >= LOOK_LIMIT {
+            state.shot.done = Some(false);
         }
         if let Some(ok) = state.shot.done.take() {
             if let Some((f, buf)) = self.frame.take() {
@@ -252,7 +259,7 @@ impl Finder {
             f.copy(&b.buffer);
             *slot = Some(b);
         }
-        if let (true, Some(pos)) = (self.due().is_zero(), state.pos) {
+        if let (true, Some(pos), None) = (self.due().is_zero(), state.pos, &self.frame) {
             if self.look == Look::With {
                 self.region = self.around(pos);
                 self.path = (pos.0, pos.1, pos.0, pos.1);
@@ -262,6 +269,7 @@ impl Finder {
             state.shot = ShotState::default();
             let f = self.manager.capture_output_region((self.look == Look::With) as i32, &self.output, x, y, w, h, qh, ());
             self.frame = Some((f, None));
+            self.since = Instant::now();
         }
         Ok(())
     }
@@ -460,6 +468,7 @@ fn run(shared: &Shared, out: &mut CursorOut, known: &mut Known, themes: &mut The
         unknown: false,
         again: false,
         frame: None,
+        since: Instant::now(),
         region: (0, 0, 1, 1),
         path: (0, 0, 0, 0),
         with: None,
