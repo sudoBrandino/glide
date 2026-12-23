@@ -47,12 +47,12 @@ if ($Msi) {
     $Msi = (Resolve-Path $Msi).Path
     Test-File $Msi 'MSI'
     $installer = New-Object -ComObject WindowsInstaller.Installer
-    $call = { param($o, $name, $kind, $with) , $o.GetType().InvokeMember($name, $kind, $null, $o, $with) }
-    $db = (& $call $installer 'OpenDatabase' 'InvokeMethod' @($Msi, 0))[0]
+    $call = { param($o, $name, $kind, $with) $o.GetType().InvokeMember($name, $kind, $null, $o, $with) }
+    $db = (& $call $installer 'OpenDatabase' 'InvokeMethod' @($Msi, 0))
     function Read-Column([string]$Table, [string]$Column) {
-        $view = (& $call $db 'OpenView' 'InvokeMethod' @("SELECT ``$Column`` FROM ``$Table``"))[0]
+        $view = (& $call $db 'OpenView' 'InvokeMethod' @("SELECT ``$Column`` FROM ``$Table``"))
         [void](& $call $view 'Execute' 'InvokeMethod' $null)
-        while ($r = (& $call $view 'Fetch' 'InvokeMethod' $null)[0]) { (& $call $r 'StringData' 'GetProperty' @(1))[0] }
+        while ($r = (& $call $view 'Fetch' 'InvokeMethod' $null)) { (& $call $r 'StringData' 'GetProperty' @(1)) }
         [void](& $call $view 'Close' 'InvokeMethod' $null)
     }
     $tables = @(Read-Column '_Tables' 'Name')
