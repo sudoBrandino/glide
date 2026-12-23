@@ -121,7 +121,7 @@ try {
     # ---- pipes: who gets in ----
 
     $r = Probe user 'open', $pipeA
-    Check 'a user at pipe A: a client and no more' ($r[0] -eq 'client: allowed' -and -not ($r -match '^(generic|change access|take): allowed')) $r
+    Check 'a user at pipe A: a client and no more' ($r[0] -eq 'client: allowed' -and @($r -match '^(generic|change access|take): refused 0x80070005').Count -eq 3) $r
     foreach ($who in 'user', 'admin') {
         $r = Probe $who 'open', $pipeB
         Check "$who at pipe B: nothing" ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
@@ -132,10 +132,17 @@ try {
     }
     $r = Probe user 'open', $pipeA.Replace('\\.\', "\\$env:COMPUTERNAME\")
     Check 'pipe A over the network' (-not ($r -match 'allowed')) $r
-    Check 'a client that hides who it is' ((Probe user 'anonymous') -contains 'disconnected')
-    Check 'more bytes than a viewer sends' ((Probe user 'junk') -contains 'sent less than 1 MB: True')
-    $r = Probe user 'crowd', '40'
-    Check 'connections that say nothing' ($r[0] -eq 'open: 4' -and $r[1] -eq 'open later: 0') $r
+    $r = Probe user 'anonymous'
+    Check 'a client that hides who it is' ($r -contains 'disconnected') $r
+    $r = Probe user 'junk'
+    Check 'more bytes than a viewer sends' ($r -contains 'sent less than 1 MB: True') $r
+    $c = Start-Probe user 'crowd', '300'
+    $null = Wait-For { (Peek-Probe $c) -match 'open later' } 30
+    # It still holds its ends of all 300: that mustn't keep anyone else out.
+    $r = Probe admin 'status'
+    Check 'other programs still get in' ($r[0] -eq 'list: ') $r
+    $r = Read-Probe $c
+    Check 'connections that say nothing' ($r[0] -eq 'connected: 300' -and $r[1] -eq 'open: 4' -and $r[2] -eq 'open later: 0') $r
 
     # ---- the list ----
 

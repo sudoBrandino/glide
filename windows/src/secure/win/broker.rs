@@ -1,11 +1,11 @@
 //! `GlideSecureBroker`: the process between the user's programs and the service. It has its own account
 //! without privileges, and a write-restricted token.
 
-use super::io::{owner, Access, Conn};
+use super::io::{Access, Conn, Stop};
 use super::{files, log, scm, Result, BROKER, BROKER_SID, PIPE_A, PIPE_B, PIPE_CLIENT, SYSTEM_SID};
 use crate::secure::broker::Session;
 use crate::secure::front::{Act, Front, Pipe};
-use crate::secure::pipe_a::IN_ALL;
+use crate::secure::pipe_a::{IN_ALL, PER_SESSION};
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::store::{decode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::HashMap;
@@ -13,7 +13,6 @@ use std::path::Path;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use x25519_dalek::StaticSecret;
 use zeroize::Zeroize;
 
@@ -22,6 +21,10 @@ const TICK: Duration = Duration::from_millis(100);
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Messages that wait for a program. One that takes none for so long is disconnected.
 const WAITING: usize = 256;
+/// A program has this long to read its last answer.
+const GRACE: Duration = Duration::from_secs(1);
+/// Windows' limit. The real ones are the front's, and nobody else can create an instance.
+const INSTANCES: u32 = 255;
 
 enum Event {
     /// The service is there and has the same version.
@@ -35,9 +38,11 @@ enum Event {
     Stop,
 }
 
+/// In the list until its thread says `Gone`, also after its last answer: only then is its place free.
 struct Program {
+    session: Session,
     conn: Arc<Conn>,
-    /// None in it: close.
+    /// None in it: that was the last answer.
     write: SyncSender<Option<Vec<u8>>>,
 }
 
@@ -95,7 +100,7 @@ pub fn run() -> Result<()> {
     front.service(true);
     // Signed-in users of this PC, and not over the network. Only the broker creates instances.
     let access = Access::new(&format!("O:{BROKER_SID}G:{BROKER_SID}D:P(D;;GA;;;NU)(A;;GA;;;{BROKER_SID})(A;;{PIPE_CLIENT:#x};;;IU)S:(ML;;NW;;;ME)"))?;
-    let first = Conn::serve(PIPE_A, &access, IN_ALL as u32 + 1, true)?;
+    let first = Conn::serve(PIPE_A, &access, INSTANCES, true)?;
     {
         let tell = tell.clone();
         thread("accept", move || {
@@ -133,14 +138,17 @@ pub fn run() -> Result<()> {
             Some(Event::FromService(m)) => front.from_service(m, now),
             Some(Event::Connected { conn, session, account }) => {
                 last += 1;
-                if front.connected(last, session, &account, now) {
-                    match start(conn, last, &tell) {
+                let room = programs.len() < IN_ALL && programs.values().filter(|p| p.session == session).count() < PER_SESSION;
+                if room && front.connected(last, session, &account, now) {
+                    match start(conn, session, last, &tell) {
                         Ok(p) => drop(programs.insert(last, p)),
                         Err(e) => {
                             log(BROKER, &e);
                             front.gone(last);
                         }
                     }
+                } else {
+                    conn.next_client();
                 }
                 vec![]
             }
@@ -167,12 +175,15 @@ fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Pro
         match a {
             Act::Write(pipe, bytes) => {
                 if programs.get(&pipe).is_some_and(|p| matches!(p.write.try_send(Some(bytes)), Err(TrySendError::Full(_)))) {
-                    programs.remove(&pipe);
+                    programs[&pipe].conn.close();
                     more.extend(front.gone(pipe));
                 }
             }
-            // The writer closes the pipe after what it still has (`Program::drop`).
-            Act::Close(pipe) => drop(programs.remove(&pipe)),
+            Act::Close(pipe) => {
+                if programs.get(&pipe).is_some_and(|p| p.write.try_send(None).is_err()) {
+                    programs[&pipe].conn.close();
+                }
+            }
             Act::Service(m) => {
                 if service.as_ref().is_some_and(|c| c.write(&m.encode(), PATIENCE).is_err()) {
                     if let Some(c) = service.take() {
@@ -188,15 +199,20 @@ fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Pro
 }
 
 /// Two threads for a program that connected: one reads, one writes. Both end when the pipe does.
-fn start(conn: Conn, pipe: Pipe, tell: &SyncSender<Event>) -> Result<Program> {
+fn start(conn: Conn, session: Session, pipe: Pipe, tell: &SyncSender<Event>) -> Result<Program> {
     let conn = Arc::new(conn);
     let (write, queue) = sync_channel(WAITING);
     let (c, tell) = (conn.clone(), tell.clone());
     thread("read", move || {
         let mut buf = vec![0u8; 16384];
-        while let Ok(n) = c.read(&mut buf, None) {
-            if tell.send(Event::Bytes(pipe, buf[..n].to_vec())).is_err() {
-                return;
+        loop {
+            match c.read(&mut buf, None) {
+                Ok(n) => {
+                    if tell.send(Event::Bytes(pipe, buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => break c.hang_up(if e == Stop::Closed { GRACE } else { Duration::ZERO }),
             }
         }
         let _ = tell.send(Event::Gone(pipe));
@@ -206,7 +222,7 @@ fn start(conn: Conn, pipe: Pipe, tell: &SyncSender<Event>) -> Result<Program> {
         conn.close();
         return Err(e);
     }
-    Ok(Program { conn, write })
+    Ok(Program { session, conn, write })
 }
 
 fn writer(c: &Conn, queue: &Receiver<Option<Vec<u8>>>) {
@@ -215,46 +231,33 @@ fn writer(c: &Conn, queue: &Receiver<Option<Vec<u8>>>) {
             break;
         }
     }
-    // What was written stays readable for the program.
+    // The reading thread ends the connection.
     c.close();
-}
-
-impl Drop for Program {
-    /// With a closed queue the writer still writes what is in it, and then closes the pipe. If it is
-    /// full, the program doesn't read.
-    fn drop(&mut self) {
-        if let Err(TrySendError::Full(_)) = self.write.try_send(None) {
-            self.conn.close();
-        }
-    }
 }
 
 /// Never returns while everything is well.
 fn accept(first: Conn, access: &Access, tell: &SyncSender<Event>) -> String {
-    let mut next = Some(first);
+    let mut conn = first;
     loop {
-        let Some(conn) = next.take() else {
-            // All instances are in use. There is always one left as long as this runs, because the front
-            // closes every connection beyond its limits.
-            match Conn::serve(PIPE_A, access, IN_ALL as u32 + 1, false) {
-                Ok(c) => next = Some(c),
-                Err(_) => std::thread::sleep(TICK),
-            }
-            continue;
-        };
         if conn.accept().is_err() {
             conn.next_client();
-            next = Some(conn);
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
-        // Before anything else, so that the name always has an instance.
-        next = Conn::serve(PIPE_A, access, IN_ALL as u32 + 1, false).ok();
         // Without a token that can be read, nobody can say whose program it is.
-        if let Ok((account, session)) = conn.client() {
-            if tell.send(Event::Connected { conn, session, account }).is_err() {
-                return "no more events".into();
+        let Ok((account, session)) = conn.client() else {
+            conn.next_client();
+            continue;
+        };
+        // One instance always stays here. As long as there is one, nobody else can take the name.
+        match Conn::serve(PIPE_A, access, INSTANCES, false) {
+            Ok(next) => {
+                let conn = std::mem::replace(&mut conn, next);
+                if tell.send(Event::Connected { conn, session, account }).is_err() {
+                    return "no more events".into();
+                }
             }
+            Err(_) => conn.next_client(),
         }
     }
 }
@@ -293,12 +296,7 @@ fn service_link(tell: &SyncSender<Event>) {
 }
 
 fn connect_service() -> Result<Conn> {
-    let conn = Conn::open(PIPE_B)?;
-    // Anyone can create a pipe with this name while the service doesn't run, but not with this owner.
-    let by = owner(conn.handle(), SE_KERNEL_OBJECT)?;
-    if by != SYSTEM_SID {
-        return Err(format!("{PIPE_B} belongs to {by}"));
-    }
+    let conn = Conn::open(PIPE_B, SYSTEM_SID)?;
     conn.write(&ToService::Hello { version: VERSION }.encode(), PATIENCE).map_err(|e| e.to_string())?;
     let mut buf = [0u8; SIZE];
     conn.read_exact(&mut buf, Some(PATIENCE)).map_err(|e| e.to_string())?;

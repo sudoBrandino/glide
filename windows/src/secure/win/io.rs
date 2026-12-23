@@ -2,10 +2,10 @@
 
 use super::{is, wide, Result};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{Error, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_OBJECT_TYPE};
+use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT, SE_OBJECT_TYPE};
 use windows::Win32::Security::{
     GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, RevertToSelf, TokenSessionId, TokenUser, ACL, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
@@ -17,6 +17,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Pipes::*;
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentThread, OpenThreadToken, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+/// How long a client waits while the server makes room for it.
+const BUSY: Duration = Duration::from_secs(2);
 
 /// Closed when dropped.
 pub struct Handle(pub HANDLE);
@@ -159,23 +162,31 @@ impl Conn {
         Conn::new(Handle(h))
     }
 
-    /// Connects to a pipe. The other side may only learn who we are, not act as us.
-    pub fn open(name: &str) -> Result<Conn> {
+    /// Connects to a pipe that this account must own: anyone can create one with the name while the real
+    /// one isn't there. The other side may only learn who we are, not act as us.
+    pub fn open(name: &str, by: &str) -> Result<Conn> {
         let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
         let wname = wide(name);
-        // SAFETY: the name ends with 0 and outlives the call.
-        let h = unsafe { CreateFileW(PCWSTR(wname.as_ptr()), super::PIPE_CLIENT, FILE_SHARE_NONE, None, OPEN_EXISTING, flags, None) };
-        Conn::new(Handle(h.map_err(|e| format!("{name}: {e}"))?))
-    }
-
-    pub fn handle(&self) -> &Handle {
-        &self.h
+        let start = Instant::now();
+        let h = loop {
+            // SAFETY: the name ends with 0 and outlives the call.
+            match unsafe { CreateFileW(PCWSTR(wname.as_ptr()), super::PIPE_CLIENT, FILE_SHARE_NONE, None, OPEN_EXISTING, flags, None) } {
+                Ok(h) => break Handle(h),
+                // Somebody else has just connected, and the next instance isn't there yet.
+                Err(e) if is(&e, ERROR_PIPE_BUSY) && start.elapsed() < BUSY => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(format!("{name}: {e}")),
+            }
+        };
+        match owner(&h, SE_KERNEL_OBJECT)? {
+            o if o == by => Conn::new(h),
+            o => Err(format!("{name} belongs to {o}")),
+        }
     }
 
     /// Waits for a client.
     pub fn accept(&self) -> std::result::Result<(), Stop> {
         // SAFETY: `run` keeps `ov` in place until the operation is over.
-        match self.run(None, |ov| match unsafe { ConnectNamedPipe(self.h.0, Some(ov)) } {
+        match self.run(None, true, |ov| match unsafe { ConnectNamedPipe(self.h.0, Some(ov)) } {
             Err(e) if is(&e, ERROR_PIPE_CONNECTED) => Ok(true),
             r => r.map(|_| false),
         }) {
@@ -213,7 +224,7 @@ impl Conn {
     pub fn read(&self, buf: &mut [u8], wait: Option<Duration>) -> std::result::Result<usize, Stop> {
         loop {
             // SAFETY: `run` keeps `ov` in place until the operation is over, and `buf` outlives it.
-            let n = self.run(wait, |ov| unsafe { ReadFile(self.h.0, Some(&mut *buf), None, Some(ov)) }.map(|_| false))?;
+            let n = self.run(wait, true, |ov| unsafe { ReadFile(self.h.0, Some(&mut *buf), None, Some(ov)) }.map(|_| false))?;
             // 0: the other side wrote nothing, which means nothing.
             if n > 0 {
                 return Ok(n as usize);
@@ -234,7 +245,7 @@ impl Conn {
         let _one = self.write.lock().unwrap_or_else(|e| e.into_inner());
         while !bytes.is_empty() {
             // SAFETY: as in `read`.
-            let n = self.run(Some(wait), |ov| unsafe { WriteFile(self.h.0, Some(bytes), None, Some(ov)) }.map(|_| false))?;
+            let n = self.run(Some(wait), true, |ov| unsafe { WriteFile(self.h.0, Some(bytes), None, Some(ov)) }.map(|_| false))?;
             if n == 0 {
                 return Err(Stop::Gone("nothing written".into()));
             }
@@ -249,8 +260,23 @@ impl Conn {
         let _ = unsafe { SetEvent(self.end.0) };
     }
 
-    /// Runs one overlapped operation to its end. `start` returns true if it was over before it began.
-    fn run(&self, wait: Option<Duration>, start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<bool>) -> std::result::Result<u32, Stop> {
+    /// The end, from the server's side, also after `close`. The client has this long to read what is still
+    /// there and to go. Then it is cut off: a client that keeps its end open would keep the instance, and
+    /// there are only so many. Nobody else may read at the same time.
+    pub fn hang_up(&self, grace: Duration) {
+        let (until, mut buf) = (Instant::now() + grace, [0u8; 4096]);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            // SAFETY: as in `read`.
+            if left.is_zero() || self.run(Some(left), false, |ov| unsafe { ReadFile(self.h.0, Some(&mut buf), None, Some(ov)) }.map(|_| false)).is_err() {
+                return self.next_client();
+            }
+        }
+    }
+
+    /// Runs one overlapped operation to its end, or to `close` if it is `closable`. `start` returns true if
+    /// it was over before it began.
+    fn run(&self, wait: Option<Duration>, closable: bool, start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<bool>) -> std::result::Result<u32, Stop> {
         let gone = |e: Error| Stop::Gone(e.to_string());
         let done = event().map_err(Stop::Gone)?;
         let mut ov = OVERLAPPED { hEvent: done.0, ..Default::default() };
@@ -265,7 +291,7 @@ impl Conn {
         // SAFETY: `ov` and its event stay in place until the operation is over: it has ended, or it is
         // cancelled and waited for.
         unsafe {
-            let first = WaitForMultipleObjects(&[done.0, self.end.0], false, ms);
+            let first = WaitForMultipleObjects(&[done.0, self.end.0][..1 + closable as usize], false, ms);
             if first != WAIT_OBJECT_0 {
                 let _ = CancelIoEx(self.h.0, Some(&ov));
             }

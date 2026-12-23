@@ -34,7 +34,7 @@ mod probe {
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
+    use windows::Win32::Foundation::{ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE};
     use windows::Win32::Security::*;
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Threading::*;
@@ -106,7 +106,7 @@ mod probe {
     }
 
     fn ask(a: Ask) {
-        let c = Conn::open(PIPE_A).unwrap();
+        let c = Conn::open(PIPE_A, BROKER_SID).unwrap();
         c.write(&a.encode(), SHORT).unwrap();
         answers(&c, SHORT, |a| {
             say(match a {
@@ -119,7 +119,7 @@ mod probe {
 
     /// A Mac: the whole inner connection. It says what the broker tells it, with the time in ms.
     fn viewer(n: &str, seconds: u64) {
-        let (c, start) = (Conn::open(PIPE_A).unwrap(), Instant::now());
+        let (c, start) = (Conn::open(PIPE_A, BROKER_SID).unwrap(), Instant::now());
         let send = |b: &[u8]| c.write(&Ask::Data(b.to_vec()).encode(), SHORT).is_ok();
         c.write(&Ask::Carry.encode(), SHORT).unwrap();
         let mut hs = Some(ViewerHandshake::with_suite(&SECURE, secret(n), &format!("Mac {n}"), None, None));
@@ -160,8 +160,14 @@ mod probe {
     }
 
     fn create(name: &str, rights: u32, flags: u32) -> windows::core::Result<Handle> {
-        let name = wide(name);
-        unsafe { CreateFileW(PCWSTR(name.as_ptr()), rights, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(flags), None) }.map(Handle)
+        let (name, start) = (wide(name), Instant::now());
+        loop {
+            match unsafe { CreateFileW(PCWSTR(name.as_ptr()), rights, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(flags), None) } {
+                // A busy pipe says nothing about what we may do.
+                Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() && start.elapsed() < SHORT => std::thread::sleep(Duration::from_millis(10)),
+                r => return r.map(Handle),
+            }
+        }
     }
 
     /// Lets the broker see nothing of who it is.
@@ -213,23 +219,29 @@ mod probe {
         }
     }
 
-    /// How many connections stay open that say nothing, and after how long they are gone.
+    /// How many connections stay open that say nothing, and after how long they are gone. It keeps its own
+    /// ends of all of them.
     fn crowd(n: usize) {
-        let all: Vec<_> = (0..n).filter_map(|_| {
-            std::thread::sleep(Duration::from_millis(50));
-            Conn::open(PIPE_A).ok()
-        }).collect();
+        let connect = |_| {
+            (0..100).find_map(|_| Conn::open(PIPE_A, BROKER_SID).ok().or_else(|| {
+                std::thread::sleep(Duration::from_millis(5));
+                None
+            }))
+        };
+        let all: Vec<_> = (0..n).filter_map(connect).collect();
+        say(format!("connected: {}", all.len()));
         let open = |wait| all.iter().filter(|c| c.read(&mut [0; 64], Some(wait)) == Err(Stop::TimedOut)).count();
         say(format!("open: {}", open(Duration::from_millis(100))));
         std::thread::sleep(Duration::from_secs(6));
         // They got an answer first.
         open(Duration::from_millis(10));
         say(format!("open later: {}", open(Duration::from_millis(100))));
+        std::thread::sleep(Duration::from_secs(8));
     }
 
     /// As much as it can.
     fn junk() {
-        let c = Conn::open(PIPE_A).unwrap();
+        let c = Conn::open(PIPE_A, BROKER_SID).unwrap();
         c.write(&Ask::Carry.encode(), SHORT).unwrap();
         let (block, mut sent) = (Ask::Data(vec![7; 60_000]).encode(), 0);
         while sent < 100 << 20 && c.write(&block, SHORT).is_ok() {
