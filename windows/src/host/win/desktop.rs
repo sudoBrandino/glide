@@ -11,8 +11,11 @@
 use crate::host::log;
 use crate::host::screen::Screen;
 use std::sync::atomic::{AtomicU32, Ordering};
-use windows::Win32::Foundation::E_ACCESSDENIED;
-use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSEnumerateProcessesW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTS_PROCESS_INFOW};
+use std::sync::OnceLock;
+use windows::core::{s, w, Error, BOOL};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTS_PROCESS_INFOW};
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
 
@@ -76,14 +79,46 @@ fn secure_screen() -> Screen {
 /// A running program: its session and file name.
 type Program = (u32, String);
 
+/// `WTSEnumerateProcessesW` and `WTSFreeMemory`.
+#[derive(Clone, Copy)]
+struct Wts {
+    list: ListPrograms,
+    free: FreeMemory,
+}
+type ListPrograms = unsafe extern "system" fn(HANDLE, u32, u32, *mut *mut WTS_PROCESS_INFOW, *mut u32) -> BOOL;
+type FreeMemory = unsafe extern "system" fn(*mut std::ffi::c_void);
+
+/// Loaded when it's needed, from System32, and kept. Glide must not be linked to wtsapi32.dll: that
+/// one asks for sspicli.dll while Glide starts, and Windows would take it from Glide's own folder,
+/// where any program of the user's can put one (`system32_imports!`, tests/planted-dlls.ps1).
+fn wts() -> Result<Wts, Error> {
+    static WTS: OnceLock<Wts> = OnceLock::new();
+    if let Some(f) = WTS.get() {
+        return Ok(*f);
+    }
+    // SAFETY: the flag keeps the library and what it needs to System32; it is never unloaded, and
+    // both functions have the types that Windows documents for them.
+    let f = unsafe {
+        let lib = LoadLibraryExW(w!("wtsapi32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+        let list = GetProcAddress(lib, s!("WTSEnumerateProcessesW")).ok_or_else(Error::from_thread)?;
+        let free = GetProcAddress(lib, s!("WTSFreeMemory")).ok_or_else(Error::from_thread)?;
+        let list: ListPrograms = std::mem::transmute(list);
+        let free: FreeMemory = std::mem::transmute(free);
+        Wts { list, free }
+    };
+    Ok(*WTS.get_or_init(|| f))
+}
+
 /// All running programs. The session comes with the list, because this user may not ask Windows for
 /// the session of a program that runs as SYSTEM (`session_of`).
 fn programs() -> Result<Vec<Program>, String> {
+    let failed = |e: Error| format!("Windows didn't list the running programs ({e})");
+    let wts = wts().map_err(failed)?;
     let (mut list, mut n) = (std::ptr::null_mut::<WTS_PROCESS_INFOW>(), 0u32);
-    // SAFETY: valid out pointers. Windows returns `n` entries whose names live as long as the list,
-    // which is freed after they are copied.
+    // SAFETY: no handle means this PC; valid out pointers. Windows returns `n` entries whose names
+    // live as long as the list, which is freed after they are copied.
     unsafe {
-        WTSEnumerateProcessesW(None, 0, 1, &mut list, &mut n).map_err(|e| format!("Windows didn't list the running programs ({e})"))?;
+        (wts.list)(HANDLE::default(), 0, 1, &mut list, &mut n).ok().map_err(failed)?;
         if list.is_null() {
             return Ok(Vec::new());
         }
@@ -91,7 +126,7 @@ fn programs() -> Result<Vec<Program>, String> {
             .iter()
             .map(|p| (p.SessionId, if p.pProcessName.is_null() { String::new() } else { String::from_utf16_lossy(p.pProcessName.as_wide()) }))
             .collect();
-        WTSFreeMemory(list.cast());
+        (wts.free)(list.cast());
         Ok(all)
     }
 }
@@ -132,8 +167,7 @@ mod tests {
     use crate::host::stream::InputEvent;
     use crate::host::win::inject::Injector;
     use crate::host::win::session::capture_error;
-    use windows::core::{w, BOOL};
-    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HLOCAL};
     use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
     use windows::Win32::Security::{
         CreateRestrictedToken, ImpersonateLoggedOnUser, RevertToSelf, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
