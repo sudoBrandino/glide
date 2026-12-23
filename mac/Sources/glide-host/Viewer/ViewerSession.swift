@@ -168,8 +168,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var resolution: StreamResolution
     private var frameRate: FrameRateLimit
     private var sentMaxFps = 0
-    /// Whether the other computer runs Windows (the menu's Send to PC).
-    private let hostIsWindows: Bool
+    /// What the other computer says it is (PROTOCOL.md §3.8); nil until it does. Kept while reconnecting.
+    private var hostSaysType: HostType?
+    private let guessedType: HostType
+    private var hostType: HostType { hostSaysType ?? guessedType }
     private let titlebarButton = SessionTitlebarButton()
     /// Full screen only: the bar at the top (`bar` decides when it shows).
     private let barView = ConnectionBarView()
@@ -220,7 +222,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         clipSecrets = settings.clipboardSecrets
         filesOn = settings.files
         udpVideo = settings.udpVideo
-        hostIsWindows = SessionMenuState.isWindows(platform: platform, port: target.port)
+        guessedType = SessionMenuState.guessedType(platform: platform, port: target.port)
         keys = KeyCapture(remap: remap)
 
         let frame = NSRect(x: 0, y: 0, width: 960, height: 540)
@@ -429,7 +431,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         var s = SessionMenuState(computer: hostName.isEmpty ? label : hostName, streaming: phase == .streaming)
         s.control = cloud?.permissions?.control ?? true
         s.inputReachesScreen = inputGate.isOpen
-        s.hostIsWindows = hostIsWindows
+        s.hostType = hostType
         s.displays = displays
         s.fullScreen = isFullScreen
         s.keyboardReleased = keyboardReleased
@@ -1280,6 +1282,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             cursorBytes = 0
             video.active = true
             inputGate = HostInputGate()
+            hostSaysType = nil
             overlay.streamStarted()
             applyOverlay()
             applyConfig(cfg)
@@ -1320,6 +1323,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .clipboard(c):
             guard phase == .streaming else { return }
             clipSync?.apply(c)
+        case let .hostType(t):
+            guard phase == .streaming else { return }
+            hostSaysType = t
+            viewerLog("host type: \(t)")
         case let .displayList(streamed, selected, list):
             guard phase == .streaming else { return }
             if displays != nil {
@@ -1376,18 +1383,18 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         }
     }
 
-    /// The PC shows an administrator prompt, its lock screen or the desktop again (§3.7).
+    /// The host shows an administrator prompt, its lock screen or the desktop again (§3.7).
     private func hostScreenChanged(_ s: HostScreenState) {
-        viewerLog("the PC's screen: \(s.screen), shown \(s.access.contains(.shown)), input \(s.access.contains(.input))")
+        viewerLog("the host's screen: \(s.screen), shown \(s.access.contains(.shown)), input \(s.access.contains(.input))")
         if inputGate.setOpen(s.access.contains(.input)) {
             channel?.send(ClientMessage.releaseAll.encoded)
             scroll.reset()
         }
         updatePointerLock()
         syncLocks()
-        overlay.hostScreenChanged(s)
+        overlay.hostScreenChanged(s, on: hostType)
         applyOverlay()
-        if s.access == [.shown] { toast.show(HostScreenText.viewOnly(s.screen), seconds: 8) }
+        if s.access == [.shown] { toast.show(HostScreenText.viewOnly(s.screen, on: hostType), seconds: 8) }
     }
 
     // MARK: Relative mouse and lock keys (§3.6)

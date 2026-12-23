@@ -29,7 +29,10 @@ import Testing
             defer { dup2(before, STDERR_FILENO) }
             try run()
         }
-        return String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        let all = try Data(contentsOf: file)
+        // The other suites' part belongs in the test run's output.
+        try FileHandle(fileDescriptor: STDERR_FILENO).write(contentsOf: all)
+        return String(decoding: all, as: UTF8.self)
     }
 
     @Test func noLogNamesAFile() throws {

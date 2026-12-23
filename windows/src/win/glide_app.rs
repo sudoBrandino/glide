@@ -26,10 +26,13 @@
 //! sign in" is), or a session runs; otherwise it exits when its last window closes. Logs go to
 //! `%LOCALAPPDATA%\Glide\app.log`.
 
+use crate::ui::settings::Place;
 use crate::app_args::{self, Activation, AppLaunch};
 use crate::app_migrate::{self as migrate, Found};
+use crate::menu_model::Item;
 use crate::ipc::{self, AgentStatus, Msg, Role};
 use crate::packaged::{StartupAction, StartupState};
+use crate::seckey::confirm::display_safe;
 use crate::supervisor::{self, Backoff, Exit, Permanent, Want};
 use crate::viewer_log;
 use std::collections::HashMap;
@@ -46,6 +49,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::pipe::{self, Conn};
+use super::prompt::{self, Kind, Mark, Middle, Prompt};
 use super::setup::{appdata_path, read_shortcut, registry_dword, registry_string, remove_shortcut, write_shortcut, RUN_KEY};
 use super::tray::Tray;
 
@@ -85,6 +89,10 @@ struct Session {
     pid: u32,
     id: String,
     conn: Arc<Conn>,
+    /// None until it says so (an older version never does).
+    doing: Option<ipc::SessionState>,
+    /// Cancelled: on its way out.
+    closing: bool,
 }
 
 /// The agent process the app started.
@@ -124,6 +132,8 @@ struct State {
     firewall: Option<String>,
     sessions: Vec<Session>,
     launching: HashMap<String, Instant>,
+    /// Cancelled before their window was there: it closes as soon as it is.
+    cancelled: HashMap<String, Instant>,
     /// Open prompts' cancel flags, by seq.
     prompts: HashMap<u64, Arc<AtomicBool>>,
     /// Open the pairing window once the agent is connected (`--pair`, Pair a new device…).
@@ -162,11 +172,6 @@ fn post(msg: u32) {
             let _ = PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(0), LPARAM(0));
         }
     }
-}
-
-fn message(owner: Option<HWND>, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let t = wide(text);
-    unsafe { MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("Glide"), flags) }
 }
 
 fn host_json() -> Option<PathBuf> {
@@ -232,7 +237,7 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
     if let Err(e) = pipe::serve(on_client) {
         // Another app owns the pipe (it started between our mutex check and now?): hand over.
         crate::viewer_log!("pipe: {e}");
-        message(None, &format!("Glide couldn't start its connection between its windows.\n\n{e}"), MB_ICONERROR);
+        prompt::say(None, Mark::Attention, "Glide couldn’t start", &format!("Its windows can’t reach each other. {e}"));
         return ExitCode::FAILURE;
     }
     std::thread::Builder::new().name("glide-supervisor".into()).spawn(supervise).expect("supervisor thread");
@@ -262,7 +267,7 @@ fn hand_over(l: AppLaunch) -> ExitCode {
         std::thread::sleep(Duration::from_millis(500));
     }
     if !l.background {
-        message(None, "Glide is already running, but it doesn't answer. Quit it from the notification area (or end Glide.exe in Task Manager) and start it again.", MB_ICONWARNING);
+        prompt::say(None, Mark::Attention, "Glide is already running, but it doesn’t answer", "Quit it from the notification area, or end Glide.exe in Task Manager, and start it again.");
     }
     ExitCode::FAILURE
 }
@@ -834,7 +839,7 @@ pub fn note_firewall(check: crate::firewall::AppCheck, port: u16, reverse: Optio
     };
     if let Some(text) = alert.filter(|_| notify) {
         crate::viewer_log!("firewall: {text}");
-        warn("Your Mac can't connect to this PC", &text);
+        warn("Other computers can't connect to this PC", &text);
     }
     post(WM_REFRESH);
 }
@@ -861,7 +866,7 @@ fn warn(title: &str, text: &str) {
 /// Open a session window for saved computer `id` (or `org`), or bring its open one forward.
 fn open_session(id: &str) {
     super::reverse::opened(id);
-    let open = state().sessions.iter().find(|s| s.id == id).map(|s| (s.pid, s.conn.clone()));
+    let open = state().sessions.iter().find(|s| s.id == id && !s.closing).map(|s| (s.pid, s.conn.clone()));
     if let Some((pid, conn)) = open {
         unsafe {
             let _ = AllowSetForegroundWindow(pid);
@@ -874,24 +879,49 @@ fn open_session(id: &str) {
     if st.launching.get(id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) {
         return;
     }
+    // Cancelled a moment ago and its window is still on its way: let it come after all.
+    if let Some(t) = st.cancelled.remove(id).filter(|t| t.elapsed() < LAUNCH_GRACE) {
+        st.launching.insert(id.to_string(), t);
+        return;
+    }
     st.launching.insert(id.to_string(), Instant::now());
     drop(st);
     crate::viewer_log!("opening a window for {id}");
     if let Err(e) = super::setup::spawn_args(&app().exe, &[app_args::SESSION_FLAG.to_string(), id.to_string()]) {
         state().launching.remove(id);
-        message(None, &format!("Glide couldn't open a window for this computer.\n\n{e}"), MB_ICONERROR);
+        prompt::say(None, Mark::Attention, "Glide couldn’t open a window for this computer", &e);
     }
 }
 
-fn open_session_ids() -> Vec<String> {
-    state().sessions.iter().map(|s| s.id.clone()).collect()
+pub(super) fn open_session_ids() -> Vec<String> {
+    state().sessions.iter().filter(|s| !s.closing).map(|s| s.id.clone()).collect()
+}
+
+/// Session windows on their way. One that never comes stops counting after a while.
+fn launching_session_ids() -> Vec<String> {
+    state().launching.iter().filter(|(_, t)| t.elapsed() < LAUNCH_GRACE).map(|(id, _)| id.clone()).collect()
+}
+
+/// The ones not connected yet, for the list.
+fn opening_session_ids() -> Vec<String> {
+    let connecting = state().sessions.iter().filter(|s| s.doing == Some(ipc::SessionState::Connecting) && !s.closing).map(|s| s.id.clone()).collect();
+    [launching_session_ids(), connecting].concat()
+}
+
+/// Stop connecting to `id`: its window closes, or will as soon as it is there.
+fn cancel_session(id: &str) {
+    let mut st = state();
+    if let Some(t) = st.launching.remove(id) {
+        st.cancelled.insert(id.to_string(), t);
+    }
+    for s in st.sessions.iter_mut().filter(|s| s.id == id && s.doing == Some(ipc::SessionState::Connecting)) {
+        s.closing = s.conn.send(&Msg::Quit {}).is_ok();
+    }
 }
 
 /// Session windows open or starting (reverse connect stays off the port of one that listens).
 fn busy_session_ids() -> Vec<String> {
-    let st = state();
-    let launching = st.launching.iter().filter(|(_, t)| t.elapsed() < LAUNCH_GRACE).map(|(id, _)| id.clone());
-    st.sessions.iter().map(|s| s.id.clone()).chain(launching).collect()
+    [open_session_ids(), launching_session_ids()].concat()
 }
 
 /// Reverse connect started a session process for `id` (`true`), or that process ended (`false`).
@@ -953,6 +983,12 @@ fn on_client(c: Arc<Conn>) {
                 let _ = c.send(&Msg::Sessions { host, cloud_session, viewers });
             }
             (Some(Role::Agent), m) => from_agent(&c, m),
+            (Some(Role::Session), Msg::SessionState { state: now }) => {
+                if let Some(s) = state().sessions.iter_mut().find(|s| Arc::ptr_eq(&s.conn, &c)) {
+                    s.doing = Some(now);
+                }
+                super::connections::app_window_changed();
+            }
             (Some(Role::Session), Msg::OpenApp { this_computer }) => activate(Activation { show_main: !this_computer, this_computer, pair: false }),
             (Some(r), other) => crate::viewer_log!("pipe: ignored {other:?} from {r:?}"),
         }
@@ -983,8 +1019,15 @@ fn hello(c: &Arc<Conn>, role: Role, id: Option<String>, version: &str) {
         Role::Session => {
             let id = id.unwrap_or_default();
             st.launching.remove(&id);
-            st.sessions.push(Session { pid: c.peer_pid, id, conn: c.clone() });
+            let same = version == env!("CARGO_PKG_VERSION");
+            let closing = st.cancelled.remove(&id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) && same;
+            // It is connecting until it says otherwise.
+            let doing = same.then_some(ipc::SessionState::Connecting);
+            st.sessions.push(Session { pid: c.peer_pid, id, conn: c.clone(), doing, closing });
             drop(st);
+            if same {
+                let _ = c.send(&if closing { Msg::Quit {} } else { Msg::Follow {} });
+            }
             super::connections::app_window_changed();
             post(WM_REFRESH);
         }
@@ -1028,13 +1071,19 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
             post(WM_REFRESH);
         }
         Msg::PairPrompt { seq, code, name, peer, viewer_key, host_key } => {
-            let t = super::prompt::PairText {
-                text: format!("A Mac at {peer} asks to control this PC.\nIf you started pairing on that Mac, type the 6-digit code it shows."),
-                code,
-                detail: format!("Mac name: {name}\nMac (viewer) key: {viewer_key}\nThis PC's key: {host_key}\nOnce paired, this Mac can see this screen and use the keyboard and mouse."),
+            let ask = Prompt {
+                heading: "Let another computer control this PC?".into(),
+                text: format!("The computer at {peer} asks for it. If you started pairing there, type the 6-digit code it shows."),
+                mark: Mark::Pair,
+                middle: Middle::Type(code),
+                facts: vec![("Computer".into(), display_safe(&name, 64)), ("Its key".into(), viewer_key), ("This PC’s key".into(), host_key)],
+                note: "Once paired, it can see this screen and use the keyboard and mouse.".into(),
+                answers: vec![("Pair".into(), Kind::Primary)],
+                no: "Cancel".into(),
+                ..Default::default()
             };
-            prompt(c.clone(), seq, move |cancel| {
-                let ok = super::prompt::ask_pairing_typed(None, t, cancel, "Glide — Pair with a Mac").unwrap_or_else(|e| {
+            request(c.clone(), seq, move |cancel| {
+                let ok = prompt::request(None, "Glide — Pair with a computer", ask, prompt::Ask { cancel: Some(&cancel), ..Default::default() }).unwrap_or_else(|e| {
                     crate::viewer_log!("pairing prompt: {e}");
                     false
                 });
@@ -1042,19 +1091,24 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
             });
         }
         Msg::CloudPrompt { seq, text, detail, timeout_s } => {
-            prompt(c.clone(), seq, move |cancel| {
+            request(c.clone(), seq, move |cancel| {
                 let start = Instant::now();
                 let total = Duration::from_secs(u64::from(timeout_s));
-                let spec = super::prompt::PromptSpec {
-                    title: "Glide — Remote session request".into(),
-                    t: super::prompt::PairText { text, code: String::new(), detail },
-                    confirm: "Accept".into(),
-                    cancel: "Decline".into(),
-                    code_pt: 12,
-                    on_confirm: None,
-                    live_code: Some(Box::new(move || format!("Declines automatically in {} s", total.saturating_sub(start.elapsed()).as_secs()))),
+                let left = move || format!("Declines by itself in {} s", total.saturating_sub(start.elapsed()).as_secs());
+                let (heading, about) = text.split_once('\n').unwrap_or((&text, ""));
+                let (facts, note) = crate::ui::prompt::facts(&detail);
+                let ask = Prompt {
+                    heading: heading.into(),
+                    text: about.into(),
+                    mark: Mark::Organization,
+                    middle: Middle::Line(left()),
+                    facts,
+                    note,
+                    answers: vec![("Accept".into(), Kind::Primary)],
+                    no: "Decline".into(),
+                    ..Default::default()
                 };
-                let accept = super::prompt::ask(None, spec, cancel).unwrap_or_else(|e| {
+                let accept = prompt::request(None, "Glide — Remote session request", ask, prompt::Ask { cancel: Some(&cancel), live: Some(Box::new(left)), ..Default::default() }).unwrap_or_else(|e| {
                     crate::viewer_log!("session request prompt: {e}");
                     false
                 });
@@ -1071,7 +1125,7 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
 }
 
 /// Shows a prompt on a thread of its own (it has its own modal loop) and sends the answer.
-fn prompt(c: Arc<Conn>, seq: u64, show: impl FnOnce(Arc<AtomicBool>) -> Msg + Send + 'static) {
+fn request(c: Arc<Conn>, seq: u64, show: impl FnOnce(Arc<AtomicBool>) -> Msg + Send + 'static) {
     let cancel = Arc::new(AtomicBool::new(false));
     if let Some(old) = state().prompts.insert(seq, cancel.clone()) {
         old.store(true, Ordering::SeqCst);
@@ -1140,7 +1194,7 @@ fn supervise() {
                         st.agent_note = Some(p.message().into());
                         if p != Permanent::Policy {
                             drop(st);
-                            warn("Your Macs can't control this PC", p.message());
+                            warn("Other computers can't control this PC", p.message());
                             post(WM_REFRESH);
                             continue;
                         }
@@ -1319,6 +1373,8 @@ fn side() -> super::connections::AppSide {
     super::connections::AppSide {
         connect: Box::new(open_session),
         open: Box::new(open_session_ids),
+        opening: Box::new(opening_session_ids),
+        cancel: Box::new(cancel_session),
         org: if app().org { Some(Box::new(|| open_session(crate::viewer_main::ORG_SESSION))) } else { None },
         this_computer: Box::new(|owner| show_this_computer(Some(owner), false)),
     }
@@ -1328,11 +1384,11 @@ fn show_this_computer(owner: Option<HWND>, pair: bool) {
     if pair && view().allow {
         pairing(true);
     }
-    if super::this_computer::bring_forward() {
+    if super::settings::bring_forward(Place::ThisComputer) {
         return;
     }
     let owner = owner.or_else(super::connections::app_window_handle);
-    with_window(|| super::this_computer::show(owner));
+    with_window(|| super::settings::show_at(owner, Place::ThisComputer));
 }
 
 fn on_activation(a: Activation) {
@@ -1350,7 +1406,7 @@ fn update_tray() {
     let tip = match (&v.status, v.allow) {
         (_, false) => "Glide".to_string(),
         (None, true) if state().blocked.is_some() => "Glide — this computer can't be controlled".to_string(),
-        (_, true) if v.firewall.is_some() => "Glide — Windows Firewall keeps your Mac out".to_string(),
+        (_, true) if v.firewall.is_some() => "Glide — Windows Firewall keeps other computers out".to_string(),
         (Some(s), true) if s.cloud_session.is_some() => format!("Glide — {}", s.cloud_session.clone().unwrap_or_default()),
         (Some(s), true) if s.pairing_left.is_some() => "Glide — pairing is open".to_string(),
         (Some(_), true) => "Glide — this computer can be controlled".to_string(),
@@ -1367,50 +1423,39 @@ fn tray_menu(hwnd: HWND) {
     let v = view();
     let cfg = config_store().config;
     let open = open_session_ids();
-    unsafe {
-        let Ok(m) = CreatePopupMenu() else { return };
-        let add = |id: usize, text: &str, flags: MENU_ITEM_FLAGS| {
-            let t = wide(text);
-            let _ = AppendMenuW(m, MF_STRING | flags, id, PCWSTR(t.as_ptr()));
-        };
-        let gray = |b: bool| if b { MF_GRAYED } else { MF_ENABLED };
-        add(ID_OPEN, "&Open Glide", MF_ENABLED);
-        let _ = SetMenuDefaultItem(m, ID_OPEN as u32, 0);
-        // Favorites first, then the most recently used.
-        let mut list: Vec<&crate::connections::SavedConnection> = cfg.connections.iter().filter(|s| s.is_supported()).collect();
-        list.sort_by(|a, b| b.favorite.cmp(&a.favorite).then_with(|| b.last_connected.cmp(&a.last_connected)));
-        list.truncate(MENU_COMPUTERS);
-        MENU_IDS.with(|ids| *ids.borrow_mut() = list.iter().map(|s| s.id.clone()).collect());
-        if !list.is_empty() {
-            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-            for (i, s) in list.iter().enumerate() {
-                let check = if open.contains(&s.id) { MF_CHECKED } else { MF_UNCHECKED };
-                add(ID_CONNECT_BASE + i, &format!("{}{}", if s.favorite { "★ " } else { "" }, s.name.replace('&', "&&")), check);
-            }
+    let command = |cmd: usize, label: &str, checked: bool, enabled: bool| Item::Cmd { cmd, label: label.into(), checked, radio: false, enabled };
+    let item = |cmd: usize, label: &str| command(cmd, label, false, true);
+    let mut m = vec![item(ID_OPEN, "&Open Glide")];
+    // Favorites first, then the most recently used.
+    let mut list: Vec<&crate::connections::SavedConnection> = cfg.connections.iter().filter(|s| s.is_supported()).collect();
+    list.sort_by(|a, b| b.favorite.cmp(&a.favorite).then_with(|| b.last_connected.cmp(&a.last_connected)));
+    list.truncate(MENU_COMPUTERS);
+    MENU_IDS.with(|ids| *ids.borrow_mut() = list.iter().map(|s| s.id.clone()).collect());
+    if !list.is_empty() {
+        m.push(Item::Separator);
+        m.push(Item::Info("Connect to".into()));
+        m.extend(list.iter().enumerate().map(|(i, s)| command(ID_CONNECT_BASE + i, &s.name.replace('&', "&&"), open.contains(&s.id), true)));
+    }
+    if app().org {
+        m.push(item(ID_ORG, "Your &organization's computers…"));
+    }
+    m.push(Item::Separator);
+    m.push(command(ID_ALLOW, "&Allow this computer to be controlled", v.allow, !v.forced));
+    let can_pair = v.status.as_ref().is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty());
+    let pair_text = if v.status.as_ref().is_some_and(|s| s.pairing_left.is_some()) { "Pairing is open…" } else { "&Pair a new device…" };
+    m.push(command(ID_PAIR, pair_text, false, v.allow && can_pair));
+    if let Some(who) = v.status.as_ref().and_then(|s| s.cloud_session.clone()) {
+        m.push(Item::Info(who));
+        m.push(item(ID_END_CLOUD, "&End the managed session"));
+    }
+    m.push(item(ID_THIS, "&This computer…"));
+    m.push(Item::Separator);
+    m.push(Item::Info(format!("Glide {}", crate::version::display())));
+    m.push(item(ID_QUIT, "&Quit Glide"));
+    if let Some(id) = super::menu::track(hwnd, m, super::menu::Anchor::Cursor) {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(id), LPARAM(0));
         }
-        if app().org {
-            add(ID_ORG, "Your &organization's computers…", MF_ENABLED);
-        }
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        add(ID_ALLOW, "&Allow this computer to be controlled", if v.allow { MF_CHECKED } else { MF_UNCHECKED } | gray(v.forced));
-        let can_pair = v.status.as_ref().is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty());
-        let pair_text = if v.status.as_ref().is_some_and(|s| s.pairing_left.is_some()) { "Pairing is open…" } else { "&Pair a new device…" };
-        add(ID_PAIR, pair_text, gray(!v.allow || !can_pair));
-        if let Some(who) = v.status.as_ref().and_then(|s| s.cloud_session.clone()) {
-            add(0, &who.replace('&', "&&"), MF_GRAYED);
-            add(ID_END_CLOUD, "&End the managed session", MF_ENABLED);
-        }
-        add(ID_THIS, "&This computer…", MF_ENABLED);
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        add(0, &format!("Glide {}", crate::version::display()), MF_GRAYED);
-        add(ID_QUIT, "&Quit Glide", MF_ENABLED);
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        // Required so the menu closes when clicking elsewhere (KB135788).
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None);
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(m);
     }
 }
 
@@ -1420,7 +1465,7 @@ fn on_command(hwnd: HWND, id: usize) {
         ID_ALLOW => {
             let on = !view().allow;
             if let Err(e) = set_allow(on) {
-                message(None, &e, MB_ICONWARNING);
+                prompt::say(None, Mark::Attention, "That didn’t work", &e);
             }
         }
         ID_PAIR => show_this_computer(None, true),
@@ -1434,15 +1479,18 @@ fn on_command(hwnd: HWND, id: usize) {
             };
             if windows > 0 {
                 // Modal windows are open: close them first (their loops run inside this one).
-                message(None, "Close Glide's windows first, then quit.", MB_ICONINFORMATION);
+                prompt::say(None, Mark::Info, "Close Glide’s windows first, then quit", "");
                 return;
             }
             if allow
-                && message(
+                && !prompt::confirm(
                     Some(hwnd),
-                    "Quit Glide?\n\nYour Macs can't control this computer until Glide starts again (the next time you sign in, or when you open Glide). Open session windows stay open.",
-                    MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
-                ) != IDOK
+                    Mark::Info,
+                    "Quit Glide?",
+                    "Other computers can’t control this one until Glide starts again: the next time you sign in, or when you open Glide. Open session windows stay open.",
+                    ("Quit", Kind::Primary),
+                    "Cancel",
+                )
             {
                 return;
             }
@@ -1518,7 +1566,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_REFRESH => {
             update_tray();
-            super::this_computer::refresh();
+            super::settings::refresh();
             exit_if_idle();
             LRESULT(0)
         }

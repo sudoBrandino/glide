@@ -834,6 +834,7 @@ pub fn picker_rows(cfg: &Config, status: Option<&Status>, filter: &str, favorite
         let Some(peer) = peers.get(&key).filter(|_| r.supported) else { return matches };
         represented.insert(format!("{TS_ROW_PREFIX}{}", peer.id));
         let presence = if peer.online { "Online" } else { "Offline" };
+        r.online = Some(peer.online);
         r.status = format!("{presence} on Tailscale · {}", r.status);
         matches || peer.matches_search(&search, st.tailnet_name.as_deref().unwrap_or_default())
     });
@@ -905,6 +906,7 @@ pub fn peer_rows(status: &Status, cfg: &Config, filter: &str, lan_allowed: bool,
                 active: false,
                 favorite: false,
                 supported: lan_allowed,
+                online: Some(p.online),
             })
         })
         .collect()

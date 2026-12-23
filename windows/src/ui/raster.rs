@@ -2,13 +2,16 @@
 //! space as egui expects. Glide's windows change rarely and are small, so this costs a few
 //! milliseconds per change and starts no graphics driver.
 
-use egui::epaint::{ClippedPrimitive, ImageData, Primitive, Vertex};
-use egui::{Color32, TextureId, TexturesDelta};
+use egui::emath::GuiRounding;
+use egui::epaint::{ImageData, Mesh, RectShape, Vertex};
+use egui::{Color32, CornerRadius, Rect, StrokeKind, TextureId, TexturesDelta};
 use std::collections::HashMap;
 
 struct Texture {
     w: usize,
     h: usize,
+    /// egui's letters.
+    text: bool,
     px: Vec<Color32>,
 }
 
@@ -60,7 +63,7 @@ impl Raster {
                 let px = image.pixels();
                 match change.pos {
                     None => {
-                        self.textures.insert(*id, Texture { w, h, px: px.to_vec() });
+                        self.textures.insert(*id, Texture { w, h, text: *id == TextureId::default(), px: px.to_vec() });
                     }
                     Some([x, y]) => {
                         if let Some(t) = self.textures.get_mut(id) {
@@ -81,19 +84,28 @@ impl Raster {
         }
     }
 
-    /// Paint `prims` over the pixels in `area` of `buf`, which is `w` pixels wide with `scale` of
+    /// Fill `area` of `buf` with `bg` and paint `items` over it, each inside its rectangle. `buf` is `w` pixels wide with `scale` of
     /// them per point. Large areas are shared out among a few threads.
-    pub fn paint(&self, buf: &mut [u32], w: usize, area: Area, scale: f32, prims: &[ClippedPrimitive]) {
+    pub fn paint(&self, buf: &mut [u32], w: usize, area: Area, scale: f32, bg: u32, items: &[(Rect, Item)]) {
         let rows = area.y1.saturating_sub(area.y0);
         if rows == 0 || w == 0 {
             return;
         }
+        // What is under a fill of the whole area can't be seen.
+        let hides = |(clip, item): &(Rect, Item)| match item {
+            Item::Box(b) => b.flat() && Clip::new(*clip, scale).holds(&area) && b.holds(&area),
+            Item::Mesh(_) => false,
+        };
+        let items = &items[items.iter().rposition(hides).unwrap_or(0)..];
         let workers = if area.pixels() < 150_000 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(6) };
         let band = rows.div_ceil(workers);
         let paint = |(i, part): (usize, &mut [u32])| {
             let y0 = area.y0 + i * band;
             let clip = Clip { x0: area.x0 as i64, y0: y0 as i64, x1: area.x1.min(w) as i64, y1: (y0 + part.len() / w) as i64 };
-            self.paint_band(part, w, scale, &clip, prims);
+            for row in part.chunks_exact_mut(w) {
+                row[clip.x0 as usize..clip.x1 as usize].fill(bg);
+            }
+            self.paint_band(part, w, scale, &clip, items);
         };
         let mut bands = buf[area.y0 * w..area.y1 * w].chunks_mut(band * w).enumerate();
         std::thread::scope(|s| {
@@ -105,34 +117,110 @@ impl Raster {
         });
     }
 
-    fn paint_band(&self, buf: &mut [u32], w: usize, scale: f32, band: &Clip, prims: &[ClippedPrimitive]) {
-        let mut tone = Tone::default();
-        for p in prims {
-            let Primitive::Mesh(mesh) = &p.primitive else { continue };
-            let Some(tex) = self.textures.get(&mesh.texture_id) else { continue };
-            let edge = |v: f32| (v * scale).round().clamp(0.0, 1e6) as i64;
-            let clip = Clip {
-                x0: edge(p.clip_rect.min.x).max(band.x0),
-                y0: edge(p.clip_rect.min.y).max(band.y0),
-                x1: edge(p.clip_rect.max.x).min(band.x1),
-                y1: edge(p.clip_rect.max.y).min(band.y1),
-            };
+    fn paint_band(&self, buf: &mut [u32], w: usize, scale: f32, band: &Clip, items: &[(Rect, Item)]) {
+        let mut tones = Tones::default();
+        for (clip, item) in items {
+            let clip = Clip::new(*clip, scale).both(band);
             if clip.x0 >= clip.x1 || clip.y0 >= clip.y1 {
                 continue;
             }
             let mut dst = Target { buf, width: w, top: band.y0, clip, scale };
+            let mesh = match item {
+                Item::Mesh(m) => m,
+                Item::Box(b) => {
+                    dst.rounded(b);
+                    continue;
+                }
+            };
+            let Some(tex) = self.textures.get(&mesh.texture_id) else { continue };
             let mut rest = &mesh.indices[..];
             while rest.len() >= 3 {
                 let at = |i: usize| &mesh.vertices[rest[i] as usize];
                 // Two triangles that make an upright rectangle: every glyph is one.
-                if rest.len() >= 6 && dst.rectangle(tex, &mut tone, [at(0), at(1), at(2), at(3), at(4), at(5)]) {
+                if rest.len() >= 6 && dst.rectangle(tex, &mut tones, [at(0), at(1), at(2), at(3), at(4), at(5)]) {
                     rest = &rest[6..];
                     continue;
                 }
-                dst.triangle(tex, &mut tone, [at(0), at(1), at(2)]);
+                dst.triangle(tex, &mut tones, [at(0), at(1), at(2)]);
                 rest = &rest[3..];
             }
         }
+    }
+}
+
+/// Something to paint.
+pub enum Item {
+    Mesh(Mesh),
+    Box(Box),
+}
+
+/// A rectangle with round corners, a fill and a line along its inside, in pixels. Nearly everything
+/// in a window is one. As triangles, their corners and lines cost ten times what their pixels do.
+pub struct Box {
+    /// Left, top, right, bottom, the line included.
+    outer: [f32; 4],
+    /// Left top, right top, left bottom, right bottom.
+    radius: [f32; 4],
+    line: f32,
+    fill: [f32; 4],
+    stroke: [f32; 4],
+}
+
+impl Box {
+    /// None: `s` is something for triangles, such as a shadow.
+    pub fn new(s: &RectShape, scale: f32) -> Option<Box> {
+        let line = if s.stroke.is_empty() { 0.0 } else { s.stroke.width };
+        let r = s.rect.round_to_pixels(scale);
+        let plain = s.brush.is_none() && s.angle == 0.0 && s.blur_width == 0.0 && s.round_to_pixels != Some(false);
+        let r = match s.stroke_kind {
+            StrokeKind::Outside => r.expand(line),
+            StrokeKind::Inside => r,
+            StrokeKind::Middle if line == 0.0 => r,
+            StrokeKind::Middle => return None,
+        };
+        // Thin ones are lines to egui.
+        if !plain || !r.is_finite() || r.size().min_elem() * scale <= 2.0 * line * scale + 2.0 {
+            return None;
+        }
+        let CornerRadius { nw, ne, sw, se } = s.corner_radius;
+        let grow = if s.stroke_kind == StrokeKind::Outside { line } else { 0.0 };
+        let most = r.size().min_elem() / 2.0;
+        // egui's own corners are this much rounder than asked for.
+        let radius = [nw, ne, sw, se].map(|c| if c == 0 { 0.0 } else { (c as f32 + grow + 0.4).max(line + 0.1).min(most) * scale });
+        let color = |c: Color32| {
+            let [r, g, b, a] = c.to_array();
+            [r.min(a), g.min(a), b.min(a), a].map(|v| v as f32)
+        };
+        Some(Box { outer: [r.min.x, r.min.y, r.max.x, r.max.y].map(|v| v * scale), radius, line: line * scale, fill: color(s.fill), stroke: color(s.stroke.color) })
+    }
+
+    /// Only one color.
+    fn flat(&self) -> bool {
+        self.line == 0.0 && self.radius == [0.0; 4] && self.fill[3] == 255.0
+    }
+
+    fn holds(&self, a: &Area) -> bool {
+        let [x0, y0, x1, y1] = self.outer;
+        x0 <= a.x0 as f32 + 0.01 && y0 <= a.y0 as f32 + 0.01 && x1 >= a.x1 as f32 - 0.01 && y1 >= a.y1 as f32 - 0.01
+    }
+
+    /// The color of a pixel, with how much of it is covered.
+    #[inline]
+    fn at(&self, x: i64, y: i64) -> u32 {
+        let [x0, y0, x1, y1] = self.outer;
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let (left, top) = (px - x0 < x1 - px, py - y0 < y1 - py);
+        let r = self.radius[usize::from(!left) + 2 * usize::from(!top)];
+        // Distance to the nearest sides, and out of the corner's circle.
+        let (dx, dy) = (if left { px - x0 } else { x1 - px }, if top { py - y0 } else { y1 - py });
+        let depth = |r: f32, dx: f32, dy: f32| if dx < r && dy < r { r - ((r - dx) * (r - dx) + (r - dy) * (r - dy)).sqrt() } else { dx.min(dy) };
+        let all = (depth(r, dx, dy) + 0.5).clamp(0.0, 1.0);
+        if all == 0.0 {
+            return 0;
+        }
+        let inner = if self.line == 0.0 { all } else { (depth((r - self.line).max(0.0), dx - self.line, dy - self.line) + 0.5).clamp(0.0, all) };
+        let [r, g, b, a] = [0, 1, 2, 3].map(|i| (self.fill[i] * inner + self.stroke[i] * (all - inner) + 0.5) as u32);
+        a << 24 | r << 16 | g << 8 | b
     }
 }
 
@@ -164,50 +252,84 @@ impl Area {
 /// (MIT, "Copyright (c) Microsoft Corporation").
 struct Tone {
     color: [u8; 4],
-    /// Ink for each coverage.
-    ink: [u8; 256],
+    /// For letters; icons are painted as they are.
+    text: bool,
+    /// The color with the ink for each coverage.
+    inked: [u32; 256],
 }
 
-impl Default for Tone {
-    fn default() -> Self {
-        let mut t = Tone { color: [0; 4], ink: [0; 256] };
-        t.set([255; 4]);
-        t
+/// The tones used so far: a window has a handful of text colors.
+#[derive(Default)]
+struct Tones {
+    all: Vec<Tone>,
+    last: usize,
+}
+
+impl Tones {
+    fn of(&mut self, color: [u8; 4], text: bool) -> &Tone {
+        if self.all.get(self.last).is_none_or(|t| t.color != color || t.text != text) {
+            self.last = self.all.iter().position(|t| t.color == color && t.text == text).unwrap_or_else(|| {
+                if self.all.len() == 32 {
+                    self.all.clear();
+                }
+                self.all.push(Tone::new(color, text));
+                self.all.len() - 1
+            });
+        }
+        &self.all[self.last]
     }
 }
 
 impl Tone {
-    fn set(&mut self, color: [u8; 4]) {
-        if self.color == color {
-            return;
-        }
-        self.color = color;
+    fn new(color: [u8; 4], text: bool) -> Tone {
+        let mut ink = [0; 256];
         let a = (color[3] as f32).max(1.0);
         let [r, g, b] = [color[0], color[1], color[2]].map(|c| (c as f32 / a).min(1.0));
         let contrast = ((r * 0.30 + g * 0.59 + b * 0.11) * -4.0 + 3.0).clamp(0.0, 1.0);
         let light = r * 0.25 + g * 0.5 + b * 0.25;
-        for (i, ink) in self.ink.iter_mut().enumerate() {
+        for (i, ink) in ink.iter_mut().enumerate() {
+            if !text {
+                *ink = i as u8;
+                continue;
+            }
             let x = i as f32 / 255.0;
             let x = x * (contrast + 1.0) / (x * contrast + 1.0);
             let x = x + x * (1.0 - x) * ((0.148_054_42 * light - 0.894_594_55) * x + (1.475_908 * light - 0.324_668_26));
             *ink = (x.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
+        Tone { color, text, inked: ink.map(|k| pack(color.map(|c| mul(c, k)))) }
     }
 
     /// `texel` of the font texture in the text color. Colored glyphs (emoji) stay as they are.
     #[inline]
     fn apply(&self, texel: [u8; 4]) -> u32 {
         let [r, g, b, a] = texel;
-        let k = if r == a && g == a && b == a { [self.ink[a as usize]; 4] } else { texel };
-        pack([0, 1, 2, 3].map(|i| mul(self.color[i], k[i])))
+        if r == a && g == a && b == a {
+            return self.inked[a as usize];
+        }
+        pack([0, 1, 2, 3].map(|i| mul(self.color[i], texel[i])))
     }
 }
 
+#[derive(Clone, Copy)]
 struct Clip {
     x0: i64,
     y0: i64,
     x1: i64,
     y1: i64,
+}
+
+impl Clip {
+    fn new(r: Rect, scale: f32) -> Clip {
+        let edge = |v: f32| (v * scale).round().clamp(0.0, 1e6) as i64;
+        Clip { x0: edge(r.min.x), y0: edge(r.min.y), x1: edge(r.max.x), y1: edge(r.max.y) }
+    }
+    fn both(&self, o: &Clip) -> Clip {
+        Clip { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
+    }
+    fn holds(&self, a: &Area) -> bool {
+        self.x0 <= a.x0 as i64 && self.y0 <= a.y0 as i64 && self.x1 >= a.x1 as i64 && self.y1 >= a.y1 as i64
+    }
 }
 
 struct Target<'a> {
@@ -225,9 +347,40 @@ impl Target<'_> {
         &mut self.buf[(y - self.top) as usize * self.width..][a as usize..b as usize]
     }
 
+    fn rounded(&mut self, b: &Box) {
+        let [x0, y0, x1, y1] = b.outer;
+        let [lt, rt, lb, rb] = b.radius;
+        // Beyond the corners and the line, a row is one color, and so is a column.
+        let edge = |r: f32| (r.max(b.line) + 1.0).ceil() as i64;
+        let (l, t, r, bottom) = (x0.floor() as i64, y0.floor() as i64, x1.ceil() as i64, y1.ceil() as i64);
+        let (mx, my) = ((l + r) / 2, (t + bottom) / 2);
+        let (ml, mr) = ((l + edge(lt.max(lb))).min(mx), (r - edge(rt.max(rb))).max(mx));
+        let (mt, mb) = ((t + edge(lt.max(rt))).min(my), (bottom - edge(lb.max(rb))).max(my));
+        let (ca, cb) = (l.max(self.clip.x0), r.min(self.clip.x1));
+        if ca >= cb {
+            return;
+        }
+        let (a, z) = (ml.clamp(ca, cb), mr.clamp(ca, cb));
+        // The sides of the rows that are all the same.
+        let sides: Vec<u32> = (ca..a).chain(z..cb).map(|x| b.at(x, my)).collect();
+        for y in t.max(self.clip.y0)..bottom.min(self.clip.y1) {
+            let same = (mt..mb).contains(&y);
+            let middle = b.at(mx, y);
+            let row = self.row(y, ca, cb);
+            let (left, rest) = row.split_at_mut((a - ca) as usize);
+            let (mid, right) = rest.split_at_mut((z - a) as usize);
+            fill(mid, middle);
+            if same {
+                left.iter_mut().chain(right).zip(&sides).for_each(|(d, c)| *d = over(*d, *c));
+            } else {
+                left.iter_mut().zip(ca..).chain(right.iter_mut().zip(z..)).for_each(|(d, x)| *d = over(*d, b.at(x, y)));
+            }
+        }
+    }
+
     /// Draws the two triangles if they are one upright, one-colored rectangle on whole pixels,
     /// flat or with one texel per pixel. False: they are something else.
-    fn rectangle(&mut self, tex: &Texture, tone: &mut Tone, v: [&Vertex; 6]) -> bool {
+    fn rectangle(&mut self, tex: &Texture, tones: &mut Tones, v: [&Vertex; 6]) -> bool {
         // `Mesh::add_rect_with_uv`: 0 1 2, 2 1 3, from left top, right top, left bottom.
         let [lt, rt, lb, lb2, rt2, rb] = v;
         let same = |a: &Vertex, b: &Vertex| a.pos == b.pos && a.uv == b.uv;
@@ -259,7 +412,7 @@ impl Target<'_> {
             return false;
         }
         if ca < cb && lt.color != Color32::TRANSPARENT {
-            tone.set(lt.color.to_array());
+            let tone = tones.of(lt.color.to_array(), tex.text);
             for y in ya..yb {
                 let from = (v0 + y - y0) as usize * tex.w + (u0 + ca - x0) as usize;
                 let texels = &tex.px[from..from + (cb - ca) as usize];
@@ -273,7 +426,7 @@ impl Target<'_> {
         true
     }
 
-    fn triangle(&mut self, tex: &Texture, tone: &mut Tone, v: [&Vertex; 3]) {
+    fn triangle(&mut self, tex: &Texture, tones: &mut Tones, v: [&Vertex; 3]) {
         // Positions in 1/256 pixel.
         let p = v.map(|v| ((v.pos.x * self.scale * 256.0).round() as i64, (v.pos.y * self.scale * 256.0).round() as i64));
         let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[1].1 - p[0].1) * (p[2].0 - p[0].0);
@@ -297,7 +450,7 @@ impl Target<'_> {
             let (dx, dy) = (b.0 - a.0, b.1 - a.1);
             let start = dx * ((y0 << 8) + 128 - a.1) - dy * ((x0 << 8) + 128 - a.0);
             let bias = if dy < 0 || (dy == 0 && dx > 0) { 0 } else { -1 };
-            (-dy * 256, dx * 256, start, bias)
+            Edge { right: -dy * 256, down: dx * 256, start, bias, inv: if dy == 0 { 0.0 } else { 1.0 / (dy * -256) as f64 } }
         });
         let inv = 1.0 / area as f32;
         let one_color = v[0].color == v[1].color && v[1].color == v[2].color;
@@ -308,23 +461,22 @@ impl Target<'_> {
         if one_color && one_texel && flat == 0 {
             return;
         }
-        if one_color && !one_texel {
-            tone.set(color);
-        }
+        let tone = tones.of(if one_texel { [255; 4] } else { color }, tex.text);
+        let colors = [0, 1, 2, 3].map(|i| if one_color { Slope::default() } else { Slope::new(p, area, v.map(|v| mul(v.color.to_array()[i], texel[i]))) });
         for y in y0..y1 {
             let dy = y - y0;
             // The pixels of this row inside all three edges: from `a` up to `b`.
             let (mut a, mut b) = (x0, x1);
-            for (right, down, start, bias) in edges {
-                let at = start + down * dy + bias;
-                if right > 0 {
+            for e in &edges {
+                let at = e.start + e.down * dy + e.bias;
+                if e.right > 0 {
                     if at < 0 {
-                        a = a.max(x0 + (-at + right - 1) / right);
+                        a = a.max(x0 + e.crossing(at));
                     }
                 } else if at < 0 {
                     b = a;
-                } else if right < 0 {
-                    b = b.min(x0 + at / -right + 1);
+                } else if e.right < 0 {
+                    b = b.min(x0 + e.crossing(at));
                 }
             }
             if a >= b {
@@ -335,11 +487,15 @@ impl Target<'_> {
                 fill(row, flat);
                 continue;
             }
+            if one_texel {
+                shade(row, colors.map(|c| c.at(a, y)), colors.map(|c| c.right as i32));
+                continue;
+            }
             for (i, d) in row.iter_mut().enumerate() {
                 let dx = a - x0 + i as i64;
-                let k = edges.map(|(right, down, start, _)| (start + down * dy + right * dx) as f32 * inv);
+                let k = edges.each_ref().map(|e| (e.start + e.down * dy + e.right * dx) as f32 * inv);
                 let mix = |f: fn(&Vertex) -> f32| f(v[0]) * k[0] + f(v[1]) * k[1] + f(v[2]) * k[2];
-                let t = if one_texel { texel } else { tex.at(mix(|v| v.uv.x), mix(|v| v.uv.y)) };
+                let t = tex.at(mix(|v| v.uv.x), mix(|v| v.uv.y));
                 if t[3] == 0 {
                     continue;
                 }
@@ -357,8 +513,83 @@ impl Target<'_> {
     }
 }
 
+/// One side of a triangle as a function that is positive inside.
+struct Edge {
+    /// Its change per pixel.
+    right: i64,
+    down: i64,
+    start: i64,
+    /// Who owns the pixels exactly on it.
+    bias: i64,
+    /// One over `right`.
+    inv: f64,
+}
+
+impl Edge {
+    /// How many pixels right of one with the value `at` the sign changes: the first pixel inside,
+    /// or the first one no longer inside. Dividing whole numbers in every row would cost more than
+    /// all the painting, so this multiplies and corrects the last digit.
+    #[inline]
+    fn crossing(&self, at: i64) -> i64 {
+        let n = (-at as f64 * self.inv) as i64;
+        let inside = |n: i64| at + self.right * n >= 0;
+        let before = self.right < 0;
+        if inside(n) != before {
+            // At or past the change: it may be this one or the one before.
+            if inside(n - 1) != before { n - 1 } else { n }
+        } else {
+            n + 1
+        }
+    }
+}
+
+/// One color channel across a triangle, in 1/65536. It counts from the triangle's first corner, so
+/// a pixel's color doesn't depend on which part of the window is painted.
+#[derive(Clone, Copy, Default)]
+struct Slope {
+    x: i64,
+    y: i64,
+    start: i64,
+    right: i64,
+    down: i64,
+}
+
+impl Slope {
+    /// `c` is the channel at the corners `p`, `area` twice the triangle's size.
+    fn new(p: [(i64, i64); 3], area: i64, c: [u8; 3]) -> Slope {
+        let [(x0, y0), (x1, y1), (x2, y2)] = p;
+        let (d1, d2) = ((c[1] as i64 - c[0] as i64) as f64, (c[2] as i64 - c[0] as i64) as f64);
+        // Positions are in 1/256 pixel: one pixel is 256 of them.
+        let one = 65536.0 * 256.0 / area as f64;
+        let right = (d1 * (y2 - y0) as f64 - d2 * (y1 - y0) as f64) * one;
+        let down = (d2 * (x1 - x0) as f64 - d1 * (x2 - x0) as f64) * one;
+        let (x, y) = (x0 >> 8, y0 >> 8);
+        let (fx, fy) = ((128 - (x0 & 255)) as f64 / 256.0, (128 - (y0 & 255)) as f64 / 256.0);
+        Slope { x, y, start: (c[0] as f64 * 65536.0 + 32768.0 + right * fx + down * fy) as i64, right: right as i64, down: down as i64 }
+    }
+
+    /// At a pixel's center.
+    #[inline]
+    fn at(&self, x: i64, y: i64) -> i32 {
+        (self.start + self.right * (x - self.x) + self.down * (y - self.y)) as i32
+    }
+}
+
+/// A row of a soft edge or a shadow: `c` is its first color, `step` the change per pixel.
+#[inline]
+fn shade(row: &mut [u32], c: [i32; 4], step: [i32; 4]) {
+    for (i, d) in row.iter_mut().enumerate() {
+        let k = |n: usize| (c[n].wrapping_add(step[n].wrapping_mul(i as i32)) >> 16).clamp(0, 255) as u32;
+        let a = k(3);
+        *d = over(*d, a << 24 | k(0).min(a) << 16 | k(1).min(a) << 8 | k(2).min(a));
+    }
+}
+
 #[inline]
 fn fill(row: &mut [u32], c: u32) {
+    if c == 0 {
+        return;
+    }
     if c >> 24 == 255 {
         row.fill(c);
     } else {
@@ -374,14 +605,14 @@ mod tests {
 
     fn raster() -> Raster {
         let mut r = Raster::default();
-        r.textures.insert(TextureId::default(), Texture { w: 1, h: 1, px: vec![Color32::WHITE] });
+        r.textures.insert(TextureId::default(), Texture { w: 1, h: 1, text: true, px: vec![Color32::WHITE] });
         r
     }
 
     fn paint(mesh: Mesh, scale: f32) -> Vec<u32> {
-        let mut buf = vec![0xFF00_0000; 16 * 16];
-        let prim = ClippedPrimitive { clip_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(16.0, 12.0)), primitive: Primitive::Mesh(mesh) };
-        raster().paint(&mut buf, 16, Area { x0: 0, y0: 0, x1: 16, y1: 16 }, scale, &[prim]);
+        let mut buf = vec![0; 16 * 16];
+        let item = (Rect::from_min_max(pos2(0.0, 0.0), pos2(16.0, 12.0)), Item::Mesh(mesh));
+        raster().paint(&mut buf, 16, Area { x0: 0, y0: 0, x1: 16, y1: 16 }, scale, 0xFF00_0000, &[item]);
         buf
     }
 
@@ -411,16 +642,15 @@ mod tests {
     /// Full ink stays full and none stays none, and light text gets less help than dark text.
     #[test]
     fn tone_follows_the_text_color() {
-        let mut t = Tone::default();
-        let white = t.ink;
-        t.set([0, 0, 0, 255]);
-        for ink in [white, t.ink] {
+        let white = Tone::new([255; 4], true).inked.map(|p| p >> 24);
+        let black = Tone::new([0, 0, 0, 255], true).inked.map(|p| p >> 24);
+        for ink in [white, black] {
             assert_eq!((ink[0], ink[255]), (0, 255));
             assert!(ink.windows(2).all(|w| w[0] <= w[1]));
         }
         // Computed with Windows Terminal's shader.
-        assert_eq!((white[128], t.ink[128]), (178, 118));
-        assert_eq!(t.apply([10, 200, 30, 255]), 0xFF00_0000, "black multiplies a colored texel to black");
+        assert_eq!((white[128], black[128]), (178, 118));
+        assert_eq!(Tone::new([0, 0, 0, 255], true).apply([10, 200, 30, 255]), 0xFF00_0000, "black multiplies a colored texel to black");
     }
 
     #[test]

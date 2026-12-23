@@ -39,6 +39,7 @@ func displayTests(vectorsDir: URL) throws {
         "HostStateAdminPrompt": .hostState(HostScreenState(screen: .adminPrompt, access: [])),
         "HostStateLockUsable": .hostState(HostScreenState(screen: .lock, access: [.shown, .input])),
         "HostStateDesktop": .hostState(.desktop),
+        "HostTypeMac": .hostType(.mac), "HostTypeWindows": .hostType(.windows), "HostTypeLinux": .hostType(.linux),
     ]
     let client: [String: ClientMessage] = ["SelectDisplay": .selectDisplay(id: 2), "SelectDisplayAutomatic": .selectDisplay(id: 0)]
     check(host.count + client.count == v.messages.count, "display vectors: one case per reference message")
@@ -97,6 +98,9 @@ func displayTests(vectorsDir: URL) throws {
     if case let .hostState(s)? = try? HostMessage.decode(Data([0x46, 200, 0xFD, 9])) {
         check(s.screen == .protected && s.access.contains(.shown) && !s.access.contains(.input), "HostState: unknown screen, access bits and extra bytes")
     } else { check(false, "HostState with unknown values decodes") }
+    for t: UInt8 in [0, 4, 255] {
+        if case .hostType(.unknown)? = try? HostMessage.decode(Data([0x47, t, 9])) {} else { check(false, "HostType \(t) and an extra byte decode as unknown") }
+    }
     check(dellB.summary == "DELL U2723QE — 2560×1440 @ 59.94 Hz" && virtual.summary == "Glide Virtual Display — 1920×1080 HiDPI @ 60 Hz", "display summary \(dellB.summary)")
     check(DisplayChangeReason.allCases.map(\.rawValue) == [0, 1, 2, 3, 4, 5], "DisplayChanged reason values")
 }

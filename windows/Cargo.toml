@@ -43,6 +43,10 @@ socket2 = "0.6"
 # Glide's own windows (src/ui): egui's core only, without its windowing or GPU parts. Exact: a new
 # version can move pixels and events (docs/design/UI_TOOLKIT.md, "Updating egui").
 egui = { version = "=0.38.1", default-features = false }
+# Which characters a system font has (egui's own font reader, so nothing new).
+skrifa = { version = "0.49", default-features = false, features = ["std"] }
+# Arabic and Hebrew names in the right order (src/ui/bidi.rs); egui lays out left to right only.
+unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2" # poll a UDP socket and a wake descriptor in headless builds
@@ -101,6 +105,10 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Controls",
     "Win32_UI_Shell",
+    # Glide's own windows (win::ui_window): input methods, contrast themes.
+    "Win32_UI_Input_Ime",
+    "Win32_Globalization",
+    "Win32_UI_Accessibility",
     "Win32_Security_Cryptography",
     "Win32_Storage_Xps",
     "Win32_Storage_FileSystem",
@@ -134,12 +142,18 @@ features = [
 # `windows` uses.
 [target.'cfg(windows)'.dependencies]
 windows-core = "=0.101.0"
+# Glide's own windows for screen readers (win::ui_window); egui makes the description. The version
+# goes with egui's `accesskit`.
+accesskit_windows = "0.35"
 
 [features]
 # Test hooks for SSH / session-0 smoke tests (GLIDE_PAIR_CONFIRM, GLIDE_SETUP_ANSWER, the dialog and
 # frame dumps, GLIDE_TEST_ACTIONS, GLIDE_TEST_SEND_FILES, GLIDE_SECKEY_CONFIRM; see util::TEST_HOOK_VARS). Off by default,
 # so release builds ignore them: a variable left set must never answer a pairing prompt.
 test-hooks = []
+# Administrator prompts and the lock screen (docs/PROTOCOL.md §10). Unreleased, and no release build may
+# switch it on before stage 2 of docs/design/SECURE_DESKTOP.md is finished: see src/secure/mod.rs.
+secure-screens = []
 # The Linux host's screen, input, sound and encoder. Off by default: it needs the development files of
 # FFmpeg, PipeWire and xkbcommon, which the headless builds (tests, --bench, --test-mode) do without.
 linux-desktop = [
@@ -168,11 +182,35 @@ unknown_lints = "allow"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 strip = true
 
 # The build script runs on the build machine; don't strip it (rust-objcopy may be unavailable
 # when cross-compiling from macOS).
 [profile.release.build-override]
 strip = false
+
+# Glyph outlines, shaping and font files: each glyph is drawn once and then kept, so these are
+# built small rather than fast. With "fat" and one unit above, Glide.exe is 2 MB smaller
+# (docs/design/UI_TOOLKIT.md, "Size").
+[profile.release.package.vello_cpu]
+opt-level = "s"
+[profile.release.package.vello_common]
+opt-level = "s"
+[profile.release.package.glifo]
+opt-level = "s"
+[profile.release.package.peniko]
+opt-level = "s"
+[profile.release.package.kurbo]
+opt-level = "s"
+[profile.release.package.fearless_simd]
+opt-level = "s"
+[profile.release.package.harfrust]
+opt-level = "s"
+[profile.release.package.skrifa]
+opt-level = "s"
+[profile.release.package.read-fonts]
+opt-level = "s"
+[profile.release.package.font-types]
+opt-level = "s"
