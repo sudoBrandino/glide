@@ -20,7 +20,7 @@ use crate::host::screen::Screen;
 use crate::host::session::{EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform, SessionOpts};
 use crate::host::video::EncoderFailures;
 use crate::net::Sender;
-use crate::protocol::Codec;
+use crate::protocol::{Codec, HostType};
 use crate::util::now_us;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -76,6 +76,7 @@ impl Platform for Windows {
     type Cursor = Cursor;
     type Clipboard = std::convert::Infallible;
     type Sound = std::convert::Infallible;
+    const TYPE: HostType = HostType::Windows;
 
     fn hevc_available(&self) -> bool {
         // Cached after the first session (MFTEnumEx is slow and this runs before ServerHello).

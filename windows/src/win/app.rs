@@ -279,6 +279,8 @@ struct Shared {
     clock_info: Mutex<String>,
     /// The connected host's InputCaps flags (§3.6); 0 while disconnected or for older hosts.
     input_caps: AtomicU32,
+    /// What the connected host says it is (§3.8); None while disconnected or for hosts before 0.9.6.
+    host_type: Mutex<Option<protocol::HostType>>,
     /// Wakes `sleep_or_quit` (session thread) on quit, pause/resume and managed-session progress.
     /// Wake-up generation for `sleep_or_quit` (bumped by every `wake_session`).
     session_wake: (Mutex<u64>, Condvar),
@@ -4440,6 +4442,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
     shared.display_restore_done.store(false, Ordering::Relaxed);
     *shared.display_restoring.lock().unwrap() = None;
     shared.input_caps.store(0, Ordering::Relaxed); // until this host sends InputCaps
+    *shared.host_type.lock().unwrap() = None; // until this host sends HostType (§3.8)
     *shared.clock.lock().unwrap() = Some(conn.clock.clone());
     {
         // Fresh cursor state for the new host session.
@@ -4568,6 +4571,10 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                     drop(c);
                     post(hwnd_raw, WM_APP_CURSOR);
                 }
+            }
+            NetEvent::Msg(HostMsg::HostType(t)) => {
+                crate::viewer_log!("host type: {t:?}");
+                *shared.host_type.lock().unwrap() = Some(t);
             }
             NetEvent::Msg(HostMsg::InputCaps { flags }) => {
                 crate::viewer_log!("host input extensions: {flags:#x}");
@@ -4854,6 +4861,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         display_restore_done: AtomicBool::new(false),
         display_restoring: Mutex::new(None),
         input_caps: AtomicU32::new(0),
+        host_type: Mutex::new(None),
         session_wake: (Mutex::new(0), Condvar::new()),
     });
     let (render_tx, render_rx) = RenderQueue::channel();

@@ -15,7 +15,7 @@ mod wl;
 use super::screen::Screen;
 use super::session::{EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform};
 use crate::net::Sender;
-use crate::protocol::Codec;
+use crate::protocol::{Codec, HostType};
 use crate::util::now_us;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -70,6 +70,7 @@ impl Platform for Linux {
     type Cursor = cursor::Cursor;
     type Clipboard = clipboard::Clipboard;
     type Sound = sound::Sound;
+    const TYPE: HostType = HostType::Linux;
 
     fn hevc_available(&self) -> bool {
         false // software encoding is H.264 only: HEVC is too slow

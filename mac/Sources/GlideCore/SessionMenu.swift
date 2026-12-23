@@ -92,7 +92,7 @@ public struct SessionMenuState: Equatable, Sendable {
     /// False while the PC shows a screen input can't reach (an administrator prompt, the lock
     /// screen): nothing that would be typed there can be chosen. Everything else keeps working.
     public var inputReachesScreen = true
-    public var hostIsWindows = true
+    public var hostType = HostType.windows
     public var fullScreen = false
     public var keyboardReleased = false
     public var statsShown = false
@@ -103,13 +103,14 @@ public struct SessionMenuState: Equatable, Sendable {
 
     public init(computer: String, streaming: Bool) { self.computer = computer; self.streaming = streaming }
 
-    /// Whether the other computer is a PC: its saved platform, else (typed on the command line,
-    /// or unknown) anything but a Mac host's own port.
-    public static func isWindows(platform: String?, port: UInt16) -> Bool {
+    /// What the other computer probably is, until it says so (hosts before 0.9.6 never do): its saved
+    /// platform, else (typed on the command line) a PC on anything but a Mac host's own port.
+    public static func guessedType(platform: String?, port: UInt16) -> HostType {
         switch platform?.lowercased() ?? "" {
-        case "windows": return true
-        case "": return port != ViewerTarget.macDefaultPort
-        default: return false
+        case "windows": return .windows
+        case "mac", "macos": return .mac
+        case "": return port == ViewerTarget.macDefaultPort ? .mac : .windows
+        default: return .unknown
         }
     }
 }
@@ -150,7 +151,7 @@ public enum SessionMenu {
         case .frameRate:
             return FrameRateLimit.allCases.map { .command(.frameRate($0), $0.title, checked: $0 == s.frameRate) }
         case .sendToPC:
-            guard s.control, s.hostIsWindows else { return nil }
+            guard s.control, s.hostType == .windows else { return nil }
             return PCShortcut.allCases.map { .command(.sendShortcut($0), $0.title, enabled: s.streaming && s.inputReachesScreen) }
         case .input:
             guard s.control else { return nil }
