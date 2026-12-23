@@ -220,9 +220,12 @@ so it would carry an LGPL build without x264 and x265.
 
 ## Packages
 
-1. **Arch:** a `PKGBUILD` in `packaging/arch/`, and a built package with checksum on each GitHub
-   release. Arch is a rolling release, and a program built for one FFmpeg major version doesn't start
-   with the next. The package therefore depends on the exact library versions (today
+1. **Arch:** `packaging/linux/arch/PKGBUILD` (done), and later a built package with checksum on each
+   GitHub release. It is called `glide-remote-desktop`, because Arch's `glide` is a media player with
+   the same `/usr/bin/glide` ✔.
+
+   Arch is a rolling release, and a program built for one FFmpeg major version doesn't start with the
+   next. The package therefore depends on the exact library versions (today
    `libavcodec.so=63-64`, `libavutil.so=61-64` ✔), so pacman refuses the FFmpeg update instead of
    leaving Glide unable to start. A refused update also blocks the user's whole system update, so
    rebuilds must be quick: a daily CI job compares Arch's stable and testing versions with the ones the
