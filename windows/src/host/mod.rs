@@ -11,8 +11,8 @@
 //!   mouse mapping;
 //! - `video`: capture/encode sizing (`ViewSize`), codec choice, bitrate, Annex-B helpers and
 //!   cursor bitmap conversion;
-//! - `session`: one streaming session over the platform's picture, input and cursor (the Linux host;
-//!   `win::session` moves here), `cursor`: what the viewer was told about the cursor;
+//! - `session`: one streaming session over the platform's picture, input and cursor; `cursor`: what
+//!   the viewer was told about the cursor (Linux);
 //! - `evdev`: HID usage → Linux key code;
 //! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
 //!   the viewer is told (§3.7);
