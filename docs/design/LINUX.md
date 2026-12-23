@@ -159,6 +159,17 @@ input from the viewer counts as activity. What the screen shows is reported with
   connects or does something (`wlr-output-power-management`). It goes to sleep again as it would for
   someone in front of it.
 
+**Displays.** The viewer picks the display it sees (PROTOCOL.md §3.5).
+
+- Names and numbers come from the monitor's EDID (`/sys/class/drm/*/edid`), so a monitor has the
+  same vendor and model numbers here as on a Windows host. A display without one, such as a virtual
+  display, has the desktop's name for it (`HEADLESS-2`).
+- Wayland has no main display that a program could ask for. Automatic is the one at the desktop's top
+  left.
+- `x` and `y` are Hyprland's own coordinates, which count scaled pixels. Viewers only sort by them.
+- Seen with a second, virtual display ✔: picking it, the pointer on it, unplugging it while it is
+  streamed (the first one is back in 0.1 s), and plugging it in again. Not yet with two real monitors.
+
 **Theme.** Omarchy keeps the current theme's colours in
 `~/.local/state/omarchy/current/theme/colors.toml` ✔. The app UI can read accent,
 background and foreground from it. That waits for the toolkit decision.
