@@ -64,24 +64,24 @@ threat model say so in those words.
    │  Glide session (as today)
    ▼
  Glide.exe --host-agent     the user, medium integrity      NOT trusted: passes sealed bytes on
-   │  pipe A: Open / Data / Close
+   │  pipe A: sealed bytes, Status, Remove
    ▼
  GlideSecureBroker          service, own account, no        ends the Mac's inner connection, holds
    │                        privileges, session 0           its key, encodes the picture
    │  pipe B: fixed-size commands      ▲ shared memory: pixels, read only
    ▼                                   │
- GlideSecure                service, SYSTEM, session 0      checks every rule itself, starts and
-   │                                                        stops the helper
+ GlideSecure                service, SYSTEM, session 0      checks policy, session and account
+   │                                                        itself, starts and stops the helper
    ▼
- helper                     SYSTEM, in the user's session,  copies the screen, sends input
-                            only while a secure screen is up
+ helper                     SYSTEM, in the user's session,  checks desktop and window, copies the
+                            only while a secure screen is up     screen, sends input
 ```
 
 All three privileged roles are one new program, `glide-secure.exe`. It contains no network, clipboard,
 file or cloud code.
 
 **Agent.** Notices the secure desktop (as in step 1) and offers the Mac the inner connection. It can
-drop or delay bytes, so malware can block the feature. It can't abuse it.
+drop or delay bytes, so malware can block the feature. It can't use it.
 
 **Broker.** Runs as its own service account (`NT SERVICE\GlideSecureBroker`) with a write-restricted
 token and no privileges. It ends the inner connection, checks the Mac against the allowed list, and
@@ -94,15 +94,16 @@ allowed Mac is at a secure screen, no Glide process runs as SYSTEM in the user's
 
 **Helper.** Started on `winsta0\Winlogon`. Privileges it doesn't need are removed from its token *(to
 verify)*. That is tidiness, not a boundary: it still has the SYSTEM identity, and whoever takes it over
-has SYSTEM. It copies the screen with GDI at a low rate rather than Desktop Duplication, so no graphics driver
-loads into a SYSTEM process. A prompt or lock screen barely moves. *(GDI on this desktop, and colours
-with HDR on: to verify. Desktop Duplication, which Microsoft documents for this, is the fallback.)*
+has SYSTEM. It copies the screen with GDI at a low rate rather than Desktop Duplication, so no
+graphics driver loads into a SYSTEM process. A prompt or lock screen barely moves. *(GDI on this
+desktop, and colours with HDR on: to verify. Desktop Duplication, which Microsoft documents for this,
+would bring the graphics driver into SYSTEM, so it needs a new review first.)*
 
 ### What runs with which risk
 
 | Taken over | Gives an attacker |
 |---|---|
-| Agent, or anything else running as the user | nothing here beyond blocking it (R1) |
+| Agent, or anything else running as the user | nothing here beyond blocking the feature or removing Macs from the list (R1) |
 | Broker | what the allowed Mac could do: answer prompts, so in effect administrator |
 | Service or helper | SYSTEM |
 | An allowed Mac | administrator of this PC |
@@ -178,6 +179,7 @@ A window can still change between the helper's check and the input reaching it. 
   commands are listed below.
 - Pipe B accepts the broker's service account only. The broker also checks that the other end is the
   process of the `GlideSecure` service.
+- The set-up window talks to the service over a third pipe that accepts elevated administrators only.
 - Shared memory has no name. The service hands its handle to the two processes that need it. TightVNC
   had a flaw of exactly this kind: a named mapping that any user could open
   ([CVE-2026-107612](https://www.sentinelone.com/vulnerability-database/cve-2026-107612/)).
