@@ -136,6 +136,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var scroll = ScrollAccumulator()
     /// Closed while input doesn't reach the PC's screen (PROTOCOL.md §3.7).
     private var inputGate = HostInputGate()
+    /// The PC's displays, once it named them in this connection.
+    private var displays: ViewerDisplays?
     private var pendingPair: SecureChannel.ViewerConnected?
     private var pairConfirmed = false
     private var pairingAlert: NSAlert?
@@ -397,6 +399,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.control = cloud?.permissions?.control ?? true
         s.inputReachesScreen = inputGate.isOpen
         s.hostIsWindows = hostIsWindows
+        s.displays = displays
         s.fullScreen = isFullScreen
         s.keyboardReleased = keyboardReleased
         s.statsShown = statsShown
@@ -416,6 +419,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case .toggleFullScreen: toggleFullScreen()
         case .toggleKeyboard: setKeyboardReleased(!keyboardReleased)
         case .refreshPicture: refreshPicture()
+        case let .display(id): selectDisplay(id)
+        case .nextDisplay: stepDisplay(1)
+        case .previousDisplay: stepDisplay(-1)
         case .reconnect: reconnect(nil)
         // Not from inside the button or menu that asked for it: closing the window removes them.
         case .disconnect: DispatchQueue.main.async { [weak self] in self?.close() }
@@ -998,11 +1004,52 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             if let s = cursorShapes[id] { video.setHostCursor(s) } else { video.resetHostCursor() }
         case let .cursorPos(_, _, visible):
             video.setHostCursorVisible(visible)
+        case let .displayList(streamed, selected, list):
+            guard phase == .streaming else { return }
+            if displays != nil {
+                displays?.update(streamed: streamed, selected: selected, list: list)
+            } else {
+                // The connection's first: go back to the display chosen last time.
+                displays = ViewerDisplays(streamed: streamed, selected: selected, list: list)
+                viewerLog("the PC's displays: \(list.map(\.summary).joined(separator: "; "))")
+                let last = cloud == nil ? (try? ViewerStore.load())?.lastDisplays[target.pinKey] : nil
+                if let id = displays?.restore(last) { send(.selectDisplay(id: id)) }
+            }
+            renderControls()
+        case let .displayChanged(id, reason, requested):
+            guard phase == .streaming, let r = displays?.changed(to: id, reason: DisplayChangeReason(rawValue: reason), requested: requested) else { return }
+            viewerLog("showing display \(id) (reason \(reason), requested \(requested))")
+            toast.show(r.toast, seconds: 3)
+            rememberDisplay(r.memory)
+            renderControls()
         case let .hostState(state):
             guard phase == .streaming else { return }
             hostScreenChanged(state.effective)
         default:
             break
+        }
+    }
+
+    private func selectDisplay(_ id: UInt32) {
+        guard displays != nil else { return }
+        send(.selectDisplay(id: id))
+    }
+
+    private func stepDisplay(_ step: Int) {
+        guard phase == .streaming else { return }
+        if let id = displays?.next(step) {
+            selectDisplay(id)
+        } else {
+            toast.show(displays == nil ? "Choosing a display needs a newer Glide on \(hostName.isEmpty ? label : hostName)." : "\(hostName.isEmpty ? label : hostName) has only one display.", seconds: 3)
+        }
+    }
+
+    /// A managed session leaves nothing behind.
+    private func rememberDisplay(_ m: ViewerDisplays.Memory) {
+        guard cloud == nil, m != .keep else { return }
+        let key = target.pinKey
+        ViewerStore.update { c in
+            if case let .remember(d) = m { c.lastDisplays[key] = d } else { c.lastDisplays[key] = nil }
         }
     }
 
@@ -1136,6 +1183,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         pendingPair = nil
         pairConfirmed = false
         config = nil
+        displays = nil
         rttText = ""
         rttMs = nil
         video.active = false
@@ -1297,6 +1345,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             case .stats: self.toggleStats()
             case .refreshPicture: self.refreshPicture()
             case .openMenu: self.showSessionMenu()
+            case .nextDisplay: self.stepDisplay(1)
+            case .previousDisplay: self.stepDisplay(-1)
             }
         }
     }

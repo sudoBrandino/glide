@@ -23,6 +23,14 @@ changed for them, not how. Delete empty subsections when the release is cut.
   it on with `glide host on`, and from then on it starts when you log in. So far it has run only in a
   virtual machine with a test viewer, not yet with the Mac or Windows app.
   [How to set it up, and what doesn't work yet](docs/LINUX_HOST.md).
+- Mac, controlling a PC with several monitors: choose which one you see, under **Controls → Display** or
+  with ⌃⌥⇧→ and ⌃⌥⇧←. Before, it was always the main one. The Mac remembers your choice for each
+  computer. If the monitor is unplugged, you get the main one until it's back. Needs this version on
+  both computers.
+
+### Changed
+
+- Mac, controlling a PC: ⌃⌥⇧→ and ⌃⌥⇧← are session shortcuts now and are no longer sent to the PC.
 
 ### Fixed
 

@@ -15,19 +15,22 @@
 //! - ViewSize changes are debounced (`VIEW_DEBOUNCE`; the first one applies at once), so a window
 //!   being resized doesn't rebuild the encoder for every step.
 //! - An encoder that fails at runtime is re-created, and capture that is lost starts again.
+//! - Where the platform can list its displays, the viewer picks the one to stream (`displays`,
+//!   PROTOCOL.md §3.5). The list is read again every `DISPLAYS_EVERY`.
 //! - What the screen shows (a prompt or lock screen the viewer can't use) is checked every
 //!   `SCREEN_EVERY` and told to the viewer (PROTOCOL.md §3.7).
 
 use super::audio::{AudioOut, AudioSwitch};
 use super::auth::Authed;
 use super::clipboard::{ClipOptions, ClipSync};
+use super::displays::SessionDisplays;
 use super::input::PxRect;
 use super::log;
 use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use crate::net::Sender;
-use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
 use crate::util::now_us;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -89,6 +92,10 @@ pub enum Fault {
 /// Capture → convert → encode for one display. Used from the video thread only.
 pub trait Pipeline {
     fn output(&self) -> OutputInfo;
+    /// The captured display's id in `Platform::displays`; None where that lists nothing.
+    fn display(&self) -> Option<u32> {
+        None
+    }
     /// (Re)builds what depends on `p`. The next encoded frame is a keyframe. `Fault::Encoder` = no
     /// encoder for this codec works.
     fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault>;
@@ -143,7 +150,13 @@ pub trait Platform {
     /// Captures what this computer plays into an `AudioOut`. Dropping it ends that.
     type Sound;
     fn hevc_available(&self) -> bool;
-    /// The display that would be streamed now. Quick: it runs before ServerHello.
+    /// The displays the viewer can choose from, in any order, with ids that stay the same while a
+    /// display is connected. None = no choice here. Asked every `DISPLAYS_EVERY` on the video
+    /// thread, so it has to be quick when nothing changed.
+    fn displays(&self) -> Option<Vec<MacDisplay>> {
+        None
+    }
+    /// The display that would be streamed now without a choice. Quick: it runs before ServerHello.
     fn output(&self) -> Result<OutputInfo, String>;
     /// The stream shows the lock screen, and input reaches it: the viewer can unlock.
     const LOCK_USABLE: bool = false;
@@ -151,7 +164,8 @@ pub trait Platform {
     fn screen(&self) -> Screen {
         Screen::Desktop
     }
-    fn pipeline(&self) -> Result<Self::Pipeline, String>;
+    /// Captures `display` (an id from `displays`), or the main one if that is None or gone.
+    fn pipeline(&self, display: Option<u32>) -> Result<Self::Pipeline, String>;
     fn input(&self, out: &OutputInfo) -> Self::Input;
     fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<Self::Cursor, String>;
     /// Starts clipboard sync (`ClipSync::start`), or says why this desktop has none. None = this
@@ -168,6 +182,10 @@ const MAX_QUEUED: usize = 2;
 const VIEW_DEBOUNCE: Duration = Duration::from_millis(350);
 /// How often the loop checks what the screen shows.
 const SCREEN_EVERY: Duration = Duration::from_millis(250);
+/// How often the loop looks for displays that were plugged in, unplugged or rearranged.
+const DISPLAYS_EVERY: Duration = Duration::from_secs(1);
+/// A display the viewer picked is given up after this many failed starts of its capture.
+const SWITCH_TRIES: u32 = 4;
 /// Capture that couldn't start is tried again after this long, or as soon as the desktop is back.
 const CAPTURE_RETRY: Duration = Duration::from_millis(500);
 /// Encoder setup that failed is tried again after this long.
@@ -186,7 +204,12 @@ struct Control {
     /// kbps, 0 = automatic.
     bitrate: AtomicU32,
     fps: AtomicU32,
+    /// SelectDisplay messages to answer.
+    select: Mutex<Vec<u32>>,
 }
+
+/// SelectDisplay messages waiting for the video loop; a viewer sending more is flooding.
+const MAX_SELECTS: usize = 16;
 
 impl Control {
     fn request_keyframe(&self) {
@@ -319,6 +342,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         reconfig: AtomicBool::new(false),
         bitrate: AtomicU32::new(opts.bitrate_kbps.unwrap_or(0)),
         fps: AtomicU32::new(fps),
+        select: Mutex::default(),
     });
     let input = Arc::new(Mutex::new(platform.input(&out)));
     let cursor = match platform.cursor(tx.clone(), &out, cursor_scale(ew, nw)) {
@@ -345,6 +369,10 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         screen_checked: None,
         tell_screen: hello.codec_caps & crate::protocol::CAP_HOST_STATE != 0,
         capture_retry: None,
+        displays: platform.displays().map(|d| SessionDisplays::new(hello.codec_caps & crate::protocol::CAP_DISPLAYS != 0, d)),
+        displays_checked: None,
+        announce: None,
+        switch_failures: 0,
     };
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
@@ -450,6 +478,12 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 sound.set(on);
             }
             Ok(Action::RequestKeyframe) => control.request_keyframe(),
+            Ok(Action::SelectDisplay(display)) => {
+                let mut q = control.select.lock().unwrap();
+                if q.len() < MAX_SELECTS {
+                    q.push(display);
+                }
+            }
             Ok(Action::SetMode { mode, bitrate_kbps, max_fps }) => {
                 if last_mode.replace((mode, bitrate_kbps, max_fps)) != Some((mode, bitrate_kbps, max_fps)) {
                     log(&format!("session {id}: SetMode mode {mode} (fast only), bitrate {bitrate_kbps} kbps, fps {max_fps}"));
@@ -503,6 +537,13 @@ struct Video<P: Platform> {
     tell_screen: bool,
     /// Capture couldn't start: don't try again before this.
     capture_retry: Option<Instant>,
+    /// None = this platform offers no choice.
+    displays: Option<SessionDisplays>,
+    displays_checked: Option<Instant>,
+    /// Capture (re)started on this display and the viewer wasn't told yet.
+    announce: Option<u32>,
+    /// Failed starts since the viewer picked a display.
+    switch_failures: u32,
 }
 
 impl<P: Platform> Video<P> {
@@ -582,15 +623,66 @@ impl<P: Platform> Video<P> {
         }
     }
 
+    fn send_all(&self, msgs: Vec<HostMsg>) {
+        for m in msgs {
+            self.out.send(m.encode());
+        }
+    }
+
+    /// Answers SelectDisplay, notices displays coming and going, and ends the capture when another
+    /// display is to be streamed.
+    fn check_displays(&mut self, platform: &P) {
+        let Some(d) = &mut self.displays else { return };
+        let picked = std::mem::take(&mut *self.control.select.lock().unwrap());
+        let now = Instant::now();
+        // A new capture starts from the current list.
+        let fresh = self.pipe.is_some() && self.displays_checked.is_some_and(|t| now.duration_since(t) < DISPLAYS_EVERY);
+        if fresh && picked.is_empty() {
+            return;
+        }
+        let mut msgs = vec![];
+        if let Some(list) = platform.displays() {
+            msgs = d.refresh(list);
+        }
+        self.displays_checked = Some(now);
+        for id in picked {
+            log(&format!("session {}: the viewer picked display {id}", self.id));
+            msgs.extend(d.select(id));
+            self.switch_failures = 0;
+            self.capture_retry = None;
+        }
+        let switch = d.needs_switch() && self.pipe.is_some();
+        self.send_all(msgs);
+        if switch {
+            self.drop_pipe();
+        }
+    }
+
+    /// Capture of a display the viewer picked didn't start. On a prompt or the lock screen no
+    /// capture does, so that doesn't count.
+    fn switch_failed(&mut self) {
+        let Some(d) = self.displays.as_mut().filter(|d| d.switching()) else { return };
+        if self.screen.seen() != Screen::Desktop {
+            return;
+        }
+        self.switch_failures += 1;
+        if self.switch_failures >= SWITCH_TRIES {
+            log(&format!("session {}: the picked display can't be captured; going back", self.id));
+            d.give_up();
+        }
+    }
+
     fn step(&mut self, platform: &P, input: &Mutex<P::Input>, cursor: &P::Cursor) {
         self.check_screen(platform, input);
+        self.check_displays(platform);
         if self.pipe.is_none() {
             if self.capture_retry.is_some_and(|t| Instant::now() < t) {
                 thread::sleep(Duration::from_millis(50));
                 return;
             }
-            match platform.pipeline() {
+            match platform.pipeline(self.displays.as_ref().and_then(|d| d.target())) {
                 Ok(p) => {
+                    self.announce = p.display();
                     let o = p.output();
                     log(&format!(
                         "session {}: capturing {} ({}x{} at {},{}, scale {})",
@@ -613,6 +705,7 @@ impl<P: Platform> Video<P> {
                 }
                 Err(e) => {
                     self.error(format!("capture unavailable: {e}; retrying"));
+                    self.switch_failed();
                     self.capture_retry = Some(Instant::now() + CAPTURE_RETRY);
                     return;
                 }
@@ -628,6 +721,7 @@ impl<P: Platform> Video<P> {
         if self.control.reconfig.swap(false, Ordering::SeqCst) {
             if let Err(e) = self.configure(cursor) {
                 self.error(format!("encoder setup failed: {e}; retrying"));
+                self.switch_failed();
                 self.drop_pipe();
                 thread::sleep(SETUP_RETRY);
                 return;
@@ -729,12 +823,19 @@ impl<P: Platform> Video<P> {
         // A new encoder starts with a keyframe; make sure the first frame goes out soon.
         self.dirty = self.has_frame;
         self.control.request_keyframe();
-        if cfg != self.sent {
+        let announce = self.announce.take();
+        let other_display = self.displays.as_ref().is_some_and(|d| announce.is_some() && d.streamed().is_some() && d.streamed() != announce);
+        if cfg != self.sent || other_display {
             log(&format!("session {}: new video configuration {} {width}x{height}", self.id, used.name()));
             // Through the sender thread: it must reach the viewer before the frames that use it.
             if self.out.send(HostMsg::VideoConfig(cfg).encode()) {
                 self.sent = cfg;
             }
+        }
+        // After VideoConfig and before the keyframe (§3.5).
+        if let (Some(id), Some(d)) = (announce, &mut self.displays) {
+            let msgs = d.captured(id);
+            self.send_all(msgs);
         }
         Ok(())
     }
@@ -763,6 +864,10 @@ mod tests {
         retries: u32,
         /// The next `acquire` panics.
         broken: bool,
+        /// What `displays` lists; empty = no choice.
+        displays: Vec<MacDisplay>,
+        /// Capture of this display never starts.
+        dead: Option<u32>,
         pipelines: u32,
         configured: Vec<EncodeParams>,
         input: Vec<InputEvent>,
@@ -795,7 +900,7 @@ mod tests {
     }
 
     impl Platform for Fake {
-        type Pipeline = Fake;
+        type Pipeline = FakePipe;
         type Input = Fake;
         type Cursor = FakeCursor;
         type Clipboard = FakeClipboard;
@@ -809,12 +914,18 @@ mod tests {
         fn screen(&self) -> Screen {
             self.desk().screen.unwrap_or(Screen::Desktop)
         }
-        fn pipeline(&self) -> Result<Fake, String> {
+        fn displays(&self) -> Option<Vec<MacDisplay>> {
+            Some(self.desk().displays.clone()).filter(|d| !d.is_empty())
+        }
+        fn pipeline(&self, display: Option<u32>) -> Result<FakePipe, String> {
             let mut d = self.desk();
+            if display.is_some() && display == d.dead {
+                return Err("no picture".into());
+            }
             d.pipelines += 1;
             let us = 1000 * d.pipelines as u64;
             d.pictures.push(us);
-            Ok(self.clone())
+            Ok(FakePipe(self.clone(), display))
         }
         fn input(&self, _: &OutputInfo) -> Fake {
             self.clone()
@@ -833,21 +944,27 @@ mod tests {
         }
     }
 
-    impl Pipeline for Fake {
+    /// Capture of the desk, and the display asked for.
+    struct FakePipe(Fake, Option<u32>);
+
+    impl Pipeline for FakePipe {
         fn output(&self) -> OutputInfo {
             screen()
         }
+        fn display(&self) -> Option<u32> {
+            self.1
+        }
         fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault> {
-            self.desk().configured.push(*p);
+            self.0.desk().configured.push(*p);
             // HEVC may be announced, but no encoder starts.
             if p.codec == Codec::H264 { Ok(()) } else { Err(Fault::Encoder("none".into())) }
         }
         fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault> {
-            if self.desk().broken {
+            if self.0.desk().broken {
                 panic!("bug in the video code (expected by a test)");
             }
             {
-                let mut d = self.desk();
+                let mut d = self.0.desk();
                 if let Some(f) = d.fault.take() {
                     return Err(f);
                 }
@@ -1036,6 +1153,90 @@ mod tests {
         desk.desk().fault = Some(Fault::Moved);
         assert_eq!(v.frame(), (3, 2000, true));
         assert_eq!(desk.desk().pipelines, 2);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    fn two_displays() -> Fake {
+        use crate::protocol::DISPLAY_FLAG_MAIN;
+        let desk = Fake::default();
+        let d = |id, x, flags| MacDisplay { id, x, flags, width: 2560, height: 1440, vendor: 7, model: id, name: format!("Screen {id}"), ..Default::default() };
+        desk.desk().displays = vec![d(1, 0, DISPLAY_FLAG_MAIN), d(2, 2560, 0)];
+        desk
+    }
+
+    impl Viewer {
+        fn list(&mut self) -> (u32, u32, usize) {
+            match self.recv() {
+                HostMsg::DisplayList { streamed, selected, displays } => (streamed, selected, displays.len()),
+                m => panic!("expected a display list, got {m:?}"),
+            }
+        }
+
+        fn changed(&mut self) -> (u32, u8, u32) {
+            match self.recv() {
+                HostMsg::DisplayChanged { display_id, reason, requested } => (display_id, reason, requested),
+                m => panic!("expected DisplayChanged, got {m:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_viewer_picks_a_display() {
+        use crate::protocol::*;
+        let desk = two_displays();
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_DISPLAYS);
+        v.config();
+        assert_eq!(v.list(), (1, 0, 2), "before the first frame");
+        assert!(v.frame().2);
+
+        // The new configuration, list and answer come before the new display's keyframe.
+        v.send(ClientMsg::SelectDisplay { display_id: 2 });
+        v.config();
+        assert_eq!(v.list(), (2, 2, 2));
+        assert_eq!(v.changed(), (2, DISPLAY_REASON_SELECTED, 2));
+        assert!(v.frame().2);
+
+        v.send(ClientMsg::SelectDisplay { display_id: 77 });
+        assert_eq!(v.changed(), (2, DISPLAY_REASON_UNAVAILABLE, 77));
+
+        // Unplugged: back to the main display, without being asked.
+        desk.desk().displays.truncate(1);
+        v.config();
+        assert_eq!(v.list(), (1, 2, 1));
+        assert_eq!(v.changed(), (1, DISPLAY_REASON_FALLBACK, 2));
+        assert!(v.frame().2);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn a_picked_display_without_a_picture_is_given_up() {
+        use crate::protocol::*;
+        let desk = two_displays();
+        desk.desk().dead = Some(2);
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_DISPLAYS);
+        v.config();
+        v.list();
+        v.frame();
+        v.send(ClientMsg::SelectDisplay { display_id: 2 });
+        assert_eq!(v.changed(), (1, DISPLAY_REASON_UNAVAILABLE, 2));
+        assert!(v.frame().2, "the picture goes on");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn viewers_that_cannot_pick_are_told_nothing_about_displays() {
+        let desk = two_displays();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        assert!(v.frame().2);
+        v.send(ClientMsg::SelectDisplay { display_id: 2 });
+        v.send(ClientMsg::Ping { client_time_us: 1 });
+        assert!(matches!(v.recv(), HostMsg::Pong { .. }));
+        desk.desk().pictures.push(9000);
+        assert_eq!(v.frame(), (2, 9000, false), "still the same capture");
         v.stop.store(true, Ordering::SeqCst);
         v.join();
     }
