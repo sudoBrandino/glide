@@ -32,7 +32,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
     The rest is behind the "⋯" button, or a right-click.
   - Settings, and whether this PC can be controlled, are at the bottom left.
   - All keyboard shortcuts still work. New: Ctrl+F searches and Ctrl+N adds a computer.
-  - Settings, This computer and pairing keep their old look for now.
+- Windows: Settings and This computer are one new window in the same look.
+  - A change counts at once: there is no OK, Cancel or Apply any more. What you type counts when you
+    press Enter or go to something else, and Esc puts it back.
+  - There are six places instead of eight pages. What hardly anyone needs is under **Advanced**.
+  - If a change can't be saved, Settings says so, and nothing of it stays.
+  - Ctrl+Tab goes to the next place.
+- Windows: pairing codes and the bar in the connection window keep their old look for now.
 
 ### Fixed
 

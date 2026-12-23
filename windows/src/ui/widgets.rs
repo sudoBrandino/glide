@@ -310,6 +310,95 @@ impl Field<'_> {
     }
 }
 
+/// A text field of several lines.
+pub fn text_box(ui: &mut Ui, id: Id, rect: Rect, name: &str, value: &mut String, error: bool) -> Response {
+    let c = Palette::of(ui.ctx());
+    let hover = ease(ui.ctx(), id.with("hover"), ui.rect_contains_pointer(rect));
+    ui.painter().rect_filled(rect, R_CONTROL, if c.contrast { c.surface } else { c.surface.lerp_to_gamma(c.subtle, 0.5 * hover) });
+    let inner = rect.shrink2(vec2(12.0, 8.0));
+    let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(inner));
+    child.shrink_clip_rect(rect.shrink(2.0));
+    let out = ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink(false)
+        .show(&mut child, |ui| {
+            TextEdit::multiline(value).id(id).font(Type::Mono.font()).text_color(c.text).char_limit(16 * 1024).margin(egui::Margin::ZERO).desired_width(inner.width()).desired_rows(1).min_size(inner.size() - vec2(0.0, 2.0)).frame(Frame::NONE).show(ui)
+        })
+        .inner;
+    let e = out.response.response.clone();
+    if e.has_focus() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, tab: false }));
+    }
+    field_menu(ui, &e, value, out.cursor_range);
+    ui.ctx().accesskit_node_builder(id, |n| n.set_label(name));
+    let focus = ease(ui.ctx(), id.with("focus"), e.has_focus());
+    let edge = if error { c.danger } else { c.border.lerp_to_gamma(c.border_strong, hover).lerp_to_gamma(c.accent, focus) };
+    ui.painter().rect_stroke(rect, R_CONTROL, Stroke::new(1.0 + 0.5 * focus, edge), StrokeKind::Inside);
+    if focus > 0.0 && !c.contrast {
+        ui.painter().rect_stroke(rect, R_CONTROL, Stroke::new(3.0, edge.gamma_multiply(0.22 * focus)), StrokeKind::Outside);
+    }
+    e
+}
+
+/// A few choices side by side, one of which holds. Returns the one chosen now.
+pub fn segments(ui: &Ui, id: Id, rect: Rect, name: &str, all: &[&str], at: usize) -> Option<usize> {
+    let c = Palette::of(ui.ctx());
+    let p = ui.painter();
+    p.rect(rect, R_CONTROL, if c.contrast { c.surface } else { c.subtle }, Stroke::new(1.0, c.border), StrokeKind::Inside);
+    let w = (rect.width() - 6.0) / all.len() as f32;
+    let place = |i: f32| Rect::from_min_size(pos2(rect.left() + 3.0 + w * i, rect.top() + 3.0), vec2(w, rect.height() - 6.0));
+    // The mark slides to what was chosen.
+    let to = ui.ctx().animate_value_with_time(id.with("at"), at as f32, if motion(ui.ctx()) { FAST } else { 0.0 });
+    p.rect(place(to), R_CONTROL - 2.0, if c.contrast { c.accent } else { c.accent_muted }, Stroke::new(1.0, c.accent.gamma_multiply(0.6)), StrokeKind::Inside);
+    ui.ctx().accesskit_node_builder(id, |n| {
+        n.set_role(Role::RadioGroup);
+        n.set_label(name);
+    });
+    let mut chosen = None;
+    for (i, label) in all.iter().enumerate() {
+        let r = place(i as f32);
+        let me = id.with(i);
+        // The group is one stop for Tab; the arrow keys move in it.
+        let resp = ui.interact(r, me, if i == at { Sense::click() } else { Sense::CLICK });
+        resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, i == at, format!("{name}: {label}")));
+        let hover = ease(ui.ctx(), me.with("hover"), resp.hovered() && i != at);
+        if hover > 0.0 {
+            p.rect_filled(r.shrink(1.0), R_CONTROL - 3.0, c.elevated.gamma_multiply(0.8 * hover));
+        }
+        let on = 1.0 - (to - i as f32).abs().min(1.0);
+        let ink = c.muted.lerp_to_gamma(c.text, hover.max(on));
+        text_in(p, r.center(), Align2::CENTER_CENTER, label, Type::Label, if c.contrast && i == at { c.on_accent } else { ink }, w - 8.0);
+        focus_ring(ui, &resp, r, R_CONTROL - 2.0);
+        if resp.clicked() && i != at {
+            chosen = Some(i);
+        }
+        if i == at && resp.has_focus() {
+            ui.memory_mut(|m| m.set_focus_lock_filter(me, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
+            let step = |k| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+            if (step(Key::ArrowRight) || step(Key::ArrowDown)) && i + 1 < all.len() {
+                chosen = Some(i + 1);
+            }
+            if (step(Key::ArrowLeft) || step(Key::ArrowUp)) && i > 0 {
+                chosen = Some(i - 1);
+            }
+        }
+    }
+    if let Some(i) = chosen {
+        ui.memory_mut(|m| m.request_focus(id.with(i)));
+    }
+    chosen
+}
+
+/// How high [`paragraph`] will be.
+pub fn wrapped_height(ui: &Ui, text: &str, t: Type, width: f32) -> f32 {
+    let mut j = job(text, t, Color32::WHITE);
+    j.wrap.max_width = width;
+    if let Some(s) = j.sections.first_mut() {
+        s.format.line_height = Some((t.font().size * 1.5).round());
+    }
+    ui.painter().layout_job(j).size().y
+}
+
 /// An on/off switch with its name and what it does. Returns whether it changed, and its height.
 pub fn switch(ui: &Ui, id: Id, at: Pos2, width: f32, name: &str, about: &str, on: &mut bool, enabled: bool) -> (bool, f32) {
     let c = Palette::of(ui.ctx());
@@ -320,9 +409,12 @@ pub fn switch(ui: &Ui, id: Id, at: Pos2, width: f32, name: &str, about: &str, on
     if !about.is_empty() {
         let mut j = job(about, Type::Caption, ink(c.muted));
         j.wrap.max_width = width - 56.0;
+        if let Some(s) = j.sections.first_mut() {
+            s.format.line_height = Some(18.0);
+        }
         let g = p.layout_job(j);
-        h += g.size().y + 2.0;
-        p.galley(pos2(at.x, at.y + 22.0), g, c.muted);
+        h += g.size().y;
+        p.galley(pos2(at.x, at.y + 20.0), g, c.muted);
     }
     let area = Rect::from_min_size(at, vec2(width, h));
     let r = ui.interact(area, id, if enabled { Sense::click() } else { Sense::hover() });

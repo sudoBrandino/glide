@@ -371,6 +371,11 @@ pub(crate) mod shot {
             self.surface.frame(input, ui)
         }
 
+        /// Where the control `id` was drawn.
+        pub fn place(&self, id: egui::Id) -> egui::Rect {
+            self.surface.ctx.read_response(id).expect("it is there").rect
+        }
+
         /// Run until nothing moves.
         pub fn settle(&mut self, mut ui: impl FnMut(&mut Ui)) {
             for _ in 0..4 {

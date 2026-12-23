@@ -146,7 +146,7 @@ pub struct Config {
     /// Viewer sign-in entry, see `app_migrate`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_at_signin: Option<bool>,
-    /// The user turned "Open Glide when I sign in" off themselves (This computer or Settings),
+    /// The user turned "Open Glide when I sign in" off themselves (Settings),
     /// not a migration: the package's startup task is then turned off again at start, never
     /// adopted as "on" (`packaged::startup_action`), until a start finds it off; then this goes
     /// (`packaged::off_by_user_settled`). Absent while false.

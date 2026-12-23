@@ -163,7 +163,7 @@ Domain networks (`desktop2:FirewallRules`). Windows adds it at install, without 
 prompt, and removes it at uninstall, like the MSI's default rule. TCP 7420 for reverse connect is
 opt-in and not in the manifest: when a saved computer uses reverse connect, Windows Firewall asks
 as it does for the zip. This computer's firewall check counts the package's rule as present and
-doesn't offer the administrator **Repair firewall…** button.
+doesn't offer the administrator **Repair** button.
 
 **Consent.** **Allow this computer to be controlled** is off on a fresh install, as with every
 other build: the PC doesn't listen for control until the user turns it on.
@@ -195,7 +195,7 @@ replace the version and keep it in step with the app.
 ```text
 Glide is a remote desktop for your own computers on the same network. No account or sign-in is needed, and nothing is sold in the app.
 
-What you can test on one PC: Glide opens to its list of computers, which is empty on a fresh install. "Add computer" saves one. "This computer..." shows the "Allow this computer to be controlled" switch, which is OFF by default: until it is turned on, Glide doesn't accept remote control. "Open Glide when I sign in" is also off by default. "Organization..." is only for companies that manage their PCs; it isn't needed for testing.
+What you can test on one PC: Glide opens to its list of computers, which is empty on a fresh install. "Add computer" saves one. Settings > This computer has the "Allow this computer to be controlled" switch, which is OFF by default: until it is turned on, Glide doesn't accept remote control. "Open Glide when I sign in" (Settings > General) is also off by default. "Organization..." is only for companies that manage their PCs; it isn't needed for testing.
 
 A full session needs a second device on the same network: a Mac (Apple silicon, macOS 14 or later) with the free Glide app from https://getglide.dev/download/mac. If you don't have a Mac, there is a recording of a real session at https://getglide.dev.
 
@@ -205,7 +205,7 @@ To control the Mac from this PC:
 3. Both screens show the same 6-digit code. Confirm it on both.
 
 To control this PC from the Mac:
-1. On the PC, open "This computer...", turn on "Allow this computer to be controlled", then choose "Pair New Mac...".
+1. On the PC, open Settings > This computer, turn on "Allow this computer to be controlled", then choose "Pair a computer".
 2. On the Mac, add the PC's address (shown in This computer), connect, and confirm the code on both screens.
 
 Dependencies: decoding video uses the GPU's hardware HEVC decoder, which on Windows needs Microsoft's "HEVC Video Extensions" from the Store. The package adds an inbound Windows Firewall rule for TCP 7421 on Private and Domain networks only.
