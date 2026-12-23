@@ -15,6 +15,7 @@
 
 use crate::host::input::{describe, hid_to_key, to_absolute, to_pixel, Held, KeyCode, Leftover, PxRect, Release, WheelAccumulator};
 use crate::host::log;
+use crate::host::session::{InputSink, OutputInfo};
 use crate::host::stream::InputEvent;
 use crate::protocol::{MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -291,6 +292,23 @@ impl Injector {
             leftover().add(&p, Instant::now(), LEFTOVER_RETRY_FOR);
             retry_leftover();
         }
+    }
+}
+
+impl InputSink for Injector {
+    fn handle(&mut self, ev: &InputEvent) {
+        Injector::handle(self, ev);
+    }
+    fn set_output(&mut self, out: &OutputInfo) {
+        self.output = out.rect;
+        // Back from the secure desktop (or a mode change): input works again.
+        self.retry_releases();
+    }
+    fn recover(&mut self) {
+        self.retry_releases();
+    }
+    fn finish(&mut self) {
+        Injector::finish(self);
     }
 }
 
