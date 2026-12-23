@@ -20,6 +20,8 @@ use windows::Win32::Foundation::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::prompt::{self, Kind, Mark, Middle, Prompt};
+
 /// How long a failure or "session ended" line stays in the status before the normal loop resumes.
 const NOTE_SHOWN: Duration = Duration::from_secs(8);
 
@@ -99,7 +101,7 @@ pub fn set_cached_policy(lan: bool, pairing: bool) -> bool {
 /// The status line while LAN mode is off and nothing managed is happening.
 pub fn idle_line() -> String {
     match AGENT.get() {
-        Some(a) => format!("{} — LAN connections are turned off. Choose a computer in Connections… (Glide menu or tray).", a.status_line()),
+        Some(a) => format!("{} — LAN connections are turned off. Choose a computer from the list (Computers… in the Glide menu or tray).", a.status_line()),
         None => "LAN connections are turned off by your organization's policy.".into(),
     }
 }
@@ -267,10 +269,8 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn message(owner: HWND, text: &str, icon: MESSAGEBOX_STYLE) {
-    unsafe {
-        let _ = MessageBoxW(Some(owner), PCWSTR(wide(text).as_ptr()), w!("Glide"), MB_OK | icon);
-    }
+fn message(owner: HWND, heading: &str, text: &str, mark: Mark) {
+    prompt::say(Some(owner), mark, heading, text);
 }
 
 /// Opens a URL from the cloud in the default browser: only an `https` URL on the CloudURL's host
@@ -291,12 +291,12 @@ fn open_url(cloud_url: &str, url: &str) {
 pub fn sign_in(owner: HWND) {
     let Some(agent) = AGENT.get().cloned() else { return };
     if !agent.enrolled() {
-        message(owner, &agent.status_line(), MB_ICONINFORMATION);
+        message(owner, "Your organization isn’t set up here", &agent.status_line(), Mark::Organization);
         return;
     }
     let start = match agent.begin_sign_in() {
         Ok(s) => s,
-        Err(e) => return message(owner, &format!("Can't start signing in: {e}"), MB_ICONWARNING),
+        Err(e) => return message(owner, "Can’t start signing in", &e.to_string(), Mark::Attention),
     };
     let cloud_url = agent.cloud_url().to_string();
     open_url(&cloud_url, start.browser_uri());
@@ -319,37 +319,36 @@ pub fn sign_in(owner: HWND) {
         });
     }
     let url = start.browser_uri().to_string();
-    let spec = super::prompt::PromptSpec {
-        title: format!("Glide — Sign in to {}", crate::cloud::api::truncate_display(&clean_display(&agent.org_name()), 64)),
-        t: super::prompt::PairText {
-            text: "Finish signing in in your browser with your work account. If the page asks, check that it shows this code:".into(),
-            code: clean_display(&start.user_code),
-            // Only a page Glide would open itself (https on the CloudURL's host) is named.
-            detail: format!(
-                "Page: {}\nGlide never sees your password. This window closes by itself once you're signed in.",
-                if crate::cloud::managed::browser_url_allowed(&cloud_url, &start.verification_uri) {
-                    crate::cloud::api::truncate_display(&clean_display(&start.verification_uri), 120)
-                } else {
-                    format!("{}/… (your organization's Glide Cloud)", clean_display(&cloud_url))
-                }
-            ),
-        },
-        confirm: "Open browser again".into(),
-        cancel: "Cancel".into(),
-        code_pt: 24,
-        on_confirm: Some(Box::new(move || open_url(&cloud_url, &url))),
-        live_code: None,
+    let ask = Prompt {
+        heading: "Finish signing in in your browser".into(),
+        text: "Use your work account. If the page asks, check that it shows this code:".into(),
+        mark: Mark::Organization,
+        middle: Middle::Code(clean_display(&start.user_code)),
+        // Only a page Glide would open itself (https on the CloudURL's host) is named.
+        facts: vec![(
+            "Page".into(),
+            if crate::cloud::managed::browser_url_allowed(&cloud_url, &start.verification_uri) {
+                crate::cloud::api::truncate_display(&clean_display(&start.verification_uri), 120)
+            } else {
+                format!("{}/… (your organization's Glide Cloud)", clean_display(&cloud_url))
+            },
+        )],
+        note: "Glide never sees your password. This window closes by itself once you’re signed in.".into(),
+        answers: vec![("Open browser again".into(), Kind::Secondary)],
+        no: "Cancel".into(),
+        ..Default::default()
     };
-    if let Err(e) = super::prompt::ask(Some(owner), spec, close.clone()) {
+    let title = format!("Glide — Sign in to {}", crate::cloud::api::truncate_display(&clean_display(&agent.org_name()), 64));
+    if let Err(e) = prompt::request(Some(owner), &title, ask, prompt::Ask { cancel: Some(&close), stays: Some(Box::new(move || open_url(&cloud_url, &url))), ..Default::default() }) {
         eprintln!("managed: {e}");
     }
     // The dialog closed: Cancel, its close box, or the poller's outcome. A Cancel that loses to
     // a commit already under way waits for it (local state only) and reports the sign-in.
     let r = settle(&gate, &result);
     match r {
-        Some(Ok(u)) => message(owner, &format!("Signed in to {} as {}.", agent.org_name(), u.label()), MB_ICONINFORMATION),
+        Some(Ok(u)) => message(owner, "You’re signed in", &format!("{} at {}.", u.label(), agent.org_name()), Mark::Organization),
         Some(Err(SignInError::Cancelled)) | None => {}
-        Some(Err(e)) => message(owner, &e.to_string(), MB_ICONWARNING),
+        Some(Err(e)) => message(owner, "Signing in didn’t work", &e.to_string(), Mark::Attention),
     }
 }
 
@@ -379,8 +378,7 @@ fn settle(gate: &SignInGate, result: &(Mutex<Option<SignInResult>>, Condvar)) ->
 pub fn sign_out(owner: HWND) {
     let Some(agent) = AGENT.get().cloned() else { return };
     let who = agent.signed_in().map(|u| u.label()).unwrap_or_default();
-    let text = wide(&format!("Sign out {who} from {}? Organization computers stay listed only while you're signed in.", agent.org_name()));
-    let ok = unsafe { MessageBoxW(Some(owner), PCWSTR(text.as_ptr()), w!("Glide"), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) } == IDOK;
+    let ok = prompt::confirm(Some(owner), Mark::Organization, &format!("Sign out of {}?", agent.org_name()), &format!("{who} is signed in. Organization computers stay listed only while you’re signed in."), ("Sign out", Kind::Primary), "Cancel");
     if ok {
         std::thread::spawn(move || agent.sign_out());
     }

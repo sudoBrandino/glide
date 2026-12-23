@@ -49,7 +49,7 @@ Developer ID are signed ad hoc or with the project's own certificate, as describ
   segment), turn on reverse connect for that computer on the PC, and the Mac dials the PC instead.
 - **Using Tailscale?** If Tailscale is installed and signed in on both machines, Glide detects it
   automatically, shows your Tailscale MagicDNS name and IP first, lists your peers in the
-  Connections window, and falls back to LAN when Tailscale isn't running. See
+  computer list, and falls back to LAN when Tailscale isn't running. See
   [`TAILSCALE.md`](TAILSCALE.md).
 - The PC needs a GPU that decodes HEVC in hardware, plus the "HEVC Video Extensions" from the
   Microsoft Store.
@@ -109,7 +109,7 @@ you).
 3. The first time, the pairing window shows the code to compare with the Mac.
 
 Glide stays in the notification area: its icon opens the window and lists your computers. To
-open it when you sign in, turn on **Open Glide when I sign in** (This computer, or Settings →
+open it when you sign in, turn on **Open Glide when I sign in** (Settings →
 General). To let your Mac control this PC as well, see [WINDOWS_HOST.md](WINDOWS_HOST.md).
 
 **From a terminal instead.** The scripts do the same, and suit scripted or remote installs:
@@ -309,14 +309,14 @@ window without asking. Glide 0.8.1 turns reverse connect off once for saved comp
 address, because 0.7 turned it on for every computer by default; turn it back on in Edit… where
 you need it. It listens on TCP 7421 only
 while **Allow this computer to be controlled** is on. This computer's **Windows Firewall** check finds the rules Glide needs, and
-**Repair firewall…** adds them with one administrator prompt (it names Windows Firewall):
+**Repair** adds them with one administrator prompt (it names Windows Firewall):
 **Glide** (`Glide.exe`, TCP 7421) and, while reverse connect is used, **Glide (reverse connect)** (TCP 7420), on Private and Domain
 networks. `install.ps1` (unless run with `-Yes`) and the MSI add the same rules. Without them,
 a **Windows Security** prompt asks whether to allow Glide the moment it starts listening, also
 when nothing of Glide is on screen (the host starts in the background as soon as **Allow this
 computer to be controlled** is on). Allow it on **Private** networks only. Choosing **Allow**
 needs administrator rights, and while the prompt is unanswered or after it is cancelled,
-Windows adds Block rules for `Glide.exe` that keep the Mac out: **Repair firewall…** turns
+Windows adds Block rules for `Glide.exe` that keep the Mac out: **Repair** turns
 them off. For a tighter reverse-connect rule that admits only your Mac (run in an elevated
 PowerShell, with your path and the Mac's address):
 
@@ -340,7 +340,7 @@ ports and pairings. It turns **Allow this computer to be controlled** on if Glid
 at sign-in or had paired Macs, and **Open Glide when I sign in** on if the viewer started at
 sign-in. Then it replaces 0.7's sign-in entries ("Glide Viewer", the Glide Host Startup
 shortcut) with one, **Glide**, and the Start menu's "Glide Viewer", "Glide Host" and "Glide Host
-- Pair New Mac" with one **Glide** entry. **Repair firewall…** in This computer then replaces
+- Pair New Mac" with one **Glide** entry. **Repair** in This computer then replaces
 0.7's *Glide Viewer* and *Glide Host* rules with the new ones. Until it does, 0.7's rules don't
 cover `Glide.exe`: when its host starts, Windows Security may ask whether to allow Glide, and
 leaves Block rules behind if nobody with administrator rights chooses **Allow** (see
@@ -378,7 +378,7 @@ network allows is enough. Below,
 
 - Usually it is enough to add the Mac on the PC. If only the Mac can reach the PC (for example a
   Mac on a restricted network segment), turn on reverse connect for it on the PC, give the Mac the
-  PC's address, and allow Glide through Windows Firewall (This computer → **Repair firewall…**).
+  PC's address, and allow Glide through Windows Firewall (This computer → **Repair**).
   When the Mac calls, the PC asks with a notification before it opens anything, unless **Open
   automatically when this computer calls** is on for that computer.
 - The PC's address is saved in `~/Library/Application Support/Glide/host.json` (`"connect"`). The
@@ -501,8 +501,8 @@ tccutil reset Accessibility dev.brandino.glide.host
 **PC.** If Glide came with the MSI (it lives in `C:\Program Files\Glide`), remove it in
 **Settings → Apps → Glide**, or ask whoever deployed it. Otherwise run the installer with `-Uninstall` (add `-Purge` for the settings):
 `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1))) -Uninstall`.
-By hand: in Glide turn off **Allow this computer to be controlled** and **Open Glide when I sign
-in** (This computer), which removes the **Glide** sign-in entry, then quit Glide (tray → **Quit
+By hand: in Glide turn off **Allow this computer to be controlled** (Settings → This computer) and **Open Glide
+when I sign in** (Settings → General), which removes the **Glide** sign-in entry, then quit Glide (tray → **Quit
 Glide**). Delete its folder (`Glide.exe`, `glide-client.exe`, `glide-host.exe`) and its Start
 menu shortcut **Glide**. Optionally delete its settings and keys from `%APPDATA%\Glide`
 (`config.json`, `host.json`, `blocked.json`, the `*.dpapi`, `*.dpapi.lock` or `*.key` files: saved computers,
