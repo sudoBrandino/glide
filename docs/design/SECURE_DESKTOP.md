@@ -281,10 +281,10 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
 - **On a desktop of its own**, like Windows' own prompts. Only administrators and SYSTEM may open that
   desktop, and administrators own it. Its name is random, and `glide-secure.exe` checks owner and access
   list before it shows anything: if a desktop with that name exists, Windows hands out that one instead
-  of creating it. If the screen switches to any desktop but `Winlogon`, set-up is
-  cancelled. Blocking clicks isn't enough: on the normal desktop, any program can draw over an elevated window, for example another code.
-  The ordinary Glide and a Mac that controls the PC can't reach it. The helper doesn't serve it either:
-  it works on `Winlogon` only.
+  of creating it. If the screen switches to any desktop but `Winlogon`, set-up is cancelled. Blocking
+  clicks isn't enough: on the normal desktop, any program can draw over an elevated window, for example
+  another code. The ordinary Glide and a Mac that controls the PC can't reach it. The helper doesn't
+  serve it either: it works on `Winlogon` only.
 - **The user types the 6-digit code that the Mac shows.** The window never shows a code itself. The
   broker works out its own code and the service compares the two. With malware between Mac and PC, the
   codes differ and nothing is allowed.
@@ -311,8 +311,8 @@ later collect the password typed there. So the window asks the person to press *
 screen, where the user's programs can't draw, the helper shows a line with the code of the broker's
 connection: "Glide: *Studio Mac*, code `973 429`". The person compares it with the Mac and confirms
 there. Only then does the Mac store the broker's key. Without the line or with another code, the answer
-is *Doesn't match*, and nothing is stored. This happens once per Mac. *(Whether the line shows over that
-screen: CI, before stage 1 builds on it. If it doesn't, this needs another answer first.)*
+is *Doesn't match*, and nothing is stored. This happens once per Mac. In CI the line shows over that
+screen. *(Windows 11: real PC.)*
 
 A copy of the set-up window on the normal desktop gains nothing: a code typed there allows nothing on
 the PC, and a false "Done" doesn't get past the last step. The Mac's name is its own claim; the code is
@@ -587,6 +587,7 @@ the same results unless noted. It is not part of Glide and was never merged.
 | Helper in a session that isn't on screen | Windows refuses the picture ("Access is denied"). This supports R3 |
 | Accessibility on the lock screen | Magnifier, Narrator and the accessibility menu (`Utilman.exe`) open as programs with their own windows. The shortcut for the on-screen keyboard did nothing |
 | Disconnecting the session as a second way to lock | **locks only if automatic sign-in is off.** With `AutoAdminLogon` and `ForceAutoLogon` on, Windows signed in again and the PC was open |
+| Glide's own line at the top of the screen | visible over the Ctrl+Alt+Del screen, a prompt and the lock screen; the input still goes to Windows' own window |
 | Asking the accessibility menu to close (`WM_CLOSE`) | closes, `Utilman.exe` ends, the lock screen is usable again |
 | Alt held from one prompt to the next | not held any more at the next prompt; a plain "y" there answers nothing |
 | Input while a program with administrator rights is in front | `SendInput` reports success, but the key never arrives |
@@ -655,7 +656,7 @@ a real PC. They start from Glide 3's move of the platform-neutral host code.
 | Stage | Contents |
 |---|---|
 | 0 | Done. Throwaway test program, CI only. [Results](#stage-0-results) |
-| 1 | First, in CI: does the helper's line show over the Ctrl+Alt+Del screen? Then the inner connection: PROTOCOL.md, vectors, broker logic, Mac side. No privileges, not reachable in releases |
+| 1 | Inner connection: PROTOCOL.md, vectors, broker logic, Mac side. No privileges, not reachable in releases |
 | 2 | Service, helper, MSI, switch from the per-user install, set-up window, policy, event log, THREAT_MODEL.md, user guide |
 | 3 | Real-PC test, a security review by someone who didn't build it, then release |
 | 4 | Glide Cloud: signed grants, permission, audit event (needs changes in glide-cloud) |
