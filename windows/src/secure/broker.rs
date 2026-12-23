@@ -711,4 +711,4 @@ fn is_format(c: char) -> bool {
 
 #[cfg(test)]
 #[path = "broker_tests.rs"]
-mod tests;
+pub(crate) mod tests;

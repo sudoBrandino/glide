@@ -861,6 +861,27 @@ fn changed_repeated_and_oversized_records_end_the_connection() {
     assert!(!pc.is_open(&v));
 }
 
+/// For `fuzz_tests`: an allowed viewer that a prompt was never shown to sends these messages, then
+/// raw bytes. The first malformed one ends the connection, and no input ever arrives.
+pub(crate) fn fuzz_broker(msgs: &[Vec<u8>], raw: Option<&[u8]>) {
+    let mut pc = Pc::new();
+    pc.screen(Screen::open(Kind::Lock, 0x0102030405060708));
+    let mut v = pc.connect(1, 7, KIM, false).unwrap();
+    for m in msgs {
+        let fits = ToBroker::decode(m).is_ok_and(|m| !matches!(m, ToBroker::PairConfirm(_)));
+        let b = v.sealer.as_mut().unwrap().seal(m);
+        pc.data(v.conn, &b);
+        assert_eq!(pc.is_open(&v), fits);
+        if !fits {
+            break;
+        }
+    }
+    if let Some(raw) = raw {
+        pc.data(v.conn, raw);
+    }
+    assert_eq!(pc.arrived(), []);
+}
+
 /// Random events in random order, with real records among them. Nothing may panic, and input
 /// arrives only under the rules, checked here from the outside.
 #[test]

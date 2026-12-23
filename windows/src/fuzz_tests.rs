@@ -739,6 +739,46 @@ fn fuzz_usb() {
     assert!(relayed > 0 && passed > 0, "nothing got through the gate ({relayed}, {passed}): corpus or mutator broken");
 }
 
+/// The inner connection of secure screens (§10): each message has exactly one encoding, so whatever
+/// is accepted must encode to the same bytes again. And the broker, as an allowed viewer reaches it.
+#[test]
+fn fuzz_secure_screens() {
+    use crate::secure::broker::tests::fuzz_broker;
+    use crate::secure::wire::{ToBroker, ToViewer};
+    let doc = json(include_str!("../../docs/secure-vectors.json"));
+    let list = |k: &str| -> Vec<Vec<u8>> { doc["messages"][k].as_array().unwrap().iter().map(|m| unhex(m["bytes"].as_str().unwrap())).collect() };
+    let (to_broker, to_viewer) = (list("to_broker"), list("to_viewer"));
+    let all: Vec<Vec<u8>> = to_broker.iter().chain(&to_viewer).cloned().collect();
+    let (mut rng, _seed) = fuzz_rng(10);
+    let mut accepted = 0;
+    for _ in 0..iters() {
+        let m = mutate(&all[rng.below(all.len())], &mut rng, &all);
+        guard("secure::ToBroker::decode", &m, || {
+            if let Ok(x) = ToBroker::decode(&m) {
+                accepted += 1;
+                assert_eq!(x.encode(), m);
+            }
+        });
+        guard("secure::ToViewer::decode", &m, || {
+            if let Ok(x) = ToViewer::decode(&m) {
+                accepted += 1;
+                assert_eq!(x.encode(), m);
+            }
+        });
+    }
+    assert!(accepted > iters() / 50, "mostly rejected before the interesting parts: {accepted}");
+    for _ in 0..iters() / 10 {
+        let msgs: Vec<Vec<u8>> = (0..12)
+            .map(|_| {
+                let m = &to_broker[rng.below(to_broker.len())];
+                if rng.below(3) == 0 { mutate(m, &mut rng, &all) } else { m.clone() }
+            })
+            .collect();
+        let raw = (rng.below(4) == 0).then(|| mutate(&all[rng.below(all.len())], &mut rng, &all));
+        guard("secure::Broker", &msgs.concat(), || fuzz_broker(&msgs, raw.as_deref()));
+    }
+}
+
 #[test]
 fn mutator_is_deterministic() {
     let corpus = message_corpus();
