@@ -62,7 +62,8 @@ picture again with the full color of every pixel.
 - **It feels like the PC you're sitting at.** Ctrl works as Cmd, so Ctrl+C copies. The Mac's pointer
   is drawn as your Windows pointer, touchpads scroll smoothly, and F11 goes full screen.
 - **Things move between them.** Copy text or images on one and paste on the other. Drag files onto
-  the window to send them to the Mac. The Mac's sound plays on your PC.
+  the window to send them to the Mac; copy files in Finder and paste them in Windows Explorer. The
+  Mac's sound plays on your PC.
 - **Every display.** Switch between the Mac's monitors from the Glide menu. A Mac with no monitor,
   or a laptop with its lid closed, gets a virtual one that matches yours.
 - **Private by design.** You pair the two computers once by comparing a six-digit code. After that
