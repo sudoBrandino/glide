@@ -63,6 +63,12 @@ impl ScreenState {
         self.seen
     }
 
+    /// Whether the viewer sees this screen and its input arrives there. On Windows neither the
+    /// picture nor input gets past the desktop yet (WINDOWS_HOST.md, known limits).
+    pub fn usable(&self, s: Screen) -> bool {
+        s == Screen::Desktop || s == Screen::Lock && self.lock_usable
+    }
+
     /// Records what the screen shows now. Some = tell the viewer.
     pub fn observe(&mut self, now_shows: Screen, now: Instant) -> Option<HostMsg> {
         self.seen = now_shows;
@@ -79,10 +85,7 @@ impl ScreenState {
             return None;
         }
         self.told = now_shows;
-        // On Windows neither the picture nor input gets past the desktop yet (WINDOWS_HOST.md, known
-        // limits).
-        let usable = now_shows == Screen::Desktop || now_shows == Screen::Lock && self.lock_usable;
-        let access = if usable { HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT } else { 0 };
+        let access = if self.usable(now_shows) { HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT } else { 0 };
         Some(HostMsg::HostState { screen: now_shows.wire(), access })
     }
 }
