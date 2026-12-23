@@ -8,6 +8,7 @@ pub mod computers;
 pub mod fonts;
 pub mod icons;
 pub mod raster;
+pub mod settings;
 pub mod surface;
 pub mod theme;
 pub mod widgets;

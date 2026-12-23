@@ -26,6 +26,7 @@
 //! sign in" is), or a session runs; otherwise it exits when its last window closes. Logs go to
 //! `%LOCALAPPDATA%\Glide\app.log`.
 
+use crate::ui::settings::Place;
 use crate::app_args::{self, Activation, AppLaunch};
 use crate::app_migrate::{self as migrate, Found};
 use crate::ipc::{self, AgentStatus, Msg, Role};
@@ -894,7 +895,7 @@ fn open_session(id: &str) {
     }
 }
 
-fn open_session_ids() -> Vec<String> {
+pub(super) fn open_session_ids() -> Vec<String> {
     state().sessions.iter().filter(|s| !s.closing).map(|s| s.id.clone()).collect()
 }
 
@@ -1374,11 +1375,11 @@ fn show_this_computer(owner: Option<HWND>, pair: bool) {
     if pair && view().allow {
         pairing(true);
     }
-    if super::this_computer::bring_forward() {
+    if super::settings::bring_forward(Place::ThisComputer) {
         return;
     }
     let owner = owner.or_else(super::connections::app_window_handle);
-    with_window(|| super::this_computer::show(owner));
+    with_window(|| super::settings::show_at(owner, Place::ThisComputer));
 }
 
 fn on_activation(a: Activation) {
@@ -1564,7 +1565,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_REFRESH => {
             update_tray();
-            super::this_computer::refresh();
+            super::settings::refresh();
             exit_if_idle();
             LRESULT(0)
         }
