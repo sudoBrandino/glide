@@ -139,6 +139,9 @@ windows-core = "=0.101.0"
 # frame dumps, GLIDE_TEST_ACTIONS, GLIDE_TEST_SEND_FILES, GLIDE_SECKEY_CONFIRM; see util::TEST_HOOK_VARS). Off by default,
 # so release builds ignore them: a variable left set must never answer a pairing prompt.
 test-hooks = []
+# Administrator prompts and the lock screen (docs/PROTOCOL.md §10). Unreleased, and no release build may
+# switch it on before stage 2 of docs/design/SECURE_DESKTOP.md is finished: see src/secure/mod.rs.
+secure-screens = []
 # The Linux host's screen, input and encoder. Off by default: it needs the development files of FFmpeg
 # and xkbcommon, which the headless builds (tests, --bench, --test-mode) do without.
 linux-desktop = [
