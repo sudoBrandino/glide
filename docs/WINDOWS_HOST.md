@@ -348,7 +348,7 @@ Files and folders go both ways over the session's encrypted connection.
 A Windows PC that controls this PC can also paste copied files straight into a folder, as with a Mac. Copying
 files on the Mac and pasting them on the PC doesn't work yet.
 
-This needs Glide 0.9.6 or later on both computers.
+This needs Glide 0.9.7 or later on both computers.
 
 ### Relative mouse
 
