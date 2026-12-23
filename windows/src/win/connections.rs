@@ -188,7 +188,7 @@ pub fn manage(hwnd: HWND) {
         ts_status: RefCell::new(None),
     };
     let app = app_side().is_some();
-    let spec = Spec { title: if app { "Glide" } else { "Glide — Computers" }, size: (980.0, 680.0), min: (560.0, 440.0), owner: Some(hwnd), main: app, prompt: None };
+    let spec = Spec { title: if app { "Glide" } else { "Glide — Computers" }, size: (980.0, 680.0), min: (560.0, 440.0), owner: Some(hwnd), main: app, prompt: None, menu: None };
     if let Err(e) = ui_window::run(&spec, &page) {
         crate::viewer_log!("computers window unavailable: {e}");
         return;
@@ -516,15 +516,15 @@ impl Connections {
         let key = s.pin_key(c.listen_port);
         let shared = c.connections.iter().any(|o| o.id != s.id && o.pin_key(c.listen_port) == key);
         let mut text = vec![match (r.paired, shared) {
-            (false, _) => "It is only taken out of this list. The Mac isn’t changed.".to_string(),
+            (false, _) => "It is only taken out of this list. The other computer isn’t changed.".to_string(),
             (true, true) => "Its pairing is kept: another saved computer uses the same address.".into(),
-            (true, false) => "Its pairing is forgotten too: if you add this Mac again, both screens show a code to confirm.".into(),
+            (true, false) => "Its pairing is forgotten too: if you add this computer again, both screens show a code to confirm.".into(),
         }];
         if r.active && app_side().is_none() {
             let next = c.connections.iter().find(|o| o.id != s.id && o.is_supported());
             text.push(match next {
                 Some(n) => format!("It is the current connection: when you close this window, Glide switches to “{}”.", n.name),
-                None => "It is the current connection: when you close this window, Glide waits for the Mac to connect to this PC.".into(),
+                None => "It is the current connection: when you close this window, Glide waits for the other computer to connect to this PC.".into(),
             });
         }
         self.view.borrow_mut().ask(format!("Remove “{}”?", s.name), text.join("\n\n"), "Remove", Action::Remove(id));
@@ -588,8 +588,8 @@ impl Connections {
         let hh = h.0 as isize;
         std::thread::spawn(move || {
             let r = match crate::setup::test_reachable(&addr, Duration::from_secs(3)) {
-                Ok(sa) => Ok(format!("The Mac answers on port {}.", sa.port())),
-                Err(e) => Err(format!("No answer from {addr} ({e}). The Mac can still connect to this PC if you let it.")),
+                Ok(sa) => Ok(format!("The computer answers on port {}.", sa.port())),
+                Err(e) => Err(format!("No answer from {addr} ({e}). It can still connect to this PC if you let it.")),
             };
             super::uimsg::post(hh, WM_TESTED, (turn, r));
         });

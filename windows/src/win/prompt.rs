@@ -200,7 +200,7 @@ pub fn show(owner: Option<HWND>, title: &str, p: Prompt, ask: Ask) -> Result<Out
         looked: Cell::new(false),
         hook: Cell::new(hook),
     };
-    let spec = Spec { title, size: (crate::ui::prompt::WIDTH, 300.0), min: (0.0, 0.0), owner, main: false, prompt: Some(when) };
+    let spec = Spec { title, size: (crate::ui::prompt::WIDTH, 300.0), min: (0.0, 0.0), owner, main: false, prompt: Some(when), menu: None };
     ui_window::run(&spec, &page).map_err(|e| format!("a window to ask in is unavailable: {e}"))?;
     Ok(page.outcome.get().unwrap_or(Outcome::Answered(Answer::No)))
 }

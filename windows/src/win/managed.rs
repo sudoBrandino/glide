@@ -101,7 +101,7 @@ pub fn set_cached_policy(lan: bool, pairing: bool) -> bool {
 /// The status line while LAN mode is off and nothing managed is happening.
 pub fn idle_line() -> String {
     match AGENT.get() {
-        Some(a) => format!("{} — LAN connections are turned off. Choose a computer in Connections… (Glide menu or tray).", a.status_line()),
+        Some(a) => format!("{} — LAN connections are turned off. Choose a computer from the list (Computers… in the Glide menu or tray).", a.status_line()),
         None => "LAN connections are turned off by your organization's policy.".into(),
     }
 }

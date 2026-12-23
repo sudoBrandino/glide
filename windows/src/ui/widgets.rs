@@ -71,6 +71,13 @@ fn wrapped(text: &str, t: Type, color: Color32, width: f32) -> LayoutJob {
     j
 }
 
+/// Text that breaks at `width` and ends with "…" after `rows` rows, to be drawn by the caller.
+pub fn wrapped_rows(p: &Painter, text: &str, t: Type, color: Color32, width: f32, rows: usize) -> Arc<Galley> {
+    let mut job = wrapped(text, t, color, width);
+    job.wrap.max_rows = rows;
+    p.layout_job(job)
+}
+
 /// Text that breaks at `width`, for a screen reader too. Returns its height.
 pub fn paragraph(ui: &Ui, id: Id, at: Pos2, text: &str, t: Type, color: Color32, width: f32) -> f32 {
     let g = ui.painter().layout_job(wrapped(text, t, color, width));
@@ -897,14 +904,19 @@ impl Rtl {
     }
 }
 
+/// Three quarters of a circle, `turn` (0 to 1) around.
+pub fn spinning(p: &Painter, at: Pos2, radius: f32, color: Color32, turn: f32) {
+    const STEPS: usize = 28;
+    let points = (0..=STEPS).map(|i| at + radius * Vec2::angled(std::f32::consts::TAU * (turn + 0.75 * i as f32 / STEPS as f32))).collect();
+    p.circle_stroke(at, radius, Stroke::new(1.75, color.gamma_multiply(0.22)));
+    p.line(points, Stroke::new(1.75, color));
+}
+
 /// Something is on its way: three quarters of a circle, turning.
 pub fn spinner(ui: &Ui, at: Pos2, radius: f32, color: Color32) {
     let turning = motion(ui.ctx());
     let turn = if turning { (ui.input(|i| i.time) * 1.1).fract() as f32 } else { 0.0 };
-    const STEPS: usize = 28;
-    let points = (0..=STEPS).map(|i| at + radius * Vec2::angled(std::f32::consts::TAU * (turn + 0.75 * i as f32 / STEPS as f32))).collect();
-    ui.painter().circle_stroke(at, radius, Stroke::new(1.75, color.gamma_multiply(0.22)));
-    ui.painter().line(points, Stroke::new(1.75, color));
+    spinning(ui.painter(), at, radius, color, turn);
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(if turning { 0 } else { 500 }));
 }
 

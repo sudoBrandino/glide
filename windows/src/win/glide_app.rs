@@ -29,6 +29,7 @@
 use crate::ui::settings::Place;
 use crate::app_args::{self, Activation, AppLaunch};
 use crate::app_migrate::{self as migrate, Found};
+use crate::menu_model::Item;
 use crate::ipc::{self, AgentStatus, Msg, Role};
 use crate::packaged::{StartupAction, StartupState};
 use crate::seckey::confirm::display_safe;
@@ -1422,50 +1423,39 @@ fn tray_menu(hwnd: HWND) {
     let v = view();
     let cfg = config_store().config;
     let open = open_session_ids();
-    unsafe {
-        let Ok(m) = CreatePopupMenu() else { return };
-        let add = |id: usize, text: &str, flags: MENU_ITEM_FLAGS| {
-            let t = wide(text);
-            let _ = AppendMenuW(m, MF_STRING | flags, id, PCWSTR(t.as_ptr()));
-        };
-        let gray = |b: bool| if b { MF_GRAYED } else { MF_ENABLED };
-        add(ID_OPEN, "&Open Glide", MF_ENABLED);
-        let _ = SetMenuDefaultItem(m, ID_OPEN as u32, 0);
-        // Favorites first, then the most recently used.
-        let mut list: Vec<&crate::connections::SavedConnection> = cfg.connections.iter().filter(|s| s.is_supported()).collect();
-        list.sort_by(|a, b| b.favorite.cmp(&a.favorite).then_with(|| b.last_connected.cmp(&a.last_connected)));
-        list.truncate(MENU_COMPUTERS);
-        MENU_IDS.with(|ids| *ids.borrow_mut() = list.iter().map(|s| s.id.clone()).collect());
-        if !list.is_empty() {
-            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-            for (i, s) in list.iter().enumerate() {
-                let check = if open.contains(&s.id) { MF_CHECKED } else { MF_UNCHECKED };
-                add(ID_CONNECT_BASE + i, &format!("{}{}", if s.favorite { "★ " } else { "" }, s.name.replace('&', "&&")), check);
-            }
+    let command = |cmd: usize, label: &str, checked: bool, enabled: bool| Item::Cmd { cmd, label: label.into(), checked, radio: false, enabled };
+    let item = |cmd: usize, label: &str| command(cmd, label, false, true);
+    let mut m = vec![item(ID_OPEN, "&Open Glide")];
+    // Favorites first, then the most recently used.
+    let mut list: Vec<&crate::connections::SavedConnection> = cfg.connections.iter().filter(|s| s.is_supported()).collect();
+    list.sort_by(|a, b| b.favorite.cmp(&a.favorite).then_with(|| b.last_connected.cmp(&a.last_connected)));
+    list.truncate(MENU_COMPUTERS);
+    MENU_IDS.with(|ids| *ids.borrow_mut() = list.iter().map(|s| s.id.clone()).collect());
+    if !list.is_empty() {
+        m.push(Item::Separator);
+        m.push(Item::Info("Connect to".into()));
+        m.extend(list.iter().enumerate().map(|(i, s)| command(ID_CONNECT_BASE + i, &s.name.replace('&', "&&"), open.contains(&s.id), true)));
+    }
+    if app().org {
+        m.push(item(ID_ORG, "Your &organization's computers…"));
+    }
+    m.push(Item::Separator);
+    m.push(command(ID_ALLOW, "&Allow this computer to be controlled", v.allow, !v.forced));
+    let can_pair = v.status.as_ref().is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty());
+    let pair_text = if v.status.as_ref().is_some_and(|s| s.pairing_left.is_some()) { "Pairing is open…" } else { "&Pair a new device…" };
+    m.push(command(ID_PAIR, pair_text, false, v.allow && can_pair));
+    if let Some(who) = v.status.as_ref().and_then(|s| s.cloud_session.clone()) {
+        m.push(Item::Info(who));
+        m.push(item(ID_END_CLOUD, "&End the managed session"));
+    }
+    m.push(item(ID_THIS, "&This computer…"));
+    m.push(Item::Separator);
+    m.push(Item::Info(format!("Glide {}", crate::version::display())));
+    m.push(item(ID_QUIT, "&Quit Glide"));
+    if let Some(id) = super::menu::track(hwnd, m, super::menu::Anchor::Cursor) {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(id), LPARAM(0));
         }
-        if app().org {
-            add(ID_ORG, "Your &organization's computers…", MF_ENABLED);
-        }
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        add(ID_ALLOW, "&Allow this computer to be controlled", if v.allow { MF_CHECKED } else { MF_UNCHECKED } | gray(v.forced));
-        let can_pair = v.status.as_ref().is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty());
-        let pair_text = if v.status.as_ref().is_some_and(|s| s.pairing_left.is_some()) { "Pairing is open…" } else { "&Pair a new device…" };
-        add(ID_PAIR, pair_text, gray(!v.allow || !can_pair));
-        if let Some(who) = v.status.as_ref().and_then(|s| s.cloud_session.clone()) {
-            add(0, &who.replace('&', "&&"), MF_GRAYED);
-            add(ID_END_CLOUD, "&End the managed session", MF_ENABLED);
-        }
-        add(ID_THIS, "&This computer…", MF_ENABLED);
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        add(0, &format!("Glide {}", crate::version::display()), MF_GRAYED);
-        add(ID_QUIT, "&Quit Glide", MF_ENABLED);
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        // Required so the menu closes when clicking elsewhere (KB135788).
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None);
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(m);
     }
 }
 

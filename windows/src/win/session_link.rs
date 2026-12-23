@@ -1,7 +1,7 @@
 //! A viewer session's side of the app pipe (`win::pipe`, messages in `crate::ipc`): the session
 //! (`Glide.exe --session <id>`) tells the app which computer it shows, so Connect on that computer
 //! brings this window forward (`focus`) instead of opening a second one, and the window's
-//! Connections… / This computer… open the app (`open_app`).
+//! Computers… / This computer… open the app (`open_app`).
 //!
 //! The link reconnects by itself while the app isn't running or restarts. Without an app, those
 //! menu items start one.

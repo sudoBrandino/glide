@@ -33,6 +33,7 @@ use crate::net::{Auth, ClockSync, Closed, ConnectError, Connection, NetEvent, Pa
 use crate::peers;
 use crate::protocol::{self, ClientMsg, HostMsg, Mode, VideoConfig, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
 use crate::render_queue::{DecoderRetry, RenderQueue, RenderReceiver, SharpRetry};
+use crate::ui::session::{Bar, Part};
 use crate::session_log::{self, Arrival, Decoded, LocalClose, SessionLog, SessionStats};
 use crate::util::{letterbox, now_us, present_rect};
 use crate::view_size;
@@ -80,7 +81,7 @@ pub struct Options {
     pub pick_connection: bool,
     /// The Mac's saved name or address, for the paused status line (`signin::connect_label`).
     pub connect_label: String,
-    /// `--session ID`: a session window of the Glide app (no tray icon of its own; Connections…
+    /// `--session ID`: a session window of the Glide app (no tray icon of its own; Computers…
     /// and This computer… open the app, see `session_link`). None = `--viewer` (glide-client.exe).
     pub session: Option<String>,
 }
@@ -161,8 +162,8 @@ enum RenderCmd {
     Hud(Option<Vec<String>>),
     /// Brief hotkey feedback, fades out by itself.
     Toast(String),
-    /// Connection-bar tab text (None = hidden).
-    Bar(Option<String>),
+    /// Connection bar (None = hidden).
+    Bar(Option<Bar>),
     Resize(u32, u32),
     Redraw,
     Quit,
@@ -969,8 +970,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
     let mut cfg = *shared.config.lock().unwrap(); // zero-sized until the first VideoConfig
     let mut sharp_cfg: Option<VideoConfig> = None;
     let mut dim = 1.0f32;
-    let dpi_px = |pt: i32| unsafe { (GetDpiForWindow(hwnd).max(96) as i32 * pt) / 96 };
-    let overlay_px = || dpi_px(22);
+    let scale = || unsafe { GetDpiForWindow(hwnd).max(96) as f32 / 96.0 };
     // Toast: fully visible for TOAST_HOLD, then fades out over TOAST_FADE.
     const TOAST_HOLD: Duration = Duration::from_millis(1400);
     const TOAST_FADE: Duration = Duration::from_millis(350);
@@ -1033,9 +1033,9 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
     update_decoder_desc(&dec, &sdec);
     // What the panels show, kept to rebuild them after a device loss.
     let mut status_text: Option<String> = shared.status.lock().unwrap().clone();
-    let mut bar_text: Option<String> = None;
+    let mut bar_shown: Option<Bar> = None;
     if let Some(s) = &status_text {
-        let _ = renderer.set_overlay(Some(s), overlay_px());
+        let _ = renderer.set_overlay(Some(s), scale());
     }
     // Graphics device lost (TDR, driver update): why. Rebuilt at the top of the next iteration.
     let mut lost: Option<String> = None;
@@ -1135,7 +1135,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                                 status_text = t;
                             }
                             RenderCmd::Hud(l) => hud_lines = l,
-                            RenderCmd::Bar(t) => bar_text = t,
+                            RenderCmd::Bar(t) => bar_shown = t,
                             _ => {}
                         }
                     }
@@ -1161,9 +1161,9 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             if cfg.width > 0 && cfg.height > 0 {
                 reset_canvas(&mut renderer, &cfg);
             }
-            let _ = renderer.set_overlay(status_text.as_deref(), overlay_px());
-            let _ = renderer.set_hud(hud_lines.as_deref(), dpi_px(15));
-            if let Ok(Some((w, h))) = renderer.set_bar(bar_text.as_deref(), dpi_px(13)) {
+            let _ = renderer.set_overlay(status_text.as_deref(), scale());
+            let _ = renderer.set_hud(hud_lines.as_deref(), scale());
+            if let Ok(Some((w, h))) = renderer.set_bar(bar_shown.as_ref(), scale()) {
                 cbar::set_size(w, h);
             }
             shared.decoder_desc.lock().unwrap().clear();
@@ -1177,7 +1177,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 shared.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                 let _ = s.send(&ClientMsg::RequestKeyframe);
             }
-            let _ = renderer.set_toast(Some("Graphics driver reset — video restored"), dpi_px(19));
+            let _ = renderer.set_toast(Some("Graphics driver reset — video restored"), scale());
             toast_since = Some(Instant::now());
             recovered = true;
             crate::viewer_log!("graphics device: rebuilt");
@@ -1204,6 +1204,11 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         // Likewise for a sharp IDR discarded while the sharp decoder couldn't be created.
         let sharp_wait = if sdec.is_none() && lost.is_none() { sdec_retry.wake_in(Instant::now()) } else { None };
         let wait = match (wait, sharp_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // Something Glide draws over the picture moves.
+        let wait = match (wait, renderer.moves_in()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -1318,7 +1323,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     }
                 }
                 RenderCmd::Status(text) => {
-                    if let Err(e) = renderer.set_overlay(text.as_deref(), overlay_px()) {
+                    if let Err(e) = renderer.set_overlay(text.as_deref(), scale()) {
                         crate::viewer_log!("overlay failed: {e}");
                     }
                     dim = if text.is_some() { NOT_LIVE } else { 1.0 };
@@ -1328,7 +1333,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 RenderCmd::Hud(lines) => {
                     // Re-rasterize only when the text changed (≤ 2x/s).
                     if lines != hud_lines {
-                        if let Err(e) = renderer.set_hud(lines.as_deref(), dpi_px(15)) {
+                        if let Err(e) = renderer.set_hud(lines.as_deref(), scale()) {
                             crate::viewer_log!("hud failed: {e}");
                         }
                         hud_lines = lines;
@@ -1336,16 +1341,16 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     }
                 }
                 RenderCmd::Bar(text) => {
-                    match renderer.set_bar(text.as_deref(), dpi_px(13)) {
+                    match renderer.set_bar(text.as_ref(), scale()) {
                         Ok(Some((w, h))) => cbar::set_size(w, h),
                         Ok(None) => {}
                         Err(e) => crate::viewer_log!("connection bar failed: {e}"),
                     }
-                    bar_text = text;
+                    bar_shown = text;
                     redraw = true;
                 }
                 RenderCmd::Toast(text) => {
-                    if let Err(e) = renderer.set_toast(Some(&text), dpi_px(19)) {
+                    if let Err(e) = renderer.set_toast(Some(&text), scale()) {
                         crate::viewer_log!("toast failed: {e}");
                     }
                     toast_since = Some(Instant::now());
@@ -1579,7 +1584,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         if let Some(t0) = toast_since {
             let age = t0.elapsed();
             if age >= TOAST_HOLD + TOAST_FADE {
-                let _ = renderer.set_toast(None, 0);
+                let _ = renderer.set_toast(None, 1.0);
                 toast_since = None;
                 redraw = true;
             } else if age > TOAST_HOLD {
@@ -1598,6 +1603,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             continue; // rebuilt at the top of the loop
         }
         redraw |= held.expire(Instant::now());
+        redraw |= renderer.animate();
         // Present the picture (also on resize/expose, without needing a new frame).
         let latency_test_on = shared.latency_test.load(Ordering::Relaxed);
         if (new_frame || redraw) && !unsafe { IsIconic(hwnd) }.as_bool() {
@@ -2100,6 +2106,9 @@ fn mouse_move(hwnd: HWND, lparam: LPARAM) {
     if relative() {
         return; // motion goes as raw deltas (WM_INPUT)
     }
+    if MENU_OPEN.load(Ordering::Relaxed) {
+        return; // the pointer is the menu's
+    }
     let (x, y) = lparam_xy(lparam);
     let held = STATE.with(|s| s.borrow().buttons_down != 0);
     if !cbar::on_mouse_move(hwnd, x, y, held) {
@@ -2120,6 +2129,18 @@ fn send_move(hwnd: HWND, lparam: LPARAM) {
     }
 }
 
+/// A button of the connection bar was clicked.
+fn bar_button(hwnd: HWND, part: Option<Part>) {
+    match part {
+        Some(Part::Minimize) => unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        },
+        Some(Part::Fullscreen) => do_action(hwnd, Action::ToggleFullscreen),
+        Some(Part::Close) => post(hwnd.0 as isize, WM_CLOSE),
+        Some(Part::Menu) | None => {}
+    }
+}
+
 fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
     // Connection bar: a press on the tab is ours (left opens the menu); so is its release.
     let (x, y) = lparam_xy(lparam);
@@ -2130,15 +2151,22 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
         // window without capture): forget it, so this press's release isn't swallowed instead.
         STATE.with(|s| s.borrow_mut().bar_buttons &= !(1 << b));
     }
+    if down && MENU_OPEN.load(Ordering::Relaxed) {
+        // Beside the open menu: it only closes the menu, as with any other.
+        STATE.with(|s| s.borrow_mut().bar_buttons |= 1 << b);
+        return;
+    }
     if down && nothing_held && !rel && cbar::hit(hwnd, x, y) {
         STATE.with(|s| s.borrow_mut().bar_buttons |= 1 << b);
-        if b == protocol::MOUSE_LEFT {
-            STATE.with(|s| s.borrow_mut().bar_buttons &= !(1 << b)); // the menu loop eats the up
+        if b == protocol::MOUSE_LEFT && cbar::press(hwnd, x) == Part::Menu {
             open_menu(hwnd, menu::Anchor::Below(cbar::menu_anchor(hwnd)));
         }
         return;
     }
     if !down && STATE.with(|s| std::mem::take(&mut s.borrow_mut().bar_buttons) & (1 << b) != 0) {
+        if b == protocol::MOUSE_LEFT {
+            bar_button(hwnd, cbar::lift(hwnd, x, y));
+        }
         if STATE.with(|s| s.borrow().buttons_down == 0) {
             unsafe {
                 let _ = ReleaseCapture();
@@ -2285,6 +2313,7 @@ fn toggle_fullscreen(hwnd: HWND) {
             }
         }
     }
+    cbar::set_fullscreen(hwnd, is_fullscreen());
 }
 
 fn is_fullscreen() -> bool {
@@ -2653,17 +2682,12 @@ fn cycle_display(step: i32) {
 fn refresh_bar_label(hwnd: HWND) {
     let host = ui().shared.host_name.lock().unwrap().clone();
     let st = ui().shared.displays.lock().unwrap().clone();
-    let key = if seckey::forwarding() { SECKEY_MARK } else { "" };
-    // USB devices attached to the Mac (USB_REDIRECTION.md §2.2): a plug and how many.
-    let usb = match usb::attached_count() {
-        0 => String::new(),
-        1 => USB_MARK.to_string(),
-        n => format!("{}{n} ", USB_MARK),
-    };
-    cbar::set_label(hwnd, &format!("{usb}{key}{}", displays::bar_label(&host, st.as_ref())));
+    cbar::set_label(hwnd, &displays::bar_label(&host, st.as_ref()), true);
+    // Security keys in use there, and USB devices attached (USB_REDIRECTION.md §2.2).
+    cbar::set_marks(hwnd, seckey::forwarding(), usb::attached_count());
 }
 
-/// In front of the connection bar's label and the window title while security keys are forwarded.
+/// In front of the window title while security keys are forwarded.
 const SECKEY_MARK: &str = "\u{1F511} ";
 /// In front of them while this PC's USB devices are attached to the Mac.
 const USB_MARK: &str = "\u{1F50C} ";
@@ -2750,7 +2774,7 @@ fn open_menu(hwnd: HWND, anchor: menu::Anchor) {
     cbar::hold(hwnd);
     let items = menu_model::build(&menu_state(true));
     MENU_OPEN.store(true, Ordering::Relaxed);
-    let choice = menu::track(hwnd, &items, anchor);
+    let choice = menu::track(hwnd, items, anchor);
     MENU_OPEN.store(false, Ordering::Relaxed);
     cbar::release(hwnd);
     if let Some(c) = choice {
@@ -3090,13 +3114,12 @@ fn forget_host(hwnd: HWND) {
     toast(format!("Forgot “{name}” — pair again from the Mac (Pair New Viewer…)"));
 }
 
-/// "Set up…" (Glide menu / tray). While it is open, and for `INBOUND_PAIRING_WINDOW` after, a Mac
-/// that connects to this PC may start pairing (its setup window is the usual next step).
+/// "Open Glide" (tray).
 fn set_up(hwnd: HWND) {
     open_app(hwnd, false);
 }
 
-/// The Glide app's main window (Set up… / Connections… in a session) or This computer.
+/// The Glide app's main window (Open Glide / Computers… in a session) or This computer.
 fn open_app(hwnd: HWND, this_computer: bool) {
     if let Err(e) = super::session_link::open_app(this_computer) {
         prompt::say(Some(hwnd), Mark::Attention, "Glide couldn’t open its main window", &e.to_string());
@@ -3112,7 +3135,7 @@ fn app_session() -> bool {
 /// `Options::session`, for the menu handlers.
 static SESSION: OnceLock<Option<String>> = OnceLock::new();
 
-/// "Connections…" (Glide menu / tray). Like Set up…: adding a Mac there is usually followed by
+/// "Computers…" (Glide menu / tray). Adding a Mac there is usually followed by
 /// pairing from the Mac, so this PC accepts inbound pairing while it is open and for a while after.
 fn manage_connections(hwnd: HWND) {
     if app_session() {
@@ -3417,7 +3440,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             button(hwnd, lparam, b, msg != WM_XBUTTONUP);
             LRESULT(1)
         }
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if cbar::cursor_hit(hwnd) => LRESULT(0),
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if MENU_OPEN.load(Ordering::Relaxed) || cbar::cursor_hit(hwnd) => LRESULT(0),
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             // Positive = wheel rotated away from the user (scroll up) / tilted right (scroll right).
             // Sub-notch deltas come from touchpads and high-resolution wheels (§3.6 Scroll).
@@ -3611,7 +3634,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             set_relative(hwnd, false);
             release_all(hwnd);
             let host = ui().shared.host_name.lock().unwrap().clone();
-            cbar::set_label(hwnd, &format!("{host} — disconnected"));
+            cbar::set_label(hwnd, &format!("{host} — disconnected"), false);
             {
                 let mut c = ui().shared.cursor.lock().unwrap();
                 c.visible = true;
@@ -5046,6 +5069,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     }
     menu::init_dark_mode();
     menu::refresh_system_menu(hwnd, &menu_model::system_items(&menu_state(false)));
+    super::ui_window::dark_title(hwnd);
     // Devices Glide shared with usbipd-win and Glide's rule not in effect: say so now, not only
     // when a session starts.
     usb::check_shared(hwnd, true);
@@ -5054,6 +5078,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         cbar::init(hwnd, opts_bar_pinned, "Glide — not connected", Box::new(move |t| {
             tx.send(RenderCmd::Bar(t));
         }));
+        cbar::set_fullscreen(hwnd, is_fullscreen()); // restored that way
     }
     check_view(hwnd); // the monitor's refresh rate and the window's size (again once it is shown)
     clipboard::set_active(hwnd, opts_clipboard);

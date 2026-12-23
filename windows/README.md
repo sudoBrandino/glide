@@ -155,7 +155,7 @@ own). Settings, keys, ports and pairings stay as they are.
 
 Glide remembers the Macs it connects to; each session window shows one of them.
 
-- **The Glide window** (in a session: Glide menu → *Connections…*): the saved Macs, grouped, with
+- **The Glide window** (in a session: Glide menu → *Computers…*): the saved Macs, grouped, with
   their pairing state and when each was last used. Connect, add, edit, duplicate, remove and unpair
   from there.
 - **Reverse connect** is a per-computer option, **Let the Mac send its screen to this PC** in
@@ -221,7 +221,7 @@ back.
 | Picture and sound | Picture quality: Automatic, Hybrid, Fast or Sharp (`mode`; Automatic = `null`), with a line about each and a note when this PC can't decode HEVC 4:4:4; Picture size (`stream_resolution`: absent, `"2560"` or `"1920"`); Play the other computer's sound here (`audio`), Start muted (`audio_muted`) |
 | Keyboard and mouse | Ctrl works as Command on a Mac (`ctrl_as_cmd`), Natural scrolling (`natural_scrolling`) |
 | Clipboard and files | Share the clipboard (`clipboard`), Also share what is marked as private (`clipboard_sync_secrets`), Share files (`file_transfer`), Accept files from the other computer (`file_receive`), the folder for received files (`download_dir`), Let a Mac use devices plugged into this PC (`usb_redirection`) |
-| Advanced | Let the Mac connect to this PC (`accept_incoming` of the current connection), Port (`listen_port`), Allowed addresses (`allowed_peers`, one IP or CIDR per line), the largest transfer in GB and the most files in one (`file_max_total_bytes`, `file_max_files`), paired Macs (`pinned_hosts`) with Unpair, this PC's key, Remembered displays (`last_display`), Reset (keeps saved connections, pairings, allowed addresses and start at sign-in), the settings file (opens in Notepad) |
+| Advanced | Let the other computer connect to this PC (`accept_incoming` of the current connection), Port (`listen_port`), Allowed addresses (`allowed_peers`, one IP or CIDR per line), the largest transfer in GB and the most files in one (`file_max_total_bytes`, `file_max_files`), paired Macs (`pinned_hosts`) with Unpair, this PC's key, Remembered displays (`last_display`), Reset (keeps saved connections, pairings, allowed addresses and start at sign-in), the settings file (opens in Notepad) |
 
 - **Validation:** the port (1–65535), the limits (0.01–16384 GB, 1–1,000,000 files), the folder
   (a full path, `%VARIABLE%\…` allowed, empty = `<Downloads>\Glide`) and each allowed address. A bad
@@ -318,10 +318,10 @@ is created on first run and rewritten when settings change. Most of it is in the
   - **Pre-auth timeout:** a peer that hasn't completed the handshake after 5 s is disconnected.
 
   These limit who may start a handshake; the host's pinned key is what authenticates it.
-- **Tray icon:** a session window has none (the app's icon is the one; *Connections…* and
-  *Set up control of this PC…* in the Glide menu open the app). A `--viewer` window has its own:
+- **Tray icon:** a session window has none (the app's icon is the one; *Computers…* in
+  the Glide menu opens the app). A `--viewer` window has its own:
   Connect / Disconnect / Reconnect, Stats overlay, Mute, Allow the Mac to pair (listening and not
-  paired), Connections…, Set up control of this PC…, Settings…, Forget host (unpair)…, Quit.
+  paired), Computers…, Open Glide, Set up control of this PC…, Settings…, Forget host (unpair)…, Quit.
   - *Disconnect* also stops listening, so the host can't reconnect until you choose *Connect*
     (or press Enter / click in the window).
   - Left-click brings the window to the front.
@@ -404,21 +404,22 @@ is created on first run and rewritten when settings change. Most of it is in the
     With Num Lock off, keypad keys are Home/End/arrows/… on the Mac too.
   - Play/pause, next, previous and stop go to the Mac. Volume and mute keys stay on this PC, where the Mac's sound plays.
   - Older hosts get the previous messages (`MouseWheel`, `Key`), and the keys behave as before.
-- **Connection bar and Glide menu.** A slim tab at the top center of the window shows the host name, like the Microsoft Remote Desktop or Jump connection bar.
+- **Connection bar and Glide menu.** A bar at the top center of the window shows which computer it is (`src/ui/session.rs`, `src/win/connbar.rs`).
   - **Showing it:** move the mouse to the top edge (about 4 px) of the middle third of the window. This works windowed and fullscreen. The corners are excluded, so reaching for the Mac's menu bar there doesn't trigger it.
   - **Hiding it:** it hides 1.5 s after the mouse leaves. *Pin connection bar* keeps it visible, and the pin is saved as `bar_pinned`.
-  - While the mouse is over the tab, mouse input is not sent to the Mac. While a mouse button is held (a drag on the Mac), the bar neither appears nor captures input.
-  - **Opening the menu:** click the tab and the native Glide menu opens below it. Ctrl+Alt+Shift+Space opens the same menu at the pointer. Menus use dark mode when Windows apps are in dark mode.
-  - **Menu items:**
-    - Display ▸ which Mac display to show: Automatic (Mac's main display), one item per display, Next / Previous display. Also in the title-bar (system) menu. With several displays the bar's tab names the one shown, e.g. `mac · DELL U2723QE (2/3)`.
-    - Stream mode ▸ Fast / Hybrid / Sharp.
-    - Stream resolution ▸ Match window / Up to 2560 wide / Up to 1920 wide.
+  - **On it:** a dot (connected or not), the computer's name, a key while this PC's security keys are in use there, a plug with the number of attached USB devices, and a button for full screen. In full screen, where there is no title bar, also Minimize and Close.
+  - While the mouse is over the bar, mouse input is not sent to the Mac. While a mouse button is held (a drag on the Mac), the bar neither appears nor captures input.
+  - **Opening the menu:** click the bar and the Glide menu opens below it. Ctrl+Alt+Shift+Space opens the same menu at the pointer. Glide draws it itself (`src/ui/menu.rs`), in Windows' dark or light mode. A submenu opens in place, with its name at the top to go back. Arrow keys, Home, End, Enter, Esc and the underlined letters work as in any menu; a click elsewhere closes it, and nothing done in it reaches the other computer.
+  - **Menu items** (`src/menu_model.rs`):
+    - Display ▸ which Mac display to show: Automatic (Mac's main display), one item per display, Next / Previous display. Also in the title-bar (system) menu. With several displays the bar names the one shown, e.g. `mac · DELL U2723QE (2/3)`.
+    - Picture ▸ stream mode (Fast / Hybrid / Sharp), stream resolution (Match window / Up to 2560 wide / Up to 1920 wide), Refresh picture, Stats overlay, Latency test.
     - Mac display mode ▸ Automatic (keep Mac's resolution) / Crisp / Retina / Smooth (each switches the Mac's resolution for the session) / Don't change Mac's resolution, plus a "Now: 1920×1080 Retina" line. This uses `SetDisplayPreference` / `DisplayInfo` (PROTOCOL.md §3.3), applies for the current session, and is disabled for hosts that don't send `DisplayInfo`.
     - Send to Mac ▸ Spotlight (Cmd+Space), Mission Control (Ctrl+Up), App switcher (Cmd+Tab), Force Quit (Cmd+Opt+Esc), Lock screen (Ctrl+Cmd+Q), Screenshot (Cmd+Shift+5).
-    - Toggles: Mute audio, Clipboard sync, Stats overlay, Fullscreen, Release keyboard, Pin connection bar.
-    - Input ▸ Ctrl as Command (Win as Control), Natural scrolling, Relative mouse (games, 3D). The first two are saved
+    - Files ▸ Send files / Send folder to the Mac… (enabled while the host accepts files), Receive files copied on the Mac, Cancel file transfer, Open received files folder.
+    - USB devices on *host* ▸ (when this PC allows it; see docs/USB_REDIRECTION.md).
+    - Input ▸ Ctrl as Command (Win as Control), Natural scrolling, Relative mouse (games, 3D), Release keyboard. The first two are saved
       (`ctrl_as_cmd`, `natural_scrolling`).
-    - Actions: Refresh picture, Reconnect, Disconnect/Connect, Send files to the Mac… / Send folder to the Mac… (enabled while the host accepts files), Settings… (the Settings window).
+    - Directly in the menu: Use this PC's security keys on *host*, Clipboard sync, Mute audio, Fullscreen, Pin connection bar, Reconnect, Disconnect/Connect, Computers…, Settings….
   - **Clipboard sync** can be switched at runtime and is saved as `"clipboard"`. Off means the clipboard listener is removed and nothing is sent or applied; the next ClientHello also stops advertising clipboard support. Turning it on during a session that started with it off reconnects once, to negotiate it.
   - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Stream resolution ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
 - **Stats HUD** (off by default): a small translucent panel in the top-left corner. It shows:
@@ -429,7 +430,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   - the view size, the decoder, and the Mac's display mode and preference;
   - audio latency and underruns, or "muted".
 
-  The text is rasterized with GDI into a texture only when it changes (at most twice a second) and blended 1:1, so it stays crisp.
+  The HUD, the bar, the notes and the status in the middle of the window are drawn like Glide's other windows (`src/ui/session.rs`), into a texture only when they change, and blended 1:1 over the video, so they stay crisp.
   The window title now shows only `<host> — Glide`; the stats moved to the HUD.
 - **Audio** (protocol §3.2): the Mac's sound plays on this PC's default output device. On by default; `--no-audio`
   turns it off (the viewer then doesn't advertise it, so the host doesn't even capture audio).
