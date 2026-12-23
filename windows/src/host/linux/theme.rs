@@ -7,8 +7,10 @@
 
 use crate::host::video::CursorImage;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::os::unix::fs::FileExt;
+use std::io::Read;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// Rounding in the desktop's drawing, per color channel.
@@ -19,6 +21,11 @@ const CONTRAST: usize = 6;
 /// Limits for files anybody can put into a theme.
 const MAX_SIDE: u32 = 512;
 const MAX_SHAPES: usize = 4096;
+const MAX_INDEX: u64 = 64 << 10;
+/// Pixels read and drawn for one picture size. Adwaita and both Breeze themes together need three
+/// quarters of it at 96x96. A look at a file's list entry counts as a few.
+const MAX_PIXELS: usize = 8 << 20;
+const ENTRY: usize = 16;
 
 /// A small capture, as B, G, R.
 #[derive(Clone, PartialEq)]
@@ -65,13 +72,14 @@ struct Shape {
 }
 
 /// The cursors that have one picture size, as drawn on the display.
-#[derive(Default)]
 struct Set {
     shapes: Vec<Shape>,
     seen: HashSet<u64>,
     files: HashSet<PathBuf>,
     /// Not only the theme in use, but all that are installed.
     all: bool,
+    /// What is left of `MAX_PIXELS`.
+    room: usize,
 }
 
 pub struct Themes {
@@ -113,7 +121,7 @@ impl Themes {
         let others: Vec<_> = self.dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().map(|t| t.path().join("cursors")).collect();
         let new: Vec<Made> = made.iter().filter(|m| !std::mem::replace(&mut self.set(m).all, true)).copied().collect();
         for m in &new {
-            others.iter().for_each(|d| self.set(m).load(d, m));
+            self.set(m).load(&others, m);
         }
         self.find(&new, shot, everywhere)
     }
@@ -122,8 +130,8 @@ impl Themes {
     fn set(&mut self, made: &Made) -> &mut Set {
         let (dirs, name) = (&self.dirs, &self.name);
         self.sets.entry((made.size, made.drawn.to_bits())).or_insert_with(|| {
-            let mut set = Set::default();
-            chain(dirs, name).iter().for_each(|d| set.load(d, made));
+            let mut set = Set { shapes: Vec::new(), seen: HashSet::new(), files: HashSet::new(), all: false, room: MAX_PIXELS };
+            set.load(&chain(dirs, name), made);
             set
         })
     }
@@ -138,7 +146,9 @@ fn chain(dirs: &[PathBuf], name: &str) -> Vec<PathBuf> {
         }
         for dir in dirs.iter().map(|d| d.join(&n)) {
             out.push(dir.join("cursors"));
-            let index = std::fs::read_to_string(dir.join("index.theme")).unwrap_or_default();
+            let mut index = Vec::new();
+            let _ = open(&dir.join("index.theme")).map(|f| f.take(MAX_INDEX).read_to_end(&mut index));
+            let index = String::from_utf8_lossy(&index);
             let inherits = index.lines().filter_map(|l| l.trim().strip_prefix("Inherits")?.trim_start().strip_prefix('='));
             next.extend(inherits.flat_map(|l| l.split([',', ';', ' '])).filter(|s| !s.is_empty()).map(str::to_string));
         }
@@ -148,23 +158,43 @@ fn chain(dirs: &[PathBuf], name: &str) -> Vec<PathBuf> {
 }
 
 impl Set {
-    fn load(&mut self, dir: &Path, made: &Made) {
-        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+    /// Adds the cursors in `dirs`: all or, beyond the limits, none. With some missing, a similar one
+    /// could be taken for the one in use.
+    fn load(&mut self, dirs: &[PathBuf], made: &Made) {
+        let before = self.shapes.len();
+        for f in dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten() {
             // Most names are links to a few files.
             let Ok(path) = f.path().canonicalize() else { continue };
-            if self.shapes.len() >= MAX_SHAPES || !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) || !self.files.insert(path.clone()) {
+            if self.files.contains(&path) {
                 continue;
             }
-            let file = self.files.len();
-            for i in std::fs::File::open(&path).map(|f| images(&f, made.size)).unwrap_or_default() {
-                let s = Shape::new(file, &i, made.drawn);
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (s.w, s.h, s.hot, &s.px).hash(&mut h);
-                if self.seen.insert(h.finish()) {
-                    self.shapes.push(s);
-                }
+            let Some(f) = open(&path) else { continue };
+            self.files.insert(path);
+            if !self.add(&f, made) || self.shapes.len() > MAX_SHAPES || self.files.len() > MAX_SHAPES {
+                self.shapes.truncate(before);
+                self.room = 0;
+                return;
             }
         }
+    }
+
+    /// Adds the pictures in one file. False = no room left.
+    fn add(&mut self, f: &impl FileExt, made: &Made) -> bool {
+        let (file, mut room) = (self.files.len(), self.room);
+        let (w, h) = drawn(made.size, made.drawn);
+        let whole = images(f, made.size, &mut room, |i, room| {
+            let Some(left) = room.checked_sub((w * h) as usize) else { return false };
+            *room = left;
+            let s = Shape::new(file, &i, made.drawn);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (s.w, s.h, s.hot, &s.px).hash(&mut h);
+            if self.seen.insert(h.finish()) {
+                self.shapes.push(s);
+            }
+            true
+        });
+        self.room = room;
+        whole
     }
 
     fn find(&self, shot: &Shot, at: Area) -> Option<CursorImage> {
@@ -189,36 +219,56 @@ struct Stored {
     px: Vec<u8>,
 }
 
-/// The pictures of `size` in an Xcursor file. Reads only those: files hold many sizes.
-fn images(f: &impl FileExt, size: (u32, u32)) -> Vec<Stored> {
+/// Opens a regular file. Anything else, such as a pipe, could block.
+fn open(path: &Path) -> Option<File> {
+    let f = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
+    f.metadata().is_ok_and(|m| m.is_file()).then_some(f)
+}
+
+/// Gives `each` the pictures of `size` in an Xcursor file. Reads only those: files hold many sizes.
+/// Every read takes from `room`; false = that, or `each`, ended it.
+fn images(f: &impl FileExt, size: (u32, u32), room: &mut usize, mut each: impl FnMut(Stored, &mut usize) -> bool) -> bool {
     const IMAGE: u32 = 0xfffd_0002;
+    const HEAD: usize = 36;
     let read = |at: u64, len: usize| {
         let mut b = vec![0; len];
         f.read_exact_at(&mut b, at).ok().map(|()| b)
     };
     let numbers = |b: Vec<u8>| b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<u32>>();
-    let one = |at: u64| {
-        let head = numbers(read(at, 36)?);
-        let (w, h) = (head[4], head[5]);
-        if (w, h) != size || w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
-            return None;
-        }
-        let px = read(at + head[0] as u64, (w * h * 4) as usize)?;
-        Some(Stored { w, h, hot: (head[6].min(w - 1), head[7].min(h - 1)), px })
-    };
-    let list = || {
-        let head = numbers(read(0, 16).filter(|b| b.starts_with(b"Xcur"))?);
+    let (w, h) = size;
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+        return true;
+    }
+    let Some(head) = read(0, 16).filter(|b| b.starts_with(b"Xcur")).map(numbers) else { return true };
+    for i in 0..head[3] as u64 {
         // A shortened file ends the list, and anything else in it isn't a picture.
-        let entries = (0..head[3].min(MAX_SHAPES as u32) as u64).map_while(|i| Some(numbers(read(head[1] as u64 + i * 12, 12)?)));
-        Some(entries.filter(|e| e[0] == IMAGE).filter_map(|e| one(e[2] as u64)).collect())
-    };
-    list().unwrap_or_default()
+        let Some(e) = read(head[1] as u64 + i * 12, 12).map(numbers) else { return true };
+        let Some(left) = room.checked_sub(ENTRY) else { return false };
+        *room = left;
+        if e[0] != IMAGE {
+            continue;
+        }
+        let at = e[2] as u64;
+        let Some(p) = read(at, HEAD).map(numbers).filter(|p| p[0] == HEAD as u32 && (p[4], p[5]) == size) else { continue };
+        let Some(left) = room.checked_sub((w * h) as usize) else { return false };
+        *room = left;
+        let Some(px) = read(at + HEAD as u64, (w * h * 4) as usize) else { continue };
+        if !each(Stored { w, h, hot: (p[6].min(w - 1), p[7].min(h - 1)), px }, room) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The size on the display of a picture of `size`.
+fn drawn(size: (u32, u32), scale: f64) -> (u32, u32) {
+    let to = |v: u32| ((v as f64 * scale).round() as u32).clamp(1, MAX_SIDE * 4);
+    (to(size.0), to(size.1))
 }
 
 impl Shape {
     fn new(file: usize, i: &Stored, drawn: f64) -> Shape {
-        let to = |v: u32| ((v as f64 * drawn).round() as u32).clamp(1, MAX_SIDE * 4);
-        let (w, h) = (to(i.w), to(i.h));
+        let (w, h) = self::drawn((i.w, i.h), drawn);
         let px = if (w, h) == (i.w, i.h) { i.px.clone() } else { resize(i, w, h) };
         let hot = |v: u32, max: u32| ((v as f64 * drawn).round() as i32).min(max as i32 - 1);
         let mut tests: Vec<Test> = px
@@ -476,12 +526,54 @@ mod tests {
         assert_eq!(resize(&i, 4, 1), i.px);
     }
 
+    /// The pictures in a file, and whether that was all.
+    fn pictures(f: &Path, size: (u32, u32), mut room: usize) -> (Vec<Stored>, bool) {
+        let mut out = Vec::new();
+        let all = images(&open(f).unwrap(), size, &mut room, |i, _| {
+            out.push(i);
+            true
+        });
+        (out, all)
+    }
+
+    #[test]
+    fn huge_themes_and_odd_files_end_early() {
+        let (dir, mut t) = themes("limits");
+        let f = dir.0.join("Main/cursors/default");
+        // A list with the same picture over and over: every one counts.
+        let mut d = file(&[arrow()]);
+        let entry = d[16..28].to_vec();
+        d[12..16].copy_from_slice(&1000u32.to_le_bytes());
+        d.splice(16..28, std::iter::repeat_n(entry, 1000).flatten());
+        let at = (16 + 12 * 1000u32).to_le_bytes();
+        (0..1000).for_each(|n| d[16 + n * 12 + 8..][..4].copy_from_slice(&at));
+        std::fs::write(&f, &d).unwrap();
+        assert_eq!(pictures(&f, (8, 8), MAX_PIXELS).0.len(), 1000);
+        let (some, all) = pictures(&f, (8, 8), 10 * (ENTRY + 64));
+        assert_eq!((some.len(), all), (10, false));
+        // A theme that doesn't fit isn't used in part.
+        let m = made(8, 1.0);
+        let mut set = Set { shapes: Vec::new(), seen: HashSet::new(), files: HashSet::new(), all: false, room: 5000 };
+        set.load(&[dir.0.join("Other/cursors")], &m);
+        assert_eq!(set.shapes.len(), 1);
+        set.load(&[dir.0.join("Base/cursors"), dir.0.join("Main/cursors")], &m);
+        assert_eq!((set.shapes.len(), set.room), (1, 0));
+        // Pipes, which would block, instead of files.
+        for p in [&f, &dir.0.join("Main/index.theme")] {
+            std::fs::remove_file(p).unwrap();
+            let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            assert!(open(p).is_none());
+        }
+        assert!(t.search(&[m], &screen(Some(&copy()), (20, 20), (48, 48), 1)).is_some(), "the rest still works");
+    }
+
     #[test]
     fn broken_files_are_harmless() {
         let (dir, _) = themes("broken");
         let images = |d: &[u8], size| {
             std::fs::write(dir.0.join("f"), d).unwrap();
-            super::images(&std::fs::File::open(dir.0.join("f")).unwrap(), size)
+            pictures(&dir.0.join("f"), size, MAX_PIXELS).0
         };
         let good = file(&[arrow()]);
         assert_eq!(images(&good, (8, 8)).len(), 1);
