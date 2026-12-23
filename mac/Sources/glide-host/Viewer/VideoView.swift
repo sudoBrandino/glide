@@ -64,6 +64,8 @@ final class VideoView: NSView {
     /// The last frame of an ended stream is kept on screen under `scrim` (reconnecting). Written
     /// on the main thread with `formatLock` held; `show` reads it under the lock.
     private var dimmed = false
+    /// Frames don't lift the scrim (`setDimmed(_:hold:)`).
+    private var holdDim = false
     /// Darkens a kept frame behind the session's status card (a sublayer: drawn over the video).
     private let scrim: CALayer = {
         let l = CALayer()
@@ -129,7 +131,7 @@ final class VideoView: NSView {
         lastFrame = pb
         restorePolicy.frameShown()
         enqueue(pb)
-        if dimmed {
+        if dimmed && !holdDim {
             // A new stream's frame replaces the kept one: lift the scrim (the session normally
             // has already, when the stream started).
             DispatchQueue.main.async { [weak self] in self?.setDimmed(false) }
@@ -194,10 +196,11 @@ final class VideoView: NSView {
         return kept
     }
 
-    /// Dims (or un-dims) the picture behind the status card. Main thread.
-    func setDimmed(_ on: Bool) {
+    /// Dims (or un-dims) the picture behind the status card. `hold`: stay dimmed when a frame
+    /// arrives (one sent before the host's screen changed). Main thread.
+    func setDimmed(_ on: Bool, hold: Bool = false) {
         let changed = formatLock.withLock { () -> Bool in
-            defer { dimmed = on }
+            defer { dimmed = on; holdDim = on && hold }
             return dimmed != on
         }
         guard changed else { return }

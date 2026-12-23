@@ -923,7 +923,7 @@ pub fn install(owner: HWND) {
     if super::packaged::is_packaged() {
         return message(owner, crate::usb::setup::exit_text(Some(crate::usb::setup::EXIT_PACKAGED)));
     }
-    let text = format!("{}\n\nInstall it now?", usbipd::ABOUT);
+    let text = super::approval::with_note(&format!("{}\n\nInstall it now?", usbipd::ABOUT));
     // SAFETY: plain modal message box.
     let r = unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), &HSTRING::from("Glide — USB sharing"), MB_OKCANCEL | MB_ICONINFORMATION) };
     if r != IDOK {

@@ -342,6 +342,7 @@ impl Dialog {
                 "Allow {what} for {} on Private and Domain networks?\n\nThis also removes the old Glide Viewer and Glide Host rules for this folder, and may disable a block created by a Windows Firewall prompt for this program. Windows asks for administrator approval for its firewall, not for Glide.",
                 self.exe.display()
             );
+            let prompt = super::approval::with_note(&prompt);
             if message(Some(h), &prompt, MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK {
                 self.repairable.set(true);
                 return;

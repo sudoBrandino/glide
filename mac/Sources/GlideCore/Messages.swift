@@ -41,6 +41,8 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let securityKeys = CodecCaps(rawValue: 1 << 17)
     /// Pasting files copied on the Mac (§6.7). Means nothing without `clipboard` and `files`.
     public static let fileClip = CodecCaps(rawValue: 1 << 20)
+    /// The viewer understands HostState (§3.7).
+    public static let hostState = CodecCaps(rawValue: 1 << 21)
     /// USB redirection (§8): the viewer understands UsbCaps and the device-channel messages.
     public static let usb = CodecCaps(rawValue: 1 << 18)
 }
@@ -527,6 +529,49 @@ public enum ClientMessage {
     }
 }
 
+/// `HostState.screen` (PROTOCOL.md §3.7): what the host's screen shows.
+public enum HostScreen: UInt8, CaseIterable, Sendable {
+    case desktop = 0
+    /// An administrator approval (UAC) prompt.
+    case adminPrompt = 1
+    /// The lock or sign-in screen.
+    case lock = 2
+    /// Another protected screen; also any value this version doesn't know.
+    case protected = 3
+    /// Another session than the streamed user's is at the screen (*Switch user*).
+    case otherSession = 4
+}
+
+/// `HostState.access` (§3.7).
+public struct HostScreenAccess: OptionSet, Sendable, Equatable {
+    public let rawValue: UInt8
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+    /// The stream shows the screen.
+    public static let shown = HostScreenAccess(rawValue: 1)
+    /// The viewer's input reaches it.
+    public static let input = HostScreenAccess(rawValue: 2)
+}
+
+public struct HostScreenState: Sendable, Equatable {
+    public var screen: HostScreen
+    public var access: HostScreenAccess
+    public init(screen: HostScreen, access: HostScreenAccess) { self.screen = screen; self.access = access }
+    /// The state every session starts in.
+    public static let desktop = HostScreenState(screen: .desktop, access: [.shown, .input])
+
+    /// The state as a viewer applies it (§3.7): a normal desktop never locks input out, input
+    /// never goes to a screen that isn't shown, and another session is never seen or controlled.
+    public var effective: HostScreenState {
+        switch screen {
+        case .desktop: return .desktop
+        case .otherSession: return HostScreenState(screen: screen, access: [])
+        case .adminPrompt, .lock, .protected:
+            guard access.contains(.shown) else { return HostScreenState(screen: screen, access: []) }
+            return HostScreenState(screen: screen, access: access.intersection([.shown, .input]))
+        }
+    }
+}
+
 /// Host -> Client messages.
 public enum HostMessage {
     /// Auth phase result (§2.4); nonzero closes the connection.
@@ -559,6 +604,8 @@ public enum HostMessage {
     case displayChanged(id: UInt32, reason: UInt8, requested: UInt32)
     /// §3.6, only to viewers with caps bit 12, after ServerHello.
     case inputCaps(InputCaps)
+    /// §3.7, only to viewers with caps bit 21: what the host's screen shows.
+    case hostState(HostScreenState)
     /// §7 (0x90–0x95), only to viewers with caps bit 17.
     case securityKey(SecurityKeyMessage)
     /// §8 (0xA0–0xA4), only to viewers with caps bit 18.
@@ -634,6 +681,8 @@ public enum HostMessage {
             var w = ByteWriter(capacity: 10); w.u8(0x07); w.u32(id); w.u8(reason); w.u32(requested); return w.data
         case let .inputCaps(c):
             var w = ByteWriter(capacity: 5); w.u8(0x44); w.u32(c.rawValue); return w.data
+        case let .hostState(s):
+            var w = ByteWriter(capacity: 3); w.u8(0x46); w.u8(s.screen.rawValue); w.u8(s.access.rawValue); return w.data
         }
     }
 
@@ -681,6 +730,7 @@ public enum HostMessage {
             return .displayList(streamed: streamed, selected: selected, displays: try (0..<n).map { _ in try DisplayDescriptor.read(&r) })
         case 0x07: return .displayChanged(id: try r.u32(), reason: try r.u8(), requested: try r.u32())
         case 0x44: return .inputCaps(InputCaps(rawValue: try r.u32()))
+        case 0x46: return .hostState(HostScreenState(screen: HostScreen(rawValue: try r.u8()) ?? .protected, access: HostScreenAccess(rawValue: try r.u8())))
         default: throw WireError.unknownMessage(t)
         }
     }

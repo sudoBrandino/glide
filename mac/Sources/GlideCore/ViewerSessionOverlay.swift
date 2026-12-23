@@ -47,6 +47,9 @@ public enum SessionCard: Equatable, Sendable {
     case retrying(title: String, detail: String, secondsRemaining: Int)
     /// Given up (a final failure, or disconnected): the user decides what's next.
     case stopped(title: String, detail: String)
+    /// Still connected, but the host shows a screen the stream can't (PROTOCOL.md §3.7). No
+    /// buttons: Return and Escape, pressed for the prompt on the PC, must not end the session.
+    case hostScreen(title: String, detail: String)
 
     public var isVisible: Bool { self != .hidden }
 
@@ -59,14 +62,14 @@ public enum SessionCard: Equatable, Sendable {
     public var title: String {
         switch self {
         case .hidden: return ""
-        case let .busy(t, _, _), let .retrying(t, _, _), let .stopped(t, _): return t
+        case let .busy(t, _, _), let .retrying(t, _, _), let .stopped(t, _), let .hostScreen(t, _): return t
         }
     }
 
     public var detail: String {
         switch self {
         case .hidden: return ""
-        case let .busy(_, d, _), let .retrying(_, d, _), let .stopped(_, d): return d
+        case let .busy(_, d, _), let .retrying(_, d, _), let .stopped(_, d), let .hostScreen(_, d): return d
         }
     }
 
@@ -79,7 +82,7 @@ public enum SessionCard: Equatable, Sendable {
     /// The card's buttons, primary first.
     public var actions: [SessionCardAction] {
         switch self {
-        case .hidden: return []
+        case .hidden, .hostScreen: return []
         case let .busy(_, _, cancel): return cancel ? [.cancel] : []
         case .retrying: return [.reconnectNow, .backToComputers]
         case .stopped: return [.reconnect, .backToComputers]
@@ -136,6 +139,15 @@ public struct ViewerSessionOverlay: Equatable, Sendable {
         retryDeadline = 0
     }
 
+    /// The host's screen changed (§3.7). Only this shows and clears the message while streaming: a
+    /// frame sent earlier may still arrive after it.
+    public mutating func hostScreenChanged(_ state: HostScreenState) {
+        guard streaming else { return }
+        let s = state.effective
+        card = s.access.contains(.shown) ? .hidden
+            : .hostScreen(title: HostScreenText.title(s.screen), detail: HostScreenText.detail(s.screen))
+    }
+
     /// The connection was dropped. `frameOnScreen`: the video view kept a frame (dimmed).
     public mutating func streamEnded(frameOnScreen: Bool) {
         streaming = false
@@ -177,10 +189,43 @@ public struct ViewerSessionOverlay: Equatable, Sendable {
     /// Dim the kept frame: only behind a card, and only if there is one.
     public var dimsLastFrame: Bool { lastFrameKept && card.isVisible }
 
+    /// The picture stopped because the host shows another screen: it stays dimmed until the host
+    /// says otherwise, whatever frames still arrive.
+    public var dimsStoppedPicture: Bool {
+        if case .hostScreen = card { return true }
+        return false
+    }
+
     /// The "keyboard released" pill: only while streaming (the card covers everything else).
     public var showsKeyboardPill: Bool { keyboardReleased && streaming && !card.isVisible }
 
     public static let keyboardPillText = "Keyboard released — Click to resume"
+}
+
+/// What a viewer says while the host shows a screen the stream can't, or that input can't reach.
+public enum HostScreenText {
+    public static func title(_ s: HostScreen) -> String {
+        switch s {
+        case .desktop: return ""
+        case .adminPrompt: return "The PC is asking for an administrator's approval"
+        case .lock: return "The PC is showing its lock or sign-in screen"
+        case .protected: return "The PC is showing a protected screen"
+        case .otherSession: return "The PC switched to another user"
+        }
+    }
+
+    public static func detail(_ s: HostScreen) -> String {
+        switch s {
+        case .desktop: return ""
+        case .adminPrompt: return "For now, this prompt can only be answered at the PC. The picture comes back when it closes."
+        case .lock: return "For now, it can only be unlocked at the PC. The picture comes back when it is."
+        case .protected: return "For now, it can only be used at the PC. The picture comes back when it closes."
+        case .otherSession: return "Your account is still signed in, but it isn't the one on the PC's screen. The picture comes back when someone at the PC switches back to it."
+        }
+    }
+
+    /// Shown but not controllable: one line over the picture.
+    public static func viewOnly(_ s: HostScreen) -> String { "\(title(s)). It can only be answered at the PC." }
 }
 
 /// The card's titles (the detail line carries the specific reason).

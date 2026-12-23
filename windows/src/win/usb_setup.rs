@@ -769,9 +769,13 @@ fn do_steps(args: &SetupArgs, exe: &Path, policy: impl Fn() -> Result<INetFwPoli
 /// `--usb-setup` elevated, at most a minute (`Elevated::wait`; past that it reports that the step
 /// didn't finish). Ok when it succeeded, with something to tell the user when it did with a caveat
 /// (`logic::is_caveat`), else what to tell the user. The Store package says why at once, with no prompt.
+/// While this PC is controlled through Glide, asks first (`approval::confirm`).
 pub fn elevate(owner: HWND, args: &SetupArgs) -> Result<Option<String>, String> {
     if super::packaged::is_packaged() {
         return Err(logic::exit_text(Some(logic::EXIT_PACKAGED)).to_string());
+    }
+    if !super::approval::confirm(owner) {
+        return Err("Cancelled. No changes made.".into());
     }
     let code = if args.rule_only() {
         let _com = Com::init();

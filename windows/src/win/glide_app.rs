@@ -271,17 +271,23 @@ fn hand_over(l: AppLaunch) -> ExitCode {
 /// printing `sessions host=<none|direct|cloud> viewers=<N>` and exiting 0. Exits 1 when no app
 /// answers (not running, or an older Glide without `QuerySessions`).
 pub fn query_sessions() -> ExitCode {
-    let Ok(c) = pipe::connect(2000) else { return ExitCode::FAILURE };
-    let hello = Msg::Hello { v: ipc::VERSION, role: Role::Launch, pid: std::process::id(), id: None, version: env!("CARGO_PKG_VERSION").into() };
-    if c.send(&hello).and_then(|_| c.send(&Msg::QuerySessions {})).is_err() {
-        return ExitCode::FAILURE;
-    }
-    match c.read_one(2000) {
-        Ok(Msg::Sessions { host, viewers, .. }) => {
+    match live_sessions() {
+        Some((host, viewers)) => {
             println!("{}", ipc::sessions_reply(host, viewers));
             ExitCode::SUCCESS
         }
-        _ => ExitCode::FAILURE,
+        None => ExitCode::FAILURE,
+    }
+}
+
+/// What the running app answers to `QuerySessions`: the host session, and how many viewer windows.
+pub fn live_sessions() -> Option<(ipc::HostSession, u32)> {
+    let c = pipe::connect(2000).ok()?;
+    let hello = Msg::Hello { v: ipc::VERSION, role: Role::Launch, pid: std::process::id(), id: None, version: env!("CARGO_PKG_VERSION").into() };
+    c.send(&hello).and_then(|_| c.send(&Msg::QuerySessions {})).ok()?;
+    match c.read_one(2000) {
+        Ok(Msg::Sessions { host, viewers, .. }) => Some((host, viewers)),
+        _ => None,
     }
 }
 

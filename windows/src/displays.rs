@@ -346,6 +346,9 @@ mod tests {
                 },
                 "DisplayListEmpty" => HostMsg::DisplayList { streamed: 3, selected: 0, displays: vec![] },
                 "DisplayListUnicode" => HostMsg::DisplayList { streamed: 11, selected: 11, displays: vec![unicode.clone()] },
+                "HostStateAdminPrompt" => HostMsg::HostState { screen: HOST_SCREEN_ADMIN_PROMPT, access: 0 },
+                "HostStateLockUsable" => HostMsg::HostState { screen: HOST_SCREEN_LOCK, access: HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT },
+                "HostStateDesktop" => HostMsg::HostState { screen: HOST_SCREEN_DESKTOP, access: HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT },
                 _ => return None,
             })
         };
