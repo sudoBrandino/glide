@@ -697,7 +697,7 @@ the capture format and the SDR white level. If the shader can't be built, HDR de
 
 **Limits.** A normal user process can't see or control the **secure desktop**: UAC prompts, the lock screen and
 the sign-in screen. While one is up the stream pauses (capture fails with an access error) and input is ignored;
-the host agent logs it, retries every 0.5 s and resumes on its own. Input into windows of elevated programs is also
+the host agent logs it, tells the viewer (PROTOCOL.md §3.7), retries every 0.5 s and resumes on its own. Input into windows of elevated programs is also
 blocked: the host agent refuses to start elevated (it logs why and exits) unless `--allow-elevated` is given,
 since paired Macs could then control administrator windows; with UAC off it starts as before. Windows Firewall must allow inbound TCP 7421 (Private network). Not yet
 tested on real hardware: rotated monitors, every vendor's encoder MFT.

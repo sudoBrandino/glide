@@ -1,7 +1,9 @@
-import CoreGraphics
+import AppKit
+import CryptoKit
 import Foundation
 import GlideCore
 import Testing
+@testable import glide_host
 
 // MARK: The session controls of the Mac viewer: menu model, connection bar, stream limits, stats
 
@@ -185,6 +187,57 @@ private final class TestBar {
 
     @Test func theNotchCountsAsTheEdge() {
         #expect(ConnectionBar.revealZone(width: 1500, top: 32) == CGRect(x: 500, y: 0, width: 500, height: 36))
+    }
+}
+
+/// While the PC shows an administrator prompt or its lock screen (PROTOCOL.md §3.7).
+@Suite struct ControlsDuringHostScreenTests {
+    private let prompt = HostScreenState(screen: .adminPrompt, access: [])
+
+    /// Shortcuts chosen in the menu pass the same gate as typed keys: none reach the PC while the
+    /// prompt is up, none turn up afterwards, and the next one chosen works.
+    @Test func menuShortcutsAreHeldBack() {
+        var gate = HostInputGate()
+        func sent(_ s: PCShortcut) -> [UInt16] { s.events.filter { gate.key($0.usage, down: $0.down) }.map(\.usage) }
+        let closed = gate.setOpen(prompt.effective.access.contains(.input))
+        #expect(closed)
+        for s in PCShortcut.allCases {
+            let usages = sent(s)
+            #expect(usages.isEmpty, "\(s)")
+        }
+        _ = gate.setOpen(true)
+        for s in PCShortcut.allCases {
+            let usages = sent(s)
+            #expect(usages == s.usages + s.usages.reversed(), "\(s)")
+        }
+    }
+
+    /// The message has no buttons to press by accident, lies under the connection bar, and the bar
+    /// and the menu's other items work as ever.
+    @MainActor @Test func theMessageLeavesTheControlsUsable() throws {
+        _ = NSApplication.shared
+        var overlay = ViewerSessionOverlay()
+        overlay.streamStarted()
+        overlay.hostScreenChanged(prompt)
+        #expect(overlay.card.isVisible && overlay.card.actions.isEmpty && overlay.streaming)
+
+        // The session's window is made here but never shown.
+        let session = ViewerSession(target: ViewerTarget(host: "127.0.0.1", port: 7421), connectionID: nil, label: "PC", identity: .init(),
+                                    remap: true, forcePair: false, fullscreen: false, settings: ViewerConfig(), platform: "windows")
+        let layers = try #require(session.window.contentView).subviews
+        let bar = try #require(layers.firstIndex { $0 is ConnectionBarView }), card = try #require(layers.firstIndex { $0 is SessionCardView })
+        #expect(bar > card)
+        #expect(bar == layers.count - 1)
+
+        let b = TestBar()
+        #expect(b.move(720, 0, 0) && b.hit(700, 10))
+        var state = SessionMenuState(computer: "PC", streaming: overlay.streaming)
+        state.inputReachesScreen = false
+        state.fullScreen = true
+        let items = SessionMenu.build(state)
+        for c in [SessionCommand.toggleFullScreen, .disconnect, .reconnect, .toggleStats] {
+            #expect(items.contains { if case .command(c, _, _, true) = $0 { return true } else { return false } }, "\(c)")
+        }
     }
 }
 

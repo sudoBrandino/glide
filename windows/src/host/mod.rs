@@ -11,6 +11,8 @@
 //!   mouse mapping;
 //! - `video`: capture/encode sizing (`ViewSize`), codec choice, bitrate, Annex-B helpers and
 //!   cursor bitmap conversion;
+//! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
+//!   the viewer is told (§3.7);
 //! - `hdr`: HDR desktops (scRGB) → SDR: SDR white level, capture format choice, and a reference
 //!   of the GPU tone-mapping math.
 //!
@@ -20,6 +22,7 @@
 pub mod auth;
 pub mod hdr;
 pub mod input;
+pub mod screen;
 pub mod stream;
 pub mod trust;
 pub mod video;

@@ -36,6 +36,9 @@ func displayTests(vectorsDir: URL) throws {
         "DisplayList": .displayList(streamed: 5, selected: 5, displays: [builtin, virtual, dellA, dellB]),
         "DisplayListEmpty": .displayList(streamed: 3, selected: 0, displays: []),
         "DisplayListUnicode": .displayList(streamed: 11, selected: 11, displays: [unicode]),
+        "HostStateAdminPrompt": .hostState(HostScreenState(screen: .adminPrompt, access: [])),
+        "HostStateLockUsable": .hostState(HostScreenState(screen: .lock, access: [.shown, .input])),
+        "HostStateDesktop": .hostState(.desktop),
     ]
     let client: [String: ClientMessage] = ["SelectDisplay": .selectDisplay(id: 2), "SelectDisplayAutomatic": .selectDisplay(id: 0)]
     check(host.count + client.count == v.messages.count, "display vectors: one case per reference message")
@@ -90,6 +93,10 @@ func displayTests(vectorsDir: URL) throws {
     let many = (0..<40).map { DisplayDescriptor(id: UInt32(100 - $0), x: Int32($0 % 3), width: 1, height: 1, pixelWidth: 1, pixelHeight: 1, name: "d") }
     check(DisplaySelection.ordered(many).count == DisplayDescriptor.listMax, "list capped at \(DisplayDescriptor.listMax)")
     check(CodecCaps.displays.rawValue == 0x2000, "caps bit 13 = DISPLAYS")
+    check(CodecCaps.hostState.rawValue == 0x20_0000, "caps bit 21 = HOST_STATE")
+    if case let .hostState(s)? = try? HostMessage.decode(Data([0x46, 200, 0xFD, 9])) {
+        check(s.screen == .protected && s.access.contains(.shown) && !s.access.contains(.input), "HostState: unknown screen, access bits and extra bytes")
+    } else { check(false, "HostState with unknown values decodes") }
     check(dellB.summary == "DELL U2723QE — 2560×1440 @ 59.94 Hz" && virtual.summary == "Glide Virtual Display — 1920×1080 HiDPI @ 60 Hz", "display summary \(dellB.summary)")
     check(DisplayChangeReason.allCases.map(\.rawValue) == [0, 1, 2, 3, 4, 5], "DisplayChanged reason values")
 }

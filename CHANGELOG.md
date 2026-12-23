@@ -28,6 +28,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
   - **Send to PC**: Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer.
   - **Stats Overlay** (⌃⌥⇧H): frame rate, decode time, delay and bandwidth.
   - **Refresh Picture** (⌃⌥⇧R), full screen, keyboard and modifier mapping, reconnect, disconnect.
+- When you control a Windows PC from a Mac and the PC shows an administrator (UAC) prompt or its lock
+  screen, the Mac now says so instead of leaving a picture that has stopped. Such a screen can still
+  only be answered at the PC. The picture comes back by itself afterwards, and nothing you typed in the
+  meantime arrives on the PC. Needs this version on both computers.
+- Windows: before **Repair firewall…** and USB sharing open an administrator prompt while the PC is
+  being controlled through Glide, Glide says that someone has to be at the PC to answer it.
 
 ### Changed
 

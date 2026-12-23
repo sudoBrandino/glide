@@ -193,33 +193,23 @@ replace the version and keep it in step with the app.
 ### Notes for certification
 
 ```text
-Glide is a remote desktop for your own computers on the same network. No account, sign-in or
-cloud service is needed, and nothing is purchased in the app.
+Glide is a remote desktop for your own computers on the same network. No account or sign-in is needed, and nothing is sold in the app.
 
-Launching: Glide opens to its list of computers ("Glide — Connections"). It is empty on a fresh
-install. "This computer…" in that window (or in the Glide icon's menu in the notification area)
-shows this PC's name and addresses, the Windows Firewall check, and the "Allow this computer to
-be controlled" switch, which is OFF by default: until it is turned on, Glide does not listen for
-or accept remote control. "Open Glide when I sign in" is also off by default.
+What you can test on one PC: Glide opens to its list of computers, which is empty on a fresh install. "Add computer" saves one. "This computer..." shows the "Allow this computer to be controlled" switch, which is OFF by default: until it is turned on, Glide doesn't accept remote control. "Open Glide when I sign in" is also off by default. "Organization..." is only for companies that manage their PCs; it isn't needed for testing.
 
-Testing a session needs a second device running Glide on the same LAN or Tailscale tailnet:
-a Mac (macOS 14 or later, Apple silicon) with Glide.app, free from
-https://getglide.dev/download/mac.
-- To control the Mac from this PC: on the Mac, turn on Settings → This Computer → Allow this
-  computer to be controlled. On the PC, choose Add, enter the Mac's address, and Connect. On the
-  first connection both screens show the same 6-digit code; confirm it on both.
-- To control this PC from the Mac: on the PC, open This computer…, turn on "Allow this computer
-  to be controlled", then click Pair New Mac…. On the Mac, add the PC's address (shown in This
-  computer) and connect within the countdown, then confirm the code on both screens.
+A full session needs a second device on the same network: a Mac (Apple silicon, macOS 14 or later) with the free Glide app from https://getglide.dev/download/mac. If you don't have a Mac, there is a recording of a real session at https://getglide.dev.
 
-Glide uses TCP 7421 (this PC being controlled) and TCP 7420 (optional reverse connect). The
-package adds an inbound Windows Firewall rule for TCP 7421 on Private and Domain networks only.
+To control the Mac from this PC:
+1. On the Mac, open Glide's Settings > This Computer and turn on "Allow this computer to be controlled". Then choose Pair New Viewer.
+2. On the PC, choose Add computer, enter the Mac's address, and choose Connect.
+3. Both screens show the same 6-digit code. Confirm it on both.
 
-Video decoding uses the GPU's hardware HEVC decoder, which on Windows needs the "HEVC Video
-Extensions" from the Microsoft Store.
+To control this PC from the Mac:
+1. On the PC, open "This computer...", turn on "Allow this computer to be controlled", then choose "Pair New Mac...".
+2. On the Mac, add the PC's address (shown in This computer), connect, and confirm the code on both screens.
 
-Website: https://getglide.dev
-Privacy policy: https://github.com/sudoBrandino/glide/blob/main/docs/PRIVACY.md
+Dependencies: decoding video uses the GPU's hardware HEVC decoder, which on Windows needs Microsoft's "HEVC Video Extensions" from the Store. The package adds an inbound Windows Firewall rule for TCP 7421 on Private and Domain networks only.
+
 Source code: https://github.com/sudoBrandino/glide
 ```
 
@@ -228,24 +218,16 @@ Source code: https://github.com/sudoBrandino/glide
 Partner Center asks why the package declares the restricted capability `runFullTrust`:
 
 ```text
-Glide is a native Win32 remote desktop application (Rust) packaged with the Desktop Bridge. It
-needs full trust because its core function uses desktop APIs that are not available to a
-sandboxed (AppContainer) app:
+Glide is a native Win32 remote desktop application (Rust) packaged as MSIX. It needs full trust because its core function uses desktop APIs that aren't available to a sandboxed (AppContainer) app:
 
 - Win32 desktop UI: its windows, dialogs and notification-area icon are plain Win32.
-- Video: Direct3D 11 and Media Foundation for hardware HEVC/H.264 decoding of the remote screen,
-  and hardware encoding when this PC is being controlled.
-- Screen capture: the DXGI Desktop Duplication API captures this PC's screen, only while the
-  user has turned on "Allow this computer to be controlled" and a paired device is connected.
-- Input: SendInput injects the remote user's keyboard and mouse input when this PC is being
-  controlled; raw input captures local keyboard and mouse while controlling another computer.
-- Networking: direct TCP connections between the user's own computers on the local network or
-  a Tailscale tailnet (TCP 7420/7421), end-to-end encrypted, with no relay server.
-- Optionally runs the local "tailscale status --json" command, if Tailscale is installed, to
-  list the user's own tailnet devices. It sends nothing to Tailscale.
+- Video: Direct3D 11 and Media Foundation for hardware decoding of the remote screen, and hardware encoding when this PC is being controlled.
+- Screen capture: the DXGI Desktop Duplication API captures this PC's screen, only while the user has turned on "Allow this computer to be controlled" and a paired device is connected.
+- Input: SendInput injects the remote user's keyboard and mouse input when this PC is being controlled; raw input captures the local keyboard and mouse while controlling another computer.
+- Networking: direct connections between the user's own computers on the local network or a Tailscale tailnet, end-to-end encrypted.
+- If Tailscale is installed, Glide runs its local "tailscale status --json" command to list the user's own devices.
 
-Glide does not run as administrator, install drivers or services, or collect any data. Remote
-control is off by default and needs a one-time pairing confirmed with a code on both screens.
+The Store version never asks for administrator rights and installs no drivers or services. Remote control is off by default and needs a one-time pairing confirmed with a code on both screens.
 ```
 
 ### Privacy policy URL
@@ -263,8 +245,8 @@ Store-specific ones.
 
 ### Store listing
 
-**App name:** Glide (or the name reserved in Partner Center; it must match
-`MSIX_DISPLAY_NAME`).
+**App name:** Glide Remote Desktop, reserved in Partner Center (`MSIX_DISPLAY_NAME`). Store ID
+`9P877TKWC1LW`, publisher `sudoBrandino`. The `MSIX_*` repository variables are set.
 
 **Short description:**
 
@@ -272,25 +254,23 @@ Store-specific ones.
 Fast, sharp remote desktop between your own Mac and Windows PC, end-to-end encrypted.
 ```
 
-**Description:**
+**Description** (what Glide depends on comes first, as store policy 10.2.4 asks, and the field may
+not contain links):
 
 ```text
-Glide is a remote desktop for controlling your Mac from your Windows PC over your own network
-or Tailscale tailnet. Controlling the PC from the Mac is in preview.
+You need a second computer to use Glide: a Mac with Apple silicon (macOS 14 or later) running the free Glide app for Mac, on the same network or Tailscale tailnet. This PC needs a graphics card that decodes HEVC video, and Microsoft's HEVC Video Extensions.
 
-- Sharp text, fast motion: low-latency hardware HEVC while the screen moves, a pixel-exact
-  4:4:4 refinement once it settles.
-- Native on both ends: Media Foundation and Direct3D 11 on Windows, VideoToolbox on the Mac.
-- Keyboard and mouse with Ctrl→Cmd remapping, the Mac's cursor as a native Windows cursor,
-  clipboard sync, the Mac's sound, and file transfer in both directions.
-- End-to-end encrypted (Noise XX with ChaCha20-Poly1305). No accounts, no passwords, no cloud:
-  computers pair once by confirming the same 6-digit code on both screens.
-- Tailscale-aware: finds your tailnet devices when Tailscale is installed; works on a plain LAN
-  without it.
-- Private by design: no telemetry, analytics, ads or tracking.
+Glide is a remote desktop for your own computers. Sit at your Windows PC and use your Mac: its screen, sound, keyboard, mouse, clipboard and files.
 
-Letting this PC be controlled is off until you turn it on. The Mac app is a free download from
-https://getglide.dev. Glide is open source (MIT): https://github.com/sudoBrandino/glide.
+- Sharp text, smooth motion. Video is fast while things move. Then the picture settles into full, exact color (on graphics cards that decode HEVC 4:4:4).
+- Feels like your PC. Ctrl works as Cmd, and the Mac's pointer is drawn as your Windows pointer.
+- Copy and paste both ways, and copy files on the Mac to paste them straight into a folder on the PC.
+- Private. Everything is encrypted from one computer to the other. No account, no ads, no tracking.
+- Easy to pair. Compare a 6-digit code on both screens once.
+
+You can also control this PC from your Mac. That part is a preview, and it's off until you turn it on.
+
+Glide is free and open source.
 ```
 
 **Website:** https://getglide.dev (Partner Center → Properties → Website).
@@ -304,7 +284,11 @@ https://getglide.dev. Glide is open source (MIT): https://github.com/sudoBrandin
   Microsoft Store. Sharp and hybrid mode need HEVC 4:4:4 decoding (recent NVIDIA and Intel GPUs).
 - A Mac running Glide (macOS 14 or later, Apple silicon) on the same network or tailnet.
 
-**Screenshots** (PNG, 1920×1080, real UI, no personal names or addresses in them):
+**Search terms** (at most seven, no other product's name): remote desktop, remote access, remote
+control, screen sharing, control mac, low latency, open source.
+
+**Screenshots** (PNG, at least 1366×768, real UI, no personal names or addresses in them; one is
+enough, four or more are better):
 
 - [ ] The computer list (Glide — Connections) with a saved Mac.
 - [ ] An active remote session showing the Mac's desktop.

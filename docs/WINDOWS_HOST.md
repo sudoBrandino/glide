@@ -68,8 +68,14 @@ other can't handle.
 
 ## Known limits on the Windows host
 
-- **Secure desktop:** UAC prompts and the lock screen can't be seen or controlled. Capturing them
-  needs a service running as SYSTEM; the host logs and retries until the normal desktop returns.
+- **Secure desktop:** administrator (UAC) prompts and the lock and sign-in screens can't be seen or
+  controlled: that needs a service running as SYSTEM. While the PC shows one, the Mac says so
+  instead of leaving a stopped picture, and sends no input ([PROTOCOL.md](PROTOCOL.md) §3.7, both
+  sides from 0.9.5). The picture and input come back by themselves when the desktop does. Before
+  Glide on the PC opens such a prompt itself (**Repair firewall…**, USB sharing) while the PC is being
+  controlled, it says that someone has to be at the PC.
+- **Administrator prompts on the normal desktop** (the secure desktop turned off in Windows) can be
+  seen but not answered, and Glide doesn't point that out.
 - **Elevated windows:** Windows blocks input to windows running as administrator. The host
   agent refuses to start elevated (Glide started with "Run as administrator", or a scheduled
   task with "Run with highest privileges"), because paired Macs could then control administrator
