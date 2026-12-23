@@ -96,13 +96,12 @@ pub trait InputSink: Send {
     fn finish(&mut self);
 }
 
-/// The running cursor task: sends CursorPos and CursorShape by itself.
+/// The running cursor task: sends CursorPos and CursorShape by itself. Dropping it ends the task
+/// and waits for it.
 pub trait CursorTask {
     fn set_output(&self, out: &OutputInfo);
     /// Encoded / native pixels, at most 1.
     fn set_scale(&self, scale: f32);
-    /// Ends the task and waits for it.
-    fn stop(self);
 }
 
 pub trait Platform {
@@ -114,7 +113,7 @@ pub trait Platform {
     fn output(&self) -> Result<OutputInfo, String>;
     fn pipeline(&self) -> Result<Self::Pipeline, String>;
     fn input(&self, out: &OutputInfo) -> Self::Input;
-    fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Self::Cursor;
+    fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<Self::Cursor, String>;
 }
 
 /// Video messages waiting for or being written by the sender thread before the loop stops encoding
@@ -185,13 +184,36 @@ impl VideoOut {
     fn busy(&self) -> bool {
         self.queued.load(Ordering::SeqCst) >= MAX_QUEUED
     }
+}
 
+impl Drop for VideoOut {
     /// Ends the sender thread (after the connection was shut down, so a blocked write fails).
-    fn finish(&mut self) {
+    fn drop(&mut self) {
         self.q = None;
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Takes the viewer's control away when the session ends, however it ends: closes the connection,
+/// waits for the receiver thread and releases what the viewer held. A drop, so that a panic in the
+/// video loop can't leave a receiver behind that still applies input.
+struct Teardown<I: InputSink> {
+    stop: Arc<AtomicBool>,
+    tx: Sender,
+    receiver: Option<thread::JoinHandle<()>>,
+    input: Arc<Mutex<I>>,
+}
+
+impl<I: InputSink> Drop for Teardown<I> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.tx.shutdown();
+        if let Some(t) = self.receiver.take() {
+            let _ = t.join();
+        }
+        self.input.lock().unwrap_or_else(|e| e.into_inner()).finish();
     }
 }
 
@@ -247,16 +269,15 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         fps: AtomicU32::new(fps),
     });
     let input = Arc::new(Mutex::new(platform.input(&out)));
-    let receiver = {
-        let (tx, stop, control, input) = (tx.clone(), stop.clone(), control.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, perms))
+    let cursor = match platform.cursor(tx.clone(), &out, cursor_scale(ew, nw)) {
+        Ok(c) => c,
+        Err(e) => return log(&format!("session {id}: cursor: {e}")),
     };
-    let cursor = platform.cursor(tx.clone(), &out, cursor_scale(ew, nw));
 
     let mut v = Video::<P> {
         id,
         out: VideoOut::start(tx.clone()),
-        control,
+        control: control.clone(),
         sent: cfg,
         codec,
         frame_id: 0,
@@ -269,15 +290,16 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         last_error: None,
         keyframe_acked: 0,
     };
+    let receiver = {
+        let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, perms))
+    };
+    // Last, so that it is dropped first: before the pipeline, the video sender and the cursor.
+    let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
     while !stop.load(Ordering::SeqCst) && !tx.is_closed() {
         v.step(platform, &input, &cursor);
     }
-    stop.store(true, Ordering::SeqCst);
-    tx.shutdown();
-    cursor.stop();
-    v.out.finish();
-    let _ = receiver.join();
-    input.lock().unwrap_or_else(|e| e.into_inner()).finish();
+    drop(teardown);
     log(&format!("session {id}: ended ({} frames sent)", v.frame_id));
 }
 
@@ -553,5 +575,286 @@ impl<P: Platform> Video<P> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{Opener, Sealer};
+    use crate::host::auth::Hello;
+    use crate::protocol::{ClientMsg, CAP_H264_420, CAP_HEVC_420};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::MutexGuard;
+
+    /// A desktop that exists only here: what the session asked of it, and the pictures it shows.
+    #[derive(Default)]
+    struct Desk {
+        hevc: bool,
+        /// Pictures the pipeline hasn't returned yet (capture times).
+        pictures: Vec<u64>,
+        /// Returned once by the next `acquire`.
+        fault: Option<Fault>,
+        /// The next `acquire` panics.
+        broken: bool,
+        pipelines: u32,
+        configured: Vec<EncodeParams>,
+        input: Vec<InputEvent>,
+        finished: bool,
+        cursor_scale: f32,
+        cursor_stopped: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Mutex<Desk>>);
+
+    impl Fake {
+        fn desk(&self) -> MutexGuard<'_, Desk> {
+            self.0.lock().unwrap()
+        }
+
+        /// Waits until `f` holds for what the session did so far.
+        fn wait(&self, what: &str, f: impl Fn(&Desk) -> bool) {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !f(&self.desk()) {
+                assert!(Instant::now() < end, "timed out: {what}");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    fn screen() -> OutputInfo {
+        OutputInfo { name: "TEST-1".into(), rect: PxRect { left: 0, top: 0, right: 2560, bottom: 1440 }, scale: 1.5 }
+    }
+
+    impl Platform for Fake {
+        type Pipeline = Fake;
+        type Input = Fake;
+        type Cursor = FakeCursor;
+        fn hevc_available(&self) -> bool {
+            self.desk().hevc
+        }
+        fn output(&self) -> Result<OutputInfo, String> {
+            Ok(screen())
+        }
+        fn pipeline(&self) -> Result<Fake, String> {
+            let mut d = self.desk();
+            d.pipelines += 1;
+            let us = 1000 * d.pipelines as u64;
+            d.pictures.push(us);
+            Ok(self.clone())
+        }
+        fn input(&self, _: &OutputInfo) -> Fake {
+            self.clone()
+        }
+        fn cursor(&self, _: Sender, _: &OutputInfo, scale: f32) -> Result<FakeCursor, String> {
+            self.desk().cursor_scale = scale;
+            Ok(FakeCursor(self.clone()))
+        }
+    }
+
+    impl Pipeline for Fake {
+        fn output(&self) -> OutputInfo {
+            screen()
+        }
+        fn configure(&mut self, p: &EncodeParams) -> Result<Codec, String> {
+            self.desk().configured.push(*p);
+            Ok(Codec::H264) // HEVC was announced, but no encoder starts
+        }
+        fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault> {
+            if self.desk().broken {
+                panic!("bug in the video code (expected by a test)");
+            }
+            {
+                let mut d = self.desk();
+                if let Some(f) = d.fault.take() {
+                    return Err(f);
+                }
+                if !d.pictures.is_empty() {
+                    return Ok(Some(d.pictures.remove(0)));
+                }
+            }
+            thread::sleep(timeout.min(Duration::from_millis(2)));
+            Ok(None)
+        }
+        fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64) -> Result<Option<Vec<EncodedFrame>>, Fault> {
+            Ok(Some(vec![EncodedFrame { data: vec![7; 9], keyframe, capture_us, request_gen }]))
+        }
+        fn idle(&mut self) -> Result<Vec<EncodedFrame>, Fault> {
+            Ok(vec![])
+        }
+    }
+
+    impl InputSink for Fake {
+        fn handle(&mut self, ev: &InputEvent) {
+            self.desk().input.push(ev.clone());
+        }
+        fn set_output(&mut self, _: &OutputInfo) {}
+        fn finish(&mut self) {
+            self.desk().finished = true;
+        }
+    }
+
+    struct FakeCursor(Fake);
+
+    impl CursorTask for FakeCursor {
+        fn set_output(&self, _: &OutputInfo) {}
+        fn set_scale(&self, scale: f32) {
+            self.0.desk().cursor_scale = scale;
+        }
+    }
+
+    impl Drop for FakeCursor {
+        fn drop(&mut self) {
+            self.0.desk().cursor_stopped = true;
+        }
+    }
+
+    struct Viewer {
+        s: TcpStream,
+        sealer: Sealer,
+        opener: Opener,
+        host: Option<thread::JoinHandle<()>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Viewer {
+        fn new(desk: &Fake, caps: u32) -> Viewer {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (stream, peer) = l.accept().unwrap();
+            let (to_viewer, to_host) = ([1; 32], [2; 32]);
+            let hello = Hello { version: PROTOCOL_VERSION, codec_caps: caps, view_w: 1920, view_h: 1080, mode: 0, max_fps: 60, client_name: "test".into() };
+            let authed = Authed {
+                stream,
+                sealer: Sealer::new(&to_viewer),
+                opener: Opener::new(&to_host),
+                peer: peer.ip(),
+                viewer_key: [3; 32],
+                viewer_name: "test".into(),
+                hello,
+                paired_now: false,
+                conn_id: 1,
+                grant: None,
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let (desk, stop2) = (desk.clone(), stop.clone());
+            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None }, stop2));
+            Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
+        }
+
+        fn send(&mut self, m: ClientMsg) {
+            let r = self.sealer.seal(&m.encode());
+            self.s.write_all(&r).unwrap();
+        }
+
+        fn recv(&mut self) -> HostMsg {
+            HostMsg::decode(self.opener.read_record(&mut self.s, &mut Vec::new()).unwrap()).unwrap()
+        }
+
+        fn frame(&mut self) -> (u32, u64, bool) {
+            match self.recv() {
+                HostMsg::VideoFrame { frame_id, capture_time_us, flags, .. } => (frame_id, capture_time_us, flags & FRAME_FLAG_KEYFRAME != 0),
+                m => panic!("expected a frame, got {m:?}"),
+            }
+        }
+
+        fn config(&mut self) -> (u32, u32, Codec) {
+            match self.recv() {
+                HostMsg::ServerHello { config: c, .. } | HostMsg::VideoConfig(c) => (c.width as u32, c.height as u32, c.codec),
+                m => panic!("expected a configuration, got {m:?}"),
+            }
+        }
+
+        fn join(&mut self) {
+            self.host.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    fn streams_only_changes_and_answers_requests() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_HEVC_420);
+        assert_eq!(v.config(), (1920, 1080, Codec::H264));
+        assert_eq!(v.frame(), (1, 1000, true));
+        assert_eq!(desk.desk().cursor_scale, 0.75);
+
+        // Nothing changed on the screen: the next message is the Pong, not another frame.
+        v.send(ClientMsg::Ping { client_time_us: 42 });
+        assert!(matches!(v.recv(), HostMsg::Pong { client_time_us: 42, .. }));
+        desk.desk().pictures.push(5000);
+        assert_eq!(v.frame(), (2, 5000, false));
+        // A keyframe request is answered without a new picture.
+        v.send(ClientMsg::RequestKeyframe);
+        assert_eq!(v.frame(), (3, 5000, true));
+
+        // A new view size: the configuration first, then a keyframe in it.
+        v.send(ClientMsg::ViewSize { view_w: 1280, view_h: 720 });
+        assert_eq!(v.config(), (1280, 720, Codec::H264));
+        assert_eq!(v.frame(), (4, 5000, true));
+        assert_eq!(desk.desk().cursor_scale, 0.5);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn falls_back_to_h264_before_the_first_frame() {
+        let desk = Fake::default();
+        desk.desk().hevc = true;
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_HEVC_420);
+        assert_eq!(v.config().2, Codec::Hevc);
+        assert_eq!(v.config().2, Codec::H264);
+        assert!(v.frame().2);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn a_lost_capture_or_encoder_comes_back_with_a_keyframe() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        assert_eq!(v.frame(), (1, 1000, true));
+        desk.desk().fault = Some(Fault::Lost("display unplugged".into()));
+        assert_eq!(v.frame(), (2, 2000, true));
+        desk.desk().fault = Some(Fault::Encoder("driver reset".into()));
+        assert_eq!(v.frame(), (3, 2000, true));
+        let d = desk.desk();
+        assert_eq!((d.pipelines, d.configured.len()), (2, 3));
+        drop(d);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn leaving_releases_the_input() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        v.send(ClientMsg::Key { hid_usage: 0xE3, down: true });
+        desk.wait("key press", |d| d.input == [InputEvent::Key { usage: 0xE3, down: true }]);
+        assert!(!desk.desk().finished);
+        v.s.shutdown(std::net::Shutdown::Both).unwrap();
+        v.join();
+        let d = desk.desk();
+        assert!(d.finished && d.cursor_stopped);
+    }
+
+    #[test]
+    fn a_panic_in_the_video_loop_takes_control_away() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        v.send(ClientMsg::Key { hid_usage: 0xE3, down: true });
+        desk.wait("key press", |d| !d.input.is_empty());
+        desk.desk().broken = true;
+        assert!(v.host.take().unwrap().join().is_err());
+        assert!(v.stop.load(Ordering::SeqCst));
+        let d = desk.desk();
+        assert!(d.finished && d.cursor_stopped);
+        // The desk, this test and nobody else: no receiver thread is left that could apply input.
+        assert_eq!(Arc::strong_count(&desk.0), 1);
     }
 }

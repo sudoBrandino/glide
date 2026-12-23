@@ -138,6 +138,9 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn new(format: wl_shm::Format, input: (u32, u32), p: &EncodeParams) -> Result<Encoder, String> {
+        // x264 describes every session at the information level.
+        // SAFETY: sets one global number.
+        unsafe { ff::av_log_set_level(ff::AV_LOG_WARNING as c_int) };
         let mut last = "this FFmpeg has no software H.264 encoder".to_string();
         for name in SOFTWARE_H264 {
             // SAFETY: a terminated name; null when this FFmpeg wasn't built with it.

@@ -57,8 +57,8 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    pub fn start(tx: Sender, out: &OutputInfo, scale: f32, mode: Arc<CursorMode>) -> Cursor {
-        let wake = Wake::new().expect("eventfd: out of file descriptors");
+    pub fn start(tx: Sender, out: &OutputInfo, scale: f32, mode: Arc<CursorMode>) -> Result<Cursor, String> {
+        let wake = Wake::new().map_err(|e| format!("eventfd: {e}"))?;
         let shared = Arc::new(Shared { output: Mutex::new(out.clone()), scale: AtomicU32::new(scale.to_bits()), stop: AtomicBool::new(false), wake, mode });
         let s = shared.clone();
         let thread = std::thread::spawn(move || {
@@ -78,7 +78,7 @@ impl Cursor {
                 }
             }
         });
-        Cursor { shared, thread: Some(thread) }
+        Ok(Cursor { shared, thread: Some(thread) })
     }
 }
 
@@ -91,7 +91,10 @@ impl CursorTask for Cursor {
         self.shared.scale.store(scale.to_bits(), Ordering::SeqCst);
         self.shared.wake.wake();
     }
-    fn stop(mut self) {
+}
+
+impl Drop for Cursor {
+    fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.wake.wake();
         if let Some(t) = self.thread.take() {

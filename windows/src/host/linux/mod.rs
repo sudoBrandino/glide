@@ -66,7 +66,7 @@ impl Platform for Linux {
         inject::Injector::new()
     }
 
-    fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> cursor::Cursor {
+    fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<cursor::Cursor, String> {
         cursor::Cursor::start(tx, out, scale, self.cursor.clone())
     }
 }

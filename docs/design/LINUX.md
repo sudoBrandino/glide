@@ -1,6 +1,7 @@
 # Design: Glide for Linux
 
-Status: **accepted, in progress**. Facts marked ✔ were read in the source or package data of the
+Status: **accepted, in progress**. The host shows and controls an Omarchy desktop (shared-memory
+capture, software H.264, input, cursor); it is built with the cargo feature `linux-desktop`. Facts marked ✔ were read in the source or package data of the
 named version on 2026-12-23, and the Hyprland protocols were also seen on a running Omarchy 4.6.2.
 Facts marked ◻ still need a check on a real NVIDIA card ([GPU test list](#gpu-test-list)).
 
@@ -59,6 +60,13 @@ to NV12 → encoder.
   will need our own comparison, as on the Mac.
 - For clients that don't use colour management, Hyprland converts an HDR desktop to sRGB during
   capture ✔. The first version uses that and sends 8-bit SDR. How it looks: ◻.
+
+**Host, cursor.** The viewer normally draws the pointer itself, so it moves without the video's delay.
+Hyprland 0.57.2 gives the right position but an empty picture for every cursor from a theme
+([hyprwm/Hyprland#15895](https://github.com/hyprwm/Hyprland/issues/15895)) ✔. The host therefore
+starts with the cursor painted into the video and the viewer's pointer hidden. It changes over once
+the desktop has delivered a real cursor picture and doesn't draw the cursor into the screen itself,
+as Hyprland does without hardware cursors. There are never two cursors.
 
 **Codecs.** FFmpeg's libavcodec, in both roles:
 
@@ -236,6 +244,8 @@ one script, `tools/linux-gpu-check.sh`, that prints a single report.
    (there is an [open report](https://forums.developer.nvidia.com/t/host-memory-leak-in-wayland-explicit-sync-present-path-eglgears-wayland-repro-rtx-5080-610-43-02/371770)
    of a leak in driver 610).
 9. Sleep and wake, display off and on, during a session.
+10. Hardware cursor on: with the cursor painted into the picture, does moving only the cursor
+    produce new pictures? Is there ever more or less than one cursor in the viewer?
 
 AMD and Intel need their own run of 1 to 5 on any machine with such a GPU, before Glide claims
 support for them.
