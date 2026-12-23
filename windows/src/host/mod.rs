@@ -11,18 +11,27 @@
 //!   mouse mapping;
 //! - `video`: capture/encode sizing (`ViewSize`), codec choice, bitrate, Annex-B helpers and
 //!   cursor bitmap conversion;
+//! - `session`: one streaming session over the platform's picture, input and cursor; `cursor`: what
+//!   the viewer was told about the cursor (Linux);
+//! - `evdev`: HID usage → Linux key code;
 //! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
 //!   the viewer is told (§3.7);
 //! - `hdr`: HDR desktops (scRGB) → SDR: SDR white level, capture format choice, and a reference
 //!   of the GPU tone-mapping math.
 //!
 //! The Windows-only pipeline (DXGI Desktop Duplication, D3D11 video processor, Media Foundation
-//! encoder, SendInput, cursor polling) is in `host::win`.
+//! encoder, SendInput, cursor polling) is in `host::win`, the Linux one (Wayland, FFmpeg) in
+//! `host::linux`, built with the feature `linux-desktop`.
 
 pub mod auth;
+pub mod cursor;
+pub mod evdev;
 pub mod hdr;
 pub mod input;
+#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+pub mod linux;
 pub mod screen;
+pub mod session;
 pub mod stream;
 pub mod trust;
 pub mod video;
@@ -30,8 +39,9 @@ pub mod video;
 #[cfg(windows)]
 pub mod win;
 
-/// Default TCP port of the Windows host (docs/WINDOWS_HOST.md: 7420 is the Windows viewer's).
-pub const DEFAULT_PORT: u16 = 7421;
+/// Default TCP port of this host (docs/WINDOWS_HOST.md: 7420 is the Windows viewer's). Linux has its
+/// own, so the two systems of a dual-boot PC keep separate pins.
+pub const DEFAULT_PORT: u16 = if cfg!(target_os = "linux") { 7422 } else { 7421 };
 
 /// One log line on stderr with a wall-clock time stamp (UTC, `HH:MM:SS.mmm`).
 pub fn log(line: &str) {

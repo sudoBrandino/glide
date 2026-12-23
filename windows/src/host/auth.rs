@@ -1303,6 +1303,8 @@ mod tests {
         let (r, out) = run(&ctx, &viewer_auth(&viewer, None, TestUi::new(false)));
         assert!(r.is_err());
         assert_eq!(out.err(), Some(Failure::ViewerDeclined));
+        // The dialog has its own thread, which may start only after the viewer has already declined.
+        until_prompted(&script);
         assert_eq!(script.asked.lock().unwrap().len(), 1);
         assert!(!ctx.trust.is_paired(&viewer.public()));
     }

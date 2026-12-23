@@ -1,0 +1,47 @@
+//! What Hyprland tells only through its own socket (the one `hyprctl` uses).
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn socket() -> Option<PathBuf> {
+    let (run, sig) = (std::env::var_os("XDG_RUNTIME_DIR")?, std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?);
+    Some(PathBuf::from(run).join("hypr").join(sig).join(".socket.sock"))
+}
+
+fn ask(request: &str) -> Option<String> {
+    let mut s = UnixStream::connect(socket()?).ok()?;
+    let limit = Some(Duration::from_millis(500));
+    s.set_read_timeout(limit).ok()?;
+    s.set_write_timeout(limit).ok()?;
+    s.write_all(request.as_bytes()).ok()?;
+    let mut out = String::new();
+    s.take(1 << 20).read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+/// Hyprland draws the cursor into the picture of `output` itself, because the GPU can't or because a
+/// setting says so. Captures then contain it whatever they ask for. None = it didn't say.
+pub fn draws_cursor(output: &str) -> Option<bool> {
+    draws_cursor_in(&ask("j/monitors")?, output)
+}
+
+/// Among the reasons a display's picture can't come straight from one window, "SW" is the cursor.
+fn draws_cursor_in(monitors: &str, output: &str) -> Option<bool> {
+    let all: serde_json::Value = serde_json::from_str(monitors).ok()?;
+    let m = all.as_array()?.iter().find(|m| m["name"] == output)?;
+    Some(m["directScanoutBlockedBy"].as_array()?.iter().any(|r| r == "SW"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_reasons() {
+        let json = r#"[{"name":"DP-1","directScanoutBlockedBy":["USER","CANDIDATE"]},{"name":"DP-2","directScanoutBlockedBy":["USER","SW"]},{"name":"DP-3"}]"#;
+        assert_eq!(["DP-1", "DP-2", "DP-3", "DP-4"].map(|n| draws_cursor_in(json, n)), [Some(false), Some(true), None, None]);
+        assert_eq!(draws_cursor_in("unknown request", "DP-1"), None);
+    }
+}
