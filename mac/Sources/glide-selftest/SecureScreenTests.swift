@@ -14,7 +14,10 @@ func secureScreenTests(vectors path: String) {
     secureInputGateTests()
     secureSessionTests()
     securePairingTests()
-    check(!SecureScreensRelease.offered && ViewerCaps.caps.rawValue & (1 << 23) == 0, "secure screens: not offered in this build")
+    // What the viewer really sends.
+    if case let .hello(_, caps, _, _, _, _, _) = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "test") {
+        check(!SecureScreensRelease.offered && caps.rawValue & (1 << 23) == 0, "secure screens: not offered in this build")
+    } else { check(false, "secure screens: the viewer's hello") }
 }
 
 // MARK: - Vectors
