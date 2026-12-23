@@ -37,6 +37,7 @@ threat model say so in those words.
 | Administrator prompt on the secure desktop, user signed in | yes | |
 | Lock screen of the streamed user's own session | yes | |
 | Ctrl+Alt+Del where the lock screen asks for it | if Windows' policy allows it | |
+| *Send Ctrl+Alt+Del* from the viewer at any other time | no | [own step](#later-send-ctrlaltdel) |
 | Glide Cloud sessions | no | stage 4 |
 | Nobody signed in (after a restart or signing out) | no | own design |
 | Windows of elevated programs on the normal desktop | no | own design |
@@ -709,6 +710,33 @@ a real PC. They start from Glide 3's move of the platform-neutral host code.
 | 2 | Service, helper, MSI, switch from the per-user install, set-up window, policy, event log, THREAT_MODEL.md, user guide |
 | 3 | Real-PC test, a security review by someone who didn't build it, then release |
 | 4 | Glide Cloud: signed grants, permission, audit event (needs changes in glide-cloud) |
+
+### Later: Send Ctrl+Alt+Del
+
+A menu item in the viewer, on the Mac and on Windows, that opens the Ctrl+Alt+Del screen on the PC at any
+time, not only where the lock screen asks for it. **Not part of stages 1 to 3, and it changes nothing in
+them.** It gets its own security review before anything is built.
+
+What is clear already:
+- Windows takes it from a system service only (`SendSAS`), and only if its policy allows services. So the
+  request goes through the inner connection to the broker, never through the ordinary Glide. As in
+  [Special cases](#special-cases), Glide doesn't change that policy silently and says so if it is in the way.
+- The same consent and the same checks as for secure screens: only a viewer that is allowed for the account
+  whose session is at the screen, never another session.
+- What comes up is a secure screen like any other. The rules for pictures and input stay as they are.
+
+What the review has to settle:
+- **A new message or a new condition.** Today `SecureAttention` needs the prompt number of the lock screen
+  (PROTOCOL.md §10.4), and the normal desktop has none. What replaces it as the proof that the person has
+  just asked for this?
+- **The set-up relies on this screen.** The person presses Ctrl+Alt+Del at the PC and compares the code
+  there ([Consent](#consent)). While a set-up window is open, a request from a viewer has to be refused, so
+  that this screen only ever comes up there because someone at the PC pressed the keys.
+- **Someone at the PC is interrupted by it.** How often may it come, and what does the line at the top say?
+- **What that screen offers:** signing out, switching the user, changing the password. Which of these may a
+  viewer reach, and does the PC have to lock again afterwards?
+- **The Windows viewer** has no inner connection yet. It needs the viewer's side of PROTOCOL.md §10 first,
+  with everything that belongs to it: storage, set-up, lock frame, quiet pause.
 
 In THREAT_MODEL.md, stage 2 adds an actor ("a Mac allowed to answer administrator prompts: an
 administrator of this PC"), the broker's key and list as assets, the table of risks above, and the

@@ -2278,6 +2278,12 @@ example after Glide was reinstalled on the PC, it stops before msg3 and says so.
 that accepts the new key. The way out is a separate step in the viewer's settings for that PC, *Forget*, and
 then the whole set-up again. Without a stored key it connects only to pair (§10.3).
 
+Only *Forget* removes a stored key, or a new set-up. In particular, pairing the PC again (§2.4) MUST NOT: a
+program on the PC can change Glide's ordinary key and so make the person do that. The viewer finds the stored
+key by the PC's ordinary key, and if that is new, by the address. So a PC with a new ordinary key at a known
+address still counts as one with a stored key. The viewer takes a new ordinary key or address over into its
+entry only after the stored broker has answered in that session.
+
 **Allowed** means: allowed for the Windows account of the session that this inner connection comes from. For
 every other account the viewer is unknown. An unknown viewer without the pair request bit gets AuthResult 1,
 and a pair request without a set-up window in the same session gets 2. After AuthResult 1 a viewer with a
