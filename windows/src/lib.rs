@@ -88,6 +88,7 @@ pub mod supervisor;
 pub mod tailscale;
 mod test_input;
 mod udp;
+pub mod ui;
 pub mod usb;
 pub mod util;
 pub mod version;

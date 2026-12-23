@@ -40,6 +40,9 @@ serde_json = "1"
 # Clipboard images (PNG <-> DIB). Pure Rust (miniz_oxide/fdeflate), cross-compiles with MinGW.
 png = "0.18.1"
 socket2 = "0.6"
+# Glide's own windows (src/ui): egui's core only, without its windowing or GPU parts. Exact: a new
+# version can move pixels and events (docs/design/UI_TOOLKIT.md, "Updating egui").
+egui = { version = "=0.38.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2" # poll a UDP socket and a wake descriptor in headless builds
