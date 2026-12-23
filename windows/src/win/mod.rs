@@ -36,6 +36,7 @@ pub mod this_computer;
 pub mod tray;
 pub mod usb;
 pub mod usb_setup;
+pub mod ui_window;
 pub mod uimsg;
 pub(crate) mod udp_wait;
 

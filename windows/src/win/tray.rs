@@ -4,6 +4,7 @@
 //! Set up / Settings / Forget host (unpair) / Quit. `notify` shows a notification balloon (file transfer results). Commands arrive at the
 //! viewer window as WM_COMMAND.
 
+use crate::menu_model::Item;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use windows::core::{w, PCWSTR};
@@ -237,83 +238,67 @@ pub fn on_notify(hwnd: HWND, lparam: LPARAM, st: &MenuState) {
 }
 
 fn show_menu(hwnd: HWND, st: &MenuState) {
-    let (paused, hud_on) = (st.paused, st.hud_on);
-    unsafe {
-        let Ok(m) = CreatePopupMenu() else { return };
-        let item = |cmd: MenuCmd, text: &str, flags: MENU_ITEM_FLAGS| {
-            let t: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = AppendMenuW(m, MF_STRING | flags, cmd.id() as usize, PCWSTR(t.as_ptr()));
+    let command = |cmd: MenuCmd, label: &str, checked: bool, enabled: bool| Item::Cmd { cmd: cmd.id(), label: label.into(), checked, radio: false, enabled };
+    let item = |cmd: MenuCmd, label: &str| command(cmd, label, false, true);
+    let plain = |s: &str| s.replace('&', "&&");
+    let mut m: Vec<Item<u16>> = Vec::new();
+    if let Some(org) = &st.org {
+        m.push(Item::Info(org.line.clone()));
+        if let Some(host) = &org.session {
+            m.push(Item::Info(format!("Managed session with {host}")));
+        }
+        m.push(if org.signed_in { item(MenuCmd::OrgSignOut, "Sign &out of your organization…") } else { item(MenuCmd::OrgSignIn, "Sign &in to your organization…") });
+        m.push(Item::Separator);
+    }
+    m.push(command(MenuCmd::Connect, "&Connect", false, st.paused));
+    m.push(command(MenuCmd::Disconnect, "&Disconnect", false, !st.paused));
+    m.push(command(MenuCmd::Reconnect, "&Reconnect\tCtrl+Alt+Shift+D", false, !st.paused));
+    let list = &st.connections[..st.connections.len().min(MAX_CONNECTIONS)];
+    SHOWN_CONNECTIONS.with(|v| *v.borrow_mut() = list.iter().map(|(id, _, _)| id.clone()).collect());
+    if !list.is_empty() {
+        let items = list.iter().enumerate().map(|(i, (_, name, active))| Item::Cmd { cmd: CONNECT_BASE + i as u16, label: plain(name), checked: *active, radio: false, enabled: true });
+        // One saved connection: nothing to switch to, but still show which one it is.
+        m.push(Item::Sub { label: "Connect t&o".into(), enabled: list.len() >= 2, items: items.collect() });
+    }
+    m.push(Item::Separator);
+    m.push(command(MenuCmd::ToggleHud, "&Stats overlay\tCtrl+Alt+Shift+H", st.hud_on, true));
+    if let Some(muted) = st.audio {
+        m.push(command(MenuCmd::ToggleMute, "&Mute audio\tCtrl+Alt+Shift+A", muted, true));
+    }
+    if let Some(busy) = st.files {
+        m.push(Item::Separator);
+        for i in crate::menu_model::file_send_items(st.connected, st.host_receives_files) {
+            if let Item::Cmd { cmd, label, checked, radio, enabled } = i {
+                m.push(Item::Cmd { cmd: cmd.id() as u16, label, checked, radio, enabled });
+            }
+        }
+        m.push(item(MenuCmd::OpenDownloads, "Open &received files folder"));
+        m.push(command(MenuCmd::CancelFiles, "Cancel file &transfer\tCtrl+Alt+Shift+X", false, busy));
+        m.push(Item::Separator);
+    }
+    if let Some(left) = st.allow_pairing {
+        let text = match left {
+            0 => format!("Allow the Mac to &pair ({} min)", crate::peers::INBOUND_PAIRING_WINDOW.as_secs() / 60),
+            n => format!("Allow the Mac to &pair (allowed, {n} min left)"),
         };
-        let gray = |b: bool| if b { MF_GRAYED } else { MF_ENABLED };
-        if let Some(org) = &st.org {
-            let t: Vec<u16> = org.line.replace('&', "&&").encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, PCWSTR(t.as_ptr()));
-            if let Some(host) = &org.session {
-                let t: Vec<u16> = format!("Managed session with {}", host.replace('&', "&&")).encode_utf16().chain(std::iter::once(0)).collect();
-                let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, PCWSTR(t.as_ptr()));
-            }
-            if org.signed_in {
-                item(MenuCmd::OrgSignOut, "Sign &out of your organization…", MF_ENABLED);
-            } else {
-                item(MenuCmd::OrgSignIn, "Sign &in to your organization…", MF_ENABLED);
-            }
-            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        m.push(item(MenuCmd::AllowPairing, &text));
+    }
+    m.push(item(MenuCmd::Connections, "C&omputers…"));
+    m.push(item(MenuCmd::SetUp, "Open &Glide"));
+    m.push(item(MenuCmd::HostSetup, "Set up control of this PC…"));
+    m.push(item(MenuCmd::Settings, "S&ettings…"));
+    m.push(Item::Separator);
+    m.push(match &st.paired {
+        Some(name) => item(MenuCmd::ForgetHost, &format!("&Forget “{}” (unpair)…", plain(name))),
+        None => command(MenuCmd::ForgetHost, "&Forget host (unpair) — not paired", false, false),
+    });
+    m.push(Item::Separator);
+    m.push(Item::Info(format!("Glide {}", crate::version::display())));
+    m.push(item(MenuCmd::Quit, "&Quit Glide"));
+    if let Some(id) = super::menu::track(hwnd, m, super::menu::Anchor::Cursor) {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(id as usize), LPARAM(0));
         }
-        item(MenuCmd::Connect, "&Connect", gray(!paused));
-        item(MenuCmd::Disconnect, "&Disconnect", gray(paused));
-        item(MenuCmd::Reconnect, "&Reconnect\tCtrl+Alt+Shift+D", gray(paused));
-        let list = &st.connections[..st.connections.len().min(MAX_CONNECTIONS)];
-        SHOWN_CONNECTIONS.with(|v| *v.borrow_mut() = list.iter().map(|(id, _, _)| id.clone()).collect());
-        if !list.is_empty() {
-            if let Ok(sub) = CreatePopupMenu() {
-                for (i, (_, name, active)) in list.iter().enumerate() {
-                    let t: Vec<u16> = name.replace('&', "&&").encode_utf16().chain(std::iter::once(0)).collect();
-                    let check = if *active { MF_CHECKED } else { MF_UNCHECKED };
-                    let _ = AppendMenuW(sub, MF_STRING | check, (CONNECT_BASE + i as u16) as usize, PCWSTR(t.as_ptr()));
-                }
-                // One saved connection: nothing to switch to, but still show which one it is.
-                let _ = AppendMenuW(m, MF_POPUP | gray(list.len() < 2), sub.0 as usize, w!("Connect t&o"));
-            }
-        }
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        item(MenuCmd::ToggleHud, "&Stats overlay\tCtrl+Alt+Shift+H", if hud_on { MF_CHECKED } else { MF_UNCHECKED });
-        if let Some(muted) = st.audio {
-            item(MenuCmd::ToggleMute, "&Mute audio\tCtrl+Alt+Shift+A", if muted { MF_CHECKED } else { MF_UNCHECKED });
-        }
-        if let Some(busy) = st.files {
-            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-            super::menu::append(m, &crate::menu_model::file_send_items(st.connected, st.host_receives_files));
-            item(MenuCmd::OpenDownloads, "Open &received files folder", MF_ENABLED);
-            item(MenuCmd::CancelFiles, "Cancel file &transfer\tCtrl+Alt+Shift+X", gray(!busy));
-            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        }
-        if let Some(left) = st.allow_pairing {
-            let text = match left {
-                0 => format!("Allow the Mac to &pair ({} min)", crate::peers::INBOUND_PAIRING_WINDOW.as_secs() / 60),
-                n => format!("Allow the Mac to &pair (allowed, {n} min left)"),
-            };
-            item(MenuCmd::AllowPairing, &text, MF_ENABLED);
-        }
-        item(MenuCmd::Connections, "Co&nnections…", MF_ENABLED);
-        item(MenuCmd::SetUp, "Set &up…", MF_ENABLED);
-        item(MenuCmd::HostSetup, "Set up control of this PC…", MF_ENABLED);
-        item(MenuCmd::Settings, "S&ettings…", MF_ENABLED);
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        match &st.paired {
-            Some(name) => item(MenuCmd::ForgetHost, &format!("&Forget host “{}” (unpair)…", name.replace('&', "&&")), MF_ENABLED),
-            None => item(MenuCmd::ForgetHost, "&Forget host (unpair) — not paired", MF_GRAYED),
-        }
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        let ver: Vec<u16> = format!("Glide {}", crate::version::display()).encode_utf16().chain(std::iter::once(0)).collect();
-        let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, PCWSTR(ver.as_ptr()));
-        item(MenuCmd::Quit, "&Quit Glide", MF_ENABLED);
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        // Required so the menu closes when clicking elsewhere (KB135788).
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None);
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(m);
     }
 }
 

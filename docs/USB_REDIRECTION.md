@@ -404,7 +404,7 @@ So, by default, anyone on the PC's LAN could take a bound YubiKey. Glide's rules
    connecting it checks that the far end of its connection belongs to usbipd's process before it
    sends `OP_REQ_IMPORT`.
 5. **Elevated code stays small.** Changing the rule alone (**Repair**) runs no Glide code elevated:
-   Windows' own elevated firewall object does it, as for **Repair firewall…**
+   Windows' own elevated firewall object does it, as for **Repair**
    ([THREAT_MODEL.md](THREAT_MODEL.md#administrator-approval-on-windows)). The elevated step
    (`Glide.exe --usb-setup`, for anything with bind or unbind in it) takes the
    libraries it is linked to or asks for from System32 only (what Windows' own libraries load while

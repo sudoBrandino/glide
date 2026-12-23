@@ -272,11 +272,11 @@ to the users. (Same structure as ZRTP's hash commitment / Bluetooth numeric comp
 
 **Confirmation.** The viewer shows a dialog with the code and both key fingerprints
 (fingerprint = first 8 bytes of SHA-256(public key) in hex, `aaaa bbbb cccc dddd`) and buttons
-*Codes Match — Pair* / *Cancel*. On both sides **Cancel is the default** (Return/Escape), the
-confirm button is enabled only 1 s after the prompt appears, and the prompt does not take keyboard
+*The codes match* / *Cancel*. On both sides **Cancel is the default** (Return/Escape), the
+confirm button is enabled only once the prompt has been in front for 1 s, and the prompt does not take keyboard
 focus from another app (the viewer flashes its taskbar button; the Mac alert floats on top). The
 viewer's prompt names the address the connection actually came from. The Mac confirms either in a
-menu-bar alert (same buttons) or by
+menu-bar alert (*Codes Match — Pair* / *Cancel*) or by
 **typing** the code the PC shows (`glide-host --pair` in a terminal, or `glide-host --pair-code
 NNNNNN`); a typed code is compared by the host, so a mismatch declines (AuthResult 3).
 
@@ -2287,6 +2287,12 @@ The viewer keeps the broker's key next to the PC's. If a stored key differs from
 example after Glide was reinstalled on the PC, it stops before msg3 and says so. The message has no button
 that accepts the new key. The way out is a separate step in the viewer's settings for that PC, *Forget*, and
 then the whole set-up again. Without a stored key it connects only to pair (§10.3).
+
+Only *Forget* removes a stored key, or a new set-up. In particular, pairing the PC again (§2.4) MUST NOT: a
+program on the PC can change Glide's ordinary key and so make the person do that. The viewer finds the stored
+key by the PC's ordinary key, and if that is new, by the address. So a PC with a new ordinary key at a known
+address still counts as one with a stored key. The viewer takes a new ordinary key or address over into its
+entry only after the stored broker has answered in that session.
 
 **Allowed** means: allowed for the Windows account of the session that this inner connection comes from. For
 every other account the viewer is unknown. An unknown viewer without the pair request bit gets AuthResult 1,
