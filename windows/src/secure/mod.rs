@@ -42,7 +42,30 @@ mod tests {
                 assert!(!t.contains("--features secure-screens"), "{f} builds secure-screens");
             }
         }
-        let caps = std::fs::read_to_string(format!("{root}/src/protocol.rs")).unwrap();
-        assert!(!caps.contains("1 << 23"), "caps bit 23 belongs to the unreleased feature");
+        for f in ["../mac/Package.swift", "../.github/workflows/release.yml", "../tools/release.sh"] {
+            if let Ok(t) = std::fs::read_to_string(format!("{root}/{f}")) {
+                assert!(!t.contains("GLIDE_SECURE_SCREENS"), "{f} builds the Mac's side");
+            }
+        }
+        // Nothing outside this module may know caps bit 23.
+        let (mut dirs, mut seen) = (vec![std::path::PathBuf::from(format!("{root}/src"))], 0);
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    if !p.ends_with("src/secure") {
+                        dirs.push(p);
+                    }
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let t = std::fs::read_to_string(&p).unwrap().replace('_', "").to_lowercase();
+                    for bit in ["1 << 23", "1<<23", "0x800000,", "0x800000;", "0x800000)", "8388608"] {
+                        // The session's test offers the bit to see that nothing comes back.
+                        assert!(!t.contains(bit) || p.ends_with("host/session.rs"), "{} has caps bit 23", p.display());
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 50, "the search found only {seen} files");
     }
 }

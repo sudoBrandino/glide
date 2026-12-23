@@ -2478,8 +2478,10 @@ as normal video. So with a stored broker key:
   doesn't do it later: only what is copied after that counts. Someone may copy a password while a prompt is
   up. File transfers that already run go on, and so does everything else in the session.
 - `HostState` (§3.7) doesn't count.
-- Two messages still go out, and neither can type anything: one `ReleaseAll` at the moment when normal input
-  gets blocked, so that no key stays held on the PC, and the release after `KeyHeld`.
+- Two messages still go out. Both only release, and neither can type anything:
+  - `ReleaseAll`, exactly once each time normal input becomes blocked, so that no key stays held on the PC.
+    The PC doesn't wait for it: it releases what is held itself (§3.7).
+  - The release after `KeyHeld`.
 
 How the viewer shows it:
 
