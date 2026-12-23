@@ -1,0 +1,334 @@
+import AppKit
+import CryptoKit
+import Foundation
+import GlideCore
+import Testing
+@testable import glide_host
+
+// MARK: The session controls of the Mac viewer: menu model, connection bar, stream limits, stats
+
+@Suite struct SessionMenuTests {
+    private func state(_ change: (inout SessionMenuState) -> Void = { _ in }) -> SessionMenuState {
+        var s = SessionMenuState(computer: "Gaming PC", streaming: true)
+        change(&s)
+        return s
+    }
+
+    private func commands(_ items: [SessionMenuItem]) -> [SessionCommand] {
+        items.flatMap { i -> [SessionCommand] in
+            switch i {
+            case let .command(c, _, _, _): return [c]
+            case let .submenu(_, sub): return commands(sub)
+            case .info, .separator: return []
+            }
+        }
+    }
+
+    private func item(_ c: SessionCommand, _ items: [SessionMenuItem]) -> (title: String, checked: Bool, enabled: Bool)? {
+        for i in items {
+            switch i {
+            case let .command(x, t, checked, enabled) where x == c: return (t, checked, enabled)
+            case let .submenu(_, sub): if let r = item(c, sub) { return r }
+            default: break
+            }
+        }
+        return nil
+    }
+
+    @Test func orderFollowsTheWindowsViewer() {
+        let items = SessionMenu.build(state())
+        #expect(items.first == .info("Connected to Gaming PC"))
+        let titles = items.compactMap { i -> String? in
+            switch i {
+            case let .command(_, t, _, _): return t
+            case let .submenu(m, _): return m.title
+            default: return nil
+            }
+        }
+        #expect(titles == ["Stream Resolution", "Frame Rate", "Send to PC", "Stats Overlay", "Enter Full Screen", "Release Keyboard", "Input",
+                           "Refresh Picture", "Reconnect", "Disconnect", "Computers…", "Settings…"])
+        // No separator at either end, none doubled.
+        #expect(items.last != .separator)
+        #expect(!zip(items, items.dropFirst()).contains { $0 == .separator && $1 == .separator })
+    }
+
+    @Test func showsTheCurrentChoices() {
+        let items = SessionMenu.build(state { $0.resolution = .max1920; $0.frameRate = .fps30; $0.statsShown = true; $0.mapsModifiers = false })
+        #expect(item(.resolution(.max1920), items)?.checked == true)
+        #expect(item(.resolution(.display), items)?.checked == false)
+        #expect(item(.frameRate(.fps30), items)?.checked == true)
+        #expect(item(.toggleStats, items)?.checked == true)
+        #expect(item(.toggleModifierMapping, items)?.checked == false)
+    }
+
+    @Test func viewOnlySessionsOfferNoInput() {
+        let all = commands(SessionMenu.build(state { $0.control = false }))
+        #expect(!all.contains(.toggleKeyboard) && !all.contains(.toggleModifierMapping))
+        #expect(!all.contains { if case .sendShortcut = $0 { return true } else { return false } })
+        #expect(all.contains(.toggleStats) && all.contains(.resolution(.max2560)) && all.contains(.disconnect))
+    }
+
+    @Test func pcShortcutsOnlyForAPC() {
+        #expect(SessionMenu.submenu(.sendToPC, state { $0.hostIsWindows = false }) == nil)
+        #expect(SessionMenu.submenu(.sendToPC, state())?.count == PCShortcut.allCases.count)
+        #expect(SessionMenuState.isWindows(platform: "Windows", port: 7420))
+        #expect(!SessionMenuState.isWindows(platform: "mac", port: 7421))
+        #expect(!SessionMenuState.isWindows(platform: "macos", port: 0))
+        #expect(SessionMenuState.isWindows(platform: nil, port: 7421))
+        #expect(!SessionMenuState.isWindows(platform: "", port: 7420))
+    }
+
+    @Test func reconnectingDisablesWhatNeedsAStream() {
+        let items = SessionMenu.build(state { $0.streaming = false })
+        #expect(items.first == .info("Not connected to Gaming PC"))
+        for c in [SessionCommand.toggleKeyboard, .refreshPicture, .sendShortcut(.start)] { #expect(item(c, items)?.enabled == false) }
+        for c in [SessionCommand.reconnect, .disconnect, .resolution(.display), .showComputers] { #expect(item(c, items)?.enabled == true) }
+    }
+
+    /// An administrator prompt or the lock screen on the PC: nothing is typed at it from the menu,
+    /// and every way to leave or adjust the session keeps working.
+    @Test func aScreenInputCantReachOnlyStopsInput() {
+        let items = SessionMenu.build(state { $0.inputReachesScreen = false; $0.fullScreen = true })
+        for s in PCShortcut.allCases { #expect(item(.sendShortcut(s), items)?.enabled == false) }
+        for c in commands(items) {
+            if case .sendShortcut = c { continue }
+            #expect(item(c, items)?.enabled == true, "\(c)")
+        }
+        #expect(commands(items).contains(.disconnect) && commands(items).contains(.toggleFullScreen))
+    }
+
+    @Test func fullScreenTitlesAndPin() {
+        #expect(!commands(SessionMenu.build(state())).contains(.togglePinBar))
+        let items = SessionMenu.build(state { $0.fullScreen = true; $0.barPinned = true; $0.keyboardReleased = true })
+        #expect(item(.toggleFullScreen, items)?.title == "Exit Full Screen")
+        #expect(item(.togglePinBar, items)?.checked == true)
+        #expect(item(.toggleKeyboard, items)?.title == "Capture Keyboard")
+    }
+
+    /// Every key pressed is released, modifiers last, and nothing Windows refuses from a program.
+    @Test func pcShortcutKeys() {
+        for s in PCShortcut.allCases {
+            let down = s.events.filter(\.down).map(\.usage), up = s.events.filter { !$0.down }.map(\.usage)
+            #expect(down == s.usages && up == s.usages.reversed())
+            #expect(s.events.prefix(down.count).filter(\.down).count == down.count)
+        }
+        #expect(PCShortcut.taskManager.usages == [0xE0, 0xE1, 0x29])
+        #expect(PCShortcut.start.usages == [0xE3])
+    }
+}
+
+/// A bar in a window 1500 wide (a class: #expect can't call a mutating method).
+private final class TestBar {
+    static let frame = CGRect(x: 550, y: 0, width: 400, height: 40)
+    var bar: ConnectionBar
+    init(pinned: Bool = false) { bar = ConnectionBar(pinned: pinned) }
+    var visible: Bool { bar.visible }
+    var needsTimer: Bool { bar.needsTimer }
+    func hit(_ x: CGFloat, _ y: CGFloat) -> Bool { bar.hit(CGPoint(x: x, y: y), bar: Self.frame) }
+    /// These return true when the bar appeared or went away.
+    func move(_ x: CGFloat, _ y: CGFloat, _ now: TimeInterval, dragging: Bool = false) -> Bool {
+        bar.pointer(CGPoint(x: x, y: y), width: 1500, bar: Self.frame, dragging: dragging, now: now)
+    }
+    func leave(_ now: TimeInterval) -> Bool { bar.pointer(nil, width: 1500, bar: Self.frame, now: now) }
+    func tick(_ now: TimeInterval) -> Bool { bar.tick(now: now) }
+    func reveal(for seconds: TimeInterval = ConnectionBar.hideAfter, now: TimeInterval) -> Bool { bar.reveal(for: seconds, now: now) }
+}
+
+@Suite struct ConnectionBarTests {
+    @Test func revealHoverHide() {
+        let b = TestBar()
+        #expect(!b.visible)
+        #expect(!b.move(700, 300, 0))
+        #expect(!b.move(100, 0, 0))  // top edge near a corner
+        #expect(!b.hit(700, 10))  // hidden: takes no input
+        #expect(b.move(720, 1, 0))
+        #expect(b.visible && b.hit(700, 10))
+        #expect(!b.move(700, 20, 0))
+        #expect(!b.tick(10))
+        #expect(!b.move(700, 400, 11))
+        #expect(b.needsTimer)
+        #expect(!b.tick(12.4))
+        #expect(b.tick(12.5))
+        #expect(!b.visible && !b.needsTimer)
+        #expect(!b.move(700, 20, 14))  // where the bar was isn't the edge
+    }
+
+    @Test func returningCancelsTheHideAndAMenuHoldsIt() {
+        let b = TestBar()
+        _ = b.move(720, 0, 0)
+        _ = b.move(720, 300, 0)
+        _ = b.move(720, 43, 0.5)  // within the margin
+        #expect(!b.tick(5))
+        b.bar.hold()
+        _ = b.leave(6)
+        #expect(!b.tick(60))
+        b.bar.release(now: 60)
+        #expect(b.tick(62))
+    }
+
+    @Test func dragsDontRevealIt() {
+        let b = TestBar()
+        #expect(!b.move(720, 0, 0, dragging: true))
+        #expect(b.move(720, 0, 1))
+    }
+
+    @Test func pinnedRevealAndReset() {
+        let b = TestBar(pinned: true)
+        _ = b.leave(0)
+        #expect(!b.tick(9) && b.visible)
+        let c = TestBar()
+        #expect(c.reveal(for: 4, now: 0))
+        #expect(!c.tick(3.9))
+        #expect(c.tick(4))
+        _ = c.reveal(now: 10)
+        c.bar.reset()
+        #expect(!c.visible && !c.needsTimer)
+    }
+
+    @Test func theNotchCountsAsTheEdge() {
+        #expect(ConnectionBar.revealZone(width: 1500, top: 32) == CGRect(x: 500, y: 0, width: 500, height: 36))
+    }
+}
+
+/// While the PC shows an administrator prompt or its lock screen (PROTOCOL.md §3.7).
+@Suite struct ControlsDuringHostScreenTests {
+    private let prompt = HostScreenState(screen: .adminPrompt, access: [])
+
+    /// Shortcuts chosen in the menu pass the same gate as typed keys: none reach the PC while the
+    /// prompt is up, none turn up afterwards, and the next one chosen works.
+    @Test func menuShortcutsAreHeldBack() {
+        var gate = HostInputGate()
+        func sent(_ s: PCShortcut) -> [UInt16] { s.events.filter { gate.key($0.usage, down: $0.down) }.map(\.usage) }
+        let closed = gate.setOpen(prompt.effective.access.contains(.input))
+        #expect(closed)
+        for s in PCShortcut.allCases {
+            let usages = sent(s)
+            #expect(usages.isEmpty, "\(s)")
+        }
+        _ = gate.setOpen(true)
+        for s in PCShortcut.allCases {
+            let usages = sent(s)
+            #expect(usages == s.usages + s.usages.reversed(), "\(s)")
+        }
+    }
+
+    /// The message has no buttons to press by accident, lies under the connection bar, and the bar
+    /// and the menu's other items work as ever.
+    @MainActor @Test func theMessageLeavesTheControlsUsable() throws {
+        _ = NSApplication.shared
+        var overlay = ViewerSessionOverlay()
+        overlay.streamStarted()
+        overlay.hostScreenChanged(prompt)
+        #expect(overlay.card.isVisible && overlay.card.actions.isEmpty && overlay.streaming)
+
+        // The session's window is made here but never shown.
+        let session = ViewerSession(target: ViewerTarget(host: "127.0.0.1", port: 7421), connectionID: nil, label: "PC", identity: .init(),
+                                    remap: true, forcePair: false, fullscreen: false, settings: ViewerConfig(), platform: "windows")
+        let layers = try #require(session.window.contentView).subviews
+        let bar = try #require(layers.firstIndex { $0 is ConnectionBarView }), card = try #require(layers.firstIndex { $0 is SessionCardView })
+        #expect(bar > card)
+        #expect(bar == layers.count - 1)
+
+        let b = TestBar()
+        #expect(b.move(720, 0, 0) && b.hit(700, 10))
+        var state = SessionMenuState(computer: "PC", streaming: overlay.streaming)
+        state.inputReachesScreen = false
+        state.fullScreen = true
+        let items = SessionMenu.build(state)
+        for c in [SessionCommand.toggleFullScreen, .disconnect, .reconnect, .toggleStats] {
+            #expect(items.contains { if case .command(c, _, _, true) = $0 { return true } else { return false } }, "\(c)")
+        }
+    }
+}
+
+@Suite struct StreamLimitsTests {
+    @Test func displaySizeAndCaps() {
+        #expect(StreamResolution.display.request(w: 3456, h: 2234) == (3456, 2234))
+        #expect(StreamResolution.display.request(w: 1601, h: 901) == (1600, 900))
+        #expect(StreamResolution.max2560.request(w: 3840, h: 2160) == (2560, 1440))
+        #expect(StreamResolution.max2560.request(w: 3440, h: 1440) == (2560, 1072))
+        #expect(StreamResolution.max2560.request(w: 1600, h: 900) == (1600, 900))
+        #expect(StreamResolution.max1920.request(w: 2560, h: 1600) == (1920, 1200))
+        #expect(StreamResolution.display.request(w: 0, h: 0) == (1920, 1080))
+    }
+
+    @Test func alwaysInRangeAndEven() {
+        for (w, h) in [(1, 65535), (65535, 1), (641, 361), (15360, 4320), (999, 333)] {
+            for r in StreamResolution.allCases {
+                let s = r.request(w: w, h: h)
+                #expect((640...7680).contains(s.w) && (360...4320).contains(s.h) && s.w % 2 == 0 && s.h % 2 == 0)
+                #expect(s.w <= r.maxWidth ?? .max)
+            }
+        }
+    }
+
+    @Test func frameRates() {
+        #expect(FrameRateLimit.display.request(screen: 120) == 120)
+        #expect(FrameRateLimit.display.request(screen: 0) == 60)
+        #expect(FrameRateLimit.display.request(screen: 360) == 255)  // one byte on the wire
+        #expect(FrameRateLimit.fps60.request(screen: 120) == 60)
+        #expect(FrameRateLimit.fps60.request(screen: 50) == 50)
+        #expect(FrameRateLimit.fps30.request(screen: 144) == 30)
+    }
+
+    @Test func theWindowKeepsItsSizeWhenOnlyTheResolutionChanges() {
+        let uhd = CGSize(width: 3840, height: 2160)
+        #expect(SessionWindowSizing.shouldResize(from: nil, to: uhd))
+        #expect(!SessionWindowSizing.shouldResize(from: uhd, to: CGSize(width: 1920, height: 1080)))
+        #expect(!SessionWindowSizing.shouldResize(from: uhd, to: CGSize(width: 1920, height: 1088)))  // rounding
+        #expect(SessionWindowSizing.shouldResize(from: uhd, to: CGSize(width: 1920, height: 1200)))
+        #expect(SessionWindowSizing.shouldResize(from: uhd, to: CGSize(width: 2160, height: 3840)))
+        #expect(!SessionWindowSizing.shouldResize(from: uhd, to: .zero))
+    }
+}
+
+@Suite struct SessionStatsTests {
+    @Test func rates() {
+        let a = SessionCounters(timeUs: 1_000_000, frames: 10)
+        let r = SessionRates.between(a, SessionCounters(timeUs: 1_500_000, frames: 40, bytes: 1_250_000, decodeUs: 60_000))
+        #expect(r == SessionRates(fps: 60, mbps: 20, decodeMs: 2))
+        #expect(SessionRates.between(a, a).decodeMs == nil)
+        // A new connection starts its totals again.
+        #expect(SessionRates.between(SessionCounters(timeUs: 5, frames: 9, bytes: 9), SessionCounters(timeUs: 1_000_005)).fps == 0)
+    }
+
+    @Test func meterAddsUp() {
+        let m = SessionMeter()
+        m.received(bytes: 100)
+        m.received(bytes: 50)
+        m.shown(decodeUs: 900)
+        #expect(m.sample(at: 7) == SessionCounters(timeUs: 7, frames: 1, bytes: 150, decodeUs: 900))
+    }
+
+    @Test func text() {
+        var s = SessionStats(computer: "GAMING-PC")
+        #expect(s.lines == ["Glide · GAMING-PC", "not connected"])
+        s.video = VideoConfig(width: 2560, height: 1440, codec: .hevc, chroma: .yuv420, scale: 1)
+        s.rates = SessionRates(fps: 119.6, mbps: 24.31, decodeMs: 1.24)
+        s.rttMs = 0.84
+        s.view = (2560, 1440)
+        s.maxFps = 120
+        s.keyboardReleased = true
+        #expect(s.lines == ["Glide · GAMING-PC", "120 fps   decode 1.2 ms   rtt 0.8 ms", "24.3 Mbps TCP   2560×1440 HEVC 4:2:0",
+                            "asked for 2560×1440, up to 120 fps", "keyboard released (⌃⌥⇧K)"])
+    }
+}
+
+@Suite struct SessionSettingsTests {
+    @Test func roundTripAndDefaults() throws {
+        let old = try JSONDecoder().decode(ViewerConfig.self, from: Data(#"{"remapModifiers":true}"#.utf8))
+        #expect(old.streamResolution == .display && old.maxFrameRate == .display && !old.pinConnectionBar)
+        var c = ViewerConfig()
+        c.streamResolution = .max1920
+        c.maxFrameRate = .fps30
+        c.pinConnectionBar = true
+        let back = try JSONDecoder().decode(ViewerConfig.self, from: JSONEncoder().encode(c))
+        #expect(back == c)
+    }
+
+    @Test func limitsFromANewerVersionReadAsNone() throws {
+        let c = try JSONDecoder().decode(ViewerConfig.self, from: Data(#"{"streamResolution":"8k","maxFrameRate":45}"#.utf8))
+        #expect(c.streamResolution == .display && c.maxFrameRate == .display)
+        #expect(throws: (any Error).self) { try JSONDecoder().decode(ViewerConfig.self, from: Data(#"{"maxFrameRate":"60"}"#.utf8)) }
+    }
+}
