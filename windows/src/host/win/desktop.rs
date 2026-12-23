@@ -12,15 +12,17 @@ use crate::host::log;
 use crate::host::screen::Screen;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
-use windows::core::{s, w, Error, BOOL};
+use windows::core::{s, w, Error, BOOL, PWSTR};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
-use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTS_PROCESS_INFOW};
+use windows::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SESSION, WTS_INFO_CLASS, WTS_PROCESS_INFOW, WTS_SESSIONSTATE_LOCK,
+};
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
 
-/// What the screen shows now. Cheap at the desktop (one system call); lists the running programs
-/// otherwise.
+/// What the screen shows now. Cheap at the desktop (it asks whether the session is locked); lists the
+/// running programs otherwise.
 pub fn screen() -> Screen {
     // SAFETY: a plain open; the handle is closed right away.
     match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
@@ -28,7 +30,8 @@ pub fn screen() -> Screen {
             // SAFETY: opened above.
             let _ = unsafe { CloseDesktop(d) };
             UNCLEAR.store(0, Ordering::Relaxed);
-            Screen::Desktop
+            // Windows draws the lock screen's clock on the normal desktop.
+            if locked() { Screen::LockClock } else { Screen::Desktop }
         }
         // Another session is at the PC's screen (*Switch user*), and this one isn't in use over
         // Remote Desktop either: opening the desktop fails as impossible, not as refused.
@@ -79,13 +82,15 @@ fn secure_screen() -> Screen {
 /// A running program: its session and file name.
 type Program = (u32, String);
 
-/// `WTSEnumerateProcessesW` and `WTSFreeMemory`.
+/// `WTSEnumerateProcessesW`, `WTSQuerySessionInformationW` and `WTSFreeMemory`.
 #[derive(Clone, Copy)]
 struct Wts {
     list: ListPrograms,
+    query: QuerySession,
     free: FreeMemory,
 }
 type ListPrograms = unsafe extern "system" fn(HANDLE, u32, u32, *mut *mut WTS_PROCESS_INFOW, *mut u32) -> BOOL;
+type QuerySession = unsafe extern "system" fn(HANDLE, u32, WTS_INFO_CLASS, *mut PWSTR, *mut u32) -> BOOL;
 type FreeMemory = unsafe extern "system" fn(*mut std::ffi::c_void);
 
 /// Loaded when it's needed, from System32, and kept. Glide must not be linked to wtsapi32.dll: that
@@ -97,16 +102,35 @@ fn wts() -> Result<Wts, Error> {
         return Ok(*f);
     }
     // SAFETY: the flag keeps the library and what it needs to System32; it is never unloaded, and
-    // both functions have the types that Windows documents for them.
+    // the functions have the types that Windows documents for them.
     let f = unsafe {
         let lib = LoadLibraryExW(w!("wtsapi32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
         let list = GetProcAddress(lib, s!("WTSEnumerateProcessesW")).ok_or_else(Error::from_thread)?;
+        let query = GetProcAddress(lib, s!("WTSQuerySessionInformationW")).ok_or_else(Error::from_thread)?;
         let free = GetProcAddress(lib, s!("WTSFreeMemory")).ok_or_else(Error::from_thread)?;
         let list: ListPrograms = std::mem::transmute(list);
+        let query: QuerySession = std::mem::transmute(query);
         let free: FreeMemory = std::mem::transmute(free);
-        Wts { list, free }
+        Wts { list, query, free }
     };
     Ok(*WTS.get_or_init(|| f))
+}
+
+/// Whether this session is locked. If Windows doesn't say, it counts as not locked: a viewer must not
+/// lose its input at the desktop over a question that failed.
+fn locked() -> bool {
+    let Ok(wts) = wts() else { return false };
+    let (mut p, mut len) = (PWSTR::null(), 0u32);
+    // SAFETY: no handle means this PC; valid out pointers. The buffer holds `len` bytes and is read
+    // only if that is the whole structure, whose level 1 is the only one; then it is freed.
+    unsafe {
+        if (wts.query)(HANDLE::default(), WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut p, &mut len).ok().is_err() || p.is_null() {
+            return false;
+        }
+        let info = (len as usize >= std::mem::size_of::<WTSINFOEXW>()).then(|| p.0.cast::<WTSINFOEXW>().read_unaligned());
+        (wts.free)(p.0.cast());
+        info.is_some_and(|i| i.Level == 1 && i.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32)
+    }
 }
 
 /// All running programs. The session comes with the list, because this user may not ask Windows for

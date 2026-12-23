@@ -60,6 +60,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - When a PC you control shows an administrator prompt or its lock screen, the other computer now says
   which of the two it is. In 0.9.5 it only said that the PC is showing a protected screen. Needs this
   version on the PC only.
+- When a PC you control is locked and shows the clock, nothing you type is sent there any more. Before,
+  the first keys of a password could still arrive on the PC's normal desktop. Needs this version on the
+  PC only.
 
 ## [0.9.5] - 2026-12-23
 

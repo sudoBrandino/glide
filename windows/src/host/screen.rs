@@ -11,6 +11,10 @@ pub enum Screen {
     AdminPrompt,
     /// The lock or sign-in screen.
     Lock,
+    /// The first part of Windows' lock screen: the clock, which it draws on the normal desktop. The
+    /// stream shows it, but the viewer sends no input: whoever starts to type a password there
+    /// would send its first keys to a place where the user's programs can read them.
+    LockClock,
     /// A protected screen, and it isn't clear which.
     Protected,
     /// This user's session isn't the one at the screen (*Switch user*).
@@ -22,7 +26,7 @@ impl Screen {
         match self {
             Screen::Desktop => HOST_SCREEN_DESKTOP,
             Screen::AdminPrompt => HOST_SCREEN_ADMIN_PROMPT,
-            Screen::Lock => HOST_SCREEN_LOCK,
+            Screen::Lock | Screen::LockClock => HOST_SCREEN_LOCK,
             Screen::Protected => HOST_SCREEN_PROTECTED,
             Screen::OtherSession => HOST_SCREEN_OTHER_SESSION,
         }
@@ -34,6 +38,7 @@ impl Screen {
             Screen::Desktop => "the desktop",
             Screen::AdminPrompt => "an administrator prompt",
             Screen::Lock => "its lock or sign-in screen",
+            Screen::LockClock => "the clock of its lock screen",
             Screen::Protected => "a protected screen",
             Screen::OtherSession => "another session than this user's",
         }
@@ -88,7 +93,11 @@ impl ScreenState {
             return None;
         }
         self.told = now_shows;
-        let access = if self.usable(now_shows) { HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT } else { 0 };
+        let access = match now_shows {
+            s if self.usable(s) => HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT,
+            Screen::LockClock => HOST_ACCESS_SHOWN,
+            _ => 0,
+        };
         Some(HostMsg::HostState { screen: now_shows.wire(), access })
     }
 }
@@ -166,5 +175,19 @@ mod tests {
         // Locked while a prompt is up: the viewer already shows a notice, so it changes at once.
         assert_eq!(s.observe(Screen::AdminPrompt, t + ms(9250)), state(1, 0));
         assert_eq!(s.observe(Screen::Lock, t + ms(9500)), state(2, 0));
+    }
+
+    #[test]
+    fn the_clock_is_shown_but_takes_no_input() {
+        let mut s = ScreenState::new(false);
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert!(!s.usable(Screen::LockClock), "so the host releases what is held");
+        // Windows shows the protected screen for a moment, then the clock, then the password screen.
+        assert_eq!(s.observe(Screen::Lock, t), None);
+        assert_eq!(s.observe(Screen::LockClock, t + ms(250)), state(2, 1));
+        assert_eq!(s.observe(Screen::LockClock, t + ms(500)), None);
+        assert_eq!(s.observe(Screen::Lock, t + ms(8000)), state(2, 0));
+        assert_eq!(s.observe(Screen::Desktop, t + ms(12000)), state(0, 3));
     }
 }
