@@ -32,6 +32,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
   with ⌃⌥⇧→ and ⌃⌥⇧←. Before, it was always the main one. The Mac remembers your choice for each
   computer. If the monitor is unplugged, you get the main one until it's back. Needs this version on
   both computers.
+- Mac, controlling a PC: a relative mouse for games and 3D programs, under **Controls → Input** or with
+  ⌃⌥⇧G. The view keeps turning instead of stopping at the edge of the picture. Needs this version on
+  both computers.
+- Mac, controlling a PC: play/pause, next and previous on the keyboard control the PC while you use it.
+  Volume and brightness stay with the Mac. Needs this version on both computers, and the
+  Accessibility permission on the Mac.
 - When you control a Windows PC from a Mac and the PC shows an administrator (UAC) prompt or its lock
   screen, the Mac now says so instead of leaving a picture that has stopped. Such a screen can still
   only be answered at the PC. The picture comes back by itself afterwards, and nothing you typed in the
@@ -45,11 +51,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
   own top and bottom edges. The new bar has the session's controls.
 - Mac, controlling a PC: the session window keeps its size when the PC's picture only changes its
   resolution, not its shape.
-- Mac, controlling a PC: ⌃⌥⇧H, ⌃⌥⇧R, ⌃⌥⇧→ and ⌃⌥⇧← are session shortcuts now and are no longer
+- Mac, controlling a PC: ⌃⌥⇧H, ⌃⌥⇧R, ⌃⌥⇧G, ⌃⌥⇧→ and ⌃⌥⇧← are session shortcuts now and are no longer
   sent to the PC.
 
 ### Fixed
 
+- Mac, controlling a PC: Caps Lock on the PC no longer ends up the opposite of the Mac's, and the keypad
+  types digits even if Num Lock was off on the PC. Needs this version on both computers.
 - Mac: an unattended update no longer disconnects a session in which this Mac controls another
   computer. Glide reported that session only after some other Glide window opened or closed. The
   fix protects updates made while this version or a later one is running.

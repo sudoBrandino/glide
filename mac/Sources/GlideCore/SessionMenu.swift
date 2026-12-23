@@ -47,7 +47,7 @@ public enum SessionCommand: Hashable, Sendable {
     case resolution(StreamResolution)
     case frameRate(FrameRateLimit)
     case sendShortcut(PCShortcut)
-    case toggleStats, toggleFullScreen, toggleKeyboard, toggleModifierMapping, togglePinBar
+    case toggleStats, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
     case refreshPicture, reconnect, disconnect
     case showComputers, showSettings
 
@@ -62,6 +62,7 @@ public enum SessionCommand: Hashable, Sendable {
         case .disconnect: return .disconnect
         case .nextDisplay: return .nextDisplay
         case .previousDisplay: return .previousDisplay
+        case .toggleRelativeMouse: return .relativeMouse
         default: return nil
         }
     }
@@ -106,6 +107,8 @@ public struct SessionMenuState: Equatable, Sendable {
     public var statsShown = false
     public var barPinned = false
     public var mapsModifiers = true
+    /// Whether it is on; nil when the other computer doesn't take relative motion (an older Glide).
+    public var relativeMouse: Bool?
     public var resolution = StreamResolution.display
     public var frameRate = FrameRateLimit.display
 
@@ -170,7 +173,10 @@ public enum SessionMenu {
             return PCShortcut.allCases.map { .command(.sendShortcut($0), $0.title, enabled: s.streaming && s.inputReachesScreen) }
         case .input:
             guard s.control else { return nil }
-            return [.command(.toggleModifierMapping, "Map Mac Modifier Keys to PC Keys", checked: s.mapsModifiers)]
+            let relative = s.relativeMouse.map {
+                SessionMenuItem.command(.toggleRelativeMouse, "Relative Mouse (Games, 3D)", checked: $0, enabled: s.streaming && s.inputReachesScreen)
+            }
+            return [relative, .command(.toggleModifierMapping, "Map Mac Modifier Keys to PC Keys", checked: s.mapsModifiers)].compactMap { $0 }
         }
     }
 }

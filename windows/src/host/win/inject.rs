@@ -13,17 +13,22 @@
 //! still be up); the next session takes over whatever is left. Only after that are they given up,
 //! with a log line naming them.
 
-use crate::host::input::{describe, hid_to_key, to_absolute, to_pixel, Held, KeyCode, Leftover, PxRect, Release, WheelAccumulator};
+use crate::host::input::{
+    back_inside, consumer_vk, describe, hid_to_key, locks_to_press, to_absolute, to_pixel, Held, KeyCode, Leftover, PxRect, Release, WheelAccumulator,
+};
 use crate::host::log;
 use crate::host::session::{InputSink, OutputInfo};
 use crate::host::stream::InputEvent;
-use crate::protocol::{MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT};
+use crate::protocol::{
+    INPUT_CAPS_CONSUMER, INPUT_CAPS_LOCKS, INPUT_CAPS_RELATIVE, INPUT_CAPS_SCROLL, LOCK_CAPS, LOCK_NUM, MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE,
+    MOUSE_RIGHT,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
+    GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
 };
 
 pub struct Injector {
@@ -244,7 +249,14 @@ impl Injector {
                     }
                 }
             }
-            InputEvent::Wheel { dx, dy } => {
+            InputEvent::MouseDelta { dx, dy } => {
+                // Like a mouse on this PC: programs that read the motion itself (games, 3D) get
+                // the counts, the pointer moves by this PC's pointer speed.
+                self.send(&[mouse(dx as i32, dy as i32, 0, MOUSEEVENTF_MOVE)]);
+                self.keep_pointer_inside();
+            }
+            // Windows programs get the same messages from a wheel and a touchpad, in finer steps.
+            InputEvent::Wheel { dx, dy, precise: _ } => {
                 let mut v = Vec::new();
                 let y = self.wheel_y.add(dy);
                 if y != 0 {
@@ -266,7 +278,33 @@ impl Injector {
                     }
                 }
             }
+            InputEvent::Locks(want) => {
+                let on = |vk: VIRTUAL_KEY, bit| if unsafe { GetKeyState(vk.0 as i32) } & 1 != 0 { bit } else { 0 };
+                let codes = locks_to_press(want, on(VK_CAPITAL, LOCK_CAPS) | on(VK_NUMLOCK, LOCK_NUM)).into_iter().filter_map(hid_to_key);
+                let v: Vec<INPUT> = codes.flat_map(|c| [key_input(c, true), key_input(c, false)]).collect();
+                self.send(&v);
+            }
+            InputEvent::Consumer { usage, down } => {
+                // Pressed and released at once, so none can stay held.
+                if let (Some(vk), true) = (consumer_vk(usage), down) {
+                    let code = KeyCode::Vk { vk, extended: true };
+                    self.send(&[key_input(code, true), key_input(code, false)]);
+                }
+            }
             InputEvent::ReleaseAll => self.release_all(),
+        }
+    }
+
+    /// Relative motion can leave the streamed display for one the viewer doesn't see.
+    fn keep_pointer_inside(&self) {
+        let mut p = Default::default();
+        unsafe {
+            if GetCursorPos(&mut p).is_ok() {
+                if let Some((x, y)) = back_inside(p.x, p.y, self.output) {
+                    // Not SendInput, which programs would take for more motion.
+                    let _ = SetCursorPos(x, y);
+                }
+            }
         }
     }
 
@@ -298,6 +336,9 @@ impl Injector {
 impl InputSink for Injector {
     fn handle(&mut self, ev: &InputEvent) {
         Injector::handle(self, ev);
+    }
+    fn caps(&self) -> u32 {
+        INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER
     }
     fn set_output(&mut self, out: &OutputInfo) {
         self.output = out.rect;

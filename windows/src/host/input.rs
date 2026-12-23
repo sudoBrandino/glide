@@ -3,7 +3,7 @@
 //! absolute mouse mapping onto the captured output. `host::win::inject` turns these into
 //! SendInput calls.
 
-use crate::hid::{scancode_to_hid, EXT, HID_NUMLOCK, HID_PAUSE, HID_PRINTSCREEN};
+use crate::hid::{scancode_to_hid, EXT, HID_CAPSLOCK, HID_NUMLOCK, HID_PAUSE, HID_PRINTSCREEN};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,28 @@ fn reverse_table() -> &'static [Option<u16>] {
         }
         t
     })
+}
+
+/// Media keys (USB HID Consumer page, PROTOCOL.md §3.6) → virtual key. Windows has none for the
+/// screen's brightness.
+pub fn consumer_vk(usage: u16) -> Option<u16> {
+    Some(match usage {
+        0xCD => 0xB3, // VK_MEDIA_PLAY_PAUSE
+        0xB5 => 0xB0, // VK_MEDIA_NEXT_TRACK
+        0xB6 => 0xB1, // VK_MEDIA_PREV_TRACK
+        0xB7 => 0xB2, // VK_MEDIA_STOP
+        0xE2 => 0xAD, // VK_VOLUME_MUTE
+        0xE9 => 0xAF, // VK_VOLUME_UP
+        0xEA => 0xAE, // VK_VOLUME_DOWN
+        _ => return None,
+    })
+}
+
+/// The lock keys to press (HID usages) to get from `now` to the viewer's `want` (`LOCK_*`). Not
+/// Scroll Lock: viewers send it as an ordinary key (§3.6).
+pub fn locks_to_press(want: u8, now: u8) -> Vec<u16> {
+    use crate::protocol::{LOCK_CAPS, LOCK_NUM};
+    [(LOCK_CAPS, HID_CAPSLOCK), (LOCK_NUM, HID_NUMLOCK)].into_iter().filter(|(bit, _)| (want ^ now) & bit != 0).map(|(_, usage)| usage).collect()
 }
 
 /// Mouse buttons as on the wire (0 L, 1 R, 2 M, 3 back, 4 forward).
@@ -278,6 +300,12 @@ pub fn to_pixel(x: f32, y: f32, out: PxRect) -> (i32, i32) {
     ((px.floor() as i32).clamp(out.left, (out.right - 1).max(out.left)), (py.floor() as i32).clamp(out.top, (out.bottom - 1).max(out.top)))
 }
 
+/// The nearest pixel of `out` if (`px`, `py`) is outside it.
+pub fn back_inside(px: i32, py: i32, out: PxRect) -> Option<(i32, i32)> {
+    let p = (px.clamp(out.left, (out.right - 1).max(out.left)), py.clamp(out.top, (out.bottom - 1).max(out.top)));
+    (p != (px, py)).then_some(p)
+}
+
 /// SendInput absolute coordinates (0..=65535 over the virtual desktop, with
 /// MOUSEEVENTF_VIRTUALDESK) for pixel (`px`, `py`).
 pub fn to_absolute(px: i32, py: i32, vdesk: PxRect) -> (i32, i32) {
@@ -309,6 +337,33 @@ pub fn normalize(px: i32, py: i32, out: PxRect) -> (f32, f32, bool) {
 mod tests {
     use super::*;
     use crate::hid::{HID_LCTRL, HID_LGUI, HID_RALT, HID_RCTRL, HID_RSHIFT};
+
+    #[test]
+    fn lock_keys_follow_the_viewer() {
+        use crate::protocol::{LOCK_CAPS, LOCK_NUM, LOCK_SCROLL};
+        assert!(locks_to_press(LOCK_CAPS | LOCK_NUM, LOCK_CAPS | LOCK_NUM).is_empty());
+        assert_eq!(locks_to_press(LOCK_CAPS, LOCK_NUM), [HID_CAPSLOCK, HID_NUMLOCK]);
+        assert_eq!(locks_to_press(0, LOCK_CAPS), [HID_CAPSLOCK]);
+        assert!(locks_to_press(LOCK_SCROLL, 0).is_empty(), "sent as a key");
+        for u in locks_to_press(3, 0) {
+            assert!(hid_to_key(u).is_some());
+        }
+    }
+
+    #[test]
+    fn media_keys() {
+        assert_eq!(consumer_vk(0xCD), Some(0xB3));
+        assert_eq!([0xB5, 0xB6, 0xB7].map(consumer_vk), [Some(0xB0), Some(0xB1), Some(0xB2)]);
+        assert_eq!([0x6F, 0x70, 0].map(consumer_vk), [None; 3]);
+    }
+
+    #[test]
+    fn a_relative_mouse_stays_on_the_streamed_display() {
+        let out = PxRect { left: -1920, top: 0, right: 0, bottom: 1080 };
+        assert_eq!(back_inside(-1920, 1079, out), None);
+        assert_eq!(back_inside(0, 500, out), Some((-1, 500)));
+        assert_eq!(back_inside(-2000, 1080, out), Some((-1920, 1079)));
+    }
 
     #[test]
     fn hid_reverse_mapping_round_trips() {
