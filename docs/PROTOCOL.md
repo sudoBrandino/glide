@@ -1947,9 +1947,8 @@ audio, clipboard, files, security keys, USB, timing) stays on the TCP session, w
 control channel and the fallback. It is additive and negotiated like §7: the wire version stays 2,
 and a peer that didn't negotiate it never sees a `0xB0–0xBF` message.
 
-**Status:** specified. The Mac host (sender) and the Windows viewer (receiver) implement it in
-Glide 0.9. The Windows host and the Mac viewer don't set or answer the capability yet, so their
-sessions stay on TCP. The reference codec is `tools/glide_udp.py`, with vectors in
+**Status:** implemented by the Mac host and the Windows viewer since Glide 0.9, and by the Windows
+host and the Mac viewer since 0.9.6. The reference codec is `tools/glide_udp.py`, with vectors in
 `docs/udp-vectors.json`.
 
 ### 9.1 Negotiation and path setup (TCP)
@@ -2253,6 +2252,8 @@ The viewer's rules don't depend on this section; it describes what Glide's host 
 
 - Mac host: host.json `"udp": {"enabled": false}` or `GLIDE_UDP=0` turns the offer off (default on).
 - Windows viewer: config `udp_video: false` or `--no-udp` clears bit 19 (default on).
+- Windows host: the same as on the Mac host, in its own host.json.
+- Mac viewer: viewer.json `"udpVideo": false` or `GLIDE_UDP=0` clears bit 19 (default on).
 - Either side's switch off means the session runs entirely on TCP, as before this section. These
   are for troubleshooting: the defaults adapt and fall back on their own.
 

@@ -28,7 +28,7 @@ is no Glide account.
 Every session is encrypted end to end (Noise XX with ChaCha20-Poly1305) between the two computers.
 The computers involved are always ones you name: an address you type, a saved connection, or a
 peer you pick from your Tailscale tailnet. A host listens for connections (Mac TCP 7420, and UDP 7420 for video; Windows
-host TCP 7421; the Windows viewer listens on 7420 only when you let the Mac connect to the PC). A
+host 7421, the same way; the Windows viewer listens on 7420 only when you let the Mac connect to the PC). A
 direct session needs a key pinned by pairing, or a new pairing during a window you open and a code
 confirmed on both screens. (Managed mode adds sessions that the organization's Glide Cloud
 authorizes instead; see below.) See [THREAT_MODEL.md](THREAT_MODEL.md).

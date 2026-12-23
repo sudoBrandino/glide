@@ -126,6 +126,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// One for each connection that asked for file transfer.
     private var files: ViewerFiles?
     private var filesOn: Bool
+    private var udpVideo: Bool
     /// The transfer shown in the title and the connection bar.
     private var shownTransfer: String?
     /// The files received last (Show Received Files).
@@ -178,6 +179,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private let statsView = SessionStatsView()
     private(set) var statsShown = false
     private var meter = SessionMeter()
+    /// The UDP video path; nil when it's off, or the session is relayed by Glide Cloud.
+    private var udp: UdpViewer?
+    private var videoOnUdp = false
     private var lastSample = SessionCounters()
     private var rates = SessionRates()
     /// ⌃⌥⇧K: keys stay with this Mac until the user clicks the session (or the window becomes
@@ -212,6 +216,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         clip = ViewerClipboard(on: settings.clipboard)
         clipSecrets = settings.clipboardSecrets
         filesOn = settings.files
+        udpVideo = settings.udpVideo
         hostIsWindows = SessionMenuState.isWindows(platform: platform, port: target.port)
         keys = KeyCapture(remap: remap)
 
@@ -471,6 +476,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         sendStreamLimitsIfChanged()
         applyClipboard(cfg)
         filesOn = cfg.files  // from the next connection
+        udpVideo = cfg.udpVideo
         if bar.pinned != cfg.pinConnectionBar {
             bar.pinned = cfg.pinConnectionBar
             if !bar.pinned { bar.reveal(now: ProcessInfo.processInfo.systemUptime) }
@@ -721,6 +727,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.rttMs = rttMs
         s.view = sentViewSize ?? (0, 0)
         s.maxFps = sentMaxFps
+        s.udp = videoOnUdp
         s.keyboardReleased = keyboardReleased
         if soundOffered { s.sound = muted ? .muted : sound?.status.map { .playing(bufferMs: $0.bufferMs, dropouts: $0.dropouts) } ?? .quiet }
         statsView.render(s)
@@ -941,6 +948,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         })
     }
 
+    private var takesUdp: Bool { cloud == nil && udpVideo && ProcessInfo.processInfo.environment["GLIDE_UDP"] != "0" }
+
     /// The channel, decoder and message handlers for connection attempt `gen`.
     private func attach(_ conn: NWConnection, gen: Int) {
         let ch = SecureChannel(connection: conn, queue: net)
@@ -974,10 +983,25 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             DispatchQueue.main.async { self?.decodeError(gen, why) }
         }
         let perms = cloud?.permissions
-        ch.onMessage = { [weak self, weak ch] d in
+        videoOnUdp = false
+        self.udp?.stop()
+        let udp = takesUdp ? UdpViewer(queue: net) { [weak ch] m in ch?.send(ClientMessage.udp(m).encoded) } : nil
+        self.udp = udp
+        let handle = { [weak self, weak ch, weak udp] (d: Data) in
             guard let ch else { return }
+            self?.received(d, gen: gen, channel: ch, decoder: decoder, sound: sound, files: files, udp: udp, gate: gate, permissions: perms)
+        }
+        udp?.log = { viewerLog($0) }
+        udp?.onReceived = { meter.received(bytes: $0) }
+        udp?.onFrame = handle
+        udp?.onPath = { [weak self] on in
+            DispatchQueue.main.async { if let self, self.generation == gen { self.videoOnUdp = on } }
+        }
+        ch.onMessage = { d in
             meter.received(bytes: d.count)
-            self?.received(d, gen: gen, channel: ch, decoder: decoder, sound: sound, files: files, gate: gate, permissions: perms)
+            // A frame that was still on its way when the video moved to UDP.
+            if d.first == 0x40, udp?.active == true { return }
+            handle(d)
         }
         ch.onClose = { [weak self] err in DispatchQueue.main.async { self?.closed(gen, err) } }
     }
@@ -1068,7 +1092,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         sentViewSize = px
         sentMaxFps = fps
         gate.openHello()
-        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil)
+        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: udp != nil)
         if case .hello(let v, var caps, let w, let h, let mode, let f, let n) = hello {
             if let p = cloud?.permissions { caps = ManagedPermissions.viewerCaps(caps, p) }
             clip.hello(caps)
@@ -1091,7 +1115,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     /// Channel callback, on `net`. Video frames are handed off asynchronously to `VideoDecoder`'s
     /// serial decode queue so `net` never blocks; non-video messages go to the main thread.
-    private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: VideoDecoder, sound: SoundPlayer, files: ViewerFiles?, gate: StreamGate,
+    private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: VideoDecoder, sound: SoundPlayer, files: ViewerFiles?, udp: UdpViewer?, gate: StreamGate,
                           permissions: CloudPermissions?) {
         let m: HostMessage
         do { m = try HostMessage.decode(d) }
@@ -1105,6 +1129,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                     self.stop(message: "The host sent an invalid stream configuration: \(reason).")
                 }
             }
+            if let t = d.first, t == UdpPathMessage.offerType || t == UdpPathMessage.videoPathType, gate.isStreaming { udp?.malformed(type: t) }
             return
         }
         // Managed sessions also enforce the permissions on what the host sends (§6.3).
@@ -1114,6 +1139,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             // Fast mode only: no sharp layer, and every base frame is decoded and shown whole.
             guard gate.acceptsFrames, !sharp else { return }
             decoder.decode(data)
+            return
+        case let .udp(p):
+            guard gate.isStreaming else { return }
+            udp?.handle(p, hostIP: ch.connection.currentPath?.remoteEndpoint.flatMap(Session.hostString))
             return
         case let .audioFrame(seq, captureUs, pcm):
             guard gate.isStreaming else { return }
@@ -1138,6 +1167,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             ch.maxRecordBytes = RecordCipher.maxRecord
         case let .videoConfig(cfg):
             guard gate.isStreaming else { return }
+            udp?.config()  // hands the decoder the last frames before this config
             decoder.reset(codec: cfg.codec)
         case .authResult, .pairReveal: break
         case .pong:
@@ -1480,6 +1510,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         sound = nil
         files?.stop()
         files = nil
+        udp?.stop()
+        udp = nil
+        videoOnUdp = false
         shownTransfer = nil
         stopClipboard()
         clip.ended()

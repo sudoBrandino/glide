@@ -1191,7 +1191,7 @@ final class Session: @unchecked Sendable {
 
     /// An endpoint's host as a numeric address with its zone ("fe80::1%en0"), nil for a name. An
     /// IPv4-mapped IPv6 address comes back as IPv4.
-    private static func hostString(_ e: NWEndpoint) -> String? {
+    static func hostString(_ e: NWEndpoint) -> String? {
         guard case let .hostPort(host, _) = e else { return nil }
         switch host {
         case let .ipv4(a): return "\(a)"

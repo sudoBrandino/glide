@@ -35,11 +35,12 @@ In 0.9:
 - Bidirectional probing, so a firewall that blocks new flows in one direction is still crossed.
 - Automatic fallback to TCP and timed retries. Kill switches on both sides (§9.9).
 
+In 0.9.6: **Windows host → Mac viewer**, the same transport the other way round.
+
 Later:
 
 - FEC (parity fragments) for long-RTT paths, where a NACK round trip is too slow.
 - Audio on UDP.
-- The Windows host as a sender and the Mac viewer as a receiver.
 - Path MTU discovery (bigger datagrams on plain Ethernet).
 - Opus audio, and LTR/intra-refresh so a lost frame doesn't need a full keyframe.
 
@@ -52,6 +53,8 @@ Later:
 | Viewer (Windows) | `windows/src/net.rs`, `windows/src/win/app.rs`, `config.rs` | Caps bit 19, `UdpOffer` → bind and answer, the UDP receive thread, delivering reassembled messages into the same path as TCP video messages, `VideoPath` handling, `RequestKeyframe` on resync, the HUD's path indicator, `udp_video` / `--no-udp`. A big `SO_RCVBUF` (8 MiB). |
 | Host (Swift) | `mac/Sources/GlideCore/Udp*.swift` (new) | The same codec, sealing and replay window, checked by `glide-selftest` against the vectors. Sender: fragmenter, retransmission buffer, pacer, rate controller, tail probe. |
 | Host (Mac) | `mac/Sources/glide-host/{Session,Server}.swift` | One UDP socket next to the listener (port 7420, `conn_id` demux), `UdpOffer` for direct sessions, probing, `VideoPath` moves (to UDP and back), video messages through the UDP sender, `canSend` backpressure from the pacer, live encoder bitrate from the rate controller, `udp` in host.json and `GLIDE_UDP=0`, "Video: UDP / TCP" in the menu and log. |
+| Host (Rust) | `windows/src/udp/{sender,rate,host}.rs`, `windows/src/host/udp.rs` | The Mac host's sender for the Windows and Linux hosts: a state machine without I/O, a socket on the session's own address and TCP port, live encoder bitrate, `udp` in host.json and `GLIDE_UDP=0`. |
+| Viewer (Mac) | `mac/Sources/GlideCore/{UdpVideoReceiver,UdpViewer}.swift` | The Rust viewer's receiver in Swift, and its socket on the connection's network queue. `udpVideo` in viewer.json and `GLIDE_UDP=0`. |
 | Mock host | `tools/mock_host.py` | `--udp`: serves the viewer's UDP path with test streams, including induced loss, reordering and a blocked path, so the viewer can be tested without a Mac. |
 
 ## Testing

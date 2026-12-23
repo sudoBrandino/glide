@@ -124,9 +124,9 @@ import Testing
     }
 
     @Test func negotiationAndSetting() throws {
-        #expect(ViewerHello.caps(clipboard: true, files: true).contains(.files))
-        #expect(!ViewerHello.caps(clipboard: true, files: false).contains(.files))
-        #expect(!ViewerHello.caps(clipboard: true, files: true).contains(.fileClip), "pasting the PC's files isn't there yet")
+        #expect(ViewerHello.caps(clipboard: true, files: true, udp: true).contains(.files))
+        #expect(!ViewerHello.caps(clipboard: true, files: false, udp: true).contains(.files))
+        #expect(!ViewerHello.caps(clipboard: true, files: true, udp: true).contains(.fileClip), "pasting the PC's files isn't there yet")
         #expect(try JSONDecoder().decode(ViewerConfig.self, from: Data("{}".utf8)).files)
         #expect(try !JSONDecoder().decode(ViewerConfig.self, from: JSONEncoder().encode(ViewerConfig(files: false))).files)
     }
