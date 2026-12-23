@@ -1,0 +1,277 @@
+//! For tests/secure-services.ps1 only: what a program on the PC can try against the services of secure
+//! screens (`glide-secure.exe`). The script runs it as an administrator and as a standard user.
+//!
+//!   secure-probe OUT COMMAND ...     writes its lines to the file OUT; the last one is "done"
+
+#[cfg(not(windows))]
+fn main() {}
+
+#[cfg(windows)]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (out, rest) = args.split_first().expect("OUT COMMAND");
+    probe::OUT.set(std::fs::File::create(out).unwrap()).unwrap();
+    std::panic::set_hook(Box::new(|p| {
+        probe::say(format!("panicked: {p}"));
+        std::process::exit(1);
+    }));
+    probe::run(&rest.iter().map(String::as_str).collect::<Vec<_>>());
+    probe::say("done");
+}
+
+#[cfg(windows)]
+mod probe {
+    use glide::crypto::{Opener, Sealer};
+    use glide::handshake::{identity_public, ViewerHandshake, HOST_PREAMBLE_LEN};
+    use glide::secure::pipe_a::{Answer, Ask, Reader};
+    use glide::secure::pipe_b::ToService;
+    use glide::secure::store::List;
+    use glide::secure::win::io::{who, Access, Conn, Handle, Stop};
+    use glide::secure::win::{BROKER_SID, PIPE_A, PIPE_CLIENT, SYSTEM_SID};
+    use glide::secure::wire::{ToBroker, ToViewer};
+    use glide::secure::SECURE;
+    use std::io::Write;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
+    use windows::Win32::Security::*;
+    use windows::Win32::Storage::FileSystem::*;
+    use windows::Win32::System::Threading::*;
+    use x25519_dalek::StaticSecret;
+
+    pub static OUT: OnceLock<std::fs::File> = OnceLock::new();
+    const SHORT: Duration = Duration::from_secs(5);
+
+    pub fn say(s: impl std::fmt::Display) {
+        let _ = writeln!(OUT.get().unwrap(), "{s}");
+    }
+
+    fn secret(n: &str) -> StaticSecret {
+        StaticSecret::from([n.parse().unwrap(); 32])
+    }
+    fn public(n: &str) -> [u8; 32] {
+        identity_public(&secret(n))
+    }
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    /// For the list only: a viewer named by its number, an account that doesn't matter here.
+    fn me() -> String {
+        let mut t = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) }.unwrap();
+        who(&Handle(t)).unwrap().0
+    }
+
+    pub fn run(args: &[&str]) {
+        match args {
+            ["names"] => say(format!("{BROKER_SID} {SYSTEM_SID} {}", me())),
+            ["public", n] => say(hex(&public(n))),
+            // Reads a list as the services do.
+            ["list", file] => say(format!("{:?}", List::decode(&std::fs::read(file).unwrap()))),
+            ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap()),
+            ["status"] => ask(Ask::Status),
+            ["remove", n] => ask(Ask::Remove(public(n))),
+            ["remove-all"] => ask(Ask::RemoveAll),
+            ["anonymous"] => anonymous(),
+            ["open", pipe] => open(pipe),
+            // Another instance of a pipe, or the pipe before the service has it. Holds it.
+            ["serve", pipe, seconds] => serve(pipe, seconds.parse().unwrap()),
+            ["crowd", n] => crowd(n.parse().unwrap()),
+            ["junk"] => junk(),
+            ["token", pid] => token(pid.parse().unwrap()),
+            ["process", pid] => process(pid.parse().unwrap()),
+            ["file", path] => file(path),
+            _ => panic!("{args:?}?"),
+        }
+    }
+
+    fn answers(c: &Conn, wait: Duration, mut on: impl FnMut(Answer) -> bool) {
+        let (mut r, mut buf, account) = (Reader::default(), vec![0; 65536], me());
+        loop {
+            match c.read(&mut buf, Some(wait)) {
+                Ok(n) => r.push(&buf[..n]),
+                Err(e) => return say(format!("end: {}", if e == Stop::TimedOut { "nothing more" } else { "disconnected" })),
+            }
+            while let Some(a) = r.answer(&account).expect("a valid answer") {
+                if !on(a) {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn ask(a: Ask) {
+        let c = Conn::open(PIPE_A).unwrap();
+        c.write(&a.encode(), SHORT).unwrap();
+        answers(&c, SHORT, |a| {
+            say(match a {
+                Answer::List { viewers, .. } => format!("list: {}", viewers.iter().map(|v| format!("{} {}", v.name, hex(&v.viewer))).collect::<Vec<_>>().join(", ")),
+                a => format!("{a:?}"),
+            });
+            true
+        });
+    }
+
+    /// A Mac: the whole inner connection. It says what the broker tells it, with the time in ms.
+    fn viewer(n: &str, seconds: u64) {
+        let (c, start) = (Conn::open(PIPE_A).unwrap(), Instant::now());
+        let send = |b: &[u8]| c.write(&Ask::Data(b.to_vec()).encode(), SHORT).is_ok();
+        c.write(&Ask::Carry.encode(), SHORT).unwrap();
+        let mut hs = Some(ViewerHandshake::with_suite(&SECURE, secret(n), &format!("Mac {n}"), None, None));
+        send(&hs.as_mut().unwrap().first_flight());
+        let mut keys: Option<(Opener, Sealer)> = None;
+        let mut data = vec![];
+        answers(&c, Duration::from_secs(8), |a| {
+            let Answer::Data(d) = a else {
+                say(format!("{} {a:?}", start.elapsed().as_millis()));
+                return true;
+            };
+            data.extend(d);
+            if hs.is_some() && data.len() > HOST_PREAMBLE_LEN + 2 {
+                let len = u16::from_le_bytes([data[HOST_PREAMBLE_LEN], data[HOST_PREAMBLE_LEN + 1]]) as usize;
+                let rest = data.split_off(HOST_PREAMBLE_LEN + 2 + len);
+                let version = SECURE.parse_host_preamble(data[..HOST_PREAMBLE_LEN].try_into().unwrap()).unwrap();
+                let mut h = hs.take().unwrap();
+                h.read_msg2(&data[HOST_PREAMBLE_LEN + 2..], version).unwrap();
+                data = rest;
+                let m3 = h.write_msg3(0);
+                let e = h.finish();
+                keys = Some((Opener::new(e.recv_key()), Sealer::new(e.send_key())));
+                send(&m3);
+            }
+            let Some((opener, sealer)) = &mut keys else { return true };
+            while data.len() >= 4 && data.len() >= 4 + u32::from_le_bytes(data[..4].try_into().unwrap()) as usize {
+                let len = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+                let mut m: Vec<u8> = data.drain(..4 + len).skip(4).collect();
+                opener.open_in_place(&mut m).unwrap();
+                match ToViewer::decode(&m).unwrap() {
+                    ToViewer::Challenge(ch) => drop(send(&sealer.seal(&ToBroker::Alive(ch).encode()))),
+                    ToViewer::Screen(s) => say(format!("{} screen {:?} {:?} {:?}", start.elapsed().as_millis(), s.kind, s.access, s.why)),
+                    m => say(format!("{} {m:?}", start.elapsed().as_millis())),
+                }
+            }
+            start.elapsed().as_secs() < seconds
+        });
+    }
+
+    fn create(name: &str, rights: u32, flags: u32) -> windows::core::Result<Handle> {
+        let name = wide(name);
+        unsafe { CreateFileW(PCWSTR(name.as_ptr()), rights, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(flags), None) }.map(Handle)
+    }
+
+    /// Lets the broker see nothing of who it is.
+    fn anonymous() {
+        let h = create(PIPE_A, PIPE_CLIENT, SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0).unwrap();
+        let mut n = 0;
+        let sent = unsafe { WriteFile(h.0, Some(&Ask::Status.encode()), Some(&mut n), None) };
+        let mut buf = [0u8; 256];
+        let got = sent.and_then(|_| unsafe { ReadFile(h.0, Some(&mut buf), Some(&mut n), None) });
+        say(if got.is_ok() && n > 0 { "answered" } else { "disconnected" });
+    }
+
+    fn result<T>(what: &str, r: windows::core::Result<T>) {
+        say(match r {
+            Ok(_) => format!("{what}: allowed"),
+            Err(e) => format!("{what}: refused {:#x}", e.code().0),
+        });
+    }
+
+    fn open(pipe: &str) {
+        for (what, rights) in [("client", PIPE_CLIENT), ("read", GENERIC_READ.0), ("write", FILE_WRITE_DATA.0), ("generic", (GENERIC_READ | GENERIC_WRITE).0), ("change access", WRITE_DAC.0), ("take", WRITE_OWNER.0)] {
+            result(what, create(pipe, rights, 0));
+        }
+    }
+
+    fn serve(pipe: &str, seconds: u64) {
+        let access = Access::new("D:(A;;GA;;;WD)").unwrap();
+        match Conn::serve(pipe, &access, 8, false) {
+            Err(e) => say(format!("refused: {e}")),
+            Ok(c) => {
+                say("created");
+                // Whoever comes: is it anyone to be taken in, and what does it say?
+                let c = std::sync::Arc::new(c);
+                let c2 = c.clone();
+                std::thread::spawn(move || loop {
+                    if c2.accept().is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 256];
+                    match c2.read_exact(&mut buf, Some(Duration::from_secs(1))) {
+                        Ok(()) => say(format!("got {:?}", ToService::decode(&buf))),
+                        Err(_) => say("a client came and said nothing"),
+                    }
+                    c2.next_client();
+                });
+                std::thread::sleep(Duration::from_secs(seconds));
+                c.close();
+            }
+        }
+    }
+
+    /// How many connections stay open that say nothing, and after how long they are gone.
+    fn crowd(n: usize) {
+        let all: Vec<_> = (0..n).filter_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            Conn::open(PIPE_A).ok()
+        }).collect();
+        let open = |wait| all.iter().filter(|c| c.read(&mut [0; 64], Some(wait)) == Err(Stop::TimedOut)).count();
+        say(format!("open: {}", open(Duration::from_millis(100))));
+        std::thread::sleep(Duration::from_secs(6));
+        // They got an answer first.
+        open(Duration::from_millis(10));
+        say(format!("open later: {}", open(Duration::from_millis(100))));
+    }
+
+    /// As much as it can.
+    fn junk() {
+        let c = Conn::open(PIPE_A).unwrap();
+        c.write(&Ask::Carry.encode(), SHORT).unwrap();
+        let (block, mut sent) = (Ask::Data(vec![7; 60_000]).encode(), 0);
+        while sent < 100 << 20 && c.write(&block, SHORT).is_ok() {
+            sent += block.len();
+        }
+        say(format!("sent less than 1 MB: {}", sent < 1 << 20));
+    }
+
+    /// What a process may do.
+    fn token(pid: u32) {
+        unsafe {
+            let p = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap());
+            let mut t = HANDLE::default();
+            OpenProcessToken(p.0, TOKEN_QUERY, &mut t).unwrap();
+            let t = Handle(t);
+            let (mut buf, mut n) = (vec![0u64; 1024], 0);
+            GetTokenInformation(t.0, TokenPrivileges, Some(buf.as_mut_ptr().cast()), 8192, &mut n).unwrap();
+            let p = &*buf.as_ptr().cast::<TOKEN_PRIVILEGES>();
+            let names = std::slice::from_raw_parts(p.Privileges.as_ptr(), p.PrivilegeCount as usize).iter().map(|l| {
+                let (mut name, mut len) = ([0u16; 64], 64);
+                LookupPrivilegeNameW(PCWSTR::null(), &l.Luid, Some(windows::core::PWSTR(name.as_mut_ptr())), &mut len).unwrap();
+                String::from_utf16_lossy(&name[..len as usize])
+            });
+            say(format!("account {}", who(&t).unwrap().0));
+            say(format!("privileges {}", names.collect::<Vec<_>>().join(" ")));
+            GetTokenInformation(t.0, TokenRestrictedSids, Some(buf.as_mut_ptr().cast()), 8192, &mut n).unwrap();
+            say(format!("restricting SIDs {}", (*buf.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount));
+        }
+    }
+
+    fn process(pid: u32) {
+        for (what, rights) in [
+            ("read memory", PROCESS_VM_READ), ("write memory", PROCESS_VM_WRITE | PROCESS_VM_OPERATION), ("start thread", PROCESS_CREATE_THREAD), ("copy handles", PROCESS_DUP_HANDLE),
+            ("end", PROCESS_TERMINATE), ("change access", PROCESS_WRITE_DAC),
+        ] {
+            result(what, unsafe { OpenProcess(rights, false, pid) }.map(Handle));
+        }
+    }
+
+    fn file(path: &str) {
+        for (what, rights) in [("read", FILE_GENERIC_READ.0), ("write", FILE_WRITE_DATA.0), ("delete", DELETE.0), ("change access", WRITE_DAC.0), ("take", WRITE_OWNER.0)] {
+            result(what, create(path, rights, FILE_FLAG_BACKUP_SEMANTICS.0));
+        }
+    }
+}

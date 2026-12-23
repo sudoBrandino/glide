@@ -1,0 +1,225 @@
+//! `GlideSecure`, the service that runs as SYSTEM. It serves one client, the broker, and reads nothing
+//! but messages of one fixed size from it.
+
+use super::io::{Access, Conn, Stop};
+use super::{files, log, scm, wts, Result, BROKER_SID, PIPE_B, SERVICE};
+use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
+use crate::secure::service::{Save, Service, LOOK_EVERY};
+use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+use zeroize::Zeroize;
+
+/// The broker has this long for its first message, and to take what the service writes.
+const PATIENCE: Duration = Duration::from_secs(2);
+/// Messages that wait for the service. The broker waits when there are more.
+const WAITING: usize = 16;
+/// How soon it tries again to write the list.
+const SAVE_AGAIN: Duration = Duration::from_secs(10);
+
+struct Disk(PathBuf);
+
+impl Save for Disk {
+    fn save(&mut self, list: &List) -> bool {
+        match files::write(&self.0, files::LIST, &list.encode()) {
+            Ok(()) => true,
+            Err(e) => {
+                log(SERVICE, &format!("The list of allowed computers couldn't be saved: {e}"));
+                false
+            }
+        }
+    }
+}
+
+enum Event {
+    Connected,
+    Message(ToService),
+    Gone,
+}
+
+/// Between the thread that reads the pipe and the service.
+#[derive(Default)]
+struct Inbox {
+    events: Mutex<VecDeque<Event>>,
+    taken: Condvar,
+}
+
+impl Inbox {
+    /// Waits while there are too many.
+    fn push(&self, e: Event) {
+        let mut q = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        while q.len() >= WAITING {
+            q = self.taken.wait(q).unwrap_or_else(PoisonError::into_inner);
+        }
+        q.push_back(e);
+        drop(q);
+        scm::wake();
+    }
+    fn take(&self) -> VecDeque<Event> {
+        let q = std::mem::take(&mut *self.events.lock().unwrap_or_else(PoisonError::into_inner));
+        self.taken.notify_all();
+        q
+    }
+    fn is_empty(&self) -> bool {
+        self.events.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+}
+
+/// The broker's key is made once, at the first start.
+fn prepare(folder: &std::path::Path) -> Result<List> {
+    files::prepare(folder)?;
+    match files::read(folder, files::KEY, KEY_FILE_LEN)? {
+        Some(mut file) => {
+            let good = decode_key(&file).map(|mut k| k.zeroize()).is_some();
+            file.zeroize();
+            // Never replaced silently: the Macs know the PC by it.
+            if !good {
+                return Err(format!("{} is damaged", files::KEY));
+            }
+        }
+        None => {
+            let mut key = [0u8; 32];
+            getrandom::fill(&mut key).map_err(|e| format!("random numbers: {e}"))?;
+            let mut file = encode_key(&key);
+            let written = files::write(folder, files::KEY, &file);
+            key.zeroize();
+            file.zeroize();
+            written?;
+        }
+    }
+    let Some(file) = files::read(folder, files::LIST, MAX_LIST)? else { return Ok(List::default()) };
+    // Not taken for an empty list: the next save would lose what someone may still want to see.
+    List::decode(&file).map_err(|e| format!("{} is damaged: {e}", files::LIST))
+}
+
+pub fn run() -> Result<()> {
+    let folder = files::folder()?;
+    let mut service = Service::new(prepare(&folder)?, Disk(folder));
+    // SYSTEM is the owner explicitly: otherwise it would be the administrators. The broker checks it.
+    let access = Access::new(&format!("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;{:#x};;;{BROKER_SID})", super::PIPE_CLIENT))?;
+    // The one instance is never closed, so the name can't be taken while the service runs.
+    let pipe = Arc::new(Conn::serve(PIPE_B, &access, 1, true)?);
+    let inbox = Arc::new(Inbox::default());
+    {
+        let (pipe, inbox) = (pipe.clone(), inbox.clone());
+        std::thread::Builder::new().name("pipe".into()).spawn(move || serve(&pipe, &inbox)).map_err(|e| format!("thread: {e}"))?;
+    }
+
+    let (mut next_look, mut next_save) = (Instant::now(), Instant::now());
+    loop {
+        let look = (!service.sessions().is_empty()).then_some(next_look);
+        let save = service.unsaved().then_some(next_save);
+        let told = scm::wait(look.into_iter().chain(save).min(), || !inbox.is_empty());
+        if told.stop {
+            pipe.close();
+            return Ok(());
+        }
+        let mut say = vec![];
+        let mut look = Instant::now() >= next_look;
+        // First what Windows says: the screen isn't the desktop from here on.
+        for (session, notice) in told.notices {
+            say.extend(service.notice(session, notice));
+            look = true;
+        }
+        for e in inbox.take() {
+            match e {
+                Event::Connected => {
+                    service.broker_gone();
+                    say.clear();
+                    say.push(FromService::Hello { version: VERSION });
+                }
+                Event::Gone => {
+                    service.broker_gone();
+                    say.clear();
+                }
+                Event::Message(m) => {
+                    look |= matches!(m, ToService::Viewer { .. });
+                    say.extend(service.from_broker(m, Instant::now()));
+                }
+            }
+        }
+        send(&pipe, &mut say);
+        if look {
+            let policy = wts::policy();
+            let seconds = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            for session in service.sessions() {
+                say.extend(service.look(session, &wts::facts(session), policy, Instant::now(), seconds));
+            }
+            send(&pipe, &mut say);
+            next_look = Instant::now() + LOOK_EVERY;
+        }
+        if service.unsaved() && Instant::now() >= next_save {
+            service.save();
+            next_save = Instant::now() + SAVE_AGAIN;
+        }
+    }
+}
+
+/// A broker that doesn't take a message is as good as gone: it would go on with an old screen.
+fn send(pipe: &Conn, say: &mut Vec<FromService>) {
+    for m in say.drain(..) {
+        if pipe.write(&m.encode(), PATIENCE).is_err() {
+            pipe.next_client();
+            return;
+        }
+    }
+}
+
+/// One broker after the other.
+fn serve(pipe: &Conn, inbox: &Inbox) {
+    loop {
+        match pipe.accept() {
+            Ok(()) => {}
+            Err(Stop::Closed) => return,
+            Err(_) => {
+                pipe.next_client();
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        }
+        // The access list lets nobody else in but SYSTEM. This is the second check.
+        match pipe.client() {
+            Ok((sid, _)) if sid == BROKER_SID => {
+                if let Err(e) = messages(pipe, inbox) {
+                    log(SERVICE, &format!("The connection to the broker ended: {e}"));
+                }
+                inbox.push(Event::Gone);
+                // What was meant for this broker must not reach the next one.
+                while !inbox.is_empty() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok((sid, _)) => log(SERVICE, &format!("Refused a connection from {sid}")),
+            Err(e) => log(SERVICE, &format!("Refused a connection: {e}")),
+        }
+        pipe.next_client();
+    }
+}
+
+/// Ok: the broker went away.
+fn messages(pipe: &Conn, inbox: &Inbox) -> Result<()> {
+    let mut buf = [0u8; SIZE];
+    let mut read = |wait| pipe.read_exact(&mut buf, wait).map(|_| ToService::decode(&buf));
+    match read(Some(PATIENCE)) {
+        Ok(Ok(ToService::Hello { version: VERSION })) => {}
+        Ok(Ok(ToService::Hello { version })) => {
+            // It learns ours and stays away.
+            let _ = pipe.write(&FromService::Hello { version: VERSION }.encode(), PATIENCE);
+            std::thread::sleep(PATIENCE);
+            return Err(format!("it has version {version}, not {VERSION}"));
+        }
+        Ok(_) => return Err("unexpected first message".into()),
+        Err(e) => return Err(e.to_string()),
+    }
+    inbox.push(Event::Connected);
+    loop {
+        match read(None) {
+            Ok(Ok(ToService::Hello { .. })) => return Err("a second hello".into()),
+            Ok(Ok(m)) => inbox.push(Event::Message(m)),
+            Ok(Err(e)) => return Err(e.0.into()),
+            Err(_) => return Ok(()),
+        }
+    }
+}
