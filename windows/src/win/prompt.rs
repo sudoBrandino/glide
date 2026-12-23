@@ -352,6 +352,7 @@ mod tests {
     /// Return, typed just when the window appears, doesn't allow anything.
     #[test]
     fn a_stray_return_is_a_no() {
+        let _screen = super::super::ui_window::screen();
         let t = with("stray", |h| unsafe {
             let _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
             let _ = PostMessageW(Some(h), WM_KEYUP, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
@@ -363,6 +364,7 @@ mod tests {
     /// It can be answered only after the delay; it is as high as its content and can't be resized.
     #[test]
     fn it_can_be_answered_after_the_delay() {
+        let _screen = super::super::ui_window::screen();
         let t = with("delay", |h| unsafe {
             let mut before = RECT::default();
             GetWindowRect(h, &mut before).unwrap();
@@ -381,6 +383,7 @@ mod tests {
     /// The request goes away, or nobody answers. Its owner can be used again afterwards.
     #[test]
     fn it_ends_by_itself() {
+        let _screen = super::super::ui_window::screen();
         let cancel = AtomicBool::new(false);
         // SAFETY: a plain hidden window of this thread, destroyed below.
         let owner = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("owner"), WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, None, None, None, None) }.unwrap();

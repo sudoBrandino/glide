@@ -973,6 +973,14 @@ impl Dwm {
     }
 }
 
+/// Tests that put a window on the screen take turns: another one coming to the front redraws a window
+/// that should rest, and makes a guarded question wait again, as it should.
+#[cfg(test)]
+pub(super) fn screen() -> std::sync::MutexGuard<'static, ()> {
+    static SCREEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SCREEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,6 +1076,7 @@ mod tests {
     /// Keys, text and the mouse, as Windows sends them, do what they say.
     #[test]
     fn a_window_takes_input() {
+        let _screen = screen();
         let t = open(None, 5, |d| {
             d.key(VK_DOWN);
             d.key(VK_RETURN);
@@ -1093,6 +1102,7 @@ mod tests {
     /// Nothing is drawn while nothing happens.
     #[test]
     fn an_idle_window_rests() {
+        let _screen = screen();
         let t = open(None, 5, |d| {
             d.rest(700);
             d.post(WM_PAGE, 0, 0);
@@ -1109,6 +1119,7 @@ mod tests {
     #[test]
     #[ignore]
     fn motion() {
+        let _screen = screen();
         SCALE.set(Some(1.5));
         for (name, w, h) in [("980 x 680", 1470, 1020), ("3840 x 2160", 3840, 2160)] {
             let t = open(Some((w, h)), 40, move |d| {
