@@ -94,8 +94,10 @@ jobs:
     name: Analyze (swift)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.swift != 'false' }}
-    runs-on: macos-latest
-    timeout-minutes: 45
+    # Intel, because GitHub is short of arm64 Macs. The analysis reads the source, so the machine
+    # makes no difference to its results.
+    runs-on: macos-26-intel
+    timeout-minutes: 60
     permissions:
       actions: read
       contents: read
