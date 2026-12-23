@@ -1,7 +1,7 @@
 import Foundation
 
-public enum Codec: UInt8 { case hevc = 1, h264 = 2 }
-public enum Chroma: UInt8 { case yuv420 = 0, yuv444 = 1 }
+public enum Codec: UInt8, Sendable { case hevc = 1, h264 = 2 }
+public enum Chroma: UInt8, Sendable { case yuv420 = 0, yuv444 = 1 }
 public enum StreamMode: UInt8 { case fast = 0, sharp = 1, hybrid = 2 }
 
 /// Changed region of a base-layer frame, in encoded pixels.
@@ -280,7 +280,7 @@ public struct ClipboardData: Equatable, Sendable {
     }
 }
 
-public struct VideoConfig: Equatable {
+public struct VideoConfig: Equatable, Sendable {
     public var width: UInt16
     public var height: UInt16
     public var codec: Codec
