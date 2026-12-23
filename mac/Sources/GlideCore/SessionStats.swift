@@ -1,0 +1,76 @@
+import Foundation
+
+// The stats overlay of a session (⌃⌥⇧H): rates from running totals, and its text. The same figures
+// as the Windows viewer's (windows/src/hud.rs).
+
+/// Running totals at one moment.
+public struct SessionCounters: Equatable, Sendable {
+    public var timeUs: UInt64 = 0
+    /// Frames decoded and handed to the display.
+    public var frames: UInt64 = 0
+    /// Bytes received, after decryption.
+    public var bytes: UInt64 = 0
+    /// Total decode time.
+    public var decodeUs: UInt64 = 0
+
+    public init(timeUs: UInt64 = 0, frames: UInt64 = 0, bytes: UInt64 = 0, decodeUs: UInt64 = 0) {
+        self.timeUs = timeUs; self.frames = frames; self.bytes = bytes; self.decodeUs = decodeUs
+    }
+}
+
+/// The totals of one connection, added to from the network and decoder threads.
+public final class SessionMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var c = SessionCounters()
+
+    public init() {}
+    public func received(bytes: Int) { lock.withLock { c.bytes &+= UInt64(max(bytes, 0)) } }
+    public func shown(decodeUs: UInt64) { lock.withLock { c.frames &+= 1; c.decodeUs &+= decodeUs } }
+    public func sample(at timeUs: UInt64) -> SessionCounters {
+        lock.withLock { var s = c; s.timeUs = timeUs; return s }
+    }
+}
+
+public struct SessionRates: Equatable, Sendable {
+    public var fps = 0.0
+    public var mbps = 0.0
+    /// Mean per frame; nil when no frame arrived.
+    public var decodeMs: Double?
+
+    public init(fps: Double = 0, mbps: Double = 0, decodeMs: Double? = nil) { self.fps = fps; self.mbps = mbps; self.decodeMs = decodeMs }
+
+    public static func between(_ a: SessionCounters, _ b: SessionCounters) -> SessionRates {
+        func diff(_ x: UInt64, _ y: UInt64) -> Double { y > x ? Double(y - x) : 0 }
+        let dt = max(diff(a.timeUs, b.timeUs) / 1e6, 0.001)
+        let frames = diff(a.frames, b.frames)
+        return SessionRates(fps: frames / dt, mbps: diff(a.bytes, b.bytes) * 8 / dt / 1e6,
+                            decodeMs: frames > 0 ? diff(a.decodeUs, b.decodeUs) / frames / 1000 : nil)
+    }
+}
+
+public struct SessionStats: Equatable, Sendable {
+    public var computer: String
+    public var video: VideoConfig?
+    public var rates = SessionRates()
+    public var rttMs: Double?
+    /// The size and frame rate asked for.
+    public var view: (w: Int, h: Int) = (0, 0)
+    public var maxFps = 0
+    public var keyboardReleased = false
+
+    public init(computer: String) { self.computer = computer }
+
+    public static func == (a: SessionStats, b: SessionStats) -> Bool { a.lines == b.lines }
+
+    public var lines: [String] {
+        func ms(_ v: Double?) -> String { v.map { String(format: "%.1f ms", $0) } ?? "–" }
+        var out = ["Glide · \(computer)"]
+        guard let v = video else { return out + ["not connected"] }
+        out.append(String(format: "%3.0f fps", rates.fps) + "   decode \(ms(rates.decodeMs))   rtt \(ms(rttMs))")
+        let codec = v.codec == .hevc ? "HEVC" : "H.264", chroma = v.chroma == .yuv444 ? "4:4:4" : "4:2:0"
+        out.append(String(format: "%.1f Mbps", rates.mbps) + " TCP   \(v.width)×\(v.height) \(codec) \(chroma)")
+        out.append("asked for \(view.w)×\(view.h), up to \(maxFps) fps")
+        if keyboardReleased { out.append("keyboard released (\(ShortcutBindings.label(.releaseKeyboard)))") }
+        return out
+    }
+}
