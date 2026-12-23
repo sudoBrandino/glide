@@ -72,8 +72,9 @@ fn status(v: &app::View) -> ((String, Tone), String) {
         }
         if session {
             ("This PC is being controlled", Tone::Good)
-        } else if v.firewall.is_some() {
-            lines.insert(0, "Windows Firewall keeps your Mac out: see below.".into());
+        } else if v.firewall.is_some() && head.1 == Tone::Good {
+            // In place of how it can be reached.
+            lines[0] = "Windows Firewall keeps your Mac out: see below.".into();
             ("Your Mac can’t connect yet", Tone::Attention)
         } else {
             head
@@ -94,8 +95,8 @@ fn pairing_text(v: &app::View, paired: usize) -> String {
     }
     match s.pairing_left {
         Some(left) => format!("Open for {}:{:02}. Open Glide on the Mac, select this PC, then type the code it shows here.", left / 60, left % 60),
-        None if paired == 0 => "Then open Glide on the Mac and choose this PC. Both screens must confirm the same code.".into(),
-        None => "Pairing stays open for two minutes. Both screens must confirm the same code.".into(),
+        None if paired == 0 => "Choose Pair a computer, then open Glide on the Mac and choose this PC. The Mac shows a code to type here.".into(),
+        None => "Pairing stays open for two minutes. The Mac shows a code to type here.".into(),
     }
 }
 

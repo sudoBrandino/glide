@@ -204,7 +204,7 @@ impl HostCheck {
     pub fn summary(self) -> String {
         let status = self.summary_status();
         if self.rules.public {
-            format!("{status} A Public network is active. Repair excludes Public networks.")
+            format!("{status} This PC is on a Public network now, which Glide’s rule leaves out. If you trust this network, set it to Private in Windows Settings → Network & internet.")
         } else {
             status.into()
         }
@@ -217,11 +217,11 @@ impl HostCheck {
         } else if self.custom {
             "A custom or managed firewall rule may block Glide Host. Ask your administrator to review it."
         } else if self.rules.block > 0 {
-            "Windows Firewall blocks this host. Choose Repair to disable the Windows prompt block."
+            "Windows Firewall blocks this host, because its question was closed or answered with Cancel. Choose Repair to undo that."
         } else if self.rules.allow == 0 {
-            "No matching Private network rule. Choose Repair to allow this host on Private and Domain networks."
+            "Windows Firewall keeps your Mac from reaching this host. Choose Repair to let it in on Private and Domain networks."
         } else {
-            "Found a matching Private network rule. Test the connection from your Mac."
+            "Windows Firewall lets your Mac reach this host."
         }
     }
 }
