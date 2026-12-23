@@ -336,3 +336,70 @@ impl Drop for Devices {
         let _ = self.conn.flush();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::LocalClip;
+    use crate::host::clipboard::ClipSync;
+    use crate::protocol::{ClipboardData, ClipboardPrivacy, ClientMsg, CLIPBOARD_MAX_BYTES};
+
+    const COPIED: &str = "divorce-papers";
+
+    /// PRIVACY.md promises that this host's log doesn't say what was typed or copied. Runs
+    /// `log_samples` in a process of its own and reads everything it logged.
+    #[test]
+    fn the_log_doesnt_say_what_was_typed_or_copied() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host::linux::inject::tests::log_samples", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        assert!(out.status.success(), "{log}");
+        for line in [
+            "input: releasing left button, 2 keys\n",
+            "clipboard: content marked as a secret, not sent\n",
+            "clipboard: text too large",
+            "clipboard: ignoring ",
+            "dropped: ",
+        ] {
+            assert!(log.contains(line), "nothing logged {line:?}:\n{log}");
+        }
+        assert!(!log.contains(COPIED), "the log has what was copied:\n{log}");
+    }
+
+    #[test]
+    #[ignore = "the_log_doesnt_say_what_was_typed_or_copied runs it"]
+    fn log_samples() {
+        // Without a desktop: a session that ends while keys are held.
+        let mut i = Injector {
+            held: Held::default(),
+            devices: None,
+            last_try: Some(Instant::now()),
+            last_error: None,
+            active: Arc::new(Activity(Default::default())),
+            display: String::new(),
+        };
+        i.held.key(0x07, true);
+        i.held.key(0xE1, true);
+        i.held.button(0, true);
+        i.release_all();
+
+        let sealer = crate::crypto::Sealer::new(&crate::identity::Identity::generate().public());
+        let mut c = ClipSync::new(crate::net::Sender::with_writer(Box::new(std::io::sink()), None, sealer), true, false, true);
+        c.start(1);
+        let large = COPIED.repeat(CLIPBOARD_MAX_BYTES / COPIED.len() + 1);
+        assert!(!c.changed(2, true));
+        assert!(c.changed(3, false));
+        c.local(LocalClip::Text(large.clone()), false, 3);
+        let d = |text: &str| ClipboardData { seq: 1, text: Some(text.into()), png: None };
+        assert!(c.incoming(d(&large), ClipboardPrivacy::Ordinary, 3).is_none());
+        c.incoming(ClipboardData { seq: 2, text: None, png: Some(COPIED.into()) }, ClipboardPrivacy::Ordinary, 3);
+        assert!(c.incoming(d(COPIED), ClipboardPrivacy::Concealed, 3).is_some());
+
+        // As the session logs a message it can't read.
+        let mut m = ClientMsg::Clipboard(d(COPIED)).encode();
+        m.truncate(m.len() - 1);
+        eprintln!("dropped: {}", crate::host::stream::dispatch(&m).unwrap_err());
+    }
+}

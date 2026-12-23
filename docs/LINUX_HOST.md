@@ -56,7 +56,7 @@ After that, the paired computer connects whenever you are logged in.
 | `glide host unpair NAME` | Removes one |
 
 Settings, keys and pairings are in `~/.config/glide`, readable only by you. The log is
-`journalctl --user -u glide-host`.
+`journalctl --user -u glide-host`; [what it contains and how to delete it](PRIVACY.md#linux-preview).
 
 ## Update
 
