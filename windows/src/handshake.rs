@@ -33,8 +33,88 @@ pub const HOST_FLAG_PAIRING_OPEN: u8 = 1;
 /// no longer knows this viewer).
 pub const VIEWER_FLAG_PAIR_REQUEST: u8 = 1;
 
-pub const COMMIT_LABEL: &[u8] = b"glide-v2 pair commit";
-pub const SAS_LABEL: &[u8] = b"glide-v2 sas";
+/// Everything that keeps the handshakes of two kinds of connection apart: a message made for one
+/// never fits the other.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Suite {
+    pub magic: &'static [u8; 4],
+    pub version: u16,
+    /// Put in front of the ClientPreamble in the Noise prologue.
+    pub prologue: &'static [u8],
+    pub commit_label: &'static [u8],
+    pub sas_label: &'static [u8],
+}
+
+/// The ordinary Glide session (PROTOCOL.md §1).
+pub static SESSION: Suite =
+    Suite { magic: MAGIC_V2, version: VERSION, prologue: b"", commit_label: b"glide-v2 pair commit", sas_label: b"glide-v2 sas" };
+
+impl Suite {
+    pub fn client_preamble(&self) -> [u8; CLIENT_PREAMBLE_LEN] {
+        let mut p = [0u8; CLIENT_PREAMBLE_LEN];
+        p[..4].copy_from_slice(self.magic);
+        p[4..6].copy_from_slice(&self.version.to_le_bytes()); // max version
+        p[6..8].copy_from_slice(&self.version.to_le_bytes()); // min version
+        p
+    }
+
+    pub fn host_preamble(&self, version: u16, status: u16) -> [u8; HOST_PREAMBLE_LEN] {
+        let mut p = [0u8; HOST_PREAMBLE_LEN];
+        p[..4].copy_from_slice(self.magic);
+        p[4..6].copy_from_slice(&version.to_le_bytes());
+        p[6..8].copy_from_slice(&status.to_le_bytes());
+        p
+    }
+
+    /// Parse a HostPreamble. Ok(version) only for status 0.
+    pub fn parse_host_preamble(&self, p: &[u8; HOST_PREAMBLE_LEN]) -> Result<u16, HsError> {
+        if &p[..4] != self.magic {
+            return Err(HsError::BadMagic { v1: &p[..4] == MAGIC_V1 });
+        }
+        let version = u16::from_le_bytes([p[4], p[5]]);
+        let status = u16::from_le_bytes([p[6], p[7]]);
+        if status != ST_OK {
+            return Err(HsError::Status { version, status });
+        }
+        if version != self.version {
+            return Err(HsError::Status { version, status: ST_UNSUPPORTED_VERSION });
+        }
+        Ok(version)
+    }
+
+    /// Host side: parse a ClientPreamble; returns (max, min) versions.
+    pub fn parse_client_preamble(&self, p: &[u8]) -> Result<(u16, u16), HsError> {
+        if p.len() < CLIENT_PREAMBLE_LEN {
+            return Err(HsError::Malformed("short preamble"));
+        }
+        if &p[..4] != self.magic {
+            return Err(HsError::BadMagic { v1: &p[..4] == MAGIC_V1 });
+        }
+        Ok((u16::from_le_bytes([p[4], p[5]]), u16::from_le_bytes([p[6], p[7]])))
+    }
+
+    pub fn commitment(&self, n_h: &[u8; 32]) -> [u8; 32] {
+        let mut d = Sha256::new();
+        d.update(self.commit_label);
+        d.update(n_h);
+        d.finalize().into()
+    }
+
+    /// The 6-digit Short Authentication String of a pairing.
+    pub fn sas_code(&self, h: &[u8; 32], n_v: &[u8; 32], n_h: &[u8; 32]) -> u32 {
+        let mut d = Sha256::new();
+        d.update(self.sas_label);
+        d.update(h);
+        d.update(n_v);
+        d.update(n_h);
+        let x: [u8; 32] = d.finalize().into();
+        u32::from_be_bytes([x[0], x[1], x[2], x[3]]) % 1_000_000
+    }
+
+    fn noise_prologue(&self, preamble: &[u8]) -> Vec<u8> {
+        [self.prologue, preamble].concat()
+    }
+}
 /// Longest viewer name sent in msg3 (bytes).
 pub const MAX_NAME: usize = 255;
 
@@ -73,46 +153,21 @@ impl From<NoiseError> for HsError {
 }
 
 pub fn client_preamble() -> [u8; CLIENT_PREAMBLE_LEN] {
-    let mut p = [0u8; CLIENT_PREAMBLE_LEN];
-    p[..4].copy_from_slice(MAGIC_V2);
-    p[4..6].copy_from_slice(&VERSION.to_le_bytes()); // max version
-    p[6..8].copy_from_slice(&VERSION.to_le_bytes()); // min version
-    p
+    SESSION.client_preamble()
 }
 
 pub fn host_preamble(version: u16, status: u16) -> [u8; HOST_PREAMBLE_LEN] {
-    let mut p = [0u8; HOST_PREAMBLE_LEN];
-    p[..4].copy_from_slice(MAGIC_V2);
-    p[4..6].copy_from_slice(&version.to_le_bytes());
-    p[6..8].copy_from_slice(&status.to_le_bytes());
-    p
+    SESSION.host_preamble(version, status)
 }
 
 /// Parse a HostPreamble. Ok(version) only for status 0.
 pub fn parse_host_preamble(p: &[u8; HOST_PREAMBLE_LEN]) -> Result<u16, HsError> {
-    if &p[..4] != MAGIC_V2 {
-        return Err(HsError::BadMagic { v1: &p[..4] == MAGIC_V1 });
-    }
-    let version = u16::from_le_bytes([p[4], p[5]]);
-    let status = u16::from_le_bytes([p[6], p[7]]);
-    if status != ST_OK {
-        return Err(HsError::Status { version, status });
-    }
-    if version != VERSION {
-        return Err(HsError::Status { version, status: ST_UNSUPPORTED_VERSION });
-    }
-    Ok(version)
+    SESSION.parse_host_preamble(p)
 }
 
 /// Host side: parse a ClientPreamble; returns (max, min) versions.
 pub fn parse_client_preamble(p: &[u8]) -> Result<(u16, u16), HsError> {
-    if p.len() < CLIENT_PREAMBLE_LEN {
-        return Err(HsError::Malformed("short preamble"));
-    }
-    if &p[..4] != MAGIC_V2 {
-        return Err(HsError::BadMagic { v1: &p[..4] == MAGIC_V1 });
-    }
-    Ok((u16::from_le_bytes([p[4], p[5]]), u16::from_le_bytes([p[6], p[7]])))
+    SESSION.parse_client_preamble(p)
 }
 
 /// `u16 length || message` (handshake messages only).
@@ -125,21 +180,12 @@ pub fn frame(msg: &[u8]) -> Vec<u8> {
 }
 
 pub fn commitment(n_h: &[u8; 32]) -> [u8; 32] {
-    let mut d = Sha256::new();
-    d.update(COMMIT_LABEL);
-    d.update(n_h);
-    d.finalize().into()
+    SESSION.commitment(n_h)
 }
 
 /// The 6-digit Short Authentication String both sides show while pairing.
 pub fn sas_code(h: &[u8; 32], n_v: &[u8; 32], n_h: &[u8; 32]) -> u32 {
-    let mut d = Sha256::new();
-    d.update(SAS_LABEL);
-    d.update(h);
-    d.update(n_v);
-    d.update(n_h);
-    let x: [u8; 32] = d.finalize().into();
-    u32::from_be_bytes([x[0], x[1], x[2], x[3]]) % 1_000_000
+    SESSION.sas_code(h, n_v, n_h)
 }
 
 /// "123 456".
@@ -257,9 +303,13 @@ pub struct ViewerHandshake {
 impl ViewerHandshake {
     /// `ephemeral` / `nonce`: fixed values for vectors; None = random.
     pub fn new(identity: StaticSecret, name: &str, ephemeral: Option<StaticSecret>, nonce: Option<[u8; 32]>) -> Self {
-        let preamble = client_preamble();
+        Self::with_suite(&SESSION, identity, name, ephemeral, nonce)
+    }
+
+    pub fn with_suite(suite: &Suite, identity: StaticSecret, name: &str, ephemeral: Option<StaticSecret>, nonce: Option<[u8; 32]>) -> Self {
+        let preamble = suite.client_preamble();
         ViewerHandshake {
-            hs: HandshakeXX::new(true, identity, &preamble, ephemeral),
+            hs: HandshakeXX::new(true, identity, &suite.noise_prologue(&preamble), ephemeral),
             preamble,
             nonce: nonce.unwrap_or_else(random32),
             name: name.to_string(),
@@ -308,6 +358,7 @@ impl ViewerHandshake {
 
 /// Host (responder) side: the Windows host (`host::auth`), the test host, vectors and tooling.
 pub struct HostHandshake {
+    suite: &'static Suite,
     hs: HandshakeXX,
     pub nonce: [u8; 32],
     pub viewer: Option<ViewerInfo>,
@@ -322,24 +373,35 @@ impl HostHandshake {
         ephemeral: Option<StaticSecret>,
         nonce: Option<[u8; 32]>,
     ) -> Result<HostHandshake, HsError> {
-        let (max, min) = parse_client_preamble(preamble)?;
-        if !(min..=max).contains(&VERSION) {
-            return Err(HsError::Status { version: VERSION, status: ST_UNSUPPORTED_VERSION });
+        Self::read_first_with(&SESSION, identity, preamble, msg1, ephemeral, nonce)
+    }
+
+    pub fn read_first_with(
+        suite: &'static Suite,
+        identity: StaticSecret,
+        preamble: &[u8],
+        msg1: &[u8],
+        ephemeral: Option<StaticSecret>,
+        nonce: Option<[u8; 32]>,
+    ) -> Result<HostHandshake, HsError> {
+        let (max, min) = suite.parse_client_preamble(preamble)?;
+        if !(min..=max).contains(&suite.version) {
+            return Err(HsError::Status { version: suite.version, status: ST_UNSUPPORTED_VERSION });
         }
-        let mut hs = HandshakeXX::new(false, identity, &preamble[..CLIENT_PREAMBLE_LEN], ephemeral);
+        let mut hs = HandshakeXX::new(false, identity, &suite.noise_prologue(&preamble[..CLIENT_PREAMBLE_LEN]), ephemeral);
         let p = hs.read_message(msg1)?;
         if !p.is_empty() {
             return Err(HsError::Malformed("msg1 payload must be empty"));
         }
-        Ok(HostHandshake { hs, nonce: nonce.unwrap_or_else(random32), viewer: None })
+        Ok(HostHandshake { suite, hs, nonce: nonce.unwrap_or_else(random32), viewer: None })
     }
 
     /// HostPreamble || frame(msg2). Fails (HsError::Noise(BadKey)) when msg1's ephemeral key is
     /// a low-order point: msg1 is unauthenticated input, so this must never panic.
     pub fn write_msg2(&mut self, flags: u8) -> Result<Vec<u8>, HsError> {
-        let p = HostInfo { version: VERSION, flags, commitment: commitment(&self.nonce) }.encode();
+        let p = HostInfo { version: self.suite.version, flags, commitment: self.suite.commitment(&self.nonce) }.encode();
         let m2 = self.hs.write_message(&p)?;
-        let mut v = host_preamble(VERSION, ST_OK).to_vec();
+        let mut v = self.suite.host_preamble(self.suite.version, ST_OK).to_vec();
         v.extend(frame(&m2));
         Ok(v)
     }
@@ -412,6 +474,40 @@ mod tests {
         }
         .encode()
     }
+    /// Two kinds of connection never fit each other, even if someone changes the plain magic.
+    #[test]
+    fn suites_do_not_mix() {
+        static OTHER: Suite = Suite { magic: b"TST1", version: 1, prologue: b"another kind", commit_label: b"other commit", sas_label: b"other sas" };
+        let (viewer, host) = (sk(&"11".repeat(32)), sk(&"22".repeat(32)));
+        let run = |v_suite: &'static Suite, h_suite: &'static Suite, patch: bool| -> Result<(u32, u32), HsError> {
+            let mut v = ViewerHandshake::with_suite(v_suite, viewer.clone(), "t", None, None);
+            let mut first = v.first_flight();
+            if patch {
+                first[..CLIENT_PREAMBLE_LEN].copy_from_slice(&h_suite.client_preamble());
+            }
+            let (pre, msg1) = (&first[..CLIENT_PREAMBLE_LEN], &first[CLIENT_PREAMBLE_LEN + 2..]);
+            let mut h = HostHandshake::read_first_with(h_suite, host.clone(), pre, msg1, None, None)?;
+            let m2 = h.write_msg2(0)?;
+            let (_, info) = v.read_msg2(&m2[HOST_PREAMBLE_LEN + 2..], h_suite.version)?;
+            assert_eq!(info.commitment, h_suite.commitment(&h.nonce));
+            let (_, seen) = h.read_msg3(&v.write_msg3(0)[2..])?;
+            let (n_v, n_h) = (seen.nonce, h.nonce);
+            let (ve, he) = (v.finish(), h.finish());
+            Ok((v_suite.sas_code(&ve.handshake_hash, &n_v, &n_h), h_suite.sas_code(&he.handshake_hash, &n_v, &n_h)))
+        };
+        for s in [&SESSION, &OTHER] {
+            let (a, b) = run(s, s, false).unwrap();
+            assert_eq!(a, b);
+        }
+        for (a, b) in [(&SESSION, &OTHER), (&OTHER, &SESSION)] {
+            assert_eq!(run(a, b, false), Err(HsError::BadMagic { v1: false }));
+            assert!(matches!(run(a, b, true), Err(HsError::Noise(_))), "the prologue must differ");
+        }
+        let n = [7u8; 32];
+        assert_ne!(SESSION.commitment(&n), OTHER.commitment(&n));
+        assert_ne!(SESSION.sas_code(&n, &n, &n), OTHER.sas_code(&n, &n, &n));
+    }
+
     const MOUSE: [u8; 9] = [0x10, 0, 0, 0x80, 0x3e, 0, 0, 0x40, 0x3f];
 
     /// Runs one session from transcript inputs with both Rust engines; returns derived fields.
