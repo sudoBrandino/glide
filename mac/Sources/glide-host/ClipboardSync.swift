@@ -98,16 +98,16 @@ final class ClipboardSync: @unchecked Sendable {
             t.tolerance = 0.05
             RunLoop.main.add(t, forMode: .common)
             timer = t
-            log("sync on" + (syncConcealed ? " (syncing concealed items too)" : "") + Self.accessNote())
+            log("sync on" + (syncConcealed ? " (syncing concealed items too)" : "") + accessNote())
         }
     }
 
     /// macOS 15.4+ pasteboard privacy: reading the general pasteboard from a background process
     /// can raise an "allow paste" alert or be denied (System Settings > Privacy & Security).
     /// Writing is never restricted, so only what is copied on this Mac is affected.
-    private static func accessNote() -> String {
+    private func accessNote() -> String {
         guard #available(macOS 15.4, *) else { return "" }
-        switch NSPasteboard.general.accessBehavior {
+        switch pasteboard.accessBehavior {
         case .alwaysDeny: return " — WARNING: pasteboard access is set to Deny for this app; what is copied on this Mac will not sync (allow it in System Settings > Privacy & Security)"
         case .ask: return " (pasteboard access: ask — macOS may show an allow-paste alert on the Mac's screen)"
         case .alwaysAllow: return " (pasteboard access: always allow)"
