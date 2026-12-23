@@ -30,8 +30,23 @@ public enum GlideHandshake {
     /// msg3 flags: the viewer asks to pair.
     public static let viewerFlagPairRequest: UInt8 = 1
 
-    static let commitLabel = Data("glide-v2 pair commit".utf8)
-    static let sasLabel = Data("glide-v2 sas".utf8)
+    /// What tells one kind of Glide handshake from another. Nothing made with one suite is valid in
+    /// another: magic, Noise prologue and labels all differ.
+    public struct Suite: Sendable {
+        public let magic: Data
+        public let version: UInt16
+        /// Comes before the ClientPreamble in the Noise prologue.
+        let prologue: Data
+        let commitLabel: Data
+        let sasLabel: Data
+
+        /// The ordinary session (§1–2).
+        public static let session = Suite(magic: GlideHandshake.magic, version: GlideHandshake.version, prologue: Data(),
+                                          commitLabel: Data("glide-v2 pair commit".utf8), sasLabel: Data("glide-v2 sas".utf8))
+        /// The inner connection of secure screens (§10.2).
+        public static let secure = Suite(magic: Data("GLS1".utf8), version: 1, prologue: Data("glide secure screens v1".utf8),
+                                         commitLabel: Data("glide-secure-v1 pair commit".utf8), sasLabel: Data("glide-secure-v1 sas".utf8))
+    }
 
     public enum HandshakeError: Error, CustomStringConvertible, Equatable {
         case noise(Noise.NoiseError)
@@ -52,35 +67,35 @@ public enum GlideHandshake {
         }
     }
 
-    public static func clientPreamble() -> Data {
+    public static func clientPreamble(_ suite: Suite = .session) -> Data {
         var w = ByteWriter(capacity: clientPreambleSize)
-        w.bytes(magic); w.u16(version); w.u16(version); w.bytes(Data(count: 16))
+        w.bytes(suite.magic); w.u16(suite.version); w.u16(suite.version); w.bytes(Data(count: 16))
         return w.data
     }
 
-    public static func hostPreamble(version: UInt16 = version, status: UInt16) -> Data {
+    public static func hostPreamble(_ suite: Suite = .session, version: UInt16? = nil, status: UInt16) -> Data {
         var w = ByteWriter(capacity: hostPreambleSize)
-        w.bytes(magic); w.u16(version); w.u16(status)
+        w.bytes(suite.magic); w.u16(version ?? suite.version); w.u16(status)
         return w.data
     }
 
     /// Host side: (max, min) versions of a ClientPreamble.
-    public static func parseClientPreamble(_ p: Data) throws -> (max: UInt16, min: UInt16) {
+    public static func parseClientPreamble(_ p: Data, suite: Suite = .session) throws -> (max: UInt16, min: UInt16) {
         guard p.count >= clientPreambleSize else { throw HandshakeError.malformed("short preamble") }
         var r = ByteReader(p)
         let m = try r.bytes(4)
-        guard m == magic else { throw HandshakeError.badMagic(v1: m == magicV1) }
+        guard m == suite.magic else { throw HandshakeError.badMagic(v1: m == magicV1) }
         return (try r.u16(), try r.u16())
     }
 
     /// Viewer side: the negotiated version (status must be 0).
-    public static func parseHostPreamble(_ p: Data) throws -> UInt16 {
+    public static func parseHostPreamble(_ p: Data, suite: Suite = .session) throws -> UInt16 {
         var r = ByteReader(p)
         let m = try r.bytes(4)
-        guard m == magic else { throw HandshakeError.badMagic(v1: m == magicV1) }
+        guard m == suite.magic else { throw HandshakeError.badMagic(v1: m == magicV1) }
         let v = try r.u16(), st = try r.u16()
         guard st == statusOK else { throw HandshakeError.status(version: v, status: st) }
-        guard v == version else { throw HandshakeError.status(version: v, status: statusUnsupportedVersion) }
+        guard v == suite.version else { throw HandshakeError.status(version: v, status: statusUnsupportedVersion) }
         return v
     }
 
@@ -99,11 +114,11 @@ public enum GlideHandshake {
         return w.data
     }
 
-    public static func commitment(_ nH: Data) -> Data { Data(SHA256.hash(data: commitLabel + nH)) }
+    public static func commitment(_ nH: Data, suite: Suite = .session) -> Data { Data(SHA256.hash(data: suite.commitLabel + nH)) }
 
     /// The 6-digit Short Authentication String (0…999999).
-    public static func sasCode(handshakeHash h: Data, viewerNonce nV: Data, hostNonce nH: Data) -> UInt32 {
-        let d = Data(SHA256.hash(data: sasLabel + h + nV + nH))
+    public static func sasCode(handshakeHash h: Data, viewerNonce nV: Data, hostNonce nH: Data, suite: Suite = .session) -> UInt32 {
+        let d = Data(SHA256.hash(data: suite.sasLabel + h + nV + nH))
         let x = UInt32(d[0]) << 24 | UInt32(d[1]) << 16 | UInt32(d[2]) << 8 | UInt32(d[3])
         return x % 1_000_000
     }
@@ -180,6 +195,7 @@ public enum GlideHandshake {
 
     /// Host (responder) engine.
     public final class Host {
+        let suite: Suite
         let hs: Noise.HandshakeXX
         /// The host's pairing nonce n_h (committed in msg2, revealed in PairReveal).
         public let nonce: Data
@@ -188,11 +204,14 @@ public enum GlideHandshake {
 
         /// Validates ClientPreamble + msg1 (unframed). Throws `.status(…unsupportedVersion)` if no
         /// common version.
-        public init(identity: Curve25519.KeyAgreement.PrivateKey, preamble: Data, msg1: Data,
+        public init(_ suite: Suite = .session, identity: Curve25519.KeyAgreement.PrivateKey, preamble: Data, msg1: Data,
                     ephemeral: Curve25519.KeyAgreement.PrivateKey? = nil, nonce: Data? = nil) throws {
-            let (mx, mn) = try parseClientPreamble(preamble)
-            guard mn <= version && version <= mx else { throw HandshakeError.status(version: version, status: statusUnsupportedVersion) }
-            hs = Noise.HandshakeXX(initiator: false, s: identity, prologue: preamble.prefix(clientPreambleSize), ephemeral: ephemeral)
+            self.suite = suite
+            let (mx, mn) = try parseClientPreamble(preamble, suite: suite)
+            guard mn <= suite.version && suite.version <= mx else {
+                throw HandshakeError.status(version: suite.version, status: statusUnsupportedVersion)
+            }
+            hs = Noise.HandshakeXX(initiator: false, s: identity, prologue: suite.prologue + preamble.prefix(clientPreambleSize), ephemeral: ephemeral)
             self.nonce = nonce ?? randomBytes(32)
             do {
                 guard try hs.readMessage(msg1).isEmpty else { throw HandshakeError.malformed("msg1 payload must be empty") }
@@ -201,8 +220,8 @@ public enum GlideHandshake {
 
         /// HostPreamble || frame(msg2).
         public func writeMsg2(flags: UInt8) throws -> Data {
-            let p = HostInfo(version: version, flags: flags, commitment: commitment(nonce)).encoded
-            do { return hostPreamble(status: statusOK) + frame(try hs.writeMessage(p)) }
+            let p = HostInfo(version: suite.version, flags: flags, commitment: commitment(nonce, suite: suite)).encoded
+            do { return hostPreamble(suite, status: statusOK) + frame(try hs.writeMessage(p)) }
             catch let e as Noise.NoiseError { throw HandshakeError.noise(e) }
         }
 
@@ -223,14 +242,15 @@ public enum GlideHandshake {
     /// Viewer (initiator) engine (glide-probe, tests).
     public final class Viewer {
         let hs: Noise.HandshakeXX
-        let preamble = clientPreamble()
+        let preamble: Data
         public let nonce: Data
         let name: String
         public private(set) var host: HostInfo?
 
-        public init(identity: Curve25519.KeyAgreement.PrivateKey, name: String,
+        public init(_ suite: Suite = .session, identity: Curve25519.KeyAgreement.PrivateKey, name: String,
                     ephemeral: Curve25519.KeyAgreement.PrivateKey? = nil, nonce: Data? = nil) {
-            hs = Noise.HandshakeXX(initiator: true, s: identity, prologue: preamble, ephemeral: ephemeral)
+            preamble = clientPreamble(suite)
+            hs = Noise.HandshakeXX(initiator: true, s: identity, prologue: suite.prologue + preamble, ephemeral: ephemeral)
             self.nonce = nonce ?? randomBytes(32)
             self.name = name
         }

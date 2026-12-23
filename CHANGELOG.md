@@ -45,14 +45,46 @@ changed for them, not how. Delete empty subsections when the release is cut.
   ended. It has no names of files, no clipboard contents and nothing you type.
 - Mac, controlling a PC: ⌃⌥⇧→, ⌃⌥⇧←, ⌃⌥⇧G, ⌃⌥⇧A, ⌃⌥⇧V and ⌃⌥⇧X are session shortcuts now and are no
   longer sent to the PC.
+- Windows: the computer list is a new, modern window with Glide's own look. It follows Windows'
+  dark or light mode, contrast themes and "Animation effects", and stays sharp at every scale.
+  - Each computer has its own button: **Connect**, **Pair**, or **Cancel** while it is connecting.
+    The rest is behind the "⋯" button, or a right-click.
+  - Settings, and whether this PC can be controlled, are at the bottom left.
+  - All keyboard shortcuts still work. New: Ctrl+F searches and Ctrl+N adds a computer.
+- Windows: Settings and This computer are one new window in the same look.
+  - A change counts at once: there is no OK, Cancel or Apply any more. What you type counts when you
+    press Enter or go to something else, and Esc puts it back.
+  - There are six places instead of eight pages. What hardly anyone needs is under **Advanced**.
+  - If a change can't be saved, Settings says so, and nothing of it stays.
+  - Ctrl+Tab goes to the next place.
+- Windows: pairing codes, requests, questions and error messages have the same look, with the code in
+  large digits and buttons that say what they do instead of Yes and No.
+  - A request from another computer can be allowed only after its window has been in front for a
+    second, so nothing you were typing can allow it. Security keys already worked that way; now
+    pairing, organization sessions and USB devices do too.
+- Windows: the window with the other computer's screen has the new look too: its title bar, the bar at
+  the top, the menus, the notes, the connection details and what it shows while connecting.
+  - The bar has a button for full screen. In full screen it also has Minimize and Close.
+  - The Glide menu is shorter. Stream mode, resolution, stats and latency are under **Picture**,
+    sending and receiving under **Files**, and *Release keyboard* under **Input**.
+    *Connections…* is called **Computers…**, like the window it opens, and *Set up…*, which opened the
+    same one, is gone. Every keyboard
+    shortcut is the same and is still shown beside its entry.
+  - The menus of the icon beside the clock match.
 
 ### Fixed
 
 - Mac, controlling a PC: switching to full screen and back no longer stops the picture for a moment.
 - Mac, controlling a PC: Caps Lock on the PC no longer ends up the opposite of the Mac's, and the keypad
   types digits even if Num Lock was off on the PC. Needs this version on both computers.
+- Mac, controlling another computer: Glide now knows whether that is Windows, a Mac or Linux and names it that
+  way. *Send to PC* is there only for a Windows PC. Needs this version on both computers; an older one is
+  still taken for a PC unless it was saved as a Mac or uses a Mac's port.
 - Windows: when an administrator prompt or the lock screen appears while you hold a key, the PC lets go of
   that key by itself, also if the other computer's message about it never arrives.
+- When a PC you control shows an administrator prompt or its lock screen, the other computer now says
+  which of the two it is. In 0.9.5 it only said that the PC is showing a protected screen. Needs this
+  version on the PC only.
 - The logs no longer name the files you send or receive, only how many and how large they are. Earlier
   versions wrote the names to the logs on your own computers, although the privacy policy said they
   didn't. Nothing was uploaded. To remove the old names, quit Glide and delete

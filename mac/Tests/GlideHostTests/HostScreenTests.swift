@@ -45,6 +45,11 @@ import Testing
         for s in HostScreen.allCases where s != .desktop {
             #expect(!HostScreenText.title(s).isEmpty)
             #expect(!HostScreenText.detail(s).isEmpty)
+            // Only a Windows computer is called a PC.
+            for t in [HostType.linux, .unknown] {
+                let words = HostScreenText.title(s, on: t) + HostScreenText.detail(s, on: t) + HostScreenText.viewOnly(s, on: t)
+                #expect(words.contains("computer") && !words.contains("PC"))
+            }
         }
     }
 

@@ -213,6 +213,12 @@ small JSON messages: status, "pairing request: show this code", "user confirmed 
 "open pairing window", paired-device list changes, "session ended". The Mac host already has the
 same shape (`mac/Sources/GlideCore/ControlSocket.swift`).
 
+The app also asks each session how it is doing (`follow`); the session answers with
+`session_state` (connecting, connected, paused) then and on every change, which is what the computer
+list shows. **Cancel** there sends the session `quit`, and it closes its window as if you had.
+Only sessions of the app's own version are asked: an older one, left open over an update, would
+end the link at a message it doesn't know.
+
 Why separate processes and not threads in one:
 
 - **Reuses what works.** `glide-host`'s core and the viewer's session code run as they do today;
