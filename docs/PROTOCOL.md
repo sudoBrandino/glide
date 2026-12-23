@@ -2225,9 +2225,10 @@ UdpClose   {epoch 1, no resync}     b3 0100 02
 
 ## 10. Secure screens (v1.13)
 
-**Status: not in any release.** The rules of both sides exist (`windows/src/secure/`, `SecureScreens.swift`),
-but nothing offers them yet: the service that checks the PC's screen itself is still missing. Lets a Mac see and answer a Windows PC's administrator prompts
-and lock screen. Why it is built this way: [design/SECURE_DESKTOP.md](design/SECURE_DESKTOP.md).
+**Status: not in any release.** The rules of both sides exist (`windows/src/secure/`,
+`SecureScreens.swift`), but nothing offers them yet: the service that checks the PC's screen itself is
+still missing. Lets a Mac see and answer a Windows PC's administrator prompts and lock screen. Why it is
+built this way: [design/SECURE_DESKTOP.md](design/SECURE_DESKTOP.md).
 
 The host process that ends the normal session (the **agent**) runs as the user, so any program of that
 user can take it over. It is **not trusted** here. The viewer has a second, *inner* connection to the
@@ -2349,12 +2350,13 @@ say that it's done
    normal session stays blocked until then (§10.5).
 4. **One click, one attempt.** A viewer starts a pairing only when the person asks for it. It MUST NOT try
    again by itself, for whatever reason the attempt ended.
-5. **Every attempt that ends after msg3 without success is a failed pairing,** on both sides: a wrong code,
-   *Doesn't match*, a timeout, and a connection that just drops. The viewer counts from sending msg3, the
-   broker from receiving it. For the viewer every AuthResult other than 0 after msg3 counts, also 2 and 5: a
-   false broker could send those to get free attempts. After three, the set-up window closes, and the viewer refuses to pair with
-   this PC for 10 minutes, after which its count starts at zero. An attacker knows the viewer's code before
-   the viewer shows it, so it could otherwise throw attempts away until one fits.
+5. **Every attempt that ends after msg3 without success is a failed pairing,** on both sides: a wrong
+   code, *Doesn't match*, a timeout, and a connection that just drops. The viewer counts from sending
+   msg3, the broker from receiving it. For the viewer every AuthResult other than 0 after msg3 counts,
+   also 2 and 5: a false broker could send those to get free attempts. After three, the set-up window
+   closes, and the viewer refuses to pair with this PC for 10 minutes, after which its count starts at
+   zero. An attacker knows the viewer's code before the viewer shows it, so it could otherwise throw
+   attempts away until one fits.
    - "This PC" is the PC's normal pinned key (§2.3). The broker's key doesn't count here: an attacker can
      change it with every attempt.
    - The viewer's count and the 10 minutes survive a reconnect, a restart of the app and *Forget* (§10.2).

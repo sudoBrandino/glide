@@ -9,6 +9,7 @@
 //! Everything here is free of I/O, clocks and Windows calls.
 
 pub mod broker;
+pub mod outer;
 pub mod wire;
 #[cfg(test)]
 mod vectors;
