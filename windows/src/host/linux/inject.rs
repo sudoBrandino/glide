@@ -11,7 +11,8 @@ use crate::host::input::{describe, Held, Release};
 use crate::host::log;
 use crate::host::session::{InputSink, OutputInfo};
 use crate::host::stream::InputEvent;
-use std::os::fd::{AsFd, OwnedFd};
+use std::io::Write;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wayland_client::globals::GlobalListContents;
@@ -213,18 +214,24 @@ impl Devices {
         let keyboards: ZwpVirtualKeyboardManagerV1 = s.globals.bind(&qh, 1..=1, ()).map_err(need)?;
         let pointers: ZwlrVirtualPointerManagerV1 = s.globals.bind(&qh, 2..=2, ()).map_err(need)?;
         let seat: wl_seat::WlSeat = s.globals.bind(&qh, 1..=7, ()).map_err(need)?;
-        // The desktop's own keymap arrives with a normal keyboard object, which isn't needed after.
-        let normal = seat.get_keyboard(&qh, ());
         let mut state = State::default();
-        wait_until(&mut q, &mut state, Duration::from_secs(2), "keyboard layout", |s| s.keymap.is_some())?;
-        if seat_version(&seat) >= 3 {
-            normal.release();
+        if s.seat_has()?.contains(wl_seat::Capability::Keyboard) {
+            // The desktop's own keymap arrives with a normal keyboard object, which isn't needed after.
+            let normal = seat.get_keyboard(&qh, ());
+            wait_until(&mut q, &mut state, Duration::from_secs(2), "keyboard layout", |s| s.keymap.is_some())?;
+            if seat_version(&seat) >= 3 {
+                normal.release();
+            }
+        } else {
+            // No keyboard at this computer, so there is no layout in use either.
+            state.keymap = Some(usual_keymap()?);
         }
         let (fd, size) = state.keymap.take().ok_or("no keyboard layout")?;
         let keyboard = keyboards.create_virtual_keyboard(&seat, &qh, ());
         keyboard.keymap(wl_keyboard::KeymapFormat::XkbV1 as u32, fd.as_fd(), size);
         let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        // SAFETY: the keymap file the desktop just sent, of the size it gave; mapped privately.
+        // SAFETY: the keymap file from the desktop or `usual_keymap`, of the size it gave; mapped
+        // privately.
         let keymap = unsafe { xkb::Keymap::new_from_fd(&ctx, fd, size as usize, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS) }
             .ok()
             .flatten()
@@ -296,6 +303,26 @@ impl Devices {
     fn flush(&mut self) -> Result<(), String> {
         wait(&mut self.q, &mut self.state, Duration::ZERO, None)
     }
+}
+
+/// The system's default layout (xkbcommon's, or what XKB_DEFAULT_LAYOUT says), as the desktop would send
+/// it: a file with a terminated text.
+fn usual_keymap() -> Result<(OwnedFd, u32), String> {
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "", "", "", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS).ok_or("there is no keyboard layout")?;
+    let text = std::ffi::CString::new(map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)).map_err(|e| e.to_string())?;
+    let text = text.as_bytes_with_nul();
+    // SAFETY: a new descriptor that nothing else owns, checked before it is used.
+    let fd = unsafe {
+        let fd = libc::memfd_create(c"glide-keymap".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    let mut file = std::fs::File::from(fd);
+    file.write_all(text).map_err(|e| e.to_string())?;
+    Ok((file.into(), text.len() as u32))
 }
 
 fn seat_version(seat: &wl_seat::WlSeat) -> u32 {

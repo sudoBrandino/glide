@@ -266,9 +266,32 @@ impl Setup {
         Ok(Setup { conn, globals, output })
     }
 
+    /// What the desktop has: a computer without a keyboard or mouse has no such object to ask for, and
+    /// asking all the same ends the connection.
+    pub fn seat_has(&self) -> Result<wl_seat::Capability, String> {
+        let mut q = self.conn.new_event_queue();
+        let seat: wl_seat::WlSeat = self.globals.bind(&q.handle(), 1..=7, ()).map_err(|e| format!("no seat: {e}"))?;
+        let mut has = SeatHas(wl_seat::Capability::empty());
+        q.roundtrip(&mut has).map_err(|e| format!("the Wayland connection ended: {e}"))?;
+        if seat.version() >= 5 {
+            seat.release();
+        }
+        Ok(has.0)
+    }
+
     /// Hyprland reports cursor positions in logical coordinates; the protocol asks for pixels.
     pub fn is_hyprland(&self) -> bool {
         self.globals.contents().with_list(|l| l.iter().any(|g| g.interface.starts_with("hyprland_")))
+    }
+}
+
+struct SeatHas(wl_seat::Capability);
+
+impl Dispatch<wl_seat::WlSeat, ()> for SeatHas {
+    fn event(s: &mut Self, _: &wl_seat::WlSeat, ev: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = ev {
+            s.0 = c;
+        }
     }
 }
 

@@ -450,6 +450,10 @@ fn run(shared: &Shared, out: &mut CursorOut, known: &mut Known, themes: &mut The
     let manager: ExtImageCopyCaptureManagerV1 = s.globals.bind(&qh, 1..=1, ()).map_err(need)?;
     let shm: wl_shm::WlShm = s.globals.bind(&qh, 1..=1, ()).map_err(need)?;
     let seat: wl_seat::WlSeat = s.globals.bind(&qh, 1..=7, ()).map_err(need)?;
+    if !s.seat_has()?.contains(wl_seat::Capability::Pointer) {
+        // Until the session's own virtual mouse is there.
+        return Err("this computer has no mouse yet".into());
+    }
     let pointer = seat.get_pointer(&qh, ());
     let source = sources.create_source(&s.output.proxy, &qh, ());
     let cursor = manager.create_pointer_cursor_session(&source, &pointer, &qh, ());
