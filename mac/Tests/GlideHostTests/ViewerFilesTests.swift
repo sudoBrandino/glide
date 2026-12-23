@@ -146,4 +146,14 @@ import Testing
             .info("Sending 3 files, 45%"), .separator, .command(.sendFiles, "Send Files to the PC…"), .command(.cancelFiles, "Cancel File Transfer"),
         ])
     }
+
+    @Test func theLogNamesNoFiles() {
+        let dir = URL(fileURLWithPath: "/tmp/Glide")
+        let all: [ViewerFiles.Notice] = [
+            .started(incoming: false, files: 1, bytes: 9), .received(files: 1, bytes: 9, items: [dir.appendingPathComponent("salary.pdf")]),
+            .sent(files: 1, bytes: 9), .failed("File transfer failed: salary.pdf changed"), .info("Skipped 1 file (links or special files): salary.pdf"),
+        ]
+        for n in all { #expect(!n.logText.contains("salary") && !n.logText.contains("/tmp")) }
+        #expect(all[1].logText.hasPrefix("received 1 file ("))
+    }
 }

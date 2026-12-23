@@ -231,7 +231,8 @@ impl Worker {
     fn list(&mut self, clip: u32) {
         let m = match self.files_of(clip) {
             Ok(l) => {
-                let note = if l.note.is_empty() { String::new() } else { format!(" ({})", l.note) };
+                // For the log: the note itself names files.
+                let note = if l.note.is_empty() { "" } else { " (some left out)" };
                 (self.notify)(Event::Info(format!("the other side asked for the copied files: {}, {}{note}", count_files(l.files.len() as u32), human_bytes(l.total))));
                 FileMsg::ClipListing { clip, status: status::OK, detail: l.note, total_bytes: l.total, files: l.files.iter().map(|f| f.entry.clone()).collect() }
             }
