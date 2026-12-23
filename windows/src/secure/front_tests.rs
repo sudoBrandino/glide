@@ -94,13 +94,28 @@ fn a_viewer_runs_over_the_pipe_and_hears_the_services_screen() {
     let mut pc = Pc::new();
     let mut o = pc.viewer(5, 1);
     let viewer = handshake::identity_public(&secret(1));
-    assert_eq!(pc.service, [ToService::Viewer { session: 1, viewer: Some(viewer) }]);
+    assert_eq!(pc.service, [ToService::Viewer { session: 1, watch: 1, viewer: Some(viewer) }]);
     assert_eq!(pc.screens(5, &mut o), [Kind::Other], "unknown until the service has looked");
-    pc.did(|f, now| f.from_service(FromService::Screen { session: 1, screen: Screen::DESKTOP }, now));
-    pc.did(|f, now| f.from_service(FromService::Screen { session: 2, screen: Screen::closed(Kind::Lock, Why::None) }, now));
+    pc.did(|f, now| f.from_service(FromService::Screen { session: 1, watch: 1, screen: Screen::DESKTOP }, now));
+    pc.did(|f, now| f.from_service(FromService::Screen { session: 2, watch: 1, screen: Screen::closed(Kind::Lock, Why::None) }, now));
     assert_eq!(pc.screens(5, &mut o), [Kind::Desktop]);
     pc.did(|f, _| f.gone(5));
-    assert_eq!(pc.service.last(), Some(&ToService::Viewer { session: 1, viewer: None }));
+    assert_eq!(pc.service.last(), Some(&ToService::Viewer { session: 1, watch: 2, viewer: None }));
+}
+
+/// What the service said for the viewer before never reaches the next one, also if it was on its way.
+#[test]
+fn an_answer_for_the_viewer_before_doesnt_count() {
+    let mut pc = Pc::new();
+    let desktop = |watch| FromService::Screen { session: 1, watch, screen: Screen::DESKTOP };
+    let mut o = pc.viewer(5, 1);
+    pc.did(|f, now| f.from_service(desktop(1), now));
+    assert_eq!(pc.screens(5, &mut o), [Kind::Other, Kind::Desktop]);
+    let mut o = pc.viewer(6, 1);
+    pc.did(|f, now| f.from_service(desktop(1), now));
+    assert_eq!(pc.screens(6, &mut o), [Kind::Other]);
+    pc.did(|f, now| f.from_service(desktop(2), now));
+    assert_eq!(pc.screens(6, &mut o), [Kind::Desktop]);
 }
 
 #[test]
@@ -114,14 +129,14 @@ fn whoever_leaves_the_list_is_disconnected() {
     assert!(pc.closed.is_empty());
     pc.did(|f, now| f.list(List::default(), now));
     assert_eq!((pc.heard(5), &pc.closed[..]), (vec![Answer::Closed(End::Done)], &[5][..]));
-    assert_eq!(pc.service.last(), Some(&ToService::Viewer { session: 1, viewer: None }));
+    assert_eq!(pc.service.last(), Some(&ToService::Viewer { session: 1, watch: 2, viewer: None }));
 }
 
 #[test]
 fn without_the_service_nothing_runs() {
     let mut pc = Pc::new();
     let mut o = pc.viewer(5, 1);
-    pc.did(|f, now| f.from_service(FromService::Screen { session: 1, screen: Screen::DESKTOP }, now));
+    pc.did(|f, now| f.from_service(FromService::Screen { session: 1, watch: 1, screen: Screen::DESKTOP }, now));
     pc.screens(5, &mut o);
     pc.program(6, Ask::RemoveAll);
     pc.service.clear();

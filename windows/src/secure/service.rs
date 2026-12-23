@@ -26,6 +26,8 @@ pub trait Save {
 }
 
 struct Watched {
+    /// The broker's number for it.
+    watch: u32,
     viewer: Key,
     alive: Instant,
     told: Option<Screen>,
@@ -36,12 +38,14 @@ struct Watched {
 pub struct Service<S> {
     list: List,
     file: S,
+    /// The file has something else than `list`: writing it failed.
+    unsaved: bool,
     watched: HashMap<Session, Watched>,
 }
 
 impl<S: Save> Service<S> {
     pub fn new(list: List, file: S) -> Self {
-        Service { list, file, watched: HashMap::new() }
+        Service { list, file, unsaved: false, watched: HashMap::new() }
     }
 
     /// The sessions to look at now and every `LOOK_EVERY`: those with a viewer. Without one, nothing
@@ -50,6 +54,17 @@ impl<S: Save> Service<S> {
         let mut v: Vec<Session> = self.watched.keys().copied().collect();
         v.sort();
         v
+    }
+
+    /// Whether the file still has to be written. The caller then calls `save` again every now and then:
+    /// a viewer that was taken off the list must not be on it again after the next start.
+    pub fn unsaved(&self) -> bool {
+        self.unsaved
+    }
+
+    pub fn save(&mut self) -> bool {
+        self.unsaved = !self.file.save(&self.list);
+        !self.unsaved
     }
 
     /// The broker is gone, or a new one came.
@@ -61,27 +76,30 @@ impl<S: Save> Service<S> {
         match m {
             // The caller has checked the version.
             ToService::Hello { .. } => vec![],
-            ToService::Viewer { session, viewer: Some(viewer) } => {
+            ToService::Viewer { session, watch, viewer: Some(viewer) } => {
                 if self.watched.len() < SESSIONS || self.watched.contains_key(&session) {
-                    self.watched.insert(session, Watched { viewer, alive: now, told: None, noted: false });
+                    self.watched.insert(session, Watched { watch, viewer, alive: now, told: None, noted: false });
                 }
                 vec![]
             }
-            ToService::Viewer { session, viewer: None } => {
+            ToService::Viewer { session, viewer: None, .. } => {
                 self.watched.remove(&session);
                 vec![]
             }
-            ToService::Alive { session } => {
-                if let Some(w) = self.watched.get_mut(&session) {
+            ToService::Alive { session, watch } => match self.watched.get_mut(&session) {
+                Some(w) if w.watch == watch => {
                     w.alive = now;
+                    vec![]
                 }
-                vec![]
-            }
+                // Nobody looks at the screen for this viewer, so the broker mustn't rely on what it heard.
+                _ => vec![unwatched(session, watch)],
+            },
             ToService::Remove { ticket, account, viewer } => {
-                let was = match self.list.remove(&account, viewer.as_ref()) {
+                let removed = self.list.remove(&account, viewer.as_ref());
+                let was = match removed || self.unsaved {
                     false => Was::NotThere,
-                    true if self.file.save(&self.list) => Was::Removed,
-                    true => Was::NotSaved,
+                    true if !self.save() => Was::NotSaved,
+                    true => Was::Removed,
                 };
                 vec![FromService::ListChanged, FromService::Removed { ticket, was }]
             }
@@ -98,8 +116,9 @@ impl<S: Save> Service<S> {
     pub fn look(&mut self, session: Session, f: &Facts, policy: Policy, now: Instant, seconds: u64) -> Vec<FromService> {
         let Some(w) = self.watched.get_mut(&session) else { return vec![] };
         if now.duration_since(w.alive) > GONE {
+            let watch = w.watch;
             self.watched.remove(&session);
-            return vec![];
+            return vec![unwatched(session, watch)];
         }
         // The list counts for the account that Windows names for this session, whatever account the
         // program at the broker's pipe had.
@@ -108,7 +127,7 @@ impl<S: Save> Service<S> {
             w.noted = true;
             self.list.used(account, &w.viewer, seconds);
             // Only for the list of viewers in the settings: no reason to refuse anything.
-            self.file.save(&self.list);
+            self.save();
         }
         let screen = match watch::screen(session, f, policy) {
             s if s.kind == Kind::OtherSession || allowed.is_some() => s,
@@ -119,8 +138,12 @@ impl<S: Save> Service<S> {
 
     fn tell(&mut self, session: Session, screen: Screen) -> Option<FromService> {
         let w = self.watched.get_mut(&session)?;
-        (w.told.replace(screen) != Some(screen)).then_some(FromService::Screen { session, screen })
+        (w.told.replace(screen) != Some(screen)).then_some(FromService::Screen { session, watch: w.watch, screen })
     }
+}
+
+fn unwatched(session: Session, watch: u32) -> FromService {
+    FromService::Screen { session, watch, screen: Screen::closed(Kind::Other, Why::None) }
 }
 
 #[cfg(test)]
@@ -149,12 +172,12 @@ pub(crate) mod tests {
     fn with(viewer: u8) -> (Service<Disk>, Disk, Instant) {
         let (disk, t) = (Disk::default(), Instant::now());
         let mut s = Service::new(List::with(vec![entry(1, KIM), entry(2, LEE)]), disk.clone());
-        s.from_broker(ToService::Viewer { session: 1, viewer: Some([viewer; 32]) }, t);
+        s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([viewer; 32]) }, t);
         (s, disk, t)
     }
     fn says(kind: Kind) -> Vec<FromService> {
         let screen = if kind == Kind::Desktop { Screen::DESKTOP } else { Screen::closed(kind, Why::None) };
-        vec![FromService::Screen { session: 1, screen }]
+        vec![FromService::Screen { session: 1, watch: 6, screen }]
     }
 
     #[test]
@@ -189,7 +212,7 @@ pub(crate) mod tests {
     fn a_new_connection_hears_the_screen_again() {
         let (mut s, _, t) = with(1);
         s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
-        s.from_broker(ToService::Viewer { session: 1, viewer: Some([1; 32]) }, t);
+        s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([1; 32]) }, t);
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Desktop));
     }
 
@@ -197,12 +220,13 @@ pub(crate) mod tests {
     fn a_silent_viewer_is_not_watched_any_more() {
         let (mut s, _, t) = with(1);
         let at = |n| t + Duration::from_secs(n);
-        s.from_broker(ToService::Alive { session: 1 }, at(20));
+        s.from_broker(ToService::Alive { session: 1, watch: 6 }, at(20));
         s.look(1, &desktop(1, KIM), Policy::default(), at(50), 1);
         assert_eq!(s.sessions(), [1]);
-        s.look(1, &desktop(1, KIM), Policy::default(), at(51), 1);
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), at(51), 1), says(Kind::Other), "the broker mustn't go on with the desktop");
         assert!(s.sessions().is_empty());
-        s.from_broker(ToService::Viewer { session: 1, viewer: Some([1; 32]) }, at(52));
+        assert_eq!(s.from_broker(ToService::Alive { session: 1, watch: 6 }, at(52)), says(Kind::Other), "too late");
+        s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([1; 32]) }, at(52));
         s.broker_gone();
         assert!(s.sessions().is_empty());
     }
@@ -211,7 +235,7 @@ pub(crate) mod tests {
     fn a_broker_cannot_name_sessions_without_end() {
         let (mut s, _, t) = with(1);
         for session in 0..1000 {
-            s.from_broker(ToService::Viewer { session, viewer: Some([1; 32]) }, t);
+            s.from_broker(ToService::Viewer { session, watch: 6, viewer: Some([1; 32]) }, t);
         }
         assert_eq!(s.sessions().len(), SESSIONS);
     }
@@ -229,6 +253,11 @@ pub(crate) mod tests {
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Other), "also before the broker reacts");
         *disk.full.borrow_mut() = true;
         assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::NotSaved));
-        assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::NotThere), "gone all the same");
+        assert!(s.unsaved());
+        assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::NotSaved), "off the list, but the file still has it");
+        *disk.full.borrow_mut() = false;
+        assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::Removed));
+        assert_eq!((s.unsaved(), disk.saved.borrow().last()), (false, Some(&List::default())));
+        assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::NotThere));
     }
 }

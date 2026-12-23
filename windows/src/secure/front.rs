@@ -46,14 +46,16 @@ pub struct Front {
     broker: Broker<List>,
     list: List,
     programs: BTreeMap<Pipe, Program>,
+    /// The number of the latest `Viewer` message for each session. The service's answers carry it.
+    watches: BTreeMap<Session, u32>,
     /// Whether the service is there. Without it, nothing can be checked, so nothing runs.
     service: bool,
-    tickets: u32,
+    numbers: u32,
 }
 
 impl Front {
     pub fn new(identity: StaticSecret, list: List) -> Front {
-        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), service: false, tickets: 0 }
+        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), service: false, numbers: 0 }
     }
 
     /// A program connected. Session and account come from its token. False: too many already.
@@ -108,9 +110,9 @@ impl Front {
                     return self.end(pipe, Answer::Removed(false), acts);
                 }
                 let viewer = if let Ask::Remove(k) = ask { Some(k) } else { None };
-                self.tickets = self.tickets.wrapping_add(1);
-                p.used_for = Use::Remove(self.tickets);
-                acts.push(Act::Service(ToService::Remove { ticket: self.tickets, account: p.account.clone(), viewer }));
+                self.numbers = self.numbers.wrapping_add(1);
+                p.used_for = Use::Remove(self.numbers);
+                acts.push(Act::Service(ToService::Remove { ticket: self.numbers, account: p.account.clone(), viewer }));
             }
             _ => self.end(pipe, Answer::Closed(End::Protocol), acts),
         }
@@ -151,7 +153,9 @@ impl Front {
         let mut acts = vec![];
         match m {
             FromService::Hello { .. } => {}
-            FromService::Screen { session, screen } => self.broker.screen(session, screen, now),
+            FromService::Screen { session, watch, screen } if self.watches.get(&session) == Some(&watch) => self.broker.screen(session, screen, now),
+            // Meant for the viewer before.
+            FromService::Screen { .. } => {}
             FromService::ListChanged => acts.push(Act::ReadList),
             FromService::Removed { ticket, was } => {
                 let asked = self.programs.iter().find(|(_, p)| matches!(p.used_for, Use::Remove(t) if t == ticket)).map(|(p, _)| *p);
@@ -208,8 +212,15 @@ impl Front {
                 }
                 Out::Send(..) => {}
                 Out::Close(Conn(pipe), end) => self.end(pipe, Answer::Closed(end), acts),
-                Out::Viewer(session, viewer) => acts.push(Act::Service(ToService::Viewer { session, viewer })),
-                Out::Alive(session) => acts.push(Act::Service(ToService::Alive { session })),
+                Out::Viewer(session, viewer) => {
+                    self.numbers = self.numbers.wrapping_add(1);
+                    self.watches.insert(session, self.numbers);
+                    acts.push(Act::Service(ToService::Viewer { session, watch: self.numbers, viewer }));
+                }
+                Out::Alive(session) => {
+                    let watch = self.watches.get(&session).copied().unwrap_or_default();
+                    acts.push(Act::Service(ToService::Alive { session, watch }));
+                }
                 // Nothing opens a set-up window yet, and without a helper there is no prompt number, so
                 // no picture and no input.
                 Out::Pairing { .. } | Out::ShowCode { .. } | Out::Allow { .. } | Out::PairingFailed(_) | Out::CloseWindow => {}

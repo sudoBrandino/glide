@@ -78,7 +78,7 @@ pub enum Out {
     /// This pairing is over without success.
     PairingFailed(Conn),
     CloseWindow,
-    /// Which allowed viewer is connected to this session now.
+    /// Which allowed viewer is connected to this session now. Screens reported before this don't count.
     Viewer(Session, Option<Key>),
     /// The viewer answered a recent challenge.
     Alive(Session),
@@ -199,6 +199,10 @@ impl<A: Allowed> Broker<A> {
     /// `SecureData`.
     pub fn data(&mut self, conn: Conn, bytes: &[u8], now: Instant) {
         let Some(l) = self.links.get_mut(&conn) else { return };
+        // A viewer that was gone for too long doesn't come back, also if the timer was late.
+        if matches!(&l.phase, Phase::Running(r, _) if now.duration_since(r.alive) > GONE) {
+            return self.end(conn, End::Done);
+        }
         l.input.extend_from_slice(bytes);
         while self.step(conn, now) {}
     }
@@ -381,6 +385,7 @@ impl<A: Allowed> Broker<A> {
         match l.phase {
             Phase::Running(..) => {
                 if self.running(l.session).is_none() {
+                    self.screens.remove(&l.session);
                     self.out.push(Out::Viewer(l.session, None));
                 }
             }
@@ -548,6 +553,8 @@ impl<A: Allowed> Broker<A> {
             self.out.push(Out::Close(c, End::Done));
         }
         self.links.insert(conn, Link { phase: Phase::Running(Running::new(viewer, may, now), channel), ..l });
+        // What was reported for an earlier viewer doesn't count: unknown until the service has looked.
+        self.screens.remove(&session);
         self.out.push(Out::Viewer(session, Some(viewer)));
         self.show_screen(session, now);
         self.challenge(conn, now);
