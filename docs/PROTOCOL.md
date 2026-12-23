@@ -930,6 +930,7 @@ and offer what that system understands. The saved connection and the port only a
 Rules:
 - The host sends `HostType` to every viewer, once, as the first message after `ServerHello`. It has no
   caps bit: older viewers ignore unknown host message types, as with `DisplayInfo` (§3.3).
+  Where another section sends something "right after `ServerHello`", it comes after this one.
 - Viewers treat `0` and every value they don't know as "a computer": they name it that way, and offer
   nothing that is specific to one system. They ignore any bytes after the field.
 - A viewer that gets no `HostType` has an older host, and goes on with what it assumed before this
