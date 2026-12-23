@@ -1,8 +1,10 @@
 # Design: administrator prompts and the lock screen on a controlled PC
 
-Status: **proposed, not built.** Step 1 (the viewer says what the PC is showing, PROTOCOL.md §3.7) is
+Status: **architecture approved, stage 0 in progress.** Stage 1 waits for the results of stage 0 and
+an independent security review of this design. Step 1 (the viewer says what the PC is showing, PROTOCOL.md §3.7) is
 separate. Points marked *(to verify)* are assumptions that stage 0 checks before anything is built on
-them.
+them. If a building block turns out not to work, the alternative is reviewed first; nothing moves into
+SYSTEM just because it is easier there.
 
 ## Summary
 
@@ -90,8 +92,9 @@ registry itself instead of taking the broker's word. It checks the session, star
 stops it when the secure screen goes away, the session changes or the broker goes quiet. While no
 allowed Mac is at a secure screen, no Glide process runs as SYSTEM in the user's session.
 
-**Helper.** Started on `winsta0\Winlogon` with every privilege removed from its token *(to verify)*.
-It copies the screen with GDI at a low rate rather than Desktop Duplication, so no graphics driver
+**Helper.** Started on `winsta0\Winlogon`. Privileges it doesn't need are removed from its token *(to
+verify)*. That is tidiness, not a boundary: it still has the SYSTEM identity, and whoever takes it over
+has SYSTEM. It copies the screen with GDI at a low rate rather than Desktop Duplication, so no graphics driver
 loads into a SYSTEM process. A prompt or lock screen barely moves. *(GDI on this desktop, and colours
 with HDR on: to verify. Desktop Duplication, which Microsoft documents for this, is the fallback.)*
 
@@ -110,7 +113,7 @@ like the rest.
 
 ## The inner connection
 
-New capability bit 22 and message types `0xC0–0xCF`: `SecureOpen`, `SecureData` and `SecureClose`.
+New capability bit 23 and message types `0xC0–0xCF`: `SecureOpen`, `SecureData` and `SecureClose`.
 To everything but the Mac and the broker they are opaque. The exact format comes with stage 1, for
 review, in PROTOCOL.md with test vectors.
 
@@ -135,36 +138,93 @@ for screens 1–3 only while that connection is up.
 - Keys and buttons held from before don't count (the gate from step 1).
 - A new prompt, or another program coming to the front, starts a new number.
 
-## What the service checks
+## Who checks what
 
-On its own, before it starts the helper and again for each input event:
+A service in session 0 can't see another session's desktop, so it can't know which window is in front
+there. Only the helper can. The checks are split accordingly:
 
-1. The machine policy doesn't forbid the feature.
-2. The session is the one at the PC's own screen, and is active.
-3. It belongs to the Windows account for which this Mac was allowed.
-4. The desktop is `Winlogon`.
-5. The program in front is `consent.exe` or `LogonUI.exe`, from `System32`, running as SYSTEM in that
-   session. The first needs the permission "administrator prompts", the second "lock screen".
-   Anything else gets neither picture nor input (R6).
+| Check | Broker | Service | Helper |
+|---|---|---|---|
+| The Mac is allowed (key), prompt number, 500 ms | yes | | |
+| 1. The machine policy doesn't forbid the feature | | yes, itself | |
+| 2. The session is the one at the PC's own screen, and active | | yes, itself | |
+| 3. It belongs to the Windows account for which this Mac was allowed | | yes, itself | |
+| 4. The desktop on screen is `Winlogon` | | can't | yes |
+| 5. Which programs have a window there, and which one gets the input | | confirms the program | yes |
+| The permission fits that program | | yes | |
 
-A window can still change between check 5 and the input reaching it. Prompt numbers and the 500 ms
-make that hard to use, but don't exclude it.
+- **Service:** before it starts the helper, on every session change, and once a second while it runs.
+- **Helper:** before every picture and again right before every input event. A key goes to the window
+  in front, but a click goes to the window under the pointer, so for clicks it checks that one.
+- **Check 5** passes only for `consent.exe` (permission "administrator prompts") and `LogonUI.exe`
+  (permission "lock screen"). If any other program has a visible window on that desktop, there is
+  neither picture nor input until it is gone, because a picture of the display would include it. The
+  exception is Glide's own notice line. *(Which windows Windows itself keeps there: to verify.)*
+
+**When the helper reports something the service can't confirm:** the helper names the process. The
+service looks it up itself: file in `System32`, running as SYSTEM, in that session. If that fails, the
+screen counts as unknown: the service stops the helper, and the Mac gets screen 3 without access. For
+the rest, that the desktop is `Winlogon` and that this program's window is really in front, the
+service has only the helper's word. That is acceptable because the helper is the same program with
+the same rights, started by the service. It isn't a second opinion, and this file doesn't count it
+as one.
+
+A window can still change between the helper's check and the input reaching it. Prompt numbers and the
+500 ms make that hard to use, but don't exclude it.
 
 **Between processes:**
 - Pipe A accepts local signed-in users only, rejects remote clients, limits size and rate, and allows
-  one connection per session. Its session comes from Windows, not from the message.
+  one connection per session. The session and account come from Windows, not from the message. Its
+  commands are listed below.
 - Pipe B accepts the broker's service account only. The broker also checks that the other end is the
   process of the `GlideSecure` service.
 - Shared memory has no name. The service hands its handle to the two processes that need it. TightVNC
   had a flaw of exactly this kind: a named mapping that any user could open
   ([CVE-2026-107612](https://www.sentinelone.com/vulnerability-database/cve-2026-107612/)).
 
-**Other accounts (R3).** The service never starts a helper in another session, also not at the sign-in
-screen that *Switch user* leaves. A session change ends the helper first and is reported afterwards.
-One case remains: at the lock screen of the streamed session, somebody at the PC can start signing in
-to another account. Until Windows switches, the Mac sees the name chosen and dots for the password.
-The notice on the PC's screen (below) is there for that person. *(What Windows shows at which moment:
-to verify on a real PC.)*
+**Everything an untrusted program can ask for (pipe A).** Assume that malware sends these:
+
+| Command | Effect |
+|---|---|
+| `Open`, `Data`, `Close` | carries sealed bytes between the Mac and the broker |
+| `Status` | the caller's own account only: the allowed Macs, their permissions, when each was last used, version |
+| `Remove(Mac)`, `RemoveAll` | takes a Mac, or all of them, off the list of the caller's own account |
+
+`Remove` is what makes "turn it off without an administrator" possible (R7). The broker passes it to
+the service, which deletes the entry and ends a running connection of that Mac. It can only ever
+reduce access:
+- There is no command to add a Mac, change a permission or undo a removal. Those exist only in the
+  elevated set-up window, on a separate pipe that accepts administrators only.
+- It doesn't cancel a pending "lock again" (below). Otherwise malware could keep the PC unlocked.
+- The worst that malware can do with it is a nuisance: the Mac has to be allowed again at the PC.
+
+## The lock screen and other accounts
+
+The service never starts a helper in another session, also not at the sign-in screen that *Switch user*
+leaves. But the lock screen of the streamed session is itself a door to other accounts:
+
+- **Somebody at the PC signs in to another account there.** Until Windows switches, the Mac sees the
+  name chosen and dots for the password. The notice line is there for that person.
+- **The allowed Mac picks another account and tries passwords.** Glide can't see which account is
+  selected. Windows' own limits on wrong passwords apply, and the event log shows that the Mac typed at
+  the lock screen. Whoever wants to exclude this can hide the account choice with the Windows policy
+  *Hide entry points for Fast User Switching* *(effect on the lock screen: to verify)*.
+- **After a successful sign-in to another account,** the session at the screen changes. The service
+  ends the helper and the Mac gets screen 4 without access. If the last input before it came from a
+  Mac, the service also locks that new session at once: nobody at the PC opened it. The Mac never sees
+  or controls it (R3).
+
+What else the lock screen offers:
+
+| Item | What an allowed Mac can do |
+|---|---|
+| Power: restart, shut down | use it, if `LogonUI.exe` draws it. After a restart nobody is signed in, so the Mac can't reconnect. It can do the same from the desktop |
+| Network | use it only if `LogonUI.exe` draws it |
+| Accessibility: Magnifier, Narrator, on-screen keyboard | nothing. They are programs of their own: picture and input stop while one has a window there. Someone who needs them at the PC keeps them, and the Mac waits |
+| "I forgot my PIN" | the link itself, but nothing in the window it opens, if that is another program |
+| Lock picture before the password field | *(which program draws it, and on which desktop: to verify; only `LogonUI.exe` on `Winlogon` gets access)* |
+
+Rule for all of them: a window that isn't `LogonUI.exe`'s gets neither picture nor input.
 
 ## Consent
 
@@ -192,15 +252,25 @@ and when each was last used.
 **Turning it off** takes one click and no administrator: for one Mac, or altogether (R7). Uninstalling
 Glide removes the services, key and list.
 
-**After a remote unlock**, the PC locks again when the session ends or the connection is lost, so it
-isn't left open in an empty room. This is always on, with a short wait for reconnects.
+**After a remote unlock, the PC always locks again** when the session ends, so it isn't left open in an
+empty room. No setting. The privileged side does this, not the ordinary Glide:
+- The service notes "must lock again" when Windows reports an unlock and the last input at the lock
+  screen came from a Mac. The note survives a restart of the service, but not of the PC. An unlock by
+  someone at the PC clears it.
+- It counts as ended when the inner connection has been silent for 30 seconds, whatever the reason:
+  the Mac disconnected, or Glide was closed, ended or crashed. The signs of life come from the Mac
+  through the inner connection, so a program on the PC can't fake them.
+- The service starts `LockWorkStation` in that session with the user's own rights, so nothing of ours
+  runs as SYSTEM on the normal desktop. Then it asks Windows whether the session is locked. A program
+  of the user could have interfered; after three tries the service disconnects the session, which also
+  leads to the sign-in screen. *(Both: to verify.)*
 
 ## Installing and updating
 
 | Install | Gets it? | Why |
 |---|---|---|
-| **MSI** (`C:\Program Files\Glide`) | yes, as a feature that is off unless chosen | everything it loads is writable by administrators only |
-| **Per-user** (`%LOCALAPPDATA%\Glide`) | no; the button explains and links to the MSI | see below |
+| **MSI** (`C:\Program Files\Glide`) | yes; the services are installed disabled, and *Set up…* enables them | everything it loads is writable by administrators only |
+| **Per-user** (`%LOCALAPPDATA%\Glide`) | no; the button starts the switch to the MSI ([below](#switching-from-the-per-user-install)) | see next paragraph |
 | **Microsoft Store** | no; the button explains | a SYSTEM service in a package needs restricted capabilities that Microsoft approves case by case, and our listing says Glide installs no services |
 
 **Why not from the per-user install:** Glide would have to download an installer and start it as
@@ -209,7 +279,8 @@ file is ours or was swapped a moment before. For a firewall rule that is a known
 SYSTEM service it is too much. Someone who downloads the MSI themselves can check it first
 ([CODE_SIGNING.md](../CODE_SIGNING.md)). Once releases are signed, a one-click setup can come back.
 
-- The MSI uses Windows Installer's own service tables and no custom actions for this part.
+- The MSI uses Windows Installer's own service tables and no custom actions for this part. An update
+  keeps the services enabled if they were, the way the MSI already keeps its other choices.
 - **Updates** come only with a new MSI. The services never download or replace anything. The MSI
   already refuses to go back to an older version.
 - Agent and service compare versions. If they don't fit, the feature is off and *This computer* says
@@ -220,6 +291,49 @@ SYSTEM service it is too much. Someone who downloads the MSI themselves can chec
 - Libraries come from System32 only, with the checks CI already runs for `Glide.exe`.
 - **Not signed** also means that Windows and antivirus programs may warn about an unknown program that
   runs as a service. The release notes have to say so.
+
+### Switching from the per-user install
+
+Most people have the per-user install, so this has to be one guided step: *This computer →
+Administrator prompts and lock screen → Switch to Glide for all users…*
+
+1. **Glide checks and explains.** It says what stays and what goes, and opens the release page for the
+   MSI, with the way to check the file. Glide doesn't download or start it, for the reason above.
+2. **The user opens the MSI** and Windows asks for an administrator. Someone has to be at the PC; if it
+   is being controlled, Glide says so first, as in step 1 of this work.
+3. **The rest is automatic.** The running per-user Glide sees the finished install, with the same or a
+   newer version. It waits until no session is running, stops its agent, starts the installed Glide
+   and quits.
+4. **The installed Glide takes over.** It checks that it can read the settings and that its agent runs.
+   Only then does it change the sign-in entry and Start menu entry, and remove the old programs.
+5. **Set-up opens** (one more administrator prompt): it allows the Mac and moves the firewall rules.
+
+If step 4 fails, nothing has been removed: the old Glide starts again and says why. If somebody just
+installs the MSI without the guide, the installed Glide finds the old copy at its first start and does
+steps 3 to 5.
+
+| | What happens | Today |
+|---|---|---|
+| Settings, pairings, saved computers, keys, Cloud enrollment (`%APPDATA%\Glide`) | stay where they are; both installs use the same folder and account | works |
+| The switch "Allow this computer to be controlled", "Open Glide when I sign in" | kept as saved | `app_migrate.rs` (`plan`) |
+| 0.7's shortcuts and sign-in entries | removed if they belong to the same folder | `app_migrate.rs` (`plan`, `is_ours`) |
+| Sign-in entry `HKCU\…\Run\Glide`, Start menu entry | must point to the installed Glide, or go if the MSI has its own | **missing.** `retarget` leaves them with a copy in another folder that still exists. Right for a copy in Downloads, wrong here |
+| Two Glides running | never. Today the second start hands over to the first, whichever folder it is in, so the old one would stay in charge | **missing:** compare the folder of the running Glide, and ask it to quit. The app has no such command yet; versions up to 0.9.4 need the way `install.ps1` stops Glide |
+| Old programs in `%LOCALAPPDATA%\Glide` | only Glide's own files are deleted. The logs are in the same folder and stay | `install.ps1` does this when uninstalling; the app can't yet |
+| Firewall rules | see below | `firewall.rs` finds the old ones; moving them is **missing** |
+| USB sharing | the shared devices stay; its firewall rule moves with the others | **missing** |
+| Pinned to the taskbar | Windows offers no way to change that; Glide says to pin it again | |
+
+**Firewall.** Rules belong to a program's path, so the old ones don't cover the installed Glide. The MSI
+adds its own for Private and Domain networks. A rule that the user narrowed, for example to certain
+addresses, must not become wider, and one widened by hand must not quietly get lost. So the set-up
+window compares: standard rules are replaced by the MSI's; changed ones are carried over to the new path
+with their limits, and the MSI's wider rule is turned off. The old rules are deleted, because their path
+is writable by the user's programs. The window lists the changes before it makes them. Until step 5 is
+done, the MSI's standard rules apply, so for a narrowed rule the guide says so before step 2.
+
+If other people use the same PC with their own per-user Glide, each switches at their next start of
+Glide.
 
 ## Glide Cloud and organizations
 
@@ -244,7 +358,7 @@ SYSTEM service it is too much. Someone who downloads the MSI themselves can chec
 - **Ctrl+Alt+Del.** `SendSAS` lets a service trigger it, if the Windows policy *Disable or enable
   software Secure Attention Sequence* allows services. By default it doesn't. Glide never changes that
   policy silently: where the lock screen asks for Ctrl+Alt+Del and the policy blocks it, the Mac says
-  so and names the setting. The service calls it only while check 1–3 pass for the lock permission.
+  so and names the setting. The service calls it only while checks 1–3 pass and the Mac may use the lock screen.
 - **Standard Windows accounts.** The prompt asks for an administrator's password. It is typed on the
   Mac and passes through the inner connection.
 - **Administrator protection** (Windows 11) replaces the usual prompt and can ask for Windows Hello. A
@@ -252,7 +366,7 @@ SYSTEM service it is too much. Someone who downloads the MSI themselves can chec
   verify)*. Until then it is an unknown screen and gets no access.
 - **Several displays.** The helper sends the display that has the prompt. The others are dimmed or
   empty at that moment.
-- **Fast user switching:** see R3 above. The Mac shows "The PC switched to another user" (screen 4).
+- **Fast user switching:** see *The lock screen and other accounts*. The Mac shows "The PC switched to another user" (screen 4).
 - **Nobody signed in.** No Glide runs then, so nothing answers the Mac. That needs a part that listens
   on the network from startup, which is a much bigger step. Until then: lock the PC, don't sign out.
 - **Elevated windows on the normal desktop.** Controlling them is as powerful as answering prompts, and
@@ -297,8 +411,12 @@ for services in packages.
 **In CI**, on throwaway Windows machines:
 - Install the MSI with the feature. Check that no file, folder, registry key, service or pipe can be
   written by a normal user. Uninstall and check that nothing is left.
-- As a standard user: open pipe B, send input without the Mac's key, change the allowed list, open the
-  broker's process and memory. All must be refused.
+- As a standard user: open pipe B or the set-up pipe, send input without the Mac's key, add a Mac or a
+  permission, open the broker's process and memory. All must be refused. `Remove` must work for the
+  caller's own account only, and must not cancel a pending lock.
+- Lock again: end the session, kill the agent, kill Glide, stop the broker, freeze the locking program.
+- The switch from the per-user install: with standard, narrowed and widened firewall rules, with Glide
+  running, with a session running, with a failure in step 4, and without the guide.
 - Broker, service and helper together on a protected test desktop, with a test build that accepts it.
   Release builds don't contain that switch, and CI checks this.
 - Rules without Windows: permissions, prompt numbers, the 500 ms, session changes, policy, versions.
@@ -308,7 +426,10 @@ for services in packages.
 **On a real PC, with someone at it:**
 - Administrator and standard account; yes, no, password, PIN; prompt while locking.
 - Lock and unlock, lock after disconnect, Ctrl+Alt+Del with the policy on and off, sleep.
-- *Switch user* from the Start menu and from the lock screen, with a second account signed in.
+- *Switch user* from the Start menu and from the lock screen, with a second account signed in. Sign in
+  to the second account from the Mac: it must be locked at once and never shown.
+- Lock screen extras: power, network, on-screen keyboard, Magnifier, "I forgot my PIN".
+- The switch from the per-user install on a PC with years of settings.
 - Two displays, scaling, rotation, HDR, laptop with two graphics chips.
 - Antivirus and SmartScreen reactions to the unsigned service.
 
@@ -321,22 +442,23 @@ a real PC. They start from Glide 3's move of the platform-neutral host code.
 |---|---|
 | 0 | Throwaway test program, CI only: the points marked *(to verify)* that CI can answer. Results go into this file |
 | 1 | Inner connection: PROTOCOL.md, vectors, broker logic, Mac side. No privileges, not reachable in releases |
-| 2 | Service, helper, MSI feature, set-up window, policy, event log, THREAT_MODEL.md, user guide |
+| 2 | Service, helper, MSI, switch from the per-user install, set-up window, policy, event log, THREAT_MODEL.md, user guide |
 | 3 | Real-PC test, a security review by someone who didn't build it, then release |
 | 4 | Glide Cloud: signed grants, permission, audit event (needs changes in glide-cloud) |
 
 In THREAT_MODEL.md, stage 2 adds an actor ("a Mac allowed to answer administrator prompts: an
 administrator of this PC"), the broker's key and list as assets, the table of risks above, and the
-remaining risks: an allowed Mac that is taken over, the unsigned MSI, and the lock screen case under
-R3.
+remaining risks: an allowed Mac that is taken over, the unsigned MSI, and what the lock screen shows
+and offers of other accounts.
 
-## Decisions for the reviewer
+## Decisions
+
+Approved on 2026-12-23:
 
 1. **Trust from the Mac to the broker, not through `Glide.exe`.** More work than a plain service, but
    the only variant found that meets R1.
 2. **MSI only until releases are signed.** The cost: most people have the per-user install and must
-   switch once. Recommended.
-3. **Lock screen and prompts together in the first version.** They share everything except one check.
-4. **No access for Cloud sessions at first.** The alternative delays everything until glide-cloud can
-   sign grants.
-5. **Always lock again after a remote unlock,** without a setting.
+   switch once.
+3. **Lock screen and prompts together in the first version,** as two permissions.
+4. **No access for Cloud sessions at first,** with a policy to forbid the feature from the start.
+5. **Always lock again after a remote unlock,** without a setting, done by the privileged side.
