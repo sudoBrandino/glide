@@ -76,6 +76,8 @@ other can't handle.
   sides from 0.9.5). The picture and input come back by themselves when the desktop does. Before
   Glide on the PC opens such a prompt itself (**Repair**, USB sharing) while the PC is being
   controlled, it says that someone has to be at the PC.
+- **The clock of the lock screen:** Windows draws it on the normal desktop, so the host treats it as
+  the desktop. The viewer hears about the lock screen when Windows asks for the password.
 - **Administrator prompts on the normal desktop** (the secure desktop turned off in Windows) can be
   seen but not answered, and Glide doesn't point that out.
 - **Elevated windows:** Windows blocks input to windows running as administrator. The host
