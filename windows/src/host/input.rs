@@ -74,11 +74,133 @@ pub fn consumer_vk(usage: u16) -> Option<u16> {
     })
 }
 
-/// The lock keys to press (HID usages) to get from `now` to the viewer's `want` (`LOCK_*`). Not
-/// Scroll Lock: viewers send it as an ordinary key (§3.6).
-pub fn locks_to_press(want: u8, now: u8) -> Vec<u16> {
-    use crate::protocol::{LOCK_CAPS, LOCK_NUM};
-    [(LOCK_CAPS, HID_CAPSLOCK), (LOCK_NUM, HID_NUMLOCK)].into_iter().filter(|(bit, _)| (want ^ now) & bit != 0).map(|(_, usage)| usage).collect()
+/// One lock key of this computer while a viewer's `LockState` (§3.6) decides about it.
+#[derive(Debug, Clone)]
+struct LockKey {
+    /// `protocol::LOCK_*`.
+    bit: u8,
+    usage: u16,
+    /// The state to reach, until the key is seen there.
+    goal: Option<bool>,
+    /// The state before the first change here, and the state it has unless somebody at this
+    /// computer switches it.
+    before: Option<(bool, bool)>,
+    /// Where the last press leads, until the key's state was read after it.
+    pressed: Option<bool>,
+    /// Presses towards `goal`, the last one's time, and the window that was in front then (None: the
+    /// press was refused).
+    tries: u8,
+    last: Option<(Instant, Option<isize>)>,
+}
+
+/// Makes Caps Lock and Num Lock follow the viewer, and puts them back after the session, except for
+/// a key that somebody at this computer switched in the meantime. (Num Lock left on turns part of
+/// some laptops' letters into digits.) Not Scroll Lock: viewers send it as an ordinary key.
+///
+/// The caller reads the real state and presses what `step` says. A press can have no effect: a
+/// window running as administrator swallows it, or another program has remapped the key. It is
+/// tried again only once another window is in front, and only `TRIES` times in all.
+#[derive(Debug, Clone)]
+pub struct LockKeys([LockKey; 2]);
+
+impl Default for LockKeys {
+    fn default() -> LockKeys {
+        use crate::protocol::{LOCK_CAPS, LOCK_NUM};
+        LockKeys([(LOCK_CAPS, HID_CAPSLOCK), (LOCK_NUM, HID_NUMLOCK)].map(|(bit, usage)| LockKey { bit, usage, goal: None, before: None, pressed: None, tries: 0, last: None }))
+    }
+}
+
+impl LockKeys {
+    /// How long a press may take to show in the key's state.
+    const SETTLE: Duration = Duration::from_millis(250);
+    const TRIES: u8 = 5;
+
+    /// The viewer's lock keys are now `locks`.
+    pub fn follow(&mut self, locks: u8) {
+        for k in &mut self.0 {
+            k.aim(Some(locks & k.bit != 0));
+        }
+    }
+
+    /// Whether there may be something to press: only then is `step` needed.
+    pub fn busy(&self) -> bool {
+        self.0.iter().any(|k| k.goal.is_some())
+    }
+
+    /// The keys to press now, by HID usage. `now`: the real state; `window`: the one in front.
+    pub fn step(&mut self, now: u8, window: isize, t: Instant) -> Vec<u16> {
+        self.0.iter_mut().filter_map(|k| k.step(now & k.bit != 0, window, t).then_some(k.usage)).collect()
+    }
+
+    /// The press of `usage` was refused (the secure desktop has the input): it doesn't count, and is
+    /// tried again whatever the window.
+    pub fn refused(&mut self, usage: u16) {
+        for k in self.0.iter_mut().filter(|k| k.usage == usage) {
+            k.tries = k.tries.saturating_sub(1);
+            k.pressed = None;
+            k.last = k.last.map(|(t, _)| (t, None));
+        }
+    }
+
+    /// How long until the last press must show.
+    pub fn settling(&self, t: Instant) -> Duration {
+        self.0.iter().filter(|k| k.pressed.is_some()).filter_map(|k| k.last).map(|(at, _)| (at + Self::SETTLE).saturating_duration_since(t)).max().unwrap_or_default()
+    }
+
+    /// The session is over: from here on `step` puts the keys back. Call it once nothing is `settling`.
+    pub fn restore(&mut self, now: u8) {
+        for k in &mut self.0 {
+            let on = now & k.bit != 0;
+            k.look(on);
+            let goal = k.before.and_then(|(before, expected)| (on == expected && on != before).then_some(before));
+            k.aim(goal);
+        }
+    }
+
+    /// A new session begins before the keys could be put back: it takes that over for its own end.
+    pub fn resume(&mut self) {
+        for k in &mut self.0 {
+            k.aim(None);
+        }
+    }
+}
+
+impl LockKey {
+    /// A new goal. A press may still be on its way.
+    fn aim(&mut self, goal: Option<bool>) {
+        (self.goal, self.tries, self.last) = (goal, 0, self.last.map(|(t, _)| (t, None)));
+    }
+
+    /// The key's state was read, long enough after the last press: whether that press did it.
+    fn look(&mut self, on: bool) {
+        if let (Some(p), Some((_, expected))) = (self.pressed.take(), &mut self.before) {
+            if p == on {
+                *expected = on;
+            }
+        }
+    }
+
+    fn step(&mut self, on: bool, window: isize, t: Instant) -> bool {
+        let Some(goal) = self.goal else { return false };
+        if self.last.is_some_and(|(at, _)| t < at + LockKeys::SETTLE) {
+            return false;
+        }
+        self.look(on);
+        if goal == on || self.tries >= LockKeys::TRIES {
+            self.aim(None);
+            return false;
+        }
+        if self.last.is_some_and(|(_, w)| w == Some(window)) {
+            return false;
+        }
+        if self.before.is_none_or(|(_, expected)| expected != on) {
+            self.before = Some((on, on)); // the first change, or somebody here switched it since
+        }
+        self.pressed = Some(goal);
+        self.tries += 1;
+        self.last = Some((t, Some(window)));
+        true
+    }
 }
 
 /// Mouse buttons as on the wire (0 L, 1 R, 2 M, 3 back, 4 forward).
@@ -338,16 +460,186 @@ mod tests {
     use super::*;
     use crate::hid::{HID_LCTRL, HID_LGUI, HID_RALT, HID_RCTRL, HID_RSHIFT};
 
-    #[test]
-    fn lock_keys_follow_the_viewer() {
-        use crate::protocol::{LOCK_CAPS, LOCK_NUM, LOCK_SCROLL};
-        assert!(locks_to_press(LOCK_CAPS | LOCK_NUM, LOCK_CAPS | LOCK_NUM).is_empty());
-        assert_eq!(locks_to_press(LOCK_CAPS, LOCK_NUM), [HID_CAPSLOCK, HID_NUMLOCK]);
-        assert_eq!(locks_to_press(0, LOCK_CAPS), [HID_CAPSLOCK]);
-        assert!(locks_to_press(LOCK_SCROLL, 0).is_empty(), "sent as a key");
-        for u in locks_to_press(3, 0) {
-            assert!(hid_to_key(u).is_some());
+    /// A keyboard with its lock keys, and the window in front.
+    struct Pc {
+        locks: u8,
+        window: isize,
+        /// Presses have no effect: the window in front swallows them.
+        swallows: bool,
+        /// The secure desktop is up: presses are refused.
+        secure: bool,
+        presses: usize,
+        t: Instant,
+    }
+
+    impl Pc {
+        fn new(locks: u8) -> Pc {
+            Pc { locks, window: 1, swallows: false, secure: false, presses: 0, t: Instant::now() }
         }
+
+        /// One input event (or one round of the thread after the session), a second after the last.
+        fn step(&mut self, k: &mut LockKeys) {
+            self.t += Duration::from_secs(1);
+            for usage in k.step(self.locks, self.window, self.t) {
+                assert!(hid_to_key(usage).is_some());
+                self.presses += 1;
+                if self.secure {
+                    k.refused(usage);
+                } else if !self.swallows {
+                    self.locks ^= if usage == HID_CAPSLOCK { LOCK_CAPS } else { LOCK_NUM };
+                }
+            }
+        }
+
+        fn end(&mut self, k: &mut LockKeys) {
+            self.t += k.settling(self.t);
+            k.restore(self.locks);
+            for _ in 0..3 {
+                self.step(k);
+            }
+        }
+    }
+
+    use crate::protocol::{LOCK_CAPS, LOCK_NUM, LOCK_SCROLL};
+
+    #[test]
+    fn lock_keys_follow_the_viewer_and_are_put_back() {
+        let (mut pc, mut k) = (Pc::new(LOCK_CAPS), LockKeys::default());
+        assert!(!k.busy());
+        k.follow(LOCK_NUM | LOCK_SCROLL);
+        pc.step(&mut k);
+        assert_eq!((pc.locks, pc.presses), (LOCK_NUM, 2), "Scroll Lock is sent as a key");
+        // The viewer's own Caps Lock, twice; the PC's state from before the session still counts.
+        for locks in [LOCK_NUM | LOCK_CAPS, LOCK_NUM] {
+            k.follow(locks);
+            pc.step(&mut k);
+            assert_eq!(pc.locks, locks);
+        }
+        pc.step(&mut k);
+        assert!(!k.busy());
+        pc.end(&mut k);
+        assert_eq!(pc.locks, LOCK_CAPS);
+        assert!(!k.busy());
+        // Nothing to change: nothing pressed, nothing put back.
+        let (mut pc, mut k) = (Pc::new(LOCK_NUM), LockKeys::default());
+        k.follow(LOCK_NUM);
+        pc.step(&mut k);
+        pc.end(&mut k);
+        assert_eq!((pc.locks, pc.presses), (LOCK_NUM, 0));
+    }
+
+    #[test]
+    fn a_session_that_drops_right_after_a_press_puts_it_back() {
+        let (pc, mut k) = (Pc::new(0), LockKeys::default());
+        k.follow(LOCK_NUM);
+        assert_eq!(k.step(0, 1, pc.t), [HID_NUMLOCK]);
+        assert_eq!(k.step(0, 2, pc.t + Duration::from_millis(5)), [0u16; 0], "not seen yet: no second press");
+        assert_eq!(k.settling(pc.t + Duration::from_millis(50)), Duration::from_millis(200));
+        k.restore(LOCK_NUM);
+        assert_eq!(k.step(LOCK_NUM, 1, pc.t + Duration::from_millis(250)), [HID_NUMLOCK]);
+    }
+
+    #[test]
+    fn a_viewer_that_switches_twice_quickly_isnt_taken_for_somebody_at_the_pc() {
+        let (pc, mut k) = (Pc::new(0), LockKeys::default());
+        let at = |ms| pc.t + Duration::from_millis(ms);
+        k.follow(LOCK_CAPS);
+        assert_eq!(k.step(0, 1, at(0)), [HID_CAPSLOCK]);
+        k.follow(0);
+        assert_eq!(k.step(LOCK_CAPS, 1, at(100)), [0u16; 0], "the first press may still be on its way");
+        assert_eq!(k.step(LOCK_CAPS, 1, at(300)), [HID_CAPSLOCK]);
+        k.follow(LOCK_CAPS);
+        assert_eq!(k.step(0, 1, at(600)), [HID_CAPSLOCK]);
+        k.restore(LOCK_CAPS);
+        assert_eq!(k.step(LOCK_CAPS, 1, at(900)), [HID_CAPSLOCK]);
+        assert_eq!(k.step(0, 1, at(1200)), [0u16; 0]);
+        assert!(!k.busy());
+    }
+
+    #[test]
+    fn a_lock_key_switched_at_the_pc_stays() {
+        let (mut pc, mut k) = (Pc::new(0), LockKeys::default());
+        k.follow(LOCK_NUM | LOCK_CAPS);
+        pc.step(&mut k);
+        pc.step(&mut k);
+        pc.locks ^= LOCK_NUM; // by somebody there
+        pc.end(&mut k);
+        assert_eq!(pc.locks, 0, "Num Lock stays off, Caps Lock goes back off");
+        // The viewer had it on and off again, somebody there switched it on, and the viewer off:
+        // back to what they had chosen.
+        let (mut pc, mut k) = (Pc::new(0), LockKeys::default());
+        for locks in [LOCK_NUM, 0] {
+            k.follow(locks);
+            pc.step(&mut k);
+            pc.step(&mut k);
+        }
+        pc.locks = LOCK_NUM;
+        k.follow(0);
+        pc.step(&mut k);
+        assert_eq!(pc.locks, 0);
+        pc.end(&mut k);
+        assert_eq!(pc.locks, LOCK_NUM);
+    }
+
+    #[test]
+    fn a_session_that_ends_on_the_lock_screen_puts_the_keys_back_later() {
+        let (mut pc, mut k) = (Pc::new(0), LockKeys::default());
+        k.follow(LOCK_NUM);
+        pc.step(&mut k);
+        pc.secure = true;
+        pc.end(&mut k);
+        for _ in 0..1000 {
+            pc.step(&mut k);
+        }
+        assert!(k.busy() && pc.locks == LOCK_NUM);
+        // A session in between leaves them to its own end.
+        let mut next = k.clone();
+        next.resume();
+        assert!(!next.busy());
+        pc.secure = false;
+        pc.step(&mut k);
+        assert_eq!(pc.locks, 0);
+        pc.locks = LOCK_NUM;
+        pc.end(&mut next);
+        assert_eq!(pc.locks, 0);
+    }
+
+    #[test]
+    fn a_swallowed_lock_key_is_tried_again_but_not_in_a_loop() {
+        let (mut pc, mut k) = (Pc::new(0), LockKeys::default());
+        pc.swallows = true;
+        k.follow(LOCK_NUM);
+        for _ in 0..10 {
+            pc.step(&mut k);
+        }
+        assert_eq!(pc.presses, 1, "the same window would swallow it again");
+        // Ending now changes nothing: the key never moved.
+        let mut ended = k.clone();
+        ended.restore(pc.locks);
+        assert!(!ended.busy());
+        (pc.swallows, pc.window) = (false, 2);
+        pc.step(&mut k);
+        assert_eq!((pc.locks, pc.presses), (LOCK_NUM, 2));
+        // A key that is remapped never gets there.
+        let (mut pc, mut k) = (Pc::new(0), LockKeys::default());
+        pc.swallows = true;
+        k.follow(LOCK_CAPS);
+        for w in 0..100 {
+            pc.window = w;
+            pc.step(&mut k);
+        }
+        assert_eq!(pc.presses, 5);
+        assert!(!k.busy());
+        // Put back by a swallowed press, then in front of another window.
+        let (mut pc, mut k) = (Pc::new(0), LockKeys::default());
+        k.follow(LOCK_NUM);
+        pc.step(&mut k);
+        pc.swallows = true;
+        pc.end(&mut k);
+        assert!(k.busy());
+        (pc.swallows, pc.window) = (false, 3);
+        pc.step(&mut k);
+        assert_eq!(pc.locks, 0);
     }
 
     #[test]

@@ -281,10 +281,12 @@ menu gives the pointer back while it is open.
   connected or while you were in another window.
 - **Keypad:** it types digits, as on the Mac: Glide turns the PC's Num Lock on when you connect.
   **Clear** switches the PC's keypad between digits and arrows until the session ends.
+- When the session ends, the PC gets its own Caps Lock and Num Lock back, except for one that somebody
+  switched at the PC meanwhile. If the PC is locked by then, that happens once it's unlocked.
 - **Play/pause, next and previous** go to the PC while the session has the keyboard. This needs the
   Accessibility permission, like ⌘Tab. The volume and brightness keys stay with the Mac.
 
-All three need this version of Glide on the PC. With an older one, Caps Lock and Clear are sent as
+All of this needs this version of Glide on the PC. With an older one, Caps Lock and Clear are sent as
 ordinary keys, and media keys stay with the Mac.
 
 **Settings** (Glide → Settings…, ⌘,; the General tab):

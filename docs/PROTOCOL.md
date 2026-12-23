@@ -821,10 +821,13 @@ the host is a Windows PC or the viewer a Mac:
   the counts, and the pointer moves by the PC's pointer speed and acceleration. A pointer that
   leaves the streamed display is put back at its edge. A Mac viewer sends motion without macOS's
   pointer acceleration wherever macOS reports it.
-- **LockState:** a Windows host presses Caps Lock or Num Lock when its own state differs. It ignores
-  bit2; viewers send Scroll Lock as a `Key`. A Mac viewer has no Num Lock, so it reports bit1 as set
-  (its keypad types digits) until the user presses Clear, which switches it. It sends `LockState` again
-  when input reaches the host's screen again (§3.7).
+- **LockState:** a Windows host presses Caps Lock or Num Lock when its own state differs. When the
+  session ends, for whatever reason, it puts each of them back to its state before the host's first
+  change, unless somebody at the PC switched that key in the meantime; if a secure screen is up, it
+  does so once the desktop is back. (Num Lock left on turns part of some laptops' letters into
+  digits.) It ignores bit2; viewers send Scroll Lock as a `Key`. A Mac viewer has no Num Lock, so it
+  reports bit1 as set (its keypad types digits) until the user presses Clear, which switches it. It
+  sends `LockState` again when input reaches the host's screen again (§3.7).
 - **ConsumerKey:** a Windows host presses and releases the media key on `down` = 1 and ignores
   `down` = 0. It has no brightness keys. Viewers keep volume and brightness keys to themselves, as
   their speakers and screen are the ones in use.
