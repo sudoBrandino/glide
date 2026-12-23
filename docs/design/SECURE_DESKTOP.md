@@ -1,10 +1,11 @@
 # Design: administrator prompts and the lock screen on a controlled PC
 
-Status: **architecture approved, stage 0 in progress.** Stage 1 waits for the results of stage 0 and
-an independent security review of this design. Step 1 (the viewer says what the PC is showing, PROTOCOL.md §3.7) is
-separate. Points marked *(to verify)* are assumptions that stage 0 checks before anything is built on
-them. If a building block turns out not to work, the alternative is reviewed first; nothing moves into
-SYSTEM just because it is easier there.
+Status: **architecture approved, stage 0 done** ([results](#stage-0-results)). Every building block
+works. Three details need a decision ([below](#to-decide-after-stage-0)). Stage 1 waits for that and
+for an independent security review of this design. Step 1 (the viewer says what the PC is showing, PROTOCOL.md §3.7) is
+separate. Points marked *(real PC)* couldn't be checked in CI and are checked in stage 3, before any
+release. If a building block turns out not to work there, the alternative is reviewed first; nothing
+moves into SYSTEM just because it is easier there.
 
 ## Summary
 
@@ -85,18 +86,18 @@ drop or delay bytes, so malware can block the feature. It can't use it.
 
 **Broker.** Runs as its own service account (`NT SERVICE\GlideSecureBroker`) with a write-restricted
 token and no privileges. It ends the inner connection, checks the Mac against the allowed list, and
-turns pixels into H.264 with Windows' software encoder *(to verify in this account)*.
+turns pixels into H.264 with Windows' software encoder.
 
 **Service.** Accepts connections from the broker only. It reads the policy and permissions from the
 registry itself instead of taking the broker's word. It checks the session, starts the helper, and
 stops it when the secure screen goes away, the session changes or the broker goes quiet. While no
 allowed Mac is at a secure screen, no Glide process runs as SYSTEM in the user's session.
 
-**Helper.** Started on `winsta0\Winlogon`. Privileges it doesn't need are removed from its token *(to
-verify)*. That is tidiness, not a boundary: it still has the SYSTEM identity, and whoever takes it over
+**Helper.** Started on `winsta0\Winlogon`. All privileges but one are removed from its token
+(`SeChangeNotifyPrivilege` stays). That is tidiness, not a boundary: it still has the SYSTEM identity, and whoever takes it over
 has SYSTEM. It copies the screen with GDI at a low rate rather than Desktop Duplication, so no
-graphics driver loads into a SYSTEM process. A prompt or lock screen barely moves. *(GDI on this
-desktop, and colours with HDR on: to verify. Desktop Duplication, which Microsoft documents for this,
+graphics driver loads into a SYSTEM process. A prompt or lock screen barely moves. *(Colours with
+HDR on: real PC. Desktop Duplication, which Microsoft documents for this,
 would bring the graphics driver into SYSTEM, so it needs a new review first.)*
 
 ### What runs with which risk
@@ -160,7 +161,10 @@ there. Only the helper can. The checks are split accordingly:
 - **Check 5** passes only for `consent.exe` (permission "administrator prompts") and `LogonUI.exe`
   (permission "lock screen"). If any other program has a visible window on that desktop, there is
   neither picture nor input until it is gone, because a picture of the display would include it. The
-  exception is Glide's own notice line. *(Which windows Windows itself keeps there: to verify.)*
+  exception is Glide's own notice line. On Windows Server, Windows itself keeps no other window there.
+  *(Windows 11: real PC.)*
+- **"Any other visible window" is the rule that counts**, not "the window in front". With Magnifier or
+  Narrator running, `LogonUI.exe` is still in front and under the pointer.
 
 **When the helper reports something the service can't confirm:** the helper names the process. The
 service looks it up itself: file in `System32`, running as SYSTEM, in that session. If that fails, the
@@ -210,7 +214,7 @@ leaves. But the lock screen of the streamed session is itself a door to other ac
 - **The allowed Mac picks another account and tries passwords.** Glide can't see which account is
   selected. Windows' own limits on wrong passwords apply, and the event log shows that the Mac typed at
   the lock screen. Whoever wants to exclude this can hide the account choice with the Windows policy
-  *Hide entry points for Fast User Switching* *(effect on the lock screen: to verify)*.
+  *Hide entry points for Fast User Switching* *(effect on the lock screen: real PC)*.
 - **After a successful sign-in to another account,** the session at the screen changes. The service
   ends the helper and the Mac gets screen 4 without access. If the last input before it came from a
   Mac, the service also locks that new session at once: nobody at the PC opened it. The Mac never sees
@@ -224,7 +228,7 @@ What else the lock screen offers:
 | Network | use it only if `LogonUI.exe` draws it |
 | Accessibility: Magnifier, Narrator, on-screen keyboard | nothing. They are programs of their own: picture and input stop while one has a window there. Someone who needs them at the PC keeps them, and the Mac waits |
 | "I forgot my PIN" | the link itself, but nothing in the window it opens, if that is another program |
-| Lock picture before the password field | *(which program draws it, and on which desktop: to verify; only `LogonUI.exe` on `Winlogon` gets access)* |
+| Lock picture before the password field | on Windows Server `LogonUI.exe` draws it. *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
 
 Rule for all of them: a window that isn't `LogonUI.exe`'s gets neither picture nor input.
 
@@ -264,8 +268,8 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   through the inner connection, so a program on the PC can't fake them.
 - The service starts `LockWorkStation` in that session with the user's own rights, so nothing of ours
   runs as SYSTEM on the normal desktop. Then it asks Windows whether the session is locked. A program
-  of the user could have interfered; after three tries the service disconnects the session, which also
-  leads to the sign-in screen. *(Both: to verify.)*
+  of the user could have interfered. What happens after three tries is
+  [to be decided](#to-decide-after-stage-0).
 
 ## Installing and updating
 
@@ -364,8 +368,8 @@ Glide.
 - **Standard Windows accounts.** The prompt asks for an administrator's password. It is typed on the
   Mac and passes through the inner connection.
 - **Administrator protection** (Windows 11) replaces the usual prompt and can ask for Windows Hello. A
-  PIN can be typed remotely, a face or fingerprint can't. Which program draws it isn't known yet *(to
-  verify)*. Until then it is an unknown screen and gets no access.
+  PIN can be typed remotely, a face or fingerprint can't. Which program draws it isn't known yet *(real
+  PC)*. Until then it is an unknown screen and gets no access.
 - **Several displays.** The helper sends the display that has the prompt. The others are dimmed or
   empty at that moment.
 - **Fast user switching:** see *The lock screen and other accounts*. The Mac shows "The PC switched to another user" (screen 4).
@@ -423,7 +427,9 @@ for services in packages.
   Release builds don't contain that switch, and CI checks this.
 - Rules without Windows: permissions, prompt numbers, the 500 ms, session changes, policy, versions.
 - Fuzzing for pipe A, pipe B and the inner connection. Test vectors in Rust, Swift and Python.
-- Whether CI machines can show a real prompt or lock screen isn't known *(to verify)*.
+- **Real prompts and the real lock screen.** CI machines can show them, so the whole path is tested
+  there: allow and refuse a prompt, unlock, lock again, a second account, *Switch user*, Magnifier and
+  Narrator on the lock screen.
 
 **On a real PC, with someone at it:**
 - Administrator and standard account; yes, no, password, PIN; prompt while locking.
@@ -435,6 +441,54 @@ for services in packages.
 - Two displays, scaling, rotation, HDR, laptop with two graphics chips.
 - Antivirus and SmartScreen reactions to the unsigned service.
 
+## Stage 0 results
+
+A throwaway test program ran on GitHub's Windows Server 2022 and 2025 machines on 2026-12-23. Both gave
+the same results unless noted. It is not part of Glide and was never merged.
+
+| Question | Result |
+|---|---|
+| GDI picture of the secure desktop | works for the prompt, lock screen, password field, Ctrl+Alt+Del screen and sign-in screen. Complete pictures, 7 to 60 ms at 1024×768 |
+| Helper without privileges | still captures and sends input |
+| Answering a real prompt | allowed and refused, each by keyboard and by mouse |
+| Unlocking | the right password unlocks in about 0.1 s; a wrong one gets Windows' normal answer |
+| Windows on that desktop | prompt: only `consent.exe`. Lock, sign-in and Ctrl+Alt+Del screens: only `LogonUI.exe` |
+| Software H.264 in the broker's account | 30 of 30 frames of 1080p in 237 to 294 ms. The account can't write to `C:\Windows` or get a user's token |
+| Locking with the user's own rights | locked in about 0.1 s, confirmed by asking Windows |
+| `SendSAS` | works when the policy allows services |
+| Second account signs in at the lock screen | noticed in 0.2 to 0.3 s and locked 0.26 to 0.37 s after Windows reported the user |
+| *Switch user* | the PC's screen moves to a new session, the streamed one is disconnected and locked |
+| Helper in a session that isn't on screen | Windows refuses the picture ("Access is denied"). This supports R3 |
+| Accessibility on the lock screen | Magnifier, Narrator and the accessibility menu (`Utilman.exe`) open as programs with their own windows. The shortcut for the on-screen keyboard did nothing |
+| Disconnecting the session as a second way to lock | **locks only if automatic sign-in is off.** With `AutoAdminLogon` and `ForceAutoLogon` on, Windows signed in again and the PC was open |
+| Releasing keys as a prompt closes | **can get lost.** On 2025, Alt+Y answered the prompt and the release of Alt was no longer accepted |
+
+**The CI machines couldn't show:** HDR, several displays, Windows 11's lock picture, PIN or Windows
+Hello, Administrator protection, the power and network menus, and "I forgot my PIN". A prompt that asks
+a standard account for a password and the Sticky Keys shortcut (Shift five times) weren't tried. The
+latter two can be tested in CI in stage 2; the rest needs a real PC.
+
+### To decide after stage 0
+
+1. **When locking fails three times.** Proposal: disconnect the session only if automatic sign-in is
+   off. Otherwise keep trying the normal lock every few seconds, and write it to the event log. The
+   remaining gap: on a PC with automatic sign-in, a program of the user that blocks locking can keep the
+   PC open. That program already runs in the open session, and whoever restarts such a PC gets in
+   without a password anyway.
+2. **The Mac must not lock itself out.** One shortcut or a click on the accessibility icon opens a
+   program there, and the Mac then has neither picture nor input until someone at the PC closes it.
+   Proposal, in two parts:
+   - The helper never sends the Windows key on a secure screen, and drops the Sticky Keys and Filter
+     Keys shortcuts. Nothing on these screens needs them.
+   - For the icon: if `Utilman.exe` wasn't there before and appears within two seconds of a click from
+     the Mac, the service ends it. One opened by someone at the PC stays. This is a small addition to
+     what runs as SYSTEM. Without it, the Mac says that the menu has to be closed at the PC.
+3. **Keys must not stay held.** Proposal: the helper sends a key with its modifiers, press and release,
+   in one call. If Windows doesn't accept all of it, the rest must be released on the desktop that comes
+   back. The helper doesn't go there, so the ordinary Glide does it with the release from step 1. If
+   the program just allowed is in front by then, Windows blocks that release (it runs as
+   administrator), so Glide has to repeat it until Windows accepts it.
+
 ## Stages
 
 Each is its own reviewed PR or small group of PRs. Nothing reaches a release before stage 3 passes on
@@ -442,7 +496,7 @@ a real PC. They start from Glide 3's move of the platform-neutral host code.
 
 | Stage | Contents |
 |---|---|
-| 0 | Throwaway test program, CI only: the points marked *(to verify)* that CI can answer. Results go into this file |
+| 0 | Done. Throwaway test program, CI only. [Results](#stage-0-results) |
 | 1 | Inner connection: PROTOCOL.md, vectors, broker logic, Mac side. No privileges, not reachable in releases |
 | 2 | Service, helper, MSI, switch from the per-user install, set-up window, policy, event log, THREAT_MODEL.md, user guide |
 | 3 | Real-PC test, a security review by someone who didn't build it, then release |
