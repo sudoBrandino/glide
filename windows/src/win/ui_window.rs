@@ -848,12 +848,13 @@ fn menu_place(at: Anchor, size: (i32, i32), screen: RECT) -> RECT {
     RECT { left, top, right: left + w, bottom: top + h }
 }
 
-/// Windows 11 gives a menu round corners and draws its edge around them. False: it has neither, and
-/// the menu draws a plain edge itself.
-pub fn round_edge(h: HWND) -> bool {
+/// Windows 11 gives a menu round corners and continues around them the edge the menu draws. Nothing
+/// changes where Windows can't.
+pub fn round_edge(h: HWND) {
     const DWMWA_BORDER_COLOR: u32 = 34;
     let c = crate::ui::menu::edge(&palette());
-    dwm().round(h) && dwm().number(h, DWMWA_BORDER_COLOR, u32::from_le_bytes([c.r(), c.g(), c.b(), 0]))
+    dwm().round(h);
+    dwm().number(h, DWMWA_BORDER_COLOR, u32::from_le_bytes([c.r(), c.g(), c.b(), 0]));
 }
 
 /// A window whose contents are dark whatever Windows' colors are (a session): its title bar too,
@@ -1057,10 +1058,10 @@ impl Dwm {
     }
 
     /// Round corners and a shadow, on Windows 11.
-    fn round(&self, h: HWND) -> bool {
+    fn round(&self, h: HWND) {
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
         const DWMWCP_ROUND: u32 = 2;
-        self.number(h, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)
+        self.number(h, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
     }
 
     /// The colors of a title bar Windows draws, on Windows 11.
@@ -1072,10 +1073,11 @@ impl Dwm {
         self.number(h, DWMWA_TEXT_COLOR, bgr(text));
     }
 
-    /// Whether Windows knows the attribute.
-    fn number(&self, h: HWND, what: u32, value: u32) -> bool {
+    fn number(&self, h: HWND, what: u32, value: u32) {
         // SAFETY: these attributes take four bytes; an unknown one is refused.
-        self.set.is_some_and(|f| unsafe { f(h, what, (&value as *const u32).cast(), 4) } >= 0)
+        if let Some(f) = self.set {
+            unsafe { f(h, what, (&value as *const u32).cast(), 4) };
+        }
     }
 
     /// Wait until the screen shows what was drawn, at the screen's own rate.

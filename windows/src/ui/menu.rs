@@ -36,8 +36,6 @@ pub struct Menu<C> {
     /// Bring that row into view.
     follow: bool,
     size: Vec2,
-    /// Windows draws the window's edge.
-    pub framed: bool,
 }
 
 /// The label without its `&`, the letter it marks and where, and the shortcut after the tab.
@@ -85,7 +83,7 @@ impl<C: Copy> Menu<C> {
     /// `keyboard`: opened with it, so the first item is chosen already.
     pub fn new(items: Vec<Item<C>>, keyboard: bool) -> Menu<C> {
         let at = items.iter().position(enabled).filter(|_| keyboard).map(|i| i as i32);
-        Menu { items, path: Vec::new(), at, follow: false, size: Vec2::ZERO, framed: false }
+        Menu { items, path: Vec::new(), at, follow: false, size: Vec2::ZERO }
     }
 
     /// In points, once it was drawn. It changes with the submenu that is open.
@@ -282,10 +280,9 @@ impl<C: Copy> Menu<C> {
                 }
             }
         });
-        // The edge, where Windows doesn't draw one.
-        if !self.framed {
-            ui.painter().rect_stroke(window, 0.0, Stroke::new(1.0, edge(&c)), StrokeKind::Inside);
-        }
+        // Always, though Windows 11 draws an edge in the same color where it rounds the window: it
+        // can accept that and then draw neither (a virtual machine without a graphics card).
+        ui.painter().rect_stroke(window, 0.0, Stroke::new(1.0, edge(&c)), StrokeKind::Inside);
         self.at = at;
         self.follow = false;
         self.size.y = height;
