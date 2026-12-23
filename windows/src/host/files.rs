@@ -150,7 +150,7 @@ impl SessionFiles {
         let service = Service::start(cfg, move |n| {
             let line = match &n {
                 Notice::Audit { sent, what, .. } => return record(*sent, what),
-                Notice::Received { files, bytes, dir, .. } => format!("received {} ({}) into {}", count_files(*files), human_bytes(*bytes), dir.display()),
+                Notice::Received { files, bytes, .. } => format!("received {} ({})", count_files(*files), human_bytes(*bytes)),
                 Notice::Sent { files, bytes } => format!("the viewer saved {} ({})", count_files(*files), human_bytes(*bytes)),
                 Notice::Started { incoming, files, bytes } => format!("{} {} ({})", if *incoming { "receiving" } else { "sending" }, count_files(*files), human_bytes(*bytes)),
                 // Their text can name a file, which no log may: the notice on this computer has it.
