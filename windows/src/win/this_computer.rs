@@ -74,8 +74,8 @@ fn status(v: &app::View) -> ((String, Tone), String) {
             ("This PC is being controlled", Tone::Good)
         } else if v.firewall.is_some() && head.1 == Tone::Good {
             // In place of how it can be reached.
-            lines[0] = "Windows Firewall keeps your Mac out: see below.".into();
-            ("Your Mac can’t connect yet", Tone::Attention)
+            lines[0] = "Windows Firewall keeps them out: see below.".into();
+            ("Other computers can’t connect yet", Tone::Attention)
         } else {
             head
         }
@@ -94,9 +94,9 @@ fn pairing_text(v: &app::View, paired: usize) -> String {
         return "Your organization has turned off pairing.".into();
     }
     match s.pairing_left {
-        Some(left) => format!("Open for {}:{:02}. Open Glide on the Mac, select this PC, then type the code it shows here.", left / 60, left % 60),
-        None if paired == 0 => "Choose Pair a computer, then open Glide on the Mac and choose this PC. The Mac shows a code to type here.".into(),
-        None => "Pairing stays open for two minutes. The Mac shows a code to type here.".into(),
+        Some(left) => format!("Open for {}:{:02}. Open Glide on the other computer, select this PC, then type the code it shows here.", left / 60, left % 60),
+        None if paired == 0 => "Choose Pair a computer, then open Glide on the other computer and choose this PC. It shows a code to type here.".into(),
+        None => "Pairing stays open for two minutes. The other computer shows a code to type here.".into(),
     }
 }
 
@@ -375,7 +375,7 @@ mod tests {
     fn pairing_text_names_the_0_8_mac_app() {
         let s = AgentStatus { pairing_left: Some(95), ..listening() };
         let t = pairing_text(&view(s), 0);
-        assert_eq!(t, "Open for 1:35. Open Glide on the Mac, select this PC, then type the code it shows here.");
+        assert_eq!(t, "Open for 1:35. Open Glide on the other computer, select this PC, then type the code it shows here.");
         assert!(!t.contains("Control a Windows PC"));
     }
 

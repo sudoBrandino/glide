@@ -841,7 +841,7 @@ pub fn note_firewall(check: crate::firewall::AppCheck, port: u16, reverse: Optio
     };
     if let Some(text) = alert.filter(|_| notify) {
         crate::viewer_log!("firewall: {text}");
-        warn("Your Mac can't connect to this PC", &text);
+        warn("Other computers can't connect to this PC", &text);
     }
     post(WM_REFRESH);
 }
@@ -1397,7 +1397,7 @@ fn update_tray() {
     let tip = match (&v.status, v.allow) {
         (_, false) => "Glide".to_string(),
         (None, true) if state().blocked.is_some() => "Glide — this computer can't be controlled".to_string(),
-        (_, true) if v.firewall.is_some() => "Glide — Windows Firewall keeps your Mac out".to_string(),
+        (_, true) if v.firewall.is_some() => "Glide — Windows Firewall keeps other computers out".to_string(),
         (Some(s), true) if s.cloud_session.is_some() => format!("Glide — {}", s.cloud_session.clone().unwrap_or_default()),
         (Some(s), true) if s.pairing_left.is_some() => "Glide — pairing is open".to_string(),
         (Some(_), true) => "Glide — this computer can be controlled".to_string(),

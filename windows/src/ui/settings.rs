@@ -592,17 +592,17 @@ impl Settings {
         let mut card = Card::new(p);
         let waits = !self.facts.has_host;
         let mut accept = self.draft.values.accept_incoming || waits;
-        let about = if waits { "On until you enter a computer’s address." } else { "For networks that only let the Mac call out. For the computer you used last; others have it under Edit." };
-        if card.switch("accept", "Let the Mac connect to this PC", about, &mut accept, !waits) {
+        let about = if waits { "On until you enter a computer’s address." } else { "For networks that only let the other computer call out. For the computer you used last; others have it under Edit." };
+        if card.switch("accept", "Let the other computer connect to this PC", about, &mut accept, !waits) {
             self.draft.values.accept_incoming = accept;
         }
         card.line();
-        save |= card.field("port", "Port", "The Mac has to use the same one. Normally 7420.", &mut self.draft.listen_port, &self.typed.listen_port, 5, 84.0, wrong(Field::ListenPort));
+        save |= card.field("port", "Port", "The other computer has to use the same one. Normally 7420.", &mut self.draft.listen_port, &self.typed.listen_port, 5, 84.0, wrong(Field::ListenPort));
         card.line();
         let typed = self.typed.allowed_peers.clone();
         card.row(150.0, |ui, r| {
             w::text(ui.painter(), pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, "Allowed addresses", Type::Body, c.text);
-            let h = w::paragraph(ui, id("peers-note"), pos2(r.left(), r.top() + 21.0), "One address or range on each line, such as 192.168.1.0/24. When this is empty, the first Mac that connects is remembered.", Type::Caption, c.muted, r.width());
+            let h = w::paragraph(ui, id("peers-note"), pos2(r.left(), r.top() + 21.0), "One address or range on each line, such as 192.168.1.0/24. When this is empty, the first computer that connects is remembered.", Type::Caption, c.muted, r.width());
             let y = r.top() + 21.0 + h + 8.0;
             let e = w::text_box(ui, id("peers"), Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), 76.0)), "Allowed addresses", &mut self.draft.allowed_peers, wrong(Field::AllowedPeers).is_some());
             save |= e.lost_focus() && self.draft.allowed_peers != typed;
@@ -639,7 +639,7 @@ impl Settings {
                         text: format!(
                             "This PC stops trusting its key ({}). To connect again, both screens show a code to confirm.{}",
                             r.target,
-                            if self.facts.in_use.contains(&r.key) { "\n\nGlide is using this Mac now, and offers to restart when you close Settings." } else { "" }
+                            if self.facts.in_use.contains(&r.key) { "\n\nGlide is connected to it now, and offers to restart when you close Settings." } else { "" }
                         ),
                         button: "Unpair".into(),
                         danger: true,
@@ -659,9 +659,9 @@ impl Settings {
         let mut card = Card::new(p);
         let n = self.draft.values.remembered_displays;
         let about = match n {
-            0 => "Glide remembers which of a Mac’s displays you chose. There are none yet.".to_string(),
-            1 => "Glide remembers which display you chose on one Mac.".into(),
-            n => format!("Glide remembers which display you chose on {n} Macs."),
+            0 => "Glide remembers which of a computer’s displays you chose. There are none yet.".to_string(),
+            1 => "Glide remembers which display you chose on one computer.".into(),
+            n => format!("Glide remembers which display you chose on {n} computers."),
         };
         if card.button("forget", "Remembered displays", &about, "Forget", n > 0) {
             self.draft.values.remembered_displays = 0;
@@ -891,7 +891,7 @@ mod tests {
         Facts {
             host: Some(Host {
                 allow: true,
-                status: ("Ready for your Mac".into(), Tone::Good),
+                status: ("Ready to be controlled".into(), Tone::Good),
                 detail: "Reachable here and through Tailscale.".into(),
                 address: Some("workstation.example.ts.net:7421".into()),
                 key: Some("3f8a 91c2 7be0 44d1".into()),
@@ -972,8 +972,8 @@ mod tests {
                     let h = v.facts.host.as_mut().unwrap();
                     h.paired.clear();
                     h.pairing_left = Some(95);
-                    h.pairing_note = "Open Glide on the Mac, choose this PC, then type the code it shows here.".into();
-                    h.firewall = Some(Firewall { text: "Windows Firewall keeps your Mac out. Repair allows Glide on private networks.".into(), tone: Tone::Attention, can_repair: true, ..Default::default() });
+                    h.pairing_note = "Open Glide on the other computer, choose this PC, then type the code it shows here.".into();
+                    h.firewall = Some(Firewall { text: "Windows Firewall keeps other computers out. Repair allows Glide on private networks.".into(), tone: Tone::Attention, can_repair: true, ..Default::default() });
                     v.say("Saved. Computers you connect to from now on use it.".into(), false);
                     show("pairing", size, v);
                 });
