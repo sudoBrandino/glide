@@ -83,6 +83,18 @@ import Testing
         for c in [SessionCommand.reconnect, .disconnect, .resolution(.display), .showComputers] { #expect(item(c, items)?.enabled == true) }
     }
 
+    /// An administrator prompt or the lock screen on the PC: nothing is typed at it from the menu,
+    /// and every way to leave or adjust the session keeps working.
+    @Test func aScreenInputCantReachOnlyStopsInput() {
+        let items = SessionMenu.build(state { $0.inputReachesScreen = false; $0.fullScreen = true })
+        for s in PCShortcut.allCases { #expect(item(.sendShortcut(s), items)?.enabled == false) }
+        for c in commands(items) {
+            if case .sendShortcut = c { continue }
+            #expect(item(c, items)?.enabled == true, "\(c)")
+        }
+        #expect(commands(items).contains(.disconnect) && commands(items).contains(.toggleFullScreen))
+    }
+
     @Test func fullScreenTitlesAndPin() {
         #expect(!commands(SessionMenu.build(state())).contains(.togglePinBar))
         let items = SessionMenu.build(state { $0.fullScreen = true; $0.barPinned = true; $0.keyboardReleased = true })

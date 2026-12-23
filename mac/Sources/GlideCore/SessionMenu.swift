@@ -89,6 +89,9 @@ public struct SessionMenuState: Equatable, Sendable {
     public var streaming: Bool
     /// False in a view-only managed session: nothing about input is offered.
     public var control = true
+    /// False while the PC shows a screen input can't reach (an administrator prompt, the lock
+    /// screen): nothing that would be typed there can be chosen. Everything else keeps working.
+    public var inputReachesScreen = true
     public var hostIsWindows = true
     public var fullScreen = false
     public var keyboardReleased = false
@@ -148,7 +151,7 @@ public enum SessionMenu {
             return FrameRateLimit.allCases.map { .command(.frameRate($0), $0.title, checked: $0 == s.frameRate) }
         case .sendToPC:
             guard s.control, s.hostIsWindows else { return nil }
-            return PCShortcut.allCases.map { .command(.sendShortcut($0), $0.title, enabled: s.streaming) }
+            return PCShortcut.allCases.map { .command(.sendShortcut($0), $0.title, enabled: s.streaming && s.inputReachesScreen) }
         case .input:
             guard s.control else { return nil }
             return [.command(.toggleModifierMapping, "Map Mac Modifier Keys to PC Keys", checked: s.mapsModifiers)]

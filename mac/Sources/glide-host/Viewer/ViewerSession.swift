@@ -413,7 +413,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case .reconnect: reconnect(nil)
         // Not from inside the button or menu that asked for it: closing the window removes them.
         case .disconnect: DispatchQueue.main.async { [weak self] in self?.close() }
-        case let .sendShortcut(s): for e in s.events { send(.key(usage: e.usage, down: e.down)) }
+        case let .sendShortcut(s): for e in s.events { sendKey(usage: e.usage, down: e.down) }  // held back like typed keys
         case .resolution, .frameRate, .toggleModifierMapping, .togglePinBar, .showComputers, .showSettings: onAppCommand?(c)
         }
     }
