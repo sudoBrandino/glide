@@ -315,7 +315,7 @@ pub fn on_drop(hdrop: HDROP) -> Option<String> {
         DragFinish(hdrop);
     }
     let c = ctx()?;
-    crate::viewer_log!("files: dropped {paths:?}");
+    crate::viewer_log!("files: dropped {} item(s)", paths.len());
     if paths.is_empty() {
         return None;
     }
@@ -364,7 +364,7 @@ pub fn pick_and_send(hwnd: HWND, folders: bool) -> Option<String> {
     if paths.is_empty() {
         return None;
     }
-    crate::viewer_log!("files: picked {paths:?}");
+    crate::viewer_log!("files: picked {} item(s)", paths.len());
     let what = match paths.as_slice() {
         [one] => format!("“{}”", one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
         many => format!("{} items", many.len()),
@@ -448,9 +448,11 @@ pub fn progress_line() -> Option<String> {
     Some(format!("{} · Ctrl+Alt+Shift+X cancels", parts.join(" | ")))
 }
 
-/// What the UI should show for one notice: (toast text, optional balloon (title, body)).
+/// What the UI should show for one notice: (toast text, optional balloon (title, body)), and the
+/// line for the log, which never names a file.
 pub struct Shown {
     pub toast: String,
+    pub log: String,
     pub balloon: Option<(String, String)>,
 }
 
@@ -465,16 +467,23 @@ pub fn take_notices() -> Vec<Shown> {
                 let where_ = dir.display().to_string();
                 *c.last_received.lock().unwrap() = Some((dir, items));
                 Some(Shown {
+                    log: format!("received {} ({})", count_files(files), human_bytes(bytes)),
                     toast: format!("Received {} ({}) — click the Glide notification or use the tray to open the folder", count_files(files), human_bytes(bytes)),
                     balloon: Some((format!("Received {} from the Mac", count_files(files)), format!("Saved to {where_}. Click to show in Explorer."))),
                 })
             }
-            Notice::Sent { files, bytes } => {
-                Some(Shown { toast: format!("Sent {} ({}) to the Mac", count_files(files), human_bytes(bytes)), balloon: None })
-            }
+            Notice::Sent { files, bytes } => Some(Shown {
+                log: format!("sent {} ({})", count_files(files), human_bytes(bytes)),
+                toast: format!("Sent {} ({}) to the Mac", count_files(files), human_bytes(bytes)),
+                balloon: None,
+            }),
             Notice::Started { .. } | Notice::Audit { .. } => None, // the progress line takes over
-            Notice::Failed(m) => Some(Shown { toast: m.clone(), balloon: Some(("Glide file transfer".into(), m)) }),
-            Notice::Info(m) => Some(Shown { toast: m, balloon: None }),
+            Notice::Failed(m) => Some(Shown {
+                log: "a transfer failed; the reason was shown".into(),
+                toast: m.clone(),
+                balloon: Some(("Glide file transfer".into(), m)),
+            }),
+            Notice::Info(m) => Some(Shown { log: "a note was shown".into(), toast: m, balloon: None }),
         })
         .collect()
 }

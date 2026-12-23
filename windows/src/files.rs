@@ -441,7 +441,7 @@ fn sweep_parts_in(dir: &Path, age: Duration) {
         // DirEntry::metadata doesn't follow links.
         let stale = e.metadata().is_ok_and(|m| m.is_file() && m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|d| d >= age));
         if stale && fs::remove_file(e.path()).is_ok() {
-            eprintln!("files: removed stale {}", e.path().display());
+            eprintln!("files: removed a stale incomplete file");
         }
     }
 }
@@ -755,7 +755,7 @@ impl Incoming {
             };
             let p = self.root.join(&made);
             if let Err(e) = (self.mark)(&p, true) {
-                eprintln!("files: cannot mark {} as downloaded: {e}", p.display());
+                eprintln!("files: cannot mark an item as downloaded: {}", e.kind());
             }
             self.saved.push(p);
             self.tops.insert(top.clone(), made);
@@ -766,7 +766,7 @@ impl Incoming {
             match fs::create_dir(&d) {
                 Ok(()) => {
                     if let Err(e) = (self.mark)(&d, true) {
-                        eprintln!("files: cannot mark {} as downloaded: {e}", d.display());
+                        eprintln!("files: cannot mark a folder as downloaded: {}", e.kind());
                     }
                 }
                 // Existing (e.g. "X" vs "x" on a case-insensitive disk): must be a real folder, not a link.
@@ -835,7 +835,7 @@ impl Incoming {
                 return Err((status::VERIFY, format!("'{}' does not match its SHA-256 / size", e.path)));
             }
             if let Err(err) = (self.mark)(&tmp, false) {
-                eprintln!("files: cannot mark {} as downloaded: {err}", tmp.display());
+                eprintln!("files: cannot mark a file as downloaded: {}", err.kind());
             }
             // After the mark: writing its stream makes NTFS set the file's modified time to now.
             if let Some(t) = mtime_from_ms(e.mtime_ms) {
@@ -935,7 +935,7 @@ impl Incoming {
                 file.strip_prefix(&from).map(|rest| to.join(rest)).unwrap_or(file)
             }
             Some(Err(e)) => {
-                eprintln!("files: {} is complete but keeps its \"(incomplete)\" name: {e}", from.display());
+                eprintln!("files: a file is complete but keeps its \"(incomplete)\" name: {}", e.kind());
                 file
             }
             None => file,
@@ -966,8 +966,8 @@ impl Incoming {
             let _ = fs::remove_file(&c.tmp);
             remove_staging_if_empty(&self.root);
         }
-        if let Err((_, why)) = self.flush_saved(true) {
-            eprintln!("files: {why}");
+        if let Err((s, _)) = self.flush_saved(true) {
+            eprintln!("files: can't keep what has arrived: {}", status::text(s));
         }
     }
 }
@@ -1626,7 +1626,7 @@ fn out_worker(sh: &Shared) {
             }
         };
         if !c.skipped.is_empty() {
-            eprintln!("files: skipped {:?}", c.skipped);
+            eprintln!("files: skipped {} (links or special files)", count_files(c.skipped.len() as u32));
             (sh.notify)(Notice::Info(format!("Skipped {} (links or special files): {}", count_files(c.skipped.len() as u32), c.skipped.join(", "))));
         }
         if c.files.is_empty() {
@@ -1787,7 +1787,7 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                 eprintln!("files: offer {id:#x}: {} ({})", count_files(n), human_bytes(total));
                 let answer = |s: u8, detail: String| {
                     if s != status::OK {
-                        eprintln!("files: declining {id:#x}: {} ({detail})", status::text(s));
+                        eprintln!("files: declining {id:#x}: {}", status::text(s));
                     }
                     let _ = send(&FileMsg::Answer { id, status: s, detail }, false);
                 };
@@ -1900,8 +1900,8 @@ fn after_step(
     match r {
         Ok(saved) => {
             let _ = send(&FileMsg::Ack { id, bytes: inc.received() }, false);
-            if let Some(p) = saved {
-                eprintln!("files: saved {}", p.display());
+            if saved.is_some() {
+                eprintln!("files: saved a file");
             }
             if inc.all_done() {
                 let _ = send(&FileMsg::Done { id, files: inc.file_count() }, false);
@@ -1913,7 +1913,7 @@ fn after_step(
             }
         }
         Err((s, why)) => {
-            eprintln!("files: incoming {id:#x} failed: {why}");
+            eprintln!("files: incoming {id:#x} failed: {}", status::text(s));
             let _ = send(&FileMsg::Cancel { id, reason: s, detail: why.clone() }, false);
             end_incoming(sh, cur, session);
             set_progress(None, 0);
