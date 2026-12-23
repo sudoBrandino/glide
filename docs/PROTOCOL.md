@@ -1948,7 +1948,7 @@ control channel and the fallback. It is additive and negotiated like §7: the wi
 and a peer that didn't negotiate it never sees a `0xB0–0xBF` message.
 
 **Status:** implemented by the Mac host and the Windows viewer since Glide 0.9, and by the Windows
-host and the Mac viewer since 0.9.6. The reference codec is `tools/glide_udp.py`, with vectors in
+host and the Mac viewer since 0.9.7. The reference codec is `tools/glide_udp.py`, with vectors in
 `docs/udp-vectors.json`.
 
 ### 9.1 Negotiation and path setup (TCP)

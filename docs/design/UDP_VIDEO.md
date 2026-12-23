@@ -35,7 +35,7 @@ In 0.9:
 - Bidirectional probing, so a firewall that blocks new flows in one direction is still crossed.
 - Automatic fallback to TCP and timed retries. Kill switches on both sides (§9.9).
 
-In 0.9.6: **Windows host → Mac viewer**, the same transport the other way round.
+In 0.9.7: **Windows host → Mac viewer**, the same transport the other way round.
 
 Later:
 
