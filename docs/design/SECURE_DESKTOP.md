@@ -1,11 +1,12 @@
 # Design: administrator prompts and the lock screen on a controlled PC
 
 Status: **architecture approved, stage 0 done** ([results](#stage-0-results)). Every building block
-works, and three details were [decided](#decided-after-stage-0) from them. Stage 1 waits for an
-independent security review of this design. Step 1 (the viewer says what the PC is showing, PROTOCOL.md §3.7) is
-separate. Points marked *(real PC)* couldn't be checked in CI and are checked in stage 3, before any
-release. If a building block turns out not to work there, the alternative is reviewed first; nothing
-moves into SYSTEM just because it is easier there.
+works, and three details were [decided](#decided-after-stage-0) from them. The independent security
+review of 2026-12-23 found the design **sound with changes**. They are all in this version
+([list](#security-review)); stage 1 starts once the same reviewer has checked them. Step 1 (the viewer
+says what the PC is showing, PROTOCOL.md §3.7) is separate. Points marked *(real PC)* couldn't be checked
+in CI and are checked in stage 3, before any release. If a building block turns out not to work there,
+the alternative is reviewed first; nothing moves into SYSTEM just because it is easier there.
 
 ## Summary
 
@@ -85,13 +86,14 @@ file or cloud code.
 drop or delay bytes, so malware can block the feature. It can't use it.
 
 **Broker.** Runs as its own service account (`NT SERVICE\GlideSecureBroker`) with a write-restricted
-token and no privileges. It ends the inner connection, checks the Mac against the allowed list, and
-turns pixels into H.264 with Windows' software encoder.
+token. Its service entry lists the one privilege it may have, `SeChangeNotifyPrivilege`: without such a
+list, Windows gives a service all the defaults. It ends the inner connection, checks the Mac against the
+allowed list, and turns pixels into H.264 with Windows' software encoder.
 
-**Service.** Accepts connections from the broker only. It reads the policy and permissions from the
-registry itself instead of taking the broker's word. It checks the session, starts the helper, and
-stops it when the secure screen goes away, the session changes or the broker goes quiet. While no
-allowed Mac is at a secure screen, no Glide process runs as SYSTEM in the user's session.
+**Service.** Accepts connections from the broker only. It reads the policy and permissions itself instead
+of taking the broker's word. It checks the session, starts the helper, and stops it when the secure
+screen goes away, the session changes or the broker goes quiet. While no allowed Mac is at a secure
+screen, no Glide process runs as SYSTEM in the user's session.
 
 **Helper.** Started on `winsta0\Winlogon`. All privileges but one are removed from its token
 (`SeChangeNotifyPrivilege` stays). That is tidiness, not a boundary: it still has the SYSTEM identity, and whoever takes it over
@@ -120,12 +122,14 @@ To everything but the Mac and the broker they are opaque. The exact format comes
 review, in PROTOCOL.md with test vectors.
 
 - The same Noise XX handshake and 6-digit code as normal pairing, with a different prologue, so
-  messages from one can't be used in the other. The broker's key is separate from the PC's normal
+  messages from one can't be used in the other. The code is typed at the PC, not compared by eye
+  ([Consent](#consent)). The broker's key is separate from the PC's normal
   Glide key, which programs of the user can read.
 - The Mac stores the broker's key next to the PC's. If it changes, the Mac refuses and says so.
-- Broker → Mac: which screen it is and what is allowed, video configuration, video frames, end.
+- Broker → Mac: which screen it is and what is allowed, prompt number, challenge, video configuration,
+  video frames, end.
 - Mac → broker: key, pointer, button, wheel, release all, Ctrl+Alt+Del, "this picture was shown",
-  keyframe request. No text, no names, no lengths chosen by the sender.
+  answer to a challenge, keyframe request. No text, no names, no lengths chosen by the sender.
 - A password typed on the Mac for a prompt or the lock screen passes the user's programs encrypted.
 
 **The picture goes the same way.** If the ordinary process sent it, malware could show a harmless
@@ -133,12 +137,31 @@ prompt over a real one. The Mac draws a frame with a lock symbol, outside the pi
 pictures from the inner connection. For a PC with a stored broker key, `access` in `HostState` counts
 for screens 1–3 only while that connection is up.
 
-**A click meant for something else must not approve a prompt.** Each prompt gets a number:
-- Every input message carries the number of the prompt it was meant for. Others are dropped.
-- Input counts only after the Mac confirmed showing that prompt's picture, and 500 ms after the
-  broker sent it.
-- Keys and buttons held from before don't count (the gate from step 1).
-- A new prompt, or another program coming to the front, starts a new number.
+**A click meant for something else must not approve a prompt.** The ordinary Glide passes the bytes on,
+so malware can hold the picture, the confirmation or a click back and choose when each arrives. Three
+rules, each checked by a part that it can't influence:
+
+1. **The Mac waits.** It drops all input until one second after it first drew that prompt, and until
+   every key and button has been up once since then. The Mac is the only part that knows what its user
+   could see. Keys and buttons held from before don't count (the gate from step 1).
+2. **The broker waits too,** 500 ms from the Mac's confirmation, not from sending the picture.
+3. **The helper gives each prompt a number.** It is random, 64 bits, and stands for one window: process,
+   the time the process was created, and window. Every input command carries the number from the Mac all
+   the way to the helper. The helper compares it in the same step as its window check, right before
+   `SendInput`. A new prompt, or another program coming to the front, gets a new number, and whatever is
+   still queued for the old one is discarded. Before it accepts input for a new number, the helper
+   releases all modifiers, so that a held Alt can't turn a "y" into Alt+Y.
+
+**Old messages must not count as new.** Malware can't forge the Mac's messages, but it can save them up
+and pass them on later: signs of life to keep the PC unlocked, or a password with Enter.
+
+- The broker sends a random challenge: every second while a secure screen is up, otherwise every 5
+  seconds. Only an answer to the latest one is a sign of life.
+- Every input carries the latest challenge that the Mac has. The broker drops input whose challenge it
+  sent more than 2 seconds ago. The age counts from the broker's own clock, so a withheld challenge
+  doesn't help either.
+- On a connection with more than about a second of delay, input is then dropped too. The Mac says that
+  the connection is too slow for this screen, instead of losing keys silently.
 
 ## Who checks what
 
@@ -147,7 +170,8 @@ there. Only the helper can. The checks are split accordingly:
 
 | Check | Broker | Service | Helper |
 |---|---|---|---|
-| The Mac is allowed (key), prompt number, 500 ms | yes | | |
+| The Mac is allowed (key), age of the input, 500 ms after the confirmation | yes | | |
+| The prompt number fits the window that gets the input | passes it on | passes it on | yes |
 | 1. The machine policy doesn't forbid the feature | | yes, itself | |
 | 2. The session is the one at the PC's own screen, and active | | yes, itself | |
 | 3. It belongs to the Windows account for which this Mac was allowed | | yes, itself | |
@@ -175,17 +199,22 @@ the same rights, started by the service. It isn't a second opinion, and this fil
 as one.
 
 A window can still change between the helper's check and the input reaching it. Prompt numbers and the
-500 ms make that hard to use, but don't exclude it.
+waiting times make that hard to use, but don't exclude it.
 
 **Between processes:**
+- Who is at the other end is read from its **token**, never from a pipe's process ID, which a program can
+  fake ([Project Zero](https://projectzero.google/2019/09/windows-exploitation-tricks-spoofing.html)). A
+  client that doesn't let its token be read is refused.
 - Pipe A accepts local signed-in users only, rejects remote clients, limits size and rate, and allows
-  one connection per session. The session and account come from Windows, not from the message. Its
-  commands are listed below.
-- Pipe B accepts the broker's service account only. The broker also checks that the other end is the
-  process of the `GlideSecure` service.
+  one connection per session. Session and account come from the client's token, not from the message.
+  Its commands are listed below.
+- Pipe B accepts the broker's service account only. The broker checks that the pipe's owner is SYSTEM.
+  The service creates the pipe as its first instance, or not at all.
 - The set-up window talks to the service over a third pipe that accepts elevated administrators only.
-- Shared memory has no name. The service hands its handle to the two processes that need it. TightVNC
-  had a flaw of exactly this kind: a named mapping that any user could open
+- Shared memory has no name. The service hands its handle to the two processes that need it, and gives
+  it an access list when creating it: the broker may only read. Without a list, a read-only handle
+  [can be reopened for writing](https://projectzero.google/2014/10/did-man-with-no-name-feel-insecure.html).
+  TightVNC had a flaw of a similar kind: a named mapping that any user could open
   ([CVE-2026-107612](https://www.sentinelone.com/vulnerability-database/cve-2026-107612/)).
 
 **Everything an untrusted program can ask for (pipe A).** Assume that malware sends these:
@@ -202,7 +231,8 @@ reduce access:
 - There is no command to add a Mac, change a permission or undo a removal. Those exist only in the
   elevated set-up window, on a separate pipe that accepts administrators only.
 - It doesn't cancel a pending "lock again" (below). Otherwise malware could keep the PC unlocked.
-- The worst that malware can do with it is a nuisance: the Mac has to be allowed again at the PC.
+- The worst that malware can do with it is a nuisance: the Mac has to be allowed again at the PC. Set-up
+  has to be safe even when malware chose the moment, and it is built for that (below).
 
 ## The lock screen and other accounts
 
@@ -216,9 +246,9 @@ leaves. But the lock screen of the streamed session is itself a door to other ac
   the lock screen. Whoever wants to exclude this can hide the account choice with the Windows policy
   *Hide entry points for Fast User Switching* *(effect on the lock screen: real PC)*.
 - **After a successful sign-in to another account,** the session at the screen changes. The service
-  ends the helper and the Mac gets screen 4 without access. If the last input before it came from a
-  Mac, the service also locks that new session at once: nobody at the PC opened it. The Mac never sees
-  or controls it (R3).
+  ends the helper and the Mac gets screen 4 without access. If any input from a Mac was sent since that
+  lock screen appeared, the service also locks the new session at once. The Mac never sees or controls
+  it (R3). Someone at the PC who signs in just after a Mac typed there has to sign in a second time.
 
 What else the lock screen offers:
 
@@ -240,16 +270,36 @@ Two permissions, for each Mac and each Windows account, both off:
 - **Use the lock screen.** The password or PIN is still needed. This doesn't include the first.
 
 **Turning it on**, at the PC: *This computer → Administrator prompts and lock screen → Set up…*
-Windows asks for an administrator. Then a window of `glide-secure.exe` opens. The ordinary Glide and
-any Mac controlling the PC can't click in it, because Windows blocks input from normal programs to
-elevated ones. It shows the Mac's name, the two choices and the 6-digit code to compare:
+Windows asks for an administrator. Then `glide-secure.exe` opens its set-up window:
 
-> **Let "Studio Mac" answer administrator prompts on this PC?**
+- **On a desktop of its own**, like Windows' own prompts. Only administrators and SYSTEM may open that
+  desktop, and administrators own it. Blocking clicks isn't enough: on the normal desktop, any program
+  can draw over an elevated window, for example another code. The ordinary Glide and a Mac that controls
+  the PC can't reach it. The helper doesn't serve it either: it works on `Winlogon` only.
+- **The user types the 6-digit code that the Mac shows.** The window never shows a code itself. The
+  broker works out its own code and the service compares the two. With malware between Mac and PC, the
+  codes differ and nothing is allowed.
+- The rules of PROTOCOL.md §2.4 stay: a second request while one is running ends both, and after three
+  failures the window closes.
+- **The account** is the one of the session that the window is in. The service reads it from Windows,
+  and the window shows it. Neither the ordinary Glide nor the window can choose it. When a standard user
+  starts set-up and an administrator types their password, the window runs as the administrator; the
+  permission still goes to the standard user's account.
+
+It shows the Mac's name, the account and the two choices:
+
+> **Let "Studio Mac" answer administrator prompts for the account *Kim* on this PC?**
 > Whoever uses that Mac can then install software and change anything on this PC. That makes them an
 > administrator of this PC.
+>
+> Type the code that the Mac is showing: `___ ___`
 
-The first Mac can therefore only be allowed by someone at the PC. A Mac that may answer prompts could
-allow others later, as any administrator could.
+What malware can still do is switch back to the normal desktop and show a window that looks the same.
+A code typed there allows nothing: only the real window reaches the service. Anyone who picks a Mac by
+its name must know that the name is the Mac's own claim; the code is what proves it.
+
+A Mac can only be allowed by someone at the PC. A Mac that may answer prompts could still start other
+programs as an administrator, so it can do whatever an administrator can.
 
 **While it is used**, the helper shows a line at the top of the secure screen: "*Studio Mac* is
 controlling this screen through Glide". It doesn't take clicks. *This computer* lists the allowed Macs
@@ -260,12 +310,15 @@ Glide removes the services, key and list.
 
 **After a remote unlock, the PC always locks again** when the session ends, so it isn't left open in an
 empty room. No setting. The privileged side does this, not the ordinary Glide:
-- The service notes "must lock again" when Windows reports an unlock and the last input at the lock
-  screen came from a Mac. The note survives a restart of the service, but not of the PC. An unlock by
-  someone at the PC clears it.
-- It counts as ended when the inner connection has been silent for 30 seconds, whatever the reason:
-  the Mac disconnected, or Glide was closed, ended or crashed. The signs of life come from the Mac
-  through the inner connection, so a program on the PC can't fake them.
+- The service notes "must lock again" when Windows reports an unlock and **any** input from a Mac was sent
+  since that lock screen appeared. All that input passes through the service, so it knows. It can't know
+  who typed the password: Windows doesn't tell a service whether input came from the keyboard. Someone
+  at the PC who unlocks just after a Mac moved the pointer there therefore finds the PC locked again
+  once that Mac leaves. The note survives a restart of the service, but not of the PC. It is cleared
+  when the session is locked.
+- It counts as ended when there was no sign of life for 30 seconds, whatever the reason: the Mac
+  disconnected, or Glide was closed, ended or crashed. Only the answer to the broker's latest challenge
+  counts, so a program on the PC can neither fake signs of life nor save them up.
 - The service starts `LockWorkStation` in that session with the user's own rights, so nothing of ours
   runs as SYSTEM on the normal desktop. Then it asks Windows whether the session is locked. A program
   of the user could have interfered. If three tries fail, see
@@ -291,12 +344,27 @@ SYSTEM service it is too much. Someone who downloads the MSI themselves can chec
   already refuses to go back to an older version.
 - Agent and service compare versions. If they don't fit, the feature is off and *This computer* says
   why (R6).
-- The key and list are under `HKLM\SOFTWARE\Glide\SecureScreens`, where only administrators can write.
-  The key is readable by the broker, SYSTEM and administrators. Not in `%ProgramData%`: there any user
-  can create a folder before the installer does.
+- **Fixed folder.** `glide-secure.exe` always goes to `%ProgramFiles%\Glide Secure`, also if the
+  administrator chose another folder for Glide (`INSTALLFOLDER`). A folder of their choice could be one
+  that users can write to.
+- **No repair.** The MSI refuses everything on an installed Glide except removing it and installing
+  another version: `REINSTALL`, adding features, patches. Those take the files from wherever the MSI was
+  last seen, often Downloads, and Windows may do it for a standard user without asking for an
+  administrator. A swapped MSI could then replace the program that runs as SYSTEM. *(Suspected by the
+  review; tested in stage 2 as a standard user.)* Whoever wants to repair Glide removes and installs it.
+- **Key and list** are two files in `%ProgramFiles%\Glide Secure\Data`. The set-up window creates the
+  key, with access for the broker (read), SYSTEM and administrators from the first moment. The service
+  writes the list. Not in `%ProgramData%`: there any user can create a folder before the installer does.
+- **An upgrade keeps both.** It removes the old version first, but Windows Installer only removes files
+  that it installed itself, and these two it didn't. A real uninstall removes them through the
+  installer's own table for such files, which is told to do nothing when the removal is part of an
+  upgrade (`UPGRADINGPRODUCTCODE`). The contents never become an MSI property and, being files instead
+  of registry values, don't end up in its log. *(CI in stage 2.)*
 - Libraries come from System32 only, with the checks CI already runs for `Glide.exe`.
 - **Not signed** also means that Windows and antivirus programs may warn about an unknown program that
   runs as a service. The release notes have to say so.
+- **What only a signature can fix:** malware can swap the MSI after the user checked it, or show its own
+  "Unknown publisher" prompt just when *Set up…* is clicked. Stage 2 states this in THREAT_MODEL.md.
 
 ### Switching from the per-user install
 
@@ -414,7 +482,19 @@ for services in packages.
 
 ## Tests
 
-**In CI**, on throwaway Windows machines:
+Each belongs to the stage that builds what it tests; nothing goes to the next stage without them.
+
+**Stage 1, in CI** (inner connection, without Windows' secure screens):
+- A relay between Mac and broker that holds, delays, drops, repeats and saves up messages: a held
+  picture, a held confirmation, a saved password with Enter, an hour of saved signs of life. None may
+  count.
+- A man in the middle at set-up with its own key: the typed code never fits. Second request, three
+  failures.
+- Two prompts in a row, with input sent as the first one closes: the second gets none of it.
+- The Mac's one second, keys held from before, a slow connection.
+- Fuzzing for the inner connection. Test vectors in Rust, Swift and Python.
+
+**Stage 2, in CI**, on throwaway Windows machines:
 - Install the MSI with the feature. Check that no file, folder, registry key, service or pipe can be
   written by a normal user. Uninstall and check that nothing is left.
 - As a standard user: open pipe B or the set-up pipe, send input without the Mac's key, add a Mac or a
@@ -426,7 +506,17 @@ for services in packages.
 - Broker, service and helper together on a protected test desktop, with a test build that accepts it.
   Release builds don't contain that switch, and CI checks this.
 - Rules without Windows: permissions, prompt numbers, the 500 ms, session changes, policy, versions.
-- Fuzzing for pipe A, pipe B and the inner connection. Test vectors in Rust, Swift and Python.
+- Fuzzing for pipe A and pipe B.
+- **Two real prompts, one queued behind the other,** with input sent as the first one closes. Alt held
+  from the first to the second.
+- **The set-up window:** as a normal program, draw over it, open its desktop, switch away from it, show a
+  copy of it. Started by a standard user with an administrator's password: the right account is allowed.
+- **The installer:** repair, adding features and a patch as a standard user, with a swapped MSI at the
+  last used place: `glide-secure.exe` stays the same. An upgrade keeps key and list, a removal deletes
+  them, and neither is in a verbose log. Another folder for Glide.
+- **Between processes:** a fake process ID on the pipe, a client that hides its token, a pipe with the
+  same name created earlier, and writing to the shared memory from the broker's account.
+- Locking turned off by policy. An automatic sign-in setting that can't be read.
 - Locking that fails, with automatic sign-in on and off, and switched on while Glide runs.
 - A key held while the prompt closes, also with a program with administrator rights in front afterwards.
   It must come up, and no press may be repeated.
@@ -442,6 +532,9 @@ for services in packages.
 - *Switch user* from the Start menu and from the lock screen, with a second account signed in. Sign in
   to the second account from the Mac: it must be locked at once and never shown.
 - Lock screen extras: power, network, on-screen keyboard, Magnifier, "I forgot my PIN".
+- Unlock by face, fingerprint or phone just after the Mac sent input.
+- Windows 11: whether disconnecting locks the PC, also with only `AutoAdminLogon` set, and which windows
+  input methods (for example Japanese) keep on the secure screens.
 - The switch from the per-user install on a PC with years of settings.
 - Two displays, scaling, rotation, HDR, laptop with two graphics chips.
 - Antivirus and SmartScreen reactions to the unsigned service.
@@ -466,6 +559,9 @@ the same results unless noted. It is not part of Glide and was never merged.
 | Helper in a session that isn't on screen | Windows refuses the picture ("Access is denied"). This supports R3 |
 | Accessibility on the lock screen | Magnifier, Narrator and the accessibility menu (`Utilman.exe`) open as programs with their own windows. The shortcut for the on-screen keyboard did nothing |
 | Disconnecting the session as a second way to lock | **locks only if automatic sign-in is off.** With `AutoAdminLogon` and `ForceAutoLogon` on, Windows signed in again and the PC was open |
+| Asking the accessibility menu to close (`WM_CLOSE`) | closes, `Utilman.exe` ends, the lock screen is usable again |
+| Alt held from one prompt to the next | not held any more at the next prompt; a plain "y" there answers nothing |
+| Input while a program with administrator rights is in front | `SendInput` reports success, but the key never arrives |
 | Releasing keys as a prompt closes | **can get lost.** On 2025, Alt+Y answered the prompt and the release of Alt was no longer accepted |
 
 **The CI machines couldn't show:** HDR, several displays, Windows 11's lock picture, PIN or Windows
@@ -476,13 +572,16 @@ latter two can be tested in CI in stage 2; the rest needs a real PC.
 ### Decided after stage 0
 
 **1. When locking fails three times.** The service reads the automatic sign-in setting at that moment,
-not when it starts.
-- Off: it disconnects the session, which locks it.
+not when it starts. A setting that it can't read counts as on.
+- Off: it disconnects the session, which locks it. Then it checks that the session now at the screen has
+  nobody signed in. If somebody is, it treats that session like one that must be locked.
 - On: it keeps trying the normal lock, every few seconds for the first minute and then once a minute,
-  until the session is locked or someone at the PC unlocks it.
+  until the session is locked.
 - Either way it writes to the event log. If the Mac is still connected, or connects again before the PC
   is locked, it says plainly that the PC couldn't be locked. The broker tells it through the inner
   connection.
+- If a Windows policy turns off locking (`DisableLockWorkstation`), set-up doesn't offer the lock screen
+  permission, and an existing one doesn't count.
 - The remaining gap: on a PC with automatic sign-in, a program of the user that blocks locking can keep
   the PC open. That program already runs in the open session, and whoever restarts such a PC gets in
   without a password anyway.
@@ -493,24 +592,31 @@ program there, and the Mac then has neither picture nor input until that program
   shortcuts. Nothing on these screens needs them. It decides this itself, whatever the Mac or the
   broker asks for. Capital letters in a password still work: only the fifth press of Shift alone in a
   row is dropped.
-- The icon can still be clicked. The Mac then says that the menu has to be closed at the PC.
-- **Open, not to be built yet:** the service could end `Utilman.exe` when a click from the Mac opened
-  it. That adds to what runs as SYSTEM, so it needs the security reviewer's agreement. At least these
-  checks would apply: full path in `System32`, the right session, created after the click, and one
-  handle, opened once, for both the check and the ending.
+- The icon can still be clicked. If a visible window of `Utilman.exe` appears within two seconds of
+  **any** input from the Mac (Tab and Enter reach the icon too), the helper asks it to close
+  (`WM_CLOSE`), once per input. It is on that desktop anyway, so the service gets no new command and
+  nothing is ended by force. In CI the menu closed and the lock screen was usable again.
+- The helper asks only if it is `Utilman.exe` from `System32`, in the same session, created after that
+  input. At worst it closes a menu that someone at the PC opened in the same two seconds.
+- If the menu stays, the Mac says that it has to be closed at the PC. Programs started from the menu are
+  left alone: the Mac has no input while it is open, so someone at the PC started them.
 
 **3. Keys must not stay held.**
 - The helper sends a key with its modifiers, press and release, in one call.
+- Before it accepts input for a new prompt number, it releases all modifiers. In CI a held Alt didn't
+  reach the next prompt anyway, but that isn't documented.
 - If a key is still down as the screen closes, the helper names it to the broker, and the broker to the
   Mac, through the inner connection. The Mac then sends the ordinary Glide a normal release for it. The
   ordinary Glide learns nothing about other keys, so nothing about a password. That a key is down now is
   something any program of the user can see.
 - The ordinary Glide repeats only releases, only for keys that this Mac pressed on the secure screen,
   and never a press. It stops when the key is up, or after five seconds.
-- `SendInput` may not report input that Windows blocked, so Glide checks the key's real state instead.
-  That answer can be wrong too: while a program with administrator rights is in front, as after an
-  allowed prompt, Windows may report every key as up. Then the state counts as unknown, not as up
-  *(CI in stage 2)*.
+- `SendInput` doesn't report input that Windows blocked: in CI it accepted a key that never arrived. So
+  Glide checks the key's real state instead. That answer can be wrong too: while a program with
+  administrator rights is in front, as after an allowed prompt, Windows may report a held key as up
+  ([documented](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getasynckeystate)).
+  Glide can see that such a program is in front (checked in CI). Then the state counts as unknown, not
+  as up.
 - If the five seconds aren't enough, the next press and release of that key on the Mac clears it.
 
 ## Stages
@@ -528,8 +634,29 @@ a real PC. They start from Glide 3's move of the platform-neutral host code.
 
 In THREAT_MODEL.md, stage 2 adds an actor ("a Mac allowed to answer administrator prompts: an
 administrator of this PC"), the broker's key and list as assets, the table of risks above, and the
-remaining risks: an allowed Mac that is taken over, the unsigned MSI, and what the lock screen shows
-and offers of other accounts.
+remaining risks: an allowed Mac that is taken over, the unsigned MSI and the unsigned prompt (see
+*Installing and updating*), and what the lock screen shows and offers of other accounts.
+
+## Security review
+
+An independent review on 2026-12-23 (commit 2b6848f) found the split Mac → broker → service → helper
+right, and eight points to change. It found no way in from the network or for a paired Mac that wasn't
+allowed, beyond what a program of the user can do, and no way to see or control another account's
+session.
+
+| | Finding | Now |
+|---|---|---|
+| 1, high | Malware can draw another code over the set-up window | [Consent](#consent): own desktop, the code is typed |
+| 2, high | The 500 ms could run out before the user sees the prompt | [The inner connection](#the-inner-connection), rules 1 and 2 |
+| 3, high | Only the broker checked the prompt number | same place, rule 3 |
+| 4, medium | Saved-up messages counted as new | same place, challenges |
+| 5, medium | A service can't tell who unlocked | any Mac input counts ([Consent](#consent)) |
+| 6, medium | Which account is allowed wasn't defined | the session of the set-up window ([Consent](#consent)) |
+| 7 | Repair with a swapped MSI, free choice of folder, key across upgrades, unsigned files | [Installing and updating](#installing-and-updating) |
+| 8, low | Process IDs, privileges, shared memory | *Between processes*, *Broker* |
+
+It agreed with the first and third point of [Decided after stage 0](#decided-after-stage-0), with
+additions that are included, and replaced ending `Utilman.exe` by asking its window to close.
 
 ## Decisions
 
