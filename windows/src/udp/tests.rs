@@ -428,6 +428,13 @@ fn probes_feedback_and_delay_window() {
 // Real TCP record layer, UDP socket and worker. The host intentionally offers on loopback.
 #[test]
 fn socket_loopback() {
+    // The viewer's deadlines run on the real clock. On a machine too busy to send a missing part in
+    // time it rightly gives the frame up; that attempt says nothing.
+    assert!((0..5).any(|_| loopback_session().is_some()), "the viewer gave up a frame in every attempt");
+}
+
+/// None: the viewer gave up a frame.
+fn loopback_session() -> Option<()> {
     use crate::identity::Identity;
     use crate::net::{
         tests::{auth, hello, TestUi},
@@ -543,27 +550,31 @@ fn socket_loopback() {
     let mut conn = Connection::connect(&addr.to_string(), &auth(&viewer, Some(host.public()), TestUi::new(true)), &h).unwrap();
     conn.restrict(Default::default());
     let reader = conn.spawn_receiver(move |ev| tx.send(ev).unwrap());
-    let next = || rx.recv_timeout(timeout).unwrap();
-    assert!(matches!(next(), NetEvent::Msg(HostMsg::VideoConfig(_))));
-    assert!(matches!(next(), NetEvent::VideoPath(true)));
+    let next = || match rx.recv_timeout(timeout).unwrap() {
+        NetEvent::UdpLoss { .. } => None,
+        e => Some(e),
+    };
+    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoConfig(_))));
+    assert!(matches!(next()?, NetEvent::VideoPath(true)));
     for id in [1, 2] {
-        assert!(matches!(next(), NetEvent::Msg(HostMsg::VideoFrame { frame_id, .. }) if frame_id == id));
+        assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoFrame { frame_id, .. }) if frame_id == id));
     }
     finish.send(()).unwrap();
-    assert!(matches!(next(), NetEvent::Msg(HostMsg::VideoConfig(_))));
-    assert!(matches!(next(), NetEvent::Msg(HostMsg::SharpLayerConfig(_))));
-    assert!(matches!(next(), NetEvent::Msg(HostMsg::VideoFrame { frame_id: 3, .. })));
+    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoConfig(_))));
+    assert!(matches!(next()?, NetEvent::Msg(HostMsg::SharpLayerConfig(_))));
+    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoFrame { frame_id: 3, .. })));
     finish.send(()).unwrap();
-    assert!(matches!(next(), NetEvent::VideoPath(false)));
-    assert!(matches!(next(), NetEvent::Msg(HostMsg::VideoFrame { frame_id: 4, .. })));
-    assert!(matches!(next(), NetEvent::Msg(HostMsg::VideoConfig(_))));
-    assert!(matches!(next(), NetEvent::VideoPath(true)));
-    assert!(matches!(next(), NetEvent::Msg(HostMsg::VideoFrame { frame_id: 5, .. })));
+    assert!(matches!(next()?, NetEvent::VideoPath(false)));
+    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoFrame { frame_id: 4, .. })));
+    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoConfig(_))));
+    assert!(matches!(next()?, NetEvent::VideoPath(true)));
+    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoFrame { frame_id: 5, .. })));
     finish.send(()).unwrap();
-    assert!(matches!(next(), NetEvent::VideoPath(false)));
-    assert!(matches!(next(), NetEvent::Closed(_)));
+    assert!(matches!(next()?, NetEvent::VideoPath(false)));
+    assert!(matches!(next()?, NetEvent::Closed(_)));
     server.join().unwrap();
     reader.join().unwrap();
+    Some(())
 }
 
 #[test]

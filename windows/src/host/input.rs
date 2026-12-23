@@ -82,6 +82,8 @@ struct LockKey {
     usage: u16,
     /// The state to reach, until the key is seen there.
     goal: Option<bool>,
+    /// The session is over: the next look decides whether to put the key back.
+    ending: bool,
     /// The state before the first change here, and the state it has unless somebody at this
     /// computer switches it.
     before: Option<(bool, bool)>,
@@ -97,16 +99,16 @@ struct LockKey {
 /// a key that somebody at this computer switched in the meantime. (Num Lock left on turns part of
 /// some laptops' letters into digits.) Not Scroll Lock: viewers send it as an ordinary key.
 ///
-/// The caller reads the real state and presses what `step` says. A press can have no effect: a
-/// window running as administrator swallows it, or another program has remapped the key. It is
-/// tried again only once another window is in front, and only `TRIES` times in all.
+/// The caller reads the real state, while that is possible, and presses what `step` says. A press
+/// can have no effect, for example because a program has remapped the key. It is tried again only
+/// once another window is in front, and only `TRIES` times in all.
 #[derive(Debug, Clone)]
 pub struct LockKeys([LockKey; 2]);
 
 impl Default for LockKeys {
     fn default() -> LockKeys {
         use crate::protocol::{LOCK_CAPS, LOCK_NUM};
-        LockKeys([(LOCK_CAPS, HID_CAPSLOCK), (LOCK_NUM, HID_NUMLOCK)].map(|(bit, usage)| LockKey { bit, usage, goal: None, before: None, pressed: None, tries: 0, last: None }))
+        LockKeys([(LOCK_CAPS, HID_CAPSLOCK), (LOCK_NUM, HID_NUMLOCK)].map(|(bit, usage)| LockKey { bit, usage, goal: None, ending: false, before: None, pressed: None, tries: 0, last: None }))
     }
 }
 
@@ -124,7 +126,7 @@ impl LockKeys {
 
     /// Whether there may be something to press: only then is `step` needed.
     pub fn busy(&self) -> bool {
-        self.0.iter().any(|k| k.goal.is_some())
+        self.0.iter().any(|k| k.goal.is_some() || k.ending)
     }
 
     /// The keys to press now, by HID usage. `now`: the real state; `window`: the one in front.
@@ -147,19 +149,18 @@ impl LockKeys {
         self.0.iter().filter(|k| k.pressed.is_some()).filter_map(|k| k.last).map(|(at, _)| (at + Self::SETTLE).saturating_duration_since(t)).max().unwrap_or_default()
     }
 
-    /// The session is over: from here on `step` puts the keys back. Call it once nothing is `settling`.
-    pub fn restore(&mut self, now: u8) {
+    /// The session is over: from here on `step` puts the keys back.
+    pub fn restore(&mut self) {
         for k in &mut self.0 {
-            let on = now & k.bit != 0;
-            k.look(on);
-            let goal = k.before.and_then(|(before, expected)| (on == expected && on != before).then_some(before));
-            k.aim(goal);
+            k.ending = k.before.is_some();
+            k.aim(None);
         }
     }
 
     /// A new session begins before the keys could be put back: it takes that over for its own end.
     pub fn resume(&mut self) {
         for k in &mut self.0 {
+            k.ending = false;
             k.aim(None);
         }
     }
@@ -181,11 +182,14 @@ impl LockKey {
     }
 
     fn step(&mut self, on: bool, window: isize, t: Instant) -> bool {
-        let Some(goal) = self.goal else { return false };
         if self.last.is_some_and(|(at, _)| t < at + LockKeys::SETTLE) {
             return false;
         }
         self.look(on);
+        if std::mem::take(&mut self.ending) {
+            self.aim(self.before.and_then(|(before, expected)| (on == expected && on != before).then_some(before)));
+        }
+        let Some(goal) = self.goal else { return false };
         if goal == on || self.tries >= LockKeys::TRIES {
             self.aim(None);
             return false;
@@ -493,7 +497,7 @@ mod tests {
 
         fn end(&mut self, k: &mut LockKeys) {
             self.t += k.settling(self.t);
-            k.restore(self.locks);
+            k.restore();
             for _ in 0..3 {
                 self.step(k);
             }
@@ -535,7 +539,7 @@ mod tests {
         assert_eq!(k.step(0, 1, pc.t), [HID_NUMLOCK]);
         assert_eq!(k.step(0, 2, pc.t + Duration::from_millis(5)), [0u16; 0], "not seen yet: no second press");
         assert_eq!(k.settling(pc.t + Duration::from_millis(50)), Duration::from_millis(200));
-        k.restore(LOCK_NUM);
+        k.restore();
         assert_eq!(k.step(LOCK_NUM, 1, pc.t + Duration::from_millis(250)), [HID_NUMLOCK]);
     }
 
@@ -550,7 +554,7 @@ mod tests {
         assert_eq!(k.step(LOCK_CAPS, 1, at(300)), [HID_CAPSLOCK]);
         k.follow(LOCK_CAPS);
         assert_eq!(k.step(0, 1, at(600)), [HID_CAPSLOCK]);
-        k.restore(LOCK_CAPS);
+        k.restore();
         assert_eq!(k.step(LOCK_CAPS, 1, at(900)), [HID_CAPSLOCK]);
         assert_eq!(k.step(0, 1, at(1200)), [0u16; 0]);
         assert!(!k.busy());
@@ -615,8 +619,8 @@ mod tests {
         assert_eq!(pc.presses, 1, "the same window would swallow it again");
         // Ending now changes nothing: the key never moved.
         let mut ended = k.clone();
-        ended.restore(pc.locks);
-        assert!(!ended.busy());
+        ended.restore();
+        assert!(ended.step(pc.locks, 2, pc.t + Duration::from_secs(1)).is_empty() && !ended.busy());
         (pc.swallows, pc.window) = (false, 2);
         pc.step(&mut k);
         assert_eq!((pc.locks, pc.presses), (LOCK_NUM, 2));

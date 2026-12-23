@@ -89,7 +89,7 @@ fn with_process_token<T>(pid: u32, f: impl FnOnce(HANDLE) -> Result<T, String>) 
 }
 
 /// The integrity level ([`token_integrity`]) this process runs at.
-fn current_integrity() -> Result<u32, String> {
+pub(crate) fn current_integrity() -> Result<u32, String> {
     unsafe {
         let mut tok = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).map_err(|e| format!("process token: {e}"))?;
@@ -129,6 +129,11 @@ pub fn process_user_sid(pid: u32) -> Result<String, String> {
 /// The user (SID string) and integrity level of process `pid`.
 fn process_identity(pid: u32) -> Result<(String, u32), String> {
     with_process_token(pid, |t| unsafe { Ok((token_sid(t)?, token_integrity(t)?)) })
+}
+
+/// The integrity level of process `pid`.
+pub(crate) fn process_integrity(pid: u32) -> Result<u32, String> {
+    with_process_token(pid, |t| unsafe { token_integrity(t) })
 }
 
 /// This user's pipe name.

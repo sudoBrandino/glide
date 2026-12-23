@@ -1,0 +1,396 @@
+//! The host's side of clipboard sync (docs/PROTOCOL.md §5) without anything platform-specific: what
+//! is sent and applied, echo suppression and the privacy rules. The platform reads and writes the
+//! clipboard, and names each state of it with a marker that changes when the content does.
+
+use super::log;
+use crate::clipboard::{content_hash, data_hash, png_refusal, EchoGuard, LocalClip};
+use crate::net::Sender;
+use crate::protocol::{
+    ClipboardData, ClipboardPrivacy, HostMsg, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_PRIVACY, CLIP_CAPS_TEXT, CLIP_FORMAT_PNG,
+};
+
+/// host.json `"clipboard": {"enabled": true, "syncConcealed": false}`, as on the Mac.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipOptions {
+    pub enabled: bool,
+    /// Also send what a password manager marked as a secret, marked as one.
+    pub sync_concealed: bool,
+}
+
+impl Default for ClipOptions {
+    fn default() -> ClipOptions {
+        ClipOptions { enabled: true, sync_concealed: false }
+    }
+}
+
+impl ClipOptions {
+    pub fn from_config(c: &super::trust::HostConfig) -> ClipOptions {
+        let get = |k: &str| c.extra.get("clipboard").and_then(|v| v.get(k)).and_then(|v| v.as_bool());
+        let d = ClipOptions::default();
+        ClipOptions { enabled: get("enabled").unwrap_or(d.enabled), sync_concealed: get("syncConcealed").unwrap_or(d.sync_concealed) }
+    }
+}
+
+/// What the platform puts on the clipboard.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Apply {
+    Set {
+        /// LF line endings.
+        text: Option<String>,
+        png: Option<Vec<u8>>,
+        /// To be marked as a secret, so that clipboard histories skip it.
+        concealed: bool,
+    },
+    Clear,
+}
+
+/// Clipboard sync of one session.
+pub struct ClipSync {
+    tx: Sender,
+    guard: EchoGuard,
+    seq: u32,
+    /// Negotiated: concealed items and clears.
+    privacy: bool,
+    sync_concealed: bool,
+    /// The session allows content toward the viewer.
+    to_viewer: bool,
+    /// See `on_wayland`.
+    wayland: bool,
+    /// The viewer may still hold a secret this session sent.
+    sent_secret: bool,
+    /// Of what `incoming` returned, for `applied`: its hash, whether it is an image, its size.
+    incoming: Option<(u64, bool, usize)>,
+    on_transfer: Option<OnTransfer>,
+}
+
+/// Told about content that was sent or applied, for the audit of managed sessions
+/// (`AuditQueue::clipboard`): toward this computer, an image (else text), bytes.
+pub type OnTransfer = Box<dyn Fn(bool, bool, usize) + Send>;
+
+impl ClipSync {
+    /// `privacy`: the viewer has CAP_CLIPBOARD_PRIVACY.
+    pub fn new(tx: Sender, privacy: bool, sync_concealed: bool, to_viewer: bool) -> ClipSync {
+        ClipSync { tx, guard: EchoGuard::default(), seq: 0, privacy, sync_concealed, to_viewer, wayland: false, sent_secret: false, incoming: None, on_transfer: None }
+    }
+
+    pub fn on_transfer(&mut self, f: OnTransfer) {
+        self.on_transfer = Some(f);
+    }
+
+    fn transferred(&self, to_host: bool, image: bool, bytes: usize) {
+        if let Some(f) = &self.on_transfer {
+            f(to_host, image, bytes);
+        }
+    }
+
+    /// On Wayland the clipboard also empties when the app closes that the content was copied in, and
+    /// a clipboard history may put the content back (Omarchy's does). So the viewer keeps ordinary
+    /// content then and only loses secrets (PROTOCOL.md §5), and what comes back isn't a new copy.
+    pub fn on_wayland(&mut self) {
+        self.wayland = true;
+    }
+
+    /// Tells the viewer that this host takes part. `marker`: the clipboard as it is now, which
+    /// isn't sent.
+    pub fn start(&mut self, marker: u64) {
+        self.guard.baseline(marker);
+        let formats = CLIP_CAPS_TEXT | CLIP_CAPS_PNG | if self.privacy { CLIP_CAPS_PRIVACY } else { 0 };
+        let _ = self.tx.send_plaintext(&HostMsg::ClipboardCaps { formats, max_bytes: CLIPBOARD_MAX_BYTES as u32 }.encode());
+    }
+
+    /// The clipboard changed, to content marked as a secret or not. True = read it and call
+    /// `local`; a secret that isn't sent is never read.
+    pub fn changed(&mut self, marker: u64, concealed: bool) -> bool {
+        if !self.guard.changed(marker) || !self.to_viewer {
+            return false;
+        }
+        if concealed && !(self.sync_concealed && self.privacy) {
+            log("clipboard: content marked as a secret, not sent");
+            return false;
+        }
+        true
+    }
+
+    /// What the clipboard holds at `marker`.
+    pub fn local(&mut self, clip: LocalClip, concealed: bool, marker: u64) {
+        let h = if concealed { !clip.hash() } else { clip.hash() };
+        if !self.guard.should_send(h, marker) {
+            return;
+        }
+        match clip.into_data(self.seq + 1, CLIPBOARD_MAX_BYTES) {
+            Ok(d) => {
+                self.sent_secret = concealed;
+                self.transferred(false, d.text.is_none(), d.payload_len());
+                self.send(d, if concealed { ClipboardPrivacy::Concealed } else { ClipboardPrivacy::Ordinary });
+            }
+            Err(e) => log(&format!("clipboard: {e}")),
+        }
+    }
+
+    /// The clipboard is empty.
+    pub fn emptied(&mut self, marker: u64) {
+        if !self.guard.changed(marker) || !self.to_viewer || !self.privacy {
+            return;
+        }
+        if std::mem::take(&mut self.sent_secret) || !self.wayland {
+            // The same content copied again is a new copy.
+            self.guard.forget();
+            self.send(ClipboardData { seq: self.seq + 1, ..Default::default() }, ClipboardPrivacy::Clear);
+        }
+    }
+
+    fn send(&mut self, d: ClipboardData, privacy: ClipboardPrivacy) {
+        self.seq += 1;
+        // Behind input and video: an image can be 16 MiB.
+        let _ = self.tx.send_bulk_plaintext(&HostMsg::ClipboardWithPrivacy(d, privacy).encode());
+    }
+
+    /// Content from the viewer: what to put on the clipboard, which is at `marker`. After doing so
+    /// the platform calls `applied`. A managed session that doesn't allow content toward this
+    /// computer never gets here: `stream::dispatch_permitted` drops the message.
+    pub fn incoming(&mut self, d: ClipboardData, privacy: ClipboardPrivacy, marker: u64) -> Option<Apply> {
+        if privacy == ClipboardPrivacy::Clear {
+            // Only what this session put there.
+            self.incoming = None;
+            return self.guard.owns(marker).then_some(Apply::Clear);
+        }
+        let mut d = d;
+        if d.payload_len() > CLIPBOARD_MAX_BYTES {
+            log(&format!("clipboard: ignoring {} bytes, more than allowed", d.payload_len()));
+            return None;
+        }
+        if let Some(why) = d.png.as_deref().and_then(png_refusal) {
+            log(&format!("clipboard: {why}, ignored"));
+            d.png = None;
+        }
+        let concealed = privacy == ClipboardPrivacy::Concealed;
+        // None = nothing (usable) in it.
+        let hash = data_hash(&d)?;
+        let hash = if concealed { !hash } else { hash };
+        if !self.guard.should_apply(Some(hash), marker) {
+            return None;
+        }
+        self.incoming = Some((hash, d.text.is_none(), d.payload_len()));
+        Some(Apply::Set { text: d.text, png: d.png, concealed })
+    }
+
+    /// The clipboard now holds what `incoming` returned, at `marker`.
+    pub fn applied(&mut self, marker: u64) {
+        self.sent_secret = false;
+        let hash = match self.incoming.take() {
+            Some((hash, image, bytes)) => {
+                self.transferred(true, image, bytes);
+                Some(hash)
+            }
+            // A clear. What a clipboard history puts back must not return to the viewer.
+            None if self.wayland => None,
+            None => Some(content_hash(CLIP_FORMAT_PNG, &[])),
+        };
+        self.guard.did_apply(hash, marker);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{Opener, Sealer};
+    use crate::host::trust::HostConfig;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Wire(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Wire {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Peer {
+        wire: Wire,
+        opener: Opener,
+    }
+
+    impl Peer {
+        fn sync(privacy: bool, secrets: bool, to_viewer: bool) -> (ClipSync, Peer) {
+            let wire = Wire::default();
+            let key = crate::identity::Identity::generate().public();
+            let tx = Sender::with_writer(Box::new(wire.clone()), None, Sealer::new(&key));
+            let mut p = Peer { wire, opener: Opener::new(&key) };
+            let mut c = ClipSync::new(tx, privacy, secrets, to_viewer);
+            c.start(1);
+            let formats = if privacy { 7 } else { 3 };
+            assert!(matches!(&p.got()[..], [HostMsg::ClipboardCaps { formats: f, .. }] if *f == formats));
+            (c, p)
+        }
+
+        fn got(&mut self) -> Vec<HostMsg> {
+            let b = std::mem::take(&mut *self.wire.0.lock().unwrap());
+            let mut r = &b[..];
+            let mut v = vec![];
+            while !r.is_empty() {
+                v.push(HostMsg::decode(self.opener.read_record(&mut r, &mut Vec::new()).unwrap()).unwrap());
+            }
+            v
+        }
+    }
+
+    fn text(s: &str) -> LocalClip {
+        LocalClip::Text(s.into())
+    }
+    fn data(s: &str) -> ClipboardData {
+        ClipboardData { seq: 1, text: Some(s.into()), png: None }
+    }
+    fn set(s: &str, concealed: bool) -> Option<Apply> {
+        Some(Apply::Set { text: Some(s.into()), png: None, concealed })
+    }
+
+    #[test]
+    fn sends_new_copies_once_and_never_the_first_content() {
+        let (mut c, mut p) = Peer::sync(true, false, true);
+        assert!(!c.changed(1, false), "what was there when the session started stays here");
+        assert!(c.changed(2, false));
+        c.local(text("hi"), false, 2);
+        assert_eq!(p.got(), [HostMsg::Clipboard(data("hi"))]);
+        // A clipboard history writes the same content again.
+        assert!(c.changed(3, false));
+        c.local(text("hi"), false, 3);
+        assert_eq!(p.got(), []);
+    }
+
+    #[test]
+    fn received_content_is_not_sent_back() {
+        let (mut c, mut p) = Peer::sync(true, false, true);
+        assert_eq!(c.incoming(data("from the Mac"), ClipboardPrivacy::Ordinary, 1), set("from the Mac", false));
+        c.applied(100);
+        assert!(!c.changed(100, false));
+        assert!(c.changed(2, false), "copied by a clipboard history");
+        c.local(text("from the Mac"), false, 2);
+        assert_eq!(p.got(), []);
+    }
+
+    #[test]
+    fn secrets_stay_unless_both_sides_agree() {
+        for (privacy, secrets) in [(true, false), (false, true), (false, false)] {
+            let (mut c, mut p) = Peer::sync(privacy, secrets, true);
+            c.on_wayland();
+            assert!(!c.changed(2, true));
+            c.emptied(3);
+            assert_eq!(p.got(), []);
+        }
+        let (mut c, mut p) = Peer::sync(true, true, true);
+        c.on_wayland();
+        assert!(c.changed(2, true));
+        c.local(text("hunter2"), true, 2);
+        assert_eq!(p.got(), [HostMsg::ClipboardWithPrivacy(data("hunter2"), ClipboardPrivacy::Concealed)]);
+        // The password manager empties the clipboard: the viewer's copy goes too, once.
+        c.emptied(3);
+        c.emptied(4);
+        assert_eq!(p.got(), [HostMsg::ClipboardWithPrivacy(ClipboardData { seq: 2, ..Default::default() }, ClipboardPrivacy::Clear)]);
+    }
+
+    #[test]
+    fn an_emptied_clipboard_clears_the_viewers_copy() {
+        for privacy in [true, false] {
+            let (mut c, mut p) = Peer::sync(privacy, false, true);
+            assert!(c.changed(2, false));
+            c.local(text("hi"), false, 2);
+            p.got();
+            c.emptied(3);
+            let clear = HostMsg::ClipboardWithPrivacy(ClipboardData { seq: 2, ..Default::default() }, ClipboardPrivacy::Clear);
+            assert_eq!(p.got(), if privacy { vec![clear] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn closing_an_app_keeps_the_viewers_copy() {
+        let (mut c, mut p) = Peer::sync(true, false, true);
+        c.on_wayland();
+        assert!(c.changed(2, false));
+        c.local(text("hi"), false, 2);
+        p.got();
+        c.emptied(3);
+        assert!(c.changed(4, false), "a clipboard history puts it back");
+        c.local(text("hi"), false, 4);
+        assert_eq!(p.got(), []);
+        // The viewer has something else since: it is a new copy.
+        assert_eq!(c.incoming(data("other"), ClipboardPrivacy::Ordinary, 4), set("other", false));
+        c.applied(100);
+        assert!(c.changed(5, false));
+        c.local(text("hi"), false, 5);
+        assert_eq!(p.got().len(), 1);
+    }
+
+    #[test]
+    fn what_the_viewer_cleared_does_not_come_back_to_it() {
+        let (mut c, mut p) = Peer::sync(true, false, true);
+        c.on_wayland();
+        c.incoming(data("hi"), ClipboardPrivacy::Ordinary, 1);
+        c.applied(100);
+        assert_eq!(c.incoming(ClipboardData::default(), ClipboardPrivacy::Clear, 100), Some(Apply::Clear));
+        c.applied(100);
+        c.emptied(2);
+        assert!(c.changed(3, false), "a clipboard history puts it back");
+        c.local(text("hi"), false, 3);
+        assert_eq!(p.got(), []);
+    }
+
+    #[test]
+    fn a_clear_only_removes_what_this_session_wrote() {
+        let (mut c, _p) = Peer::sync(true, false, true);
+        let clear = |c: &mut ClipSync, m| c.incoming(ClipboardData::default(), ClipboardPrivacy::Clear, m);
+        assert_eq!(clear(&mut c, 1), None);
+        assert_eq!(c.incoming(data("secret"), ClipboardPrivacy::Concealed, 1), set("secret", true));
+        c.applied(100);
+        assert_eq!(clear(&mut c, 2), None, "something was copied here since");
+        assert_eq!(clear(&mut c, 100), Some(Apply::Clear));
+    }
+
+    #[test]
+    fn transfers_are_reported_once_they_happened() {
+        let (mut c, _p) = Peer::sync(true, false, true);
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        c.on_transfer(Box::new(move |to_host, image, bytes| s.lock().unwrap().push((to_host, image, bytes))));
+        assert!(c.changed(2, false));
+        c.local(text("hi"), false, 2);
+        c.incoming(data("from the Mac"), ClipboardPrivacy::Ordinary, 2);
+        assert_eq!(*seen.lock().unwrap(), [(false, false, 2)]);
+        c.applied(100);
+        c.incoming(ClipboardData::default(), ClipboardPrivacy::Clear, 100);
+        c.applied(101);
+        assert_eq!(*seen.lock().unwrap(), [(false, false, 2), (true, false, 12)]);
+    }
+
+    #[test]
+    fn unusable_content_is_ignored() {
+        let (mut c, _p) = Peer::sync(true, false, true);
+        let bad = Some(b"not a png".to_vec());
+        assert_eq!(c.incoming(ClipboardData { seq: 1, text: None, png: bad.clone() }, ClipboardPrivacy::Ordinary, 1), None);
+        assert_eq!(c.incoming(ClipboardData::default(), ClipboardPrivacy::Ordinary, 1), None);
+        // The text next to a bad image is still good.
+        assert_eq!(c.incoming(ClipboardData { seq: 1, text: Some("t".into()), png: bad }, ClipboardPrivacy::Ordinary, 1), set("t", false));
+    }
+
+    #[test]
+    fn a_session_without_clipboard_to_the_viewer_reads_nothing() {
+        let (mut c, mut p) = Peer::sync(true, true, false);
+        assert!(!c.changed(2, false));
+        c.emptied(3);
+        assert_eq!(p.got(), []);
+    }
+
+    #[test]
+    fn options_from_host_json() {
+        let o = |s: &str| ClipOptions::from_config(&HostConfig::parse(s).unwrap());
+        assert_eq!(o("{}"), ClipOptions { enabled: true, sync_concealed: false });
+        assert_eq!(o(r#"{"clipboard": {"enabled": false}}"#), ClipOptions { enabled: false, sync_concealed: false });
+        assert_eq!(o(r#"{"clipboard": {"syncConcealed": true}}"#), ClipOptions { enabled: true, sync_concealed: true });
+        assert_eq!(o(r#"{"clipboard": "on"}"#), ClipOptions::default());
+    }
+}

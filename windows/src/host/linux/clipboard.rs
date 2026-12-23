@@ -1,0 +1,417 @@
+//! The desktop's clipboard, through `ext-data-control-v1`: it needs no focused window. A thread of
+//! its own waits for changes; nothing polls.
+//!
+//! On Wayland the app that content was copied in hands it out itself, on every paste. For what the
+//! viewer copied that is Glide, so the thread stays after the session for as long as the clipboard
+//! holds that content.
+
+use super::wl::{connect, wait, wait_until, Wake};
+use crate::clipboard::{png_trim, to_wire_text, LocalClip};
+use crate::host::clipboard::{Apply, ClipSync};
+use crate::host::log;
+use crate::host::session::ClipboardTask;
+use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES};
+use std::io::{PipeReader, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::{wl_registry, wl_seat};
+use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::ext::data_control::v1::client::{
+    ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
+    ext_data_control_manager_v1::ExtDataControlManagerV1,
+    ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
+    ext_data_control_source_v1::{self, ExtDataControlSourceV1},
+};
+
+/// Text, best first.
+const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+const PNG: &str = "image/png";
+/// Password managers mark secrets with it (value `secret`), and clipboard histories skip those.
+/// The type alone counts, whatever its value: when in doubt, it is a secret.
+const SECRET: &str = "x-kde-passwordManagerHint";
+/// Marks what Glide itself put on the clipboard; the number names the content.
+const OWN: &str = "application/x-glide-copy-";
+
+const START: Duration = Duration::from_secs(2);
+const RETRY: Duration = Duration::from_secs(1);
+const IDLE: Duration = Duration::from_secs(60);
+/// The app that content was copied in has to hand it over within this time.
+const READ_LIMIT: Duration = Duration::from_secs(5);
+/// An app that stops reading what it pastes is given up on after this long.
+const WRITE_STALL: Duration = Duration::from_secs(10);
+/// Pastes served at the same time.
+const MAX_PASTES: usize = 16;
+
+/// Markers of Glide's own contents (`ClipSync`), apart from those of the changes others made.
+const OWN_MARKER: u64 = 1 << 63;
+static OWN_COUNT: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct Shared {
+    /// The latest from the viewer, not applied yet.
+    incoming: Mutex<Option<(ClipboardData, ClipboardPrivacy)>>,
+    ended: AtomicBool,
+}
+
+pub struct Clipboard {
+    shared: Arc<Shared>,
+    wake: Arc<Wake>,
+}
+
+impl Clipboard {
+    pub fn start(mut sync: ClipSync) -> Result<Clipboard, String> {
+        let shared = Arc::new(Shared::default());
+        let wake = Arc::new(Wake::new().map_err(|e| format!("eventfd: {e}"))?);
+        let mut link = Link::new()?;
+        sync.on_wayland();
+        sync.start(link.state.marker());
+        let (s, w) = (shared.clone(), wake.clone());
+        std::thread::Builder::new()
+            .name("glide-clipboard".into())
+            .spawn(move || {
+                let mut last_error = String::new();
+                loop {
+                    let Err(e) = link.run(&s, &w, &mut sync) else { return };
+                    // The desktop is gone, and what it held for the viewer with it.
+                    link = loop {
+                        if s.ended.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if e != last_error {
+                            log(&format!("clipboard: {e}; retrying"));
+                            last_error.clone_from(&e);
+                        }
+                        std::thread::sleep(RETRY);
+                        if let Ok(l) = Link::new() {
+                            break l;
+                        }
+                    };
+                }
+            })
+            .map_err(|e| format!("thread: {e}"))?;
+        Ok(Clipboard { shared, wake })
+    }
+}
+
+impl ClipboardTask for Clipboard {
+    fn apply(&self, d: ClipboardData, privacy: ClipboardPrivacy) {
+        *self.shared.incoming.lock().unwrap() = Some((d, privacy));
+        self.wake.wake();
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        self.shared.ended.store(true, Ordering::SeqCst);
+        self.wake.wake();
+    }
+}
+
+/// What Glide hands out when an app pastes.
+struct Copied {
+    text: Option<Arc<[u8]>>,
+    png: Option<Arc<[u8]>>,
+}
+
+impl Copied {
+    fn get(&self, mime: &str) -> Arc<[u8]> {
+        let c = match mime {
+            PNG => self.png.clone(),
+            SECRET => Some(Arc::from(&b"secret"[..])),
+            m if TEXT.contains(&m) => self.text.clone(),
+            _ => None,
+        };
+        c.unwrap_or_else(|| Arc::from(&[][..]))
+    }
+}
+
+type Mimes = Mutex<Vec<String>>;
+
+#[derive(Default)]
+struct State {
+    /// The clipboard's content; None = empty.
+    offer: Option<ExtDataControlOfferV1>,
+    /// Counts what the desktop reported.
+    changes: u64,
+    /// Glide's content while it is on the clipboard.
+    source: Option<ExtDataControlSourceV1>,
+    pastes: Arc<AtomicUsize>,
+    finished: bool,
+}
+
+impl State {
+    /// Names the clipboard's current content.
+    fn marker(&self) -> u64 {
+        let own = self.offer.as_ref().and_then(|o| own_marker(&mimes(o)));
+        own.unwrap_or(self.changes)
+    }
+}
+
+fn own_marker(mimes: &[String]) -> Option<u64> {
+    mimes.iter().find_map(|m| m.strip_prefix(OWN)?.parse::<u64>().ok()).map(|n| n | OWN_MARKER)
+}
+
+fn mimes(o: &ExtDataControlOfferV1) -> Vec<String> {
+    o.data::<Mimes>().map(|m| m.lock().unwrap().clone()).unwrap_or_default()
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for State {
+    fn event(s: &mut Self, _: &ExtDataControlDeviceV1, ev: ext_data_control_device_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use ext_data_control_device_v1::Event;
+        match ev {
+            Event::Selection { id } => {
+                if let Some(old) = std::mem::replace(&mut s.offer, id) {
+                    old.destroy();
+                }
+                s.changes += 1;
+            }
+            // Text selected with the mouse isn't copied.
+            Event::PrimarySelection { id: Some(o) } => o.destroy(),
+            Event::Finished => s.finished = true,
+            _ => {}
+        }
+    }
+    event_created_child!(State, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, Mimes::default()),
+    ]);
+}
+
+impl Dispatch<ExtDataControlOfferV1, Mimes> for State {
+    fn event(_: &mut Self, _: &ExtDataControlOfferV1, ev: ext_data_control_offer_v1::Event, mimes: &Mimes, _: &Connection, _: &QueueHandle<Self>) {
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = ev {
+            let mut m = mimes.lock().unwrap();
+            // Far more than any app offers.
+            if m.len() < 1000 {
+                m.push(mime_type);
+            }
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, Copied> for State {
+    fn event(s: &mut Self, source: &ExtDataControlSourceV1, ev: ext_data_control_source_v1::Event, copied: &Copied, _: &Connection, _: &QueueHandle<Self>) {
+        use ext_data_control_source_v1::Event;
+        match ev {
+            Event::Send { mime_type, fd } => paste(copied.get(&mime_type), fd, &s.pastes),
+            // Something else was copied.
+            Event::Cancelled => {
+                source.destroy();
+                if s.source.as_ref() == Some(source) {
+                    s.source = None;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+delegate_noop!(State: ExtDataControlManagerV1);
+delegate_noop!(State: ignore wl_seat::WlSeat);
+
+struct Link {
+    q: EventQueue<State>,
+    state: State,
+    manager: ExtDataControlManagerV1,
+    device: ExtDataControlDeviceV1,
+}
+
+impl Link {
+    fn new() -> Result<Link, String> {
+        let conn = connect()?;
+        let (globals, mut q) = registry_queue_init::<State>(&conn).map_err(|e| format!("no Wayland desktop: {e}"))?;
+        let qh = q.handle();
+        let need = |e: wayland_client::globals::BindError| format!("this desktop doesn't share its clipboard ({e})");
+        let manager: ExtDataControlManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(need)?;
+        let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=7, ()).map_err(need)?;
+        let device = manager.get_data_device(&seat, &qh, ());
+        let mut state = State::default();
+        // The desktop reports the current content first.
+        wait_until(&mut q, &mut state, START, "clipboard", |s| s.changes > 0 || s.finished)?;
+        Ok(Link { q, state, manager, device })
+    }
+
+    /// Runs until the session has ended and the clipboard holds nothing of it any more, or the
+    /// desktop is gone (Err).
+    fn run(&mut self, shared: &Shared, wake: &Wake, sync: &mut ClipSync) -> Result<(), String> {
+        let mut seen = self.state.changes;
+        loop {
+            let ended = shared.ended.load(Ordering::SeqCst);
+            if self.state.finished {
+                return Err("the desktop ended the clipboard connection".into());
+            }
+            if ended && self.state.source.is_none() {
+                return Ok(());
+            }
+            if !ended {
+                if let Some((d, privacy)) = shared.incoming.lock().unwrap().take() {
+                    self.apply(sync, d, privacy);
+                    self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))?;
+                }
+                if seen != self.state.changes {
+                    seen = self.state.changes;
+                    self.changed(shared, sync)?;
+                    continue; // it may have changed again meanwhile
+                }
+            }
+            wait(&mut self.q, &mut self.state, IDLE, Some(wake))?;
+        }
+    }
+
+    fn apply(&mut self, sync: &mut ClipSync, d: ClipboardData, privacy: ClipboardPrivacy) {
+        let Some(a) = sync.incoming(d, privacy, self.state.marker()) else { return };
+        match a {
+            Apply::Clear => {
+                self.device.set_selection(None);
+                sync.applied(self.state.marker());
+            }
+            Apply::Set { text, png, concealed } => {
+                let n = OWN_COUNT.fetch_add(1, Ordering::SeqCst);
+                let mut types = vec![format!("{OWN}{n}")];
+                if text.is_some() {
+                    types.extend(TEXT.map(String::from));
+                }
+                if png.is_some() {
+                    types.push(PNG.into());
+                }
+                if concealed {
+                    types.push(SECRET.into());
+                }
+                let copied = Copied { text: text.map(|t| Arc::from(t.into_bytes())), png: png.map(Arc::from) };
+                let source = self.manager.create_data_source(&self.q.handle(), copied);
+                types.into_iter().for_each(|t| source.offer(t));
+                self.device.set_selection(Some(&source));
+                self.state.source = Some(source);
+                sync.applied(n | OWN_MARKER);
+            }
+        }
+    }
+
+    /// The clipboard's content changed: sends it if the viewer should have it.
+    fn changed(&mut self, shared: &Shared, sync: &mut ClipSync) -> Result<(), String> {
+        let marker = self.state.marker();
+        let Some(offer) = self.state.offer.clone() else {
+            sync.emptied(marker);
+            return Ok(());
+        };
+        let types = mimes(&offer);
+        let concealed = types.iter().any(|t| t == SECRET);
+        if !sync.changed(marker, concealed) {
+            return Ok(());
+        }
+        let text = TEXT.iter().find(|t| types.iter().any(|m| m == *t)).copied();
+        let png = types.iter().any(|t| t == PNG).then_some(PNG);
+        for mime in text.into_iter().chain(png) {
+            let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+            offer.receive(mime.into(), w.as_fd());
+            self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))?;
+            drop(w);
+            let bytes = match read(r, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &shared.ended) {
+                Ok(b) => b,
+                Err(e) => {
+                    log(&format!("clipboard: {mime} not sent: {e}"));
+                    return Ok(());
+                }
+            };
+            let clip = match mime {
+                _ if bytes.is_empty() => continue,
+                PNG => LocalClip::Png(png_trim(&bytes).to_vec()),
+                _ => LocalClip::Text(to_wire_text(&String::from_utf8_lossy(&bytes))),
+            };
+            sync.local(clip, concealed, marker);
+            return Ok(());
+        }
+        Ok(())
+    }
+}
+
+/// Reads until the end, `max` bytes, or `limit`.
+fn read(mut r: PipeReader, max: usize, limit: Duration, ended: &AtomicBool) -> Result<Vec<u8>, String> {
+    let end = Instant::now() + limit;
+    let mut out = Vec::new();
+    let mut buf = vec![0; 64 << 10];
+    while out.len() < max {
+        if ended.load(Ordering::SeqCst) {
+            return Err("the session ended".into());
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("the app it was copied in didn't hand it over".into());
+        }
+        if !super::wl::ready(r.as_fd(), libc::POLLIN, left.min(Duration::from_millis(200)))? {
+            continue;
+        }
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n.min(max - out.len())]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(out)
+}
+
+/// Hands content to an app that pastes, on a thread of its own: the app may read slowly.
+fn paste(data: Arc<[u8]>, fd: OwnedFd, running: &Arc<AtomicUsize>) {
+    if running.fetch_add(1, Ordering::SeqCst) >= MAX_PASTES {
+        running.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let r = running.clone();
+    let spawned = std::thread::Builder::new().name("glide-paste".into()).spawn(move || {
+        write(&data, fd);
+        r.fetch_sub(1, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn write(mut data: &[u8], fd: OwnedFd) {
+    if !super::wl::set_nonblocking(fd.as_fd()) {
+        return;
+    }
+    let mut f = std::fs::File::from(fd);
+    while !data.is_empty() && super::wl::ready(f.as_fd(), libc::POLLOUT, WRITE_STALL) == Ok(true) {
+        match f.write(data) {
+            Ok(n) => data = &data[n..],
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+            Err(_) => return, // the app closed it
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_content_is_recognised() {
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(own_marker(&v(&["text/plain", "application/x-glide-copy-7"])), Some(7 | OWN_MARKER));
+        assert_eq!(own_marker(&v(&["text/plain", "application/x-glide-copy-x"])), None);
+    }
+
+    #[test]
+    fn a_large_paste_arrives_whole_and_a_stuck_app_is_given_up() {
+        let data: Arc<[u8]> = (0..3_000_000u32).map(|i| i as u8).collect();
+        let (r, w) = std::io::pipe().unwrap();
+        let running = Arc::new(AtomicUsize::new(0));
+        paste(data.clone(), w.into(), &running);
+        let go = AtomicBool::new(false);
+        assert_eq!(read(r, usize::MAX, Duration::from_secs(5), &go).unwrap(), *data);
+
+        // Nobody writes, and nobody closes: the limit ends it.
+        let (r, _w) = std::io::pipe().unwrap();
+        assert!(read(r, 10, Duration::from_millis(30), &go).is_err());
+        // No more than `max`.
+        let (r, w) = std::io::pipe().unwrap();
+        paste(data, w.into(), &running);
+        assert_eq!(read(r, 10, Duration::from_secs(5), &go).unwrap().len(), 10);
+    }
+}

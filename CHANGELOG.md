@@ -66,6 +66,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
   Explorer already did.
 - Windows: This computer no longer says that only a Windows Firewall prompt lets Glide in when
   Glide's own rule is there and just the one for reverse connect is missing.
+- Windows: a key or mouse button that you let go of on the Mac no longer stays held on the PC when a
+  program running as administrator is in front at that moment. Glide now checks whether it really
+  came up, and repeats the release until it did.
 - Windows: if Glide's screen streaming crashes while another computer controls this PC, that
   computer loses control at once. Before, its keyboard and mouse could keep working, even after you
   removed it from the paired computers.

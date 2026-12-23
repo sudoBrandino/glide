@@ -4,6 +4,7 @@
 //! The virtual keyboard uses the desktop's own keymap, so the layout in use here applies. Wayland
 //! has the client work out the modifier state as well, which xkbcommon does from the same keymap.
 
+use super::Activity;
 use super::wl::{monotonic_us, wait, wait_until, Setup};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
 use crate::host::input::{describe, Held, Release};
@@ -11,6 +12,7 @@ use crate::host::log;
 use crate::host::session::{InputSink, OutputInfo};
 use crate::host::stream::InputEvent;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_registry, wl_seat};
@@ -33,11 +35,12 @@ pub struct Injector {
     devices: Option<Devices>,
     last_try: Option<Instant>,
     last_error: Option<String>,
+    active: Arc<Activity>,
 }
 
 impl Injector {
-    pub fn new() -> Injector {
-        let mut i = Injector { held: Held::default(), devices: None, last_try: None, last_error: None };
+    pub fn new(active: Arc<Activity>) -> Injector {
+        let mut i = Injector { held: Held::default(), devices: None, last_try: None, last_error: None, active };
         i.connect();
         i
     }
@@ -100,6 +103,7 @@ impl Injector {
 
 impl InputSink for Injector {
     fn handle(&mut self, ev: &InputEvent) {
+        self.active.note();
         match *ev {
             InputEvent::MouseMove { x, y } => {
                 self.with(|d| d.motion(x, y));
