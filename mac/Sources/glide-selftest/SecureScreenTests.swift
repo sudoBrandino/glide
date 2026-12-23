@@ -10,6 +10,8 @@ private typealias Key = Curve25519.KeyAgreement.PrivateKey
 private func key(_ n: UInt8) -> Key { try! Key(rawRepresentation: Data(repeating: n, count: 32)) }
 
 func secureScreenTests(vectors path: String) {
+    secureStoreTests()
+    secureTextTests()
     secureVectorTests(path)
     secureInputGateTests()
     secureSessionTests()

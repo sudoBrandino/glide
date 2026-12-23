@@ -1,0 +1,79 @@
+import Foundation
+import GlideCore
+
+// The stored brokers and the wording of secure screens (docs/PROTOCOL.md §10).
+
+private func key(_ b: UInt8) -> Data { Data(repeating: b, count: 32) }
+
+func secureStoreTests() {
+    let (broker, pc, home, tail, date) = (key(1), key(2), "192.168.1.5:7421", "100.64.0.5:7421", Date(timeIntervalSince1970: 1_800_000_000))
+    var s = SecureScreensStore()
+    check(s.broker(pcKey: pc, address: home) == nil && !s.forget(pcKey: pc, address: home), "secure store: starts empty")
+    s.setUp(broker, pcKey: pc, address: home, at: date)
+    check(s.broker(pcKey: pc, address: home) == broker && s.broker(pcKey: pc, address: tail) == broker, "secure store: found by the PC's key at any address")
+    check(s.broker(pcKey: key(9), address: tail) == nil, "secure store: not for another PC")
+
+    // A program on the PC changes Glide's ordinary key, and the person pairs again.
+    check(s.broker(pcKey: key(3), address: home) == broker, "secure store: a new ordinary key doesn't lose the broker")
+    var t = s
+    check(t.seen(broker, pcKey: key(3), address: home) && t.broker(pcKey: key(3), address: tail) == broker && t.pcs.count == 1, "secure store: the new key is learned once the broker has answered")
+    check(!t.seen(broker, pcKey: key(3), address: home) && !t.seen(key(8), pcKey: pc, address: tail), "secure store: nothing to learn")
+
+    // Another PC gets the address.
+    t = s
+    t.forget(pcKey: key(4), address: home)
+    check(t.broker(pcKey: key(4), address: home) == nil && t.broker(pcKey: pc, address: tail) == broker, "secure store: Forget for a PC with a borrowed address keeps the first one")
+    t.setUp(key(5), pcKey: key(4), address: home, at: date)
+    check(t.broker(pcKey: key(4), address: home) == key(5) && t.broker(pcKey: pc, address: home) == broker && t.pcs.count == 2, "secure store: the key counts before the address")
+    t.forget(pcKey: pc, address: tail)
+    check(t.broker(pcKey: pc, address: tail) == nil && t.pcs.count == 1, "secure store: Forget")
+    t.setUp(key(5), pcKey: key(4), address: tail, at: date)
+    check(t.pcs.count == 1 && t.pcs[0].addresses == [home, tail], "secure store: set up again with the same broker")
+
+    // Failed attempts belong to the PC's ordinary key and stay after Forget.
+    var l = SecurePairingLimit()
+    for _ in 0 ..< 3 { l.attempt(date) }
+    s.setLimit(l, pcKey: pc)
+    s.forget(pcKey: pc, address: home)
+    check(s.pcs.isEmpty && s.limit(pcKey: pc).blocked(date) != nil && s.limit(pcKey: key(3)) == SecurePairingLimit(), "secure store: Forget gives no new attempts")
+
+    t.setLimit(l, pcKey: pc)
+    let json = try! JSONEncoder().encode(t)
+    let back = try? JSONDecoder().decode(SecureScreensStore.self, from: json)
+    check(back == t && back?.limit(pcKey: pc).blocked(date) != nil, "secure store: saved and read")
+    check((try? JSONDecoder().decode(SecureScreensStore.self, from: Data("{}".utf8))) == SecureScreensStore(), "secure store: an empty file")
+    let bad = String(decoding: json, as: UTF8.self).replacingOccurrences(of: key(5).hex, with: "05")
+    check((try? JSONDecoder().decode(SecureScreensStore.self, from: Data(bad.utf8))) == nil, "secure store: a damaged key is an error, not an unknown PC")
+    t.setLimit(SecurePairingLimit(), pcKey: pc)
+    check(!String(decoding: try! JSONEncoder().encode(t), as: UTF8.self).contains(pc.hex), "secure store: after a success nothing is left")
+}
+
+func secureTextTests() {
+    typealias T = SecureScreensText
+    let missing: [SecureScreens.Missing] = [.reconnecting, .notOffered, .versions, .otherKey, .unknownHere, .refused(3)]
+    for m in missing {
+        let (a, b) = (T.card(.missing(m, button: false), pc: "desk"), T.card(.missing(m, button: true), pc: "desk"))
+        check(a != nil && !a!.canContinue && !a!.detail.isEmpty && !a!.detail.contains(T.warning), "secure text: \(m)")
+        check(b?.canContinue == true && b!.detail.hasSuffix(T.warning), "secure text: \(m), the warning is with the button")
+        let forget = m == .notOffered || m == .otherKey
+        check(b!.detail.contains("choose Forget") == forget, "secure text: \(m) \(forget ? "names" : "doesn't name") the way out")
+    }
+    for s in [SecureScreens.Shows.normal(continued: false), .normal(continued: true), .desktop, .shortGap, .screen(SecureScreen(prompt: 7, kind: .lock, access: .control))] {
+        check(T.card(s, pc: "desk") == nil, "secure text: nothing for \(s)")
+    }
+    for k in [SecureScreen.Kind.prompt, .lock, .other, .otherSession] {
+        for w in [SecureScreen.Why.none, .notAllowed, .policy, .otherWindow, .accessibilityMenu] {
+            let c = T.card(.screen(SecureScreen(prompt: 0, kind: k, access: .none, why: w)), pc: "desk")
+            check(c != nil && !c!.title.isEmpty && !c!.detail.isEmpty && !c!.canContinue, "secure text: \(k) without access, \(w)")
+        }
+    }
+    let (typing, comparing) = (T.pairing(.typing(973_429), pc: "desk"), T.pairing(.comparing(1_042), pc: "desk"))
+    check(typing.title == "973 429" && comparing.title == "001 042" && comparing.detail.contains("Ctrl+Alt+Del") && comparing.detail.contains("Doesn't Match"), "secure text: the codes")
+    // The PC's "it fits" proves nothing: only the last step may say that it's done.
+    for p in [SecureScreens.Pairing.connecting, .typing(1), .comparing(1), .saving] {
+        let t = T.pairing(p, pc: "desk")
+        check(!t.title.contains("can now") && !t.detail.contains("lock frame"), "secure text: \(p) doesn't say done")
+    }
+    check(T.pairing(.done, pc: "desk").detail.contains("lock frame"), "secure text: the end names the lock frame")
+    check(T.pairing(.refused(600), pc: "desk").detail.contains("10 minutes") && T.pairing(.refused(5), pc: "desk").detail.contains("1 minute."), "secure text: the pause")
+}
