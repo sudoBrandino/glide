@@ -32,6 +32,7 @@
 use super::capture::Device;
 use super::hr;
 use crate::host::log;
+use crate::host::session::EncodedFrame;
 use crate::host::video::{extract_parameter_sets, has_parameter_sets, is_keyframe, normalize_annexb, prepare_access_unit_cow};
 use crate::protocol::Codec;
 #[path = "encoder_state.rs"]
@@ -61,16 +62,6 @@ const NEED_INPUT_WAIT: Duration = Duration::from_millis(500);
 const OUTPUT_WAIT: Duration = Duration::from_millis(250);
 /// Keyframes in a row without usable parameter sets before the encoder counts as broken.
 const MAX_BAD_KEYFRAMES: u32 = 3;
-
-pub struct EncodedFrame {
-    pub data: Vec<u8>,
-    /// An IDR/IRAP access unit that carries its parameter sets (a viewer can start from it).
-    pub keyframe: bool,
-    /// Capture time (µs) of the input this access unit was encoded from.
-    pub capture_us: u64,
-    /// The caller's keyframe-request generation when that input was submitted.
-    pub request_gen: u64,
-}
 
 /// What the event thread reports.
 enum Ev {

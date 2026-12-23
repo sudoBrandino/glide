@@ -257,8 +257,9 @@ support for them.
 
 ## Shared code with the Windows host
 
-`host/win/session.rs` holds logic that isn't about Windows: the sender thread, pacing, keyframe
-requests and the receive loop. Two copies would drift. The Linux work therefore starts with one
-small mechanical pull request that moves these into `host/`, behind small traits for capture,
-encoder and input. The test that a crash in the video loop ends the viewer's control moves with it. Host features added meanwhile (sound, clipboard, displays) should put their
-platform-neutral half in `host/`, so Linux gets them too.
+`host/session.rs` is one streaming session for every platform: the sender thread, pacing, keyframe
+requests, retries, the receive loop, and taking control away when a session ends or crashes. A
+platform supplies its capture and encoder (`Pipeline`), its input (`InputSink`), its cursor
+(`CursorTask`) and what its screen shows (`Platform::screen`): `host/win/session.rs` and
+`host/linux/mod.rs`. Host features added later (sound, clipboard, displays) put their
+platform-neutral half in `host/` too, so both platforms get them.
