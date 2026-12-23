@@ -91,8 +91,14 @@ You need Glide on both computers. It takes a few minutes.
    controlled** and grant the two permissions it asks for: Screen Recording and Accessibility.
 2. **On the PC,** download the Windows `.zip`, extract it to a folder you'll keep and run
    `Glide.exe`. Add your Mac by its address, or pick it from your Tailscale devices.
-3. **Pair them.** On the Mac click **Pair New Viewer…**, and on the PC click **Connect**. If both
+3. **Pair them.** On the Mac click **Pair New Viewer…**, and on the PC click **Pair**. If both
    screens show the same six digits, confirm on both.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="brand/readme/app-windows-dark.webp">
+  <img src="brand/readme/app-windows-light.webp" width="100%" alt="Glide on Windows, with a list of computers: three saved Macs, two office computers and one found on Tailscale. Each has a button, Connect or Pair, and a dot shows which are online.">
+</picture>
+<sub>Glide on Windows, with sample computers.</sub>
 
 <details>
 <summary><b>Install from a terminal instead</b></summary>

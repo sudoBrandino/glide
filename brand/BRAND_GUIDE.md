@@ -145,6 +145,10 @@ Every social asset was checked against current platform dimensions and UI safe a
 
 The two ribbons carry meaning in every layout: the white (or ink) one is the Mac and its screen, the blue one is the PC and the sharp layer closing the picture.
 
+### Windows app
+
+`app-windows-light.webp` and `app-windows-dark.webp` are real screenshots of the computer list at 150%, with sample computers; only the round corners and the thin border are added. The website uses the same two files.
+
 ### Clips
 
 The main clip is a real 19-second session: a Mac with two sample windows, used from a Windows PC. Glide's title bar shows the Mac's name, so it is cropped off and a plain frame is drawn around the picture. Say so wherever the clip appears.
