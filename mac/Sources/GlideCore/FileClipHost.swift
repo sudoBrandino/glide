@@ -175,7 +175,7 @@ public final class FileClipHost: @unchecked Sendable {
         }
         guard !files.files.isEmpty else { return refuse(FileStatus.nothing, note.isEmpty ? "only empty folders were copied" : note) }
         send(.clipListing(clip: id, status: FileStatus.ok, detail: note, totalBytes: files.total, files: files.files.map(\.entry)), false)
-        onEvent(.info("the viewer asked for the copied files: \(FileOffers.fileText(files.files.count)), \(FileOffers.byteText(files.total))" + (note.isEmpty ? "" : " (\(note))")))
+        onEvent(.info("the viewer asked for the copied files: \(FileOffers.fileText(files.files.count)), \(FileOffers.byteText(files.total))" + (note.isEmpty ? "" : " (some left out)")))
     }
 
     private func fetch(_ id: UInt32, clip: UInt32, first: Int) {
