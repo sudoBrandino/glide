@@ -1669,6 +1669,8 @@ pub(crate) mod tests {
         let l = r.list().unwrap();
         assert_eq!(read_all(&mut r.reader(&l, "a"), 100).1, Ok(()));
         assert!(r.paste.busy(), "kept for the next file");
+        // "b" is sent ahead, and its arrival counts as activity: only then is nothing left to come.
+        r.await_sent(|m| matches!(m, FileMsg::Ack { bytes: 20, .. }));
         r.paste.sh.st.lock().unwrap().fetches[0].active -= IDLE_FETCH;
         r.await_sent(|m| matches!(m, FileMsg::Done { files: 1, .. }));
         assert_eq!(r.pasted(), [(1, 10, vec!["a".to_string()])]);

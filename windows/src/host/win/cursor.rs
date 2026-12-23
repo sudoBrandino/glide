@@ -13,14 +13,16 @@
 
 use crate::host::input::{normalize, PxRect};
 use crate::host::log;
+use crate::host::session::{CursorTask, OutputInfo};
 use crate::host::video::{color_cursor, fit_cursor, mono_cursor, CursorImage};
 use crate::net::Sender;
 use crate::protocol::HostMsg;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -83,7 +85,7 @@ impl CursorShared {
     }
 
     /// Ends `run` promptly (also while it waits for DXGI updates).
-    pub fn stop(&self) {
+    fn stop(&self) {
         self.dxgi.lock().unwrap().stop = true;
         self.wake.notify_all();
     }
@@ -178,12 +180,45 @@ impl Viewer {
     }
 }
 
-pub fn run(tx: Sender, shared: Arc<CursorShared>, stop: Arc<AtomicBool>) {
+/// The cursor thread.
+pub struct Cursor {
+    shared: Arc<CursorShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Cursor {
+    /// `scale`: encoded width / native width.
+    pub fn start(tx: Sender, shared: Arc<CursorShared>, scale: f32) -> Cursor {
+        shared.scale_bits.store(scale.to_bits(), Ordering::SeqCst);
+        let s = shared.clone();
+        Cursor { shared, thread: Some(std::thread::spawn(move || run(tx, s))) }
+    }
+}
+
+impl CursorTask for Cursor {
+    fn set_output(&self, out: &OutputInfo) {
+        *self.shared.output.lock().unwrap() = out.rect;
+    }
+    fn set_scale(&self, scale: f32) {
+        self.shared.scale_bits.store(scale.to_bits(), Ordering::SeqCst);
+    }
+}
+
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        self.shared.stop();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn run(tx: Sender, shared: Arc<CursorShared>) {
     let mut v = Viewer { tx, cache: HashMap::new(), next_id: 1, last_shape: None, last_pos: None, last_pos_at: None };
     // The last DXGI shape, kept to re-send it when the encoded scale changes.
     let mut dxgi_shape: Option<(ShapeKey, CursorImage)> = None;
     let mut last_xy = (0, 0);
-    while !stop.load(Ordering::SeqCst) && !v.tx.is_closed() {
+    while !v.tx.is_closed() {
         let (active, seen, pos, shape) = {
             let mut d = shared.dxgi.lock().unwrap();
             // DXGI active but no update yet: GetCursorInfo meanwhile, every DXGI_IDLE (below).
@@ -206,7 +241,7 @@ pub fn run(tx: Sender, shared: Arc<CursorShared>, stop: Arc<AtomicBool>) {
             }
             (d.active, d.seen, d.pos.take(), d.shape.take())
         };
-        if stop.load(Ordering::SeqCst) {
+        if v.tx.is_closed() {
             break;
         }
         let r = if !active || !seen {

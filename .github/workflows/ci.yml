@@ -178,8 +178,12 @@ jobs:
     name: Mac host (Swift build + selftest)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' }}
-    runs-on: macos-latest
-    timeout-minutes: 30
+    # Pull requests build on Intel: GitHub is short of arm64 Macs, and a job that gets none within
+    # about 15 minutes is cancelled. Same macOS, Xcode and Swift, and the code has no
+    # architecture-specific parts. Pushes to main and releases (release.yml) build on arm64, which
+    # is what Glide ships.
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -233,6 +237,38 @@ jobs:
           python3 -m py_compile tools/mock_host.py tools/gen_vectors.py tools/glide_noise.py
       - name: Signing (provisioning profiles, restricted-entitlement guard, launch check on stand-ins; signs ad hoc)
         run: tools/test-mac-sign.sh
+
+  # The Linux host's Wayland and FFmpeg code (feature `linux-desktop`), on Arch as on Omarchy: the
+  # newest FFmpeg, which the package will depend on. The tests encode and decode for real.
+  linux:
+    permissions:
+      contents: read
+    name: Linux host (Arch, FFmpeg)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: windows
+    steps:
+      - name: Install FFmpeg, xkbcommon, clang and Rust
+        working-directory: /
+        run: pacman -Syu --noconfirm --needed ffmpeg libxkbcommon clang rust git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets --features linux-desktop -- -D warnings
+      - name: cargo test (host, FFmpeg and Wayland modules)
+        run: |
+          cargo test --locked --features linux-desktop --lib -- host:: linux:: test_input::
+      - name: Build
+        run: |
+          cargo build --locked --features linux-desktop --bin Glide
+          ldd target/debug/Glide | tee /dev/stderr | grep -q libavcodec || { echo "::error::not linked to FFmpeg"; exit 1; }
 
   # Rust viewer: platform-independent unit tests on Linux, plus the MinGW cross-build of the exe.
   rust:
@@ -467,7 +503,7 @@ jobs:
     permissions: {}
     name: CI OK
     if: always()
-    needs: [changes, vectors, mac, rust, windows, planted, msix]
+    needs: [changes, vectors, mac, rust, linux, windows, planted, msix]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
