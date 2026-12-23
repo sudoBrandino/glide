@@ -154,8 +154,8 @@ final class SessionFiles: @unchecked Sendable {
         switch e {
         case let .started(incoming, files, bytes):
             log("\(incoming ? "receiving" : "sending") \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
-        case let .received(files, bytes, dir, items):
-            log("received \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes))) into \(dir.path)")
+        case let .received(files, bytes, _, items):
+            log("received \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
             HostStatus.shared.addTransfer(.init(incoming: true, files: files, bytes: bytes, items: items, ok: true, text: nil, date: Date()))
             HostNotifier.shared.received(files: files, bytes: bytes, items: items, from: viewerName)
         case let .sent(files, bytes):

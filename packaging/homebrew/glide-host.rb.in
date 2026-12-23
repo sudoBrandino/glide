@@ -87,6 +87,7 @@ cask "glide-host" do
   zap trash: [
     "~/Library/Application Support/Glide",
     "~/Library/Logs/glide-host.log",
+    "~/Library/Logs/glide-host.log.1",
   ]
 
   caveats <<~EOS

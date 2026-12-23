@@ -13,7 +13,7 @@
 # --keep-viewer: only stop this Mac from being controlled, and keep Glide.app for controlling
 # other computers (and an old Glide Viewer.app).
 # --force: uninstall even while a remote session is live (it disconnects).
-# --purge also deletes every user's Glide settings, keys, pairings, cloud enrollment and log, and
+# --purge also deletes every user's Glide settings, keys, pairings, cloud enrollment and logs, and
 # resets the Screen Recording and Accessibility grants. Configuration profiles (PPPC, managed
 # preferences, login items) are removed through the MDM, not here.
 set -u
@@ -198,8 +198,8 @@ main() {
       fi
     fi
     if [[ $purge == 1 ]]; then
-      if rm_as "$user" "$home/Library/Application Support/Glide" "$home/Library/Logs/glide-host.log"; then
-        say "removed $user's Glide settings, keys, pairings and log"
+      if rm_as "$user" "$home/Library/Application Support/Glide" "$home/Library/Logs/glide-host.log" "$home/Library/Logs/glide-host.log.1"; then
+        say "removed $user's Glide settings, keys, pairings and logs"
       else
         say "could not remove all of $user's Glide settings"
       fi

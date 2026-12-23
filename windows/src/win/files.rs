@@ -289,7 +289,7 @@ pub fn incoming(m: FileMsg) {
                 let svc = c.service.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(500));
-                    crate::viewer_log!("files: test hook sending {paths:?}");
+                    crate::viewer_log!("files: test hook sending {} item(s)", paths.len());
                     svc.send_paths(paths);
                 });
             }
@@ -473,30 +473,33 @@ pub fn take_notices() -> Vec<Shown> {
     let drained: Vec<Notice> = c.notices.lock().unwrap().drain(..).collect();
     drained
         .into_iter()
-        .filter_map(|n| match n {
-            Notice::Received { files, bytes, dir, items } => {
-                let where_ = dir.display().to_string();
-                *c.last_received.lock().unwrap() = Some((dir, items));
-                Some(Shown {
-                    log: format!("received {} ({})", count_files(files), human_bytes(bytes)),
-                    toast: format!("Received {} ({}) — click the Glide notification or use the tray to open the folder", count_files(files), human_bytes(bytes)),
-                    balloon: Some((format!("Received {} from the Mac", count_files(files)), format!("Saved to {where_}. Click to show in Explorer."))),
-                })
+        .filter_map(|n| {
+            if let Notice::Received { dir, items, .. } = &n {
+                *c.last_received.lock().unwrap() = Some((dir.clone(), items.clone()));
             }
-            Notice::Sent { files, bytes } => Some(Shown {
-                log: format!("sent {} ({})", count_files(files), human_bytes(bytes)),
-                toast: format!("Sent {} ({}) to the Mac", count_files(files), human_bytes(bytes)),
-                balloon: None,
-            }),
-            Notice::Started { .. } | Notice::Audit { .. } => None, // the progress line takes over
-            Notice::Failed(m) => Some(Shown {
-                log: "a transfer failed; the reason was shown".into(),
-                toast: m.clone(),
-                balloon: Some(("Glide file transfer".into(), m)),
-            }),
-            Notice::Info(m) => Some(Shown { log: "a note was shown".into(), toast: m, balloon: None }),
+            shown(n)
         })
         .collect()
+}
+
+fn shown(n: Notice) -> Option<Shown> {
+    Some(match n {
+        Notice::Received { files, bytes, dir, .. } => Shown {
+            log: format!("received {} ({})", count_files(files), human_bytes(bytes)),
+            toast: format!("Received {} ({}) — click the Glide notification or use the tray to open the folder", count_files(files), human_bytes(bytes)),
+            balloon: Some((format!("Received {} from the Mac", count_files(files)), format!("Saved to {}. Click to show in Explorer.", dir.display()))),
+        },
+        Notice::Sent { files, bytes } => Shown {
+            log: format!("sent {} ({})", count_files(files), human_bytes(bytes)),
+            toast: format!("Sent {} ({}) to the Mac", count_files(files), human_bytes(bytes)),
+            balloon: None,
+        },
+        Notice::Started { .. } | Notice::Audit { .. } => return None, // the progress line takes over
+        Notice::Failed(m) => {
+            Shown { log: "a transfer failed; the reason was shown".into(), toast: m.clone(), balloon: Some(("Glide file transfer".into(), m)) }
+        }
+        Notice::Info(m) => Shown { log: "a note was shown".into(), toast: m, balloon: None },
+    })
 }
 
 /// Show the received files in Explorer (selected), never open them.
@@ -527,6 +530,21 @@ pub fn open_folder() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_names_no_file() {
+        let p = PathBuf::from(r"C:\dl\secret.txt");
+        for n in [
+            Notice::Received { files: 1, bytes: 5, dir: r"C:\dl\secret".into(), items: vec![p] },
+            Notice::Failed("secret.txt changed".into()),
+            Notice::Info("Skipped 1 file: secret.lnk".into()),
+        ] {
+            let s = shown(n).unwrap();
+            assert!(!s.log.is_empty() && !s.log.contains("secret"), "{}", s.log);
+        }
+    }
+
     #[test]
     fn env_expansion() {
         std::env::set_var("GLIDE_T_X", "C:\\Users\\me");

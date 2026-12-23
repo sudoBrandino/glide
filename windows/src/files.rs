@@ -1985,7 +1985,7 @@ pub fn now_ms() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn vectors() -> serde_json::Value {
@@ -2721,6 +2721,91 @@ mod tests {
         assert!(!a_dir.join("huge.bin").exists());
         // The receiver finishes tidying up the cancelled transfer on its own thread.
         eventually("receiver idle after the cancel", || !a.busy());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// PRIVACY.md promises that no log names a file. This runs transfers that go well and transfers
+    /// that fail in every way, with one word in every name, in a process of its own, and reads
+    /// everything it logged: both ends of a session are in there. (`paste` has its own part.)
+    #[test]
+    fn no_log_names_a_file() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["telltale", "--ignored", "--nocapture", "--test-threads=1"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        assert!(out.status.success(), "{log}");
+        // It did log, and about each of these.
+        for line in [
+            "files: offering",
+            "files: saved a file",
+            "files: skipped 1 file",
+            "files: declining",
+            "files: cannot mark an item",
+            "files: cannot mark a file",
+            "files: removed a stale",
+            "failed: ",
+            "paste: the Mac listed",
+            "paste: file 0 of clip 1 failed",
+        ] {
+            assert!(log.contains(line), "nothing logged {line:?}:\n{log}");
+        }
+        assert!(!log.to_lowercase().contains(TELLTALE), "a log names a file:\n{log}");
+    }
+
+    /// In every file and folder name of the `telltale` tests, and in no name of a test.
+    pub(crate) const TELLTALE: &str = "divorce-papers";
+
+    #[test]
+    #[ignore = "no_log_names_a_file runs it"]
+    fn telltale_transfers() {
+        let base = tmpdir("tt");
+        let name = |s: &str| format!("{TELLTALE}{s}");
+        let (a_dir, b_dir, src) = (base.join(name("-viewer")), base.join(name("-host")), base.join(name("-src")));
+        let album = src.join(name("-album"));
+        fs::create_dir_all(&album).unwrap();
+        fs::write(album.join(name(".txt")), b"text").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hosts", album.join(name("-link"))).unwrap();
+        #[cfg(windows)]
+        eprintln!("files: skipped 1 file (needs a link, which needs administrator rights here)");
+        let (a, b, arx, brx) = pair(&a_dir, &b_dir);
+        // The error has the path, as some of Windows' do.
+        let mark: MarkFn = |p, _| Err(io::Error::other(format!("can't mark {}", p.display())));
+        let cfg = |dir: &Path, limits, host_role| ServiceConfig { download_dir: dir.into(), limits, receive: true, mark, host_role };
+        a.set_config(cfg(&a_dir, Limits::default(), false));
+        b.set_config(cfg(&b_dir, Limits::default(), true));
+        // A part file left by a crash.
+        let staging = b_dir.join(STAGING_DIR);
+        fs::create_dir_all(&staging).unwrap();
+        File::create(staging.join(".glide-00000001-0.part")).unwrap().set_modified(SystemTime::now() - Duration::from_secs(30 * 86_400)).unwrap();
+
+        a.send_paths(vec![album.clone()]);
+        wait_for(&arx, |n| matches!(n, Notice::Sent { .. }));
+        b.send_paths(vec![album.join(name(".txt"))]);
+        wait_for(&brx, |n| matches!(n, Notice::Sent { .. }));
+        // Not there, declined, and stopped half way.
+        a.send_paths(vec![src.join(name("-gone"))]);
+        wait_for(&arx, |n| matches!(n, Notice::Failed(_)));
+        b.set_config(cfg(&b_dir, Limits { max_total_bytes: 1, max_files: 1 }, true));
+        a.send_paths(vec![album.clone()]);
+        wait_for(&arx, |n| matches!(n, Notice::Failed(_)));
+        b.set_config(cfg(&b_dir, Limits::default(), true));
+        let huge = src.join(name(".bin"));
+        fs::write(&huge, vec![7u8; 40 << 20]).unwrap();
+        b.send_paths(vec![huge]);
+        wait_for(&arx, |n| matches!(n, Notice::Started { incoming: true, .. }));
+        a.cancel_all();
+        wait_for(&brx, |n| matches!(n, Notice::Failed(_)));
+        // Damaged on the way.
+        let file = name(".doc");
+        a.on_message(FileMsg::Offer { id: FILE_HOST_ID_BIT | 77, total_bytes: 1, files: vec![entry(&file, 1)] });
+        a.on_message(FileMsg::Chunk { id: FILE_HOST_ID_BIT | 77, index: 0, offset: 0, data: vec![1] });
+        a.on_message(FileMsg::End { id: FILE_HOST_ID_BIT | 77, index: 0, sha256: [0; 32] });
+        wait_for(&arx, |n| matches!(n, Notice::Failed(m) if m.contains(&file)));
+        let offer = FileMsg::Offer { id: 1, total_bytes: 1, files: vec![entry(&file, 1)] };
+        eprintln!("{offer:?} {:?}", FileMsg::Cancel { id: 1, reason: status::IO, detail: file });
+        eventually("both sides idle", || !a.busy() && !b.busy());
         fs::remove_dir_all(&base).unwrap();
     }
 

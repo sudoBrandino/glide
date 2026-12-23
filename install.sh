@@ -36,7 +36,7 @@
 #   --replace-other        remove other Glide LaunchAgents (older bundle ids) without asking
 #   --uninstall [--purge]  remove the app and the LaunchAgent; refuses while a session is live
 #                          unless --force is given (or confirmed interactively). --purge also
-#                          removes the settings, the pairings, the log and the privacy grants
+#                          removes the settings, the pairings, the logs and the privacy grants
 #   --label ID             LaunchAgent label for --uninstall when the app is already gone
 #   -h, --help
 #
@@ -1075,8 +1075,8 @@ uninstall() {
     fi
   done
   if [[ $OPT_PURGE == 1 ]]; then
-    rm -rf "$(config_dir)" "$HOME/Library/Logs/glide-host.log"
-    ok "removed the settings, this Mac's key, the pairings, the log and the privacy grants"
+    rm -rf "$(config_dir)" "$HOME/Library/Logs/glide-host.log" "$HOME/Library/Logs/glide-host.log.1"
+    ok "removed the settings, this Mac's key, the pairings, the logs and the privacy grants"
   else
     info "kept the settings and pairings in $(config_dir) (--purge removes them)"
   fi
