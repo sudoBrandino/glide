@@ -9,8 +9,9 @@
 
 use super::d3d::Gpu;
 use super::decoder::FrameTex;
-use crate::panel_pixels::{self, PanelColors};
-use windows::core::{Interface, Owned, Result, PCWSTR};
+use crate::ui::session::{Bar, Panels, Picture};
+use std::time::{Duration, Instant};
+use windows::core::{Interface, Owned, Result};
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -106,14 +107,21 @@ pub struct Renderer {
     cb: ID3D11Buffer,
     /// (shader mode, dim, YUV normalization) last written to `cb`.
     cb_state: (u32, f32, [f32; 4]),
+    /// What Glide draws over the picture (`ui::session`): made here, laid over it as textures.
+    panels: Panels,
     /// Centered status text (e.g. "Waiting for host…").
     overlay: Option<Panel>,
+    /// Glide is at work: the turning circle, and its center in `overlay`.
+    spinner: Option<Spinner>,
     /// Stats HUD, top-left.
     hud: Option<Panel>,
     /// Hotkey toast, bottom-center, with its current opacity.
     toast: Option<(Panel, f32)>,
-    /// Connection bar tab, top-center, drawn `bar.1` px above the top edge (hides the top corners).
-    bar: Option<(Panel, i32)>,
+    /// Connection bar tab, top-center.
+    bar: Option<BarPanel>,
+    /// Windows' animations are on.
+    motion: bool,
+    animated: Instant,
     flags: DXGI_SWAP_CHAIN_FLAG,
     tearing: bool,
     pub size: (u32, u32),
@@ -247,10 +255,14 @@ impl Renderer {
                 canvas_dim: None,
                 cb: cb.unwrap(),
                 cb_state: (0, 1.0, [0.0; 4]),
+                panels: Panels::default(),
                 overlay: None,
+                spinner: None,
                 hud: None,
                 toast: None,
                 bar: None,
+                motion: super::ui_window::motion(),
+                animated: Instant::now(),
                 flags,
                 tearing,
                 size: (w.max(1), h.max(1)),
@@ -437,42 +449,62 @@ impl Renderer {
         }
     }
 
-    /// Set (or clear) the centered status text. `px` is the font height in pixels.
-    pub fn set_overlay(&mut self, text: Option<&str>, px: i32) -> Result<()> {
+    /// Set (or clear) the centered status text. `scale`: pixels per point, here and below.
+    pub fn set_overlay(&mut self, text: Option<&str>, scale: f32) -> Result<()> {
         self.overlay = None;
+        self.spinner = None;
         let Some(text) = text else { return Ok(()) };
-        let lines: Vec<&str> = if text.is_empty() { vec![text] } else { text.lines().collect() };
-        self.overlay = Some(self.make_panel(&lines, px, &PanelStyle::STATUS)?);
+        let (p, spinner) = self.panels.status(text, scale, self.size.0);
+        self.overlay = Some(self.upload(&p)?);
+        self.motion = super::ui_window::motion();
+        if let Some(at) = spinner {
+            let since = Instant::now();
+            self.spinner = Some(Spinner { panel: self.spin(since, scale)?, at, scale, since });
+        }
         Ok(())
     }
 
     /// Set (or clear) the stats HUD lines.
-    pub fn set_hud(&mut self, lines: Option<&[String]>, px: i32) -> Result<()> {
+    pub fn set_hud(&mut self, lines: Option<&[String]>, scale: f32) -> Result<()> {
         self.hud = None;
         let Some(lines) = lines.filter(|l| !l.is_empty()) else { return Ok(()) };
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        self.hud = Some(self.make_panel(&refs, px, &PanelStyle::HUD)?);
+        let p = self.panels.stats(lines, scale, self.size.0);
+        self.hud = Some(self.upload(&p)?);
         Ok(())
     }
 
     /// Set (or clear) the toast; it starts fully opaque.
-    pub fn set_toast(&mut self, text: Option<&str>, px: i32) -> Result<()> {
+    pub fn set_toast(&mut self, text: Option<&str>, scale: f32) -> Result<()> {
         self.toast = None;
         let Some(text) = text else { return Ok(()) };
-        self.toast = Some((self.make_panel(&[text], px, &PanelStyle::TOAST)?, 1.0));
+        let p = self.panels.note(text, scale, self.size.0);
+        self.toast = Some((self.upload(&p)?, 1.0));
         Ok(())
     }
 
-    /// Set (or clear) the connection-bar tab. Returns the visible size (w, h) in pixels.
-    pub fn set_bar(&mut self, text: Option<&str>, px: i32) -> Result<Option<(u32, u32)>> {
-        self.bar = None;
-        let Some(text) = text else { return Ok(None) };
-        let p = self.make_panel(&[text], px, &PanelStyle::BAR)?;
-        // Push the rounded top corners (and the extra top padding) above the window edge: only
-        // the bottom corners show.
-        let off = (px.max(8) as f32 * PanelStyle::BAR.pad_top) as i32;
-        let size = (p.w, p.h.saturating_sub(off as u32));
-        self.bar = Some((p, off));
+    /// Set (or clear) the connection-bar tab: it slides in and out. Returns the visible size
+    /// (w, h) in pixels.
+    pub fn set_bar(&mut self, bar: Option<&Bar>, scale: f32) -> Result<Option<(u32, u32)>> {
+        let now = Instant::now();
+        let Some(bar) = bar else {
+            if let Some(b) = self.bar.as_mut().filter(|b| b.shown) {
+                b.turn(false, now);
+            }
+            return Ok(None);
+        };
+        self.motion = super::ui_window::motion();
+        let p = self.panels.bar(bar, scale);
+        let size = (p.inner[2], p.inner[3]);
+        let panel = self.upload(&p)?;
+        match &mut self.bar {
+            Some(b) => {
+                b.panel = panel;
+                if !b.shown {
+                    b.turn(true, now);
+                }
+            }
+            None => self.bar = Some(BarPanel { panel, shown: true, since: now }),
+        }
         Ok(Some(size))
     }
 
@@ -482,113 +514,56 @@ impl Renderer {
         }
     }
 
-    /// Rasterize `lines` with GDI (grayscale AA, white on black → coverage), then compose a
-    /// premultiplied BGRA rounded panel and upload it as an immutable texture.
-    fn make_panel(&self, lines: &[&str], px: i32, st: &PanelStyle) -> Result<Panel> {
-        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, SIZE};
-        use windows::Win32::Graphics::Gdi::*;
-        let limit = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
-        let too_large = || windows::core::Error::new(E_INVALIDARG, "text panel exceeds the D3D11 texture size limit");
-        let px = px.max(8);
-        if px as u32 > limit || lines.len() > limit as usize {
-            return Err(too_large());
-        }
-        let wides: Vec<Vec<u16>> = lines.iter().map(|l| l.encode_utf16().collect()).collect();
-        unsafe {
-            let font = Owned::new(CreateFontW(
-                -px,
-                0,
-                0,
-                0,
-                st.weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                0,
-                st.face,
-            ));
-            if font.is_invalid() {
-                return Err(windows::core::Error::new(E_FAIL, "CreateFontW failed for the text panel"));
-            }
-            let hdc = CreateCompatibleDC(None);
-            if hdc.is_invalid() {
-                return Err(windows::core::Error::new(E_FAIL, "CreateCompatibleDC failed for the text panel"));
-            }
-            let result = (|| {
-                if SelectObject(hdc, (*font).into()).is_invalid() {
-                    return Err(windows::core::Error::new(E_FAIL, "could not select the text panel font"));
-                }
-                let mut tm = TEXTMETRICW::default();
-                if !GetTextMetricsW(hdc, &mut tm).as_bool() || tm.tmHeight <= 0 {
-                    return Err(windows::core::Error::new(E_FAIL, "could not measure the text panel font"));
-                }
-                let line_h = i64::from(tm.tmHeight) + (px as f32 * st.line_gap) as i64;
-                let mut text_w = 0;
-                for wl in &wides {
-                    let mut sz = SIZE::default();
-                    if !wl.is_empty() && !GetTextExtentPoint32W(hdc, wl, &mut sz).as_bool() {
-                        return Err(windows::core::Error::new(E_FAIL, "could not measure the text panel line"));
-                    }
-                    text_w = text_w.max(sz.cx);
-                }
-                let (padx, pady) = ((px as f32 * st.pad.0) as i32, (px as f32 * st.pad.1) as i32);
-                let text_h = line_h * wides.len().saturating_sub(1) as i64 + i64::from(tm.tmHeight);
-                let extra = (px as f32 * st.pad_top) as i32;
-                let w = (i64::from(text_w) + 2 * i64::from(padx)).max(1);
-                let h = (text_h + i64::from(2 * pady + extra)).max(1);
-                if w.max(h) > i64::from(limit) {
-                    return Err(too_large());
-                }
-                let (w, h) = (w as u32, h as u32);
-                let pixels = (w as usize).checked_mul(h as usize).ok_or_else(too_large)?;
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w as i32,
-                        biHeight: -(h as i32),
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut bits = std::ptr::null_mut();
-                let bmp = Owned::new(CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?);
-                if bits.is_null() {
-                    return Err(windows::core::Error::new(E_FAIL, "CreateDIBSection returned null text panel pixels"));
-                }
-                let bits = bits.cast::<u32>();
-                std::ptr::write_bytes(bits, 0, pixels);
-                let old_bmp = SelectObject(hdc, (*bmp).into());
-                if old_bmp.is_invalid() {
-                    return Err(windows::core::Error::new(E_FAIL, "could not select the text panel bitmap"));
-                }
-                SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
-                for (i, wl) in wides.iter().enumerate() {
-                    let y = i64::from(extra + pady) + i as i64 * line_h;
-                    let _ = TextOutW(hdc, padx, y as i32, wl);
-                }
-                let flushed = GdiFlush().as_bool();
-                SelectObject(hdc, old_bmp);
-                if !flushed {
-                    return Err(windows::core::Error::new(E_FAIL, "GdiFlush failed for the text panel"));
-                }
-                let cov = std::slice::from_raw_parts(bits, pixels);
-                let data = compose_panel(cov, w, h, (px as f32 * st.radius).min(h as f32 / 2.0), px, st);
-                self.upload_bgra(&data, w, h)
-            })();
-            let _ = DeleteDC(hdc);
-            result
-        }
+    /// How long until the next picture of something that moves here; None: nothing does.
+    pub fn moves_in(&self) -> Option<Duration> {
+        let step = if self.bar.as_ref().is_some_and(|b| b.since.elapsed() < SLIDE || !b.shown) {
+            Duration::from_millis(8)
+        } else if self.motion && self.spinner.as_ref().is_some_and(|s| s.since.elapsed() < SPINS + SPIN_STEP * 2) {
+            SPIN_STEP
+        } else {
+            return None;
+        };
+        Some(step.saturating_sub(self.animated.elapsed()))
     }
 
-    fn upload_bgra(&self, data: &[u32], w: u32, h: u32) -> Result<Panel> {
+    /// Move what moves. Whether the picture has to be presented again.
+    pub fn animate(&mut self) -> bool {
+        if self.moves_in() != Some(Duration::ZERO) {
+            return false;
+        }
+        self.animated = Instant::now();
+        if self.bar.as_ref().is_some_and(|b| !b.shown && (b.since.elapsed() >= SLIDE || !self.motion)) {
+            self.bar = None;
+        }
+        if let Some((since, scale)) = self.spinner.as_ref().map(|s| (s.since, s.scale)) {
+            match self.spin(since, scale) {
+                Ok(p) => {
+                    if let Some(s) = &mut self.spinner {
+                        s.panel = p;
+                    }
+                }
+                Err(e) => crate::viewer_log!("status panel: {e}"),
+            }
+        }
+        true
+    }
+
+    fn spin(&mut self, since: Instant, scale: f32) -> Result<Panel> {
+        let t = since.elapsed();
+        // Waiting for hours is no reason to draw for hours.
+        let turn = (self.motion && t < SPINS).then(|| (t.as_secs_f32() * 1.1).fract());
+        let p = self.panels.spinner(turn, scale);
+        self.upload(&p)
+    }
+
+    fn upload(&self, p: &Picture) -> Result<Panel> {
+        if p.w.max(p.h) > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "panel exceeds the D3D11 texture size limit"));
+        }
+        self.upload_bgra(&p.pixels, p.w, p.h, p.inner.map(|v| v as i32))
+    }
+
+    fn upload_bgra(&self, data: &[u32], w: u32, h: u32, inner: [i32; 4]) -> Result<Panel> {
         unsafe {
             let d = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -607,7 +582,7 @@ impl Renderer {
             let t: ID3D11Texture2D = t.unwrap();
             let mut srv = None;
             self.device.CreateShaderResourceView(&t, None, Some(&mut srv))?;
-            Ok(Panel { srv: srv.unwrap(), w, h })
+            Ok(Panel { srv: srv.unwrap(), w, h, inner })
         }
     }
 
@@ -643,17 +618,25 @@ impl Renderer {
             let m = (p.h as i32 / 12).clamp(8, 24);
             self.draw_panel(rtv, &p, m, m, 1.0);
         }
+        // Centered by the panel itself, not by its shadow.
+        let middle = |p: &Panel| (bw - p.inner[2]) / 2 - p.inner[0];
         if let Some((p, a)) = self.toast.clone() {
             if a > 0.0 {
-                let y = (bh - p.h as i32 - bh / 10).max(0);
-                self.draw_panel(rtv, &p, (bw - p.w as i32) / 2, y, a);
+                let y = (bh - p.inner[3] - bh / 10).max(0) - p.inner[1];
+                self.draw_panel(rtv, &p, middle(&p), y, a);
             }
         }
         if let Some(p) = self.overlay.clone() {
-            self.draw_panel(rtv, &p, (bw - p.w as i32) / 2, (bh - p.h as i32) / 2, 1.0);
+            let (x, y) = (middle(&p), (bh - p.inner[3]) / 2 - p.inner[1]);
+            self.draw_panel(rtv, &p, x, y, 1.0);
+            if let Some((s, at)) = self.spinner.as_ref().map(|s| (s.panel.clone(), s.at)) {
+                self.draw_panel(rtv, &s, x + at.0 as i32 - s.w as i32 / 2, y + at.1 as i32 - s.h as i32 / 2, 1.0);
+            }
         }
-        if let Some((p, off)) = self.bar.clone() {
-            self.draw_panel(rtv, &p, (bw - p.w as i32) / 2, -off, 1.0);
+        if let Some(b) = &self.bar {
+            let there = if self.motion { b.there() } else { f32::from(u8::from(b.shown)) };
+            let p = b.panel.clone();
+            self.draw_panel(rtv, &p, middle(&p), -((p.inner[3] as f32 * (1.0 - there)).round() as i32), there);
         }
         let t = crate::util::now_us();
         match &self.swap {
@@ -715,8 +698,8 @@ impl Renderer {
             // When the canvas fills the entire back buffer 1:1, ps_copy overwrites every pixel.
             if !(self.canvas.is_some() && rect == (0, 0, bw, bh)) {
                 // Black once a stream is configured (its canvas may not be allocated yet).
-                let bg = if self.canvas_dim.is_some() { 0.0 } else { 0.06 };
-                self.context.ClearRenderTargetView(&rtv, &[bg, bg, bg * 1.1, 1.0]);
+                let bg = if self.canvas_dim.is_some() { egui::Color32::BLACK } else { crate::ui::theme::DARK.bg };
+                self.context.ClearRenderTargetView(&rtv, &[bg.r(), bg.g(), bg.b(), 255].map(|v| v as f32 / 255.0));
             }
             if let Some((_, _, srv, _, _)) = self.canvas.clone() {
                 let mode = self.cb_state.0;
@@ -907,90 +890,42 @@ struct Panel {
     srv: ID3D11ShaderResourceView,
     w: u32,
     h: u32,
+    /// `ui::session::Picture::inner`.
+    inner: [i32; 4],
 }
 
-/// Look of a text panel. Sizes are fractions of the font pixel height.
-pub struct PanelStyle {
-    face: PCWSTR,
-    weight: i32,
-    fg: [f32; 3],
-    bg: [f32; 3],
-    bg_alpha: f32,
-    radius: f32,
-    pad: (f32, f32),
-    line_gap: f32,
-    /// Extra space above the text (the bar draws this part above the window edge).
-    pad_top: f32,
-    /// The hairline just inside the rounded edge (straight alpha), so the panel stands apart from
-    /// a dark Mac desktop too; `panel_pixels::border_width` sets its width from the font size.
-    border_rgb: [f32; 3],
-    border_alpha: f32,
+/// How long the bar takes to come and go.
+const SLIDE: Duration = Duration::from_millis(140);
+/// The circle turns this long after a new status, at this pace.
+const SPINS: Duration = Duration::from_secs(60);
+const SPIN_STEP: Duration = Duration::from_millis(33);
+
+struct BarPanel {
+    panel: Panel,
+    /// Coming or there; otherwise going.
+    shown: bool,
+    since: Instant,
 }
 
-impl PanelStyle {
-    // Obsidian dark surface palette synced with brand/tokens.json (#080B11 / #0F141F / #F5F7FA).
-    const STATUS: PanelStyle = PanelStyle {
-        face: windows::core::w!("Segoe UI"),
-        weight: 600,
-        fg: [0.961, 0.969, 0.980],
-        bg: [0.059, 0.078, 0.122],
-        bg_alpha: 0.96,
-        radius: 0.5,
-        pad: (1.0, 0.5),
-        line_gap: 0.2,
-        pad_top: 0.0,
-        border_rgb: [0.78, 0.84, 0.96],
-        border_alpha: 0.18,
-    };
-    const HUD: PanelStyle = PanelStyle {
-        face: windows::core::w!("Consolas"),
-        weight: 400,
-        fg: [0.961, 0.969, 0.980],
-        bg: [0.031, 0.043, 0.067],
-        bg_alpha: 0.76,
-        radius: 0.45,
-        pad: (0.75, 0.5),
-        line_gap: 0.18,
-        pad_top: 0.0,
-        border_rgb: [0.78, 0.84, 0.96],
-        border_alpha: 0.15,
-    };
-    pub(crate) const BAR: PanelStyle = PanelStyle {
-        face: windows::core::w!("Segoe UI"),
-        weight: 600,
-        fg: [0.961, 0.969, 0.980],
-        bg: [0.059, 0.078, 0.122],
-        bg_alpha: 0.92,
-        radius: 0.6,
-        pad: (1.0, 0.4),
-        line_gap: 0.2,
-        pad_top: 0.6,
-        border_rgb: [0.431, 0.588, 1.0],
-        border_alpha: 0.28,
-    };
-    const TOAST: PanelStyle = PanelStyle {
-        face: windows::core::w!("Segoe UI"),
-        weight: 600,
-        fg: [0.961, 0.969, 0.980],
-        bg: [0.059, 0.078, 0.122],
-        bg_alpha: 0.88,
-        radius: 0.9,
-        pad: (1.1, 0.55),
-        line_gap: 0.2,
-        pad_top: 0.0,
-        border_rgb: [0.78, 0.84, 0.96],
-        border_alpha: 0.20,
-    };
-}
+impl BarPanel {
+    /// How much of it is there, 0 to 1.
+    fn there(&self) -> f32 {
+        let t = (self.since.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.0);
+        let t = 1.0 - (1.0 - t).powi(3);
+        if self.shown { t } else { 1.0 - t }
+    }
 
-impl PanelStyle {
-    fn colors(&self) -> PanelColors {
-        PanelColors { fg: self.fg, bg: self.bg, bg_alpha: self.bg_alpha, border_rgb: self.border_rgb, border_alpha: self.border_alpha }
+    /// Go the other way, from where it is.
+    fn turn(&mut self, shown: bool, now: Instant) {
+        let left = SLIDE.saturating_sub(self.since.elapsed());
+        self.shown = shown;
+        self.since = now.checked_sub(left).unwrap_or(now);
     }
 }
 
-/// Text coverage (GDI white-on-black, grayscale AA) → premultiplied BGRA rounded panel with a
-/// hairline border scaled to the font's `px` (`crate::panel_pixels`, tested on any OS).
-fn compose_panel(cov: &[u32], w: u32, h: u32, radius: f32, px: i32, st: &PanelStyle) -> Vec<u32> {
-    panel_pixels::compose_panel(cov, w, h, radius, panel_pixels::border_width(px), &st.colors())
+struct Spinner {
+    panel: Panel,
+    at: (u32, u32),
+    scale: f32,
+    since: Instant,
 }

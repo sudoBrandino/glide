@@ -981,6 +981,7 @@ final class Session: @unchecked Sendable {
             if !sentHello {
                 sentHello = true
                 self.send(.serverHello(version: GlideHandshake.version, hostName: Host.current().localizedName ?? "Mac", config: cfg))
+                self.send(.hostType(.mac))
                 if let sharpCfg { self.send(.sharpLayerConfig(sharpCfg)) }
                 if let clip = self.clipboard {
                     // Only to viewers with caps bit 8 (PROTOCOL.md §5), and only after ServerHello.

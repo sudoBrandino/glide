@@ -15,6 +15,13 @@ description = "Deliberate test keys in the protocol test vectors"
 targetRules = ["generic-api-key"]
 paths = ['''^docs/test-vectors(-rust)?\.json$''']
 
+# The same for the inner connection of secure screens (docs/PROTOCOL.md §10): fixed keys that
+# tools/glide_secure.py writes. CI regenerates the file and compares it.
+[[allowlists]]
+description = "Deliberate test keys in the secure screens vectors"
+targetRules = ["generic-api-key"]
+paths = ['''^docs/secure-vectors\.json$''']
+
 # The same vectors were once written to a stray file named "windows/--help" (a generator run with
 # a bad argument) in 7753e78 and deleted in 94e61e2. Only that commit and that path are allowed.
 [[allowlists]]
@@ -33,3 +40,12 @@ condition = "AND"
 regexTarget = "secret"
 regexes = ['''^gd_0123456789012345678901234567890123456789012$''']
 paths = ['''^windows/src/cloud/store\.rs$''']
+
+# A Swift type name that a test shortens with `typealias Key = …`. Only that exact text, in that file.
+[[allowlists]]
+description = "Type name in the secure screens self-test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+regexes = ['''^Curve25519\.KeyAgreement\.PrivateKey$''']
+paths = ['''^mac/Sources/glide-selftest/SecureScreenTests\.swift$''']

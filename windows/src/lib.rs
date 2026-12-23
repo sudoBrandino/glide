@@ -74,10 +74,11 @@ pub mod peers;
 pub mod protocol;
 pub mod reverse;
 pub mod seckey;
+/// Unreleased (docs/PROTOCOL.md §10): see the module's notes.
+#[cfg(any(test, feature = "secure-screens"))]
+pub mod secure;
 #[cfg(any(windows, test))]
 mod held_picture;
-#[cfg(any(windows, test))]
-mod panel_pixels;
 #[cfg(any(windows, test))]
 mod render_queue;
 pub mod session_log;

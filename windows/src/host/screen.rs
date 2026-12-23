@@ -40,15 +40,18 @@ impl Screen {
     }
 }
 
-/// An unclear screen is reported only once it lasted this long: the desktop switches a moment
-/// before the program that explains it is running.
-const UNCLEAR_FOR: Duration = Duration::from_millis(400);
+/// A viewer that still shows the desktop hears about these only once they lasted this long:
+/// - an unclear screen: the desktop switches a moment before the program that explains it runs;
+/// - a lock screen it can't see: while Windows locks, the protected screen is up for about 0.3 s.
+///   Then the clock appears, which Windows draws on the normal desktop, and the protected screen
+///   is back only for the password.
+const SETTLES_IN: Duration = Duration::from_millis(400);
 
 /// One session's view of the screen: what was seen last and what the viewer was told.
 pub struct ScreenState {
     seen: Screen,
     told: Screen,
-    unclear_since: Option<Instant>,
+    unsettled_since: Option<Instant>,
     /// The stream shows the lock screen, and input reaches it.
     lock_usable: bool,
 }
@@ -56,7 +59,7 @@ pub struct ScreenState {
 impl ScreenState {
     /// Every session starts at the desktop (§3.7).
     pub fn new(lock_usable: bool) -> ScreenState {
-        ScreenState { seen: Screen::Desktop, told: Screen::Desktop, unclear_since: None, lock_usable }
+        ScreenState { seen: Screen::Desktop, told: Screen::Desktop, unsettled_since: None, lock_usable }
     }
 
     pub fn seen(&self) -> Screen {
@@ -72,16 +75,16 @@ impl ScreenState {
     /// Records what the screen shows now. Some = tell the viewer.
     pub fn observe(&mut self, now_shows: Screen, now: Instant) -> Option<HostMsg> {
         self.seen = now_shows;
-        if now_shows == Screen::Protected {
-            let since = *self.unclear_since.get_or_insert(now);
-            // Already told about some protected screen: keep that until it is clear what this is.
-            if self.told != Screen::Desktop || now.duration_since(since) < UNCLEAR_FOR {
+        if now_shows == Screen::Protected || now_shows == Screen::Lock && !self.lock_usable {
+            let since = *self.unsettled_since.get_or_insert(now);
+            if self.told == Screen::Desktop && now.duration_since(since) < SETTLES_IN {
                 return None;
             }
         } else {
-            self.unclear_since = None;
+            self.unsettled_since = None;
         }
-        if self.told == now_shows {
+        // Already told about some protected screen: keep that until it is clear what this is.
+        if self.told == now_shows || now_shows == Screen::Protected && self.told != Screen::Desktop {
             return None;
         }
         self.told = now_shows;
@@ -142,5 +145,26 @@ mod tests {
         assert_eq!(s.observe(Screen::Desktop, t + ms(7000)), state(0, 3));
         assert_eq!(s.observe(Screen::Protected, t + ms(8000)), None);
         assert_eq!(s.observe(Screen::Desktop, t + ms(8250)), None);
+    }
+
+    /// The order and times seen on Windows when someone locks the PC and then goes to sign in.
+    #[test]
+    fn locking_windows_does_not_flash_a_notice() {
+        let mut s = ScreenState::new(false);
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(s.observe(Screen::Lock, t), None);
+        assert_eq!(s.seen(), Screen::Lock, "the host itself reacts at once");
+        assert_eq!(s.observe(Screen::Lock, t + ms(250)), None);
+        assert_eq!(s.observe(Screen::Desktop, t + ms(500)), None, "the clock, on the normal desktop");
+        // The password screen stays: reported, counted from when it came up.
+        assert_eq!(s.observe(Screen::Protected, t + ms(8000)), None);
+        assert_eq!(s.observe(Screen::Lock, t + ms(8250)), None);
+        assert_eq!(s.observe(Screen::Lock, t + ms(8500)), state(2, 0));
+        assert_eq!(s.observe(Screen::Lock, t + ms(8750)), None);
+        assert_eq!(s.observe(Screen::Desktop, t + ms(9000)), state(0, 3));
+        // Locked while a prompt is up: the viewer already shows a notice, so it changes at once.
+        assert_eq!(s.observe(Screen::AdminPrompt, t + ms(9250)), state(1, 0));
+        assert_eq!(s.observe(Screen::Lock, t + ms(9500)), state(2, 0));
     }
 }

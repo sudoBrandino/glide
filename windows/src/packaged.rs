@@ -93,7 +93,7 @@ pub fn off_by_user_settled(off_by_user: bool, state: StartupState) -> bool {
     off_by_user && matches!(state, StartupState::Disabled | StartupState::DisabledByUser)
 }
 
-/// "Open Glide when I sign in" in This computer: the box, whether it can be changed, the note
+/// "Open Glide when I sign in" in Settings: the switch, whether it can be changed, the note
 /// below it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignInUi {
