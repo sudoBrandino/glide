@@ -10,6 +10,8 @@
 
 pub mod broker;
 pub mod wire;
+#[cfg(test)]
+mod vectors;
 
 use crate::handshake::Suite;
 

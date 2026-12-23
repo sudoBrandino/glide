@@ -397,35 +397,48 @@ fn a_confirmation_too_early_or_a_no_allows_nothing() {
     assert_eq!(pc.b.window.as_ref().unwrap().failed, 2);
 }
 
+/// Every message in every phase, with the table and the messages of docs/secure-vectors.json.
 #[test]
-fn a_viewer_that_is_still_pairing_can_only_confirm() {
-    let msgs = [
-        ToBroker::Input { challenge: [0; 16], prompt: 5, input: YES },
-        ToBroker::Alive([0; 16]),
-        ToBroker::Shown { prompt: 5, frame_id: 1 },
-        ToBroker::DropSeen(1),
-        ToBroker::NeedKeyframe(5),
-    ];
-    for m in msgs {
-        for typed in [false, true] {
+fn each_phase_accepts_only_its_messages() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/secure-vectors.json");
+    let d: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut seen = 0;
+    for (n, phase) in d["phases"]["broker"].as_array().unwrap().iter().enumerate() {
+        for m in d["messages"]["to_broker"].as_array().unwrap() {
+            let what = format!("{} in phase {}", m["name"], phase["phase"]);
+            let hex = m["bytes"].as_str().unwrap();
+            let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
             let mut pc = Pc::new();
-            pc.screen(Screen::open(Kind::Prompt, 5));
-            pc.b.window(Some(7));
-            let mut v = pairing(&mut pc, 2);
-            if typed {
-                pc.b.typed(v.conn, true, pc.now);
-            }
-            pc.frame(5, true);
+            // Ctrl+Alt+Del counts on the lock screen only.
+            pc.screen(Screen::open(Kind::Lock, 0x0102030405060708));
+            let mut v = if n < 2 {
+                pc.b.window(Some(7));
+                let v = pairing(&mut pc, 2);
+                if n == 1 {
+                    pc.b.typed(v.conn, true, pc.now);
+                }
+                v
+            } else {
+                pc.connect(1, 7, KIM, false).unwrap()
+            };
             pc.collect();
             pc.out();
-            pc.send(&mut v, m);
-            assert_eq!(pc.out(), [Out::Close(v.conn, End::Protocol), Out::PairingFailed(v.conn)], "{m:?} {typed}");
+            let b = v.sealer.as_mut().unwrap().seal(&bytes);
+            pc.data(v.conn, &b);
+            if phase["accepts"].as_array().unwrap().contains(&m["name"]) {
+                // The one accepted message that ends the connection says that the codes differ.
+                let no = m["fields"]["yes"] == false;
+                assert_eq!(pc.is_open(&v), !no, "{what}");
+                assert!(!pc.out().contains(&Out::Close(v.conn, End::Protocol)), "{what}");
+            } else {
+                let mut out = vec![Out::Close(v.conn, End::Protocol)];
+                out.push(if n < 2 { Out::PairingFailed(v.conn) } else { Out::Viewer(7, None) });
+                assert_eq!(pc.out(), out, "{what}");
+            }
+            seen += 1;
         }
     }
-    // And a connected viewer can't confirm anything.
-    let (mut pc, mut v) = Pc::at_prompt(5);
-    pc.send(&mut v, ToBroker::PairConfirm(true));
-    assert!(!pc.is_open(&v));
+    assert_eq!(seen, 36);
 }
 
 #[test]
