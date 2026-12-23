@@ -68,6 +68,11 @@ starts with the cursor painted into the video and the viewer's pointer hidden. I
 the desktop has delivered a real cursor picture and doesn't draw the cursor into the screen itself,
 as Hyprland does without hardware cursors. There are never two cursors.
 
+The cause is in Hyprland's `CCursorshareSession::render` (`src/screenshare/CursorshareSession.cpp`),
+still on its main branch on 2026-12-23: it draws only a cursor that has both a buffer and a surface,
+and a theme cursor has no surface. Glide works around it and sends no fix: Hyprland accepts neither
+pull requests from people it hasn't vouched for nor any that an AI submits or describes.
+
 **Codecs.** FFmpeg's libavcodec, in both roles:
 
 | Hardware | Encode | Decode |
@@ -255,5 +260,5 @@ support for them.
 `host/win/session.rs` holds logic that isn't about Windows: the sender thread, pacing, keyframe
 requests and the receive loop. Two copies would drift. The Linux work therefore starts with one
 small mechanical pull request that moves these into `host/`, behind small traits for capture,
-encoder and input. Host features added meanwhile (sound, clipboard, displays) should put their
+encoder and input. The test that a crash in the video loop ends the viewer's control moves with it. Host features added meanwhile (sound, clipboard, displays) should put their
 platform-neutral half in `host/`, so Linux gets them too.
