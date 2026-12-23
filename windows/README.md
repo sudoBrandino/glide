@@ -107,7 +107,8 @@ the per-user pipe `\\.\pipe\glide-<SID>`, which only this user's processes can o
 from another computer).
 
 - **The Glide window** lists your computers: the saved ones and the Macs Tailscale sees, with
-  Connect, Add, Edit, Duplicate, Remove and Unpair, and **This computer…**. Connect (or a
+  Connect, Add, Edit, Duplicate, Remove and Unpair, and at the bottom left **Settings** and
+  whether this PC can be controlled (which opens **This computer**). Connect (or a
   double-click) opens that computer in its own session window (`Glide.exe --session ID`); a
   computer whose session is already open is marked "(open)", and Connect brings its window
   forward. Closing the Glide window keeps Glide in the notification area.
@@ -116,14 +117,13 @@ from another computer).
   **Allow this computer to be controlled**, Pair a new device…, the running managed session with
   **End the managed session**, This computer…, the version, Quit Glide (it asks first while this
   computer can be controlled).
-- **This computer** (`--this-computer`): the switch **Allow this computer to be controlled** (off
+- **This computer** (`--this-computer`, a place in Settings): the switch **Allow this computer to be controlled** (off
   on a new install; the `AllowControl` policy can force it and grey it out), the host agent's
-  status and where it listens, the paired Macs with **Remove…**, **Pair New Mac…** with a
-  countdown, the Windows Firewall check with **Check again** and **Repair firewall…** (one
+  status and where it listens, the paired computers with **Remove**, **Pair a computer** with a
+  countdown, the Windows Firewall check with **Check again** and **Repair** (one
   administrator prompt, for Windows' own firewall object, so no Glide code runs elevated: it adds
   the **Glide** rule for TCP 7421, and **Glide (reverse connect)** for TCP 7420 while a saved computer uses reverse
-  connect, and removes 0.7's rules for the programs in this folder), and **Open Glide when I sign
-  in**.
+  connect, and removes 0.7's rules for the programs in this folder).
 - **The host agent.** While the switch is on, the app runs `Glide.exe --host-agent` (no window)
   and restarts it if it stops, waiting 1 s, then twice as long each time up to 60 s (an agent
   that ran for a minute starts that over). The agent reports its status and sends pairing and managed-session
@@ -205,39 +205,43 @@ Glide remembers the Macs it connects to; each session window shows one of them.
 
 ### Settings window
 
-Glide menu, system menu or tray → *Settings…*. A page list on the left; **OK**, **Cancel** and
-**Apply** at the bottom. Nothing is saved before OK or Apply (that includes Unpair, Forget
-remembered displays and Reset to defaults).
+Glide menu, system menu or tray → *Settings…*; in the Glide window, **Settings** at the bottom left.
+The look and the places are `src/ui/settings.rs`, the model and its rules `src/settings.rs`, what
+Windows has to do `src/win/settings.rs` and `src/win/this_computer.rs`.
 
-| Page | Settings (config key) |
+A change is checked, saved and in use at once. Typed text counts on Enter, or when another field or
+place gets the keyboard; Esc puts it back, and otherwise closes the window. Unpair, Remove, Reset and
+Repair ask first. Ctrl+Tab and Ctrl+Page Down go to the next place, Ctrl+Shift+Tab and Ctrl+Page Up
+back.
+
+| Place | Settings (config key) |
 |---|---|
-| General | Open Glide when I sign in (`open_at_signin`; see *Start at sign-in*), pin the connection bar (`bar_pinned`), stats overlay (`hud`) |
-| Picture | Stream mode: Automatic, Hybrid, Fast or Sharp (`mode`; Automatic = `null`), with a line about each and a note when this PC can't decode HEVC 4:4:4; Stream resolution: Match window, Up to 2560 wide or Up to 1920 wide (`stream_resolution`: absent, `"2560"` or `"1920"`); Forget remembered displays (`last_display`) |
-| Keyboard & mouse | Ctrl acts as Command (`ctrl_as_cmd`), natural scrolling (`natural_scrolling`) |
-| Audio | Play the Mac's sound (`audio`), muted (`audio_muted`) |
-| Clipboard | Share the clipboard (`clipboard`), also share items marked private (`clipboard_sync_secrets`, with a warning that turns red while it is on) |
-| Files | File transfer (`file_transfer`), accept files the Mac sends (`file_receive`), the download folder (`download_dir`: Browse…, Default), the largest transfer in GB and the most files per transfer (`file_max_total_bytes`, `file_max_files`) |
-| Network & security | Listen port (`listen_port`), let the Mac connect to this PC (`accept_incoming` of the current connection), allowed Mac addresses (`allowed_peers`, one IP or CIDR per line), paired Macs (`pinned_hosts`) with Unpair, this viewer's key fingerprint with Copy |
-| Advanced | Where the config file is, *Open config file…* (Notepad, the old *Settings…* behavior), *Reset to defaults…* (keeps saved connections, pairings, allowed addresses and start at sign-in) |
+| This computer (only in the app) | See *The Glide app* above |
+| General | Open Glide when I sign in (`open_at_signin`; see *Start at sign-in*), Keep the connection bar in sight (`bar_pinned`), Show connection details (`hud`) |
+| Picture and sound | Picture quality: Automatic, Hybrid, Fast or Sharp (`mode`; Automatic = `null`), with a line about each and a note when this PC can't decode HEVC 4:4:4; Picture size (`stream_resolution`: absent, `"2560"` or `"1920"`); Play the other computer's sound here (`audio`), Start muted (`audio_muted`) |
+| Keyboard and mouse | Ctrl works as Command on a Mac (`ctrl_as_cmd`), Natural scrolling (`natural_scrolling`) |
+| Clipboard and files | Share the clipboard (`clipboard`), Also share what is marked as private (`clipboard_sync_secrets`), Share files (`file_transfer`), Accept files from the other computer (`file_receive`), the folder for received files (`download_dir`), Let a Mac use devices plugged into this PC (`usb_redirection`) |
+| Advanced | Let the Mac connect to this PC (`accept_incoming` of the current connection), Port (`listen_port`), Allowed addresses (`allowed_peers`, one IP or CIDR per line), the largest transfer in GB and the most files in one (`file_max_total_bytes`, `file_max_files`), paired Macs (`pinned_hosts`) with Unpair, this PC's key, Remembered displays (`last_display`), Reset (keeps saved connections, pairings, allowed addresses and start at sign-in), the settings file (opens in Notepad) |
 
 - **Validation:** the port (1–65535), the limits (0.01–16384 GB, 1–1,000,000 files), the folder
-  (a full path, `%VARIABLE%\…` allowed, empty = `<Downloads>\Glide`) and each allowed address are
-  checked on OK / Apply. A bad value opens its page, focuses the field and shows the reason in red.
-- **Applied at once:** stats overlay, connection bar, stream mode (sent to the Mac like the menu
-  does), Ctrl→Command, natural scrolling, mute, clipboard sharing (it reconnects when the
-  connection didn't negotiate it), private items, allowed addresses (checked on the next
-  connection), forgotten displays.
-- **After a restart:** turning the Mac's sound on or off, everything on the Files page, the listen
-  port, letting the Mac connect, and unpairing the Mac Glide is using. The status line says so, and
-  when the window closes Glide offers to restart the session.
-- Changing the listen port keeps a pairing made while the Mac connected to this PC
-  (`pinned_hosts` / `last_display` under `listen:PORT` move to the new port). The Mac must then use
-  that port too.
+  (a full path, `%VARIABLE%\…` allowed, empty = `<Downloads>\Glide`) and each allowed address. A bad
+  value is not saved; its place opens and shows the reason under the field.
+- **If saving fails**, nothing of the change stays, in the file or in memory
+  (`Store::update_or_undo`), and the window says so.
+- **Applied at once** to the session the window belongs to: connection details, connection bar,
+  picture quality (sent to the Mac like the menu does), Ctrl→Command, natural scrolling, mute,
+  clipboard sharing (it reconnects when the connection didn't negotiate it), private items, allowed
+  addresses (checked on the next connection), forgotten displays. Changed in the app, a setting
+  reaches windows that are open already when they connect again; the window says so.
+- **After a restart** of the session: turning the Mac's sound on or off, the settings about files, the
+  port, letting the Mac connect, and unpairing the Mac Glide is using. The window says so, and when it
+  closes Glide offers to restart the session.
+- Changing the port keeps a pairing made while the Mac connected to this PC (`pinned_hosts` /
+  `last_display` under `listen:PORT` move to the new port). The Mac must then use that port too.
 - Only the settings that changed are written, so a pin or an allowed address the running session
   adds while the window is open is kept.
 - Test hook (`--features test-hooks` builds only): `GLIDE_SETTINGS_DUMP=x.bmp` prints the settings
-  as text, saves a capture of every page (`x-1.bmp` … `x-8.bmp`) after about 0.5 s and closes the
-  window.
+  as text, saves a capture of every place (`x-1.bmp` …) and closes the window.
 
 ### Config file, identity and pairing
 

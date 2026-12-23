@@ -1,7 +1,7 @@
 //! This computer, as one that can be controlled: what Settings → This computer shows and does, in
 //! the Glide app. What it looks like is `crate::ui::settings`.
 //!
-//! - **Let other computers control this PC**: starts / stops the host agent and the sign-in
+//! - **Allow this computer to be controlled**: starts / stops the host agent and the sign-in
 //!   entry (`glide_app::set_allow`). Greyed out when the AllowControl policy sets it.
 //! - The agent's status, with this PC's address and key fingerprint once the agent knows them.
 //! - **Paired computers** (host.json, read directly), with **Remove**, and the agent's two-minute
@@ -43,7 +43,14 @@ fn trust() -> Option<crate::host::trust::TrustStore> {
 fn status(v: &app::View) -> ((String, Tone), String) {
     let mut lines = Vec::new();
     let head = if !v.allow {
-        lines.push("No other computer can see or control it.".to_string());
+        lines.push(
+            if v.forced {
+                "Your organization has turned this off, so no other computer can see or control this PC."
+            } else {
+                "The switch above is off, so no other computer can see or control this PC. Turn it on to use this PC from another computer."
+            }
+            .to_string(),
+        );
         ("This PC can’t be controlled", Tone::Idle)
     } else if let Some(s) = &v.status {
         let session = s.cloud_session.is_some() || s.host_session != crate::ipc::HostSession::None;
@@ -80,7 +87,7 @@ fn status(v: &app::View) -> ((String, Tone), String) {
 
 fn pairing_text(v: &app::View, paired: usize) -> String {
     let Some(s) = v.status.as_ref().filter(|_| v.allow) else {
-        return "Let other computers control this PC first.".into();
+        return if v.forced && !v.allow { "Your organization has turned this off." } else { "Turn on the switch above first." }.into();
     };
     if !s.lan_allowed || !s.pairing_allowed {
         return "Your organization has turned off pairing.".into();

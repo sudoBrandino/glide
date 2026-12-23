@@ -79,11 +79,6 @@ BEGIN
     DEFPUSHBUTTON   "Cancel", IDCANCEL, 202, 146, 50, 14, WS_TABSTOP
 END
 
-// Settings -> This computer, in the Glide app (win/this_computer.rs). Texts with ellipses,
-// dashes or quotes are set at runtime: keep this file ASCII. Tab order is the order below.
-// Settings (win/settings.rs): a page list on the left; every page's controls are in this
-// template, on top of each other, and only the selected page's are shown. Texts that depend on
-// state are set at runtime. Keep this file ASCII.
 1 VERSIONINFO
 FILEVERSION     GLIDE_VER_MAJOR,GLIDE_VER_MINOR,GLIDE_VER_PATCH,0
 PRODUCTVERSION  GLIDE_VER_MAJOR,GLIDE_VER_MINOR,GLIDE_VER_PATCH,0

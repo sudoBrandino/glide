@@ -358,7 +358,7 @@ impl Settings {
         // Whether it can be controlled, and what others type to reach it.
         let mut card = Card::new(p);
         let mut on = h.allow;
-        if card.switch("allow", "Let other computers control this PC", if h.forced { "Your organization decides this." } else { "Only computers you pair can connect, and only you can pair them." }, &mut on, !h.forced) {
+        if card.switch("allow", "Allow this computer to be controlled", if h.forced { "Your organization decides this." } else { "Only computers you pair can connect, and only you can pair them." }, &mut on, !h.forced) {
             out.push(Action::Allow(on));
         }
         card.line();
@@ -966,7 +966,7 @@ mod tests {
                     show("wrong", (640.0, 560.0), v);
                     let mut v = view(Place::ThisComputer);
                     let h = v.facts.host.as_mut().unwrap();
-                    *h = Host { status: ("This PC can’t be controlled".into(), Tone::Idle), detail: "Your Macs can’t see or control it.".into(), pairing_note: "Turn on the switch above to pair a computer.".into(), ..Default::default() };
+                    *h = Host { status: ("This PC can’t be controlled".into(), Tone::Idle), detail: "The switch above is off, so no other computer can see or control this PC. Turn it on to use this PC from another computer.".into(), pairing_note: "Turn on the switch above to pair a computer.".into(), ..Default::default() };
                     show("off", size, v);
                     let mut v = view(Place::ThisComputer);
                     let h = v.facts.host.as_mut().unwrap();
