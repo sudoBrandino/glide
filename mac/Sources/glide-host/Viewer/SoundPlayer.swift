@@ -6,11 +6,13 @@ import GlideCore
 /// moves it along when another output is chosen, and converts to the output's rate. The output only
 /// runs while there is something to hear (`ViewerSound.outputRate`).
 final class SoundPlayer: @unchecked Sendable {
-    /// Guards `sound`, `running`, `changing`. The audio thread takes it too: hold it only briefly.
+    /// Guards `sound`, `running`, `starting`, `changing`. The audio thread takes it too: hold it only briefly.
     private let lock: UnsafeMutablePointer<os_unfair_lock>
     private let sound: ViewerSound
     /// The rate the output runs at; nil = stopped.
     private var running: UInt32?
+    /// The output was started, but hasn't asked for sound yet.
+    private var starting = false
     private var changing = false
 
     /// Starting and stopping the output can take a while.
@@ -132,11 +134,9 @@ final class SoundPlayer: @unchecked Sendable {
         guard st == noErr else { return "the sound output refused the callback (\(st))" }
         st = AudioUnitInitialize(u)
         guard st == noErr else { return "the sound output didn't initialize (\(st))" }
-        locked { running = rate }
+        locked { (running, starting) = (rate, true) }
         st = AudioOutputUnitStart(u)
         guard st == noErr else { return "the sound output didn't start (\(st))" }
-        // What came while it started would only be delay.
-        locked { sound.buffer.trimToTarget() }
         return nil
     }
 
@@ -144,6 +144,10 @@ final class SoundPlayer: @unchecked Sendable {
     private func render(_ out: UnsafeMutablePointer<Float>, frames n: Int) {
         os_unfair_lock_lock(lock)
         if sound.buffer.rate == running {
+            if starting {  // what came until now would only be delay
+                sound.buffer.trimToTarget()
+                starting = false
+            }
             sound.buffer.pull(out, frames: n)
         } else {  // a new stream at another rate: this output is about to go
             out.update(repeating: 0, count: n * 2)

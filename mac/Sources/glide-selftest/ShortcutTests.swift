@@ -10,7 +10,7 @@ func viewerShortcutTests() {
     let chord = ctrl | opt | shift
     // Mac virtual key codes.
     let lShift: UInt16 = 0x38, rShift: UInt16 = 0x3C, lCtrl: UInt16 = 0x3B, lOpt: UInt16 = 0x3A, rOpt: UInt16 = 0x3D, lCmd: UInt16 = 0x37
-    let kQ: UInt16 = 0x0C, kF: UInt16 = 0x03, kK: UInt16 = 0x28, kD: UInt16 = 0x02, kSpace: UInt16 = 0x31, kA: UInt16 = 0x00, kC: UInt16 = 0x08
+    let kQ: UInt16 = 0x0C, kF: UInt16 = 0x03, kK: UInt16 = 0x28, kD: UInt16 = 0x02, kSpace: UInt16 = 0x31, kA: UInt16 = 0x00, kE: UInt16 = 0x0E, kC: UInt16 = 0x08
     let b = ShortcutBindings.ansi
 
     // Chord on flags.
@@ -23,8 +23,8 @@ func viewerShortcutTests() {
           && b.match(keyCode: kK, flags: chord) == .releaseKeyboard && b.match(keyCode: kD, flags: chord) == .reconnect
           && b.match(keyCode: kSpace, flags: chord) == .openMenu
           && b.match(keyCode: 0x04, flags: chord) == .stats && b.match(keyCode: 0x0F, flags: chord) == .refreshPicture, "shortcuts: Q F K D H R Space")
-    check(b.match(keyCode: kQ, flags: cmd) == nil && b.match(keyCode: kA, flags: chord) == nil && b.match(keyCode: kF, flags: ctrl | cmd) == nil,
-          "shortcuts: ⌘Q, ⌃⌥⇧A and ⌃⌘F are not shortcuts (they go to the PC)")
+    check(b.match(keyCode: kQ, flags: cmd) == nil && b.match(keyCode: kE, flags: chord) == nil && b.match(keyCode: kF, flags: ctrl | cmd) == nil,
+          "shortcuts: ⌘Q, ⌃⌥⇧E and ⌃⌘F are not shortcuts (they go to the PC)")
     check(ShortcutBindings.label(.disconnect) == "⌃⌥⇧Q" && ShortcutBindings.label(.openMenu) == "⌃⌥⇧Space"
           && ShortcutBindings.hint.contains("⌃⌥⇧Q disconnect") && ShortcutBindings.hint.contains("⌃⌥⇧K release keyboard"),
           "shortcuts: labels and the session-start hint")
@@ -37,8 +37,8 @@ func viewerShortcutTests() {
     }
     check(ShortcutBindings.resolve(character: layout([:])) == .ansi, "shortcuts: US layout keeps the ANSI keys")
     let azerty = ShortcutBindings.resolve(character: layout([0x00: "q", 0x0C: "a", 0x0D: "z", 0x06: "w", 0x29: "m", 0x2E: ","]))
-    check(azerty.match(keyCode: kA, flags: chord) == .disconnect && azerty.match(keyCode: kQ, flags: chord) == nil
-          && azerty.match(keyCode: kF, flags: chord) == .toggleFullScreen, "shortcuts: AZERTY, ⌃⌥⇧Q is the key labelled Q (ANSI A position)")
+    check(azerty.match(keyCode: kA, flags: chord) == .disconnect && azerty.match(keyCode: kQ, flags: chord) == .mute
+          && azerty.match(keyCode: kF, flags: chord) == .toggleFullScreen, "shortcuts: AZERTY, ⌃⌥⇧Q and ⌃⌥⇧A are the keys labelled Q and A (swapped)")
     let cyrillic = ShortcutBindings.resolve(character: { code in String(UnicodeScalar(0x430 + UInt32(code % 32))!) })
     check(cyrillic == .ansi, "shortcuts: a layout without the letters keeps the ANSI positions")
     check(ShortcutBindings.resolve(character: layout([0x00: "q"])) == .ansi, "shortcuts: a letter on two keys keeps the ANSI position")
@@ -79,10 +79,10 @@ func viewerShortcutTests() {
     // Not a shortcut: held-back modifiers are sent before the key, in press order.
     let shiftA = run(true) { f in [f.modifier(lShift, down: true), f.keyDown(kA, flags: shift), f.keyUp(kA), f.modifier(lShift, down: false)] }
     check(shiftA == ["+E1", "+04", "-04", "-E1"], "shortcuts: Shift+A reaches the PC unchanged \(shiftA)")
-    let ctrlOptShiftA = run(true) { f in [f.modifier(lCtrl, down: true), f.modifier(lOpt, down: true), f.modifier(lShift, down: true),
-                                          f.keyDown(kA, flags: chord), f.keyUp(kA), f.modifier(lShift, down: false), f.modifier(lOpt, down: false), f.modifier(lCtrl, down: false)] }
-    check(ctrlOptShiftA == ["+E3", "+E2", "+E1", "+04", "-04", "-E1", "-E2", "-E3"],
-          "shortcuts: ⌃⌥⇧A (not a shortcut) arrives as Win+Alt+Shift+A with the remap \(ctrlOptShiftA)")
+    let ctrlOptShiftE = run(true) { f in [f.modifier(lCtrl, down: true), f.modifier(lOpt, down: true), f.modifier(lShift, down: true),
+                                          f.keyDown(kE, flags: chord), f.keyUp(kE), f.modifier(lShift, down: false), f.modifier(lOpt, down: false), f.modifier(lCtrl, down: false)] }
+    check(ctrlOptShiftE == ["+E3", "+E2", "+E1", "+08", "-08", "-E1", "-E2", "-E3"],
+          "shortcuts: ⌃⌥⇧E (not a shortcut) arrives as Win+Alt+Shift+E with the remap \(ctrlOptShiftE)")
     let noRemap = run(false) { f in [f.modifier(lCtrl, down: true), f.keyDown(kC, flags: ctrl), f.keyUp(kC), f.modifier(lCtrl, down: false)] }
     check(noRemap == ["+E0", "+06", "-06", "-E0"], "shortcuts: remap off, ⌃C is Ctrl+C \(noRemap)")
     // Command is never held back; it releases what was.
@@ -112,8 +112,8 @@ func viewerShortcutTests() {
     // After a shortcut, a modifier still down is used up; pressing it again is held back afresh.
     let after = run(true) { f in [f.modifier(lCtrl, down: true), f.modifier(lOpt, down: true), f.modifier(lShift, down: true),
                                   f.keyDown(kK, flags: chord), f.keyUp(kK), f.modifier(lShift, down: false), f.modifier(lShift, down: true),
-                                  f.keyDown(kA, flags: chord), f.keyUp(kA), f.modifier(lShift, down: false), f.modifier(lOpt, down: false), f.modifier(lCtrl, down: false)] }
-    check(after == ["!releaseKeyboard", "+E1", "+04", "-04", "-E1"], "shortcuts: modifiers used by a shortcut stay off the PC \(after)")
+                                  f.keyDown(kE, flags: chord), f.keyUp(kE), f.modifier(lShift, down: false), f.modifier(lOpt, down: false), f.modifier(lCtrl, down: false)] }
+    check(after == ["!releaseKeyboard", "+E1", "+08", "-08", "-E1"], "shortcuts: modifiers used by a shortcut stay off the PC \(after)")
     // Reset forgets everything; unknown releases pass through.
     var g = ShortcutKeyFilter()
     _ = g.modifier(lCtrl, down: true)
