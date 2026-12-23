@@ -186,6 +186,7 @@ mod tests {
 
     /// Opens the menu over a window of its own and does `then` with (menu, that window).
     fn open(then: impl FnOnce(HWND, HWND) + Send + 'static) -> Option<u32> {
+        let _screen = ui_window::screen();
         // SAFETY: a plain window of this thread, destroyed below.
         let owner = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("owner"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 500, 400, None, None, None, None) }.unwrap();
         let o = owner.0 as isize;

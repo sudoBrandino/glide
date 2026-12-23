@@ -1088,7 +1088,7 @@ impl Dwm {
 }
 
 /// Tests that put a window on the screen take turns: another one coming to the front redraws a window
-/// that should rest, and makes a guarded question wait again, as it should.
+/// that should rest, closes a menu, and makes a guarded question wait again, as it should.
 #[cfg(test)]
 pub(super) fn screen() -> std::sync::MutexGuard<'static, ()> {
     static SCREEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
