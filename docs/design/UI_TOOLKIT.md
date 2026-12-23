@@ -1,7 +1,9 @@
 # Design: the toolkit for Glide's own windows (Windows and Linux)
 
-Status: **decided, 2026-12-23.** Applies to the computer list, Settings, dialogs and prompts. The
-session's video window and its D3D11 rendering are not part of this.
+Status: **decided, 2026-12-23.** Applies to the computer list, Settings, dialogs, prompts and menus.
+The session's video window and its D3D11 rendering are not part of this; what lies over the video
+(the bar, notes, connection details, status) is drawn with the same look into see-through pictures
+(`ui/session.rs`), which the renderer blends over the video as textures.
 
 ## Decision
 

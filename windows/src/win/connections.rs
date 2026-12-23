@@ -188,7 +188,7 @@ pub fn manage(hwnd: HWND) {
         ts_status: RefCell::new(None),
     };
     let app = app_side().is_some();
-    let spec = Spec { title: if app { "Glide" } else { "Glide — Computers" }, size: (980.0, 680.0), min: (560.0, 440.0), owner: Some(hwnd), main: app, prompt: None };
+    let spec = Spec { title: if app { "Glide" } else { "Glide — Computers" }, size: (980.0, 680.0), min: (560.0, 440.0), owner: Some(hwnd), main: app, prompt: None, menu: None };
     if let Err(e) = ui_window::run(&spec, &page) {
         crate::viewer_log!("computers window unavailable: {e}");
         return;

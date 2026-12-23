@@ -47,6 +47,20 @@ pub trait Page {
     fn height(&self) -> f32 {
         0.0
     }
+    /// For a [`Spec::menu`]: how large it has to be, in points, once it was drawn. The window
+    /// follows it.
+    fn size(&self) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+}
+
+/// Where a menu opens, in pixels on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    /// Under this point, which is in its middle.
+    Below(POINT),
+    /// With a corner at this point: wherever there is room.
+    At(POINT),
 }
 
 pub struct Spec<'a> {
@@ -58,6 +72,9 @@ pub struct Spec<'a> {
     /// A main window: minimizes to the taskbar.
     pub main: bool,
     pub prompt: Option<Prompt>,
+    /// A menu: no title bar, as large as [`Page::size`], and it closes when anything else is
+    /// clicked. The owner stays usable.
+    pub menu: Option<Anchor>,
 }
 
 /// A window with a question: as high as [`Page::height`], never resized.
@@ -87,6 +104,9 @@ struct Host<'a> {
     min: (f32, f32),
     /// In points: a prompt's size.
     fixed: Cell<Option<(f32, f32)>>,
+    menu: Option<Anchor>,
+    /// In points: the menu's size the window has now.
+    menu_size: Cell<(f32, f32)>,
     text_scale: Cell<f32>,
     cursor: Cell<CursorIcon>,
     tracking: Cell<bool>,
@@ -111,6 +131,8 @@ pub fn run(spec: &Spec, page: &dyn Page) -> windows::core::Result<()> {
         let mut parts = vec![Part::Close];
         if spec.main {
             parts = vec![Part::Minimize, Part::Maximize, Part::Close];
+        } else if spec.menu.is_some() {
+            parts.clear();
         }
         let host = Host {
             page,
@@ -119,6 +141,8 @@ pub fn run(spec: &Spec, page: &dyn Page) -> windows::core::Result<()> {
             caption: RefCell::new(Caption { parts, active: true, ..Default::default() }),
             min: spec.min,
             fixed: Cell::new(None),
+            menu: spec.menu,
+            menu_size: Cell::new((0.0, 0.0)),
             text_scale: Cell::new(text_scale()),
             cursor: Cell::new(CursorIcon::Default),
             tracking: Cell::new(false),
@@ -134,10 +158,22 @@ pub fn run(spec: &Spec, page: &dyn Page) -> windows::core::Result<()> {
         if spec.main {
             style |= WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
         }
+        let mut ex = if spec.prompt.is_some() { WS_EX_APPWINDOW } else { WINDOW_EX_STYLE(0) };
+        if spec.menu.is_some() {
+            style = WS_POPUP | WS_CLIPCHILDREN;
+            ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        }
         let title: Vec<u16> = spec.title.encode_utf16().chain([0]).collect();
-        let h = CreateWindowExW(if spec.prompt.is_some() { WS_EX_APPWINDOW } else { WINDOW_EX_STYLE(0) }, CLASS, PCWSTR(title.as_ptr()), style, CW_USEDEFAULT, CW_USEDEFAULT, 400, 300, owner, None, Some(hinst), None)?;
+        let h = CreateWindowExW(ex, CLASS, PCWSTR(title.as_ptr()), style, CW_USEDEFAULT, CW_USEDEFAULT, 400, 300, owner, None, Some(hinst), None)?;
         SetWindowLongPtrW(h, GWLP_USERDATA, &host as *const Host as isize);
-        host.place(h, spec.size, owner);
+        match spec.menu {
+            Some(Anchor::Below(p) | Anchor::At(p)) => {
+                // There first, to have that screen's scale.
+                let _ = SetWindowPos(h, None, p.x, p.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                dwm().round(h);
+            }
+            None => host.place(h, spec.size, owner),
+        }
         host.look(h);
         let dpi = GetDpiForWindow(h).max(96);
         super::prompt::dialog_icons(h, GetSystemMetricsForDpi(SM_CXICON, dpi), GetSystemMetricsForDpi(SM_CXSMICON, dpi), &host.icons);
@@ -150,7 +186,7 @@ pub fn run(spec: &Spec, page: &dyn Page) -> windows::core::Result<()> {
             host.fixed.set(Some(size));
             host.frame(h);
         }
-        let enable = owner.filter(|o| IsWindowEnabled(*o).as_bool());
+        let enable = owner.filter(|o| spec.menu.is_none() && IsWindowEnabled(*o).as_bool());
         if let Some(o) = enable {
             let _ = EnableWindow(o, false);
         }
@@ -331,6 +367,10 @@ impl Host<'_> {
                     let active = (wp.0 & 0xFFFF) as u32 != WA_INACTIVE;
                     self.caption.borrow_mut().active = active;
                     self.page.active(h, active);
+                    if self.menu.is_some() && !active {
+                        // Not here: Windows is in the middle of activating something else.
+                        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
                     changed(h);
                     None
                 }
@@ -350,6 +390,9 @@ impl Host<'_> {
 
     /// The title bar and the edges.
     unsafe fn frame_message(&self, h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if self.menu.is_some() {
+            return None;
+        }
         let part = match wp.0 as u32 {
             HTMINBUTTON => Some(Part::Minimize),
             HTMAXBUTTON => Some(Part::Maximize),
@@ -650,6 +693,12 @@ impl Host<'_> {
             if chosen {
                 let _ = PostMessageW(Some(h), WM_ACT, WPARAM(0), LPARAM(0));
             }
+            if let Some(at) = self.menu {
+                let size = self.page.size();
+                if self.menu_size.replace(size) != size {
+                    self.fit(h, at, size);
+                }
+            }
         }
     }
 
@@ -773,6 +822,42 @@ impl Host<'_> {
     }
 }
 
+impl Host<'_> {
+    /// A menu's place: at its anchor, on the screen as a whole.
+    unsafe fn fit(&self, h: HWND, at: Anchor, size: (f32, f32)) {
+        let (Anchor::Below(p) | Anchor::At(p)) = at;
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut info);
+        let k = self.scale(h);
+        // Beside the taskbar from an icon on it; a full-screen window has none in sight.
+        let screen = if matches!(at, Anchor::At(_)) { info.rcWork } else { info.rcMonitor };
+        let r = menu_place(at, ((size.0 * k).ceil() as i32, (size.1 * k).ceil() as i32), screen);
+        let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// Where a menu of `size` goes on `screen`.
+fn menu_place(at: Anchor, size: (i32, i32), screen: RECT) -> RECT {
+    let (w, h) = (size.0.min(screen.right - screen.left), size.1.min(screen.bottom - screen.top));
+    let (left, top) = match at {
+        Anchor::Below(p) => (p.x - w / 2, p.y),
+        // To the right and down, as long as there is room.
+        Anchor::At(p) => (if p.x + w > screen.right { p.x - w } else { p.x }, if p.y + h > screen.bottom { p.y - h } else { p.y }),
+    };
+    let left = left.min(screen.right - w).max(screen.left);
+    let top = top.min(screen.bottom - h).max(screen.top);
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+/// A window whose contents are dark whatever Windows' colors are (a session): its title bar too,
+/// in the brand's color where Windows can (11). Not with a contrast theme.
+pub fn dark_title(h: HWND) {
+    if !palette().contrast {
+        dwm().dark(h, true);
+        dwm().title(h, DARK.bg, DARK.text);
+    }
+}
+
 /// The width of the side edges and the height of the lower one, in pixels.
 fn frame_size(h: HWND) -> (i32, i32) {
     unsafe {
@@ -868,7 +953,7 @@ fn text_scale() -> f32 {
 }
 
 /// Settings → Accessibility → Animation effects.
-fn motion() -> bool {
+pub(super) fn motion() -> bool {
     #[cfg(test)]
     if tests::SCALE.get().is_some() {
         return true;
@@ -960,6 +1045,31 @@ impl Dwm {
         if let Some(f) = self.set {
             unsafe {
                 f(h, DWMWA_USE_IMMERSIVE_DARK_MODE, (&on as *const BOOL).cast(), 4);
+            }
+        }
+    }
+
+    /// Round corners and a shadow, on Windows 11.
+    fn round(&self, h: HWND) {
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_ROUND: u32 = 2;
+        self.number(h, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+    }
+
+    /// The colors of a title bar Windows draws, on Windows 11.
+    fn title(&self, h: HWND, back: Color32, text: Color32) {
+        const DWMWA_CAPTION_COLOR: u32 = 35;
+        const DWMWA_TEXT_COLOR: u32 = 36;
+        let bgr = |c: Color32| u32::from_le_bytes([c.r(), c.g(), c.b(), 0]);
+        self.number(h, DWMWA_CAPTION_COLOR, bgr(back));
+        self.number(h, DWMWA_TEXT_COLOR, bgr(text));
+    }
+
+    fn number(&self, h: HWND, what: u32, value: u32) {
+        if let Some(f) = self.set {
+            // SAFETY: these attributes take four bytes; an unknown one is refused.
+            unsafe {
+                f(h, what, (&value as *const u32).cast(), 4);
             }
         }
     }
@@ -1069,11 +1179,29 @@ mod tests {
         let mut view = Computers::new(Facts { app: true, pairing_allowed: true, ..Default::default() });
         view.set_rows(rows(n), None);
         let t = Test { view: RefCell::new(view), chosen: RefCell::new(Vec::new()), size, phases: RefCell::new(Vec::new()), drive };
-        run(&Spec { title: "Glide test", size: (980.0, 680.0), min: (560.0, 440.0), owner: None, main: true, prompt: None }, &t).unwrap();
+        run(&Spec { title: "Glide test", size: (980.0, 680.0), min: (560.0, 440.0), owner: None, main: true, prompt: None, menu: None }, &t).unwrap();
         t
     }
 
     /// Keys, text and the mouse, as Windows sends them, do what they say.
+    #[test]
+    fn a_menu_stays_on_the_screen() {
+        let screen = RECT { left: 1920, top: 0, right: 3840, bottom: 1040 };
+        let at = |x, y| {
+            let r = menu_place(Anchor::At(POINT { x, y }), (300, 500), screen);
+            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        };
+        assert_eq!(at(2000, 100), (2000, 100, 300, 500));
+        // The icons beside the clock.
+        assert_eq!(at(3700, 1060), (3400, 540, 300, 500));
+        assert_eq!(at(3700, 1000), (3400, 500, 300, 500));
+        let below = |x, h| menu_place(Anchor::Below(POINT { x, y: 40 }), (300, h), screen);
+        assert_eq!((below(2880, 500).left, below(2880, 500).top), (2730, 40));
+        assert_eq!(below(1930, 500).left, 1920);
+        // Higher than the screen: as high as it, and it scrolls.
+        assert_eq!((below(2880, 3000).top, below(2880, 3000).bottom), (0, 1040));
+    }
+
     #[test]
     fn a_window_takes_input() {
         let _screen = screen();

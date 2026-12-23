@@ -128,7 +128,7 @@ pub fn show_at(owner: Option<HWND>, place: Place) {
         dumped: Cell::new(0),
     });
     OPEN.with(|x| *x.borrow_mut() = Some(o.clone()));
-    let shown = ui_window::run(&Spec { title: "Glide — Settings", size: (880.0, 680.0), min: (520.0, 420.0), owner, main: false, prompt: None }, &*o);
+    let shown = ui_window::run(&Spec { title: "Glide — Settings", size: (880.0, 680.0), min: (520.0, 420.0), owner, main: false, prompt: None, menu: None }, &*o);
     OPEN.with(|x| *x.borrow_mut() = None);
     if let Err(e) = shown {
         crate::viewer_log!("settings window unavailable: {e}");

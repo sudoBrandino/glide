@@ -43,7 +43,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
   - A request from another computer can be allowed only after its window has been in front for a
     second, so nothing you were typing can allow it. Security keys already worked that way; now
     pairing, organization sessions and USB devices do too.
-- Windows: the bar and the menus in the connection window keep their old look for now.
+- Windows: the window with the other computer's screen has the new look too: its title bar, the bar at
+  the top, the menus, the notes, the connection details and what it shows while connecting.
+  - The bar has a button for full screen. In full screen it also has Minimize and Close.
+  - The Glide menu is shorter. Stream mode, resolution, stats and latency are under **Picture**,
+    sending and receiving under **Files**, and *Release keyboard* under **Input**. Every keyboard
+    shortcut is the same and is still shown beside its entry.
+  - The menus of the icon beside the clock match.
 
 ### Fixed
 

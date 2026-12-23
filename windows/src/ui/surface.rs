@@ -48,6 +48,8 @@ pub struct Surface {
     started: Instant,
     /// What a menu asked for, for the next frame.
     queued: Vec<Event>,
+    /// Nothing is under what is drawn, instead of the palette's background.
+    see_through: bool,
     /// Tests: a fixed clock.
     clock: Option<f64>,
 }
@@ -88,7 +90,12 @@ impl Surface {
             // Windows' own default.
             o.input_options.max_double_click_delay = 0.5;
         });
-        Surface { ctx, raster: Raster::default(), pixels: Vec::new(), shown: None, shapes: Vec::new(), started: Instant::now(), queued: Vec::new(), clock: None }
+        Surface { ctx, raster: Raster::default(), pixels: Vec::new(), shown: None, shapes: Vec::new(), started: Instant::now(), queued: Vec::new(), see_through: false, clock: None }
+    }
+
+    /// One whose pictures are laid over something else.
+    pub fn see_through(palette: Palette) -> Surface {
+        Surface { see_through: true, ..Surface::new(palette) }
     }
 
     pub fn set_palette(&self, palette: Palette) {
@@ -210,7 +217,7 @@ impl Surface {
         self.shown = Some(now);
         self.shapes = shapes;
         let bg = palette.bg;
-        let bg = 0xFF00_0000 | (bg.r() as u32) << 16 | (bg.g() as u32) << 8 | bg.b() as u32;
+        let bg = if self.see_through { 0 } else { 0xFF00_0000 | (bg.r() as u32) << 16 | (bg.g() as u32) << 8 | bg.b() as u32 };
         for area in &changed {
             #[cfg(test)]
             let t = Instant::now();

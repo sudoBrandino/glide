@@ -13,6 +13,7 @@ pub const PLUS: Icon = Icon("M 12 5.5 V 18.5 M 5.5 12 H 18.5");
 pub const CLOSE: Icon = Icon("M 6.5 6.5 L 17.5 17.5 M 17.5 6.5 L 6.5 17.5");
 pub const CHECK: Icon = Icon("M 5.5 12.5 L 10 17 L 18.5 7.5");
 pub const CHEVRON_DOWN: Icon = Icon("M 7 10 L 12 15 L 17 10");
+pub const CHEVRON_LEFT: Icon = Icon("M 14 7 L 9 12 L 14 17");
 pub const CHEVRON_RIGHT: Icon = Icon("M 10 7 L 15 12 L 10 17");
 pub const REFRESH: Icon = Icon("M 19.5 5 V 9.5 H 15 M 19 9.5 C 17.8 6.6 15.1 4.8 12 4.8 C 8 4.8 4.8 8 4.8 12 C 4.8 16 8 19.2 12 19.2 C 15 19.2 17.6 17.4 18.7 14.8");
 /// A desktop computer.
@@ -40,6 +41,14 @@ pub const REMOVE: Icon = Icon("M 4.5 7 H 19.5 M 9 7 V 5.5 C 9 4.9 9.4 4.5 10 4.5
 pub const UNPAIR: Icon = Icon("M 9.5 7 H 8 C 5.2 7 3 9.2 3 12 C 3 14.8 5.2 17 8 17 H 9.5 M 14.5 7 H 16 C 18.8 7 21 9.2 21 12 C 21 14.8 18.8 17 16 17 H 14.5 M 8.5 12 H 10 M 14 12 H 15.5");
 pub const EYE: Icon = Icon("M 2.8 12 C 4.8 8 8.1 5.8 12 5.8 C 15.9 5.8 19.2 8 21.2 12 C 19.2 16 15.9 18.2 12 18.2 C 8.1 18.2 4.8 16 2.8 12 Z M 14.8 12 C 14.8 13.5 13.5 14.8 12 14.8 C 10.5 14.8 9.2 13.5 9.2 12 C 9.2 10.5 10.5 9.2 12 9.2 C 13.5 9.2 14.8 10.5 14.8 12 Z");
 pub const INFO: Icon = Icon("M 20 12 C 20 16.4 16.4 20 12 20 C 7.6 20 4 16.4 4 12 C 4 7.6 7.6 4 12 4 C 16.4 4 20 7.6 20 12 Z M 12 11.2 V 16 M 12 8 V 8.1");
+/// A key, and a USB plug: this PC's are in use on the other computer.
+pub const KEY: Icon = Icon("M 12 9 C 12 11.5 10 13.5 7.5 13.5 C 5 13.5 3 11.5 3 9 C 3 6.5 5 4.5 7.5 4.5 C 10 4.5 12 6.5 12 9 Z M 10.7 12.2 L 18.5 20 M 15 16.5 L 17.5 14 M 17.5 19 L 20 16.5");
+pub const USB: Icon = Icon("M 9 3.5 V 8 M 15 3.5 V 8 M 6.5 8 H 17.5 V 11.5 C 17.5 14.5 15 17 12 17 C 9 17 6.5 14.5 6.5 11.5 V 8 Z M 12 17 V 20.5");
+pub const PIN: Icon = Icon("M 9 4 H 15 M 10 4 V 10 L 7 13.5 H 17 L 14 10 V 4 M 12 13.5 V 20");
+pub const MINIMIZE: Icon = Icon("M 6 12.5 H 18");
+/// Corners pointing out: full screen. Pointing in: back to a window.
+pub const LARGER: Icon = Icon("M 5 9.5 V 5 H 9.5 M 14.5 5 H 19 V 9.5 M 19 14.5 V 19 H 14.5 M 9.5 19 H 5 V 14.5");
+pub const SMALLER: Icon = Icon("M 9.5 5 V 9.5 H 5 M 19 9.5 H 14.5 V 5 M 14.5 19 V 14.5 H 19 M 5 14.5 H 9.5 V 19");
 pub const STAR: Icon = Icon("M 12 4 L 14.4 9.2 L 20 9.9 L 15.9 13.8 L 17 19.4 L 12 16.6 L 7 19.4 L 8.1 13.8 L 4 9.9 L 9.6 9.2 Z");
 
 const MARK: [&str; 2] = ["M 103 27 H 42 C 26 27 20 33 20 49 V 79 C 20 95 26 101 42 101 H 72", "M 58 64 H 95 C 103 64 108 69 108 77 V 87 C 108 95 103 101 95 101"];
