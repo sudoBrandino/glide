@@ -191,7 +191,7 @@ impl ClipSync {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::crypto::{Opener, Sealer};
     use crate::host::trust::HostConfig;
@@ -211,25 +211,29 @@ mod tests {
         }
     }
 
-    struct Peer {
+    pub(crate) struct Peer {
         wire: Wire,
         opener: Opener,
     }
 
     impl Peer {
+        /// A started sync with the clipboard at marker 1, and what its viewer gets.
         fn sync(privacy: bool, secrets: bool, to_viewer: bool) -> (ClipSync, Peer) {
-            let wire = Wire::default();
-            let key = crate::identity::Identity::generate().public();
-            let tx = Sender::with_writer(Box::new(wire.clone()), None, Sealer::new(&key));
-            let mut p = Peer { wire, opener: Opener::new(&key) };
-            let mut c = ClipSync::new(tx, privacy, secrets, to_viewer);
+            let (mut c, mut p) = Peer::new(privacy, secrets, to_viewer);
             c.start(1);
             let formats = if privacy { 7 } else { 3 };
             assert!(matches!(&p.got()[..], [HostMsg::ClipboardCaps { formats: f, .. }] if *f == formats));
             (c, p)
         }
 
-        fn got(&mut self) -> Vec<HostMsg> {
+        pub(crate) fn new(privacy: bool, secrets: bool, to_viewer: bool) -> (ClipSync, Peer) {
+            let wire = Wire::default();
+            let key = crate::identity::Identity::generate().public();
+            let tx = Sender::with_writer(Box::new(wire.clone()), None, Sealer::new(&key));
+            (ClipSync::new(tx, privacy, secrets, to_viewer), Peer { wire, opener: Opener::new(&key) })
+        }
+
+        pub(crate) fn got(&mut self) -> Vec<HostMsg> {
             let b = std::mem::take(&mut *self.wire.0.lock().unwrap());
             let mut r = &b[..];
             let mut v = vec![];

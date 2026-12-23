@@ -631,6 +631,10 @@ struct SettingsView: View {
                 }
                 .disabled(v == nil)
                 note("Glide matches this Mac's display. A limit uses less data, for a slow or metered connection. Both are also under Controls in a session.")
+                toggle("Sync the clipboard with the other computer", v?.clipboard ?? true) { on in m.setViewer("the clipboard setting") { $0.clipboard = on } }
+                    .disabled(v == nil)
+                toggle("Also sync passwords from password managers", v?.clipboardSecrets ?? false) { on in m.setViewer("the clipboard setting") { $0.clipboardSecrets = on } }
+                    .disabled(v == nil || v?.clipboard == false)
                 toggle("Prefer Tailscale when connecting", v?.preferTailscale ?? false) { on in m.setViewer("the Tailscale preference") { $0.preferTailscale = on } }
                     .disabled(v == nil)
                 note("Resolve Tailscale MagicDNS names and prefer Tailscale addresses, with the LAN as fallback. Key pinning still applies.")

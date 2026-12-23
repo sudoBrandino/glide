@@ -274,6 +274,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         switch c {
         case let .resolution(r): changeViewerSettings { $0.streamResolution = r }
         case let .frameRate(f): changeViewerSettings { $0.maxFrameRate = f }
+        case .toggleClipboard: changeViewerSettings { $0.clipboard.toggle() }
         case .togglePinBar: changeViewerSettings { $0.pinConnectionBar.toggle() }
         case .toggleModifierMapping:
             // What applies now, which --no-remap may have turned off for this run.

@@ -1038,7 +1038,8 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                     let (ctx, run_session) = (ctx.clone(), run_session.clone());
                     // A handshake failure is logged and reported as client.error by the agent.
                     move |stream, active: Arc<chost::ActiveSession>| {
-                        let a = crate::host::auth::accept_relay(stream, &active.session_id, &ctx).map_err(|e| e.to_string())?;
+                        let mut a = crate::host::auth::accept_relay(stream, &active.session_id, &ctx).map_err(|e| e.to_string())?;
+                        a.audit = Some(active.audit.clone());
                         log(&format!("managed session {}: {} is connected", active.session_id, active.user.log_label()));
                         active.authenticated();
                         let live = active.clone();

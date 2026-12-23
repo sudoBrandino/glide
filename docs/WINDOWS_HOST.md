@@ -62,7 +62,8 @@ First cut. It is built and unit-tested in CI. It has not yet had a live session 
 | Choosing the display to stream (§3.5) | yes | yes |
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
 | Sound (§3.2) | yes (WASAPI) | yes |
-| Hybrid 4:4:4 sharp layer, clipboard, file transfer | not yet | not yet |
+| Clipboard (§5): text and images, both ways | yes | yes |
+| Hybrid 4:4:4 sharp layer, file transfer | not yet | not yet |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
 Capabilities the programs don't implement are simply not advertised (`codec_caps` bits, `InputCaps`,
@@ -214,6 +215,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
 | Mute Sound | See [Sound](#sound). Only with a computer that sends sound |
+| Clipboard Sync | See [Clipboard](#clipboard). Not with a computer that has none, or if your organization doesn't allow it |
 | Stats Overlay | Frame rate, decode time, delay, bandwidth, picture size and codec, top left |
 | Enter / Exit Full Screen, Release Keyboard | As the shortcuts below |
 | Input → Relative Mouse (Games, 3D) | See [Relative mouse](#relative-mouse). Only with a PC that takes it |
@@ -284,6 +286,26 @@ either computer, the sound follows. Nothing has to be set up.
 - To never send this PC's sound to anyone, set `"audio": {"enabled": false}` in its `host.json`.
 
 This needs Glide 0.9.6 or later on both computers.
+
+### Clipboard
+
+Copy on one computer, paste on the other: text and images, both ways. What was on the clipboard before
+you connected stays where it is, and nothing over 16 MiB is sent.
+
+- **Clipboard Sync** in the Controls menu turns it off, or on again, for every session. The same setting
+  is in Settings → General: **Sync the clipboard with the other computer**.
+- What a password manager marks as private isn't sent. **Also sync passwords from password managers**
+  in Settings → General changes that for this Mac. The PC has its own switch: `"clipboard":
+  {"syncConcealed": true}` in its `host.json`. A password that arrives keeps its mark, so it stays out
+  of the clipboard history, and when the password manager clears it, it's cleared on the other side too.
+- To keep this PC's clipboard to itself, whoever connects, set `"clipboard": {"enabled": false}` in its
+  `host.json`.
+- macOS may ask on the Mac whether Glide may paste from other apps. If you say no, copies made on the
+  PC still arrive, but nothing copied on the Mac is sent.
+- In a session managed by Glide Cloud, the organization decides about each direction. Its audit log
+  records the direction, the kind and the size, never the content.
+
+This needs Glide 0.9.6 or later on both computers. Copied files aren't sent yet.
 
 ### Relative mouse
 

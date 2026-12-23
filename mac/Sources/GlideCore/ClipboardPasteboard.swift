@@ -46,6 +46,16 @@ public enum PasteboardContent: Equatable {
         }
     }
 
+    /// Whether a peer that takes `formats` (`ClipboardCaps`) takes this. A clear has no content.
+    public func isTaken(formats: UInt32) -> Bool {
+        switch self {
+        case .text: return formats & ClipboardData.capsText != 0
+        case .png, .tiff: return formats & ClipboardData.capsPNG != 0
+        case let .concealed(content): return content.isTaken(formats: formats)
+        case .files, .skipped, .clear: return true
+        }
+    }
+
     public var needsConversion: Bool {
         switch self {
         case .tiff: return true

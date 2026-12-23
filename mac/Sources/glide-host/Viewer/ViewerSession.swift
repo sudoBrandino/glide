@@ -119,6 +119,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// One for each connection, like the decoder.
     private var sound: SoundPlayer?
     private var muted: Bool
+    private var clip: ViewerClipboard
+    private var clipSecrets: Bool
+    /// While the connection syncs the clipboard.
+    private var clipSync: ClipboardSync?
     private var gate = StreamGate()
     private var generation = 0
     private(set) var phase: Phase = .idle
@@ -198,6 +202,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         frameRate = settings.maxFrameRate
         bar = ConnectionBar(pinned: settings.pinConnectionBar)
         muted = settings.muteSound
+        clip = ViewerClipboard(on: settings.clipboard)
+        clipSecrets = settings.clipboardSecrets
         hostIsWindows = SessionMenuState.isWindows(platform: platform, port: target.port)
         keys = KeyCapture(remap: remap)
 
@@ -412,6 +418,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.keyboardReleased = keyboardReleased
         s.statsShown = statsShown
         s.muted = soundMuted
+        s.clipboard = clip.checked(streaming: phase == .streaming, allowed: clipboardAllowed)
         s.barPinned = bar.pinned
         s.mapsModifiers = keys.remap
         s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
@@ -438,7 +445,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         // Not from inside the button or menu that asked for it: closing the window removes them.
         case .disconnect: DispatchQueue.main.async { [weak self] in self?.close() }
         case let .sendShortcut(s): for e in s.events { sendKey(usage: e.usage, down: e.down) }  // held back like typed keys
-        case .resolution, .frameRate, .toggleModifierMapping, .togglePinBar, .showComputers, .showSettings: onAppCommand?(c)
+        case .resolution, .frameRate, .toggleClipboard, .toggleModifierMapping, .togglePinBar, .showComputers, .showSettings: onAppCommand?(c)
         }
     }
 
@@ -448,6 +455,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         resolution = cfg.streamResolution
         frameRate = cfg.maxFrameRate
         sendStreamLimitsIfChanged()
+        applyClipboard(cfg)
         if bar.pinned != cfg.pinConnectionBar {
             bar.pinned = cfg.pinConnectionBar
             if !bar.pinned { bar.reveal(now: ProcessInfo.processInfo.systemUptime) }
@@ -506,6 +514,53 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         ViewerStore.update { $0.muteSound = m }
         toast.show(m ? "Sound muted. \(ShortcutBindings.label(.mute)) turns it on again." : "Sound on.", seconds: m ? 3 : 1.5)
         renderControls()
+    }
+
+    // MARK: Clipboard (PROTOCOL.md §5)
+
+    /// What a managed session allows: (this Mac -> the other computer, the other computer -> this Mac).
+    private var clipboardDirections: (send: Bool, receive: Bool) {
+        guard let p = cloud?.permissions else { return (true, true) }
+        return (ManagedPermissions.hostAcceptsClipboard(p), ManagedPermissions.hostSendsClipboard(p))
+    }
+
+    private var clipboardAllowed: Bool { clipboardDirections.send || clipboardDirections.receive }
+
+    /// The setting changed, here or in Settings. It holds for every session.
+    private func applyClipboard(_ cfg: ViewerConfig) {
+        let secrets = clipSecrets != cfg.clipboardSecrets
+        clipSecrets = cfg.clipboardSecrets
+        // A managed session isn't connected again: that would be a new request for its host to approve.
+        switch clip.set(cfg.clipboard, streaming: phase == .streaming) {
+        case let .start(offer): startClipboard(offer)
+        case .stop: stopClipboard()
+        case .reconnect where cloud == nil:
+            toast.show("Reconnecting to turn on clipboard sync…", seconds: 3)
+            reconnect(nil)
+        case .reconnect: toast.show("Clipboard sync is on from the next session.", seconds: 3)
+        case .none:
+            if secrets, clipSync != nil, let offer = clip.offer { startClipboard(offer) }
+        }
+    }
+
+    private func startClipboard(_ offer: ViewerClipboard.Offer) {
+        stopClipboard()
+        let allowed = clipboardDirections
+        guard allowed.send || allowed.receive else { return }
+        let s = ClipboardSync(peer: .host(formats: offer.formats, maxBytes: offer.maxBytes), privacyNegotiated: offer.privacy, syncConcealed: clipSecrets,
+                              allowSend: allowed.send, allowReceive: allowed.receive) { [weak self] c in self?.send(.clipboard(c)) }
+        if let sid = cloud?.sessionId {
+            s.onTransfer = { toHost, image, bytes in
+                ManagedViewer.shared.audit?.clipboard(sessionId: sid, toHost: toHost, image: image, bytes: bytes)
+            }
+        }
+        clipSync = s
+        s.start()
+    }
+
+    private func stopClipboard() {
+        clipSync?.stop()
+        clipSync = nil
     }
 
     /// Ask for a whole new picture.
@@ -878,9 +933,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         sentViewSize = px
         sentMaxFps = fps
         gate.openHello()
-        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac")
-        if let p = cloud?.permissions, case let .hello(v, caps, w, h, mode, f, n) = hello {
-            hello = .hello(version: v, caps: ManagedPermissions.viewerCaps(caps, p), viewW: w, viewH: h, mode: mode, maxFps: f, name: n)
+        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on)
+        if case .hello(let v, var caps, let w, let h, let mode, let f, let n) = hello {
+            if let p = cloud?.permissions { caps = ManagedPermissions.viewerCaps(caps, p) }
+            clip.hello(caps)
+            hello = .hello(version: v, caps: caps, viewW: w, viewH: h, mode: mode, maxFps: f, name: n)
         }
         ch.send(hello.encoded)
     }
@@ -1060,6 +1117,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             if let s = cursorShapes[id] { video.setHostCursor(s) } else { video.resetHostCursor() }
         case let .cursorPos(_, _, visible):
             video.setHostCursorVisible(visible)
+        case let .clipboardCaps(formats, maxBytes):
+            guard phase == .streaming, let offer = clip.offered(formats: formats, maxBytes: maxBytes) else { return }
+            startClipboard(offer)
+        case let .clipboard(c):
+            guard phase == .streaming else { return }
+            clipSync?.apply(c)
         case let .displayList(streamed, selected, list):
             guard phase == .streaming else { return }
             if displays != nil {
@@ -1276,6 +1339,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         decoder = nil
         sound?.end()
         sound = nil
+        stopClipboard()
+        clip.ended()
         channel?.close()
         channel = nil
         cloud?.close(byUser: false)

@@ -700,7 +700,7 @@ final class Session: @unchecked Sendable {
             } else if caps.contains(.clipboard) && !clipSend && !clipRecv {
                 log("session \(id): clipboard sync not allowed for this managed session")
             } else if caps.contains(.clipboard) {
-                let c = ClipboardSync(sessionId: id, privacyNegotiated: caps.contains(.clipboardPrivacy), syncConcealed: settings.clipboardSyncConcealed, allowSend: clipSend, allowReceive: clipRecv) { [weak self] c in self?.send(.clipboard(c)) }
+                let c = ClipboardSync(peer: .viewer(id: id), privacyNegotiated: caps.contains(.clipboardPrivacy), syncConcealed: settings.clipboardSyncConcealed, allowSend: clipSend, allowReceive: clipRecv) { [weak self] c in self?.send(.clipboard(c)) }
                 if let g = grant, let audit {
                     c.onTransfer = { toHost, image, bytes in audit.clipboard(sessionId: g.sessionId, toHost: toHost, image: image, bytes: bytes) }
                 }

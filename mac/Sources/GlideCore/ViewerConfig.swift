@@ -169,21 +169,26 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     public var pinConnectionBar: Bool
     /// Sessions start without the other computer's sound: it was muted in the last one.
     public var muteSound: Bool
+    /// Sync the clipboard with the computers this Mac controls (PROTOCOL.md §5; default on).
+    public var clipboard: Bool
+    /// Also sync what password managers mark as private (default off, as on the other viewers and hosts).
+    public var clipboardSecrets: Bool
     /// The display last chosen on a computer with several. Keyed by `ViewerTarget.pinKey`.
     public var lastDisplays: [String: DisplayIdentity]
 
     public init(connections: [SavedConnection] = [], pinnedHosts: [String: PinnedHostEntry] = [:], remapModifiers: Bool = true,
                 startFullScreen: Bool = false, preferTailscale: Bool = true, streamResolution: StreamResolution = .display,
                 maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false, muteSound: Bool = false,
+                clipboard: Bool = true, clipboardSecrets: Bool = false,
                 lastDisplays: [String: DisplayIdentity] = [:]) {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
         self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
         self.streamResolution = streamResolution; self.maxFrameRate = maxFrameRate; self.pinConnectionBar = pinConnectionBar
-        self.muteSound = muteSound; self.lastDisplays = lastDisplays
+        self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.lastDisplays = lastDisplays
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, lastDisplays
+        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, lastDisplays
     }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
@@ -200,6 +205,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         maxFrameRate = try c.decodeIfPresent(Int.self, forKey: .maxFrameRate).flatMap(FrameRateLimit.init) ?? .display
         pinConnectionBar = try c.decodeIfPresent(Bool.self, forKey: .pinConnectionBar) ?? false
         muteSound = try c.decodeIfPresent(Bool.self, forKey: .muteSound) ?? false
+        clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? true
+        clipboardSecrets = try c.decodeIfPresent(Bool.self, forKey: .clipboardSecrets) ?? false
         lastDisplays = try c.decodeIfPresent([String: DisplayIdentity].self, forKey: .lastDisplays) ?? [:]
     }
 
@@ -214,6 +221,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         try c.encode(maxFrameRate, forKey: .maxFrameRate)
         try c.encode(pinConnectionBar, forKey: .pinConnectionBar)
         try c.encode(muteSound, forKey: .muteSound)
+        try c.encode(clipboard, forKey: .clipboard)
+        try c.encode(clipboardSecrets, forKey: .clipboardSecrets)
         try c.encode(lastDisplays, forKey: .lastDisplays)
     }
 
