@@ -458,6 +458,8 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
 
     @objc private func toggleStats(_ sender: Any?) { session?.perform(.toggleStats) }
 
+    @objc private func toggleMute(_ sender: Any?) { session?.perform(.toggleMute) }
+
     @objc private func refreshPicture(_ sender: Any?) { session?.perform(.refreshPicture) }
 
     @objc private func showSettingsMenu(_ sender: Any?) { showSettings() }
@@ -495,6 +497,9 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         case #selector(toggleStats(_:)):
             item.state = session?.statsShown == true ? .on : .off
             return session != nil
+        case #selector(toggleMute(_:)):
+            item.state = session?.soundMuted == true ? .on : .off
+            return session?.soundMuted != nil
         case #selector(toggleAllowControl(_:)):
             item.state = Hosting.shared.isOn ? .on : .off
             return !Hosting.shared.state.locked
@@ -576,6 +581,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         // add a second full-screen item.
         shortcutItem(view, "Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), .toggleFullScreen).target = nil
 
+        shortcutItem(view, "Mute Sound", #selector(toggleMute(_:)), .mute)
         shortcutItem(view, "Stats Overlay", #selector(toggleStats(_:)), .stats)
 
         let window = submenu("Window")

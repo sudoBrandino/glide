@@ -78,7 +78,7 @@ impl Platform for Windows {
     type Input = Injector;
     type Cursor = Cursor;
     type Clipboard = std::convert::Infallible;
-    type Sound = std::convert::Infallible;
+    type Sound = super::sound::Sound;
 
     fn hevc_available(&self) -> bool {
         // Cached after the first session (MFTEnumEx is slow and this runs before ServerHello).
@@ -119,8 +119,8 @@ impl Platform for Windows {
         Ok(None)
     }
 
-    fn sound(&self, _: crate::host::audio::AudioOut) -> Result<Option<std::convert::Infallible>, String> {
-        Ok(None)
+    fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<super::sound::Sound>, String> {
+        super::sound::Sound::start(out).map(Some)
     }
 }
 

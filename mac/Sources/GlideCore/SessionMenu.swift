@@ -47,7 +47,7 @@ public enum SessionCommand: Hashable, Sendable {
     case resolution(StreamResolution)
     case frameRate(FrameRateLimit)
     case sendShortcut(PCShortcut)
-    case toggleStats, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
+    case toggleStats, toggleMute, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
     case refreshPicture, reconnect, disconnect
     case showComputers, showSettings
 
@@ -55,6 +55,7 @@ public enum SessionCommand: Hashable, Sendable {
     public var shortcut: ViewerShortcut? {
         switch self {
         case .toggleStats: return .stats
+        case .toggleMute: return .mute
         case .toggleFullScreen: return .toggleFullScreen
         case .toggleKeyboard: return .releaseKeyboard
         case .refreshPicture: return .refreshPicture
@@ -105,6 +106,8 @@ public struct SessionMenuState: Equatable, Sendable {
     public var fullScreen = false
     public var keyboardReleased = false
     public var statsShown = false
+    /// Whether the sound is muted; nil when the other computer sends none (an older Glide).
+    public var muted: Bool?
     public var barPinned = false
     public var mapsModifiers = true
     /// Whether it is on; nil when the other computer doesn't take relative motion (an older Glide).
@@ -136,6 +139,7 @@ public enum SessionMenu {
         ]
         for m in [SessionSubmenu.display, .resolution, .frameRate, .sendToPC] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
         out.append(.separator)
+        if let m = s.muted { out.append(.command(.toggleMute, "Mute Sound", checked: m, enabled: s.streaming)) }
         out.append(.command(.toggleStats, "Stats Overlay", checked: s.statsShown))
         out.append(.command(.toggleFullScreen, s.fullScreen ? "Exit Full Screen" : "Enter Full Screen"))
         if s.control {

@@ -32,6 +32,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
   with ⌃⌥⇧→ and ⌃⌥⇧←. Before, it was always the main one. The Mac remembers your choice for each
   computer. If the monitor is unplugged, you get the main one until it's back. Needs this version on
   both computers.
+- Mac, controlling a PC: you hear what the PC plays, and it follows when you plug in headphones on either
+  computer. **Controls → Mute Sound** or ⌃⌥⇧A turns it off; the Mac remembers that. Needs this version
+  on both computers.
 - Mac, controlling a PC: a relative mouse for games and 3D programs, under **Controls → Input** or with
   ⌃⌥⇧G. The view keeps turning instead of stopping at the edge of the picture. Needs this version on
   both computers.
@@ -51,8 +54,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
   own top and bottom edges. The new bar has the session's controls.
 - Mac, controlling a PC: the session window keeps its size when the PC's picture only changes its
   resolution, not its shape.
-- Mac, controlling a PC: ⌃⌥⇧H, ⌃⌥⇧R, ⌃⌥⇧G, ⌃⌥⇧→ and ⌃⌥⇧← are session shortcuts now and are no longer
-  sent to the PC.
+- Mac, controlling a PC: ⌃⌥⇧H, ⌃⌥⇧R, ⌃⌥⇧A, ⌃⌥⇧G, ⌃⌥⇧→ and ⌃⌥⇧← are session shortcuts now and are no
+  longer sent to the PC.
 
 ### Fixed
 

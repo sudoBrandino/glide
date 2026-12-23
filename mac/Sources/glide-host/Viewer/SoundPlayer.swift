@@ -1,0 +1,153 @@
+import AudioToolbox
+import Foundation
+import GlideCore
+
+/// Plays one connection's sound on this Mac's current sound output (docs/PROTOCOL.md §3.2). macOS
+/// moves it along when another output is chosen, and converts to the output's rate. The output only
+/// runs while there is something to hear (`ViewerSound.outputRate`).
+final class SoundPlayer: @unchecked Sendable {
+    /// Guards `sound`, `running`, `changing`. The audio thread takes it too: hold it only briefly.
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
+    private let sound: ViewerSound
+    /// The rate the output runs at; nil = stopped.
+    private var running: UInt32?
+    private var changing = false
+
+    /// Starting and stopping the output can take a while.
+    private let queue = DispatchQueue(label: "glide.viewer.sound", qos: .userInteractive)
+    // Only on `queue`:
+    private var unit: AudioUnit?
+    private var unitRate: UInt32 = 0
+    private var ended = false
+    private var lastError = ""
+
+    init(muted: Bool) {
+        sound = ViewerSound(muted: muted)
+        lock = .allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+    }
+
+    deinit { lock.deallocate() }
+
+    private func locked<T>(_ body: () -> T) -> T {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        return body()
+    }
+
+    /// The other computer sends sound.
+    var offered: Bool { locked { sound.offered } }
+
+    /// For the stats overlay: what is waiting to be played, and how often it ran out; nil while nothing plays.
+    var status: (bufferMs: Double, dropouts: Int)? {
+        locked { running == nil ? nil : (sound.buffer.levelMs, sound.buffer.stats.underruns) }
+    }
+
+    func config(_ c: AudioConfig) {
+        locked { sound.config(c) }
+        update()
+    }
+
+    func frame(seq: UInt32, captureUs: UInt64, pcm: Data) {
+        let now = hostTimeMicros()
+        locked { sound.frame(seq: seq, captureUs: captureUs, pcm: pcm, now: now) }
+        update()
+    }
+
+    func setMuted(_ on: Bool) {
+        locked { sound.setMuted(on) }
+        update()
+    }
+
+    /// Starts or stops the output if that is needed. Also called once a second: nothing arrives
+    /// when the other computer goes quiet, and an output that didn't start is tried again.
+    func update() {
+        let now = hostTimeMicros()
+        let needed: Bool = locked {
+            guard !changing, sound.outputRate(now: now) != running else { return false }
+            changing = true
+            return true
+        }
+        if needed { queue.async { self.apply() } }
+    }
+
+    /// The connection is over. Must be called: until then the output may call into this object.
+    func end() {
+        queue.async {
+            self.ended = true
+            self.close()
+        }
+    }
+
+    private func apply() {
+        let now = hostTimeMicros()
+        let want = locked { sound.outputRate(now: now) }
+        if want == nil || want != unitRate { close() }
+        if let want, !ended, unit == nil {
+            if let error = open(rate: want) {
+                close()
+                if error != lastError { viewerLog("sound: \(error)") }
+                lastError = error
+                // Not again with every frame.
+                queue.asyncAfter(deadline: .now() + 1) { self.locked { self.changing = false } }
+                return
+            }
+            lastError = ""
+            viewerLog("sound: playing at \(want) Hz")
+        }
+        locked { changing = false }
+    }
+
+    private func close() {
+        locked { running = nil }
+        guard let u = unit else { return }
+        unit = nil
+        unitRate = 0
+        AudioOutputUnitStop(u)
+        AudioComponentInstanceDispose(u)
+    }
+
+    /// nil = it runs.
+    private func open(rate: UInt32) -> String? {
+        var kind = AudioComponentDescription(componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_DefaultOutput,
+                                             componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
+        guard let component = AudioComponentFindNext(nil, &kind) else { return "this Mac has no sound output" }
+        var new: AudioUnit?
+        var st = AudioComponentInstanceNew(component, &new)
+        guard st == noErr, let u = new else { return "no sound output (\(st))" }
+        unit = u
+        unitRate = rate
+        var format = AudioStreamBasicDescription(mSampleRate: Double(rate), mFormatID: kAudioFormatLinearPCM,
+                                                 mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                                                 mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+        st = AudioUnitSetProperty(u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, UInt32(MemoryLayout.size(ofValue: format)))
+        guard st == noErr else { return "the sound output refused the format (\(st))" }
+        var callback = AURenderCallbackStruct(inputProc: { me, _, _, _, frames, data in
+            guard let buffer = data?.pointee.mBuffers, let out = buffer.mData else { return noErr }
+            let n = min(Int(frames), Int(buffer.mDataByteSize) / 8)
+            Unmanaged<SoundPlayer>.fromOpaque(me).takeUnretainedValue().render(out.assumingMemoryBound(to: Float.self), frames: n)
+            return noErr
+        }, inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
+        st = AudioUnitSetProperty(u, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &callback, UInt32(MemoryLayout.size(ofValue: callback)))
+        guard st == noErr else { return "the sound output refused the callback (\(st))" }
+        st = AudioUnitInitialize(u)
+        guard st == noErr else { return "the sound output didn't initialize (\(st))" }
+        locked { running = rate }
+        st = AudioOutputUnitStart(u)
+        guard st == noErr else { return "the sound output didn't start (\(st))" }
+        // What came while it started would only be delay.
+        locked { sound.buffer.trimToTarget() }
+        return nil
+    }
+
+    /// On the audio thread.
+    private func render(_ out: UnsafeMutablePointer<Float>, frames n: Int) {
+        os_unfair_lock_lock(lock)
+        if sound.buffer.rate == running {
+            sound.buffer.pull(out, frames: n)
+        } else {  // a new stream at another rate: this output is about to go
+            out.update(repeating: 0, count: n * 2)
+        }
+        os_unfair_lock_unlock(lock)
+    }
+}

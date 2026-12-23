@@ -11,10 +11,10 @@ import Foundation
 // in particular) do bind, and it would shadow Mac habits less predictably.
 
 /// One escape shortcut. Letters follow the Windows viewer where it has the same action
-/// (F full screen, K keyboard, D reconnect, H stats, R refresh, Space menu, → and ← displays, G relative mouse); Q disconnects, like ⌘Q quits.
+/// (F full screen, K keyboard, D reconnect, H stats, R refresh, Space menu, → and ← displays, G relative mouse, A sound); Q disconnects, like ⌘Q quits.
 public enum ViewerShortcut: String, CaseIterable, Sendable {
     case disconnect, toggleFullScreen, releaseKeyboard, reconnect, stats, refreshPicture, openMenu
-    case nextDisplay, previousDisplay, relativeMouse
+    case nextDisplay, previousDisplay, relativeMouse, mute
 
     /// The character the key types on the current layout (menus show it; see `ShortcutBindings`).
     public var character: String {
@@ -27,13 +27,14 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .refreshPicture: return "r"
         case .openMenu: return " "
         case .relativeMouse: return "g"
+        case .mute: return "a"
         // NSRightArrowFunctionKey, NSLeftArrowFunctionKey.
         case .nextDisplay: return "\u{F703}"
         case .previousDisplay: return "\u{F702}"
         }
     }
 
-    /// The key's position on an ANSI (US) layout: kVK_ANSI_Q, _F, _K, _D, _H, _R, kVK_Space, kVK_RightArrow, _LeftArrow, kVK_ANSI_G.
+    /// The key's position on an ANSI (US) layout: kVK_ANSI_Q, _F, _K, _D, _H, _R, kVK_Space, kVK_RightArrow, _LeftArrow, kVK_ANSI_G, _A.
     public var ansiKeyCode: UInt16 {
         switch self {
         case .disconnect: return 0x0C
@@ -46,6 +47,7 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .nextDisplay: return 0x7C
         case .previousDisplay: return 0x7B
         case .relativeMouse: return 0x05
+        case .mute: return 0x00
         }
     }
 
@@ -69,6 +71,7 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .nextDisplay: return "Next display"
         case .previousDisplay: return "Previous display"
         case .relativeMouse: return "Relative mouse"
+        case .mute: return "Mute sound"
         }
     }
 
@@ -85,6 +88,7 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .nextDisplay: return "Show the PC's next display to the right"
         case .previousDisplay: return "Show the PC's next display to the left"
         case .relativeMouse: return "For games and 3D apps: hide this Mac's pointer and send only its movement"
+        case .mute: return "Mute the PC's sound on this Mac, or turn it on again"
         }
     }
 }

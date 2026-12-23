@@ -280,15 +280,15 @@ fn pwstr_to_string(p: PWSTR) -> String {
     s
 }
 
-fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+pub(crate) fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
-fn device_id(d: &IMMDevice) -> String {
+pub(crate) fn device_id(d: &IMMDevice) -> String {
     unsafe { d.GetId() }.map(pwstr_to_string).unwrap_or_default()
 }
 
-fn device_name(d: &IMMDevice) -> String {
+pub(crate) fn device_name(d: &IMMDevice) -> String {
     unsafe {
         let Ok(store) = d.OpenPropertyStore(STGM_READ) else { return "?".into() };
         let Ok(mut pv) = store.GetValue(&PKEY_Device_FriendlyName) else { return "?".into() };
@@ -298,11 +298,11 @@ fn device_name(d: &IMMDevice) -> String {
     }
 }
 
-fn default_device(e: &IMMDeviceEnumerator) -> windows::core::Result<IMMDevice> {
+pub(crate) fn default_device(e: &IMMDeviceEnumerator) -> windows::core::Result<IMMDevice> {
     unsafe { e.GetDefaultAudioEndpoint(eRender, eConsole) }
 }
 
-fn float_format(rate: u32, ch: u16) -> WAVEFORMATEXTENSIBLE {
+pub(crate) fn float_format(rate: u32, ch: u16) -> WAVEFORMATEXTENSIBLE {
     WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_EXTENSIBLE,
@@ -320,7 +320,7 @@ fn float_format(rate: u32, ch: u16) -> WAVEFORMATEXTENSIBLE {
 }
 
 /// An event handle, closed on drop (also when `Device::open` fails partway).
-struct Event(HANDLE);
+pub(crate) struct Event(pub(crate) HANDLE);
 
 impl Drop for Event {
     fn drop(&mut self) {

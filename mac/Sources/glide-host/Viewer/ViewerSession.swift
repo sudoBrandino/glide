@@ -116,6 +116,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private let net = DispatchQueue(label: "glide.viewer.net", qos: .userInteractive)
     private var channel: SecureChannel?
     private var decoder: VideoDecoder?
+    /// One for each connection, like the decoder.
+    private var sound: SoundPlayer?
+    private var muted: Bool
     private var gate = StreamGate()
     private var generation = 0
     private(set) var phase: Phase = .idle
@@ -194,6 +197,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         resolution = settings.streamResolution
         frameRate = settings.maxFrameRate
         bar = ConnectionBar(pinned: settings.pinConnectionBar)
+        muted = settings.muteSound
         hostIsWindows = SessionMenuState.isWindows(platform: platform, port: target.port)
         keys = KeyCapture(remap: remap)
 
@@ -407,6 +411,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.fullScreen = isFullScreen
         s.keyboardReleased = keyboardReleased
         s.statsShown = statsShown
+        s.muted = soundMuted
         s.barPinned = bar.pinned
         s.mapsModifiers = keys.remap
         s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
@@ -421,6 +426,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     func perform(_ c: SessionCommand) {
         switch c {
         case .toggleStats: toggleStats()
+        case .toggleMute: toggleMute()
         case .toggleFullScreen: toggleFullScreen()
         case .toggleKeyboard: setKeyboardReleased(!keyboardReleased)
         case .toggleRelativeMouse: toggleRelativeMouse()
@@ -475,6 +481,33 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         renderControls()
     }
 
+    private var soundAllowed: Bool { cloud?.permissions?.audio ?? true }
+    private var soundOffered: Bool { sound?.offered ?? false }
+
+    /// nil = there is nothing to mute. A Mac that starts muted never says whether it would send sound.
+    var soundMuted: Bool? { soundOffered || (muted && phase == .streaming && soundAllowed) ? muted : nil }
+
+    /// Only this session, and the ones started later.
+    private func toggleMute() {
+        guard phase == .streaming else { return }
+        guard soundAllowed else {
+            toast.show("Your organization has turned off sound for this session.", seconds: 3)
+            return
+        }
+        guard muted || soundOffered else {
+            let pc = hostName.isEmpty ? label : hostName
+            toast.show("\(pc) sends no sound. It needs a newer Glide and a sound output there.", seconds: 4)
+            return
+        }
+        muted.toggle()
+        sound?.setMuted(muted)
+        send(.audioEnable(!muted))
+        let m = muted
+        ViewerStore.update { $0.muteSound = m }
+        toast.show(m ? "Sound muted. \(ShortcutBindings.label(.mute)) turns it on again." : "Sound on.", seconds: m ? 3 : 1.5)
+        renderControls()
+    }
+
     /// Ask for a whole new picture.
     private func refreshPicture() {
         guard phase == .streaming else { return }
@@ -487,6 +520,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let now = meter.sample(at: hostTimeMicros())
         rates = lastSample.timeUs == 0 ? SessionRates() : SessionRates.between(lastSample, now)
         lastSample = now
+        sound?.update()
         renderControls()
     }
 
@@ -501,6 +535,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.view = sentViewSize ?? (0, 0)
         s.maxFps = sentMaxFps
         s.keyboardReleased = keyboardReleased
+        if soundOffered { s.sound = muted ? .muted : sound?.status.map { .playing(bufferMs: $0.bufferMs, dropouts: $0.dropouts) } ?? .quiet }
         statsView.render(s)
     }
 
@@ -731,6 +766,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         video.beginStream()
         let decoder = VideoDecoder()
         self.decoder = decoder
+        let sound = SoundPlayer(muted: muted)
+        self.sound?.end()
+        self.sound = sound
         let videoView = self.video
         let meter = SessionMeter()
         self.meter = meter
@@ -749,7 +787,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         ch.onMessage = { [weak self, weak ch] d in
             guard let ch else { return }
             meter.received(bytes: d.count)
-            self?.received(d, gen: gen, channel: ch, decoder: decoder, gate: gate, permissions: perms)
+            self?.received(d, gen: gen, channel: ch, decoder: decoder, sound: sound, gate: gate, permissions: perms)
         }
         ch.onClose = { [weak self] err in DispatchQueue.main.async { self?.closed(gen, err) } }
     }
@@ -861,7 +899,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     /// Channel callback, on `net`. Video frames are handed off asynchronously to `VideoDecoder`'s
     /// serial decode queue so `net` never blocks; non-video messages go to the main thread.
-    private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: VideoDecoder, gate: StreamGate, permissions: CloudPermissions?) {
+    private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: VideoDecoder, sound: SoundPlayer, gate: StreamGate,
+                          permissions: CloudPermissions?) {
         let m: HostMessage
         do { m = try HostMessage.decode(d) }
         catch WireError.unknownMessage { return }
@@ -884,6 +923,13 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             guard gate.acceptsFrames, !sharp else { return }
             decoder.decode(data)
             return
+        case let .audioFrame(seq, captureUs, pcm):
+            guard gate.isStreaming else { return }
+            sound.frame(seq: seq, captureUs: captureUs, pcm: pcm)
+            return
+        case let .audioConfig(c):
+            guard gate.isStreaming else { return }
+            sound.config(c)  // before the frames that follow it; the main thread hears of it too
         case let .serverHello(_, _, cfg):
             // Before ClientHello (during pairing) a ServerHello is a protocol violation: drop the
             // connection rather than configure the stream.
@@ -983,6 +1029,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             overlay.streamStarted()
             applyOverlay()
             applyConfig(cfg)
+            if muted { send(.audioEnable(false)) }
             startPing()
             updateTitle()
             if !window.isKeyWindow { releaseAll() }
@@ -1038,6 +1085,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             guard phase == .streaming else { return }
             pcInput.caps = c
             syncLocks()
+            renderControls()
+        case .audioConfig:
             renderControls()
         default:
             break
@@ -1225,6 +1274,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         overlay.streamEnded(frameOnScreen: video.endStream(keepLastFrame: keepLastFrame))
         decoder?.invalidate()
         decoder = nil
+        sound?.end()
+        sound = nil
         channel?.close()
         channel = nil
         cloud?.close(byUser: false)
@@ -1415,6 +1466,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             case .toggleFullScreen: self.toggleFullScreen()
             case .releaseKeyboard: self.setKeyboardReleased(true)
             case .stats: self.toggleStats()
+            case .mute: self.toggleMute()
             case .refreshPicture: self.refreshPicture()
             case .openMenu: self.showSessionMenu()
             case .nextDisplay: self.stepDisplay(1)

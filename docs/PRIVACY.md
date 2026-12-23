@@ -20,7 +20,7 @@ is no Glide account.
 
 | What | Sent to | When | How to stop it |
 |---|---|---|---|
-| Screen video, system audio (Mac host), cursor, clipboard (if on), files you transfer | the viewer you paired | while a session runs | end the session, or quit Glide |
+| Screen video, the sound the computer plays, cursor, clipboard (if on), files you transfer | the viewer you paired | while a session runs | end the session, or quit Glide |
 | Keyboard and mouse input, clipboard (if on), files you transfer, the viewer's screen size | the host you connect to | while a session runs | disconnect |
 | The handshake: public keys and the viewer's name. The 6-digit code you compare is worked out on each computer, not sent | the other computer | when you connect or pair | don't connect |
 | A plain TCP connection attempt, no data | the address you typed | when you press **Test** | don't press Test |

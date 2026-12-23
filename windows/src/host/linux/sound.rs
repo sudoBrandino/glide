@@ -158,6 +158,7 @@ fn capture(main: &pw::main_loop::MainLoopRc, out: &Rc<RefCell<AudioOut>>, ready:
     if let Some(r) = ready.take() {
         let _ = r.send(Ok(()));
     }
+    out.borrow_mut().announce(RATE, CHANNELS);
     main.run();
     let e = failed.borrow_mut().take();
     e.map_or(Ok(()), Err)
