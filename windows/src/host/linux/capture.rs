@@ -5,7 +5,7 @@
 //! always pending while the last finished picture is being encoded, and an idle desktop costs
 //! nothing. Shared memory only, for now; dmabuf comes with the GPU encoders.
 
-use super::CursorMode;
+use super::{Activity, CursorMode};
 use super::wl::{monotonic_us, wait, wait_until, Output, Setup, ShmBuffer};
 use crate::util::now_us;
 use std::sync::atomic::Ordering;
@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_protocols_wlr::output_power_management::v1::client::{
+    zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1,
+    zwlr_output_power_v1::{self, ZwlrOutputPowerV1},
+};
 use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
 use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1;
 use wayland_protocols::ext::image_copy_capture::v1::client::{
@@ -107,6 +111,8 @@ impl FrameState {
 struct State {
     session: SessionState,
     frame: FrameState,
+    /// The display is asleep: the desktop has no new pictures of it.
+    asleep: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -122,6 +128,14 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
         s.frame.event(ev);
     }
 }
+impl Dispatch<ZwlrOutputPowerV1, ()> for State {
+    fn event(s: &mut Self, _: &ZwlrOutputPowerV1, ev: zwlr_output_power_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let zwlr_output_power_v1::Event::Mode { mode: WEnum::Value(m) } = ev {
+            s.asleep = m == zwlr_output_power_v1::Mode::Off;
+        }
+    }
+}
+delegate_noop!(State: ZwlrOutputPowerManagerV1);
 delegate_noop!(State: ExtImageCopyCaptureManagerV1);
 delegate_noop!(State: ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(State: ExtImageCaptureSourceV1);
@@ -154,10 +168,13 @@ pub struct Capture {
     cursor: Arc<CursorMode>,
     /// The session draws the cursor into the picture.
     paints: bool,
+    /// None = this desktop doesn't let programs wake the display.
+    power: Option<ZwlrOutputPowerV1>,
+    active: Arc<Activity>,
 }
 
 impl Capture {
-    pub fn new(cursor: Arc<CursorMode>) -> Result<Capture, String> {
+    pub fn new(cursor: Arc<CursorMode>, active: Arc<Activity>) -> Result<Capture, String> {
         let Setup { conn, globals, output } = Setup::new()?;
         let mut q = conn.new_event_queue::<State>();
         let qh = q.handle();
@@ -165,6 +182,7 @@ impl Capture {
         let sources: ExtOutputImageCaptureSourceManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(need)?;
         let manager: ExtImageCopyCaptureManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(need)?;
         let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(need)?;
+        let power = globals.bind::<ZwlrOutputPowerManagerV1, _, _>(&qh, 1..=1, ()).ok().map(|m| m.get_output_power(&output.proxy, &qh, ()));
         let source = sources.create_source(&output.proxy, &qh, ());
         let paints = !cursor.viewer_can.load(Ordering::SeqCst);
         let session = manager.create_session(&source, options(paints), &qh, ());
@@ -174,7 +192,7 @@ impl Capture {
         let format = c.format().ok_or_else(|| format!("no usable picture format (offered: {:?})", c.formats))?;
         let buf = || ShmBuffer::new(&shm, &qh, c.size.0, c.size.1, format);
         let bufs = [buf()?, buf()?];
-        Ok(Capture { q, state, session, output, made_for: c, bufs, front: None, pending: None, conn, manager, source, cursor, paints })
+        Ok(Capture { q, state, session, output, made_for: c, bufs, front: None, pending: None, conn, manager, source, cursor, paints, power, active })
     }
 
     pub fn format(&self) -> wl_shm::Format {
@@ -212,7 +230,7 @@ impl Capture {
             f.destroy();
         }
         self.session.destroy();
-        self.state = State::default();
+        self.state = State { asleep: self.state.asleep, ..State::default() };
         self.paints = paints;
         self.session = self.manager.create_session(&self.source, options(paints), &self.q.handle(), ());
         wait_until(&mut self.q, &mut self.state, SETUP, "screen capture", |s| s.session.current.is_some() || s.session.stopped)
@@ -229,10 +247,23 @@ impl Capture {
         self.pending = Some((f, i));
     }
 
+    /// Wakes the display when the viewer does something or has just come. A display that goes to
+    /// sleep while nobody does anything stays asleep, as it would for someone in front of it.
+    fn wake_display(&mut self) {
+        if self.state.asleep && self.active.is_recent() {
+            if let Some(p) = &self.power {
+                crate::host::log("waking the display");
+                p.set_mode(zwlr_output_power_v1::Mode::On);
+                self.state.asleep = false;
+            }
+        }
+    }
+
     /// Waits up to `timeout` for a new picture and returns its capture time (`now_us` clock).
     pub fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, String> {
         let end = Instant::now() + timeout;
         self.follow_cursor_mode()?;
+        self.wake_display();
         loop {
             if let Some(why) = self.changed() {
                 return Err(why);

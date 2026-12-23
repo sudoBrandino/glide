@@ -55,6 +55,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
 wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
 xkbcommon = { version = "0.9", optional = true }
+pipewire = { version = "0.10", optional = true }
 ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "swscale"], optional = true }
 
 [build-dependencies]
@@ -139,8 +140,8 @@ windows-core = "=0.101.0"
 # frame dumps, GLIDE_TEST_ACTIONS, GLIDE_TEST_SEND_FILES, GLIDE_SECKEY_CONFIRM; see util::TEST_HOOK_VARS). Off by default,
 # so release builds ignore them: a variable left set must never answer a pairing prompt.
 test-hooks = []
-# The Linux host's screen, input and encoder. Off by default: it needs the development files of FFmpeg
-# and xkbcommon, which the headless builds (tests, --bench, --test-mode) do without.
+# The Linux host's screen, input, sound and encoder. Off by default: it needs the development files of
+# FFmpeg, PipeWire and xkbcommon, which the headless builds (tests, --bench, --test-mode) do without.
 linux-desktop = [
     "dep:wayland-client",
     "dep:wayland-protocols",
@@ -148,6 +149,7 @@ linux-desktop = [
     "dep:wayland-protocols-misc",
     "dep:xkbcommon",
     "dep:ffmpeg-sys-next",
+    "dep:pipewire",
 ]
 
 [dev-dependencies]
