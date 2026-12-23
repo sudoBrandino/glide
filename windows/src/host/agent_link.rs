@@ -1,5 +1,5 @@
-//! The host agent's side of the app pipe (`win::pipe`, messages in `crate::ipc`): the agent
-//! (`Glide.exe --host-agent`) has no window, tray icon or dialog of its own, so it reports its
+//! The host agent's side of the link to the app (`win::pipe`, `linux::socket`; messages in
+//! `crate::ipc`): the agent (`--host-agent`) has no window, tray icon or dialog of its own, so it reports its
 //! status to the app and asks the app to show pairing and managed-session prompts.
 //!
 //! The link reconnects by itself: when the app restarts, the agent keeps serving and connects to
@@ -10,6 +10,9 @@
 use crate::host::auth::{LocalConfirm, PairRequest};
 use crate::host::log;
 use crate::ipc::{AgentStatus, Msg, Role};
+#[cfg(target_os = "linux")]
+use crate::linux::socket::{self as pipe, Conn};
+#[cfg(windows)]
 use crate::win::pipe::{self, Conn};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,6 +36,8 @@ pub struct AppLink {
     seq: AtomicU64,
     handlers: Handlers,
     last_status: Mutex<Option<AgentStatus>>,
+    /// The app opened the pairing window.
+    opened: AtomicBool,
 }
 
 const STATUS_EVERY: Duration = Duration::from_secs(2);
@@ -40,16 +45,17 @@ const STATUS_EVERY: Duration = Duration::from_secs(2);
 impl AppLink {
     /// Starts connecting (and reconnecting) to the app, and reporting status to it.
     pub fn start(handlers: Handlers) -> Arc<AppLink> {
-        let link = Arc::new(AppLink { conn: Mutex::new(None), waiting: Mutex::new(HashMap::new()), seq: AtomicU64::new(0), handlers, last_status: Mutex::new(None) });
+        let link = Arc::new(AppLink { conn: Mutex::new(None), waiting: Mutex::new(HashMap::new()), seq: AtomicU64::new(0), handlers, last_status: Mutex::new(None), opened: AtomicBool::new(false) });
         let l = link.clone();
         std::thread::Builder::new()
             .name("glide-agent-link".into())
             .spawn(move || {
-                let mut said = false;
+                // No app is normal on Linux: only `glide host pair` and `status` are one, briefly.
+                let mut said = cfg!(target_os = "linux");
                 loop {
                     match pipe::connect(2000) {
                         Ok(c) => {
-                            said = false;
+                            said = cfg!(target_os = "linux");
                             l.serve(c);
                         }
                         Err(e) if !said => {
@@ -91,6 +97,10 @@ impl AppLink {
         for (_, tx) in self.waiting.lock().unwrap().drain() {
             let _ = tx.send(false);
         }
+        // Nor can new ones.
+        if self.opened.swap(false, Ordering::SeqCst) {
+            (self.handlers.close_pairing)();
+        }
         log("app link: Glide closed the connection");
     }
 
@@ -100,10 +110,12 @@ impl AppLink {
             Msg::PairAnswer { seq, ok } => self.answer(seq, ok),
             Msg::CloudAnswer { seq, accept } => self.answer(seq, accept),
             Msg::OpenPairing {} => {
+                self.opened.store(true, Ordering::SeqCst);
                 (h.open_pairing)();
                 self.push_status(true);
             }
             Msg::ClosePairing {} => {
+                self.opened.store(false, Ordering::SeqCst);
                 (h.close_pairing)();
                 self.push_status(true);
             }

@@ -1,0 +1,59 @@
+# Glide for Arch Linux and Omarchy. In a checkout of the repository this builds that checkout:
+#
+#   cd packaging/linux/arch && makepkg -si
+#
+# On its own (as on the AUR) it builds the release's source. Not published there yet.
+#
+# The package isn't called "glide": Arch's own package of that name is a media player, which also
+# has /usr/bin/glide, so the two can't be installed together.
+pkgname=glide-remote-desktop
+pkgver=0.9.5 # tools/version.sh sets it
+pkgrel=1
+pkgdesc='Remote desktop: let your other computers control this one'
+arch=(x86_64)
+url='https://github.com/sudoBrandino/glide'
+license=(MIT)
+# makepkg adds the versions these libraries have at build time. A program built for one FFmpeg
+# doesn't start with the next, and this way pacman says so instead of installing both.
+depends=(
+  gcc-libs
+  glibc
+  libavcodec.so
+  libavutil.so
+  libpipewire-0.3.so
+  libswscale.so
+  libxkbcommon.so
+)
+makedepends=(cargo clang git)
+optdepends=(
+  'hyprland: the desktop whose screen Glide can show'
+  'tailscale: reach this computer away from home'
+)
+conflicts=(glide)
+install=$pkgname.install
+# lto: the C code in some crates doesn't link with it. debug: the program is stripped by cargo.
+options=(!lto !debug)
+
+if [[ -f $startdir/../../../windows/Cargo.toml ]]; then
+  _checkout=$startdir/../../..
+else
+  _checkout=
+  source=("glide::git+$url.git#tag=v${pkgver//_/-}")
+  sha256sums=(SKIP)
+fi
+
+build() {
+  cd "${_checkout:-$srcdir/glide}/windows"
+  local commit
+  commit=$(git rev-parse --short=12 HEAD 2>/dev/null) || commit=unknown
+  [[ -z $(git status --porcelain --untracked-files=no 2>/dev/null) ]] || commit+=-dirty
+  GLIDE_BUILD_COMMIT=$commit CARGO_TARGET_DIR=$srcdir/target \
+    cargo build --release --locked --features linux-desktop --bin Glide
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/Glide" "$pkgdir/usr/bin/glide"
+  cd "${_checkout:-$srcdir/glide}"
+  install -Dm644 packaging/linux/glide-host.service -t "$pkgdir/usr/lib/systemd/user"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+}
