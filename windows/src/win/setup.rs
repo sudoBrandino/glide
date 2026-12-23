@@ -10,7 +10,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(super) const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const EXE_NAME: &str = "Glide.exe";
@@ -132,13 +131,8 @@ pub(super) fn spawn_args(exe: &Path, args: &[String]) -> Result<(), String> {
     c.spawn().map(|_| ()).map_err(|e| format!("can't start {}: {e}", exe.display()))
 }
 
-fn message(owner: Option<HWND>, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let t = wide(text);
-    unsafe { MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("Glide"), flags) }
-}
-
 pub fn show_config_warning(text: &str) {
-    message(None, text, MB_OK | MB_ICONWARNING);
+    super::prompt::say(None, super::prompt::Mark::Attention, "A setting needs your attention", text);
 }
 
 pub(super) fn current_exe() -> PathBuf {

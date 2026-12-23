@@ -178,7 +178,7 @@ final class ConnectionBarView: NSVisualEffectView {
     @objc private func menuClicked() { onMenu?(menuButton) }
 
     func render(_ s: SessionMenuState, delay text: String) {
-        name.stringValue = s.computer
+        name.stringValue = s.barTitle
         delay.stringValue = text
         keyboardButton.isHidden = !s.control
         keyboardButton.isEnabled = s.streaming

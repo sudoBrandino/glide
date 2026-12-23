@@ -7,10 +7,11 @@
 //!   (until the capture device is re-created), so a broken GPU encoder isn't picked again and again.
 //! - The 1 ms system timer resolution is requested while a session streams (and only then).
 
-use super::capture::{primary_output, Device, Duplicator, Output};
+use super::capture::{find_output, Device, Duplicator, Output};
 use super::convert::{Converter, MAX_IN_FLIGHT};
 use super::cursor::{Cursor, CursorShared};
 use super::desktop;
+use super::displays::Displays;
 use super::encoder::{self, Encoder};
 use super::hr;
 use super::inject::Injector;
@@ -20,8 +21,9 @@ use crate::host::screen::Screen;
 use crate::host::session::{EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform, SessionOpts};
 use crate::host::video::EncoderFailures;
 use crate::net::Sender;
-use crate::protocol::{Codec, HostType};
+use crate::protocol::{Codec, HostType, MacDisplay};
 use crate::util::now_us;
+use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,12 +63,13 @@ pub fn run(a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
 /// One session on this PC.
 struct Windows {
     pointer: Arc<CursorShared>,
+    displays: RefCell<Displays>,
 }
 
 impl Windows {
     fn new() -> Windows {
         // The cursor thread starts with the session's display (`Platform::cursor`).
-        Windows { pointer: Arc::new(CursorShared::new(PxRect { left: 0, top: 0, right: 1, bottom: 1 })) }
+        Windows { pointer: Arc::new(CursorShared::new(PxRect { left: 0, top: 0, right: 1, bottom: 1 })), displays: RefCell::default() }
     }
 }
 
@@ -83,16 +86,25 @@ impl Platform for Windows {
         encoder::available(Codec::Hevc)
     }
 
+    fn displays(&self) -> Option<Vec<MacDisplay>> {
+        Some(self.displays.borrow_mut().list())
+    }
+
     fn output(&self) -> Result<OutputInfo, String> {
-        primary_output().map(|o| info(&o)).map_err(|e| hr(&e))
+        find_output(None).map(|o| info(&o)).map_err(|e| hr(&e))
     }
 
     fn screen(&self) -> Screen {
         desktop::screen()
     }
 
-    fn pipeline(&self) -> Result<Pipe, String> {
-        Pipe::new(self.pointer.clone()).map_err(|e| format!("{e} (the secure desktop — UAC prompt, lock or sign-in screen — can't be captured)"))
+    fn pipeline(&self, display: Option<u32>) -> Result<Pipe, String> {
+        let mut d = self.displays.borrow_mut();
+        let device = display.and_then(|id| d.device(id));
+        let r = Pipe::new(self.pointer.clone(), device.as_deref(), &d);
+        // Capture often starts again because a display's mode changed: look closely next time.
+        d.forget();
+        r.map_err(|e| format!("{e} (the secure desktop — UAC prompt, lock or sign-in screen — can't be captured)"))
     }
 
     fn input(&self, out: &OutputInfo) -> Injector {
@@ -127,6 +139,8 @@ struct Pipe {
     /// Runtime failures per encoder on this capture device (repeat offenders tried last).
     encoder_failures: EncoderFailures,
     pointer: Arc<CursorShared>,
+    /// The captured display's id in the list the viewer has.
+    display: Option<u32>,
 }
 
 impl Drop for Pipe {
@@ -136,13 +150,14 @@ impl Drop for Pipe {
 }
 
 impl Pipe {
-    fn new(pointer: Arc<CursorShared>) -> Result<Pipe, String> {
-        let out = primary_output().map_err(|e| format!("no output: {}", hr(&e)))?;
+    fn new(pointer: Arc<CursorShared>, device: Option<&str>, displays: &Displays) -> Result<Pipe, String> {
+        let out = find_output(device).map_err(|e| format!("no output: {}", hr(&e)))?;
         let dev = Device::new(&out.adapter).map_err(|e| format!("D3D11 device: {}", hr(&e)))?;
         let dup = Duplicator::new(&dev, &out).map_err(|e| format!("Desktop Duplication: {}", hr(&e)))?;
         // Rotated outputs: the cursor thread polls GetCursorInfo instead.
         pointer.set_dxgi(matches!(out.rotation, DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED));
-        Ok(Pipe { out, dev, dup, conv: None, enc: None, encoder_failures: EncoderFailures::default(), pointer })
+        let display = displays.id(&out.device_name);
+        Ok(Pipe { display, out, dev, dup, conv: None, enc: None, encoder_failures: EncoderFailures::default(), pointer })
     }
 
     /// The encoder failed while streaming: re-create it. After repeated failures it is tried
@@ -199,6 +214,10 @@ impl Pipe {
 impl Pipeline for Pipe {
     fn output(&self) -> OutputInfo {
         info(&self.out)
+    }
+
+    fn display(&self) -> Option<u32> {
+        self.display
     }
 
     fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault> {
@@ -269,5 +288,5 @@ impl Pipeline for Pipe {
 /// Why capture can't start now, if it can't.
 #[cfg(test)]
 pub(super) fn capture_error() -> Option<String> {
-    Windows::new().pipeline().err()
+    Windows::new().pipeline(None).err()
 }

@@ -263,7 +263,7 @@ fn run(link: Arc<Link>, rx: mpsc::Receiver<Wake>, sender: Sender, hwnd: isize) {
                         // The answer goes back even if the dialog panics (as Cancelled), so the
                         // policy never stays stuck with a dialog that is gone.
                         let mut reply = Reply { link: l, id, answer: Answer::Cancelled };
-                        reply.answer = super::seckey_prompt::TaskDialogConfirmer { owner: hwnd }.ask(&text, &cancel);
+                        reply.answer = super::seckey_prompt::WindowConfirmer { owner: hwnd }.ask(&text, &cancel);
                     });
                     if spawned.is_err() {
                         // No dialog was shown: not a denial (it mustn't count towards the limit).

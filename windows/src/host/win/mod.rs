@@ -16,6 +16,7 @@ pub mod capture;
 pub mod convert;
 pub mod cursor;
 pub mod desktop;
+pub mod displays;
 pub mod encoder;
 pub mod inject;
 pub mod session;

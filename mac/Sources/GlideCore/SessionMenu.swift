@@ -41,10 +41,13 @@ public enum PCShortcut: String, CaseIterable, Sendable {
 }
 
 public enum SessionCommand: Hashable, Sendable {
+    /// Stream this display of the PC (its id in the session's list; 0 = the main one, whichever that is).
+    case display(UInt32)
+    case nextDisplay, previousDisplay
     case resolution(StreamResolution)
     case frameRate(FrameRateLimit)
     case sendShortcut(PCShortcut)
-    case toggleStats, toggleFullScreen, toggleKeyboard, toggleModifierMapping, togglePinBar
+    case toggleStats, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
     case refreshPicture, reconnect, disconnect
     case showComputers, showSettings
 
@@ -57,6 +60,9 @@ public enum SessionCommand: Hashable, Sendable {
         case .refreshPicture: return .refreshPicture
         case .reconnect: return .reconnect
         case .disconnect: return .disconnect
+        case .nextDisplay: return .nextDisplay
+        case .previousDisplay: return .previousDisplay
+        case .toggleRelativeMouse: return .relativeMouse
         default: return nil
         }
     }
@@ -71,10 +77,11 @@ public indirect enum SessionMenuItem: Equatable, Sendable {
 
 /// The submenus, which the Connection menu in the menu bar shows too.
 public enum SessionSubmenu: String, CaseIterable, Sendable {
-    case resolution, frameRate, sendToPC, input
+    case display, resolution, frameRate, sendToPC, input
 
     public var title: String {
         switch self {
+        case .display: return "Display"
         case .resolution: return "Stream Resolution"
         case .frameRate: return "Frame Rate"
         case .sendToPC: return "Send to PC"
@@ -93,15 +100,22 @@ public struct SessionMenuState: Equatable, Sendable {
     /// screen): nothing that would be typed there can be chosen. Everything else keeps working.
     public var inputReachesScreen = true
     public var hostType = HostType.windows
+    /// nil until the other computer said which it has (older versions never do).
+    public var displays: ViewerDisplays?
     public var fullScreen = false
     public var keyboardReleased = false
     public var statsShown = false
     public var barPinned = false
     public var mapsModifiers = true
+    /// Whether it is on; nil when the other computer doesn't take relative motion (an older Glide).
+    public var relativeMouse: Bool?
     public var resolution = StreamResolution.display
     public var frameRate = FrameRateLimit.display
 
     public init(computer: String, streaming: Bool) { self.computer = computer; self.streaming = streaming }
+
+    /// "GAMING-PC · DELL U2723QE (2/3)" in the connection bar.
+    public var barTitle: String { displays?.barLabel.map { "\(computer) · \($0)" } ?? computer }
 
     /// What the other computer probably is, until it says so (hosts before 0.9.6 never do): its saved
     /// platform, else (typed on the command line) a PC on anything but a Mac host's own port.
@@ -121,7 +135,7 @@ public enum SessionMenu {
             .info(s.streaming ? "Connected to \(s.computer)" : "Not connected to \(s.computer)"),
             .separator,
         ]
-        for m in [SessionSubmenu.resolution, .frameRate, .sendToPC] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
+        for m in [SessionSubmenu.display, .resolution, .frameRate, .sendToPC] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
         out.append(.separator)
         out.append(.command(.toggleStats, "Stats Overlay", checked: s.statsShown))
         out.append(.command(.toggleFullScreen, s.fullScreen ? "Exit Full Screen" : "Enter Full Screen"))
@@ -146,6 +160,11 @@ public enum SessionMenu {
     /// One submenu's items, or nil when it doesn't apply to this session.
     public static func submenu(_ m: SessionSubmenu, _ s: SessionMenuState) -> [SessionMenuItem]? {
         switch m {
+        case .display:
+            guard let d = s.displays, d.offersChoice else { return nil }
+            return [.command(.display(0), "Automatic (Main Display)", checked: d.selected == 0, enabled: s.streaming)]
+                + d.list.map { .command(.display($0.id), d.label($0), checked: d.selected == $0.id, enabled: s.streaming) }
+                + [.separator, .command(.nextDisplay, "Next Display", enabled: s.streaming), .command(.previousDisplay, "Previous Display", enabled: s.streaming)]
         case .resolution:
             return StreamResolution.allCases.map { .command(.resolution($0), $0.title, checked: $0 == s.resolution) }
         case .frameRate:
@@ -155,7 +174,10 @@ public enum SessionMenu {
             return PCShortcut.allCases.map { .command(.sendShortcut($0), $0.title, enabled: s.streaming && s.inputReachesScreen) }
         case .input:
             guard s.control else { return nil }
-            return [.command(.toggleModifierMapping, "Map Mac Modifier Keys to PC Keys", checked: s.mapsModifiers)]
+            let relative = s.relativeMouse.map {
+                SessionMenuItem.command(.toggleRelativeMouse, "Relative Mouse (Games, 3D)", checked: $0, enabled: s.streaming && s.inputReachesScreen)
+            }
+            return [relative, .command(.toggleModifierMapping, "Map Mac Modifier Keys to PC Keys", checked: s.mapsModifiers)].compactMap { $0 }
         }
     }
 }

@@ -8,6 +8,8 @@ import GlideCore
 protocol VideoViewInput: AnyObject {
     /// Pointer moved: normalized over the drawn video (PROTOCOL.md §3).
     func pointerMoved(x: Float, y: Float)
+    /// Relative motion while `pointerLocked`, in counts of the mouse (y down).
+    func pointerMovedBy(dx: Double, dy: Double)
     func mouseButton(_ button: UInt8, down: Bool)
     func scrolled(dx: Double, dy: Double, precise: Bool)
     /// A click while the keyboard is released (⌃⌥⇧K): true if it took the keyboard back, and
@@ -240,7 +242,37 @@ final class VideoView: NSView {
                                        owner: self, userInfo: nil))
     }
 
+    /// Relative mouse: this Mac's pointer is hidden and stays where it is, and only motion is reported.
+    var pointerLocked = false {
+        didSet {
+            guard pointerLocked != oldValue else { return }
+            if pointerLocked {
+                // Over the picture, so that motion and clicks keep coming here.
+                if let w = window, let main = NSScreen.screens.first {
+                    let c = w.convertPoint(toScreen: convert(NSPoint(x: videoRect.midX, y: videoRect.midY), to: nil))
+                    CGWarpMouseCursorPosition(CGPoint(x: c.x, y: main.frame.maxY - c.y))
+                }
+                CGAssociateMouseAndMouseCursorPosition(0)
+                NSCursor.hide()
+            } else {
+                CGAssociateMouseAndMouseCursorPosition(1)
+                NSCursor.unhide()
+            }
+            // Every report of the mouse on its own: merged ones lose the unaccelerated motion.
+            NSEvent.isMouseCoalescingEnabled = !pointerLocked
+        }
+    }
+
     private func pointer(_ e: NSEvent) {
+        if pointerLocked {
+            guard active else { return }
+            // Without this Mac's acceleration: the PC applies its own. Events without that
+            // (some trackpads and tools) have the accelerated motion.
+            let x = e.cgEvent?.getDoubleValueField(.eventUnacceleratedPointerMovementX) ?? 0
+            let y = e.cgEvent?.getDoubleValueField(.eventUnacceleratedPointerMovementY) ?? 0
+            if x != 0 || y != 0 { input?.pointerMovedBy(dx: x, dy: y) } else { input?.pointerMovedBy(dx: Double(e.deltaX), dy: Double(e.deltaY)) }
+            return
+        }
         let p = convert(e.locationInWindow, from: nil)
         // A drag that began on the picture goes on over the controls.
         let dragging = NSEvent.pressedMouseButtons != 0

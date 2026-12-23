@@ -136,6 +136,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var scroll = ScrollAccumulator()
     /// Closed while input doesn't reach the PC's screen (PROTOCOL.md §3.7).
     private var inputGate = HostInputGate()
+    /// The PC's input extensions (§3.6), and this Mac's lock keys.
+    private var pcInput = ViewerInput()
+    /// The relative mouse is on (⌃⌥⇧G). `updatePointerLock` applies it.
+    private var relativeMouse = false
+    /// The PC's displays, once it named them in this connection.
+    private var displays: ViewerDisplays?
     private var pendingPair: SecureChannel.ViewerConnected?
     private var pairConfirmed = false
     private var pairingAlert: NSAlert?
@@ -399,11 +405,13 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.control = cloud?.permissions?.control ?? true
         s.inputReachesScreen = inputGate.isOpen
         s.hostType = hostType
+        s.displays = displays
         s.fullScreen = isFullScreen
         s.keyboardReleased = keyboardReleased
         s.statsShown = statsShown
         s.barPinned = bar.pinned
         s.mapsModifiers = keys.remap
+        s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
         s.resolution = resolution
         s.frameRate = frameRate
         return s
@@ -417,7 +425,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case .toggleStats: toggleStats()
         case .toggleFullScreen: toggleFullScreen()
         case .toggleKeyboard: setKeyboardReleased(!keyboardReleased)
+        case .toggleRelativeMouse: toggleRelativeMouse()
         case .refreshPicture: refreshPicture()
+        case let .display(id): selectDisplay(id)
+        case .nextDisplay: stepDisplay(1)
+        case .previousDisplay: stepDisplay(-1)
         case .reconnect: reconnect(nil)
         // Not from inside the button or menu that asked for it: closing the window removes them.
         case .disconnect: DispatchQueue.main.async { [weak self] in self?.close() }
@@ -448,11 +460,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         guard !menuOpen else { return }
         releaseAll()
         menuOpen = true
+        updatePointerLock()
         bar.hold()
         let menu = SessionMenuBuilder.menu(SessionMenu.build(menuState)) { [weak self] c in self?.perform(c) }
         controlsMenu = menu
         menu.popUp(positioning: nil, at: p, in: v)
         menuOpen = false
+        updatePointerLock()
+        syncLocks()
         bar.release(now: ProcessInfo.processInfo.systemUptime)
         barChanged()
     }
@@ -1005,11 +1020,57 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             guard phase == .streaming else { return }
             hostSaysType = t
             viewerLog("host type: \(t)")
+        case let .displayList(streamed, selected, list):
+            guard phase == .streaming else { return }
+            if displays != nil {
+                displays?.update(streamed: streamed, selected: selected, list: list)
+            } else {
+                // The connection's first: go back to the display chosen last time.
+                displays = ViewerDisplays(streamed: streamed, selected: selected, list: list)
+                viewerLog("the PC's displays: \(list.map(\.summary).joined(separator: "; "))")
+                let last = cloud == nil ? (try? ViewerStore.load())?.lastDisplays[target.pinKey] : nil
+                if let id = displays?.restore(last) { send(.selectDisplay(id: id)) }
+            }
+            renderControls()
+        case let .displayChanged(id, reason, requested):
+            guard phase == .streaming, let r = displays?.changed(to: id, reason: DisplayChangeReason(rawValue: reason), requested: requested) else { return }
+            viewerLog("showing display \(id) (reason \(reason), requested \(requested))")
+            toast.show(r.toast, seconds: 3)
+            rememberDisplay(r.memory)
+            renderControls()
         case let .hostState(state):
             guard phase == .streaming else { return }
             hostScreenChanged(state.effective)
+        case let .inputCaps(c):
+            guard phase == .streaming else { return }
+            pcInput.caps = c
+            syncLocks()
+            renderControls()
         default:
             break
+        }
+    }
+
+    private func selectDisplay(_ id: UInt32) {
+        guard displays != nil else { return }
+        send(.selectDisplay(id: id))
+    }
+
+    private func stepDisplay(_ step: Int) {
+        guard phase == .streaming else { return }
+        if let id = displays?.next(step) {
+            selectDisplay(id)
+        } else {
+            toast.show(displays == nil ? "Choosing a display needs a newer Glide on \(hostName.isEmpty ? label : hostName)." : "\(hostName.isEmpty ? label : hostName) has only one display.", seconds: 3)
+        }
+    }
+
+    /// A managed session leaves nothing behind.
+    private func rememberDisplay(_ m: ViewerDisplays.Memory) {
+        guard cloud == nil, m != .keep else { return }
+        let key = target.pinKey
+        ViewerStore.update { c in
+            if case let .remember(d) = m { c.lastDisplays[key] = d } else { c.lastDisplays[key] = nil }
         }
     }
 
@@ -1020,9 +1081,43 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             channel?.send(ClientMessage.releaseAll.encoded)
             scroll.reset()
         }
+        updatePointerLock()
+        syncLocks()
         overlay.hostScreenChanged(s, on: hostType)
         applyOverlay()
         if s.access == [.shown] { toast.show(HostScreenText.viewOnly(s.screen, on: hostType), seconds: 8) }
+    }
+
+    // MARK: Relative mouse and lock keys (§3.6)
+
+    private func toggleRelativeMouse() {
+        guard phase == .streaming, cloud?.permissions?.control ?? true else { return }
+        guard relativeMouse || pcInput.caps.contains(.relative) else {
+            toast.show("The relative mouse needs a newer Glide on \(hostName.isEmpty ? label : hostName).", seconds: 3)
+            return
+        }
+        guard relativeMouse || !keyboardReleased else { return }
+        setRelativeMouse(!relativeMouse)
+        toast.show(relativeMouse ? "Relative mouse on, for games and 3D apps. \(ShortcutBindings.label(.relativeMouse)) turns it off." : "Relative mouse off.",
+                   seconds: relativeMouse ? 4 : 1.5)
+    }
+
+    private func setRelativeMouse(_ on: Bool) {
+        guard on != relativeMouse else { return }
+        relativeMouse = on
+        updatePointerLock()
+        renderControls()
+    }
+
+    /// The menu, and a PC screen that takes no input, get the pointer back for as long as they last.
+    private func updatePointerLock() {
+        video.pointerLocked = relativeMouse && phase == .streaming && !menuOpen && inputGate.isOpen
+    }
+
+    /// Makes the PC's Caps Lock and Num Lock match this Mac.
+    private func syncLocks() {
+        guard capturingKeys, inputGate.isOpen, let m = pcInput.locks(capsLock: NSEvent.modifierFlags.contains(.capsLock)) else { return }
+        send(m)
     }
 
     private func applyConfig(_ cfg: VideoConfig) {
@@ -1143,6 +1238,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         pendingPair = nil
         pairConfirmed = false
         config = nil
+        displays = nil
+        setRelativeMouse(false)
+        pcInput = ViewerInput()
         rttText = ""
         rttMs = nil
         video.active = false
@@ -1183,7 +1281,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     func setKeyboardReleased(_ released: Bool) {
         guard released != keyboardReleased else { return }
         releaseAll()
+        if released { setRelativeMouse(false) }
         keyboardReleased = released
+        syncLocks()
         overlay.keyboardReleased = released
         updateTitle()
         // While streaming, the pill says it for as long as it lasts (its tooltip has the details).
@@ -1287,7 +1387,27 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     func sendKey(usage: UInt16, down: Bool) {
+        if usage == ViewerInput.numLockUsage, pcInput.caps.contains(.locks) {
+            if inputGate.isOpen, pcInput.numLockKey(down: down) { syncLocks() }
+            return
+        }
         if inputGate.key(usage, down: down) { send(.key(usage: usage, down: down)) }
+    }
+
+    func capsLock(_ on: Bool) {
+        guard inputGate.isOpen else { return }
+        if let m = pcInput.locks(capsLock: on) {
+            send(m)
+        } else {  // an older Glide: a press switches it there too
+            sendKey(usage: 0x39, down: true)
+            sendKey(usage: 0x39, down: false)
+        }
+    }
+
+    func mediaKey(usage: UInt16, down: Bool) -> Bool {
+        guard pcInput.caps.contains(.consumer), inputGate.isOpen else { return false }
+        send(.keyExtra(.consumerKey(usage: usage, down: down)))
+        return true
     }
 
     func shortcut(_ s: ViewerShortcut) {
@@ -1304,12 +1424,20 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             case .stats: self.toggleStats()
             case .refreshPicture: self.refreshPicture()
             case .openMenu: self.showSessionMenu()
+            case .nextDisplay: self.stepDisplay(1)
+            case .previousDisplay: self.stepDisplay(-1)
+            case .relativeMouse: self.toggleRelativeMouse()
             }
         }
     }
 
     func pointerMoved(x: Float, y: Float) {
         if inputGate.isOpen { send(.mouseMove(x: x, y: y)) }
+    }
+
+    func pointerMovedBy(dx: Double, dy: Double) {
+        guard inputGate.isOpen else { return }
+        for m in pcInput.motion(dx: dx, dy: dy) { send(m) }
     }
 
     func mouseButton(_ button: UInt8, down: Bool) {
@@ -1322,7 +1450,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     func scrolled(dx: Double, dy: Double, precise: Bool) {
         if capturingKeys { keys.flushModifiers() }
         guard inputGate.isOpen else { return }
-        if let n = scroll.add(dx: dx, dy: dy, precise: precise) { send(.mouseWheel(dx: n.dx, dy: n.dy)) }
+        if let n = scroll.add(dx: dx, dy: dy, precise: precise) { send(pcInput.scroll(dx: n.dx, dy: n.dy, precise: precise)) }
     }
 
     func clickToCapture() -> Bool {
@@ -1336,6 +1464,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     fileprivate func windowResignedKey() {
         // Keys and buttons released elsewhere would otherwise stay held on the PC.
         releaseAll()
+        setRelativeMouse(false)
     }
 
     fileprivate func windowBecameKey() {
@@ -1344,6 +1473,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         // Modifiers already held when the window became key (⌘ still down after ⌘Tab, Shift
         // held while clicking in) produced no event here: send them now.
         if capturingKeys { keys.modifiersHeld() }
+        syncLocks()  // Caps Lock may have changed in another app
     }
 
     @objc private func screenParametersChanged(_ n: Notification) { sendStreamLimitsIfChanged() }

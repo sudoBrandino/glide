@@ -71,7 +71,7 @@ impl Permanent {
         match self {
             Permanent::Policy => "Your organization turned off control of this PC.",
             Permanent::Elevated => {
-                "Glide runs as administrator, so it doesn't let your Macs control this PC (they could control administrator windows). Quit Glide and open it again as a normal user."
+                "Glide runs as administrator, so it doesn't let other computers control this PC (they could control administrator windows). Quit Glide and open it again as a normal user."
             }
             Permanent::Config => {
                 "Glide couldn't read its host settings (host.json) or this PC's key: details in host.log. Fix or delete the file, then turn this switch off and on."

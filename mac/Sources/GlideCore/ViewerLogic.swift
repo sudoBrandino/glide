@@ -153,9 +153,9 @@ public struct ScrollAccumulator {
     public mutating func reset() { rest = (0, 0) }
 }
 
-/// The viewer's ClientHello (PROTOCOL.md §3): HEVC 4:2:0 and H.264, no feature bits, fast mode.
+/// The viewer's ClientHello (PROTOCOL.md §3): HEVC 4:2:0 and H.264, the features the viewer has, fast mode.
 public enum ViewerHello {
-    public static let caps: CodecCaps = [.hevc420, .h264, .hostState]
+    public static let caps: CodecCaps = [.hevc420, .h264, .inputExt, .displays, .hostState]
 
     public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String) -> ClientMessage {
         .hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),

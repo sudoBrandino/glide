@@ -18,6 +18,63 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
+- Mac, controlling a PC with several monitors: choose which one you see, under **Controls → Display** or
+  with ⌃⌥⇧→ and ⌃⌥⇧←. Before, it was always the main one. The Mac remembers your choice for each
+  computer. If the monitor is unplugged, you get the main one until it's back. Needs this version on
+  both computers.
+- Mac, controlling a PC: a relative mouse for games and 3D programs, under **Controls → Input** or with
+  ⌃⌥⇧G. The view keeps turning instead of stopping at the edge of the picture. Needs this version on
+  both computers.
+- Mac, controlling a PC: play/pause, next and previous on the keyboard control the PC while you use it.
+  Volume and brightness stay with the Mac. Needs this version on both computers, and the
+  Accessibility permission on the Mac.
+
+### Changed
+
+- Mac, controlling a PC: ⌃⌥⇧→, ⌃⌥⇧← and ⌃⌥⇧G are session shortcuts now and are no longer sent to the
+  PC.
+- Windows: the computer list is a new, modern window with Glide's own look. It follows Windows'
+  dark or light mode, contrast themes and "Animation effects", and stays sharp at every scale.
+  - Each computer has its own button: **Connect**, **Pair**, or **Cancel** while it is connecting.
+    The rest is behind the "⋯" button, or a right-click.
+  - Settings, and whether this PC can be controlled, are at the bottom left.
+  - All keyboard shortcuts still work. New: Ctrl+F searches and Ctrl+N adds a computer.
+- Windows: Settings and This computer are one new window in the same look.
+  - A change counts at once: there is no OK, Cancel or Apply any more. What you type counts when you
+    press Enter or go to something else, and Esc puts it back.
+  - There are six places instead of eight pages. What hardly anyone needs is under **Advanced**.
+  - If a change can't be saved, Settings says so, and nothing of it stays.
+  - Ctrl+Tab goes to the next place.
+- Windows: pairing codes, requests, questions and error messages have the same look, with the code in
+  large digits and buttons that say what they do instead of Yes and No.
+  - A request from another computer can be allowed only after its window has been in front for a
+    second, so nothing you were typing can allow it. Security keys already worked that way; now
+    pairing, organization sessions and USB devices do too.
+- Windows: the window with the other computer's screen has the new look too: its title bar, the bar at
+  the top, the menus, the notes, the connection details and what it shows while connecting.
+  - The bar has a button for full screen. In full screen it also has Minimize and Close.
+  - The Glide menu is shorter. Stream mode, resolution, stats and latency are under **Picture**,
+    sending and receiving under **Files**, and *Release keyboard* under **Input**.
+    *Connections…* is called **Computers…**, like the window it opens, and *Set up…*, which opened the
+    same one, is gone. Every keyboard
+    shortcut is the same and is still shown beside its entry.
+  - The menus of the icon beside the clock match.
+
+### Fixed
+
+- Mac, controlling a PC: Caps Lock on the PC no longer ends up the opposite of the Mac's, and the keypad
+  types digits even if Num Lock was off on the PC. Needs this version on both computers.
+- Windows: when an administrator prompt or the lock screen appears while you hold a key, the PC lets go of
+  that key by itself, also if the other computer's message about it never arrives.
+
+## [0.9.5] - 2026-12-23
+
+Controlling a PC from a Mac gets its own controls: resolution, frame rate, Windows shortcuts, stats
+and a bar in full screen. The Mac also says so when the PC waits for an administrator's approval or is
+locked. This release fixes keys that could stay held on the PC. Protocol version 2 is unchanged.
+
+### Added
+
 - Mac, controlling a PC: a **Controls** menu for the session. It's a button in the window's title
   bar. In full screen, move the pointer to the middle of the top edge and a bar slides in with the
   computer's name, the delay, Controls, and buttons to leave full screen or disconnect. ⌃⌥⇧Space opens
@@ -1317,7 +1374,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.4...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.5...HEAD
+[0.9.5]: https://github.com/sudoBrandino/glide/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/sudoBrandino/glide/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/sudoBrandino/glide/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/sudoBrandino/glide/compare/v0.9.1...v0.9.2

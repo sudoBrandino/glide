@@ -12,20 +12,20 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 
 ## Set up both directions
 
-1. On Windows, open **Glide** (Start menu) and click **This computer…** in its window, or
+1. On Windows, open **Glide** (Start menu) and click **Settings**, then **This computer**, or
    choose **This computer…** from the Glide icon in the notification area. Turn on **Allow
    this computer to be controlled**. Glide starts its host agent, shows where it listens
    (with this PC's Tailscale name first, if it has one), and starts Glide at sign-in for as
    long as the switch is on. The switch is off on a new install.
-2. The page checks Windows Firewall. If it offers **Repair firewall…**, review the program
+2. The page checks Windows Firewall. If it offers **Repair**, review the program
    and port before approving the Windows administrator prompt. **Check again** refreshes
    the result. Glide and its host agent keep running as your usual user.
 3. On the Mac, open Glide. Select the PC in its computer list, either saved or discovered on Tailscale. **Test Connection** tries
    its TCP port without starting a session. A reply only establishes TCP reachability.
-4. For a new pairing, click **Pair New Mac…** on the PC (This computer, or **Pair a new
+4. For a new pairing, click **Pair a computer** on the PC (This computer, or **Pair a new
    device…** in the tray menu), then **Connect** on the Mac within the countdown. Confirm only
-   if both screens show the same six digits. Paired Macs are listed on the same page, with
-   **Remove…**.
+   if both screens show the same six digits. Paired computers are listed on the same page, with
+   **Remove**.
 
 The firewall check looks at enabled inbound rules for `Glide.exe` and its port (TCP 7421, and
 7420 too when one of your saved computers uses reverse connect). Repair can disable a local TCP
@@ -39,7 +39,7 @@ rest separately if a connection still fails. An MSI installation already has the
 Without one, Windows Security asks whether to allow Glide as soon as the host agent starts
 listening, although the agent has no window. **Allow** there needs administrator rights; while
 the prompt is open, or once it is cancelled, Windows adds Block rules for `Glide.exe`, and the
-check reports them until **Repair firewall…** turns them off. For
+check reports them until **Repair** turns them off. For
 managed installations, ask the administrator about firewall and sign-in changes: the
 `AllowControl` policy can turn the switch on or off for you and grey it out.
 
@@ -59,7 +59,9 @@ First cut. It is built and unit-tested in CI. It has not yet had a live session 
 | Cursor shape and position | yes | yes |
 | Ping / Pong | yes | yes |
 | `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
-| Hybrid 4:4:4 sharp layer, audio, clipboard, file transfer, display picker, input extensions | not yet | not yet |
+| Choosing the display to stream (§3.5) | yes | yes |
+| Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
+| Hybrid 4:4:4 sharp layer, audio, clipboard, file transfer | not yet | not yet |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
 Capabilities the programs don't implement are simply not advertised (`codec_caps` bits, `InputCaps`,
@@ -72,7 +74,7 @@ other can't handle.
   controlled: that needs a service running as SYSTEM. While the PC shows one, the Mac says so
   instead of leaving a stopped picture, and sends no input ([PROTOCOL.md](PROTOCOL.md) §3.7, both
   sides from 0.9.5). The picture and input come back by themselves when the desktop does. Before
-  Glide on the PC opens such a prompt itself (**Repair firewall…**, USB sharing) while the PC is being
+  Glide on the PC opens such a prompt itself (**Repair**, USB sharing) while the PC is being
   controlled, it says that someone has to be at the PC.
 - **Administrator prompts on the normal desktop** (the secure desktop turned off in Windows) can be
   seen but not answered, and Glide doesn't point that out.
@@ -81,8 +83,9 @@ other can't handle.
   task with "Run with highest privileges"), because paired Macs could then control administrator
   windows: it logs why and exits. `Glide.exe --host-agent --allow-elevated` accepts that. With
   UAC turned off it starts as before.
-- **Primary display only**, and whole frames are encoded when the screen changes (no dirty-rect
-  patches yet).
+- **One display at a time:** the main one, or the one picked on the Mac
+  ([Session controls](#session-controls)). Mirrored monitors count as one.
+- Whole frames are encoded when the screen changes (no dirty-rect patches yet).
 - Cursor shapes are scaled to encoded pixels, as the Mac host does.
 - **HDR:** with Windows HDR on, the host captures the desktop in HDR and tone-maps it to the SDR
   stream: windows, text and other SDR content look as they do on the PC at its "SDR content
@@ -205,11 +208,13 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 | Item | What it does |
 |---|---|
+| Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.6 or later on it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
 | Stats Overlay | Frame rate, decode time, delay, bandwidth, picture size and codec, top left |
 | Enter / Exit Full Screen, Release Keyboard | As the shortcuts below |
+| Input → Relative Mouse (Games, 3D) | See [Relative mouse](#relative-mouse). Only with a PC that takes it |
 | Input → Map Mac Modifier Keys to PC Keys | See [Keyboard mapping](#keyboard-mapping) |
 | Pin Connection Bar | Full screen only: the bar stays |
 | Refresh Picture | Asks the PC for a whole new picture |
@@ -221,6 +226,13 @@ needs a Windows PC. From Glide 0.9.6 on, the other computer says what it is; an 
 a PC unless it was saved as a Mac or uses a Mac's port. The limits are for a slow or metered connection. They apply to every session, and are
 remembered. They work with a PC on Glide 0.9.4 or earlier too. The Connection and View menus in the
 menu bar have the same items.
+
+**Display:** the Mac remembers the display you picked on each computer and goes back to it the next time
+you connect, unless the session is managed by Glide Cloud. If the monitor is unplugged during a session,
+the picture changes to the PC's main display, and back once the monitor returns. The mouse always
+works on the display you see. Two monitors of the same model are numbered, "DELL U2720Q (1)" and
+"(2)"; the number belongs to the connector, not to the monitor's place on the desk. In full screen, the bar names it. Choosing a display isn't input, so
+view-only sessions have it too.
 
 ### Session shortcuts
 
@@ -236,13 +248,15 @@ Accessibility permission, and in full screen.
 | ⌃⌥⇧D | Reconnect |
 | ⌃⌥⇧H | Show or hide the stats overlay |
 | ⌃⌥⇧R | Refresh the picture |
+| ⌃⌥⇧→, ⌃⌥⇧← | The PC's next or previous display |
+| ⌃⌥⇧G | Turn the [relative mouse](#relative-mouse) on or off |
 | ⌃⌥⇧Space | The [Controls menu](#session-controls) at the pointer |
 
 - They're Control + Option + Shift + key on the **physical Mac keys**, whatever the
   [modifier mapping](#keyboard-mapping). Mapped, that chord would have reached the PC as
   Windows+Alt+Shift, which Windows doesn't use; unmapped, as Ctrl+Alt+Shift, the chord the Windows
   viewer reserves for its own hotkeys. The letters follow the Windows viewer where the action is
-  the same (F, K, D, H, R, Space). ⌘⌥⇧ is not reserved: it arrives as Ctrl+Alt+Shift, which Windows
+  the same (F, K, D, H, R, G, Space, → and ←). ⌘⌥⇧ is not reserved: it arrives as Ctrl+Alt+Shift, which Windows
   apps use.
 - The letter is the key labelled with it on your keyboard layout (on AZERTY, ⌃⌥⇧Q is the key
   marked Q), the same key the menus show. On a layout without Latin letters, the US positions apply.
@@ -253,6 +267,29 @@ Accessibility permission, and in full screen.
 - The Connection and View menus and Settings list them, and a hint appears for a few seconds
   when a session starts streaming. Entering full screen shows how to reach the controls.
 - With VoiceOver on, ⌃⌥ is the VoiceOver modifier, so VoiceOver may take these first.
+
+### Relative mouse
+
+Normally the PC's pointer goes where the Mac's pointer is. Games and 3D programs that turn the view
+with the mouse need its movement instead, or the view stops at the edge of the picture. ⌃⌥⇧G switches
+to that: the Mac's pointer disappears and stays in the session, and only its movement is sent. Pointer
+speed is then the PC's setting, not the Mac's. ⌃⌥⇧G again, ⌃⌥⇧K or another window ends it. The Controls
+menu gives the pointer back while it is open.
+
+### Lock keys and media keys
+
+- **Caps Lock** on the PC follows the Mac, also when it was switched on either of them before you
+  connected or while you were in another window.
+- **Keypad:** it types digits, as on the Mac: Glide turns the PC's Num Lock on when you connect.
+  **Clear** switches the PC's keypad between digits and arrows until the session ends.
+- When the session ends, the PC gets its own Caps Lock and Num Lock back, except for one that somebody
+  switched at the PC meanwhile. If the PC is locked by then, or a program running as administrator is in front, that happens
+  afterwards.
+- **Play/pause, next and previous** go to the PC while the session has the keyboard. This needs the
+  Accessibility permission, like ⌘Tab. The volume and brightness keys stay with the Mac.
+
+All of this needs this version of Glide on the PC. With an older one, Caps Lock and Clear are sent as
+ordinary keys, and media keys stay with the Mac.
 
 **Settings** (Glide → Settings…, ⌘,; the General tab):
 
@@ -300,7 +337,8 @@ Accessibility permission, and in full screen.
   "preferTailscale": true,
   "streamResolution": "display",
   "maxFrameRate": 0,
-  "pinConnectionBar": false
+  "pinConnectionBar": false,
+  "lastDisplays": {}
 }
 ```
 
