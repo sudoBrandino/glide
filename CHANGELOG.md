@@ -19,7 +19,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 ### Added
 
 - Preview: Glide can share a Linux computer that runs [Omarchy](https://omarchy.org) (Arch with
-  Hyprland): picture, keyboard, mouse, clipboard and sound. You build and install it as a package, turn
+  Hyprland): picture, keyboard, mouse, clipboard and sound. With several monitors, the other computer
+  chooses which one it sees, if it can do that for PCs. You build and install it as a package, turn
   it on with `glide host on`, and from then on it starts when you log in. So far it has run only in a
   virtual machine with a test viewer, not yet with the Mac or Windows app.
   [How to set it up, and what doesn't work yet](docs/LINUX_HOST.md).
@@ -74,6 +75,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - When a PC you control shows an administrator prompt or its lock screen, the other computer now says
   which of the two it is. In 0.9.5 it only said that the PC is showing a protected screen. Needs this
   version on the PC only.
+
+### Security
+
+- Windows, controlling another computer: the name that computer gives itself is cleaned of control
+  characters before Glide shows or saves it, and is cut to 128 characters.
 
 ## [0.9.5] - 2026-12-23
 

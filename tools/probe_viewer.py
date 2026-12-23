@@ -6,7 +6,8 @@ encoders it uses. It shows no picture.
   python3 tools/probe_viewer.py 127.0.0.1:7422 --pair --seconds 5 'wait:1 copy:hello wait:1'
 
 Steps, separated by spaces (_ stands for a space in texts):
-  wait:SECONDS  copy:TEXT  secret:TEXT  copy-png:FILE  clear  sound:on|off  key:USAGE  move:X,Y
+  wait:SECONDS  copy:TEXT  secret:TEXT  copy-png:FILE  clear  sound:on|off  key:USAGE[+USAGE...]  down:USAGE  up:USAGE  move:X,Y
+  button:N (0 left, 1 right, 2 middle)  press:N  release:N  wheel:DX,DY
   display:N (of the last list, 0 = automatic)
 
 --wav FILE writes the received sound. Pairing shows the code and asks whether it matches; --yes answers
@@ -222,14 +223,22 @@ def main():
         elif k == "sound":
             v.send(bytes([0x62, arg == "on"]))
         elif k == "key":
-            for down in (1, 0):
-                v.send(bytes([0x13]) + struct.pack("<HB", int(arg, 0), down))
+            keys = [int(x, 0) for x in arg.split("+")]
+            for u, down in [(u, 1) for u in keys] + [(u, 0) for u in reversed(keys)]:
+                v.send(bytes([0x13]) + struct.pack("<HB", u, down))
+        elif k in ("down", "up"):
+            v.send(bytes([0x13]) + struct.pack("<HB", int(arg, 0), k == "down"))
         elif k == "display":
             while not displays and not stop.wait(0.05):
                 pass
             v.send(bytes([0x1A]) + struct.pack("<I", displays[int(arg) - 1] if int(arg) else 0))
         elif k == "move":
             v.send(bytes([0x10]) + struct.pack("<ff", *map(float, arg.split(","))))
+        elif k in ("button", "press", "release"):
+            for down in {"button": (1, 0), "press": (1,), "release": (0,)}[k]:
+                v.send(bytes([0x11, int(arg), down]))
+        elif k == "wheel":
+            v.send(bytes([0x12]) + struct.pack("<ff", *map(float, arg.split(","))))
         else:
             sys.exit(f"unknown step {step!r}")
     stop.wait(max(0, a.seconds - (time.monotonic() - t0)))
