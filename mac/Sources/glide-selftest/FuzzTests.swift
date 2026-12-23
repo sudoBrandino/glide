@@ -333,11 +333,10 @@ func fuzzTests(vectorsDir docs: URL) {
     }
     check(usbOK, "fuzz: \(iters * 2) mutated USB/IP streams, \(iters * 2) descriptors and \(iters) device channels, no trap, gate limits hold")
 
-    // MARK: PNG headers (decompression-bomb check)
     // MARK: secure screens (§10): each message has exactly one encoding.
     fuzzStage = UnsafePointer(strdup("secure screens"))
-    let secure = ((loadJSON(docs.appendingPathComponent("secure-vectors.json").path)?["messages"] as? [String: [[String: Any]]])?.values.joined() ?? [].joined())
-        .compactMap { ($0["bytes"] as? String).flatMap { Data(hex: $0) } }
+    let secureMessages = loadJSON(docs.appendingPathComponent("secure-vectors.json").path)?["messages"] as? [String: [[String: Any]]] ?? [:]
+    let secure: [Data] = secureMessages.values.flatMap { $0 }.compactMap { ($0["bytes"] as? String).flatMap { Data(hex: $0) } }
     var secureOK = 0, secureWrong = 0
     for i in 0..<(secure.isEmpty ? 0 : iters) {
         fuzzIteration = i
@@ -347,6 +346,7 @@ func fuzzTests(vectorsDir docs: URL) {
     }
     check(secure.count > 100 && secureOK > 0 && secureWrong == 0, "fuzz: secure screens, \(secureOK) accepted, all encode to the same bytes")
 
+    // MARK: PNG headers (decompression-bomb check)
     fuzzStage = UnsafePointer(strdup("png"))
     var pngOK = true
     for i in 0..<iters {
