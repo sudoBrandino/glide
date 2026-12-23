@@ -173,10 +173,7 @@ pub(super) fn restart(hwnd: HWND) {
 }
 
 fn error_box(owner: Option<HWND>, text: &str) {
-    let t: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let _ = MessageBoxW(owner, windows::core::PCWSTR(t.as_ptr()), windows::core::w!("Glide"), MB_OK | MB_ICONWARNING);
-    }
+    super::prompt::say(owner, super::prompt::Mark::Attention, "That didn’t work", text);
 }
 
 /// Show the computers window (modal to `hwnd`). Returns after it closes; any switch it made has
@@ -191,7 +188,7 @@ pub fn manage(hwnd: HWND) {
         ts_status: RefCell::new(None),
     };
     let app = app_side().is_some();
-    let spec = Spec { title: if app { "Glide" } else { "Glide — Computers" }, size: (980.0, 680.0), min: (560.0, 440.0), owner: Some(hwnd), main: app };
+    let spec = Spec { title: if app { "Glide" } else { "Glide — Computers" }, size: (980.0, 680.0), min: (560.0, 440.0), owner: Some(hwnd), main: app, prompt: None };
     if let Err(e) = ui_window::run(&spec, &page) {
         crate::viewer_log!("computers window unavailable: {e}");
         return;

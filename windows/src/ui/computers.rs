@@ -577,7 +577,7 @@ impl Computers {
         let sense = if selected { Sense::click() } else { Sense::CLICK };
         let resp = ui.interact(at, me, sense);
         let (aside, tone) = if opening { ("Connecting…".to_string(), Tone::Attention) } else { aside(r, open, self.facts.app) };
-        let spoken = [r.name.as_str(), &r.address, if r.favorite { "Favorite" } else { "" }, &r.status, if r.status.ends_with(aside.trim_end_matches(" yet")) { "" } else { &aside }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+        let spoken = [r.name.as_str(), &r.address, if r.favorite { "Favorite" } else { "" }, &r.status, if r.status.trim_end_matches(" yet").ends_with(aside.trim_end_matches(" yet")) { "" } else { &aside }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
         resp.widget_info(|| WidgetInfo::selected(Role::ListItem, r.supported, selected, &spoken));
         if selected {
             ui.memory_mut(|m| m.set_focus_lock_filter(me, EventFilter { vertical_arrows: true, ..Default::default() }));

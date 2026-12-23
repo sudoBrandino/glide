@@ -13,6 +13,7 @@
 //! Test hook (`test-hooks` builds only, see `util::test_hook`): `GLIDE_SETTINGS_DUMP=x.bmp` prints
 //! the draft as text, saves a capture of every place (`x-1.bmp` …) and closes the window.
 
+use super::prompt::{self, Kind, Mark};
 use super::this_computer::ThisComputer;
 use super::ui_window::{self, Page, Spec, WM_PAGE};
 use crate::settings::{self as logic, Draft, Running, Settings};
@@ -27,7 +28,6 @@ use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenC
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const TITLE: PCWSTR = w!("Glide — Settings");
 /// `GLIDE_SETTINGS_DUMP`: the next place.
 const WM_DUMP: u32 = WM_PAGE;
 
@@ -128,7 +128,7 @@ pub fn show_at(owner: Option<HWND>, place: Place) {
         dumped: Cell::new(0),
     });
     OPEN.with(|x| *x.borrow_mut() = Some(o.clone()));
-    let shown = ui_window::run(&Spec { title: "Glide — Settings", size: (880.0, 680.0), min: (520.0, 420.0), owner, main: false }, &*o);
+    let shown = ui_window::run(&Spec { title: "Glide — Settings", size: (880.0, 680.0), min: (520.0, 420.0), owner, main: false, prompt: None }, &*o);
     OPEN.with(|x| *x.borrow_mut() = None);
     if let Err(e) = shown {
         crate::viewer_log!("settings window unavailable: {e}");
@@ -136,11 +136,8 @@ pub fn show_at(owner: Option<HWND>, place: Place) {
     }
     let restart = o.restart.take();
     if !restart.is_empty() && super::app::is_viewer() {
-        let text = wide(&format!(
-            "Restart Glide now to use the new {}?\n\nThe connection to the Mac closes and opens again. If you restart later, the changes apply then.",
-            logic::join_words(&restart)
-        ));
-        if unsafe { MessageBoxW(Some(o.owner), PCWSTR(text.as_ptr()), TITLE, MB_YESNO | MB_ICONQUESTION) } == IDYES {
+        let text = "The connection to the Mac closes and opens again. If you restart later, the changes apply then.";
+        if prompt::confirm(Some(o.owner), Mark::Info, &format!("Restart Glide now to use the new {}?", logic::join_words(&restart)), text, ("Restart now", Kind::Primary), "Later") {
             // Keep this run's launch arguments (a Mac address or --listen on the command line wins
             // over the saved connection), so the restart reopens the same target.
             let args: Vec<String> = std::env::args().skip(1).collect();
@@ -150,8 +147,7 @@ pub fn show_at(owner: Option<HWND>, place: Place) {
                 },
                 Err(e) => {
                     crate::viewer_log!("settings: restart: {e}");
-                    let t = wide(&e);
-                    unsafe { MessageBoxW(Some(o.owner), PCWSTR(t.as_ptr()), TITLE, MB_OK | MB_ICONWARNING) };
+                    prompt::say(Some(o.owner), Mark::Attention, "Glide couldn’t restart", &e);
                 }
             }
         } else {

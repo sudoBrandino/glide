@@ -7,6 +7,7 @@ pub mod caption;
 pub mod computers;
 pub mod fonts;
 pub mod icons;
+pub mod prompt;
 pub mod raster;
 pub mod settings;
 pub mod surface;

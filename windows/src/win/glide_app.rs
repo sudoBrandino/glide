@@ -31,6 +31,7 @@ use crate::app_args::{self, Activation, AppLaunch};
 use crate::app_migrate::{self as migrate, Found};
 use crate::ipc::{self, AgentStatus, Msg, Role};
 use crate::packaged::{StartupAction, StartupState};
+use crate::seckey::confirm::display_safe;
 use crate::supervisor::{self, Backoff, Exit, Permanent, Want};
 use crate::viewer_log;
 use std::collections::HashMap;
@@ -47,6 +48,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::pipe::{self, Conn};
+use super::prompt::{self, Kind, Mark, Middle, Prompt};
 use super::setup::{appdata_path, read_shortcut, registry_dword, registry_string, remove_shortcut, write_shortcut, RUN_KEY};
 use super::tray::Tray;
 
@@ -171,11 +173,6 @@ fn post(msg: u32) {
     }
 }
 
-fn message(owner: Option<HWND>, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let t = wide(text);
-    unsafe { MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("Glide"), flags) }
-}
-
 fn host_json() -> Option<PathBuf> {
     crate::host::trust::config_dir().map(|d| d.join(crate::host::trust::CONFIG_FILE))
 }
@@ -239,7 +236,7 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
     if let Err(e) = pipe::serve(on_client) {
         // Another app owns the pipe (it started between our mutex check and now?): hand over.
         crate::viewer_log!("pipe: {e}");
-        message(None, &format!("Glide couldn't start its connection between its windows.\n\n{e}"), MB_ICONERROR);
+        prompt::say(None, Mark::Attention, "Glide couldn’t start", &format!("Its windows can’t reach each other. {e}"));
         return ExitCode::FAILURE;
     }
     std::thread::Builder::new().name("glide-supervisor".into()).spawn(supervise).expect("supervisor thread");
@@ -269,7 +266,7 @@ fn hand_over(l: AppLaunch) -> ExitCode {
         std::thread::sleep(Duration::from_millis(500));
     }
     if !l.background {
-        message(None, "Glide is already running, but it doesn't answer. Quit it from the notification area (or end Glide.exe in Task Manager) and start it again.", MB_ICONWARNING);
+        prompt::say(None, Mark::Attention, "Glide is already running, but it doesn’t answer", "Quit it from the notification area, or end Glide.exe in Task Manager, and start it again.");
     }
     ExitCode::FAILURE
 }
@@ -891,7 +888,7 @@ fn open_session(id: &str) {
     crate::viewer_log!("opening a window for {id}");
     if let Err(e) = super::setup::spawn_args(&app().exe, &[app_args::SESSION_FLAG.to_string(), id.to_string()]) {
         state().launching.remove(id);
-        message(None, &format!("Glide couldn't open a window for this computer.\n\n{e}"), MB_ICONERROR);
+        prompt::say(None, Mark::Attention, "Glide couldn’t open a window for this computer", &e);
     }
 }
 
@@ -1073,13 +1070,19 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
             post(WM_REFRESH);
         }
         Msg::PairPrompt { seq, code, name, peer, viewer_key, host_key } => {
-            let t = super::prompt::PairText {
-                text: format!("A Mac at {peer} asks to control this PC.\nIf you started pairing on that Mac, type the 6-digit code it shows."),
-                code,
-                detail: format!("Mac name: {name}\nMac (viewer) key: {viewer_key}\nThis PC's key: {host_key}\nOnce paired, this Mac can see this screen and use the keyboard and mouse."),
+            let ask = Prompt {
+                heading: "Let another computer control this PC?".into(),
+                text: format!("The computer at {peer} asks for it. If you started pairing there, type the 6-digit code it shows."),
+                mark: Mark::Pair,
+                middle: Middle::Type(code),
+                facts: vec![("Computer".into(), display_safe(&name, 64)), ("Its key".into(), viewer_key), ("This PC’s key".into(), host_key)],
+                note: "Once paired, it can see this screen and use the keyboard and mouse.".into(),
+                answers: vec![("Pair".into(), Kind::Primary)],
+                no: "Cancel".into(),
+                ..Default::default()
             };
-            prompt(c.clone(), seq, move |cancel| {
-                let ok = super::prompt::ask_pairing_typed(None, t, cancel, "Glide — Pair with a Mac").unwrap_or_else(|e| {
+            request(c.clone(), seq, move |cancel| {
+                let ok = prompt::request(None, "Glide — Pair with a computer", ask, prompt::Ask { cancel: Some(&cancel), ..Default::default() }).unwrap_or_else(|e| {
                     crate::viewer_log!("pairing prompt: {e}");
                     false
                 });
@@ -1087,19 +1090,24 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
             });
         }
         Msg::CloudPrompt { seq, text, detail, timeout_s } => {
-            prompt(c.clone(), seq, move |cancel| {
+            request(c.clone(), seq, move |cancel| {
                 let start = Instant::now();
                 let total = Duration::from_secs(u64::from(timeout_s));
-                let spec = super::prompt::PromptSpec {
-                    title: "Glide — Remote session request".into(),
-                    t: super::prompt::PairText { text, code: String::new(), detail },
-                    confirm: "Accept".into(),
-                    cancel: "Decline".into(),
-                    code_pt: 12,
-                    on_confirm: None,
-                    live_code: Some(Box::new(move || format!("Declines automatically in {} s", total.saturating_sub(start.elapsed()).as_secs()))),
+                let left = move || format!("Declines by itself in {} s", total.saturating_sub(start.elapsed()).as_secs());
+                let (heading, about) = text.split_once('\n').unwrap_or((&text, ""));
+                let (facts, note) = crate::ui::prompt::facts(&detail);
+                let ask = Prompt {
+                    heading: heading.into(),
+                    text: about.into(),
+                    mark: Mark::Organization,
+                    middle: Middle::Line(left()),
+                    facts,
+                    note,
+                    answers: vec![("Accept".into(), Kind::Primary)],
+                    no: "Decline".into(),
+                    ..Default::default()
                 };
-                let accept = super::prompt::ask(None, spec, cancel).unwrap_or_else(|e| {
+                let accept = prompt::request(None, "Glide — Remote session request", ask, prompt::Ask { cancel: Some(&cancel), live: Some(Box::new(left)), ..Default::default() }).unwrap_or_else(|e| {
                     crate::viewer_log!("session request prompt: {e}");
                     false
                 });
@@ -1116,7 +1124,7 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
 }
 
 /// Shows a prompt on a thread of its own (it has its own modal loop) and sends the answer.
-fn prompt(c: Arc<Conn>, seq: u64, show: impl FnOnce(Arc<AtomicBool>) -> Msg + Send + 'static) {
+fn request(c: Arc<Conn>, seq: u64, show: impl FnOnce(Arc<AtomicBool>) -> Msg + Send + 'static) {
     let cancel = Arc::new(AtomicBool::new(false));
     if let Some(old) = state().prompts.insert(seq, cancel.clone()) {
         old.store(true, Ordering::SeqCst);
@@ -1185,7 +1193,7 @@ fn supervise() {
                         st.agent_note = Some(p.message().into());
                         if p != Permanent::Policy {
                             drop(st);
-                            warn("Your Macs can't control this PC", p.message());
+                            warn("Other computers can't control this PC", p.message());
                             post(WM_REFRESH);
                             continue;
                         }
@@ -1467,7 +1475,7 @@ fn on_command(hwnd: HWND, id: usize) {
         ID_ALLOW => {
             let on = !view().allow;
             if let Err(e) = set_allow(on) {
-                message(None, &e, MB_ICONWARNING);
+                prompt::say(None, Mark::Attention, "That didn’t work", &e);
             }
         }
         ID_PAIR => show_this_computer(None, true),
@@ -1481,15 +1489,18 @@ fn on_command(hwnd: HWND, id: usize) {
             };
             if windows > 0 {
                 // Modal windows are open: close them first (their loops run inside this one).
-                message(None, "Close Glide's windows first, then quit.", MB_ICONINFORMATION);
+                prompt::say(None, Mark::Info, "Close Glide’s windows first, then quit", "");
                 return;
             }
             if allow
-                && message(
+                && !prompt::confirm(
                     Some(hwnd),
-                    "Quit Glide?\n\nYour Macs can't control this computer until Glide starts again (the next time you sign in, or when you open Glide). Open session windows stay open.",
-                    MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
-                ) != IDOK
+                    Mark::Info,
+                    "Quit Glide?",
+                    "Other computers can’t control this one until Glide starts again: the next time you sign in, or when you open Glide. Open session windows stay open.",
+                    ("Quit", Kind::Primary),
+                    "Cancel",
+                )
             {
                 return;
             }
