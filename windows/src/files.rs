@@ -2822,6 +2822,11 @@ pub(crate) mod tests {
         b.disconnected();
         wait_for(&arx, |n| matches!(n, Notice::Failed(_)));
         eventually("receiver folder emptied", || walk_names(&a_dir).is_empty());
+        // A host has a service per session: nothing may stay behind.
+        for s in [a, b] {
+            s.stop();
+            eventually("both threads end", || Arc::strong_count(&s.sh) == 1);
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 
