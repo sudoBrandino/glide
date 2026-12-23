@@ -18,12 +18,30 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
+- Mac, controlling a PC: a **Controls** menu for the session. It's a button in the window's title
+  bar. In full screen, move the pointer to the middle of the top edge and a bar slides in with the
+  computer's name, the delay, Controls, and buttons to leave full screen or disconnect. ⌃⌥⇧Space opens
+  the menu too, also while the PC has the keyboard. The PC doesn't need an update for any of this. In
+  the menu:
+  - **Stream Resolution** and **Frame Rate**. They match this Mac's display unless you set a limit,
+    for a slow or metered connection. Both are also in Settings → General.
+  - **Send to PC**: Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer.
+  - **Stats Overlay** (⌃⌥⇧H): frame rate, decode time, delay and bandwidth.
+  - **Refresh Picture** (⌃⌥⇧R), full screen, keyboard and modifier mapping, reconnect, disconnect.
 - When you control a Windows PC from a Mac and the PC shows an administrator (UAC) prompt or its lock
   screen, the Mac now says so instead of leaving a picture that has stopped. Such a screen can still
   only be answered at the PC. The picture comes back by itself afterwards, and nothing you typed in the
   meantime arrives on the PC. Needs this version on both computers.
 - Windows: before **Repair firewall…** and USB sharing open an administrator prompt while the PC is
   being controlled through Glide, Glide says that someone has to be at the PC to answer it.
+
+### Changed
+
+- Mac, controlling a PC: in full screen, the Mac's menu bar and Dock no longer slide in over the PC's
+  own top and bottom edges. The new bar has the session's controls.
+- Mac, controlling a PC: the session window keeps its size when the PC's picture only changes its
+  resolution, not its shape.
+- Mac, controlling a PC: ⌃⌥⇧H and ⌃⌥⇧R are session shortcuts now and are no longer sent to the PC.
 
 ### Fixed
 
