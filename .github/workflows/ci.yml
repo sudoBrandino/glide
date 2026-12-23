@@ -425,6 +425,10 @@ jobs:
           $exe = cargo test --locked --lib --no-run --message-format=json | ConvertFrom-Json |
             Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | Select-Object -Last 1 -ExpandProperty executable
           tests\repair-unelevated.ps1 -TestExe $exe
+      # Shows a protected desktop for a moment, so it is ignored elsewhere.
+      - name: Protected desktop is noticed, and capture and input recover
+        timeout-minutes: 6
+        run: cargo test --locked --lib a_protected_desktop_is_noticed_and_input_recovers -- --ignored --nocapture
       - name: Probe smoke test
         shell: pwsh
         run: |

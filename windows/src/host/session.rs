@@ -725,7 +725,8 @@ mod tests {
             let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let (stream, peer) = l.accept().unwrap();
-            let (to_viewer, to_host) = ([1; 32], [2; 32]);
+            let random = || crate::identity::Identity::generate().public();
+            let (to_viewer, to_host) = (random(), random());
             let hello = Hello { version: PROTOCOL_VERSION, codec_caps: caps, view_w: 1920, view_h: 1080, mode: 0, max_fps: 60, client_name: "test".into() };
             let authed = Authed {
                 stream,

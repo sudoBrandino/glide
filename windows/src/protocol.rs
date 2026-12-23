@@ -39,6 +39,8 @@ pub const CAP_USB: u32 = 1 << 18;
 pub const CAP_UDP_VIDEO: u32 = 1 << 19;
 /// Pasting files copied on the host (§6.7). Means nothing without `CAP_CLIPBOARD` and `CAP_FILES`.
 pub const CAP_FILE_CLIP: u32 = 1 << 20;
+/// The viewer understands `HostState` (§3.7).
+pub const CAP_HOST_STATE: u32 = 1 << 21;
 
 /// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
 pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
@@ -122,6 +124,17 @@ pub const MSG_CURSOR_SHAPE: u8 = 0x42;
 pub const MSG_CURSOR_SHAPE_REF: u8 = 0x43;
 /// Host → viewer (§3.6): `u32 flags` (INPUT_CAPS_*), only to viewers with CAP_INPUT_EXT.
 pub const MSG_INPUT_CAPS: u8 = 0x44;
+/// Host → viewer (§3.7): `u8 screen` (HOST_SCREEN_*), `u8 access` (HOST_ACCESS_*), only to viewers
+/// with CAP_HOST_STATE.
+pub const MSG_HOST_STATE: u8 = 0x46;
+pub const HOST_SCREEN_DESKTOP: u8 = 0;
+pub const HOST_SCREEN_ADMIN_PROMPT: u8 = 1;
+pub const HOST_SCREEN_LOCK: u8 = 2;
+pub const HOST_SCREEN_PROTECTED: u8 = 3;
+pub const HOST_SCREEN_OTHER_SESSION: u8 = 4;
+/// `HostState.access`: the stream shows the screen; the viewer's input reaches it.
+pub const HOST_ACCESS_SHOWN: u8 = 1;
+pub const HOST_ACCESS_INPUT: u8 = 2;
 pub const MSG_CLIPBOARD_CAPS: u8 = 0x51;
 /// Per-frame host pipeline timestamps (§3.4), host -> client.
 pub const MSG_FRAME_TIMING: u8 = 0x81;
@@ -741,6 +754,9 @@ pub enum HostMsg {
     DisplayChanged { display_id: u32, reason: u8, requested: u32 },
     /// §3.6: the input-extension messages this host accepts (`INPUT_CAPS_*`).
     InputCaps { flags: u32 },
+    /// §3.7: what the host's screen shows (`HOST_SCREEN_*`) and what the viewer can do with it
+    /// (`HOST_ACCESS_*`).
+    HostState { screen: u8, access: u8 },
     /// Security keys (§7): `SkCaps`, `SkOpen`, `SkData`, `SkAck`, `SkClose`. A §7 message too
     /// short for its fields decodes as `Unknown` (dropped, the session stays up, §7.7).
     Sk(crate::seckey::SkMsg),
@@ -1124,6 +1140,7 @@ impl HostMsg {
             }
             MSG_DISPLAY_CHANGED => HostMsg::DisplayChanged { display_id: r.u32()?, reason: r.u8()?, requested: r.u32()? },
             MSG_INPUT_CAPS => HostMsg::InputCaps { flags: r.u32()? },
+            MSG_HOST_STATE => HostMsg::HostState { screen: r.u8()?, access: r.u8()? },
             t if crate::seckey::SkMsg::is_sk_type(t) => match crate::seckey::SkMsg::decode(buf) {
                 Ok(m) => HostMsg::Sk(m),
                 Err(_) => HostMsg::Unknown { msg_type: t }, // malformed: dropped (§7.7)
@@ -1236,6 +1253,7 @@ impl HostMsg {
                 Writer::new(MSG_DISPLAY_CHANGED).u32(*display_id).u8(*reason).u32(*requested).finish()
             }
             HostMsg::InputCaps { flags } => Writer::new(MSG_INPUT_CAPS).u32(*flags).finish(),
+            HostMsg::HostState { screen, access } => vec![MSG_HOST_STATE, *screen, *access],
             HostMsg::Sk(m) => m.encode(),
             HostMsg::Usb(m) => m.encode(),
             HostMsg::Unknown { msg_type } => vec![*msg_type],

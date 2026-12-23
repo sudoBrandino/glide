@@ -14,6 +14,8 @@
 //! - `session`: one streaming session over the platform's picture, input and cursor (the Linux host;
 //!   `win::session` moves here), `cursor`: what the viewer was told about the cursor;
 //! - `evdev`: HID usage → Linux key code;
+//! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
+//!   the viewer is told (§3.7);
 //! - `hdr`: HDR desktops (scRGB) → SDR: SDR white level, capture format choice, and a reference
 //!   of the GPU tone-mapping math.
 //!
@@ -28,6 +30,7 @@ pub mod hdr;
 pub mod input;
 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
 pub mod linux;
+pub mod screen;
 pub mod session;
 pub mod stream;
 pub mod trust;

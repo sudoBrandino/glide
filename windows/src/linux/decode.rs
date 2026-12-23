@@ -51,13 +51,11 @@ impl Decoder {
                 return Err(format!("this FFmpeg can't decode {}", codec.name()));
             }
             self.ctx = ff::avcodec_alloc_context3(c);
-            if self.ctx.is_null() {
-                return Err("out of memory".into());
-            }
+            let ctx = self.ctx.as_mut().ok_or("out of memory")?;
             // No frame of delay: threads share one picture instead of each taking its own.
-            (*self.ctx).flags |= ff::AV_CODEC_FLAG_LOW_DELAY as c_int;
-            (*self.ctx).thread_type = ff::FF_THREAD_SLICE as c_int;
-            (*self.ctx).thread_count = 0;
+            ctx.flags |= ff::AV_CODEC_FLAG_LOW_DELAY as c_int;
+            ctx.thread_type = ff::FF_THREAD_SLICE as c_int;
+            ctx.thread_count = 0;
             match ff::avcodec_open2(self.ctx, c, null_mut()) {
                 0 => Ok(()),
                 e => Err(format!("{} decoder: error {e}", codec.name())),

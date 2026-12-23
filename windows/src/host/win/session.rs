@@ -23,6 +23,7 @@
 use super::capture::{primary_output, Device, Duplicator, Output};
 use super::convert::{Converter, MAX_IN_FLIGHT};
 use super::cursor::{self, CursorShared};
+use super::desktop;
 use super::encoder::{self, EncodedFrame, Encoder};
 use super::hr;
 use super::inject::Injector;
@@ -30,6 +31,7 @@ use crate::handshake::fingerprint;
 use crate::host::auth::Authed;
 use crate::host::input::PxRect;
 use crate::host::log;
+use crate::host::screen::{Screen, ScreenState};
 use crate::host::stream::{dispatch_permitted, sender, Action};
 use crate::host::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config, EncoderFailures};
 use crate::net::Sender;
@@ -55,6 +57,10 @@ const MAX_QUEUED: usize = 2;
 const VIEW_DEBOUNCE: Duration = Duration::from_millis(350);
 /// How long the loop waits for the encoder to give back an NV12 texture before trying later.
 const RESERVE_WAIT: Duration = Duration::from_millis(50);
+/// How often the loop checks what the screen shows (the desktop, or a secure one).
+const SCREEN_EVERY: Duration = Duration::from_millis(250);
+/// Capture that couldn't start is tried again after this long, or as soon as the desktop is back.
+const CAPTURE_RETRY: Duration = Duration::from_millis(500);
 
 /// Requests from the receiver thread to the video loop.
 struct Control {
@@ -234,6 +240,10 @@ pub fn run(a: Authed, opts: &SessionOpts, authorized: &dyn Fn() -> bool, stop: A
         last_error: None,
         keyframe_acked: 0,
         encoder_failures: EncoderFailures::default(),
+        screen: ScreenState::default(),
+        screen_checked: None,
+        tell_screen: hello.codec_caps & crate::protocol::CAP_HOST_STATE != 0,
+        capture_retry: None,
     };
     let mut last_trust_check = Instant::now();
     while !stop.load(Ordering::SeqCst) && !tx.is_closed() {
@@ -365,6 +375,13 @@ struct Video {
     keyframe_acked: u64,
     /// Runtime failures per encoder on the current capture device (repeat offenders tried last).
     encoder_failures: EncoderFailures,
+    /// What the screen shows (PROTOCOL.md §3.7).
+    screen: ScreenState,
+    screen_checked: Option<Instant>,
+    /// The viewer understands `HostState`.
+    tell_screen: bool,
+    /// Capture couldn't start: don't try again before this.
+    capture_retry: Option<Instant>,
 }
 
 impl Video {
@@ -408,8 +425,36 @@ impl Video {
         self.control.request_keyframe();
     }
 
+    /// Notices a secure desktop (an administrator prompt, the lock screen) coming up or going away:
+    /// tells the viewer, and lets input and capture recover at once when the desktop is back.
+    fn check_screen(&mut self, injector: &Mutex<Injector>) {
+        let now = Instant::now();
+        if self.screen_checked.is_some_and(|t| now.duration_since(t) < SCREEN_EVERY) {
+            return;
+        }
+        self.screen_checked = Some(now);
+        let (before, shows) = (self.screen.seen(), desktop::screen());
+        let msg = self.screen.observe(shows, now);
+        if shows != before {
+            log(&format!("session {}: this PC shows {}", self.id, shows.describe()));
+            if shows == Screen::Desktop {
+                self.capture_retry = None;
+                // Also when capture never stopped: what was held then is released now.
+                injector.lock().unwrap_or_else(|e| e.into_inner()).retry_releases();
+            }
+        }
+        if let (Some(m), true) = (msg, self.tell_screen) {
+            self.out.send(m.encode());
+        }
+    }
+
     fn step(&mut self, injector: &Mutex<Injector>, cursor: &CursorShared) {
+        self.check_screen(injector);
         if self.pipe.is_none() {
+            if self.capture_retry.is_some_and(|t| Instant::now() < t) {
+                thread::sleep(Duration::from_millis(50));
+                return;
+            }
             match build_pipe() {
                 Ok(p) => {
                     log(&format!(
@@ -432,6 +477,7 @@ impl Video {
                     // Rotated outputs: the cursor thread polls GetCursorInfo instead.
                     cursor.set_dxgi(matches!(p.out.rotation, DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED));
                     self.last_error = None;
+                    self.capture_retry = None;
                     self.encoder_failures.clear(); // a new device: give every encoder a new chance
                     self.pipe = Some(p);
                     self.control.reconfig.store(true, Ordering::SeqCst);
@@ -441,7 +487,7 @@ impl Video {
                     self.error(format!(
                         "capture unavailable: {e} (the secure desktop — UAC prompt, lock or sign-in screen — can't be captured; retrying)"
                     ));
-                    thread::sleep(Duration::from_millis(500));
+                    self.capture_retry = Some(Instant::now() + CAPTURE_RETRY);
                     return;
                 }
             }
@@ -481,6 +527,7 @@ impl Video {
             Err(e) => {
                 self.error(format!("capture lost ({}); re-creating it", hr(&e)));
                 self.drop_pipe(cursor);
+                self.screen_checked = None; // probably a secure desktop: look now
                 return;
             }
         };
@@ -648,6 +695,12 @@ impl Video {
         }
         Ok(())
     }
+}
+
+/// Why capture can't start now, if it can't.
+#[cfg(test)]
+pub(super) fn capture_error() -> Option<String> {
+    build_pipe().err()
 }
 
 fn build_pipe() -> Result<Pipe, String> {

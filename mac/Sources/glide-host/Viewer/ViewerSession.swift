@@ -134,6 +134,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var sentViewSize: (w: Int, h: Int)?
     private var lastKeyframeRequest = Date.distantPast
     private var scroll = ScrollAccumulator()
+    /// Closed while input doesn't reach the PC's screen (PROTOCOL.md §3.7).
+    private var inputGate = HostInputGate()
     private var pendingPair: SecureChannel.ViewerConnected?
     private var pairConfirmed = false
     private var pairingAlert: NSAlert?
@@ -278,7 +280,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private func applyOverlay() {
         let cardWasVisible = !card.isHidden
         card.render(overlay.card)
-        video.setDimmed(overlay.dimsLastFrame)
+        video.setDimmed(overlay.dimsLastFrame || overlay.dimsStoppedPicture, hold: overlay.dimsStoppedPicture)
         let pillUp = overlay.showsKeyboardPill
         pill.setVisible(pillUp)
         if toastBelowPill.isActive != pillUp {
@@ -290,9 +292,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         if overlay.card.isVisible {
             if video.active {
                 video.active = false
-                video.resetHostCursor()
+                // The PC sends its pointer's shape only when it changes: keep it for when the
+                // desktop is back.
+                if !overlay.dimsStoppedPicture { video.resetHostCursor() }
             }
         } else if cardWasVisible {
+            video.active = overlay.streaming
             window.makeFirstResponder(video)
         }
     }
@@ -747,6 +752,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             cursorShapes.removeAll()
             cursorBytes = 0
             video.active = true
+            inputGate = HostInputGate()
             overlay.streamStarted()
             applyOverlay()
             applyConfig(cfg)
@@ -777,9 +783,24 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             if let s = cursorShapes[id] { video.setHostCursor(s) } else { video.resetHostCursor() }
         case let .cursorPos(_, _, visible):
             video.setHostCursorVisible(visible)
+        case let .hostState(state):
+            guard phase == .streaming else { return }
+            hostScreenChanged(state.effective)
         default:
             break
         }
+    }
+
+    /// The PC shows an administrator prompt, its lock screen or the desktop again (§3.7).
+    private func hostScreenChanged(_ s: HostScreenState) {
+        viewerLog("the PC's screen: \(s.screen), shown \(s.access.contains(.shown)), input \(s.access.contains(.input))")
+        if inputGate.setOpen(s.access.contains(.input)) {
+            channel?.send(ClientMessage.releaseAll.encoded)
+            scroll.reset()
+        }
+        overlay.hostScreenChanged(s)
+        applyOverlay()
+        if s.access == [.shown] { toast.show(HostScreenText.viewOnly(s.screen), seconds: 8) }
     }
 
     private func applyConfig(_ cfg: VideoConfig) {
@@ -1037,6 +1058,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         send(.releaseAll)
         scroll.reset()
         keys.reset()
+        inputGate.forgetHeld()
     }
 
     var capturingKeys: Bool {
@@ -1044,7 +1066,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             && (cloud?.permissions?.control ?? true)  // view-only managed session: keys stay on this Mac
     }
 
-    func sendKey(usage: UInt16, down: Bool) { send(.key(usage: usage, down: down)) }
+    func sendKey(usage: UInt16, down: Bool) {
+        if inputGate.key(usage, down: down) { send(.key(usage: usage, down: down)) }
+    }
 
     func shortcut(_ s: ViewerShortcut) {
         // From inside the event tap / key monitor: act after it returns (closing the window stops
@@ -1062,17 +1086,20 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         }
     }
 
-    func pointerMoved(x: Float, y: Float) { send(.mouseMove(x: x, y: y)) }
+    func pointerMoved(x: Float, y: Float) {
+        if inputGate.isOpen { send(.mouseMove(x: x, y: y)) }
+    }
 
     func mouseButton(_ button: UInt8, down: Bool) {
         // Held-back Control/Option/Shift apply to the click (Shift-click, Ctrl-click); the filter
         // also tracks the button so modifiers pressed mid-drag reach the PC at once.
         keys.mouseButton(button, down: down)
-        send(.mouseButton(button: button, down: down))
+        if inputGate.button(button, down: down) { send(.mouseButton(button: button, down: down)) }
     }
 
     func scrolled(dx: Double, dy: Double, precise: Bool) {
         if capturingKeys { keys.flushModifiers() }
+        guard inputGate.isOpen else { return }
         if let n = scroll.add(dx: dx, dy: dy, precise: precise) { send(.mouseWheel(dx: n.dx, dy: n.dy)) }
     }
 

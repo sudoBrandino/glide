@@ -394,7 +394,8 @@ in place (unused) so a rollback to v1 binaries still works.
 sync (§5), `9` audio PCM, `10` audio Opus (reserved) (§3.2), `11` file transfer (§6), `12` input
 extensions (§3.6), `13` display selection (§3.5), `14–15` viewer keyboard geometry (a 2-bit
 field, §3.6), `16` clipboard privacy (§5), `17` security keys (§7), `18` USB redirection (§8, specified, not
-implemented), `19` UDP video transport (§9), `20` pasting copied files (§6.7). Hosts ignore bits
+implemented), `19` UDP video transport (§9), `20` pasting copied files (§6.7), `21` host screen state
+(§3.7). Hosts ignore bits
 they don't know;
 codec selection looks at bits 0–7 only.
 `mode`: `0` fast (4:2:0 only), `1` sharp (4:4:4 every frame), `2` **hybrid** (4:2:0 while the screen
@@ -441,6 +442,7 @@ dimensions separately.
 | `0x43` | CursorShapeRef | `u32 shape_id` — switch to a previously sent shape |
 | `0x44` | InputCaps | `u32 flags` — which §3.6 input messages the host accepts (only to clients with caps bit 12) |
 | `0x45` | — | reserved for §3.6 |
+| `0x46` | HostState | `u8 screen`, `u8 access` — the host shows a screen the viewer can't see or use, see §3.7 (only to clients with caps bit 21) |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only to clients with caps bit 8) |
 | `0x51` | ClipboardCaps | `u32 formats`, `u32 max_bytes` — see §5 (only to clients with caps bit 8) |
 | `0x60` | AudioConfig | see §3.2 (only to clients with caps bit 9) |
@@ -813,6 +815,74 @@ KeyExtra LockState {caps}                 19 00 01
 KeyExtra ConsumerKey {0xcd play, down}    19 01 cd00 01
 ```
 
+## 3.7 Host screen state (v1.12)
+
+A host can show a screen that its stream can't carry or that the viewer's input doesn't reach. On
+Windows that is the **secure desktop**: administrator (UAC) prompts and the lock and sign-in
+screens. Without this message the viewer sees a picture that has stopped, and no reason.
+
+**Capability.** ClientHello `codec_caps` bit **21** = `HOST_STATE`. A host sends `0x46` only to
+viewers that set it. An older host ignores the bit and never sends the message, so a viewer must not
+conclude anything from its absence.
+
+`HostState` (`0x46`, H→C): `u8 screen`, `u8 access`.
+
+| `screen` | what the host shows |
+|----|----|
+| 0 | the user's desktop (the normal state) |
+| 1 | an administrator approval prompt |
+| 2 | the lock or sign-in screen (on Windows also the Ctrl+Alt+Del screen) |
+| 3 | another protected screen, or the host can't tell which |
+| 4 | another session: the streamed user's session is still running, but isn't the one at the screen (after *Switch user*, which can also leave the sign-in screen there) |
+
+| `access` bit | meaning |
+|----|----|
+| 0 | the stream shows this screen |
+| 1 | the viewer's input reaches this screen |
+
+Rules:
+- The state at `ServerHello` is `{0, 3}`: the desktop, shown and controllable. The host sends
+  `HostState` when the state differs from what the viewer was last told, so a session that starts
+  while the PC is locked gets one right after `ServerHello`.
+- `screen` 0 always comes with `access` 3, and a viewer treats `screen` 0 with any other `access` as
+  `{0, 3}`: a normal desktop never locks input out.
+- `access` bit 1 without bit 0 is forbidden: nobody answers a prompt they can't see. A host never
+  sends it, and a viewer treats it as `access` 0.
+- `screen` 4 always comes with `access` 0, and a viewer treats any other `access` as 0. A paired
+  computer is trusted by the streamed user, not by the other people who use the host, so a host
+  never shows or controls another session.
+- A view-only session (ENTERPRISE.md §6.3) changes nothing here: `access` describes the host's
+  screen, not the session's permissions.
+- This version reports no prompt on the normal desktop: not an administrator prompt with the secure
+  desktop turned off in Windows, nor a window of a program running as administrator. The host drops
+  input to those alone, and the rest of the desktop stays usable; with bit 1 clear the viewer would
+  stop all of it.
+- While `access` bit 0 is clear the host sends no new `VideoFrame`. When the desktop returns it sends
+  `HostState {0, 3}` and a keyframe (with a `VideoConfig` before it if the configuration changed), in
+  either order.
+- A viewer without `access` bit 0 says what the host is showing instead of leaving the stopped
+  picture on its own. Only a `HostState` ends that message: a `VideoFrame` sent earlier can arrive
+  after it, above all over UDP (§9).
+- Without bit 1 a viewer sends `ReleaseAll` once and then no input until the bit returns, so that
+  nothing typed at a stopped picture arrives somewhere else later. From then on it sends new presses
+  only: a key or button still held from before is neither pressed again (auto-repeat included) nor
+  released on the host. The viewer's own shortcuts (disconnect, leaving full screen) keep working
+  throughout.
+- Everything else goes on in every state: clipboard, files, sound, `Ping` / `Pong`.
+- The host doesn't rely on the viewer for that: it keeps a release it couldn't deliver pending and
+  retries it when the desktop returns.
+- Viewers treat an unknown `screen` as 3, and ignore unknown `access` bits and any bytes after the two
+  fields. The message carries no text: the viewer words it, and what a prompt is about stays on the
+  host.
+
+Reference encodings (`docs/display-vectors.json`):
+
+```
+HostState {administrator prompt, no access}   46 01 00
+HostState {lock screen, seen and controlled}  46 02 03
+HostState {desktop}                           46 00 03
+```
+
 ## 4. Test vectors
 
 - `docs/noise-vectors.json`: the official Noise_XX_25519_ChaChaPoly_SHA256 vectors (cacophony,
@@ -824,7 +894,7 @@ KeyExtra ConsumerKey {0xcd play, down}    19 01 cd00 01
   `tools/gen_vectors.py` (Python reference); CI regenerates and compares it.
 - `docs/test-vectors-rust.json`: the same schema with other inputs, generated by the Rust
   implementation (`GLIDE_REGEN_VECTORS=1 cargo test rust_transcript`).
-- `docs/display-vectors.json`: §3.5 message encodings and identity-matching cases, generated by
+- `docs/display-vectors.json`: §3.5 and §3.7 message encodings and identity-matching cases, generated by
   `tools/mock_host.py --display-vectors`; CI regenerates and compares it.
 - `docs/file-transfer-vectors.json` (§6) and `docs/input-vectors.json` (§3.6): message encodings
   (and, for files, name-sanitizer cases) generated by `tools/mock_host.py --file-vectors` /
