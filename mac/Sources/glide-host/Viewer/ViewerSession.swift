@@ -140,21 +140,41 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var cursorShapes: [UInt32: HostCursorShape] = [:]
     private var cursorBytes = 0
     private var rttText = ""
+    private var rttMs: Double?
+    /// What this session shows and asks for (viewer.json; GlideApp applies changes to every session).
+    private var resolution: StreamResolution
+    private var frameRate: FrameRateLimit
+    private var sentMaxFps = 0
+    /// Whether the other computer runs Windows (the menu's Send to PC).
+    private let hostIsWindows: Bool
+    private let titlebarButton = SessionTitlebarButton()
+    /// Full screen only: the bar at the top (`bar` decides when it shows).
+    private let barView = ConnectionBarView()
+    private var bar: ConnectionBar
+    private var barTimer: Timer?
+    private let pillTop: NSLayoutConstraint
+    private let statsView = SessionStatsView()
+    private(set) var statsShown = false
+    private var meter = SessionMeter()
+    private var lastSample = SessionCounters()
+    private var rates = SessionRates()
     /// ⌃⌥⇧K: keys stay with this Mac until the user clicks the session (or the window becomes
     /// key again, or ⌃⌥⇧K once more).
     private(set) var keyboardReleased = false
-    /// The session menu (⌃⌥⇧Space) is tracking: its keys must reach the menu.
+    /// The Controls menu is tracking: its keys must reach the menu.
     private var menuOpen = false
+    /// Kept until the next one: an item's action may run just after the menu has closed.
+    private var controlsMenu: NSMenu?
     private var hintShown = false
     private let toast = ToastView()
-    /// Builds the session menu (⌃⌥⇧Space); set by the app.
-    var sessionMenu: (() -> NSMenu?)?
+    /// Commands the app carries out: windows of its own, and the settings every session shares.
+    var onAppCommand: ((SessionCommand) -> Void)?
     /// Managed session (ENTERPRISE.md §5.3): the cloud connector, else nil for a LAN connection.
     /// It never reconnects on its own: every attempt is a new session request (and approval).
     let cloud: CloudConnector?
 
     init(target: ViewerTarget, dialCandidates: (() -> [ViewerTarget])? = nil, connectionID: String?, label: String, identity: Curve25519.KeyAgreement.PrivateKey,
-         remap: Bool, forcePair: Bool, fullscreen: Bool, cloud: CloudConnector? = nil) {
+         remap: Bool, forcePair: Bool, fullscreen: Bool, settings: ViewerConfig, platform: String?, cloud: CloudConnector? = nil) {
         self.cloud = cloud
         self.target = target
         self.candidatesProvider = dialCandidates
@@ -163,6 +183,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         self.identity = identity
         self.forcePair = forcePair
         self.wantFullscreen = fullscreen
+        resolution = settings.streamResolution
+        frameRate = settings.maxFrameRate
+        bar = ConnectionBar(pinned: settings.pinConnectionBar)
+        hostIsWindows = SessionMenuState.isWindows(platform: platform, port: target.port)
         keys = KeyCapture(remap: remap)
 
         let frame = NSRect(x: 0, y: 0, width: 960, height: 540)
@@ -191,16 +215,23 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         ])
         // Under the safe area's top: clear of the notch (and the menu bar) in full screen.
         let safe = container.safeAreaLayoutGuide
+        statsView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(statsView)
+        NSLayoutConstraint.activate([
+            statsView.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 12),
+            statsView.topAnchor.constraint(equalTo: safe.topAnchor, constant: 12),
+        ])
+        pillTop = pill.topAnchor.constraint(equalTo: safe.topAnchor, constant: ViewerSession.pillInset)
         pill.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(pill)
         NSLayoutConstraint.activate([
             pill.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            pill.topAnchor.constraint(equalTo: safe.topAnchor, constant: 12),
+            pillTop,
             pill.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
         ])
         toast.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(toast)
-        let atTop = toast.topAnchor.constraint(equalTo: safe.topAnchor, constant: 24)
+        let atTop = toast.topAnchor.constraint(equalTo: safe.topAnchor, constant: ViewerSession.toastInset)
         toastAtTop = atTop
         toastBelowPill = toast.topAnchor.constraint(equalTo: pill.bottomAnchor, constant: 10)
         NSLayoutConstraint.activate([
@@ -208,7 +239,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             atTop,
             toast.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
         ])
+        // On top of everything: the connection bar.
+        barView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(barView)
+        NSLayoutConstraint.activate([
+            barView.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            barView.topAnchor.constraint(equalTo: safe.topAnchor),
+            barView.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
+        ])
         w.contentView = container
+        w.addTitlebarAccessoryViewController(titlebarButton)
         window = w
         video = v
         super.init()
@@ -216,6 +256,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         video.input = self
         keys.sink = self
         card.onAction = { [weak self] a in self?.cardAction(a) }
+        titlebarButton.onClick = { [weak self] v in self?.showControls(under: v) }
+        barView.perform = { [weak self] c in self?.perform(c) }
+        barView.onMenu = { [weak self] v in self?.showControls(under: v) }
         pill.onClick = { [weak self] in self?.setKeyboardReleased(false) }
         pill.toolTip = "Shortcuts stay on this Mac. Click here or in the session, or press \(ShortcutBindings.label(.releaseKeyboard)), to send keys to the PC again."
     }
@@ -279,6 +322,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let cardWasVisible = !card.isHidden
         card.render(overlay.card)
         video.setDimmed(overlay.dimsLastFrame)
+        renderControls()
         let pillUp = overlay.showsKeyboardPill
         pill.setVisible(pillUp)
         if toastBelowPill.isActive != pillUp {
@@ -333,9 +377,162 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         if !rttText.isEmpty { t += " — \(rttText)" }
         if keyboardReleased { t += " — keyboard released" }
         window.title = t
+        renderControls()
     }
 
-    /// The shortcut hint, once per session when the stream starts, and on entering full screen.
+    // MARK: Session controls
+
+    private static let pillInset: CGFloat = 12
+    private static let toastInset: CGFloat = 24
+
+    private var isFullScreen: Bool { window.styleMask.contains(.fullScreen) }
+
+    private var menuState: SessionMenuState {
+        var s = SessionMenuState(computer: hostName.isEmpty ? label : hostName, streaming: phase == .streaming)
+        s.control = cloud?.permissions?.control ?? true
+        s.hostIsWindows = hostIsWindows
+        s.fullScreen = isFullScreen
+        s.keyboardReleased = keyboardReleased
+        s.statsShown = statsShown
+        s.barPinned = bar.pinned
+        s.mapsModifiers = keys.remap
+        s.resolution = resolution
+        s.frameRate = frameRate
+        return s
+    }
+
+    /// One submenu for the Connection menu in the menu bar; nil when it doesn't apply here.
+    func submenuItems(_ m: SessionSubmenu) -> [SessionMenuItem]? { SessionMenu.submenu(m, menuState) }
+
+    func perform(_ c: SessionCommand) {
+        switch c {
+        case .toggleStats: toggleStats()
+        case .toggleFullScreen: toggleFullScreen()
+        case .toggleKeyboard: setKeyboardReleased(!keyboardReleased)
+        case .refreshPicture: refreshPicture()
+        case .reconnect: reconnect(nil)
+        // Not from inside the button or menu that asked for it: closing the window removes them.
+        case .disconnect: DispatchQueue.main.async { [weak self] in self?.close() }
+        case let .sendShortcut(s): for e in s.events { send(.key(usage: e.usage, down: e.down)) }
+        case .resolution, .frameRate, .toggleModifierMapping, .togglePinBar, .showComputers, .showSettings: onAppCommand?(c)
+        }
+    }
+
+    /// The shared settings changed (this menu, another session's, or Settings).
+    func apply(_ cfg: ViewerConfig, remap: Bool) {
+        setRemap(remap)
+        resolution = cfg.streamResolution
+        frameRate = cfg.maxFrameRate
+        sendStreamLimitsIfChanged()
+        if bar.pinned != cfg.pinConnectionBar {
+            bar.pinned = cfg.pinConnectionBar
+            if !bar.pinned { bar.reveal(now: ProcessInfo.processInfo.systemUptime) }
+        }
+        barChanged()
+    }
+
+    /// The Controls menu, just under the button that opened it.
+    private func showControls(under v: NSView) {
+        runMenu(at: NSPoint(x: 0, y: v.isFlipped ? v.bounds.maxY + 6 : v.bounds.minY - 6), in: v)
+    }
+
+    private func runMenu(at p: NSPoint, in v: NSView) {
+        guard !menuOpen else { return }
+        releaseAll()
+        menuOpen = true
+        bar.hold()
+        let menu = SessionMenuBuilder.menu(SessionMenu.build(menuState)) { [weak self] c in self?.perform(c) }
+        controlsMenu = menu
+        menu.popUp(positioning: nil, at: p, in: v)
+        menuOpen = false
+        bar.release(now: ProcessInfo.processInfo.systemUptime)
+        barChanged()
+    }
+
+    private func toggleStats() {
+        statsShown.toggle()
+        renderControls()
+    }
+
+    /// Ask for a whole new picture.
+    private func refreshPicture() {
+        guard phase == .streaming else { return }
+        send(.requestKeyframe)
+        toast.show("Refreshing the picture…", seconds: 1.5)
+    }
+
+    /// Once a second while streaming: the rates since the last time.
+    private func sampleStats() {
+        let now = meter.sample(at: hostTimeMicros())
+        rates = lastSample.timeUs == 0 ? SessionRates() : SessionRates.between(lastSample, now)
+        lastSample = now
+        renderControls()
+    }
+
+    /// Draws the bar's contents and the stats overlay.
+    private func renderControls() {
+        if !barView.isHidden || bar.visible { barView.render(menuState, delay: rttText) }
+        guard statsShown else { statsView.render(nil); return }
+        var s = SessionStats(computer: hostName.isEmpty ? label : hostName)
+        s.video = phase == .streaming ? config : nil
+        s.rates = rates
+        s.rttMs = rttMs
+        s.view = sentViewSize ?? (0, 0)
+        s.maxFps = sentMaxFps
+        s.keyboardReleased = keyboardReleased
+        statsView.render(s)
+    }
+
+    /// `bar` may have changed: show or hide the view, and run its timer only while it's needed.
+    /// The bar is a full-screen control; a window has the title bar's button.
+    private func barChanged() {
+        let up = isFullScreen && bar.visible
+        if up { barView.render(menuState, delay: rttText) }
+        barView.setVisible(up)
+        let below = up ? ConnectionBarView.height : 0
+        pillTop.constant = ViewerSession.pillInset + below
+        toastAtTop.constant = ViewerSession.toastInset + below
+        guard isFullScreen, bar.needsTimer else {
+            barTimer?.invalidate()
+            barTimer = nil
+            return
+        }
+        guard barTimer == nil else { return }
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.bar.tick(now: ProcessInfo.processInfo.systemUptime)
+            self.barChanged()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        barTimer = t
+    }
+
+    /// The bar's frame in the video view's coordinates (y down).
+    private var barFrame: NSRect { video.convert(barView.bounds, from: barView) }
+
+    func pointerSeen(at p: NSPoint?, dragging: Bool) -> Bool {
+        guard isFullScreen else { return false }
+        let was = (bar.visible, bar.needsTimer)
+        bar.pointer(p, width: video.bounds.width, top: video.safeAreaInsets.top, bar: barFrame, dragging: dragging,
+                    now: ProcessInfo.processInfo.systemUptime)
+        if (bar.visible, bar.needsTimer) != was { barChanged() }
+        return p.map(isOverControls) ?? false
+    }
+
+    func isOverControls(_ p: NSPoint) -> Bool { isFullScreen && bar.hit(p, bar: barFrame) }
+
+    fileprivate func fullScreenChanged() {
+        if isFullScreen {
+            // On screen long enough to be noticed, then out of the way.
+            bar.reveal(for: 5, now: ProcessInfo.processInfo.systemUptime)
+            toast.show(ShortcutBindings.fullScreenHint, seconds: 5)
+        } else {
+            bar.reset()
+        }
+        barChanged()
+    }
+
+    /// The shortcut hint, once per session when the stream starts (full screen has its own).
     private func showShortcutHint() {
         toast.show(ShortcutBindings.hint, seconds: 5)
     }
@@ -514,8 +711,15 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let decoder = VideoDecoder()
         self.decoder = decoder
         let videoView = self.video
-        decoder.onFrame = { [weak videoView] pb in
-            gate.present { videoView?.show(pb) }
+        let meter = SessionMeter()
+        self.meter = meter
+        lastSample = SessionCounters()
+        rates = SessionRates()
+        decoder.onFrame = { [weak videoView] pb, decodeUs in
+            gate.present {
+                videoView?.show(pb)
+                meter.shown(decodeUs: decodeUs)
+            }
         }
         decoder.onError = { [weak self] why in
             DispatchQueue.main.async { self?.decodeError(gen, why) }
@@ -523,6 +727,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let perms = cloud?.permissions
         ch.onMessage = { [weak self, weak ch] d in
             guard let ch else { return }
+            meter.received(bytes: d.count)
             self?.received(d, gen: gen, channel: ch, decoder: decoder, gate: gate, permissions: perms)
         }
         ch.onClose = { [weak self] err in DispatchQueue.main.async { self?.closed(gen, err) } }
@@ -610,16 +815,22 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     private func sendHello(_ ch: SecureChannel) {
-        let s = window.screen ?? NSScreen.main
-        let px = screenPixels(s)
+        let (px, fps) = streamLimits()
         sentViewSize = px
+        sentMaxFps = fps
         gate.openHello()
-        let fps = s?.maximumFramesPerSecond ?? 60
         var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac")
         if let p = cloud?.permissions, case let .hello(v, caps, w, h, mode, f, n) = hello {
             hello = .hello(version: v, caps: ManagedPermissions.viewerCaps(caps, p), viewW: w, viewH: h, mode: mode, maxFps: f, name: n)
         }
         ch.send(hello.encoded)
+    }
+
+    /// The picture size and frame rate to ask for: this Mac's display, within the settings' limits.
+    private func streamLimits() -> (size: (w: Int, h: Int), fps: Int) {
+        let s = window.screen ?? NSScreen.main
+        let px = screenPixels(s)
+        return (resolution.request(w: px.w, h: px.h), frameRate.request(screen: s?.maximumFramesPerSecond ?? 60))
     }
 
     private func screenPixels(_ s: NSScreen?) -> (w: Int, h: Int) {
@@ -755,7 +966,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             if !window.isKeyWindow { releaseAll() }
             if !hintShown {
                 hintShown = true
-                showShortcutHint()
+                if isFullScreen { fullScreenChanged() } else { showShortcutHint() }
             }
         case let .videoConfig(cfg):
             applyConfig(cfg)
@@ -763,7 +974,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             lastPong = ProcessInfo.processInfo.systemUptime
             if lastPong - streamStart >= 10 { backoff.reset() }
             let now = hostTimeMicros()
-            if now >= c { rttText = String(format: "%.1f ms", Double(now - c) / 1000) }
+            if now >= c {
+                rttMs = Double(now - c) / 1000
+                rttText = String(format: "%.1f ms", Double(now - c) / 1000)
+            }
             updateTitle()
         case let .cursorShape(id, w, h, hx, hy, bgra):
             guard w <= 256, h <= 256 else { return }
@@ -784,13 +998,13 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     private func applyConfig(_ cfg: VideoConfig) {
         let encodedSize = CGSize(width: Int(cfg.width), height: Int(cfg.height))
-        let changed = lastAppliedSize != encodedSize
+        let resize = SessionWindowSizing.shouldResize(from: lastAppliedSize, to: encodedSize)
         lastAppliedSize = encodedSize
         config = cfg
         video.videoSize = CGSize(width: CGFloat(cfg.width), height: CGFloat(cfg.height))
-        guard changed, cfg.width > 0, cfg.height > 0 else { return }
+        guard cfg.width > 0, cfg.height > 0 else { return }
         window.contentAspectRatio = NSSize(width: CGFloat(cfg.width), height: CGFloat(cfg.height))
-        guard !window.styleMask.contains(.fullScreen) else { return }
+        guard resize, !window.styleMask.contains(.fullScreen) else { return }
         // 1:1 physical pixels, shrunk (aspect kept) to fit the screen.
         let scale = window.backingScaleFactor
         var size = NSSize(width: CGFloat(cfg.width) / scale, height: CGFloat(cfg.height) / scale)
@@ -826,6 +1040,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 self.failed(self.generation, "Connection to \(self.label) timed out", retryAfter: nil)
                 return
             }
+            self.sampleStats()
             self.channel?.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
         }
         RunLoop.main.add(t, forMode: .common)
@@ -900,6 +1115,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         pairConfirmed = false
         config = nil
         rttText = ""
+        rttMs = nil
         video.active = false
         video.resetHostCursor()
         scroll.reset()
@@ -954,15 +1170,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     func toggleFullScreen() { window.toggleFullScreen(nil) }
 
-    /// ⌃⌥⇧Space: the session menu at the pointer (in the middle when the pointer is elsewhere).
+    /// ⌃⌥⇧Space: the Controls menu at the pointer (in the middle when the pointer is elsewhere).
     func showSessionMenu() {
-        guard !menuOpen, let menu = sessionMenu?() else { return }
-        releaseAll()
-        menuOpen = true
         let p = video.convert(window.mouseLocationOutsideOfEventStream, from: nil)
         let at = video.bounds.contains(p) ? p : NSPoint(x: video.bounds.midX, y: video.bounds.midY)
-        menu.popUp(positioning: nil, at: at, in: video)
-        menuOpen = false
+        runMenu(at: at, in: video)
     }
 
     func close() {
@@ -1057,6 +1269,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             case .reconnect: self.reconnect(nil)
             case .toggleFullScreen: self.toggleFullScreen()
             case .releaseKeyboard: self.setKeyboardReleased(true)
+            case .stats: self.toggleStats()
+            case .refreshPicture: self.refreshPicture()
             case .openMenu: self.showSessionMenu()
             }
         }
@@ -1097,14 +1311,20 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         if capturingKeys { keys.modifiersHeld() }
     }
 
-    @objc private func screenParametersChanged(_ n: Notification) { sendViewSizeIfChanged() }
+    @objc private func screenParametersChanged(_ n: Notification) { sendStreamLimitsIfChanged() }
 
-    fileprivate func sendViewSizeIfChanged() {
+    /// The window moved to another display, or a limit was changed: ask for what fits now.
+    fileprivate func sendStreamLimitsIfChanged() {
         guard phase == .streaming else { return }
-        let px = screenPixels(window.screen)
+        let (px, fps) = streamLimits()
+        if fps != sentMaxFps {
+            sentMaxFps = fps
+            viewerLog("frame rate -> up to \(fps) fps; sending SetMode")
+            send(.setMode(mode: .fast, bitrateKbps: 0, maxFps: UInt8(clamping: fps)))
+        }
         if let s = sentViewSize, s.w == px.w, s.h == px.h { return }
         sentViewSize = px
-        viewerLog("view size -> \(px.w)x\(px.h) (screen changed); sending ViewSize")
+        viewerLog("view size -> \(px.w)x\(px.h); sending ViewSize")
         send(.viewSize(w: UInt16(clamping: px.w), h: UInt16(clamping: px.h)))
     }
 
@@ -1113,6 +1333,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         cloud?.close(byUser: phase == .streaming)
         drop(keepLastFrame: false)
         phase = .stopped
+        barTimer?.invalidate()
+        barTimer = nil
         keys.stop()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -1127,8 +1349,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 extension ViewerSession: NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) { windowResignedKey() }
     func windowDidBecomeKey(_ notification: Notification) { windowBecameKey() }
-    func windowDidEnterFullScreen(_ notification: Notification) { showShortcutHint() }
-    func windowDidChangeScreen(_ notification: Notification) { sendViewSizeIfChanged() }
+    func windowDidEnterFullScreen(_ notification: Notification) { fullScreenChanged() }
+    func windowDidExitFullScreen(_ notification: Notification) { fullScreenChanged() }
+    func windowDidChangeScreen(_ notification: Notification) { sendStreamLimitsIfChanged() }
+    /// The Mac's menu bar and Dock stay away: they would slide over the PC's own top and bottom
+    /// edges. The connection bar is there instead.
+    func window(_ window: NSWindow, willUseFullScreenPresentationOptions proposed: NSApplication.PresentationOptions) -> NSApplication.PresentationOptions {
+        [.fullScreen, .hideMenuBar, .hideDock]
+    }
     func windowDidChangeOcclusionState(_ notification: Notification) {
         let visible = window.occlusionState.contains(.visible)
         gate.setVisible(visible)

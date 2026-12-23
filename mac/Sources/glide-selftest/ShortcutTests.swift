@@ -21,7 +21,8 @@ func viewerShortcutTests() {
           "shortcuts: ⌘ added, a modifier missing, or ⌘⌥⇧ (= Ctrl+Alt+Shift on the PC after the remap) is not the chord")
     check(b.match(keyCode: kQ, flags: chord) == .disconnect && b.match(keyCode: kF, flags: chord) == .toggleFullScreen
           && b.match(keyCode: kK, flags: chord) == .releaseKeyboard && b.match(keyCode: kD, flags: chord) == .reconnect
-          && b.match(keyCode: kSpace, flags: chord) == .openMenu, "shortcuts: Q F K D Space")
+          && b.match(keyCode: kSpace, flags: chord) == .openMenu
+          && b.match(keyCode: 0x04, flags: chord) == .stats && b.match(keyCode: 0x0F, flags: chord) == .refreshPicture, "shortcuts: Q F K D H R Space")
     check(b.match(keyCode: kQ, flags: cmd) == nil && b.match(keyCode: kA, flags: chord) == nil && b.match(keyCode: kF, flags: ctrl | cmd) == nil,
           "shortcuts: ⌘Q, ⌃⌥⇧A and ⌃⌘F are not shortcuts (they go to the PC)")
     check(ShortcutBindings.label(.disconnect) == "⌃⌥⇧Q" && ShortcutBindings.label(.openMenu) == "⌃⌥⇧Space"

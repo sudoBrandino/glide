@@ -1,0 +1,157 @@
+import Foundation
+
+// What the session controls offer: the "Controls" menu of a session window (title bar, connection
+// bar, ⌃⌥⇧Space) and the submenus of the Connection menu. The order and names follow the Windows
+// viewer's menu (windows/src/menu_model.rs), so both ways of using Glide feel the same. Only what
+// works with the connected computer is listed. Pure model; Sources/glide-host/Viewer/
+// SessionControls.swift draws it.
+
+/// Key combinations this Mac can't type to a PC directly, or keeps for itself.
+public enum PCShortcut: String, CaseIterable, Sendable {
+    case start, taskView, switchWindows, taskManager, screenshot, fileExplorer
+
+    public var title: String {
+        switch self {
+        case .start: return "Start Menu (Windows Key)"
+        case .taskView: return "Task View (Windows+Tab)"
+        case .switchWindows: return "Switch Windows (Ctrl+Alt+Tab)"
+        case .taskManager: return "Task Manager (Ctrl+Shift+Esc)"
+        case .screenshot: return "Screenshot (Windows+Shift+S)"
+        case .fileExplorer: return "File Explorer (Windows+E)"
+        }
+    }
+
+    /// USB HID usages, modifiers first. Sent as they are, whatever the modifier mapping.
+    public var usages: [UInt16] {
+        let ctrl: UInt16 = 0xE0, shift: UInt16 = 0xE1, alt: UInt16 = 0xE2, win: UInt16 = 0xE3
+        switch self {
+        case .start: return [win]
+        case .taskView: return [win, 0x2B]
+        case .switchWindows: return [ctrl, alt, 0x2B]
+        case .taskManager: return [ctrl, shift, 0x29]
+        case .screenshot: return [win, shift, 0x16]
+        case .fileExplorer: return [win, 0x08]
+        }
+    }
+
+    /// The key events: every key down in order, then up in reverse.
+    public var events: [(usage: UInt16, down: Bool)] {
+        usages.map { ($0, true) } + usages.reversed().map { ($0, false) }
+    }
+}
+
+public enum SessionCommand: Hashable, Sendable {
+    case resolution(StreamResolution)
+    case frameRate(FrameRateLimit)
+    case sendShortcut(PCShortcut)
+    case toggleStats, toggleFullScreen, toggleKeyboard, toggleModifierMapping, togglePinBar
+    case refreshPicture, reconnect, disconnect
+    case showComputers, showSettings
+
+    /// The session shortcut that does the same, shown in the menu.
+    public var shortcut: ViewerShortcut? {
+        switch self {
+        case .toggleStats: return .stats
+        case .toggleFullScreen: return .toggleFullScreen
+        case .toggleKeyboard: return .releaseKeyboard
+        case .refreshPicture: return .refreshPicture
+        case .reconnect: return .reconnect
+        case .disconnect: return .disconnect
+        default: return nil
+        }
+    }
+}
+
+public indirect enum SessionMenuItem: Equatable, Sendable {
+    case info(String)
+    case command(SessionCommand, String, checked: Bool = false, enabled: Bool = true)
+    case submenu(SessionSubmenu, [SessionMenuItem])
+    case separator
+}
+
+/// The submenus, which the Connection menu in the menu bar shows too.
+public enum SessionSubmenu: String, CaseIterable, Sendable {
+    case resolution, frameRate, sendToPC, input
+
+    public var title: String {
+        switch self {
+        case .resolution: return "Stream Resolution"
+        case .frameRate: return "Frame Rate"
+        case .sendToPC: return "Send to PC"
+        case .input: return "Input"
+        }
+    }
+}
+
+/// Everything the menu depends on.
+public struct SessionMenuState: Equatable, Sendable {
+    public var computer: String
+    public var streaming: Bool
+    /// False in a view-only managed session: nothing about input is offered.
+    public var control = true
+    public var hostIsWindows = true
+    public var fullScreen = false
+    public var keyboardReleased = false
+    public var statsShown = false
+    public var barPinned = false
+    public var mapsModifiers = true
+    public var resolution = StreamResolution.display
+    public var frameRate = FrameRateLimit.display
+
+    public init(computer: String, streaming: Bool) { self.computer = computer; self.streaming = streaming }
+
+    /// Whether the other computer is a PC: its saved platform, else (typed on the command line,
+    /// or unknown) anything but a Mac host's own port.
+    public static func isWindows(platform: String?, port: UInt16) -> Bool {
+        switch platform?.lowercased() ?? "" {
+        case "windows": return true
+        case "": return port != ViewerTarget.macDefaultPort
+        default: return false
+        }
+    }
+}
+
+public enum SessionMenu {
+    public static func build(_ s: SessionMenuState) -> [SessionMenuItem] {
+        var out: [SessionMenuItem] = [
+            .info(s.streaming ? "Connected to \(s.computer)" : "Not connected to \(s.computer)"),
+            .separator,
+        ]
+        for m in [SessionSubmenu.resolution, .frameRate, .sendToPC] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
+        out.append(.separator)
+        out.append(.command(.toggleStats, "Stats Overlay", checked: s.statsShown))
+        out.append(.command(.toggleFullScreen, s.fullScreen ? "Exit Full Screen" : "Enter Full Screen"))
+        if s.control {
+            out.append(.command(.toggleKeyboard, s.keyboardReleased ? "Capture Keyboard" : "Release Keyboard", enabled: s.streaming))
+            if let items = submenu(.input, s) { out.append(.submenu(.input, items)) }
+        }
+        // The bar belongs to full screen; a window has the title bar's button.
+        if s.fullScreen { out.append(.command(.togglePinBar, "Pin Connection Bar", checked: s.barPinned)) }
+        out += [
+            .separator,
+            .command(.refreshPicture, "Refresh Picture", enabled: s.streaming),
+            .command(.reconnect, "Reconnect"),
+            .command(.disconnect, "Disconnect"),
+            .separator,
+            .command(.showComputers, "Computers…"),
+            .command(.showSettings, "Settings…"),
+        ]
+        return out
+    }
+
+    /// One submenu's items, or nil when it doesn't apply to this session.
+    public static func submenu(_ m: SessionSubmenu, _ s: SessionMenuState) -> [SessionMenuItem]? {
+        switch m {
+        case .resolution:
+            return StreamResolution.allCases.map { .command(.resolution($0), $0.title, checked: $0 == s.resolution) }
+        case .frameRate:
+            return FrameRateLimit.allCases.map { .command(.frameRate($0), $0.title, checked: $0 == s.frameRate) }
+        case .sendToPC:
+            guard s.control, s.hostIsWindows else { return nil }
+            return PCShortcut.allCases.map { .command(.sendShortcut($0), $0.title, enabled: s.streaming) }
+        case .input:
+            guard s.control else { return nil }
+            return [.command(.toggleModifierMapping, "Map Mac Modifier Keys to PC Keys", checked: s.mapsModifiers)]
+        }
+    }
+}

@@ -58,6 +58,7 @@ First cut. It is built and unit-tested in CI. It has not yet had a live session 
 | Keyboard (USB HID usages), mouse, wheel | yes (SendInput) | yes |
 | Cursor shape and position | yes | yes |
 | Ping / Pong | yes | yes |
+| `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
 | Hybrid 4:4:4 sharp layer, audio, clipboard, file transfer, display picker, input extensions | not yet | not yet |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
@@ -185,6 +186,35 @@ parse, or a connection whose `platform` this viewer doesn't know, is listed but 
 and shows the computer list when it was the last session, also when the session was started from the command line.
 Quit with ⌘Q when no session has the keyboard.
 
+### Session controls
+
+Everything you can adjust during a session is in one **Controls** menu. Open it:
+
+- in a window: with the **Controls** button at the right end of the title bar;
+- in full screen: move the pointer to the middle of the screen's top edge. A bar slides in with the
+  computer's name, the delay, **Controls**, and buttons for the keyboard, the stats overlay, leaving
+  full screen and disconnecting. It goes away 1.5 seconds after the pointer leaves it. The Mac's own
+  menu bar and Dock stay away in full screen, so they never cover the PC's;
+- anywhere: with ⌃⌥⇧Space, also while the PC has the keyboard.
+
+| Item | What it does |
+|---|---|
+| Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
+| Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
+| Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
+| Stats Overlay | Frame rate, decode time, delay, bandwidth, picture size and codec, top left |
+| Enter / Exit Full Screen, Release Keyboard | As the shortcuts below |
+| Input → Map Mac Modifier Keys to PC Keys | See [Keyboard mapping](#keyboard-mapping) |
+| Pin Connection Bar | Full screen only: the bar stays |
+| Refresh Picture | Asks the PC for a whole new picture |
+| Reconnect, Disconnect, Computers…, Settings… | |
+
+The names and the order follow the Windows viewer's menu. The menu only lists what works with the
+computer you're connected to: a view-only managed session has nothing about input, and *Send to PC*
+needs a PC. The limits are for a slow or metered connection. They apply to every session, and are
+remembered. They work with a PC on Glide 0.9.4 or earlier too. The Connection and View menus in the
+menu bar have the same items.
+
 ### Session shortcuts
 
 While a session is streaming, every key goes to the PC, ⌘Q and ⌘Tab included. These shortcuts
@@ -197,13 +227,15 @@ Accessibility permission, and in full screen.
 | ⌃⌥⇧F | Enter or leave full screen |
 | ⌃⌥⇧K | Release the keyboard: keys and system shortcuts (⌘Tab, ⌘Space, ⌘Q) stay on the Mac until you click the session window, switch back to it, or press ⌃⌥⇧K again |
 | ⌃⌥⇧D | Reconnect |
-| ⌃⌥⇧Space | The session menu at the pointer (Disconnect, Reconnect, full screen, Release Keyboard, Computers…, Settings…) |
+| ⌃⌥⇧H | Show or hide the stats overlay |
+| ⌃⌥⇧R | Refresh the picture |
+| ⌃⌥⇧Space | The [Controls menu](#session-controls) at the pointer |
 
 - They're Control + Option + Shift + key on the **physical Mac keys**, whatever the
   [modifier mapping](#keyboard-mapping). Mapped, that chord would have reached the PC as
   Windows+Alt+Shift, which Windows doesn't use; unmapped, as Ctrl+Alt+Shift, the chord the Windows
   viewer reserves for its own hotkeys. The letters follow the Windows viewer where the action is
-  the same (F, K, D, Space). ⌘⌥⇧ is not reserved: it arrives as Ctrl+Alt+Shift, which Windows
+  the same (F, K, D, H, R, Space). ⌘⌥⇧ is not reserved: it arrives as Ctrl+Alt+Shift, which Windows
   apps use.
 - The letter is the key labelled with it on your keyboard layout (on AZERTY, ⌃⌥⇧Q is the key
   marked Q), the same key the menus show. On a layout without Latin letters, the US positions apply.
@@ -212,7 +244,7 @@ Accessibility permission, and in full screen.
   arrives (tapping Control still opens Start). If a key is already held down, modifiers go
   straight through, and the PC then sees them before the shortcut fires.
 - The Connection and View menus and Settings list them, and a hint appears for a few seconds
-  when a session starts streaming and when it enters full screen.
+  when a session starts streaming. Entering full screen shows how to reach the controls.
 - With VoiceOver on, ⌃⌥ is the VoiceOver modifier, so VoiceOver may take these first.
 
 **Settings** (Glide → Settings…, ⌘,; the General tab):
@@ -221,6 +253,9 @@ Accessibility permission, and in full screen.
   [Keyboard mapping](#keyboard-mapping).
 - **Open sessions in full screen** (`startFullScreen`, off by default). `--fullscreen` forces it
   for one run.
+- **Stream resolution** (`streamResolution`: `display`, the default, `2560` or `1920`) and
+  **Frame rate** (`maxFrameRate`: 0, the default, matches this Mac's display; 60 or 30): see
+  [Session controls](#session-controls). Changes apply to running sessions at once.
 - **Prefer Tailscale when connecting** (`preferTailscale`, on by default): see
   [TAILSCALE.md](TAILSCALE.md). `--tailscale` / `--no-tailscale` override it for one run.
 - **Session shortcuts:** the list above, for reference.
@@ -255,7 +290,10 @@ Accessibility permission, and in full screen.
   "pinnedHosts": { "192.168.1.20:7421": { "key": "…", "name": "GAMING-PC", "paired": "2026-11-15T22:00:00Z" } },
   "remapModifiers": true,
   "startFullScreen": false,
-  "preferTailscale": true
+  "preferTailscale": true,
+  "streamResolution": "display",
+  "maxFrameRate": 0,
+  "pinConnectionBar": false
 }
 ```
 

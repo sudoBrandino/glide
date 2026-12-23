@@ -219,7 +219,8 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         } : nil
         let s = ViewerSession(target: target, dialCandidates: candidates, connectionID: connectionID, label: label, identity: identity,
                               remap: config.remapModifiers && !options.noRemap, forcePair: forcePair,
-                              fullscreen: options.fullscreen || config.startFullScreen)
+                              fullscreen: options.fullscreen || config.startFullScreen, settings: config,
+                              platform: config.connections.first { $0.id == connectionID }?.platform)
         start(s, key: key)
     }
 
@@ -236,7 +237,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         let target = ViewerTarget(host: "relay:" + host.id, port: 0)
         let s = ViewerSession(target: target, connectionID: nil, label: CloudText.name(host.name, fallback: "the computer"), identity: identity,
                               remap: cfg.remapModifiers && !options.noRemap, forcePair: false,
-                              fullscreen: options.fullscreen || cfg.startFullScreen, cloud: CloudConnector(host: host, viewOnly: viewOnly))
+                              fullscreen: options.fullscreen || cfg.startFullScreen, settings: cfg, platform: host.platform, cloud: CloudConnector(host: host, viewOnly: viewOnly))
         start(s, key: key)
     }
 
@@ -249,7 +250,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             self.list?.reload()
             self.updatePresence()
         }
-        s.sessionMenu = { [weak self] in self?.makeSessionMenu() }
+        s.onAppCommand = { [weak self] c in self?.sessionCommand(c) }
         s.onBackToComputers = { [weak self] in self?.showList() }
         sessions.add(s, key: key)
         windowOpened()
@@ -257,13 +258,44 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     }
 
     /// The session the menu commands act on: the key window's, else the main window's.
-    private var session: ViewerSession? {
+    private var session: ViewerSession? { frontSession }
+
+    fileprivate var frontSession: ViewerSession? {
         sessions.active(isKey: { $0.window.isKeyWindow }, isMain: { $0.window.isMainWindow })
     }
 
-    /// Settings changed the modifier mapping: every running session follows.
+    /// The viewer settings changed: every running session follows.
     func viewerSettingsChanged(_ cfg: ViewerConfig) {
-        for s in sessions.sessions { s.setRemap(cfg.remapModifiers && !options.noRemap) }
+        for s in sessions.sessions { s.apply(cfg, remap: cfg.remapModifiers && !options.noRemap) }
+    }
+
+    /// A session's Controls menu asked for something that isn't that session's alone.
+    private func sessionCommand(_ c: SessionCommand) {
+        switch c {
+        case let .resolution(r): changeViewerSettings { $0.streamResolution = r }
+        case let .frameRate(f): changeViewerSettings { $0.maxFrameRate = f }
+        case .togglePinBar: changeViewerSettings { $0.pinConnectionBar.toggle() }
+        case .toggleModifierMapping:
+            // What applies now, which --no-remap may have turned off for this run.
+            let on = !((try? ViewerStore.load())?.remapModifiers ?? true) || options.noRemap
+            options.noRemap = false
+            changeViewerSettings { $0.remapModifiers = on }
+        case .showComputers: showList()
+        case .showSettings: showSettings(tab: .general)
+        default: break
+        }
+    }
+
+    private func changeViewerSettings(_ change: @escaping (inout ViewerConfig) -> Void) {
+        var saved: ViewerConfig?
+        if let e = ViewerStore.update({ c in change(&c); saved = c }) {
+            let a = NSAlert()
+            a.messageText = "Couldn't save the setting"
+            a.informativeText = "\(e)"
+            a.runModal()
+        } else if let saved {
+            viewerSettingsChanged(saved)
+        }
     }
 
     // MARK: Windows
@@ -422,33 +454,16 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         s.setKeyboardReleased(!s.keyboardReleased)
     }
 
-    @objc private func toggleSessionFullScreen(_ sender: Any?) { session?.toggleFullScreen() }
-
     @objc private func showSessionMenu(_ sender: Any?) { session?.showSessionMenu() }
+
+    @objc private func toggleStats(_ sender: Any?) { session?.perform(.toggleStats) }
+
+    @objc private func refreshPicture(_ sender: Any?) { session?.perform(.refreshPicture) }
 
     @objc private func showSettingsMenu(_ sender: Any?) { showSettings() }
 
     @objc private func toggleAllowControl(_ sender: Any?) {
         if Hosting.shared.isOn { Hosting.shared.confirmTurnOff() } else { showSettings(tab: .thisComputer) }
-    }
-
-    /// ⌃⌥⇧Space: the session's own menu at the pointer (handy in full screen, where the menu bar
-    /// hides).
-    private func makeSessionMenu() -> NSMenu {
-        let m = NSMenu(title: "Glide")
-        m.autoenablesItems = true
-        shortcutItem(m, "Disconnect", #selector(disconnect(_:)), .disconnect)
-        shortcutItem(m, "Reconnect", #selector(reconnect(_:)), .reconnect)
-        m.addItem(.separator())
-        let fs = session?.window.styleMask.contains(.fullScreen) == true
-        shortcutItem(m, fs ? "Exit Full Screen" : "Enter Full Screen", #selector(toggleSessionFullScreen(_:)), .toggleFullScreen)
-        shortcutItem(m, "Release Keyboard", #selector(toggleKeyboard(_:)), .releaseKeyboard)
-        m.addItem(.separator())
-        let c = m.addItem(withTitle: "Computers…", action: #selector(showConnections(_:)), keyEquivalent: "")
-        c.target = self
-        let st = m.addItem(withTitle: "Settings…", action: #selector(showSettingsMenu(_:)), keyEquivalent: "")
-        st.target = self
-        return m
     }
 
     /// A menu item whose key equivalent is a session shortcut (⌃⌥⇧+key). In a menu it works while
@@ -473,12 +488,13 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(disconnect(_:)), #selector(reconnect(_:)), #selector(showSessionMenu(_:)): return session != nil
-        case #selector(toggleSessionFullScreen(_:)):
-            item.title = session?.window.styleMask.contains(.fullScreen) == true ? "Exit Full Screen" : "Enter Full Screen"
-            return session != nil
         case #selector(toggleKeyboard(_:)):
             item.title = session?.keyboardReleased == true ? "Capture Keyboard" : "Release Keyboard"
             return session?.phase == .streaming
+        case #selector(refreshPicture(_:)): return session?.phase == .streaming
+        case #selector(toggleStats(_:)):
+            item.state = session?.statsShown == true ? .on : .off
+            return session != nil
         case #selector(toggleAllowControl(_:)):
             item.state = Hosting.shared.isOn ? .on : .off
             return !Hosting.shared.state.locked
@@ -530,12 +546,20 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         add(conn, "Add Computer…", #selector(newConnection(_:)), "n", target: self)
         add(conn, "Computers", #selector(showConnections(_:)), "0", target: self)
         conn.addItem(.separator())
+        // The same submenus as a session's Controls menu, filled in when the menu opens.
+        for m in SessionSubmenu.allCases {
+            let i = conn.addItem(withTitle: m.title, action: nil, keyEquivalent: "")
+            i.identifier = NSUserInterfaceItemIdentifier(m.rawValue)
+            i.submenu = NSMenu(title: m.title)
+        }
+        conn.delegate = self
         // Session shortcuts (⌃⌥⇧+key): never sent to the PC, so they work while streaming too.
+        shortcutItem(conn, "Refresh Picture", #selector(refreshPicture(_:)), .refreshPicture)
         shortcutItem(conn, "Reconnect", #selector(reconnect(_:)), .reconnect)
         shortcutItem(conn, "Disconnect", #selector(disconnect(_:)), .disconnect)
         conn.addItem(.separator())
         shortcutItem(conn, "Release Keyboard", #selector(toggleKeyboard(_:)), .releaseKeyboard)
-        shortcutItem(conn, "Session Menu", #selector(showSessionMenu(_:)), .openMenu)
+        shortcutItem(conn, "Session Controls", #selector(showSessionMenu(_:)), .openMenu)
 
         // Text fields (Add / Edit, search, Settings) need these for ⌘C / ⌘V / ⌘A to work.
         let edit = submenu("Edit")
@@ -552,6 +576,8 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         // add a second full-screen item.
         shortcutItem(view, "Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), .toggleFullScreen).target = nil
 
+        shortcutItem(view, "Stats Overlay", #selector(toggleStats(_:)), .stats)
+
         let window = submenu("Window")
         add(window, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")
         add(window, "Zoom", #selector(NSWindow.performZoom(_:)))
@@ -560,6 +586,18 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         add(window, "Bring All to Front", #selector(NSApplication.arrangeInFront(_:)))
         NSApp.windowsMenu = window
         NSApp.mainMenu = main
+    }
+}
+
+extension GlideAppDelegate: NSMenuDelegate {
+    /// The Connection menu's submenus say what the front session offers and has chosen.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        for i in menu.items {
+            guard let which = (i.identifier?.rawValue).flatMap(SessionSubmenu.init(rawValue:)), let sub = i.submenu else { continue }
+            let s = frontSession, items = s?.submenuItems(which)
+            i.isHidden = items == nil
+            SessionMenuBuilder.fill(sub, items ?? []) { [weak s] c in s?.perform(c) }
+        }
     }
 }
 

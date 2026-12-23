@@ -13,6 +13,12 @@ protocol VideoViewInput: AnyObject {
     /// A click while the keyboard is released (⌃⌥⇧K): true if it took the keyboard back, and
     /// the click is not sent to the PC.
     func clickToCapture() -> Bool
+    /// The pointer is at `p` (view points, y down; nil: it left the view), before anything is sent.
+    /// `dragging`: a mouse button is down. True: it is on the session's own controls, and the PC
+    /// doesn't see it.
+    func pointerSeen(at p: NSPoint?, dragging: Bool) -> Bool
+    /// `p` is on the session's own controls: the arrow pointer, not the PC's.
+    func isOverControls(_ p: NSPoint) -> Bool
 }
 
 /// One cursor image from the host (CursorShape, PROTOCOL.md §3), kept so it can be rebuilt at
@@ -232,8 +238,11 @@ final class VideoView: NSView {
     }
 
     private func pointer(_ e: NSEvent) {
-        guard active, videoSize.width > 0 else { return }
         let p = convert(e.locationInWindow, from: nil)
+        // A drag that began on the picture goes on over the controls.
+        let dragging = NSEvent.pressedMouseButtons != 0
+        let onControls = input?.pointerSeen(at: p, dragging: dragging) ?? false
+        guard active, videoSize.width > 0, dragging || !onControls else { return }
         let n = PointerMath.normalize(p, in: videoRect, scale: window?.backingScaleFactor ?? 2)
         input?.pointerMoved(x: n.x, y: n.y)
     }
@@ -253,6 +262,7 @@ final class VideoView: NSView {
     }
 
     override func mouseMoved(with e: NSEvent) { pointer(e) }
+    override func mouseExited(with e: NSEvent) { _ = input?.pointerSeen(at: nil, dragging: NSEvent.pressedMouseButtons != 0) }
     override func mouseDragged(with e: NSEvent) { pointer(e) }
     override func rightMouseDragged(with e: NSEvent) { pointer(e) }
     override func otherMouseDragged(with e: NSEvent) { pointer(e) }
@@ -331,7 +341,7 @@ final class VideoView: NSView {
         window?.invalidateCursorRects(for: self)
         if let w = window, w.isKeyWindow {
             let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
-            if bounds.contains(p) { c.set() }
+            if bounds.contains(p), input?.isOverControls(p) != true { c.set() }
         }
     }
 
@@ -339,7 +349,9 @@ final class VideoView: NSView {
         addCursorRect(bounds, cursor: cursor)
     }
 
-    override func cursorUpdate(with event: NSEvent) { cursor.set() }
+    override func cursorUpdate(with event: NSEvent) {
+        if input?.isOverControls(convert(event.locationInWindow, from: nil)) == true { NSCursor.arrow.set() } else { cursor.set() }
+    }
 
     /// CursorShape pixels (BGRA, straight alpha, top-down rows) -> NSCursor.
     static func makeCursor(_ s: HostCursorShape, pointsPerPixel k: CGFloat) -> NSCursor? {

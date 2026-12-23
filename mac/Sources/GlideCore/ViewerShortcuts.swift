@@ -11,9 +11,9 @@ import Foundation
 // in particular) do bind, and it would shadow Mac habits less predictably.
 
 /// One escape shortcut. Letters follow the Windows viewer where it has the same action
-/// (F full screen, K keyboard, D reconnect, Space menu); Q disconnects, like ⌘Q quits.
+/// (F full screen, K keyboard, D reconnect, H stats, R refresh, Space menu); Q disconnects, like ⌘Q quits.
 public enum ViewerShortcut: String, CaseIterable, Sendable {
-    case disconnect, toggleFullScreen, releaseKeyboard, reconnect, openMenu
+    case disconnect, toggleFullScreen, releaseKeyboard, reconnect, stats, refreshPicture, openMenu
 
     /// The character the key types on the current layout (menus show it; see `ShortcutBindings`).
     public var character: String {
@@ -22,17 +22,21 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .toggleFullScreen: return "f"
         case .releaseKeyboard: return "k"
         case .reconnect: return "d"
+        case .stats: return "h"
+        case .refreshPicture: return "r"
         case .openMenu: return " "
         }
     }
 
-    /// The key's position on an ANSI (US) layout: kVK_ANSI_Q, _F, _K, _D, kVK_Space.
+    /// The key's position on an ANSI (US) layout: kVK_ANSI_Q, _F, _K, _D, _H, _R, kVK_Space.
     public var ansiKeyCode: UInt16 {
         switch self {
         case .disconnect: return 0x0C
         case .toggleFullScreen: return 0x03
         case .releaseKeyboard: return 0x28
         case .reconnect: return 0x02
+        case .stats: return 0x04
+        case .refreshPicture: return 0x0F
         case .openMenu: return 0x31
         }
     }
@@ -43,6 +47,8 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .toggleFullScreen: return "Full screen"
         case .releaseKeyboard: return "Release keyboard"
         case .reconnect: return "Reconnect"
+        case .stats: return "Stats overlay"
+        case .refreshPicture: return "Refresh picture"
         case .openMenu: return "Session menu"
         }
     }
@@ -54,7 +60,9 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .toggleFullScreen: return "Enter or leave full screen"
         case .releaseKeyboard: return "Stop sending keys to the PC (⌘Tab etc. work on the Mac) until you click the session"
         case .reconnect: return "Drop the connection and dial again"
-        case .openMenu: return "Open the session menu at the pointer"
+        case .stats: return "Show or hide frame rate, delay and bandwidth"
+        case .refreshPicture: return "Ask the PC for a whole new picture"
+        case .openMenu: return "Open the session's Controls menu at the pointer"
         }
     }
 }
@@ -125,9 +133,14 @@ public struct ShortcutBindings: Equatable, Sendable {
         ShortcutChord.symbol + (s == .openMenu ? "Space" : s.character.uppercased())
     }
 
-    /// The toast shown when a session starts streaming or enters full screen.
+    /// The toast shown when a session starts streaming in a window.
     public static var hint: String {
         "\(label(.disconnect)) disconnect · \(label(.toggleFullScreen)) full screen · \(label(.releaseKeyboard)) release keyboard · \(label(.openMenu)) menu"
+    }
+
+    /// The toast shown on entering full screen.
+    public static var fullScreenHint: String {
+        "Move the pointer to the top of the screen for the session's controls, or press \(label(.openMenu)). \(label(.toggleFullScreen)) leaves full screen."
     }
 }
 
