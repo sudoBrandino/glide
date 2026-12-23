@@ -143,6 +143,8 @@ pub trait Platform {
     fn hevc_available(&self) -> bool;
     /// The display that would be streamed now. Quick: it runs before ServerHello.
     fn output(&self) -> Result<OutputInfo, String>;
+    /// The stream shows the lock screen, and input reaches it: the viewer can unlock.
+    const LOCK_USABLE: bool = false;
     /// What the screen shows now. Asked every `SCREEN_EVERY`.
     fn screen(&self) -> Screen {
         Screen::Desktop
@@ -337,7 +339,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         next_due: Instant::now(),
         last_error: None,
         keyframe_acked: 0,
-        screen: ScreenState::default(),
+        screen: ScreenState::new(P::LOCK_USABLE),
         screen_checked: None,
         tell_screen: hello.codec_caps & crate::protocol::CAP_HOST_STATE != 0,
         capture_retry: None,

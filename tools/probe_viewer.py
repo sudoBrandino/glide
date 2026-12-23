@@ -19,7 +19,7 @@ import mock_host as mh  # noqa: E402
 from cryptography.hazmat.primitives import serialization as ser  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey  # noqa: E402
 
-CAP_H264, CAP_AUDIO_PCM = 1 << 2, 1 << 9
+CAP_H264, CAP_AUDIO_PCM, CAP_HOST_STATE = 1 << 2, 1 << 9, 1 << 21
 VIDEO_FRAME = 0x40
 
 
@@ -107,7 +107,7 @@ def main():
     a = ap.parse_args()
     v = Viewer(a.host, load_key(a.key))
     v.handshake(a.pair, a.yes, "probe viewer")
-    caps = CAP_H264 | CAP_AUDIO_PCM | mh.CAP_CLIPBOARD | (0 if a.no_privacy else mh.CAP_CLIPBOARD_PRIVACY)
+    caps = CAP_H264 | CAP_AUDIO_PCM | CAP_HOST_STATE | mh.CAP_CLIPBOARD | (0 if a.no_privacy else mh.CAP_CLIPBOARD_PRIVACY)
     v.send(b"\x01" + struct.pack("<HIHHBB", gn.VERSION, caps, 1920, 1080, 0, 60) + gn.pstr("probe viewer"))
     v.sock.settimeout(0.2)
     t0, stop = time.monotonic(), threading.Event()
@@ -119,6 +119,8 @@ def main():
         t = m[0]
         if t == 0x02:
             say("ServerHello", w=struct.unpack_from("<H", m, len(m) - 11)[0])
+        elif t == 0x46:
+            say("HostState", screen=m[1], access=m[2], frames=seen["video"])
         elif t == 0x51:
             f, n = struct.unpack("<II", m[1:9])
             say("ClipboardCaps", formats=f, max_bytes=n)

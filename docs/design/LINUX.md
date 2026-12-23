@@ -1,8 +1,9 @@
 # Design: Glide for Linux
 
 Status: **accepted, in progress**. The host shows and controls an Omarchy desktop (shared-memory
-capture, software H.264, input, cursor); it is built with the cargo feature `linux-desktop`. Facts marked ✔ were read in the source or package data of the
-named version on 2026-12-23, and the Hyprland protocols were also seen on a running Omarchy 4.6.2.
+capture, software H.264, input, cursor, clipboard, sound, lock state); it is built with the cargo
+feature `linux-desktop`. Facts marked ✔ were read in the source or package data of the named version
+on 2026-12-23, and the Hyprland protocols were also seen on a running Omarchy 4.6.2.
 Facts marked ◻ still need a check on a real NVIDIA card ([GPU test list](#gpu-test-list)).
 
 Glide will run on Linux in both roles: the **host** (this computer is controlled) and the **viewer**
@@ -127,14 +128,17 @@ clipboard history skips such items ✔. Glide treats an offer with that type as 
   manager that marks nothing can't be recognised, and the user guide has to say so.
 
 **Idle and lock.** The viewer holds an idle inhibitor while a session is visible. On the host,
-input from the viewer counts as activity. Lock and unlock are reported with the `HostState` message
-(caps bit 21, `0x46`, PROTOCOL.md §3.7, being added with the Windows UAC work). To be tested on
-Omarchy, not assumed:
+input from the viewer counts as activity. What the screen shows is reported with `HostState`
+(PROTOCOL.md §3.7). Seen on Omarchy ✔:
 
-- With the session locked, the lock screen is captured and takes the viewer's input, so a remote user
-  can unlock it with the password.
-- With another user's session in front, nothing is captured and no input arrives. The host reports
-  that state, and continues when its own session is back in front.
+- **Locked:** Hyprland says so (`hyprctl locked`; logind's `LockedHint` stays "no"). The lock screen
+  is captured and takes the viewer's input, so a remote user can unlock it with the password. The
+  viewer is told `{2, 3}`: lock screen, shown and controllable.
+- **Another session in front** (another virtual terminal): logind knows whose session is at the seat.
+  The viewer is told `{4, 0}`, and `{0, 3}` when its own session is back.
+- **Display asleep:** the desktop then has no pictures at all. The host wakes the display when a viewer
+  connects or does something (`wlr-output-power-management`). It goes to sleep again as it would for
+  someone in front of it.
 
 **Theme.** Omarchy keeps the current theme's colours in
 `~/.local/state/omarchy/current/theme/colors.toml` ✔. The app UI can read accent,

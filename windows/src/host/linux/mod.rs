@@ -8,13 +8,16 @@ mod cursor;
 mod encode;
 mod hyprland;
 mod inject;
+mod seat;
 mod sound;
 mod wl;
 
+use super::screen::Screen;
 use super::session::{EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform};
 use crate::net::Sender;
 use crate::protocol::Codec;
-use std::sync::atomic::AtomicBool;
+use crate::util::now_us;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,14 +33,28 @@ pub struct CursorMode {
     in_video: AtomicBool,
 }
 
+/// When the viewer last did something (`now_us`), connecting included: wakes a display that is asleep.
+pub struct Activity(AtomicU64);
+
+impl Activity {
+    fn note(&self) {
+        self.0.store(now_us(), Ordering::SeqCst);
+    }
+
+    fn is_recent(&self) -> bool {
+        now_us().saturating_sub(self.0.load(Ordering::SeqCst)) < 2_000_000
+    }
+}
+
 /// One session on this desktop.
 pub struct Linux {
     cursor: Arc<CursorMode>,
+    active: Arc<Activity>,
 }
 
 impl Linux {
     pub fn new() -> Linux {
-        Linux { cursor: Arc::new(CursorMode { viewer_can: AtomicBool::new(false), in_video: AtomicBool::new(true) }) }
+        Linux { cursor: Arc::new(CursorMode { viewer_can: AtomicBool::new(false), in_video: AtomicBool::new(true) }), active: Arc::new(Activity(AtomicU64::new(now_us()))) }
     }
 }
 
@@ -62,12 +79,25 @@ impl Platform for Linux {
         Ok(wl::Setup::new()?.output.info())
     }
 
+    /// The desktop captures its lock screen like everything else and gives it the viewer's input.
+    const LOCK_USABLE: bool = true;
+
+    fn screen(&self) -> Screen {
+        if seat::shows_someone_else() {
+            Screen::OtherSession
+        } else if hyprland::locked() == Some(true) {
+            Screen::Lock
+        } else {
+            Screen::Desktop
+        }
+    }
+
     fn pipeline(&self) -> Result<SoftwarePipeline, String> {
-        Ok(SoftwarePipeline { capture: capture::Capture::new(self.cursor.clone())?, encoder: None })
+        Ok(SoftwarePipeline { capture: capture::Capture::new(self.cursor.clone(), self.active.clone())?, encoder: None })
     }
 
     fn input(&self, _: &OutputInfo) -> inject::Injector {
-        inject::Injector::new()
+        inject::Injector::new(self.active.clone())
     }
 
     fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<cursor::Cursor, String> {
