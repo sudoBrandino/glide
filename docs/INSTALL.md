@@ -478,8 +478,7 @@ Pairings and settings survive updates.
 ## 6. Uninstall
 
 **Mac.** `install.sh --uninstall` (or `glide-setup --uninstall`) does the first three lines, and
-`--purge` the rest; with Homebrew, `brew uninstall --zap glide-host`. Those purges leave the
-previous log, `~/Library/Logs/glide-host.log.1`; delete it too. The settings folder is shared with
+`--purge` the rest; with Homebrew, `brew uninstall --zap glide-host`. The settings folder is shared with
 Glide Viewer.app: deleting it also removes the viewer's saved connections and keys (to keep them,
 delete everything in it except `viewer.json`, `viewer-key` and `cloud-viewer.json`). By hand:
 
@@ -499,7 +498,7 @@ tccutil reset Accessibility dev.brandino.glide.host
 [DEPLOYMENT.md](DEPLOYMENT.md#8-uninstall).)
 
 **PC.** If Glide came with the MSI (it lives in `C:\Program Files\Glide`), remove it in
-**Settings → Apps → Glide**, or ask whoever deployed it. Otherwise run the installer with `-Uninstall` (add `-Purge` for the settings):
+**Settings → Apps → Glide**, or ask whoever deployed it. Otherwise run the installer with `-Uninstall` (add `-Purge` for the settings and the logs):
 `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1))) -Uninstall`.
 By hand: in Glide turn off **Allow this computer to be controlled** and **Open Glide when I sign
 in** (This computer), which removes the **Glide** sign-in entry, then quit Glide (tray → **Quit

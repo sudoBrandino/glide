@@ -57,7 +57,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
   types digits even if Num Lock was off on the PC. Needs this version on both computers.
 - Windows: when an administrator prompt or the lock screen appears while you hold a key, the PC lets go of
   that key by itself, also if the other computer's message about it never arrives.
-- The logs no longer name the files you send or receive, only how many and how large they are.
+- The logs no longer name the files you send or receive, only how many and how large they are. Earlier
+  versions wrote the names to the logs on your own computers, although the privacy policy said they
+  didn't. Nothing was uploaded. To remove the old names, quit Glide and delete
+  `~/Library/Logs/glide-host.log` and `glide-host.log.1` on the Mac, and `*.log` and `*.log.1` in
+  `%LOCALAPPDATA%\Glide` on the PC.
+- The PC's log no longer says which key was still held down when a session ended.
+- Uninstalling with `--purge` (Homebrew: `--zap`, Windows: `-Purge`) also removes all logs.
 
 ## [0.9.5] - 2026-12-23
 

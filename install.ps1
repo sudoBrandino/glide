@@ -46,7 +46,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
   -NoLaunch        don't start Glide at the end
   -Uninstall       remove Glide, its shortcut and its sign-in entry; refuses while a session is
                    live unless -Force is given or confirmed interactively (-Purge also removes the
-                   settings, this PC's keys and the pairings in %APPDATA%\Glide)
+                   settings, this PC's keys and the pairings in %APPDATA%\Glide, and the logs)
 #>
 
 # Everything runs in a child scope, parameters included: with `irm | iex` this script runs inside
@@ -1150,6 +1150,12 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         if ($Purge) {
             Remove-Item -LiteralPath $ConfigDir -Recurse -Force -ErrorAction SilentlyContinue
             Ok "removed $ConfigDir (settings, this PC's keys, the pairings)"
+            $logDir = Join-Path $env:LOCALAPPDATA 'Glide'
+            Get-ChildItem -LiteralPath $logDir -File -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^(app|viewer|host)\.log(\.1)?$' } |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+            if ((Test-Path -LiteralPath $logDir) -and -not (Get-ChildItem -LiteralPath $logDir -Force)) { Remove-Item -LiteralPath $logDir -Force }
+            Ok "removed the logs in $logDir"
             if ($msiDir) { Info 'The all-users installation uses the same settings folder; it starts unpaired now.' }
         } else {
             Info "kept $ConfigDir (-Purge removes it)"
