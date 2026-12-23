@@ -907,8 +907,8 @@ mod tests {
             signin: Managed { on: true, enabled: true, note: String::new() },
             has444: true,
             has_host: true,
-            default_dir: r"C:\Users\sam\Downloads\Glide".into(),
-            config_path: r"C:\Users\sam\AppData\Roaming\Glide\config.json".into(),
+            default_dir: r"C:\Users\me\Downloads\Glide".into(),
+            config_path: r"C:\Users\me\AppData\Roaming\Glide\config.json".into(),
             fingerprint: "77aa 10fe c3d9 5b62".into(),
             paired_macs: vec![PairedRow { key: "studio.example.ts.net:7420".into(), name: "Studio Mac".into(), target: "studio.example.ts.net:7420".into(), paired: "2026-11-06".into() }],
             ..Default::default()
