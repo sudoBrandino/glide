@@ -16,6 +16,17 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- Mac, controlling a PC with several monitors: choose which one you see, under **Controls → Display** or
+  with ⌃⌥⇧→ and ⌃⌥⇧←. Before, it was always the main one. The Mac remembers your choice for each
+  computer. If the monitor is unplugged, you get the main one until it's back. Needs this version on
+  both computers.
+
+### Changed
+
+- Mac, controlling a PC: ⌃⌥⇧→ and ⌃⌥⇧← are session shortcuts now and are no longer sent to the PC.
+
 ### Fixed
 
 - Windows: when an administrator prompt or the lock screen appears while you hold a key, the PC lets go of

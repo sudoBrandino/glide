@@ -1,4 +1,4 @@
-//! DXGI Desktop Duplication of the primary output.
+//! DXGI Desktop Duplication of one output (the primary one unless the viewer picked another).
 //!
 //! - The D3D11 device is created on the adapter that drives the output (duplication requires it;
 //!   on hybrid-GPU laptops that is usually the integrated GPU).
@@ -92,27 +92,23 @@ impl Output {
     }
 }
 
-fn wstr(w: &[u16]) -> String {
+pub(super) fn wstr(w: &[u16]) -> String {
     let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
     String::from_utf16_lossy(&w[..n])
 }
 
-/// The SDR white level of the display showing GDI device `device_name` (`\\.\DISPLAYn`, as in
-/// `DXGI_OUTPUT_DESC`), in nits: `DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL` on the matching
-/// active path's target.
-fn sdr_white_level(device_name: &str) -> Option<f32> {
-    unsafe {
-        let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
-        let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
-        let mut ok = false;
-        // The configuration can change between the size query and the query itself: retry.
-        for _ in 0..4 {
+/// The active display paths (`QueryDisplayConfig`): which source (GDI device) shows on which target
+/// (monitor).
+pub(super) fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    // The configuration can change between the size query and the query itself: retry.
+    for _ in 0..4 {
+        unsafe {
             let (mut np, mut nm) = (0u32, 0u32);
             if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
                 return None;
             }
-            paths.resize(np as usize, DISPLAYCONFIG_PATH_INFO::default());
-            modes.resize(nm as usize, DISPLAYCONFIG_MODE_INFO::default());
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
             let r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None);
             if r == ERROR_INSUFFICIENT_BUFFER {
                 continue;
@@ -121,41 +117,43 @@ fn sdr_white_level(device_name: &str) -> Option<f32> {
                 return None;
             }
             paths.truncate(np as usize);
-            ok = true;
-            break;
+            return Some(paths);
         }
-        if !ok {
-            return None;
-        }
-        for p in &paths {
-            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                    adapterId: p.sourceInfo.adapterId,
-                    id: p.sourceInfo.id,
-                },
-                viewGdiDeviceName: [0; 32],
-            };
-            if DisplayConfigGetDeviceInfo(&mut src.header) != 0 || !wstr(&src.viewGdiDeviceName).eq_ignore_ascii_case(device_name) {
-                continue;
-            }
-            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
-                    size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
-                    adapterId: p.targetInfo.adapterId,
-                    id: p.targetInfo.id,
-                },
-                SDRWhiteLevel: 0,
-            };
-            if DisplayConfigGetDeviceInfo(&mut white.header) != 0 {
-                return None;
-            }
-            return hdr::sdr_white_nits(white.SDRWhiteLevel);
-        }
-        None
     }
+    None
+}
+
+/// The GDI device name (`\\.\DISPLAYn`, as in `DXGI_OUTPUT_DESC`) of a path's source.
+pub(super) fn source_name(p: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+            adapterId: p.sourceInfo.adapterId,
+            id: p.sourceInfo.id,
+        },
+        viewGdiDeviceName: [0; 32],
+    };
+    (unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } == 0).then(|| wstr(&src.viewGdiDeviceName))
+}
+
+/// The SDR white level of the display showing GDI device `device_name`, in nits:
+/// `DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL` on the matching active path's target.
+fn sdr_white_level(device_name: &str) -> Option<f32> {
+    let p = active_paths()?.into_iter().find(|p| source_name(p).is_some_and(|n| n.eq_ignore_ascii_case(device_name)))?;
+    let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+            size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+            adapterId: p.targetInfo.adapterId,
+            id: p.targetInfo.id,
+        },
+        SDRWhiteLevel: 0,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } != 0 {
+        return None;
+    }
+    hdr::sdr_white_nits(white.SDRWhiteLevel)
 }
 
 fn dxgi_format(f: CaptureFormat) -> DXGI_FORMAT {
@@ -187,12 +185,13 @@ fn tonemap_usable() -> bool {
 /// usually ends the duplication (ACCESS_LOST), but the brightness slider can move any time.
 const COLOR_RECHECK: Duration = Duration::from_secs(5);
 
-/// Finds the primary output (the monitor at the desktop origin) and its adapter.
-pub fn primary_output() -> Result<Output> {
+/// Finds the output of GDI device `device` and its adapter; the primary one (the monitor at the
+/// desktop origin) if that is None or not there.
+pub fn find_output(device: Option<&str>) -> Result<Output> {
     unsafe {
         let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-        let mut first: Option<Output> = None;
+        let (mut first, mut main): (Option<Output>, Option<Output>) = (None, None);
         let mut a = 0;
         while let Ok(adapter) = factory.EnumAdapters1(a) {
             a += 1;
@@ -215,15 +214,17 @@ pub fn primary_output() -> Result<Output> {
                     adapter_name: wstr(&ad.Description),
                     device_name: wstr(&d.DeviceName),
                 };
-                if d.Monitor == primary {
+                if device.is_some_and(|n| n.eq_ignore_ascii_case(&info.device_name)) || device.is_none() && d.Monitor == primary {
                     return Ok(info);
                 }
-                if first.is_none() {
+                if d.Monitor == primary {
+                    main = Some(info);
+                } else if first.is_none() {
                     first = Some(info);
                 }
             }
         }
-        first.ok_or_else(|| windows::core::Error::new(DXGI_ERROR_NOT_FOUND, "no output attached to the desktop"))
+        main.or(first).ok_or_else(|| windows::core::Error::new(DXGI_ERROR_NOT_FOUND, "no output attached to the desktop"))
     }
 }
 

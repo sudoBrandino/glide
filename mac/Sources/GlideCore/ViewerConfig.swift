@@ -167,16 +167,19 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     public var maxFrameRate: FrameRateLimit
     /// Keep the connection bar of a full-screen session on screen.
     public var pinConnectionBar: Bool
+    /// The display last chosen on a computer with several. Keyed by `ViewerTarget.pinKey`.
+    public var lastDisplays: [String: DisplayIdentity]
 
     public init(connections: [SavedConnection] = [], pinnedHosts: [String: PinnedHostEntry] = [:], remapModifiers: Bool = true,
                 startFullScreen: Bool = false, preferTailscale: Bool = true, streamResolution: StreamResolution = .display,
-                maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false) {
+                maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false, lastDisplays: [String: DisplayIdentity] = [:]) {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
         self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
         self.streamResolution = streamResolution; self.maxFrameRate = maxFrameRate; self.pinConnectionBar = pinConnectionBar
+        self.lastDisplays = lastDisplays
     }
 
-    enum CodingKeys: String, CodingKey, CaseIterable { case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar }
+    enum CodingKeys: String, CodingKey, CaseIterable { case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, lastDisplays }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
     /// write over a file it can't fully understand (it may hold pins).
@@ -191,6 +194,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         streamResolution = try c.decodeIfPresent(String.self, forKey: .streamResolution).flatMap(StreamResolution.init) ?? .display
         maxFrameRate = try c.decodeIfPresent(Int.self, forKey: .maxFrameRate).flatMap(FrameRateLimit.init) ?? .display
         pinConnectionBar = try c.decodeIfPresent(Bool.self, forKey: .pinConnectionBar) ?? false
+        lastDisplays = try c.decodeIfPresent([String: DisplayIdentity].self, forKey: .lastDisplays) ?? [:]
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -203,6 +207,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         try c.encode(streamResolution, forKey: .streamResolution)
         try c.encode(maxFrameRate, forKey: .maxFrameRate)
         try c.encode(pinConnectionBar, forKey: .pinConnectionBar)
+        try c.encode(lastDisplays, forKey: .lastDisplays)
     }
 
     public static func timestamp(_ d: Date) -> String { ISO8601DateFormatter().string(from: d) }
@@ -223,7 +228,10 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
 
     /// Removes the pin for `t`. Returns whether there was one.
     @discardableResult
-    public mutating func forget(_ t: ViewerTarget) -> Bool { pinnedHosts.removeValue(forKey: t.pinKey) != nil }
+    public mutating func forget(_ t: ViewerTarget) -> Bool {
+        lastDisplays[t.pinKey] = nil
+        return pinnedHosts.removeValue(forKey: t.pinKey) != nil
+    }
 
     /// The saved connection with this name (case-insensitive).
     public func connection(named name: String) -> SavedConnection? {

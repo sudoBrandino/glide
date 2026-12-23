@@ -92,7 +92,7 @@ impl Platform for Linux {
         }
     }
 
-    fn pipeline(&self) -> Result<SoftwarePipeline, String> {
+    fn pipeline(&self, _: Option<u32>) -> Result<SoftwarePipeline, String> {
         Ok(SoftwarePipeline { capture: capture::Capture::new(self.cursor.clone(), self.active.clone())?, encoder: None })
     }
 
