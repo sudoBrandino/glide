@@ -3022,13 +3022,13 @@ fn show_pairing(hwnd: HWND, req: PairRequest) {
         text: text.into(),
         mark: Mark::Pair,
         middle: Middle::Code(p.code.clone()),
-        facts: vec![("The Mac’s key".into(), p.host_fingerprint.clone()), ("This PC’s key".into(), p.viewer_fingerprint.clone())],
-        note: "Confirm on the Mac as well. If the codes differ, choose Cancel: something is intercepting the connection.".into(),
+        facts: vec![("Its key".into(), p.host_fingerprint.clone()), ("This PC’s key".into(), p.viewer_fingerprint.clone())],
+        note: "Confirm there as well. If the codes differ, choose Cancel: something is intercepting the connection.".into(),
         answers: vec![("The codes match".into(), Kind::Primary)],
         no: "Cancel".into(),
         ..Default::default()
     };
-    let ok = match prompt::request(Some(hwnd), "Glide — Pair with Mac", ask, prompt::Ask { cancel: Some(&req.cancel), ..Default::default() }) {
+    let ok = match prompt::request(Some(hwnd), "Glide — Pair", ask, prompt::Ask { cancel: Some(&req.cancel), ..Default::default() }) {
         Ok(v) => v,
         Err(e) => {
             crate::viewer_log!("{e}");
@@ -3051,8 +3051,8 @@ fn forget_host(hwnd: HWND) {
         toast("Not paired");
         return;
     };
-    let about = format!("{target}\n\nThis PC stops trusting its key. To connect again you pair again: on the Mac choose Glide → Pair New Viewer…, then compare the code on both screens.\n\nAlso remove this PC on the Mac (Glide → Paired Viewers) if you are retiring it.");
-    if !prompt::confirm(Some(hwnd), Mark::Attention, &format!("Forget the Mac “{name}”?"), &about, ("Forget", Kind::Danger), "Cancel") {
+    let about = format!("{target}\n\nThis PC stops trusting its key. To connect again you pair again: allow pairing on that computer (on a Mac: Glide → Pair New Viewer…), then compare the code on both screens.\n\nAlso remove this PC there (on a Mac: Glide → Paired Viewers) if you are retiring it.");
+    if !prompt::confirm(Some(hwnd), Mark::Attention, &format!("Forget “{name}”?"), &about, ("Forget", Kind::Danger), "Cancel") {
         return;
     }
     let mut saved = ui().store.lock().unwrap().forget_host(&target);

@@ -1071,18 +1071,18 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
         }
         Msg::PairPrompt { seq, code, name, peer, viewer_key, host_key } => {
             let ask = Prompt {
-                heading: "Let a Mac control this PC?".into(),
-                text: format!("A Mac at {peer} asks for it. If you started pairing on that Mac, type the 6-digit code it shows."),
+                heading: "Let another computer control this PC?".into(),
+                text: format!("The computer at {peer} asks for it. If you started pairing there, type the 6-digit code it shows."),
                 mark: Mark::Pair,
                 middle: Middle::Type(code),
-                facts: vec![("Mac".into(), display_safe(&name, 64)), ("The Mac’s key".into(), viewer_key), ("This PC’s key".into(), host_key)],
-                note: "Once paired, this Mac can see this screen and use the keyboard and mouse.".into(),
+                facts: vec![("Computer".into(), display_safe(&name, 64)), ("Its key".into(), viewer_key), ("This PC’s key".into(), host_key)],
+                note: "Once paired, it can see this screen and use the keyboard and mouse.".into(),
                 answers: vec![("Pair".into(), Kind::Primary)],
                 no: "Cancel".into(),
                 ..Default::default()
             };
             request(c.clone(), seq, move |cancel| {
-                let ok = prompt::request(None, "Glide — Pair with a Mac", ask, prompt::Ask { cancel: Some(&cancel), ..Default::default() }).unwrap_or_else(|e| {
+                let ok = prompt::request(None, "Glide — Pair with a computer", ask, prompt::Ask { cancel: Some(&cancel), ..Default::default() }).unwrap_or_else(|e| {
                     crate::viewer_log!("pairing prompt: {e}");
                     false
                 });
@@ -1193,7 +1193,7 @@ fn supervise() {
                         st.agent_note = Some(p.message().into());
                         if p != Permanent::Policy {
                             drop(st);
-                            warn("Your Macs can't control this PC", p.message());
+                            warn("Other computers can't control this PC", p.message());
                             post(WM_REFRESH);
                             continue;
                         }
@@ -1497,7 +1497,7 @@ fn on_command(hwnd: HWND, id: usize) {
                     Some(hwnd),
                     Mark::Info,
                     "Quit Glide?",
-                    "Your Macs can’t control this computer until Glide starts again: the next time you sign in, or when you open Glide. Open session windows stay open.",
+                    "Other computers can’t control this one until Glide starts again: the next time you sign in, or when you open Glide. Open session windows stay open.",
                     ("Quit", Kind::Primary),
                     "Cancel",
                 )

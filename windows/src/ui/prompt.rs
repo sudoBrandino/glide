@@ -328,12 +328,12 @@ mod tests {
 
     fn typed() -> Prompt {
         Prompt {
-            heading: "Let a Mac control this PC?".into(),
-            text: "A Mac at 192.168.1.20 asks for it. If you started pairing on that Mac, type the code it shows.".into(),
+            heading: "Let another computer control this PC?".into(),
+            text: "The computer at 192.168.1.20 asks for it. If you started pairing there, type the 6-digit code it shows.".into(),
             mark: Mark::Pair,
             middle: Middle::Type("481 205".into()),
-            facts: vec![("Mac".into(), "MacBook Pro".into()), ("Its key".into(), "9c1e 02ab 77f3 5d08".into()), ("This PC’s key".into(), "3f8a 91c2 7be0 44d1".into())],
-            note: "Once paired, this Mac can see this screen and use the keyboard and mouse.".into(),
+            facts: vec![("Computer".into(), "MacBook Pro".into()), ("Its key".into(), "9c1e 02ab 77f3 5d08".into()), ("This PC’s key".into(), "3f8a 91c2 7be0 44d1".into())],
+            note: "Once paired, it can see this screen and use the keyboard and mouse.".into(),
             answers: vec![("Pair".into(), Kind::Primary)],
             no: "Cancel".into(),
             guarded: true,
@@ -342,11 +342,11 @@ mod tests {
 
     fn compare() -> Prompt {
         Prompt {
-            heading: "Pair this PC with the Mac at studio.example.ts.net:7420?".into(),
-            text: "Continue only if the Mac shows the same code.".into(),
+            heading: "Pair this PC with the computer at studio.example.ts.net:7420?".into(),
+            text: "Continue only if it shows the same code.".into(),
             middle: Middle::Code("481 205".into()),
-            facts: vec![("The Mac’s key".into(), "41d7 e6b9 0a3c 88f2".into()), ("This PC’s key".into(), "77aa 10fe c3d9 5b62".into())],
-            note: "Confirm on the Mac as well. If the codes differ, choose Cancel: something is between the two computers.".into(),
+            facts: vec![("Its key".into(), "41d7 e6b9 0a3c 88f2".into()), ("This PC’s key".into(), "77aa 10fe c3d9 5b62".into())],
+            note: "Confirm there as well. If the codes differ, choose Cancel: something is intercepting the connection.".into(),
             answers: vec![("The codes match".into(), Kind::Primary)],
             ..typed()
         }
@@ -408,7 +408,7 @@ mod tests {
                 };
                 let quit = Prompt {
                     heading: "Quit Glide?".into(),
-                    text: "Your Macs can’t control this computer until Glide starts again. Open session windows stay open.".into(),
+                    text: "Other computers can’t control this one until Glide starts again. Open session windows stay open.".into(),
                     answers: vec![("Quit".into(), Kind::Primary)],
                     no: "Cancel".into(),
                     ..Default::default()
