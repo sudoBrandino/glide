@@ -1,0 +1,861 @@
+//! One streaming session, without anything platform-specific: ServerHello, then the receiver
+//! thread (input, Ping → Pong, ViewSize / RequestKeyframe / SetMode → video), the video sender
+//! (encrypts and writes VideoConfig / VideoFrame in order), the platform's cursor task, and the
+//! video loop on this thread. The platform supplies the picture, the encoder, the input and the
+//! cursor through [`Platform`]. The Linux host runs on it; `host::win::session` still has its own
+//! copy of this logic and moves here (docs/design/LINUX.md, "Shared code with the Windows host").
+//!
+//! - Frames are only encoded when the screen changed (or a keyframe was requested / a new
+//!   configuration started), at most `max_fps` per second, paced from each frame's scheduled time
+//!   (`video::next_frame_due`).
+//! - Capture and encode overlap with the network. At most `MAX_QUEUED` messages wait for the sender
+//!   thread; while it is that far behind nothing new is encoded, so captures collapse into the
+//!   latest one (latest frame wins).
+//! - Keyframe requests carry a generation; a keyframe only answers the requests made before its
+//!   input was submitted, so a request arriving meanwhile isn't lost.
+//! - ViewSize changes are debounced (`VIEW_DEBOUNCE`; the first one applies at once).
+
+use super::auth::Authed;
+use super::input::PxRect;
+use super::log;
+use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
+use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
+use crate::net::Sender;
+use crate::protocol::{Codec, HostMsg, VideoConfig, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::util::now_us;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub struct SessionOpts {
+    pub host_name: String,
+    /// Fixed bitrate (kbps) from the command line; None = automatic.
+    pub bitrate_kbps: Option<u32>,
+}
+
+/// The display being streamed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputInfo {
+    pub name: String,
+    /// In desktop coordinates, physical pixels wide and high.
+    pub rect: PxRect,
+    /// 1.0 = 96 dpi.
+    pub scale: f32,
+}
+
+/// What to encode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeParams {
+    pub width: u32,
+    pub height: u32,
+    pub codec: Codec,
+    pub kbps: u32,
+    pub fps: u32,
+}
+
+/// One access unit, Annex-B, parameter sets in front of every keyframe.
+pub struct EncodedFrame {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    /// Capture time of its picture and keyframe request generation, as given to `encode`.
+    pub capture_us: u64,
+    pub request_gen: u64,
+}
+
+/// Why a pipeline can't go on as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    /// Capture is gone (or the display changed): build a new pipeline.
+    Lost(String),
+    /// Only the encoder failed: configure again.
+    Encoder(String),
+}
+
+/// Capture → convert → encode for one display. Used from the video thread only.
+pub trait Pipeline {
+    fn output(&self) -> OutputInfo;
+    /// (Re)builds what depends on `p`. Returns the codec actually used (H.264 when there is no
+    /// working HEVC encoder). The next encoded frame is a keyframe.
+    fn configure(&mut self, p: &EncodeParams) -> Result<Codec, String>;
+    /// Waits up to `timeout` for a new picture. Some = there is one, with its capture time.
+    fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault>;
+    /// Encodes the latest picture. None = the encoder is still busy, try again; else what came out,
+    /// which can be nothing yet.
+    fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64) -> Result<Option<Vec<EncodedFrame>>, Fault>;
+    /// Nothing to encode now: collects what the encoder finished late.
+    fn idle(&mut self) -> Result<Vec<EncodedFrame>, Fault>;
+}
+
+/// The viewer's input, applied to this computer.
+pub trait InputSink: Send {
+    fn handle(&mut self, ev: &InputEvent);
+    fn set_output(&mut self, out: &OutputInfo);
+    /// The session is over: releases everything the viewer held.
+    fn finish(&mut self);
+}
+
+/// The running cursor task: sends CursorPos and CursorShape by itself. Dropping it ends the task
+/// and waits for it.
+pub trait CursorTask {
+    fn set_output(&self, out: &OutputInfo);
+    /// Encoded / native pixels, at most 1.
+    fn set_scale(&self, scale: f32);
+}
+
+pub trait Platform {
+    type Pipeline: Pipeline;
+    type Input: InputSink + 'static;
+    type Cursor: CursorTask;
+    fn hevc_available(&self) -> bool;
+    /// The display that would be streamed now. Quick: it runs before ServerHello.
+    fn output(&self) -> Result<OutputInfo, String>;
+    fn pipeline(&self) -> Result<Self::Pipeline, String>;
+    fn input(&self, out: &OutputInfo) -> Self::Input;
+    fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<Self::Cursor, String>;
+}
+
+/// Video messages waiting for or being written by the sender thread before the loop stops encoding
+/// new frames.
+const MAX_QUEUED: usize = 2;
+/// A ViewSize is applied once no other one followed for this long.
+const VIEW_DEBOUNCE: Duration = Duration::from_millis(350);
+/// A pipeline that can't be built or configured is tried again after this long.
+const RETRY: Duration = Duration::from_millis(500);
+
+/// Requests from the receiver thread to the video loop.
+struct Control {
+    view_w: Mutex<Option<u32>>,
+    /// A ViewSize to apply at this time (debounced).
+    view_due: Mutex<Option<Instant>>,
+    /// A ViewSize message arrived (the first one applies at once).
+    view_seen: AtomicBool,
+    /// Keyframe request generation: incremented by every request.
+    keyframe_req: AtomicU64,
+    reconfig: AtomicBool,
+    /// kbps, 0 = automatic.
+    bitrate: AtomicU32,
+    fps: AtomicU32,
+}
+
+impl Control {
+    fn request_keyframe(&self) {
+        self.keyframe_req.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The sender thread for video messages: writes them in order, off the video loop.
+struct VideoOut {
+    q: Option<mpsc::Sender<Vec<u8>>>,
+    queued: Arc<AtomicUsize>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl VideoOut {
+    fn start(tx: Sender) -> VideoOut {
+        let (q, rx) = mpsc::channel::<Vec<u8>>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let n = queued.clone();
+        let thread = thread::spawn(move || {
+            for pt in rx {
+                let r = tx.send_plaintext(&pt);
+                n.fetch_sub(1, Ordering::SeqCst);
+                if r.is_err() {
+                    break; // the write failed: the connection is shut down, the loop sees it
+                }
+            }
+        });
+        VideoOut { q: Some(q), queued, thread: Some(thread) }
+    }
+
+    /// Queues an encoded message. False = the sender thread is gone (connection closed).
+    fn send(&self, pt: Vec<u8>) -> bool {
+        let Some(q) = &self.q else { return false };
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        if q.send(pt).is_err() {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// The sender is behind: don't encode new frames now.
+    fn busy(&self) -> bool {
+        self.queued.load(Ordering::SeqCst) >= MAX_QUEUED
+    }
+}
+
+impl Drop for VideoOut {
+    /// Ends the sender thread (after the connection was shut down, so a blocked write fails).
+    fn drop(&mut self) {
+        self.q = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Takes the viewer's control away when the session ends, however it ends: closes the connection,
+/// waits for the receiver thread and releases what the viewer held. A drop, so that a panic in the
+/// video loop can't leave a receiver behind that still applies input.
+struct Teardown<I: InputSink> {
+    stop: Arc<AtomicBool>,
+    tx: Sender,
+    receiver: Option<thread::JoinHandle<()>>,
+    input: Arc<Mutex<I>>,
+}
+
+impl<I: InputSink> Drop for Teardown<I> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.tx.shutdown();
+        if let Some(t) = self.receiver.take() {
+            let _ = t.join();
+        }
+        self.input.lock().unwrap_or_else(|e| e.into_inner()).finish();
+    }
+}
+
+fn clamp_fps(fps: u8) -> u32 {
+    (fps as u32).clamp(10, 144)
+}
+
+/// Runs the session until the viewer leaves or `stop` is set (also by whoever finds the viewer no
+/// longer authorized).
+pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
+    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, grant, .. } = a;
+    let perms = grant.map(|g| g.permissions);
+    let tx = match sender(&stream, sealer) {
+        Ok(t) => t,
+        Err(e) => return log(&format!("session {id}: {e}")),
+    };
+    if let Some(p) = perms {
+        // Managed session: never send what it doesn't allow.
+        tx.set_filter(crate::cloud::perms::filter(p, crate::cloud::perms::Flow::FromHost));
+    }
+    let view_w = super::video::clamp_view(hello.view_w, hello.view_h).map(|v| v.0);
+    let hevc = hello.codec_caps & crate::protocol::CAP_HEVC_420 != 0 && platform.hevc_available();
+    let codec = choose_codec(hello.codec_caps, hevc);
+    let fps = if hello.max_fps == 0 { 60 } else { clamp_fps(hello.max_fps) };
+    // ServerHello must go out within the viewer's pre-auth deadline, capture or not.
+    let out = platform.output().unwrap_or_else(|e| {
+        log(&format!("session {id}: no display found ({e}); announcing 1920x1080"));
+        OutputInfo { name: String::new(), rect: PxRect { left: 0, top: 0, right: 1920, bottom: 1080 }, scale: 1.0 }
+    });
+    let (nw, nh) = (out.rect.width() as u32, out.rect.height() as u32);
+    let (ew, eh) = encode_size(nw, nh, view_w);
+    let cfg = video_config(ew, eh, codec, out.scale);
+    let hello_msg = HostMsg::ServerHello { version: PROTOCOL_VERSION, host_name: opts.host_name.clone(), config: cfg };
+    if let Err(e) = tx.send_plaintext(&hello_msg.encode()) {
+        return log(&format!("session {id}: ServerHello failed: {e}"));
+    }
+    log(&format!(
+        "session {id}: streaming to “{viewer_name}”: {} {ew}x{eh} (display {nw}x{nh}, scale {}), up to {fps} fps",
+        codec.name(),
+        out.scale
+    ));
+    let read_half = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => return log(&format!("session {id}: {e}")),
+    };
+    let control = Arc::new(Control {
+        view_w: Mutex::new(view_w),
+        view_due: Mutex::new(None),
+        view_seen: AtomicBool::new(false),
+        keyframe_req: AtomicU64::new(1),
+        reconfig: AtomicBool::new(false),
+        bitrate: AtomicU32::new(opts.bitrate_kbps.unwrap_or(0)),
+        fps: AtomicU32::new(fps),
+    });
+    let input = Arc::new(Mutex::new(platform.input(&out)));
+    let cursor = match platform.cursor(tx.clone(), &out, cursor_scale(ew, nw)) {
+        Ok(c) => c,
+        Err(e) => return log(&format!("session {id}: cursor: {e}")),
+    };
+
+    let mut v = Video::<P> {
+        id,
+        out: VideoOut::start(tx.clone()),
+        control: control.clone(),
+        sent: cfg,
+        codec,
+        frame_id: 0,
+        pipe: None,
+        params: None,
+        has_frame: false,
+        dirty: false,
+        frame_us: 0,
+        next_due: Instant::now(),
+        last_error: None,
+        keyframe_acked: 0,
+    };
+    let receiver = {
+        let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, perms))
+    };
+    // Last, so that it is dropped first: before the pipeline, the video sender and the cursor.
+    let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
+    while !stop.load(Ordering::SeqCst) && !tx.is_closed() {
+        v.step(platform, &input, &cursor);
+    }
+    drop(teardown);
+    log(&format!("session {id}: ended ({} frames sent)", v.frame_id));
+}
+
+fn cursor_scale(encoded_w: u32, native_w: u32) -> f32 {
+    (encoded_w as f32 / native_w.max(1) as f32).min(1.0)
+}
+
+fn receive<I: InputSink>(
+    id: u64,
+    stream: std::net::TcpStream,
+    mut opener: crate::crypto::Opener,
+    tx: Sender,
+    stop: Arc<AtomicBool>,
+    control: Arc<Control>,
+    input: Arc<Mutex<I>>,
+    perms: Option<crate::cloud::Permissions>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut r = &stream;
+    let mut reader = RecordReader::default();
+    let mut ignored: HashSet<&'static str> = HashSet::new();
+    let mut dropped = 0u32;
+    // Logged only when they change (a resizing viewer sends many).
+    let mut last_view = None;
+    let mut last_mode = None;
+    while !stop.load(Ordering::SeqCst) {
+        let pt = match reader.poll(&mut r, &mut opener) {
+            Ok(Some(pt)) => pt,
+            Ok(None) => continue, // read timeout: check the stop flag; framing progress is kept
+            Err(e) => {
+                if !stop.load(Ordering::SeqCst) {
+                    log(&format!("session {id}: connection closed: {e}"));
+                }
+                break;
+            }
+        };
+        match dispatch_permitted(&pt, perms.as_ref()) {
+            Ok(Action::Input(ev)) => input.lock().unwrap_or_else(|e| e.into_inner()).handle(&ev),
+            Ok(Action::Pong { client_time_us }) => {
+                let _ = tx.send_plaintext(&HostMsg::Pong { client_time_us, host_time_us: now_us() }.encode());
+            }
+            Ok(Action::ViewSize { w, h }) => {
+                if last_view.replace((w, h)) != Some((w, h)) {
+                    log(&format!("session {id}: viewer view size {w}x{h}"));
+                }
+                *control.view_w.lock().unwrap() = Some(w);
+                if control.view_seen.swap(true, Ordering::SeqCst) {
+                    // Resizing: rebuild once the size settles.
+                    *control.view_due.lock().unwrap() = Some(Instant::now() + VIEW_DEBOUNCE);
+                } else {
+                    control.reconfig.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(Action::RequestKeyframe) => control.request_keyframe(),
+            Ok(Action::SetMode { mode, bitrate_kbps, max_fps }) => {
+                if last_mode.replace((mode, bitrate_kbps, max_fps)) != Some((mode, bitrate_kbps, max_fps)) {
+                    log(&format!("session {id}: SetMode mode {mode} (fast only), bitrate {bitrate_kbps} kbps, fps {max_fps}"));
+                }
+                control.bitrate.store(if bitrate_kbps == 0 { 0 } else { bitrate_kbps.clamp(1_000, 200_000) }, Ordering::SeqCst);
+                if max_fps > 0 {
+                    control.fps.store(clamp_fps(max_fps), Ordering::SeqCst);
+                }
+                control.reconfig.store(true, Ordering::SeqCst);
+            }
+            Ok(Action::Ignore(what)) => {
+                if ignored.insert(what) {
+                    log(&format!("session {id}: ignoring {what}"));
+                }
+            }
+            Err(e) => {
+                dropped += 1;
+                if dropped <= 20 || dropped.is_power_of_two() {
+                    log(&format!("session {id}: dropped a message ({e}; {dropped} so far)"));
+                }
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+}
+
+struct Video<P: Platform> {
+    id: u64,
+    out: VideoOut,
+    control: Arc<Control>,
+    /// The configuration the viewer was last told (ServerHello / VideoConfig).
+    sent: VideoConfig,
+    codec: Codec,
+    frame_id: u32,
+    pipe: Option<P::Pipeline>,
+    /// What `pipe` was configured for.
+    params: Option<EncodeParams>,
+    /// `pipe` has a picture, and it wasn't encoded yet.
+    has_frame: bool,
+    dirty: bool,
+    /// Capture time of the latest picture.
+    frame_us: u64,
+    next_due: Instant,
+    last_error: Option<String>,
+    /// Highest keyframe request generation a sent keyframe answered.
+    keyframe_acked: u64,
+}
+
+impl<P: Platform> Video<P> {
+    /// Logs `e` once until a different error (or success) happens.
+    fn error(&mut self, e: String) {
+        if self.last_error.as_deref() != Some(&e) {
+            log(&format!("session {}: {e}", self.id));
+            self.last_error = Some(e);
+        }
+    }
+
+    fn drop_pipe(&mut self) {
+        self.pipe = None;
+        self.params = None;
+        self.has_frame = false;
+        self.dirty = false;
+    }
+
+    fn fault(&mut self, f: Fault) {
+        match f {
+            Fault::Lost(e) => {
+                self.error(format!("capture lost ({e}); re-creating it"));
+                self.drop_pipe();
+            }
+            Fault::Encoder(e) => {
+                self.error(format!("encoder failed ({e}); re-creating it"));
+                self.params = None;
+                self.control.reconfig.store(true, Ordering::SeqCst);
+                self.control.request_keyframe();
+            }
+        }
+    }
+
+    fn step(&mut self, platform: &P, input: &Mutex<P::Input>, cursor: &P::Cursor) {
+        if self.pipe.is_none() {
+            match platform.pipeline() {
+                Ok(p) => {
+                    let o = p.output();
+                    log(&format!(
+                        "session {}: capturing {} ({}x{} at {},{}, scale {})",
+                        self.id,
+                        o.name,
+                        o.rect.width(),
+                        o.rect.height(),
+                        o.rect.left,
+                        o.rect.top,
+                        o.scale
+                    ));
+                    input.lock().unwrap_or_else(|e| e.into_inner()).set_output(&o);
+                    cursor.set_output(&o);
+                    self.last_error = None;
+                    self.pipe = Some(p);
+                    self.control.reconfig.store(true, Ordering::SeqCst);
+                    self.control.request_keyframe();
+                }
+                Err(e) => {
+                    self.error(format!("capture unavailable: {e}; retrying"));
+                    thread::sleep(RETRY);
+                    return;
+                }
+            }
+        }
+        {
+            let mut due = self.control.view_due.lock().unwrap();
+            if due.is_some_and(|t| Instant::now() >= t) {
+                *due = None;
+                self.control.reconfig.store(true, Ordering::SeqCst);
+            }
+        }
+        if self.control.reconfig.swap(false, Ordering::SeqCst) {
+            if let Err(e) = self.configure(cursor) {
+                self.error(format!("encoder setup failed: {e}; retrying"));
+                self.drop_pipe();
+                thread::sleep(RETRY);
+                return;
+            }
+        }
+        let fps = self.control.fps.load(Ordering::SeqCst).max(1);
+        let period = Duration::from_micros(1_000_000 / fps as u64);
+        let want = self.has_frame && (self.dirty || self.control.keyframe_req.load(Ordering::SeqCst) > self.keyframe_acked);
+        let timeout = match (want, self.out.busy()) {
+            // Due now: don't wait for another picture, just collect any.
+            (true, false) => self.next_due.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)),
+            (true, true) => Duration::from_millis(4), // the sender is behind: check again soon
+            _ => Duration::from_millis(50),
+        };
+        let Some(p) = self.pipe.as_mut() else { return };
+        match p.acquire(timeout) {
+            Ok(Some(us)) => {
+                self.has_frame = true;
+                self.dirty = true;
+                self.frame_us = us;
+            }
+            Ok(None) => {}
+            Err(f) => return self.fault(f),
+        }
+        let keyframe_req = self.control.keyframe_req.load(Ordering::SeqCst);
+        let keyframe = keyframe_req > self.keyframe_acked;
+        if !(self.has_frame && (self.dirty || keyframe) && Instant::now() >= self.next_due && !self.out.busy()) {
+            // Nothing to encode now: still collect a frame the encoder finished late, or the viewer
+            // would keep the previous picture until the screen changes again.
+            match p.idle() {
+                Ok(late) => self.send_frames(late),
+                Err(f) => self.fault(f),
+            }
+            return;
+        }
+        let start = Instant::now();
+        match p.encode(keyframe, self.frame_us, keyframe_req) {
+            Ok(Some(frames)) => {
+                self.dirty = false;
+                self.next_due = next_frame_due(self.next_due, start, period);
+                self.send_frames(frames);
+            }
+            // Busy with an earlier picture: this one is encoded on a later step.
+            Ok(None) => {}
+            Err(f) => self.fault(f),
+        }
+    }
+
+    /// Queues encoded access units as VideoFrames, each with the capture time of its picture.
+    fn send_frames(&mut self, frames: Vec<EncodedFrame>) {
+        for f in frames {
+            if f.keyframe {
+                // Answers the requests made before its input was submitted, not later ones.
+                self.keyframe_acked = self.keyframe_acked.max(f.request_gen);
+            }
+            self.frame_id = self.frame_id.wrapping_add(1);
+            let m = HostMsg::VideoFrame {
+                frame_id: self.frame_id,
+                capture_time_us: f.capture_us,
+                flags: if f.keyframe { FRAME_FLAG_KEYFRAME } else { 0 },
+                rects: None,
+                data: f.data,
+            };
+            if !self.out.send(m.encode()) {
+                return;
+            }
+        }
+    }
+
+    /// (Re)builds the encoder for the current display, view size, bitrate and fps; tells the viewer
+    /// (VideoConfig) when the encoded configuration changed.
+    fn configure(&mut self, cursor: &P::Cursor) -> Result<(), String> {
+        let view_w = *self.control.view_w.lock().unwrap();
+        let fps = self.control.fps.load(Ordering::SeqCst).max(1);
+        let Some(p) = self.pipe.as_mut() else { return Ok(()) };
+        let o = p.output();
+        let nw = o.rect.width() as u32;
+        let (width, height) = encode_size(nw, o.rect.height() as u32, view_w);
+        let bitrate = self.control.bitrate.load(Ordering::SeqCst);
+        let params = |codec| EncodeParams { width, height, codec, kbps: if bitrate == 0 { default_bitrate_kbps(width, height, fps, codec) } else { bitrate }, fps };
+        if self.params == Some(params(self.codec)) {
+            return Ok(());
+        }
+        self.params = None;
+        let used = p.configure(&params(self.codec))?;
+        if used != self.codec {
+            log(&format!("session {}: no working {} encoder; using {}", self.id, self.codec.name(), used.name()));
+            self.codec = used;
+        }
+        self.params = Some(params(used));
+        cursor.set_scale(cursor_scale(width, nw));
+        let cfg = video_config(width, height, used, o.scale);
+        // A new encoder starts with a keyframe; make sure the first frame goes out soon.
+        self.dirty = self.has_frame;
+        self.control.request_keyframe();
+        if cfg != self.sent {
+            log(&format!("session {}: new video configuration {} {width}x{height}", self.id, used.name()));
+            // Through the sender thread: it must reach the viewer before the frames that use it.
+            if self.out.send(HostMsg::VideoConfig(cfg).encode()) {
+                self.sent = cfg;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{Opener, Sealer};
+    use crate::host::auth::Hello;
+    use crate::protocol::{ClientMsg, CAP_H264_420, CAP_HEVC_420};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::MutexGuard;
+
+    /// A desktop that exists only here: what the session asked of it, and the pictures it shows.
+    #[derive(Default)]
+    struct Desk {
+        hevc: bool,
+        /// Pictures the pipeline hasn't returned yet (capture times).
+        pictures: Vec<u64>,
+        /// Returned once by the next `acquire`.
+        fault: Option<Fault>,
+        /// The next `acquire` panics.
+        broken: bool,
+        pipelines: u32,
+        configured: Vec<EncodeParams>,
+        input: Vec<InputEvent>,
+        finished: bool,
+        cursor_scale: f32,
+        cursor_stopped: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Mutex<Desk>>);
+
+    impl Fake {
+        fn desk(&self) -> MutexGuard<'_, Desk> {
+            self.0.lock().unwrap()
+        }
+
+        /// Waits until `f` holds for what the session did so far.
+        fn wait(&self, what: &str, f: impl Fn(&Desk) -> bool) {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !f(&self.desk()) {
+                assert!(Instant::now() < end, "timed out: {what}");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    fn screen() -> OutputInfo {
+        OutputInfo { name: "TEST-1".into(), rect: PxRect { left: 0, top: 0, right: 2560, bottom: 1440 }, scale: 1.5 }
+    }
+
+    impl Platform for Fake {
+        type Pipeline = Fake;
+        type Input = Fake;
+        type Cursor = FakeCursor;
+        fn hevc_available(&self) -> bool {
+            self.desk().hevc
+        }
+        fn output(&self) -> Result<OutputInfo, String> {
+            Ok(screen())
+        }
+        fn pipeline(&self) -> Result<Fake, String> {
+            let mut d = self.desk();
+            d.pipelines += 1;
+            let us = 1000 * d.pipelines as u64;
+            d.pictures.push(us);
+            Ok(self.clone())
+        }
+        fn input(&self, _: &OutputInfo) -> Fake {
+            self.clone()
+        }
+        fn cursor(&self, _: Sender, _: &OutputInfo, scale: f32) -> Result<FakeCursor, String> {
+            self.desk().cursor_scale = scale;
+            Ok(FakeCursor(self.clone()))
+        }
+    }
+
+    impl Pipeline for Fake {
+        fn output(&self) -> OutputInfo {
+            screen()
+        }
+        fn configure(&mut self, p: &EncodeParams) -> Result<Codec, String> {
+            self.desk().configured.push(*p);
+            Ok(Codec::H264) // HEVC was announced, but no encoder starts
+        }
+        fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault> {
+            if self.desk().broken {
+                panic!("bug in the video code (expected by a test)");
+            }
+            {
+                let mut d = self.desk();
+                if let Some(f) = d.fault.take() {
+                    return Err(f);
+                }
+                if !d.pictures.is_empty() {
+                    return Ok(Some(d.pictures.remove(0)));
+                }
+            }
+            thread::sleep(timeout.min(Duration::from_millis(2)));
+            Ok(None)
+        }
+        fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64) -> Result<Option<Vec<EncodedFrame>>, Fault> {
+            Ok(Some(vec![EncodedFrame { data: vec![7; 9], keyframe, capture_us, request_gen }]))
+        }
+        fn idle(&mut self) -> Result<Vec<EncodedFrame>, Fault> {
+            Ok(vec![])
+        }
+    }
+
+    impl InputSink for Fake {
+        fn handle(&mut self, ev: &InputEvent) {
+            self.desk().input.push(ev.clone());
+        }
+        fn set_output(&mut self, _: &OutputInfo) {}
+        fn finish(&mut self) {
+            self.desk().finished = true;
+        }
+    }
+
+    struct FakeCursor(Fake);
+
+    impl CursorTask for FakeCursor {
+        fn set_output(&self, _: &OutputInfo) {}
+        fn set_scale(&self, scale: f32) {
+            self.0.desk().cursor_scale = scale;
+        }
+    }
+
+    impl Drop for FakeCursor {
+        fn drop(&mut self) {
+            self.0.desk().cursor_stopped = true;
+        }
+    }
+
+    struct Viewer {
+        s: TcpStream,
+        sealer: Sealer,
+        opener: Opener,
+        host: Option<thread::JoinHandle<()>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Viewer {
+        fn new(desk: &Fake, caps: u32) -> Viewer {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (stream, peer) = l.accept().unwrap();
+            let random = || crate::identity::Identity::generate().public();
+            let (to_viewer, to_host) = (random(), random());
+            let hello = Hello { version: PROTOCOL_VERSION, codec_caps: caps, view_w: 1920, view_h: 1080, mode: 0, max_fps: 60, client_name: "test".into() };
+            let authed = Authed {
+                stream,
+                sealer: Sealer::new(&to_viewer),
+                opener: Opener::new(&to_host),
+                peer: peer.ip(),
+                viewer_key: [3; 32],
+                viewer_name: "test".into(),
+                hello,
+                paired_now: false,
+                conn_id: 1,
+                grant: None,
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let (desk, stop2) = (desk.clone(), stop.clone());
+            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None }, stop2));
+            Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
+        }
+
+        fn send(&mut self, m: ClientMsg) {
+            let r = self.sealer.seal(&m.encode());
+            self.s.write_all(&r).unwrap();
+        }
+
+        fn recv(&mut self) -> HostMsg {
+            HostMsg::decode(self.opener.read_record(&mut self.s, &mut Vec::new()).unwrap()).unwrap()
+        }
+
+        fn frame(&mut self) -> (u32, u64, bool) {
+            match self.recv() {
+                HostMsg::VideoFrame { frame_id, capture_time_us, flags, .. } => (frame_id, capture_time_us, flags & FRAME_FLAG_KEYFRAME != 0),
+                m => panic!("expected a frame, got {m:?}"),
+            }
+        }
+
+        fn config(&mut self) -> (u32, u32, Codec) {
+            match self.recv() {
+                HostMsg::ServerHello { config: c, .. } | HostMsg::VideoConfig(c) => (c.width as u32, c.height as u32, c.codec),
+                m => panic!("expected a configuration, got {m:?}"),
+            }
+        }
+
+        fn join(&mut self) {
+            self.host.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    fn streams_only_changes_and_answers_requests() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_HEVC_420);
+        assert_eq!(v.config(), (1920, 1080, Codec::H264));
+        assert_eq!(v.frame(), (1, 1000, true));
+        assert_eq!(desk.desk().cursor_scale, 0.75);
+
+        // Nothing changed on the screen: the next message is the Pong, not another frame.
+        v.send(ClientMsg::Ping { client_time_us: 42 });
+        assert!(matches!(v.recv(), HostMsg::Pong { client_time_us: 42, .. }));
+        desk.desk().pictures.push(5000);
+        assert_eq!(v.frame(), (2, 5000, false));
+        // A keyframe request is answered without a new picture.
+        v.send(ClientMsg::RequestKeyframe);
+        assert_eq!(v.frame(), (3, 5000, true));
+
+        // A new view size: the configuration first, then a keyframe in it.
+        v.send(ClientMsg::ViewSize { view_w: 1280, view_h: 720 });
+        assert_eq!(v.config(), (1280, 720, Codec::H264));
+        assert_eq!(v.frame(), (4, 5000, true));
+        assert_eq!(desk.desk().cursor_scale, 0.5);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn falls_back_to_h264_before_the_first_frame() {
+        let desk = Fake::default();
+        desk.desk().hevc = true;
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_HEVC_420);
+        assert_eq!(v.config().2, Codec::Hevc);
+        assert_eq!(v.config().2, Codec::H264);
+        assert!(v.frame().2);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn a_lost_capture_or_encoder_comes_back_with_a_keyframe() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        assert_eq!(v.frame(), (1, 1000, true));
+        desk.desk().fault = Some(Fault::Lost("display unplugged".into()));
+        assert_eq!(v.frame(), (2, 2000, true));
+        desk.desk().fault = Some(Fault::Encoder("driver reset".into()));
+        assert_eq!(v.frame(), (3, 2000, true));
+        let d = desk.desk();
+        assert_eq!((d.pipelines, d.configured.len()), (2, 3));
+        drop(d);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn leaving_releases_the_input() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        v.send(ClientMsg::Key { hid_usage: 0xE3, down: true });
+        desk.wait("key press", |d| d.input == [InputEvent::Key { usage: 0xE3, down: true }]);
+        assert!(!desk.desk().finished);
+        v.s.shutdown(std::net::Shutdown::Both).unwrap();
+        v.join();
+        let d = desk.desk();
+        assert!(d.finished && d.cursor_stopped);
+    }
+
+    #[test]
+    fn a_panic_in_the_video_loop_takes_control_away() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        v.send(ClientMsg::Key { hid_usage: 0xE3, down: true });
+        desk.wait("key press", |d| !d.input.is_empty());
+        desk.desk().broken = true;
+        assert!(v.host.take().unwrap().join().is_err());
+        assert!(v.stop.load(Ordering::SeqCst));
+        let d = desk.desk();
+        assert!(d.finished && d.cursor_stopped);
+        // The desk, this test and nobody else: no receiver thread is left that could apply input.
+        assert_eq!(Arc::strong_count(&desk.0), 1);
+    }
+}

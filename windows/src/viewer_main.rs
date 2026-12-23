@@ -783,7 +783,15 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 };
             crate::bench::run(conn, secs, &mut dec, &mut sharp)
         };
-        #[cfg(not(windows))]
+        #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+        let line = match (crate::linux::decode::Decoder::new(), crate::linux::decode::Decoder::new()) {
+            (Ok(mut d), Ok(mut s)) => crate::bench::run(conn, secs, &mut d, &mut s),
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
         let line = crate::bench::run(conn, secs, &mut crate::bench::NullDecoder, &mut crate::bench::NullDecoder);
         println!("{line}");
         return ExitCode::SUCCESS;

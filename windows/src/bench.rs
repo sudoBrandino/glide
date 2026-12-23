@@ -40,6 +40,7 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
     let sender = conn.sender.clone();
     // Ask for per-frame host timestamps (§3.4); hosts without it ignore this.
     let _ = sender.send(&ClientMsg::LatencyEnable { flags: 1 });
+    crate::test_input::start(sender.clone());
     let mut lat = crate::latency::Tracker::new(false);
     lat.keep_all = true;
     let mut last_tick = Instant::now();
@@ -64,6 +65,9 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
     let mut configs = 0u32;
     let mut sharp_configs = 0u32;
     let mut cursor_shapes = 0u32;
+    let mut cursor_moves = 0u32;
+    let mut cursor_size: Option<(u16, u16, u16, u16)> = None; // w, h, hotspot of the last new shape
+    let mut cursor_pos: Option<(f32, f32, bool)> = None;
     let mut base_frames = 0u64;
     let mut sharp_frames = 0u64;
     let mut sharp_rx = 0u64;
@@ -216,7 +220,14 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
                     }
                 }
             }
-            NetEvent::Msg(HostMsg::CursorShape { .. }) => cursor_shapes += 1,
+            NetEvent::Msg(HostMsg::CursorShape { w, h, hot_x, hot_y, .. }) => {
+                cursor_shapes += 1;
+                cursor_size = Some((w, h, hot_x, hot_y));
+            }
+            NetEvent::Msg(HostMsg::CursorPos { x, y, visible }) => {
+                cursor_moves += 1;
+                cursor_pos = Some((x, y, visible));
+            }
             NetEvent::Msg(HostMsg::AudioConfig(c)) => {
                 audio_cfg = Some(c);
                 audio_next_seq = None;
@@ -293,6 +304,11 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
             audio_max_gap_ms
         ),
     };
+    let cursor = {
+        let pos = cursor_pos.map_or("null".into(), |(x, y, visible)| format!("[{x:.4},{y:.4},{visible}]"));
+        let shape = cursor_size.map_or("null".into(), |(w, h, hx, hy)| format!("[{w},{h},{hx},{hy}]"));
+        format!("{{\"moves\":{cursor_moves},\"pos\":{pos},\"shape\":{shape}}}")
+    };
     let layers = format!(
         concat!(
             "{{\"base_frames\":{},\"sharp_frames\":{},\"sharp_received\":{},\"sharp_configs\":{},\"sharp_mbytes\":{:.3},",
@@ -316,7 +332,7 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
         concat!(
             "{{\"host\":{},\"seconds\":{:.2},\"video\":{{\"width\":{},\"height\":{},\"codec\":{},\"chroma\":{},\"scale\":{}}},",
             "\"decoder\":{},\"frames\":{},\"frames_received\":{},\"skipped_waiting_keyframe\":{},\"fps\":{:.2},\"fps_while_streaming\":{},",
-            "\"keyframes\":{},\"configs\":{},\"cursor_shapes\":{},\"bytes\":{},\"mbps\":{:.3},\"layers\":{},",
+            "\"keyframes\":{},\"configs\":{},\"cursor_shapes\":{},\"cursor\":{},\"bytes\":{},\"mbps\":{:.3},\"layers\":{},",
             "\"decode_ms\":{{\"p50\":{},\"p95\":{},\"max\":{}}},\"recv_to_decode_start_ms_p50\":{},",
             "\"rtt_ms\":{{\"p50\":{},\"min\":{},\"samples\":{}}},\"e2e_capture_to_decoded_ms\":{{\"p50\":{},\"p95\":{},\"samples\":{}}},",
             "\"udp\":{{\"frames\":{},\"abandoned\":{},\"resyncs\":{}}},\"audio\":{},\"latency\":{},\"est_latency_notes\":{},\"errors\":[{}]}}"
@@ -337,6 +353,7 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
         keyframes,
         configs,
         cursor_shapes,
+        cursor,
         bytes,
         bytes as f64 * 8.0 / elapsed / 1e6,
         layers,

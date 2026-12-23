@@ -86,6 +86,7 @@ pub mod setup;
 pub mod signin;
 pub mod supervisor;
 pub mod tailscale;
+mod test_input;
 mod udp;
 pub mod ui;
 pub mod usb;
@@ -106,5 +107,7 @@ pub(crate) mod testhost;
 
 #[cfg(any(windows, test))]
 mod upload_layout;
+#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+pub mod linux;
 #[cfg(windows)]
 pub mod win;
