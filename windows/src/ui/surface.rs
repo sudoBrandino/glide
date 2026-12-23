@@ -2,10 +2,10 @@
 //! no operating system. `win::ui_window` puts it in a Windows window; Linux can put it in a
 //! Wayland one, and the tests save it as a picture.
 
-use super::raster::{Area, Raster};
+use super::raster::{self, Area, Item, Raster};
 use super::theme::Palette;
-use egui::epaint::ClippedShape;
-use egui::{accesskit, vec2, Context, CursorIcon, Event, OutputCommand, Pos2, RawInput, Rect, Ui, ViewportId};
+use egui::epaint::{ClippedShape, Primitive, Shape};
+use egui::{accesskit, vec2, Context, CursorIcon, Event, OutputCommand, Pos2, RawInput, Rect, Ui, ViewportCommand, ViewportId};
 use std::time::{Duration, Instant};
 
 /// What the window should look like and react to now.
@@ -31,21 +31,50 @@ pub struct Output {
     /// The input method should drop what it is composing.
     pub ime_cancel: bool,
     pub copy: Option<String>,
+    /// Send the clipboard's text back as `Event::Paste`.
+    pub paste: bool,
     pub open_url: Option<String>,
     /// For screen readers.
     pub tree: Option<accesskit::TreeUpdate>,
 }
 
 pub struct Surface {
-    ctx: Context,
+    pub(crate) ctx: Context,
     raster: Raster,
     pixels: Vec<u32>,
     /// What `pixels` shows: its size, scale and palette, and what was drawn on it.
     shown: Option<(usize, usize, f32, Palette)>,
     shapes: Vec<ClippedShape>,
     started: Instant,
+    /// What a menu asked for, for the next frame.
+    queued: Vec<Event>,
+    /// Nothing is under what is drawn, instead of the palette's background.
+    see_through: bool,
     /// Tests: a fixed clock.
     clock: Option<f64>,
+}
+
+impl Output {
+    /// This frame's, with what an unseen one just before it asked for.
+    fn after(mut self, before: Option<Output>) -> Output {
+        if let Some(b) = before {
+            self.changed.extend(b.changed);
+            self.ime_cancel |= b.ime_cancel;
+            self.paste |= b.paste;
+            self.copy = self.copy.or(b.copy);
+            self.open_url = self.open_url.or(b.open_url);
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static STAGES: std::cell::RefCell<[f64; 5]> = const { std::cell::RefCell::new([0.0; 5]) });
+
+/// Tests: how long each part of a frame took.
+#[cfg(test)]
+fn stage(i: usize, since: Instant) {
+    STAGES.with(|s| s.borrow_mut()[i] += since.elapsed().as_secs_f64() * 1000.0);
 }
 
 impl Surface {
@@ -56,8 +85,17 @@ impl Surface {
         super::fonts::install(&ctx);
         palette.install(&ctx);
         // Ctrl+Plus and Ctrl+Minus are not ours to take.
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        Surface { ctx, raster: Raster::default(), pixels: Vec::new(), shown: None, shapes: Vec::new(), started: Instant::now(), clock: None }
+        ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            // Windows' own default.
+            o.input_options.max_double_click_delay = 0.5;
+        });
+        Surface { ctx, raster: Raster::default(), pixels: Vec::new(), shown: None, shapes: Vec::new(), started: Instant::now(), queued: Vec::new(), see_through: false, clock: None }
+    }
+
+    /// One whose pictures are laid over something else.
+    pub fn see_through(palette: Palette) -> Surface {
+        Surface { see_through: true, ..Surface::new(palette) }
     }
 
     pub fn set_palette(&self, palette: Palette) {
@@ -74,25 +112,50 @@ impl Surface {
         self.ctx.enable_accesskit();
     }
 
+    /// The size of `pixels`.
+    pub fn size(&self) -> (usize, usize) {
+        self.shown.as_ref().map_or((0, 0), |s| (s.0, s.1))
+    }
+
     /// Premultiplied `0xAARRGGBB`, row by row.
     pub fn pixels(&self) -> &[u32] {
         &self.pixels
     }
 
-    pub fn frame(&mut self, input: Input, mut ui: impl FnMut(&mut Ui)) -> Output {
+    pub fn frame(&mut self, mut input: Input, mut ui: impl FnMut(&mut Ui)) -> Output {
+        // Keys that arrive together (typed quickly, or while a frame took long) each see what the
+        // one before did: Down and Enter open the next computer, not the selected one.
+        let is_key = |e: &Event| matches!(e, Event::Key { pressed: true, .. });
+        let mut before: Option<Output> = None;
+        while let Some(second) = input.events.iter().enumerate().filter(|(_, e)| is_key(e)).nth(1).map(|(i, _)| i) {
+            let rest = input.events.split_off(second);
+            let events = std::mem::replace(&mut input.events, rest);
+            let out = self.one_frame(Input { events, ..input }, &mut ui);
+            before = Some(out.after(before));
+        }
+        self.one_frame(input, &mut ui).after(before)
+    }
+
+    fn one_frame(&mut self, input: Input, mut ui: impl FnMut(&mut Ui)) -> Output {
         let (w, h) = (input.width.max(1), input.height.max(1));
         note_input_kind(&self.ctx, &input.events);
+        let mut events = std::mem::take(&mut self.queued);
+        events.extend(input.events);
         let mut raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32) / input.scale)),
             time: Some(self.clock.unwrap_or_else(|| self.started.elapsed().as_secs_f64())),
-            events: input.events,
+            events,
             focused: input.focused,
             ..Default::default()
         };
         if let Some(v) = raw.viewports.get_mut(&ViewportId::ROOT) {
             v.native_pixels_per_point = Some(input.scale);
         }
+        #[cfg(test)]
+        let t = Instant::now();
         let out = self.ctx.run_ui(raw, |root| ui(root));
+        #[cfg(test)]
+        stage(0, t);
         let mut textures = out.textures_delta;
         self.raster.update(&textures);
         let changed = self.draw((w, h, out.pixels_per_point, Palette::of(&self.ctx)), out.shapes);
@@ -108,7 +171,20 @@ impl Surface {
                 _ => {}
             }
         }
-        let delay = out.viewport_output.get(&ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
+        let root = out.viewport_output.get(&ViewportId::ROOT);
+        let mut delay = root.map_or(Duration::MAX, |v| v.repaint_delay);
+        let mut paste = false;
+        for c in root.iter().flat_map(|v| &v.commands) {
+            match c {
+                ViewportCommand::RequestCut => self.queued.push(Event::Cut),
+                ViewportCommand::RequestCopy => self.queued.push(Event::Copy),
+                ViewportCommand::RequestPaste => paste = true,
+                _ => {}
+            }
+        }
+        if !self.queued.is_empty() {
+            delay = Duration::ZERO;
+        }
         Output {
             changed,
             cursor: p.cursor_icon,
@@ -116,6 +192,7 @@ impl Surface {
             ime: p.ime.as_ref().map(|i| i.cursor_rect),
             ime_cancel: p.ime.as_ref().is_some_and(|i| i.should_interrupt_composition),
             copy,
+            paste,
             open_url,
             tree: p.accesskit_update,
         }
@@ -127,27 +204,77 @@ impl Surface {
     fn draw(&mut self, now: (usize, usize, f32, Palette), shapes: Vec<ClippedShape>) -> Vec<Area> {
         let (w, h, scale, palette) = now;
         let all = Area { x0: 0, y0: 0, x1: w, y1: h };
+        #[cfg(test)]
+        let t = Instant::now();
         let changed = if self.shown == Some(now) {
             changes(&self.shapes, &shapes, scale, &all)
         } else {
-            self.pixels.clear();
             self.pixels.resize(w * h, 0);
             vec![all]
         };
+        #[cfg(test)]
+        stage(1, t);
         self.shown = Some(now);
         self.shapes = shapes;
         let bg = palette.bg;
-        let bg = 0xFF00_0000 | (bg.r() as u32) << 16 | (bg.g() as u32) << 8 | bg.b() as u32;
+        let bg = if self.see_through { 0 } else { 0xFF00_0000 | (bg.r() as u32) << 16 | (bg.g() as u32) << 8 | bg.b() as u32 };
         for area in &changed {
-            let there = self.shapes.iter().filter(|s| extent(s, scale, &all).is_some_and(|e| e.touches(area))).cloned().collect();
-            let prims = self.ctx.tessellate(there, scale);
-            for row in self.pixels[area.y0 * w..area.y1 * w].chunks_exact_mut(w) {
-                row[area.x0..area.x1].fill(bg);
-            }
-            self.raster.paint(&mut self.pixels, w, *area, scale, &prims);
+            #[cfg(test)]
+            let t = Instant::now();
+            let items = self.items(area, scale, &all);
+            #[cfg(test)]
+            stage(2, t);
+            #[cfg(test)]
+            let t = Instant::now();
+            self.raster.paint(&mut self.pixels, w, *area, scale, bg, &items);
+            #[cfg(test)]
+            stage(3, t);
+            #[cfg(test)]
+            STAGES.with(|s| s.borrow_mut()[4] += area.pixels() as f64 / 1e6);
         }
         changed
     }
+}
+
+impl Surface {
+    /// What to paint in `area`: rectangles as they are, the rest as triangles, in their order.
+    fn items(&self, area: &Area, scale: f32, all: &Area) -> Vec<(Rect, Item)> {
+        let mut boxes = std::collections::VecDeque::new();
+        let mut shapes = Vec::new();
+        let there = self.shapes.iter().filter(|s| extent(s, scale, all).is_some_and(|e| e.touches(area)));
+        there.for_each(|s| sort(s.clip_rect, &s.shape, scale, &mut boxes, &mut shapes));
+        self.ctx
+            .tessellate(shapes, scale)
+            .into_iter()
+            .filter_map(|p| match p.primitive {
+                Primitive::Mesh(m) => Some((p.clip_rect, Item::Mesh(m))),
+                Primitive::Clear(_) => boxes.pop_front().map(|b| (p.clip_rect, Item::Box(b))),
+                Primitive::Callback(_) => None,
+            })
+            .collect()
+    }
+}
+
+/// Takes the rectangles out of `shape`. A `Clear`, which nothing here uses, keeps each one's place
+/// among the triangles.
+fn sort(clip: Rect, shape: &Shape, scale: f32, boxes: &mut std::collections::VecDeque<raster::Box>, rest: &mut Vec<ClippedShape>) {
+    if !clip.is_positive() {
+        return;
+    }
+    let rect = match shape {
+        Shape::Noop | Shape::Clear(_) => return,
+        Shape::Vec(all) => return all.iter().for_each(|s| sort(clip, s, scale, boxes, rest)),
+        Shape::Rect(r) => raster::Box::new(r, scale),
+        _ => None,
+    };
+    let shape = match rect {
+        Some(b) => {
+            boxes.push_back(b);
+            Shape::Clear(clip)
+        }
+        None => shape.clone(),
+    };
+    rest.push(ClippedShape { clip_rect: clip, shape, transform_after_tessellation: Default::default() });
 }
 
 /// The pixels `s` can reach.
@@ -169,7 +296,6 @@ fn changes(old: &[ClippedShape], new: &[ClippedShape], scale: f32, all: &Area) -
     let (old, new) = (&old[start..], &new[start..]);
     let end = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
     let (old, new) = (&old[..old.len() - end], &new[..new.len() - end]);
-    let paired = old.len() == new.len();
     let mut areas: Vec<Area> = Vec::new();
     let mut add = |s: &ClippedShape| {
         let Some(mut a) = extent(s, scale, all) else { return };
@@ -183,15 +309,23 @@ fn changes(old: &[ClippedShape], new: &[ClippedShape], scale: f32, all: &Area) -
             areas = vec![u];
         }
     };
-    for (i, a) in old.iter().enumerate() {
-        if !(paired && *a == new[i]) {
-            add(a);
+    // What was added or taken out moves the rest along: look for where both go on the same.
+    const AHEAD: usize = 48;
+    // When everything moved, as in scrolling, there is nothing to find: give up after a few.
+    let mut lost = 0;
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i] == new[j] {
+            (i, j, lost) = (i + 1, j + 1, 0);
+            continue;
         }
-    }
-    for (i, b) in new.iter().enumerate() {
-        if !(paired && *b == old[i]) {
-            add(b);
-        }
+        let ahead = if lost < 4 { AHEAD } else { 1 };
+        let again = (1..ahead).find_map(|d| (0..=d).map(|a| (a, d - a)).find(|&(a, b)| i + a < old.len() && j + b < new.len() && old[i + a] == new[j + b]));
+        lost = if again.is_some() { 0 } else { lost + 1 };
+        let (a, b) = again.unwrap_or((1, 1));
+        old.iter().skip(i).take(a).for_each(&mut add);
+        new.iter().skip(j).take(b).for_each(&mut add);
+        (i, j) = (i + a, j + b);
     }
     areas
 }
@@ -242,6 +376,11 @@ pub(crate) mod shot {
             let px = |v: f32| (v * self.scale).round() as usize;
             let input = Input { width: px(self.size.0), height: px(self.size.1), scale: self.scale, focused: true, events };
             self.surface.frame(input, ui)
+        }
+
+        /// Where the control `id` was drawn.
+        pub fn place(&self, id: egui::Id) -> egui::Rect {
+            self.surface.ctx.read_response(id).expect("it is there").rect
         }
 
         /// Run until nothing moves.

@@ -763,8 +763,8 @@ These are binding for every implementation PR:
    "Security key" switch, off at every new session. A host setting controls whether the host
    offers it at all (off by default as well).
 2. **The PC user sees and confirms what will be signed, before anything reaches the key.**
-   - The confirmation is a viewer dialog *outside* the video surface (a native Windows dialog, not
-     something the Mac could draw).
+   - The confirmation is a viewer dialog *outside* the video surface (a window of its own, which
+     nothing the Mac draws can answer).
    - It shows the host name, the operation (sign in, register, SSH signature, PIV slot 9a
      signature) and the relying party:
      - **Design B:** the full origin (`https://accounts.example.com`) and the RP id.
@@ -907,7 +907,7 @@ Each phase is one small PR unless noted. The OTP test and the spikes come first.
    Done for what phase 5 needs, not yet on the wire: the channel state machine of PROTOCOL.md
    §7.2–7.5 (`seckey::channel`), the agent allowlist and what the dialog shows, tested on captured
    OpenSSH traffic (`seckey::agent`), the allow window and rate limits (`seckey::confirm`), and
-   the Task Dialog (`win::seckey_prompt`). Rate limits as built: a second request while a dialog
+   the confirmation window (`win::seckey_prompt`). Rate limits as built: a second request while a dialog
    is open fails (`SSH_AGENT_FAILURE`; the channel stays open, phase 5 changed this from a reason 8
    close) without turning anything off; more than 10 dialogs a minute or 3
    denials in a row (a 60 s timeout counts as one) turn forwarding off for the session until the

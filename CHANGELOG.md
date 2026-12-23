@@ -31,6 +31,32 @@ changed for them, not how. Delete empty subsections when the release is cut.
 ### Changed
 
 - Mac, controlling a PC: ⌃⌥⇧→ and ⌃⌥⇧← are session shortcuts now and are no longer sent to the PC.
+- Windows: the computer list is a new, modern window with Glide's own look. It follows Windows'
+  dark or light mode, contrast themes and "Animation effects", and stays sharp at every scale.
+  - Each computer has its own button: **Connect**, **Pair**, or **Cancel** while it is connecting.
+    The rest is behind the "⋯" button, or a right-click.
+  - Settings, and whether this PC can be controlled, are at the bottom left.
+  - All keyboard shortcuts still work. New: Ctrl+F searches and Ctrl+N adds a computer.
+- Windows: Settings and This computer are one new window in the same look.
+  - A change counts at once: there is no OK, Cancel or Apply any more. What you type counts when you
+    press Enter or go to something else, and Esc puts it back.
+  - There are six places instead of eight pages. What hardly anyone needs is under **Advanced**.
+  - If a change can't be saved, Settings says so, and nothing of it stays.
+  - Ctrl+Tab goes to the next place.
+- Windows: pairing codes, requests, questions and error messages have the same look, with the code in
+  large digits and buttons that say what they do instead of Yes and No.
+  - A request from another computer can be allowed only after its window has been in front for a
+    second, so nothing you were typing can allow it. Security keys already worked that way; now
+    pairing, organization sessions and USB devices do too.
+- Windows: the window with the other computer's screen has the new look too: its title bar, the bar at
+  the top, the menus, the notes, the connection details and what it shows while connecting.
+  - The bar has a button for full screen. In full screen it also has Minimize and Close.
+  - The Glide menu is shorter. Stream mode, resolution, stats and latency are under **Picture**,
+    sending and receiving under **Files**, and *Release keyboard* under **Input**.
+    *Connections…* is called **Computers…**, like the window it opens, and *Set up…*, which opened the
+    same one, is gone. Every keyboard
+    shortcut is the same and is still shown beside its entry.
+  - The menus of the icon beside the clock match.
 
 ### Fixed
 

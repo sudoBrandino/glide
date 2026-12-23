@@ -55,6 +55,7 @@ pub enum Cmd {
     /// Input submenu: relative mouse (pointer lock, PROTOCOL.md §3.6).
     ToggleRelativeMouse,
     /// The setup dialog (Mac address, firewall, start at sign-in, install).
+    /// Not in a menu any more (*Computers…* opens the same window); the ids after it stay.
     SetUp,
     /// The Connections window (saved Macs: switch, add, edit, remove).
     Connections,
@@ -392,11 +393,11 @@ fn usb_items(u: &UsbMenu, live: bool) -> Vec<Item> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Item {
-    Cmd { cmd: Cmd, label: String, checked: bool, radio: bool, enabled: bool },
+pub enum Item<C = Cmd> {
+    Cmd { cmd: C, label: String, checked: bool, radio: bool, enabled: bool },
     /// Disabled informational line.
     Info(String),
-    Sub { label: String, enabled: bool, items: Vec<Item> },
+    Sub { label: String, enabled: bool, items: Vec<Item<C>> },
     Separator,
 }
 
@@ -493,55 +494,61 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         cmd(Cmd::SendLockScreen, "&Lock screen\tCtrl+Cmd+Q", false, live),
         cmd(Cmd::SendScreenshot, "Screens&hot…\tCmd+Shift+5", false, live),
     ];
+    let mut picture = vec![Item::Info("Stream mode (Ctrl+Alt+Shift+M for the next one)".into())];
+    picture.extend(stream_mode_items(s).into_iter().take_while(|i| *i != Item::Separator));
+    picture.extend([Item::Separator, Item::Info("Stream resolution".into())]);
+    picture.extend(stream_resolution_items(s));
+    picture.extend([
+        Item::Separator,
+        cmd(Cmd::RefreshPicture, "Re&fresh picture\tCtrl+Alt+Shift+R", false, live),
+        cmd(Cmd::ToggleHud, "S&tats overlay\tCtrl+Alt+Shift+H", s.hud, true),
+        cmd(Cmd::LatencyTest, "&Latency test\tCtrl+Alt+Shift+L", s.latency_test, true),
+    ]);
     let mut v = vec![
         Item::Info(if live { format!("Connected to {}", s.host_name) } else if s.paused { "Disconnected".into() } else { "Not connected".into() }),
         Item::Separator,
         display_picker(s),
-        Item::Sub { label: "Stream &mode".into(), enabled: true, items: stream_mode_items(s) },
-        Item::Sub { label: "&Stream resolution".into(), enabled: true, items: stream_resolution_items(s) },
+        Item::Sub { label: "&Picture".into(), enabled: true, items: picture },
         Item::Sub { label: "Mac displa&y mode".into(), enabled: true, items: display },
         Item::Sub { label: "Send to &Mac".into(), enabled: live, items: send },
-        Item::Separator,
-        cmd(Cmd::ToggleMute, "M&ute audio\tCtrl+Alt+Shift+A", s.audio_muted == Some(true), s.audio_muted.is_some()),
-        cmd(Cmd::ToggleClipboard, "&Clipboard sync", s.clipboard_on, true),
     ];
-    if let Some((host, on)) = &s.security_keys {
-        let host = crate::seckey::confirm::display_safe(host, 40).replace('&', "&&");
-        v.push(cmd(Cmd::ToggleSecurityKeys, &format!("Use t&his PC's security keys on {host}"), *on, live));
+    if s.files_on {
+        let mut files: Vec<Item> = file_send_items(live, s.file_transfer).into();
+        files.extend([
+            cmd(Cmd::ReceiveFiles, "Recei&ve files copied on the Mac\tCtrl+Alt+Shift+V", false, live && s.file_pull),
+            Item::Separator,
+            cmd(Cmd::CancelFiles, "&Cancel file transfer\tCtrl+Alt+Shift+X", false, s.files_busy),
+            cmd(Cmd::OpenReceived, "Open &received files folder", false, true),
+        ]);
+        v.push(Item::Sub { label: "&Files".into(), enabled: true, items: files });
     }
     if let Some(u) = &s.usb {
         let host = crate::seckey::confirm::display_safe(&u.host, 40).replace('&', "&&");
         v.push(Item::Sub { label: format!("USB de&vices on {host}"), enabled: true, items: usb_items(u, live) });
     }
+    let mut input = input_items(s);
+    input.extend([Item::Separator, cmd(Cmd::ToggleKeyboard, "Release &keyboard\tCtrl+Alt+Shift+K", s.keyboard_released, true)]);
+    v.extend([Item::Sub { label: "&Input".into(), enabled: true, items: input }, Item::Separator]);
+    if let Some((host, on)) = &s.security_keys {
+        let host = crate::seckey::confirm::display_safe(host, 40).replace('&', "&&");
+        v.push(cmd(Cmd::ToggleSecurityKeys, &format!("Use t&his PC's security keys on {host}"), *on, live));
+    }
     v.extend([
-        cmd(Cmd::ToggleHud, "S&tats overlay\tCtrl+Alt+Shift+H", s.hud, true),
-        cmd(Cmd::LatencyTest, "&Latency test\tCtrl+Alt+Shift+L", s.latency_test, true),
-        cmd(Cmd::ToggleFullscreen, "F&ullscreen\tCtrl+Alt+Shift+F", s.fullscreen, true),
-        cmd(Cmd::ToggleKeyboard, "Release &keyboard\tCtrl+Alt+Shift+K", s.keyboard_released, true),
-        Item::Sub { label: "&Input".into(), enabled: true, items: input_items(s) },
-        cmd(Cmd::PinBar, "&Pin connection bar", s.bar_pinned, true),
+        cmd(Cmd::ToggleClipboard, "&Clipboard sync", s.clipboard_on, true),
+        cmd(Cmd::ToggleMute, "M&ute audio\tCtrl+Alt+Shift+A", s.audio_muted == Some(true), s.audio_muted.is_some()),
+        cmd(Cmd::ToggleFullscreen, "Fu&llscreen\tCtrl+Alt+Shift+F", s.fullscreen, true),
+        cmd(Cmd::PinBar, "Pin connection &bar", s.bar_pinned, true),
         Item::Separator,
-        cmd(Cmd::RefreshPicture, "Re&fresh picture\tCtrl+Alt+Shift+R", false, live),
         cmd(Cmd::Reconnect, "&Reconnect\tCtrl+Alt+Shift+D", false, !s.paused),
     ]);
     if s.paused {
         v.push(cmd(Cmd::Connect, "C&onnect", false, true));
     } else {
-        v.push(cmd(Cmd::Disconnect, "D&isconnect", false, true));
+        v.push(cmd(Cmd::Disconnect, "Disc&onnect", false, true));
     }
     v.push(Item::Separator);
-    if s.files_on {
-        v.extend(file_send_items(live, s.file_transfer));
-        v.extend([
-            cmd(Cmd::ReceiveFiles, "Recei&ve files copied on the Mac\tCtrl+Alt+Shift+V", false, live && s.file_pull),
-            cmd(Cmd::CancelFiles, "Cancel file trans&fer\tCtrl+Alt+Shift+X", false, s.files_busy),
-            cmd(Cmd::OpenReceived, "Open recei&ved files folder", false, true),
-            Item::Separator,
-        ]);
-    }
-    v.push(cmd(Cmd::Connections, "Co&nnections…", false, true));
-    v.push(cmd(Cmd::SetUp, "Set &up…", false, true));
-    v.push(cmd(Cmd::Settings, "S&ettings…", false, true));
+    v.push(cmd(Cmd::Connections, "Compu&ters…", false, true));
+    v.push(cmd(Cmd::Settings, "&Settings…", false, true));
     v
 }
 
@@ -558,8 +565,7 @@ pub fn system_items(s: &MenuState) -> Vec<Item> {
         cmd(Cmd::ToggleFullscreen, "F&ullscreen\tCtrl+Alt+Shift+F", s.fullscreen, true),
         cmd(Cmd::RefreshPicture, "Re&fresh picture\tCtrl+Alt+Shift+R", false, s.connected),
         cmd(Cmd::Reconnect, "&Reconnect\tCtrl+Alt+Shift+D", false, !s.paused),
-        cmd(Cmd::Connections, "Co&nnections…", false, true),
-        cmd(Cmd::SetUp, "Set &up…", false, true),
+        cmd(Cmd::Connections, "&Computers…", false, true),
         cmd(Cmd::Settings, "S&ettings…", false, true),
     ]
 }
@@ -841,7 +847,7 @@ mod tests {
         // the picker comes first, right under "Connected to …"; the mode switcher says what it does
         let m = build(&s);
         assert!(matches!(&m[2], Item::Sub { label, .. } if label == "&Display"), "{m:?}");
-        assert_eq!(sub_labels(&m), ["&Display", "Stream &mode", "&Stream resolution", "Mac displa&y mode", "Send to &Mac", "&Input"]);
+        assert_eq!(sub_labels(&m), ["&Display", "&Picture", "Mac displa&y mode", "Send to &Mac", "&Input"]);
         let sys = system_items(&s);
         assert_eq!(sub_labels(&sys), ["&Display", "Stream &mode", "&Stream resolution"]);
         let text = to_text(&m);
@@ -931,13 +937,13 @@ mod tests {
     }
 
     #[test]
-    fn connections_item_next_to_set_up() {
+    fn computers_item_next_to_settings() {
         // Always available (it's how you switch Macs), connected or not, in both menus.
         for s in [MenuState::default(), MenuState { connected: true, ..Default::default() }, MenuState { paused: true, ..Default::default() }] {
             for m in [build(&s), system_items(&s)] {
                 assert_eq!(state(&m, Cmd::Connections), (false, true));
                 let text = to_text(&m);
-                assert!(text.contains("Connections…\nSet up…\nSettings…"), "{text}");
+                assert!(text.contains("Computers…\nSettings…"), "{text}");
             }
         }
         // Appended, so older ids keep their values.
