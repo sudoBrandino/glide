@@ -2747,6 +2747,11 @@ pub(crate) mod tests {
             "failed: ",
             "paste: the Mac listed",
             "paste: file 0 of clip 1 failed",
+            "files: received 1 file",
+            "files: the viewer saved 1 file",
+            "files: a transfer failed",
+            "files: pasted 1 file (15 bytes) copied on the viewer",
+            "files: a paste of files copied on the viewer failed",
         ] {
             assert!(log.contains(line), "nothing logged {line:?}:\n{log}");
         }

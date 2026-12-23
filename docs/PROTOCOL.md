@@ -1345,8 +1345,9 @@ reads. Here the controlled computer asks, so the viewer gives away less by itsel
 2. After the clipboard has changed, the viewer answers no first `FileClipList` for an older clip
    (`status` 11). Clips that were already listed stay readable, so a running paste can finish.
 3. The viewer shows every fetch as it shows its own transfers (what, how much, Cancel) and records it.
-   Cancel ends that fetch, and the viewer refuses further lists and fetches for that clip (reason 7) until
-   something is copied again.
+   Cancel ends that fetch, and the viewer refuses further lists and fetches for every clip that was listed
+   until then (reason 7), until something is copied again. Turning clipboard sync off on the viewer ends
+   every fetch and takes back every clip.
 4. The listing has only the names relative to what was copied, never the folder on the viewer's computer.
    The same holds for every `detail`.
 5. The host asks for names or contents only when a program there really pastes (the receiver rules of

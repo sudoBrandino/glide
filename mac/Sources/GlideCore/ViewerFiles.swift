@@ -107,8 +107,9 @@ public final class ViewerFiles: @unchecked Sendable {
         let (caps, copied) = lock.withLock { (self.caps, self.copied) }
         guard let c = caps else { return nil }
         let sends = maySend && c & FileMessage.capsReceive != 0, gets = mayGet && c & FileMessage.capsSend != 0
-        guard sends || gets else { return nil }
         let p = engine.progress + (copied?.progress ?? [])
+        // What is on its way shows, with Cancel, whatever the other computer says about itself.
+        guard sends || gets || !p.isEmpty else { return nil }
         return State(sends: sends, gets: gets, busy: !p.isEmpty, progress: Self.text(p))
     }
 
@@ -139,8 +140,11 @@ public final class ViewerFiles: @unchecked Sendable {
     /// pastes them.
     public func announce(_ urls: [URL]) { pasting?.announce(urls) }
 
-    /// They are no longer on this Mac's clipboard.
+    /// They are no longer on this Mac's clipboard. A running paste goes on.
     public func withdraw() { pasting?.withdraw() }
+
+    /// Clipboard sync was turned off: nothing copied until now can be pasted any more.
+    public func revokeCopied() { pasting?.revoke() }
 
     public func cancelAll() {
         engine.cancelAll()
@@ -161,13 +165,19 @@ public final class ViewerFiles: @unchecked Sendable {
         }
         switch m {
         case let .caps(flags, maxTotalBytes, maxFiles):
-            lock.withLock {
+            let needs = FileMessage.capsPaste | FileMessage.capsReceive
+            let gone: FileClipHost? = lock.withLock {
                 caps = flags
-                guard mayAnnounce, flags & FileMessage.capsPaste != 0, copied == nil else { return }
-                let c = makeCopied(FileLimits(maxTotalBytes: maxTotalBytes, maxFiles: Int(maxFiles)))
-                c.onEvent = { [weak self] in self?.on($0) }
-                copied = c
+                let before = copied
+                guard mayAnnounce, flags & needs == needs else { copied = nil; return before }
+                if before == nil {
+                    let c = makeCopied(FileLimits(maxTotalBytes: maxTotalBytes, maxFiles: Int(maxFiles)))
+                    c.onEvent = { [weak self] in self?.on($0) }
+                    copied = c
+                }
+                return nil
             }
+            gone?.revoke()
             engine.handle(m)
         case let .pullResult(status, detail):
             // On success an offer follows.

@@ -1785,6 +1785,49 @@ mod tests {
         assert_eq!((&events[0]["type"], &events[0]["detail"]["bytes"], &events[0]["detail"]["names"][0]), (&"session.file_received".into(), &15.into(), &"folder".into()));
     }
 
+    /// Part of `files::tests::no_log_names_a_file`: the host's side of a whole session.
+    #[test]
+    #[ignore = "no_log_names_a_file runs it"]
+    fn telltale_session() {
+        use crate::copied::Copied;
+        use crate::files::{tests::TELLTALE, Limits, Notice};
+        use crate::paste::{End, ThreadWaiter};
+        use crate::protocol::{FileMsg, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP};
+        let mut f = Files::with(TELLTALE, CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP | CAP_VIEWER_FILE_CLIP, None, None, true);
+        let (here, there) = (f.dir.join(format!("here/{TELLTALE}.txt")), f.dir.join(format!("there/{TELLTALE}.txt")));
+        std::fs::write(&here, "from the viewer").unwrap();
+        std::fs::write(&there, "from the host").unwrap();
+        f.desk.desk().files_here = vec![there];
+        let copied = Copied::start(End::Host, Limits::default(), f.send.clone(), |_| {}).unwrap();
+        let _ = f.copied.set(copied.clone());
+        f.begin();
+        f.service.send_paths(vec![here.clone()]);
+        f.notice(|n| matches!(n, Notice::Sent { .. }));
+        f.service.pull().unwrap();
+        f.notice(|n| matches!(n, Notice::Received { .. }));
+        // One that arrives damaged.
+        let entry = crate::protocol::FileEntry { path: format!("{TELLTALE}.doc"), size: 1, mtime_ms: 0 };
+        for m in [
+            FileMsg::Offer { id: 99, total_bytes: 1, files: vec![entry] },
+            FileMsg::Chunk { id: 99, index: 0, offset: 0, data: vec![1] },
+            FileMsg::End { id: 99, index: 0, sha256: [0; 32] },
+        ] {
+            (f.send)(&m, false).unwrap();
+        }
+        // Pasted here, then changed there.
+        let paste = f.desk.desk().promised.clone().unwrap();
+        copied.announce(vec![here.clone()]);
+        f.desk.wait("the promise", |d| d.promise_changes == 1);
+        let (gen, clip) = paste.current().unwrap();
+        let w = ThreadWaiter::new();
+        let l = paste.listing(gen, clip, &w).unwrap();
+        let mut buf = [0; 99];
+        assert_eq!(paste.reader(&l, 0).unwrap().read(&mut buf, &w), Ok(15));
+        std::fs::write(&here, "something else now").unwrap();
+        assert!(paste.reader(&l, 0).unwrap().read(&mut buf, &w).is_err());
+        f.end();
+    }
+
     #[test]
     fn the_viewers_copied_files_follow_what_both_sides_and_the_session_allow() {
         use crate::cloud::{Direction, Permissions};

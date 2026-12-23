@@ -588,6 +588,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     private func stopClipboard() {
+        if clipSync != nil { files?.revokeCopied() }
         clipSync?.stop()
         clipSync = nil
     }

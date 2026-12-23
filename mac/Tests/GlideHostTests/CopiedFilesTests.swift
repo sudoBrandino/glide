@@ -141,6 +141,50 @@ import Testing
         #expect(try await r.list(2) == (0, ["big.bin"]))
     }
 
+    /// A paste can be many fetches, one after the other. Cancel holds between two of them too.
+    @Test func cancelHoldsBetweenTwoFetches() async throws {
+        let r = try Rig()
+        r.files.announce([r.url("Album")])
+        _ = try await r.list(1)
+        r.ask(.clipFetch(id: Self.fetch(1), clip: 1, first: 1))
+        #expect(try await r.wait { r.ends(Self.fetch(1)) == 1 })
+        r.ask(.done(id: Self.fetch(1), files: 1))
+        #expect(try await r.wait { r.files.state?.busy == false })
+        r.files.cancelAll()
+        r.ask(.clipFetch(id: Self.fetch(2), clip: 1, first: 0))
+        #expect(try await r.wait { r.cancelled(Self.fetch(2)) == [FileStatus.cancelled] })
+    }
+
+    /// Unlike a clipboard that merely changed, sync that was turned off ends everything.
+    @Test func nothingIsReadAfterSyncIsTurnedOff() async throws {
+        let r = try Rig()
+        r.stopAnswering()
+        r.files.announce([r.url("big.bin")])
+        _ = try await r.list(1)
+        r.ask(.clipFetch(id: Self.fetch(1), clip: 1, first: 0))
+        #expect(try await r.wait { r.files.state?.busy == true })
+        r.files.revokeCopied()
+        #expect(try await r.wait { r.cancelled(Self.fetch(1)) == [FileStatus.cancelled] })
+        #expect(try await r.list(1) == (FileStatus.nothing, []))
+        r.ask(.clipFetch(id: Self.fetch(2), clip: 1, first: 0))
+        #expect(try await r.wait { r.cancelled(Self.fetch(2)) == [FileStatus.nothing] })
+        #expect(r.audited.count == 1, "what left before is recorded")
+    }
+
+    /// The other computer can't hide a paste, or keep one, by changing what it says about itself.
+    @Test func capsDontHideAPaste() async throws {
+        #expect(try !Rig(flags: FileMessage.capsPaste).files.takesCopied, "it says it takes no files")
+        let r = try Rig()
+        r.stopAnswering()
+        r.files.announce([r.url("big.bin")])
+        _ = try await r.list(1)
+        r.ask(.clipFetch(id: Self.fetch(1), clip: 1, first: 0))
+        #expect(try await r.wait { r.files.state?.busy == true })
+        r.files.handle(.caps(flags: 0, maxTotalBytes: 0, maxFiles: 0))
+        #expect(try await r.wait { r.cancelled(Self.fetch(1)) == [FileStatus.cancelled] })
+        #expect(!r.files.takesCopied)
+    }
+
     /// Privacy 4: no text that goes there says where the files are on this Mac.
     @Test func noFolderIsNamed() async throws {
         let r = try Rig()

@@ -47,7 +47,6 @@ public final class FileClipHost: @unchecked Sendable {
 
     private final class Fetch {
         let id: UInt32
-        let clip: UInt32
         let out: FileOutgoing
         let files: [FileSource]
         let first: Int
@@ -56,9 +55,8 @@ public final class FileClipHost: @unchecked Sendable {
         var allSent = false
         /// `.sent` was reported.
         var recorded = false
-        init(id: UInt32, clip: UInt32, files c: FileCollection, first: Int) {
+        init(id: UInt32, files c: FileCollection, first: Int) {
             self.id = id
-            self.clip = clip
             self.first = first
             files = c.files
             out = FileOutgoing(id: id, c, first: first, strict: true)
@@ -128,6 +126,17 @@ public final class FileClipHost: @unchecked Sendable {
         send(.clip(clip: nextClip(), items: 0), false)
     }
 
+    /// Clipboard sync was turned off: nothing copied until now can be read any more, running pastes
+    /// included.
+    public func revoke() {
+        queue.async { [self] in
+            for f in fetches { cancel(f) }
+            clips.removeAll()
+            cancelled.removeAll()
+            current = nil
+        }
+    }
+
     public func handle(_ m: FileMessage) { queue.async { [self] in if !stopped { handleOnQueue(m) } } }
 
     /// Re-check the bulk gate now (a chunk left the connection's send queue).
@@ -139,12 +148,15 @@ public final class FileClipHost: @unchecked Sendable {
     /// Cancel every fetch (the menu's Cancel File Transfer).
     public func cancelAll() {
         queue.async { [self] in
-            for f in fetches {
-                if peer == .host { cancelled.insert(f.clip) }
-                send(.cancel(id: f.id, reason: FileStatus.cancelled, detail: "cancelled on the Mac"), false)
-                end(f)
-            }
+            // Between two fetches of a paste none is open, and Cancel must hold then too.
+            if peer == .host { cancelled.formUnion(clips.filter { $0.files != nil }.map(\.id)) }
+            for f in fetches { cancel(f) }
         }
+    }
+
+    private func cancel(_ f: Fetch) {
+        send(.cancel(id: f.id, reason: FileStatus.cancelled, detail: "cancelled on the Mac"), false)
+        end(f)
     }
 
     /// The session ended. `done` runs once everything sent was reported.
@@ -226,7 +238,7 @@ public final class FileClipHost: @unchecked Sendable {
         guard let c = clips.first(where: { $0.id == clip }), let files = c.files, first < files.files.count else { return refuse(FileStatus.nothing, Self.gone) }
         if peer == .host, let (status, why) = withheld(c) { return refuse(status, why) }
         guard fetches.count < Self.maxFetches else { return refuse(FileStatus.busy, "too many pastes at once") }
-        fetches.append(Fetch(id: id, clip: clip, files: files, first: first))
+        fetches.append(Fetch(id: id, files: files, first: first))
         if peer == .host { onEvent(.started(files: files.files.count - first, bytes: Self.size(files.files[first...]))) }
         publishProgress()
         pump()
