@@ -68,12 +68,13 @@ Developer ID are signed ad hoc or with the project's own certificate, as describ
   If the extensions would make your picture sharper, **Settings → Picture and sound** says so and has a button that
   opens them in the Microsoft Store. Windows N editions also need Microsoft's Media Feature Pack
   (Windows Settings → Optional features); without it they have no video decoder at all.
-- From version 0.9.9, Glide also runs on Intel Macs with macOS 14 or later: most Macs from 2018 on. Nobody has
-  tried it on a real one by hand yet. Controlling a PC or a Mac from an Intel Mac works as from any Mac.
+- From version 0.9.9, Glide also runs on Intel Macs with macOS 14 or later: most Macs from 2018 on. No real
+  Intel Mac with a graphics encoder has been tried yet, only GitHub's virtual ones. Controlling a PC or a Mac from an Intel Mac works as from any Mac.
   When an Intel Mac is the one being controlled, two things are different:
   - `fast` mode only, so colored text is a little softer: Intel Macs have no encoder for full color (HEVC 4:4:4).
   - Fewer pictures a second, or a smaller picture, on a large display, if the Mac's encoder can't keep up. Glide
     adjusts that by itself.
+  - A virtual Mac without a graphics encoder sends at most 1920 pixels across, because the processor does the work.
 
 ## Quick install
 

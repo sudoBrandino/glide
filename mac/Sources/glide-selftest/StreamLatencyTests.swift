@@ -180,6 +180,18 @@ private func governorTests() {
     step = feed(&at60, seconds: 2.2, fps: 60, skipEvery: 4, width: 3840)
     check(step == .width(2560) && at60.fpsCap == nil, "governor: at 60 fps nominal, the first step is the width")
 
+    // The processor encodes: 30 fps comes before a smaller picture, and 1280 px is the end.
+    var cpu = CaptureSizeGovernor.processor(fps: 60)
+    cpu.restarted(nowUs: now)
+    step = feed(&cpu, seconds: 2.2, fps: 60, skipEvery: 2, width: 1920)
+    check(step == .fps(30), "governor: the processor encodes, first step is 30 fps")
+    cpu.restarted(nowUs: now)
+    step = feed(&cpu, seconds: 2.2, fps: 30, skipEvery: 2, width: 1920)
+    check(step == .width(1280) && cpu.fpsCap == 30, "governor: the processor encodes, then 1280 px")
+    cpu.restarted(nowUs: now)
+    step = feed(&cpu, seconds: 5, fps: 30, skipEvery: 2, width: 1280)
+    check(step == nil, "governor: the processor encodes, never below 1280")
+
     // Overlapping restarts: a fresh, uncapped governor (a viewer mode change) and then a start that
     // committed the 60 fps step from before. The governor adopts it and can still lift it.
     var raced = CaptureSizeGovernor(fps: 90)

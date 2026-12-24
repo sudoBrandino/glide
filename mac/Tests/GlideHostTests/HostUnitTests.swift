@@ -167,17 +167,37 @@ import Testing
     }
 
     /// Every Mac can be controlled: without graphics hardware for it, the processor encodes H.264.
-    @Test func everyMacEncodesH264() async throws {
-        let enc = try VideoEncoder(.init(width: 1280, height: 720, codec: .h264, chroma: .yuv420, fps: 30, bitrate: 4_000_000))
+    @Test(arguments: [false, true]) func everyMacEncodesH264(onProcessor: Bool) async throws {
+        let enc = try VideoEncoder(.init(width: 1280, height: 720, codec: .h264, chroma: .yuv420, fps: 30, bitrate: 4_000_000, onProcessor: onProcessor))
         defer { enc.invalidate() }
-        let calls = Calls()
+        print("H.264, asked for \(onProcessor ? "the processor" : "the graphics hardware"): \(enc.hardware ? "graphics hardware" : "processor")")
+        #expect(!(onProcessor && enc.hardware))
+        #if arch(arm64)
+        // Hardware for HEVC is hardware for H.264 too, and must be recognized: it takes two pictures at once.
+        let hevc = try? VideoEncoder(.init(width: 1280, height: 720, codec: .hevc, chroma: .yuv420, fps: 30, bitrate: 4_000_000))
+        if !onProcessor, hevc != nil { #expect(enc.hardware) }
+        #endif
+        let calls = Calls(), end = ContinuousClock.now + .seconds(30)
         for i in 1...10 {
             enc.encode(Self.pixelBuffer(1280, 720), pts: CMTime(value: CMTimeValue(i), timescale: 30)) { r, _, _ in calls.add(r) }
-            // No picture waits for the next one.
-            for _ in 0..<1500 where calls.snapshot.count < i { try await Task.sleep(nanoseconds: 10_000_000) }
-            #expect(calls.snapshot.count == i)
+            // No picture waits for the next one. The first one that does ends the test.
+            while calls.snapshot.count < i, ContinuousClock.now < end { try await Task.sleep(nanoseconds: 10_000_000) }
+            try #require(calls.snapshot.count == i)
         }
         guard case .frame(_, true)? = calls.snapshot.first else { Issue.record("expected a keyframe, got \(calls.snapshot)"); return }
+    }
+
+    /// Ending a session doesn't wait for the encoder, and the picture in it still counts once.
+    @Test func endingWhileTheProcessorEncodes() async throws {
+        let enc = try VideoEncoder(.init(width: 1280, height: 720, codec: .h264, chroma: .yuv420, fps: 30, bitrate: 4_000_000, onProcessor: true))
+        let calls = Calls()
+        enc.encode(Self.pixelBuffer(1280, 720), pts: CMTime(value: 1, timescale: 30)) { r, _, _ in calls.add(r) }
+        enc.invalidate()
+        enc.encode(Self.pixelBuffer(1280, 720), pts: CMTime(value: 2, timescale: 30)) { r, _, _ in calls.add(r) }
+        let end = ContinuousClock.now + .seconds(15)
+        while calls.snapshot.count < 2, ContinuousClock.now < end { try await Task.sleep(nanoseconds: 10_000_000) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(calls.snapshot.count == 2)
     }
 
     @Test func hostSendsWhatTheMacEncodes() {
