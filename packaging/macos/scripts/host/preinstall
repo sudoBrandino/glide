@@ -33,7 +33,8 @@ main() {
     [[ -n "$from" && "$from" != *.plist ]] || continue
     for app in "$APP" "$home/Applications/Glide.app" "/Applications/Glide Host.app" "$home/Applications/Glide Host.app"; do
       [[ -x "$app/Contents/MacOS/glide-host" ]] || continue
-      [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)" == "$LABEL" ]] || continue
+      # As the user and with a time limit: the user controls what is in their home.
+      [[ "$(with_timeout 5 sudo -n -u "$user" /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)" == "$LABEL" ]] || continue
       status="$(with_timeout 15 launchctl asuser "$uid" sudo -u "$user" "$app/Contents/MacOS/glide-host" --login-item status 2>/dev/null)"
       grep -qx 'app-login-item=enabled' <<<"$status" || continue
       # Turning it off stops the Glide it started.
