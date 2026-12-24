@@ -298,11 +298,11 @@ enum LoginWindow {
 
     /// nil = sent, else `PowerStatus`.
     static func ask(_ event: AEEventID) -> UInt8? {
-        let target = NSAppleEventDescriptor(bundleIdentifier: "com.apple.loginwindow")
+        let target = loginwindow()
         switch permission(target, event, ask: false) {
         case 0: break
         case -1744:  // macOS hasn't asked yet; the call returns once somebody answered
-            question.start { _ = permission(target, event, ask: true) }
+            question.start { _ = permission(loginwindow(), event, ask: true) }
             return PowerStatus.needsPermission
         case -1743: return PowerStatus.needsPermission  // refused before
         case let e:
@@ -316,6 +316,8 @@ enum LoginWindow {
         }
         return nil
     }
+
+    private static func loginwindow() -> NSAppleEventDescriptor { NSAppleEventDescriptor(bundleIdentifier: "com.apple.loginwindow") }
 
     private static func permission(_ target: NSAppleEventDescriptor, _ event: AEEventID, ask: Bool) -> OSStatus {
         guard let address = target.aeDesc else { return -1 }
