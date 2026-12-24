@@ -325,7 +325,17 @@ waiting times make that hard to use, but don't exclude it.
 - **What the service reports about a screen counts for one connection of one Mac.** Each gets a new number,
   and the service repeats it. A report for the Mac before, or one that was on its way when the Mac changed,
   says nothing. Until the service has looked for this one, the screen is unknown.
-- The set-up window talks to the service over a third pipe that accepts elevated administrators only.
+- **The set-up window** talks to the service over a third pipe that accepts elevated administrators only. In the
+  token of an administrator's ordinary programs that group only forbids, and the pipe has the label for high
+  integrity as well. It takes one window at a time.
+  - The window hears the Mac's name and which step comes next, never the code. It sends the code that the person
+    typed, once for each attempt, and the permissions they chose.
+  - The service takes the account from Windows. It opens set-up only for the session at the PC's screen, unlocked,
+    and ends it when that session is locked, somebody else is at the screen, a policy forbids it, the broker or the
+    window goes, or nobody asks for ten minutes.
+  - The Mac is on the list only once the file is written. If anything ends before that, the entry is taken back, and
+    an older one of the same Mac stays as it was.
+  - Another program that has the name of this pipe first stops only set-up. The event log says so.
 - **The broker's process can be opened by the service alone,** and only to pass a handle to it. The broker sets that
   itself when it starts, for the SID of the service `GlideSecure`: whoever may copy handles can take over the whole
   process, so SYSTEM in general doesn't get this right. Administrators with the debug privilege can always do it.
