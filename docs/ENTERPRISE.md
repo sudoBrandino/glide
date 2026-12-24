@@ -262,7 +262,8 @@ The host's offer (§6.4) and the `POST /v1/sessions` response carry the same **p
 { "control": true, "clipboard": "both", "files": "both", "audio": true }
 ```
 
-- `control: false` = view only: the host drops all input messages and refuses the viewer's file
+- `control: false` = view only: the host drops all input messages, touch, pen and game controllers
+  ([PROTOCOL.md](PROTOCOL.md) §3.10, §11) included, and refuses the viewer's file
   offers and clipboard pushes.
 - `clipboard`, `files`: `"both"`, `"to_host"`, `"to_viewer"` or `"off"`, from the data's point of
   view (`to_host` = viewer → host). Each side enforces both what it sends and what it accepts, so

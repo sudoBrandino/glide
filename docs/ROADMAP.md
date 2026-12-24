@@ -21,6 +21,7 @@
 | Finder copy → Ctrl+V in Explorer (contents sent on paste) | done (§6.7) |
 | Multiple Mac displays: display picker (viewer menu, Ctrl+Alt+Shift+←/→, Mac menu bar), hot-plug fallback, remembered choice | done (§3.5) |
 | Native input: smooth touchpad scrolling, relative mouse for games/3D, lock-key sync, media keys | done (§3.6) |
+| Game controllers, touch and pen as what they are (controllers not yet on a Mac being controlled) | built, not yet tried with real devices (§3.10, §11, [design](design/CONTROLLERS.md)) |
 | Viewer UX | in progress |
 | Host UX: menu-bar item, automatic display mode, auth-gated session replacement | done |
 | Security v2: Noise XX, key pinning, pairing with a code confirmed on both screens | done (PROTOCOL.md §1–2) |

@@ -64,6 +64,8 @@ lock screen.
 | Video over UDP on direct connections (§9), TCP as the fallback; from 0.9.8 on | yes | yes |
 | Choosing the display to stream (§3.5) | yes | yes |
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
+| Touch and pen (§3.10), after 0.9.8 | yes (Windows 10 1809 and later) | pen only: a Mac has no touchscreen |
+| Game controllers (§11), after 0.9.8 | yes, if ViGEmBus is installed | yes |
 | Sound (§3.2) | yes (WASAPI) | yes |
 | Clipboard (§5): text and images, both ways | yes | yes |
 | File transfer (§6), both ways | yes | yes |
@@ -102,6 +104,9 @@ other can't handle.
   UAC turned off it starts as before.
 - **One display at a time:** the main one, or the one picked on the Mac
   ([Session controls](#session-controls)). Mirrored monitors count as one.
+- **Game controllers** need the ViGEmBus driver, which Glide uses if it is there but doesn't install
+  ([why](design/CONTROLLERS.md#windows-vigembus-but-only-if-its-there)). Up to four, all as Xbox controllers.
+- **Touch and pen,** like the mouse, don't reach the windows of programs that run as administrator.
 - Whole frames are encoded when the screen changes (no dirty-rect patches yet).
 - Cursor shapes are scaled to encoded pixels, as the Mac host does.
 - **HDR:** with Windows HDR on, the host captures the desktop in HDR and tone-maps it to the SDR
@@ -406,6 +411,12 @@ to that: the Mac's pointer disappears and stays in the session, and only its mov
 speed is then the PC's setting, not the Mac's. ⌃⌥⇧G again, ⌃⌥⇧K or another window ends it. The Controls
 menu gives the pointer back while it is open.
 
+### Game controllers and drawing tablets
+
+A controller connected to the Mac works in games on the PC while the session has the keyboard. The pen of a
+graphics tablet arrives as a pen, with pressure and tilt.
+[More about both](USER_GUIDE.md#game-controllers-touch-and-pen).
+
 ### Lock keys and media keys
 
 - **Caps Lock** on the PC follows the Mac, also when it was switched on either of them before you
@@ -433,6 +444,8 @@ ordinary keys, and media keys stay with the Mac.
   [Session controls](#session-controls). Changes apply to running sessions at once.
 - **Exchange files with the other computer** (`files`, on by default): see [File transfer](#file-transfer).
   Applies from the next connection.
+- **Use game controllers on the other computer** (`controllers`, on by default): see
+  [Game controllers and drawing tablets](#game-controllers-and-drawing-tablets). Applies at once.
 - **Prefer Tailscale when connecting** (`preferTailscale`, on by default): see
   [TAILSCALE.md](TAILSCALE.md). `--tailscale` / `--no-tailscale` override it for one run.
 - **Session shortcuts:** the list above, for reference.

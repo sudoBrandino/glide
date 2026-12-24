@@ -92,6 +92,26 @@ connection as the picture:
   `systemctl --user try-restart glide-host`: `"files": {"enabled": false}`, `"files": {"receive": false}` to
   send only, `"files": {"downloadDir": "~/Received"}`.
 
+### Game controllers, touch and pen
+
+This needs a version after 0.9.8. Controllers, fingers and pens of the computer you sit at can work here as
+what they are. Linux allows that only to root at first, so until you allow it, controllers do nothing here, and
+fingers and pens work as a mouse. To allow it, run this once:
+
+```sh
+sudo modprobe uinput && echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/70-glide-uinput.rules && sudo udevadm control --reload && sudo udevadm trigger --name-match=uinput
+```
+
+Then connect again.
+
+**What this allows:** every program of the person signed in at this PC's screen can then act as a keyboard, mouse or
+controller, not only Glide. Leave it out if you run programs you don't trust. To take it back, delete
+`/etc/udev/rules.d/70-glide-uinput.rules` and restart the PC.
+
+While another user is at this PC's screen, Glide sends nothing to these devices. On other desktops than Hyprland,
+touch and pen work only if this PC has a single display.
+[What works with which computer](USER_GUIDE.md#game-controllers-touch-and-pen).
+
 ## Control another computer
 
 This needs Glide 0.9.8 or later on this PC. Allow it on the other computer first: in Glide's settings on a
@@ -174,7 +194,8 @@ The firewall rules stay. `sudo ufw status numbered` lists them with the comment 
 
 When this PC is controlled:
 
-- **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound, choosing which monitor the
+- **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound,
+  [game controllers, touch and pen](#game-controllers-touch-and-pen) once you allow them, choosing which monitor the
   other computer sees, and showing it that the PC is locked.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
   text mode, GNOME, KDE and X11.
@@ -186,7 +207,7 @@ When this PC is controlled:
 
 When it controls another computer:
 
-- **Works:** picture, keyboard, mouse and cursor, sound, clipboard, files, choosing the display, full screen,
+- **Works:** picture, keyboard, mouse and cursor, game controllers, touch and pen, sound, clipboard, files, choosing the display, full screen,
   reconnecting by itself, and saying so while the other computer shows its lock screen or a prompt that can't be
   answered from here.
 - **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
