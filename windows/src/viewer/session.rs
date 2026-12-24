@@ -689,9 +689,7 @@ fn run_input_batch(shared: &Shared, gate: &mut InputGate, batch: Vec<InputCmd>) 
                 if shared.input_closed.load(Ordering::SeqCst) {
                     pending.extend(gate.set_open(false));
                 }
-                if gate.pass(&m) {
-                    pending.push(m);
-                }
+                pending.extend(gate.filter(m));
             }
             InputCmd::NewHost => *gate = InputGate::default(),
             InputCmd::Gate { open } => pending.extend(gate.set_open(open)),

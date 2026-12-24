@@ -128,6 +128,10 @@ impl Platform for Windows {
         Some(Arc::new(super::files::Desk))
     }
 
+    fn pads(&self) -> Option<Arc<dyn crate::host::pads::PadDesk>> {
+        Some(Arc::new(super::pads::Bus))
+    }
+
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<super::sound::Sound>, String> {
         super::sound::Sound::start(out).map(Some)
     }

@@ -4,6 +4,9 @@
 
 use std::fmt;
 
+use crate::pads::PadMsg;
+use crate::pointer::{self, Contact, PenState};
+
 pub const PROTOCOL_VERSION: u16 = 2;
 pub const DEFAULT_PORT: u16 = 7420;
 
@@ -47,6 +50,10 @@ pub const CAP_VIEWER_FILE_CLIP: u32 = 1 << 22;
 /// The viewer sends `ClipboardSwitch` (§5). Where a negotiation asks for `CAP_CLIPBOARD`, this does too;
 /// `CAP_CLIPBOARD` then says whether sync starts on.
 pub const CAP_CLIPBOARD_SWITCH: u32 = 1 << 24;
+/// Game controllers (§11): the viewer understands `PadCaps` and lends its controllers.
+pub const CAP_GAMEPADS: u32 = 1 << 26;
+/// Touch and pen (§3.10): the viewer sends them to a host whose `InputCaps` has their bits.
+pub const CAP_POINTER_INPUT: u32 = 1 << 28;
 
 /// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
 pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
@@ -69,6 +76,9 @@ pub const MSG_SELECT_DISPLAY: u8 = 0x1A;
 pub const MSG_SCROLL: u8 = 0x17;
 pub const MSG_MOUSE_DELTA: u8 = 0x18;
 pub const MSG_KEY_EXTRA: u8 = 0x19;
+/// Touch and pen (§3.10), encoded and decoded by `crate::pointer`.
+pub const MSG_TOUCH: u8 = 0x1B;
+pub const MSG_PEN: u8 = 0x1C;
 pub const MSG_REQUEST_KEYFRAME: u8 = 0x20;
 pub const MSG_SET_MODE: u8 = 0x21;
 pub const MSG_PING: u8 = 0x30;
@@ -264,6 +274,20 @@ pub const MSG_USB_DATA: u8 = 0xA2;
 pub const MSG_USB_ACK: u8 = 0xA3;
 pub const MSG_USB_DETACH: u8 = 0xA4;
 
+// Game controllers (§11): 0xD8-0xDD, encoded and decoded by `crate::pads::PadMsg`.
+/// H→C only.
+pub const MSG_PAD_CAPS: u8 = 0xD8;
+/// C→H only.
+pub const MSG_PAD_ATTACH: u8 = 0xD9;
+/// C→H only.
+pub const MSG_PAD_STATE: u8 = 0xDA;
+/// C→H only.
+pub const MSG_PAD_DETACH: u8 = 0xDB;
+/// H→C only.
+pub const MSG_PAD_RUMBLE: u8 = 0xDC;
+/// H→C only.
+pub const MSG_PAD_RESULT: u8 = 0xDD;
+
 // AudioConfig codecs
 pub const AUDIO_CODEC_OFF: u8 = 0;
 pub const AUDIO_CODEC_PCM_S16: u8 = 1;
@@ -275,6 +299,9 @@ pub const INPUT_CAPS_SCROLL: u32 = 1 << 0;
 pub const INPUT_CAPS_RELATIVE: u32 = 1 << 1;
 pub const INPUT_CAPS_LOCKS: u32 = 1 << 2;
 pub const INPUT_CAPS_CONSUMER: u32 = 1 << 3;
+/// §3.10, only to viewers with `CAP_POINTER_INPUT`.
+pub const INPUT_CAPS_TOUCH: u32 = 1 << 5;
+pub const INPUT_CAPS_PEN: u32 = 1 << 6;
 /// Scroll flags bit0: touchpad / high-resolution wheel.
 pub const SCROLL_PRECISE: u8 = 1;
 /// KeyExtra kinds.
@@ -727,6 +754,12 @@ pub enum ClientMsg {
     LockState { locks: u8 },
     /// §3.6 KeyExtra kind 1: HID Consumer page usage (media keys).
     ConsumerKey { usage: u16, down: bool },
+    /// §3.10: the fingers that changed.
+    Touch(Vec<Contact>),
+    /// §3.10: the pen's whole state.
+    Pen(PenState),
+    /// Game controllers (§11): `PadAttach`, `PadState`, `PadDetach`.
+    Pad(PadMsg),
 }
 
 /// One Mac display from DisplayList (§3.5). `id` is volatile (this connection only).
@@ -821,6 +854,8 @@ pub enum HostMsg {
     /// USB redirection (§8): `UsbCaps`, `UsbData`, `UsbAck`, `UsbDetach`. A §8 message too short
     /// for its fields decodes as `Unknown` (dropped, the session stays up, §8.6).
     Usb(crate::usb::UsbMsg),
+    /// Game controllers (§11): `PadCaps`, `PadRumble`, `PadResult`. A malformed one decodes as `Unknown`.
+    Pad(PadMsg),
     /// Unknown message type: ignored for forward compatibility.
     Unknown { msg_type: u8 },
 }
@@ -1047,6 +1082,9 @@ impl ClientMsg {
             ClientMsg::MouseDelta { dx, dy } => Writer::new(MSG_MOUSE_DELTA).u16(*dx as u16).u16(*dy as u16).finish(),
             ClientMsg::LockState { locks } => Writer::new(MSG_KEY_EXTRA).u8(KEY_EXTRA_LOCKS).u8(*locks).finish(),
             ClientMsg::ConsumerKey { usage, down } => Writer::new(MSG_KEY_EXTRA).u8(KEY_EXTRA_CONSUMER).u16(*usage).u8(*down as u8).finish(),
+            ClientMsg::Touch(contacts) => pointer::encode_touch(contacts),
+            ClientMsg::Pen(p) => pointer::encode_pen(p),
+            ClientMsg::Pad(m) => m.encode(),
         }
     }
 
@@ -1105,6 +1143,9 @@ impl ClientMsg {
             },
             t if crate::seckey::SkMsg::is_sk_type(t) => ClientMsg::Sk(crate::seckey::SkMsg::decode(buf)?),
             t if crate::usb::UsbMsg::is_usb_type(t) => ClientMsg::Usb(crate::usb::UsbMsg::decode(buf)?),
+            MSG_TOUCH => ClientMsg::Touch(pointer::decode_touch(body)?),
+            MSG_PEN => ClientMsg::Pen(pointer::decode_pen(body)?),
+            t if PadMsg::is_pad_type(t) => ClientMsg::Pad(PadMsg::decode(buf)?),
             _ => return Err(DecodeError::BadLength(t)),
         })
     }
@@ -1210,6 +1251,7 @@ impl HostMsg {
                 Ok(m) => HostMsg::Usb(m),
                 Err(_) => HostMsg::Unknown { msg_type: t }, // malformed: dropped (§8.6)
             },
+            t if PadMsg::is_pad_type(t) => PadMsg::decode(buf).map_or(HostMsg::Unknown { msg_type: t }, HostMsg::Pad),
             other => HostMsg::Unknown { msg_type: other },
         };
         Ok(msg)
@@ -1318,6 +1360,7 @@ impl HostMsg {
             HostMsg::HostType(t) => vec![MSG_HOST_TYPE, t.wire()],
             HostMsg::Sk(m) => m.encode(),
             HostMsg::Usb(m) => m.encode(),
+            HostMsg::Pad(m) => m.encode(),
             HostMsg::Unknown { msg_type } => vec![*msg_type],
         }
     }
@@ -1688,6 +1731,58 @@ mod tests {
             }
         }
         assert_eq!(CAP_INPUT_EXT, 0x1000);
+    }
+
+    /// docs/pad-vectors.json (§3.10, §11; also checked by glide-selftest and mock_host.py --selftest).
+    #[test]
+    fn touch_pen_and_pad_messages_match_reference_bytes() {
+        use crate::pads::{button, PadKind, PadState};
+        use crate::pointer::{Phase, PEN_BARREL, PEN_ERASER, PEN_IN_RANGE, PEN_NO_ROTATION, PEN_TOUCHES};
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../docs/pad-vectors.json")).unwrap();
+        let hex = |m: &serde_json::Value| crate::util::unhex(m["hex"].as_str().unwrap());
+        let finger = |id, phase, x, y, pressure| Contact { id, phase, x, y, pressure };
+        let pen = |flags, x, y, pressure, tilt_x, tilt_y, rotation| PenState { flags, x, y, pressure, tilt_x, tilt_y, rotation };
+        let state = PadState { buttons: button::SOUTH | button::UP, right_trigger: 65535, left_x: -32768, left_y: 32767, ..Default::default() };
+        let right = PadState { buttons: button::GUIDE | button::TOUCHPAD, left_trigger: 1, right_x: -1, right_y: 256, ..Default::default() };
+        let c = |m| (Some(m), None);
+        let h = |m| (None, Some(m));
+        let cases: Vec<(&str, (Option<ClientMsg>, Option<HostMsg>))> = vec![
+            ("InputCapsTouchPen", h(HostMsg::InputCaps { flags: INPUT_CAPS_TOUCH | INPUT_CAPS_PEN })),
+            ("TouchDown", c(ClientMsg::Touch(vec![finger(1, Phase::Down, 0.5, 0.25, 0)]))),
+            ("TouchTwoFingers", c(ClientMsg::Touch(vec![finger(1, Phase::Moved, 0.5, 0.5, 0x8000), finger(7, Phase::Up, 1.0, 0.0, 0)]))),
+            ("TouchCancelled", c(ClientMsg::Touch(vec![finger(255, Phase::Cancelled, 0.0, 0.0, 0)]))),
+            ("PenTouches", c(ClientMsg::Pen(pen(PEN_IN_RANGE | PEN_TOUCHES, 0.5, 0.5, 0x8000, 30, -10, PEN_NO_ROTATION)))),
+            ("PenHoversWithBarrel", c(ClientMsg::Pen(pen(PEN_IN_RANGE | PEN_BARREL, 0.25, 0.75, 0, 0, 0, 90)))),
+            ("PenEraser", c(ClientMsg::Pen(pen(PEN_IN_RANGE | PEN_TOUCHES | PEN_ERASER, 0.25, 0.75, 65535, -90, 90, 359)))),
+            ("PenGone", c(ClientMsg::Pen(PenState::GONE))),
+            ("PadCaps", h(HostMsg::Pad(PadMsg::Caps { status: 0, max_pads: 4, features: 1 }))),
+            ("PadCapsMissing", h(HostMsg::Pad(PadMsg::Caps { status: 2, max_pads: 0, features: 0 }))),
+            ("PadAttach", c(ClientMsg::Pad(PadMsg::Attach { pad: 0, kind: PadKind::Xbox, features: 1 }))),
+            ("PadState", c(ClientMsg::Pad(PadMsg::State { pad: 0, state }))),
+            ("PadStateRightStick", c(ClientMsg::Pad(PadMsg::State { pad: 15, state: right }))),
+            ("PadDetach", c(ClientMsg::Pad(PadMsg::Detach { pad: 0 }))),
+            ("PadRumble", h(HostMsg::Pad(PadMsg::Rumble { pad: 0, strong: 65535, weak: 0x8000 }))),
+            ("PadResult", h(HostMsg::Pad(PadMsg::Result { pad: 0, result: 0 }))),
+        ];
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(cases.iter().map(|c| c.0).collect::<Vec<_>>(), msgs.iter().map(|m| m["name"].as_str().unwrap()).collect::<Vec<_>>());
+        for ((name, (client, host)), m) in cases.into_iter().zip(msgs) {
+            let want = hex(m);
+            if let Some(m) = client {
+                assert_eq!(m.encode(), want, "{name}");
+                assert_eq!(ClientMsg::decode(&want).unwrap(), m, "{name}");
+                assert!((1..want.len()).all(|n| ClientMsg::decode(&want[..n]).is_err()), "{name} truncated");
+            }
+            if let Some(m) = host {
+                assert_eq!(m.encode(), want, "{name}");
+                assert_eq!(HostMsg::decode(want).unwrap(), m, "{name}");
+            }
+        }
+        for m in v["malformed"].as_array().unwrap() {
+            assert!(ClientMsg::decode(&hex(m)).is_err(), "{}", m["name"]);
+        }
+        assert_eq!(HostMsg::decode(vec![MSG_PAD_RUMBLE, 0]).unwrap(), HostMsg::Unknown { msg_type: MSG_PAD_RUMBLE });
+        assert_eq!((CAP_GAMEPADS, CAP_POINTER_INPUT), (0x0400_0000, 0x1000_0000));
     }
 
     /// docs/file-transfer-vectors.json "messages" (also checked by glide-selftest and mock_host.py).

@@ -5,6 +5,8 @@
 use super::auth::Authed;
 use crate::crypto::{CryptoError, Opener, Sealer, MAX_RECORD, MIN_RECORD};
 use crate::net::Sender;
+use crate::pads::PadMsg;
+use crate::pointer::{Contact, PenState};
 use crate::protocol::{ClientMsg, Codec, HostMsg, VideoConfig};
 use std::io::Read;
 use std::net::TcpStream;
@@ -47,13 +49,21 @@ pub enum InputEvent {
         usage: u16,
         down: bool,
     },
+    /// Fingers that changed (§3.10), as `ClientMsg::decode` checked them.
+    Touch(Vec<Contact>),
+    Pen(PenState),
     ReleaseAll,
 }
 
 impl InputEvent {
     /// Lets go of something and does nothing else.
     pub fn only_releases(&self) -> bool {
-        matches!(self, InputEvent::ReleaseAll | InputEvent::Key { down: false, .. } | InputEvent::MouseButton { down: false, .. })
+        match self {
+            InputEvent::ReleaseAll | InputEvent::Key { down: false, .. } | InputEvent::MouseButton { down: false, .. } => true,
+            InputEvent::Touch(contacts) => contacts.iter().all(|c| c.phase.ends()),
+            InputEvent::Pen(p) => !p.in_range(),
+            _ => false,
+        }
     }
 }
 
@@ -84,6 +94,8 @@ pub enum Action {
     ClipboardSwitch(bool),
     /// Only from a viewer that got `FileCaps`; otherwise it is ignored.
     File(crate::protocol::FileMsg),
+    /// About a game controller (§11); only from a viewer that was told it can, otherwise it is ignored.
+    Pad(PadMsg),
     /// About the UDP path (§9); only from a viewer that was offered one, otherwise it is ignored.
     Udp(super::udp::FromViewer),
     /// Valid but unused here (not negotiated or not implemented); logged at most once per type.
@@ -148,6 +160,10 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::SetDisplayPreference { .. } => Action::Ignore("SetDisplayPreference"),
         ClientMsg::SelectDisplay { display_id } => Action::SelectDisplay(display_id),
         ClientMsg::Sk(_) => Action::Ignore("security keys (this host offers none, PROTOCOL.md §7.7)"),
+        ClientMsg::Touch(contacts) => Action::Input(InputEvent::Touch(contacts)),
+        ClientMsg::Pen(p) => Action::Input(InputEvent::Pen(p)),
+        ClientMsg::Pad(PadMsg::Caps { .. } | PadMsg::Rumble { .. } | PadMsg::Result { .. }) => Action::Ignore("a controller message that only hosts send"),
+        ClientMsg::Pad(m) => Action::Pad(m),
         ClientMsg::Usb(_) => Action::Ignore("USB redirection (this host offers none, PROTOCOL.md §8.6)"),
     })
 }
@@ -163,6 +179,7 @@ pub fn dispatch_permitted(pt: &[u8], perms: Option<&crate::cloud::Permissions>) 
                 Some(MSG_CLIPBOARD | MSG_CLIPBOARD_SWITCH) => "clipboard (not allowed in this session)",
                 Some(MSG_FILE_CAPS..=MSG_FILE_CLIP_FETCH) => "file transfer (not allowed in this session)",
                 Some(MSG_SET_DISPLAY_PREFERENCE) => "SetDisplayPreference (view-only session)",
+                Some(MSG_PAD_CAPS..=MSG_PAD_RESULT) => "game controllers (view-only session)",
                 Some(MSG_AUDIO_ENABLE) => "AudioEnable (no audio in this session)",
                 _ => "input (view-only session)",
             }));

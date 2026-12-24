@@ -108,6 +108,10 @@ impl Platform for Linux {
         Some(Arc::new(files::Desk))
     }
 
+    fn pads(&self) -> Option<Arc<dyn crate::host::pads::PadDesk>> {
+        Some(Arc::new(crate::host::uinput::Pads))
+    }
+
     fn pipeline(&self, display: Option<u32>) -> Result<SoftwarePipeline, String> {
         let displays = self.displays.borrow();
         let name = display.and_then(|id| displays.name(id));
