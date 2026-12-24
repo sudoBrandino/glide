@@ -14,7 +14,7 @@ use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES};
 use std::io::{PipeReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_registry, wl_seat};
@@ -47,18 +47,28 @@ const MAX_PASTES: usize = 16;
 
 /// Markers of Glide's own contents (`ClipSync`), apart from those of the changes others made.
 const OWN_MARKER: u64 = 1 << 63;
-static OWN_COUNT: AtomicU64 = AtomicU64::new(1);
+
+/// Numbers Glide's contents. They start somewhere random: the host and a viewer on the same computer
+/// must not take each other's for their own.
+fn next_own() -> u64 {
+    static COUNT: OnceLock<AtomicU64> = OnceLock::new();
+    let start = || AtomicU64::new(u64::from_le_bytes(crate::handshake::random32()[..8].try_into().unwrap()));
+    COUNT.get_or_init(start).fetch_add(1, Ordering::SeqCst) & !OWN_MARKER
+}
 
 #[derive(Default)]
 struct Shared {
     /// The latest from the viewer, not applied yet.
     incoming: Mutex<Option<(ClipboardData, ClipboardPrivacy)>>,
+    /// A changed setting, not applied yet: sync at all, and secrets too.
+    sharing: Mutex<Option<(bool, bool)>>,
     ended: AtomicBool,
 }
 
 pub struct Clipboard {
     shared: Arc<Shared>,
     wake: Arc<Wake>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Clipboard {
@@ -69,7 +79,7 @@ impl Clipboard {
         sync.on_wayland();
         sync.start(link.state.marker());
         let (s, w) = (shared.clone(), wake.clone());
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("glide-clipboard".into())
             .spawn(move || {
                 let mut last_error = String::new();
@@ -92,7 +102,48 @@ impl Clipboard {
                 }
             })
             .map_err(|e| format!("thread: {e}"))?;
-        Ok(Clipboard { shared, wake })
+        Ok(Clipboard { shared, wake, thread: Some(thread) })
+    }
+
+    /// The setting changed: see `ClipSync::set_sharing`.
+    pub fn set_sharing(&self, on: bool, concealed: bool) {
+        *self.shared.sharing.lock().unwrap() = Some((on, concealed));
+        self.wake.wake();
+    }
+
+    /// Ends the sync. The thread stays for as long as the clipboard holds what the other computer copied.
+    pub fn end(&self) {
+        self.shared.ended.store(true, Ordering::SeqCst);
+        self.wake.wake();
+    }
+
+    /// Ended, and nothing of it is on the clipboard any more.
+    pub fn done(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    /// Ends the sync. Content of the other computer that is still on the clipboard would go with this
+    /// process: waits until something else is copied. `holding` hears that it does.
+    pub fn finish(mut self, holding: impl FnOnce()) {
+        let thread = self.thread.take();
+        drop(self);
+        let Some(t) = thread else { return };
+        let soon = Instant::now() + Duration::from_millis(300);
+        while !t.is_finished() && Instant::now() < soon {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !t.is_finished() {
+            holding();
+        }
+        let _ = t.join();
+    }
+}
+
+impl Shared {
+    fn apply_sharing(&self, sync: &mut ClipSync) {
+        if let Some((on, concealed)) = self.sharing.lock().unwrap().take() {
+            sync.set_sharing(on, concealed);
+        }
     }
 }
 
@@ -105,8 +156,7 @@ impl ClipboardTask for Clipboard {
 
 impl Drop for Clipboard {
     fn drop(&mut self) {
-        self.shared.ended.store(true, Ordering::SeqCst);
-        self.wake.wake();
+        self.end();
     }
 }
 
@@ -252,6 +302,7 @@ impl Link {
                 return Ok(());
             }
             if !ended {
+                shared.apply_sharing(sync);
                 if let Some((d, privacy)) = shared.incoming.lock().unwrap().take() {
                     self.apply(sync, d, privacy);
                     self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))?;
@@ -274,7 +325,7 @@ impl Link {
                 sync.applied(self.state.marker());
             }
             Apply::Set { text, png, concealed } => {
-                let n = OWN_COUNT.fetch_add(1, Ordering::SeqCst);
+                let n = next_own();
                 let mut types = vec![format!("{OWN}{n}")];
                 if text.is_some() {
                     types.extend(TEXT.map(String::from));
@@ -327,6 +378,7 @@ impl Link {
                 PNG => LocalClip::Png(png_trim(&bytes).to_vec()),
                 _ => LocalClip::Text(to_wire_text(&String::from_utf8_lossy(&bytes))),
             };
+            shared.apply_sharing(sync);
             sync.local(clip, concealed, marker);
             return Ok(());
         }

@@ -3,7 +3,7 @@
 //! Hyprland first (Omarchy); GNOME and KDE need the portals instead.
 
 mod capture;
-mod clipboard;
+pub(crate) mod clipboard;
 mod cursor;
 mod displays;
 mod encode;
@@ -12,7 +12,7 @@ mod inject;
 mod seat;
 mod sound;
 mod theme;
-mod wl;
+pub(crate) mod wl;
 
 use super::screen::Screen;
 use super::session::{EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform};
