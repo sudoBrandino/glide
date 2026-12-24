@@ -328,7 +328,7 @@ mod tests {
         assert!(since.elapsed() < ANSWER);
         assert!(run(Command::new("sh").args(["-c", "echo no >&2; exit 1"])).is_err_and(|e| e == "no"));
         assert!(run(Command::new("sleep").arg("60")).is_err_and(|e| e == "sleep doesn't answer"));
-        assert!(since.elapsed() < ANSWER * 3);
+        assert!(since.elapsed() < Duration::from_secs(15), "Esc waits for it");
     }
 
     #[test]

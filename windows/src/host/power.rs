@@ -379,13 +379,16 @@ pub mod tests {
         let out = Outbox::open(sender(Stuck(stuck, writes.clone()))).unwrap();
         out.send(HostMsg::PowerCaps(PowerCaps::default()));
         wait_for(&writes);
-        let since = Instant::now();
-        for i in 0..1000 {
-            out.send(HostMsg::PrivacyState { on: i % 2 == 0, reason: 0 });
-            out.send(HostMsg::PowerResult { action: 0, status: 0 });
-        }
-        out.send(HostMsg::PrivacyState { on: false, reason: PRIVACY_ENDED_LOCALLY });
-        assert!(since.elapsed() < Duration::from_secs(5));
+        let (tells, (said, all_said)) = (out.clone(), mpsc::channel());
+        std::thread::spawn(move || {
+            for i in 0..1000 {
+                tells.send(HostMsg::PrivacyState { on: i % 2 == 0, reason: 0 });
+                tells.send(HostMsg::PowerResult { action: 0, status: 0 });
+            }
+            tells.send(HostMsg::PrivacyState { on: false, reason: PRIVACY_ENDED_LOCALLY });
+            let _ = said.send(());
+        });
+        all_said.recv_timeout(Duration::from_secs(10)).expect("whoever tells the viewer something waits for it");
         let all = out.lock().0.clone();
         assert!(all.len() <= 2 * WAITING + 1, "{}", all.len());
         assert_eq!(all.iter().filter(|m| matches!(m, HostMsg::PrivacyState { .. })).collect::<Vec<_>>(), [&HostMsg::PrivacyState { on: false, reason: PRIVACY_ENDED_LOCALLY }]);

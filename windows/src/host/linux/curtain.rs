@@ -323,8 +323,9 @@ mod tests {
             while w.held.is_none() {
                 assert!(!w.see(false, ms(50), at));
                 at += ms(100);
+                assert!(at - now < ms(40_000), "it never finds out");
             }
-            assert!(at - now >= NO_PAUSE && at - now < NO_PAUSE * 2);
+            assert!(at - now >= ms(30_000));
             // From here on the viewer's input waits.
             let held = at;
             let mut found = false;
