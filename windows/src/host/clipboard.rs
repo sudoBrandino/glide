@@ -178,6 +178,12 @@ impl ClipSync {
         if !self.guard.changed(marker) || !self.to_viewer {
             return false;
         }
+        self.not_files(concealed)
+    }
+
+    /// After `changed_to_files` said yes, but what is there turned out to be something else: goes on
+    /// like `changed`.
+    pub fn not_files(&mut self, concealed: bool) -> bool {
         self.withdraw();
         if self.off {
             self.unsent();
@@ -749,6 +755,13 @@ pub(crate) mod tests {
         assert!(c.incoming(data("new"), ClipboardPrivacy::Ordinary, 18).is_some());
         c.applied(100);
         assert_eq!(p.got(), [clip(11, 1), clip(12, 0)]);
+
+        // A list of files that holds none is content like any other.
+        announce(&mut c, 101);
+        assert!(c.changed_to_files(102, false));
+        assert!(c.not_files(false));
+        c.local(text("https://example.org"), false, 102);
+        assert_eq!(p.got(), [clip(13, 1), clip(14, 0), HostMsg::Clipboard(ClipboardData { seq: 4, ..data("https://example.org") })]);
 
         // Not negotiated: the platform goes on as if they weren't files.
         let (mut c, _p) = Peer::sync(true, false, true);

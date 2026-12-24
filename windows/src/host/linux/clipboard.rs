@@ -5,14 +5,17 @@
 //! viewer copied that is Glide, so the thread stays after the session for as long as the clipboard
 //! holds that content.
 
+use super::files::{listed, FILE_LISTS};
 use super::wl::{connect, wait, wait_until, Wake};
 use crate::clipboard::{png_trim, to_wire_text, LocalClip};
 use crate::host::clipboard::{Apply, ClipSync};
+use crate::host::files::OnClipboard;
 use crate::host::log;
 use crate::host::session::ClipboardTask;
 use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES};
 use std::io::{PipeReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -356,17 +359,25 @@ impl Link {
         };
         let types = mimes(&offer);
         let concealed = types.iter().any(|t| t == SECRET);
-        if !sync.changed(marker, concealed) {
+        let list = FILE_LISTS.iter().find(|t| types.iter().any(|m| m == *t));
+        let go = match list.filter(|_| sync.changed_to_files(marker, concealed)) {
+            Some(list) => match self.files(&offer, list, &shared.ended)? {
+                Ok(f) if f.is_empty() => sync.not_files(concealed),
+                f => {
+                    let f = f.inspect_err(|e| log(&format!("clipboard: copied files not announced: {e}")));
+                    sync.files(f.unwrap_or_default(), marker);
+                    return Ok(());
+                }
+            },
+            None => sync.changed(marker, concealed),
+        };
+        if !go {
             return Ok(());
         }
         let text = TEXT.iter().find(|t| types.iter().any(|m| m == *t)).copied();
         let png = types.iter().any(|t| t == PNG).then_some(PNG);
         for mime in text.into_iter().chain(png) {
-            let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-            offer.receive(mime.into(), w.as_fd());
-            self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))?;
-            drop(w);
-            let bytes = match read(r, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &shared.ended) {
+            let bytes = match self.receive(&offer, mime, &shared.ended)? {
                 Ok(b) => b,
                 Err(e) => {
                     log(&format!("clipboard: {mime} not sent: {e}"));
@@ -385,6 +396,31 @@ impl Link {
         sync.unsent();
         Ok(())
     }
+
+    /// Has the app that something was copied in hand it over. The outer error: the desktop is gone.
+    fn receive(&self, offer: &ExtDataControlOfferV1, mime: &str, ended: &AtomicBool) -> Result<Result<Vec<u8>, String>, String> {
+        let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+        offer.receive(mime.into(), w.as_fd());
+        self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))?;
+        drop(w);
+        Ok(read(r, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, ended))
+    }
+
+    /// The copied files, offered as `list`.
+    fn files(&self, offer: &ExtDataControlOfferV1, list: &str, ended: &AtomicBool) -> Result<Result<Vec<PathBuf>, String>, String> {
+        let l = self.receive(offer, list, ended)?;
+        Ok(l.and_then(|l| if l.len() > CLIPBOARD_MAX_BYTES { Err("too many".into()) } else { Ok(listed(&l)) }))
+    }
+}
+
+/// The files on the clipboard now.
+pub fn copied_files() -> Result<OnClipboard, String> {
+    let link = Link::new()?;
+    let Some(offer) = &link.state.offer else { return Ok(OnClipboard::default()) };
+    let types = mimes(offer);
+    let Some(list) = FILE_LISTS.iter().find(|t| types.iter().any(|m| m == *t)) else { return Ok(OnClipboard::default()) };
+    let paths = link.files(offer, list, &AtomicBool::new(false))??;
+    Ok(OnClipboard { paths, concealed: types.iter().any(|t| t == SECRET) })
 }
 
 /// Reads until the end, `max` bytes, or `limit`.

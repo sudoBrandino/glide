@@ -20,7 +20,8 @@ The wire format doesn't change. Linux code goes into the existing Rust crate in 
 2. **Viewer on Omarchy.** Window, hardware decoding, input, sound, clipboard.
 3. **Package**, install instructions, and Linux build and tests in CI. An unpublished package is
    built from step 1 on, because that is how it gets onto the test machine.
-4. Files, display picker, sharp mode, UDP in the host. Then GNOME and KDE.
+4. Files (the host has them, the viewer doesn't yet), display picker, sharp mode, UDP in the host. Then GNOME
+   and KDE.
 
 The host goes first for three reasons:
 

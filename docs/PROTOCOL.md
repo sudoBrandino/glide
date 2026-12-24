@@ -1259,7 +1259,8 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
   (`0081;<hex time>;Glide;`) on every file and folder it creates, so Gatekeeper checks them on
   first open; Windows writes the Mark-of-the-Web stream `<file>:Zone.Identifier` with
   `[ZoneTransfer] ZoneId=3` (SmartScreen, Office Protected View). On file systems without
-  streams (FAT/exFAT) the mark is skipped and logged.
+  streams (FAT/exFAT) the mark is skipped and logged. Linux has no such mark; received files are
+  never made executable there.
 - Windows saves file types that Explorer acts on just by listing, selecting or previewing them
   (`.url`, `.lnk`, `.pif`, `.scf`, `.library-ms`, `.searchConnector-ms`, `.search-ms`,
   `.settingcontent-ms`, `.website`, `.appref-ms`, `.theme`, `.themepack`, `.deskthemepack`, `.msstyles`,

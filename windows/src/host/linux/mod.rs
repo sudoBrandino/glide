@@ -7,6 +7,7 @@ pub(crate) mod clipboard;
 mod cursor;
 mod displays;
 mod encode;
+mod files;
 mod hyprland;
 mod inject;
 mod seat;
@@ -95,13 +96,11 @@ impl Platform for Linux {
     const LOCK_USABLE: bool = true;
 
     fn screen(&self) -> Screen {
-        if seat::shows_someone_else() {
-            Screen::OtherSession
-        } else if hyprland::locked() == Some(true) {
-            Screen::Lock
-        } else {
-            Screen::Desktop
-        }
+        screen()
+    }
+
+    fn files(&self) -> Option<Arc<dyn crate::host::files::FileDesk>> {
+        Some(Arc::new(files::Desk))
     }
 
     fn pipeline(&self, display: Option<u32>) -> Result<SoftwarePipeline, String> {
@@ -125,6 +124,22 @@ impl Platform for Linux {
 
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<sound::Sound>, String> {
         sound::Sound::start(out).map(Some)
+    }
+}
+
+/// What this computer shows now.
+fn screen() -> Screen {
+    screen_of(seat::shows_someone_else(), hyprland::locked)
+}
+
+/// Without an answer about the lock (another desktop), it counts as not locked.
+fn screen_of(someone_else: bool, locked: impl FnOnce() -> Option<bool>) -> Screen {
+    if someone_else {
+        Screen::OtherSession
+    } else if locked() == Some(true) {
+        Screen::Lock
+    } else {
+        Screen::Desktop
     }
 }
 
@@ -176,4 +191,16 @@ impl Pipeline for SoftwarePipeline {
 
 fn failed(e: String) -> Fault {
     Fault::Encoder(format!("encoder failed ({e}); re-creating it"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_when_the_desktop_says_so_or_shows_someone_else() {
+        for (someone_else, answer, locked) in [(false, Some(true), true), (false, Some(false), false), (false, None, false), (true, Some(false), true), (true, None, true)] {
+            assert_eq!(screen_of(someone_else, || answer).locked(), locked, "{someone_else} {answer:?}");
+        }
+    }
 }

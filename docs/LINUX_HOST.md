@@ -68,6 +68,22 @@ After that, the paired computer connects whenever you are logged in.
 Settings, keys and pairings are in `~/.config/glide`, readable only by you. The log is
 `journalctl --user -u glide-host`; [what it contains and how to delete it](PRIVACY.md#linux-preview).
 
+### Files
+
+This needs Glide 0.9.8 or later on this PC. Files and folders go both ways, over the same encrypted
+connection as the picture:
+
+- **To this PC:** send them from the Mac or PC you sit at, as described for
+  [Windows](WINDOWS_HOST.md#file-transfer). They land in the folder `Glide` in this PC's Downloads folder.
+  Nothing is overwritten, every file is checked after it arrives, and Glide never opens one or makes it
+  executable. Linux has no mark for downloaded files, so nothing warns you when you open one.
+- **From this PC:** copy them in the file manager here, then paste them on a Windows PC, or press ⌃⌥⇧V on a Mac.
+- **While this PC is locked,** nobody gets the files copied here before. Without Hyprland, Glide can't tell that
+  the screen is locked.
+- **To turn it off,** or to choose another folder, edit `~/.config/glide/host.json` and restart the host with
+  `systemctl --user try-restart glide-host`: `"files": {"enabled": false}`, `"files": {"receive": false}` to
+  send only, `"files": {"downloadDir": "~/Received"}`.
+
 ## Control another computer
 
 This needs Glide 0.9.8 or later on this PC. Allow it on the other computer first: in Glide's settings on a
@@ -141,10 +157,10 @@ The firewall rules stay. `sudo ufw status numbered` lists them with the comment 
 
 When this PC is controlled:
 
-- **Works:** picture, keyboard, mouse and cursor, clipboard, the PC's sound, choosing which monitor the
+- **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound, choosing which monitor the
   other computer sees, and showing it that the PC is locked.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
-  text mode, file transfer, UDP video, GNOME, KDE and X11.
+  text mode, UDP video, GNOME, KDE and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
   own (some games and design programs) and with a Hyprcursor-only theme: there it is part of the picture.
 - **After a restart** nobody can connect until someone has unlocked the disk and logged in at the PC.
