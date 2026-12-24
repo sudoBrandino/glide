@@ -68,6 +68,20 @@ cargo build --release --target x86_64-pc-windows-gnu       # → target/x86_64-p
 The exe is self-contained: it uses static CRT and needs only system DLLs. How to run it is in
 [USER_GUIDE.md](USER_GUIDE.md#the-windows-viewer).
 
+## Linux host
+
+On Arch Linux or Omarchy, `makepkg -si` in `packaging/linux/arch` builds and installs the checkout as a
+package ([LINUX_HOST.md](LINUX_HOST.md)). For development, without the package:
+
+```sh
+sudo pacman -S --needed ffmpeg libpipewire libxkbcommon clang pkgconf rust
+cd windows
+cargo test --features linux-desktop --lib -- host:: linux:: test_input::
+cargo run --features linux-desktop --bin Glide -- --host-agent   # the host in this terminal
+```
+
+Without the feature `linux-desktop` the crate builds on any Linux, with no screen, input or sound.
+
 ## Tests and CI
 
 - **Tests:**

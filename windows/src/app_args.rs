@@ -47,6 +47,9 @@ pub enum Role {
     Viewer(Vec<String>),
     /// The host's arguments (after `--host-agent`).
     HostAgent(Vec<String>),
+    /// Linux: `glide host …` (the arguments after `host`).
+    #[cfg(target_os = "linux")]
+    HostCommand(Vec<String>),
     /// All arguments, the flag included (what `win::usb_setup::setup_main` takes).
     UsbSetup(Vec<String>),
     /// Ask the running app whether any host or viewer session is live.
@@ -55,6 +58,17 @@ pub enum Role {
     Help,
 }
 
+#[cfg(target_os = "linux")]
+pub const USAGE: &str = "usage: glide host [on | off | pair | paired | unpair NAME|KEY]
+       glide --host-agent [options]
+       glide --viewer --bench [options]
+       glide --version
+
+  host              let other computers control this one: show, turn on or off, pair (glide host --help)
+  --host-agent      the host itself, in this terminal instead of as a service
+  --viewer --bench  measure decoding";
+
+#[cfg(not(target_os = "linux"))]
 pub const USAGE: &str = "usage: Glide.exe [--background] [--this-computer] [--pair]
        Glide.exe --session ID [viewer options]
        Glide.exe --viewer [glide-client options]     (glide-client.exe forwards here)
@@ -80,6 +94,8 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
         SESSION_FLAG => return Ok(Role::Session(argv.to_vec())),
         VIEWER_FLAG => return Ok(Role::Viewer(argv[1..].to_vec())),
         HOST_AGENT_FLAG => return Ok(Role::HostAgent(argv[1..].to_vec())),
+        #[cfg(target_os = "linux")]
+        "host" => return Ok(Role::HostCommand(argv[1..].to_vec())),
         SESSIONS_FLAG if argv.len() == 1 => return Ok(Role::Sessions),
         SESSIONS_FLAG => return Err(format!("{SESSIONS_FLAG} takes no other options")),
         _ => {}
@@ -205,6 +221,8 @@ mod tests {
         assert!(role(&v(&["--nope"])).is_err());
         assert!(role(&v(&["--background", "--session", "c1"])).is_err(), "a role flag must come first");
         assert!(role(&v(&["mac.local"])).is_err());
+        #[cfg(target_os = "linux")]
+        assert_eq!(role(&v(&["host", "on"])).unwrap(), Role::HostCommand(v(&["on"])));
     }
 
     #[test]
