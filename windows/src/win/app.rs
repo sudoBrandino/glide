@@ -543,7 +543,7 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
             Live::Clipboard(on) => {
                 if clipboard::is_active() != on {
                     clipboard::set_active(hwnd, on);
-                    if on && connected() && !clipboard::negotiated() {
+                    if connected() && clipboard::needs_reconnect() {
                         do_action(hwnd, Action::Reconnect);
                     }
                 }
@@ -2892,13 +2892,13 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
     }
 }
 
-/// Menu → Clipboard sync: on/off at runtime, persisted. Turning it on mid-session reconnects if
-/// this connection didn't negotiate clipboard sync (ClientHello only advertises it while on).
+/// Menu → Clipboard sync: on/off at runtime, persisted. Turning it on mid-session reconnects to a
+/// computer whose Glide can't switch it (`clipboard::needs_reconnect`).
 fn toggle_clipboard(hwnd: HWND) {
     let on = !clipboard::is_active();
     clipboard::set_active(hwnd, on);
     ui().store.lock().unwrap().update(|c| c.clipboard = on);
-    if on && connected() && !clipboard::negotiated() {
+    if connected() && clipboard::needs_reconnect() {
         toast("Clipboard sync on — reconnecting to enable it");
         do_action(hwnd, Action::Reconnect);
     } else {
@@ -4388,7 +4388,7 @@ fn layout_caps(lang: u16) -> u32 {
 pub fn incoming_hello(template: &ClientMsg, clipboard: bool) -> ClientMsg {
     match template {
         ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name } => {
-            let codec_caps = crate::clipboard::viewer_caps(*codec_caps, clipboard);
+            let codec_caps = crate::clipboard::viewer_caps(*codec_caps, clipboard::for_hello(clipboard));
             let layout = unsafe { GetKeyboardLayout(0).0 as usize as u16 };
             ClientMsg::ClientHello {
                 version: *version,
@@ -4410,8 +4410,8 @@ fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
         ClientMsg::ClientHello { version, codec_caps, client_name, .. } => {
             let (w, h, fps) = *shared.view.lock().unwrap();
             *shared.sent_view.lock().unwrap() = (w, h);
-            // Clipboard sync is advertised only while the user switch is on (menu → Clipboard sync).
-            let codec_caps = crate::clipboard::viewer_caps(*codec_caps, clipboard::is_active());
+            // Clipboard sync as the user has it now (menu → Clipboard sync).
+            let codec_caps = crate::clipboard::viewer_caps(*codec_caps, clipboard::for_hello(clipboard::is_active()));
             // USB redirection (bit 18) as Settings has it now, not as it was at launch. A Glide
             // Cloud session drops the bit again (`run_managed`).
             // The DisableUSBRedirection policy turns it off whatever Settings say.

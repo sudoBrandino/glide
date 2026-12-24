@@ -302,7 +302,7 @@ impl Desk<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::clipboard::{dib_to_rgba, rgba_to_dib, rgba_to_png, Rgba};
     use crate::host::clipboard::tests::Peer;
@@ -318,10 +318,10 @@ mod tests {
     }
 
     /// Another program: its own window, and its own thread's clipboard access.
-    struct App(Window, Formats);
+    pub(crate) struct App(Window, Formats);
 
     impl App {
-        fn new() -> App {
+        pub(crate) fn new() -> App {
             App(Window::new().unwrap(), Formats::register())
         }
 
@@ -333,7 +333,7 @@ mod tests {
             }
         }
 
-        fn copy(&self, d: &ClipboardData, privacy: ClipboardPrivacy) {
+        pub(crate) fn copy(&self, d: &ClipboardData, privacy: ClipboardPrivacy) {
             let p = prepare_with_privacy(d, privacy).unwrap();
             self.open();
             assert!(unsafe { self.1.write_and_close(self.0 .0, &p) }.unwrap().0);
@@ -348,7 +348,7 @@ mod tests {
         }
 
         /// The content, and whether it is marked as a secret.
-        fn paste(&self) -> (Option<ClipboardData>, bool) {
+        pub(crate) fn paste(&self) -> (Option<ClipboardData>, bool) {
             self.open();
             let (c, private) = unsafe { (self.1.content(KINDS, CLIPBOARD_MAX_BYTES), self.1.private().is_some()) };
             unsafe { CloseClipboard() }.unwrap();
@@ -364,7 +364,7 @@ mod tests {
         }
     }
 
-    fn text(s: &str) -> ClipboardData {
+    pub(crate) fn text(s: &str) -> ClipboardData {
         ClipboardData { seq: 0, text: Some(s.into()), png: None }
     }
 
@@ -489,6 +489,56 @@ mod tests {
         placer.get().unwrap().stop();
         assert_eq!(app.paste().0, Some(text("mine")));
         assert_eq!(*asked.lock().unwrap(), [], "nothing was pasted, so nothing was asked for");
+    }
+
+    /// See `syncs_with_the_real_clipboard`.
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn a_secret_goes_when_sync_ends() {
+        use crate::host::clipboard::ClipSwitch;
+        use ClipboardPrivacy::*;
+        let app = App::new();
+        let (mut sync, mut p) = Peer::new(true, true, true);
+        let switch = ClipSwitch::new(true);
+        sync.with_switch(switch.clone());
+        let c = Clipboard::start(sync).unwrap();
+        let turn = |on| {
+            assert!(switch.set(on));
+            c.switched();
+        };
+        assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { formats: 15, .. }]));
+        c.apply(text("secret"), Concealed);
+        app.wait("secret", &(Some(text("secret")), true));
+        turn(false);
+        app.wait("off", &(None, false));
+        // Nothing goes out or comes in, and what was copied meanwhile isn't sent afterwards.
+        app.copy(&text("mine"), Ordinary);
+        c.apply(text("too late"), Ordinary);
+        nothing(&mut p);
+        turn(true);
+        nothing(&mut p);
+        assert_eq!(app.paste(), (Some(text("mine")), false));
+        app.copy(&text("mine"), Ordinary);
+        assert_eq!(next(&mut p), (text("mine"), Ordinary));
+        // Ordinary content stays.
+        c.apply(text("from the Mac"), Ordinary);
+        app.wait("text", &(Some(text("from the Mac")), false));
+        turn(false);
+        nothing(&mut p);
+        assert_eq!(app.paste().0, Some(text("from the Mac")));
+        turn(true);
+        // A secret of another program is not Glide's to remove.
+        app.copy(&text("a local secret"), Concealed);
+        assert_eq!(next(&mut p), (text("a local secret"), Concealed));
+        turn(false);
+        nothing(&mut p);
+        assert_eq!(app.paste(), (Some(text("a local secret")), true));
+        turn(true);
+        c.apply(text("secret"), Concealed);
+        app.wait("secret again", &(Some(text("secret")), true));
+        drop(c);
+        app.wait("the session is over", &(None, false));
+        crate::host::clipboard::secrets_gone(Duration::from_secs(5));
     }
 
     /// Replaces what is on this PC's clipboard, so it is ignored elsewhere than in CI.

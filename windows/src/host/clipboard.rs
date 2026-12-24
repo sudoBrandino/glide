@@ -430,18 +430,27 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn new(privacy: bool, secrets: bool, to_viewer: bool) -> (ClipSync, Peer) {
+            let (tx, p) = Peer::link();
+            (ClipSync::new(tx, privacy, secrets, to_viewer), p)
+        }
+
+        /// A connection, and its other side.
+        pub(crate) fn link() -> (Sender, Peer) {
             let wire = Wire::default();
             let key = crate::identity::Identity::generate().public();
-            let tx = Sender::with_writer(Box::new(wire.clone()), None, Sealer::new(&key));
-            (ClipSync::new(tx, privacy, secrets, to_viewer), Peer { wire, opener: Opener::new(&key) })
+            (Sender::with_writer(Box::new(wire.clone()), None, Sealer::new(&key)), Peer { wire, opener: Opener::new(&key) })
         }
 
         pub(crate) fn got(&mut self) -> Vec<HostMsg> {
+            self.records().into_iter().map(|r| HostMsg::decode(r).unwrap()).collect()
+        }
+
+        pub(crate) fn records(&mut self) -> Vec<Vec<u8>> {
             let b = std::mem::take(&mut *self.wire.0.lock().unwrap());
             let mut r = &b[..];
             let mut v = vec![];
             while !r.is_empty() {
-                v.push(HostMsg::decode(self.opener.read_record(&mut r, &mut Vec::new()).unwrap()).unwrap());
+                v.push(self.opener.read_record(&mut r, &mut Vec::new()).unwrap().to_vec());
             }
             v
         }

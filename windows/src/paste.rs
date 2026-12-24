@@ -701,15 +701,6 @@ impl Paste {
         st.current.map(|c| (st.gen, c))
     }
 
-    /// Take back the announcement: clipboard sync was switched off.
-    pub fn withdraw(&self) {
-        self.sh.with(|st| {
-            if st.current.take().is_some() {
-                st.events.push(Event::Changed);
-            }
-        });
-    }
-
     /// Clipboard sync goes on or off (§5). Off ends every paste and forgets what was announced.
     pub fn switch(&self, on: bool) {
         self.sh.with(|st| {
@@ -1793,8 +1784,9 @@ pub(crate) mod tests {
         clip(4, 0);
         assert_eq!(changes(), 0, "nothing to withdraw");
         clip(5, 1);
-        p.withdraw();
+        p.switch(false);
         assert_eq!((p.current(), changes()), (None, 2));
+        p.switch(true);
         clip(6, 1);
         p.disconnected();
         assert_eq!((p.current(), changes()), (None, 2));

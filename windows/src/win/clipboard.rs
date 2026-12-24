@@ -10,12 +10,14 @@
 //! - Receiver thread: `enable` on ClipboardCaps, `incoming` on Clipboard.
 //!
 //! Sync is active only while a connection is up, the host has sent ClipboardCaps, and the user
-//! switch (`set_active`, menu → Clipboard sync / config "clipboard") is on.
+//! switch (`set_active`, menu → Clipboard sync / config "clipboard") is on. The host is told about
+//! the switch if it can follow it (`ClipboardSwitch`).
 
 use crate::clipboard::{prepare_incoming, prepare_with_privacy, privacy_marker, utf16_to_wire, EchoGuard, LocalClip, Prepared, PRIVACY_FORMATS};
+use crate::cloud::Direction;
 use crate::net::Sender;
-use crate::protocol::{ClientMsg, ClipboardData, ClipboardPrivacy, CLIP_CAPS_PRIVACY, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_TEXT};
-use std::cell::RefCell;
+use crate::protocol::{ClientMsg, ClipboardData, ClipboardPrivacy, CLIP_CAPS_PRIVACY, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_SWITCH, CLIP_CAPS_TEXT};
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
@@ -30,7 +32,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const WM_APP_CLIPBOARD: u32 = WM_APP + 0x50;
 const READ_TIMER: usize = 0x50;
 const APPLY_TIMER: usize = 0x51;
+const SECRET_TIMER: usize = 0x52;
 const MAX_TRIES: u32 = 65;
+/// The same while Glide quits.
+const QUIT_TRIES: u32 = 33;
 /// How long the clipboard must be left alone before Glide reads what a program copied. Many programs
 /// copy in two steps, promising the content and then handing it over. Whoever asks for it in between
 /// makes the program wait for itself: it hangs for a second and reports that copying failed.
@@ -46,7 +51,10 @@ struct Peer {
     sender: Sender,
     max_bytes: usize,
     formats: u32,
+    /// Of this connection, and since sync was last switched off: older jobs are dropped.
     generation: u32,
+    /// What the host takes the user's switch for.
+    told: bool,
 }
 
 enum Job {
@@ -184,6 +192,10 @@ struct Clip {
     order: AtomicU64,
     /// `order` of the last "files copied".
     files_order: AtomicU64,
+    /// The connection ended: a secret it left on the clipboard has to go.
+    drop_secret: AtomicBool,
+    /// Held while the host is told about the switch, so that it hears the newest state last.
+    telling: Mutex<()>,
 }
 
 static CLIP: OnceLock<Clip> = OnceLock::new();
@@ -200,34 +212,81 @@ pub fn set_sync_secrets(on: bool) {
 static ACTIVE: AtomicBool = AtomicBool::new(true);
 
 pub fn is_active() -> bool {
-    ACTIVE.load(Ordering::Relaxed)
+    ACTIVE.load(Ordering::SeqCst)
+}
+
+/// What the last ClientHello said about the switch.
+static HELLO: AtomicBool = AtomicBool::new(true);
+
+/// A ClientHello is being made that says sync is `on`.
+pub fn for_hello(on: bool) -> bool {
+    HELLO.store(on, Ordering::SeqCst);
+    on
 }
 
 /// UI thread: turn sync on/off at runtime. Turning it on doesn't send what was copied while it
 /// was off (only later changes are synced).
 pub fn set_active(hwnd: HWND, on: bool) {
-    if ACTIVE.swap(on, Ordering::Relaxed) == on {
+    if ACTIVE.swap(on, Ordering::SeqCst) == on {
         return;
     }
     unsafe {
         if on {
-            UI.with(|u| u.borrow_mut().guard.baseline(GetClipboardSequenceNumber() as u64));
+            UI.with(|u| {
+                let mut u = u.borrow_mut();
+                u.guard.baseline(GetClipboardSequenceNumber() as u64);
+                // Copying what was synced last is a new copy.
+                u.guard.forget();
+            });
             let _ = AddClipboardFormatListener(hwnd);
         } else {
             let _ = RemoveClipboardFormatListener(hwnd);
             let _ = KillTimer(Some(hwnd), READ_TIMER);
             let _ = KillTimer(Some(hwnd), APPLY_TIMER);
-            if let Some(c) = CLIP.get() {
-                *c.pending.lock().unwrap() = None;
-            }
-            super::files::withdraw_copied();
         }
+    }
+    super::files::switch_copied(on);
+    if let Some(c) = CLIP.get() {
+        if !on {
+            // What is on its way in either direction stays there, also if sync goes on again soon.
+            let mut peer = c.peer.lock().unwrap();
+            let generation = c.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(p) = peer.as_mut() {
+                p.generation = generation;
+            }
+            *c.pending.lock().unwrap() = None;
+            drop(peer);
+            remove_secret(hwnd);
+        }
+        tell_host(c);
     }
     eprintln!("clipboard: sync switched {}", if on { "on" } else { "off" });
 }
 
+/// Sends `ClipboardSwitch` if the host can follow the switch and doesn't know its state.
+fn tell_host(c: &Clip) {
+    let _turn = c.telling.lock().unwrap();
+    let on = is_active();
+    let sender = c.peer.lock().unwrap().as_mut().filter(|p| p.formats & CLIP_CAPS_SWITCH != 0 && p.told != on).map(|p| {
+        p.told = on;
+        p.sender.clone()
+    });
+    if let Some(s) = sender {
+        if let Err(e) = s.send(&ClientMsg::ClipboardSwitch { on: on.into() }) {
+            eprintln!("clipboard: send failed: {e}");
+        }
+    }
+}
+
+/// Sync is on, but this connection has none: the host's Glide is older and only looks at the
+/// ClientHello. Not where the session doesn't allow it anyway.
+pub fn needs_reconnect() -> bool {
+    let forbidden = || super::managed::active().is_some_and(|a| a.permissions.effective().clipboard == Direction::Off);
+    is_active() && !negotiated() && !forbidden()
+}
+
 /// The current connection negotiated clipboard sync (the host sent ClipboardCaps).
-pub fn negotiated() -> bool {
+fn negotiated() -> bool {
     CLIP.get().is_some_and(|c| c.peer.lock().unwrap().is_some())
 }
 
@@ -237,10 +296,13 @@ struct UiClip {
     guard: EchoGuard,
     read_tries: u32,
     apply_tries: u32,
+    secret_tries: u32,
 }
 
 thread_local! {
     static UI: RefCell<UiClip> = RefCell::new(UiClip::default());
+    /// The marker at which the clipboard holds a secret of the host's.
+    static SECRET: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// UI thread, once, after the window exists.
@@ -256,6 +318,8 @@ pub fn init(hwnd: HWND) {
         generation: AtomicU32::new(0),
         order: AtomicU64::new(0),
         files_order: AtomicU64::new(0),
+        drop_secret: AtomicBool::new(false),
+        telling: Mutex::new(()),
     };
     if CLIP.set(clip).is_err() {
         return;
@@ -277,6 +341,13 @@ pub fn init(hwnd: HWND) {
 pub fn shutdown(hwnd: HWND) {
     disable();
     super::files::shutdown();
+    // No timer runs any more: wait here for a program that keeps the clipboard open.
+    for _ in 0..QUIT_TRIES {
+        if try_remove_secret(hwnd) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
     unsafe {
         let _ = RemoveClipboardFormatListener(hwnd);
     }
@@ -285,18 +356,74 @@ pub fn shutdown(hwnd: HWND) {
 /// Receiver thread: the host sent ClipboardCaps on this connection.
 pub fn enable(sender: Sender, formats: u32, max_bytes: u32) {
     let Some(c) = CLIP.get() else { return };
-    let generation = c.generation.fetch_add(1, Ordering::Relaxed) + 1;
     let max_bytes = (max_bytes as usize).min(CLIPBOARD_MAX_BYTES);
-    eprintln!("clipboard: sync on (host formats {formats:#x}, max {max_bytes} bytes)");
-    *c.peer.lock().unwrap() = Some(Peer { sender, max_bytes, formats, generation });
+    let told = HELLO.load(Ordering::SeqCst);
+    eprintln!("clipboard: negotiated, {} (host formats {formats:#x}, max {max_bytes} bytes)", if is_active() { "on" } else { "off" });
+    {
+        let mut peer = c.peer.lock().unwrap();
+        let generation = c.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *peer = Some(Peer { sender, max_bytes, formats, generation, told });
+    }
+    // The user may have changed it since the ClientHello.
+    tell_host(c);
 }
 
 /// Session thread: the connection ended.
 pub fn disable() {
     let Some(c) = CLIP.get() else { return };
-    c.generation.fetch_add(1, Ordering::Relaxed);
-    *c.peer.lock().unwrap() = None;
-    *c.pending.lock().unwrap() = None;
+    {
+        let mut peer = c.peer.lock().unwrap();
+        c.generation.fetch_add(1, Ordering::SeqCst);
+        *peer = None;
+        *c.pending.lock().unwrap() = None;
+    }
+    // On the UI thread, before anything the next connection brings.
+    c.drop_secret.store(true, Ordering::SeqCst);
+    wake_ui(c);
+}
+
+/// Has the UI thread call `on_app_clipboard`.
+fn wake_ui(c: &Clip) {
+    let hwnd = c.hwnd.load(Ordering::Relaxed);
+    unsafe {
+        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_CLIPBOARD, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// UI thread: sync went off or the connection ended, so nobody is left to clear a secret that it put on
+/// the clipboard (§5, "Secrets don't outlive the sync").
+fn remove_secret(hwnd: HWND) {
+    if try_remove_secret(hwnd) {
+        return UI.with(|u| u.borrow_mut().secret_tries = 0);
+    }
+    let tries = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        u.secret_tries += 1;
+        u.secret_tries
+    });
+    retry(hwnd, SECRET_TIMER, tries, "removing a secret");
+}
+
+/// False = another program has the clipboard open.
+fn try_remove_secret(hwnd: HWND) -> bool {
+    let Some(at) = SECRET.get() else { return true };
+    let marker = || u64::from(unsafe { GetClipboardSequenceNumber() });
+    if marker() == at {
+        if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
+            return false;
+        }
+        // Something may have been copied until it was open.
+        let gone = marker() == at && unsafe { EmptyClipboard() }.is_ok();
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        if gone {
+            UI.with(|u| u.borrow_mut().guard.baseline(marker()));
+            eprintln!("clipboard: a secret from the host was removed, because its sync ended");
+        }
+    }
+    SECRET.set(None);
+    true
 }
 
 /// Receiver thread: capture the negotiation and connection that authorized this job.
@@ -317,7 +444,7 @@ pub fn files_copied() {
 }
 
 pub fn is_timer(id: usize) -> bool {
-    id == READ_TIMER || id == APPLY_TIMER
+    matches!(id, READ_TIMER | APPLY_TIMER | SECRET_TIMER)
 }
 
 pub fn on_timer(hwnd: HWND, id: usize) {
@@ -327,6 +454,7 @@ pub fn on_timer(hwnd: HWND, id: usize) {
     match id {
         READ_TIMER => read_and_send(hwnd),
         APPLY_TIMER => apply_pending(hwnd),
+        SECRET_TIMER => remove_secret(hwnd),
         _ => {}
     }
 }
@@ -455,6 +583,9 @@ unsafe fn read_open_clipboard(c: &Clip, formats: u32, sync_secrets: bool, max_by
 
 /// UI thread: WM_APP_CLIPBOARD.
 pub fn on_app_clipboard(hwnd: HWND) {
+    if CLIP.get().is_some_and(|c| c.drop_secret.swap(false, Ordering::SeqCst)) {
+        remove_secret(hwnd);
+    }
     UI.with(|u| u.borrow_mut().apply_tries = 0);
     apply_pending(hwnd);
 }
@@ -506,6 +637,10 @@ fn apply_pending(hwnd: HWND) {
         Err(why) => return eprintln!("clipboard <- host: seq {} not applied: {why}", p.seq),
     };
     UI.with(|u| u.borrow_mut().guard.did_apply(p.hash, marker));
+    SECRET.set((p.privacy == ClipboardPrivacy::Concealed).then_some(marker));
+    unsafe {
+        let _ = KillTimer(Some(hwnd), SECRET_TIMER); // what it was for is gone
+    }
     let what = match (&p.text_utf16, &p.png) {
         (Some(t), _) => format!("text, {} UTF-16 units", t.len().saturating_sub(1)),
         (None, Some(png)) => format!("image, {} bytes PNG", png.len()),
@@ -559,14 +694,19 @@ fn worker(rx: mpsc::Receiver<Job>) {
                 Ok(data) => {
                     let sender = c.peer.lock().unwrap().as_ref().filter(|p| p.generation == generation).map(|p| p.sender.clone());
                     if let Some(s) = sender {
-                        eprintln!("clipboard -> host: {}", data.describe());
+                        let what = data.describe();
                         let (image, bytes) = (data.png.is_some(), data.png.as_ref().map(|p| p.len()).or(data.text.as_ref().map(|t| t.len())).unwrap_or(0));
                         let msg = match privacy {
                             ClipboardPrivacy::Ordinary => ClientMsg::Clipboard(data),
                             _ => ClientMsg::ClipboardWithPrivacy(data, privacy),
                         };
-                        match s.send(&msg) {
-                            Ok(()) => super::managed::audit(|q, sid| q.clipboard(sid, true, image, bytes)),
+                        // Behind input, and not at all once sync is off.
+                        match s.send_bulk_plaintext_if(&msg.encode(), || c.generation.load(Ordering::SeqCst) == generation) {
+                            Ok(true) => {
+                                eprintln!("clipboard -> host: {what}");
+                                super::managed::audit(|q, sid| q.clipboard(sid, true, image, bytes));
+                            }
+                            Ok(false) => {}
                             Err(e) => eprintln!("clipboard: send failed: {e}"),
                         }
                     }
@@ -583,10 +723,7 @@ fn worker(rx: mpsc::Receiver<Job>) {
                         continue;
                     }
                     *c.pending.lock().unwrap() = Some(p);
-                    let hwnd = c.hwnd.load(Ordering::Relaxed);
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_CLIPBOARD, WPARAM(0), LPARAM(0));
-                    }
+                    wake_ui(c);
                 }
                 Err(e) => eprintln!("clipboard: {e} (seq {})", d.seq),
             }
@@ -786,5 +923,142 @@ pub fn selftest() -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{failures} clipboard check(s) failed"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::clipboard::tests::Peer as Host;
+    use crate::host::win::clipboard::tests::{text, App};
+    use std::time::Instant;
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_CLIPBOARDUPDATE => on_clipboard_update(hwnd),
+            WM_APP_CLIPBOARD => on_app_clipboard(hwnd),
+            WM_TIMER if is_timer(wp.0) => on_timer(hwnd, wp.0),
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        LRESULT(0)
+    }
+
+    fn window() -> HWND {
+        unsafe {
+            let hinst = HINSTANCE(windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap().0);
+            let class = w!("GlideViewerClipboardTest");
+            let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: class, ..Default::default() };
+            RegisterClassExW(&wc);
+            CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("t"), WS_OVERLAPPED, 0, 0, 10, 10, None, None, Some(hinst), None).unwrap()
+        }
+    }
+
+    fn sent(h: &mut Host) -> Vec<ClientMsg> {
+        h.records().iter().map(|r| ClientMsg::decode(r).unwrap()).collect()
+    }
+
+    /// Everything the viewer sends within a moment, without the numbers of the contents.
+    fn after_a_moment(h: &mut Host) -> Vec<ClientMsg> {
+        pump(400);
+        let plain = |d| ClipboardData { seq: 0, ..d };
+        sent(h)
+            .into_iter()
+            .map(|m| match m {
+                ClientMsg::Clipboard(d) => ClientMsg::Clipboard(plain(d)),
+                ClientMsg::ClipboardWithPrivacy(d, p) => ClientMsg::ClipboardWithPrivacy(plain(d), p),
+                m => m,
+            })
+            .collect()
+    }
+
+    fn wait(app: &App, what: &str, want: (Option<ClipboardData>, bool)) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while app.paste() != want {
+            assert!(Instant::now() < until, "{what}: {:?}", app.paste());
+            pump(10);
+        }
+    }
+
+    /// Replaces what is on this PC's clipboard, so it is ignored elsewhere than in CI.
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn the_switch_and_the_real_clipboard() {
+        use ClipboardPrivacy::*;
+        const FORMATS: u32 = CLIP_CAPS_TEXT | CLIP_CAPS_PNG | CLIP_CAPS_PRIVACY | CLIP_CAPS_SWITCH;
+        let copy = |s: &str| ClientMsg::Clipboard(text(s));
+        let switch = |on: bool| ClientMsg::ClipboardSwitch { on: on.into() };
+        let connect = |hello: bool, formats: u32| {
+            let (tx, h) = Host::link();
+            for_hello(hello);
+            enable(tx, formats, CLIPBOARD_MAX_BYTES as u32);
+            h
+        };
+        let (app, hwnd) = (App::new(), window());
+        init(hwnd);
+        let mut h = connect(true, FORMATS);
+        app.copy(&text("one"), Ordinary);
+        assert_eq!(after_a_moment(&mut h), [copy("one")], "the host knows that sync is on");
+
+        // Off, while a copy still waits and a secret of the host's is on the clipboard.
+        incoming(text("secret"), Concealed);
+        wait(&app, "secret", (Some(text("secret")), true));
+        set_active(hwnd, false);
+        assert_eq!(app.paste(), (None, false));
+        assert_eq!(after_a_moment(&mut h), [switch(false)]);
+        app.copy(&text("two"), Ordinary);
+        incoming(text("too late"), Ordinary);
+        assert_eq!(after_a_moment(&mut h), []);
+        assert_eq!(app.paste().0, Some(text("two")));
+        set_active(hwnd, true);
+        assert!(!needs_reconnect());
+        assert_eq!(after_a_moment(&mut h), [switch(true)], "only new copies");
+        app.copy(&text("one"), Ordinary);
+        assert_eq!(after_a_moment(&mut h), [copy("one")], "the same as before the off");
+        app.copy(&text("waits"), Ordinary);
+        pump(20);
+        set_active(hwnd, false);
+        set_active(hwnd, true);
+        assert_eq!(after_a_moment(&mut h), [switch(false), switch(true)]);
+
+        // Ordinary content stays, and so does a secret that something else replaced.
+        incoming(text("from the host"), Ordinary);
+        wait(&app, "text", (Some(text("from the host")), false));
+        disable();
+        pump(100);
+        assert_eq!(app.paste().0, Some(text("from the host")));
+
+        // The connection ends, and the choice changes before the next one is negotiated.
+        let mut h = connect(true, FORMATS);
+        incoming(text("secret"), Concealed);
+        wait(&app, "secret", (Some(text("secret")), true));
+        disable();
+        wait(&app, "the connection is over", (None, false));
+        assert_eq!(after_a_moment(&mut h), []);
+        set_active(hwnd, false);
+        let mut h = connect(true, FORMATS);
+        assert_eq!(after_a_moment(&mut h), [switch(false)]);
+        disable();
+        let mut h = connect(false, FORMATS);
+        assert_eq!(after_a_moment(&mut h), []);
+        disable();
+
+        // An older host isn't told, and has no clipboard at all if sync was off in the hello.
+        let mut h = connect(true, FORMATS & !CLIP_CAPS_SWITCH);
+        set_active(hwnd, true);
+        assert!(!needs_reconnect());
+        set_active(hwnd, false);
+        assert_eq!(after_a_moment(&mut h), []);
+        disable();
+        assert!(!needs_reconnect());
+        set_active(hwnd, true);
+        assert!(needs_reconnect());
+
+        // Glide quits.
+        let _h = connect(true, FORMATS);
+        incoming(text("secret"), Concealed);
+        wait(&app, "secret", (Some(text("secret")), true));
+        shutdown(hwnd);
+        assert_eq!(app.paste(), (None, false));
+        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 }
